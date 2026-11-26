@@ -39,6 +39,7 @@ someone to run the suite by hand.
 | `Nats/Wire.lean` | the protocol's byte format: `ClientCommand` encoding, `ServerMessage` decoding |
 | `Nats/Info.lean` | the `INFO` options object: nonce, payload limit, protocol generation, and the flags a client refuses to ignore |
 | `NatsTest/` | the checks and their harness; `NatsTest/Main.lean` is the executable's entry point |
+| `docs/architecture.md` | the layering: pure protocol core, connection machine, one package per dependency boundary |
 
 ## Protocol coverage
 
@@ -77,19 +78,20 @@ The format is the one documented at
 
 ## Roadmap
 
-Not implemented, in the order they are expected to be needed:
+`docs/architecture.md` fixes the layering: a pure protocol core, a connection state
+machine over a three-operation transport, and one package per dependency boundary.
 
-1. A transport over `Std.Async.TCP`, Lean 4.35's own libuv-backed sockets: the
-   toolchain's shared library carries the `lean_uv_tcp_*` externs, so a plain
-   `lake build` links it with no extra flags and no dependency.
-2. Subscription bookkeeping: scheduler ids, queue groups, and dispatching `MSG`
+1. `Nats.Connection`, the protocol state machine as data, and `Nats.Client`, its pump
+   over a `Carrier`; a TCP carrier over `Std.Async.TCP`, which needs no extra flags
+   because the toolchain's shared library carries the `lean_uv_tcp_*` externs.
+2. Subscription bookkeeping in the machine: sids, queue groups, and dispatching `MSG`
    and `HMSG` to the subscription that owns the sid.
-3. Reconnection driven by `INFO`'s options, with replay of subscriptions.
-4. A LeanIn adapter: run the same client under LeanIn's executor, bridging its
-   suspensions with `LeanIn.Runtime.awaitAsyncE`. LeanIn keeps its own client
-   half on `Std.Async` for the same reason, so the client stays usable by any
-   Lean program and the adapter is thin.
-5. TLS, if the transport does not delegate it to a TLS library.
+3. `nats-auth`: JWT credentials, base32 and CRC16 in Lean, Ed25519 through OpenSSL.
+4. `nats-wss`: a carrier over LeanHttp's WebSocket binary messages, for dev machines
+   reaching a cluster through a `wss` tunnel. Reconnect with subscription replay
+   belongs to this transport's first release, because the machines move.
+5. `nats-leanin`: the same client under LeanIn's executor, bridging suspensions with
+   `LeanIn.Runtime.awaitAsyncE`.
 6. JetStream.
 
 Another transport remains possible: Lean bindings to `libnats-c`, which nixpkgs
