@@ -6,7 +6,9 @@ A NATS client written in Lean 4.
 
 The NATS client protocol's wire format is implemented and checked: `Nats.Wire`
 encodes the commands a client sends and decodes the frames a server sends,
-incrementally, from a byte buffer.
+incrementally, from a byte buffer. `Nats.Info` reads the options object a server
+sends first: the fields a client has to respect, with unknown members skipped
+whole rather than searched for.
 
 **There is no transport yet.** Nothing in this repository opens a socket, so
 there is no `connect`, no subscription bookkeeping, no reconnection, no TLS and
@@ -35,6 +37,7 @@ someone to run the suite by hand.
 | `flake.nix`, `flake.lock` | Lean 4.35.0 from nixpkgs, a C compiler for linking, `nats-server` and `natscli` for later transport tests |
 | `lakefile.toml` | package `nats`: library `Nats`, test library `NatsTest`, executable `nats-test` |
 | `Nats/Wire.lean` | the protocol's byte format: `ClientCommand` encoding, `ServerMessage` decoding |
+| `Nats/Info.lean` | the `INFO` options object: nonce, payload limit, protocol generation, and the flags a client refuses to ignore |
 | `NatsTest/` | the checks and their harness; `NatsTest/Main.lean` is the executable's entry point |
 
 ## Protocol coverage
@@ -65,23 +68,30 @@ The format is the one documented at
   re-read.
 - **No maximum body size.** The declared length comes from the peer, so bounding
   the buffer belongs to the transport that reads it, not to the codec.
-- **`CONNECT` and `INFO` carry JSON as text.** The codec passes the options
-  object through unmodified rather than parsing a subset of the fields.
+- **`CONNECT` and `INFO` carry JSON as text**, and `Nats.Info` is a reader of
+  that one object rather than a JSON parser. A member the client does not know
+  is skipped whole — `connect_urls` is an array, and a nested object is legal —
+  so a search for `"max_payload"` cannot read another member's number. A known
+  member with the wrong type is an error rather than a default: putting a wrong
+  limit in `CONNECT` is worse than refusing the server.
 
 ## Roadmap
 
 Not implemented, in the order they are expected to be needed:
 
-1. A transport: read and write the codec's bytes over a socket, through a small
-   C shim (`@[extern]`), since Lean's standard library has no socket API.
+1. A transport over `Std.Async.TCP`, Lean 4.35's own libuv-backed sockets: the
+   toolchain's shared library carries the `lean_uv_tcp_*` externs, so a plain
+   `lake build` links it with no extra flags and no dependency.
 2. Subscription bookkeeping: scheduler ids, queue groups, and dispatching `MSG`
    and `HMSG` to the subscription that owns the sid.
-3. Reconnection driven by `INFO`'s options (`max_payload`, `auth_required`,
-   `tls_required`), with replay of subscriptions.
-4. TLS, if the transport does not delegate it to a TLS library.
-5. JetStream.
+3. Reconnection driven by `INFO`'s options, with replay of subscriptions.
+4. A LeanIn adapter: run the same client under LeanIn's executor, bridging its
+   suspensions with `LeanIn.Runtime.awaitAsyncE`. LeanIn keeps its own client
+   half on `Std.Async` for the same reason, so the client stays usable by any
+   Lean program and the adapter is thin.
+5. TLS, if the transport does not delegate it to a TLS library.
+6. JetStream.
 
-Two paths exist for the transport: a shim over POSIX sockets, or Lean bindings
-to `libnats-c`, which nixpkgs carries as `libnats-c`. The shim keeps the
-protocol in Lean, where it is checkable; the bindings would trade that for
+Another transport remains possible: Lean bindings to `libnats-c`, which nixpkgs
+carries. It would trade the protocol in Lean, where it is checkable, for
 `nats.c`'s reconnection and TLS.
