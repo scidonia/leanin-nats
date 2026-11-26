@@ -89,12 +89,17 @@ The machine is data, which is why:
   those publishes loudly. Both are defensible; silently dropping is not.
 - **Certificates stop at the carrier.** Core never sees a certificate, a hostname, or a
   proxy; the carrier that speaks `wss` owns all of it.
+- **The server on the far side is an ordinary server.** Whether it is a cluster member or a
+  leaf node dialling a hub is the server's business: the protocol reference puts it plainly,
+  a machine behind a leaf "needs no leaf-specific configuration". Leaf and route links are
+  provisioned in `nats-server`'s config, never in this client.
 
 ## Non-goals for the first release
 
 TLS in core — the toolchain has no TLS client, and `Std.Async.TCP.SSL` is an open PR
-(#14066). JetStream. The leafnode protocol. Cluster discovery from `INFO.connect_urls`.
-TLS termination on the server side.
+(#14066). JetStream. The leafnode protocol, which is a server-to-server link (a leaf dials
+its hub on the hub's leafnode port, `7422` by default) and so can never be a client
+transport. Cluster discovery from `INFO.connect_urls`. TLS termination on the server side.
 
 ## Phases
 
