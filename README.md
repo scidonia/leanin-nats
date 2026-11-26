@@ -78,21 +78,21 @@ The format is the one documented at
 
 ## Roadmap
 
-`docs/architecture.md` fixes the layering: a pure protocol core, a connection state
-machine over a three-operation transport, and one package per dependency boundary.
+`docs/architecture.md` fixes the layering — a pure protocol core, a connection state
+machine over a three-operation transport, one package per dependency boundary — and the
+four phases:
 
-1. `Nats.Connection`, the protocol state machine as data, and `Nats.Client`, its pump
-   over a `Carrier`; a TCP carrier over `Std.Async.TCP`, which needs no extra flags
-   because the toolchain's shared library carries the `lean_uv_tcp_*` externs.
-2. Subscription bookkeeping in the machine: sids, queue groups, and dispatching `MSG`
-   and `HMSG` to the subscription that owns the sid.
-3. `nats-auth`: JWT credentials, base32 and CRC16 in Lean, Ed25519 through OpenSSL.
-4. `nats-wss`: a carrier over LeanHttp's WebSocket binary messages, for dev machines
-   reaching a cluster through a `wss` tunnel. Reconnect with subscription replay
-   belongs to this transport's first release, because the machines move.
-5. `nats-leanin`: the same client under LeanIn's executor, bridging suspensions with
-   `LeanIn.Runtime.awaitAsyncE`.
-6. JetStream.
+1. **The protocol, with no socket** — `Nats.Connection` as data, closed when every
+   transition and rejection is exercised from scripted bytes.
+2. **Plain TCP, unauthenticated** — the pump, the `Std.Async.TCP` carrier and the client
+   API, including reconnect with subscription replay, closed by scenarios against a real
+   `nats-server`.
+3. **Authentication** — token and user/password as `CONNECT` fields, then NKey and
+   JWT/creds through `nats-auth` (base32, CRC16, Ed25519 via OpenSSL).
+4. **Transports beyond plain TCP** — `ws://` then `wss://` over LeanHttp's WebSocket
+   binary messages, each supplying only a carrier.
+
+JetStream is out of scope until these close; so is the leafnode protocol.
 
 Another transport remains possible: Lean bindings to `libnats-c`, which nixpkgs
 carries. It would trade the protocol in Lean, where it is checkable, for

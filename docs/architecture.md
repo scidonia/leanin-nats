@@ -39,7 +39,6 @@ the unit that decides what a consumer pulls in.
 | `nats` | `Wire`, `Info`, `Auth` parsing, `Connection`, `Client` pump, TCP carrier | none | the part every consumer wants, and it builds in a sandbox with nothing fetched |
 | `nats-auth` | Ed25519 signing of `INFO`'s nonce, behind `Nats.Auth.Signer` | `openssl` via a C shim | crypto is a native dependency the pure core must not carry |
 | `nats-wss` | `Carrier` over LeanHttp's WebSocket binary messages | `leanhttp`, `leanws`, libcurl | TLS and WS framing are the only new dependencies |
-| `nats-leanin` | `Task.EAsync` adapter over `awaitAsyncE` | `leanin` | an optional runtime, and the client's own half in leanin is `Std.Async` anyway |
 
 Each package is a sibling directory with its own `lakefile`, `lake-manifest.json` and
 `lean-toolchain`; consumers outside this repository reach one with a git requirement and
@@ -96,6 +95,66 @@ The machine is data, which is why:
 TLS in core — the toolchain has no TLS client, and `Std.Async.TCP.SSL` is an open PR
 (#14066). JetStream. The leafnode protocol. Cluster discovery from `INFO.connect_urls`.
 TLS termination on the server side.
+
+## Phases
+
+Four phases, each closed by something executable. A phase does not start until the
+previous one's closure holds.
+
+### 1. The protocol, with no socket
+
+`Nats.Wire`, `Nats.Info`, credential and JWT *parsing*, and `Nats.Connection` — the state
+machine, including its error paths and its tolerance of `INFO` frames that arrive after the
+handshake (the protocol allows them at any time, and they carry `connect_urls`, `ldm` and
+`ws_connect_urls`).
+
+**Closed when** every state transition and every rejection is exercised by scripted bytes,
+and no test in this phase opens a socket.
+
+### 2. Plain TCP, unauthenticated
+
+`Nats.Client`: the pump over `Carrier`, the TCP carrier over `Std.Async.TCP`, and the
+client API — `connect`, `publish`, `subscribe`, `unsubscribe`, `flush`, `request`,
+`close`. Dispatch to the owning sid, queue groups, `HPUB`/`HMSG`, `max_payload`, `-ERR`
+surfaced as a connection failure, the server's `PING` answered, `echo: false` under
+`proto ≥ 1`, and `no_responders` so a request to a subject with no responder fails
+promptly. Reconnect with subscription replay belongs here, because it is a machine state:
+building it while the machine is new is cheaper than retrofitting it, and it is testable by
+killing the broker.
+
+**Closed when** scenarios against a real `nats-server` show delivery, single delivery per
+queue group, request/reply, flush ordering, a loud failure on a protocol error, and a
+reconnect that replays a subscription and resumes delivery.
+
+### 3. Authentication
+
+Token, then user/password — both are `CONNECT` fields and nothing else — then NKey and
+JWT/creds, which need `nats-auth`: base32 and CRC16 for the seed, Ed25519 over `INFO`'s
+nonce through OpenSSL, and the `jwt`/`nkey`/`sig` fields.
+
+**Closed when** each mode has a positive scenario and a negative one (`Authorization
+Violation` surfaced loudly, not retried), against a `nats-server` configured for that mode,
+with JWT fixtures generated once and checked in.
+
+TLS client certificates are authentication but need a TLS transport, so they land in
+phase 4.
+
+### 4. Transports beyond plain TCP
+
+`ws://` first, over LeanHttp's WebSocket binary messages, then `wss://` for the dev-machine
+tunnel. Each transport supplies a `Carrier` and nothing else; the machine supplies
+reconnect, and each transport maps its own failures onto a reconnect trigger. A tunnelled
+client must ignore `connect_urls` and `ws_connect_urls`. `tls://` is built only if a
+client must speak NATS TLS directly, which is also what client-certificate authentication
+requires.
+
+**Closed when** a dev machine reaches the cluster through `wss`, survives a dropped
+connection with subscriptions replayed, while a clustered service still talks plaintext to
+its own leaf.
+
+Running the client on leanin's executor is deferred, and not part of any phase: leanin's
+own client half is `Std.Async`, `awaitAsyncE` is the seam, and nothing above the carrier
+would change.
 
 ## Tests
 
