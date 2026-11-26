@@ -1,0 +1,10 @@
+/-
+  The test suite's modules.
+
+  This root exists so the checks belong to a library facet: an executable's
+  root module is not part of one, so without a `NatsTest` library nothing
+  elaborates `NatsTest.Harness` and `NatsTest.Wire`, and linking the test
+  executable fails on their missing object files.
+-/
+import NatsTest.Harness
+import NatsTest.Wire

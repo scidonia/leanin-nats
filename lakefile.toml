@@ -1,0 +1,18 @@
+name = "nats"
+version = "0.1.0"
+defaultTargets = ["Nats", "NatsTest", "nats-test"]
+
+# `NatsTest` and `nats-test` are default targets so that a change which breaks a
+# check fails `lake build`, rather than waiting for someone to run the suite by
+# hand.  The suite is pure: it decodes and encodes byte strings and needs no
+# broker.
+
+[[lean_lib]]
+name = "Nats"
+
+[[lean_lib]]
+name = "NatsTest"
+
+[[lean_exe]]
+name = "nats-test"
+root = "NatsTest.Main"
