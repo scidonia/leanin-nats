@@ -17,6 +17,32 @@ library, so a build needs no network beyond the flake's own inputs.
 without the other gives a `lake` that tries to fetch a toolchain of its own, and
 the failure looks like a build failure rather than a missing toolchain.
 
+## Verification
+
+A property is established by the strongest instrument that fits it, and a claim
+says which instrument produced it.
+
+- An invariant over the pure core is proven as a theorem, not sampled by a
+  check. A theorem's axiom dependencies are collected by a build-enforced check
+  that fails compilation when the theorem rests on `sorryAx` or on any axiom
+  outside `{propext, Classical.choice, Quot.sound}` — the command
+  `#assert_core_axioms` in `Nats/Connection/Invariants.lean`, imported by
+  `Nats.lean` — and the check reports every theorem it examined, passing or
+  failing, so a clean run is visible rather than merely silent. A theorem whose
+  audit is not clean does not establish its invariant, however green the rest of
+  the build.
+- Byte-level and API-level behavior is covered by a check in `NatsTest`, run by
+  `nats-test`. Both are default targets, so a broken check fails the build. A
+  check drives the public API with literal bytes and asserts on the ordered
+  effects a caller and a transport would carry out.
+- Server behavior is observed against a real broker once a transport lands, and
+  a claim about it says what was observed and against which broker. Until then
+  it is not claimed: a scripted byte sequence establishes what the client emits
+  for those bytes, not what a server accepts.
+- A focused observation is used only for a property that can be neither proven
+  nor checked, and it is recorded with what was observed, because it does not
+  repeat itself.
+
 ## Tests
 
 - Checks live in `NatsTest/`, in the `NatsTest` library, and run from the

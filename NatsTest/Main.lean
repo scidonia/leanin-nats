@@ -6,13 +6,17 @@
 import NatsTest.Harness
 import NatsTest.Info
 import NatsTest.Wire
+import NatsTest.Auth
+import NatsTest.Connection
 
 open NatsTest
 
 def main : IO UInt32 := do
   let wire ← NatsTest.Wire.run
   let info ← NatsTest.Info.run
-  let ok ← summarize (wire ++ info)
+  let auth ← NatsTest.Auth.run
+  let connection ← NatsTest.Connection.run
+  let ok ← summarize (wire ++ info ++ auth ++ connection)
   if ok then
     return 0
   else

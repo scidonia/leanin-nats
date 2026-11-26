@@ -170,20 +170,89 @@ def encode (command : ClientCommand) : Bytes :=
 
 /-! ## Decoding -/
 
+/-- The byte at `i`, or `none` when the buffer ends first.
+
+`ByteArray` has no optional accessor of its own, and `ByteArray.get!` panics on an
+out-of-range index, so this is the checked way to ask for a byte.  Going through
+`some` also makes a bound a hypothesis of the decoder's own lemmas rather than a
+side condition on the caller. -/
+def byte? (buf : Bytes) (i : Nat) : Option UInt8 :=
+  if h : i < buf.size then some buf[i] else none
+
+/-- A byte that `byte?` returns is in the buffer. -/
+theorem byte?_isSome {buf : Bytes} {i : Nat} {byte : UInt8} (h : byte? buf i = some byte) :
+    i < buf.size := by
+  unfold byte? at h
+  split at h
+  · assumption
+  · simp at h
+
+/-- Compare the bytes of `text` and `pre` from `i` for `n` more bytes.
+
+The recursion is structural on `n`, so a comparison of concrete strings reduces
+in the kernel rather than getting stuck in a well-founded loop. -/
+def hasPrefixFrom (text pre : Bytes) : Nat → Nat → Bool
+  | _, 0 => true
+  | i, n + 1 => (byte? text i == byte? pre i) && hasPrefixFrom text pre (i + 1) n
+
+/-- Whether `text` begins with `pre`.
+
+UTF-8 is prefix-free, so comparing the encodings' leading bytes is the codepoint
+prefix test `String.startsWith` means.  The comparison allocates only the two
+`toUTF8` views and is otherwise a byte loop, so it reduces in the kernel for
+concrete strings. -/
+def hasPrefix (text pre : String) : Bool :=
+  let textBytes := text.toUTF8
+  let preBytes := pre.toUTF8
+  if preBytes.size ≤ textBytes.size then
+    hasPrefixFrom textBytes preBytes 0 preBytes.size
+  else
+    false
+
+/-- Whether the first `n` bytes of `buf` include `byte`. -/
+def hasByteFrom (buf : Bytes) (byte : UInt8) : Nat → Nat → Bool
+  | _, 0 => false
+  | i, n + 1 => (byte? buf i == some byte) || hasByteFrom buf byte (i + 1) n
+
+/-- Whether `buf` holds `byte`.
+
+This is the byte-level test behind the reader's "no escape" check: it reduces in
+the kernel, where `String.contains` does not. -/
+def hasByte (buf : Bytes) (byte : UInt8) : Bool :=
+  hasByteFrom buf byte 0 buf.size
+
+/-- Whether the two bytes at `i` are `\r\n`.
+
+This is total: an index whose second byte is outside the buffer reads as `false`
+rather than panicking, which is what the former `get!` version did.  No caller
+depended on the panic — `takeBody` only reaches this after checking that `n + 2`
+bytes are present — and `crlfAt_lt` recovers the bound from a `true` result, so
+the decoder's slices still know their indices are in bounds. -/
+def crlfAt (buf : Bytes) (i : Nat) : Bool :=
+  byte? buf i == some 0x0D && byte? buf (i + 1) == some 0x0A
+
+/-- `crlfAt` holds exactly when the buffer's bytes at `i` and `i + 1` are CR and
+LF, which also says both indices are in bounds. -/
+theorem crlfAt_iff (buf : Bytes) (i : Nat) :
+    crlfAt buf i = true ↔ byte? buf i = some 0x0D ∧ byte? buf (i + 1) = some 0x0A := by
+  simp [crlfAt, Bool.and_eq_true, beq_iff_eq]
+
+/-- A CRLF at `i` puts `i + 1` inside the buffer. -/
+theorem crlfAt_lt (buf : Bytes) (i : Nat) (h : crlfAt buf i = true) : i + 1 < buf.size :=
+  byte?_isSome ((crlfAt_iff buf i).mp h).2
+
 /-- Index of the `\r` that ends the line beginning at `start`, when the buffer
-already holds all of it.  `none` means the line is not complete yet. -/
+already holds all of it.  `none` means the line is not complete yet.
+
+The scan only tests a pair of bytes when the guard has put both of them inside
+the buffer, so every read it makes is in bounds. -/
 def lineEnd? (buf : Bytes) (start : Nat := 0) : Option Nat :=
   let rec go (i : Nat) : Option Nat :=
     if i + 1 < buf.size then
-      if buf.get! i == 0x0D && buf.get! (i + 1) == 0x0A then some i else go (i + 1)
+      if crlfAt buf i then some i else go (i + 1)
     else
       none
   go start
-
-/-- Whether the two bytes at `i` are `\r\n`; the caller guarantees `i + 1` is in
-bounds. -/
-def crlfAt (buf : Bytes) (i : Nat) : Bool :=
-  buf.get! i == 0x0D && buf.get! (i + 1) == 0x0A
 
 /-- A header line as text.  Subjects, subscription ids and lengths are ASCII; a
 line that is not UTF-8 cannot be one of them. -/
@@ -192,9 +261,42 @@ def toLine (buf : Bytes) : Except String String :=
   | some line => .ok line
   | none => .error "header line is not valid UTF-8"
 
-/-- A decimal field, as `MSG`, `HMSG` and `UNSUB` carry their counts. -/
+/-- The decimal value of `buf`'s bytes from `i` over `n` more bytes, when every
+one of them is an ASCII digit; `none` otherwise.
+
+The recursion is structural on `n`, so a concrete field reduces in the kernel,
+where `String.toNat?` does not: a frame's count and an `INFO` number are read by
+the same byte loop rather than a well-founded scan. -/
+def decimalFrom (buf : Bytes) (acc : Nat) : Nat → Nat → Option Nat
+  | _, 0 => some acc
+  | i, n + 1 =>
+    match byte? buf i with
+    | none => none
+    | some byte =>
+      if 0x30 ≤ byte && byte ≤ 0x39 then
+        decimalFrom buf (acc * 10 + (byte.toNat - 0x30)) (i + 1) n
+      else
+        none
+
+/-- The natural number `text` spells in decimal digits, if it spells one.  The
+empty string is not a number, and every other accepted input is a run of ASCII
+digits.
+
+This is narrower than `String.toNat?` in one respect: Lean's parser also accepts
+`_` as a digit separator (`"1_0".toNat? = some 10`), while this scan refuses it.
+A JSON number carries no separators and the server sends plain digits, so a `_`
+is refused rather than read as part of a number. -/
+def decimalNat? (text : String) : Option Nat :=
+  let buf := text.toUTF8
+  if buf.size = 0 then none else decimalFrom buf 0 0 buf.size
+
+/-- A decimal field, as `MSG`, `HMSG` and `UNSUB` carry their counts.
+
+The scan is the one `Nats.Info` reads JSON numbers with, and it likewise refuses
+`String.toNat?`'s `_` digit separator: a count on the wire is plain decimal
+digits, so `"1_0"` is not a length. -/
 def parseNat (field : String) : Except String Nat :=
-  match field.toNat? with
+  match decimalNat? field with
   | some n => .ok n
   | none => .error s!"expected a decimal length, got {repr field}"
 
@@ -214,6 +316,50 @@ def takeBody (rest : Bytes) (n : Nat) : Except String (Option (Bytes × Bytes)) 
     .error s!"body of {n} bytes is not terminated by CRLF"
   else
     .ok (some (rest.extract 0 n, rest.extract (n + 2) rest.size))
+
+/-- A prefix slice is as long as the prefix, when the buffer holds at least that
+much. -/
+theorem size_extract_zero {buf : Bytes} {n : Nat} (h : n ≤ buf.size) :
+    (buf.extract 0 n).size = n := by
+  simp [ByteArray.size_extract, h]
+
+/-- `takeBody` hands back exactly `n` bytes: it refuses a buffer shorter than
+`n + 2` before it slices. -/
+theorem takeBody_body_size {rest tail body : Bytes} {n : Nat}
+    (h : takeBody rest n = .ok (some (body, tail))) : body.size = n := by
+  unfold takeBody at h
+  split at h
+  · simp at h
+  · split at h
+    · simp at h
+    · simp only [Except.ok.injEq, Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, -⟩ := h
+      exact size_extract_zero (by omega)
+
+/-- The buffered bytes `takeBody` leaves after a body are the rest of the buffer
+after the body and its terminator, so a caller can account for every byte it
+handed over. -/
+theorem takeBody_tail_size {rest tail body : Bytes} {n : Nat}
+    (h : takeBody rest n = .ok (some (body, tail))) : tail.size = rest.size - (n + 2) := by
+  unfold takeBody at h
+  split at h
+  · simp at h
+  · split at h
+    · simp at h
+    · simp only [Except.ok.injEq, Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨-, rfl⟩ := h
+      simp [ByteArray.size_extract]
+
+/-- A body taken from a buffer needed its terminator to be present, so both of
+the slices `takeBody` makes are inside the buffer. -/
+theorem takeBody_bounds {rest tail body : Bytes} {n : Nat}
+    (h : takeBody rest n = .ok (some (body, tail))) : n + 2 ≤ rest.size := by
+  unfold takeBody at h
+  split at h
+  · simp at h
+  · split at h
+    · simp at h
+    · omega
 
 /-- The text of an `-ERR` frame: the server quotes it in single quotes, and the
 quotes are not part of the message. -/
@@ -239,9 +385,9 @@ def decode (buf : Bytes) : Except String (Option (ServerMessage × Bytes)) := do
     return some (.pong, rest)
   else if line == "+OK" then
     return some (.ok, rest)
-  else if line.startsWith "-ERR" then
+  else if hasPrefix line "-ERR" then
     return some (.err (errorText line), rest)
-  else if line.startsWith "INFO " then
+  else if hasPrefix line "INFO " then
     return some (.info (line.drop "INFO ".length).toString, rest)
   else
     match line.splitOn " " with

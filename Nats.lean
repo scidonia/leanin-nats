@@ -3,7 +3,12 @@
 
   The library is layered: `Nats.Wire` is the protocol's byte format and knows
   nothing about sockets; `Nats.Info` reads the options object a server sends
-  first; and the transport that carries those bytes is added as its own layer.
+  first; `Nats.Auth` reads the credentials a client authenticates with;
+  `Nats.Connection` is the protocol machine over those values; and the transport
+  that carries its bytes is added as its own layer.
 -/
 import Nats.Wire
 import Nats.Info
+import Nats.Auth
+import Nats.Connection
+import Nats.Connection.Invariants

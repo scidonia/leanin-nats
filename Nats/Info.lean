@@ -33,11 +33,31 @@ open Nats.Wire
 def isSpace (byte : UInt8) : Bool :=
   byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D
 
-/-- The first index at or after `i` that is not whitespace. -/
-partial def skipSpace (buf : Bytes) (i : Nat) : Nat :=
+/-- The first index at or after `i` that is not whitespace.  Every step consumes
+a byte, so the scan terminates by `buf.size - i` rather than by being partial. -/
+def skipSpace (buf : Bytes) (i : Nat) : Nat :=
   let rec go (j : Nat) : Nat :=
-    if j < buf.size && isSpace (buf.get! j) then go (j + 1) else j
+    if j < buf.size then
+      if isSpace (buf.get! j) then go (j + 1) else j
+    else
+      j
+  termination_by buf.size - j
+  decreasing_by omega
   go i
+
+/-- The whitespace scan never moves backwards, so a caller that needs to know
+the scan advanced has a bound. -/
+theorem skipSpace_ge (buf : Bytes) (i : Nat) : i ≤ skipSpace buf i := by
+  unfold skipSpace
+  induction hk : buf.size - i using Nat.strongRecOn generalizing i with
+  | _ m ih =>
+    rw [skipSpace.go.eq_1]
+    split
+    · split
+      · exact Nat.le_trans (Nat.le_succ i)
+          (ih (buf.size - (i + 1)) (by omega) (i + 1) rfl)
+      · exact Nat.le_refl i
+    · exact Nat.le_refl i
 
 /-- The index after the string that starts at `i`, which must be `"`.
 
@@ -61,13 +81,69 @@ def skipString (buf : Bytes) (i : Nat) : Option Nat :=
   else
     none
 
+/-- A successful string scan ends after the opening quote. -/
+theorem skipString_go_gt (buf : Bytes) : ∀ (j k : Nat), skipString.go buf j = some k → j < k := by
+  intro j
+  induction hk : buf.size - j using Nat.strongRecOn generalizing j with
+  | _ m ih =>
+    intro k h
+    rw [skipString.go.eq_1] at h
+    dsimp only at h
+    split at h
+    case isTrue hge => simp at h
+    case isFalse hlt =>
+      split at h
+      case isTrue hbs =>
+        have := ih (buf.size - (j + 2)) (by omega) (j + 2) rfl k h
+        omega
+      case isFalse hbs =>
+        split at h
+        case isTrue hq => simp only [Option.some.injEq] at h; omega
+        case isFalse hq =>
+          have := ih (buf.size - (j + 1)) (by omega) (j + 1) rfl k h
+          omega
+
+/-- A successful string scan never ends past the buffer. -/
+theorem skipString_go_le (buf : Bytes) : ∀ (j k : Nat), skipString.go buf j = some k → k ≤ buf.size := by
+  intro j
+  induction hk : buf.size - j using Nat.strongRecOn generalizing j with
+  | _ m ih =>
+    intro k h
+    rw [skipString.go.eq_1] at h
+    dsimp only at h
+    split at h
+    case isTrue hge => simp at h
+    case isFalse hlt =>
+      split at h
+      case isTrue hbs => exact ih (buf.size - (j + 2)) (by omega) (j + 2) rfl k h
+      case isFalse hbs =>
+        split at h
+        case isTrue hq => simp only [Option.some.injEq] at h; omega
+        case isFalse hq => exact ih (buf.size - (j + 1)) (by omega) (j + 1) rfl k h
+
+/-- The index after a string is past its opening quote. -/
+theorem skipString_gt {buf : Bytes} {i j : Nat} (h : skipString buf i = some j) : i < j := by
+  unfold skipString at h
+  split at h
+  · have := skipString_go_gt buf (i + 1) j h
+    omega
+  · simp at h
+
+/-- A string scan never reports an index past the buffer. -/
+theorem skipString_le {buf : Bytes} {i j : Nat} (h : skipString buf i = some j) : j ≤ buf.size := by
+  unfold skipString at h
+  split at h
+  · exact skipString_go_le buf (i + 1) j h
+  · simp at h
+
 /-- The index after the JSON value that starts at `i`.
 
 Strings end at their closing quote; arrays and objects are balanced, with
 strings inside them skipped; a number or literal ends at the first `,`, `]`, `}`
-or whitespace.  `partial` because the scan is over a byte buffer rather than
-over a structure Lean can see shrink. -/
-partial def skipValue (buf : Bytes) (i : Nat) : Option Nat :=
+or whitespace.  The scans are over a byte buffer rather than over a structure
+Lean can see shrink, so each nested scan is measured by `buf.size - j`: every
+step moves the index past at least the byte it inspected. -/
+def skipValue (buf : Bytes) (i : Nat) : Option Nat :=
   if i ≥ buf.size then
     none
   else
@@ -81,7 +157,7 @@ partial def skipValue (buf : Bytes) (i : Nat) : Option Nat :=
         else
           let byte := buf.get! j
           if byte == 0x22 then
-            match skipString buf j with
+            match _hstr : skipString buf j with
             | some k => closed k depth
             | none => none
           else if byte == 0x5B || byte == 0x7B then
@@ -90,6 +166,11 @@ partial def skipValue (buf : Bytes) (i : Nat) : Option Nat :=
             if depth == 1 then some (j + 1) else closed (j + 1) (depth - 1)
           else
             closed (j + 1) depth
+      termination_by buf.size - j
+      decreasing_by
+        all_goals first
+          | omega
+          | (have := skipString_gt _hstr; omega)
       closed (i + 1) 1
     else
       let rec scalar (j : Nat) : Nat :=
@@ -99,7 +180,71 @@ partial def skipValue (buf : Bytes) (i : Nat) : Option Nat :=
           let byte := buf.get! j
           if byte == 0x2C || byte == 0x5D || byte == 0x7D || isSpace byte then j
           else scalar (j + 1)
+      termination_by buf.size - j
+      decreasing_by omega
       some (scalar i)
+
+/-- The bracket scan only moves forward: a value it closes ends past the
+position it started at. -/
+theorem skipValue_closed_gt (buf : Bytes) : ∀ (j depth k : Nat),
+    skipValue.closed buf j depth = some k → j < k := by
+  intro j
+  induction hk : buf.size - j using Nat.strongRecOn generalizing j with
+  | _ m ih =>
+    intro depth k h
+    rw [skipValue.closed.eq_1] at h
+    dsimp only at h
+    split at h
+    · simp at h
+    · split at h
+      · split at h
+        · rename_i k' hstr
+          have hgt : j < k' := skipString_gt hstr
+          have := ih (buf.size - k') (by omega) k' rfl depth k h
+          omega
+        · simp at h
+      · split at h
+        · have := ih (buf.size - (j + 1)) (by omega) (j + 1) rfl _ k h
+          omega
+        · split at h
+          · split at h
+            · simp only [Option.some.injEq] at h
+              omega
+            · have := ih (buf.size - (j + 1)) (by omega) (j + 1) rfl _ k h
+              omega
+          · have := ih (buf.size - (j + 1)) (by omega) (j + 1) rfl _ k h
+            omega
+
+/-- The scalar scan never moves backwards. -/
+theorem skipValue_scalar_ge (buf : Bytes) : ∀ j, j ≤ skipValue.scalar buf j := by
+  intro j
+  induction hk : buf.size - j using Nat.strongRecOn generalizing j with
+  | _ m ih =>
+    rw [skipValue.scalar.eq_1]
+    dsimp only
+    split
+    · exact Nat.le_refl j
+    · split
+      · exact Nat.le_refl j
+      · have := ih (buf.size - (j + 1)) (by omega) (j + 1) rfl
+        omega
+
+/-- The value scan never moves backwards: a value that ends somewhere ends at or
+after where it started. -/
+theorem skipValue_ge {buf : Bytes} {i j : Nat} (h : skipValue buf i = some j) : i ≤ j := by
+  unfold skipValue at h
+  dsimp only at h
+  split at h
+  · simp at h
+  · split at h
+    · have := skipString_gt h
+      omega
+    · split at h
+      · have := skipValue_closed_gt buf (i + 1) 1 j h
+        omega
+      · simp only [Option.some.injEq] at h
+        have := skipValue_scalar_ge buf i
+        omega
 
 /-! ## Decoding one value -/
 
@@ -115,17 +260,20 @@ def decodeString (raw : Bytes) : Except String String := do
     match String.fromUTF8? (raw.extract 1 (raw.size - 1)) with
     | some text => pure text
     | none => throw s!"INFO: {render raw} is not valid UTF-8"
-  if text.contains '\\' then
+  if hasByte raw 0x5C then
     throw s!"INFO: the string {repr text} carries an escape, which this reader does not decode"
   return text
 
-/-- A JSON number that is a natural, as `max_payload` and `proto` are. -/
+/-- A JSON number that is a natural, as `max_payload` and `proto` are.
+
+The digits are read by `Nats.Wire.decimalNat?`, the same scan a frame's count
+uses. -/
 def decodeNat (raw : Bytes) : Except String Nat := do
   let text ←
     match String.fromUTF8? raw with
     | some text => pure text
     | none => throw s!"INFO: {render raw} is not valid UTF-8"
-  match text.toNat? with
+  match decimalNat? text with
   | some n => return n
   | none => throw s!"INFO: expected a number, got {repr text}"
 
@@ -172,29 +320,47 @@ structure Info where
   deriving Repr, Inhabited, BEq
 
 /-- The object's top-level members, in wire order, each with its value's raw
-JSON text.  Nested arrays and objects are skipped whole. -/
-private partial def scanMembers (buf : Bytes) (i : Nat) (acc : List (String × Bytes)) :
+JSON text.  Nested arrays and objects are skipped whole.
+
+Every member consumes at least the byte after the previous one — the key, the
+value and the separating comma each move the scan forward — so the recursion is
+measured by `buf.size - i`. -/
+private def scanMembers (buf : Bytes) (i : Nat) (acc : List (String × Bytes)) :
     Except String (Nat × List (String × Bytes)) := do
-  let some afterKey ← pure (skipString buf i)
-    | throw s!"INFO: expected a member name at byte {i}"
-  let keyRaw := buf.extract i afterKey
-  let colon := skipSpace buf afterKey
-  if colon ≥ buf.size || buf.get! colon != 0x3A then
-    throw s!"INFO: expected ':' after a member name at byte {colon}"
-  let valueStart := skipSpace buf (colon + 1)
-  let some afterValue ← pure (skipValue buf valueStart)
-    | throw s!"INFO: the value of a member at byte {valueStart} is not terminated"
-  let key ← decodeString keyRaw
-  let acc := acc ++ [(key, buf.extract valueStart afterValue)]
-  let next := skipSpace buf afterValue
-  if next ≥ buf.size then
-    throw "INFO: the object is not closed"
-  else if buf.get! next == 0x7D then
-    return (next + 1, acc)
-  else if buf.get! next == 0x2C then
-    scanMembers buf (skipSpace buf (next + 1)) acc
-  else
-    throw s!"INFO: expected ',' or '}}' at byte {next}"
+  match _hkey : skipString buf i with
+  | none => throw s!"INFO: expected a member name at byte {i}"
+  | some afterKey => do
+    let keyRaw := buf.extract i afterKey
+    let colon := skipSpace buf afterKey
+    if colon ≥ buf.size || buf.get! colon != 0x3A then
+      throw s!"INFO: expected ':' after a member name at byte {colon}"
+    let valueStart := skipSpace buf (colon + 1)
+    match _hval : skipValue buf valueStart with
+    | none => throw s!"INFO: the value of a member at byte {valueStart} is not terminated"
+    | some afterValue => do
+      let key ← decodeString keyRaw
+      let acc := acc ++ [(key, buf.extract valueStart afterValue)]
+      let next := skipSpace buf afterValue
+      if next ≥ buf.size then
+        throw "INFO: the object is not closed"
+      else if buf.get! next == 0x7D then
+        return (next + 1, acc)
+      else if buf.get! next == 0x2C then
+        scanMembers buf (skipSpace buf (next + 1)) acc
+      else
+        throw s!"INFO: expected ',' or '}}' at byte {next}"
+termination_by buf.size - i
+decreasing_by
+  have hk : i < afterKey := skipString_gt _hkey
+  have hkle : afterKey ≤ buf.size := skipString_le _hkey
+  have hc : afterKey ≤ colon := skipSpace_ge buf afterKey
+  have hv : colon + 1 ≤ valueStart := skipSpace_ge buf (colon + 1)
+  have hvalge : valueStart ≤ afterValue := skipValue_ge _hval
+  have hn : afterValue ≤ next := skipSpace_ge buf afterValue
+  have hn2 : next + 1 ≤ skipSpace buf (next + 1) := skipSpace_ge buf (next + 1)
+  have hinew : i < skipSpace buf (next + 1) := by omega
+  have hisize : i < buf.size := Nat.lt_of_lt_of_le hk hkle
+  exact Nat.sub_lt_sub_left hisize hinew
 
 /-- The members of the JSON object `buf` spans, with nothing after it. -/
 def members (buf : Bytes) : Except String (List (String × Bytes)) := do

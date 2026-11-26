@@ -1,0 +1,198 @@
+# Boundaries
+
+This page says what the phase-one evidence does and does not cover. It is the page to
+read before repeating a claim from the [proof map](proofs.md) or the
+[module map](modules.md): each kind of evidence establishes its own kind of thing, and
+none of them establishes anything about a server.
+
+## 1. What is proven
+
+57 theorems are audited by the gate (`Nats/Connection/Invariants.lean:77-146`). What
+they establish, and where each statement stops:
+
+**Wire accounting (C11, C12).** `encode` produces exactly the bytes a separate
+specification-side renderer says a `PUB` or `HPUB` frame must be, with the payload
+count equal to `payload.size` and the `HPUB` total equal to header plus payload
+(`Nats/Connection/Invariants/Wire.lean:78-168`). The renderer is written in the bundle,
+not shared with the encoder, so this is not the encoder compared with itself. It is
+still a statement about this code's bytes, not about what a server accepts.
+
+**Decoder bounds and completeness (C13, C14).** Every successful scan, slice and body
+take is bounded by the bytes present (`:198-275`). Every complete allowed frame decodes
+to that frame and exactly the bytes after it (`:786-1054`).
+
+The completeness theorems are conditional on the header line's grammar: `HeaderShape`
+(`:637`) says the header bytes are the line's UTF-8 text with no CR in it, and
+`BodyLine` (`:768`) says the line splits into the named fields and is not also a
+control frame. Those are hypotheses because Lean 4.35's core has no lemmas for
+`String.splitOn` or for the `String.fromUTF8?`/`toUTF8` round trip (`:19-26`). The nine
+concrete witnesses discharge them from literal frames, and the wire checks decode the
+same frame shapes independently (`NatsTest/Wire.lean:97-211`). So "every protocol-allowed
+frame" means "every frame satisfying those grammar hypotheses", and the gap between the
+two is bridged by witnesses and checks, not by a theorem.
+
+**Strict consumption, total splitter, refinement (C32–C34).** A successful `decode`
+leaves strictly fewer bytes than it read (`:324`). That bound is the termination
+measure of the private splitter `takeFrames` (`Nats/Connection.lean:502-509`), which is
+therefore a total definition and not a `partial` one. `feed_refines_decoded_frames`
+(`:778`) says that for arbitrary bytes on a nonterminal connection, the frames `feed`
+applies are exactly the frames a `DecodeTrace` takes, that an unfinished suffix stays
+in the state's buffer, and that a malformed tail appends the close after the valid
+prefix's effects and adds no `Send`.
+
+Three limits of that result are worth stating, because a reader could otherwise infer
+more:
+
+- It is about **this client's** decoder and splitter. It does not say what a server
+  sends or how a server will react to what this client sends.
+- `takeFrames` stays private. A statement can name its frames only through
+  `DecodeTrace` (`:654`), which is why the refinement is phrased over that relation.
+  Privacy is an implementation choice, not an unproved part: totality is checked by
+  Lean's termination checker and the refinement is proved over arbitrary bytes.
+- The no-`Send` conclusion covers the effects the malformed tail *appends*. The frames
+  before the malformed one keep the effects they produced, including a `PONG` send.
+
+**Machine invariants (C15–C19).** These are stated over `Step`
+(`Nats/Connection/Invariants/Machine.lean:61`), whose constructors are the accepted
+caller commands, one decoded server frame, and one read's bytes; a refused command has
+no transition. So the statements cover every operation that can change state or emit an
+effect:
+
+- a successful publish is within a known `max_payload` (`:372`, `:384`);
+- a non-recoverable `-ERR` leaves a terminal state and no later transition sends
+  (`:1540-1745`), and a feed outcome is the frames' effects or those followed by one
+  close (`:1693`);
+- a delivery names a sid live in the source state's table (`:1287`, `:1349`);
+- each `PONG` settles the oldest outstanding flush, at most once, and only a `PONG`
+  settles one (`:812`, `:830`, `:1435`, `:1443`, `:1460`); the queue invariant is
+  preserved by frames, batches and feeds (`:968`, `:1003`, `:1016`);
+- a command that emits bytes succeeds only in `connected` (`:345-695`, `:1882`), each
+  refusal's exact error text is stated (`:318-343`, `:476-499`, `:568-591`, `:621-640`,
+  `:679-692`), and a terminal state ignores frames and refuses feeds (`:712`, `:720`,
+  `:1604`).
+
+**Replacement results (C26–C30).** Every successful `jwtAuth` binds `nkey` to its
+JWT's payload subject (`Nats/Auth.lean:465`); every structurally valid user seed with a
+bad CRC is refused with a reason containing `checksum`, stated as an append
+decomposition (`:532`); every recoverable `-ERR` reports its exact text and stays
+connected (`Nats/Connection/Invariants/Machine.lean:1577`); each `MSG`/`HMSG` delivery
+carries the frame's live sid (`:1388`, `:1401`); a later `INFO` replaces the carried
+payload limit (`:432`).
+
+**The gate itself (C20).** A theorem that rests on `sorryAx` or on any axiom outside
+`{propext, Classical.choice, Quot.sound}` cannot pass compilation, and each theorem's
+actual set is printed. A clean audit bounds what a theorem rests on; it does not make
+the theorem state the property a reader had in mind.
+
+## 2. What is checked
+
+174 checks are registered across four modules and run by `nats-test`
+(`NatsTest/Main.lean:14`): 27 wire (`NatsTest/Wire.lean:212`), 14 `INFO`
+(`NatsTest/Info.lean:113`), 62 credentials (`NatsTest/Auth.lean:569`) and 71 machine
+(`NatsTest/Connection.lean:908`). Each drives a public function with literal bytes and
+asserts on the exact value or the ordered effects; none opens a socket, reads a file or
+consults a clock.
+
+Checking establishes a different thing from proving. A check covers the bytes it
+passes; a theorem covers every input its statement quantifies over. The two are kept
+for what each does best:
+
+- exact command bytes for `CONNECT` composition (`NatsTest/Connection.lean:188-258`) and
+  each greeting refusal (`:260-284`);
+- the frame shapes and incomplete-versus-malformed distinction (`NatsTest/Wire.lean:97-211`);
+- the `INFO` reader's treatment of unknown members, nested decoys and wrong types
+  (`NatsTest/Info.lean:38-111`);
+- the credentials parser's block structure, base32/CRC refusals and JWT subject rules
+  (`NatsTest/Auth.lean:263-567`);
+- the machine's whole caller flows: handshake, delivery routing, flush order, every
+  `-ERR` class, close and drain (`NatsTest/Connection.lean:137-906`).
+
+The escaping in `escapeJson` (`Nats/Connection.lean:176-198`) is covered by
+`connectEscapesQuotesAndBackslashesInAuthValues` (`NatsTest/Connection.lean:238`): a
+token holding a quote and a backslash must produce the exact `CONNECT` effect carrying
+`\"` and `\\` and leave the connection connected (`:240-246`).
+
+Where a theorem has no concrete witness (below), the checks are the only concrete
+evidence for that path. That is weaker than an instantiated theorem and stronger than
+nothing; the [proof map](proofs.md) says which paths are in this position.
+
+## 3. What is absent from the tree
+
+These are gaps against the identifiers, not silent omissions. A row about a witness
+names a theorem that is proved and gated; only its concrete `example` is missing. C35
+and C36 are different: they are support criteria with no declaration at all.
+
+| identifier | state |
+| --- | --- |
+| C26's concrete witness | `jwtAuth_success_binds_payload_subject` is proved and gated (`Nats/Auth.lean:465`); no example instantiates it with the fixtures, because evaluating the JWT's member list on the fixture payload is not available. The nearest concrete evidence is the checks `readsPayloadSubject` (`NatsTest/Auth.lean:356`) and `jwtFieldsUsePayloadSubject` (`:493`). |
+| C30's concrete witness | `later_info_replaces_carried_max_payload` is proved and gated (`Nats/Connection/Invariants/Machine.lean:432`); no example instantiates it, because evaluating the fixed `INFO` object is not available. The nearest concrete evidence is `aLaterGreetingReplacesTheEnforcedPayloadLimit` (`NatsTest/Connection.lean:398`). |
+| C35 | Open support criterion. No declaration for the fixed JWT payload member evaluation (`Nats/Info.lean:366`), and no gate record. |
+| C36 | Open support criterion. No declaration for the fixed `{"max_payload":8}` parse evaluation (`Nats/Info.lean:407`), and no gate record. |
+
+C16 is not in this table. Its malformed-read example (`Nats/Connection/Invariants/Machine.lean:1770`)
+applies `feed_outcome_accounted` to `PING\r\nBOGUS\r\n` and shows the ping's effects
+followed by exactly one close, so its witness set is 3 of 3.
+
+C33 is a definition rather than a proposition, so it has no witness to instantiate; its
+totality is the accepted termination proof of `takeFrames` (`Nats/Connection.lean:502-509`).
+The concrete evidence for what the splitter does with complete, incomplete and malformed
+reads is the C34 witnesses (`:908-960`) and the connection checks.
+
+## 4. What is not in phase 1 at all
+
+Nothing in the library implements these, and no theorem is about them:
+
+- **A transport.** There is no socket, no read loop, no carrier and no client API; the
+  caller hands `feed` bytes it already read and carries out the effects itself
+  (`README.md:26-29`, `Nats/Connection.lean:1-17`).
+- **Reconnect and replay.** The subscription table and the outbound policy are retained
+  as state so a later reconnect can be a transition over them, but no such transition
+  exists, and no publish is buffered across a drop (`Nats/Connection.lean:12-17,80-84`).
+- **Request/reply.** The caller commands are exactly `publish`, `subscribe`,
+  `unsubscribe`, `flush` and `close` (`Nats/Connection.lean:540-637`). `no_responders`
+  is left out of `CONNECT` on purpose (`:26-27`, `:227-240`).
+- **TLS.** An `INFO` requiring TLS ends the connection with a cause rather than
+  starting a handshake this client cannot complete (`Nats/Connection.lean:325-331`), and
+  `CONNECT` declares `tls_required:false`.
+- **Cryptography and authentication happening.** `Nats.Auth` assembles the `CONNECT`
+  fields; it does not verify a JWT signature, derive a public key from a seed, or sign
+  anything. `sig` is whatever the injected signer returns (`Nats/Auth.lean:14-31`,
+  `:353`), and a connection with no signer refuses to sign rather than send an empty
+  signature (`Nats/Connection.lean:255-265`).
+- **JetStream.** No stream, consumer, acknowledgement or JetStream frame exists. The
+  `INFO` reader does parse the `jetstream` flag (`Nats/Info.lean:319,402`), but nothing
+  in `Nats.Connection` reads it. JetStream is a target after the four phases, built on
+  plain NATS (`README.md:165-171`, `docs/architecture.md:131-137`).
+- **Leafnode.** The leafnode protocol is a server-to-server link, not a client
+  transport, so it is not on the client's route at all (`README.md:167-171`,
+  `docs/architecture.md:135-137`).
+
+The phases that do own these are phase 2 (plaintext TCP and the client API, with no
+credential fields), phase 3 (a real signer and authentication against a configured
+server) and phase 4 (other transports) (`docs/architecture.md:168-213`).
+
+## 5. What no theorem here says
+
+A theorem in these bundles quantifies over this repository's values: bytes, states,
+effects. None of them says that a server accepts a command, that a publish arrives, that
+a subscription receives a message, or that a broker behaves as documented. A scripted
+check establishes what the client emits for the bytes it was given, not what a server
+does with them.
+
+That is the same split `docs/architecture.md:215-237` draws between a proof, an
+observation and a hypothesis: a proof is about the code, an observation is what a
+scenario saw a server do, and a hypothesis is a named assumption a later phase reasons
+under. Phase 1 has proofs and checks. Its observations are of its own scripted bytes;
+it makes no delivery guarantee, and phase 2's real-server scenarios will be
+observations of that server build and configuration rather than guarantees.
+
+## 6. Re-deriving this page
+
+- Counts come from source: the gate's four lists (`Nats/Connection/Invariants.lean:77-146`)
+  name 57 theorems, and the four `run` functions name 174 checks
+  (`NatsTest/Wire.lean:212`, `NatsTest/Info.lean:113`, `NatsTest/Auth.lean:569`,
+  `NatsTest/Connection.lean:908`).
+- Rows in section 3 are re-checked by searching for the identifier's declaration and for
+  an `example` beside it; a new witness would make a row stale.
+- The gate runs on `nix develop -c lake build`; the checks run on
+  `nix develop -c .lake/build/bin/nats-test` (`AGENTS.md:5-11`).

@@ -46,23 +46,57 @@ Each package is a sibling directory with its own `lakefile`, `lake-manifest.json
 published under this repository's own name — the other packages are consumable by git
 reference, not by registry name.
 
+Phase 1 fills in the `nats` row's `Wire`, `Info`, `Auth` and `Connection`. The pump and
+the TCP carrier in that row arrive in phase 2; the `nats-auth` implementer of the signer
+seam arrives in phase 3; the `nats-wss` package arrives in phase 4.
+
 ## The invariant
 
 **A transport package implements `Carrier` and nothing else.** `Carrier` is three
 operations: send a byte string, receive up to a bound or end-of-stream, close.
 
 Sid table, queue groups, flush correlation, `PING`/`PONG`, `max_payload`, `CONNECT`, error
-transitions and reconnect replay all live in the machine. A transport that grows protocol
-knowledge is a defect, because the next transport then has to reimplement it and the two
-drift.
+transitions and reconnect replay all live in the machine. Replay is a transition over the
+state the machine already retains, never a protocol a transport could reimplement. A
+transport that grows protocol knowledge is a defect, because the next transport then has to
+reimplement it and the two drift.
 
 ## The machine
 
 States: awaiting `INFO`, connected, draining, closed, failed with a cause. Effects:
-`Send bytes`, `Deliver message`, `Flush acknowledged`, `Closed cause`.
+`Send bytes`, `Deliver message`, `Flush acknowledged`, `Report message`, `Closed cause`.
 
-Reconnect is a state, not a loop: it retains the subscription table and the outbound
-policy, so replay is a transition rather than a rebuild.
+Before the greeting nothing may be sent: `CONNECT` has to be the client's first
+command, so a publish, a subscribe or a flush in that phase is refused rather than
+queued. `CONNECT` is built from the greeting: no `+OK` is asked for, no TLS is
+declared, `echo:false` is asked for only when the server speaks protocol 1 or later,
+and `headers:true` only when the server announced header support. A greeting that
+requires TLS, or requires authentication with no credential supplied, ends the
+connection instead of producing a command that cannot work.
+
+The subscription table is keyed by sid, and both it and the outbound policy — the
+payload limit, the protocol generation, the header and echo decisions — are plain
+state. Reconnect is a state, not a loop: replay is a transition over that retained
+data rather than a rebuild. Phase 1 does not implement that transition, and it does
+not buffer across a drop.
+
+A delivery reaches the subscription its sid names and nothing else; a sid that is not
+live is a protocol violation, because the two ends then disagree about the connection.
+A flush is numbered, so each `PONG` settles exactly the flush it answers, in issue
+order, while a server `PING` is answered with `PONG` and settles nothing.
+`max_payload` is enforced by byte count before a publish becomes bytes, and a refusal
+returns no effect at all. A server `-ERR` is classified by the protocol's table:
+`Invalid Subject` and the permission violations arrive as a `Report` effect and the
+connection continues, and every other text closes the connection with the server's own
+wording. A malformed frame, or a malformed `INFO`, ends the connection with its cause,
+and retrying it cannot help. A later `INFO` is applied — it carries the current payload
+limit — and its advertised addresses are never followed.
+
+A close is a transition of the same kind: with no flush outstanding it closes at once,
+and with flushes outstanding it enters `draining`, where the machine keeps answering the
+server's `PING` and delivering to live sids, refuses new caller commands, and closes
+when the last correlated `PONG` arrives. Nothing is sent either way, because the protocol
+has no close command.
 
 The machine is data, which is why:
 
@@ -97,9 +131,10 @@ The machine is data, which is why:
 ## Non-goals for the first release
 
 TLS in core — the toolchain has no TLS client, and `Std.Async.TCP.SSL` is an open PR
-(#14066). JetStream. The leafnode protocol, which is a server-to-server link (a leaf dials
-its hub on the hub's leafnode port, `7422` by default) and so can never be a client
-transport. Cluster discovery from `INFO.connect_urls`. TLS termination on the server side.
+(#14066). JetStream, which is a target after the four phases rather than a first-release
+component. The leafnode protocol, which is a server-to-server link (a leaf dials its hub on
+the hub's leafnode port, `7422` by default) and so can never be a client transport.
+Cluster discovery from `INFO.connect_urls`. TLS termination on the server side.
 
 ## Phases
 
@@ -108,34 +143,50 @@ previous one's closure holds.
 
 ### 1. The protocol, with no socket
 
-`Nats.Wire`, `Nats.Info`, credential and JWT *parsing*, and `Nats.Connection` — the state
-machine, including its error paths and its tolerance of `INFO` frames that arrive after the
-handshake (the protocol allows them at any time, and they carry `connect_urls`, `ldm` and
-`ws_connect_urls`).
+`Nats.Wire`, `Nats.Info`, and the credential data — the creds file's JWT and user NKey
+seed, seed decoding, and the JWT's subject — together with the `CONNECT` field bindings a
+credential produces, where the signature over the greeting's nonce comes from an injected
+signer seam. Then `Nats.Connection`: the state machine, including its error paths and its
+tolerance of `INFO` frames that arrive after the handshake (the protocol allows them at any
+time, and they carry `connect_urls`, `ldm` and `ws_connect_urls`, none of which is
+followed).
 
 **Closed when** every state transition and every rejection is exercised by scripted bytes,
-and no test in this phase opens a socket.
+no test in this phase opens a socket, and the invariant bundles' theorems are checked, each
+with its complete axiom set audited against `{propext, Classical.choice, Quot.sound}`. What
+those theorems establish is bounded: PUB/HPUB body accounting, the decoder's read and slice
+bounds, and frame completeness for the covered shapes (C11–C14); and, at the transition
+boundary, the payload-limit, no-`Send`-after-fatal-error, live-sid, flush-ordering and
+phase-legality invariants (C15–C19). Two further results close the splitter's end of the
+malformed-input path over arbitrary bytes: every successful decode strictly consumes bytes,
+which makes the frame splitter total (C32–C33), and `feed` applies exactly the frames a
+decoding trace takes, so a `decode` error reaches `feed`'s failure branch after the frames
+before it and adds no `Send` (C34). `takeFrames` remains private, which bounds what a
+statement can name but not what the proof establishes. None of these theorems says anything
+about a server.
 
 ### 2. Plain TCP, unauthenticated
 
 `Nats.Client`: the pump over `Carrier`, the TCP carrier over `Std.Async.TCP`, and the
 client API — `connect`, `publish`, `subscribe`, `unsubscribe`, `flush`, `request`,
-`close`. Dispatch to the owning sid, queue groups, `HPUB`/`HMSG`, `max_payload`, `-ERR`
-surfaced as a connection failure, the server's `PING` answered, `echo: false` under
-`proto ≥ 1`, and `no_responders` so a request to a subject with no responder fails
-promptly. Reconnect with subscription replay belongs here, because it is a machine state:
-building it while the machine is new is cheaper than retrofitting it, and it is testable by
-killing the broker.
+`close`. Its `CONNECT` carries no credential fields at all. Reconnect with subscription
+replay belongs here, because it is a machine state: building it while the machine is new is
+cheaper than retrofitting it, and it is testable by killing the broker. `no_responders` is
+added here, with the request that gives it a meaning.
 
 **Closed when** scenarios against a real `nats-server` show delivery, single delivery per
 queue group, request/reply, flush ordering, a loud failure on a protocol error, and a
-reconnect that replays a subscription and resumes delivery.
+reconnect that replays a subscription and resumes delivery. Those scenarios are
+observations of that server: they show what this client did against it, and they are not a
+proof of a delivery guarantee.
 
 ### 3. Authentication
 
-Token, then user/password — both are `CONNECT` fields and nothing else — then NKey and
-JWT/creds, which need `nats-auth`: base32 and CRC16 for the seed, Ed25519 over `INFO`'s
-nonce through OpenSSL, and the `jwt`/`nkey`/`sig` fields.
+Authentication happening, rather than its inputs being read: the signer seam implemented
+with Ed25519 over `INFO`'s nonce through OpenSSL, and then each server mode — token,
+user/password, NKey and JWT/creds — exercised end to end against a `nats-server` configured
+for it. Reading the credentials and binding their `CONNECT` fields is already done, in
+phase 1.
 
 **Closed when** each mode has a positive scenario and a negative one (`Authorization
 Violation` surfaced loudly, not retried), against a `nats-server` configured for that mode,
@@ -161,11 +212,35 @@ Running the client on leanin's executor is deferred, and not part of any phase: 
 own client half is `Std.Async`, `awaitAsyncE` is the seam, and nothing above the carrier
 would change.
 
+## What a proof here can be about
+
+Three kinds of claim are kept apart, because confusing them is how a client comes to
+promise something no server agreed to.
+
+- **A proof** is about this repository's own code: `Nats.Wire`'s encodings, the decoder's
+  bounds, the machine's invariants. Such a theorem holds for every input, and the axioms of
+  each one are audited. The bundles in `Nats/Connection/Invariants/` establish the wire's
+  byte accounting, the decoder's read and slice bounds, frame completeness for the covered
+  shapes, and the machine's C15–C19 at the transition boundary; those bundles do not
+  themselves contain the splitter's `decode`-error link into `feed`. Separately,
+  `Nats.Connection.feed_refines_decoded_frames` establishes that link at the code level
+  (C34), over the total splitter of C32–C33 — a statement about this client's own decoder
+  and splitter. None of them says anything about a server.
+- **An observation** is what a scenario saw a real `nats-server` do. Phase 2 and phase 3
+  are made of these. They are evidence about that server build and that configuration,
+  and they are not a delivery guarantee.
+- **A hypothesis** is how a later phase will reason about something it cannot prove — a
+  claim about JetStream delivery is made under hypotheses named at the use site, either a
+  `Structure` of facts or `Prop` hypotheses, and every use site shows its assumptions. No
+  hypothesis is introduced as an axiom about NATS. The register of falsifiable assumptions
+  belongs to the JetStream phase, together with a protocol citation and an executable
+  control for each entry.
+
 ## Tests
 
 | subject | how |
 | --- | --- |
-| wire and `INFO` | byte strings, no socket (already in `NatsTest`) |
+| wire, `INFO` and credentials | byte strings, no socket |
 | the machine | scripted byte sequences and effects, no socket and no broker |
 | core over TCP | a real `nats-server` started by the scenario, plaintext |
 | `wss` | a `nats-server` with a `websocket` listener in the sandbox; Cloudflare only as a manual staging check |

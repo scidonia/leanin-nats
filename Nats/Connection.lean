@@ -1,0 +1,963 @@
+/-
+  The client's half of a NATS exchange, as data.
+
+  <https://docs.nats.io/reference/reference-protocols/nats-protocol>
+
+  The machine consumes the bytes a server sends and the commands a caller asks
+  for, and returns the next `State` together with the `Effect`s a transport and
+  the caller's subscribers would carry out.  It is pure: no socket, no clock, no
+  thread, no filesystem.  Every operation takes values and returns values, so a
+  check can drive a whole handshake, a delivery and a failure from byte literals.
+
+  What the machine does not do is equally deliberate.  It does not reconnect,
+  replay subscriptions, buffer publishes across a drop, or carry bytes: those
+  belong to the transport phases.  It keeps the subscription table and the
+  outbound policy as state, so a later reconnect is a transition over retained
+  data rather than a rebuild, but no such transition exists yet.
+
+  Two `INFO` readings are load-bearing:
+
+  * The greeting is the only place the machine learns what the server can do.
+    `CONNECT` is built from it — `verbose:false` and `pedantic:false` so no `+OK`
+    is expected, `tls_required:false` because this client speaks no TLS,
+    `lang:"Lean"`, the package `version`, `protocol:1`, `echo:false` only when
+    the server speaks protocol 1 or later (the option is not defined before
+    that), and `headers:true` only when the server announced header support.
+    `no_responders` is left out: it is a request/reply affordance, and this
+    machine has no request.  Advertising `headers` is safe here because the
+    machine already routes an `HMSG` to the subscription its sid names; it does
+    not yet publish a header block, and nothing it sends depends on the option.
+  * `INFO` may arrive again at any time, so a later one is applied rather than
+    treated as a violation.  It replaces the payload limit the machine
+    enforces.  Its advertised addresses are never followed: the URL members are
+    dropped by `Nats.Info` as members this client does not read, so there is
+    nothing to follow.
+
+  A caller command is refused when the phase forbids it, and a refusal returns
+  no `Outcome`, so nothing reaches `Send`: a publish before the greeting, an
+  oversized publish, a publish while draining.  The connection is unchanged by a
+  refusal and stays usable.
+
+  Server errors follow the protocol's own table.  `Invalid Subject` and the
+  subscription and publish permission violations are recoverable: they are
+  reported and the connection continues.  Every other text — including one this
+  client does not classify — ends the connection carrying the server's text,
+  because continuing on an error whose meaning is unknown would act on a
+  connection the server has already given up on.
+-/
+import Nats.Auth
+import Nats.Connection.Invariants.Wire
+
+namespace Nats
+namespace Connection
+
+open Nats.Wire
+
+/-! ## Phases -/
+
+/-- Where the machine is in the connection's life.
+
+`awaitingInfo` is where a connection starts: the server has not greeted it, so
+`CONNECT` has not gone out and no other command is legal — the protocol makes
+`CONNECT` the client's first command.  `draining` is a close that is waiting for
+the flushes the caller had already asked for; the connection still answers the
+server and still delivers, but accepts no new command.  `closed` and `failed`
+are terminal, and a terminal machine ignores every further frame. -/
+inductive Phase where
+  /-- The server's first `INFO` has not arrived. -/
+  | awaitingInfo
+  /-- `CONNECT` was sent and the connection is usable. -/
+  | connected
+  /-- A close asked for while flushes were outstanding; it closes once the last
+  of them is acknowledged. -/
+  | draining
+  /-- The caller closed the connection. -/
+  | closed
+  /-- The connection ended on a protocol or server error, with its cause. -/
+  | failed (cause : String)
+  deriving Repr, BEq, Inhabited
+
+/-! ## The state a later reconnect would retain -/
+
+/-- One live subscription: what the sid table holds and what `UNSUB` reports.
+
+`delivered` counts the messages delivered against this sid.  `maxMsgs` is the
+limit a caller's `UNSUB` set: the server stops after that many messages in
+total, so the machine drops the subscription once the count reaches it. -/
+structure Subscription where
+  /-- The subject the subscription was made on. -/
+  subject : String
+  /-- The queue group it joined, when it joined one. -/
+  queueGroup : Option String := none
+  /-- The id the server names this subscription by. -/
+  sid : String
+  /-- Messages delivered against the sid so far. -/
+  delivered : Nat := 0
+  /-- The `UNSUB` limit, when the caller set one. -/
+  maxMsgs : Option Nat := none
+  deriving Repr, BEq, Inhabited
+
+/-- One delivered message.
+
+`header` is `HMSG`'s header block, kept apart from the payload the way the wire
+gives their two sizes; it is absent for a plain `MSG`. -/
+structure Delivery where
+  /-- The subject the message was published on. -/
+  subject : String
+  /-- The subscription id it was delivered for. -/
+  sid : String
+  /-- The subject to answer on, when the publisher asked for an answer. -/
+  replyTo : Option String := none
+  /-- The header block, for an `HMSG`. -/
+  header : Option Bytes := none
+  /-- The message body. -/
+  payload : Bytes := default
+  deriving Repr, BEq, Inhabited
+
+/-- What the machine asks of the world after one operation, in order.
+
+`send` is bytes for the transport; `deliver` is a message for the subscriber the
+sid names; `flushAcked` names the flush a `PONG` has just settled, by the number
+`flush` gave it, so acknowledgements arrive in the order the flushes were
+issued; `report` is something the caller should know about that does not end the
+connection; `closed` is the end of the connection, with the cause when there is
+one (`none` is the caller's own close). -/
+inductive Effect where
+  /-- Bytes to put on the wire. -/
+  | send (bytes : Bytes)
+  /-- A message for the subscription whose sid it names. -/
+  | deliver (message : Delivery)
+  /-- The flush with this number is acknowledged. -/
+  | flushAcked (id : Nat)
+  /-- A server `-ERR` the protocol classes as recoverable, reported while the
+  connection stays usable.  It is the only way a server complaint reaches the
+  caller without ending the connection. -/
+  | report (message : String)
+  /-- The connection ended; `none` means the caller asked for it. -/
+  | closed (cause : Option String)
+  deriving Repr, BEq
+
+/-! ## Credentials -/
+
+/-- The credential a caller supplies, before it becomes `CONNECT`'s auth fields.
+
+The four kinds are the protocol's four ways to authenticate a client.  Each
+carries exactly the inputs `Nats.Auth` needs to bind its fields, so the machine
+holds a credential as data across a reconnect instead of re-reading a file. -/
+inductive Credential where
+  /-- A bare token. -/
+  | token (token : String)
+  /-- A user name and, when the caller has one, a password. -/
+  | userPassword (user : String) (password : Option String)
+  /-- A public NKey and the seed that signs the greeting's nonce. -/
+  | nkey (publicKey : String) (seed : Auth.Seed)
+  /-- A JWT, its user seed, and the subject the JWT itself names. -/
+  | jwt (jwt : String) (seed : Option Auth.Seed)
+  deriving Repr, BEq, Inhabited
+
+/-- Whether the server's `-ERR` text is one the protocol classes as recoverable.
+
+The protocol's error table separates the errors a client may continue past —
+`Invalid Subject` and the subscription and publish permission violations — from
+the ones that end the connection.  The recoverable class is listed rather than
+the fatal one, so an error this client does not know is fatal: that is the safe
+direction, because continuing past an error whose meaning is unknown acts on a
+connection the server has already given up on.
+-/
+def isRecoverable (message : String) : Bool :=
+  Wire.hasPrefix message "Invalid Subject" || Wire.hasPrefix message "Permissions Violation"
+
+/-! ## `CONNECT` -/
+
+/-- The client's version, as `CONNECT`'s `version` reports it: the Lake package's
+own version, which is what `lakefile.toml` sets. -/
+def clientVersion : String := "0.1.0"
+
+/-- `text` as the inside of a JSON string: quotes, backslashes and control
+characters escaped, everything else unchanged.
+
+Auth values are a caller's own text — a token or password may carry a quote —
+and `CONNECT` is a JSON object, so a value that is not escaped would end the
+object early and put a different command on the wire. -/
+def escapeJson (text : String) : String :=
+  let step (acc : List Char) (char : Char) : List Char :=
+    match char with
+    | '"' => '"' :: '\\' :: acc
+    | '\\' => '\\' :: '\\' :: acc
+    | '\n' => 'n' :: '\\' :: acc
+    | '\r' => 'r' :: '\\' :: acc
+    | '\t' => 't' :: '\\' :: acc
+    | char =>
+      if char.toNat < 0x20 then
+        hexDigit (char.toNat % 16) :: hexDigit (char.toNat / 16) :: 'u' :: '\\' :: acc
+      else
+        char :: acc
+  String.ofList ((text.toList.foldl step []).reverse)
+
+/-- `text` as a JSON string literal. -/
+def jsonString (text : String) : String := "\"" ++ escapeJson text ++ "\""
+
+/-- What the machine retains about the server: the `INFO` reading that decides
+what it may send.
+
+Kept as data rather than recomputed, so a later reconnect builds `CONNECT` from
+the same values.  A later `INFO` replaces `maxPayload`; `proto` and `headers`
+record what the `CONNECT` already on the wire said, which a later `INFO` cannot
+retract. -/
+structure OutboundPolicy where
+  /-- The largest payload the server accepts, in bytes; `none` means it stated
+  none. -/
+  maxPayload : Option Nat := none
+  /-- The protocol generation the server announced. -/
+  proto : Nat := 0
+  /-- Whether the server announced header support, and so whether `CONNECT`
+  advertised it. -/
+  headers : Bool := false
+  /-- Whether the server echoes this connection's own publishes back to it,
+  which is what a client that cannot ask for `echo:false` has to expect. -/
+  echo : Bool := true
+  deriving Repr, BEq, Inhabited
+
+/-- The `CONNECT` options object as JSON text, ready for `Nats.Wire.encode`.
+
+The mandatory options come first and in a fixed order, then the options that
+depend on the server, then the credential's auth fields in the order
+`Nats.Auth` bound them.  Serializing the same values twice gives the same bytes,
+so a check can compare the whole command. -/
+def connectOptions (policy : OutboundPolicy) (fields : Auth.AuthFields) : String :=
+  let base : List (String × String) :=
+    [ ("verbose", "false")
+    , ("pedantic", "false")
+    , ("tls_required", "false")
+    , ("lang", jsonString "Lean")
+    , ("version", jsonString clientVersion)
+    , ("protocol", "1")
+    ]
+  let base := if policy.proto >= 1 then base ++ [("echo", "false")] else base
+  let base := if policy.headers then base ++ [("headers", "true")] else base
+  let members := base ++ fields.map (fun field => (field.1, jsonString field.2))
+  "{" ++ String.intercalate ","
+    (members.map (fun member => jsonString member.1 ++ ":" ++ member.2)) ++ "}"
+
+/-- The auth fields a credential binds, given the nonce the greeting carried and
+the signer that answers it.
+
+Each kind delegates to `Nats.Auth`, so a credential that is missing a piece
+(a password, a seed, a signable nonce) is refused there rather than sent as an
+empty field. -/
+def Credential.fields (credential : Credential) (nonce : Option String)
+    (sign : Auth.Signer) : Except String Auth.AuthFields :=
+  match credential with
+  | .token value => Auth.tokenAuth value
+  | .userPassword user password => Auth.userPasswordAuth user password
+  | .nkey publicKey seed => Auth.nkeyAuth publicKey seed nonce sign
+  | .jwt text seed => Auth.jwtAuth text seed nonce sign
+
+/-! ## State -/
+
+/-- The signer a machine starts with when a caller supplies none.
+
+A connection with no credential never signs, and one that has a credential but
+no signer refuses to handshake rather than send an unsigned credential: an
+empty signature is indistinguishable from a missing one at the server.
+-/
+def noSigner : Auth.Signer := fun _ _ => .error "the connection has no signer"
+
+/-- Everything the machine knows, as data.
+
+`buffer` holds the bytes of a frame that has not completed yet, so a transport
+may hand over whatever a read returned.  `pendingFlushes` is the flushes a
+`PONG` still owes an acknowledgement to, oldest first; `nextFlush` numbers the
+next one `flush` issues.  `subscriptions` and `policy` are the retained state a
+later reconnect would replay from. -/
+structure State where
+  /-- Where the connection is in its life. -/
+  phase : Phase := .awaitingInfo
+  /-- The credential `CONNECT` carries, when the caller supplied one. -/
+  credential : Option Credential := none
+  /-- The signer that answers the greeting's nonce. -/
+  signer : Auth.Signer := noSigner
+  /-- What the machine retains about the server. -/
+  policy : OutboundPolicy := {}
+  /-- The live subscriptions, by sid. -/
+  subscriptions : List Subscription := []
+  /-- The flushes still owed an acknowledgement, oldest first. -/
+  pendingFlushes : List Nat := []
+  /-- The number of the next flush. -/
+  nextFlush : Nat := 1
+  /-- The bytes of a frame that is not complete yet. -/
+  buffer : Bytes := ByteArray.empty
+
+/-- What one operation produced: the state to keep and the effects to carry out,
+in order. -/
+structure Outcome where
+  /-- The state to hand to the next operation. -/
+  state : State
+  /-- The effects to carry out, in order. -/
+  effects : List Effect := []
+
+/-- A machine waiting for the server's greeting, holding the credential to send
+when it arrives and the signer that answers its nonce. -/
+def start (credential : Option Credential) (signer : Auth.Signer) : State :=
+  { credential, signer }
+
+/-! ## Transitions -/
+
+/-- End the connection with a cause, leaving a terminal machine as it is.
+
+The cause is the server's own text when the server named one, so the caller's
+diagnostic is the wording the operator has to match against the server's log. -/
+def failure (state : State) (cause : String) : Outcome :=
+  match state.phase with
+  | .closed => { state, effects := [] }
+  | .failed _ => { state, effects := [] }
+  | _ =>
+    { state := { state with phase := .failed cause, buffer := ByteArray.empty }
+      effects := [.closed (some cause)] }
+
+/-- Answer the server's greeting: refuse what this client cannot do, build
+`CONNECT` from the greeting and the credential, and enter the connected phase.
+
+A refusal becomes the connection's cause, and no bytes reach `Send`: an `INFO`
+that requires TLS cannot be answered by a plaintext client, and one that
+requires authentication with no credential supplied can only produce a doomed
+`CONNECT`. -/
+def handshake (state : State) (info : Nats.Info.Info) : Except String Outcome := do
+  if info.tlsRequired then
+    throw "the server requires TLS, which this client does not speak"
+  if info.authRequired && state.credential.isNone then
+    throw "the server requires authentication and no credential was supplied"
+  let fields ←
+    match state.credential with
+    | none => pure []
+    | some credential => Credential.fields credential info.nonce state.signer
+  let proto := info.proto.getD 0
+  let policy : OutboundPolicy :=
+    { maxPayload := info.maxPayload, proto, headers := info.headers, echo := proto < 1 }
+  return { state := { state with phase := .connected, policy }
+           effects := [.send (encode (.connect (connectOptions policy fields)))] }
+
+/-- Report a recoverable server complaint and keep the connection as it was, or
+end the connection carrying the server's text. -/
+def complaint (state : State) (message : String) : Outcome :=
+  if isRecoverable message then
+    { state, effects := [.report message] }
+  else
+    failure state message
+
+/-- The live subscription a sid names, when there is one. -/
+def findSub (subscriptions : List Subscription) (sid : String) : Option Subscription :=
+  match subscriptions with
+  | [] => none
+  | subscription :: rest =>
+    if subscription.sid == sid then some subscription else findSub rest sid
+
+/-- Deliver a message to the subscription its sid names.
+
+An unknown sid ends the connection: the server may only deliver for a
+subscription it has accepted, so a sid the machine has never seen means the two
+ends disagree about the connection.  A subscription that reaches its `UNSUB`
+limit is dropped after the message that reaches it, so the message is delivered
+to a live subscription and nothing later can be.
+-/
+def deliver (state : State) (subject sid : String) (replyTo : Option String)
+    (header : Option Bytes) (payload : Bytes) : Outcome :=
+  match findSub state.subscriptions sid with
+  | none =>
+    failure state
+      s!"the server delivered on {repr subject} to subscription id {repr sid}, which is not live"
+  | some subscription =>
+    let delivered := subscription.delivered + 1
+    let subscription := { subscription with delivered }
+    let atLimit : Bool :=
+      match subscription.maxMsgs with
+      | some maxMsgs => delivered >= maxMsgs
+      | none => false
+    let subscriptions :=
+      if atLimit then
+        state.subscriptions.filter (fun (other : Subscription) => other.sid != sid)
+      else
+        state.subscriptions.map
+          (fun (other : Subscription) => if other.sid == sid then subscription else other)
+    { state := { state with subscriptions }
+      effects := [.deliver { subject, sid, replyTo, header, payload }] }
+
+/-- Apply the server's answer to a flushed `PING`.
+
+Each `PONG` settles exactly the oldest outstanding flush, in the order the
+flushes were issued.  A `PONG` with none outstanding settles nothing and changes
+nothing: the server answers a `PING` it received rather than sending one on its
+own, so nothing in the machine is waiting for it.  In `draining` the last
+acknowledgement is also what closes the connection. -/
+def acknowledged (state : State) : Outcome :=
+  match state.pendingFlushes with
+  | [] => { state, effects := [] }
+  | id :: rest =>
+    let state := { state with pendingFlushes := rest }
+    let closes :=
+      match state.phase with
+      | .draining => rest.isEmpty
+      | _ => false
+    if closes then
+      { state := { state with phase := .closed }, effects := [.flushAcked id, .closed none] }
+    else
+      { state, effects := [.flushAcked id] }
+
+/-- Apply an `INFO` that arrives after the handshake.
+
+The protocol lets a server re-send `INFO` whenever something about it changes,
+so this is a normal frame rather than a violation.  The machine applies the
+payload limit it carries and keeps the connection.  It does not rebuild
+`CONNECT`: what the handshake said about the protocol generation and header
+support is already on the wire.  Advertised addresses are not followed — the
+URL members are not read at all. -/
+def update (state : State) (json : String) : Outcome :=
+  match Nats.Info.parse json.toUTF8 with
+  | .error message => failure state s!"malformed INFO: {message}"
+  | .ok info =>
+    let maxPayload :=
+      match info.maxPayload with
+      | some limit => some limit
+      | none => state.policy.maxPayload
+    { state := { state with policy := { state.policy with maxPayload } }
+      effects := [] }
+
+/-- Apply the server's greeting, turning a malformed or refused one into a failed
+connection. -/
+def greet (state : State) (json : String) : Outcome :=
+  match Nats.Info.parse json.toUTF8 with
+  | .error message => failure state s!"malformed INFO: {message}"
+  | .ok info =>
+    match handshake state info with
+    | .error cause => failure state cause
+    | .ok outcome => outcome
+
+/-- Apply a server frame that arrives after the handshake.
+
+A `+OK` is dropped: `CONNECT` asks for no acknowledgement, so one that arrives
+anyway acknowledges nothing the machine tracks.  A server `PING` is answered
+with `PONG` and is not a flush acknowledgement; only a `PONG` settles a flush. -/
+def applyFrame (state : State) (frame : ServerMessage) : Outcome :=
+  match frame with
+  | .info json => update state json
+  | .msg message =>
+    deliver state message.subject message.sid message.replyTo none message.payload
+  | .hmsg message =>
+    deliver state message.subject message.sid message.replyTo (some message.header)
+      message.payload
+  | .ping => { state, effects := [.send (encode .pong)] }
+  | .pong => acknowledged state
+  | .ok => { state, effects := [] }
+  | .err message => complaint state message
+
+/-- Apply one server frame.
+
+The phase decides which frames can mean anything: before the greeting only
+`INFO` may arrive, because the server speaks first and `CONNECT` must be the
+client's first command; after it, everything the protocol defines is applied.
+A terminal machine ignores every frame, so nothing follows the error that ended
+it. -/
+def step (state : State) (frame : ServerMessage) : Outcome :=
+  match state.phase with
+  | .closed => { state, effects := [] }
+  | .failed _ => { state, effects := [] }
+  | .awaitingInfo =>
+    match frame with
+    | .info json => greet state json
+    | .err message => complaint state message
+    | .ok => { state, effects := [] }
+    | .ping =>
+      failure state "the server sent PING before the handshake, when only INFO may arrive"
+    | .pong =>
+      failure state "the server sent PONG before the handshake, when only INFO may arrive"
+    | .msg _ => failure state "the server delivered a message before the handshake"
+    | .hmsg _ => failure state "the server delivered a message before the handshake"
+  | .connected => applyFrame state frame
+  | .draining => applyFrame state frame
+
+/-- Apply consecutive frames, accumulating their effects in order.
+
+Once a frame ends the connection every later frame is ignored, so a fatal error
+is followed by no effect of any kind. -/
+def stepAll (frames : List ServerMessage) (outcome : Outcome) : Outcome :=
+  frames.foldl
+    (fun previous frame =>
+      let next := step previous.state frame
+      { state := next.state, effects := previous.effects ++ next.effects })
+    outcome
+
+/-- Split a buffer into whole frames, in order, and what is left of it: either a
+frame that is not complete yet, or the reason the front of the buffer cannot
+become one.
+
+Frames decoded before a malformed one are kept, because a transport that hands
+over two frames at once has to act on the good one exactly as it would have if
+they had arrived in two reads.
+
+The recursion terminates on `buf.size`: every successful `decode` strictly
+consumes bytes (`decode_success_strictly_consumes`), so each step hands the
+recursive call a strictly smaller buffer.  Naming the decoded remainder lets
+`decreasing_by` discharge that obligation with the decoder's own bound rather
+than an assumption about the splitter. -/
+private def takeFrames (buf : Bytes) (frames : List ServerMessage) :
+    List ServerMessage × Except String Bytes :=
+  match _hdecode : decode buf with
+  | .ok none => (frames.reverse, .ok buf)
+  | .error message => (frames.reverse, .error message)
+  | .ok (some (frame, rest)) => takeFrames rest (frame :: frames)
+termination_by buf.size
+decreasing_by exact Invariants.Wire.decode_success_strictly_consumes _hdecode
+
+/-- Feed bytes from the server.
+
+Anything after the last whole frame stays in the state as a buffer, so a frame
+split across two reads is applied once, when it completes.  A frame that can
+never become valid ends the connection, because retrying it cannot help; a
+terminal machine refuses to be fed at all. -/
+def feed (state : State) (bytes : Bytes) : Except String Outcome := do
+  match state.phase with
+  | .closed => throw "feed: the connection is closed"
+  | .failed cause => throw s!"feed: the connection failed: {cause}"
+  | _ => pure ()
+  let (frames, rest) := takeFrames (state.buffer ++ bytes) []
+  let outcome :=
+    stepAll frames { state := { state with buffer := ByteArray.empty }, effects := [] }
+  match rest with
+  | .error message =>
+    let ended := failure outcome.state s!"malformed server frame: {message}"
+    pure { state := ended.state, effects := outcome.effects ++ ended.effects }
+  | .ok leftover =>
+    pure { outcome with state := { outcome.state with buffer := leftover } }
+
+/-! ## Caller commands -/
+
+/-- Refuse a command the phase does not allow, naming what the phase is.
+
+Every refusal is returned as an error, so no caller mistake turns into bytes on
+the wire: before the handshake `CONNECT` has to be the first command, while
+draining the caller has asked to stop, and a terminal machine has no connection
+left to send on. -/
+def requireConnected (state : State) (what : String) : Except String Unit :=
+  match state.phase with
+  | .connected => pure ()
+  | .awaitingInfo =>
+    throw s!"{what}: the server's INFO has not arrived, so no command is legal yet"
+  | .draining => throw s!"{what}: the connection is closing"
+  | .closed => throw s!"{what}: the connection is closed"
+  | .failed cause => throw s!"{what}: the connection failed: {cause}"
+
+/-- Publish a message, refusing one larger than the server accepts before any
+byte is emitted.
+
+The limit is compared against the payload's byte count, which is what the server
+counts and what `PUB` writes into its header.  An over-limit payload is the
+caller's mistake, not a connection failure: the refusal returns no `Outcome`, so
+the caller keeps its state and the connection stays usable. -/
+def publish (state : State) (subject : String) (replyTo : Option String)
+    (payload : Bytes) : Except String Outcome := do
+  requireConnected state "publish"
+  if let some limit := state.policy.maxPayload then
+    if payload.size > limit then
+      throw s!"publish: the payload is {payload.size} bytes and the server accepts at most {limit}"
+  return { state, effects := [.send (encode (.pub subject replyTo payload))] }
+
+/-- Subscribe to a subject, recording the subscription under the sid the
+deliveries will name.
+
+A sid is the key of the table, so an empty one could not be addressed by `UNSUB`
+or by a delivery and a live duplicate would leave the sid ambiguous. -/
+def subscribe (state : State) (subject : String) (queueGroup : Option String)
+    (sid : String) : Except String Outcome := do
+  requireConnected state "subscribe"
+  if sid.isEmpty then
+    throw "subscribe: the subscription id is empty, so no delivery could name it"
+  match findSub state.subscriptions sid with
+  | some _ => throw s!"subscribe: subscription id {repr sid} is already live"
+  | none => pure ()
+  let subscription : Subscription := { subject, queueGroup, sid }
+  return { state := { state with subscriptions := state.subscriptions ++ [subscription] }
+           effects := [.send (encode (.sub subject queueGroup sid))] }
+
+/-- Unsubscribe, either immediately or after a number of messages.
+
+The limit is state, not a wait: the subscription stays live until the message
+that reaches the count, and a limit the server has already met drops it at once.
+The command is written either way, because the server counts its own deliveries
+and needs to know the subscription is over. -/
+def unsubscribe (state : State) (sid : String) (maxMsgs : Option Nat) :
+    Except String Outcome := do
+  requireConnected state "unsubscribe"
+  let some subscription := findSub state.subscriptions sid
+    | throw s!"unsubscribe: subscription id {repr sid} is not live"
+  let subscriptions :=
+    match maxMsgs with
+    | none => state.subscriptions.filter (fun (other : Subscription) => other.sid != sid)
+    | some limit =>
+      if subscription.delivered >= limit then
+        state.subscriptions.filter (fun (other : Subscription) => other.sid != sid)
+      else
+        state.subscriptions.map
+          (fun (other : Subscription) =>
+            if other.sid == sid then { subscription with maxMsgs := some limit } else other)
+  return { state := { state with subscriptions }
+           effects := [.send (encode (.unsub sid maxMsgs))] }
+
+/-- Ask the server to confirm everything sent so far.
+
+The flush is numbered, so each `PONG` the server answers names the flush it
+settles; two flushes in a row are therefore acknowledged in the order they were
+issued, one `PONG` each. -/
+def flush (state : State) : Except String Outcome := do
+  requireConnected state "flush"
+  let id := state.nextFlush
+  return { state :=
+             { state with pendingFlushes := state.pendingFlushes ++ [id], nextFlush := id + 1 }
+           effects := [.send (encode .ping)] }
+
+/-- Close the connection.
+
+With flushes outstanding the machine drains first: it stays open until the
+`PONG`s it is owed arrive, answering the server and delivering meanwhile, so a
+caller that asked to flush and then to close is not left with an acknowledgement
+that never comes.  With none outstanding it closes at once, and nothing is sent
+either way: the protocol has no close command. -/
+def close (state : State) : Except String Outcome := do
+  match state.phase with
+  | .awaitingInfo =>
+    return { state := { state with phase := .closed }, effects := [.closed none] }
+  | .connected =>
+    if state.pendingFlushes.isEmpty then
+      return { state := { state with phase := .closed }, effects := [.closed none] }
+    else
+      return { state := { state with phase := .draining }, effects := [] }
+  | .draining => throw "close: the connection is already closing"
+  | .closed => throw "close: the connection is already closed"
+  | .failed cause => throw s!"close: the connection failed: {cause}"
+
+/-- Connect from a greeting the caller has already read: the same handshake
+`feed` performs when the greeting arrives as bytes. -/
+def connect (info : Nats.Info.Info) (credential : Option Credential)
+    (signer : Auth.Signer) : Except String Outcome :=
+  handshake (start credential signer) info
+
+/-! ## Decoding traces
+
+`feed` splits a read with `takeFrames` and applies the frames it finds.  The
+relation `DecodeTrace` records what the decoder does to a buffer: it stops on an
+incomplete frame, it stops on a malformed one, or it decodes a frame and carries
+on with the bytes after it.  `feed_refines_decoded_frames` ties the two
+together: the frames `feed` applies are exactly a decoding trace's frames. -/
+
+/-- How `decode` reads a buffer: the frames it takes from the front, in order,
+and then either the incomplete bytes it stops on or the reason the next frame
+cannot be one. -/
+inductive DecodeTrace : Bytes → List ServerMessage → Except String Bytes → Prop where
+  /-- The buffer is an incomplete frame: no frame is decoded, and the bytes are
+  kept for a later read. -/
+  | incomplete {buf : Bytes} (h : decode buf = .ok none) :
+      DecodeTrace buf [] (.ok buf)
+  /-- The front of the buffer cannot become a frame: no frame is decoded, and
+  the decoder's reason is reported. -/
+  | malformed {buf : Bytes} {message : String} (h : decode buf = .error message) :
+      DecodeTrace buf [] (.error message)
+  /-- A whole frame is decoded, and the trace continues with the bytes after
+  it. -/
+  | frame {buf rest : Bytes} {frame : ServerMessage} {frames : List ServerMessage}
+      {result : Except String Bytes}
+      (h : decode buf = .ok (some (frame, rest)))
+      (htrace : DecodeTrace rest frames result) :
+      DecodeTrace buf (frame :: frames) result
+
+/-- The splitter's frames are a decoding trace of its buffer.
+
+`takeFrames` accumulates the frames it has decoded in reverse, so the reported
+list is the accumulator's reverse followed by the frames the trace takes from
+the buffer it was given.  The induction is the splitter's own recursion: a
+complete frame prepends itself to the trace of the remainder, and the two
+stopping cases are the trace's base constructors. -/
+private theorem takeFrames_trace (buf : Bytes) (frames : List ServerMessage) :
+    ∃ decoded rest,
+      takeFrames buf frames = (frames.reverse ++ decoded, rest) ∧
+        DecodeTrace buf decoded rest := by
+  induction buf, frames using takeFrames.induct with
+  | case1 buf frames hnone =>
+    refine ⟨[], .ok buf, ?_, DecodeTrace.incomplete hnone⟩
+    rw [takeFrames.eq_1, hnone]
+    simp
+  | case2 buf frames message herror =>
+    refine ⟨[], .error message, ?_, DecodeTrace.malformed herror⟩
+    rw [takeFrames.eq_1, herror]
+    simp
+  | case3 buf frames frame rest hsome ih =>
+    obtain ⟨decoded, result, htakeRest, htrace⟩ := ih
+    refine ⟨frame :: decoded, result, ?_, DecodeTrace.frame hsome htrace⟩
+    rw [takeFrames.eq_1, hsome]
+    simp only []
+    rw [htakeRest]
+    simp [List.reverse_cons, List.append_assoc]
+
+/-- `feed` with the splitter's incomplete result known: the frames are applied
+and the unfinished bytes become the state's buffer. -/
+private theorem feed_eq_ok_of_takeFrames {state : State} {bytes : Bytes}
+    {frames : List ServerMessage} {leftover : Bytes}
+    (hnotClosed : state.phase ≠ .closed)
+    (hnotFailed : ∀ cause, state.phase ≠ .failed cause)
+    (htake : takeFrames (state.buffer ++ bytes) [] = (frames, .ok leftover)) :
+    feed state bytes = .ok
+      (let pre := stepAll frames
+        { state := { state with buffer := ByteArray.empty }, effects := [] }
+       { pre with state := { pre.state with buffer := leftover } }) := by
+  unfold feed
+  simp only [htake]
+  -- A terminal connection refuses the read before it consults the splitter, so
+  -- its equation is contradictory; a live one returns the frames' outcome.
+  cases hph : state.phase with
+  | awaitingInfo => rfl
+  | connected => rfl
+  | draining => rfl
+  | closed => exact absurd hph hnotClosed
+  | failed cause => exact absurd hph (hnotFailed cause)
+
+/-- `feed` with the splitter's malformed result known: the frames before the
+malformed one are applied, and then the connection ends with the decoder's
+reason. -/
+private theorem feed_eq_error_of_takeFrames {state : State} {bytes : Bytes}
+    {frames : List ServerMessage} {message : String}
+    (hnotClosed : state.phase ≠ .closed)
+    (hnotFailed : ∀ cause, state.phase ≠ .failed cause)
+    (htake : takeFrames (state.buffer ++ bytes) [] = (frames, .error message)) :
+    feed state bytes = .ok
+      (let pre := stepAll frames
+        { state := { state with buffer := ByteArray.empty }, effects := [] }
+       let ended := failure pre.state s!"malformed server frame: {message}"
+       { state := ended.state, effects := pre.effects ++ ended.effects }) := by
+  unfold feed
+  simp only [htake]
+  cases hph : state.phase with
+  | awaitingInfo => rfl
+  | connected => rfl
+  | draining => rfl
+  | closed => exact absurd hph hnotClosed
+  | failed cause => exact absurd hph (hnotFailed cause)
+
+/-- `failure` on a terminal phase changes nothing: it keeps the state and adds
+no effect.  On a live one it fails the connection with the cause, and its only
+effect is the close that carries that cause. -/
+private theorem failure_effects (state : State) (cause : String) :
+    (match state.phase with
+     | .closed => (failure state cause).effects = []
+     | .failed _ => (failure state cause).effects = []
+     | _ => (failure state cause).state.phase = .failed cause ∧
+            (failure state cause).effects = [.closed (some cause)]) := by
+  unfold Nats.Connection.failure
+  cases state.phase <;> simp
+
+/-- `failure` emits no `Send`: its effects are empty or the single close. -/
+private theorem failure_no_send (state : State) (cause : String) :
+    ∀ effect ∈ (failure state cause).effects, ∀ outgoing : Bytes,
+      effect ≠ .send outgoing := by
+  unfold Nats.Connection.failure
+  cases state.phase <;> simp
+
+/-- `feed` refines the decoder's frame trace.
+
+For any bytes handed to a nonterminal connection, the frames `feed` applies are
+exactly the frames a decoding trace takes from the buffer, in order:
+
+* If the decoder stopped on an incomplete frame, `feed` applies the frames it
+  did decode and keeps the unfinished bytes in the state as its buffer.
+* If the decoder stopped on a malformed frame, `feed` applies the frames before
+  it and then ends the connection with the decoder's reason, after the effects
+  those frames produced.
+
+The malformed case's failure suffix is characterised as well: it adds no `Send`
+of its own, and when the connection was still live it is a single close carrying
+the malformed-frame cause.  This is the link between a decoder error and
+`feed`'s failure branch that the machine's invariants cannot state without the
+splitter's frames. -/
+theorem feed_refines_decoded_frames
+    (state : State) (bytes : Bytes)
+    (hnotClosed : state.phase ≠ .closed)
+    (hnotFailed : ∀ cause, state.phase ≠ .failed cause) :
+    ∃ frames rest,
+      DecodeTrace (state.buffer ++ bytes) frames rest ∧
+      match rest with
+      | .ok leftover =>
+          feed state bytes = .ok
+            (let pre := stepAll frames
+              { state := { state with buffer := ByteArray.empty }, effects := [] }
+             { pre with state := { pre.state with buffer := leftover } })
+      | .error message =>
+          let pre := stepAll frames
+            { state := { state with buffer := ByteArray.empty }, effects := [] }
+          let cause := s!"malformed server frame: {message}"
+          let ended := failure pre.state cause
+          feed state bytes = .ok
+            { state := ended.state, effects := pre.effects ++ ended.effects } ∧
+          (match pre.state.phase with
+           | .closed => ended.effects = []
+           | .failed _ => ended.effects = []
+           | _ => ended.state.phase = .failed cause ∧
+                  ended.effects = [.closed (some cause)]) ∧
+          (∀ effect ∈ ended.effects, ∀ outgoing : Bytes,
+            effect ≠ .send outgoing) := by
+  obtain ⟨frames, rest, htake, htrace⟩ := takeFrames_trace (state.buffer ++ bytes) []
+  simp only [List.reverse_nil, List.nil_append] at htake
+  refine ⟨frames, rest, htrace, ?_⟩
+  cases rest with
+  | ok leftover =>
+    -- The splitter stopped on an incomplete frame: the valid prefix runs and
+    -- the unfinished bytes stay in the state.
+    rw [feed_eq_ok_of_takeFrames hnotClosed hnotFailed htake]
+  | error message =>
+    -- The splitter stopped on a malformed frame: the valid prefix runs, then
+    -- the connection ends with the decoder's reason.
+    rw [feed_eq_error_of_takeFrames hnotClosed hnotFailed htake]
+    refine ⟨rfl, ?_, ?_⟩
+    · -- What the failure adds depends on the phase the prefix left behind.
+      exact failure_effects _ _
+    · -- The failure suffix is a close, never a send.
+      exact failure_no_send _ _
+
+/-! ## Concretely instantiated witnesses for the refinement (C34)
+
+The two branches the refinement distinguishes are both reachable.  `BOGUS` is a
+line the decoder does not know, so it reports a malformed frame; the ping before
+it is still applied, and the connection then ends with the malformed-frame
+cause.  `PI` is a frame that has not finished arriving, so nothing is applied
+and the bytes stay buffered. -/
+
+/-- The decoder's answer for `BOGUS\r\n`: the header line names no frame, so the
+decoder reports its unknown-frame message instead of returning a frame. -/
+private theorem decode_bogus :
+    decode "BOGUS\r\n".toUTF8 = .error s!"unknown or malformed frame: {repr "BOGUS"}" := by
+  unfold decode
+  rw [Invariants.Wire.except_bind_pure]
+  rw [show lineEnd? "BOGUS\r\n".toUTF8 = some 5 from by
+    unfold lineEnd?
+    rw [lineEnd?.go.eq_1, ite_eq_left (by decide)]
+    rw [ite_eq_right (by decide)]
+    rw [lineEnd?.go.eq_1, ite_eq_left (by decide)]
+    rw [ite_eq_right (by decide)]
+    rw [lineEnd?.go.eq_1, ite_eq_left (by decide)]
+    rw [ite_eq_right (by decide)]
+    rw [lineEnd?.go.eq_1, ite_eq_left (by decide)]
+    rw [ite_eq_right (by decide)]
+    rw [lineEnd?.go.eq_1, ite_eq_left (by decide)]
+    rw [ite_eq_right (by decide)]
+    rw [lineEnd?.go.eq_1, ite_eq_left (by decide)]
+    rw [ite_eq_left (by decide)]]
+  simp only []
+  rw [show "BOGUS\r\n".toUTF8.extract 0 5 = "BOGUS".toUTF8 from rfl]
+  rw [Invariants.Wire.toLine_of_fromUTF8 (line := "BOGUS") (by decide)]
+  rw [Invariants.Wire.except_bind_ok]
+  rw [ite_eq_right (by decide : ¬ (("BOGUS" == "PING") = true))]
+  rw [ite_eq_right (by decide : ¬ (("BOGUS" == "PONG") = true))]
+  rw [ite_eq_right (by decide : ¬ (("BOGUS" == "+OK") = true))]
+  rw [ite_eq_right (by decide : ¬ (hasPrefix "BOGUS" "-ERR" = true))]
+  rw [ite_eq_right (by decide : ¬ (hasPrefix "BOGUS" "INFO " = true))]
+  -- `String.splitOn` is `@[irreducible]`: step its equation once per character,
+  -- then reduce the header patterns the decoder matches on.
+  rw [show "BOGUS".splitOn " " = ["BOGUS"] from by
+    unfold String.splitOn
+    rw [ite_eq_right (by decide : ¬ (((" " : String) == "") = true))]
+    rw [String.splitOnAux.eq_1]
+    repeat' first
+      | rw [ite_eq_left (by decide)]
+      | rw [ite_eq_right (by decide)]
+      | rw [String.splitOnAux.eq_1]
+    rfl]
+  repeat' first
+    | rw [ite_eq_left (by decide)]
+    | rw [ite_eq_right (by decide)]
+  rfl
+
+/-- The splitter's frames for `PING\r\nBOGUS\r\n`: the ping is decoded, and the
+bytes after it cannot become a frame. -/
+private theorem takeFrames_bogus :
+    takeFrames "PING\r\nBOGUS\r\n".toUTF8 []
+      = ([.ping], .error s!"unknown or malformed frame: {repr "BOGUS"}") := by
+  rw [takeFrames.eq_1]
+  rw [show decode "PING\r\nBOGUS\r\n".toUTF8
+        = .ok (some (.ping, "BOGUS\r\n".toUTF8)) from
+    Invariants.Wire.ping_frame_decodes (headerBytes := "PING".toUTF8) (line := "PING")
+      (rest := "BOGUS\r\n".toUTF8)
+      ⟨Invariants.Wire.toLine_of_fromUTF8 (by decide),
+        Invariants.Wire.noCr_of_hasByte_false (by decide)⟩ rfl]
+  simp only []
+  rw [takeFrames.eq_1, decode_bogus]
+  simp
+
+/-- The decoder's answer for `PI`: the header line has not finished arriving,
+so the bytes are kept for a later read. -/
+private theorem decode_pi : decode "PI".toUTF8 = .ok none := by
+  unfold decode
+  rw [Invariants.Wire.except_bind_pure]
+  rw [show lineEnd? "PI".toUTF8 = none from by
+    unfold lineEnd?
+    rw [lineEnd?.go.eq_1, ite_eq_left (by decide)]
+    rw [ite_eq_right (by decide)]
+    rw [lineEnd?.go.eq_1, ite_eq_right (by decide)]]
+  rfl
+
+/-- The splitter keeps an unfinished frame as its leftover. -/
+private theorem takeFrames_pi : takeFrames "PI".toUTF8 [] = ([], .ok "PI".toUTF8) := by
+  rw [takeFrames.eq_1, decode_pi]
+  simp
+
+/-- C34 witness: the decoding trace of `PING\r\nBOGUS\r\n` is the ping frame
+followed by the decoder's malformed-frame reason. -/
+example :
+    DecodeTrace "PING\r\nBOGUS\r\n".toUTF8 [.ping]
+      (.error s!"unknown or malformed frame: {repr "BOGUS"}") :=
+  DecodeTrace.frame
+    (Invariants.Wire.ping_frame_decodes (headerBytes := "PING".toUTF8) (line := "PING")
+      (rest := "BOGUS\r\n".toUTF8)
+      ⟨Invariants.Wire.toLine_of_fromUTF8 (by decide),
+        Invariants.Wire.noCr_of_hasByte_false (by decide)⟩ rfl)
+    (DecodeTrace.malformed decode_bogus)
+
+/-- C34 witness: feeding `PING\r\nBOGUS\r\n` to a connected machine applies the
+ping — whose PONG send is kept — and then ends the connection with the
+malformed-frame cause. -/
+example :
+    feed ({ phase := .connected } : State) "PING\r\nBOGUS\r\n".toUTF8
+      = .ok
+        { state := { ({ phase := .connected } : State) with
+                       phase := .failed
+                         s!"malformed server frame: {s!"unknown or malformed frame: {repr "BOGUS"}"}",
+                       buffer := ByteArray.empty },
+          effects :=
+            [.send (encode .pong),
+             .closed (some s!"malformed server frame: {s!"unknown or malformed frame: {repr "BOGUS"}"}")] } := by
+  rw [feed_eq_error_of_takeFrames
+    (state := { phase := .connected }) (bytes := "PING\r\nBOGUS\r\n".toUTF8)
+    (frames := [.ping]) (message := s!"unknown or malformed frame: {repr "BOGUS"}")
+    (by intro h; cases h) (by intro cause h; cases h) takeFrames_bogus]
+  simp [stepAll, step, applyFrame, Nats.Connection.failure]
+
+/-- C34 witness: the effects `feed` appends after the ping for `BOGUS` are
+exactly the malformed close, so no `Send` follows the PONG the ping produced. -/
+example :
+    (failure
+        (stepAll [.ping]
+          { state := { ({ phase := .connected } : State) with buffer := ByteArray.empty },
+            effects := [] }).state
+        s!"malformed server frame: {s!"unknown or malformed frame: {repr "BOGUS"}"}").effects
+      = [.closed (some s!"malformed server frame: {s!"unknown or malformed frame: {repr "BOGUS"}"}")] := by
+  simp [stepAll, step, applyFrame, Nats.Connection.failure]
+
+/-- C34 witness: an unfinished frame is kept as the state's buffer and produces
+no effect. -/
+example :
+    feed ({ phase := .connected } : State) "PI".toUTF8
+      = .ok { state := { ({ phase := .connected } : State) with buffer := "PI".toUTF8 },
+              effects := [] } := by
+  rw [feed_eq_ok_of_takeFrames
+    (state := { phase := .connected }) (bytes := "PI".toUTF8)
+    (frames := []) (leftover := "PI".toUTF8)
+    (by intro h; cases h) (by intro cause h; cases h) takeFrames_pi]
+  simp [stepAll, step]
+
+end Connection
+end Nats
