@@ -1,5 +1,7 @@
 name = "nats"
 version = "0.1.0"
+license = "Apache-2.0"
+licenseFiles = ["LICENSE"]
 defaultTargets = ["Nats", "NatsTest", "nats-test"]
 
 # `NatsTest` and `nats-test` are default targets so that a change which breaks a
