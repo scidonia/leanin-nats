@@ -51,6 +51,9 @@
               llvmPackages.clang
               git
               coreutils
+              # The package checks drive a real broker; the test executable is
+              # built here, and a run needs `nats-server` on `PATH`.
+              nats-server
             ];
           }
           ''

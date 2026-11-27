@@ -1,0 +1,26 @@
+name = "transport-tcp"
+version = "0.1.0"
+license = "Apache-2.0"
+licenseFiles = ["../../LICENSE"]
+defaultTargets = ["NatsTransport", "NatsTransportTest", "nats-transport-tcp-test"]
+
+# The core is a path dependency, so a package build elaborates it from this
+# checkout rather than from a registry copy.  The transport's own dependency on
+# Lean's standard library is the one the toolchain carries; it is not a Lake
+# dependency and is not declared here.
+
+[[require]]
+name = "nats"
+path = "../.."
+
+[[lean_lib]]
+name = "NatsTransport"
+
+# The package's checks drive a broker, so they are a separate library and
+# executable rather than default `lake build` steps of the library itself.
+[[lean_lib]]
+name = "NatsTransportTest"
+
+[[lean_exe]]
+name = "nats-transport-tcp-test"
+root = "NatsTransportTest.Main"
