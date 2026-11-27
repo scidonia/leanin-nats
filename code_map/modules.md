@@ -208,6 +208,224 @@ exactly a trace's frames, that a malformed tail appends the close after the effe
 the valid prefix, and that the appended failure effects contain no `Send`
 (`:700-830`). Concrete witnesses for all three branches sit beside it (`:908-960`).
 
+## `Nats.Headers` — the `HMSG` header block
+
+`Nats/Headers.lean` parses the byte segment an `HMSG` carries in front of its
+payload: the `NATS/1.0` line, an optional three-digit status with its
+description, zero or more `key: value` lines, and one terminating blank line
+(`:1-30`). It is byte-structural: keys, values and descriptions stay `Bytes`, so
+duplicate keys keep wire order and exact bytes, and no declared length is
+trusted.
+
+**Values.** `HeaderStatus` (`:171`) is a code and its description bytes;
+`HeaderBlock` (`:183`) is an optional status and ordered pairs; `HeaderError`
+(`:217`) names the refusal — bad version, malformed or unterminated status, an
+empty or invalid description, truncation, trailing bytes, a missing separator,
+an empty or invalid key, an invalid value. `isNoResponders` (`:246`) is
+`status.code == 503`.
+
+**Bounds.** Every scan carries fuel no greater than the bytes the segment still
+has (`allFrom` `:67`, `crlfFrom` `:92`, `findByteFrom` `:129`), and each field
+pair is cut from the supplied segment (`fieldKey` `:252`, `fieldValue` `:256`).
+`parseHeaders` (`:359`) accepts the statusless form and the status form, then
+requires the terminating blank line with nothing after it. The gate's
+`parseHeaders_sound_bounds` proves a successful parse is `WellFormed` and its
+field count is at most the segment size (`Nats/Client/Invariants/Headers.lean:213`);
+`isNoResponders_iff_status503` is the 503 equivalence (`:280`). Literal
+witnesses parse the no-responders block and a statusless block with duplicate
+keys (`:287-319`).
+
+**Left to other layers.** It does not decide whether a block is fatal or what a
+503 means for a request. `Nats.Client.Session` ends on a parse error and
+`Nats.Client.Request` turns a 503 into `RequestError.noResponders`.
+
+## `Nats.Msg` — a delivered message
+
+`Nats/Msg.lean` is the delivery-facing value: `Msg` (`:23`) holds `subject`,
+`reply`, an optional parsed `Headers.HeaderBlock` and the payload's exact bytes.
+It is not the wire shape — `Nats.Wire.HMsg` is what the decoder produces — and a
+plain `MSG` has `headers := none`, which is not the same as a header block that
+failed to parse.
+
+## `Nats.Subject` — subjects, queue groups and inboxes
+
+`Nats/Subject.lean` is the name grammar, with no state and no clock.
+
+- `isTokenChar` (`:29`) accepts printable, non-whitespace ASCII except `.`, `*`
+  and `>`; `isToken` (`:34`) requires one or more such characters.
+- `splitTokens` (`:55`) splits at periods and keeps empty pieces, so `a..b` and
+  a leading or trailing period yield an empty token and are refused.
+- `isPublishSubject` (`:121`) accepts nonempty tokens with no wildcard;
+  `isSubscribeSubject` (`:140`) allows `*` as a whole token anywhere and `>`
+  only as the last (`validSubscribeTokens` `:133`).
+- `isQueueGroup` (`:144`) is one token; `inbox` (`:152`) is
+  `prefix.id.counter`, with `defaultInboxPrefix` (`:147`) equal to `INBOX`.
+
+`valid_subject_tokens_sound` (`Nats/Client/Invariants/Subject.lean:100`),
+`publish_subject_has_no_wildcards` (`:114`) and `inbox_injective_counter`
+(`:132`) are the gated results; the witnesses instantiate literal subjects and
+inboxes (`:146-176`). The formatter assumes valid prefix and id tokens: the
+session validates the caller's inbox id and uses the fixed `INBOX` prefix, and
+does not validate an arbitrary prefix.
+
+## `Nats.Subscription` and `Nats.Options` — bounded queue state
+
+`Nats/Subscription.lean` is a subscription's delivery state. `QueuePolicy`
+(`:29`) is `dropNewest`, `dropOldest` or `block`; `Options` (`:46`) holds
+`queueCapacity` (default 64), the policy (default `dropNewest`) and an optional
+`queueByteCap`; `Options.valid` (`:58`) requires capacity at least one, so no
+configuration is unbounded.
+
+`Subscription` (`:106`) holds the subject, optional queue group, sid, the FIFO
+`queue`, at most one `blocked` message, the `received`, `delivered` and
+`dropped` counters, the `slowConsumerArmed` latch and the `closed` flag.
+`blockedCount` (`:130`) is zero or one, `queueBytes` (`:134`) sums the encoded
+sizes of the queue, and `Subscription.close` (`:139`) sets the terminal flag
+while keeping the queued messages, which a closed subscription will not deliver.
+
+`HeaderBlock.encodedSize` (`:67`) and `Msg.encodedSize` (`:86`) define the bytes
+a message counts toward the byte cap: the canonical encoding of its header block
+plus its payload, and `messageBytes` (`:92`) sums a list. The cap is never a
+`String` length.
+
+## `Nats.Request` — a request's outcome
+
+`Nats/Request.lean` declares `RequestError` (`:23`) — `timeout`, `noResponders`
+or `closed (cause : Option String)` — and the public `RequestResult` (`:34`),
+definitionally `Except RequestError Msg`. A deadline is an input; no clock is
+read.
+
+## `Nats.Client.Inbound` — the inbound payload limit
+
+`Nats/Client/Inbound.lean` walks the frames a read produces and enforces the
+payload limit the connection carries at each frame. `payloadOf` (`:39`) picks a
+`MSG`/`HMSG` payload, `Live` (`:51`) says a nonterminal connection, and
+`guarded` (`:61`) compares the payload's `ByteArray.size` with
+`state.policy.maxPayload` before the connection's own `step`. An over-limit
+payload ends the client with `oversizedCause` (`:46`) and no later effect;
+`step` (`:78`) leaves a terminal connection inert. `run` (`:105`) records each
+delivery with the limit carried before its frame, `feedFrames` (`:117`) is the
+outcome, and `takeFrames` (`:130`) is the frame walk, terminating on the same
+`decode_success_strictly_consumes` bound as the connection's private splitter.
+`feedLog` (`:164`) keeps that delivery log; `feed` (`:178`) is its outcome.
+
+The gate's `delivered_payload_within_carried_max_payload`
+(`Nats/Client/Invariants/Payload.lean:442`) bounds every logged delivery, with
+`hlog` tying the log's deliveries to the outcome's effects.
+`oversized_payload_fails_before_effects` (`:539`) proves the one fatal close and
+the failed phase.
+
+## `Nats.Client.Queue` — queue transitions and accounting
+
+`Nats/Client/Queue.lean` is the bounded FIFO's transition relation.
+`QueueEvent` (`:40`) is `slowConsumer sid` or `suspended sid`; `Options` gains
+`hasItemRoom` (`:62`), `fits` (`:66`), `hasByteRoom` (`:72`), `hasRoom` (`:77`),
+`hasRoomIn` (`:82`) and `hasSpace` (`:87`).
+
+`receive` (`:131`) accepts an arrival, drops it under `dropNewest`, attempts
+exactly one head eviction under `dropOldest` (committing only when the arrival
+then fits), or fills the single `block` slot. An arrival while `block` is
+occupied is counted received and dropped, leaving the queue and pending message
+unchanged. `deliver` (`:223`) returns the head and promotes the blocked message
+when room returns. `Step` (`:254`) is a receive or a dequeue; `run` (`:325`)
+applies a trace, and `receiveAll` (`:330`) is the receive-only trace.
+`queue_accounting_conserved` (`:421`) keeps `received = delivered + dropped +
+queued + blocked` from a valid initial equation.
+
+The gate registers `queue_length_bounded`
+(`Nats/Client/Invariants/Queue.lean:182`), `delivered_is_fifo_subsequence`
+(`:255`), `slow_consumer_event_edge_triggered` (`:573`),
+`closed_state_no_delivery` (`:638`) and
+`receive_blocked_arrival_is_counted_drop` (`:650`). The slow-consumer theorem is
+stated over `SlowConsumerEpisode` (`:487`): it proves one report across the
+episode and binds the final latch to the queue's space.
+
+## `Nats.Client.Request` — the request tracker
+
+`Nats/Client/Request.lean` holds the instances still waiting. `Settlement`
+(`:52`) is a handle, its inbox sid and its `RequestResult`; `Effect` (`:67`) is
+`subscribe`, `publish`, `unsubscribe` or `settle`; `Pending` (`:85`) is a
+handle, inbox and sid; `State` (`:100`) keeps `pending` in request order and the
+monotone `nextHandle`, `nextInbox` and `nextSid` counters.
+
+`request` (`:136`) allocates from `Started` (`:123`), building
+`INBOX.<inboxId>.<counter>` and the sid, and emits `SUB` then `PUB`.
+`respond` (`:165`) settles only the instance whose exact inbox the message
+names, `timeout` (`:179`) only the named handle, and `close` (`:194`) every
+pending instance with the close's cause. Removal of the pending entry is the
+fence, so a later answer or deadline does nothing. A settlement carries one
+unsubscribe of its inbox.
+
+The gated results are `request_settles_at_most_once` (`:327`),
+`late_response_is_discarded` (`:337`), `late_timeout_is_noop` (`:344`),
+`status503_settles_noResponders` (`:351`),
+`close_settles_every_pending_request` (`:365`) and
+`settlement_unsubscribes_inbox_once` (`:418`). The first is stated over a
+tracker with distinct pending handles, each below `nextHandle`.
+
+## `Nats.Client.Session` — the pure client session
+
+`Nats/Client/Session.lean` composes the connection, the client interests and the
+request tracker; it has no transport, clock, randomness or `IO` (`:1-80`).
+
+**Values and effects.** `Event` (`:96`) is `report`, `slowConsumer` or
+`suspended`; `Effect` (`:120`) is `send`, `deliver sid msg`, `event`, `settle`
+or `closed cause`. `Phase` (`:142`) is `open`, `draining` or `closed cause`;
+`Interest` (`:162`) pairs a `Subscription` with its `Options`; `State` (`:175`)
+holds the connection, interests, request state, phase and `nextSid`;
+`Outcome` (`:188`) is a state and an ordered effect list. `CommandError` (`:202`)
+names each invalid command input, `ConnectError` (`:230`) the TLS-required,
+auth-required and credential refusals. Effect projections are
+`deliveriesOf`/`eventsOf`/`settlementsOf`/`closesOf`/`sendsOf` (`:242-270`).
+
+**Inputs.** `connect` (`:529`) applies a greeting and refuses TLS or missing
+credentials before any effect; `feed` (`:624`) applies server bytes, buffering an
+unfinished frame; `publish` (`:636`), `subscribe` (`:657`), `unsubscribe`
+(`:686`), `request` (`:742`), `drain` (`:1069`) and `close` (`:1086`) are the
+commands; `onTimeout` (`:1100`) and `onDrainDeadline` (`:1114`) are the caller's
+deadlines. `Input` (`:1122`) and `stepInput` (`:1147`) expose the trace surface,
+where a refused command contributes no effect; `run` (`:1189`) applies a trace.
+
+**Routing and close.** `deliverTo` (`:343`) settles a pending request by exact
+inbox, otherwise `receiveInto` (`:287`) queues into the sid's subscription.
+`dequeueInto` (`:307`) hands over a queue head only while open. `retire` (`:388`)
+implements clean versus fatal close queue reconciliation, `settleForClose`
+(`:366`) the request settlements, `closeConnection` (`:427`) the connection
+state, and `closeReconcile` (`:443`) the ordered settlements, deliveries and one
+close. `finishDrain` (`:513`) closes a draining session once its flush and
+requests are done.
+
+**Its theorems.** The gate registers ten session results
+(`Nats/Client/Invariants/Session.lean`): `failure_channel_exclusive` (`:2797`),
+`transition_failure_complete` (`:3951`), `invalid_command_has_no_effect`
+(`:2628`), `connect_refusal_is_typed` (`:2655`),
+`report_and_drop_preserve_phase` (`:3974`), `request_failure_is_local`
+(`:2669`), `drain_rejects_new_interest` (`:2685`),
+`drain_emits_queued_messages_and_closes_once` (`:2530`),
+`caller_close_is_clean` (`:2569`) and
+`terminal_no_delivery_or_send_after_close` (`:2726`), plus the five dequeue
+results at `:4066-4252`. `Accounted` (`:46`), `QueuesEmpty` (`:49`),
+`queuedMessages` (`:53`) and the delivered/dropped projections are stated here
+rather than in the model.
+
+## `Nats.Client` — the model's public entry point
+
+`Nats/Client.lean` imports the model's parts and declares `Nats.Event` as an
+abbrev of `Nats.Client.Session.Event` (`:51`). Its docstring is the map of the
+public names: `Nats.Msg`, `Nats.Subscription`, `Nats.Options`, `Nats.Event`,
+`Nats.RequestError` and `Nats.Headers.HeaderError`. The lower-level
+`Nats.Connection.Subscription` is a distinct declaration — the machine's sid
+table — not an alias.
+
+## `Nats.Client.Invariants` — the client axiom gate
+
+`Nats/Client/Invariants.lean` imports `Nats.Connection.Invariants`, so the
+connection registrations still run, and adds seven `#assert_core_axioms` blocks
+(`:22-80`): headers (2 names), the inbound payload limit (2), subjects (3), the
+queue (6), requests (6), the session (10) and session dequeue (5). The 34 names
+are audited with the same allowlist and the same report as the connection's 57;
+the mechanism is the one in [proofs.md](proofs.md#the-axiom-gate-c20).
+
 ## `Nats.Connection.Invariants.Wire` — theorems about the codec
 
 The bundle imports only `Nats.Wire` (`:30`). It holds four kinds of claim
@@ -270,18 +488,19 @@ For each name the command resolves the declaration, requires a theorem
 prints one line with the rendered set (including `[]`), and fails compilation when a
 set contains `sorryAx` or any name outside `{propext, Classical.choice, Quot.sound}`
 (`:41-73`). The four lists are the 22 wire results, the 28 machine results, the six
-replacement results and the one refinement result: 57 audited theorems in total
-(`:77-99`, `:103-131`, `:135-141`, `:145-146`).
+replacement results and the one refinement result: 57 audited theorems in this
+module's registrations (`:77-99`, `:103-131`, `:135-141`, `:145-146`).
 
 There is no module sweep; every audited theorem is named in one of the lists, and the
-gate runs because `Nats.lean:14` imports this module. It is described in detail in
-[proofs.md](proofs.md#the-axiom-gate-c20).
+gate runs because `Nats.lean:14` imports this module and `Nats.lean:20` imports
+`Nats.Client.Invariants`, whose seven blocks add the client model's 34 names. It is
+described in detail in [proofs.md](proofs.md#the-axiom-gate-c20).
 
 ## `NatsTest` — the checks
 
 `NatsTest/Harness.lean` is the whole harness: `Result` (`:8`), `check` (`:18`) and
 `checkEq` (`:26`) print one line per check, and `summarize` (`:30`) prints the tally
-and decides the exit status. `NatsTest/Main.lean:14` runs the four modules in order and
+and decides the exit status. `NatsTest/Main.lean:15` runs five groups in order and
 returns 0 only when every check passed.
 
 | module | checks | registered at | subject |
@@ -290,11 +509,20 @@ returns 0 only when every check passed.
 | `NatsTest/Info.lean` | 14 | `:113` | fields, unknown members, nested decoys, wrong types, escapes, trailing bytes |
 | `NatsTest/Auth.lean` | 62 | `:569` | creds blocks, base32/CRC, JWT subject, the four field bindings and their refusals |
 | `NatsTest/Connection.lean` | 71 | `:908` | handshake bytes, auth-value escaping, phase refusals, delivery routing, flush order, error classes, close and drain, `CONNECT` composition |
+| `NatsTest/Client/Headers.lean` | 7 | `:104` | ordered and exact header fields, 503, wrong version, malformed status and pair, incomplete and trailing blocks |
+| `NatsTest/Client/Inbound.lean` | 3 | `:147` | the exact carried limit, one fatal close on an oversize payload, a later `INFO` moving the limit |
+| `NatsTest/Client/Subject.lean` | 5 | `:85` | wildcard publish refusal, subscription wildcard positions, token refusals, exact inbox bytes |
+| `NatsTest/Client/Queue.lean` | 6 | `:350` | defaults and capacity, the three policies, the byte-cap boundary, block suspension and resumption, the slow-consumer edge, FIFO and closed state |
+| `NatsTest/Client/Request.lean` | 7 | `:209` | the opening `SUB`/`PUB`, matching answer and timeout, late response and timeout, 503, close settlements |
+| `NatsTest/Client/Session.lean` | 15 | `:574` | invalid commands, typed handshake refusals, malformed and fatal frames, reports and drops, drain and deadline, caller close, dequeue, blocked-arrival drops |
 
-174 checks are registered in total. Each drives the public API with literal bytes and
-asserts on the ordered effects or the exact value; none opens a socket, reads a file or
-uses a clock. The connection journey
+217 checks are registered in total. Each drives the public API with literal bytes or
+literal deadlines and asserts on the ordered effects or the exact value; none opens a
+socket, reads a file or uses a clock. The connection journey
 `closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged`
-(`NatsTest/Connection.lean:844`) is the one check that composes idle close,
-pending-flush drain, a server `PING`, delivery, command refusal, ordered `PONG`
-acknowledgements and the final close in one caller flow.
+(`NatsTest/Connection.lean:844`) composes idle close, pending-flush drain, a server
+`PING`, delivery, command refusal, ordered `PONG` acknowledgements and the final close
+in one caller flow. The client's
+`sessionDequeuePreservesDropRequestAndClose` (`NatsTest/Client/Session.lean:490`)
+composes a dequeue, a dropped arrival, a pending request and the caller's clean
+close in one session trace.

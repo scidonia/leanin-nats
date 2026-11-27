@@ -19,15 +19,25 @@ graph TD
   wire["Nats.Wire · bytes ⇄ frames"] --> machine["Nats.Connection · protocol state machine"]
   info["Nats.Info · INFO options"] --> machine
   auth["Nats.Auth · creds → CONNECT fields"] --> machine
-  machine --> pump["Nats.Client · carrier pump"]
-  pump --> carrier{{"Carrier · send / recv / close"}}
-  carrier --> tcp["Std.Async.TCP · in the toolchain"]
-  carrier --> wss["LeanHttp · WS binary messages over libcurl/TLS"]
+  headers["Nats.Headers · HMSG header block"] --> msg["Nats.Msg · parsed delivery"]
+  session["Nats.Client · pure session"]
+  subject["Nats.Subject · names and inboxes"] --> session
+  queue["Nats.Subscription · bounded queue"] --> session
+  request["Nats.Request · settlement"] --> session
+  machine --> session
+  msg --> session
+  session -.-> driver["driver · phase 2b, not present"]
+  driver -.-> carrier{{"Carrier · send / recv / close"}}
+  carrier -.-> tcp["Std.Async.TCP · in the toolchain"]
+  carrier -.-> wss["LeanHttp · WS binary messages over libcurl/TLS"]
   signer["nats-auth · Ed25519 signer"] -.-> auth
 ```
 
-`Nats.Wire`, `Nats.Info`, `Nats.Auth` and `Nats.Connection` are pure: bytes in, values and
-effects out. Everything above `Carrier` is identical whichever transport is underneath.
+`Nats.Wire`, `Nats.Info`, `Nats.Auth`, `Nats.Connection`, `Nats.Headers`,
+`Nats.Msg`, `Nats.Subject`, `Nats.Subscription`, `Nats.Request` and
+`Nats.Client` are pure: values in, values and effects out. Everything above
+`Carrier` is identical whichever transport is underneath; the driver that
+couples the pure session to a carrier is phase 2b and is not in the tree.
 
 ## Packages
 
@@ -36,7 +46,7 @@ the unit that decides what a consumer pulls in.
 
 | package | contents | dependencies | why it is separate |
 | --- | --- | --- | --- |
-| `nats` | `Wire`, `Info`, `Auth` parsing, `Connection`, `Client` pump, TCP carrier | none | the part every consumer wants, and it builds in a sandbox with nothing fetched |
+| `nats` | `Wire`, `Info`, `Auth` parsing, `Connection`, the pure client model — `Headers`, `Msg`, `Subject`, `Subscription`, `Request`, `Client` — and, in phase 2b, the driver and TCP carrier | none | the part every consumer wants, and it builds in a sandbox with nothing fetched |
 | `nats-auth` | Ed25519 signing of `INFO`'s nonce, behind `Nats.Auth.Signer` | `openssl` via a C shim | crypto is a native dependency the pure core must not carry |
 | `nats-wss` | `Carrier` over LeanHttp's WebSocket binary messages | `leanhttp`, `leanws`, libcurl | TLS and WS framing are the only new dependencies |
 
@@ -46,9 +56,11 @@ Each package is a sibling directory with its own `lakefile`, `lake-manifest.json
 published under this repository's own name — the other packages are consumable by git
 reference, not by registry name.
 
-Phase 1 fills in the `nats` row's `Wire`, `Info`, `Auth` and `Connection`. The pump and
-the TCP carrier in that row arrive in phase 2; the `nats-auth` implementer of the signer
-seam arrives in phase 3; the `nats-wss` package arrives in phase 4.
+Phase 1 filled in the `nats` row's `Wire`, `Info`, `Auth` and `Connection`.
+Phase 2a adds the pure client model: `Headers`, `Msg`, `Subject`,
+`Subscription`, `Request` and `Client`. The driver and the TCP carrier in that
+row arrive in phase 2b; the `nats-auth` implementer of the signer seam arrives
+in phase 3; the `nats-wss` package arrives in phase 4.
 
 ## The invariant
 
@@ -107,6 +119,62 @@ The machine is data, which is why:
   socket (it has none today: its shim has no `np_uv_connect`), that driver changes and
   this document does not.
 
+## The pure client session
+
+`Nats.Client.Session` sits above the machine and holds what a client keeps
+across exchanges: the connection state, one `Interest` per client subscription
+— its bounded queue together with the `Options` that bound it — a request
+tracker, a phase (`open`, `draining`, `closed cause`) and the counter that
+allocates client sids `s<n>`.
+
+An input is one of:
+
+- a command — publish, subscribe, unsubscribe, request, drain or close —
+  returning `Except CommandError Outcome`; a refusal carries no outcome, so it
+  cannot emit an effect;
+- server bytes, through `feed`, returning `Except ConnectError Outcome`; a
+  handshake this client cannot complete is the typed error, and every other
+  failure is a `closed` effect carrying its cause;
+- the caller's dequeue input, which hands over a subscription's FIFO head while
+  the session is open; or
+- one of the caller's two deadlines — a request instance's timeout and the
+  drain deadline.
+
+A deadline is the caller's event, not a timer: the model reads no clock. The
+inbox id is the caller's too, because the model has no random source.
+
+An `Outcome` is a state and one ordered `Effect` list: bytes to send, messages
+for the subscriber a sid names, events (`report`, `slowConsumer`, `suspended`),
+request settlements, and at most one close. A connection flush acknowledgement
+is internal: the session issues a flush only for its own drain, so the `PONG`
+that settles it completes the drain rather than reaching the caller.
+
+**Two delivery routes.** A delivery whose subject is the exact inbox of a
+pending request settles that instance and never enters a subscription queue.
+Every other delivery is received into the queue of the sid the frame names,
+whose policy decides whether it is kept, whether an older message leaves, or
+whether `block` holds it outside the queue. A sid that is neither a pending
+inbox nor a live client subscription is discarded without an effect: a request
+inbox can have an answer in flight after its `UNSUB`, and that answer must not
+end the connection.
+
+**What reaches the caller, and when.** While open, a caller `dequeue sid`
+emits that subscription's queue head and lets one blocked message enter the
+freed slot. Inbound bytes queue non-request deliveries and settle request
+inboxes. A clean close — drain completion, the drain deadline or the caller's
+`close` — emits the queued prefix in subscription and FIFO order, counts each
+message delivered, discards at most one pending `block` message as dropped,
+settles every pending request with `RequestError.closed none`, and ends with
+exactly one `closed none`. A fatal
+close delivers no queued message, drops every queued and blocked message,
+settles requests with `closed (some cause)`, and ends with that one
+`closed (some cause)`. No close reports `slowConsumer`; only a drop at the
+bound does, once per full episode.
+
+**What `deliver` means here.** A `deliver` effect is the model handing a
+message to its caller's code; it is not a statement that a broker delivered
+something. The model has no socket, so it makes no delivery guarantee.
+
 ## The dev-machine transport
 
 `wss` over Cloudflare is not a variation on a local socket; it changes the requirements.
@@ -138,8 +206,9 @@ Cluster discovery from `INFO.connect_urls`. TLS termination on the server side.
 
 ## Phases
 
-Four phases, each closed by something executable. A phase does not start until the
-previous one's closure holds.
+Four capability phases, each closed by something executable. The second has a
+pure-model part and a transport part, which close separately. A phase does not
+start until the previous one's closure holds.
 
 ### 1. The protocol, with no socket
 
@@ -165,14 +234,42 @@ before it and adds no `Send` (C34). `takeFrames` remains private, which bounds w
 statement can name but not what the proof establishes. None of these theorems says anything
 about a server.
 
-### 2. Plain TCP, unauthenticated
+### 2a. The pure client model
 
-`Nats.Client`: the pump over `Carrier`, the TCP carrier over `Std.Async.TCP`, and the
-client API — `connect`, `publish`, `subscribe`, `unsubscribe`, `flush`, `request`,
-`close`. Its `CONNECT` carries no credential fields at all. Reconnect with subscription
-replay belongs here, because it is a machine state: building it while the machine is new is
-cheaper than retrofitting it, and it is testable by killing the broker. `no_responders` is
-added here, with the request that gives it a meaning.
+`Nats.Client`: `Headers`, `Msg`, `Subject`, `Subscription`/`Options`, `Request`
+and `Session` above `Nats.Connection`. The session takes caller commands,
+server bytes and the caller's two deadlines, and returns ordered sends,
+deliveries, events, request settlements and at most one close. It adds no
+transport: a caller supplies the `INFO` it read, the bytes it read and the
+deadlines it observed, and carries out the effects itself. The model's invariant
+bundles live in `Nats/Client/Invariants/` and are audited by the same gate; `C37`
+(the pure boundary), `C46`'s one-head `dropOldest` condition and `C67` (the public
+names) are behavioural or structural, not theorems.
+
+**Closed when** every model transition and rejection is exercised by scripted
+bytes, no check in this phase opens a socket, and the model's invariant bundles
+are proved with their complete axiom sets audited against `{propext,
+Classical.choice, Quot.sound}`. C37 fixes the boundary: the library adds no
+driver, and the only `IO` in the repository stays in `NatsTest`. What the
+evidence establishes is bounded: the header block's parse bounds and status-503
+predicate (C38–C39); the inbound payload limit (C40–C41); the subject grammar
+and inbox injectivity (C42–C44); the queue's bounds, policies, accounting, FIFO
+order, closed state and blocked-arrival drops (C45–C49); one settlement per
+request and the exact close settlement (C50–C56); the session's
+failure-channel exclusivity, complete terminal accounting, local request
+failures, drain and close (C57–C66); the public name surface (C67); and the
+open-phase dequeue with its accounting, inertness and FIFO composition
+(C68–C72). None of them says anything about a server: a `deliver` effect is the
+model's hand-over to the caller.
+
+### 2b. Plain TCP, unauthenticated
+
+The driver that runs the session over a carrier, the TCP carrier over
+`Std.Async.TCP`, and the `IO`/async loop — reconnect and subscription replay
+included, because replay is a machine state: building it while the machine is
+new is cheaper than retrofitting it, and it is testable by killing the broker.
+Its `CONNECT` carries no credential fields at all. `no_responders` is added
+here, with the transport that gives it a meaning.
 
 **Closed when** scenarios against a real `nats-server` show delivery, single delivery per
 queue group, request/reply, flush ordering, a loud failure on a protocol error, and a
@@ -218,15 +315,20 @@ Three kinds of claim are kept apart, because confusing them is how a client come
 promise something no server agreed to.
 
 - **A proof** is about this repository's own code: `Nats.Wire`'s encodings, the decoder's
-  bounds, the machine's invariants. Such a theorem holds for every input, and the axioms of
-  each one are audited. The bundles in `Nats/Connection/Invariants/` establish the wire's
-  byte accounting, the decoder's read and slice bounds, frame completeness for the covered
-  shapes, and the machine's C15–C19 at the transition boundary; those bundles do not
-  themselves contain the splitter's `decode`-error link into `feed`. Separately,
+  bounds, the machine's invariants, the client model's transitions. Such a theorem holds
+  for every input, and the axioms of each one are audited. The bundles in
+  `Nats/Connection/Invariants/` establish the wire's byte accounting, the decoder's read
+  and slice bounds, frame completeness for the covered shapes, and the machine's C15–C19 at
+  the transition boundary; those bundles do not themselves contain the splitter's
+  `decode`-error link into `feed`. Separately,
   `Nats.Connection.feed_refines_decoded_frames` establishes that link at the code level
   (C34), over the total splitter of C32–C33 — a statement about this client's own decoder
-  and splitter. None of them says anything about a server.
-- **An observation** is what a scenario saw a real `nats-server` do. Phase 2 and phase 3
+  and splitter. The bundles in `Nats/Client/Invariants/` establish the client model's
+  gated results — headers and payload limit, subjects, queues, requests, the session and
+  dequeue (C38–C45, C47–C49, C51–C66, C68–C72): they quantify over this model's
+  messages, queues, request instances and session states. None of them says anything
+  about a server.
+- **An observation** is what a scenario saw a real `nats-server` do. Phase 2b and phase 3
   are made of these. They are evidence about that server build and that configuration,
   and they are not a delivery guarantee.
 - **A hypothesis** is how a later phase will reason about something it cannot prove — a
@@ -242,6 +344,7 @@ promise something no server agreed to.
 | --- | --- |
 | wire, `INFO` and credentials | byte strings, no socket |
 | the machine | scripted byte sequences and effects, no socket and no broker |
+| the pure client model | commands, scripted server bytes, literal deadlines and effects, no socket and no broker |
 | core over TCP | a real `nats-server` started by the scenario, plaintext |
 | `wss` | a `nats-server` with a `websocket` listener in the sandbox; Cloudflare only as a manual staging check |
 

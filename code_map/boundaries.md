@@ -7,8 +7,9 @@ none of them establishes anything about a server.
 
 ## 1. What is proven
 
-57 theorems are audited by the gate (`Nats/Connection/Invariants.lean:77-146`). What
-they establish, and where each statement stops:
+91 theorems are audited by the gate: 57 in `Nats/Connection/Invariants.lean:77-146` and
+34 in `Nats/Client/Invariants.lean:22-80`. What they establish, and where each statement
+stops:
 
 **Wire accounting (C11, C12).** `encode` produces exactly the bytes a separate
 specification-side renderer says a `PUB` or `HPUB` frame must be, with the payload
@@ -79,6 +80,40 @@ connected (`Nats/Connection/Invariants/Machine.lean:1577`); each `MSG`/`HMSG` de
 carries the frame's live sid (`:1388`, `:1401`); a later `INFO` replaces the carried
 payload limit (`:432`).
 
+**The pure client model (C37–C72).** The bundles in `Nats/Client/Invariants/` establish
+the model's own claims. A successful header parse is `WellFormed` and its field count is
+at most the supplied segment (`Nats/Client/Invariants/Headers.lean:213`), and status 503
+is exactly `noResponders` (`:280`). Every delivered payload is within the limit its
+frame carried, and an over-limit payload is one fatal close with no later effect
+(`Nats/Client/Invariants/Payload.lean:442`, `:539`). Accepted subscription subjects have
+valid tokens with wildcards only in their protocol positions, publish subjects have
+none, and unequal inbox counters give unequal inboxes
+(`Nats/Client/Invariants/Subject.lean:100`, `:114`, `:132`). A queue that starts within
+valid item and byte bounds stays within them across a trace
+(`Nats/Client/Invariants/Queue.lean:182`), its accounting equation is conserved
+(`Nats/Client/Queue.lean:421`), deliveries are a FIFO subsequence of accepted messages
+(`Nats/Client/Invariants/Queue.lean:255`), the slow-consumer event is one rising edge per
+episode (`:573`), a closed subscription delivers nothing (`:638`), and an arrival behind
+an occupied `block` slot is a counted drop (`:650`). A request
+instance settles at most once, a late answer or deadline does nothing, a 503 is
+`noResponders`, closing settles every pending instance, and each settlement is paired
+with one inbox unsubscribe in the tracker's effects
+(`Nats/Client/Invariants/Request.lean:327-418`). A live settlement sends that `UNSUB`;
+a fatal close suppresses it because there is no live connection. The session keeps one
+failure channel per input (`Nats/Client/Invariants/Session.lean:2797`), completes its
+terminal accounting (`:3951`), refuses invalid commands with no effect (`:2628`), types
+the handshake refusals (`:2655`), preserves phase on reports and drops (`:3974`), keeps
+request failures local (`:2669`), refuses new interest while draining (`:2685`), hands
+over queued messages and closes once on a drain, a deadline or a caller close (`:2530`,
+`:2569`), and sends and delivers nothing after a terminal close (`:2726`). The
+open-phase dequeue delivers the FIFO head, keeps accounting, is inert where unavailable,
+leaves the frame alone, and composes with a clean close (`:4066-4252`).
+
+`C37` is the boundary rather than a theorem: the library adds no driver and the only
+`IO` stays in `NatsTest`. `C46`'s `dropOldest` condition has no separately gated theorem;
+it is covered by `receive` and the public policy checks. `C67` is the compiled public
+name surface. None of these statements says what a server sends or accepts.
+
 **The gate itself (C20).** A theorem that rests on `sorryAx` or on any axiom outside
 `{propext, Classical.choice, Quot.sound}` cannot pass compilation, and each theorem's
 actual set is printed. A clean audit bounds what a theorem rests on; it does not make
@@ -86,12 +121,14 @@ the theorem state the property a reader had in mind.
 
 ## 2. What is checked
 
-174 checks are registered across four modules and run by `nats-test`
-(`NatsTest/Main.lean:14`): 27 wire (`NatsTest/Wire.lean:212`), 14 `INFO`
-(`NatsTest/Info.lean:113`), 62 credentials (`NatsTest/Auth.lean:569`) and 71 machine
-(`NatsTest/Connection.lean:908`). Each drives a public function with literal bytes and
-asserts on the exact value or the ordered effects; none opens a socket, reads a file or
-consults a clock.
+217 checks are registered across five groups and run by `nats-test`
+(`NatsTest/Main.lean:15`): 27 wire (`NatsTest/Wire.lean:212`), 14 `INFO`
+(`NatsTest/Info.lean:113`), 62 credentials (`NatsTest/Auth.lean:569`), 71 machine
+(`NatsTest/Connection.lean:908`) and 43 client-model checks
+(`NatsTest/Client.lean:17-24`): 7 headers, 3 inbound, 5 subject, 6 queue, 7 request
+and 15 session. Each drives a public function with literal bytes or a literal
+deadline and asserts on the exact value or the ordered effects; none opens a socket,
+reads a file or consults a clock.
 
 Checking establishes a different thing from proving. A check covers the bytes it
 passes; a theorem covers every input its statement quantifies over. The two are kept
@@ -105,7 +142,15 @@ for what each does best:
 - the credentials parser's block structure, base32/CRC refusals and JWT subject rules
   (`NatsTest/Auth.lean:263-567`);
 - the machine's whole caller flows: handshake, delivery routing, flush order, every
-  `-ERR` class, close and drain (`NatsTest/Connection.lean:137-906`).
+  `-ERR` class, close and drain (`NatsTest/Connection.lean:137-906`);
+- the client model's header block and refusals, exact-limit and over-limit payloads with
+  a same-run control for the suppressed trailing `PING`, the three queue policies, the
+  byte-cap boundary, request matching, late answers, 503 and close settlements
+  (`NatsTest/Client/Headers.lean:32-101`, `NatsTest/Client/Inbound.lean:58-121`,
+  `NatsTest/Client/Queue.lean:37-348`, `NatsTest/Client/Request.lean:49-207`);
+- the session's invalid-command refusals, typed handshake refusals, malformed and fatal
+  frames, reports and drops, drain and deadline, caller close, dequeue and the four
+  frames behind an occupied `block` slot (`NatsTest/Client/Session.lean:108-573`).
 
 The escaping in `escapeJson` (`Nats/Connection.lean:176-198`) is covered by
 `connectEscapesQuotesAndBackslashesInAuthValues` (`NatsTest/Connection.lean:238`): a
@@ -138,19 +183,24 @@ totality is the accepted termination proof of `takeFrames` (`Nats/Connection.lea
 The concrete evidence for what the splitter does with complete, incomplete and malformed
 reads is the C34 witnesses (`:908-960`) and the connection checks.
 
-## 4. What is not in phase 1 at all
+## 4. What is not in the tree at all
 
 Nothing in the library implements these, and no theorem is about them:
 
-- **A transport.** There is no socket, no read loop, no carrier and no client API; the
-  caller hands `feed` bytes it already read and carries out the effects itself
-  (`README.md:26-29`, `Nats/Connection.lean:1-17`).
+- **A transport and a driver.** There is no socket, no read loop, no carrier and no
+  async or `IO` driver. The pure client model takes the `INFO` a caller read, the bytes
+  a caller read and the deadlines a caller observed, and returns effects for the caller
+  to carry out (`README.md`, "Status"; `Nats/Client/Session.lean:1-80`). A `deliver`
+  effect is the model's hand-over to its caller, not a broker-delivery guarantee.
 - **Reconnect and replay.** The subscription table and the outbound policy are retained
   as state so a later reconnect can be a transition over them, but no such transition
   exists, and no publish is buffered across a drop (`Nats/Connection.lean:12-17,80-84`).
-- **Request/reply.** The caller commands are exactly `publish`, `subscribe`,
-  `unsubscribe`, `flush` and `close` (`Nats/Connection.lean:540-637`). `no_responders`
-  is left out of `CONNECT` on purpose (`:26-27`, `:227-240`).
+- **Request/reply through a connection.** The `Nats.Connection` caller commands are
+  exactly `publish`, `subscribe`, `unsubscribe`, `flush` and `close`
+  (`Nats/Connection.lean:540-637`). A request is a pure model instance above the
+  connection (`Nats/Client/Request.lean`), matched by its exact inbox; `no_responders`
+  is left out of `CONNECT` on purpose (`:26-27`, `:227-240`), and the model reads a
+  status 503 from the response header block instead.
 - **TLS.** An `INFO` requiring TLS ends the connection with a cause rather than
   starting a handshake this client cannot complete (`Nats/Connection.lean:325-331`), and
   `CONNECT` declares `tls_required:false`.
@@ -160,16 +210,17 @@ Nothing in the library implements these, and no theorem is about them:
   `:353`), and a connection with no signer refuses to sign rather than send an empty
   signature (`Nats/Connection.lean:255-265`).
 - **JetStream.** No stream, consumer, acknowledgement or JetStream frame exists. The
-  `INFO` reader does parse the `jetstream` flag (`Nats/Info.lean:319,402`), but nothing
-  in `Nats.Connection` reads it. JetStream is a target after the four phases, built on
-  plain NATS (`README.md:165-171`, `docs/architecture.md:131-137`).
+  `INFO` reader does parse the `jetstream` flag (`Nats/Info.lean:319,402`), but neither
+  `Nats.Connection` nor the client model reads it. JetStream is a target after the four
+  phases, built on plain NATS (`README.md`, "Roadmap"; `docs/architecture.md`,
+  "Phases").
 - **Leafnode.** The leafnode protocol is a server-to-server link, not a client
-  transport, so it is not on the client's route at all (`README.md:167-171`,
-  `docs/architecture.md:135-137`).
+  transport, so it is not on the client's route at all (`README.md`, "Roadmap";
+  `docs/architecture.md`, "Phases").
 
-The phases that do own these are phase 2 (plaintext TCP and the client API, with no
-credential fields), phase 3 (a real signer and authentication against a configured
-server) and phase 4 (other transports) (`docs/architecture.md:168-213`).
+The phases that own these are phase 2b (the driver, plaintext TCP and real-server
+scenarios, with no credential fields), phase 3 (a real signer and authentication against
+a configured server) and phase 4 (other transports) (`docs/architecture.md`, "Phases").
 
 ## 5. What no theorem here says
 
@@ -179,19 +230,20 @@ a subscription receives a message, or that a broker behaves as documented. A scr
 check establishes what the client emits for the bytes it was given, not what a server
 does with them.
 
-That is the same split `docs/architecture.md:215-237` draws between a proof, an
-observation and a hypothesis: a proof is about the code, an observation is what a
-scenario saw a server do, and a hypothesis is a named assumption a later phase reasons
-under. Phase 1 has proofs and checks. Its observations are of its own scripted bytes;
-it makes no delivery guarantee, and phase 2's real-server scenarios will be
-observations of that server build and configuration rather than guarantees.
+That is the same split `docs/architecture.md` ("What a proof here can be about") draws
+between a proof, an observation and a hypothesis: a proof is about the code, an
+observation is what a scenario saw a server do, and a hypothesis is a named assumption a
+later phase reasons under. The tree has proofs and checks: the connection bundles and
+the client-model bundles. Their observations are of their own scripted bytes; the model
+makes no delivery guarantee, and phase 2b's real-server scenarios will be observations
+of that server build and configuration rather than guarantees.
 
 ## 6. Re-deriving this page
 
-- Counts come from source: the gate's four lists (`Nats/Connection/Invariants.lean:77-146`)
-  name 57 theorems, and the four `run` functions name 174 checks
-  (`NatsTest/Wire.lean:212`, `NatsTest/Info.lean:113`, `NatsTest/Auth.lean:569`,
-  `NatsTest/Connection.lean:908`).
+- Counts come from source: the connection gate's four lists
+  (`Nats/Connection/Invariants.lean:77-146`) name 57 theorems, the client gate's seven
+  blocks (`Nats/Client/Invariants.lean:22-80`) name 34, and the five `run` groups name
+  217 checks (`NatsTest/Main.lean:15`, `NatsTest/Client.lean:17-24`).
 - Rows in section 3 are re-checked by searching for the identifier's declaration and for
   an `example` beside it; a new witness would make a row stale.
 - The gate runs on `nix develop -c lake build`; the checks run on

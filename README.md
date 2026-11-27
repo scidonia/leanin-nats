@@ -4,8 +4,8 @@ A NATS client written in Lean 4.
 
 ## Status
 
-The client protocol is implemented as pure data, and checked against byte
-strings:
+The client protocol and the client model above it are implemented as pure data,
+and checked against byte strings:
 
 - `Nats.Wire` encodes the commands a client sends and decodes the frames a
   server sends, incrementally, from a byte buffer.
@@ -22,12 +22,45 @@ strings:
   acknowledged, a recoverable server error reported, the connection closed —
   with the subscription table, the flush correlation, the payload limit and the
   phase itself held as data.
+- `Nats.Headers` and `Nats.Msg` read the header block an `HMSG` carries — the
+  `NATS/1.0` line, an optional three-digit status and ordered `key: value`
+  fields — keeping exact bytes and duplicate order, refusing a malformed or
+  truncated block with `Nats.Headers.HeaderError`, and recognizing status 503
+  as `noResponders`. A delivered `Nats.Msg` carries the parsed block beside the
+  payload's exact bytes.
+- `Nats.Subject` is the name grammar: a publish subject is nonempty tokens with
+  no wildcard, a subscription allows `*` as any whole token and `>` only as the
+  last, a queue group and an inbox id are one token, and an inbox is
+  `INBOX.<id>.<counter>`.
+- `Nats.Subscription` and `Nats.Options` are a subscription's bounded delivery
+  state: a FIFO with an item capacity (default 64), an optional encoded-byte cap
+  and one of `dropNewest`, `dropOldest` or `block`. Every drop is counted,
+  `block` holds at most one message outside the queue, and a full episode
+  reports `slowConsumer` once.
+- `Nats.Request` declares a request's outcome, `Except RequestError Msg`: an
+  answer, the caller's deadline, status 503 or the close that ended it. The
+  request instances themselves are tracked in `Nats.Client.Request`.
+- `Nats.Client.Session` composes those above `Nats.Connection`: caller
+  commands, server bytes and the caller's two deadlines go in; ordered sends,
+  deliveries, events, request settlements and at most one close come out. A
+  request answer is matched by its exact inbox; every other delivery enters its
+  subscription's bounded queue. A caller `dequeue` hands over a queue head
+  while the session is open, and a clean close hands over the remaining queued
+  messages in FIFO order.
+- `Nats.Client` is the model's public entry point, with `Nats.Event` as the
+  event type the session reports.
 
 **There is no transport yet.** Nothing in this repository opens a socket, so
-there is no client that reaches a server, no reconnection, no TLS, no WebSocket
-transport and no JetStream. `Nats.Connection`'s `connect` takes an `INFO` the
-caller has already read, and its `feed` applies bytes the caller hands it;
-neither reads from a socket. See [Roadmap](#roadmap).
+there is no client that reaches a server, no reconnection, no async or `IO`
+driver, no TLS, no WebSocket transport and no JetStream. `Nats.Client.Session`'s
+`connect` takes an `INFO` the caller has already read, and its `feed` applies
+bytes the caller hands it; neither reads from a socket. A `deliver` effect is a
+message the model has accepted and left for the caller, not a broker-delivery
+guarantee. See [Roadmap](#roadmap).
+
+The axiom gate audits 91 theorem names and `nats-test` runs 217 checks. The gate
+runs during the default `Nats` build and the test executable is a default target,
+so a broken proof or check fails the build rather than waiting to be run by hand.
 
 ## Building and testing
 
@@ -55,8 +88,15 @@ someone to run the suite by hand.
 | `Nats/Info.lean` | the `INFO` options object: nonce, payload limit, protocol generation, and the flags a client refuses to ignore |
 | `Nats/Auth.lean` | a credentials file: the JWT, the user NKey seed, their validation, and the `CONNECT` authentication fields |
 | `Nats/Connection.lean` | the protocol machine: phases, subscription table, flush correlation, payload limit, error classification |
+| `Nats/Headers.lean` | the `HMSG` header block: `NATS/1.0`, optional status, ordered fields, `HeaderError`, status 503 |
+| `Nats/Msg.lean` | a delivered message: subject, reply, parsed header block and payload |
+| `Nats/Subject.lean` | the name grammar: publish and subscription subjects, queue groups, inboxes |
+| `Nats/Subscription.lean` | `Options`, the three queue policies, and a subscription's bounded queue and counters |
+| `Nats/Request.lean` | `RequestError` and the `RequestResult` outcome of a request |
+| `Nats/Client.lean`, `Nats/Client/` | the pure client session: inbound limit, queues, request tracker, session, and `Nats.Event` |
 | `NatsTest/` | the checks and their harness; `NatsTest/Main.lean` is the executable's entry point |
-| `docs/architecture.md` | the layering: pure protocol core, connection machine, one package per dependency boundary |
+| `code_map/` | the module, proof and boundary maps for the code in the tree |
+| `docs/architecture.md` | the layering: pure protocol core, protocol machine, pure client model, one package per dependency boundary |
 
 ## Protocol coverage
 
@@ -103,8 +143,9 @@ The format is the one documented at
   `tls_required:false` because it speaks no TLS; `echo:false` only when the
   server speaks protocol 1, because the option does not exist before that; and
   `headers:true` only when the server announced headers, which is safe because
-  an `HMSG` is routed to the subscription its sid names. `no_responders` is left
-  out: it is a request/reply affordance, and this client has no request.
+  an `HMSG` is routed to the subscription its sid names. `no_responders` is
+  left out of `CONNECT`: the request layer recognizes status 503 from the
+  header block it parses, so that distinction does not depend on the option.
 - **A later `INFO` is normal traffic.** The protocol lets a server re-send it
   whenever something changes, so the machine applies the payload limit it
   carries instead of failing. It never follows an advertised address: the URL
@@ -120,39 +161,78 @@ The format is the one documented at
   `Report` effect with the connection still usable; every other `-ERR` text ends
   the connection carrying the server's own wording, and an error this client
   does not classify is treated as fatal rather than guessed at.
+- **A header block is parsed from the exact segment the frame cut.** The
+  `NATS/1.0` line, an optional three-digit status and each `key: value` line are
+  bounded by the bytes the `HMSG` header size names, so a block that never ends
+  cannot make the scan outrun the buffer. Duplicate keys keep their wire order
+  and exact bytes; a malformed or truncated block ends the session rather than
+  becoming a partially trusted `Msg`.
+- **A slow consumer is accounted for, not guessed at.** A subscription's queue
+  is bounded by an item capacity and an optional encoded-byte cap, with no
+  unbounded policy. `dropNewest` counts the arrival, `dropOldest` removes one
+  head only when the arrival then fits, and `block` holds one message outside
+  the queue; every transition keeps `received = delivered + dropped + queued +
+  blocked`, and the `slowConsumer` event is the rising edge of one full episode.
+- **A request is an instance, settled once.** The tracker allocates the handle,
+  the `INBOX.<id>.<counter>` reply subject and the sid, and removes the pending
+  instance at settlement, so a late answer is discarded and a late deadline is a
+  no-op. The tracker pairs each settlement with one unsubscribe of its inbox;
+  a live settlement sends that `UNSUB`, and a fatal close suppresses it because
+  there is no live connection. Closing settles every pending instance with the
+  close's cause; status 503 settles its own instance as `noResponders`.
+- **A dequeue is a caller input, not a read loop.** While the session is open,
+  `dequeue sid` emits the queue head and lets one blocked message enter the
+  freed slot; a draining or closed session, an unknown or closed subscription
+  and an empty queue all leave the state unchanged and emit nothing. Inbound
+  bytes queue non-request deliveries and settle request inboxes; the caller
+  decides when to take a queued message.
 
 ## Roadmap
 
 `docs/architecture.md` fixes the layering — a pure protocol core, a connection state
-machine over a three-operation transport, one package per dependency boundary — and the
-four phases. They are a capability order: each phase is something a client has to be
-able to do, and the later ones build on the earlier ones.
+machine, a pure client session, and a carrier boundary for a later driver — and the
+four capability phases, with phase 2 split into a pure-model part and a transport part.
+They are a capability order: each phase is something a client has to be able to do, and
+the later ones build on the earlier ones.
 
 1. **The protocol, with no socket** — the byte format, the `INFO` options, the
    credential data (creds file, seed decoding, JWT subject) and `CONNECT`'s
-   authentication fields, then `Nats.Connection` as data. This is the phase the
-   repository is in: the modules above are pure, and the checks drive them from
-   scripted bytes. The phase closes when every transition and rejection is
-   exercised that way, no check opens a socket, and the invariants of this code
-   are proved — about this code only, never about a server — with their complete
-   axiom sets audited against `{propext, Classical.choice, Quot.sound}`. Proven so
-   far: the wire's byte accounting, the decoder's read and slice bounds, frame
-   completeness for the covered shapes, and the machine's C15–C19 at the
-   transition boundary. Also proven at the code level: every successful decode
-   strictly consumes bytes, which makes the frame splitter total (C32–C33); and
-   `feed` applies exactly the frames a decoding trace takes, so a decoder error
-   reaches `feed`'s failure branch after the frames before it, with no `Send`
-   after it (C34). The splitter stays private, which is an implementation choice
-   rather than a gap in that proof. What none of the theorems establish is
-   anything about a server: malformed-input detection is proven against this
-   client's own decoder and splitter, not against what a server sends.
-2. **Plain TCP, unauthenticated** — the pump, the `Std.Async.TCP` carrier and the
-   client API: publish, subscribe, unsubscribe, flush, request and close, with
-   reconnect and subscription replay as a machine transition. Its `CONNECT`
-   carries no credential fields at all. Scenarios run against a real
-   `nats-server`, and what they establish is an observation of that server:
-   delivery, a loud protocol failure, a subscription resumed after a drop. They
-   are not a proof of a delivery guarantee, and this client claims none.
+   authentication fields, then `Nats.Connection` as data. This phase is
+   complete: the modules are pure, and the checks drive them from scripted
+   bytes. The invariants of this code are proved — about this code only, never
+   about a server — with their complete axiom sets audited against `{propext,
+   Classical.choice, Quot.sound}`: the wire's byte accounting, the decoder's
+   read and slice bounds, frame completeness for the covered shapes, and the
+   machine's C15–C19 at the transition boundary. Also proven at the code level:
+   every successful decode strictly consumes bytes, which makes the frame
+   splitter total (C32–C33), and `feed` applies exactly the frames a decoding
+   trace takes, so a decoder error reaches `feed`'s failure branch after the
+   frames before it, with no `Send` after it (C34). The splitter stays private,
+   which is an implementation choice rather than a gap in that proof. What none
+   of the theorems establish is anything about a server: malformed-input
+   detection is proven against this client's own decoder and splitter, not
+   against what a server sends.
+2a. **The pure client model** — `Nats.Headers`, `Nats.Msg`, `Nats.Subject`,
+   `Nats.Subscription`/`Nats.Options`, `Nats.Request` and `Nats.Client.Session`
+   above the machine: bounded queues and their accounting, request instances and
+   their settlement, two delivery routes, an open-phase caller `dequeue`, drain
+   and close. This is the phase the repository is in. The model reads no clock,
+   opens no socket and starts no thread: a deadline is an input, an inbox id is
+   the caller's, and a transport that carries the effects belongs to phase 2b.
+   It closes with every model transition and rejection exercised by scripted
+   bytes, no check opening a socket, and the model's gated invariants proved and
+   audit-clean; C37, C46 and C67 are the pure boundary, the one-head `dropOldest`
+   condition and the public name surface rather than theorems. What it does not
+   establish is a server: a `deliver` effect is the model's acceptance of a
+   message, not a broker's delivery.
+2b. **Plain TCP, unauthenticated** — the driver that couples the session to a
+   carrier, the `Std.Async.TCP` carrier and the `IO`/async loop, with reconnect
+   and subscription replay as a machine transition. Its `CONNECT` carries no
+   credential fields at all. `no_responders` is added here, with the transport
+   that gives it a meaning. Scenarios run against a real `nats-server`, and what
+   they establish is an observation of that server: delivery, a loud protocol
+   failure, a subscription resumed after a drop. They are not a proof of a
+   delivery guarantee, and this client claims none.
 3. **Authentication** — authentication actually happening: the signer
    `Nats.Auth` leaves as a seam, implemented with Ed25519 over `INFO`'s nonce,
    and then token, user/password, NKey and JWT/creds each exercised end to end

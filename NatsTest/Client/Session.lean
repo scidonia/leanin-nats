@@ -1,0 +1,592 @@
+/-
+  Checks for the pure client session in `Nats.Client.Session`.
+
+  Each check drives the public session with literal bytes the server would send,
+  literal commands and literal timer events, and asserts the exact ordered effect
+  list, the exact counters it leaves and the phase it ends in.  A session is
+  built by feeding the greeting a server sends first; a refused greeting is a
+  typed `ConnectError` and is checked on the direct call.
+-/
+import Nats.Client
+import NatsTest.Harness
+
+namespace NatsTest.Client.Session
+
+open NatsTest
+open Nats
+open Nats.Wire
+open Nats.Client.Session
+
+/-- The greeting: protocol 1, no authentication, no TLS, no payload limit. -/
+private def greeting : Bytes := "INFO {\"proto\":1}\r\n".toUTF8
+
+/-- A session waiting for the greeting. -/
+private def fresh : State := { connection := Connection.start none Connection.noSigner }
+
+/-- A session after the greeting, when it connects. -/
+private def live : State :=
+  match feed fresh greeting with
+  | .ok outcome => outcome.state
+  | .error _ => fresh
+
+/-- A plain message frame on a subject and sid. -/
+private def msgFrame (subject sid payload : String) : Bytes :=
+  s!"MSG {subject} {sid} {payload.toUTF8.size}\r\n{payload}\r\n".toUTF8
+
+/-- The state an accepted read leaves. -/
+private def stateOf : Except ConnectError Outcome → Option State
+  | .error _ => none
+  | .ok outcome => some outcome.state
+
+/-- The typed refusal a read returned. -/
+private def errorOf : Except ConnectError Outcome → Option ConnectError
+  | .error error => some error
+  | .ok _ => none
+
+/-- Whether a command result is the exact refusal named by `predicate`. -/
+private def refusedWith (result : Except CommandError α) (predicate : CommandError → Bool) :
+    Bool :=
+  match result with
+  | .error error => predicate error
+  | .ok _ => false
+
+/-- The public `Nats.Event` alias names the session's event type. -/
+example : Nats.Event := .report "x"
+
+/-- The counters of the subscription with the given sid: received, delivered,
+dropped, queued. -/
+private def counters (state : State) (sid : String) : Option (Nat × Nat × Nat × Nat) :=
+  match state.findInterest sid with
+  | none => none
+  | some interest =>
+    some (interest.subscription.received, interest.subscription.delivered,
+      interest.subscription.dropped, interest.subscription.queue.length)
+
+/-- The subscription's blocked message, when it holds one. -/
+private def blocked (state : State) (sid : String) : Option Nats.Msg :=
+  match state.findInterest sid with
+  | none => none
+  | some interest => interest.subscription.blocked
+
+/-- The messages queued for the subscription a sid names. -/
+private def queuedOf (state : State) (sid : String) : Option (List Nats.Msg) :=
+  match state.findInterest sid with
+  | none => none
+  | some interest => some interest.subscription.queue
+
+/-- Whether two sessions agree on every field a caller can observe.  The
+connection's signer is a function and has no equality, so it stays outside the
+comparison; no session transition writes it. -/
+private def sameState (a b : State) : Bool :=
+  a.connection.phase == b.connection.phase
+    && a.connection.credential == b.connection.credential
+    && a.connection.policy == b.connection.policy
+    && a.connection.subscriptions == b.connection.subscriptions
+    && a.connection.pendingFlushes == b.connection.pendingFlushes
+    && a.connection.nextFlush == b.connection.nextFlush
+    && a.connection.buffer == b.connection.buffer
+    && a.interests == b.interests
+    && a.requests == b.requests
+    && a.phase == b.phase
+    && a.nextSid == b.nextSid
+
+private instance : BEq State := ⟨sameState⟩
+
+/-- Whether two sessions agree on the connection below them. -/
+private def sameConnection (a b : State) : Bool :=
+  a.connection.phase == b.connection.phase
+    && a.connection.credential == b.connection.credential
+    && a.connection.policy == b.connection.policy
+    && a.connection.subscriptions == b.connection.subscriptions
+    && a.connection.pendingFlushes == b.connection.pendingFlushes
+    && a.connection.nextFlush == b.connection.nextFlush
+    && a.connection.buffer == b.connection.buffer
+
+/-- An invalid command is refused with the exact error and no effects: the
+refusal is not an outcome, so nothing can be carried out.  A valid publish is the
+affirmative control that the session accepts commands at all. -/
+def invalidCommandsHaveNoEffects : IO Result :=
+  let name := "invalid commands are refused with their exact error and no effects"
+  let publishWildcard := publish live "orders.*" none "work".toUTF8
+  let subscribeWildcard := subscribe live "orders.>.late" none {}
+  let subscribeQueue := subscribe live "orders.created" (some "team one") {}
+  let subscribeCapacity := subscribe live "orders.created" none { queueCapacity := 0 }
+  let requestWildcard := request live "session42" "orders.*" "work".toUTF8
+  let requestBadInbox := request live "" "orders.created" "work".toUTF8
+  let unsubscribeMissing := unsubscribe live "nope"
+  let control := publish live "orders.created" none "work".toUTF8
+  check name
+    (refusedWith publishWildcard (fun error => error == .publishSubject "orders.*")
+      && refusedWith subscribeWildcard (fun error => error == .subscribeSubject "orders.>.late")
+      && refusedWith subscribeQueue (fun error => error == .queueGroup "team one")
+      && refusedWith subscribeCapacity (fun error => error == .capacity 0)
+      && refusedWith requestWildcard (fun error => error == .publishSubject "orders.*")
+      && refusedWith requestBadInbox (fun error => error == .inboxId "")
+      && refusedWith unsubscribeMissing (fun error => error == .subscription "nope")
+      && (match control with
+          | .ok outcome => (sendsOf outcome.effects).length == 1
+          | .error _ => false))
+    "one of the refusals was not the exact error it should be"
+
+/-- A server that requires authentication and one that requires TLS are refused
+with distinct exact `ConnectError` values on the direct `feed` call. -/
+def handshakeRefusalsAreTyped : IO Result :=
+  let name := "a required credential and a required TLS differ as typed refusals"
+  let auth := errorOf (feed fresh "INFO {\"auth_required\":true}\r\n".toUTF8)
+  let tls := errorOf (feed fresh "INFO {\"tls_required\":true}\r\n".toUTF8)
+  check name
+    (auth == some .authRequired && tls == some .tlsRequired && auth != tls)
+    "the refusals were not the two distinct typed values"
+
+/-- A frame the decoder cannot make sense of ends the session after the frames
+before it: the earlier `PING` is answered, the malformed frame closes with the
+decoder's cause, and the trailing `PING` is not answered.  The same read without
+the malformed frame answers both pings. -/
+def malformedFrameClosesBeforeLaterEffects : IO Result :=
+  let name := "a malformed frame closes the session and nothing after it runs"
+  let cause := "malformed server frame: unknown or malformed frame: \"BOGUS\""
+  let bad := feed live "PING\r\nBOGUS\r\nPING\r\n".toUTF8
+  let good := feed live "PING\r\nPING\r\n".toUTF8
+  check name
+    ((match stateOf bad with
+        | some state => state.phase == .closed (some cause)
+        | none => false)
+      && (match bad with
+          | .ok outcome =>
+            outcome.effects == [.send "PONG\r\n".toUTF8, .closed (some cause)]
+          | .error _ => false)
+      && (match good with
+          | .ok outcome =>
+            outcome.effects == [.send "PONG\r\n".toUTF8, .send "PONG\r\n".toUTF8]
+          | .error _ => false))
+    "the malformed read did not close after the ping or the control did not answer twice"
+
+/-- A `PING` before the greeting is a protocol violation: the session closes with
+the violation's cause and no `PONG` is sent.  After a valid greeting the same
+`PING` is answered. -/
+def protocolViolationClosesBeforeLaterEffects : IO Result :=
+  let name := "a PING before the greeting closes the session and is not answered"
+  let cause := "the server sent PING before the handshake, when only INFO may arrive"
+  let early := feed fresh "PING\r\nPING\r\n".toUTF8
+  let late := feed live "PING\r\n".toUTF8
+  check name
+    ((match early with
+        | .ok outcome => outcome.effects == [.closed (some cause)]
+        | .error _ => false)
+      && (match stateOf early with
+          | some state => state.phase == .closed (some cause)
+          | none => false)
+      && (match late with
+          | .ok outcome => (sendsOf outcome.effects).length == 1
+          | .error _ => false))
+    "the early ping was not refused or the later one was not answered"
+
+/-- A fatal server error closes with the server's exact text after the effects of
+the frames before it, and the frames after it carry out nothing.  The fatal close
+counts the queued message as dropped without delivering it, settles a pending
+request as `closed (some cause)`, and the drop control in the same run shows the
+event detector is sensitive. -/
+def fatalErrorPreservesTextAndStopsEffects : IO Result :=
+  let name := "a fatal -ERR closes with the server's text and stops every later effect"
+  match subscribe live "orders.created" none { queueCapacity := 1 } with
+  | .error _ => check name false "the subscription was refused"
+  | .ok (sid, subscribed) =>
+    let seeded : State := { subscribed.state with requests := { nextHandle := 7 } }
+    match request seeded "session42" "jobs.run" "work".toUTF8 with
+    | .error _ => check name false "the request was refused"
+    | .ok (handle, requested) =>
+      match stateOf (feed requested.state (msgFrame "orders.created" sid "a")) with
+      | none => check name false "the first message read was refused"
+      | some firstState =>
+        let dropControl := feed firstState (msgFrame "orders.created" sid "b")
+        match stateOf dropControl with
+        | none => check name false "the drop control read was refused"
+        | some droppedState =>
+          let pong := feed droppedState "PING\r\n".toUTF8
+          let fatal := feed droppedState
+            "PING\r\n-ERR 'Authorization Violation'\r\nPING\r\n".toUTF8
+          match stateOf fatal with
+          | none => check name false "the fatal read was refused"
+          | some endedState =>
+            let after := feed endedState "PING\r\n".toUTF8
+            check name
+              ((match dropControl with
+                  | .ok outcome => outcome.effects == [.event (.slowConsumer sid)]
+                  | .error _ => false)
+                && (match pong with
+                    | .ok outcome => outcome.effects == [.send "PONG\r\n".toUTF8]
+                    | .error _ => false)
+                && (match fatal with
+                    | .ok outcome =>
+                      outcome.effects ==
+                        [ .send "PONG\r\n".toUTF8
+                        , .settle { handle := handle, sid := "1", result := .error (.closed (some "Authorization Violation")) }
+                        , .closed (some "Authorization Violation") ]
+                    | .error _ => false)
+                && endedState.phase == .closed (some "Authorization Violation")
+                && counters endedState sid == some (2, 0, 2, 0)
+                && (match after with
+                    | .ok later => later.effects == [] && later.state.phase == endedState.phase
+                    | .error _ => false))
+              "the fatal close did not carry its text, settle the request, count the queued message or stop the trailing frame"
+
+/-- A recoverable server error is reported with the server's exact text and the
+session stays connected: a following `PING` is answered. -/
+def recoverableErrorReportsWithoutClosing : IO Result :=
+  let name := "a recoverable -ERR reports its exact text and the session keeps going"
+  let reported := feed live "-ERR 'Invalid Subject'\r\n".toUTF8
+  match stateOf reported with
+  | none => check name false "the read was refused"
+  | some reportedState =>
+    let after := feed reportedState "PING\r\n".toUTF8
+    check name
+      ((match reported with
+          | .ok outcome => outcome.effects == [.event (.report "Invalid Subject")]
+          | .error _ => false)
+        && reportedState.phase == .open
+        && reportedState.connection.phase == .connected
+        && (match after with
+            | .ok outcome => outcome.effects == [.send "PONG\r\n".toUTF8]
+            | .error _ => false))
+      "the report was not exact, the phase moved, or the following ping was not answered"
+
+/-- A drop at a full subscription's bound is counted once and reported once, and
+the session stays connected. -/
+def slowDropPreservesSessionAndCounts : IO Result :=
+  let name := "a drop at the bound is counted and reported without changing the phase"
+  match subscribe live "orders.created" none { queueCapacity := 1 } with
+  | .error _ => check name false "the subscription was refused"
+  | .ok (sid, subscribed) =>
+    match stateOf (feed subscribed.state (msgFrame "orders.created" sid "a")) with
+    | none => check name false "the first read was refused"
+    | some firstState =>
+      let second := feed firstState (msgFrame "orders.created" sid "b")
+      match stateOf second with
+      | none => check name false "the second read was refused"
+      | some secondState =>
+        check name
+          ((match second with
+              | .ok outcome => outcome.effects == [.event (.slowConsumer sid)]
+              | .error _ => false)
+            && counters secondState sid == some (2, 0, 1, 1)
+            && secondState.phase == .open
+            && secondState.connection.phase == .connected)
+          "the drop was not counted and reported once, or the phase moved"
+
+/-- A request deadline settles only the handle it names and leaves the session
+live with the other instance pending. -/
+def requestFailureIsLocal : IO Result :=
+  let name := "a request deadline settles only its handle and leaves the session live"
+  let seeded : State := { live with requests := { nextHandle := 7 } }
+  match request seeded "session42" "jobs.run" "work".toUTF8 with
+  | .error _ => check name false "the first request was refused"
+  | .ok (first, firstOutcome) =>
+    match request firstOutcome.state "session42" "jobs.run" "work".toUTF8 with
+    | .error _ => check name false "the second request was refused"
+    | .ok (second, secondOutcome) =>
+      let timed := onTimeout secondOutcome.state first
+      let settlementHandles :=
+        (settlementsOf timed.effects).map Nats.Client.Request.Settlement.handle
+      check name
+        (first == 7 && second == 8
+          && settlementHandles == [7]
+          && timed.state.phase == .open
+          && (timed.state.requests.pending.map Nats.Client.Request.Pending.handle) == [8]
+          && timed.state.requests.findByInbox "INBOX.session42.0" == none)
+        "the deadline settled a handle it did not name, or the session left the live phase"
+
+/-- A draining session refuses new interest and leaves a message the `block`
+policy is holding exactly where it was. -/
+def drainRejectsInterestAndSuspendsBlock : IO Result :=
+  let name := "a draining session refuses new interest and keeps a blocked message"
+  match subscribe live "orders.created" none
+      { queueCapacity := 1, queuePolicy := .block } with
+  | .error _ => check name false "the subscription was refused"
+  | .ok (sid, subscribed) =>
+    match stateOf (feed subscribed.state (msgFrame "orders.created" sid "a")) with
+    | none => check name false "the first read was refused"
+    | some firstState =>
+      match stateOf (feed firstState (msgFrame "orders.created" sid "b")) with
+      | none => check name false "the second read was refused"
+      | some secondState =>
+        match drain secondState with
+        | .error _ => check name false "the drain was refused"
+        | .ok drained =>
+          let refusedInterest := subscribe drained.state "orders.other" none {}
+          let refusedRequest := request drained.state "session42" "jobs.run" "work".toUTF8
+          check name
+            (drained.state.phase == .draining
+              && (match refusedInterest with | .error _ => true | .ok _ => false)
+              && (match refusedRequest with | .error _ => true | .ok _ => false)
+              && blocked drained.state sid
+                  == some { subject := "orders.created", payload := "b".toUTF8 })
+            "the draining session accepted interest or promoted the blocked message"
+
+/-- The drain deadline hands over the queued prefix in order, counts the blocked
+message once as dropped, settles a pending request as a clean close, and ends
+with one `closed none` and nothing retained. -/
+def drainDeadlineDeliversThenClosesOnce : IO Result :=
+  let name := "the drain deadline delivers the queued prefix and closes once"
+  match subscribe live "orders.created" none
+      { queueCapacity := 2, queuePolicy := .block } with
+  | .error _ => check name false "the subscription was refused"
+  | .ok (sid, subscribed) =>
+    let seeded : State := { subscribed.state with requests := { nextHandle := 7 } }
+    match request seeded "session42" "jobs.run" "work".toUTF8 with
+    | .error _ => check name false "the request was refused"
+    | .ok (handle, requested) =>
+      match stateOf (feed requested.state (msgFrame "orders.created" sid "a")) with
+      | none => check name false "the first read was refused"
+      | some aState =>
+        match stateOf (feed aState (msgFrame "orders.created" sid "b")) with
+        | none => check name false "the second read was refused"
+        | some bState =>
+          match stateOf (feed bState (msgFrame "orders.created" sid "c")) with
+          | none => check name false "the third read was refused"
+          | some cState =>
+            match drain cState with
+            | .error _ => check name false "the drain was refused"
+            | .ok drained =>
+              let outcome := onDrainDeadline drained.state
+              let expected : List (String × Nats.Msg) :=
+                [(sid, { subject := "orders.created", payload := "a".toUTF8 }),
+                 (sid, { subject := "orders.created", payload := "b".toUTF8 })]
+              check name
+                (outcome.effects ==
+                    [ .settle { handle := handle, sid := "1", result := .error (.closed none) }
+                    , .send "UNSUB 1\r\n".toUTF8
+                    , .deliver sid { subject := "orders.created", payload := "a".toUTF8 }
+                    , .deliver sid { subject := "orders.created", payload := "b".toUTF8 }
+                    , .closed none ]
+                  && deliveriesOf outcome.effects == expected
+                  && outcome.state.phase == .closed none
+                  && counters outcome.state sid == some (3, 2, 1, 0))
+                "the deadline did not deliver the prefix, drop the blocked message, settle and close once"
+
+/-- A caller's close delivers the queued message, counts the blocked one once as
+dropped, settles a pending request as a clean close, emits one clean close and no
+event, and leaves nothing that a later command or read can act on.  The full-drop
+control in the same run confirms the event detector. -/
+def callerCloseIsCleanAndTerminal : IO Result :=
+  let name := "caller close is clean, settles, delivers and is terminal"
+  match subscribe live "orders.created" none
+      { queueCapacity := 1, queuePolicy := .block } with
+  | .error _ => check name false "the subscription was refused"
+  | .ok (sid, subscribed) =>
+    let seeded : State := { subscribed.state with requests := { nextHandle := 7 } }
+    match request seeded "session42" "jobs.run" "work".toUTF8 with
+    | .error _ => check name false "the request was refused"
+    | .ok (handle, requested) =>
+      let control :=
+        match subscribe live "orders.control" none { queueCapacity := 1 } with
+        | .ok ("s1", subscribedControl) =>
+          feed subscribedControl.state
+            (msgFrame "orders.control" "s1" "x" ++ msgFrame "orders.control" "s1" "y")
+        | _ => feed live ByteArray.empty
+      let controlSid := "s1"
+      match stateOf (feed requested.state (msgFrame "orders.created" sid "a")) with
+      | none => check name false "the first read was refused"
+      | some aState =>
+        match stateOf (feed aState (msgFrame "orders.created" sid "b")) with
+        | none => check name false "the second read was refused"
+        | some bState =>
+          match close bState with
+          | .error _ => check name false "the close was refused"
+          | .ok outcome =>
+            let later := publish outcome.state "orders.created" none "z".toUTF8
+            let laterRead := feed outcome.state "PING\r\n".toUTF8
+            check name
+              ((match control with
+                  | .ok controlOutcome =>
+                    controlOutcome.effects == [Effect.event (Event.slowConsumer controlSid)]
+                  | .error _ => false)
+                && outcome.effects ==
+                    [ .settle { handle := handle, sid := "1", result := .error (.closed none) }
+                    , .send "UNSUB 1\r\n".toUTF8
+                    , .deliver sid { subject := "orders.created", payload := "a".toUTF8 }
+                    , .closed none ]
+                && outcome.state.phase == .closed none
+                && counters outcome.state sid == some (2, 1, 1, 0)
+                && (match later with | .error _ => true | .ok _ => false)
+                && (match laterRead with
+                    | .ok later => later.effects == [] && later.state.phase == outcome.state.phase
+                    | .error _ => false))
+              "the close did not deliver, drop, settle, close once and stay terminal"
+
+/-- A dequeue hands over the queued head exactly and promotes the blocked
+message into the freed queue slot. -/
+def sessionDequeueDeliversHeadAndPromotesBlocked : IO Result :=
+  let name := "a dequeue hands over the head and promotes the blocked message"
+  match subscribe live "orders.created" none { queueCapacity := 1, queuePolicy := .block } with
+  | .error _ => check name false "the subscription was refused"
+  | .ok (sid, subscribed) =>
+    match feed subscribed.state (msgFrame "orders.created" sid "a") with
+    | .error _ => check name false "the first read was refused"
+    | .ok first =>
+      match feed first.state (msgFrame "orders.created" sid "b") with
+      | .error _ => check name false "the second read was refused"
+      | .ok second =>
+        let dequeued := run second.state [.dequeue sid]
+        check name
+          (first.effects == []
+            && second.effects == [.event (.suspended sid)]
+            && dequeued.2 ==
+                [.deliver sid { subject := "orders.created", payload := "a".toUTF8 }]
+            && counters second.state sid == some (2, 0, 0, 1)
+            && queuedOf second.state sid ==
+                some [{ subject := "orders.created", payload := "a".toUTF8 }]
+            && blocked second.state sid ==
+                some { subject := "orders.created", payload := "b".toUTF8 }
+            && counters dequeued.1 sid == some (2, 1, 0, 1)
+            && queuedOf dequeued.1 sid ==
+                some [{ subject := "orders.created", payload := "b".toUTF8 }]
+            && blocked dequeued.1 sid == none
+            && dequeued.1.phase == .open)
+          "the dequeue did not deliver the head and promote the blocked message"
+
+/-- A dequeue is inert wherever it is not available: on a closed and on a
+draining session, for an unknown sid and for an empty queue, each started from
+the same queued session, the run is exactly the state it was with no effect.  A
+live queued session is the control that shows the same detector finds the
+delivery it is looking for. -/
+def sessionDequeueIsInertWhenUnavailable : IO Result :=
+  let name := "a dequeue is inert when it cannot deliver"
+  let inert (state : State) (sid : String) : Bool :=
+    run state [.dequeue sid] == (state, [])
+  match subscribe live "orders.created" none { queueCapacity := 1 } with
+  | .error _ => check name false "the subscription was refused"
+  | .ok (sid, subscribed) =>
+    match stateOf (feed subscribed.state (msgFrame "orders.created" sid "a")) with
+    | none => check name false "the read was refused"
+    | some queued =>
+      let closedSession : State :=
+        match close queued with
+        | .ok outcome => outcome.state
+        | .error _ => queued
+      let drainingSession : State :=
+        match drain queued with
+        | .ok outcome => outcome.state
+        | .error _ => queued
+      let emptyQueue : State :=
+        match run queued [.dequeue sid] with
+        | (emptied, _) => emptied
+      let control : Bool :=
+        (run queued [.dequeue sid]).2 ==
+            [.deliver sid { subject := "orders.created", payload := "a".toUTF8 }]
+          && counters (run queued [.dequeue sid]).1 sid == some (1, 1, 0, 0)
+      check name
+        (inert closedSession sid
+          && inert drainingSession sid
+          && queuedOf drainingSession sid ==
+              some [{ subject := "orders.created", payload := "a".toUTF8 }]
+          && inert queued "missing"
+          && inert emptyQueue sid
+          && control)
+        "a dequeue changed the session or produced an effect where it cannot deliver"
+
+/-- A dequeue then the caller's close hands over the queued head and the rest
+of the queue in order, keeps the request and the connection untouched, and
+settles the seeded request at the close. -/
+def sessionDequeuePreservesDropRequestAndClose : IO Result :=
+  let name := "a dequeue preserves the seeded request, drop and close"
+  let seeded : State := { live with requests := { nextHandle := 7 } }
+  match request seeded "session42" "jobs.run" "work".toUTF8 with
+  | .error _ => check name false "the request was refused"
+  | .ok (handle, requested) =>
+    match subscribe requested.state "orders.created" none
+        { queueCapacity := 2, queuePolicy := .dropNewest } with
+    | .error _ => check name false "the subscription was refused"
+    | .ok (sid, subscribed) =>
+      match feed subscribed.state (msgFrame "orders.created" sid "a") with
+      | .error _ => check name false "the first read was refused"
+      | .ok first =>
+        match feed first.state (msgFrame "orders.created" sid "b") with
+        | .error _ => check name false "the second read was refused"
+        | .ok second =>
+          match feed second.state (msgFrame "orders.created" sid "c") with
+          | .error _ => check name false "the third read was refused"
+          | .ok third =>
+            let dequeued := run third.state [.dequeue sid]
+            let stepped := run third.state [.dequeue sid, .close]
+            check name
+              (first.effects == []
+                && second.effects == []
+                && third.effects == [.event (.slowConsumer sid)]
+                && dequeued.2 ==
+                    [.deliver sid { subject := "orders.created", payload := "a".toUTF8 }]
+                && counters third.state sid == some (3, 0, 1, 2)
+                && counters dequeued.1 sid == some (3, 1, 1, 1)
+                && dequeued.1.requests == third.state.requests
+                && sameConnection dequeued.1 third.state
+                && stepped.2 ==
+                    [ .deliver sid { subject := "orders.created", payload := "a".toUTF8 }
+                    , .settle { handle := handle, sid := "1", result := .error (.closed none) }
+                    , .send "UNSUB 1\r\n".toUTF8
+                    , .deliver sid { subject := "orders.created", payload := "b".toUTF8 }
+                    , .closed none ]
+                && counters stepped.1 sid == some (3, 2, 1, 0)
+                && stepped.1.phase == .closed none)
+              "the counters, the drop, the deliveries, the request settlement or the close are wrong"
+
+/-- Four frames for one `block` subscription in a single read: the first enters
+the queue, the second is held outside it and reported, and the two after it are
+counted as dropped and reported once, all without leaving the open phase. -/
+def sessionBlockedFramesAreDroppedAndReported : IO Result :=
+  let name :=
+    "frames after a blocked one are dropped and reported without leaving the open phase"
+  match subscribe live "orders.created" none { queueCapacity := 1, queuePolicy := .block } with
+  | .error _ => check name false "the subscription was refused"
+  | .ok (sid, subscribed) =>
+    let read := feed subscribed.state
+      (msgFrame "orders.created" sid "a"
+        ++ msgFrame "orders.created" sid "b"
+        ++ msgFrame "orders.created" sid "c"
+        ++ msgFrame "orders.created" sid "d")
+    let observed :=
+      match read with
+      | .error error => s!"the read was refused with {repr error}"
+      | .ok outcome =>
+        match stateOf read with
+        | none => s!"effects {repr outcome.effects}, with no state"
+        | some state =>
+          s!"effects {repr outcome.effects}, phase {repr state.phase}, \
+             connection phase {repr state.connection.phase}, \
+             queue {repr (queuedOf state sid)}, blocked {repr (blocked state sid)}, \
+             counters {repr (counters state sid)}"
+    check name
+      ((match read with
+          | .ok outcome =>
+            outcome.effects == [.event (.suspended sid), .event (.slowConsumer sid)]
+          | .error _ => false)
+        && (match stateOf read with
+            | some state =>
+              state.phase == .open
+                && state.connection.phase == .connected
+                && queuedOf state sid ==
+                    some [{ subject := "orders.created", payload := "a".toUTF8 }]
+                && blocked state sid ==
+                    some { subject := "orders.created", payload := "b".toUTF8 }
+                && counters state sid == some (4, 0, 2, 1)
+            | none => false))
+      ("the frames after the blocked one were not dropped and reported once; observed " ++ observed)
+
+/-- Every check in this module. -/
+def run : IO (List Result) :=
+  [ invalidCommandsHaveNoEffects
+  , handshakeRefusalsAreTyped
+  , malformedFrameClosesBeforeLaterEffects
+  , protocolViolationClosesBeforeLaterEffects
+  , fatalErrorPreservesTextAndStopsEffects
+  , recoverableErrorReportsWithoutClosing
+  , slowDropPreservesSessionAndCounts
+  , requestFailureIsLocal
+  , drainRejectsInterestAndSuspendsBlock
+  , drainDeadlineDeliversThenClosesOnce
+  , callerCloseIsCleanAndTerminal
+  , sessionDequeueDeliversHeadAndPromotesBlocked
+  , sessionDequeueIsInertWhenUnavailable
+  , sessionDequeuePreservesDropRequestAndClose
+  , sessionBlockedFramesAreDroppedAndReported
+  ].mapM id
+
+end NatsTest.Client.Session

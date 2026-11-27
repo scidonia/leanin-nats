@@ -8,6 +8,7 @@ import NatsTest.Info
 import NatsTest.Wire
 import NatsTest.Auth
 import NatsTest.Connection
+import NatsTest.Client
 
 open NatsTest
 
@@ -16,7 +17,8 @@ def main : IO UInt32 := do
   let info ← NatsTest.Info.run
   let auth ← NatsTest.Auth.run
   let connection ← NatsTest.Connection.run
-  let ok ← summarize (wire ++ info ++ auth ++ connection)
+  let client ← NatsTest.Client.run
+  let ok ← summarize (wire ++ info ++ auth ++ connection ++ client)
   if ok then
     return 0
   else

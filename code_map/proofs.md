@@ -21,7 +21,10 @@ Four outcomes appear below:
 
 `C1`–`C9` are behavioural requirements, with `C8` structural, and `C21`–`C25` are
 documentation and suite-structure requirements; their evidence is the code and checks
-in the [module map](modules.md), not theorems. `C10` is this directory.
+in the [module map](modules.md), not theorems. `C10` is this directory. `C37`–`C72`
+are the client model's; of those, `C37` (the pure boundary), `C46` (the `dropOldest`
+condition with no separately gated theorem) and `C67` (the public name surface) are
+also behavioural or structural, and the rest resolve to declarations below.
 
 ## Wire results (C11–C14, C32)
 
@@ -66,10 +69,140 @@ applies `feed_outcome_accounted` (`:1863`) to show the outcome's effects are the
 effects followed by exactly one close. The two earlier examples cover a fatal `-ERR`
 followed by a frame.
 
+## Client model results (C37–C72)
+
+The declarations live in `Nats/Client/Invariants/`; the registrations are the seven
+blocks of `Nats/Client/Invariants.lean:22-80`. `C37`, `C46` and `C67` have no single
+declaration: `C37` is the boundary, `C46`'s `dropOldest` condition is covered by the
+implementation and the public policy checks, and `C67` is the compiled public surface.
+
+### Headers, message shape and surface (C38–C39, C67)
+
+| id | declarations | witness |
+| --- | --- | --- |
+| C38 | `Headers.parseHeaders_sound_bounds` (`Nats/Client/Invariants/Headers.lean:213`) | 2 examples, `:296` (a 503 block) and `:311` (a statusless block with duplicate keys) |
+| C39 | `Headers.isNoResponders_iff_status503` (`:280`), over `HeaderBlock.status` | 1 example, `:319`; the public check also distinguishes 200 and a statusless block |
+
+`parseHeaders_sound_bounds` concludes `WellFormed raw h` — three-digit status,
+nonempty printable keys, line-safe values, each key and value no longer than the
+supplied segment — and `h.fields.length ≤ raw.size`. The `WellFormed` structure is
+`Nats/Headers.lean:197`; the parse is `:359`. `C67` has no theorem: the names are
+checked by compiling public uses (`NatsTest/Client/Session.lean:53-54`) and by the
+separate declarations `Nats.Msg` (`Nats/Msg.lean:23`), `Nats.Options`
+(`Nats/Subscription.lean:46`), `Nats.Subscription` (`:106`), `Nats.Event`
+(`Nats/Client.lean:51`), `Nats.RequestError` (`Nats/Request.lean:23`) and
+`Nats.Headers.HeaderError` (`Nats/Headers.lean:217`). `Nats.Subscription` and
+`Nats.Connection.Subscription` (`Nats/Connection.lean:87`) are distinct structures, not
+an alias and a copy.
+
+### The inbound payload limit (C40–C41)
+
+| id | declarations | witness |
+| --- | --- | --- |
+| C40 | `Payload.delivered_payload_within_carried_max_payload` (`Nats/Client/Invariants/Payload.lean:442`) | 1 example, `:589`, at exactly the carried limit |
+| C41 | `Payload.oversized_payload_fails_before_effects` (`:539`) | 3 examples, `:606`, `:611`, `:617` |
+
+C40 quantifies over a successful `feedLog`, requires `hlog : log.map Prod.snd =
+deliveriesOf outcome.effects`, and bounds every logged delivery by the limit paired
+with its frame. `feedLog` and the guarded step are in `Nats/Client/Inbound.lean`
+(`:164`, `:61`); the comparison is `ByteArray.size` against
+`connection.policy.maxPayload`. C41 proves the over-limit frame's only effect is
+`closed (some cause)`, that the state is `failed cause`, and that no later frame in the
+same walk sends or delivers.
+
+### Subjects and inboxes (C42–C44)
+
+| id | declarations | witness |
+| --- | --- | --- |
+| C42 | `Subject.publish_subject_has_no_wildcards` (`Nats/Client/Invariants/Subject.lean:114`) and `Subject.valid_subject_tokens_sound` (`:100`) | examples `:146-169` cover `orders.created`, `orders.*.created` and `orders.>` |
+| C43 | `Subject.valid_subject_tokens_sound` (`:100`) for the accepted subscription token grammar; `isToken` (`Nats/Subject.lean:34`) and `isQueueGroup` (`:144`) for one-token names | subject examples `:146-169`; the public checks cover queue groups and inbox ids |
+| C44 | `Subject.inbox_injective_counter` (`:132`) | examples `:173`, `:176` |
+
+C43's theorem covers accepted subscription tokens; the queue-group and inbox-id rule is
+the `isToken` definition enforced by `subscribe` and `request`
+(`Nats/Client/Session.lean:657-686,742-755`), and the public checks assert the refusals.
+The generic `inbox` formatter assumes valid prefix and id tokens; the session validates
+the caller's inbox id and always uses the `INBOX` prefix.
+
+### Bounded queues (C45–C49)
+
+| id | declarations | witness |
+| --- | --- | --- |
+| C45 | `Queue.queue_length_bounded` (`Nats/Client/Invariants/Queue.lean:182`), over valid options and a within-bounds starting queue | bound example `:820`; byte-cap examples `:776`, `:797` |
+| C46 | no separately gated atomic-eviction theorem; `receive` (`Nats/Client/Queue.lean:131-221`) and the public `exactDropPolicies` / `byteCapBoundary` checks | the blocked-arrival case is C47's theorem, `:650` |
+| C47 | `Nats.Client.Queue.queue_accounting_conserved` (`Nats/Client/Queue.lean:421`), `Queue.slow_consumer_event_edge_triggered` (`:573`), `Queue.receive_blocked_arrival_is_counted_drop` (`:650`) | literal blocked arrival `:759`; mixed and finite-full episodes `:1000`, `:1035` |
+| C48 | `Queue.delivered_is_fifo_subsequence` (`:255`) | 1 example, `:810`, a literal `dropOldest` run |
+| C49 | `Queue.closed_state_no_delivery` (`:638`) | 1 example, `:1045`, a literal close with queued messages |
+
+C47's `slow_consumer_event_edge_triggered` is stated over `SlowConsumerEpisode`
+(`:487`): it proves exactly one report across the episode, `finish.slowConsumerArmed =
+options.hasSpace finish`, and the run's subscription equal to `finish`. The
+blocked-arrival theorem states that a later frame behind an occupied `block` slot is
+counted received and dropped, with the queue and pending message unchanged.
+
+### Requests (C50–C56)
+
+| id | declarations | witness |
+| --- | --- | --- |
+| C50 | no theorem: `RequestResult` is definitionally `Except RequestError Msg` (`Nats/Request.lean:34`), with `closed : Option String` (`:23-31`) | public checks assert all five outcome shapes |
+| C51 | `Request.request_settles_at_most_once` (`Nats/Client/Invariants/Request.lean:327`) | example `:459`, distinct handles `7` and `8` |
+| C52 | `Request.late_response_is_discarded` (`:337`) | example `:469` |
+| C53 | `Request.late_timeout_is_noop` (`:344`) | example `:475` |
+| C54 | `Request.status503_settles_noResponders` (`:351`) | example `:480` |
+| C55 | `Request.close_settles_every_pending_request` (`:365`) | examples `:490` (fatal cause), `:501` (clean) |
+| C56 | `Request.settlement_unsubscribes_inbox_once` (`:418`) | example `:512` |
+
+C51 is stated over a tracker whose pending handles are distinct and each below
+`nextHandle`; its conclusion is that a trace's settlement handles are `Nodup`. C56
+equates the ordered unsubscribe list with the settlement list's sids.
+
+### The session (C57–C66)
+
+All declarations are in `Nats/Client/Invariants/Session.lean`.
+
+| id | declaration | witness |
+| --- | --- | --- |
+| C57 | `failure_channel_exclusive` (`:2797`) | example `:4537`: a recoverable complaint reports and closes nowhere |
+| C58 | `transition_failure_complete` (`:3951`) | example `:4502`: a clean close is the trace's one close and leaves nothing queued |
+| C59 | `invalid_command_has_no_effect` (`:2628`) | examples `:4413`, `:4417`, `:4422` |
+| C60 | `connect_refusal_is_typed` (`:2655`) | example `:4427` |
+| C61 | `report_and_drop_preserve_phase` (`:3974`) | example `:4432` |
+| C62 | `request_failure_is_local` (`:2669`) | example `:4444` |
+| C63 | `drain_rejects_new_interest` (`:2685`) | example `:4453` |
+| C64 | `drain_emits_queued_messages_and_closes_once` (`:2530`) | example `:4463` |
+| C65 | `caller_close_is_clean` (`:2569`) | examples `:4476`, `:4489` |
+| C66 | `terminal_no_delivery_or_send_after_close` (`:2726`) | example `:4526` |
+
+C58 is keyed by the close effect, not by a pre-existing terminal phase: a fatal
+`closed (some cause)` requires empty queues, no pending request and each subscription's
+received count equal to its delivered plus dropped counts; a clean `closed none`
+requires empty queues. C59 covers publish, subscribe, queue group, capacity, request
+subject, request inbox id and unsubscribe refusals, each a direct `Except` with no
+outcome. `Accounted` and `QueuesEmpty` are the invariant-layer predicates
+(`:46`, `:49`).
+
+### Caller dequeue (C68–C72)
+
+| id | declaration | witness |
+| --- | --- | --- |
+| C68 | `stepInput_dequeue_delivers_head` (`:4066`) | example theorem `:4565` |
+| C69 | `stepInput_dequeue_preserves_accounting` (`:4104`) | example theorem `:4586` |
+| C70 | `stepInput_dequeue_is_inert_when_unavailable` (`:4114`) | example theorem `:4597` |
+| C71 | `stepInput_dequeue_preserves_frame` (`:4193`) | example theorem `:4634` |
+| C72 | `run_dequeue_then_clean_close_preserves_fifo` (`:4252`) | example theorem `:4655` |
+
+C68 states the effect is exactly `[Effect.deliver sid head]`, the phase stays open and
+the subscription is advanced by `Queue.deliver`. C70 covers a non-open phase, an absent
+sid, a closed subscription and an empty queue. C71 leaves the connection, request
+tracker, `nextSid` and every other sid unchanged, and emits no send or settlement. C72
+composes a dequeue and a clean close: the dequeued head appears once, then the remaining
+suffix in FIFO order.
+
 ## The axiom gate (C20)
 
-`Nats/Connection/Invariants.lean` defines one command and invokes it over four explicit
-lists. The mechanism, in `#assert_core_axioms` (`:40-73`):
+`Nats/Connection/Invariants.lean` defines the command and invokes it over four
+explicit lists; `Nats/Client/Invariants.lean` imports that module and invokes the same
+command over seven more. The mechanism, in `#assert_core_axioms` (`:40-73`):
 
 1. The allowlist is `#[propext, Classical.choice, Quot.sound]` (`:41`); in the source
    each name is a Lean name literal with the double-backtick quoting dropped here.
@@ -86,11 +219,12 @@ lists. The mechanism, in `#assert_core_axioms` (`:40-73`):
 5. One line per theorem is logged as a pass or a failure; any failure raises
    `throwError`, so the module — and therefore `lake build` — fails (`:61-73`).
 
-Because it is an elaborator command, it runs when the module is elaborated, and
-`Nats.lean:14` imports the module, so the default library build cannot skip it. A gate
-that no default target imported would be inert; this one is in the default target. The
-command takes names, not a module, so each audited theorem is listed explicitly in one
-of the four blocks; there is no module-wide sweep.
+Because it is an elaborator command, it runs when a module listing names is elaborated,
+and `Nats.lean:14` and `Nats.lean:20` import the two gate modules, so the default
+library build cannot skip either. A gate that no default target imported would be
+inert; this one is in the default target. The command takes names, not a module, so
+each audited theorem is listed explicitly in one of the blocks; there is no
+module-wide sweep.
 
 The registrations:
 
@@ -100,12 +234,20 @@ The registrations:
 | machine results, C15–C19 | 28 | `:103-131` |
 | replacement results, C26–C30 | 6 | `:135-141` |
 | the refinement result, C34 | 1 | `:145-146` |
+| headers and status, C38–C39 | 2 | `Nats/Client/Invariants.lean:22-24` |
+| the inbound payload limit, C40–C41 | 2 | `:28-30` |
+| subjects and inboxes, C42–C44 | 3 | `:34-37` |
+| bounded queues, C45–C49 | 6 | `:41-47` |
+| requests, C51–C56 | 6 | `:51-57` |
+| the session, C57–C66 | 10 | `:61-71` |
+| caller dequeue, C68–C72 | 5 | `:75-80` |
 
-That is 57 audited theorem names. The gate is the evidence for C20: a theorem resting
-on `sorryAx` or on any other axiom cannot pass, and the report makes each theorem's
-actual set visible rather than leaving a silent pass. What the gate does not do is
-establish a statement's meaning; a clean audit says which axioms the theorem used, not
-that its statement is the property a reader wants.
+That is 91 audited theorem names: 57 in the connection gate and 34 in the client gate.
+The gate is the evidence for C20: a theorem resting on `sorryAx` or on any other axiom
+cannot pass, and the report makes each theorem's actual set visible rather than leaving
+a silent pass. What the gate does not do is establish a statement's meaning; a clean
+audit says which axioms the theorem used, not that its statement is the property a
+reader wants.
 
 C35 and C36 have no declaration and therefore no gate record. The two parser
 evaluations they name — the JWT payload's ordered members and the fixed
@@ -135,8 +277,9 @@ concrete evidence for those two paths is the check suite:
 later `INFO`.
 
 C31's other half is structural: the three separate sample-assertion modules are gone,
-and `NatsTest.lean:9-13` imports the harness and four check modules — INFO, wire,
-auth, connection — so no fifth check module remains to be registered.
+and `NatsTest.lean:9-14` imports the harness and five check groups — INFO, wire, auth,
+connection and client, the last through its six modules in `NatsTest.Client` — so no
+sixth top-level check group remains to be registered.
 
 ## Splitter and refinement (C32–C34)
 

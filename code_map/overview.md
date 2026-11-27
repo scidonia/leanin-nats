@@ -1,23 +1,23 @@
 # Code map
 
-This directory maps the phase-one code: where each layer lives, which declaration
+This directory maps the code in the tree: where each layer lives, which declaration
 carries each invariant, and where the proof boundary sits. It is a reading aid, not a
 specification. `README.md` says what the client does, `docs/architecture.md` fixes the
-layering and the four phases, and the pages here point at the code that implements
-them.
+layering and the phases, and the pages here point at the code that implements them.
 
 Everything described here is pure data and functions. No module in the library names
 `IO`, and no module reads a clock, spawns a thread, opens a socket or touches a file
-(`Nats/Wire.lean:1-22`, `Nats/Auth.lean:1-35`, `Nats/Connection.lean:1-50`). The only
-`IO` in the repository is in the checks under `NatsTest/`.
+(`Nats/Wire.lean:1-22`, `Nats/Auth.lean:1-35`, `Nats/Connection.lean:1-50`,
+`Nats/Headers.lean:1-30`, `Nats/Client/Session.lean:1-80`). The only `IO` in the
+repository is in the checks under `NatsTest/`.
 
 ## Pages
 
 | page | what it answers |
 | --- | --- |
 | [Module map](modules.md) | What each module holds, its public surface, and what it deliberately does not do. |
-| [Proof map](proofs.md) | Which declaration carries each invariant C11–C36, where its witness is, and how the axiom gate works. |
-| [Boundaries](boundaries.md) | What is proven, what is checked, what is deferred, and what is not in phase 1 at all. |
+| [Proof map](proofs.md) | Which declaration carries each invariant C11–C72, where its witness is, and how the axiom gate works. |
+| [Boundaries](boundaries.md) | What is proven, what is checked, what is deferred, and what is absent from the tree. |
 
 ## The layers
 
@@ -27,24 +27,40 @@ Everything described here is pure data and functions. No module in the library n
 | [Nats/Info.lean](../Nats/Info.lean) | the `INFO` options object | `Nats.Info.parse` (`Nats/Info.lean:407`) |
 | [Nats/Auth.lean](../Nats/Auth.lean) | credentials and `CONNECT` auth fields | `Nats.Auth.parseCreds` (`Nats/Auth.lean:334`), `Nats.Auth.jwtAuth` (`Nats/Auth.lean:444`) |
 | [Nats/Connection.lean](../Nats/Connection.lean) | the protocol machine | `Nats.Connection.start` (`:301`), `connect` (`:639`), `feed` (`:517`), `publish` (`:556`) |
+| [Nats/Headers.lean](../Nats/Headers.lean) | the `HMSG` header block | `Nats.Headers.parseHeaders` (`:359`), `isNoResponders` (`:246`) |
+| [Nats/Msg.lean](../Nats/Msg.lean) | a delivered message | `Nats.Msg` (`:23`) |
+| [Nats/Subject.lean](../Nats/Subject.lean) | subjects, queue groups and inboxes | `isPublishSubject` (`:121`), `isSubscribeSubject` (`:140`), `inbox` (`:152`) |
+| [Nats/Subscription.lean](../Nats/Subscription.lean) | bounded queue state and options | `Nats.Options` (`:46`), `Nats.Subscription` (`:106`) |
+| [Nats/Request.lean](../Nats/Request.lean) | a request's outcome | `RequestError` (`:23`), `RequestResult` (`:34`) |
+| [Nats/Client/Inbound.lean](../Nats/Client/Inbound.lean) | the inbound payload limit | `feed` (`:178`) |
+| [Nats/Client/Queue.lean](../Nats/Client/Queue.lean) | queue transitions and accounting | `receive` (`:131`), `deliver` (`:223`), `run` (`:325`) |
+| [Nats/Client/Request.lean](../Nats/Client/Request.lean) | the request tracker | `request` (`:136`), `respond` (`:165`), `timeout` (`:179`) |
+| [Nats/Client/Session.lean](../Nats/Client/Session.lean) | the pure client session | `connect` (`:529`), `feed` (`:624`), `publish` (`:636`), `request` (`:742`), `close` (`:1086`), `stepInput` (`:1147`) |
+| [Nats/Client.lean](../Nats/Client.lean) | the model's public names | `Nats.Event` (`:51`) |
+| [Nats/Client/Invariants.lean](../Nats/Client/Invariants.lean) | the client gate blocks | `#assert_core_axioms` (`:22-80`) |
 | [Nats/Connection/Invariants/Wire.lean](../Nats/Connection/Invariants/Wire.lean) | theorems about the codec | `decode_success_strictly_consumes` (`:324`), the frame theorems (`:786-1054`) |
 | [Nats/Connection/Invariants/Machine.lean](../Nats/Connection/Invariants/Machine.lean) | theorems about the machine | `Step` (`:61`), the C15–C19 results (`:318-2040`) |
-| [Nats/Connection/Invariants.lean](../Nats/Connection/Invariants.lean) | the axiom gate | `#assert_core_axioms` (`:40`), its four registrations (`:77-146`) |
-| [NatsTest/](../NatsTest/Harness.lean) | the checks | `NatsTest.check` (`NatsTest/Harness.lean:18`), one `run` per module, `main` (`NatsTest/Main.lean:14`) |
+| [Nats/Connection/Invariants.lean](../Nats/Connection/Invariants.lean) | the axiom gate command and connection registrations | `#assert_core_axioms` (`:40`), its four registrations (`:77-146`) |
+| [Nats/Client/Invariants/](../Nats/Client/Invariants/Headers.lean) | theorems about the client model | the gated client-model results |
+| [NatsTest/](../NatsTest/Harness.lean) | the checks | `NatsTest.check` (`NatsTest/Harness.lean:18`), one `run` per module, `main` (`NatsTest/Main.lean:15`) |
 
-The import edges are one-directional except one: `Nats.Info` imports `Nats.Wire`,
-`Nats.Auth` imports `Nats.Info`, `Nats.Connection` imports `Nats.Auth`, the machine
-invariants import `Nats.Connection`, and `Nats.lean` imports all five
-(`Nats/Info.lean:23`, `Nats/Auth.lean:36`, `Nats/Connection.lean:48-49`,
-`Nats/Connection/Invariants/Machine.lean:28`, `Nats.lean:10-14`).
+The import graph runs one way from bytes to the session. `Nats.Info` imports
+`Nats.Wire`, `Nats.Auth` imports `Nats.Info`, `Nats.Connection` imports
+`Nats.Auth`; `Nats.Headers` imports `Nats.Wire`, `Nats.Msg` imports
+`Nats.Headers`, `Nats.Subscription` imports `Nats.Msg`; and the client modules
+stack in order through `Nats/Client/Session.lean:74-79`, with `Nats/Client` as
+the facade. `Nats.lean:10-20` imports them all together with both invariant
+roots.
 
-The exception is `Nats/Connection.lean:49`, which imports the wire invariants. The
-frame splitter's termination proof cites `decode_success_strictly_consumes`, so the
-concrete module depends on the bundle instead of the other way round. That edge is
-deliberate: apart from the library root's import, it is the only dependency from a
-library module into a proof bundle, and it is what lets a production definition's
-termination be discharged by a proved bound rather than an assumption. `Nats.lean:14`
-also imports a bundle, as the library root that runs the gate.
+Three library modules reach into a proof bundle. `Nats/Connection.lean:49`
+imports the wire invariants so the frame splitter's termination is discharged
+by `decode_success_strictly_consumes`; `Nats/Client/Inbound.lean:28` imports the
+same theorem for its own frame walk; and `Nats/Client/Session.lean:79` imports
+the machine bundle for the phase facts its accounting lemmas use. That is what
+lets a production definition's termination be discharged by a proved bound
+rather than an assumption. The library root's imports of `Nats.lean:14` and
+`Nats.lean:20` are the other direction: the gate runs because the root imports
+both gate modules.
 
 ## One exchange
 
@@ -71,13 +87,31 @@ also imports a bundle, as the library root that runs the gate.
    chosen `Nats.Connection.Credential` becomes `CONNECT` auth fields through
    `Nats.Auth`'s four constructors (`Nats/Auth.lean:334-351,353-364`,
    `Nats/Connection.lean:147-165,248-262`).
+7. **The session's read.** `Nats.Client.Session.feed` splits the bytes with
+   `Nats.Client.Inbound.takeFrames` and applies each frame through `stepFrame`
+   (`Nats/Client/Session.lean:547-628`). An `HMSG`'s header segment is parsed by
+   `Nats.Headers.parseHeaders` into a `HeaderBlock` before delivery; a
+   malformed block, an over-limit payload or a fatal frame ends the session with
+   one `closed` effect and nothing after it.
+8. **Two delivery routes.** `deliverTo` settles a pending request whose exact
+   inbox the delivery names through `Nats.Client.Request.respond`; every other
+   delivery is received into the subscription queue its sid names, through
+   `Nats.Client.Queue.receive` (`Nats/Client/Session.lean:343-353,470-495`).
+9. **The caller's inputs.** Commands return `Except CommandError Outcome`;
+   `dequeue` is an `Input` applied by `stepInput`; `onTimeout` and
+   `onDrainDeadline` are the caller's deadlines (`Nats/Client/Session.lean:1100-1189`).
+   The outcome's `Effect` list is `send`, `deliver`, `event`, `settle` or
+   `closed`, in order (`Nats/Client/Session.lean:120-131`).
 
 ## Invariant identifiers
 
-The identifiers `C11`–`C36` are the ones `README.md` and `docs/architecture.md` use, and
-the ones the theorem bundles group themselves by. `C11`–`C34` are the proved and gated
-results; within them, `C26` and `C30` carry proved theorems whose concrete witnesses are
-deferred. `C35` and `C36` are open support criteria with no declaration. The
+The identifiers `C11`–`C72` are the ones `README.md` and `docs/architecture.md` use, and
+the ones the theorem bundles group themselves by. `C11`–`C34` are the protocol and
+machine results; `C37`–`C72` are the pure client model's, except `C37` (the pure
+boundary), `C46`'s one-head `dropOldest` condition and `C67` (the public name surface),
+which are behavioural or structural and have no single theorem. Within the proved
+range, `C26` and `C30` carry theorems whose concrete witnesses are deferred; `C35` and
+`C36` are open support criteria with no declaration. The
 [proof map](proofs.md) resolves each identifier to declarations. `C1`–`C9` are
 behavioural requirements (`C8` structural): their evidence is the modules and the
 checks described in the [module map](modules.md). `C10` is this directory.
@@ -92,10 +126,12 @@ nix develop -c .lake/build/bin/nats-test
 ```
 
 `lake build` is enough to run the axiom gate: `Nats.lean:14` imports
-`Nats.Connection.Invariants`, and the gate is an elaborator command in that module, so
-it runs whenever the module is elaborated (`Nats/Connection/Invariants.lean:19-25`).
-`NatsTest` and `nats-test` are default targets (`lakefile.toml:5`), so a broken check
-fails the build rather than waiting for someone to run the suite.
+`Nats.Connection.Invariants` and `Nats.lean:20` imports `Nats.Client.Invariants`,
+and the gate is an elaborator command that runs whenever a module listing its
+names is elaborated (`Nats/Connection/Invariants.lean:19-25`,
+`Nats/Client/Invariants.lean:1-18`). `NatsTest` and `nats-test` are default
+targets (`lakefile.toml:5`), so a broken check fails the build rather than
+waiting for someone to run the suite.
 
 ## Conventions
 
