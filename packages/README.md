@@ -10,12 +10,13 @@ lives under `packages/` as its own Lake package:
 
 | directory | what it is | depends on |
 |---|---|---|
-| `auth/` (planned) | the user/pass and token credentials; no crypto | the core |
+| `auth/` | the user/pass and token credentials; no crypto | the core |
 | `auth-nkey/` (planned) | a `Signer` for nkey/JWT via a chosen crypto library | the core, the crypto library |
 | `transport-tcp/` (planned) | the socket reader/writer and the feed loop | the core, its runtime |
 | `transport-ws/` (planned) | the WebSocket framing over an HTTP library | the TCP package, the HTTP/WebSocket library |
 
-None of these exists yet; a package is added when its work starts, not before.
+`auth/` exists; the other three do not yet.  A package is added when its
+work starts, not before.
 
 ## The interfaces a package plugs into
 

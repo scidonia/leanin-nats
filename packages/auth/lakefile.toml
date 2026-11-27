@@ -1,0 +1,24 @@
+name = "nats-auth"
+version = "0.1.0"
+license = "Apache-2.0"
+defaultTargets = ["NatsAuth", "NatsAuthTest", "nats-auth-test"]
+
+# The core is the repository root.  This package chooses two credential styles
+# and no other dependency: a token and a user/password authenticate with a value
+# the caller already holds, so nothing here reaches for a crypto library.
+[[require]]
+name = "nats"
+path = "../.."
+
+# The checks are part of the default targets, so `lake build` fails when one of
+# them does.  The live checks need a broker and therefore run from
+# `scripts/test.sh`, which starts one; `lake build` builds their executable.
+[[lean_lib]]
+name = "NatsAuth"
+
+[[lean_lib]]
+name = "NatsAuthTest"
+
+[[lean_exe]]
+name = "nats-auth-test"
+root = "NatsAuthTest.Main"
