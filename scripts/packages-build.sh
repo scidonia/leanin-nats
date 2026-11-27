@@ -13,7 +13,7 @@ lake build
 .lake/build/bin/nats-test
 
 shopt -s nullglob
-for dir in packages/*/; do
+for dir in packages/*/ examples/*/; do
   [ -f "$dir/lakefile.toml" ] || continue
   echo "== building $dir"
   (cd "$dir" && lake build)

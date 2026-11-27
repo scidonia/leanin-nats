@@ -19,6 +19,10 @@ lives under `packages/` as its own Lake package:
 `auth/` and `transport-tcp/` exist; the other two do not yet. A package is
 added when its work starts, not before.
 
+Runnable examples live in `examples/`, outside the packages: they use the
+packages from outside, the way a caller does, and each is a worked use of a
+published interface. `examples/echo/` is the echo service and client.
+
 ## The interfaces a package plugs into
 
 The core establishes that these exist and never depends on an implementation:

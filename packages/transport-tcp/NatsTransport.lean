@@ -10,3 +10,4 @@
 -/
 import NatsTransport.Channel
 import NatsTransport.Client
+import NatsTransport.Service

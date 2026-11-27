@@ -1,0 +1,23 @@
+name = "examples-echo"
+version = "0.1.0"
+license = "Apache-2.0"
+licenseFiles = ["../../LICENSE"]
+defaultTargets = ["echo-server", "echo-client"]
+
+# The examples use the packages from outside: the core for the service model,
+# the TCP transport for the socket.  They import only published modules.
+[[require]]
+name = "nats"
+path = "../.."
+
+[[require]]
+name = "transport-tcp"
+path = "../../packages/transport-tcp"
+
+[[lean_exe]]
+name = "echo-server"
+root = "EchoServer"
+
+[[lean_exe]]
+name = "echo-client"
+root = "EchoClient"

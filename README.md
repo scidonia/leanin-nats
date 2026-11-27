@@ -131,6 +131,7 @@ someone to run the suite by hand.
 | `NatsTest/` | the checks and their harness; `NatsTest/Main.lean` is the executable's entry point |
 | `code_map/` | the module, proof and boundary maps for the code in the tree |
 | `docs/architecture.md` | the layering: pure protocol core, protocol machine, pure client model, one package per dependency boundary |
+| `examples/echo/` | a runnable echo service and client: a complete service — its contract, handler and proof — served over the TCP transport |
 
 ## Protocol coverage
 

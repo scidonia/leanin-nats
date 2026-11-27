@@ -11,6 +11,7 @@ here, and this package changes no core module.
 |---|---|
 | `NatsTransport/Channel.lean` | the socket: resolve, connect, read, write, flush, close |
 | `NatsTransport/Client.lean` | the read loop, the handshake, the effect executor, and the caller's commands |
+| `NatsTransport/Service.lean` | the service runtime: the core's responder model driven over this client |
 | `NatsTransportTest/` | the checks, run against a real `nats-server` |
 
 ## The runtime
@@ -107,10 +108,38 @@ The public surface, all in `Nats.Transport.TCP`:
   as its timeout input)
 - `Client.flush` (waits for the `PONG`), `Client.drain`, `Client.close`
 - `Subscription.next`, `Client.nextEvent`, `Client.waitClosed`
+- `Nats.Transport.TCP.Service.start : Client → Service → List String →
+  IO (Except ClientError Responder)` — serve the core's service model on the
+  client's exact subject keys
 - `ClientError` — `handshake`, `command`, `connect`, or `transport`, kept apart
   because the repairs differ
 - `Channel` — the socket itself, for a caller that wants the bytes without the
   session
+
+## The service runtime
+
+`NatsTransport/Service.lean` runs the core's verified service model over this
+client. `Nats.Transport.TCP.Service.start client service subjects` subscribes to
+each exact subject key once (a repeated entry would answer every request
+twice), flushes so the broker has processed the interest before it returns, and answers every inbound request with the model's own response: the
+message becomes a `Nats.Service.Request` (the id is a local counter — NATS
+request/reply carries none), `Nats.Service.Session.step` accepts it, a
+completion emits the handler's response, and the model's `publish` effects go to
+the socket in that order under one lock. A request the model refuses — no reply
+subject, a rejected payload, an unknown subject — produces no response, which is
+the protocol's own answer: the caller's request settles as its timeout. A
+response the transport refuses — a payload over the server's limit, an invalid
+reply subject — is reported on `Responder.nextFault` and serving continues, so
+the caller times out and the fault names why. The runtime's own ids are
+monotone, so its state resets to the initial one whenever nothing is pending,
+keeping the model's accepted-id bookkeeping bounded to the pending window. The
+runtime drives the model's accept and complete transitions; drain and close are the caller's
+transport-level lifecycle (`Client.drain`/`Client.close`). The caller stops a
+responder by closing the client.
+
+`examples/echo/` is a runnable server and client on this path, with its own
+contract, handler and routing; the `service` check in the suite drives the
+runtime through the broker with a service of its own.
 
 ## Evidence
 
@@ -126,7 +155,7 @@ nix develop -c lake build
 nix develop -c .lake/build/bin/nats-transport-tcp-test
 ```
 
-The seven checks are:
+The eleven checks are:
 
 | check | property |
 |---|---|
@@ -137,6 +166,10 @@ The seven checks are:
 | close | messages handed over before the close survive it, and later commands are refused |
 | drain | the client ends cleanly once the drain flush is acknowledged |
 | unsubscribe | a withdrawn subscription receives nothing more |
+| service | the echo model answers immediately with exactly the request's bytes, refuses what the model refuses (a reply-less publication, a rejected payload), and reports a response the transport refused while the caller times out |
+| service duplicates | a repeated subject key creates one responder: one request is answered once on the wire |
+| service rollback | a setup that fails on a later subscription withdraws the one it made: the fake broker records the `SUB`, and the matching `UNSUB` after it |
+| service flush rollback | a setup whose flush is never acknowledged fails, and the fake broker records the `SUB` and the matching `UNSUB` after it |
 
 `nix flake check` builds the checks' executable in its sandbox (so a change that
 breaks it fails the check) and runs the core's own suite; it does not run the

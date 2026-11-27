@@ -8,9 +8,12 @@
 -/
 import NatsTransportTest.Broker
 import NatsTransportTest.Checks
+import NatsTransport.Service
 
 namespace Nats.Transport.TCP.Test
 
+open Std
+open Std.Async
 open Nats.Transport.TCP
 
 /-- The greeting and its `CONNECT` complete, and the connection is usable: the
@@ -254,6 +257,251 @@ def checkUnsubscribe (checks : Checks) (port : UInt16) : IO Unit :=
       | some msg => pure (.error s!"the withdrawn subscription received {repr (payloadText msg)}")
       | none => pure (.ok ())
 
+/-- The service runtime answers a request through the broker with the model's
+own response, refuses what the model refuses, and reports a response the
+transport refused.
+
+The service has three subjects: `echo` answers with exactly the request's
+bytes, `rejects` carries a contract that accepts nothing, and `huge` answers
+with a payload over the server's limit so the transport refuses the response.
+The first `echo` request follows `start` immediately, which exercises the
+readiness flush.  A publication without a reply and a request on `rejects` are
+the model's own refusals, and both settle the caller as its timeout; the huge
+request also times out, and the responder reports that refused publish on its
+fault channel; the same responder answers `echo` again afterwards. -/
+def checkService (checks : Checks) (port : UInt16) : IO Unit :=
+  checks.check "service: the echo model answers immediately, refuses what the model refuses, and reports a refused response" do
+    let echoSubject := "transport.checks.echo"
+    let rejectSubject := "transport.checks.reject"
+    let hugeSubject := "transport.checks.huge"
+    let echoHandler : Nats.Service.Handler := { Nats.Service.echoHandler with subject := echoSubject }
+    let rejectHandler : Nats.Service.Handler :=
+      { subject := rejectSubject
+        contract := { accepts := fun _ => false, relates := fun _ _ => False }
+        respond := fun payload => payload
+        fulfills := fun _ accepted => by simp at accepted }
+    let hugeHandler : Nats.Service.Handler :=
+      { subject := hugeSubject
+        contract := { accepts := fun _ => true, relates := fun _ _ => True }
+        respond := fun _ => ByteArray.mk (Array.replicate 1048577 0)
+        fulfills := fun _ _ => trivial }
+    let service : Nats.Service.Service :=
+      { handlerFor := fun key =>
+          if key = echoSubject then some echoHandler
+          else if key = rejectSubject then some rejectHandler
+          else if key = hugeSubject then some hugeHandler
+          else none
+        handlerFor_is_keyed := by
+          intro key handler h
+          by_cases he : key = echoSubject
+          · simp [he] at h
+            cases h
+            rw [he]
+          · by_cases hr : key = rejectSubject
+            · simp [he, hr] at h
+              cases h
+              rw [hr]
+            · by_cases hg : key = hugeSubject
+              · simp [he, hr, hg] at h
+                cases h
+                rw [hg]
+              · simp [he, hr, hg] at h }
+    -- The requester connects before `start`, so its handshake cannot hide a
+    -- subscription the broker has not processed yet: the first traffic after
+    -- `start` returns is the request below.
+    let client ← startClient checks port
+    let responder ← startClient checks port
+    match ← Nats.Transport.TCP.Service.start responder service
+        [echoSubject, rejectSubject, hugeSubject] with
+    | .error error => pure (.error s!"the responder could not serve: {error}")
+    | .ok serving => do
+      let request := "hello, service".toUTF8
+      -- The first request follows start immediately: the readiness flush must have
+      -- put the subscriptions in effect, and the answer must be the request's bytes.
+      match ← client.request echoSubject request 5000 with
+      | .ok (.ok answer) =>
+        if answer.payload.toByteArray = request then
+          pure ()
+        else
+          return .error s!"the echoed payload: expected {request.size} bytes, got {answer.payload.size}"
+      | other => return .error s!"the first request was not answered: {describeRequest other}"
+      -- A publication without a reply is the model's `noReply` refusal: no response.
+      match ← client.publish echoSubject "no answer requested".toUTF8 with
+      | .ok () => pure ()
+      | .error error => return .error s!"the plain publication failed: {error}"
+      match ← client.flush 2000 with
+      | .ok () => pure ()
+      | .error error => return .error s!"the flush after the plain publication failed: {error}"
+      -- A payload the contract rejects is the model's `rejected` refusal: the caller times out.
+      match ← client.request rejectSubject "nope".toUTF8 1000 with
+      | .ok (.error .timeout) => pure ()
+      | other =>
+        return .error s!"the rejected request should have settled as its timeout: {describeRequest other}"
+      -- A response over the server's limit is refused by the transport: the caller
+      -- times out and the responder reports the refusal.
+      match ← client.request hugeSubject "x".toUTF8 1000 with
+      | .ok (.error .timeout) => pure ()
+      | other =>
+        return .error s!"the refused response should have settled the request as its timeout: {describeRequest other}"
+      match ← serving.nextFault with
+      | some fault =>
+        if (fault.splitOn "accepts at most").length > 1 then
+          pure ()
+        else
+          return .error s!"the fault does not name the payload-limit refusal: {fault}"
+      | none => return .error "the responder ended without reporting the refused response"
+      -- The service still answers, again with exactly the request's bytes.
+      match ← client.request echoSubject request 5000 with
+      | .ok (.ok answer) =>
+        if answer.payload.toByteArray = request then
+          pure (.ok ())
+        else
+          pure (.error s!"the echoed payload after the refusals: expected {request.size} bytes, got {answer.payload.size}")
+      | other => pure (.error s!"the request after the refusals was not answered: {describeRequest other}")
+
+/-- The check's echo service at one subject. -/
+def echoServiceAt (subject : String) : Nats.Service.Service :=
+  { handlerFor := fun key =>
+      if key = subject then some { Nats.Service.echoHandler with subject } else none
+    handlerFor_is_keyed := by
+      intro key handler h
+      by_cases hs : key = subject
+      · simp [hs] at h
+        cases h
+        rw [hs]
+      · simp [hs] at h }
+
+/-- A repeated subject key must create one responder, not two.
+
+The observer subscribes to the inbox wildcard, so it sees every answer that
+crosses the wire; a duplicate subscription would have the broker deliver the
+request to both and the runtime publish two answers, which the observer counts.
+The single answered request is checked for its exact bytes as well. -/
+def checkServiceDuplicates (checks : Checks) (port : UInt16) : IO Unit :=
+  checks.check "service: a repeated subject key creates one responder, so one request is answered once" do
+    let subject := "transport.checks.duplicate"
+    let responder ← startClient checks port
+    match ← Nats.Transport.TCP.Service.start responder (echoServiceAt subject) [subject, subject] with
+    | .error error => pure (.error s!"the responder could not serve: {error}")
+    | .ok _serving => do
+      let observer ← startClient checks port
+      match ← observer.subscribe s!"{Nats.defaultInboxPrefix}.>" with
+      | .error error => pure (.error s!"the observer could not subscribe: {error}")
+      | .ok inboxes => do
+        match ← observer.flush 2000 with
+        | .ok () => pure ()
+        | .error error => return .error s!"the observer's flush failed: {error}"
+        let caller ← startClient checks port
+        let request := "once".toUTF8
+        match ← caller.request subject request 5000 with
+        | .ok (.ok answer) =>
+          if answer.payload.toByteArray = request then
+            pure ()
+          else
+            return .error s!"the answered payload: expected {request.size} bytes, got {answer.payload.size}"
+        | other => return .error s!"the request was not answered: {describeRequest other}"
+        sleepMillis 200
+        let mut answers := 0
+        let mut next ← nextWithin inboxes 300
+        while next.isSome do
+          answers := answers + 1
+          next ← nextWithin inboxes 300
+        if answers == 1 then
+          pure (.ok ())
+        else
+          pure (.error s!"the request was answered {answers} times on the wire; a repeated key must not create a second responder")
+
+/-- Read and record the fake broker's client bytes until the client closes. -/
+partial def fakeReadLoop (client : Std.Async.TCP.Socket.Client) (received : IO.Ref String) :
+    Async Unit := do
+  match ← client.recv? 65536 with
+  | some bytes =>
+    received.modify (· ++ (String.fromUTF8? bytes).getD "")
+    fakeReadLoop client received
+  | none => pure ()
+
+/-- A broker that greets and records the client's bytes but never answers a
+`PING`, so a flush that depends on it cannot be acknowledged.
+
+The greeting is a complete `INFO` with the default payload limit; the fake then
+reads and keeps what the client wrote, and lets the socket close when the client
+does. -/
+def fakeBroker : IO (UInt16 × IO.Ref String) := do
+  let server ← Std.Async.TCP.Socket.Server.mk
+  let addr : Std.Net.SocketAddress :=
+    .v4 { addr := (Std.Net.IPv4Addr.ofString "127.0.0.1").get!, port := 0 }
+  server.bind addr
+  server.listen 8
+  let bound ← server.getSockName
+  let port : UInt16 :=
+    match bound with
+    | .v4 address => address.port
+    | .v6 address => address.port
+  let received ← IO.mkRef ""
+  let _ ← IO.asTask do
+    Async.block do
+      let client ← server.accept
+      client.send "INFO {\"max_payload\":1048576}\r\n".toUTF8
+      fakeReadLoop client received
+  return (port, received)
+
+/-- Whether the recorded commands show the `SUB` for a subject followed by an
+`UNSUB` of that same subscription, in that order.
+
+Commands are CRLF-separated lines, matched whole: `SUB <subject> <sid>` and
+`UNSUB <sid>`, so an `UNSUB` never counts as a `SUB`. The order matters: an
+`UNSUB` before the `SUB` withdraws nothing. -/
+def withdrew (commands : String) (subject : String) : Bool :=
+  let lines := commands.splitOn "\r\n"
+  match lines.zipIdx.findSome? (fun (line, index) =>
+      match line.splitOn " " with
+      | ["SUB", actual, sid] => if actual = subject then some (sid, index) else none
+      | _ => none) with
+  | none => false
+  | some (subSid, subIndex) =>
+    lines.zipIdx.any (fun (line, index) =>
+      match line.splitOn " " with
+      | ["UNSUB", sid] => sid == subSid && index > subIndex
+      | _ => false)
+
+/-- A setup that fails on a later subscription withdraws the subscription it made:
+the fake broker records the `SUB` for the valid subject and an `UNSUB` naming the
+same subscription id. -/
+def checkServiceRollback (checks : Checks) : IO Unit :=
+  checks.check "service: a setup that fails on a later subscription withdraws it, by subscription id" do
+    let (port, received) ← fakeBroker
+    let responder ← startClient checks port
+    let subject := "transport.checks.rollback"
+    match ← Nats.Transport.TCP.Service.start responder (echoServiceAt subject) [subject, "bad..subject"] with
+    | .error _ =>
+      sleepMillis 300
+      let text ← received.get
+      let _ ← responder.close
+      if withdrew text subject then
+        pure (.ok ())
+      else
+        pure (.error s!"the failed setup should have subscribed {subject} and then withdrawn that subscription; recorded: {text}")
+    | .ok _ => pure (.error "a setup with an invalid subject should have failed")
+
+/-- A setup whose flush is never acknowledged fails, and the subscription it
+made is withdrawn by id: the fake broker records the `SUB` and the matching
+`UNSUB`. -/
+def checkServiceFlushRollback (checks : Checks) : IO Unit :=
+  checks.check "service: a withheld flush acknowledgement withdraws the subscriptions and fails the setup" do
+    let (port, received) ← fakeBroker
+    let responder ← startClient checks port
+    let subject := "transport.checks.flush"
+    match ← Nats.Transport.TCP.Service.start responder (echoServiceAt subject) [subject] with
+    | .error _ =>
+      sleepMillis 300
+      let text ← received.get
+      let _ ← responder.close
+      if withdrew text subject then
+        pure (.ok ())
+      else
+        pure (.error s!"the failed setup should have subscribed {subject} and then withdrawn that subscription; recorded: {text}")
+    | .ok _ => pure (.error "a withheld flush acknowledgement should have failed the setup")
+
 /-- Run every check against one broker. -/
 def runChecks (checks : Checks) (port : UInt16) : IO Unit := do
   checkHandshake checks port
@@ -263,5 +511,9 @@ def runChecks (checks : Checks) (port : UInt16) : IO Unit := do
   checkClose checks port
   checkDrain checks port
   checkUnsubscribe checks port
+  checkService checks port
+  checkServiceDuplicates checks port
+  checkServiceRollback checks
+  checkServiceFlushRollback checks
 
 end Nats.Transport.TCP.Test

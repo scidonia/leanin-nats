@@ -3,3 +3,4 @@
 /result
 /result-*
 /packages/*/.lake
+/examples/*/.lake
