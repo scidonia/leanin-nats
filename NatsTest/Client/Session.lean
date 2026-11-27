@@ -570,6 +570,85 @@ def sessionBlockedFramesAreDroppedAndReported : IO Result :=
             | none => false))
       ("the frames after the blocked one were not dropped and reported once; observed " ++ observed)
 
+/-- Whether `view` is a range of `owner` at `start` and `stop`. -/
+private def isRangeOf (owner : Bytes) (view : View) (start stop : Nat) : Bool :=
+  view.byteArray == owner && view.start == start && view.stop == stop
+
+/-- A message that reached the subscription queue or settled a request keeps the
+frame bytes the decoder copied: its fields and a parsed header block's status and
+fields are ranges of that frame, and the incomplete suffix stays in the receive
+buffer. -/
+def queuedAndSettledMessagesKeepTheirFrames : IO Result :=
+  let name :=
+    "queued and settled messages keep their frame bytes and the parsed header's ranges"
+  let firstFrame : Bytes := "MSG orders.created s1 5\r\nhello\r\n".toUTF8
+  let secondFrame : Bytes :=
+    "HMSG orders.created s1 33 38\r\nNATS/1.0 200 OK\r\nX-Trace: abc\r\n\r\nAAAAA\r\n".toUTF8
+  let thirdFrame : Bytes := "MSG INBOX.req.0 1 2\r\nok\r\n".toUTF8
+  let read := firstFrame ++ secondFrame ++ thirdFrame
+    ++ "MSG orders.created s1 4\r\nab".toUTF8
+  match subscribe live "orders.created" none {} with
+  | .error _ => check name false "the subscription was refused"
+  | .ok (_, subscribedOutcome) =>
+    match request subscribedOutcome.state "req" "orders.created" "work".toUTF8 with
+    | .error _ => check name false "the request was refused"
+    | .ok (_, requestedOutcome) =>
+      match feed requestedOutcome.state read with
+      | .error _ => check name false "the read was refused"
+      | .ok outcome =>
+        match decodeSlice (viewOfBytes read) with
+        | .ok (some (.msg wire1, rest1)) =>
+          match decodeSlice rest1.1 with
+          | .ok (some (.hmsg wire2, rest2)) =>
+            match decodeSlice rest2.1 with
+            | .ok (some (.msg wire3, _)) =>
+              match queuedOf outcome.state "s1", settlementsOf outcome.effects with
+              | some [queued1, queued2], [settlement] =>
+                let noFirstHeaders : Bool :=
+                  match queued1.headers with
+                  | none => true
+                  | some _ => false
+                let headerRanges : Bool :=
+                  match queued2.headers with
+                  | some block =>
+                    (match block.status with
+                     | some status => isRangeOf secondFrame status.description 43 45
+                     | none => false)
+                      && (match block.fields with
+                          | [(key, value)] =>
+                            isRangeOf secondFrame key 47 54
+                              && isRangeOf secondFrame value 56 59
+                          | _ => false)
+                  | none => false
+                let settledFrame : Bool :=
+                  match settlement.result with
+                  | .ok msg =>
+                    isRangeOf thirdFrame msg.subject 4 15
+                      && isRangeOf thirdFrame msg.payload 21 23
+                      && msg.subject.byteArray == wire3.subject.byteArray
+                      && msg.payload.byteArray == wire3.payload.byteArray
+                  | .error _ => false
+                let buffer := outcome.state.connection.buffer
+                check name
+                  (noFirstHeaders
+                    && isRangeOf firstFrame queued1.subject 4 18
+                    && isRangeOf firstFrame queued1.payload 25 30
+                    && queued1.subject.byteArray == wire1.subject.byteArray
+                    && queued1.payload.byteArray == wire1.payload.byteArray
+                    && isRangeOf secondFrame queued2.subject 5 19
+                    && isRangeOf secondFrame queued2.payload 63 68
+                    && queued2.subject.byteArray == wire2.subject.byteArray
+                    && queued2.payload.byteArray == wire2.payload.byteArray
+                    && headerRanges
+                    && settledFrame
+                    && buffer.view.byteArray == read
+                    && buffer.view.size == 27)
+                  "a queued or settled message's backing is not its own frame"
+              | _, _ => check name false "expected two queued messages and one settlement"
+            | _ => check name false "the third frame did not decode as a MSG"
+          | _ => check name false "the second frame did not decode as an HMSG"
+        | _ => check name false "the first frame did not decode as a MSG"
+
 /-- Every check in this module. -/
 def run : IO (List Result) :=
   [ invalidCommandsHaveNoEffects
@@ -587,6 +666,7 @@ def run : IO (List Result) :=
   , sessionDequeueIsInertWhenUnavailable
   , sessionDequeuePreservesDropRequestAndClose
   , sessionBlockedFramesAreDroppedAndReported
+  , queuedAndSettledMessagesKeepTheirFrames
   ].mapM id
 
 end NatsTest.Client.Session

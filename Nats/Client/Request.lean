@@ -115,9 +115,9 @@ def State.findByInbox (state : State) (inbox : String) : Option Pending :=
 /-- The pending instance an answer whose subject is a view settles, when there
 is one.
 
-An answer's subject is a view into the receive buffer, so it is compared by its
-bytes against each pending inbox's text; the inbox is the text the tracker
-built at request time, and the answer must carry exactly those bytes. -/
+An answer's subject is a view of the answer's own frame bytes, so it is compared
+by its bytes against each pending inbox's text; the inbox is the text the
+tracker built at request time, and the answer must carry exactly those bytes. -/
 def State.findByInboxView (state : State) (inbox : View) : Option Pending :=
   state.pending.find? (fun pending => viewEqString inbox pending.inbox)
 

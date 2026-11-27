@@ -30,9 +30,10 @@ namespace Wire
 abbrev Bytes := ByteArray
 
 /-- A byte view: a start and stop into a `Bytes` that is never copied.  The
-decoder hands message fields out as views, so a frame's subject, subscription
-id, reply subject, header block and payload are ranges of the buffer the
-transport read rather than copies of it. -/
+decoder hands message fields out as views.  A completed `MSG` or `HMSG` first
+copies its whole frame once and hands every field out as a range of that copy,
+so the message owns its bytes; an incomplete frame's fields are not produced at
+all, and the undecoded remainder is a range of the bytes the transport read. -/
 abbrev View := ByteSlice
 
 /-! ## Rendering bytes -/
@@ -519,6 +520,22 @@ def takeBodyView (s : View) (n : Nat) :
       simp only [Nat.min_self, Nat.min_eq_left hb]
       omega⟩))
 
+/-- A completed frame's bytes, copied once out of the read it was decoded from.
+
+`frameSize` is the whole frame: the header line, its `\r\n`, the declared body
+and the body's `\r\n`.  The copy is the array every field view of the message
+covers, so the message keeps its own bytes and the transport can release the
+read buffer once the frames before the remainder are delivered. -/
+def ownFrame (s : View) (frameSize : Nat) : Bytes :=
+  (viewRange s 0 frameSize).toByteArray
+
+/-- A field view of `read`, moved onto the completed frame's own bytes.
+
+The view keeps the byte range it covered in `read` and only its backing array
+changes, so moving a field to the frame's copy copies no field bytes. -/
+def rebase (owner : Bytes) (read v : View) : View :=
+  viewRange (viewOfBytes owner) (v.start - read.start) (v.stop - read.start)
+
 /-- `takeBodyView`'s remainder is the view after the body and its terminator. -/
 theorem takeBodyView_rest {s : View} {n : Nat} {body : View}
     {rest : {r : View // r.size < s.size}}
@@ -954,9 +971,13 @@ def decode (buf : Bytes) : Except String (Option (ServerMessage × Bytes)) := do
 /-- Decode one frame from the front of a view.
 
 This is the decoder the receive path runs.  It scans the view by offsets: the
-header line and the body are subviews, every field the frame names is a subview
-of the line, and the header block and payload of an `HMSG` are subviews of the
-body.  Nothing on the message path copies.
+header line and the body are subviews and every field the frame names is a
+subview of the line.  A completed `MSG` or `HMSG` copies its whole frame once,
+before the message is constructed, and its subject, sid, reply subject, header
+block and payload are views of that copy; moving them onto the copy makes no
+further copy, and nothing is copied for an incomplete, malformed or control
+frame.  The undecoded remainder is a view of the read, so it stays in the
+receive buffer.
 
 The grammar is the reference decoder's: `PING`, `PONG` and `+OK` exactly,
 `-ERR` and `INFO ` by byte prefix, and one space-separated field list for `MSG`
@@ -1019,7 +1040,10 @@ def decodeSlice (s : View) :
           | .error message => throw message
           | .ok none => return none
           | .ok (some (payload, tail)) =>
-            return some (.msg { subject, sid, payload },
+            let owner := ownFrame s (eol + 2 + n + 2)
+            return some (.msg { subject := rebase owner s subject,
+                                sid := rebase owner s sid,
+                                payload := rebase owner s payload },
               ⟨tail.1, by
                 have h1 := tail.2
                 have h2 := viewRange_full_size_le s (eol + 2)
@@ -1031,7 +1055,11 @@ def decodeSlice (s : View) :
           | .error message => throw message
           | .ok none => return none
           | .ok (some (payload, tail)) =>
-            return some (.msg { subject, sid, replyTo := some replyTo, payload },
+            let owner := ownFrame s (eol + 2 + n + 2)
+            return some (.msg { subject := rebase owner s subject,
+                                sid := rebase owner s sid,
+                                replyTo := some (rebase owner s replyTo),
+                                payload := rebase owner s payload },
               ⟨tail.1, by
                 have h1 := tail.2
                 have h2 := viewRange_full_size_le s (eol + 2)
@@ -1045,8 +1073,11 @@ def decodeSlice (s : View) :
           | .error message => throw message
           | .ok none => return none
           | .ok (some (body, tail)) =>
-            return some (.hmsg { subject, sid, header := viewRange body 0 headerSize,
-                                 payload := viewRange body headerSize totalSize },
+            let owner := ownFrame s (eol + 2 + totalSize + 2)
+            return some (.hmsg { subject := rebase owner s subject,
+                                 sid := rebase owner s sid,
+                                 header := rebase owner s (viewRange body 0 headerSize),
+                                 payload := rebase owner s (viewRange body headerSize totalSize) },
               ⟨tail.1, by
                 have h1 := tail.2
                 have h2 := viewRange_full_size_le s (eol + 2)
@@ -1063,9 +1094,12 @@ def decodeSlice (s : View) :
           | .error message => throw message
           | .ok none => return none
           | .ok (some (body, tail)) =>
-            return some (.hmsg { subject, sid, replyTo := some replyTo,
-                                 header := viewRange body 0 headerSize,
-                                 payload := viewRange body headerSize totalSize },
+            let owner := ownFrame s (eol + 2 + totalSize + 2)
+            return some (.hmsg { subject := rebase owner s subject,
+                                 sid := rebase owner s sid,
+                                 replyTo := some (rebase owner s replyTo),
+                                 header := rebase owner s (viewRange body 0 headerSize),
+                                 payload := rebase owner s (viewRange body headerSize totalSize) },
               ⟨tail.1, by
                 have h1 := tail.2
                 have h2 := viewRange_full_size_le s (eol + 2)

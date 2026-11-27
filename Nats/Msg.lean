@@ -13,10 +13,11 @@
   that failed to parse, because a failed parse is a protocol error on the wire
   path and never becomes a `Msg`.
 
-  The byte fields are views over the buffer the frame was decoded from, so the
-  delivery copies no message bytes.  Equality compares the bytes a view covers,
-  not the array it points into, so two messages with the same contents are equal
-  wherever they came from.
+  The byte fields are views over the message's own copy of its frame, so a
+  delivered message keeps its bytes after the transport reuses the read buffer,
+  and the delivery copies no message bytes.  Equality compares the bytes a view
+  covers, not the array it points into, so two messages with the same contents
+  are equal wherever they came from.
 
   The derived `BEq` is `ByteSlice`'s comparison, which copies each view it
   compares to a byte array (`Std.Data.ByteSlice`'s `beq` goes through

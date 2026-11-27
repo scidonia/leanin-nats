@@ -1413,6 +1413,78 @@ theorem viewRange_body_suffix {s : View} {body restBytes : Bytes}
     (viewRange s (body.size + 2) s.size).toByteArray = restBytes :=
   viewRange_after_header_toByteArray hs
 
+/-! ## Message ownership
+
+A completed message's fields are moved onto the copy of its whole frame, so the
+message owns its bytes.  These lemmas say what that move preserves: the field
+keeps the range it had inside the frame, and its bytes are unchanged.
+-/
+
+/-- A range view lies inside the view it came from, on the same array. -/
+theorem viewRange_bounds (s : View) (a b : Nat) :
+    s.start ≤ (viewRange s a b).start ∧ (viewRange s a b).stop ≤ s.stop ∧
+      (viewRange s a b).byteArray = s.byteArray := by
+  have hstart : (viewRange s a b).start = s.start + min (min a s.size) (min b s.size) :=
+    viewRange_start s a b
+  have hstop : (viewRange s a b).stop = s.start + min b s.size := viewRange_stop s a b
+  have hsize : s.start + s.size = s.stop := by
+    rw [show s.size = s.stop - s.start from rfl]
+    have := ByteSlice.start_le_stop s
+    omega
+  exact ⟨by omega, by omega, viewRange_byteArray s a b⟩
+
+/-- Every field view of a header line lies inside it, on its array. -/
+theorem viewFields_bounds {s v : View} (hv : v ∈ viewFields s) :
+    s.start ≤ v.start ∧ v.stop ≤ s.stop ∧ v.byteArray = s.byteArray := by
+  unfold viewFields at hv
+  obtain ⟨span, -, rfl⟩ := List.mem_map.mp hv
+  exact viewRange_bounds s span.1 span.2
+
+/-- Moving a field inside the frame onto the frame's own copy keeps its bytes.
+
+The field must be a view of the read's array and its range must lie inside the
+frame the copy holds; then the move changes only the backing array. -/
+theorem rebase_toByteArray {s v : View} {frameSize : Nat}
+    (hframe : frameSize ≤ s.size)
+    (hstart : s.start ≤ v.start)
+    (hstop : v.stop ≤ s.start + frameSize)
+    (harr : v.byteArray = s.byteArray) :
+    (rebase (ownFrame s frameSize) s v).toByteArray = v.toByteArray := by
+  have howner : ownFrame s frameSize = s.toByteArray.extract 0 frameSize := by
+    unfold ownFrame
+    rw [viewRange_toByteArray_extract s 0 frameSize (by omega) hframe]
+  have hownerSize : (ownFrame s frameSize).size = frameSize := by
+    rw [howner, ByteArray.size_extract, toByteArray_size]
+    omega
+  have hstopLe : v.stop - s.start ≤ frameSize := by omega
+  have hvle : v.start ≤ v.stop := ByteSlice.start_le_stop v
+  have hle : v.stop - s.start ≤ (viewOfBytes (ownFrame s frameSize)).size := by
+    simp only [viewOfBytes]
+    rw [size_toByteSlice_whole, hownerSize]
+    exact hstopLe
+  unfold rebase
+  simp only [viewOfBytes]
+  rw [viewRange_toByteArray_extract (ownFrame s frameSize).toByteSlice
+    (v.start - s.start) (v.stop - s.start) (by omega) hle]
+  rw [toByteArray_toByteSlice, howner, ByteArray.extract_extract]
+  simp only [Nat.zero_add]
+  rw [Nat.min_eq_left hstopLe]
+  rw [show s.toByteArray = s.byteArray.extract s.start (s.start + s.size) from rfl,
+    ByteArray.extract_extract]
+  rw [Nat.add_sub_of_le hstart]
+  rw [Nat.add_sub_of_le (by omega : s.start ≤ v.stop)]
+  rw [Nat.min_eq_left (by
+    have hsize : s.start + s.size = s.stop := by
+      rw [show s.size = s.stop - s.start from rfl]
+      have := ByteSlice.start_le_stop s
+      omega
+    omega)]
+  unfold ByteSlice.toByteArray
+  rw [harr]
+  rw [show v.start + v.size = v.stop from by
+    rw [show v.size = v.stop - v.start from rfl]
+    omega]
+
 /-! ## Decimal field bridge -/
 
 /-- Reading decimal digits from a view is reading them from its bytes. -/
@@ -1918,13 +1990,60 @@ theorem decodeSlice_msg_no_reply_refines {s : View} {headerBytes : Bytes}
   have hcrlf : crlfAtView (viewRange s (headerBytes.size + 2) s.size) n = true := by
     rw [crlfAtView_eq_crlfAt, hrestR, ← hn]
     exact crlfAt_tail payload restBytes
-  refine ⟨v₂, v₃, viewRange (viewRange s (headerBytes.size + 2) s.size) 0 n,
+  have hframeSize : headerBytes.size + 2 + n + 2 ≤ s.size := by
+    have hsz : s.size = (FrameBytes headerBytes (payload ++ crlf) restBytes).size := by
+      rw [← toByteArray_size s, hs]
+    rw [hsz]
+    unfold FrameBytes
+    simp only [ByteArray.size_append, crlf_size_eq]
+    omega
+  obtain ⟨hlineStart, hlineStop⟩ :
+      (viewRange s 0 headerBytes.size).start = s.start ∧
+        (viewRange s 0 headerBytes.size).stop = s.start + headerBytes.size :=
+    ⟨viewRange_start_of_le s 0 headerBytes.size (by omega) (by omega),
+      viewRange_stop_of_le s 0 headerBytes.size (by omega) (by omega)⟩
+  obtain ⟨hstartSubj, hstopSubj, harrSubj⟩ :=
+    viewFields_bounds (s := viewRange s 0 headerBytes.size) (v := v₂)
+      (by rw [hfields]; simp)
+  obtain ⟨hstartSid, hstopSid, harrSid⟩ :=
+    viewFields_bounds (s := viewRange s 0 headerBytes.size) (v := v₃)
+      (by rw [hfields]; simp)
+  rw [hlineStart] at hstartSubj
+  rw [hlineStop] at hstopSubj
+  rw [viewRange_byteArray] at harrSubj
+  rw [hlineStart] at hstartSid
+  rw [hlineStop] at hstopSid
+  rw [viewRange_byteArray] at harrSid
+  refine ⟨rebase (ownFrame s (headerBytes.size + 2 + n + 2)) s v₂,
+    rebase (ownFrame s (headerBytes.size + 2 + n + 2)) s v₃,
+    rebase (ownFrame s (headerBytes.size + 2 + n + 2))
+      s (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 n),
     viewRange (viewRange s (headerBytes.size + 2) s.size) (n + 2)
-      (viewRange s (headerBytes.size + 2) s.size).size, ?_, hb₂, hb₃, ?_, ?_, ?_⟩
+      (viewRange s (headerBytes.size + 2) s.size).size, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · have hle := viewRange_full_size_le (viewRange s (headerBytes.size + 2) s.size) (n + 2)
     have hlt := frame_rest_lt hs
     omega
-  · rw [viewRange_toByteArray_extract (viewRange s (headerBytes.size + 2) s.size) 0 n
+  · rw [rebase_toByteArray hframeSize hstartSubj (by omega) harrSubj]
+    exact hb₂
+  · rw [rebase_toByteArray hframeSize hstartSid (by omega) harrSid]
+    exact hb₃
+  · have hpayStart :
+        s.start ≤ (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 n).start := by
+      rw [viewRange_start_of_le _ 0 n (by omega) (by omega),
+        viewRange_start_of_le s (headerBytes.size + 2) s.size (by omega) (by omega)]
+      omega
+    have hpayStop :
+        (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 n).stop
+          ≤ s.start + (headerBytes.size + 2 + n + 2) := by
+      rw [viewRange_stop_of_le _ 0 n (by omega) (by omega),
+        viewRange_start_of_le s (headerBytes.size + 2) s.size (by omega) (by omega)]
+      omega
+    have hpayArr :
+        (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 n).byteArray
+          = s.byteArray := by
+      rw [viewRange_byteArray, viewRange_byteArray]
+    rw [rebase_toByteArray hframeSize hpayStart hpayStop hpayArr]
+    rw [viewRange_toByteArray_extract (viewRange s (headerBytes.size + 2) s.size) 0 n
         (by omega) (by omega), hrestR, ← hn]
     exact extract_payload_prefix payload restBytes
   · rw [viewRange_toByteArray_extract (viewRange s (headerBytes.size + 2) s.size) (n + 2)
@@ -1988,13 +2107,69 @@ theorem decodeSlice_msg_with_reply_refines {s : View} {headerBytes : Bytes}
   have hcrlf : crlfAtView (viewRange s (headerBytes.size + 2) s.size) n = true := by
     rw [crlfAtView_eq_crlfAt, hrestR, ← hn]
     exact crlfAt_tail payload restBytes
-  refine ⟨v₂, v₃, v₄, viewRange (viewRange s (headerBytes.size + 2) s.size) 0 n,
+  have hframeSize : headerBytes.size + 2 + n + 2 ≤ s.size := by
+    have hsz : s.size = (FrameBytes headerBytes (payload ++ crlf) restBytes).size := by
+      rw [← toByteArray_size s, hs]
+    rw [hsz]
+    unfold FrameBytes
+    simp only [ByteArray.size_append, crlf_size_eq]
+    omega
+  obtain ⟨hlineStart, hlineStop⟩ :
+      (viewRange s 0 headerBytes.size).start = s.start ∧
+        (viewRange s 0 headerBytes.size).stop = s.start + headerBytes.size :=
+    ⟨viewRange_start_of_le s 0 headerBytes.size (by omega) (by omega),
+      viewRange_stop_of_le s 0 headerBytes.size (by omega) (by omega)⟩
+  obtain ⟨hstartSubj, hstopSubj, harrSubj⟩ :=
+    viewFields_bounds (s := viewRange s 0 headerBytes.size) (v := v₂)
+      (by rw [hfields]; simp)
+  obtain ⟨hstartSid, hstopSid, harrSid⟩ :=
+    viewFields_bounds (s := viewRange s 0 headerBytes.size) (v := v₃)
+      (by rw [hfields]; simp)
+  obtain ⟨hstartReply, hstopReply, harrReply⟩ :=
+    viewFields_bounds (s := viewRange s 0 headerBytes.size) (v := v₄)
+      (by rw [hfields]; simp)
+  rw [hlineStart] at hstartSubj
+  rw [hlineStop] at hstopSubj
+  rw [viewRange_byteArray] at harrSubj
+  rw [hlineStart] at hstartSid
+  rw [hlineStop] at hstopSid
+  rw [viewRange_byteArray] at harrSid
+  rw [hlineStart] at hstartReply
+  rw [hlineStop] at hstopReply
+  rw [viewRange_byteArray] at harrReply
+  refine ⟨rebase (ownFrame s (headerBytes.size + 2 + n + 2)) s v₂,
+    rebase (ownFrame s (headerBytes.size + 2 + n + 2)) s v₃,
+    rebase (ownFrame s (headerBytes.size + 2 + n + 2)) s v₄,
+    rebase (ownFrame s (headerBytes.size + 2 + n + 2))
+      s (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 n),
     viewRange (viewRange s (headerBytes.size + 2) s.size) (n + 2)
-      (viewRange s (headerBytes.size + 2) s.size).size, ?_, hb₂, hb₃, hb₄, ?_, ?_, ?_⟩
+      (viewRange s (headerBytes.size + 2) s.size).size, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · have hle := viewRange_full_size_le (viewRange s (headerBytes.size + 2) s.size) (n + 2)
     have hlt := frame_rest_lt hs
     omega
-  · rw [viewRange_toByteArray_extract (viewRange s (headerBytes.size + 2) s.size) 0 n
+  · rw [rebase_toByteArray hframeSize hstartSubj (by omega) harrSubj]
+    exact hb₂
+  · rw [rebase_toByteArray hframeSize hstartSid (by omega) harrSid]
+    exact hb₃
+  · rw [rebase_toByteArray hframeSize hstartReply (by omega) harrReply]
+    exact hb₄
+  · have hpayStart :
+        s.start ≤ (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 n).start := by
+      rw [viewRange_start_of_le _ 0 n (by omega) (by omega),
+        viewRange_start_of_le s (headerBytes.size + 2) s.size (by omega) (by omega)]
+      omega
+    have hpayStop :
+        (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 n).stop
+          ≤ s.start + (headerBytes.size + 2 + n + 2) := by
+      rw [viewRange_stop_of_le _ 0 n (by omega) (by omega),
+        viewRange_start_of_le s (headerBytes.size + 2) s.size (by omega) (by omega)]
+      omega
+    have hpayArr :
+        (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 n).byteArray
+          = s.byteArray := by
+      rw [viewRange_byteArray, viewRange_byteArray]
+    rw [rebase_toByteArray hframeSize hpayStart hpayStop hpayArr]
+    rw [viewRange_toByteArray_extract (viewRange s (headerBytes.size + 2) s.size) 0 n
         (by omega) (by omega), hrestR, ← hn]
     exact extract_payload_prefix payload restBytes
   · rw [viewRange_toByteArray_extract (viewRange s (headerBytes.size + 2) s.size) (n + 2)
@@ -2077,20 +2252,98 @@ theorem decodeSlice_hmsg_no_reply_refines {s : View} {headerBytes : Bytes}
       totalSize).size = totalSize := by
     rw [viewRange_size, Nat.min_eq_left (Nat.zero_le _), Nat.sub_zero,
       Nat.min_eq_left (by omega)]
-  refine ⟨v₂, v₃, viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0
-      totalSize) 0 headerSize,
-    viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 totalSize)
-      headerSize totalSize,
+  have hheadBound : headerBytes.size + 2 ≤ s.size := frame_header_le hs
+  have hbvStart :
+      (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 totalSize).start
+        = s.start + (headerBytes.size + 2) := by
+    rw [viewRange_start_of_le _ 0 totalSize (by omega) (by omega),
+      viewRange_start_of_le s (headerBytes.size + 2) s.size hheadBound (by omega)]
+    omega
+  have hbvStop :
+      (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 totalSize).stop
+        = s.start + (headerBytes.size + 2) + totalSize := by
+    rw [viewRange_stop_of_le _ 0 totalSize (by omega) (by omega),
+      viewRange_start_of_le s (headerBytes.size + 2) s.size hheadBound (by omega)]
+  have hframeSize : headerBytes.size + 2 + totalSize + 2 ≤ s.size := by
+    have hsz : s.size = (FrameBytes headerBytes (body ++ crlf) restBytes).size := by
+      rw [← toByteArray_size s, hs]
+    rw [hsz]
+    unfold FrameBytes
+    simp only [ByteArray.size_append, crlf_size_eq]
+    omega
+  obtain ⟨hlineStart, hlineStop⟩ :
+      (viewRange s 0 headerBytes.size).start = s.start ∧
+        (viewRange s 0 headerBytes.size).stop = s.start + headerBytes.size :=
+    ⟨viewRange_start_of_le s 0 headerBytes.size (by omega) (by omega),
+      viewRange_stop_of_le s 0 headerBytes.size (by omega) (by omega)⟩
+  obtain ⟨hstartSubj, hstopSubj, harrSubj⟩ :=
+    viewFields_bounds (s := viewRange s 0 headerBytes.size) (v := v₂)
+      (by rw [hfields]; simp)
+  obtain ⟨hstartSid, hstopSid, harrSid⟩ :=
+    viewFields_bounds (s := viewRange s 0 headerBytes.size) (v := v₃)
+      (by rw [hfields]; simp)
+  rw [hlineStart] at hstartSubj
+  rw [hlineStop] at hstopSubj
+  rw [viewRange_byteArray] at harrSubj
+  rw [hlineStart] at hstartSid
+  rw [hlineStop] at hstopSid
+  rw [viewRange_byteArray] at harrSid
+  refine ⟨rebase (ownFrame s (headerBytes.size + 2 + totalSize + 2)) s v₂,
+    rebase (ownFrame s (headerBytes.size + 2 + totalSize + 2)) s v₃,
+    rebase (ownFrame s (headerBytes.size + 2 + totalSize + 2))
+      s (viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0
+        totalSize) 0 headerSize),
+    rebase (ownFrame s (headerBytes.size + 2 + totalSize + 2))
+      s (viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 totalSize)
+        headerSize totalSize),
     viewRange (viewRange s (headerBytes.size + 2) s.size) (totalSize + 2)
-      (viewRange s (headerBytes.size + 2) s.size).size, ?_, hb₂, hb₃, ?_, ?_, ?_, ?_⟩
+      (viewRange s (headerBytes.size + 2) s.size).size, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · have hle := viewRange_full_size_le (viewRange s (headerBytes.size + 2) s.size)
       (totalSize + 2)
     have hlt := frame_rest_lt hs
     omega
-  · rw [viewRange_toByteArray_extract _ 0 headerSize (by omega)
-        (by rw [hbodyViewSize]; exact hnotShort), hbodyViewBytes]
-  · rw [viewRange_toByteArray_extract _ headerSize totalSize hnotShort
-        (by rw [hbodyViewSize]; exact Nat.le_refl _), hbodyViewBytes]
+  · rw [rebase_toByteArray hframeSize hstartSubj (by omega) harrSubj]
+    exact hb₂
+  · rw [rebase_toByteArray hframeSize hstartSid (by omega) harrSid]
+    exact hb₃
+  · have hhStart :
+        s.start ≤ (viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0
+          totalSize) 0 headerSize).start := by
+      rw [viewRange_start_of_le _ 0 headerSize (by omega)
+          (by rw [hbodyViewSize]; exact hnotShort), hbvStart]
+      omega
+    have hhStop :
+        (viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 totalSize)
+          0 headerSize).stop ≤ s.start + (headerBytes.size + 2 + totalSize + 2) := by
+      rw [viewRange_stop_of_le _ 0 headerSize (by omega)
+          (by rw [hbodyViewSize]; exact hnotShort), hbvStart]
+      omega
+    have hhArr :
+        (viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 totalSize)
+          0 headerSize).byteArray = s.byteArray := by
+      rw [viewRange_byteArray, viewRange_byteArray, viewRange_byteArray]
+    rw [rebase_toByteArray hframeSize hhStart hhStop hhArr]
+    rw [viewRange_toByteArray_extract _ 0 headerSize (by omega)
+          (by rw [hbodyViewSize]; exact hnotShort), hbodyViewBytes]
+  · have hpStart :
+        s.start ≤ (viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0
+          totalSize) headerSize totalSize).start := by
+      rw [viewRange_start_of_le _ headerSize totalSize hnotShort
+          (by rw [hbodyViewSize]; exact Nat.le_refl _), hbvStart]
+      omega
+    have hpStop :
+        (viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 totalSize)
+          headerSize totalSize).stop ≤ s.start + (headerBytes.size + 2 + totalSize + 2) := by
+      rw [viewRange_stop_of_le _ headerSize totalSize hnotShort
+          (by rw [hbodyViewSize]; exact Nat.le_refl _), hbvStart]
+      omega
+    have hpArr :
+        (viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 totalSize)
+          headerSize totalSize).byteArray = s.byteArray := by
+      rw [viewRange_byteArray, viewRange_byteArray, viewRange_byteArray]
+    rw [rebase_toByteArray hframeSize hpStart hpStop hpArr]
+    rw [viewRange_toByteArray_extract _ headerSize totalSize hnotShort
+          (by rw [hbodyViewSize]; exact Nat.le_refl _), hbodyViewBytes]
   · rw [viewRange_toByteArray_extract (viewRange s (headerBytes.size + 2) s.size)
         (totalSize + 2) _ (by omega) (by omega), hrestR, hrestSize, ← hbody]
     exact extract_after_header body restBytes
@@ -2173,20 +2426,107 @@ theorem decodeSlice_hmsg_with_reply_refines {s : View} {headerBytes : Bytes}
       totalSize).size = totalSize := by
     rw [viewRange_size, Nat.min_eq_left (Nat.zero_le _), Nat.sub_zero,
       Nat.min_eq_left (by omega)]
-  refine ⟨v₂, v₃, v₄, viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0
-      totalSize) 0 headerSize,
-    viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 totalSize)
-      headerSize totalSize,
+  have hheadBound : headerBytes.size + 2 ≤ s.size := frame_header_le hs
+  have hbvStart :
+      (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 totalSize).start
+        = s.start + (headerBytes.size + 2) := by
+    rw [viewRange_start_of_le _ 0 totalSize (by omega) (by omega),
+      viewRange_start_of_le s (headerBytes.size + 2) s.size hheadBound (by omega)]
+    omega
+  have hbvStop :
+      (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 totalSize).stop
+        = s.start + (headerBytes.size + 2) + totalSize := by
+    rw [viewRange_stop_of_le _ 0 totalSize (by omega) (by omega),
+      viewRange_start_of_le s (headerBytes.size + 2) s.size hheadBound (by omega)]
+  have hframeSize : headerBytes.size + 2 + totalSize + 2 ≤ s.size := by
+    have hsz : s.size = (FrameBytes headerBytes (body ++ crlf) restBytes).size := by
+      rw [← toByteArray_size s, hs]
+    rw [hsz]
+    unfold FrameBytes
+    simp only [ByteArray.size_append, crlf_size_eq]
+    omega
+  obtain ⟨hlineStart, hlineStop⟩ :
+      (viewRange s 0 headerBytes.size).start = s.start ∧
+        (viewRange s 0 headerBytes.size).stop = s.start + headerBytes.size :=
+    ⟨viewRange_start_of_le s 0 headerBytes.size (by omega) (by omega),
+      viewRange_stop_of_le s 0 headerBytes.size (by omega) (by omega)⟩
+  obtain ⟨hstartSubj, hstopSubj, harrSubj⟩ :=
+    viewFields_bounds (s := viewRange s 0 headerBytes.size) (v := v₂)
+      (by rw [hfields]; simp)
+  obtain ⟨hstartSid, hstopSid, harrSid⟩ :=
+    viewFields_bounds (s := viewRange s 0 headerBytes.size) (v := v₃)
+      (by rw [hfields]; simp)
+  obtain ⟨hstartReply, hstopReply, harrReply⟩ :=
+    viewFields_bounds (s := viewRange s 0 headerBytes.size) (v := v₄)
+      (by rw [hfields]; simp)
+  rw [hlineStart] at hstartSubj
+  rw [hlineStop] at hstopSubj
+  rw [viewRange_byteArray] at harrSubj
+  rw [hlineStart] at hstartSid
+  rw [hlineStop] at hstopSid
+  rw [viewRange_byteArray] at harrSid
+  rw [hlineStart] at hstartReply
+  rw [hlineStop] at hstopReply
+  rw [viewRange_byteArray] at harrReply
+  refine ⟨rebase (ownFrame s (headerBytes.size + 2 + totalSize + 2)) s v₂,
+    rebase (ownFrame s (headerBytes.size + 2 + totalSize + 2)) s v₃,
+    rebase (ownFrame s (headerBytes.size + 2 + totalSize + 2)) s v₄,
+    rebase (ownFrame s (headerBytes.size + 2 + totalSize + 2))
+      s (viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0
+        totalSize) 0 headerSize),
+    rebase (ownFrame s (headerBytes.size + 2 + totalSize + 2))
+      s (viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 totalSize)
+        headerSize totalSize),
     viewRange (viewRange s (headerBytes.size + 2) s.size) (totalSize + 2)
-      (viewRange s (headerBytes.size + 2) s.size).size, ?_, hb₂, hb₃, hb₄, ?_, ?_, ?_, ?_⟩
+      (viewRange s (headerBytes.size + 2) s.size).size, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · have hle := viewRange_full_size_le (viewRange s (headerBytes.size + 2) s.size)
       (totalSize + 2)
     have hlt := frame_rest_lt hs
     omega
-  · rw [viewRange_toByteArray_extract _ 0 headerSize (by omega)
-        (by rw [hbodyViewSize]; exact hnotShort), hbodyViewBytes]
-  · rw [viewRange_toByteArray_extract _ headerSize totalSize hnotShort
-        (by rw [hbodyViewSize]; exact Nat.le_refl _), hbodyViewBytes]
+  · rw [rebase_toByteArray hframeSize hstartSubj (by omega) harrSubj]
+    exact hb₂
+  · rw [rebase_toByteArray hframeSize hstartSid (by omega) harrSid]
+    exact hb₃
+  · rw [rebase_toByteArray hframeSize hstartReply (by omega) harrReply]
+    exact hb₄
+  · have hhStart :
+        s.start ≤ (viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0
+          totalSize) 0 headerSize).start := by
+      rw [viewRange_start_of_le _ 0 headerSize (by omega)
+          (by rw [hbodyViewSize]; exact hnotShort), hbvStart]
+      omega
+    have hhStop :
+        (viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 totalSize)
+          0 headerSize).stop ≤ s.start + (headerBytes.size + 2 + totalSize + 2) := by
+      rw [viewRange_stop_of_le _ 0 headerSize (by omega)
+          (by rw [hbodyViewSize]; exact hnotShort), hbvStart]
+      omega
+    have hhArr :
+        (viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 totalSize)
+          0 headerSize).byteArray = s.byteArray := by
+      rw [viewRange_byteArray, viewRange_byteArray, viewRange_byteArray]
+    rw [rebase_toByteArray hframeSize hhStart hhStop hhArr]
+    rw [viewRange_toByteArray_extract _ 0 headerSize (by omega)
+          (by rw [hbodyViewSize]; exact hnotShort), hbodyViewBytes]
+  · have hpStart :
+        s.start ≤ (viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0
+          totalSize) headerSize totalSize).start := by
+      rw [viewRange_start_of_le _ headerSize totalSize hnotShort
+          (by rw [hbodyViewSize]; exact Nat.le_refl _), hbvStart]
+      omega
+    have hpStop :
+        (viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 totalSize)
+          headerSize totalSize).stop ≤ s.start + (headerBytes.size + 2 + totalSize + 2) := by
+      rw [viewRange_stop_of_le _ headerSize totalSize hnotShort
+          (by rw [hbodyViewSize]; exact Nat.le_refl _), hbvStart]
+      omega
+    have hpArr :
+        (viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 totalSize)
+          headerSize totalSize).byteArray = s.byteArray := by
+      rw [viewRange_byteArray, viewRange_byteArray, viewRange_byteArray]
+    rw [rebase_toByteArray hframeSize hpStart hpStop hpArr]
+    rw [viewRange_toByteArray_extract _ headerSize totalSize hnotShort
+          (by rw [hbodyViewSize]; exact Nat.le_refl _), hbodyViewBytes]
   · rw [viewRange_toByteArray_extract (viewRange s (headerBytes.size + 2) s.size)
         (totalSize + 2) _ (by omega) (by omega), hrestR, hrestSize, ← hbody]
     exact extract_after_header body restBytes

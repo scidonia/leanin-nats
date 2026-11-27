@@ -902,6 +902,54 @@ def closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged : IO Result
                             && closes lastAcked == [none])
                           s!"idle closes {repr (closes idle)} phase {phaseName idle.state.phase}, pending close phase {phaseName draining.state.phase} effects {repr draining.effects}, PING sends {repr (sends pinged)} acks {repr (acks pinged)}, deliveries {repr (deliveries delivered)}, unsubscribe-refused {unsubscribeRefused}, first PONG acks {repr (acks oneAcked)} phase {phaseName oneAcked.state.phase}, last PONG acks {repr (acks lastAcked)} closes {repr (closes lastAcked)} phase {phaseName lastAcked.state.phase}"
 
+/-- A delivery's fields are the decoded message's own frame bytes: the decoder
+copies each completed frame once, and the delivery hands the subscriber views of
+that copy rather than of the read. -/
+def aDeliveryKeepsTheDecodedFramesBytes : IO Result :=
+  let name := "a delivery's fields are the decoded message's own frame bytes"
+  let firstFrame : Bytes := "MSG orders.created 7 5\r\nhello\r\n".toUTF8
+  let secondFrame : Bytes :=
+    "HMSG orders.created 7 33 38\r\nNATS/1.0 200 OK\r\nX-Trace: abc\r\n\r\nAAAAA\r\n".toUTF8
+  let read := firstFrame ++ secondFrame
+  match decodeSlice (viewOfBytes read) with
+  | .ok (some (.msg wire1, rest1)) =>
+    match decodeSlice rest1.1 with
+    | .ok (some (.hmsg wire2, _)) =>
+      match subscribed "orders.created" "7" with
+      | .error message => check name false message
+      | .ok state =>
+        match feed state read with
+        | .error message => check name false message
+        | .ok outcome =>
+          match deliveries outcome with
+          | [delivery1, delivery2] =>
+            let noHeader : Bool :=
+              match delivery1.header with
+              | none => true
+              | some _ => false
+            let header : Bool :=
+              match delivery2.header with
+              | some delivered =>
+                delivered.byteArray == wire2.header.byteArray
+                  && delivered.start == 29 && delivered.stop == 62
+              | none => false
+            check name
+              (noHeader
+                && delivery1.subject.byteArray == wire1.subject.byteArray
+                && delivery1.sid.byteArray == wire1.sid.byteArray
+                && delivery1.payload.byteArray == wire1.payload.byteArray
+                && delivery2.subject.byteArray == wire2.subject.byteArray
+                && delivery2.sid.byteArray == wire2.sid.byteArray
+                && delivery2.payload.byteArray == wire2.payload.byteArray
+                && header
+                && delivery1.subject.byteArray == firstFrame
+                && delivery2.subject.byteArray == secondFrame
+                && delivery1.subject.byteArray != read)
+              "a delivery's backing is not the decoded message's frame"
+          | _ => check name false "expected two deliveries"
+    | _ => check name false "the second frame did not decode as an HMSG"
+  | _ => check name false "the first frame did not decode as a MSG"
+
 /-! ## Every check -/
 
 def run : IO (List Result) :=
@@ -976,6 +1024,7 @@ def run : IO (List Result) :=
   , aClosedConnectionRefusesBytes
   , aSecondCloseIsRefused
   , closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged
+  , aDeliveryKeepsTheDecodedFramesBytes
   ].mapM id
 
 end NatsTest.Connection

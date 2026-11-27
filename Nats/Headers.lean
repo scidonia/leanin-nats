@@ -8,7 +8,7 @@
   three-digit status code and its description, then zero or more `key: value`
   lines, and ends with one blank line.  The block is a byte segment of the
   frame; `Nats.Wire` already cuts it out of the body by the header size it read,
-  as a view over the receive buffer.
+  as a view over the message's own frame bytes.
 
   This module parses that view.  It is byte-structural on purpose:
 

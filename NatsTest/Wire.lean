@@ -211,6 +211,94 @@ def decodeHmsgShorterThanHeader : IO Result :=
   checkError "an HMSG whose total is smaller than its header is malformed"
     (bytes "HMSG foo 1 12 5\r\nhi\r\n")
 
+/-! ## Message ownership -/
+
+/-- A frame's bytes, spelled the way the ownership checks read a message's
+backing array. -/
+def frameBytes (s : String) : Bytes := s.toUTF8
+
+/-- The read the ownership checks decode: a plain message, a message with a
+reply subject and a body containing CRLF, a message with a header block, and a
+message that has not finished arriving. -/
+def ownedRead : Bytes :=
+  frameBytes "MSG orders.created 7 5\r\nhello\r\n"
+    ++ frameBytes "MSG orders.created 7 reply.here 4\r\na\r\nb\r\n"
+    ++ frameBytes "HMSG orders.created 7 33 38\r\nNATS/1.0 200 OK\r\nX-Trace: abc\r\n\r\nAAAAA\r\n"
+    ++ frameBytes "MSG orders.created 7 4\r\nab"
+
+/-- Whether `view` is the range of `owner` the frame lays a field out at. -/
+def isRangeOf (owner : Bytes) (view : View) (start stop : Nat) : Bool :=
+  view.byteArray == owner && view.start == start && view.stop == stop
+
+/-- The ownership read did not decode into the three whole messages and the
+incomplete suffix the checks below expect. -/
+def ownershipReadMismatch : IO (List Result) := do
+  let result ← check "the ownership read decodes into three whole messages" false
+    "the decoder did not return the expected message sequence"
+  return [result]
+
+/-- Decode the ownership read and check that each completed message owns its
+whole frame, that every field is a range of that frame, and that the incomplete
+suffix stays in the read. -/
+def decodeSliceOwnsMessages : IO (List Result) := do
+  let read := ownedRead
+  let readView := viewOfBytes read
+  let firstFrame := frameBytes "MSG orders.created 7 5\r\nhello\r\n"
+  let secondFrame := frameBytes "MSG orders.created 7 reply.here 4\r\na\r\nb\r\n"
+  let thirdFrame :=
+    frameBytes "HMSG orders.created 7 33 38\r\nNATS/1.0 200 OK\r\nX-Trace: abc\r\n\r\nAAAAA\r\n"
+  match decodeSlice readView with
+  | .ok (some (.msg m1, rest1)) =>
+    match decodeSlice rest1.1 with
+    | .ok (some (.msg m2, rest2)) =>
+      match decodeSlice rest2.1 with
+      | .ok (some (.hmsg m3, rest3)) =>
+        match decodeSlice rest3.1, m2.replyTo with
+        | .ok none, some reply =>
+          let owners :=
+            [m1.subject.byteArray, m1.sid.byteArray, m1.payload.byteArray,
+             m2.subject.byteArray, m2.sid.byteArray, reply.byteArray, m2.payload.byteArray,
+             m3.subject.byteArray, m3.sid.byteArray, m3.header.byteArray,
+             m3.payload.byteArray]
+          let control := readView.byteArray == read
+          let shared ← check
+            "the read view shares the read buffer, and no completed message does"
+            (control && owners.all (fun backing => backing != read))
+            "a completed message's backing is still the read buffer"
+          let whole ← check "each completed message's backing holds exactly its whole frame"
+            (m1.subject.byteArray == firstFrame && m1.sid.byteArray == firstFrame
+              && m1.payload.byteArray == firstFrame
+              && m2.subject.byteArray == secondFrame && m2.sid.byteArray == secondFrame
+              && reply.byteArray == secondFrame && m2.payload.byteArray == secondFrame
+              && m3.subject.byteArray == thirdFrame && m3.sid.byteArray == thirdFrame
+              && m3.header.byteArray == thirdFrame && m3.payload.byteArray == thirdFrame)
+            "a field's backing is not its message's frame"
+          let ranges ← check "every message field is a range of its message's frame"
+            (isRangeOf firstFrame m1.subject 4 18 && isRangeOf firstFrame m1.sid 19 20
+              && isRangeOf firstFrame m1.payload 24 29
+              && isRangeOf secondFrame m2.subject 4 18 && isRangeOf secondFrame m2.sid 19 20
+              && isRangeOf secondFrame reply 21 31
+              && isRangeOf secondFrame m2.payload 35 39
+              && isRangeOf thirdFrame m3.subject 5 19 && isRangeOf thirdFrame m3.sid 20 21
+              && isRangeOf thirdFrame m3.header 29 62
+              && isRangeOf thirdFrame m3.payload 62 67)
+            "a field is not the expected range of its frame"
+          let kept ← check
+            "a completed message keeps its bytes and the incomplete frame stays in the read"
+            (m1.payload.toByteArray == frameBytes "hello"
+              && m2.payload.toByteArray == frameBytes "a\r\nb"
+              && reply.toByteArray == frameBytes "reply.here"
+              && m3.header.toByteArray == frameBytes "NATS/1.0 200 OK\r\nX-Trace: abc\r\n\r\n"
+              && m3.payload.toByteArray == frameBytes "AAAAA"
+              && rest3.1.byteArray == read && rest3.1.start == 141
+              && rest3.1.stop == 167 && rest3.1.size == 26)
+            "a message lost its bytes or the remainder left the read"
+          return [shared, whole, ranges, kept]
+        | _, _ => ownershipReadMismatch
+      | _ => ownershipReadMismatch
+    | _ => ownershipReadMismatch
+  | _ => ownershipReadMismatch
+
 /-- Every check in this module. -/
 def run : IO (List Result) := do
   let single ←
@@ -239,6 +327,7 @@ def run : IO (List Result) := do
     ].mapM id
   let controls ← decodeControlFrames
   let pings ← encodePingPong
-  return single ++ pings ++ controls
+  let ownership ← decodeSliceOwnsMessages
+  return single ++ pings ++ controls ++ ownership
 
 end NatsTest.Wire

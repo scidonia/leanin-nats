@@ -100,7 +100,9 @@ structure Subscription where
 /-- One delivered message.
 
 `header` is `HMSG`'s header block, kept apart from the payload the way the wire
-gives their two sizes; it is absent for a plain `MSG`. -/
+gives their two sizes; it is absent for a plain `MSG`.  Every field is a view of
+the decoded message's own frame bytes, so the delivery copies nothing and keeps
+no reference to the read buffer. -/
 structure Delivery where
   /-- The subject the message was published on, as a view. -/
   subject : View
@@ -365,8 +367,9 @@ An unknown sid ends the connection: the server may only deliver for a
 subscription it has accepted, so a sid the machine has never seen means the two
 ends disagree about the connection.  A subscription that reaches its `UNSUB`
 limit is dropped after the message that reaches it, so the message is delivered
-to a live subscription and nothing later can be.  The message's fields are
-views, so the delivery copies no message bytes.
+to a live subscription and nothing later can be.  The message's fields are the
+decoder's views, already ranges of the message's own frame, so the delivery
+copies no message bytes.
 -/
 def deliver (state : State) (subject sid : View) (replyTo : Option View)
     (header : Option View) (payload : View) : Outcome :=
