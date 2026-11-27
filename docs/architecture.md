@@ -175,6 +175,54 @@ bound does, once per full episode.
 message to its caller's code; it is not a statement that a broker delivered
 something. The model has no socket, so it makes no delivery guarantee.
 
+## Message bytes and ownership
+
+The receive path is view-based, which is what lets a delivered message keep its
+bytes once the transport stops holding the read it arrived in.
+
+- **The read is a window over one array.** `Nats.Wire.Buffer` holds a byte array
+  and the live window in it. Appending a read pushes onto the array when the
+  window already ends it, and otherwise carries only the live suffix forward,
+  so an accumulating frame is not copied again per read. The decoder scans
+  `Buffer.view` as a `ByteSlice`.
+- **The decoder scans spans.** `Nats.Wire.decodeSlice` finds the header line,
+  the suffix and the fields as ranges of that view. An incomplete or malformed
+  frame copies nothing, and a control frame carries no message fields; only an
+  `-ERR` or `INFO` line becomes text, because the model carries those as a
+  `String`. `decodeSlice_refines_decode` states that the view decoder accepts the
+  same frame shapes as the reference `Nats.Wire.decode` and leaves the same
+  remaining bytes.
+- **One copy per completed message.** After the declared body and its
+  terminating `\r\n` are confirmed, a completed `MSG` or `HMSG` copies its whole
+  frame once (`Nats.Wire.ownFrame`). Its subject, sid, optional reply, header
+  and payload are rebased onto that copy (`Nats.Wire.rebase`), which changes
+  only their backing array and offsets, so no field is copied. The undecoded
+  remainder stays a view of the read.
+- **The header block is a range too.** The header view handed to
+  `Nats.Headers.parseHeaders` is a range of the message's own frame, and its
+  status description, keys and values are ranges of that header view; a status
+  whose description is absent uses the empty default. The parse allocates no
+  field.
+- **The hand-over keeps the message.** `Nats.Connection.Delivery` carries those
+  views unchanged, and `Nats.Client.Session.deliverTo` builds the `Msg` from
+  them without copying. A delivery the subscription queue accepts is retained as
+  that exact `Msg`, in its queue or in its one `block` slot, and a successful
+  request settlement carries the same `Msg` in its `Nats.Client.Request.Settlement`.
+
+The consequence for a later transport is exact: a completed message no longer
+refers to the read buffer, so the transport does not have to keep a read alive
+for the messages already handed over. The remainder is not copied, so the bytes
+behind an unfinished frame must stay alive until that frame completes.
+
+`Msg`'s derived `BEq` is not part of that path. It compares views by copying
+each one to a byte array (`Std.Data.ByteSlice`'s `beq` goes through
+`toByteArray`), so it exists for the byte-level checks and the kernel-checked
+witnesses; nothing on the receive, delivery, queue or settlement path compares
+messages.
+
+None of this says anything about a server. It is a statement about this client's
+decoder and the model's hand-over.
+
 ## The dev-machine transport
 
 `wss` over Cloudflare is not a variation on a local socket; it changes the requirements.
@@ -230,9 +278,11 @@ phase-legality invariants (C15–C19). Two further results close the splitter's 
 malformed-input path over arbitrary bytes: every successful decode strictly consumes bytes,
 which makes the frame splitter total (C32–C33), and `feed` applies exactly the frames a
 decoding trace takes, so a `decode` error reaches `feed`'s failure branch after the frames
-before it and adds no `Send` (C34). `takeFrames` remains private, which bounds what a
-statement can name but not what the proof establishes. None of these theorems says anything
-about a server.
+before it and adds no `Send` (C34). The receive path itself runs the view decoder,
+and `decodeSlice_refines_decode` states that it accepts the reference decoder's
+frame shapes and leaves the same remaining bytes. `takeFrames` remains private,
+which bounds what a statement can name but not what the proof establishes. None
+of these theorems says anything about a server.
 
 ### 2a. The pure client model
 
@@ -259,8 +309,11 @@ request and the exact close settlement (C50–C56); the session's
 failure-channel exclusivity, complete terminal accounting, local request
 failures, drain and close (C57–C66); the public name surface (C67); and the
 open-phase dequeue with its accounting, inertness and FIFO composition
-(C68–C72). None of them says anything about a server: a `deliver` effect is the
-model's hand-over to the caller.
+(C68–C72). The ownership results state the byte boundary of that hand-over: a
+completed `MSG`/`HMSG` owns its frame, and its field and header ranges are views
+of that frame; the connection delivery, the subscription queue and a request
+settlement retain that same message. None of them says anything about a server: a
+`deliver` effect is the model's hand-over to the caller.
 
 ### 2b. Plain TCP, unauthenticated
 
@@ -326,8 +379,11 @@ promise something no server agreed to.
   and splitter. The bundles in `Nats/Client/Invariants/` establish the client model's
   gated results — headers and payload limit, subjects, queues, requests, the session and
   dequeue (C38–C45, C47–C49, C51–C66, C68–C72): they quantify over this model's
-  messages, queues, request instances and session states. None of them says anything
-  about a server.
+  messages, queues, request instances and session states. The message-ownership
+  results in `Nats/Connection/Invariants/` and `Nats/Client/Invariants/` add the byte
+  boundary of the hand-over: the frame copy, the field and header ranges, and their
+  preservation through delivery, the subscription queue and request settlement. None
+  of them says anything about a server.
 - **An observation** is what a scenario saw a real `nats-server` do. Phase 2b and phase 3
   are made of these. They are evidence about that server build and that configuration,
   and they are not a delivery guarantee.

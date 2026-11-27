@@ -8,7 +8,10 @@ The client protocol and the client model above it are implemented as pure data,
 and checked against byte strings:
 
 - `Nats.Wire` encodes the commands a client sends and decodes the frames a
-  server sends, incrementally, from a byte buffer.
+  server sends, incrementally. The receive path grows one buffer and scans it
+  as byte views, so an incomplete or malformed frame copies nothing and a control
+  frame carries no message fields; a completed `MSG` or `HMSG` copies its whole
+  frame once, and every message field is a view of that copy.
 - `Nats.Info` reads the options object a server sends first: the fields a client
   has to respect, with unknown members skipped whole rather than searched for.
 - `Nats.Auth` reads a credentials file's JWT and user NKey seed, validates the
@@ -26,8 +29,10 @@ and checked against byte strings:
   `NATS/1.0` line, an optional three-digit status and ordered `key: value`
   fields — keeping exact bytes and duplicate order, refusing a malformed or
   truncated block with `Nats.Headers.HeaderError`, and recognizing status 503
-  as `noResponders`. A delivered `Nats.Msg` carries the parsed block beside the
-  payload's exact bytes.
+  as `noResponders`. The status description and every field pair are ranges of
+  the header view, which is itself a range of the message's own frame, so the
+  parse copies no field. A delivered `Nats.Msg` carries the parsed block beside
+  the payload, and every byte range in it lies within the message's frame.
 - `Nats.Subject` is the name grammar: a publish subject is nonempty tokens with
   no wildcard, a subscription allows `*` as any whole token and `>` only as the
   last, a queue group and an inbox id are one token, and an inbox is
@@ -46,7 +51,9 @@ and checked against byte strings:
   request answer is matched by its exact inbox; every other delivery enters its
   subscription's bounded queue. A caller `dequeue` hands over a queue head
   while the session is open, and a clean close hands over the remaining queued
-  messages in FIFO order.
+  messages in FIFO order. A delivery reaches its subscription queue or a
+  request settlement as the same `Msg` the decoder built, so the hand-over
+  copies no message field.
 - `Nats.Client` is the model's public entry point, with `Nats.Event` as the
   event type the session reports.
 
@@ -58,9 +65,11 @@ bytes the caller hands it; neither reads from a socket. A `deliver` effect is a
 message the model has accepted and left for the caller, not a broker-delivery
 guarantee. See [Roadmap](#roadmap).
 
-The axiom gate audits 91 theorem names and `nats-test` runs 217 checks. The gate
-runs during the default `Nats` build and the test executable is a default target,
-so a broken proof or check fails the build rather than waiting to be run by hand.
+The axiom gate audits 100 theorem names — eight of them the message-ownership
+results of the receive and hand-over path — and `nats-test` runs 223 checks. The
+gate runs during the default `Nats` build and the test executable is a default
+target, so a broken proof or check fails the build rather than waiting to be run
+by hand.
 
 ## Building and testing
 
@@ -84,12 +93,12 @@ someone to run the suite by hand.
 | --- | --- |
 | `flake.nix`, `flake.lock` | Lean 4.35.0 from nixpkgs, a C compiler for linking, `nats-server` and `natscli` for later transport tests |
 | `lakefile.toml` | package `nats`: library `Nats`, test library `NatsTest`, executable `nats-test` |
-| `Nats/Wire.lean` | the protocol's byte format: `ClientCommand` encoding, `ServerMessage` decoding |
+| `Nats/Wire.lean` | the protocol's byte format: `ClientCommand` encoding, the reference `ServerMessage` decoder, the view decoder and the grown receive buffer |
 | `Nats/Info.lean` | the `INFO` options object: nonce, payload limit, protocol generation, and the flags a client refuses to ignore |
 | `Nats/Auth.lean` | a credentials file: the JWT, the user NKey seed, their validation, and the `CONNECT` authentication fields |
-| `Nats/Connection.lean` | the protocol machine: phases, subscription table, flush correlation, payload limit, error classification |
-| `Nats/Headers.lean` | the `HMSG` header block: `NATS/1.0`, optional status, ordered fields, `HeaderError`, status 503 |
-| `Nats/Msg.lean` | a delivered message: subject, reply, parsed header block and payload |
+| `Nats/Connection.lean` | the protocol machine: phases, subscription table, flush correlation, payload limit, error classification, view deliveries |
+| `Nats/Headers.lean` | the `HMSG` header block as ranges of the header view: `NATS/1.0`, optional status, ordered fields, `HeaderError`, status 503 |
+| `Nats/Msg.lean` | a delivered message: subject, reply, parsed header block and payload, every byte field a view of the message's own frame |
 | `Nats/Subject.lean` | the name grammar: publish and subscription subjects, queue groups, inboxes |
 | `Nats/Subscription.lean` | `Options`, the three queue policies, and a subscription's bounded queue and counters |
 | `Nats/Request.lean` | `RequestError` and the `RequestResult` outcome of a request |
@@ -164,7 +173,8 @@ The format is the one documented at
 - **A header block is parsed from the exact segment the frame cut.** The
   `NATS/1.0` line, an optional three-digit status and each `key: value` line are
   bounded by the bytes the `HMSG` header size names, so a block that never ends
-  cannot make the scan outrun the buffer. Duplicate keys keep their wire order
+  cannot make the scan outrun the buffer. The status description and each key and
+  value are ranges of that header view, not copies. Duplicate keys keep their wire order
   and exact bytes; a malformed or truncated block ends the session rather than
   becoming a partially trusted `Msg`.
 - **A slow consumer is accounted for, not guessed at.** A subscription's queue
@@ -186,6 +196,22 @@ The format is the one documented at
   and an empty queue all leave the state unchanged and emit nothing. Inbound
   bytes queue non-request deliveries and settle request inboxes; the caller
   decides when to take a queued message.
+- **The receive path copies a message frame once.** A read is appended to a
+  grown buffer (`Nats.Wire.Buffer`), and the view decoder scans that buffer as
+  spans: the header line, the body, the remainder and every field are ranges,
+  so an incomplete or malformed frame copies nothing and a control frame carries
+  no message fields. A completed `MSG` or `HMSG` copies its whole frame once,
+  after the body and its terminating `\r\n` are confirmed, and rebases its
+  subject, sid, reply, header and payload onto that copy; moving them there copies
+  no field. The undecoded remainder stays a view of the read, so a message no
+  longer needs the read it came from while the bytes behind an unfinished frame
+  still do.
+- **Ownership survives the hand-over.** The connection's `Delivery` carries the
+  decoder's views unchanged; a delivery the subscription queue accepts is retained
+  as that exact `Msg`, in its queue or in its one `block` slot; and a settled
+  request carries the same `Msg` in its settlement. Equality of `Msg` is a
+  check-suite and witness facility — the derived instance copies each view it
+  compares — and no receive, delivery, queue or settlement path compares messages.
 
 ## Roadmap
 
@@ -207,11 +233,14 @@ the later ones build on the earlier ones.
    every successful decode strictly consumes bytes, which makes the frame
    splitter total (C32–C33), and `feed` applies exactly the frames a decoding
    trace takes, so a decoder error reaches `feed`'s failure branch after the
-   frames before it, with no `Send` after it (C34). The splitter stays private,
-   which is an implementation choice rather than a gap in that proof. What none
-   of the theorems establish is anything about a server: malformed-input
-   detection is proven against this client's own decoder and splitter, not
-   against what a server sends.
+   frames before it, with no `Send` after it (C34). The view decoder the
+   receive path runs is separately proven to agree with the reference decoder
+   shape by shape (`decodeSlice_refines_decode`), and the one frame copy it
+   makes for a completed message is the subject of the ownership results. The
+   splitter stays private, which is an implementation choice rather than a gap
+   in that proof. What none of the theorems establish is anything about a
+   server: malformed-input detection is proven against this client's own
+   decoder and splitter, not against what a server sends.
 2a. **The pure client model** — `Nats.Headers`, `Nats.Msg`, `Nats.Subject`,
    `Nats.Subscription`/`Nats.Options`, `Nats.Request` and `Nats.Client.Session`
    above the machine: bounded queues and their accounting, request instances and
@@ -222,9 +251,13 @@ the later ones build on the earlier ones.
    It closes with every model transition and rejection exercised by scripted
    bytes, no check opening a socket, and the model's gated invariants proved and
    audit-clean; C37, C46 and C67 are the pure boundary, the one-head `dropOldest`
-   condition and the public name surface rather than theorems. What it does not
-   establish is a server: a `deliver` effect is the model's acceptance of a
-   message, not a broker's delivery.
+   condition and the public name surface rather than theorems. The
+   message-ownership results connect the view decoder to the model's hand-over:
+   a completed message owns its frame, and its field and header ranges are views
+   of that frame; the connection delivery, the subscription queue and a
+   request settlement retain that same message. What it does not establish is a
+   server: a `deliver` effect is the model's acceptance of a message, not a
+   broker's delivery.
 2b. **Plain TCP, unauthenticated** — the driver that couples the session to a
    carrier, the `Std.Async.TCP` carrier and the `IO`/async loop, with reconnect
    and subscription replay as a machine transition. Its `CONNECT` carries no

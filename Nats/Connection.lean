@@ -506,9 +506,9 @@ Frames decoded before a malformed one are kept, because a transport that hands
 over two frames at once has to act on the good one exactly as it would have if
 they had arrived in two reads.
 
-The recursion terminates on the view's size: every successful `decodeSlice`
-strictly consumes bytes (`decodeSlice_success_strictly_consumes`), so each step
-hands the recursive call a strictly smaller view. -/
+The recursion terminates on the view's size: a successful `decodeSlice`
+returns its remainder as a view carrying the proof that it is strictly
+smaller, so each step hands the recursive call a strictly smaller view. -/
 private def takeFrames (buf : View) (frames : List ServerMessage) :
     List ServerMessage × Except String View :=
   match _hdecode : decodeSlice buf with

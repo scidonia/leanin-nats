@@ -7,7 +7,7 @@ axiom gate audits.
 
 Four outcomes appear below:
 
-- **Gated** — the declaration is named in one of the gate's four registrations, so
+- **Gated** — the declaration is named in one of the gate's registrations, so
   `lake build` collects its complete axiom set and fails on anything outside the
   allowlist (see [The axiom gate](#the-axiom-gate-c20)).
 - **Witness** — an `example` in the same source file instantiates the theorem's
@@ -32,47 +32,56 @@ also behavioural or structural, and the rest resolve to declarations below.
 | --- | --- | --- |
 | C11 | `Wire.pub_encoding_accounts_for_payload` (`Nats/Connection/Invariants/Wire.lean:78`), `Wire.pub_payload_block` (`:85`) | 2 examples, `:96`, `:103` |
 | C12 | `Wire.hpub_encoding_accounts_for_header_and_payload` (`:125`), `Wire.hpub_header_block` (`:140`), `Wire.hpub_payload_block` (`:153`) | 3 examples, `:132`, `:170`, `:183` |
-| C13 | `Wire.lineEnd?_go_bound` (`:198`), `Wire.lineEnd?_read_bound` (`:214`), `Wire.crlfAt_read_bound` (`:221`), `Wire.takeBody_slice_bounds` (`:227`), `Wire.decode_header_slice_bound` (`:243`), `Wire.decode_body_slice_bounds` (`:251`), `Wire.hmsg_body_cuts_in_bounds` (`:262`) | 7 examples, `:548-588` |
-| C14 | `Wire.msg_frame_no_reply_decodes` (`:786`), `Wire.msg_frame_with_reply_decodes` (`:819`), `Wire.hmsg_frame_no_reply_decodes` (`:859`), `Wire.hmsg_frame_with_reply_decodes` (`:910`), `Wire.ping_frame_decodes` (`:959`), `Wire.pong_frame_decodes` (`:973`), `Wire.ok_frame_decodes` (`:988`), `Wire.info_frame_decodes` (`:1006`), `Wire.err_frame_decodes` (`:1030`) | 9 examples, `:1056-1190` |
-| C32 | `Wire.decode_success_strictly_consumes` (`:324`) | 1 example, `:1198` |
+| C13 | `Wire.lineEnd?_go_bound` (`:198`), `Wire.lineEnd?_read_bound` (`:214`), `Wire.crlfAt_read_bound` (`:221`), `Wire.takeBody_slice_bounds` (`:227`), `Wire.decode_header_slice_bound` (`:243`), `Wire.decode_body_slice_bounds` (`:251`), `Wire.hmsg_body_cuts_in_bounds` (`:262`) | 7 examples, `:548-581` |
+| C14 | `Wire.msg_frame_no_reply_decodes` (`:786`), `Wire.msg_frame_with_reply_decodes` (`:819`), `Wire.hmsg_frame_no_reply_decodes` (`:859`), `Wire.hmsg_frame_with_reply_decodes` (`:910`), `Wire.ping_frame_decodes` (`:959`), `Wire.pong_frame_decodes` (`:973`), `Wire.ok_frame_decodes` (`:988`), `Wire.info_frame_decodes` (`:1006`), `Wire.err_frame_decodes` (`:1030`) | 9 examples, `:1056-1184` |
+| C32 | `Wire.decode_success_strictly_consumes` (`:324`) | 1 example, `:1286` |
+| the view decoder | `Wire.decodeSlice_refines_decode` (`:2701`), over `SliceShape` (`:2587`) | the composed statement; the per-shape results at `:1755-2700` are its parts |
 
-Every one of those 22 declarations is gated (`Nats/Connection/Invariants.lean:77-99`).
-C11 and C12 compare `encode` against the bundle's own renderers, `renderPub` (`:73`)
-and `renderHpub` (`:120`), so the comparison is not the encoder against itself. C14's
+Every one of those 22 C-numbered declarations is gated
+(`Nats/Connection/Invariants.lean:83-106`), and the same block's 23rd name is
+`Wire.decodeSlice_refines_decode`. C11 and C12 compare `encode` against the bundle's
+own renderers, `renderPub` (`:73`) and `renderHpub` (`:120`), so the comparison is not
+the encoder against itself. C14's
 theorems take the header grammar as hypotheses — `HeaderShape` (`:637`) and `BodyLine`
 (`:768`) — because the core library has no `String.splitOn` lemmas; the witnesses
 discharge those hypotheses from literal frames, and the byte checks cover the same
 shapes independently (`NatsTest/Wire.lean:97-211`).
 
+The view decoder is the one the receive path runs. `SliceShape` names the same frame
+shapes, and `decodeSlice_refines_decode` states that `decodeSlice` decodes each of
+them to the same frame kind and leaves the same remaining bytes as the reference
+`Nats.Wire.decode`. It belongs to the receive path rather than to the byte-level
+decoder, which is why it carries no C identifier of its own.
+
 ## Machine results (C15–C19)
 
 All declarations are in `Nats/Connection/Invariants/Machine.lean`. The 28 names in the
-gate's machine block (`Nats/Connection/Invariants.lean:103-131`) cover these results
+gate's machine block (`Nats/Connection/Invariants.lean:110-138`) cover these results
 except the C19 refusal theorems listed in its row, which are not separately registered.
 
 | id | declarations | witness |
 | --- | --- | --- |
 | C15 | `publish_body_within_limit` (`:372`), `publish_step_within_limit` (`:384`) | 2 examples, `:402`, `:412` |
-| C16 | `complaint_fatal_terminal` (`:1540`), `err_step_noSend` (`:1548`), `terminal_no_send` (`:1663`), `fatal_err_no_later_send` (`:1679`), `feed_outcome_accounted` (`:1693`) | 3 of 3: `:1753`, `:1761`, `:1770` |
-| C17 | `deliver_names_live_sid` (`:1287`), `frame_step_deliver_live` (`:1349`) | 2 examples, `:1360`, `:1370` |
-| C18 | `flush_ok` (`:612`), `flush_queue_ok` (`:1209`), `pong_settles_head` (`:812`), `acknowledged_ack_is_head` (`:830`), `step_ack_only_pong` (`:1435`), `step_ack_is_head` (`:1443`), `frame_step_ack` (`:1460`), `step_frame_queue` (`:968`), `stepAll_queue` (`:1003`), `feed_queue` (`:1016`) | 9 examples, `:1470-1536` |
-| C19 | `publish_ok_phase` (`:345`), `subscribe_ok_phase` (`:501`), `unsubscribe_ok_phase` (`:593`), `flush_ok_phase` (`:642`), `close_ok_phase` (`:695`), `command_step_connected` (`:1882`), `step_terminal` (`:712`), `feed_terminal` (`:720`), `terminal_step` (`:1604`), plus the refusal theorems `publish_*` (`:318-343`), `subscribe_*` (`:476-499`), `unsubscribe_*` (`:568-591`), `flush_*` (`:621-640`), `close_*` (`:679-692`) | 28 examples, `:1899-2040` |
+| C16 | `complaint_fatal_terminal` (`:1544`), `err_step_noSend` (`:1552`), `terminal_no_send` (`:1667`), `fatal_err_no_later_send` (`:1683`), `feed_outcome_accounted` (`:1697`) | 3 of 3: `:1757`, `:1765`, `:1774` |
+| C17 | `deliver_names_live_sid` (`:1287`), `frame_step_deliver_live` (`:1349`) | 2 examples, `:1360`, `:1371` |
+| C18 | `flush_ok` (`:612`), `flush_queue_ok` (`:1209`), `pong_settles_head` (`:812`), `acknowledged_ack_is_head` (`:830`), `step_ack_only_pong` (`:1439`), `step_ack_is_head` (`:1447`), `frame_step_ack` (`:1464`), `step_frame_queue` (`:968`), `stepAll_queue` (`:1003`), `feed_queue` (`:1016`) | 9 examples, `:1474-1540` |
+| C19 | `publish_ok_phase` (`:345`), `subscribe_ok_phase` (`:501`), `unsubscribe_ok_phase` (`:593`), `flush_ok_phase` (`:642`), `close_ok_phase` (`:695`), `command_step_connected` (`:1911`), `step_terminal` (`:712`), `feed_terminal` (`:720`), `terminal_step` (`:1608`), plus the refusal theorems `publish_*` (`:318-343`), `subscribe_*` (`:476-499`), `unsubscribe_*` (`:568-591`), `flush_*` (`:621-640`), `close_*` (`:679-692`) | 28 examples, `:1928-2074` |
 
 C16's `feed_outcome_accounted` is proved and gated, and its statement is the machine's
 answer to a splitter report: a feed outcome is either the frames' effects and phase, or
 those effects followed by one `closed` with a cause, with a terminal state
-(`:1693-1745`). The link from a decoder error to that branch is C34's, in
+(`:1697-1751`). The link from a decoder error to that branch is C34's, in
 `Nats.Connection`; the module states that boundary at `:17-26`. The third example
-(`:1770`) is the malformed-read witness: it takes `PING\r\nBOGUS\r\n`, obtains that
+(`:1774`) is the malformed-read witness: it takes `PING\r\nBOGUS\r\n`, obtains that
 read's `DecodeTrace` and refined `feed` outcome from `feed_refines_decoded_frames`, and
-applies `feed_outcome_accounted` (`:1863`) to show the outcome's effects are the ping's
+applies `feed_outcome_accounted` (`:1892`) to show the outcome's effects are the ping's
 effects followed by exactly one close. The two earlier examples cover a fatal `-ERR`
 followed by a frame.
 
 ## Client model results (C37–C72)
 
-The declarations live in `Nats/Client/Invariants/`; the registrations are the seven
-blocks of `Nats/Client/Invariants.lean:22-80`. `C37`, `C46` and `C67` have no single
+The declarations live in `Nats/Client/Invariants/`; the registrations are the nine
+blocks of `Nats/Client/Invariants.lean:24-92`. `C37`, `C46` and `C67` have no single
 declaration: `C37` is the boundary, `C46`'s `dropOldest` condition is covered by the
 implementation and the public policy checks, and `C67` is the compiled public surface.
 
@@ -80,18 +89,18 @@ implementation and the public policy checks, and `C67` is the compiled public su
 
 | id | declarations | witness |
 | --- | --- | --- |
-| C38 | `Headers.parseHeaders_sound_bounds` (`Nats/Client/Invariants/Headers.lean:213`) | 2 examples, `:296` (a 503 block) and `:311` (a statusless block with duplicate keys) |
-| C39 | `Headers.isNoResponders_iff_status503` (`:280`), over `HeaderBlock.status` | 1 example, `:319`; the public check also distinguishes 200 and a statusless block |
+| C38 | `Headers.parseHeaders_sound_bounds` (`Nats/Client/Invariants/Headers.lean:215`) | 2 examples, `:298` (a 503 block) and `:314` (a statusless block with duplicate keys) |
+| C39 | `Headers.isNoResponders_iff_status503` (`:282`), over `HeaderBlock.status` | 1 example, `:323`; the public check also distinguishes 200 and a statusless block |
 
 `parseHeaders_sound_bounds` concludes `WellFormed raw h` — three-digit status,
 nonempty printable keys, line-safe values, each key and value no longer than the
 supplied segment — and `h.fields.length ≤ raw.size`. The `WellFormed` structure is
-`Nats/Headers.lean:197`; the parse is `:359`. `C67` has no theorem: the names are
+`Nats/Headers.lean:204`; the parse is `:365`. `C67` has no theorem: the names are
 checked by compiling public uses (`NatsTest/Client/Session.lean:53-54`) and by the
-separate declarations `Nats.Msg` (`Nats/Msg.lean:23`), `Nats.Options`
+separate declarations `Nats.Msg` (`Nats/Msg.lean:37`), `Nats.Options`
 (`Nats/Subscription.lean:46`), `Nats.Subscription` (`:106`), `Nats.Event`
 (`Nats/Client.lean:51`), `Nats.RequestError` (`Nats/Request.lean:23`) and
-`Nats.Headers.HeaderError` (`Nats/Headers.lean:217`). `Nats.Subscription` and
+`Nats.Headers.HeaderError` (`Nats/Headers.lean:224`). `Nats.Subscription` and
 `Nats.Connection.Subscription` (`Nats/Connection.lean:87`) are distinct structures, not
 an alias and a copy.
 
@@ -99,8 +108,8 @@ an alias and a copy.
 
 | id | declarations | witness |
 | --- | --- | --- |
-| C40 | `Payload.delivered_payload_within_carried_max_payload` (`Nats/Client/Invariants/Payload.lean:442`) | 1 example, `:589`, at exactly the carried limit |
-| C41 | `Payload.oversized_payload_fails_before_effects` (`:539`) | 3 examples, `:606`, `:611`, `:617` |
+| C40 | `Payload.delivered_payload_within_carried_max_payload` (`Nats/Client/Invariants/Payload.lean:442`) | 1 example, `:590`, at exactly the carried limit |
+| C41 | `Payload.oversized_payload_fails_before_effects` (`:539`) | 3 examples, `:609`, `:614`, `:620` |
 
 C40 quantifies over a successful `feedLog`, requires `hlog : log.map Prod.snd =
 deliveriesOf outcome.effects`, and bounds every logged delivery by the limit paired
@@ -120,7 +129,7 @@ same walk sends or delivers.
 
 C43's theorem covers accepted subscription tokens; the queue-group and inbox-id rule is
 the `isToken` definition enforced by `subscribe` and `request`
-(`Nats/Client/Session.lean:657-686,742-755`), and the public checks assert the refusals.
+(`Nats/Client/Session.lean:662-691,747-760`), and the public checks assert the refusals.
 The generic `inbox` formatter assumes valid prefix and id tokens; the session validates
 the caller's inbox id and always uses the `INBOX` prefix.
 
@@ -128,33 +137,39 @@ the caller's inbox id and always uses the `INBOX` prefix.
 
 | id | declarations | witness |
 | --- | --- | --- |
-| C45 | `Queue.queue_length_bounded` (`Nats/Client/Invariants/Queue.lean:182`), over valid options and a within-bounds starting queue | bound example `:820`; byte-cap examples `:776`, `:797` |
-| C46 | no separately gated atomic-eviction theorem; `receive` (`Nats/Client/Queue.lean:131-221`) and the public `exactDropPolicies` / `byteCapBoundary` checks | the blocked-arrival case is C47's theorem, `:650` |
-| C47 | `Nats.Client.Queue.queue_accounting_conserved` (`Nats/Client/Queue.lean:421`), `Queue.slow_consumer_event_edge_triggered` (`:573`), `Queue.receive_blocked_arrival_is_counted_drop` (`:650`) | literal blocked arrival `:759`; mixed and finite-full episodes `:1000`, `:1035` |
-| C48 | `Queue.delivered_is_fifo_subsequence` (`:255`) | 1 example, `:810`, a literal `dropOldest` run |
-| C49 | `Queue.closed_state_no_delivery` (`:638`) | 1 example, `:1045`, a literal close with queued messages |
+| C45 | `Queue.queue_length_bounded` (`Nats/Client/Invariants/Queue.lean:183`), over valid options and a within-bounds starting queue | bound example `:821`; byte-cap examples `:777`, `:798` |
+| C46 | no separately gated atomic-eviction theorem; `receive` (`Nats/Client/Queue.lean:131-221`) and the public `exactDropPolicies` / `byteCapBoundary` checks | the blocked-arrival case is C47's theorem, `:651` |
+| C47 | `Nats.Client.Queue.queue_accounting_conserved` (`Nats/Client/Queue.lean:421`), `Queue.slow_consumer_event_edge_triggered` (`:574`), `Queue.receive_blocked_arrival_is_counted_drop` (`:651`) | literal blocked arrival `:760`; mixed and finite-full episodes `:1001`, `:1036` |
+| C48 | `Queue.delivered_is_fifo_subsequence` (`:256`) | 1 example, `:811`, a literal `dropOldest` run |
+| C49 | `Queue.closed_state_no_delivery` (`:639`) | 1 example, `:1046`, a literal close with queued messages |
 
 C47's `slow_consumer_event_edge_triggered` is stated over `SlowConsumerEpisode`
-(`:487`): it proves exactly one report across the episode, `finish.slowConsumerArmed =
+(`:488`): it proves exactly one report across the episode, `finish.slowConsumerArmed =
 options.hasSpace finish`, and the run's subscription equal to `finish`. The
 blocked-arrival theorem states that a later frame behind an occupied `block` slot is
-counted received and dropped, with the queue and pending message unchanged.
+counted received and dropped, with the queue and pending message unchanged. The accepted
+`Msg` is retained unchanged, which is the separate
+`QueueOwnership.deliverTo_queue_retains_exact_msg`
+(`Nats/Client/Invariants/QueueOwnership.lean:37`).
 
 ### Requests (C50–C56)
 
 | id | declarations | witness |
 | --- | --- | --- |
 | C50 | no theorem: `RequestResult` is definitionally `Except RequestError Msg` (`Nats/Request.lean:34`), with `closed : Option String` (`:23-31`) | public checks assert all five outcome shapes |
-| C51 | `Request.request_settles_at_most_once` (`Nats/Client/Invariants/Request.lean:327`) | example `:459`, distinct handles `7` and `8` |
-| C52 | `Request.late_response_is_discarded` (`:337`) | example `:469` |
-| C53 | `Request.late_timeout_is_noop` (`:344`) | example `:475` |
-| C54 | `Request.status503_settles_noResponders` (`:351`) | example `:480` |
-| C55 | `Request.close_settles_every_pending_request` (`:365`) | examples `:490` (fatal cause), `:501` (clean) |
-| C56 | `Request.settlement_unsubscribes_inbox_once` (`:418`) | example `:512` |
+| C51 | `Request.request_settles_at_most_once` (`Nats/Client/Invariants/Request.lean:328`) | example `:462`, distinct handles `7` and `8` |
+| C52 | `Request.late_response_is_discarded` (`:338`) | example `:473` |
+| C53 | `Request.late_timeout_is_noop` (`:345`) | example `:480` |
+| C54 | `Request.status503_settles_noResponders` (`:352`) | example `:485` |
+| C55 | `Request.close_settles_every_pending_request` (`:366`) | examples `:495` (fatal cause), `:506` (clean) |
+| C56 | `Request.settlement_unsubscribes_inbox_once` (`:419`) | example `:517` |
 
 C51 is stated over a tracker whose pending handles are distinct and each below
 `nextHandle`; its conclusion is that a trace's settlement handles are `Nodup`. C56
-equates the ordered unsubscribe list with the settlement list's sids.
+equates the ordered unsubscribe list with the settlement list's sids. The answer a
+settlement carries is the `Msg` the delivery path built, which is the separate
+`RequestOwnership.deliverTo_request_settlement_preserves_msg`
+(`Nats/Client/Invariants/RequestOwnership.lean:29`).
 
 ### The session (C57–C66)
 
@@ -198,26 +213,59 @@ tracker, `nextSid` and every other sid unchanged, and emits no send or settlemen
 composes a dequeue and a clean close: the dequeued head appears once, then the remaining
 suffix in FIFO order.
 
+## The message ownership results
+
+Eight gated results state the byte boundary of the receive and hand-over path. They are
+not C-numbered, because they state one path's ownership rather than a numbered
+behavioural invariant; the [module map](modules.md#the-message-ownership-bundles) gives
+each module's role.
+
+| id | declaration | what it states | witness |
+| --- | --- | --- | --- |
+| ownership | `OwnFrame.ownFrame_copies_exact_prefix` (`Nats/Connection/Invariants/OwnFrame.lean:10`) | a completed frame's copy is exactly the read's leading frame bytes, from the read's own backing array | example `:81`, a 31-byte frame in a 33-byte read starting at offset 4 |
+| ownership | `Rebase.rebase_owner_and_frame_offsets` (`Nats/Connection/Invariants/Rebase.lean:10`) | moving a field onto that copy changes only its backing array and offsets | example `:99`, one field at frame offset 4 |
+| ownership | `DecodeSliceMsgOwnership.decodeSlice_msg_owner_and_suffix` (`Nats/Connection/Invariants/DecodeSliceMsgOwnership.lean:191`) | a successful `MSG` decode returns the read after its frame as a range, and subject, sid, reply and payload are backed by the copy within its bounds | example `:525`, a literal frame followed by a `PING` |
+| ownership | `DecodeSliceHMsgOwnership.decodeSlice_hmsg_owner_and_suffix` (`Nats/Connection/Invariants/DecodeSliceHMsgOwnership.lean:216`) | the same for an `HMSG`, with the header and payload both ranges of the copy | example `:543` |
+| ownership | `HeaderViewOwnership.parseHeaders_views_within_raw` (`Nats/Connection/Invariants/HeaderViewOwnership.lean:170`) | every parsed description, key and value is a range of the header view it was handed; a status with no description is the empty default | examples `:247`, `:293` |
+| ownership | `DeliveryOwnership.deliver_emits_exact_views_after_sub_lookup` (`Nats/Connection/Invariants/DeliveryOwnership.lean:9`) | a successful sid lookup emits a `Delivery` whose five fields are exactly the message's views | example `:61`, five ranges of one owner |
+| ownership | `QueueOwnership.deliverTo_queue_retains_exact_msg` (`Nats/Client/Invariants/QueueOwnership.lean:37`) | an accepted arrival is in the resulting interest's queue or its one `block` slot, as the exact `Msg` built from the delivery's views | examples `:225` (room), `:240` (blocked) |
+| ownership | `RequestOwnership.deliverTo_request_settlement_preserves_msg` (`Nats/Client/Invariants/RequestOwnership.lean:29`) | a settlement carries the pending instance's handle and sid and `.ok` of that same `Msg`, unless a 503 header makes it `noResponders` | example `:131` |
+
+The first five quantify over `Nats.Wire` values: a read, a frame, a header view. The
+last three quantify over the client model's hand-over: a `State`, a `Connection.Delivery`,
+an `Interest`, a pending request. Between the two, the header ranges compose because
+the `HMSG` decode result makes the header view a range of the message's own frame.
+
+What they establish is that the copy and the views are what the runtime does, not an
+allocation claim about a server: no theorem here says a transport reuses its buffer,
+and none says when a transport may. The decoder's remainder is still a view of the
+read, so a caller keeps the bytes an unfinished frame depends on; that obligation is
+the transport's, and it is stated in `docs/architecture.md`.
+
+All eight carry concrete witnesses and all eight are gated: six in the connection
+gate's ownership block (`Nats/Connection/Invariants.lean:157-183`) and two in the client
+gate (`Nats/Client/Invariants.lean:53-59`).
+
 ## The axiom gate (C20)
 
-`Nats/Connection/Invariants.lean` defines the command and invokes it over four
+`Nats/Connection/Invariants.lean` defines the command and invokes it over ten
 explicit lists; `Nats/Client/Invariants.lean` imports that module and invokes the same
-command over seven more. The mechanism, in `#assert_core_axioms` (`:40-73`):
+command over nine more. The mechanism, in `#assert_core_axioms` (`:46-79`):
 
-1. The allowlist is `#[propext, Classical.choice, Quot.sound]` (`:41`); in the source
+1. The allowlist is `#[propext, Classical.choice, Quot.sound]` (`:47`); in the source
    each name is a Lean name literal with the double-backtick quoting dropped here.
 2. For each name, `realizeGlobalConstNoOverloadWithInfo` resolves it and
    `Environment.find?` looks the declaration up. A name that does not resolve is a
-   failure (`:43-48`).
+   failure (`:50-54`).
 3. The declaration must be a theorem — `.thmInfo`, not a `def` that would silently
    audit `[]` — and its type must be a proposition, checked with `Meta.isProp`
-   (`:49-58`).
+   (`:57-61`).
 4. `Lean.collectAxioms` returns the theorem's complete axiom set, which is the kernel's
    own record rather than the text `#print axioms` would print. The set is rendered,
    including `[]` when empty, and every name outside the allowlist is collected
-   (`:59-70`).
+   (`:63-72`).
 5. One line per theorem is logged as a pass or a failure; any failure raises
-   `throwError`, so the module — and therefore `lake build` — fails (`:61-73`).
+   `throwError`, so the module — and therefore `lake build` — fails (`:68-79`).
 
 Because it is an elaborator command, it runs when a module listing names is elaborated,
 and `Nats.lean:14` and `Nats.lean:20` import the two gate modules, so the default
@@ -230,19 +278,27 @@ The registrations:
 
 | block | names | line range |
 | --- | --- | --- |
-| wire results, C11–C14 and C32 | 22 | `Nats/Connection/Invariants.lean:77-99` |
-| machine results, C15–C19 | 28 | `:103-131` |
-| replacement results, C26–C30 | 6 | `:135-141` |
-| the refinement result, C34 | 1 | `:145-146` |
-| headers and status, C38–C39 | 2 | `Nats/Client/Invariants.lean:22-24` |
-| the inbound payload limit, C40–C41 | 2 | `:28-30` |
-| subjects and inboxes, C42–C44 | 3 | `:34-37` |
-| bounded queues, C45–C49 | 6 | `:41-47` |
-| requests, C51–C56 | 6 | `:51-57` |
-| the session, C57–C66 | 10 | `:61-71` |
-| caller dequeue, C68–C72 | 5 | `:75-80` |
+| wire results, C11–C14, C32 and the view decoder | 23 | `Nats/Connection/Invariants.lean:83-106` |
+| machine results, C15–C19 | 28 | `:110-138` |
+| replacement results, C26–C30 | 6 | `:142-148` |
+| the refinement result, C34 | 1 | `:152-153` |
+| the frame copy | 1 | `:157-158` |
+| the field rebase | 1 | `:162-163` |
+| the `MSG` decode ownership | 1 | `:167-168` |
+| the `HMSG` decode ownership | 1 | `:172-173` |
+| the parsed header ranges | 1 | `:177-178` |
+| the delivery's view preservation | 1 | `:182-183` |
+| headers and status, C38–C39 | 2 | `Nats/Client/Invariants.lean:24-26` |
+| the inbound payload limit, C40–C41 | 2 | `:30-32` |
+| subjects and inboxes, C42–C44 | 3 | `:36-39` |
+| bounded queues, C45–C49 | 6 | `:43-49` |
+| the queue's delivery ownership | 1 | `:53-54` |
+| the request settlement's ownership | 1 | `:58-59` |
+| requests, C51–C56 | 6 | `:63-69` |
+| the session, C57–C66 | 10 | `:73-83` |
+| caller dequeue, C68–C72 | 5 | `:87-92` |
 
-That is 91 audited theorem names: 57 in the connection gate and 34 in the client gate.
+That is 100 audited theorem names: 64 in the connection gate and 36 in the client gate.
 The gate is the evidence for C20: a theorem resting on `sorryAx` or on any other axiom
 cannot pass, and the report makes each theorem's actual set visible rather than leaving
 a silent pass. What the gate does not do is establish a statement's meaning; a clean
@@ -260,12 +316,12 @@ concrete witnesses.
 | --- | --- | --- |
 | C26 | `Nats.Auth.jwtAuth_success_binds_payload_subject` (`Nats/Auth.lean:465`) | Deferred: theorem proved and gated; the concrete fixture evaluation is blocked on the JWT member reader |
 | C27 | `Nats.Auth.decodeSeed_bad_crc_names_checksum` (`Nats/Auth.lean:532`), over `userSeedBytesWithBadCrc` (`:516`) | Present: `NatsTest/Auth.lean:333`, applying the theorem to the `seedBadChecksum` fixture |
-| C28 | `Machine.recoverable_err_step_reports_exact_text` (`Nats/Connection/Invariants/Machine.lean:1577`) | 2 examples, `:1588`, `:1595` |
-| C29 | `Machine.msg_step_delivery_names_frame_sid` (`:1388`), `Machine.hmsg_step_delivery_names_frame_sid` (`:1401`) | 2 examples, `:1415`, `:1423` |
+| C28 | `Machine.recoverable_err_step_reports_exact_text` (`Nats/Connection/Invariants/Machine.lean:1581`) | 2 examples, `:1592`, `:1599` |
+| C29 | `Machine.msg_step_delivery_names_frame_sid` (`:1390`), `Machine.hmsg_step_delivery_names_frame_sid` (`:1403`) | 2 examples, `:1417`, `:1427` |
 | C30 | `Machine.later_info_replaces_carried_max_payload` (`:432`) | Deferred: theorem proved and gated; the concrete INFO parse is blocked on the same reader |
-| C31 | no theorem: the suite's shape | `closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged` (`NatsTest/Connection.lean:844`) is the retired journey check, now ordinary |
+| C31 | no theorem: the suite's shape | `closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged` (`NatsTest/Connection.lean:843`) is the retired journey check, now ordinary |
 
-The six theorems are gated (`Nats/Connection/Invariants.lean:135-141`). C26 and C30 are
+The six theorems are gated (`Nats/Connection/Invariants.lean:142-150`). C26 and C30 are
 universally quantified and proved — `jwtAuth` success always binds the payload subject,
 and a later `INFO` always replaces the carried limit — but the tree contains no example
 instantiating either with the fixture bytes, because evaluating `jwtSubject` and
@@ -285,17 +341,19 @@ sixth top-level check group remains to be registered.
 
 | id | declaration | status |
 | --- | --- | --- |
-| C32 | `Wire.decode_success_strictly_consumes` (`Nats/Connection/Invariants/Wire.lean:324`), gated | witness at `:1198`: a `PING` frame plus one stray byte leaves a strictly smaller remainder |
-| C33 | `takeFrames` (`Nats/Connection.lean:502-509`) | structural: a private total definition whose recursion is measured by `buf.size`, discharged with C32 (`:508-509`); no proposition to witness, and its behaviour is covered by the connection checks |
-| C34 | `Nats.Connection.feed_refines_decoded_frames` (`Nats/Connection.lean:778`), gated | 4 examples, `:910` (the trace), `:923` (the malformed feed), `:941` (the failure suffix), `:952` (an unfinished frame kept as the buffer) |
+| C32 | `Wire.decode_success_strictly_consumes` (`Nats/Connection/Invariants/Wire.lean:324`), gated | witness at `:1286`: a `PING` frame plus one stray byte leaves a strictly smaller remainder |
+| C33 | `takeFrames` (`Nats/Connection.lean:512-519`) | structural: a private total definition whose recursion is measured by `buf.size`, with the strict-decrease proof `decodeSlice` returns in its own result (`:518-519`); no proposition to witness, and its behaviour is covered by the connection checks |
+| C34 | `Nats.Connection.feed_refines_decoded_frames` (`Nats/Connection.lean:790`), gated | 4 examples, `:996` (the trace), `:1004` (the malformed feed), `:1022` (the failure suffix), `:1033` (an unfinished frame kept as the buffer) |
 
-C34 is stated over `DecodeTrace` (`Nats/Connection.lean:654`), a three-constructor
+C34 is stated over `DecodeTrace` (`Nats/Connection.lean:665`), a three-constructor
 relation: stop on an incomplete frame, stop on a malformed one, or take a frame and
 continue. That is how a statement names the splitter's frames without naming the
-private definition; `takeFrames_trace` (`:678`) connects the definition to the relation.
+private definition; `takeFrames_trace` (`:690`) connects the definition to the relation.
 The theorem quantifies over arbitrary bytes and requires only that the connection is not
 already terminal, and its malformed branch says the appended failure effects contain no
-`Send` (`:778-830`).
+`Send`. The view decoder's own agreement with the reference decoder is
+`Wire.decodeSlice_refines_decode` (`Nats/Connection/Invariants/Wire.lean:2701`), in the
+wire results above.
 
 C35 and C36 are open support criteria, not proved results: neither has a declaration or
 a gate record. Both are fixed-input parser evaluations, not universal claims:

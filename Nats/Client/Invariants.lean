@@ -12,7 +12,9 @@ import Nats.Client.Invariants.Headers
 import Nats.Client.Invariants.Payload
 import Nats.Client.Invariants.Subject
 import Nats.Client.Invariants.Queue
+import Nats.Client.Invariants.QueueOwnership
 import Nats.Client.Invariants.Request
+import Nats.Client.Invariants.RequestOwnership
 import Nats.Client.Invariants.Session
 
 namespace Nats.Client.Invariants
@@ -45,6 +47,16 @@ namespace Nats.Client.Invariants
   Queue.slow_consumer_event_edge_triggered
   Queue.closed_state_no_delivery
   Queue.receive_blocked_arrival_is_counted_drop
+
+/-! ## Queue ownership on the delivery path -/
+
+#assert_core_axioms
+  QueueOwnership.deliverTo_queue_retains_exact_msg
+
+/-! ## Request settlement ownership on the delivery path -/
+
+#assert_core_axioms
+  RequestOwnership.deliverTo_request_settlement_preserves_msg
 
 /-! ## Requests -/
 

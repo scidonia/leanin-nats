@@ -28,6 +28,12 @@
 import Lean
 import Nats.Connection.Invariants.Wire
 import Nats.Connection.Invariants.Machine
+import Nats.Connection.Invariants.OwnFrame
+import Nats.Connection.Invariants.Rebase
+import Nats.Connection.Invariants.DecodeSliceMsgOwnership
+import Nats.Connection.Invariants.DecodeSliceHMsgOwnership
+import Nats.Connection.Invariants.HeaderViewOwnership
+import Nats.Connection.Invariants.DeliveryOwnership
 
 namespace Nats.Connection.Invariants
 
@@ -145,5 +151,35 @@ elab "#assert_core_axioms " ids:ident* : command => do
 
 #assert_core_axioms
   Nats.Connection.feed_refines_decoded_frames
+
+/-! ## Frame ownership -/
+
+#assert_core_axioms
+  Nats.Connection.Invariants.OwnFrame.ownFrame_copies_exact_prefix
+
+/-! ## Rebasing fields onto a frame -/
+
+#assert_core_axioms
+  Nats.Connection.Invariants.Rebase.rebase_owner_and_frame_offsets
+
+/-! ## Message decode ownership -/
+
+#assert_core_axioms
+  Nats.Connection.Invariants.DecodeSliceMsgOwnership.decodeSlice_msg_owner_and_suffix
+
+/-! ## Header-bearing message decode ownership -/
+
+#assert_core_axioms
+  Nats.Connection.Invariants.DecodeSliceHMsgOwnership.decodeSlice_hmsg_owner_and_suffix
+
+/-! ## Parsed header view ownership -/
+
+#assert_core_axioms
+  Nats.Connection.Invariants.HeaderViewOwnership.parseHeaders_views_within_raw
+
+/-! ## Delivery preservation -/
+
+#assert_core_axioms
+  Nats.Connection.Invariants.DeliveryOwnership.deliver_emits_exact_views_after_sub_lookup
 
 end Nats.Connection.Invariants
