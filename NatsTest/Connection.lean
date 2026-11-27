@@ -306,7 +306,7 @@ def aFrameSplitAcrossTwoReadsIsAppliedOnceItCompletes : IO Result :=
         | .error message => check name false message
         | .ok outcome =>
           check name
-            (deliveries outcome == [{ subject := "news", sid := "1", payload := bytes "hello" }])
+            (deliveries outcome == [{ subject := viewOfString "news", sid := viewOfString "1", payload := viewOfString "hello" }])
             s!"deliveries {repr (deliveries outcome)}"
 
 def aGreetingSplitAcrossTwoReadsStillProducesOneConnect : IO Result :=
@@ -479,7 +479,7 @@ def aDeliveryNamesTheSubscriptionAndItsPayload : IO Result :=
     | .error message => check name false message
     | .ok outcome =>
       check name
-        (deliveries outcome == [{ subject := "news", sid := "1", payload := bytes "hi" }]
+        (deliveries outcome == [{ subject := viewOfString "news", sid := viewOfString "1", payload := viewOfString "hi" }]
           && outcome.state.phase == .connected)
         s!"deliveries {repr (deliveries outcome)}, phase {phaseName outcome.state.phase}"
 
@@ -493,7 +493,7 @@ def aDeliveryKeepsTheReplySubject : IO Result :=
     | .ok outcome =>
       check name
         (deliveries outcome ==
-          [{ subject := "news", sid := "1", replyTo := some "answer.here", payload := bytes "hi" }])
+          [{ subject := viewOfString "news", sid := viewOfString "1", replyTo := some (viewOfString "answer.here"), payload := viewOfString "hi" }])
         s!"deliveries {repr (deliveries outcome)}"
 
 def aHeaderDeliveryKeepsHeaderAndPayloadApart : IO Result :=
@@ -506,8 +506,7 @@ def aHeaderDeliveryKeepsHeaderAndPayloadApart : IO Result :=
     | .ok outcome =>
       check name
         (deliveries outcome ==
-          [{ subject := "news", sid := "1", header := some (bytes "NATS/1.0\r\n\r\n"),
-             payload := bytes "hi" }])
+          [{ subject := viewOfString "news", sid := viewOfString "1", header := some (viewOfString "NATS/1.0\r\n\r\n"), payload := viewOfString "hi" }])
         s!"deliveries {repr (deliveries outcome)}"
 
 def aDeliveryForASubscriptionThatIsNotLiveEndsTheConnection : IO Result :=
@@ -824,7 +823,7 @@ def aDrainingConnectionStillDelivers : IO Result :=
         | .error message => check name false message
         | .ok outcome =>
           check name
-            (deliveries outcome == [{ subject := "news", sid := "1", payload := bytes "hi" }])
+            (deliveries outcome == [{ subject := viewOfString "news", sid := viewOfString "1", payload := viewOfString "hi" }])
             s!"deliveries {repr (deliveries outcome)}"
 
 def aClosedConnectionRefusesBytes : IO Result :=
@@ -890,7 +889,7 @@ def closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged : IO Result
                             && sends pinged == [bytes "PONG\r\n"] && acks pinged == []
                             && pinged.state.phase == .draining
                             && deliveries delivered ==
-                              [{ subject := "news", sid := "1", payload := bytes "hi" }]
+                              [{ subject := viewOfString "news", sid := viewOfString "1", payload := viewOfString "hi" }]
                             && refusedMentioning "closing"
                               (publish draining.state "news" none (bytes "hi"))
                             && refusedMentioning "closing"

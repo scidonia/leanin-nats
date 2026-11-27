@@ -14,6 +14,7 @@ namespace NatsTest.Client.Request
 
 open NatsTest
 open Nats
+open Nats.Wire
 open Nats.Client.Request
 
 /-- The tracker the checks begin from: seven handles already allocated, so the
@@ -40,7 +41,7 @@ private def pending8 : Pending :=
 
 /-- The answer a responder sends on `INBOX.session42.0`. -/
 private def answered : Nats.Msg :=
-  { subject := "INBOX.session42.0", payload := "done".toUTF8 }
+  { subject := viewOfString "INBOX.session42.0", payload := viewOfString "done" }
 
 /-- A request begins by subscribing to its reply inbox and publishing the
 request itself with that inbox as the reply subject: the returned handle is
@@ -76,7 +77,7 @@ def responseSettlesOnlyMatchingRequest : IO Result :=
   let expected : List Settlement :=
     [{ handle := handle7, sid := "1", result := .ok answered }]
   let answeredOther : Nats.Msg :=
-    { subject := "INBOX.session42.1", payload := "done".toUTF8 }
+    { subject := viewOfString "INBOX.session42.1", payload := viewOfString "done" }
   let other := respond state answeredOther
   let otherExpected : List Settlement :=
     [{ handle := handle8, sid := "2", result := .ok answeredOther }]
@@ -166,7 +167,7 @@ def status503SettlesNoResponders : IO Result :=
           [{ handle := handle7, sid := "1", result := .error .noResponders }]
         check name
           (message.header.size == 30 && message.payload.size == 0
-            && message.subject == inbox
+            && message.subject == viewOfString inbox
             && block.status.map Headers.HeaderStatus.code == some 503
             && Headers.isNoResponders block == true
             && state.pending.map (fun pending => (pending.handle, pending.inbox))

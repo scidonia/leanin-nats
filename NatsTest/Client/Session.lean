@@ -319,7 +319,7 @@ def drainRejectsInterestAndSuspendsBlock : IO Result :=
               && (match refusedInterest with | .error _ => true | .ok _ => false)
               && (match refusedRequest with | .error _ => true | .ok _ => false)
               && blocked drained.state sid
-                  == some { subject := "orders.created", payload := "b".toUTF8 })
+                  == some { subject := viewOfString "orders.created", payload := viewOfString "b" })
             "the draining session accepted interest or promoted the blocked message"
 
 /-- The drain deadline hands over the queued prefix in order, counts the blocked
@@ -349,14 +349,14 @@ def drainDeadlineDeliversThenClosesOnce : IO Result :=
             | .ok drained =>
               let outcome := onDrainDeadline drained.state
               let expected : List (String × Nats.Msg) :=
-                [(sid, { subject := "orders.created", payload := "a".toUTF8 }),
-                 (sid, { subject := "orders.created", payload := "b".toUTF8 })]
+                [(sid, { subject := viewOfString "orders.created", payload := viewOfString "a" }),
+                 (sid, { subject := viewOfString "orders.created", payload := viewOfString "b" })]
               check name
                 (outcome.effects ==
                     [ .settle { handle := handle, sid := "1", result := .error (.closed none) }
                     , .send "UNSUB 1\r\n".toUTF8
-                    , .deliver sid { subject := "orders.created", payload := "a".toUTF8 }
-                    , .deliver sid { subject := "orders.created", payload := "b".toUTF8 }
+                    , .deliver sid { subject := viewOfString "orders.created", payload := viewOfString "a" }
+                    , .deliver sid { subject := viewOfString "orders.created", payload := viewOfString "b" }
                     , .closed none ]
                   && deliveriesOf outcome.effects == expected
                   && outcome.state.phase == .closed none
@@ -403,7 +403,7 @@ def callerCloseIsCleanAndTerminal : IO Result :=
                 && outcome.effects ==
                     [ .settle { handle := handle, sid := "1", result := .error (.closed none) }
                     , .send "UNSUB 1\r\n".toUTF8
-                    , .deliver sid { subject := "orders.created", payload := "a".toUTF8 }
+                    , .deliver sid { subject := viewOfString "orders.created", payload := viewOfString "a" }
                     , .closed none ]
                 && outcome.state.phase == .closed none
                 && counters outcome.state sid == some (2, 1, 1, 0)
@@ -431,15 +431,15 @@ def sessionDequeueDeliversHeadAndPromotesBlocked : IO Result :=
           (first.effects == []
             && second.effects == [.event (.suspended sid)]
             && dequeued.2 ==
-                [.deliver sid { subject := "orders.created", payload := "a".toUTF8 }]
+                [.deliver sid { subject := viewOfString "orders.created", payload := viewOfString "a" }]
             && counters second.state sid == some (2, 0, 0, 1)
             && queuedOf second.state sid ==
-                some [{ subject := "orders.created", payload := "a".toUTF8 }]
+                some [{ subject := viewOfString "orders.created", payload := viewOfString "a" }]
             && blocked second.state sid ==
-                some { subject := "orders.created", payload := "b".toUTF8 }
+                some { subject := viewOfString "orders.created", payload := viewOfString "b" }
             && counters dequeued.1 sid == some (2, 1, 0, 1)
             && queuedOf dequeued.1 sid ==
-                some [{ subject := "orders.created", payload := "b".toUTF8 }]
+                some [{ subject := viewOfString "orders.created", payload := viewOfString "b" }]
             && blocked dequeued.1 sid == none
             && dequeued.1.phase == .open)
           "the dequeue did not deliver the head and promote the blocked message"
@@ -472,13 +472,13 @@ def sessionDequeueIsInertWhenUnavailable : IO Result :=
         | (emptied, _) => emptied
       let control : Bool :=
         (run queued [.dequeue sid]).2 ==
-            [.deliver sid { subject := "orders.created", payload := "a".toUTF8 }]
+            [.deliver sid { subject := viewOfString "orders.created", payload := viewOfString "a" }]
           && counters (run queued [.dequeue sid]).1 sid == some (1, 1, 0, 0)
       check name
         (inert closedSession sid
           && inert drainingSession sid
           && queuedOf drainingSession sid ==
-              some [{ subject := "orders.created", payload := "a".toUTF8 }]
+              some [{ subject := viewOfString "orders.created", payload := viewOfString "a" }]
           && inert queued "missing"
           && inert emptyQueue sid
           && control)
@@ -513,16 +513,16 @@ def sessionDequeuePreservesDropRequestAndClose : IO Result :=
                 && second.effects == []
                 && third.effects == [.event (.slowConsumer sid)]
                 && dequeued.2 ==
-                    [.deliver sid { subject := "orders.created", payload := "a".toUTF8 }]
+                    [.deliver sid { subject := viewOfString "orders.created", payload := viewOfString "a" }]
                 && counters third.state sid == some (3, 0, 1, 2)
                 && counters dequeued.1 sid == some (3, 1, 1, 1)
                 && dequeued.1.requests == third.state.requests
                 && sameConnection dequeued.1 third.state
                 && stepped.2 ==
-                    [ .deliver sid { subject := "orders.created", payload := "a".toUTF8 }
+                    [ .deliver sid { subject := viewOfString "orders.created", payload := viewOfString "a" }
                     , .settle { handle := handle, sid := "1", result := .error (.closed none) }
                     , .send "UNSUB 1\r\n".toUTF8
-                    , .deliver sid { subject := "orders.created", payload := "b".toUTF8 }
+                    , .deliver sid { subject := viewOfString "orders.created", payload := viewOfString "b" }
                     , .closed none ]
                 && counters stepped.1 sid == some (3, 2, 1, 0)
                 && stepped.1.phase == .closed none)
@@ -563,9 +563,9 @@ def sessionBlockedFramesAreDroppedAndReported : IO Result :=
               state.phase == .open
                 && state.connection.phase == .connected
                 && queuedOf state sid ==
-                    some [{ subject := "orders.created", payload := "a".toUTF8 }]
+                    some [{ subject := viewOfString "orders.created", payload := viewOfString "a" }]
                 && blocked state sid ==
-                    some { subject := "orders.created", payload := "b".toUTF8 }
+                    some { subject := viewOfString "orders.created", payload := viewOfString "b" }
                 && counters state sid == some (4, 0, 2, 1)
             | none => false))
       ("the frames after the blocked one were not dropped and reported once; observed " ++ observed)

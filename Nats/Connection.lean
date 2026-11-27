@@ -102,16 +102,16 @@ structure Subscription where
 `header` is `HMSG`'s header block, kept apart from the payload the way the wire
 gives their two sizes; it is absent for a plain `MSG`. -/
 structure Delivery where
-  /-- The subject the message was published on. -/
-  subject : String
-  /-- The subscription id it was delivered for. -/
-  sid : String
+  /-- The subject the message was published on, as a view. -/
+  subject : View
+  /-- The subscription id it was delivered for, as a view. -/
+  sid : View
   /-- The subject to answer on, when the publisher asked for an answer. -/
-  replyTo : Option String := none
-  /-- The header block, for an `HMSG`. -/
-  header : Option Bytes := none
-  /-- The message body. -/
-  payload : Bytes := default
+  replyTo : Option View := none
+  /-- The header block, for an `HMSG`, as a view. -/
+  header : Option View := none
+  /-- The message body, as a view. -/
+  payload : View := default
   deriving Repr, BEq, Inhabited
 
 /-- What the machine asks of the world after one operation, in order.
@@ -285,8 +285,8 @@ structure State where
   pendingFlushes : List Nat := []
   /-- The number of the next flush. -/
   nextFlush : Nat := 1
-  /-- The bytes of a frame that is not complete yet. -/
-  buffer : Bytes := ByteArray.empty
+  /-- The bytes of a frame that is not complete yet, as a grown buffer. -/
+  buffer : Buffer := Buffer.empty
 
 /-- What one operation produced: the state to keep and the effects to carry out,
 in order. -/
@@ -312,7 +312,7 @@ def failure (state : State) (cause : String) : Outcome :=
   | .closed => { state, effects := [] }
   | .failed _ => { state, effects := [] }
   | _ =>
-    { state := { state with phase := .failed cause, buffer := ByteArray.empty }
+    { state := { state with phase := .failed cause, buffer := Buffer.empty }
       effects := [.closed (some cause)] }
 
 /-- Answer the server's greeting: refuse what this client cannot do, build
@@ -352,17 +352,25 @@ def findSub (subscriptions : List Subscription) (sid : String) : Option Subscrip
   | subscription :: rest =>
     if subscription.sid == sid then some subscription else findSub rest sid
 
+/-- The live subscription a viewed sid names, when there is one. -/
+def findSubView (subscriptions : List Subscription) (sid : View) : Option Subscription :=
+  match subscriptions with
+  | [] => none
+  | subscription :: rest =>
+    if viewEqString sid subscription.sid then some subscription else findSubView rest sid
+
 /-- Deliver a message to the subscription its sid names.
 
 An unknown sid ends the connection: the server may only deliver for a
 subscription it has accepted, so a sid the machine has never seen means the two
 ends disagree about the connection.  A subscription that reaches its `UNSUB`
 limit is dropped after the message that reaches it, so the message is delivered
-to a live subscription and nothing later can be.
+to a live subscription and nothing later can be.  The message's fields are
+views, so the delivery copies no message bytes.
 -/
-def deliver (state : State) (subject sid : String) (replyTo : Option String)
-    (header : Option Bytes) (payload : Bytes) : Outcome :=
-  match findSub state.subscriptions sid with
+def deliver (state : State) (subject sid : View) (replyTo : Option View)
+    (header : Option View) (payload : View) : Outcome :=
+  match findSubView state.subscriptions sid with
   | none =>
     failure state
       s!"the server delivered on {repr subject} to subscription id {repr sid}, which is not live"
@@ -375,10 +383,11 @@ def deliver (state : State) (subject sid : String) (replyTo : Option String)
       | none => false
     let subscriptions :=
       if atLimit then
-        state.subscriptions.filter (fun (other : Subscription) => other.sid != sid)
+        state.subscriptions.filter (fun (other : Subscription) => other.sid != subscription.sid)
       else
         state.subscriptions.map
-          (fun (other : Subscription) => if other.sid == sid then subscription else other)
+          (fun (other : Subscription) =>
+            if viewEqString sid other.sid then subscription else other)
     { state := { state with subscriptions }
       effects := [.deliver { subject, sid, replyTo, header, payload }] }
 
@@ -486,48 +495,47 @@ def stepAll (frames : List ServerMessage) (outcome : Outcome) : Outcome :=
       { state := next.state, effects := previous.effects ++ next.effects })
     outcome
 
-/-- Split a buffer into whole frames, in order, and what is left of it: either a
-frame that is not complete yet, or the reason the front of the buffer cannot
-become one.
+/-- Split a buffer view into whole frames, in order, and what is left of it:
+either a frame that is not complete yet, or the reason the front of the view
+cannot become one.
 
 Frames decoded before a malformed one are kept, because a transport that hands
 over two frames at once has to act on the good one exactly as it would have if
 they had arrived in two reads.
 
-The recursion terminates on `buf.size`: every successful `decode` strictly
-consumes bytes (`decode_success_strictly_consumes`), so each step hands the
-recursive call a strictly smaller buffer.  Naming the decoded remainder lets
-`decreasing_by` discharge that obligation with the decoder's own bound rather
-than an assumption about the splitter. -/
-private def takeFrames (buf : Bytes) (frames : List ServerMessage) :
-    List ServerMessage × Except String Bytes :=
-  match _hdecode : decode buf with
+The recursion terminates on the view's size: every successful `decodeSlice`
+strictly consumes bytes (`decodeSlice_success_strictly_consumes`), so each step
+hands the recursive call a strictly smaller view. -/
+private def takeFrames (buf : View) (frames : List ServerMessage) :
+    List ServerMessage × Except String View :=
+  match _hdecode : decodeSlice buf with
   | .ok none => (frames.reverse, .ok buf)
   | .error message => (frames.reverse, .error message)
-  | .ok (some (frame, rest)) => takeFrames rest (frame :: frames)
+  | .ok (some (frame, rest)) => takeFrames rest.1 (frame :: frames)
 termination_by buf.size
-decreasing_by exact Invariants.Wire.decode_success_strictly_consumes _hdecode
+decreasing_by exact rest.2
 
 /-- Feed bytes from the server.
 
-Anything after the last whole frame stays in the state as a buffer, so a frame
-split across two reads is applied once, when it completes.  A frame that can
-never become valid ends the connection, because retrying it cannot help; a
-terminal machine refuses to be fed at all. -/
+The read is appended to the grown receive buffer, and its view is split into
+frames, so a frame split across two reads is applied once, when it completes.
+Anything after the last whole frame stays in the state as the buffer's live
+window.  A frame that can never become valid ends the connection, because
+retrying it cannot help; a terminal machine refuses to be fed at all. -/
 def feed (state : State) (bytes : Bytes) : Except String Outcome := do
   match state.phase with
   | .closed => throw "feed: the connection is closed"
   | .failed cause => throw s!"feed: the connection failed: {cause}"
   | _ => pure ()
-  let (frames, rest) := takeFrames (state.buffer ++ bytes) []
+  let (frames, rest) := takeFrames (state.buffer.append bytes).view []
   let outcome :=
-    stepAll frames { state := { state with buffer := ByteArray.empty }, effects := [] }
+    stepAll frames { state := { state with buffer := Buffer.empty }, effects := [] }
   match rest with
   | .error message =>
     let ended := failure outcome.state s!"malformed server frame: {message}"
     pure { state := ended.state, effects := outcome.effects ++ ended.effects }
   | .ok leftover =>
-    pure { outcome with state := { outcome.state with buffer := leftover } }
+    pure { outcome with state := { outcome.state with buffer := Buffer.ofView leftover } }
 
 /-! ## Caller commands -/
 
@@ -648,34 +656,35 @@ incomplete frame, it stops on a malformed one, or it decodes a frame and carries
 on with the bytes after it.  `feed_refines_decoded_frames` ties the two
 together: the frames `feed` applies are exactly a decoding trace's frames. -/
 
-/-- How `decode` reads a buffer: the frames it takes from the front, in order,
-and then either the incomplete bytes it stops on or the reason the next frame
-cannot be one. -/
-inductive DecodeTrace : Bytes → List ServerMessage → Except String Bytes → Prop where
-  /-- The buffer is an incomplete frame: no frame is decoded, and the bytes are
+/-- How `decodeSlice` reads a buffer view: the frames it takes from the front,
+in order, and then either the incomplete bytes it stops on or the reason the
+next frame cannot be one. -/
+inductive DecodeTrace : View → List ServerMessage → Except String View → Prop where
+  /-- The view is an incomplete frame: no frame is decoded, and the bytes are
   kept for a later read. -/
-  | incomplete {buf : Bytes} (h : decode buf = .ok none) :
+  | incomplete {buf : View} (h : decodeSlice buf = .ok none) :
       DecodeTrace buf [] (.ok buf)
-  /-- The front of the buffer cannot become a frame: no frame is decoded, and
-  the decoder's reason is reported. -/
-  | malformed {buf : Bytes} {message : String} (h : decode buf = .error message) :
+  /-- The front of the view cannot become a frame: no frame is decoded, and the
+  decoder's reason is reported. -/
+  | malformed {buf : View} {message : String} (h : decodeSlice buf = .error message) :
       DecodeTrace buf [] (.error message)
   /-- A whole frame is decoded, and the trace continues with the bytes after
   it. -/
-  | frame {buf rest : Bytes} {frame : ServerMessage} {frames : List ServerMessage}
-      {result : Except String Bytes}
-      (h : decode buf = .ok (some (frame, rest)))
-      (htrace : DecodeTrace rest frames result) :
+  | frame {buf : View} {frame : ServerMessage} {frames : List ServerMessage}
+      {result : Except String View}
+      {rest : {r : View // r.size < buf.size}}
+      (h : decodeSlice buf = .ok (some (frame, rest)))
+      (htrace : DecodeTrace rest.1 frames result) :
       DecodeTrace buf (frame :: frames) result
 
-/-- The splitter's frames are a decoding trace of its buffer.
+/-- The splitter's frames are a decoding trace of its buffer view.
 
 `takeFrames` accumulates the frames it has decoded in reverse, so the reported
 list is the accumulator's reverse followed by the frames the trace takes from
-the buffer it was given.  The induction is the splitter's own recursion: a
+the view it was given.  The induction is the splitter's own recursion: a
 complete frame prepends itself to the trace of the remainder, and the two
 stopping cases are the trace's base constructors. -/
-private theorem takeFrames_trace (buf : Bytes) (frames : List ServerMessage) :
+private theorem takeFrames_trace (buf : View) (frames : List ServerMessage) :
     ∃ decoded rest,
       takeFrames buf frames = (frames.reverse ++ decoded, rest) ∧
         DecodeTrace buf decoded rest := by
@@ -699,14 +708,14 @@ private theorem takeFrames_trace (buf : Bytes) (frames : List ServerMessage) :
 /-- `feed` with the splitter's incomplete result known: the frames are applied
 and the unfinished bytes become the state's buffer. -/
 private theorem feed_eq_ok_of_takeFrames {state : State} {bytes : Bytes}
-    {frames : List ServerMessage} {leftover : Bytes}
+    {frames : List ServerMessage} {leftover : View}
     (hnotClosed : state.phase ≠ .closed)
     (hnotFailed : ∀ cause, state.phase ≠ .failed cause)
-    (htake : takeFrames (state.buffer ++ bytes) [] = (frames, .ok leftover)) :
+    (htake : takeFrames (state.buffer.append bytes).view [] = (frames, .ok leftover)) :
     feed state bytes = .ok
       (let pre := stepAll frames
-        { state := { state with buffer := ByteArray.empty }, effects := [] }
-       { pre with state := { pre.state with buffer := leftover } }) := by
+        { state := { state with buffer := Buffer.empty }, effects := [] }
+       { pre with state := { pre.state with buffer := Buffer.ofView leftover } }) := by
   unfold feed
   simp only [htake]
   -- A terminal connection refuses the read before it consults the splitter, so
@@ -725,10 +734,10 @@ private theorem feed_eq_error_of_takeFrames {state : State} {bytes : Bytes}
     {frames : List ServerMessage} {message : String}
     (hnotClosed : state.phase ≠ .closed)
     (hnotFailed : ∀ cause, state.phase ≠ .failed cause)
-    (htake : takeFrames (state.buffer ++ bytes) [] = (frames, .error message)) :
+    (htake : takeFrames (state.buffer.append bytes).view [] = (frames, .error message)) :
     feed state bytes = .ok
       (let pre := stepAll frames
-        { state := { state with buffer := ByteArray.empty }, effects := [] }
+        { state := { state with buffer := Buffer.empty }, effects := [] }
        let ended := failure pre.state s!"malformed server frame: {message}"
        { state := ended.state, effects := pre.effects ++ ended.effects }) := by
   unfold feed
@@ -780,16 +789,16 @@ theorem feed_refines_decoded_frames
     (hnotClosed : state.phase ≠ .closed)
     (hnotFailed : ∀ cause, state.phase ≠ .failed cause) :
     ∃ frames rest,
-      DecodeTrace (state.buffer ++ bytes) frames rest ∧
+      DecodeTrace (state.buffer.append bytes).view frames rest ∧
       match rest with
       | .ok leftover =>
           feed state bytes = .ok
             (let pre := stepAll frames
-              { state := { state with buffer := ByteArray.empty }, effects := [] }
-             { pre with state := { pre.state with buffer := leftover } })
+              { state := { state with buffer := Buffer.empty }, effects := [] }
+             { pre with state := { pre.state with buffer := Buffer.ofView leftover } })
       | .error message =>
           let pre := stepAll frames
-            { state := { state with buffer := ByteArray.empty }, effects := [] }
+            { state := { state with buffer := Buffer.empty }, effects := [] }
           let cause := s!"malformed server frame: {message}"
           let ended := failure pre.state cause
           feed state bytes = .ok
@@ -801,7 +810,7 @@ theorem feed_refines_decoded_frames
                   ended.effects = [.closed (some cause)]) ∧
           (∀ effect ∈ ended.effects, ∀ outgoing : Bytes,
             effect ≠ .send outgoing) := by
-  obtain ⟨frames, rest, htake, htrace⟩ := takeFrames_trace (state.buffer ++ bytes) []
+  obtain ⟨frames, rest, htake, htrace⟩ := takeFrames_trace (state.buffer.append bytes).view []
   simp only [List.reverse_nil, List.nil_append] at htake
   refine ⟨frames, rest, htrace, ?_⟩
   cases rest with
@@ -830,92 +839,161 @@ and the bytes stay buffered. -/
 /-- The decoder's answer for `BOGUS\r\n`: the header line names no frame, so the
 decoder reports its unknown-frame message instead of returning a frame. -/
 private theorem decode_bogus :
-    decode "BOGUS\r\n".toUTF8 = .error s!"unknown or malformed frame: {repr "BOGUS"}" := by
-  unfold decode
-  rw [Invariants.Wire.except_bind_pure]
-  rw [show lineEnd? "BOGUS\r\n".toUTF8 = some 5 from by
-    unfold lineEnd?
-    rw [lineEnd?.go.eq_1, ite_eq_left (by decide)]
-    rw [ite_eq_right (by decide)]
-    rw [lineEnd?.go.eq_1, ite_eq_left (by decide)]
-    rw [ite_eq_right (by decide)]
-    rw [lineEnd?.go.eq_1, ite_eq_left (by decide)]
-    rw [ite_eq_right (by decide)]
-    rw [lineEnd?.go.eq_1, ite_eq_left (by decide)]
-    rw [ite_eq_right (by decide)]
-    rw [lineEnd?.go.eq_1, ite_eq_left (by decide)]
-    rw [ite_eq_right (by decide)]
-    rw [lineEnd?.go.eq_1, ite_eq_left (by decide)]
-    rw [ite_eq_left (by decide)]]
-  simp only []
-  rw [show "BOGUS\r\n".toUTF8.extract 0 5 = "BOGUS".toUTF8 from rfl]
-  rw [Invariants.Wire.toLine_of_fromUTF8 (line := "BOGUS") (by decide)]
-  rw [Invariants.Wire.except_bind_ok]
-  rw [ite_eq_right (by decide : ¬ (("BOGUS" == "PING") = true))]
-  rw [ite_eq_right (by decide : ¬ (("BOGUS" == "PONG") = true))]
-  rw [ite_eq_right (by decide : ¬ (("BOGUS" == "+OK") = true))]
-  rw [ite_eq_right (by decide : ¬ (hasPrefix "BOGUS" "-ERR" = true))]
-  rw [ite_eq_right (by decide : ¬ (hasPrefix "BOGUS" "INFO " = true))]
-  -- `String.splitOn` is `@[irreducible]`: step its equation once per character,
-  -- then reduce the header patterns the decoder matches on.
-  rw [show "BOGUS".splitOn " " = ["BOGUS"] from by
-    unfold String.splitOn
-    rw [ite_eq_right (by decide : ¬ (((" " : String) == "") = true))]
-    rw [String.splitOnAux.eq_1]
-    repeat' first
-      | rw [ite_eq_left (by decide)]
-      | rw [ite_eq_right (by decide)]
-      | rw [String.splitOnAux.eq_1]
-    rfl]
-  repeat' first
-    | rw [ite_eq_left (by decide)]
-    | rw [ite_eq_right (by decide)]
-  rfl
+    decodeSlice (viewOfString "BOGUS\r\n") =
+      .error s!"unknown or malformed frame: {repr "BOGUS"}" := by
+  have hline : lineEndView? (viewOfString "BOGUS\r\n") = some 5 := by decide
+  have hvalid : validUTF8View (viewRange (viewOfString "BOGUS\r\n") 0 5) = true := by
+    decide
+  have htext : viewText? (viewRange (viewOfString "BOGUS\r\n") 0 5) = some "BOGUS" := by
+    decide
+  have hping : viewEqString (viewRange (viewOfString "BOGUS\r\n") 0 5) "PING" = false := by
+    decide
+  have hpong : viewEqString (viewRange (viewOfString "BOGUS\r\n") 0 5) "PONG" = false := by
+    decide
+  have hok : viewEqString (viewRange (viewOfString "BOGUS\r\n") 0 5) "+OK" = false := by
+    decide
+  have herr : viewPrefixString (viewRange (viewOfString "BOGUS\r\n") 0 5) "-ERR" = false := by
+    decide
+  have hinfo : viewPrefixString (viewRange (viewOfString "BOGUS\r\n") 0 5) "INFO " = false := by
+    decide
+  have hlen : (viewFields (viewRange (viewOfString "BOGUS\r\n") 0 5)).length = 1 := by
+    decide
+  unfold decodeSlice
+  split
+  · rename_i hnone
+    rw [hline] at hnone
+    cases hnone
+  · rename_i e heol
+    rw [hline] at heol
+    injection heol with heq
+    subst heq
+    simp only [hvalid, Bool.not_true]
+    simp only [hping, hpong, hok, herr, hinfo, Bool.false_eq_true, ite_false]
+    split
+    · rename_i hf
+      rw [hf] at hlen
+      simp at hlen
+    · rename_i hf
+      rw [hf] at hlen
+      simp at hlen
+    · rename_i hf
+      rw [hf] at hlen
+      simp at hlen
+    · simp [htext]
+      rfl
+
+/-- The decoder's answer for the `BOGUS\r\n` view left after the ping: the
+remainder is a subview of the read, so its line is the same `BOGUS` line. -/
+private theorem decode_bogus_after_ping :
+    decodeSlice (viewRange (viewOfString "PING\r\nBOGUS\r\n") 6
+      (viewOfString "PING\r\nBOGUS\r\n").size) =
+      .error s!"unknown or malformed frame: {repr "BOGUS"}" := by
+  have hline : lineEndView? (viewRange (viewOfString "PING\r\nBOGUS\r\n") 6
+      (viewOfString "PING\r\nBOGUS\r\n").size) = some 5 := by decide
+  have hvalid : validUTF8View (viewRange (viewRange (viewOfString "PING\r\nBOGUS\r\n") 6
+      (viewOfString "PING\r\nBOGUS\r\n").size) 0 5) = true := by decide
+  have htext : viewText? (viewRange (viewRange (viewOfString "PING\r\nBOGUS\r\n") 6
+      (viewOfString "PING\r\nBOGUS\r\n").size) 0 5) = some "BOGUS" := by decide
+  have hping : viewEqString (viewRange (viewRange (viewOfString "PING\r\nBOGUS\r\n") 6
+      (viewOfString "PING\r\nBOGUS\r\n").size) 0 5) "PING" = false := by decide
+  have hpong : viewEqString (viewRange (viewRange (viewOfString "PING\r\nBOGUS\r\n") 6
+      (viewOfString "PING\r\nBOGUS\r\n").size) 0 5) "PONG" = false := by decide
+  have hok : viewEqString (viewRange (viewRange (viewOfString "PING\r\nBOGUS\r\n") 6
+      (viewOfString "PING\r\nBOGUS\r\n").size) 0 5) "+OK" = false := by decide
+  have herr : viewPrefixString (viewRange (viewRange (viewOfString "PING\r\nBOGUS\r\n") 6
+      (viewOfString "PING\r\nBOGUS\r\n").size) 0 5) "-ERR" = false := by decide
+  have hinfo : viewPrefixString (viewRange (viewRange (viewOfString "PING\r\nBOGUS\r\n") 6
+      (viewOfString "PING\r\nBOGUS\r\n").size) 0 5) "INFO " = false := by decide
+  have hlen : (viewFields (viewRange (viewRange (viewOfString "PING\r\nBOGUS\r\n") 6
+      (viewOfString "PING\r\nBOGUS\r\n").size) 0 5)).length = 1 := by decide
+  unfold decodeSlice
+  split
+  · rename_i hnone
+    rw [hline] at hnone
+    cases hnone
+  · rename_i e heol
+    rw [hline] at heol
+    injection heol with heq
+    subst heq
+    simp only [hvalid, Bool.not_true]
+    simp only [hping, hpong, hok, herr, hinfo, Bool.false_eq_true, ite_false]
+    split
+    · rename_i hf
+      rw [hf] at hlen
+      simp at hlen
+    · rename_i hf
+      rw [hf] at hlen
+      simp at hlen
+    · rename_i hf
+      rw [hf] at hlen
+      simp at hlen
+    · simp [htext]
+      rfl
+
+/-- The decoder's answer for `PING\r\nBOGUS\r\n`: it reads the ping and leaves
+the `BOGUS\r\n` remainder as a subview of the read. -/
+private theorem decode_ping_bogus :
+    decodeSlice (viewOfString "PING\r\nBOGUS\r\n") =
+      .ok (some (.ping, ⟨viewRange (viewOfString "PING\r\nBOGUS\r\n") 6
+          (viewOfString "PING\r\nBOGUS\r\n").size, by
+        have hb := lineEndView?_read_bound
+          (by decide : lineEndView? (viewOfString "PING\r\nBOGUS\r\n") = some 4)
+        rw [viewRange_size]
+        simp only [Nat.min_self, Nat.min_eq_left (by omega : 6 ≤
+          (viewOfString "PING\r\nBOGUS\r\n").size)]
+        omega⟩)) := by
+  have hline : lineEndView? (viewOfString "PING\r\nBOGUS\r\n") = some 4 := by decide
+  have hvalid : validUTF8View (viewRange (viewOfString "PING\r\nBOGUS\r\n") 0 4) = true := by
+    decide
+  have heq : viewEqString (viewRange (viewOfString "PING\r\nBOGUS\r\n") 0 4) "PING" = true := by
+    decide
+  unfold decodeSlice
+  split
+  · rename_i hnone
+    rw [hline] at hnone
+    cases hnone
+  · rename_i e heol
+    rw [hline] at heol
+    injection heol with heq'
+    subst heq'
+    simp only [hvalid, Bool.not_true]
+    rw [heq]
+    rfl
 
 /-- The splitter's frames for `PING\r\nBOGUS\r\n`: the ping is decoded, and the
 bytes after it cannot become a frame. -/
 private theorem takeFrames_bogus :
-    takeFrames "PING\r\nBOGUS\r\n".toUTF8 []
+    takeFrames (viewOfString "PING\r\nBOGUS\r\n") []
       = ([.ping], .error s!"unknown or malformed frame: {repr "BOGUS"}") := by
   rw [takeFrames.eq_1]
-  rw [show decode "PING\r\nBOGUS\r\n".toUTF8
-        = .ok (some (.ping, "BOGUS\r\n".toUTF8)) from
-    Invariants.Wire.ping_frame_decodes (headerBytes := "PING".toUTF8) (line := "PING")
-      (rest := "BOGUS\r\n".toUTF8)
-      ⟨Invariants.Wire.toLine_of_fromUTF8 (by decide),
-        Invariants.Wire.noCr_of_hasByte_false (by decide)⟩ rfl]
+  rw [decode_ping_bogus]
   simp only []
-  rw [takeFrames.eq_1, decode_bogus]
+  rw [takeFrames.eq_1, decode_bogus_after_ping]
   simp
 
 /-- The decoder's answer for `PI`: the header line has not finished arriving,
 so the bytes are kept for a later read. -/
-private theorem decode_pi : decode "PI".toUTF8 = .ok none := by
-  unfold decode
-  rw [Invariants.Wire.except_bind_pure]
-  rw [show lineEnd? "PI".toUTF8 = none from by
-    unfold lineEnd?
-    rw [lineEnd?.go.eq_1, ite_eq_left (by decide)]
-    rw [ite_eq_right (by decide)]
-    rw [lineEnd?.go.eq_1, ite_eq_right (by decide)]]
-  rfl
+private theorem decode_pi : decodeSlice (viewOfString "PI") = .ok none := by
+  have hline : lineEndView? (viewOfString "PI") = none := by decide
+  unfold decodeSlice
+  split
+  · rfl
+  · rename_i e heol
+    rw [hline] at heol
+    cases heol
 
 /-- The splitter keeps an unfinished frame as its leftover. -/
-private theorem takeFrames_pi : takeFrames "PI".toUTF8 [] = ([], .ok "PI".toUTF8) := by
+private theorem takeFrames_pi :
+    takeFrames (viewOfString "PI") [] = ([], .ok (viewOfString "PI")) := by
   rw [takeFrames.eq_1, decode_pi]
   simp
 
 /-- C34 witness: the decoding trace of `PING\r\nBOGUS\r\n` is the ping frame
 followed by the decoder's malformed-frame reason. -/
 example :
-    DecodeTrace "PING\r\nBOGUS\r\n".toUTF8 [.ping]
+    DecodeTrace (viewOfString "PING\r\nBOGUS\r\n") [.ping]
       (.error s!"unknown or malformed frame: {repr "BOGUS"}") :=
-  DecodeTrace.frame
-    (Invariants.Wire.ping_frame_decodes (headerBytes := "PING".toUTF8) (line := "PING")
-      (rest := "BOGUS\r\n".toUTF8)
-      ⟨Invariants.Wire.toLine_of_fromUTF8 (by decide),
-        Invariants.Wire.noCr_of_hasByte_false (by decide)⟩ rfl)
-    (DecodeTrace.malformed decode_bogus)
+  DecodeTrace.frame decode_ping_bogus (DecodeTrace.malformed decode_bogus_after_ping)
 
 /-- C34 witness: feeding `PING\r\nBOGUS\r\n` to a connected machine applies the
 ping — whose PONG send is kept — and then ends the connection with the
@@ -926,7 +1004,7 @@ example :
         { state := { ({ phase := .connected } : State) with
                        phase := .failed
                          s!"malformed server frame: {s!"unknown or malformed frame: {repr "BOGUS"}"}",
-                       buffer := ByteArray.empty },
+                       buffer := Buffer.empty },
           effects :=
             [.send (encode .pong),
              .closed (some s!"malformed server frame: {s!"unknown or malformed frame: {repr "BOGUS"}"}")] } := by
@@ -941,7 +1019,7 @@ exactly the malformed close, so no `Send` follows the PONG the ping produced. -/
 example :
     (failure
         (stepAll [.ping]
-          { state := { ({ phase := .connected } : State) with buffer := ByteArray.empty },
+          { state := { ({ phase := .connected } : State) with buffer := Buffer.empty },
             effects := [] }).state
         s!"malformed server frame: {s!"unknown or malformed frame: {repr "BOGUS"}"}").effects
       = [.closed (some s!"malformed server frame: {s!"unknown or malformed frame: {repr "BOGUS"}"}")] := by
@@ -951,11 +1029,12 @@ example :
 no effect. -/
 example :
     feed ({ phase := .connected } : State) "PI".toUTF8
-      = .ok { state := { ({ phase := .connected } : State) with buffer := "PI".toUTF8 },
+      = .ok { state := { ({ phase := .connected } : State) with
+                         buffer := Buffer.ofView (viewOfString "PI") },
               effects := [] } := by
   rw [feed_eq_ok_of_takeFrames
     (state := { phase := .connected }) (bytes := "PI".toUTF8)
-    (frames := []) (leftover := "PI".toUTF8)
+    (frames := []) (leftover := viewOfString "PI")
     (by intro h; cases h) (by intro cause h; cases h) takeFrames_pi]
   simp [stepAll, step]
 

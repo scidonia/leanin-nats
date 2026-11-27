@@ -127,7 +127,7 @@ def Terminal (s : State) : Prop := s.phase = .closed ∨ ∃ cause, s.phase = .f
 `feed` starts from for `s`: the buffered bytes are dropped because they are part
 of the batch being applied. -/
 def stepBatch (s : State) (frames : List ServerMessage) : Outcome :=
-  stepAll frames { state := { s with buffer := ByteArray.empty }, effects := [] }
+  stepAll frames { state := { s with buffer := Buffer.empty }, effects := [] }
 
 /-! ## Operations that never send -/
 
@@ -152,8 +152,8 @@ theorem failure_noAck (s : State) (cause : String) :
 
 /-- `deliver` emits no `Send`: a delivery is a `Deliver` effect, and a delivery
 for an unknown sid ends the connection, whose close effect is not a `Send`. -/
-theorem deliver_noSend (s : State) (subject sid : String) (replyTo : Option String)
-    (header : Option Bytes) (payload : Bytes) :
+theorem deliver_noSend (s : State) (subject sid : View) (replyTo : Option View)
+    (header : Option View) (payload : View) :
     NoSend (Nats.Connection.deliver s subject sid replyTo header payload).effects := by
   unfold Nats.Connection.deliver NoSend
   split
@@ -161,8 +161,8 @@ theorem deliver_noSend (s : State) (subject sid : String) (replyTo : Option Stri
   · simp
 
 /-- `deliver` emits no flush acknowledgement. -/
-theorem deliver_noAck (s : State) (subject sid : String) (replyTo : Option String)
-    (header : Option Bytes) (payload : Bytes) :
+theorem deliver_noAck (s : State) (subject sid : View) (replyTo : Option View)
+    (header : Option View) (payload : View) :
     NoAck (Nats.Connection.deliver s subject sid replyTo header payload).effects := by
   unfold Nats.Connection.deliver NoAck
   split
@@ -909,8 +909,8 @@ theorem update_queue (s : State) (json : String) (h : FlushQueueOk s) :
   · exact FlushQueueOk.of_state_eq h rfl rfl
 
 /-- A delivery keeps the queue and the counter. -/
-theorem deliver_queue (s : State) (subject sid : String) (replyTo : Option String)
-    (header : Option Bytes) (payload : Bytes) (h : FlushQueueOk s) :
+theorem deliver_queue (s : State) (subject sid : View) (replyTo : Option View)
+    (header : Option View) (payload : View) (h : FlushQueueOk s) :
     FlushQueueOk (deliver s subject sid replyTo header payload).state := by
   unfold deliver
   split
@@ -1284,10 +1284,10 @@ theorem greet_noDeliver (s : State) (json : String) : NoDeliver (greet s json).e
 /-- C17: a delivered message names a subscription that is live in the state the
 delivery is made from.  A delivery for an unknown sid ends the connection instead
 of producing a `Deliver`, so every `Deliver` names a live sid. -/
-theorem deliver_names_live_sid (s : State) (subject sid : String) (replyTo : Option String)
-    (header : Option Bytes) (payload : Bytes) (message : Delivery)
+theorem deliver_names_live_sid (s : State) (subject sid : View) (replyTo : Option View)
+    (header : Option View) (payload : View) (message : Delivery)
     (h : .deliver message ∈ (deliver s subject sid replyTo header payload).effects) :
-    ∃ subscription, findSub s.subscriptions message.sid = some subscription := by
+    ∃ subscription, findSubView s.subscriptions message.sid = some subscription := by
   unfold deliver at h
   split at h
   · exact absurd h (failure_noDeliver s _ message)
@@ -1300,7 +1300,7 @@ theorem deliver_names_live_sid (s : State) (subject sid : String) (replyTo : Opt
 frame is applied to. -/
 theorem applyFrame_deliver_live (s : State) (frame : ServerMessage) (message : Delivery)
     (h : .deliver message ∈ (applyFrame s frame).effects) :
-    ∃ subscription, findSub s.subscriptions message.sid = some subscription := by
+    ∃ subscription, findSubView s.subscriptions message.sid = some subscription := by
   cases frame with
   | info json =>
     simp [applyFrame] at h
@@ -1320,7 +1320,7 @@ theorem applyFrame_deliver_live (s : State) (frame : ServerMessage) (message : D
 starts from. -/
 theorem step_deliver_live (s : State) (frame : ServerMessage) (message : Delivery)
     (h : .deliver message ∈ (step s frame).effects) :
-    ∃ subscription, findSub s.subscriptions message.sid = some subscription := by
+    ∃ subscription, findSubView s.subscriptions message.sid = some subscription := by
   cases hph : s.phase with
   | closed => simp [step, hph] at h
   | failed c => simp [step, hph] at h
@@ -1349,7 +1349,7 @@ live in the source state. -/
 theorem frame_step_deliver_live {s : State} {e : List Effect} {t : State}
     {frame : ServerMessage} (h : Step s (.frame frame) e t) {message : Delivery}
     (hm : .deliver message ∈ e) :
-    ∃ subscription, findSub s.subscriptions message.sid = some subscription := by
+    ∃ subscription, findSubView s.subscriptions message.sid = some subscription := by
   cases h with
   | frame => exact step_deliver_live s frame message hm
 
@@ -1358,23 +1358,25 @@ theorem frame_step_deliver_live {s : State} {e : List Effect} {t : State}
 /-- C17 witness: a delivery to the live sid `"7"` names a subscription that is
 live in the state the delivery is made from. -/
 example : ∃ subscription,
-    findSub ({ subscriptions := [{ subject := "events", sid := "7" }] } : State).subscriptions
-      "7" = some subscription :=
+    findSubView ({ subscriptions := [{ subject := "events", sid := "7" }] } : State).subscriptions
+      (viewOfString "7") = some subscription :=
   deliver_names_live_sid { subscriptions := [{ subject := "events", sid := "7" }] }
-    "events" "7" none none "A".toUTF8
-    { subject := "events", sid := "7", payload := "A".toUTF8 }
-    (by simp [deliver, findSub])
+    (viewOfString "events") (viewOfString "7") none none (viewOfString "A")
+    { subject := viewOfString "events", sid := viewOfString "7", payload := viewOfString "A" }
+    (by simp [deliver, findSubView,
+      (by decide : viewEqString (viewOfString "7") "7" = true)])
 
 /-- C17 witness over a decoded frame: applying that `MSG` emits a delivery whose
 sid is live in the source state. -/
 example : ∃ subscription,
-    findSub ({ phase := .connected, subscriptions := [{ subject := "events", sid := "7" }] } : State).subscriptions
-      "7" = some subscription :=
+    findSubView ({ phase := .connected, subscriptions := [{ subject := "events", sid := "7" }] } : State).subscriptions
+      (viewOfString "7") = some subscription :=
   frame_step_deliver_live
     (Step.frame { phase := .connected, subscriptions := [{ subject := "events", sid := "7" }] }
-      (.msg { subject := "events", sid := "7", payload := "A".toUTF8 }))
-    (message := { subject := "events", sid := "7", payload := "A".toUTF8 })
-    (by simp [step, applyFrame, deliver, findSub])
+      (.msg { subject := viewOfString "events", sid := viewOfString "7", payload := viewOfString "A" }))
+    (message := { subject := viewOfString "events", sid := viewOfString "7", payload := viewOfString "A" })
+    (by simp [step, applyFrame, deliver, findSubView,
+      (by decide : viewEqString (viewOfString "7") "7" = true)])
 
 /-! ## C29 — a `MSG` or `HMSG` delivery names the frame's own sid
 
@@ -1388,7 +1390,7 @@ delivery carries the frame's own sid, subject, reply subject and payload. -/
 theorem msg_step_delivery_names_frame_sid
     (state : State) (message : Msg) (subscription : Subscription)
     (hphase : state.phase = .connected)
-    (hlive : findSub state.subscriptions message.sid = some subscription) :
+    (hlive : findSubView state.subscriptions message.sid = some subscription) :
     (step state (.msg message)).effects =
       [.deliver { subject := message.subject, sid := message.sid,
                   replyTo := message.replyTo, header := none,
@@ -1401,7 +1403,7 @@ its payload. -/
 theorem hmsg_step_delivery_names_frame_sid
     (state : State) (message : HMsg) (subscription : Subscription)
     (hphase : state.phase = .connected)
-    (hlive : findSub state.subscriptions message.sid = some subscription) :
+    (hlive : findSubView state.subscriptions message.sid = some subscription) :
     (step state (.hmsg message)).effects =
       [.deliver { subject := message.subject, sid := message.sid,
                   replyTo := message.replyTo, header := some message.header,
@@ -1414,19 +1416,21 @@ theorem hmsg_step_delivery_names_frame_sid
 frame's sid. -/
 example :
     (step { phase := .connected, subscriptions := [{ subject := "events", sid := "7" }] }
-      (.msg { subject := "events", sid := "7", payload := "A".toUTF8 })).effects
-      = [.deliver { subject := "events", sid := "7", payload := "A".toUTF8 }] :=
-  msg_step_delivery_names_frame_sid _ _ _ rfl rfl
+      (.msg { subject := viewOfString "events", sid := viewOfString "7", payload := viewOfString "A" })).effects
+      = [.deliver { subject := viewOfString "events", sid := viewOfString "7", payload := viewOfString "A" }] :=
+  msg_step_delivery_names_frame_sid _ _ { subject := "events", sid := "7" }
+    rfl (by simp [findSubView,
+      (by decide : viewEqString (viewOfString "7") "7" = true)])
 
 /-- C29 witness: an `HMSG` for the live sid `"7"` emits one delivery carrying
 that frame's sid and header block. -/
 example :
     (step { phase := .connected, subscriptions := [{ subject := "events", sid := "7" }] }
-      (.hmsg { subject := "events", sid := "7", header := "H:1\r\n".toUTF8,
-               payload := "A".toUTF8 })).effects
-      = [.deliver { subject := "events", sid := "7", header := some "H:1\r\n".toUTF8,
-                    payload := "A".toUTF8 }] :=
-  hmsg_step_delivery_names_frame_sid _ _ _ rfl rfl
+      (.hmsg { subject := viewOfString "events", sid := viewOfString "7", header := viewOfString "H:1\r\n", payload := viewOfString "A" })).effects
+      = [.deliver { subject := viewOfString "events", sid := viewOfString "7", header := some (viewOfString "H:1\r\n"), payload := viewOfString "A" }] :=
+  hmsg_step_delivery_names_frame_sid _ _ { subject := "events", sid := "7" }
+    rfl (by simp [findSubView,
+      (by decide : viewEqString (viewOfString "7") "7" = true)])
 
 /-! ## C18 over steps -/
 
@@ -1785,52 +1789,76 @@ example :
               [.closed (some cause)] ∧
         Terminal out.state) := by
   -- The decoder's answer for the line after the ping, and for the whole read.
-  have hbogus : decode "BOGUS\r\n".toUTF8 =
+  have hbogus : decodeSlice (viewRange (viewOfString "PING\r\nBOGUS\r\n") 6
+      (viewOfString "PING\r\nBOGUS\r\n").size) =
       .error s!"unknown or malformed frame: {repr "BOGUS"}" := by
-    unfold decode
-    rw [Invariants.Wire.except_bind_pure]
-    rw [show lineEnd? "BOGUS\r\n".toUTF8 = some 5 from by
-      unfold lineEnd?
-      rw [lineEnd?.go.eq_1, ite_eq_left (by decide)]
-      rw [ite_eq_right (by decide)]
-      rw [lineEnd?.go.eq_1, ite_eq_left (by decide)]
-      rw [ite_eq_right (by decide)]
-      rw [lineEnd?.go.eq_1, ite_eq_left (by decide)]
-      rw [ite_eq_right (by decide)]
-      rw [lineEnd?.go.eq_1, ite_eq_left (by decide)]
-      rw [ite_eq_right (by decide)]
-      rw [lineEnd?.go.eq_1, ite_eq_left (by decide)]
-      rw [ite_eq_right (by decide)]
-      rw [lineEnd?.go.eq_1, ite_eq_left (by decide)]
-      rw [ite_eq_left (by decide)]]
-    simp only []
-    rw [show "BOGUS\r\n".toUTF8.extract 0 5 = "BOGUS".toUTF8 from rfl]
-    rw [Invariants.Wire.toLine_of_fromUTF8 (line := "BOGUS") (by decide)]
-    rw [Invariants.Wire.except_bind_ok]
-    rw [ite_eq_right (by decide : ¬ (("BOGUS" == "PING") = true))]
-    rw [ite_eq_right (by decide : ¬ (("BOGUS" == "PONG") = true))]
-    rw [ite_eq_right (by decide : ¬ (("BOGUS" == "+OK") = true))]
-    rw [ite_eq_right (by decide : ¬ (hasPrefix "BOGUS" "-ERR" = true))]
-    rw [ite_eq_right (by decide : ¬ (hasPrefix "BOGUS" "INFO " = true))]
-    rw [show "BOGUS".splitOn " " = ["BOGUS"] from by
-      unfold String.splitOn
-      rw [ite_eq_right (by decide : ¬ (((" " : String) == "") = true))]
-      rw [String.splitOnAux.eq_1]
-      repeat' first
-        | rw [ite_eq_left (by decide)]
-        | rw [ite_eq_right (by decide)]
-        | rw [String.splitOnAux.eq_1]
-      rfl]
-    repeat' first
-      | rw [ite_eq_left (by decide)]
-      | rw [ite_eq_right (by decide)]
-    rfl
-  have hping : decode "PING\r\nBOGUS\r\n".toUTF8 =
-      .ok (some (.ping, "BOGUS\r\n".toUTF8)) :=
-    Invariants.Wire.ping_frame_decodes (headerBytes := "PING".toUTF8) (line := "PING")
-      (rest := "BOGUS\r\n".toUTF8)
-      ⟨Invariants.Wire.toLine_of_fromUTF8 (by decide),
-        Invariants.Wire.noCr_of_hasByte_false (by decide)⟩ rfl
+    have hline : lineEndView? (viewRange (viewOfString "PING\r\nBOGUS\r\n") 6
+        (viewOfString "PING\r\nBOGUS\r\n").size) = some 5 := by decide
+    have hvalid : validUTF8View (viewRange (viewRange (viewOfString "PING\r\nBOGUS\r\n") 6
+        (viewOfString "PING\r\nBOGUS\r\n").size) 0 5) = true := by decide
+    have htext : viewText? (viewRange (viewRange (viewOfString "PING\r\nBOGUS\r\n") 6
+        (viewOfString "PING\r\nBOGUS\r\n").size) 0 5) = some "BOGUS" := by decide
+    have hping : viewEqString (viewRange (viewRange (viewOfString "PING\r\nBOGUS\r\n") 6
+        (viewOfString "PING\r\nBOGUS\r\n").size) 0 5) "PING" = false := by decide
+    have hpong : viewEqString (viewRange (viewRange (viewOfString "PING\r\nBOGUS\r\n") 6
+        (viewOfString "PING\r\nBOGUS\r\n").size) 0 5) "PONG" = false := by decide
+    have hok : viewEqString (viewRange (viewRange (viewOfString "PING\r\nBOGUS\r\n") 6
+        (viewOfString "PING\r\nBOGUS\r\n").size) 0 5) "+OK" = false := by decide
+    have herr : viewPrefixString (viewRange (viewRange (viewOfString "PING\r\nBOGUS\r\n") 6
+        (viewOfString "PING\r\nBOGUS\r\n").size) 0 5) "-ERR" = false := by decide
+    have hinfo : viewPrefixString (viewRange (viewRange (viewOfString "PING\r\nBOGUS\r\n") 6
+        (viewOfString "PING\r\nBOGUS\r\n").size) 0 5) "INFO " = false := by decide
+    have hlen : (viewFields (viewRange (viewRange (viewOfString "PING\r\nBOGUS\r\n") 6
+        (viewOfString "PING\r\nBOGUS\r\n").size) 0 5)).length = 1 := by decide
+    unfold decodeSlice
+    split
+    · rename_i hnone
+      rw [hline] at hnone
+      cases hnone
+    · rename_i e heol
+      rw [hline] at heol
+      injection heol with heq
+      subst heq
+      simp only [hvalid, Bool.not_true]
+      simp only [hping, hpong, hok, herr, hinfo, Bool.false_eq_true, ite_false]
+      split
+      · rename_i hf
+        rw [hf] at hlen
+        simp at hlen
+      · rename_i hf
+        rw [hf] at hlen
+        simp at hlen
+      · rename_i hf
+        rw [hf] at hlen
+        simp at hlen
+      · simp [htext]
+        rfl
+  have hping : decodeSlice (viewOfString "PING\r\nBOGUS\r\n") =
+      .ok (some (.ping, ⟨viewRange (viewOfString "PING\r\nBOGUS\r\n") 6
+          (viewOfString "PING\r\nBOGUS\r\n").size, by
+        have hb := lineEndView?_read_bound
+          (by decide : lineEndView? (viewOfString "PING\r\nBOGUS\r\n") = some 4)
+        rw [viewRange_size]
+        simp only [Nat.min_self, Nat.min_eq_left (by omega : 6 ≤
+          (viewOfString "PING\r\nBOGUS\r\n").size)]
+        omega⟩)) := by
+    have hline : lineEndView? (viewOfString "PING\r\nBOGUS\r\n") = some 4 := by decide
+    have hvalid : validUTF8View (viewRange (viewOfString "PING\r\nBOGUS\r\n") 0 4) = true := by
+      decide
+    have heq : viewEqString (viewRange (viewOfString "PING\r\nBOGUS\r\n") 0 4) "PING" = true := by
+      decide
+    unfold decodeSlice
+    split
+    · rename_i hnone
+      rw [hline] at hnone
+      cases hnone
+    · rename_i e heol
+      rw [hline] at heol
+      injection heol with heq'
+      subst heq'
+      simp only [hvalid, Bool.not_true]
+      rw [heq]
+      rfl
   -- The refinement's trace of the read is forced by those two decoder answers.
   obtain ⟨traced, result, htrace, hmatch⟩ :=
     feed_refines_decoded_frames (state := ({ phase := .connected } : State))
@@ -1838,19 +1866,20 @@ example :
       (by intro cause h; cases h)
   have hshape : traced = [.ping] ∧
       result = .error s!"unknown or malformed frame: {repr "BOGUS"}" := by
-    have htrace' : DecodeTrace "PING\r\nBOGUS\r\n".toUTF8 traced result := htrace
+    have htrace' : DecodeTrace (viewOfString "PING\r\nBOGUS\r\n") traced result := htrace
     cases htrace' with
     | incomplete h => rw [hping] at h; cases h
     | malformed h => rw [hping] at h; cases h
     | frame hdec htail =>
-      rename_i tailBytes head _tailFrames
-      have hdec' : decode "PING\r\nBOGUS\r\n".toUTF8
-          = .ok (some (head, tailBytes)) := hdec
-      rw [hping] at hdec'
-      simp only [Except.ok.injEq, Option.some.injEq, Prod.mk.injEq] at hdec'
-      obtain ⟨rfl, rfl⟩ := hdec'
-      have htail' : DecodeTrace "BOGUS\r\n".toUTF8 _ _ := htail
-      cases htail' with
+      rename_i head _tailFrames rest
+      rw [hping] at hdec
+      simp only [Except.ok.injEq, Option.some.injEq, Prod.mk.injEq] at hdec
+      obtain ⟨rfl, hrest⟩ := hdec
+      have hval : rest.1 = viewRange (viewOfString "PING\r\nBOGUS\r\n") 6
+          (viewOfString "PING\r\nBOGUS\r\n").size :=
+        (congrArg Subtype.val hrest).symm
+      rw [hval] at htail
+      cases htail with
       | incomplete h => rw [hbogus] at h; cases h
       | malformed h =>
         rw [hbogus] at h

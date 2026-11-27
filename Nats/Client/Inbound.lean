@@ -36,14 +36,14 @@ open Nats.Wire
 /-! ## The carried payload limit -/
 
 /-- The payload a decoded frame would deliver, when the frame carries one. -/
-def payloadOf : ServerMessage → Option Bytes
+def payloadOf : ServerMessage → Option View
   | .msg message => some message.payload
   | .hmsg message => some message.payload
   | _ => none
 
 /-- The cause an over-limit payload ends the client with.  It names both byte
 counts, so the diagnostic says which limit the peer crossed. -/
-def oversizedCause (limit : Nat) (payload : Bytes) : String :=
+def oversizedCause (limit : Nat) (payload : View) : String :=
   s!"the server delivered a {payload.size}-byte payload, over the {limit}-byte limit it announced"
 
 /-- A state that can still receive frames: a terminal connection ignores every
@@ -58,7 +58,7 @@ def Live (state : Connection.State) : Prop :=
 The payload is compared against the limit the connection carries now, before
 `Nats.Connection.step` is given the frame, so an over-limit payload never
 reaches the delivery path. -/
-def guarded (state : Connection.State) (frame : ServerMessage) (payload : Bytes) :
+def guarded (state : Connection.State) (frame : ServerMessage) (payload : View) :
     Connection.Outcome :=
   match state.policy.maxPayload with
   | none => Connection.step state frame
@@ -127,14 +127,14 @@ layer walks the same frames and a statement can name the frames a read applied.
 The recursion terminates on `buf.size`: every successful `decode` strictly
 consumes bytes, so each step hands the recursive call a strictly smaller
 buffer. -/
-def takeFrames (buf : Bytes) (frames : List ServerMessage) :
-    List ServerMessage × Except String Bytes :=
-  match _hdecode : decode buf with
+def takeFrames (buf : View) (frames : List ServerMessage) :
+    List ServerMessage × Except String View :=
+  match _hdecode : decodeSlice buf with
   | .ok none => (frames.reverse, .ok buf)
   | .error message => (frames.reverse, .error message)
-  | .ok (some (frame, rest)) => takeFrames rest (frame :: frames)
+  | .ok (some (frame, rest)) => takeFrames rest.1 (frame :: frames)
 termination_by buf.size
-decreasing_by exact Nats.Connection.Invariants.Wire.decode_success_strictly_consumes _hdecode
+decreasing_by exact rest.2
 
 /-- Read one buffer for a nonterminal state: the outcome and the delivery log.
 
@@ -143,9 +143,9 @@ after a malformed one, or applied whole frames only; the delivery log is the
 frame walk's own record either way. -/
 def readBytes (state : Connection.State) (bytes : Bytes) :
     Connection.Outcome × List (Option Nat × Connection.Delivery) :=
-  match takeFrames (state.buffer ++ bytes) [] with
+  match takeFrames (state.buffer.append bytes).view [] with
   | (frames, rest) =>
-    let walked := run { state with buffer := ByteArray.empty } frames
+    let walked := run { state with buffer := Buffer.empty } frames
     let outcome := walked.1
     let log := walked.2
     match rest with
@@ -153,7 +153,7 @@ def readBytes (state : Connection.State) (bytes : Bytes) :
       let ended := Connection.failure outcome.state s!"malformed server frame: {message}"
       ({ state := ended.state, effects := outcome.effects ++ ended.effects }, log)
     | .ok leftover =>
-      ({ outcome with state := { outcome.state with buffer := leftover } }, log)
+      ({ outcome with state := { outcome.state with buffer := Buffer.ofView leftover } }, log)
 
 /-- Feed bytes, keeping the delivery log alongside the outcome.
 

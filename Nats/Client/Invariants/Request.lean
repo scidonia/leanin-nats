@@ -27,6 +27,7 @@ namespace Invariants
 namespace Request
 
 open Nats
+open Nats.Wire
 open Nats.Client.Request
 
 /-! ## Lists of allocated handles -/
@@ -41,10 +42,10 @@ private theorem unsubscribesOf_append (as bs : List Effect) :
     unsubscribesOf (as ++ bs) = unsubscribesOf as ++ unsubscribesOf bs := by
   simp [unsubscribesOf, List.filterMap_append]
 
-/-- A pending instance found by its inbox is pending. -/
-private theorem mem_of_findByInbox {state : State} {inbox : String} {pending : Pending}
-    (h : state.findByInbox inbox = some pending) : pending ∈ state.pending :=
-  List.mem_of_find?_eq_some (by simpa [State.findByInbox] using h)
+/-- A pending instance found by its inbox view is pending. -/
+private theorem mem_of_findByInboxView {state : State} {inbox : View} {pending : Pending}
+    (h : state.findByInboxView inbox = some pending) : pending ∈ state.pending :=
+  List.mem_of_find?_eq_some (by simpa [State.findByInboxView] using h)
 
 /-- A pending instance found by its handle is pending. -/
 private theorem mem_of_findByHandle {state : State} {handle : Nat} {pending : Pending}
@@ -170,7 +171,7 @@ private theorem step_union (state : State) (event : Event) (prior : List Nat)
         simp
   | respond msg =>
     simp only [step]
-    cases h : state.findByInbox msg.subject with
+    cases h : state.findByInboxView msg.subject with
     | none =>
       simp only [respond, h, settlementsOf, List.filterMap_nil, List.map_nil,
         List.append_nil]
@@ -184,7 +185,7 @@ private theorem step_union (state : State) (event : Event) (prior : List Nat)
       · exact hpending_bound
     | some pending =>
       simp only [respond, h]
-      have hp : pending ∈ state.pending := mem_of_findByInbox h
+      have hp : pending ∈ state.pending := mem_of_findByInboxView h
       have hsettle : (settlementsOf
           [.settle { handle := pending.handle, sid := pending.sid,
                      result := settledResult msg },
@@ -335,7 +336,7 @@ theorem request_settles_at_most_once (state : State) (trace : List Event)
 /-- An answer on an inbox with no pending instance settles nothing and leaves
 the state as it was. -/
 theorem late_response_is_discarded (state : State) (msg : Msg)
-    (hlate : state.findByInbox msg.subject = none) :
+    (hlate : state.findByInboxView msg.subject = none) :
     respond state msg = (state, []) := by
   simp [respond, hlate]
 
@@ -352,7 +353,7 @@ theorem status503_settles_noResponders (state : State) (msg : Msg)
     (block : Headers.HeaderBlock)
     (hstatus : msg.headers = some block)
     (h503 : Headers.isNoResponders block = true)
-    (pending : Pending) (hfind : state.findByInbox msg.subject = some pending) :
+    (pending : Pending) (hfind : state.findByInboxView msg.subject = some pending) :
     respond state msg =
       ({ state with pending := state.pending.filter (fun other => other.handle != pending.handle) },
        [.settle { handle := pending.handle, sid := pending.sid, result := .error .noResponders },
@@ -406,7 +407,7 @@ private theorem step_unsubscribes (state : State) (event : Event) :
   | request inboxId subject payload =>
     simp [step, request, settlementsOf, unsubscribesOf]
   | respond msg =>
-    cases h : state.findByInbox msg.subject with
+    cases h : state.findByInboxView msg.subject with
     | none => simp [step, respond, h, settlementsOf, unsubscribesOf]
     | some pending => simp [step, respond, h, settlementsOf, unsubscribesOf]
   | timeout handle =>
@@ -440,19 +441,21 @@ private def twoPending : State :=
 private def settled7 : State :=
   (run witnessStart
     [.request "session42" "jobs.run" "work".toUTF8,
-     .respond { subject := "INBOX.session42.0", payload := "done".toUTF8 }]).1
+     .respond { subject := viewOfString "INBOX.session42.0",
+                payload := viewOfString "done" }]).1
 
 /-- The exact status-503 header block a no-responders answer carries. -/
 private def noRespondersBlock : Headers.HeaderBlock :=
-  { status := some { code := 503, description := "No Responders".toUTF8 } }
+  { status := some { code := 503, description := viewOfString "No Responders" } }
 
 /-- The exact bytes of that block parse to it. -/
-example : Headers.parseHeaders "NATS/1.0 503 No Responders\r\n\r\n".toUTF8 =
-    .ok noRespondersBlock := rfl
+example : (Headers.parseHeaders
+      (viewOfString "NATS/1.0 503 No Responders\r\n\r\n")).toOption ==
+    some noRespondersBlock := rfl
 
 /-- The literal no-responders answer on request `7`'s inbox. -/
 private def status503Msg : Msg :=
-  { subject := "INBOX.session42.0", headers := some noRespondersBlock }
+  { subject := viewOfString "INBOX.session42.0", headers := some noRespondersBlock }
 
 /-- A trace that settles both instances has each handle at most once: the
 answer for `7` and the deadline for `8`. -/
@@ -460,14 +463,16 @@ example :
     ((settlementsOf (run witnessStart
       [.request "session42" "jobs.run" "work".toUTF8,
        .request "session42" "jobs.run" "work".toUTF8,
-       .respond { subject := "INBOX.session42.0", payload := "done".toUTF8 },
+       .respond { subject := viewOfString "INBOX.session42.0",
+                  payload := viewOfString "done" },
        .timeout 8]).2).map Settlement.handle).Nodup :=
   request_settles_at_most_once witnessStart _ (by simp [witnessStart])
     (by simp [witnessStart])
 
 /-- A second answer on request `7`'s settled inbox settles nothing. -/
 example :
-    respond settled7 { subject := "INBOX.session42.0", payload := "late".toUTF8 } =
+    respond settled7 { subject := viewOfString "INBOX.session42.0",
+                       payload := viewOfString "late" } =
       (settled7, []) :=
   late_response_is_discarded settled7 _ (by decide)
 

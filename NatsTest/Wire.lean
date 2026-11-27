@@ -98,8 +98,8 @@ def decodeMsgWithoutReply : IO Result :=
   match Nats.Wire.decode (bytes "MSG foo 1 5\r\nhello\r\n") with
   | .ok (some (.msg m, rest)) =>
     check "MSG without a reply-to decodes subject, id and payload"
-      (m.subject == "foo" && m.sid == "1" && m.replyTo == none
-        && m.payload == bytes "hello" && rest.size == 0)
+      (m.subject == viewOfString "foo" && m.sid == viewOfString "1" && m.replyTo == none
+        && m.payload == viewOfString "hello" && rest.size == 0)
       s!"decoded {repr m}, {rest.size} bytes left over"
   | result => check "MSG without a reply-to decodes subject, id and payload" false
       s!"unexpected {showResult result}"
@@ -108,8 +108,9 @@ def decodeMsgWithReply : IO Result :=
   match Nats.Wire.decode (bytes "MSG foo 1 reply.here 2\r\nhi\r\n") with
   | .ok (some (.msg m, rest)) =>
     check "MSG with a reply-to decodes the reply subject between id and length"
-      (m.subject == "foo" && m.sid == "1" && m.replyTo == some "reply.here"
-        && m.payload == bytes "hi" && rest.size == 0)
+      (m.subject == viewOfString "foo" && m.sid == viewOfString "1"
+        && m.replyTo == some (viewOfString "reply.here")
+        && m.payload == viewOfString "hi" && rest.size == 0)
       s!"decoded {repr m}, {rest.size} bytes left over"
   | result => check "MSG with a reply-to decodes the reply subject between id and length" false
       s!"unexpected {showResult result}"
@@ -118,7 +119,7 @@ def decodePayloadWithCrlf : IO Result :=
   match Nats.Wire.decode (bytes "MSG foo 1 4\r\na\r\nb\r\n") with
   | .ok (some (.msg m, rest)) =>
     check "MSG takes its payload by length, so a CRLF inside it is payload"
-      (m.payload == bytes "a\r\nb" && rest.size == 0)
+      (m.payload == viewOfString "a\r\nb" && rest.size == 0)
       s!"decoded payload {repr m.payload}, {rest.size} bytes left over"
   | result => check "MSG takes its payload by length, so a CRLF inside it is payload" false
       s!"unexpected {showResult result}"
@@ -127,8 +128,9 @@ def decodeHmsg : IO Result :=
   match Nats.Wire.decode (bytes "HMSG foo 1 12 14\r\nNATS/1.0\r\n\r\nhi\r\n") with
   | .ok (some (.hmsg m, rest)) =>
     check "HMSG cuts the body at its header size"
-      (m.subject == "foo" && m.sid == "1" && m.replyTo == none
-        && m.header == bytes "NATS/1.0\r\n\r\n" && m.payload == bytes "hi" && rest.size == 0)
+      (m.subject == viewOfString "foo" && m.sid == viewOfString "1" && m.replyTo == none
+        && m.header == viewOfString "NATS/1.0\r\n\r\n"
+        && m.payload == viewOfString "hi" && rest.size == 0)
       s!"decoded {repr m}, {rest.size} bytes left over"
   | result => check "HMSG cuts the body at its header size" false
       s!"unexpected {showResult result}"
@@ -137,8 +139,9 @@ def decodeHmsgWithReply : IO Result :=
   match Nats.Wire.decode (bytes "HMSG foo 1 reply.here 12 14\r\nNATS/1.0\r\n\r\nhi\r\n") with
   | .ok (some (.hmsg m, rest)) =>
     check "HMSG with a reply-to keeps the reply subject and both body halves"
-      (m.replyTo == some "reply.here" && m.header == bytes "NATS/1.0\r\n\r\n"
-        && m.payload == bytes "hi" && rest.size == 0)
+      (m.replyTo == some (viewOfString "reply.here")
+        && m.header == viewOfString "NATS/1.0\r\n\r\n"
+        && m.payload == viewOfString "hi" && rest.size == 0)
       s!"decoded {repr m}, {rest.size} bytes left over"
   | result => check "HMSG with a reply-to keeps the reply subject and both body halves" false
       s!"unexpected {showResult result}"
@@ -179,7 +182,7 @@ def decodeTwoFrames : IO Result :=
     match Nats.Wire.decode rest with
     | .ok (some (.msg m, tail)) =>
       check "a second frame decodes from the first frame's remainder"
-        (m.subject == "foo" && m.payload == bytes "hi" && tail.size == 0)
+        (m.subject == viewOfString "foo" && m.payload == viewOfString "hi" && tail.size == 0)
         s!"decoded {repr m}, {tail.size} bytes left over"
     | result => check "a second frame decodes from the first frame's remainder" false
         s!"second decode gave {showResult result}"

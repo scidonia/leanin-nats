@@ -736,8 +736,8 @@ private theorem acknowledged_shape (state : Connection.State) :
     · exact Or.inr (Or.inl ⟨id, by simp [hphase]⟩)
 
 /-- A delivery's effects are the delivery, a close, or none. -/
-private theorem deliver_shape (state : Connection.State) (subject sid : String)
-    (replyTo : Option String) (header : Option Bytes) (payload : Bytes) :
+private theorem deliver_shape (state : Connection.State) (subject sid : View)
+    (replyTo : Option View) (header : Option View) (payload : View) :
     (Connection.deliver state subject sid replyTo header payload).effects = [] ∨
     (∃ delivery, (Connection.deliver state subject sid replyTo header payload).effects =
       [Connection.Effect.deliver delivery]) ∨
@@ -2179,10 +2179,10 @@ private theorem feed_accounted (state : State) (bytes : Bytes) (outcome : Outcom
   | «open» =>
     rw [hphase] at hfeed; try dsimp only at hfeed
     unfold feedLive at hfeed
-    cases hpair : Inbound.takeFrames (state.connection.buffer ++ bytes) [] with
+    cases hpair : Inbound.takeFrames (state.connection.buffer.append bytes).view [] with
     | mk frames rest =>
       rw [hpair] at hfeed; try dsimp only at hfeed
-      cases hff : feedFrames { state with connection := { state.connection with buffer := ByteArray.empty } } frames with
+      cases hff : feedFrames { state with connection := { state.connection with buffer := Buffer.empty } } frames with
       | error e => rw [hff] at hfeed; try dsimp only at hfeed; cases hfeed
       | ok fo =>
         rw [hff] at hfeed; try dsimp only at hfeed
@@ -2192,21 +2192,21 @@ private theorem feed_accounted (state : State) (bytes : Bytes) (outcome : Outcom
           rw [← hout]
           exact closeWith_accounted fo.state _
             (feedFrames_accounted
-              { state with connection := { state.connection with buffer := ByteArray.empty } }
+              { state with connection := { state.connection with buffer := Buffer.empty } }
               frames h fo.1 fo.2 hff)
         | ok leftover =>
           injection hfeed with hout
           rw [← hout]
           exact feedFrames_accounted
-            { state with connection := { state.connection with buffer := ByteArray.empty } }
+            { state with connection := { state.connection with buffer := Buffer.empty } }
             frames h fo.1 fo.2 hff
   | draining =>
     rw [hphase] at hfeed; try dsimp only at hfeed
     unfold feedLive at hfeed
-    cases hpair : Inbound.takeFrames (state.connection.buffer ++ bytes) [] with
+    cases hpair : Inbound.takeFrames (state.connection.buffer.append bytes).view [] with
     | mk frames rest =>
       rw [hpair] at hfeed; try dsimp only at hfeed
-      cases hff : feedFrames { state with connection := { state.connection with buffer := ByteArray.empty } } frames with
+      cases hff : feedFrames { state with connection := { state.connection with buffer := Buffer.empty } } frames with
       | error e => rw [hff] at hfeed; try dsimp only at hfeed; cases hfeed
       | ok fo =>
         rw [hff] at hfeed; try dsimp only at hfeed
@@ -2216,13 +2216,13 @@ private theorem feed_accounted (state : State) (bytes : Bytes) (outcome : Outcom
           rw [← hout]
           exact closeWith_accounted fo.state _
             (feedFrames_accounted
-              { state with connection := { state.connection with buffer := ByteArray.empty } }
+              { state with connection := { state.connection with buffer := Buffer.empty } }
               frames h fo.1 fo.2 hff)
         | ok leftover =>
           injection hfeed with hout
           rw [← hout]
           exact feedFrames_accounted
-            { state with connection := { state.connection with buffer := ByteArray.empty } }
+            { state with connection := { state.connection with buffer := Buffer.empty } }
             frames h fo.1 fo.2 hff
 
 /-- Draining keeps every subscription's accounting. -/
@@ -3315,12 +3315,12 @@ private theorem feed_terminated (state : State) (bytes : Bytes) (outcome : Outco
     rw [hout] at hmem
     simp at hmem
   · unfold feedLive at hfeed
-    cases htake : Inbound.takeFrames (state.connection.buffer ++ bytes) [] with
+    cases htake : Inbound.takeFrames (state.connection.buffer.append bytes).view [] with
     | mk frames rest =>
       rw [htake] at hfeed
       try dsimp only at hfeed
       cases hff : feedFrames
-          { state with connection := { state.connection with buffer := ByteArray.empty } }
+          { state with connection := { state.connection with buffer := Buffer.empty } }
           frames with
       | error e =>
         rw [hff] at hfeed
@@ -3331,12 +3331,12 @@ private theorem feed_terminated (state : State) (bytes : Bytes) (outcome : Outco
         try dsimp only at hfeed
         have haccFo : Accounted fo.state :=
           feedFrames_accounted
-            { state with connection := { state.connection with buffer := ByteArray.empty } }
+            { state with connection := { state.connection with buffer := Buffer.empty } }
             frames hacc fo.1 fo.2 hff
         have hFo : ∀ cause, Effect.closed cause ∈ fo.effects →
             Terminated fo.state cause :=
           feedFrames_terminated
-            { state with connection := { state.connection with buffer := ByteArray.empty } }
+            { state with connection := { state.connection with buffer := Buffer.empty } }
             frames hacc fo hff
         cases rest with
         | error message =>
@@ -3977,7 +3977,7 @@ theorem report_and_drop_preserve_phase (state : State) (text : String)
       { state := state.connection, effects := [Connection.Effect.report text] }) ∧
     (absorb state (Connection.complaint state.connection text) none =
       { state, effects := [Effect.event (.report text)] }) ∧
-    (∀ (sid : String) (msg : Msg) (event : Event),
+    (∀ (sid : View) (msg : Msg) (event : Event),
       Effect.event event ∈ (receiveInto state sid msg).2 →
         (receiveInto state sid msg).1.phase = state.phase ∧
         (receiveInto state sid msg).1.connection = state.connection) := by
@@ -3986,7 +3986,7 @@ theorem report_and_drop_preserve_phase (state : State) (text : String)
   · obtain ⟨connection, interests, requests, phase, nextSid⟩ := state
     simp_all [Connection.complaint, hrec, absorb, absorbEffects]
   · intro sid msg event hevent
-    cases hfind : state.findInterest sid with
+    cases hfind : state.findInterestView sid with
     | none => simp [receiveInto, hfind] at hevent
     | some interest => simp [receiveInto, hfind]
 
@@ -4330,7 +4330,7 @@ private def witnessQueued : State :=
     interests :=
       [{ subscription :=
           { subject := "orders.created", sid := "s1"
-            queue := [{ subject := "orders.created", payload := "a".toUTF8 }]
+            queue := [{ subject := viewOfString "orders.created", payload := viewOfString "a" }]
             received := 1 }
          options := { queueCapacity := 1 } }] }
 
@@ -4341,8 +4341,8 @@ private def witnessBlocked : State :=
     interests :=
       [{ subscription :=
           { subject := "orders.created", sid := "s1"
-            queue := [{ subject := "orders.created", payload := "a".toUTF8 }]
-            blocked := some { subject := "orders.created", payload := "b".toUTF8 }
+            queue := [{ subject := viewOfString "orders.created", payload := viewOfString "a" }]
+            blocked := some { subject := viewOfString "orders.created", payload := viewOfString "b" }
             received := 2 }
          options := { queueCapacity := 1, queuePolicy := .block } }] }
 
@@ -4360,21 +4360,21 @@ private def witnessRequested : State :=
     interests :=
       [{ subscription :=
           { subject := "orders.created", sid := "s1"
-            queue := [{ subject := "orders.created", payload := "a".toUTF8 }]
+            queue := [{ subject := viewOfString "orders.created", payload := viewOfString "a" }]
             received := 1 }
          options := { queueCapacity := 1 } },
        { subscription :=
           { subject := "orders.other", sid := "s2"
-            queue := [{ subject := "orders.other", payload := "b".toUTF8 }]
+            queue := [{ subject := viewOfString "orders.other", payload := viewOfString "b" }]
             received := 1 }
          options := { queueCapacity := 1 } }]
     requests := { pending := [witnessPending], nextHandle := 7 } }
 
 /-- The literal message the queued and blocked slots hold first. -/
-private abbrev msgA : Msg := { subject := "orders.created", payload := "a".toUTF8 }
+private abbrev msgA : Msg := { subject := viewOfString "orders.created", payload := viewOfString "a" }
 
 /-- The literal message behind it. -/
-private abbrev msgB : Msg := { subject := "orders.created", payload := "b".toUTF8 }
+private abbrev msgB : Msg := { subject := viewOfString "orders.created", payload := viewOfString "b" }
 
 /-- The queued session after an actual clean close. -/
 private def witnessClosed : State :=
@@ -4396,7 +4396,7 @@ private def witnessClosedSubscription : State :=
     interests :=
       [{ subscription :=
           { subject := "orders.created", sid := "s1"
-            queue := [{ subject := "orders.created", payload := "a".toUTF8 }]
+            queue := [{ subject := viewOfString "orders.created", payload := viewOfString "a" }]
             received := 1, closed := true }
          options := { queueCapacity := 1 } }] }
 
@@ -4433,7 +4433,7 @@ example :
     Connection.complaint witnessConnected.connection "Invalid Subject" =
         { state := witnessConnected.connection,
           effects := [Connection.Effect.report "Invalid Subject"] } ∧
-    (∀ (sid : String) (msg : Msg) (event : Event),
+    (∀ (sid : View) (msg : Msg) (event : Event),
       Effect.event event ∈ (receiveInto witnessConnected sid msg).2 →
         (receiveInto witnessConnected sid msg).1.phase = witnessConnected.phase) := by
   have h := report_and_drop_preserve_phase witnessConnected "Invalid Subject" (by decide) rfl
@@ -4462,7 +4462,7 @@ example :
 /-- The drain deadline hands over the queued message and closes once. -/
 example :
     deliveriesOf (onDrainDeadline witnessDraining).effects =
-      [("s1", { subject := "orders.created", payload := "a".toUTF8 })] ∧
+      [("s1", { subject := viewOfString "orders.created", payload := viewOfString "a" })] ∧
     closesOf (onDrainDeadline witnessDraining).effects = [none] := by
   have h := drain_emits_queued_messages_and_closes_once witnessDraining
     (onDrainDeadline witnessDraining) rfl rfl
@@ -4475,7 +4475,7 @@ example :
 closes cleanly once. -/
 example :
     deliveriesOf (closeReconcile witnessBlocked none).effects =
-        [("s1", { subject := "orders.created", payload := "a".toUTF8 })] ∧
+        [("s1", { subject := viewOfString "orders.created", payload := viewOfString "a" })] ∧
     closesOf (closeReconcile witnessBlocked none).effects = [none] ∧
     (closeReconcile witnessBlocked none).state.phase = .closed none := by
   have h := caller_close_is_clean witnessBlocked (closeReconcile witnessBlocked none) (by rfl)

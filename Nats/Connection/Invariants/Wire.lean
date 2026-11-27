@@ -789,8 +789,8 @@ theorem msg_frame_no_reply_decodes {headerBytes : Bytes} {line subject sid sizeF
     (hline : BodyLine line ["MSG", subject, sid, sizeField])
     (hparse : parseNat sizeField = .ok n) (hn : payload.size = n) :
     decode (FrameBytes headerBytes (payload ++ crlf) rest)
-      = .ok (some (.msg { subject := subject, sid := sid, replyTo := none,
-                           payload := payload }, rest)) := by
+      = .ok (some (.msg { subject := viewOfString subject, sid := viewOfString sid, replyTo := none,
+                           payload := viewOfBytes payload }, rest)) := by
   unfold FrameBytes
   unfold decode
   rw [except_bind_pure]
@@ -822,8 +822,8 @@ theorem msg_frame_with_reply_decodes {headerBytes : Bytes}
     (hline : BodyLine line ["MSG", subject, sid, replyTo, sizeField])
     (hparse : parseNat sizeField = .ok n) (hn : payload.size = n) :
     decode (FrameBytes headerBytes (payload ++ crlf) rest)
-      = .ok (some (.msg { subject := subject, sid := sid, replyTo := some replyTo,
-                           payload := payload }, rest)) := by
+      = .ok (some (.msg { subject := viewOfString subject, sid := viewOfString sid, replyTo := some (viewOfString replyTo),
+                           payload := viewOfBytes payload }, rest)) := by
   unfold FrameBytes
   unfold decode
   rw [except_bind_pure]
@@ -843,11 +843,11 @@ theorem msg_frame_with_reply_decodes {headerBytes : Bytes}
       let __x ← takeBody (payload ++ crlf ++ rest) n
       match __x with
       | some (payload, rest) =>
-        pure (some (.msg { subject := subject, sid := sid, replyTo := some replyTo,
-                            payload := payload }, rest))
+        pure (some (.msg { subject := viewOfString subject, sid := viewOfString sid, replyTo := some (viewOfString replyTo),
+                            payload := viewOfBytes payload }, rest))
       | x => pure none) : Except String (Option (ServerMessage × Bytes))) =
-    .ok (some (.msg { subject := subject, sid := sid, replyTo := some replyTo,
-                       payload := payload }, rest))
+    .ok (some (.msg { subject := viewOfString subject, sid := viewOfString sid, replyTo := some (viewOfString replyTo),
+                       payload := viewOfBytes payload }, rest))
   rw [hparse, except_bind_ok]
   rw [← hn, takeBody_exact, except_bind_ok]
   dsimp only
@@ -865,9 +865,9 @@ theorem hmsg_frame_no_reply_decodes {headerBytes : Bytes}
     (hparseTotal : parseNat totalField = .ok totalSize)
     (hnotShort : headerSize ≤ totalSize) (hbody : body.size = totalSize) :
     decode (FrameBytes headerBytes (body ++ crlf) rest)
-      = .ok (some (.hmsg { subject := subject, sid := sid, replyTo := none,
-                            header := body.extract 0 headerSize,
-                            payload := body.extract headerSize totalSize }, rest)) := by
+      = .ok (some (.hmsg { subject := viewOfString subject, sid := viewOfString sid, replyTo := none,
+                            header := viewOfBytes (body.extract 0 headerSize),
+                            payload := viewOfBytes (body.extract headerSize totalSize) }, rest)) := by
   unfold FrameBytes
   unfold decode
   rw [except_bind_pure]
@@ -890,13 +890,13 @@ theorem hmsg_frame_no_reply_decodes {headerBytes : Bytes}
       let __x ← takeBody (body ++ crlf ++ rest) totalSize
       match __x with
       | some (body, rest) =>
-        pure (some (.hmsg { subject := subject, sid := sid, replyTo := none,
-                             header := body.extract 0 headerSize,
-                             payload := body.extract headerSize totalSize }, rest))
+        pure (some (.hmsg { subject := viewOfString subject, sid := viewOfString sid, replyTo := none,
+                             header := viewOfBytes (body.extract 0 headerSize),
+                             payload := viewOfBytes (body.extract headerSize totalSize) }, rest))
       | x => pure none) : Except String (Option (ServerMessage × Bytes))) =
-    .ok (some (.hmsg { subject := subject, sid := sid, replyTo := none,
-                        header := body.extract 0 headerSize,
-                        payload := body.extract headerSize totalSize }, rest))
+    .ok (some (.hmsg { subject := viewOfString subject, sid := viewOfString sid, replyTo := none,
+                        header := viewOfBytes (body.extract 0 headerSize),
+                        payload := viewOfBytes (body.extract headerSize totalSize) }, rest))
   rw [hparseHeader, except_bind_ok]
   rw [hparseTotal, except_bind_ok]
   rw [ite_eq_right (by omega)]
@@ -916,9 +916,9 @@ theorem hmsg_frame_with_reply_decodes {headerBytes : Bytes}
     (hparseTotal : parseNat totalField = .ok totalSize)
     (hnotShort : headerSize ≤ totalSize) (hbody : body.size = totalSize) :
     decode (FrameBytes headerBytes (body ++ crlf) rest)
-      = .ok (some (.hmsg { subject := subject, sid := sid, replyTo := some replyTo,
-                            header := body.extract 0 headerSize,
-                            payload := body.extract headerSize totalSize }, rest)) := by
+      = .ok (some (.hmsg { subject := viewOfString subject, sid := viewOfString sid, replyTo := some (viewOfString replyTo),
+                            header := viewOfBytes (body.extract 0 headerSize),
+                            payload := viewOfBytes (body.extract headerSize totalSize) }, rest)) := by
   unfold FrameBytes
   unfold decode
   rw [except_bind_pure]
@@ -941,13 +941,13 @@ theorem hmsg_frame_with_reply_decodes {headerBytes : Bytes}
       let __x ← takeBody (body ++ crlf ++ rest) totalSize
       match __x with
       | some (body, rest) =>
-        pure (some (.hmsg { subject := subject, sid := sid, replyTo := some replyTo,
-                             header := body.extract 0 headerSize,
-                             payload := body.extract headerSize totalSize }, rest))
+        pure (some (.hmsg { subject := viewOfString subject, sid := viewOfString sid, replyTo := some (viewOfString replyTo),
+                             header := viewOfBytes (body.extract 0 headerSize),
+                             payload := viewOfBytes (body.extract headerSize totalSize) }, rest))
       | x => pure none) : Except String (Option (ServerMessage × Bytes))) =
-    .ok (some (.hmsg { subject := subject, sid := sid, replyTo := some replyTo,
-                        header := body.extract 0 headerSize,
-                        payload := body.extract headerSize totalSize }, rest))
+    .ok (some (.hmsg { subject := viewOfString subject, sid := viewOfString sid, replyTo := some (viewOfString replyTo),
+                        header := viewOfBytes (body.extract 0 headerSize),
+                        payload := viewOfBytes (body.extract headerSize totalSize) }, rest))
   rw [hparseHeader, except_bind_ok]
   rw [hparseTotal, except_bind_ok]
   rw [ite_eq_right (by omega)]
@@ -1056,8 +1056,8 @@ and exactly the bytes after it. -/
 example :
     decode (FrameBytes "MSG a 1 1".toUTF8 (ByteArray.mk #[0x41] ++ crlf)
         (ByteArray.mk #[0x5A]))
-      = .ok (some (.msg { subject := "a", sid := "1", replyTo := none,
-                           payload := ByteArray.mk #[0x41] },
+      = .ok (some (.msg { subject := viewOfString "a", sid := viewOfString "1", replyTo := none,
+                           payload := viewOfBytes (ByteArray.mk #[0x41]) },
                    ByteArray.mk #[0x5A])) := by
   have hheader : HeaderShape "MSG a 1 1".toUTF8 "MSG a 1 1" :=
     ⟨toLine_of_fromUTF8 (by decide), noCr_of_hasByte_false (by decide)⟩
@@ -1080,8 +1080,8 @@ exactly the bytes after it. -/
 example :
     decode (FrameBytes "MSG a 1 inbox 1".toUTF8 (ByteArray.mk #[0x41] ++ crlf)
         (ByteArray.mk #[0x5A]))
-      = .ok (some (.msg { subject := "a", sid := "1", replyTo := some "inbox",
-                           payload := ByteArray.mk #[0x41] },
+      = .ok (some (.msg { subject := viewOfString "a", sid := viewOfString "1", replyTo := some (viewOfString "inbox"),
+                           payload := viewOfBytes (ByteArray.mk #[0x41]) },
                    ByteArray.mk #[0x5A])) := by
   have hheader : HeaderShape "MSG a 1 inbox 1".toUTF8 "MSG a 1 inbox 1" :=
     ⟨toLine_of_fromUTF8 (by decide), noCr_of_hasByte_false (by decide)⟩
@@ -1103,9 +1103,9 @@ with the header and payload cut at the declared sizes. -/
 example :
     decode (FrameBytes "HMSG a 1 1 2".toUTF8 (ByteArray.mk #[0x48, 0x50] ++ crlf)
         (ByteArray.mk #[0x5A]))
-      = .ok (some (.hmsg { subject := "a", sid := "1", replyTo := none,
-                            header := ByteArray.mk #[0x48],
-                            payload := ByteArray.mk #[0x50] },
+      = .ok (some (.hmsg { subject := viewOfString "a", sid := viewOfString "1", replyTo := none,
+                            header := viewOfBytes (ByteArray.mk #[0x48]),
+                            payload := viewOfBytes (ByteArray.mk #[0x50]) },
                    ByteArray.mk #[0x5A])) := by
   have hheader : HeaderShape "HMSG a 1 1 2".toUTF8 "HMSG a 1 1 2" :=
     ⟨toLine_of_fromUTF8 (by decide), noCr_of_hasByte_false (by decide)⟩
@@ -1127,9 +1127,9 @@ with the header and payload cut at the declared sizes. -/
 example :
     decode (FrameBytes "HMSG a 1 inbox 1 2".toUTF8 (ByteArray.mk #[0x48, 0x50] ++ crlf)
         (ByteArray.mk #[0x5A]))
-      = .ok (some (.hmsg { subject := "a", sid := "1", replyTo := some "inbox",
-                            header := ByteArray.mk #[0x48],
-                            payload := ByteArray.mk #[0x50] },
+      = .ok (some (.hmsg { subject := viewOfString "a", sid := viewOfString "1", replyTo := some (viewOfString "inbox"),
+                            header := viewOfBytes (ByteArray.mk #[0x48]),
+                            payload := viewOfBytes (ByteArray.mk #[0x50]) },
                    ByteArray.mk #[0x5A])) := by
   have hheader : HeaderShape "HMSG a 1 inbox 1 2".toUTF8 "HMSG a 1 inbox 1 2" :=
     ⟨toLine_of_fromUTF8 (by decide), noCr_of_hasByte_false (by decide)⟩
@@ -1189,6 +1189,94 @@ example :
     ⟨toLine_of_fromUTF8 (by decide), noCr_of_hasByte_false (by decide)⟩
     (by decide) (by decide) (by decide) (by decide)
 
+/-! ## Slice decoder helpers
+
+These are the view-level lemmas the slice decoder and the receive path use: the
+byte projection, the prefix and equality scans, and the fact that a view's
+copied bytes have the view's size.  They build on `Nats.Wire`'s definitions and
+make no comparison with the legacy byte decoder. -/
+
+/-- A view's bytes have the view's size. -/
+theorem toByteArray_size (s : View) : s.toByteArray.size = s.size := by
+  unfold ByteSlice.toByteArray
+  rw [ByteArray.size_extract]
+  have h1 : s.start + s.size = s.stop := by
+    rw [show s.size = s.stop - s.start from rfl]
+    have := ByteSlice.start_le_stop s
+    omega
+  have h2 : s.stop ≤ s.byteArray.size := ByteSlice.stop_le_size_byteArray s
+  rw [h1, Nat.min_eq_left h2]
+  omega
+
+/-- Reading a view's byte is reading the byte at the same index of its bytes. -/
+theorem viewGet?_toByteArray (s : View) (i : Nat) :
+    viewGet? s i = byte? s.toByteArray i := by
+  unfold viewGet? byte? ByteSlice.toByteArray
+  have h1 : s.start + s.size = s.stop := by
+    rw [show s.size = s.stop - s.start from rfl]
+    have := ByteSlice.start_le_stop s
+    omega
+  have h2 : s.stop ≤ s.byteArray.size := ByteSlice.stop_le_size_byteArray s
+  by_cases h : i < s.size
+  · have hstart : s.start + i < s.byteArray.size := by omega
+    rw [dif_pos h]
+    rw [show s[i] = s.byteArray[s.start + i]'hstart from rfl]
+    have hsz : i < (s.byteArray.extract s.start (s.start + s.size)).size := by
+      rw [ByteArray.size_extract, h1, Nat.min_eq_left h2]
+      omega
+    rw [dif_pos hsz, ByteArray.getElem_extract]
+  · rw [dif_neg h]
+    have hsz : ¬ i < (s.byteArray.extract s.start (s.start + s.size)).size := by
+      rw [ByteArray.size_extract, h1, Nat.min_eq_left h2]
+      omega
+    rw [dif_neg hsz]
+
+/-- The view prefix scan is the byte prefix scan over the view's bytes. -/
+theorem viewPrefixFrom_eq_hasPrefixFrom (s : View) (target : Bytes) :
+    ∀ (i n : Nat), viewPrefixFrom s target i n = hasPrefixFrom s.toByteArray target i n := by
+  intro i n
+  induction n generalizing i with
+  | zero => rfl
+  | succ n ih =>
+    unfold viewPrefixFrom hasPrefixFrom
+    rw [viewGet?_toByteArray, ih]
+
+/-- A buffer begins with itself. -/
+theorem hasPrefixFrom_self (buf : Bytes) : ∀ (i n : Nat), hasPrefixFrom buf buf i n = true := by
+  intro i n
+  induction n generalizing i with
+  | zero => rfl
+  | succ n ih =>
+    unfold hasPrefixFrom
+    rw [ih]
+    simp
+
+/-- The view prefix scan covers exactly the bytes of the string it is handed. -/
+theorem viewPrefixString_eq (s : View) (pre : String) :
+    viewPrefixString s pre =
+      (if pre.toUTF8.size ≤ s.toByteArray.size then
+        hasPrefixFrom s.toByteArray pre.toUTF8 0 pre.toUTF8.size
+       else false) := by
+  unfold viewPrefixString
+  by_cases h : pre.toUTF8.size ≤ s.size
+  · rw [if_pos h, if_pos (by rw [toByteArray_size]; exact h)]
+    exact viewPrefixFrom_eq_hasPrefixFrom s pre.toUTF8 0 pre.toUTF8.size
+  · rw [if_neg h, if_neg (by rw [toByteArray_size]; exact h)]
+
+/-- A view whose bytes are a string's encoding equals that string. -/
+theorem viewEqString_of_bytes (s : View) (t : String)
+    (h : s.toByteArray = t.toUTF8) (hsize : s.size = t.toUTF8.size) :
+    viewEqString s t = true := by
+  have hp : viewPrefixString s t = true := by
+    rw [viewPrefixString_eq]
+    rw [if_pos (by rw [toByteArray_size, ← hsize]; exact Nat.le_refl _)]
+    rw [h]
+    exact hasPrefixFrom_self t.toUTF8 0 t.toUTF8.size
+  unfold viewEqString
+  rw [hsize]
+  simp [hp]
+
+
 /-! ## Concretely instantiated witness for strict consumption (C32) -/
 
 /-- C32 witness: a `PING` frame followed by one stray byte decodes successfully,
@@ -1201,6 +1289,1168 @@ example : (ByteArray.mk #[0x5A] : Bytes).size < ("PING\r\nZ".toUTF8 : Bytes).siz
     (ping_frame_decodes (headerBytes := "PING".toUTF8) (line := "PING")
       (rest := ByteArray.mk #[0x5A])
       ⟨toLine_of_fromUTF8 (by decide), noCr_of_hasByte_false (by decide)⟩ rfl)
+/-! ## View scan helpers
+
+These lift the legacy decoder's scan and slice facts to a view, so the slice
+decoder's own branches can be compared with the legacy decoder's. -/
+
+/-- A view's CRLF test is the byte buffer's CRLF test on the view's bytes. -/
+theorem crlfAtView_eq_crlfAt (s : View) (i : Nat) :
+    crlfAtView s i = crlfAt s.toByteArray i := by
+  unfold crlfAtView crlfAt
+  rw [viewGet?_toByteArray, viewGet?_toByteArray]
+
+/-- The view line scan, run with enough fuel, finds the first CRLF. -/
+theorem lineEndView?_go_eq_of_scan (s : View) :
+    ∀ (start k fuel : Nat), crlfAtView s k = true →
+      (∀ i, start ≤ i → i < k → crlfAtView s i = false) →
+      start ≤ k → k - start < fuel →
+      lineEndView?.go s start fuel = some k := by
+  intro start k fuel
+  induction fuel generalizing start with
+  | zero =>
+    intro _ _ _ hlt
+    omega
+  | succ fuel ih =>
+    intro hk hno hstart hlt
+    rw [lineEndView?.go]
+    have hsize : k + 1 < s.size := crlfAtView_lt s k hk
+    rw [ite_eq_left (by omega)]
+    by_cases hsk : start = k
+    · subst hsk
+      rw [ite_eq_left hk]
+    · rw [ite_eq_right (by rw [hno start (by omega) (by omega)]; simp)]
+      exact ih (start + 1) hk
+        (fun i hi hik => hno i (by omega) hik) (by omega) (by omega)
+
+/-- A view whose bytes hold a header line and its terminator ends its line at the
+header line's length. -/
+theorem lineEndView?_eq_of_scan {s : View} {start k : Nat}
+    (hk : crlfAtView s k = true)
+    (hno : ∀ i, start ≤ i → i < k → crlfAtView s i = false)
+    (hstart : start ≤ k) : lineEndView? s start = some k := by
+  unfold lineEndView?
+  exact lineEndView?_go_eq_of_scan s start k s.size hk hno hstart (by
+    have := crlfAtView_lt s k hk
+    omega)
+
+/-- A header line and its terminator are where the view scan ends. -/
+theorem lineEndView?_header {hb : Bytes} {line : String} (h : HeaderShape hb line)
+    (tail : Bytes) (s : View) (hs : s.toByteArray = hb ++ crlf ++ tail) :
+    lineEndView? s = some hb.size := by
+  apply lineEndView?_eq_of_scan
+  · rw [crlfAtView_eq_crlfAt, hs, crlfAt_crlf_head]
+  · intro i _ hi
+    rw [crlfAtView_eq_crlfAt, hs]
+    exact crlfAt_header_false h tail hi
+  · omega
+
+/-! ## Frame size facts -/
+
+/-- A frame's header line and its terminator fit in the view holding it. -/
+theorem frame_header_le {s : View} {headerBytes tail : Bytes}
+    (hs : s.toByteArray = headerBytes ++ crlf ++ tail) : headerBytes.size + 2 ≤ s.size := by
+  have hsz : s.size = (headerBytes ++ crlf ++ tail).size := by
+    rw [← toByteArray_size s, hs]
+  rw [hsz]
+  simp [ByteArray.size_append, crlf_size_eq]
+
+/-- A view holding a frame has at least the frame's line terminator. -/
+theorem frame_size_pos {s : View} {headerBytes tail : Bytes}
+    (hs : s.toByteArray = headerBytes ++ crlf ++ tail) : 0 < s.size := by
+  have := frame_header_le hs
+  omega
+
+/-- The suffix view after a frame's header line is strictly smaller. -/
+theorem frame_rest_lt {s : View} {headerBytes tail : Bytes}
+    (hs : s.toByteArray = headerBytes ++ crlf ++ tail) :
+    (viewRange s (headerBytes.size + 2) s.size).size < s.size := by
+  rw [viewRange_size, Nat.min_self]
+  have hpos := frame_size_pos hs
+  have hmin : min (headerBytes.size + 2) s.size ≤ s.size := Nat.min_le_right _ _
+  omega
+
+/-! ## View range flattening
+
+Each remainder the slice decoder hands back is a nested range of the view it was
+given.  These lemmas flatten that range to exactly the legacy decoder's
+`ByteArray` suffix, which is the consumed-prefix result the refinement states. -/
+
+/-- An in-bounds range view's bytes are the view's own bytes, cut. -/
+theorem viewRange_toByteArray_extract (s : View) (a b : Nat)
+    (hab : a ≤ b) (hb : b ≤ s.size) :
+    (viewRange s a b).toByteArray = s.toByteArray.extract a b := by
+  rw [viewRange_toByteArray s a b hab hb]
+  unfold ByteSlice.toByteArray
+  rw [ByteArray.extract_extract, Nat.min_eq_left (by omega)]
+
+/-- The bytes after a header line's terminator are the frame's body and suffix,
+unchanged. -/
+theorem viewRange_after_header_toByteArray {s : View} {hb tail : Bytes}
+    (hs : s.toByteArray = hb ++ crlf ++ tail) :
+    (viewRange s (hb.size + 2) s.size).toByteArray = tail := by
+  have hsize : s.size = (hb ++ crlf ++ tail).size := by rw [← toByteArray_size s, hs]
+  have hb_le : hb.size + 2 ≤ s.size := frame_header_le hs
+  rw [viewRange_toByteArray_extract s (hb.size + 2) s.size hb_le (by omega), hs,
+    hsize]
+  exact extract_after_header hb tail
+
+/-- A range view of an exact body and terminator gives that body. -/
+theorem viewRange_body_prefix {s : View} {body restBytes : Bytes}
+    (hs : s.toByteArray = body ++ crlf ++ restBytes) :
+    (viewRange s 0 body.size).toByteArray = body := by
+  have hsize : s.size = (body ++ crlf ++ restBytes).size := by rw [← toByteArray_size s, hs]
+  have hb_le : body.size ≤ s.size := by
+    rw [hsize]
+    simp only [ByteArray.size_append]
+    omega
+  rw [viewRange_toByteArray_extract s 0 body.size (by omega) hb_le, hs]
+  exact extract_payload_prefix body restBytes
+
+/-- A range view after an exact body and its terminator gives the suffix. -/
+theorem viewRange_body_suffix {s : View} {body restBytes : Bytes}
+    (hs : s.toByteArray = body ++ crlf ++ restBytes) :
+    (viewRange s (body.size + 2) s.size).toByteArray = restBytes :=
+  viewRange_after_header_toByteArray hs
+
+/-! ## Decimal field bridge -/
+
+/-- Reading decimal digits from a view is reading them from its bytes. -/
+theorem decimalViewFrom_eq_decimalFrom (s : View) :
+    ∀ (acc i n : Nat), decimalViewFrom s acc i n = decimalFrom s.toByteArray acc i n := by
+  intro acc i n
+  induction n generalizing i acc with
+  | zero => rfl
+  | succ n ih =>
+    unfold decimalViewFrom decimalFrom
+    rw [viewGet?_toByteArray]
+    split
+    · rfl
+    · split
+      · rw [ih]
+      · rfl
+
+/-- `decimalView?` agrees with `decimalNat?` when the view holds the text. -/
+theorem decimalView?_eq_decimalNat? (s : View) (text : String)
+    (h : s.toByteArray = text.toUTF8) : decimalView? s = decimalNat? text := by
+  have hs0 : s.size = text.toUTF8.size := by rw [← toByteArray_size s, h]
+  unfold decimalView? decimalNat?
+  dsimp only
+  rw [hs0]
+  by_cases hz : text.toUTF8.size = 0
+  · rw [ite_eq_left hz, ite_eq_left hz]
+  · rw [ite_eq_right hz, ite_eq_right hz]
+    rw [← hs0, ← h]
+    exact decimalViewFrom_eq_decimalFrom s 0 0 s.size
+
+/-- A decimal length field read as a view is the same number the legacy field
+string spells. -/
+theorem parseNatView_of_bytes (v : View) (field : String)
+    (h : v.toByteArray = field.toUTF8) {n : Nat} (hparse : parseNat field = .ok n) :
+    parseNatView v = .ok n := by
+  unfold parseNat at hparse
+  cases hdec : decimalNat? field with
+  | none => rw [hdec] at hparse; simp at hparse
+  | some m =>
+    rw [hdec] at hparse
+    simp only [Except.ok.injEq] at hparse
+    subst hparse
+    unfold parseNatView
+    rw [decimalView?_eq_decimalNat? v field h, hdec]
+
+/-! ## String and view branch conditions -/
+
+/-- The bytes a header view covers are the legacy header line's text. -/
+theorem headerViewBytes {s : View} {headerBytes : Bytes} {line : String} {tail : Bytes}
+    (hs : s.toByteArray = headerBytes ++ crlf ++ tail) (hbytes : line.toUTF8 = headerBytes) :
+    (viewRange s 0 headerBytes.size).toByteArray = line.toUTF8 := by
+  rw [viewRange_toByteArray_extract s 0 headerBytes.size (by omega)
+      (by have := frame_header_le hs; omega),
+    hs, ByteArray.append_assoc, extract_prefix, ← hbytes]
+
+/-- A view whose bytes are a string's encoding equals that string. -/
+theorem viewEqString_eq (s : View) (t : String) (h : s.toByteArray = t.toUTF8) :
+    viewEqString s t = true :=
+  viewEqString_of_bytes s t h (by rw [← toByteArray_size s, h])
+
+/-- A view whose bytes are a string's encoding is not equal to a string of a
+different byte length. -/
+theorem viewEqString_eq_false (s : View) (t u : String)
+    (h : s.toByteArray = u.toUTF8) (hne : u.toUTF8.size ≠ t.toUTF8.size) :
+    viewEqString s t = false := by
+  have hs0 : s.size = u.toUTF8.size := by rw [← toByteArray_size s, h]
+  unfold viewEqString
+  dsimp only
+  rw [hs0]
+  have hdec : decide (u.toUTF8.size = t.toUTF8.size) = false := by
+    rw [decide_eq_false_iff_not]
+    exact hne
+  rw [hdec]
+  rfl
+
+/-- The equality test a view runs is the byte test on its bytes. -/
+theorem viewEqString_eq_bytes (s : View) (t : String) :
+    viewEqString s t =
+      (decide (s.toByteArray.size = t.toUTF8.size) &&
+        hasPrefixFrom s.toByteArray t.toUTF8 0 t.toUTF8.size) := by
+  unfold viewEqString
+  dsimp only
+  rw [← toByteArray_size s, viewPrefixString_eq]
+  by_cases hsz : s.toByteArray.size = t.toUTF8.size
+  · rw [ite_eq_left (by omega)]
+  · have hdec : decide (s.toByteArray.size = t.toUTF8.size) = false := by
+      rw [decide_eq_false_iff_not]
+      exact hsz
+    rw [hdec]
+    by_cases hle : t.toUTF8.size ≤ s.toByteArray.size
+    · rw [ite_eq_left hle]
+    · rw [ite_eq_right hle]
+      rfl
+
+/-- A view whose bytes are a string's encoding is not equal to another string of
+the same byte length whose bytes differ at the prefix test. -/
+theorem viewEqString_false_of_bytes (s : View) (t u : String)
+    (h : s.toByteArray = u.toUTF8) (hsz : u.toUTF8.size = t.toUTF8.size)
+    (hpre : hasPrefixFrom u.toUTF8 t.toUTF8 0 t.toUTF8.size = false) :
+    viewEqString s t = false := by
+  have hpre' : hasPrefixFrom u.toByteArray t.toByteArray 0 t.utf8ByteSize = false := by
+    simpa using hpre
+  rw [viewEqString_eq_bytes, h, hsz]
+  simp [hpre']
+
+/-- A prefix scan whose first compared byte differs is false. -/
+theorem hasPrefixFrom_false_of_byte? {a b : Bytes} {i n : Nat} (hn : 0 < n)
+    (h : byte? a i ≠ byte? b i) : hasPrefixFrom a b i n = false := by
+  cases n with
+  | zero => omega
+  | succ n =>
+    unfold hasPrefixFrom
+    have hb : (byte? a i == byte? b i) = false := by
+      rw [beq_eq_false_iff_ne]
+      exact h
+    rw [hb]
+    rfl
+
+/-- A true prefix scan compares its first byte. -/
+theorem hasPrefixFrom_head {a b : Bytes} {n : Nat} (hn : 0 < n)
+    (h : hasPrefixFrom a b 0 n = true) : byte? a 0 = byte? b 0 := by
+  cases n with
+  | zero => omega
+  | succ n =>
+    unfold hasPrefixFrom at h
+    have h1 : (byte? a 0 == byte? b 0) = true := ((Bool.and_eq_true _ _).mp h).1
+    exact beq_iff_eq.mp h1
+
+/-- A legacy prefix test compares the first byte of the text. -/
+theorem hasPrefix_head {u pre : String} (h : hasPrefix u pre = true)
+    (hpos : 0 < pre.toUTF8.size) : byte? u.toUTF8 0 = byte? pre.toUTF8 0 := by
+  unfold hasPrefix at h
+  by_cases hle : pre.toUTF8.size ≤ u.toUTF8.size
+  · rw [ite_eq_left hle] at h
+    exact hasPrefixFrom_head hpos h
+  · rw [ite_eq_right hle] at h
+    simp at h
+
+/-- A view whose bytes are a string's encoding is not equal to a string whose
+first byte differs from the encoding's. -/
+theorem viewEqString_false_of_head {s : View} {t u : String}
+    (h : s.toByteArray = u.toUTF8) (hpos : 0 < t.toUTF8.size)
+    (hne : byte? u.toUTF8 0 ≠ byte? t.toUTF8 0) : viewEqString s t = false := by
+  by_cases hsz : u.toUTF8.size = t.toUTF8.size
+  · exact viewEqString_false_of_bytes s t u h hsz
+      (hasPrefixFrom_false_of_byte? hpos hne)
+  · exact viewEqString_eq_false s t u h hsz
+
+/-- A view's prefix test agrees with the legacy string prefix test on the same
+bytes. -/
+theorem viewPrefixString_eq_of_hasPrefix {s : View} {u : String}
+    (h : s.toByteArray = u.toUTF8) {pre : String} (hp : hasPrefix u pre = true) :
+    viewPrefixString s pre = true := by
+  unfold hasPrefix at hp
+  rw [viewPrefixString_eq]
+  by_cases hle : pre.toUTF8.size ≤ u.toUTF8.size
+  · rw [ite_eq_left hle] at hp
+    rw [ite_eq_left (by rw [h]; exact hle), h]
+    exact hp
+  · rw [ite_eq_right hle] at hp
+    simp at hp
+
+/-- A view's prefix test is false when its first byte differs from the
+prefix's. -/
+theorem viewPrefixString_false_of_head {s : View} {u pre : String}
+    (h : s.toByteArray = u.toUTF8) (hpos : 0 < pre.toUTF8.size)
+    (hne : byte? u.toUTF8 0 ≠ byte? pre.toUTF8 0) : viewPrefixString s pre = false := by
+  rw [viewPrefixString_eq]
+  by_cases hle : pre.toUTF8.size ≤ s.toByteArray.size
+  · rw [ite_eq_left hle, h]
+    exact hasPrefixFrom_false_of_byte? hpos hne
+  · rw [ite_eq_right hle]
+
+/-- The text of a view whose bytes are the legacy header line's bytes. -/
+theorem viewText?_of_header {s : View} {hb : Bytes} {line : String}
+    (hs : s.toByteArray = hb) (h : toLine hb = .ok line) : viewText? s = some line := by
+  unfold viewText? toLine at *
+  rw [hs]
+  split at h
+  · rename_i text heq
+    simp only [Except.ok.injEq] at h
+    rw [← h]
+    exact heq
+  · simp at h
+
+/-! ## Span correspondence -/
+
+/-- The view's fields, as byte arrays, are the legacy split's fields.
+
+This is the explicit cross-decoder correspondence for a message header line: the
+spans `viewFields` finds at its spaces cover exactly the bytes of the strings
+`String.splitOn` returns.  It is a premise of the refinement theorems because
+Lean's core library proves nothing about `String.splitOn` or the `toUTF8`
+round trip, exactly as `HeaderShape` and `BodyLine` state the legacy grammar
+instead of deriving it. -/
+def SpansMatch (s : View) (parts : List String) : Prop :=
+  (viewFields s).map (fun v => v.toByteArray) = parts.map String.toUTF8
+
+/-- A four-field span match exposes its four views and their bytes. -/
+theorem spansMatch_four {s : View} {a b c d : String}
+    (h : SpansMatch s [a, b, c, d]) :
+    ∃ v₁ v₂ v₃ v₄, viewFields s = [v₁, v₂, v₃, v₄] ∧
+      v₁.toByteArray = a.toUTF8 ∧ v₂.toByteArray = b.toUTF8 ∧
+      v₃.toByteArray = c.toUTF8 ∧ v₄.toByteArray = d.toUTF8 := by
+  unfold SpansMatch at h
+  have hlen : (viewFields s).length = 4 := by
+    have := congrArg List.length h
+    simpa using this
+  match hfw : viewFields s with
+  | [] => simp [hfw] at hlen
+  | [v₁] => simp [hfw] at hlen
+  | [v₁, v₂] => simp [hfw] at hlen
+  | [v₁, v₂, v₃] => simp [hfw] at hlen
+  | [v₁, v₂, v₃, v₄] =>
+    rw [hfw] at h
+    simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at h
+    exact ⟨v₁, v₂, v₃, v₄, rfl, h.1, h.2.1, h.2.2.1, h.2.2.2⟩
+  | v₁ :: v₂ :: v₃ :: v₄ :: v₅ :: rest => simp [hfw] at hlen
+
+/-- A five-field span match exposes its five views and their bytes. -/
+theorem spansMatch_five {s : View} {a b c d e : String}
+    (h : SpansMatch s [a, b, c, d, e]) :
+    ∃ v₁ v₂ v₃ v₄ v₅, viewFields s = [v₁, v₂, v₃, v₄, v₅] ∧
+      v₁.toByteArray = a.toUTF8 ∧ v₂.toByteArray = b.toUTF8 ∧
+      v₃.toByteArray = c.toUTF8 ∧ v₄.toByteArray = d.toUTF8 ∧
+      v₅.toByteArray = e.toUTF8 := by
+  unfold SpansMatch at h
+  have hlen : (viewFields s).length = 5 := by
+    have := congrArg List.length h
+    simpa using this
+  match hfw : viewFields s with
+  | [] => simp [hfw] at hlen
+  | [v₁] => simp [hfw] at hlen
+  | [v₁, v₂] => simp [hfw] at hlen
+  | [v₁, v₂, v₃] => simp [hfw] at hlen
+  | [v₁, v₂, v₃, v₄] => simp [hfw] at hlen
+  | [v₁, v₂, v₃, v₄, v₅] =>
+    rw [hfw] at h
+    simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at h
+    exact ⟨v₁, v₂, v₃, v₄, v₅, rfl, h.1, h.2.1, h.2.2.1, h.2.2.2.1, h.2.2.2.2⟩
+  | v₁ :: v₂ :: v₃ :: v₄ :: v₅ :: v₆ :: rest => simp [hfw] at hlen
+
+/-- A six-field span match exposes its six views and their bytes. -/
+theorem spansMatch_six {s : View} {a b c d e f : String}
+    (h : SpansMatch s [a, b, c, d, e, f]) :
+    ∃ v₁ v₂ v₃ v₄ v₅ v₆, viewFields s = [v₁, v₂, v₃, v₄, v₅, v₆] ∧
+      v₁.toByteArray = a.toUTF8 ∧ v₂.toByteArray = b.toUTF8 ∧
+      v₃.toByteArray = c.toUTF8 ∧ v₄.toByteArray = d.toUTF8 ∧
+      v₅.toByteArray = e.toUTF8 ∧ v₆.toByteArray = f.toUTF8 := by
+  unfold SpansMatch at h
+  have hlen : (viewFields s).length = 6 := by
+    have := congrArg List.length h
+    simpa using this
+  match hfw : viewFields s with
+  | [] => simp [hfw] at hlen
+  | [v₁] => simp [hfw] at hlen
+  | [v₁, v₂] => simp [hfw] at hlen
+  | [v₁, v₂, v₃] => simp [hfw] at hlen
+  | [v₁, v₂, v₃, v₄] => simp [hfw] at hlen
+  | [v₁, v₂, v₃, v₄, v₅] => simp [hfw] at hlen
+  | [v₁, v₂, v₃, v₄, v₅, v₆] =>
+    rw [hfw] at h
+    simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at h
+    exact ⟨v₁, v₂, v₃, v₄, v₅, v₆, rfl, h.1, h.2.1, h.2.2.1, h.2.2.2.1,
+      h.2.2.2.2.1, h.2.2.2.2.2⟩
+  | v₁ :: v₂ :: v₃ :: v₄ :: v₅ :: v₆ :: v₇ :: rest => simp [hfw] at hlen
+
+/-! ## Cross-decoder refinements for the five control shapes -/
+
+/-- A `PING` frame decodes from a view to a ping and exactly the legacy suffix. -/
+theorem decodeSlice_ping_refines {s : View} {headerBytes : Bytes} {line : String}
+    {restBytes : Bytes}
+    (hs : s.toByteArray = headerBytes ++ crlf ++ restBytes)
+    (hheader : HeaderShape headerBytes line)
+    (hbytes : line.toUTF8 = headerBytes)
+    (hvalid : validUTF8View (viewRange s 0 headerBytes.size) = true)
+    (hline : line = "PING") :
+    ∃ (r : View) (hlt : r.size < s.size),
+      r.toByteArray = restBytes ∧
+      decodeSlice s = .ok (some (.ping, ⟨r, hlt⟩)) := by
+  rw [hline] at hbytes
+  have hview : (viewRange s 0 headerBytes.size).toByteArray = "PING".toUTF8 :=
+    headerViewBytes hs hbytes
+  refine ⟨viewRange s (headerBytes.size + 2) s.size, frame_rest_lt hs,
+    viewRange_body_suffix hs, ?_⟩
+  unfold decodeSlice
+  split
+  · rename_i hnone
+    rw [lineEndView?_header hheader restBytes s hs] at hnone
+    cases hnone
+  · rename_i e heol
+    rw [lineEndView?_header hheader restBytes s hs] at heol
+    injection heol with heq
+    subst heq
+    simp only [hvalid, Bool.not_true]
+    have hping : viewEqString (viewRange s 0 headerBytes.size) "PING" = true :=
+      viewEqString_eq _ _ hview
+    rw [ite_eq_left hping]
+    simp
+    rfl
+
+/-- A `PONG` frame decodes from a view to a pong and exactly the legacy suffix. -/
+theorem decodeSlice_pong_refines {s : View} {headerBytes : Bytes} {line : String}
+    {restBytes : Bytes}
+    (hs : s.toByteArray = headerBytes ++ crlf ++ restBytes)
+    (hheader : HeaderShape headerBytes line)
+    (hbytes : line.toUTF8 = headerBytes)
+    (hvalid : validUTF8View (viewRange s 0 headerBytes.size) = true)
+    (hline : line = "PONG") :
+    ∃ (r : View) (hlt : r.size < s.size),
+      r.toByteArray = restBytes ∧
+      decodeSlice s = .ok (some (.pong, ⟨r, hlt⟩)) := by
+  rw [hline] at hbytes
+  have hview : (viewRange s 0 headerBytes.size).toByteArray = "PONG".toUTF8 :=
+    headerViewBytes hs hbytes
+  refine ⟨viewRange s (headerBytes.size + 2) s.size, frame_rest_lt hs,
+    viewRange_body_suffix hs, ?_⟩
+  unfold decodeSlice
+  split
+  · rename_i hnone
+    rw [lineEndView?_header hheader restBytes s hs] at hnone
+    cases hnone
+  · rename_i e heol
+    rw [lineEndView?_header hheader restBytes s hs] at heol
+    injection heol with heq
+    subst heq
+    simp only [hvalid, Bool.not_true]
+    have hping : viewEqString (viewRange s 0 headerBytes.size) "PING" = false :=
+      viewEqString_false_of_bytes _ _ _ hview (by decide) (by decide)
+    have hpong : viewEqString (viewRange s 0 headerBytes.size) "PONG" = true :=
+      viewEqString_eq _ _ hview
+    simp only [hping, hpong, Bool.false_eq_true, ite_false, ite_true]
+    rfl
+
+/-- A `+OK` frame decodes from a view to an ok and exactly the legacy suffix. -/
+theorem decodeSlice_ok_refines {s : View} {headerBytes : Bytes} {line : String}
+    {restBytes : Bytes}
+    (hs : s.toByteArray = headerBytes ++ crlf ++ restBytes)
+    (hheader : HeaderShape headerBytes line)
+    (hbytes : line.toUTF8 = headerBytes)
+    (hvalid : validUTF8View (viewRange s 0 headerBytes.size) = true)
+    (hline : line = "+OK") :
+    ∃ (r : View) (hlt : r.size < s.size),
+      r.toByteArray = restBytes ∧
+      decodeSlice s = .ok (some (.ok, ⟨r, hlt⟩)) := by
+  rw [hline] at hbytes
+  have hview : (viewRange s 0 headerBytes.size).toByteArray = "+OK".toUTF8 :=
+    headerViewBytes hs hbytes
+  refine ⟨viewRange s (headerBytes.size + 2) s.size, frame_rest_lt hs,
+    viewRange_body_suffix hs, ?_⟩
+  unfold decodeSlice
+  split
+  · rename_i hnone
+    rw [lineEndView?_header hheader restBytes s hs] at hnone
+    cases hnone
+  · rename_i e heol
+    rw [lineEndView?_header hheader restBytes s hs] at heol
+    injection heol with heq
+    subst heq
+    simp only [hvalid, Bool.not_true]
+    have hping : viewEqString (viewRange s 0 headerBytes.size) "PING" = false :=
+      viewEqString_eq_false _ _ _ hview (by decide)
+    have hpong : viewEqString (viewRange s 0 headerBytes.size) "PONG" = false :=
+      viewEqString_eq_false _ _ _ hview (by decide)
+    have hok : viewEqString (viewRange s 0 headerBytes.size) "+OK" = true :=
+      viewEqString_eq _ _ hview
+    simp only [hping, hpong, hok, Bool.false_eq_true, ite_false, ite_true]
+    rfl
+
+/-- An `-ERR` frame decodes from a view to an error frame carrying the legacy
+text and exactly the legacy suffix. -/
+theorem decodeSlice_err_refines {s : View} {headerBytes : Bytes} {line : String}
+    {restBytes : Bytes}
+    (hs : s.toByteArray = headerBytes ++ crlf ++ restBytes)
+    (hheader : HeaderShape headerBytes line)
+    (hbytes : line.toUTF8 = headerBytes)
+    (hvalid : validUTF8View (viewRange s 0 headerBytes.size) = true)
+    (herr : hasPrefix line "-ERR" = true)
+    (_hnotPing : line ≠ "PING") (_hnotPong : line ≠ "PONG") (_hnotOk : line ≠ "+OK") :
+    ∃ (r : View) (hlt : r.size < s.size),
+      r.toByteArray = restBytes ∧
+      decodeSlice s = .ok (some (.err (errorText line), ⟨r, hlt⟩)) := by
+  have hview : (viewRange s 0 headerBytes.size).toByteArray = line.toUTF8 :=
+    headerViewBytes hs hbytes
+  refine ⟨viewRange s (headerBytes.size + 2) s.size, frame_rest_lt hs,
+    viewRange_body_suffix hs, ?_⟩
+  unfold decodeSlice
+  split
+  · rename_i hnone
+    rw [lineEndView?_header hheader restBytes s hs] at hnone
+    cases hnone
+  · rename_i e heol
+    rw [lineEndView?_header hheader restBytes s hs] at heol
+    injection heol with heq
+    subst heq
+    simp only [hvalid, Bool.not_true]
+    have hhead : byte? line.toUTF8 0 = byte? "-ERR".toUTF8 0 :=
+      hasPrefix_head herr (by decide)
+    have hping : viewEqString (viewRange s 0 headerBytes.size) "PING" = false := by
+      apply viewEqString_false_of_head hview (by decide)
+      rw [hhead]; decide
+    have hpong : viewEqString (viewRange s 0 headerBytes.size) "PONG" = false := by
+      apply viewEqString_false_of_head hview (by decide)
+      rw [hhead]; decide
+    have hok : viewEqString (viewRange s 0 headerBytes.size) "+OK" = false := by
+      apply viewEqString_false_of_head hview (by decide)
+      rw [hhead]; decide
+    have herrView : viewPrefixString (viewRange s 0 headerBytes.size) "-ERR" = true :=
+      viewPrefixString_eq_of_hasPrefix hview herr
+    have htext : viewText? (viewRange s 0 headerBytes.size) = some line :=
+      viewText?_of_header (by rw [hview, hbytes]) hheader.toLine_eq
+    simp only [hping, hpong, hok, Bool.false_eq_true, ite_false, herrView, ite_true,
+      htext]
+    rfl
+
+/-- An `INFO` frame decodes from a view to an info frame carrying the legacy text
+and exactly the legacy suffix. -/
+theorem decodeSlice_info_refines {s : View} {headerBytes : Bytes} {line : String}
+    {restBytes : Bytes}
+    (hs : s.toByteArray = headerBytes ++ crlf ++ restBytes)
+    (hheader : HeaderShape headerBytes line)
+    (hbytes : line.toUTF8 = headerBytes)
+    (hvalid : validUTF8View (viewRange s 0 headerBytes.size) = true)
+    (hinfo : hasPrefix line "INFO " = true)
+    (_hnotPing : line ≠ "PING") (_hnotPong : line ≠ "PONG") (_hnotOk : line ≠ "+OK")
+    (_hnotErr : ¬ (hasPrefix line "-ERR" = true)) :
+    ∃ (r : View) (hlt : r.size < s.size),
+      r.toByteArray = restBytes ∧
+      decodeSlice s = .ok (some (.info ((line.drop "INFO ".length).toString), ⟨r, hlt⟩)) := by
+  have hview : (viewRange s 0 headerBytes.size).toByteArray = line.toUTF8 :=
+    headerViewBytes hs hbytes
+  refine ⟨viewRange s (headerBytes.size + 2) s.size, frame_rest_lt hs,
+    viewRange_body_suffix hs, ?_⟩
+  unfold decodeSlice
+  split
+  · rename_i hnone
+    rw [lineEndView?_header hheader restBytes s hs] at hnone
+    cases hnone
+  · rename_i e heol
+    rw [lineEndView?_header hheader restBytes s hs] at heol
+    injection heol with heq
+    subst heq
+    simp only [hvalid, Bool.not_true]
+    have hhead : byte? line.toUTF8 0 = byte? "INFO ".toUTF8 0 :=
+      hasPrefix_head hinfo (by decide)
+    have hping : viewEqString (viewRange s 0 headerBytes.size) "PING" = false := by
+      apply viewEqString_false_of_head hview (by decide)
+      rw [hhead]; decide
+    have hpong : viewEqString (viewRange s 0 headerBytes.size) "PONG" = false := by
+      apply viewEqString_false_of_head hview (by decide)
+      rw [hhead]; decide
+    have hok : viewEqString (viewRange s 0 headerBytes.size) "+OK" = false := by
+      apply viewEqString_false_of_head hview (by decide)
+      rw [hhead]; decide
+    have herr : viewPrefixString (viewRange s 0 headerBytes.size) "-ERR" = false := by
+      apply viewPrefixString_false_of_head hview (by decide)
+      rw [hhead]; decide
+    have hinfoView : viewPrefixString (viewRange s 0 headerBytes.size) "INFO " = true :=
+      viewPrefixString_eq_of_hasPrefix hview hinfo
+    have htext : viewText? (viewRange s 0 headerBytes.size) = some line :=
+      viewText?_of_header (by rw [hview, hbytes]) hheader.toLine_eq
+    simp only [hping, hpong, hok, Bool.false_eq_true, ite_false, herr, hinfoView,
+      ite_true, htext]
+    rfl
+
+/-! ## Cross-decoder refinements for the four message shapes -/
+
+/-- A `MSG` frame without a reply subject decodes from a view to that message and
+exactly the legacy suffix. -/
+theorem decodeSlice_msg_no_reply_refines {s : View} {headerBytes : Bytes}
+    {line subject sid sizeField : String} {payload restBytes : Bytes} {n : Nat}
+    (hs : s.toByteArray = FrameBytes headerBytes (payload ++ crlf) restBytes)
+    (hheader : HeaderShape headerBytes line)
+    (_hbytes : line.toUTF8 = headerBytes)
+    (hvalid : validUTF8View (viewRange s 0 headerBytes.size) = true)
+    (_hline : BodyLine line ["MSG", subject, sid, sizeField])
+    (hspans : SpansMatch (viewRange s 0 headerBytes.size)
+      ["MSG", subject, sid, sizeField])
+    (hnotPing : viewEqString (viewRange s 0 headerBytes.size) "PING" = false)
+    (hnotPong : viewEqString (viewRange s 0 headerBytes.size) "PONG" = false)
+    (hnotOk : viewEqString (viewRange s 0 headerBytes.size) "+OK" = false)
+    (hnotErr : viewPrefixString (viewRange s 0 headerBytes.size) "-ERR" = false)
+    (hnotInfo : viewPrefixString (viewRange s 0 headerBytes.size) "INFO " = false)
+    (hparse : parseNat sizeField = .ok n) (hn : payload.size = n) :
+    ∃ (subjectV sidV payloadV r : View) (hlt : r.size < s.size),
+      subjectV.toByteArray = subject.toUTF8 ∧
+      sidV.toByteArray = sid.toUTF8 ∧
+      payloadV.toByteArray = payload ∧
+      r.toByteArray = restBytes ∧
+      decodeSlice s = .ok (some (.msg (Msg.mk subjectV sidV none payloadV),
+        ⟨r, hlt⟩)) := by
+  obtain ⟨v₁, v₂, v₃, v₄, hfields, hb₁, hb₂, hb₃, hb₄⟩ := spansMatch_four hspans
+  have hop : viewEqString v₁ "MSG" = true := viewEqString_eq v₁ "MSG" hb₁
+  have hsize : parseNatView v₄ = .ok n := parseNatView_of_bytes v₄ sizeField hb₄ hparse
+  have hrestR : (viewRange s (headerBytes.size + 2) s.size).toByteArray
+      = (payload ++ crlf) ++ restBytes := viewRange_after_header_toByteArray hs
+  have hrestSize : (viewRange s (headerBytes.size + 2) s.size).size
+      = (payload ++ crlf ++ restBytes).size := by
+    rw [← toByteArray_size (viewRange s (headerBytes.size + 2) s.size), hrestR]
+  have hbodyBound : n + 2 ≤ (viewRange s (headerBytes.size + 2) s.size).size := by
+    rw [hrestSize, ← hn]
+    simp [ByteArray.size_append, crlf_size_eq]
+  have hcrlf : crlfAtView (viewRange s (headerBytes.size + 2) s.size) n = true := by
+    rw [crlfAtView_eq_crlfAt, hrestR, ← hn]
+    exact crlfAt_tail payload restBytes
+  refine ⟨v₂, v₃, viewRange (viewRange s (headerBytes.size + 2) s.size) 0 n,
+    viewRange (viewRange s (headerBytes.size + 2) s.size) (n + 2)
+      (viewRange s (headerBytes.size + 2) s.size).size, ?_, hb₂, hb₃, ?_, ?_, ?_⟩
+  · have hle := viewRange_full_size_le (viewRange s (headerBytes.size + 2) s.size) (n + 2)
+    have hlt := frame_rest_lt hs
+    omega
+  · rw [viewRange_toByteArray_extract (viewRange s (headerBytes.size + 2) s.size) 0 n
+        (by omega) (by omega), hrestR, ← hn]
+    exact extract_payload_prefix payload restBytes
+  · rw [viewRange_toByteArray_extract (viewRange s (headerBytes.size + 2) s.size) (n + 2)
+        _ (by omega) (by omega), hrestR, hrestSize, ← hn]
+    exact extract_after_header payload restBytes
+  · unfold decodeSlice
+    split
+    · rename_i hnone
+      rw [lineEndView?_header hheader ((payload ++ crlf) ++ restBytes) s hs] at hnone
+      cases hnone
+    · rename_i e heol
+      rw [lineEndView?_header hheader ((payload ++ crlf) ++ restBytes) s hs] at heol
+      injection heol with heq
+      subst heq
+      simp only [hvalid, Bool.not_true, Bool.false_eq_true, ite_false,
+        hnotPing, hnotPong, hnotOk, hnotErr, hnotInfo]
+      rw [hfields]
+      simp only [hop, Bool.not_false, Bool.false_eq_true, ite_false, ite_true]
+      rw [hsize]
+      rw [except_bind_ok]
+      rw [takeBodyView_eq_some hbodyBound hcrlf]
+      simp
+      rfl
+
+/-- A `MSG` frame with a reply subject decodes from a view to that message and
+exactly the legacy suffix. -/
+theorem decodeSlice_msg_with_reply_refines {s : View} {headerBytes : Bytes}
+    {line subject sid replyTo sizeField : String} {payload restBytes : Bytes} {n : Nat}
+    (hs : s.toByteArray = FrameBytes headerBytes (payload ++ crlf) restBytes)
+    (hheader : HeaderShape headerBytes line)
+    (_hbytes : line.toUTF8 = headerBytes)
+    (hvalid : validUTF8View (viewRange s 0 headerBytes.size) = true)
+    (_hline : BodyLine line ["MSG", subject, sid, replyTo, sizeField])
+    (hspans : SpansMatch (viewRange s 0 headerBytes.size)
+      ["MSG", subject, sid, replyTo, sizeField])
+    (hnotPing : viewEqString (viewRange s 0 headerBytes.size) "PING" = false)
+    (hnotPong : viewEqString (viewRange s 0 headerBytes.size) "PONG" = false)
+    (hnotOk : viewEqString (viewRange s 0 headerBytes.size) "+OK" = false)
+    (hnotErr : viewPrefixString (viewRange s 0 headerBytes.size) "-ERR" = false)
+    (hnotInfo : viewPrefixString (viewRange s 0 headerBytes.size) "INFO " = false)
+    (hparse : parseNat sizeField = .ok n) (hn : payload.size = n) :
+    ∃ (subjectV sidV replyV payloadV r : View) (hlt : r.size < s.size),
+      subjectV.toByteArray = subject.toUTF8 ∧
+      sidV.toByteArray = sid.toUTF8 ∧
+      replyV.toByteArray = replyTo.toUTF8 ∧
+      payloadV.toByteArray = payload ∧
+      r.toByteArray = restBytes ∧
+      decodeSlice s = .ok (some (.msg (Msg.mk subjectV sidV (some replyV) payloadV),
+        ⟨r, hlt⟩)) := by
+  obtain ⟨v₁, v₂, v₃, v₄, v₅, hfields, hb₁, hb₂, hb₃, hb₄, hb₅⟩ := spansMatch_five hspans
+  have hop : viewEqString v₁ "MSG" = true := viewEqString_eq v₁ "MSG" hb₁
+  have hsize : parseNatView v₅ = .ok n := parseNatView_of_bytes v₅ sizeField hb₅ hparse
+  have hrestR : (viewRange s (headerBytes.size + 2) s.size).toByteArray
+      = (payload ++ crlf) ++ restBytes := viewRange_after_header_toByteArray hs
+  have hrestSize : (viewRange s (headerBytes.size + 2) s.size).size
+      = (payload ++ crlf ++ restBytes).size := by
+    rw [← toByteArray_size (viewRange s (headerBytes.size + 2) s.size), hrestR]
+  have hbodyBound : n + 2 ≤ (viewRange s (headerBytes.size + 2) s.size).size := by
+    rw [hrestSize, ← hn]
+    simp [ByteArray.size_append, crlf_size_eq]
+  have hcrlf : crlfAtView (viewRange s (headerBytes.size + 2) s.size) n = true := by
+    rw [crlfAtView_eq_crlfAt, hrestR, ← hn]
+    exact crlfAt_tail payload restBytes
+  refine ⟨v₂, v₃, v₄, viewRange (viewRange s (headerBytes.size + 2) s.size) 0 n,
+    viewRange (viewRange s (headerBytes.size + 2) s.size) (n + 2)
+      (viewRange s (headerBytes.size + 2) s.size).size, ?_, hb₂, hb₃, hb₄, ?_, ?_, ?_⟩
+  · have hle := viewRange_full_size_le (viewRange s (headerBytes.size + 2) s.size) (n + 2)
+    have hlt := frame_rest_lt hs
+    omega
+  · rw [viewRange_toByteArray_extract (viewRange s (headerBytes.size + 2) s.size) 0 n
+        (by omega) (by omega), hrestR, ← hn]
+    exact extract_payload_prefix payload restBytes
+  · rw [viewRange_toByteArray_extract (viewRange s (headerBytes.size + 2) s.size) (n + 2)
+        _ (by omega) (by omega), hrestR, hrestSize, ← hn]
+    exact extract_after_header payload restBytes
+  · unfold decodeSlice
+    split
+    · rename_i hnone
+      rw [lineEndView?_header hheader ((payload ++ crlf) ++ restBytes) s hs] at hnone
+      cases hnone
+    · rename_i e heol
+      rw [lineEndView?_header hheader ((payload ++ crlf) ++ restBytes) s hs] at heol
+      injection heol with heq
+      subst heq
+      simp only [hvalid, Bool.not_true, Bool.false_eq_true, ite_false,
+        hnotPing, hnotPong, hnotOk, hnotErr, hnotInfo]
+      rw [hfields]
+      simp only [hop, ite_true]
+      rw [hsize]
+      rw [except_bind_ok]
+      rw [takeBodyView_eq_some hbodyBound hcrlf]
+      simp
+      rfl
+
+/-- An `HMSG` frame without a reply subject decodes from a view to that message,
+with the header and payload cut at the declared sizes, and exactly the legacy
+suffix. -/
+theorem decodeSlice_hmsg_no_reply_refines {s : View} {headerBytes : Bytes}
+    {line subject sid headerField totalField : String} {body restBytes : Bytes}
+    {headerSize totalSize : Nat}
+    (hs : s.toByteArray = FrameBytes headerBytes (body ++ crlf) restBytes)
+    (hheader : HeaderShape headerBytes line)
+    (_hbytes : line.toUTF8 = headerBytes)
+    (hvalid : validUTF8View (viewRange s 0 headerBytes.size) = true)
+    (_hline : BodyLine line ["HMSG", subject, sid, headerField, totalField])
+    (hspans : SpansMatch (viewRange s 0 headerBytes.size)
+      ["HMSG", subject, sid, headerField, totalField])
+    (hnotPing : viewEqString (viewRange s 0 headerBytes.size) "PING" = false)
+    (hnotPong : viewEqString (viewRange s 0 headerBytes.size) "PONG" = false)
+    (hnotOk : viewEqString (viewRange s 0 headerBytes.size) "+OK" = false)
+    (hnotErr : viewPrefixString (viewRange s 0 headerBytes.size) "-ERR" = false)
+    (hnotInfo : viewPrefixString (viewRange s 0 headerBytes.size) "INFO " = false)
+    (hparseHeader : parseNat headerField = .ok headerSize)
+    (hparseTotal : parseNat totalField = .ok totalSize)
+    (hnotShort : headerSize ≤ totalSize) (hbody : body.size = totalSize) :
+    ∃ (subjectV sidV headerV payloadV r : View) (hlt : r.size < s.size),
+      subjectV.toByteArray = subject.toUTF8 ∧
+      sidV.toByteArray = sid.toUTF8 ∧
+      headerV.toByteArray = body.extract 0 headerSize ∧
+      payloadV.toByteArray = body.extract headerSize totalSize ∧
+      r.toByteArray = restBytes ∧
+      decodeSlice s = .ok (some (.hmsg (HMsg.mk subjectV sidV none headerV payloadV),
+        ⟨r, hlt⟩)) := by
+  obtain ⟨v₁, v₂, v₃, v₄, v₅, hfields, hb₁, hb₂, hb₃, hb₄, hb₅⟩ := spansMatch_five hspans
+  have hopMsg : viewEqString v₁ "MSG" = false :=
+    viewEqString_eq_false v₁ "MSG" "HMSG" hb₁ (by decide)
+  have hopHmsg : viewEqString v₁ "HMSG" = true := viewEqString_eq v₁ "HMSG" hb₁
+  have hsizeHeader : parseNatView v₄ = .ok headerSize :=
+    parseNatView_of_bytes v₄ headerField hb₄ hparseHeader
+  have hsizeTotal : parseNatView v₅ = .ok totalSize :=
+    parseNatView_of_bytes v₅ totalField hb₅ hparseTotal
+  have hrestR : (viewRange s (headerBytes.size + 2) s.size).toByteArray
+      = (body ++ crlf) ++ restBytes := viewRange_after_header_toByteArray hs
+  have hrestSize : (viewRange s (headerBytes.size + 2) s.size).size
+      = (body ++ crlf ++ restBytes).size := by
+    rw [← toByteArray_size (viewRange s (headerBytes.size + 2) s.size), hrestR]
+  have hbodyBound : totalSize + 2 ≤ (viewRange s (headerBytes.size + 2) s.size).size := by
+    rw [hrestSize, ← hbody]
+    simp only [ByteArray.size_append, crlf_size_eq]
+    omega
+  have hcrlf : crlfAtView (viewRange s (headerBytes.size + 2) s.size) totalSize = true := by
+    rw [crlfAtView_eq_crlfAt, hrestR, ← hbody]
+    exact crlfAt_tail body restBytes
+  have hbodyViewBytes : (viewRange (viewRange s (headerBytes.size + 2) s.size) 0
+      totalSize).toByteArray = body := by
+    rw [viewRange_toByteArray_extract (viewRange s (headerBytes.size + 2) s.size) 0
+        totalSize (by omega) (by omega), hrestR, ← hbody]
+    exact extract_payload_prefix body restBytes
+  have hbodyViewSize : (viewRange (viewRange s (headerBytes.size + 2) s.size) 0
+      totalSize).size = totalSize := by
+    rw [viewRange_size, Nat.min_eq_left (Nat.zero_le _), Nat.sub_zero,
+      Nat.min_eq_left (by omega)]
+  refine ⟨v₂, v₃, viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0
+      totalSize) 0 headerSize,
+    viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 totalSize)
+      headerSize totalSize,
+    viewRange (viewRange s (headerBytes.size + 2) s.size) (totalSize + 2)
+      (viewRange s (headerBytes.size + 2) s.size).size, ?_, hb₂, hb₃, ?_, ?_, ?_, ?_⟩
+  · have hle := viewRange_full_size_le (viewRange s (headerBytes.size + 2) s.size)
+      (totalSize + 2)
+    have hlt := frame_rest_lt hs
+    omega
+  · rw [viewRange_toByteArray_extract _ 0 headerSize (by omega)
+        (by rw [hbodyViewSize]; exact hnotShort), hbodyViewBytes]
+  · rw [viewRange_toByteArray_extract _ headerSize totalSize hnotShort
+        (by rw [hbodyViewSize]; exact Nat.le_refl _), hbodyViewBytes]
+  · rw [viewRange_toByteArray_extract (viewRange s (headerBytes.size + 2) s.size)
+        (totalSize + 2) _ (by omega) (by omega), hrestR, hrestSize, ← hbody]
+    exact extract_after_header body restBytes
+  · unfold decodeSlice
+    split
+    · rename_i hnone
+      rw [lineEndView?_header hheader ((body ++ crlf) ++ restBytes) s hs] at hnone
+      cases hnone
+    · rename_i e heol
+      rw [lineEndView?_header hheader ((body ++ crlf) ++ restBytes) s hs] at heol
+      injection heol with heq
+      subst heq
+      simp only [hvalid, Bool.not_true, Bool.false_eq_true, ite_false,
+        hnotPing, hnotPong, hnotOk, hnotErr, hnotInfo]
+      rw [hfields]
+      simp only [hopMsg, hopHmsg, Bool.false_eq_true, ite_false, ite_true]
+      rw [hsizeHeader]
+      rw [except_bind_ok]
+      rw [hsizeTotal]
+      rw [except_bind_ok]
+      rw [ite_eq_right (by omega : ¬ totalSize < headerSize)]
+      rw [takeBodyView_eq_some hbodyBound hcrlf]
+      rfl
+
+/-- An `HMSG` frame with a reply subject decodes from a view to that message,
+with the header and payload cut at the declared sizes, and exactly the legacy
+suffix. -/
+theorem decodeSlice_hmsg_with_reply_refines {s : View} {headerBytes : Bytes}
+    {line subject sid replyTo headerField totalField : String} {body restBytes : Bytes}
+    {headerSize totalSize : Nat}
+    (hs : s.toByteArray = FrameBytes headerBytes (body ++ crlf) restBytes)
+    (hheader : HeaderShape headerBytes line)
+    (_hbytes : line.toUTF8 = headerBytes)
+    (hvalid : validUTF8View (viewRange s 0 headerBytes.size) = true)
+    (_hline : BodyLine line ["HMSG", subject, sid, replyTo, headerField, totalField])
+    (hspans : SpansMatch (viewRange s 0 headerBytes.size)
+      ["HMSG", subject, sid, replyTo, headerField, totalField])
+    (hnotPing : viewEqString (viewRange s 0 headerBytes.size) "PING" = false)
+    (hnotPong : viewEqString (viewRange s 0 headerBytes.size) "PONG" = false)
+    (hnotOk : viewEqString (viewRange s 0 headerBytes.size) "+OK" = false)
+    (hnotErr : viewPrefixString (viewRange s 0 headerBytes.size) "-ERR" = false)
+    (hnotInfo : viewPrefixString (viewRange s 0 headerBytes.size) "INFO " = false)
+    (hparseHeader : parseNat headerField = .ok headerSize)
+    (hparseTotal : parseNat totalField = .ok totalSize)
+    (hnotShort : headerSize ≤ totalSize) (hbody : body.size = totalSize) :
+    ∃ (subjectV sidV replyV headerV payloadV r : View) (hlt : r.size < s.size),
+      subjectV.toByteArray = subject.toUTF8 ∧
+      sidV.toByteArray = sid.toUTF8 ∧
+      replyV.toByteArray = replyTo.toUTF8 ∧
+      headerV.toByteArray = body.extract 0 headerSize ∧
+      payloadV.toByteArray = body.extract headerSize totalSize ∧
+      r.toByteArray = restBytes ∧
+      decodeSlice s = .ok (some (.hmsg (HMsg.mk subjectV sidV (some replyV) headerV payloadV),
+        ⟨r, hlt⟩)) := by
+  obtain ⟨v₁, v₂, v₃, v₄, v₅, v₆, hfields, hb₁, hb₂, hb₃, hb₄, hb₅, hb₆⟩ :=
+    spansMatch_six hspans
+  have hopHmsg : viewEqString v₁ "HMSG" = true := viewEqString_eq v₁ "HMSG" hb₁
+  have hsizeHeader : parseNatView v₅ = .ok headerSize :=
+    parseNatView_of_bytes v₅ headerField hb₅ hparseHeader
+  have hsizeTotal : parseNatView v₆ = .ok totalSize :=
+    parseNatView_of_bytes v₆ totalField hb₆ hparseTotal
+  have hrestR : (viewRange s (headerBytes.size + 2) s.size).toByteArray
+      = (body ++ crlf) ++ restBytes := viewRange_after_header_toByteArray hs
+  have hrestSize : (viewRange s (headerBytes.size + 2) s.size).size
+      = (body ++ crlf ++ restBytes).size := by
+    rw [← toByteArray_size (viewRange s (headerBytes.size + 2) s.size), hrestR]
+  have hbodyBound : totalSize + 2 ≤ (viewRange s (headerBytes.size + 2) s.size).size := by
+    rw [hrestSize, ← hbody]
+    simp only [ByteArray.size_append, crlf_size_eq]
+    omega
+  have hcrlf : crlfAtView (viewRange s (headerBytes.size + 2) s.size) totalSize = true := by
+    rw [crlfAtView_eq_crlfAt, hrestR, ← hbody]
+    exact crlfAt_tail body restBytes
+  have hbodyViewBytes : (viewRange (viewRange s (headerBytes.size + 2) s.size) 0
+      totalSize).toByteArray = body := by
+    rw [viewRange_toByteArray_extract (viewRange s (headerBytes.size + 2) s.size) 0
+        totalSize (by omega) (by omega), hrestR, ← hbody]
+    exact extract_payload_prefix body restBytes
+  have hbodyViewSize : (viewRange (viewRange s (headerBytes.size + 2) s.size) 0
+      totalSize).size = totalSize := by
+    rw [viewRange_size, Nat.min_eq_left (Nat.zero_le _), Nat.sub_zero,
+      Nat.min_eq_left (by omega)]
+  refine ⟨v₂, v₃, v₄, viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0
+      totalSize) 0 headerSize,
+    viewRange (viewRange (viewRange s (headerBytes.size + 2) s.size) 0 totalSize)
+      headerSize totalSize,
+    viewRange (viewRange s (headerBytes.size + 2) s.size) (totalSize + 2)
+      (viewRange s (headerBytes.size + 2) s.size).size, ?_, hb₂, hb₃, hb₄, ?_, ?_, ?_, ?_⟩
+  · have hle := viewRange_full_size_le (viewRange s (headerBytes.size + 2) s.size)
+      (totalSize + 2)
+    have hlt := frame_rest_lt hs
+    omega
+  · rw [viewRange_toByteArray_extract _ 0 headerSize (by omega)
+        (by rw [hbodyViewSize]; exact hnotShort), hbodyViewBytes]
+  · rw [viewRange_toByteArray_extract _ headerSize totalSize hnotShort
+        (by rw [hbodyViewSize]; exact Nat.le_refl _), hbodyViewBytes]
+  · rw [viewRange_toByteArray_extract (viewRange s (headerBytes.size + 2) s.size)
+        (totalSize + 2) _ (by omega) (by omega), hrestR, hrestSize, ← hbody]
+    exact extract_after_header body restBytes
+  · unfold decodeSlice
+    split
+    · rename_i hnone
+      rw [lineEndView?_header hheader ((body ++ crlf) ++ restBytes) s hs] at hnone
+      cases hnone
+    · rename_i e heol
+      rw [lineEndView?_header hheader ((body ++ crlf) ++ restBytes) s hs] at heol
+      injection heol with heq
+      subst heq
+      simp only [hvalid, Bool.not_true, Bool.false_eq_true, ite_false,
+        hnotPing, hnotPong, hnotOk, hnotErr, hnotInfo]
+      rw [hfields]
+      simp only [hopHmsg, Bool.not_true, Bool.false_eq_true, ite_false, ite_true]
+      rw [hsizeHeader]
+      rw [except_bind_ok]
+      rw [hsizeTotal]
+      rw [except_bind_ok]
+      rw [ite_eq_right (by omega : ¬ totalSize < headerSize)]
+      rw [takeBodyView_eq_some hbodyBound hcrlf]
+      rfl
+
+/-! ## The composed cross-decoder refinement -/
+
+/-- The frame kind a server message names. -/
+inductive FrameKind where
+  /-- An `INFO` greeting. -/
+  | info
+  /-- A message. -/
+  | msg
+  /-- A message with a header block. -/
+  | hmsg
+  /-- An `+OK`. -/
+  | ok
+  /-- An `-ERR`. -/
+  | err
+  /-- A `PING`. -/
+  | ping
+  /-- A `PONG`. -/
+  | pong
+
+/-- The kind of frame a server message is. -/
+def frameKind : ServerMessage → FrameKind
+  | .info _ => .info
+  | .msg _ => .msg
+  | .hmsg _ => .hmsg
+  | .ok => .ok
+  | .err _ => .err
+  | .ping => .ping
+  | .pong => .pong
+
+/-- A frame view that one of the legacy decoder's nine branches covers: the
+legacy byte layout, the legacy header and body-line grammar, and the message
+span correspondence.  These are exactly the premises of the per-shape
+refinement lemmas, kept together so the composed theorem can be stated once. -/
+inductive SliceShape (s : View) (restBytes : Bytes) : Prop where
+  | ping (headerBytes : Bytes) (line : String)
+      (hs : s.toByteArray = headerBytes ++ crlf ++ restBytes)
+      (hheader : HeaderShape headerBytes line)
+      (hbytes : line.toUTF8 = headerBytes)
+      (hvalid : validUTF8View (viewRange s 0 headerBytes.size) = true)
+      (hline : line = "PING") : SliceShape s restBytes
+  | pong (headerBytes : Bytes) (line : String)
+      (hs : s.toByteArray = headerBytes ++ crlf ++ restBytes)
+      (hheader : HeaderShape headerBytes line)
+      (hbytes : line.toUTF8 = headerBytes)
+      (hvalid : validUTF8View (viewRange s 0 headerBytes.size) = true)
+      (hline : line = "PONG") : SliceShape s restBytes
+  | ok (headerBytes : Bytes) (line : String)
+      (hs : s.toByteArray = headerBytes ++ crlf ++ restBytes)
+      (hheader : HeaderShape headerBytes line)
+      (hbytes : line.toUTF8 = headerBytes)
+      (hvalid : validUTF8View (viewRange s 0 headerBytes.size) = true)
+      (hline : line = "+OK") : SliceShape s restBytes
+  | err (headerBytes : Bytes) (line : String)
+      (hs : s.toByteArray = headerBytes ++ crlf ++ restBytes)
+      (hheader : HeaderShape headerBytes line)
+      (hbytes : line.toUTF8 = headerBytes)
+      (hvalid : validUTF8View (viewRange s 0 headerBytes.size) = true)
+      (herr : hasPrefix line "-ERR" = true)
+      (hnotPing : line ≠ "PING") (hnotPong : line ≠ "PONG") (hnotOk : line ≠ "+OK") :
+      SliceShape s restBytes
+  | info (headerBytes : Bytes) (line : String)
+      (hs : s.toByteArray = headerBytes ++ crlf ++ restBytes)
+      (hheader : HeaderShape headerBytes line)
+      (hbytes : line.toUTF8 = headerBytes)
+      (hvalid : validUTF8View (viewRange s 0 headerBytes.size) = true)
+      (hinfo : hasPrefix line "INFO " = true)
+      (hnotPing : line ≠ "PING") (hnotPong : line ≠ "PONG") (hnotOk : line ≠ "+OK")
+      (hnotErr : ¬ (hasPrefix line "-ERR" = true)) : SliceShape s restBytes
+  | msgNoReply (headerBytes : Bytes) (line subject sid sizeField : String)
+      (payload : Bytes) (n : Nat)
+      (hs : s.toByteArray = FrameBytes headerBytes (payload ++ crlf) restBytes)
+      (hheader : HeaderShape headerBytes line)
+      (hbytes : line.toUTF8 = headerBytes)
+      (hvalid : validUTF8View (viewRange s 0 headerBytes.size) = true)
+      (hline : BodyLine line ["MSG", subject, sid, sizeField])
+      (hspans : SpansMatch (viewRange s 0 headerBytes.size)
+        ["MSG", subject, sid, sizeField])
+      (hnotPing : viewEqString (viewRange s 0 headerBytes.size) "PING" = false)
+      (hnotPong : viewEqString (viewRange s 0 headerBytes.size) "PONG" = false)
+      (hnotOk : viewEqString (viewRange s 0 headerBytes.size) "+OK" = false)
+      (hnotErr : viewPrefixString (viewRange s 0 headerBytes.size) "-ERR" = false)
+      (hnotInfo : viewPrefixString (viewRange s 0 headerBytes.size) "INFO " = false)
+      (hparse : parseNat sizeField = .ok n) (hn : payload.size = n) :
+      SliceShape s restBytes
+  | msgWithReply (headerBytes : Bytes) (line subject sid replyTo sizeField : String)
+      (payload : Bytes) (n : Nat)
+      (hs : s.toByteArray = FrameBytes headerBytes (payload ++ crlf) restBytes)
+      (hheader : HeaderShape headerBytes line)
+      (hbytes : line.toUTF8 = headerBytes)
+      (hvalid : validUTF8View (viewRange s 0 headerBytes.size) = true)
+      (hline : BodyLine line ["MSG", subject, sid, replyTo, sizeField])
+      (hspans : SpansMatch (viewRange s 0 headerBytes.size)
+        ["MSG", subject, sid, replyTo, sizeField])
+      (hnotPing : viewEqString (viewRange s 0 headerBytes.size) "PING" = false)
+      (hnotPong : viewEqString (viewRange s 0 headerBytes.size) "PONG" = false)
+      (hnotOk : viewEqString (viewRange s 0 headerBytes.size) "+OK" = false)
+      (hnotErr : viewPrefixString (viewRange s 0 headerBytes.size) "-ERR" = false)
+      (hnotInfo : viewPrefixString (viewRange s 0 headerBytes.size) "INFO " = false)
+      (hparse : parseNat sizeField = .ok n) (hn : payload.size = n) :
+      SliceShape s restBytes
+  | hmsgNoReply (headerBytes : Bytes) (line subject sid headerField totalField : String)
+      (body : Bytes) (headerSize totalSize : Nat)
+      (hs : s.toByteArray = FrameBytes headerBytes (body ++ crlf) restBytes)
+      (hheader : HeaderShape headerBytes line)
+      (hbytes : line.toUTF8 = headerBytes)
+      (hvalid : validUTF8View (viewRange s 0 headerBytes.size) = true)
+      (hline : BodyLine line ["HMSG", subject, sid, headerField, totalField])
+      (hspans : SpansMatch (viewRange s 0 headerBytes.size)
+        ["HMSG", subject, sid, headerField, totalField])
+      (hnotPing : viewEqString (viewRange s 0 headerBytes.size) "PING" = false)
+      (hnotPong : viewEqString (viewRange s 0 headerBytes.size) "PONG" = false)
+      (hnotOk : viewEqString (viewRange s 0 headerBytes.size) "+OK" = false)
+      (hnotErr : viewPrefixString (viewRange s 0 headerBytes.size) "-ERR" = false)
+      (hnotInfo : viewPrefixString (viewRange s 0 headerBytes.size) "INFO " = false)
+      (hparseHeader : parseNat headerField = .ok headerSize)
+      (hparseTotal : parseNat totalField = .ok totalSize)
+      (hnotShort : headerSize ≤ totalSize) (hbody : body.size = totalSize) :
+      SliceShape s restBytes
+  | hmsgWithReply (headerBytes : Bytes)
+      (line subject sid replyTo headerField totalField : String)
+      (body : Bytes) (headerSize totalSize : Nat)
+      (hs : s.toByteArray = FrameBytes headerBytes (body ++ crlf) restBytes)
+      (hheader : HeaderShape headerBytes line)
+      (hbytes : line.toUTF8 = headerBytes)
+      (hvalid : validUTF8View (viewRange s 0 headerBytes.size) = true)
+      (hline : BodyLine line ["HMSG", subject, sid, replyTo, headerField, totalField])
+      (hspans : SpansMatch (viewRange s 0 headerBytes.size)
+        ["HMSG", subject, sid, replyTo, headerField, totalField])
+      (hnotPing : viewEqString (viewRange s 0 headerBytes.size) "PING" = false)
+      (hnotPong : viewEqString (viewRange s 0 headerBytes.size) "PONG" = false)
+      (hnotOk : viewEqString (viewRange s 0 headerBytes.size) "+OK" = false)
+      (hnotErr : viewPrefixString (viewRange s 0 headerBytes.size) "-ERR" = false)
+      (hnotInfo : viewPrefixString (viewRange s 0 headerBytes.size) "INFO " = false)
+      (hparseHeader : parseNat headerField = .ok headerSize)
+      (hparseTotal : parseNat totalField = .ok totalSize)
+      (hnotShort : headerSize ≤ totalSize) (hbody : body.size = totalSize) :
+      SliceShape s restBytes
+
+/-- For every frame shape the legacy decoder reads, the view decoder reads the
+same kind of frame — with the same field bytes — and leaves exactly the suffix
+the legacy decoder leaves.  Both decoders are run on the same bytes, the legacy
+one on the view's bytes and the slice one on the view itself.
+
+This is the shape-conditional cross-decoder refinement: the header grammar
+(`HeaderShape`, `BodyLine`), the body layout and the message span correspondence
+(`SpansMatch`) are explicit premises, and nothing here claims a `splitOn` bridge
+for an arbitrary line. -/
+theorem decodeSlice_refines_decode {s : View} {restBytes : Bytes}
+    (h : SliceShape s restBytes) :
+    ∃ (legacy slice : ServerMessage) (r : View) (hlt : r.size < s.size),
+      frameKind legacy = frameKind slice ∧
+      r.toByteArray = restBytes ∧
+      decode s.toByteArray = .ok (some (legacy, restBytes)) ∧
+      decodeSlice s = .ok (some (slice, ⟨r, hlt⟩)) := by
+  cases h with
+  | ping headerBytes line hs hheader hbytes hvalid hline =>
+    obtain ⟨r, hlt, hrest, hdec⟩ :=
+      decodeSlice_ping_refines hs hheader hbytes hvalid hline
+    exact ⟨.ping, .ping, r, hlt, rfl, hrest,
+      by rw [hs]; exact ping_frame_decodes hheader hline, hdec⟩
+  | pong headerBytes line hs hheader hbytes hvalid hline =>
+    obtain ⟨r, hlt, hrest, hdec⟩ :=
+      decodeSlice_pong_refines hs hheader hbytes hvalid hline
+    exact ⟨.pong, .pong, r, hlt, rfl, hrest,
+      by rw [hs]; exact pong_frame_decodes hheader hline, hdec⟩
+  | ok headerBytes line hs hheader hbytes hvalid hline =>
+    obtain ⟨r, hlt, hrest, hdec⟩ :=
+      decodeSlice_ok_refines hs hheader hbytes hvalid hline
+    exact ⟨.ok, .ok, r, hlt, rfl, hrest,
+      by rw [hs]; exact ok_frame_decodes hheader hline, hdec⟩
+  | err headerBytes line hs hheader hbytes hvalid herr hnotPing hnotPong hnotOk =>
+    obtain ⟨r, hlt, hrest, hdec⟩ :=
+      decodeSlice_err_refines hs hheader hbytes hvalid herr hnotPing hnotPong hnotOk
+    exact ⟨.err (errorText line), .err (errorText line), r, hlt, rfl, hrest,
+      by rw [hs]; exact err_frame_decodes hheader herr hnotPing hnotPong hnotOk, hdec⟩
+  | info headerBytes line hs hheader hbytes hvalid hinfo hnotPing hnotPong hnotOk
+      hnotErr =>
+    obtain ⟨r, hlt, hrest, hdec⟩ :=
+      decodeSlice_info_refines hs hheader hbytes hvalid hinfo hnotPing hnotPong hnotOk
+        hnotErr
+    exact ⟨.info ((line.drop "INFO ".length).toString),
+      .info ((line.drop "INFO ".length).toString), r, hlt, rfl, hrest,
+      by rw [hs]; exact info_frame_decodes hheader hinfo hnotPing hnotPong hnotOk hnotErr,
+      hdec⟩
+  | msgNoReply headerBytes line subject sid sizeField payload n hs hheader hbytes hvalid
+      hline hspans hnotPing hnotPong hnotOk hnotErr hnotInfo hparse hn =>
+    obtain ⟨subjectV, sidV, payloadV, r, hlt, hsubj, hsid, hpay, hrest, hdec⟩ :=
+      decodeSlice_msg_no_reply_refines hs hheader hbytes hvalid hline hspans
+        hnotPing hnotPong hnotOk hnotErr hnotInfo hparse hn
+    exact ⟨.msg (Msg.mk (viewOfString subject) (viewOfString sid) none (viewOfBytes payload)),
+      .msg (Msg.mk subjectV sidV none payloadV), r, hlt, rfl, hrest,
+      by
+        rw [hs]
+        exact msg_frame_no_reply_decodes hheader hline hparse hn,
+      hdec⟩
+  | msgWithReply headerBytes line subject sid replyTo sizeField payload n hs hheader
+      hbytes hvalid hline hspans hnotPing hnotPong hnotOk hnotErr hnotInfo hparse hn =>
+    obtain ⟨subjectV, sidV, replyV, payloadV, r, hlt, hsubj, hsid, hreply, hpay, hrest,
+      hdec⟩ :=
+      decodeSlice_msg_with_reply_refines hs hheader hbytes hvalid hline hspans
+        hnotPing hnotPong hnotOk hnotErr hnotInfo hparse hn
+    exact ⟨.msg (Msg.mk (viewOfString subject) (viewOfString sid)
+        (some (viewOfString replyTo)) (viewOfBytes payload)),
+      .msg (Msg.mk subjectV sidV (some replyV) payloadV), r, hlt, rfl, hrest,
+      by
+        rw [hs]
+        exact msg_frame_with_reply_decodes hheader hline hparse hn,
+      hdec⟩
+  | hmsgNoReply headerBytes line subject sid headerField totalField body headerSize
+      totalSize hs hheader hbytes hvalid hline hspans hnotPing hnotPong hnotOk hnotErr
+      hnotInfo hparseHeader hparseTotal hnotShort hbody =>
+    obtain ⟨subjectV, sidV, headerV, payloadV, r, hlt, hsubj, hsid, hheaderBytes,
+      hpayloadBytes, hrest, hdec⟩ :=
+      decodeSlice_hmsg_no_reply_refines hs hheader hbytes hvalid hline hspans
+        hnotPing hnotPong hnotOk hnotErr hnotInfo hparseHeader hparseTotal hnotShort hbody
+    exact ⟨.hmsg (HMsg.mk (viewOfString subject) (viewOfString sid) none
+        (viewOfBytes (body.extract 0 headerSize))
+        (viewOfBytes (body.extract headerSize totalSize))),
+      .hmsg (HMsg.mk subjectV sidV none headerV payloadV), r, hlt, rfl, hrest,
+      by
+        rw [hs]
+        exact hmsg_frame_no_reply_decodes hheader hline hparseHeader hparseTotal
+          hnotShort hbody,
+      hdec⟩
+  | hmsgWithReply headerBytes line subject sid replyTo headerField totalField body
+      headerSize totalSize hs hheader hbytes hvalid hline hspans hnotPing hnotPong hnotOk
+      hnotErr hnotInfo hparseHeader hparseTotal hnotShort hbody =>
+    obtain ⟨subjectV, sidV, replyV, headerV, payloadV, r, hlt, hsubj, hsid, hreply,
+      hheaderBytes, hpayloadBytes, hrest, hdec⟩ :=
+      decodeSlice_hmsg_with_reply_refines hs hheader hbytes hvalid hline hspans
+        hnotPing hnotPong hnotOk hnotErr hnotInfo hparseHeader hparseTotal hnotShort hbody
+    exact ⟨.hmsg (HMsg.mk (viewOfString subject) (viewOfString sid)
+        (some (viewOfString replyTo)) (viewOfBytes (body.extract 0 headerSize))
+        (viewOfBytes (body.extract headerSize totalSize))),
+      .hmsg (HMsg.mk subjectV sidV (some replyV) headerV payloadV), r, hlt, rfl, hrest,
+      by
+        rw [hs]
+        exact hmsg_frame_with_reply_decodes hheader hline hparseHeader hparseTotal
+          hnotShort hbody,
+      hdec⟩
 
 end Wire
 end Invariants

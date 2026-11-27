@@ -112,6 +112,15 @@ structure State where
 def State.findByInbox (state : State) (inbox : String) : Option Pending :=
   state.pending.find? (fun pending => pending.inbox == inbox)
 
+/-- The pending instance an answer whose subject is a view settles, when there
+is one.
+
+An answer's subject is a view into the receive buffer, so it is compared by its
+bytes against each pending inbox's text; the inbox is the text the tracker
+built at request time, and the answer must carry exactly those bytes. -/
+def State.findByInboxView (state : State) (inbox : View) : Option Pending :=
+  state.pending.find? (fun pending => viewEqString inbox pending.inbox)
+
 /-- The pending instance whose handle is `handle`, when there is one. -/
 def State.findByHandle (state : State) (handle : Nat) : Option Pending :=
   state.pending.find? (fun pending => pending.handle == handle)
@@ -163,7 +172,7 @@ same inbox finds no pending entry.  The settlement is the answer, or
 `noResponders` when the answer carries status 503, and it is paired with one
 unsubscribe of the inbox. -/
 def respond (state : State) (msg : Msg) : State × List Effect :=
-  match state.findByInbox msg.subject with
+  match state.findByInboxView msg.subject with
   | none => (state, [])
   | some pending =>
     ({ state with pending := state.pending.filter (fun other => other.handle != pending.handle) },

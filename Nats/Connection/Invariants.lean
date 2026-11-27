@@ -97,6 +97,7 @@ elab "#assert_core_axioms " ids:ident* : command => do
   Wire.info_frame_decodes
   Wire.err_frame_decodes
   Wire.decode_success_strictly_consumes
+  Wire.decodeSlice_refines_decode
 
 /-! ## Machine invariants (C15–C19) -/
 

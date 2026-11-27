@@ -17,7 +17,7 @@ open Nats.Headers
 
 /-- Everything a parsed field pair promises about itself: a nonempty valid key,
 a valid value, and both halves no longer than the segment. -/
-private def PairOk (raw : Bytes) (pair : Bytes × Bytes) : Prop :=
+private def PairOk (raw : View) (pair : View × View) : Prop :=
   0 < pair.1.size ∧ keyValid pair.1 = true ∧ valueValid pair.2 = true ∧
     pair.1.size ≤ raw.size ∧ pair.2.size ≤ raw.size
 
@@ -35,7 +35,7 @@ private theorem code_bounds {d0 d1 d2 : UInt8}
 
 /-- A successful `parseFieldLine` yields a valid pair whose halves are inside
 the segment. -/
-private theorem parseFieldLine_ok {raw : Bytes} {start eol : Nat} {pair : Bytes × Bytes}
+private theorem parseFieldLine_ok {raw : View} {start eol : Nat} {pair : View × View}
     (heol : eol + 1 < raw.size)
     (h : parseFieldLine raw start eol = .ok pair) : PairOk raw pair := by
   unfold parseFieldLine at h
@@ -72,10 +72,12 @@ private theorem parseFieldLine_ok {raw : Bytes} {start eol : Nat} {pair : Bytes 
               have hcolon_raw : colon < raw.size := by omega
               have hkeysize : (fieldKey raw start colon).size = colon - start := by
                 unfold fieldKey
-                rw [ByteArray.size_extract, Nat.min_eq_left (Nat.le_of_lt hcolon_raw)]
+                rw [size_slice, Nat.min_eq_left (Nat.le_of_lt hcolon_raw),
+                  Nat.min_eq_left (by omega : start ≤ raw.size)]
               have hvalsize : (fieldValue raw colon eol).size = eol - (colon + 2) := by
                 unfold fieldValue
-                rw [ByteArray.size_extract, Nat.min_eq_left (by omega : eol ≤ raw.size)]
+                rw [size_slice, Nat.min_eq_left (by omega : eol ≤ raw.size),
+                  Nat.min_eq_left (by omega : colon + 2 ≤ raw.size)]
               have hkeypos : 0 < (fieldKey raw start colon).size := by omega
               have hkeybound : (fieldKey raw start colon).size ≤ raw.size := by omega
               have hvalbound : (fieldValue raw colon eol).size ≤ raw.size := by omega
@@ -87,8 +89,8 @@ private theorem parseFieldLine_ok {raw : Bytes} {start eol : Nat} {pair : Bytes 
 
 /-- Every pair a successful field scan records is valid and inside the segment,
 provided the pairs already accumulated were. -/
-private theorem parseFields_valid (raw : Bytes) :
-    ∀ (fuel start : Nat) (acc : List (Bytes × Bytes)),
+private theorem parseFields_valid (raw : View) :
+    ∀ (fuel start : Nat) (acc : List (View × View)),
       (∀ pair ∈ acc, PairOk raw pair) →
       ∀ fields, parseFields raw start acc fuel = .ok fields →
         ∀ pair ∈ fields, PairOk raw pair := by
@@ -125,8 +127,8 @@ private theorem parseFields_valid (raw : Bytes) :
 
 /-- A successful field scan records at most one pair per byte of fuel it was
 given, on top of what it already accumulated. -/
-private theorem parseFields_length_le (raw : Bytes) :
-    ∀ (fuel start : Nat) (acc : List (Bytes × Bytes)),
+private theorem parseFields_length_le (raw : View) :
+    ∀ (fuel start : Nat) (acc : List (View × View)),
       raw.size - start ≤ fuel →
       ∀ fields, parseFields raw start acc fuel = .ok fields →
         fields.length ≤ acc.length + fuel := by
@@ -162,7 +164,7 @@ private theorem parseFields_length_le (raw : Bytes) :
           omega
 
 /-- A successful status parse yields a three-digit code. -/
-private theorem parseStatus_ok {raw : Bytes} {i : Nat} {status : Option HeaderStatus} {next : Nat}
+private theorem parseStatus_ok {raw : View} {i : Nat} {status : Option HeaderStatus} {next : Nat}
     (h : parseStatus raw i = .ok (status, next)) :
     ∀ s, status = some s → 100 ≤ s.code ∧ s.code ≤ 999 := by
   unfold parseStatus at h
@@ -210,7 +212,7 @@ private theorem parseStatus_ok {raw : Bytes} {i : Nat} {status : Option HeaderSt
 
 /-- A successful parse describes the same block it was given, and it can never
 produce more fields than the segment has bytes. -/
-theorem parseHeaders_sound_bounds (raw : Bytes) (h : HeaderBlock)
+theorem parseHeaders_sound_bounds (raw : View) (h : HeaderBlock)
     (hp : parseHeaders raw = .ok h) :
     WellFormed raw h ∧ h.fields.length ≤ raw.size := by
   unfold parseHeaders at hp
@@ -289,11 +291,12 @@ def noRespondersHeader : Bytes :=
 
 /-- What `noRespondersHeader` parses to: the 503 status and its exact field. -/
 def noRespondersParsed : Except HeaderError HeaderBlock :=
-  .ok { status := some { code := 503, description := "No Responders".toUTF8 },
-        fields := [("Nats-Request-Status".toUTF8, "503".toUTF8)] }
+  .ok { status := some { code := 503, description := viewOfString "No Responders" },
+        fields := [(viewOfString "Nats-Request-Status", viewOfString "503")] }
 
 /-- The 503 block parses to exactly that status and field. -/
-example : parseHeaders noRespondersHeader = noRespondersParsed := rfl
+example : (parseHeaders (viewOfBytes noRespondersHeader)).toOption ==
+    noRespondersParsed.toOption := rfl
 
 /-- A statusless block with a duplicate key, as it goes on the wire. -/
 def statuslessHeader : Bytes :=
@@ -303,17 +306,18 @@ def statuslessHeader : Bytes :=
 duplicate kept. -/
 def statuslessParsed : Except HeaderError HeaderBlock :=
   .ok { status := none,
-        fields := [("Alpha".toUTF8, "one".toUTF8),
-                   ("Beta".toUTF8, "two".toUTF8),
-                   ("Alpha".toUTF8, "one".toUTF8)] }
+        fields := [(viewOfString "Alpha", viewOfString "one"),
+                   (viewOfString "Beta", viewOfString "two"),
+                   (viewOfString "Alpha", viewOfString "one")] }
 
 /-- The statusless block keeps every pair, in order and with its duplicate. -/
-example : parseHeaders statuslessHeader = statuslessParsed := rfl
+example : (parseHeaders (viewOfBytes statuslessHeader)).toOption ==
+    statuslessParsed.toOption := rfl
 
 /-- The literal 503 block, as a parsed value. -/
 def noRespondersBlock : HeaderBlock :=
-  { status := some { code := 503, description := "No Responders".toUTF8 },
-    fields := [("Nats-Request-Status".toUTF8, "503".toUTF8)] }
+  { status := some { code := 503, description := viewOfString "No Responders" },
+    fields := [(viewOfString "Nats-Request-Status", viewOfString "503")] }
 
 /-- The literal 503 block is a no-responders block. -/
 example : isNoResponders noRespondersBlock = true := rfl

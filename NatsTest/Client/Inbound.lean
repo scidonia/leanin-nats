@@ -71,10 +71,10 @@ def acceptsPayloadExactlyAtTheCarriedLimit : IO Result :=
       | .error message => check name false message
       | .ok header =>
         let expectedPlain : List Delivery :=
-          [{ subject := "news", sid := "1", payload := bytes "AAAAA" }]
+          [{ subject := viewOfString "news", sid := viewOfString "1", payload := viewOfString "AAAAA" }]
         let expectedHeader : List Delivery :=
-          [{ subject := "news", sid := "1", header := some (bytes "NATS/1.0\r\n\r\n"),
-             payload := bytes "AAAAA" }]
+          [{ subject := viewOfString "news", sid := viewOfString "1",
+             header := some (viewOfString "NATS/1.0\r\n\r\n"), payload := viewOfString "AAAAA" }]
         check name
           (deliveries plain == expectedPlain && sends plain == []
             && plain.state.phase == .connected
@@ -103,16 +103,16 @@ def refusesOversizedPayloadWithOneClose : IO Result :=
     | .ok control =>
       let controlOk :=
         sends control == [bytes "PONG\r\n", bytes "PONG\r\n"]
-          && deliveries control == [{ subject := "news", sid := "1", payload := bytes "hi" }]
+          && deliveries control == [{ subject := viewOfString "news", sid := viewOfString "1", payload := viewOfString "hi" }]
           && control.state.phase == .connected
       match Nats.Client.Inbound.feed state
           (bytes ("PING\r\n" ++ msgFrame 2 "hi" ++ msgFrame 5 "AAAAA" ++ "PING\r\n")) with
       | .error message => check name false message
       | .ok outcome =>
-        let cause := oversizedCause 4 (bytes "AAAAA")
+        let cause := oversizedCause 4 (viewOfString "AAAAA")
         let expected : List Effect :=
           [.send (bytes "PONG\r\n"),
-           .deliver { subject := "news", sid := "1", payload := bytes "hi" },
+           .deliver { subject := viewOfString "news", sid := viewOfString "1", payload := viewOfString "hi" },
            .closed (some cause)]
         check name
           (outcome.effects == expected && outcome.state.phase == .failed cause
@@ -134,11 +134,11 @@ def laterInfoMovesTheNextFramesBoundary : IO Result :=
       match Nats.Client.Inbound.feed state (bytes ("INFO {\"max_payload\":8}\r\n" ++ msgFrame 6 "AAAAAA")) with
       | .error message => check name false message
       | .ok after =>
-        let cause := oversizedCause 4 (bytes "AAAAAA")
+        let cause := oversizedCause 4 (viewOfString "AAAAAA")
         check name
           (before.effects == [.closed (some cause)]
             && before.state.phase == .failed cause
-            && deliveries after == [{ subject := "news", sid := "1", payload := bytes "AAAAAA" }]
+            && deliveries after == [{ subject := viewOfString "news", sid := viewOfString "1", payload := viewOfString "AAAAAA" }]
             && sends after == []
             && after.state.phase == .connected)
           s!"before the INFO {repr before.effects}, after it {repr after.effects}"

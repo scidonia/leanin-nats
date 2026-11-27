@@ -35,8 +35,8 @@ private theorem failure_no_deliver (state : Connection.State) (cause : String)
   cases state.phase <;> simp
 
 /-- A delivery from `Connection.deliver` carries the payload it was handed. -/
-private theorem deliver_member_payload {state : Connection.State} {subject sid : String}
-    {replyTo : Option String} {header : Option Bytes} {payload : Bytes}
+private theorem deliver_member_payload {state : Connection.State} {subject sid : View}
+    {replyTo : Option View} {header : Option View} {payload : View}
     {delivery : Connection.Delivery}
     (h : Connection.Effect.deliver delivery ∈
       (Connection.deliver state subject sid replyTo header payload).effects) :
@@ -122,7 +122,7 @@ private theorem connection_step_hmsg_payload {state : Connection.State}
 /-- At a known carried limit the guard is the byte comparison against that
 limit, with the fatal close on the failing side. -/
 private theorem guarded_of_limit {state : Connection.State} {frame : ServerMessage}
-    {payload : Bytes} {limit : Nat} (hlimit : state.policy.maxPayload = some limit) :
+    {payload : View} {limit : Nat} (hlimit : state.policy.maxPayload = some limit) :
     guarded state frame payload =
       (if payload.size ≤ limit then Connection.step state frame
        else Connection.failure state (oversizedCause limit payload)) := by
@@ -417,10 +417,10 @@ private theorem feedLog_ok_read {state : Connection.State} {bytes : Bytes}
 splitter found. -/
 private theorem read_log (state : Connection.State) (bytes : Bytes) :
     (Inbound.readBytes state bytes).2 =
-      (run { state with buffer := ByteArray.empty }
-        (takeFrames (state.buffer ++ bytes) []).1).2 := by
+      (run { state with buffer := Buffer.empty }
+        (takeFrames (state.buffer.append bytes).view []).1).2 := by
   unfold Inbound.readBytes
-  cases htake : takeFrames (state.buffer ++ bytes) [] with
+  cases htake : takeFrames (state.buffer.append bytes).view [] with
   | mk frames rest =>
     cases rest with
     | error message => rfl
@@ -484,7 +484,7 @@ private theorem failure_phase_live {state : Connection.State} (hlive : Live stat
 
 /-- A live `MSG` whose payload is over the carried limit ends the client with
 exactly the fatal close. -/
-private theorem step_oversized (state : Connection.State) (limit : Nat) (payload : Bytes)
+private theorem step_oversized (state : Connection.State) (limit : Nat) (payload : View)
     (hlive : Live state) (hlimit : state.policy.maxPayload = some limit)
     (hover : limit < payload.size)
     {frame : ServerMessage} (hpayload : payloadOf frame = some payload) :
@@ -537,7 +537,7 @@ The frame's own effects are the single close, so the over-limit body never
 reaches a delivery; every later frame meets a failed connection, which ignores
 it. -/
 theorem oversized_payload_fails_before_effects
-    (state : Connection.State) (limit : Nat) (payload : Bytes)
+    (state : Connection.State) (limit : Nat) (payload : View)
     (hlive : Live state) (hlimit : state.policy.maxPayload = some limit)
     (hover : limit < payload.size)
     {frame : ServerMessage} (hpayload : payloadOf frame = some payload)
@@ -583,11 +583,13 @@ def limitFive : Connection.State :=
 
 /-- The five-byte payload exactly at that limit. -/
 def atLimitFrame : ServerMessage :=
-  .msg { subject := "news", sid := "1", payload := "AAAAA".toUTF8 }
+  .msg { subject := viewOfString "news", sid := viewOfString "1",
+         payload := viewOfString "AAAAA" }
 
 /-- A payload exactly at the carried limit is delivered. -/
 example : (feedFrames limitFive [atLimitFrame]).effects =
-    [.deliver { subject := "news", sid := "1", payload := "AAAAA".toUTF8 }] := by
+    [.deliver { subject := viewOfString "news", sid := viewOfString "1",
+                payload := viewOfString "AAAAA" }] := by
   rfl
 
 /-- A connected machine with one live subscription and a four-byte carried
@@ -599,24 +601,25 @@ def limitFour : Connection.State :=
 
 /-- The limit-plus-one payload, followed by a `PING`. -/
 def overLimitTrace : List ServerMessage :=
-  [.msg { subject := "news", sid := "1", payload := "AAAAA".toUTF8 }, .ping]
+  [.msg { subject := viewOfString "news", sid := viewOfString "1",
+          payload := viewOfString "AAAAA" }, .ping]
 
 /-- The over-limit payload ends the client with one fatal close and no later
 `PONG`, so the `PING` after it produced nothing. -/
 example : (feedFrames limitFour overLimitTrace).effects =
-    [.closed (some (oversizedCause 4 "AAAAA".toUTF8))] := by
+    [.closed (some (oversizedCause 4 (viewOfString "AAAAA")))] := by
   rfl
 
 /-- The same trace leaves the client failed with that cause. -/
 example : (feedFrames limitFour overLimitTrace).state.phase =
-    .failed (oversizedCause 4 "AAAAA".toUTF8) := by
+    .failed (oversizedCause 4 (viewOfString "AAAAA")) := by
   rfl
 
 /-- The literal over-limit witness instantiates the fatal-close theorem: the
 frame's effects are the single close, and so are the whole walk's. -/
 example : (feedFrames limitFour overLimitTrace).effects =
-    [.closed (some (oversizedCause 4 "AAAAA".toUTF8))] :=
-  (oversized_payload_fails_before_effects limitFour 4 "AAAAA".toUTF8
+    [.closed (some (oversizedCause 4 (viewOfString "AAAAA")))] :=
+  (oversized_payload_fails_before_effects limitFour 4 (viewOfString "AAAAA")
     (by
       refine ⟨?_, ?_⟩
       · intro h
@@ -624,7 +627,8 @@ example : (feedFrames limitFour overLimitTrace).effects =
       · intro cause h
         simp [limitFour] at h)
     rfl (by decide)
-    (frame := .msg { subject := "news", sid := "1", payload := "AAAAA".toUTF8 }) rfl
+    (frame := .msg { subject := viewOfString "news", sid := viewOfString "1",
+                     payload := viewOfString "AAAAA" }) rfl
     [.ping]).2.1
 
 end Payload

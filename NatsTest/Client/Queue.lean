@@ -17,11 +17,12 @@ namespace NatsTest.Client.Queue
 
 open NatsTest
 open Nats
+open Nats.Wire
 open Nats.Client.Queue
 
 /-- A plain message with a literal payload. -/
-private def msg (payload : String) : Msg :=
-  { subject := "orders.created", payload := payload.toUTF8 }
+private def msg (payload : String) : Nats.Msg :=
+  { subject := viewOfString "orders.created", payload := viewOfString payload }
 
 /-- An empty subscription with the given sid. -/
 private def sub (sid : String) : Subscription :=
@@ -79,11 +80,11 @@ an arrival too large for an empty queue is dropped by itself, and under
 dropped once with the queue unchanged. -/
 def byteCapBoundary : IO Result :=
   let name := "the byte cap counts encoded headers plus payload and drops at the exact boundary"
-  let statuslessRaw := "NATS/1.0\r\n\r\n".toUTF8
-  let statusOnlyRaw := "NATS/1.0 503\r\n\r\n".toUTF8
-  let statusRaw := "NATS/1.0 503 No Responders\r\n\r\n".toUTF8
-  let fieldRaw := "NATS/1.0\r\nNats-Request-Status: 503\r\n\r\n".toUTF8
-  let exactSize (raw : ByteArray) : Bool :=
+  let statuslessRaw := viewOfString "NATS/1.0\r\n\r\n"
+  let statusOnlyRaw := viewOfString "NATS/1.0 503\r\n\r\n"
+  let statusRaw := viewOfString "NATS/1.0 503 No Responders\r\n\r\n"
+  let fieldRaw := viewOfString "NATS/1.0\r\nNats-Request-Status: 503\r\n\r\n"
+  let exactSize (raw : View) : Bool :=
     match Headers.parseHeaders raw with
     | .ok block => block.encodedSize == raw.size
     | .error _ => false
@@ -92,16 +93,18 @@ def byteCapBoundary : IO Result :=
   let exactFit := receive (opts 10 .dropNewest (some 4)) four.subscription (msg "")
   let statusOnlyBlock : Headers.HeaderBlock :=
     { status := some { code := 503, description := default } }
-  let statusOnlyMsg : Msg :=
-    { subject := "orders.created", headers := some statusOnlyBlock, payload := "z".toUTF8 }
+  let statusOnlyMsg : Nats.Msg :=
+    { subject := viewOfString "orders.created", headers := some statusOnlyBlock,
+      payload := viewOfString "z" }
   let statusOnlyFits := receiveAll (opts 10 .dropNewest (some 17)) (sub "3")
     [statusOnlyMsg, msg "y"]
   let statusOnlyTooLarge := receive (opts 10 .dropNewest (some 16)) (sub "3")
     statusOnlyMsg
   let statusBlock : Headers.HeaderBlock :=
-    { status := some { code := 503, description := "No Responders".toUTF8 } }
-  let statusMsg : Msg :=
-    { subject := "orders.created", headers := some statusBlock, payload := "x".toUTF8 }
+    { status := some { code := 503, description := viewOfString "No Responders" } }
+  let statusMsg : Nats.Msg :=
+    { subject := viewOfString "orders.created", headers := some statusBlock,
+      payload := viewOfString "x" }
   let statusFits := receiveAll (opts 10 .dropNewest (some 31)) (sub "3")
     [statusMsg, msg "y"]
   let statusTooLarge := receive (opts 10 .dropNewest (some 30)) (sub "3") statusMsg

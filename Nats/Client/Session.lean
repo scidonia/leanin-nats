@@ -279,19 +279,23 @@ def sendsOf (effects : List Effect) : List Bytes :=
 def State.findInterest (state : State) (sid : String) : Option Interest :=
   state.interests.find? (fun interest => interest.subscription.sid == sid)
 
+/-- The client subscription a viewed sid names, when there is one. -/
+def State.findInterestView (state : State) (sid : View) : Option Interest :=
+  state.interests.find? (fun interest => viewEqString sid interest.subscription.sid)
+
 /-- Receive a message into the subscription a sid names, or discard it.
 
 A sid with no client subscription is discarded without an effect: the only sids
 that reach this path without one are request inboxes whose answer arrived after
 the instance settled, which the tracker has already fenced off. -/
-def receiveInto (state : State) (sid : String) (msg : Msg) : State × List Effect :=
-  match state.findInterest sid with
+def receiveInto (state : State) (sid : View) (msg : Msg) : State × List Effect :=
+  match state.findInterestView sid with
   | none => (state, [])
   | some interest =>
     let received := Queue.receive interest.options interest.subscription msg
     ({ state with
         interests := state.interests.map (fun other =>
-          if other.subscription.sid == sid then
+          if viewEqString sid other.subscription.sid then
             { interest with subscription := received.subscription }
           else other) },
      received.events.map (fun event => Effect.event (ofQueueEvent event)))
@@ -347,7 +351,7 @@ def deliverTo (state : State) (headers : Option Headers.HeaderBlock)
       reply := delivery.replyTo
       headers
       payload := delivery.payload }
-  match state.requests.findByInbox delivery.subject with
+  match state.requests.findByInboxView delivery.subject with
   | some _ =>
     let answered := Request.respond state.requests msg
     ({ state with requests := answered.1 }, translateRequestEffects answered.2)
@@ -431,7 +435,7 @@ def closeConnection (connection : Connection.State) (cause : Option String) :
     | some text => Connection.Phase.failed text
     | none => Connection.Phase.closed
   let connection := { connection with phase := phase }
-  { connection with pendingFlushes := [], buffer := ByteArray.empty }
+  { connection with pendingFlushes := [], buffer := Buffer.empty }
 
 /-- End the session with this cause, reconciling every retained message.
 
@@ -499,7 +503,7 @@ def absorb (state : State) (connectionOutcome : Connection.Outcome)
   { state := absorbed.1, effects := absorbed.2 }
 
 /-- Whether a payload is within the limit the connection carries now. -/
-def withinLimit (state : State) (payload : Bytes) : Bool :=
+def withinLimit (state : State) (payload : View) : Bool :=
   match state.connection.policy.maxPayload with
   | none => true
   | some limit => decide (payload.size ≤ limit)
@@ -598,10 +602,10 @@ become valid ends the session with the decoder's reason after the frames before
 it, and a terminal session carries out nothing at all.  A greeting refusal is
 the read's result and leaves no state to continue with. -/
 def feedLive (state : State) (bytes : Bytes) : Except ConnectError Outcome :=
-  match Inbound.takeFrames (state.connection.buffer ++ bytes) [] with
+  match Inbound.takeFrames (state.connection.buffer.append bytes).view [] with
   | (frames, rest) =>
     match feedFrames
-        { state with connection := { state.connection with buffer := ByteArray.empty } } frames with
+        { state with connection := { state.connection with buffer := Buffer.empty } } frames with
     | .error error => .error error
     | .ok outcome =>
       match rest with
@@ -612,7 +616,8 @@ def feedLive (state : State) (bytes : Bytes) : Except ConnectError Outcome :=
       .ok { outcome with
               state :=
                 { outcome.state with
-                    connection := { outcome.state.connection with buffer := leftover } } }
+                    connection :=
+                      { outcome.state.connection with buffer := Buffer.ofView leftover } } }
 
 /-- Feed bytes from the server, once the session is live.
 
@@ -937,18 +942,18 @@ theorem closeReconcile_accounted (state : State) (cause : Option String)
   exact retireAll_accounted cause state.interests h
 
 /-- Receiving a message into a subscription keeps every accounting equation. -/
-private theorem receiveInto_accounted (state : State) (sid : String) (msg : Msg)
+private theorem receiveInto_accounted (state : State) (sid : View) (msg : Msg)
     (h : InterestsAccounted state.interests) :
     InterestsAccounted (receiveInto state sid msg).1.interests := by
   unfold InterestsAccounted at *
-  unfold receiveInto State.findInterest
+  unfold receiveInto State.findInterestView
   split
   · exact h
   · rename_i interest hfind
     intro other hmem
     simp only [List.mem_map] at hmem
     obtain ⟨j, hj, rfl⟩ := hmem
-    cases hb : (j.subscription.sid == sid) with
+    cases hb : (viewEqString sid j.subscription.sid) with
     | false => exact h j hj
     | true =>
       have hmemInterest : interest ∈ state.interests :=

@@ -11,8 +11,9 @@ open NatsTest
 open Nats.Wire
 open Nats.Headers
 
-/-- A string's bytes, spelled the way a check reads its input. -/
-def bytes (text : String) : Bytes := text.toUTF8
+/-- A string's bytes as the view a parse scans, spelled the way a check reads
+its input. -/
+def bytes (text : String) : View := viewOfString text
 
 /-- Parse `raw` and report whether `holds` is true of the result. -/
 def expectBlock (name : String) (raw : String) (holds : HeaderBlock → Bool)
@@ -34,9 +35,9 @@ def keepsOrderedFields : IO Result :=
     "NATS/1.0\r\nAlpha: one\r\nBeta: two\r\nAlpha: one\r\n\r\n"
     (fun block =>
       block.status == none &&
-        block.fields == [("Alpha".toUTF8, "one".toUTF8),
-                         ("Beta".toUTF8, "two".toUTF8),
-                         ("Alpha".toUTF8, "one".toUTF8)])
+        block.fields == [(viewOfString "Alpha", viewOfString "one"),
+                         (viewOfString "Beta", viewOfString "two"),
+                         (viewOfString "Alpha", viewOfString "one")])
     fun block => s!"status {repr block.status}, fields {repr block.fields}"
 
 /-- A 503 status line keeps its exact code and description bytes. -/
@@ -44,8 +45,8 @@ def keepsExactStatus : IO Result :=
   expectBlock "a 503 status line keeps its exact code and description"
     "NATS/1.0 503 No Responders\r\nNats-Request-Status: 503\r\n\r\n"
     (fun block =>
-      block.status == some { code := 503, description := "No Responders".toUTF8 } &&
-        block.fields == [("Nats-Request-Status".toUTF8, "503".toUTF8)])
+      block.status == some { code := 503, description := viewOfString "No Responders" } &&
+        block.fields == [(viewOfString "Nats-Request-Status", viewOfString "503")])
     fun block => s!"status {repr block.status}"
 
 /-- Status 503 is the no-responders status; 200 and a statusless block are not. -/

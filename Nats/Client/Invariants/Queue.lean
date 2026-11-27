@@ -23,6 +23,7 @@ namespace Invariants
 namespace Queue
 
 open Nats
+open Nats.Wire
 open Nats.Client.Queue
 
 /-! ## Byte accounting over lists -/
@@ -677,7 +678,7 @@ theorem receive_blocked_arrival_is_counted_drop (options : Options)
 
 /-- A message with a one-character payload. -/
 private def small (payload : String) : Msg :=
-  { subject := "orders.created", payload := payload.toUTF8 }
+  { subject := viewOfString "orders.created", payload := viewOfString payload }
 
 private def capTwo : Options :=
   { queueCapacity := 2, queuePolicy := .dropNewest }
@@ -781,12 +782,12 @@ example : (receiveAll { capTwo with queueCapacity := 10, queueByteCap := some 4 
 /-- The same boundary with a status-bearing header block: the block's encoded
 bytes are counted before the payload. -/
 private def statusBlock : Nats.Headers.HeaderBlock :=
-  { status := some { code := 503, description := "No Responders".toUTF8 } }
+  { status := some { code := 503, description := viewOfString "No Responders" } }
 
 private def statusMessage (payload : String) : Msg :=
-  { subject := "orders.created"
+  { subject := viewOfString "orders.created"
     headers := some statusBlock
-    payload := payload.toUTF8 }
+    payload := viewOfString payload }
 
 example : statusBlock.encodedSize = 30 := by
   decide
