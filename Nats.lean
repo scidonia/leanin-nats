@@ -18,3 +18,4 @@ import Nats.Request
 import Nats.Subject
 import Nats.Client
 import Nats.Client.Invariants
+import Nats.Service.Invariants
