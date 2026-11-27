@@ -7,11 +7,19 @@ Lean and Lake come from the flake. Run every toolchain command through it:
 ```bash
 nix develop -c lake build
 nix develop -c .lake/build/bin/nats-test
+nix develop -c bash scripts/packages-build.sh
 nix flake check
 ```
 
-The repository has no Lake dependencies: every module elaborates from Lean's own
-library, so a build needs no network beyond the flake's own inputs.
+The core is the repository root, the Lake package `nats`, and has no Lake
+dependencies: every module elaborates from Lean's own library, so the core
+builds without a network beyond the flake's own inputs. Optional packages under
+`packages/` declare their own dependencies — a runtime, a crypto library, an
+HTTP library — and the core never imports them; `scripts/packages-build.sh`
+builds the core, runs `nats-test`, and builds every package where it lives.
+`packages/README.md` states the boundary and the interfaces a package plugs
+into. When a package adds a dependency, that dependency belongs in the flake's
+check inputs and in that package's manifest, never in the core.
 
 `lean-toolchain` and the flake's `leanPackages.lean4` are one unit: moving one
 without the other gives a `lake` that tries to fetch a toolchain of its own, and

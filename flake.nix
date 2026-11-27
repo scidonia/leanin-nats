@@ -59,8 +59,7 @@
             cd src
             export HOME=$TMPDIR
             export LAKE_NO_CACHE=1
-            lake build
-            .lake/build/bin/nats-test
+            bash scripts/packages-build.sh
             touch $out
           '';
     in
