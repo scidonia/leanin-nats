@@ -1,14 +1,15 @@
 # Boundaries
 
-This page says what the phase-one evidence does and does not cover. It is the page to
+This page says what the evidence in the tree does and does not cover. It is the page to
 read before repeating a claim from the [proof map](proofs.md) or the
 [module map](modules.md): each kind of evidence establishes its own kind of thing, and
 none of them establishes anything about a server.
 
 ## 1. What is proven
 
-100 theorems are audited by the gate: 64 in `Nats/Connection/Invariants.lean:83-183` and
-36 in `Nats/Client/Invariants.lean:24-92`. What they establish, and where each statement
+111 theorems are audited by the gate: 64 in `Nats/Connection/Invariants.lean:83-183`,
+36 in `Nats/Client/Invariants.lean:24-92` and 11 in
+`Nats/Service/Invariants.lean:16-94`. What they establish, and where each statement
 stops:
 
 **Wire accounting (C11, C12).** `encode` produces exactly the bytes a separate
@@ -115,6 +116,22 @@ leaves the frame alone, and composes with a clean close (`:4066-4252`).
 it is covered by `receive` and the public policy checks. `C67` is the compiled public
 name surface. None of these statements says what a server sends or accepts.
 
+**The service model.** The eleven service results
+([proof map](proofs.md#the-service-results)) establish the responder side's contract
+and lifecycle: an accepted request is one pending entry carrying its handler, reply
+subject, payload and acceptance proof; a completion publishes exactly that handler's
+answer to exactly that reply subject and a repeat publishes none; the carried answer
+stands in its own handler's contract relation to the stored payload; a reply-less
+request publishes nothing; two distinct requests keep their own replies across
+completion order; a drain waits for outstanding work, the last completion publishes
+before the close, a close with work outstanding is refused as `outstanding` with the
+state untouched, a close with nothing pending completes with one `closed`, and a
+request that is not on an `open` session is refused as `phase`. The contract is
+opaque: `accepts` and `relates` are whatever a service supplies, so the results say
+the relation holds, not that it is the right relation for a particular subject. The
+effects also stop at the session: no result says a transport carried a publish or
+that a server delivered a request.
+
 **Message ownership.** Eight further gated results state the byte boundary of the
 receive and hand-over path, and they are not C-numbered. The one frame copy
 (`OwnFrame.ownFrame_copies_exact_prefix`, `Nats/Connection/Invariants/OwnFrame.lean:10`)
@@ -150,6 +167,10 @@ the theorem state the property a reader had in mind.
 and 16 session. Each drives a public function with literal bytes or a literal
 deadline and asserts on the exact value or the ordered effects; none opens a socket,
 reads a file or consults a clock.
+
+The service model has no group here. Its concrete evidence is the witness beside each
+of its eleven theorems, and the gate audits those theorems during the default build;
+no check drives `Nats.Service.Session` from the public side.
 
 Checking establishes a different thing from proving. A check covers the bytes it
 passes; a theorem covers every input its statement quantifies over. The two are kept
@@ -245,6 +266,15 @@ Nothing in the library implements these, and no theorem is about them:
 - **Leafnode.** The leafnode protocol is a server-to-server link, not a client
   transport, so it is not on the client's route at all (`README.md`, "Roadmap";
   `docs/architecture.md`, "Phases").
+- **A carrier for a responder's effects.** `Nats.Service.Session` returns `publish` and
+  `closed` effects, but nothing carries them: no module here encodes a response, opens
+  a subscription that would receive requests from a server, or sends bytes
+  (`Nats/Service/Session.lean:211`).
+- **A completion from a clock or a server.** A `complete` is an input naming a request
+  id, so the service session has no timer and no scheduler; the request id in an effect
+  is local correlation metadata rather than a wire field, and routing is exact-key only,
+  with no wildcard matching and no server-side subscription
+  (`Nats/Service/Session.lean:1-36`, `:152-182`).
 
 The phases that own these are phase 2b (the driver, plaintext TCP and real-server
 scenarios, with no credential fields), phase 3 (a real signer and authentication against
@@ -256,7 +286,9 @@ A theorem in these bundles quantifies over this repository's values: bytes, stat
 effects. None of them says that a server accepts a command, that a publish arrives, that
 a subscription receives a message, or that a broker behaves as documented. A scripted
 check establishes what the client emits for the bytes it was given, not what a server
-does with them.
+does with them. The service results are in the same position: they say the session's
+effect list and state are what each statement names, not that a transport carried a
+response or that a broker delivered a request.
 
 The ownership results are in the same position. They say that a completed message owns
 its frame, that its field and header ranges are backed by that copy, and that the model
@@ -276,7 +308,8 @@ of that server build and configuration rather than guarantees.
 
 - Counts come from source: the connection gate's ten lists
   (`Nats/Connection/Invariants.lean:83-183`) name 64 theorems, the client gate's nine
-  blocks (`Nats/Client/Invariants.lean:24-92`) name 36, and the five `run` groups name
+  blocks (`Nats/Client/Invariants.lean:24-92`) name 36, the service gate's eleven blocks
+  (`Nats/Service/Invariants.lean:16-94`) name 11, and the five `run` groups name
   223 checks (`NatsTest/Main.lean:15`, `NatsTest/Client.lean:17-24`).
 - Rows in section 3 are re-checked by searching for the identifier's declaration and for
   an `example` beside it; a new witness would make a row stale.

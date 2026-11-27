@@ -1,9 +1,10 @@
 # Optional packages
 
 The core is the repository root: the Lake package `nats` holds the pure
-protocol, the client model, the service contract surface to come, and their
-invariants and checks. It has **no Lake dependencies** — it elaborates from
-Lean's own library — and it never imports anything from this directory.
+protocol, the client model, the service model — a handler with its contract, and
+the responder session that runs it — and their invariants and checks. It has
+**no Lake dependencies** — it elaborates from Lean's own library — and it never
+imports anything from this directory.
 
 Everything that chooses a runtime, a crypto implementation, or a wire transport
 lives under `packages/` as its own Lake package:

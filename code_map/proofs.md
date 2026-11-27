@@ -24,7 +24,9 @@ documentation and suite-structure requirements; their evidence is the code and c
 in the [module map](modules.md), not theorems. `C10` is this directory. `C37`–`C72`
 are the client model's; of those, `C37` (the pure boundary), `C46` (the `dropOldest`
 condition with no separately gated theorem) and `C67` (the public name surface) are
-also behavioural or structural, and the rest resolve to declarations below.
+also behavioural or structural, and the rest resolve to declarations below. The
+message-ownership results and the service results are not C-numbered; each resolves in
+its own section below.
 
 ## Wire results (C11–C14, C32)
 
@@ -213,6 +215,37 @@ tracker, `nextSid` and every other sid unchanged, and emits no send or settlemen
 composes a dequeue and a clean close: the dequeued head appears once, then the remaining
 suffix in FIFO order.
 
+## The service results
+
+Eleven gated results state the responder side's contract and lifecycle. They live in
+`Nats/Service/Handler.lean` and `Nats/Service/Session.lean` and are registered in
+`Nats/Service/Invariants.lean:16-94`, one name per block. They are not C-numbered,
+because they state one responder path's contract and lifecycle rather than a numbered
+behavioural invariant of the client, and each has a concrete witness beside it.
+
+| result | declaration | what it states | witness |
+| --- | --- | --- | --- |
+| the handler's contract | `Handler.response_satisfies_contract` (`Nats/Service/Handler.lean:58`) | a handler's computed response stands in its contract's relation to the payload, for every payload the contract accepts | example `:80`, the echo handler at a literal payload |
+| acceptance | `Session.request_adds_one_pending` (`Nats/Service/Session.lean:331`) | an accepted reply-bearing request is appended as one pending entry binding id, reply subject, payload, handler and acceptance proof, its id is recorded, and nothing is emitted | example `:370`, a literal request at id `7` |
+| completion | `Session.complete_emits_exactly_once` (`:409`) | a pending request's completion publishes exactly `(id, reply, handler.respond payload)` from its own record, and a repeat of that completion publishes nothing | example `:464`, id `7` completed twice |
+| the contract on the responder side | `Session.pending_response_satisfies_contract` (`:500`) | any pending entry's stored response stands in that entry's own handler's relation to the payload it stores | example `:513`, the echo entry, where the relation is byte equality |
+| no reply | `Session.request_without_reply_has_no_response` (`:532`) | a request whose reply is `none` publishes nothing | example `:559`, with a reply-bearing control that does publish |
+| interleaving | `Session.interleaved_completions_do_not_cross_talk` (`:627`) | two distinct pending requests completed one after the other publish each entry's own id, reply subject and response | example `:694`, completions `7` then `9` over a pending list holding `9` first |
+| drain | `Session.drain_waits_for_outstanding` (`:755`) | a drain from `open` with work outstanding moves to `draining`, keeps the pending list and emits nothing | example `:775`, the echo entry at id `7` |
+| drain completion | `Session.drain_closes_after_last_completion` (`:804`) | completing the last pending request while draining emits that response and then `closed`, and the phase is `closed` | example `:830`, the publish ordered before the close |
+| close refused | `Session.close_refuses_while_pending` (`:865`) | a close with work outstanding is refused as `outstanding`, emits nothing and leaves the state unchanged | example `:887`, the echo entry at id `7` |
+| close completed | `Session.close_completes_when_empty` (`:914`) | a close of an `open` session with nothing pending moves to `closed` with exactly one `closed` effect and no refusal | example `:929`, the default empty state |
+| the phase fence | `Session.nonopen_refuses_new_request` (`:944`) | a request on a session that is not `open` publishes nothing and is refused as `phase` | example `:965`, the same literal request against a draining and a closed session, with an open control that publishes |
+
+What they establish stops where the effects do. The session returns a `publish` effect
+and a `closed` effect; no result here says a transport carries the publish, that a
+server delivered the request, or that a reply reaches the caller's inbox. The contract
+is also opaque: `accepts` and `relates` are whatever a service supplies, so the
+contract results say the relation holds, not that it is the right relation for a
+particular subject. Routing is exact-key only, the completion is an input rather than a
+timer, and the request id in an effect is local correlation metadata rather than a wire
+field.
+
 ## The message ownership results
 
 Eight gated results state the byte boundary of the receive and hand-over path. They are
@@ -250,7 +283,8 @@ gate (`Nats/Client/Invariants.lean:53-59`).
 
 `Nats/Connection/Invariants.lean` defines the command and invokes it over ten
 explicit lists; `Nats/Client/Invariants.lean` imports that module and invokes the same
-command over nine more. The mechanism, in `#assert_core_axioms` (`:46-79`):
+command over nine more, and `Nats/Service/Invariants.lean` imports it and invokes the
+command over eleven more. The mechanism, in `#assert_core_axioms` (`:46-79`):
 
 1. The allowlist is `#[propext, Classical.choice, Quot.sound]` (`:47`); in the source
    each name is a Lean name literal with the double-backtick quoting dropped here.
@@ -268,11 +302,11 @@ command over nine more. The mechanism, in `#assert_core_axioms` (`:46-79`):
    `throwError`, so the module — and therefore `lake build` — fails (`:68-79`).
 
 Because it is an elaborator command, it runs when a module listing names is elaborated,
-and `Nats.lean:14` and `Nats.lean:20` import the two gate modules, so the default
-library build cannot skip either. A gate that no default target imported would be
-inert; this one is in the default target. The command takes names, not a module, so
-each audited theorem is listed explicitly in one of the blocks; there is no
-module-wide sweep.
+and `Nats.lean:14`, `Nats.lean:20` and `Nats.lean:21` import the three gate modules, so
+the default library build cannot skip any of them. A gate that no default target
+imported would be inert; this one is in the default target. The command takes names,
+not a module, so each audited theorem is listed explicitly in one of the blocks; there
+is no module-wide sweep.
 
 The registrations:
 
@@ -297,8 +331,10 @@ The registrations:
 | requests, C51–C56 | 6 | `:63-69` |
 | the session, C57–C66 | 10 | `:73-83` |
 | caller dequeue, C68–C72 | 5 | `:87-92` |
+| the service results, not C-numbered | 11 | `Nats/Service/Invariants.lean:16-94` |
 
-That is 100 audited theorem names: 64 in the connection gate and 36 in the client gate.
+That is 111 audited theorem names: 64 in the connection gate, 36 in the client gate and
+11 in the service gate.
 The gate is the evidence for C20: a theorem resting on `sorryAx` or on any other axiom
 cannot pass, and the report makes each theorem's actual set visible rather than leaving
 a silent pass. What the gate does not do is establish a statement's meaning; a clean

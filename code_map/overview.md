@@ -2,13 +2,15 @@
 
 This directory maps the code in the tree: where each layer lives, which declaration
 carries each invariant, and where the proof boundary sits. It is a reading aid, not a
-specification. `README.md` says what the client does, `docs/architecture.md` fixes the
-layering and the phases, and the pages here point at the code that implements them.
+specification. `README.md` says what the client and the responder side do,
+`docs/architecture.md` fixes the layering and the phases, and the pages here point at
+the code that implements them.
 
 Everything described here is pure data and functions. No module in the library names
 `IO`, and no module reads a clock, spawns a thread, opens a socket or touches a file
 (`Nats/Wire.lean:1-22`, `Nats/Auth.lean:1-35`, `Nats/Connection.lean:1-47`,
-`Nats/Headers.lean:1-29`, `Nats/Client/Session.lean:1-73`). The only `IO` in the
+`Nats/Headers.lean:1-29`, `Nats/Client/Session.lean:1-73`,
+`Nats/Service/Session.lean:1-36`). The only `IO` in the
 repository is in the checks under `NatsTest/`.
 
 ## Pages
@@ -16,7 +18,7 @@ repository is in the checks under `NatsTest/`.
 | page | what it answers |
 | --- | --- |
 | [Module map](modules.md) | What each module holds, its public surface, and what it deliberately does not do. |
-| [Proof map](proofs.md) | Which declaration carries each invariant C11–C72 or each message-ownership result, where its witness is, and how the axiom gate works. |
+| [Proof map](proofs.md) | Which declaration carries each invariant C11–C72, each message-ownership result or each service result, where its witness is, and how the axiom gate works. |
 | [Boundaries](boundaries.md) | What is proven, what is checked, what is deferred, and what is absent from the tree. |
 
 ## The layers
@@ -37,6 +39,9 @@ repository is in the checks under `NatsTest/`.
 | [Nats/Client/Request.lean](../Nats/Client/Request.lean) | the request tracker | `request` (`:145`), `settledResult` (`:163`), `respond` (`:174`), `timeout` (`:188`) |
 | [Nats/Client/Session.lean](../Nats/Client/Session.lean) | the pure client session | `connect` (`:533`), `feed` (`:629`), `publish` (`:641`), `request` (`:747`), `close` (`:1091`), `stepInput` (`:1152`) |
 | [Nats/Client.lean](../Nats/Client.lean) | the model's public names | `Nats.Event` (`:51`) |
+| [Nats/Service/Handler.lean](../Nats/Service/Handler.lean) | a subject-keyed handler and the contract its responses uphold | `Contract` (`:34`), `Handler` (`:44`), `response_satisfies_contract` (`:58`) |
+| [Nats/Service/Session.lean](../Nats/Service/Session.lean) | the responder session: pending entries, the total transition and the lifecycle | `Pending` (`:73`), `State` (`:113`), `step` (`:211`), `publishes` (`:398`) |
+| [Nats/Service/Invariants.lean](../Nats/Service/Invariants.lean) | the service gate blocks | `#assert_core_axioms` (`:16-94`), 11 names in eleven blocks |
 | [Nats/Client/Invariants.lean](../Nats/Client/Invariants.lean) | the client gate blocks | `#assert_core_axioms` (`:24-92`), 36 names in nine blocks |
 | [Nats/Connection/Invariants/Wire.lean](../Nats/Connection/Invariants/Wire.lean) | theorems about the codec and the view decoder | `decode_success_strictly_consumes` (`:324`), the frame theorems (`:786-1054`), `decodeSlice_refines_decode` (`:2701`) |
 | [Nats/Connection/Invariants/Machine.lean](../Nats/Connection/Invariants/Machine.lean) | theorems about the machine | `Step` (`:61`), the C15–C19 results (`:345-2074`) |
@@ -55,8 +60,10 @@ The import graph runs one way from bytes to the session. `Nats.Info` imports
 `Nats.Auth`; `Nats.Headers` imports `Nats.Wire`, `Nats.Msg` imports
 `Nats.Headers`, `Nats.Subscription` imports `Nats.Msg`; and the client modules
 stack in order through `Nats/Client/Session.lean:74-79`, with `Nats/Client` as
-the facade. `Nats.lean:10-20` imports them all together with both invariant
-roots.
+the facade. The service model's modules take only the wire type:
+`Nats/Service/Session.lean` imports `Nats/Service/Handler`, which imports
+`Nats/Wire`, so the responder side holds no connection and no client session.
+`Nats.lean:10-21` imports them all together with the three invariant roots.
 
 Three library modules reach into a proof bundle. `Nats/Connection.lean:49`
 imports the wire invariants so the frame splitter's termination is discharged
@@ -64,11 +71,13 @@ by `decode_success_strictly_consumes`; `Nats/Client/Inbound.lean:28` imports the
 same theorem for its own frame walk; and `Nats/Client/Session.lean:79` imports
 the machine bundle for the phase facts its accounting lemmas use. That is what
 lets a production definition's termination be discharged by a proved bound
-rather than an assumption. The library root's imports of `Nats.lean:14` and
-`Nats.lean:20` are the other direction: the gate runs because the root imports
-both gate modules. The connection gate imports the six ownership bundles
-(`Nats/Connection/Invariants.lean:31-36`) and the client gate the two on the
-session path (`Nats/Client/Invariants.lean:15,17`).
+rather than an assumption. The library root's imports of `Nats.lean:14`,
+`Nats.lean:20` and `Nats.lean:21` are the other direction: the gate runs because
+the root imports all three gate modules. The connection gate imports the six
+ownership bundles (`Nats/Connection/Invariants.lean:31-36`), the client gate the
+two on the session path (`Nats/Client/Invariants.lean:15,17`), and the service
+gate the connection gate itself, for the command
+(`Nats/Service/Invariants.lean:10-12`).
 
 ## One exchange
 
@@ -125,6 +134,15 @@ session path (`Nats/Client/Invariants.lean:15,17`).
    `onDrainDeadline` are the caller's deadlines (`Nats/Client/Session.lean:1105-1198`).
    The outcome's `Effect` list is `send`, `deliver`, `event`, `settle` or
    `closed`, in order (`Nats/Client/Session.lean:120-131`).
+10. **The responder's answer.** On the service side,
+    `Nats.Service.Session.step` takes a request, a completion naming one id, a drain
+    or a close and returns the next state, ordered effects and an optional refusal
+    (`Nats/Service/Session.lean:211`). A request is accepted into a pending entry
+    carrying its handler, reply subject, payload and acceptance proof; a completion
+    emits `publish id reply (handler.respond payload)` from that record, to the reply
+    subject stored with that id (`:409`). `Session.publishes` (`:398`) reads the
+    ordered `(id, reply, response)` tuples out of an effect list, which is where "one
+    response" is counted.
 
 ## Invariant identifiers
 
@@ -146,6 +164,13 @@ results, the parsed header's ranges, the connection delivery, the subscription
 queue, and the request settlement. They are gated and witnessed like the rest;
 the [proof map](proofs.md#the-message-ownership-results) lists the declarations.
 
+The service results are not C-numbered either: eleven gated results state the
+responder side's contract and lifecycle — the handler's contract, acceptance,
+exactly-once completion, the responder-side contract, no reply, interleaving,
+drain, drain completion, close refusal, close completion and the phase fence — and
+each has a witness beside it. The [proof map](proofs.md#the-service-results) lists
+them.
+
 ## Building and checking
 
 The toolchain comes from the flake. Both commands are the ones `AGENTS.md:5-11` gives:
@@ -156,10 +181,11 @@ nix develop -c .lake/build/bin/nats-test
 ```
 
 `lake build` is enough to run the axiom gate: `Nats.lean:14` imports
-`Nats.Connection.Invariants` and `Nats.lean:20` imports `Nats.Client.Invariants`,
+`Nats.Connection.Invariants`, `Nats.lean:20` imports `Nats.Client.Invariants`
+and `Nats.lean:21` imports `Nats.Service.Invariants`,
 and the gate is an elaborator command that runs whenever a module listing its
 names is elaborated (`Nats/Connection/Invariants.lean:19-25`,
-`Nats/Client/Invariants.lean:1-18`). `NatsTest` and `nats-test` are default
+`Nats/Client/Invariants.lean:1-18`, `Nats/Service/Invariants.lean:1-15`). `NatsTest` and `nats-test` are default
 targets (`lakefile.toml:5`), so a broken check fails the build rather than
 waiting for someone to run the suite.
 

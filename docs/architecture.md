@@ -26,6 +26,7 @@ graph TD
   request["Nats.Request · settlement"] --> session
   machine --> session
   msg --> session
+  wire --> svc["Nats.Service · handler and responder session"]
   session -.-> driver["driver · phase 2b, not present"]
   driver -.-> carrier{{"Carrier · send / recv / close"}}
   carrier -.-> tcp["Std.Async.TCP · in the toolchain"]
@@ -34,8 +35,8 @@ graph TD
 ```
 
 `Nats.Wire`, `Nats.Info`, `Nats.Auth`, `Nats.Connection`, `Nats.Headers`,
-`Nats.Msg`, `Nats.Subject`, `Nats.Subscription`, `Nats.Request` and
-`Nats.Client` are pure: values in, values and effects out. Everything above
+`Nats.Msg`, `Nats.Subject`, `Nats.Subscription`, `Nats.Request`, `Nats.Client` and
+`Nats.Service` are pure: values in, values and effects out. Everything above
 `Carrier` is identical whichever transport is underneath; the driver that
 couples the pure session to a carrier is phase 2b and is not in the tree.
 
@@ -46,7 +47,7 @@ the unit that decides what a consumer pulls in.
 
 | package | contents | dependencies | why it is separate |
 | --- | --- | --- | --- |
-| `nats` | `Wire`, `Info`, `Auth` parsing, `Connection`, the pure client model — `Headers`, `Msg`, `Subject`, `Subscription`, `Request`, `Client` — and, in phase 2b, the driver and TCP carrier | none | the part every consumer wants, and it builds in a sandbox with nothing fetched |
+| `nats` | `Wire`, `Info`, `Auth` parsing, `Connection`, the pure client model — `Headers`, `Msg`, `Subject`, `Subscription`, `Request`, `Client` — the responder side, `Service`, and, in phase 2b, the driver and TCP carrier | none | the part every consumer wants, and it builds in a sandbox with nothing fetched |
 | `nats-auth` | Ed25519 signing of `INFO`'s nonce, behind `Nats.Auth.Signer` | `openssl` via a C shim | crypto is a native dependency the pure core must not carry |
 | `nats-wss` | `Carrier` over LeanHttp's WebSocket binary messages | `leanhttp`, `leanws`, libcurl | TLS and WS framing are the only new dependencies |
 
@@ -58,7 +59,9 @@ reference, not by registry name.
 
 Phase 1 filled in the `nats` row's `Wire`, `Info`, `Auth` and `Connection`.
 Phase 2a adds the pure client model: `Headers`, `Msg`, `Subject`,
-`Subscription`, `Request` and `Client`. The driver and the TCP carrier in that
+`Subscription`, `Request` and `Client`, and the responder side, `Nats.Service`,
+which is pure on the same terms — a handler whose contract is a field, and the
+session that runs it. The driver and the TCP carrier in that
 row arrive in phase 2b; the `nats-auth` implementer of the signer seam arrives
 in phase 3; the `nats-wss` package arrives in phase 4.
 
@@ -174,6 +177,79 @@ bound does, once per full episode.
 **What `deliver` means here.** A `deliver` effect is the model handing a
 message to its caller's code; it is not a statement that a broker delivered
 something. The model has no socket, so it makes no delivery guarantee.
+
+## The service side
+
+`Nats.Service` is the responder half of request/reply, and it is pure in the
+same sense as the client model: values in, values and effects out. Its handler
+and session modules import `Nats.Wire` and each other alone, so the model holds
+no connection, no client session and no transport; only its audit module imports
+anything further, and only for the gate command.
+
+**A handler is a contract plus the proof it is kept.** A `Contract` has two
+parts: `accepts`, a `Bool`-valued decision on a request payload, and `relates`, a
+proposition saying which response payloads satisfy the contract for a request
+payload. Keeping them apart is deliberate, because turning a request away and
+answering it wrongly are different failures. A `Handler` owns one exact subject
+key, its contract, the function that computes the response, and `fulfills`: for
+every payload the contract accepts, the computed response stands in the
+contract's relation to that payload. That field is why a handler cannot be built
+without its obligation, and `Handler.response_satisfies_contract` is the field
+read back for one payload. `Service.handlerFor` is exact-key lookup, and
+`handlerFor_is_keyed` says the handler returned for a key carries that key, so
+routing cannot answer a subject with a handler that names a different one. There
+is no wildcard matching and no server-side subscription: exact keys are the whole
+discovery story here.
+
+**The session holds accepted work as data.** `Session.State` is a phase, the
+request ids already accepted, and the pending entries still waiting for
+completion, together with its own invariant: pending ids are unique and every one
+of them is already a seen id. A `Pending` entry binds the request id, the reply
+subject, the payload, the handler that accepted it and the proof of that
+acceptance, so an entry cannot exist for a payload its handler would have
+refused, and a completion needs no second lookup to know what to answer or where.
+`Session.Input` is a request arriving, a completion naming one id, a drain or a
+close; an `Outcome` is the next state, an ordered `Effect` list and an optional
+refusal. An `Effect` is one publish to a stored reply subject, carrying the
+request id as local correlation metadata rather than as an extra wire field, or
+the terminal `closed`.
+
+**What the transition guarantees.** Eleven results, gated like the rest
+([proof map](../code_map/proofs.md#the-service-results)), state the responder
+side's contract and lifecycle:
+
+- accepting a request appends exactly one pending entry carrying the stored
+  handler, reply subject, payload and acceptance proof, records the id so it
+  cannot be accepted again, and emits nothing;
+- a completion publishes exactly one response, to the reply subject stored with
+  that id and computed by that id's handler from that payload, and a repeated
+  completion publishes none;
+- the response a pending entry will publish stands in that entry's own handler's
+  relation to the payload the entry stores;
+- a request that names no reply subject publishes nothing, so a responder cannot
+  invent a destination;
+- two distinct pending requests completed one after the other each publish their
+  own stored reply subject and answer; the witness completes the two in the order
+  opposite to their acceptance, so acceptance order does not decide which answer
+  is emitted;
+- a drain from `open` with work outstanding moves to `draining`, keeps the pending
+  list and emits nothing; completing the last pending request while draining
+  publishes that response and then closes; an explicit close with work
+  outstanding is refused as `outstanding` and leaves the state untouched, one
+  with nothing pending closes with exactly one `closed` effect, and a request on
+  a session that is not `open` publishes nothing and is refused as `phase`.
+
+The acceptance conditions are checked in a fixed order — `phase`, `stale`,
+`unknownSubject`, `noReply`, then `rejected` — so a request that fails several is
+refused by the first one reached. A refusal is returned in the `Outcome` beside
+an empty effect list, so an input that could not be carried out emits nothing.
+
+**Where the boundary is.** These are effects a service asks for, not a wire: no
+module here encodes a response, subscribes to a subject, sends anything or reads a
+clock, and a `complete` is an input naming a request id rather than a timer or a
+server delivery. A `publish` effect is the responder's request that one response
+be carried to a reply subject; it is not a statement that a broker delivered a
+request or accepted an answer.
 
 ## Message bytes and ownership
 
@@ -312,8 +388,12 @@ open-phase dequeue with its accounting, inertness and FIFO composition
 (C68–C72). The ownership results state the byte boundary of that hand-over: a
 completed `MSG`/`HMSG` owns its frame, and its field and header ranges are views
 of that frame; the connection delivery, the subscription queue and a request
-settlement retain that same message. None of them says anything about a server: a
-`deliver` effect is the model's hand-over to the caller.
+settlement retain that same message. The responder side is proved to the same
+standard: eleven audited results fix the handler's contract, the session's
+acceptance, exactly-once completion, the responder-side contract, no reply,
+interleaving, and the drain, close and non-open lifecycle. None of them says
+anything about a server: a `deliver` effect is the model's hand-over to the
+caller.
 
 ### 2b. Plain TCP, unauthenticated
 
@@ -379,7 +459,14 @@ promise something no server agreed to.
   and splitter. The bundles in `Nats/Client/Invariants/` establish the client model's
   gated results — headers and payload limit, subjects, queues, requests, the session and
   dequeue (C38–C45, C47–C49, C51–C66, C68–C72): they quantify over this model's
-  messages, queues, request instances and session states. The message-ownership
+  messages, queues, request instances and session states. The service results in
+  `Nats/Service/Handler.lean` and `Nats/Service/Session.lean` add the responder
+  side's contract and lifecycle: an accepted request is one pending entry carrying
+  its handler and acceptance proof, its completion emits exactly one stored answer
+  to its own reply subject and a repeat emits none, a reply-less request emits
+  nothing, distinct requests keep their own replies across completion order, and
+  the drain, close and non-open cases hold over this session's states and effects.
+  The message-ownership
   results in `Nats/Connection/Invariants/` and `Nats/Client/Invariants/` add the byte
   boundary of the hand-over: the frame copy, the field and header ranges, and their
   preservation through delivery, the subscription queue and request settlement. None
@@ -403,6 +490,10 @@ promise something no server agreed to.
 | the pure client model | commands, scripted server bytes, literal deadlines and effects, no socket and no broker |
 | core over TCP | a real `nats-server` started by the scenario, plaintext |
 | `wss` | a `nats-server` with a `websocket` listener in the sandbox; Cloudflare only as a manual staging check |
+
+The service side has no check group of its own: its concrete evidence is the
+witness beside each of its eleven theorems, and its theorems are audited by the
+default build.
 
 ## Open decisions
 

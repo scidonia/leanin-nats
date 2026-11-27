@@ -5,7 +5,8 @@ A NATS client written in Lean 4.
 ## Status
 
 The client protocol and the client model above it are implemented as pure data,
-and checked against byte strings:
+and checked against byte strings; the service side at the end of this list is pure
+data too, and its evidence is its audited theorems and their witnesses:
 
 - `Nats.Wire` encodes the commands a client sends and decodes the frames a
   server sends, incrementally. The receive path grows one buffer and scans it
@@ -56,6 +57,24 @@ and checked against byte strings:
   copies no message field.
 - `Nats.Client` is the model's public entry point, with `Nats.Event` as the
   event type the session reports.
+- `Nats.Service` is the responder side. Apart from its gate module, it depends on
+  `Nats.Wire` alone. A subject key routes to a `Handler` that carries the contract
+  its answers uphold: `accepts` says which request payloads it takes at all,
+  `relates` says which responses satisfy it for a given payload, and `fulfills`
+  carries the proof that every accepted payload's computed response stands in that
+  relation, so no handler can be built without that obligation.
+- `Nats.Service.Session` runs a handler behind the service's exact-key routing as
+  a responder session. Accepting a request stores one pending entry binding its
+  id, reply subject, payload, handler and the handler's acceptance proof; a
+  completion emits exactly one response to that entry's own reply subject,
+  carrying that handler's answer to that payload, and a repeated completion emits
+  nothing. A request with no reply subject is refused rather than answered
+  somewhere else, and two distinct requests completed one after the other keep
+  their own reply subjects and answers. The lifecycle is a fence: a drain stops
+  acceptance while the outstanding requests complete, the completion of the last
+  one publishes its response and then closes, a close with work outstanding is
+  refused as `outstanding`, and a request on a session that is not `open` is
+  refused as `phase`.
 
 **There is no transport yet.** Nothing in this repository opens a socket, so
 there is no client that reaches a server, no reconnection, no async or `IO`
@@ -63,13 +82,18 @@ driver, no TLS, no WebSocket transport and no JetStream. `Nats.Client.Session`'s
 `connect` takes an `INFO` the caller has already read, and its `feed` applies
 bytes the caller hands it; neither reads from a socket. A `deliver` effect is a
 message the model has accepted and left for the caller, not a broker-delivery
-guarantee. See [Roadmap](#roadmap).
+guarantee. A `publish` effect from `Nats.Service.Session` is the same kind of
+value: the responder asking for one response to be carried to a reply subject, not
+a send it performs. See [Roadmap](#roadmap).
 
-The axiom gate audits 100 theorem names — eight of them the message-ownership
-results of the receive and hand-over path — and `nats-test` runs 223 checks. The
+The axiom gate audits 111 theorem names — eleven of them the service model's
+contract and lifecycle results, eight the message-ownership results of the
+receive and hand-over path — and `nats-test` runs 223 checks. The
 gate runs during the default `Nats` build and the test executable is a default
 target, so a broken proof or check fails the build rather than waiting to be run
-by hand.
+by hand. Those 223 checks cover the protocol, the machine and the client model;
+the service side adds none, and its concrete evidence is the witness beside each
+of its audited theorems.
 
 ## Building and testing
 
@@ -103,6 +127,7 @@ someone to run the suite by hand.
 | `Nats/Subscription.lean` | `Options`, the three queue policies, and a subscription's bounded queue and counters |
 | `Nats/Request.lean` | `RequestError` and the `RequestResult` outcome of a request |
 | `Nats/Client.lean`, `Nats/Client/` | the pure client session: inbound limit, queues, request tracker, session, and `Nats.Event` |
+| `Nats/Service/` | the responder side: the handler and the contract it upholds, the responder session with its state invariants and total transition, and the service gate blocks |
 | `NatsTest/` | the checks and their harness; `NatsTest/Main.lean` is the executable's entry point |
 | `code_map/` | the module, proof and boundary maps for the code in the tree |
 | `docs/architecture.md` | the layering: pure protocol core, protocol machine, pure client model, one package per dependency boundary |
@@ -190,6 +215,32 @@ The format is the one documented at
   a live settlement sends that `UNSUB`, and a fatal close suppresses it because
   there is no live connection. Closing settles every pending instance with the
   close's cause; status 503 settles its own instance as `noResponders`.
+- **A handler carries its obligation as a field.** `Handler.fulfills` states that
+  every payload its contract accepts has a response the contract's relation
+  admits, so `response_satisfies_contract` is that field read back for one payload
+  rather than a fact about a function someone might forget to prove. `accepts`
+  decides in `Bool` and `relates` is a `Prop` on purpose: refusing a request and
+  answering it wrongly are different failures, and the relation names the second
+  without folding it into the first.
+- **A pending request holds the inputs of its own answer.** A completion does not
+  look the answer up: the pending entry stores the handler, the payload that
+  handler accepted, the reply subject and the acceptance proof, so the emitted
+  response is that handler's answer to that payload, addressed to that request's
+  inbox. Pending ids are unique and already among the seen ids by the state's own
+  invariant, so a completion removes exactly the selected entry and a repeat
+  publishes nothing — the entry is gone, so the second completion finds no pending
+  id and is refused as `stale`, or as `phase` once the session has closed. The
+  request id in the effect is local correlation metadata, not an extra wire field.
+- **The responder's lifecycle is a fence, and a refusal is not an effect.** A drain
+  stops acceptance and lets the outstanding requests finish; the completion of the
+  last one publishes its response before the terminal close; a close with work
+  outstanding is refused with the typed `outstanding` refusal instead of
+  discarding or answering it, and one with nothing pending closes cleanly. A
+  request on a session that is not `open` is refused as `phase`, the acceptance
+  conditions are checked in a fixed order — `phase`, `stale`, `unknownSubject`,
+  `noReply`, `rejected` — so a request that fails several is refused by the first
+  one reached, and every refusal comes back in `Outcome` beside an empty effect
+  list.
 - **A dequeue is a caller input, not a read loop.** While the session is open,
   `dequeue sid` emits the queue head and lets one blocked message enter the
   freed slot; a draining or closed session, an unknown or closed subscription
@@ -251,8 +302,12 @@ the later ones build on the earlier ones.
    It closes with every model transition and rejection exercised by scripted
    bytes, no check opening a socket, and the model's gated invariants proved and
    audit-clean; C37, C46 and C67 are the pure boundary, the one-head `dropOldest`
-   condition and the public name surface rather than theorems. The
-   message-ownership results connect the view decoder to the model's hand-over:
+   condition and the public name surface rather than theorems. The responder side,
+   `Nats.Service`, is pure in the same way and proved to the same standard: its
+   eleven audited results fix the handler's contract and the responder session's
+   acceptance, completion, interleaving and lifecycle, and it too adds no
+   transport. The message-ownership results connect the view decoder to the
+   model's hand-over:
    a completed message owns its frame, and its field and header ranges are views
    of that frame; the connection delivery, the subscription queue and a
    request settlement retain that same message. What it does not establish is a
