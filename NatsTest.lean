@@ -12,3 +12,4 @@ import NatsTest.Wire
 import NatsTest.Auth
 import NatsTest.Connection
 import NatsTest.Client
+import NatsTest.JwtHandshake

@@ -27,18 +27,19 @@ graph TD
   machine --> session
   msg --> session
   wire --> svc["Nats.Service · handler and responder session"]
-  session -.-> driver["driver · phase 2b, not present"]
+  session -.-> driver["driver · phase 2b, in transport-tcp"]
   driver -.-> carrier{{"Carrier · send / recv / close"}}
   carrier -.-> tcp["Std.Async.TCP · in the toolchain"]
   carrier -.-> wss["LeanHttp · WS binary messages over libcurl/TLS"]
-  signer["nats-auth · Ed25519 signer"] -.-> auth
+  signer["nats-auth-nkey · Ed25519 signer"] -.-> auth
 ```
 
 `Nats.Wire`, `Nats.Info`, `Nats.Auth`, `Nats.Connection`, `Nats.Headers`,
 `Nats.Msg`, `Nats.Subject`, `Nats.Subscription`, `Nats.Request`, `Nats.Client` and
 `Nats.Service` are pure: values in, values and effects out. Everything above
-`Carrier` is identical whichever transport is underneath; the driver that
-couples the pure session to a carrier is phase 2b and is not in the tree.
+`Carrier` is identical whichever transport is underneath; the driver and plain
+TCP carrier are in `packages/transport-tcp` (phase 2b). TLS and WebSocket
+carriers remain outside the tree.
 
 ## Packages
 
@@ -47,8 +48,10 @@ the unit that decides what a consumer pulls in.
 
 | package | contents | dependencies | why it is separate |
 | --- | --- | --- | --- |
-| `nats` | `Wire`, `Info`, `Auth` parsing, `Connection`, the pure client model — `Headers`, `Msg`, `Subject`, `Subscription`, `Request`, `Client` — the responder side, `Service`, and, in phase 2b, the driver and TCP carrier | none | the part every consumer wants, and it builds in a sandbox with nothing fetched |
-| `nats-auth` | Ed25519 signing of `INFO`'s nonce, behind `Nats.Auth.Signer` | `openssl` via a C shim | crypto is a native dependency the pure core must not carry |
+| `nats` | `Wire`, `Info`, `Auth` parsing and encoding, `Connection`, the pure client model — `Headers`, `Msg`, `Subject`, `Subscription`, `Request`, `Client` — the responder side and `Service` | none | the part every consumer wants, and it builds in a sandbox with nothing fetched |
+| `nats-auth` | token and user/password credentials; no crypto | the core | these styles need no cryptography, so they stay independent of the crypto package |
+| `nats-auth-nkey` | seed-only NKey, seeded `.creds` JWT and bearer JWT; Ed25519 via OpenSSL | the core, OpenSSL | crypto is a native dependency the pure core must not carry |
+| `transport-tcp` | the TCP carrier and the client loop | the core, Lean's `Std.Async` | the runtime and socket choice is a dependency the pure core must not carry |
 | `nats-wss` | `Carrier` over LeanHttp's WebSocket binary messages | `leanhttp`, `leanws`, libcurl | TLS and WS framing are the only new dependencies |
 
 Each package is a sibling directory with its own `lakefile`, `lake-manifest.json` and
@@ -61,9 +64,10 @@ Phase 1 filled in the `nats` row's `Wire`, `Info`, `Auth` and `Connection`.
 Phase 2a adds the pure client model: `Headers`, `Msg`, `Subject`,
 `Subscription`, `Request` and `Client`, and the responder side, `Nats.Service`,
 which is pure on the same terms — a handler whose contract is a field, and the
-session that runs it. The driver and the TCP carrier in that
-row arrive in phase 2b; the `nats-auth` implementer of the signer seam arrives
-in phase 3; the `nats-wss` package arrives in phase 4.
+session that runs it. `transport-tcp` supplies the driver and TCP carrier in
+phase 2b. `nats-auth` supplies token and user/password; `nats-auth-nkey`
+implements the signer seam and the NKey, seeded-JWT and bearer-JWT credentials
+in phase 3. `nats-wss` arrives in phase 4.
 
 ## The invariant
 
@@ -395,32 +399,52 @@ interleaving, and the drain, close and non-open lifecycle. None of them says
 anything about a server: a `deliver` effect is the model's hand-over to the
 caller.
 
-### 2b. Plain TCP, unauthenticated
+### 2b. Plain TCP driver and carrier
 
-The driver that runs the session over a carrier, the TCP carrier over
-`Std.Async.TCP`, and the `IO`/async loop — reconnect and subscription replay
-included, because replay is a machine state: building it while the machine is
-new is cheaper than retrofitting it, and it is testable by killing the broker.
-Its `CONNECT` carries no credential fields at all. `no_responders` is added
-here, with the transport that gives it a meaning.
+`packages/transport-tcp` supplies the driver that runs the session over a
+carrier, the TCP carrier over `Std.Async.TCP`, and the `IO`/async loop. The
+transport `Config` carries an optional credential and signer, so an
+unauthenticated `CONNECT` is one configuration rather than the only one.
+`no_responders` is not advertised in `CONNECT`: the core leaves it out on
+purpose, and the model reads a status 503 from the response header block instead.
 
-**Closed when** scenarios against a real `nats-server` show delivery, single delivery per
-queue group, request/reply, flush ordering, a loud failure on a protocol error, and a
-reconnect that replays a subscription and resumes delivery. Those scenarios are
-observations of that server: they show what this client did against it, and they are not a
-proof of a delivery guarantee.
+**Open.** To close this phase, scenarios must show delivery, single delivery per
+queue group, request/reply, flush ordering, and a loud failure on a protocol
+error, plus a reconnect that replays a subscription and resumes delivery; those
+are observations a future scenario must make against a real `nats-server`, not a
+proof of a delivery guarantee. The current auth live observations — the NKey,
+seeded-JWT and bearer flows plus the carried token/user-password flows — do
+observe their own SUB/PUB flush acknowledgements and their fatal `Authorization
+Violation` refusals, but they do not cover the broader phase-2b closure scenarios:
+queue-group delivery, request/reply, reconnect/replay, or a generic
+protocol-error path. Reconnect and subscription replay remain outstanding: the
+machine retains the subscription table and outbound policy for them, but no such
+transition or publish buffering across a drop exists. Phase 2b stays open until
+those observations and that transition exist.
 
 ### 3. Authentication
 
-Authentication happening, rather than its inputs being read: the signer seam implemented
-with Ed25519 over `INFO`'s nonce through OpenSSL, and then each server mode — token,
-user/password, NKey and JWT/creds — exercised end to end against a `nats-server` configured
-for it. Reading the credentials and binding their `CONNECT` fields is already done, in
-phase 1.
+Authentication happening: `NatsAuthNKey.signer` implements the core's signer seam with
+Ed25519 over `INFO`'s nonce through OpenSSL. `packages/auth` supplies token and
+user/password; `packages/auth-nkey` supplies seed-only NKey, seeded `.creds` JWT and
+bearer JWT credentials. Each is the core's `Nats.Connection.Credential`, and `CONNECT`
+carries exactly `nkey`+`sig`, `jwt`+`sig` with no `nkey`, or `jwt` alone. Reading the
+credentials and binding their `CONNECT` fields was phase 1.
 
-**Closed when** each mode has a positive scenario and a negative one (`Authorization
-Violation` surfaced loudly, not retried), against a `nats-server` configured for that mode,
-with JWT fixtures generated once and checked in.
+**Closed** by the client routes' scenarios — the three fake-peer scenarios in
+`examples/auth-nkey` (3/3) and the core and package checks — and six live observations
+against local `nats-server v2.15.3` brokers, with credentials generated per run by
+`natscli 0.5.1` `nats auth` in an isolated temporary store: NKey positive and wrong-seed
+negative; seeded JWT positive and different-seed negative; bearer JWT positive with the
+signer never called, and invalid-issuer-signature negative. Each negative ends with the
+broker's fatal `Authorization Violation` and no delivery. These are observations of that
+server version and those configurations — not a general server-acceptance guarantee and
+not a contract about server acceptance. No live-broker or generated private credential
+fixture is checked in; the literal JWT test values (`NatsTest/Auth.lean:481-503`) and the
+witness seed (`:176-180`) are public deterministic test values, as are the RFC 8032 seed,
+public-key and signature vectors (`packages/auth-nkey/NatsAuthNKeyTest/Signer.lean:19-45`).
+The run's trap removes the generated operator, account, system-account, user, creds and
+configs.
 
 TLS client certificates are authentication but need a TLS transport, so they land in
 phase 4.
@@ -500,4 +524,8 @@ default build.
 - Which HTTP client the service side uses (LeanHttp, leancurl, or the `curl` subprocess).
 - What a service does when its connection drops: exit for a supervisor to restart, or stay
   up and resume.
-- Where auth material comes from: a creds file path, an inline seed, or both.
+
+Auth material is not an open decision: `packages/auth-nkey` supplies `creds` (the file's
+text), `nkeyFromSeed` (the canonical seed text) and `bearerJwt` (the token). Reading a
+path or a seed file is the caller's, and the transport `Config` carries the resulting
+`Credential` and `Signer`.

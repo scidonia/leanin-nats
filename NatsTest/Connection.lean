@@ -117,8 +117,8 @@ def smallInfo : String := "{\"proto\":1,\"max_payload\":4}"
 def authInfo : String :=
   "{\"auth_required\":true,\"nonce\":\"nonce1\",\"proto\":1,\"max_payload\":100}"
 
-/-- A JWT whose payload names `UABC`, and whose header names a different subject,
-so a client that read the wrong segment would put `UDECOY` in `CONNECT`. -/
+/-- A JWT whose payload names `UABC`.  The CONNECT binding sends it as text and
+does not parse it, so the payload is illustrative only. -/
 def jwtFixture : String :=
   "eyJhbGciOiJlZDI1NTE5IiwidHlwIjoiSldUIn0.eyJzdWIiOiJVQUJDIn0.AAAA"
 
@@ -247,15 +247,38 @@ def connectEscapesQuotesAndBackslashesInAuthValues : IO Result :=
       s!"effects {repr outcome.effects}, phase {phaseName outcome.state.phase}"
 
 def connectSignsTheNonceTheGreetingCarries : IO Result :=
-  let name := "CONNECT names the JWT's own subject and the signature over the greeting's nonce"
+  let name := "CONNECT sends the JWT and the signature over the greeting's nonce, with no nkey"
   match runHandshake authInfo (some (.jwt jwtFixture (some seedFixture))) signer with
   | .error message => check name false s!"expected a handshake, got error: {message}"
   | .ok outcome =>
     check name
       (outcome.effects ==
         [.send (connectCommand
-          s!",\"echo\":false,\"jwt\":\"{jwtFixture}\",\"nkey\":\"UABC\",\"sig\":\"sig:nonce1\"")])
+          s!",\"echo\":false,\"jwt\":\"{jwtFixture}\",\"sig\":\"sig:nonce1\"")])
       s!"effects {repr outcome.effects}"
+
+def connectSendsOnlyTheJwtForABearerCredential : IO Result :=
+  let name := "CONNECT sends only the JWT for a credential with no seed, calling no signer"
+  match runHandshake authInfo (some (.jwt jwtFixture none)) with
+  | .error message => check name false s!"expected a handshake, got error: {message}"
+  | .ok outcome =>
+    check name
+      (outcome.effects ==
+          [.send (connectCommand s!",\"echo\":false,\"jwt\":\"{jwtFixture}\"")]
+        && outcome.state.phase == .connected)
+      s!"effects {repr outcome.effects}, phase {phaseName outcome.state.phase}"
+
+def connectSendsOnlyTheJwtWithoutANonceForABearerCredential : IO Result :=
+  let name := "CONNECT sends only the JWT for a bearer credential and needs no greeting nonce"
+  match runHandshake "{\"auth_required\":true,\"proto\":1,\"max_payload\":100}"
+      (some (.jwt jwtFixture none)) with
+  | .error message => check name false s!"expected a handshake, got error: {message}"
+  | .ok outcome =>
+    check name
+      (outcome.effects ==
+          [.send (connectCommand s!",\"echo\":false,\"jwt\":\"{jwtFixture}\"")]
+        && outcome.state.phase == .connected)
+      s!"effects {repr outcome.effects}, phase {phaseName outcome.state.phase}"
 
 def aGreetingThatRequiresTlsIsRefusedWithItsCause : IO Result :=
   let name := "a greeting that requires TLS ends the connection instead of a plaintext CONNECT"
@@ -960,6 +983,8 @@ def run : IO (List Result) :=
   , connectCarriesTheCredentialsAuthFields
   , connectEscapesQuotesAndBackslashesInAuthValues
   , connectSignsTheNonceTheGreetingCarries
+  , connectSendsOnlyTheJwtForABearerCredential
+  , connectSendsOnlyTheJwtWithoutANonceForABearerCredential
   , aGreetingThatRequiresTlsIsRefusedWithItsCause
   , aGreetingThatRequiresAuthenticationWithoutACredentialIsRefused
   , aSignerFailureEndsTheHandshakeWithItsReason

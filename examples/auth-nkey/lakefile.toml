@@ -1,0 +1,49 @@
+name = "examples-auth-nkey"
+version = "0.1.0"
+license = "Apache-2.0"
+licenseFiles = ["../../LICENSE"]
+defaultTargets = ["nats-auth-nkey-transport-test"]
+
+# The check modules live in `NatsAuthNKeyTest/`, and the package's source
+# root is that directory: the modules are `FakeBroker`, `Transport`, `Live`,
+# `AuthFlowContract` and their entry points.  They deliberately do not use a
+# `NatsAuthNKeyTest.` module prefix, which the auth-nkey package's own test
+# library owns.
+srcDir = "NatsAuthNKeyTest"
+
+# The example uses the packages from outside: the auth-nkey package for the
+# credentials and signer, and the TCP transport for the actual client start.
+# It depends on no broker; its peer is a literal local socket in FakeBroker.
+[[require]]
+name = "nats"
+path = "../.."
+
+[[require]]
+name = "nats-auth-nkey"
+path = "../../packages/auth-nkey"
+
+[[require]]
+name = "transport-tcp"
+path = "../../packages/transport-tcp"
+
+[[lean_lib]]
+name = "FakeBroker"
+
+[[lean_lib]]
+name = "Transport"
+
+[[lean_lib]]
+name = "Live"
+
+[[lean_lib]]
+name = "AuthFlowContract"
+
+[[lean_exe]]
+name = "nats-auth-nkey-transport-test"
+root = "Main"
+
+# The authentication-flow scenarios: the three credentials at the transport's
+# public start boundary, each against its own local peer.
+[[lean_exe]]
+name = "nats-auth-nkey-flow-contract"
+root = "AuthFlowContractMain"

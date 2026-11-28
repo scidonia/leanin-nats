@@ -143,9 +143,12 @@ inductive Effect where
 
 /-- The credential a caller supplies, before it becomes `CONNECT`'s auth fields.
 
-The four kinds are the protocol's four ways to authenticate a client.  Each
-carries exactly the inputs `Nats.Auth` needs to bind its fields, so the machine
-holds a credential as data across a reconnect instead of re-reading a file. -/
+Four constructors cover five authentication styles: a token, a user and
+password, an NKey, and a JWT in either its seeded form, which signs the
+greeting's nonce, or its bearer form, which carries no seed and needs no nonce.
+Each carries exactly the inputs `Nats.Auth` needs to bind its fields, so the
+machine holds a credential as data across a reconnect instead of re-reading a
+file. -/
 inductive Credential where
   /-- A bare token. -/
   | token (token : String)
@@ -153,7 +156,10 @@ inductive Credential where
   | userPassword (user : String) (password : Option String)
   /-- A public NKey and the seed that signs the greeting's nonce. -/
   | nkey (publicKey : String) (seed : Auth.Seed)
-  /-- A JWT, its user seed, and the subject the JWT itself names. -/
+  /-- A JWT credential: the client sends `jwt` and, when `seed` is present,
+  `sig`, the signer's signature over the greeting's nonce.  The server verifies
+  the JWT against the `sub` it names, and no `nkey` field is sent.  With no
+  seed it is a bearer JWT: no signature is sent and no nonce is needed. -/
   | jwt (jwt : String) (seed : Option Auth.Seed)
   deriving Repr, BEq, Inhabited
 
@@ -244,9 +250,10 @@ def connectOptions (policy : OutboundPolicy) (fields : Auth.AuthFields) : String
 /-- The auth fields a credential binds, given the nonce the greeting carried and
 the signer that answers it.
 
-Each kind delegates to `Nats.Auth`, so a credential that is missing a piece
-(a password, a seed, a signable nonce) is refused there rather than sent as an
-empty field. -/
+Each kind delegates to `Nats.Auth`, so a credential that is missing a piece it
+needs — a password, or a signable nonce for an NKey or a seeded JWT — is
+refused there rather than sent as an empty field.  A bearer JWT needs neither a
+seed nor a nonce. -/
 def Credential.fields (credential : Credential) (nonce : Option String)
     (sign : Auth.Signer) : Except String Auth.AuthFields :=
   match credential with
@@ -259,9 +266,10 @@ def Credential.fields (credential : Credential) (nonce : Option String)
 
 /-- The signer a machine starts with when a caller supplies none.
 
-A connection with no credential never signs, and one that has a credential but
-no signer refuses to handshake rather than send an unsigned credential: an
-empty signature is indistinguishable from a missing one at the server.
+A connection with no credential never signs, a bearer JWT needs no signature,
+and one that has a credential that must sign but no signer refuses to handshake
+rather than send an unsigned credential: an empty signature is
+indistinguishable from a missing one at the server.
 -/
 def noSigner : Auth.Signer := fun _ _ => .error "the connection has no signer"
 

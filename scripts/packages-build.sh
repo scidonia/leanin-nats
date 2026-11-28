@@ -14,7 +14,9 @@ lake build
 
 shopt -s nullglob
 for dir in packages/*/ examples/*/; do
-  [ -f "$dir/lakefile.toml" ] || continue
+  # A package may use the TOML configuration or the Lean DSL; the auth-nkey
+  # package needs the DSL to register its C target.
+  { [ -f "$dir/lakefile.toml" ] || [ -f "$dir/lakefile.lean" ]; } || continue
   echo "== building $dir"
   (cd "$dir" && lake build)
 done

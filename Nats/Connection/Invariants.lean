@@ -140,7 +140,8 @@ elab "#assert_core_axioms " ids:ident* : command => do
 /-! ## Replacement results (C26–C30) -/
 
 #assert_core_axioms
-  Nats.Auth.jwtAuth_success_binds_payload_subject
+  Nats.Auth.jwtAuth_seeded_success_fields
+  Nats.Auth.jwtAuth_bearer_success_fields
   Nats.Auth.decodeSeed_bad_crc_names_checksum
   Machine.recoverable_err_step_reports_exact_text
   Machine.msg_step_delivery_names_frame_sid

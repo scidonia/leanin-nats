@@ -32,6 +32,10 @@
           # start a server and publish to it without reaching outside the shell.
           nats-server
           natscli
+          # The auth-nkey package's Ed25519 bridge compiles and links against
+          # OpenSSL; its C target and `-lcrypto` link need the library and
+          # headers in the shell.
+          openssl
           git
           coreutils
           gnugrep
@@ -49,6 +53,7 @@
             nativeBuildInputs = with pkgs; [
               leanPackages.lean4
               llvmPackages.clang
+              openssl
               git
               coreutils
               # The package checks drive a real broker; the test executable is

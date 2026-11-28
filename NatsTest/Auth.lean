@@ -171,6 +171,41 @@ def signEmpty : Nats.Auth.Signer := fun _ _ => .ok ""
 def fixtureSignature (message : String) : String :=
   Nats.Wire.hexOf (bytes seedText) ++ "-" ++ message
 
+/-- The 32-byte user seed the kernel witnesses use: bytes 0 to 31 with the user
+type, so the seed length the theorems state is visible in the fixture. -/
+def witnessSeed : Nats.Auth.Seed :=
+  { seedType := Nats.Auth.userSeedType
+    seed := ByteArray.mk
+      #[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] }
+
+/-- The deterministic signer the kernel witnesses use: it reports `sig:` and
+the nonce it was handed, so its exact result is known without cryptography. -/
+def witnessSigner : Nats.Auth.Signer := fun _ nonce => .ok ("sig:" ++ nonce)
+
+/-! ## Public NKey encoding vectors -/
+
+/-- RFC 8032 test 1's Ed25519 public key, the raw 32 bytes the core encoder
+takes as input. -/
+def rfcPublicKey : Bytes :=
+  ByteArray.mk
+    #[0xD7, 0x5A, 0x98, 0x01, 0x82, 0xB1, 0x0A, 0xB7, 0xD5, 0x4B, 0xFE, 0xD3,
+      0xC9, 0x64, 0x07, 0x3A, 0x0E, 0xE1, 0x72, 0xF3, 0xDA, 0xA6, 0x23, 0x25,
+      0xAF, 0x02, 0x1A, 0x68, 0xF7, 0x07, 0x51, 0x1A]
+
+/-- `rfcPublicKey` as a user public NKey, computed by an independent base32 and
+CRC16/XMODEM implementation. -/
+def rfcPublicNKey : String :=
+  "UDLVVGABQKYQVN6VJP7NHSLEA45A5YLS6PNKMIZFV4BBU2HXA5IRUVAL"
+
+/-- The bytes 0 to 31, a second byte-level vector for the encoder. -/
+def sequenceBytes : Bytes :=
+  ByteArray.mk ((Array.range 32).map (fun n => UInt8.ofNat n))
+
+/-- `sequenceBytes` as a user public NKey, computed independently. -/
+def sequenceNKey : String :=
+  "UAAACAQDAQCQMBYIBEFAWDANBYHRAEISCMKBKFQXDAMRUGY4DUPB63NN"
+
 /-! ## Tools -/
 
 /-- A credentials file around two blocks, with the commentary `nsc` writes
@@ -351,6 +386,29 @@ def badSeedInCredsIsRefused : IO Result :=
   expectError "a credentials file whose seed fails its checksum is refused"
     (credsText jwt seedBadChecksum)
 
+/-! ## Encoding a user public NKey -/
+
+def publicNKeyEncodingMatchesVectors : IO Result :=
+  match Nats.Auth.encodeUserPublicNKey rfcPublicKey,
+      Nats.Auth.encodeUserPublicNKey sequenceBytes with
+  | .ok encoded, .ok sequential =>
+    check "the core encoder's NKey text matches the independent base32/CRC16 vectors"
+      (encoded == rfcPublicNKey && sequential == sequenceNKey)
+      s!"got {repr encoded} and {repr sequential}"
+  | .error message, _ | _, .error message =>
+    check "the core encoder's NKey text matches the independent base32/CRC16 vectors"
+      false message
+
+def publicNKeyEncodingRefusesWrongSize : IO Result :=
+  match Nats.Auth.encodeUserPublicNKey (ByteArray.mk (Array.mk (List.replicate 31 0))) with
+  | .error message =>
+    check "the core encoder refuses a public key that is not 32 bytes"
+      ((message.splitOn "expected 32").length > 1)
+      s!"the refusal does not name the expected size: {message}"
+  | .ok key =>
+    check "the core encoder refuses a public key that is not 32 bytes" false
+      s!"expected an error, got {repr key}"
+
 /-! ## The JWT -/
 
 def readsPayloadSubject : IO Result :=
@@ -409,6 +467,60 @@ def refusesEmptySubject : IO Result :=
 def badJwtInCredsIsRefused : IO Result :=
   expectError "a credentials file whose JWT has no subject is refused"
     (credsText jwtNoSub goodSeed)
+
+/-! ## Kernel witnesses for the JWT field theorems
+
+Each theorem's hypothesis is satisfiable at concrete values, and the conclusion
+is the field list the credential actually sends.  The signer is deterministic
+and the nonce and JWT are literals, so the witnesses are kernel-checked rather
+than run. -/
+
+/-- A concrete witness for the seeded theorem: a nonempty JWT, the 32-byte
+`witnessSeed`, the nonempty nonce `nonce` and the deterministic
+`witnessSigner` yield exactly the JWT and the signer's answer. -/
+example :
+    Nats.Auth.jwtAuth "jwt-witness" (some witnessSeed) (some "nonce-witness") witnessSigner
+      = .ok [("jwt", "jwt-witness"), ("sig", "sig:nonce-witness")] := rfl
+
+/-- The seeded theorem applied to that witness: the hypothesis is satisfied,
+so a nonempty signature exists and the fields are exactly `jwt` and `sig`. -/
+example :
+    ∃ signature,
+      signature ≠ "" ∧
+      "jwt-witness" ≠ "" ∧
+      "nonce-witness" ≠ "" ∧
+      witnessSigner witnessSeed "nonce-witness" = .ok signature ∧
+      [("jwt", "jwt-witness"), ("sig", "sig:nonce-witness")] =
+        [("jwt", "jwt-witness"), ("sig", signature)] :=
+  Nats.Auth.jwtAuth_seeded_success_fields
+    (nonce := "nonce-witness") (sign := witnessSigner)
+    (fields := [("jwt", "jwt-witness"), ("sig", "sig:nonce-witness")]) rfl
+
+/-- A concrete witness for the bearer theorem: an absent nonce and a signer
+that refuses every request still yield exactly the nonempty JWT. -/
+example :
+    Nats.Auth.jwtAuth "bearer-witness" none none signFails
+      = .ok [("jwt", "bearer-witness")] := rfl
+
+/-- The bearer theorem applied to that witness: the nonempty JWT is the only
+field, whatever the nonce and signer. -/
+example :
+    "bearer-witness" ≠ "" ∧
+    [("jwt", "bearer-witness")] = [("jwt", "bearer-witness")] :=
+  Nats.Auth.jwtAuth_bearer_success_fields
+    (nonce := none) (sign := signFails)
+    (fields := [("jwt", "bearer-witness")]) rfl
+
+/-- The seeded hypothesis is not automatic: without a nonce the same credential
+is refused instead of producing fields. -/
+example :
+    ∃ message, Nats.Auth.jwtAuth "jwt-witness" (some witnessSeed) none witnessSigner
+      = .error message := ⟨_, rfl⟩
+
+/-- The bearer hypothesis is not automatic: an empty JWT is refused instead of
+producing fields. -/
+example :
+    ∃ message, Nats.Auth.jwtAuth "" none none signFails = .error message := ⟨_, rfl⟩
 
 /-! ## The file's shape -/
 
@@ -482,18 +594,18 @@ def nkeyFields : IO Result :=
     (fun seed => Nats.Auth.nkeyAuth nkeyPublic seed (some nonce) signWithFixtureSeed)
 
 def jwtFields : IO Result :=
-  let name := "JWT authentication binds jwt, its payload's sub as nkey, and sig over the nonce"
+  let name := "JWT authentication binds jwt and sig over the nonce, with no nkey field"
   match Nats.Auth.parseCreds (credsText jwt goodSeed) with
   | .error message => check name false s!"the credentials fixture does not parse: {message}"
   | .ok creds =>
     expectFields name
-      [("jwt", creds.jwt), ("nkey", subject), ("sig", fixtureSignature nonce)]
+      [("jwt", creds.jwt), ("sig", fixtureSignature nonce)]
       (Nats.Auth.jwtAuth creds.jwt (some creds.seed) (some nonce) signWithFixtureSeed)
 
-def jwtFieldsUsePayloadSubject : IO Result :=
+def jwtFieldsSendTheTokenItself : IO Result :=
   expectSeedFields
-    "JWT authentication's nkey is the payload's sub, not a sub in its header"
-    [("jwt", jwtHeaderDecoy), ("nkey", subject), ("sig", fixtureSignature nonce)]
+    "JWT authentication sends the JWT it was given, not a subject read from its header"
+    [("jwt", jwtHeaderDecoy), ("sig", fixtureSignature nonce)]
     (fun seed => Nats.Auth.jwtAuth jwtHeaderDecoy (some seed) (some nonce) signWithFixtureSeed)
 
 def tokenEmptyIsRefused : IO Result :=
@@ -540,19 +652,32 @@ def nkeyEmptySignatureIsRefused : IO Result :=
     "empty signature"
     (fun seed => Nats.Auth.nkeyAuth nkeyPublic seed (some nonce) signEmpty)
 
-def jwtMissingSeedIsRefused : IO Result :=
-  expectAuthError "JWT authentication refuses a credential with no seed"
-    "no user seed"
-    (Nats.Auth.jwtAuth jwt none (some nonce) signWithFixtureSeed)
+def bearerJwtFields : IO Result :=
+  expectFields
+    "JWT authentication without a seed sends only the JWT, needing no nonce or signer"
+    [("jwt", jwt)]
+    (Nats.Auth.jwtAuth jwt none none signFails)
+
+def bearerJwtIgnoresNonceAndSigner : IO Result :=
+  expectFields
+    "JWT authentication without a seed ignores the nonce and a signer that would fail"
+    [("jwt", jwt)]
+    (Nats.Auth.jwtAuth jwt none (some nonce) signFails)
 
 def jwtEmptyIsRefused : IO Result :=
   expectSeedAuthError "JWT authentication refuses an empty JWT"
     "no JWT was supplied"
     (fun seed => Nats.Auth.jwtAuth "" (some seed) (some nonce) signWithFixtureSeed)
 
-def jwtMissingSubjectIsRefused : IO Result :=
-  expectSeedAuthError "JWT authentication refuses a JWT with no subject"
-    "no sub claim"
+def bearerJwtEmptyIsRefused : IO Result :=
+  expectAuthError "JWT authentication refuses an empty JWT with no seed either"
+    "no JWT was supplied"
+    (Nats.Auth.jwtAuth "" none none signFails)
+
+def jwtWithoutSubjectPassesThrough : IO Result :=
+  expectSeedFields
+    "JWT authentication passes a nonempty JWT through for the server to verify"
+    [("jwt", jwtNoSub), ("sig", fixtureSignature nonce)]
     (fun seed => Nats.Auth.jwtAuth jwtNoSub (some seed) (some nonce) signWithFixtureSeed)
 
 def jwtNonceMissingIsRefused : IO Result :=
@@ -580,6 +705,8 @@ def run : IO (List Result) :=
   , seedTextMustEndOnAByte
   , seedSpareBitsAreEnforced
   , badSeedInCredsIsRefused
+  , publicNKeyEncodingMatchesVectors
+  , publicNKeyEncodingRefusesWrongSize
   , readsPayloadSubject
   , ignoresHeaderSubject
   , ignoresNestedSubject
@@ -614,7 +741,7 @@ def run : IO (List Result) :=
   , userPasswordFields
   , nkeyFields
   , jwtFields
-  , jwtFieldsUsePayloadSubject
+  , jwtFieldsSendTheTokenItself
   , tokenEmptyIsRefused
   , userNameEmptyIsRefused
   , passwordMissingIsRefused
@@ -624,9 +751,11 @@ def run : IO (List Result) :=
   , nkeyNonceEmptyIsRefused
   , nkeySignerFailureIsReported
   , nkeyEmptySignatureIsRefused
-  , jwtMissingSeedIsRefused
+  , bearerJwtFields
+  , bearerJwtIgnoresNonceAndSigner
   , jwtEmptyIsRefused
-  , jwtMissingSubjectIsRefused
+  , bearerJwtEmptyIsRefused
+  , jwtWithoutSubjectPassesThrough
   , jwtNonceMissingIsRefused
   , jwtSignerFailureIsReported
   ].mapM id
