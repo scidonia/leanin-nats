@@ -605,14 +605,17 @@ channel; a refused request emits nothing, which is the protocol's own answer. Th
 state resets to the initial one whenever nothing is pending, so the model's
 accepted-id bookkeeping stays bounded to the pending window.
 
-**Starting and stopping.** `start` (`:205`) drops repeated exact keys
-(`uniqueSubjects`, `:189`), subscribes to each remaining subject once, flushes with a
+**Starting and stopping.** `start` (`:235`) drops repeated exact keys
+(`uniqueSubjects`, `:215`), subscribes to each remaining subject once, flushes with a
 bounded 5000 ms, and withdraws what it made if a subscription or the flush fails
-(`subscribeAll`, `:171`). It then starts one serving task per subscription and one
-that closes the fault channel once `waitClosed` reports the client's end, and returns
-a `Responder` (`:152`) carrying the client and the faults. `Responder.nextFault`
-(`:165`) reads the fault channel. There is no responder-owned close: closing the
-client is what ends serving.
+(`subscribeAll`, `:190-209`, and `start`'s flush-failure branch, `:243-247`). A failed
+withdrawal's own error is returned in place of the setup error that began the
+rollback, so an error never stands for a cleanup that did not finish
+(`withdrawAll`, `:170-188`). It then starts one serving task per subscription and
+one that closes the fault channel once `waitClosed` reports the client's end, and
+returns a `Responder` (`:152`) carrying the client and the faults.
+`Responder.nextFault` (`:165`) reads the fault channel. There is no responder-owned
+close: closing the client is what ends serving.
 
 **Left to other layers.** A transport supplies `Ops` and an error projection and
 adds no protocol. The runtime names no clock and no socket, and it asks the core's

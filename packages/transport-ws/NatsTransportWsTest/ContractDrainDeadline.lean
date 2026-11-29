@@ -6,16 +6,18 @@
   Given: the loopback peer answered the establishing flush's `PING` and is
   scripted to hold the next `PONG` without ever releasing it.
   When: the application calls `Client.drain` with a finite deadline.
-  Then: the peer reads the drain's `PING` and holds its `PONG`; the drain
-  returns `.ok ()` within the check's bounded wait, and `waitClosed` returns
-  `none`, while the peer's `PONG` count remains at the establishing flush's one
-  and the held write has not happened.
+  Then: the peer reads the drain's `PING` and holds its `PONG`; the drain is
+  still unresolved before its 400 ms deadline elapses, and returns `.ok ()` no
+  sooner than that deadline and within the check's bounded wait, and
+  `waitClosed` returns `none`, while the peer's `PONG` count remains at the
+  establishing flush's one and the held write has not happened.
 
   The establishing flush is the positive control on the peer's own `PONG`
   counter: it shows the peer answers a `PING` at all.  After the drain returns,
   the same counter is unchanged and the held write has not happened, so the
   clean end came from the deadline rather than from an acknowledgement.  The
-  wait is an upper bound, not an elapsed-time floor.
+  wait is a floor as well as an upper bound: a drain that returned before its
+  deadline would have ended on something other than the deadline.
 -/
 import NatsTransport.WS.Client
 import NatsTransportWsTest.Checks
@@ -32,6 +34,16 @@ private def checkName : String :=
 /-- The drain's own deadline: finite, and the only path to a clean end while the
 peer withholds the `PONG`. -/
 private def drainTimeoutMs : Nat := 400
+
+/-- The elapsed floor on the drain's completion.  While the peer holds the
+`PONG`, the drain's own deadline is the only path to a clean end, so the drain
+cannot return before the deadline elapses. -/
+private def drainFloorMs : Nat := drainTimeoutMs
+
+/-- When the drain is observed still unresolved: while its deadline is still
+running, and far enough before it that the observation is unambiguously inside
+the wait. -/
+private def unresolvedAtMs : Nat := drainTimeoutMs / 2
 
 /-- How long the peer's reading of the drain's `PING` is awaited. -/
 private def pingDeadlineMs : Nat := 2000
@@ -70,8 +82,23 @@ private def exercise (peer : DrainPeer) : IO Unit := do
     if pongsBefore != 1 then
       throw (IO.userError
         s!"setup: the peer wrote {pongsBefore} PONGs before the drain, expected the establishing flush's one")
-    let task ← IO.asTask (client.drain drainTimeoutMs)
+    let completedAt ← IO.mkRef (0 : Nat)
+    let started ← IO.monoMsNow
+    let task ← IO.asTask do
+      let result ← client.drain drainTimeoutMs
+      completedAt.set (← IO.monoMsNow)
+      return result
     draining := some task
+    -- Floor, observed while the wait is still in progress: the held PONG
+    -- leaves the deadline as the only clean path, so before it elapses the
+    -- drain must still be unresolved.  An immediate close is caught here
+    -- rather than at the bound below.
+    Nats.Transport.WS.Test.sleepMillis unresolvedAtMs
+    if ← IO.hasFinished task then
+      let finished ← completedAt.get
+      let observedAt ← if finished == 0 then IO.monoMsNow else pure finished
+      throw (IO.userError
+        s!"the drain completed after {observedAt - started} ms, before its {drainFloorMs} ms deadline elapsed")
     if !(← Nats.Transport.WS.Test.awaitPromise peer.secondPingSeen pingDeadlineMs) then
       throw (IO.userError
         s!"the peer never read the drain's PING within {pingDeadlineMs} ms")
@@ -85,6 +112,16 @@ private def exercise (peer : DrainPeer) : IO Unit := do
       throw (IO.userError
         s!"the drain failed instead of ending cleanly at its deadline: {error}")
     | some (.ok (.ok ())) => pure ()
+    -- The completion time is the task's own, so a stalled observer cannot
+    -- stretch it past the floor.
+    let finished ← completedAt.get
+    let elapsed := finished - started
+    if elapsed < drainFloorMs then
+      throw (IO.userError
+        s!"the drain completed after {elapsed} ms, before its {drainFloorMs} ms deadline elapsed")
+    if elapsed > drainBoundMs then
+      throw (IO.userError
+        s!"the drain completed after {elapsed} ms, past the {drainBoundMs} ms bound")
     -- The clean end must not be the withheld acknowledgement.
     if ← IO.Promise.isResolved peer.pongSent then
       throw (IO.userError

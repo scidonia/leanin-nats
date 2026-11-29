@@ -167,7 +167,34 @@ def nextFault {Client : Type} (responder : Responder Client) : IO (Option String
 
 end Responder
 
-/-- Subscribe to every subject, withdrawing the ones already made if one fails. -/
+/-- Withdraw every subscription already made, keeping the first withdrawal that
+failed.
+
+Every claim is attempted even after one withdrawal is refused, so one failure
+does not leave the remaining subscriptions behind.  The first refusal is the
+one returned: it is the earliest withdrawal the transport could not complete. -/
+private partial def withdrawAll {Client Subscription Error : Type}
+    (ops : Ops Client Subscription Error) (client : Client)
+    (claimed : List Subscription) (firstFailure : Option Error) : IO (Option Error) := do
+  match claimed with
+  | [] => return firstFailure
+  | subscription :: rest =>
+    match ← ops.unsubscribe client subscription with
+    | .ok () => withdrawAll ops client rest firstFailure
+    | .error error =>
+      let kept := match firstFailure with
+        | some _ => firstFailure
+        | none => some error
+      withdrawAll ops client rest kept
+
+/-- Subscribe to every subject, withdrawing the ones already made if one fails.
+
+Every claim is withdrawn before this returns.  A withdrawal that fails is
+returned instead of the subscription error that triggered the rollback: the
+transport's own error is passed through unchanged as the reason cleanup failed,
+and the caller must not be told a subscription is gone when it may still be
+live.  The subscription error is returned only when every withdrawal succeeded,
+so an error never stands for a cleanup that did not finish. -/
 private partial def subscribeAll {Client Subscription Error : Type}
     (ops : Ops Client Subscription Error) (client : Client) (subjects : List String)
     (claimed : List Subscription) : IO (Except Error (List Subscription)) := do
@@ -176,10 +203,9 @@ private partial def subscribeAll {Client Subscription Error : Type}
   | subject :: rest =>
     match ← ops.subscribe client subject with
     | .error error =>
-      for subscription in claimed do
-        let _ ← ops.unsubscribe client subscription
-        pure ()
-      return .error error
+      match ← withdrawAll ops client claimed none with
+      | some cleanup => return .error cleanup
+      | none => return .error error
     | .ok subscription => subscribeAll ops client rest (subscription :: claimed)
 
 /-- The subjects with repeated exact keys removed, keeping their first order.
@@ -195,13 +221,17 @@ private def uniqueSubjects (subjects : List String) : List String :=
 /-- Start serving a service over a client: subscribe to each exact subject key
 once and answer every request with the model's response, until the client ends.
 
-No serving task or subscription outlives a failed setup: every subscription is
-made first, a failure withdraws the ones already made, and the flush failure
-does the same, so `start` returns an error only with nothing left running.  The
-flush runs before this returns, so the server has processed the interest and a
-request sent after `start` cannot race it.  The caller owns the client and its
-end is what stops the loops, so a caller stops a responder by closing the
-client. -/
+Every subscription is made first and the flush runs before this returns, so the
+server has processed the interest and a request sent after `start` cannot race
+it.  A failed setup withdraws every subscription it made; if a withdrawal
+fails, `start` returns that withdrawal's error, unchanged, rather than the
+setup error that began the rollback, because the caller must not be told
+nothing is left running when a subscription may still be live.  The error is
+the transport's own, carrying whatever detail its type defines — including, for
+a transport whose error names it, the subject the withdrawal concerned; this
+module adds no constructor to it.  The setup error is returned only when every
+withdrawal succeeded.  The caller owns the client and its end is what stops the
+loops, so a caller stops a responder by closing the client. -/
 def start {Client Subscription Error : Type} (ops : Ops Client Subscription Error)
     (client : Client) (service : Service) (subjects : List String) :
     IO (Except Error (Responder Client)) := do
@@ -212,10 +242,9 @@ def start {Client Subscription Error : Type} (ops : Ops Client Subscription Erro
   | .ok subscriptions =>
     match ← ops.flush client 5000 with
     | .error error =>
-      for subscription in subscriptions do
-        let _ ← ops.unsubscribe client subscription
-        pure ()
-      return .error error
+      match ← withdrawAll ops client subscriptions none with
+      | some cleanup => return .error cleanup
+      | none => return .error error
     | .ok () =>
       for subscription in subscriptions do
         let _ ← IO.asTask (serveSubscription ops client service model faults subscription)

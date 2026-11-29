@@ -63,13 +63,13 @@ end Responder
 /-- Start serving a service over a client: subscribe to each exact subject key
 once and answer every request with the model's response, until the client ends.
 
-No serving task or subscription outlives a failed setup: every subscription is
-made first, a failure withdraws the ones already made, and the flush failure
-does the same, so `start` returns an error only with nothing left running.  The
-flush runs before this returns, so the broker has processed the interest and a
-request sent after `start` cannot race it.  The caller owns the client and its
-end is what stops the loops, so a caller stops a responder by closing the
-client. -/
+Every subscription is made first and the flush runs before this returns, so the
+broker has processed the interest and a request sent after `start` cannot race
+it.  A failed setup withdraws what it created; if a withdrawal fails, `start`
+returns that withdrawal's error instead of the setup error, so a caller cannot
+infer that nothing remains running.  The setup error is returned only when
+every withdrawal succeeded.  The caller owns the client and its end is what
+stops the loops, so a caller stops a responder by closing the client. -/
 def start (client : Client) (service : Service) (subjects : List String) :
     IO (Except ClientError Responder) := do
   match ← Runtime.start operations client service subjects with

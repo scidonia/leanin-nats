@@ -115,12 +115,13 @@ under one lock, and publishes the model's response effects in their order
 (`Nats/Service/Runtime.lean:51-65`, `:101-135`).
 
 `Service.start` subscribes to each exact subject key once — a repeated key would
-answer every request twice (`Nats/Service/Runtime.lean:189`) — flushes with a
+answer every request twice (`Nats/Service/Runtime.lean:215`) — flushes with a
 bounded 5000 ms so the server has processed the interest before it returns, and
-withdraws what it subscribed if a later subscription or that flush fails
-(`:171-187`, and `:205-222` for the flush failure). Serving stops when the client
+withdraws what it subscribed if a later subscription or that flush fails, and
+reports a failed withdrawal's own error in place of the setup error
+(`:170-209`, and `:243-247` for the flush failure). Serving stops when the client
 ends; the responder observes that through `waitClosed` and has no close route of
-its own (`:205-228`). A response the transport refuses is reported on
+its own (`:235-257`). A response the transport refuses is reported on
 `Responder.nextFault` and serving continues.
 
 ## Evidence
@@ -129,11 +130,11 @@ Most checks in `NatsTransportWsTest` drive a real broker: they start a child
 `nats-server` whose configuration asks for a free port on both listeners
 (`Broker.lean:83-90`), read the WebSocket URL from the server's ports file — never
 the plain `nats://` listener — and run against it. The others — the recoverable
-error's text, the held-`PONG` drain, the post-close refusal and the four service
+error's text, the held-`PONG` drain, the post-close refusal and the five service
 checks — use a deterministic loopback peer, because the text a broker reports
 depends on server configuration this suite does not install, and those cases need a
-peer that holds or withholds a frame on command. Sixteen checks passed: nine
-against a `nats-server` v2.15.3 WebSocket listener and seven against that peer.
+peer that holds or withholds a frame on command. Seventeen checks passed: nine
+against a `nats-server` v2.15.3 WebSocket listener and eight against that peer.
 
 Run them from this directory:
 
@@ -142,7 +143,7 @@ nix develop -c lake build
 nix develop -c .lake/build/bin/nats-transport-ws-test
 ```
 
-The sixteen checks are:
+The seventeen checks are:
 
 | check | property |
 |---|---|
@@ -162,9 +163,10 @@ The sixteen checks are:
 | service duplicates | a repeated subject key creates one responder, so one request is answered once |
 | service rollback | a setup that fails on a later subscription withdraws it, by subscription id |
 | service flush rollback | a withheld flush acknowledgement withdraws the subscriptions and fails the setup |
+| service withdrawal failure | a setup whose withdrawal is refused reports the withdrawal's error, not the setup error |
 
 Each check has a finite deadline and a named failure. The checks are listed at
-`NatsTransportWsTest/Suite.lean:722`, and the executable's entry point is
+`NatsTransportWsTest/Suite.lean:769`, and the executable's entry point is
 `NatsTransportWsTest/Main.lean`.
 
 Each file under `tests/` states one scenario — its actor, the public boundary it

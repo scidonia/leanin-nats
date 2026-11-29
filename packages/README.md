@@ -8,7 +8,7 @@ imports anything from this directory.
 
 It also holds the responder runtime both transports serve through,
 `Nats/Service/Runtime.lean`. That is the one core module whose functions return
-`IO` (`Nats/Service/Runtime.lean:51-228`); it is not in `Nats.lean`'s import graph
+`IO` (`Nats/Service/Runtime.lean:51-257`); it is not in `Nats.lean`'s import graph
 (`Nats.lean:10-25`), so a consumer of the pure model does not pull it in, and the
 transport packages import it directly. It adds no second copy of the model's
 semantics: each inbound message becomes a `Nats.Service.Request` for

@@ -6,8 +6,9 @@ Lean processes speaking NATS, in two shapes:
 
 - **next to a broker** — a service in a cluster talks plaintext TCP to a NATS server on
   `127.0.0.1`, which is a leaf or cluster member and owns any encryption;
-- **from a dev machine** — the only outside door to a cluster is `wss` (tunnelled over
-  Cloudflare), because dev machines move and may be a different machine every day.
+- **from a dev machine** — a plaintext WebSocket carrier over `leanws` (`ws://`), because
+  dev machines move and may be a different machine every day; `wss` — TLS terminated by
+  an ingress — is not in the tree.
 
 The protocol is one thing. The way its bytes move is several. This document fixes the
 boundary between them.
@@ -42,7 +43,7 @@ carrier is identical whichever transport is underneath. The drivers that couple 
 pure session to a carrier are the transport packages — `packages/transport-tcp`
 over `Std.Async.TCP` and `packages/transport-ws` over the pinned `leanws` — and the
 responder loop they share is the core's one `IO` module, `Nats.Service.Runtime`
-(`Nats/Service/Runtime.lean:51-228`), which `Nats.lean` does not import. Neither
+(`Nats/Service/Runtime.lean:51-257`), which `Nats.lean` does not import. Neither
 package speaks TLS.
 
 ## Packages
@@ -565,7 +566,7 @@ promise something no server agreed to.
 | the machine | scripted byte sequences and effects, no socket and no broker |
 | the pure client model | commands, scripted server bytes, literal deadlines and effects, no socket and no broker |
 | core over TCP | a real `nats-server` started by the check, plaintext (`packages/transport-tcp`); one observation of that build, not a proof |
-| core over WebSocket | a real `nats-server` with a plaintext `websocket` listener (`no_tls: true`), started by the check (`packages/transport-ws`); nine of its sixteen checks run against `nats-server v2.15.3`, the rest against a loopback peer |
+| core over WebSocket | a real `nats-server` with a plaintext `websocket` listener (`no_tls: true`), started by the check (`packages/transport-ws`); nine of its seventeen checks run against `nats-server v2.15.3`, the rest against a loopback peer |
 | one scenario at a time | a deterministic loopback WebSocket peer, no broker (`packages/transport-ws/tests`, driven by `NatsTransportWsTest/Contract*.lean`) |
 
 The service side's pure model has no check group of its own: its concrete evidence
@@ -573,8 +574,10 @@ is the witness beside each of its eleven theorems, and its theorems are audited 
 the default build. The responder runtime that carries those effects to a socket is
 exercised by the `service` checks in each transport package: response routing on
 the request's exact reply subject, a repeated subject key, subscription rollback,
-and flush rollback. Those checks observe one transport against one server build or
-one loopback peer; they do not establish the model's semantics.
+and flush rollback; the WebSocket package also checks that a refused
+withdrawal's error is reported in place of the setup error. Those checks observe
+one transport against one server build or one loopback peer; they do not establish
+the model's semantics.
 
 ## Open decisions
 

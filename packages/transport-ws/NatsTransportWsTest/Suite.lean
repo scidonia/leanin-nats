@@ -717,6 +717,53 @@ def checkServiceFlushRollback (checks : Checks) : IO Unit :=
     finally
       ServicePeer.shutdown peer
 
+/-- A setup whose withdrawal is refused reports the withdrawal's error.
+
+Two failures start a rollback: a later subscription being refused, and the
+flush being refused.  The fake operations refuse every withdrawal in both.
+`start` must return the withdrawal's error, because the runtime cannot report a
+rollback it did not complete, and must not return the setup error it began the
+rollback with.  A runtime that ignores the withdrawal's error answers with the
+other one, so the comparison fails. -/
+def checkServiceWithdrawalFailure (checks : Checks) : IO Unit :=
+  checks.check
+    "service runtime: a refused withdrawal is reported, not the setup error" do
+    let subscriptionError : String := "the second subscription was refused"
+    let flushError : String := "the flush was refused"
+    let withdrawalError : String := "the withdrawal was refused"
+    let service := fixedService "first" "answer".toUTF8
+    let afterRefusedSubscription : Nats.Service.Runtime.Ops Unit String String :=
+      { subscribe := fun _ subject =>
+          if subject == "first" then pure (.ok subject)
+          else pure (.error subscriptionError)
+        unsubscribe := fun _ _ => pure (.error withdrawalError)
+        publish := fun _ _ _ => pure (.ok ())
+        flush := fun _ _ => pure (.ok ())
+        next := fun _ => pure none
+        waitClosed := fun _ => pure none
+        errorMessage := fun error => error }
+    match ← Nats.Service.Runtime.start afterRefusedSubscription () service ["first", "second"] with
+    | .ok _ => return .error "a setup with a refused subscription should have failed"
+    | .error error =>
+      if error != withdrawalError then
+        return .error
+          s!"after a refused subscription, start returned {repr error}, not the refused withdrawal's {repr withdrawalError} (the subscription error was {repr subscriptionError})"
+    let afterRefusedFlush : Nats.Service.Runtime.Ops Unit String String :=
+      { subscribe := fun _ subject => pure (.ok subject)
+        unsubscribe := fun _ _ => pure (.error withdrawalError)
+        publish := fun _ _ _ => pure (.ok ())
+        flush := fun _ _ => pure (.error flushError)
+        next := fun _ => pure none
+        waitClosed := fun _ => pure none
+        errorMessage := fun error => error }
+    match ← Nats.Service.Runtime.start afterRefusedFlush () service ["first"] with
+    | .ok _ => return .error "a setup with a refused flush should have failed"
+    | .error error =>
+      if error != withdrawalError then
+        return .error
+          s!"after a refused flush, start returned {repr error}, not the refused withdrawal's {repr withdrawalError} (the flush error was {repr flushError})"
+    pure (.ok ())
+
 /-- Run every check: the handshake and flush, the client commands, the
 lifecycle, then the service responder. -/
 def runChecks (checks : Checks) (broker : Broker) : IO Unit := do
@@ -736,5 +783,6 @@ def runChecks (checks : Checks) (broker : Broker) : IO Unit := do
   checkServiceDuplicates checks
   checkServiceRollback checks
   checkServiceFlushRollback checks
+  checkServiceWithdrawalFailure checks
 
 end Nats.Transport.WS.Test

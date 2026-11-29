@@ -134,7 +134,9 @@ request/reply carries none), `Nats.Service.Session.step` accepts it, a
 completion emits the handler's response, and the model's `publish` effects go to
 the socket in that order under one lock (`Nats/Service/Runtime.lean:101-135`). A
 setup that fails on a later subscription, or on that flush, withdraws what it
-already made (`Nats/Service/Runtime.lean:171-187`, `:205-222`). A request the
+already made (`Nats/Service/Runtime.lean:190-209`, `:243-247`); when a
+withdrawal fails, that transport error is returned in place of the setup error,
+which the WebSocket package's suite checks. A request the
 model refuses — no reply subject, a rejected payload, an unknown subject —
 produces no response, which is the protocol's own answer: the caller's request
 settles as its timeout. A response the transport refuses — a payload over the
