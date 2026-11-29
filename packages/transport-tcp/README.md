@@ -188,10 +188,9 @@ The twelve checks are:
 | service wildcard | a wildcard subject is refused at start naming the subject and the exact-key rule, and the fake broker records no `SUB` for it |
 | service flush rollback | a setup whose flush is never acknowledged fails, and the fake broker records the `SUB` and the matching `UNSUB` after it |
 
-`nix flake check` builds the checks' executable in its sandbox (so a change that
-breaks it fails the check) and runs the core's own suite; it does not run the
-broker checks. `nats-server` is among the check's inputs so a check that
-runs the executable has the broker it needs.
+`nix flake check` builds and runs the checks' executable in its sandbox, so a
+change that breaks it fails the check. `nats-server` is among the check's inputs,
+because the checks start a broker.
 
 ## Trusted, not proven
 

@@ -61,17 +61,21 @@ The core establishes that these exist and never depends on an implementation:
    The exception is a native C target: Lake 4.35's TOML has no key for a C
    source, so `auth-nkey` uses `lakefile.lean` with its C target, archive and
    `-lcrypto`, and OpenSSL is in the flake's shell and check inputs.
-2. Build it with `lake build` from its directory — the workspace check does the
-   same for every package it finds (`lakefile.toml` or `lakefile.lean`).
+2. Build it with `lake build` from its directory, and add its build and checks
+   to `scripts/check.sh` so the workspace gate runs them.
 3. Say in the package's `README` what evidence it carries: the checks it runs,
    any proof it adds, and which dependency (a runtime, a crypto library) is
    trusted rather than proven.
 
-The workspace check is `nix develop -c bash scripts/packages-build.sh`; it
-builds the core, runs `nats-test`, and then builds every package under this
-directory. `nix flake check` runs it in a sandbox. When a package pulls in a
-dependency, that dependency belongs in the flake's check inputs and in the
-package's own manifest — never in the core.
+The workspace gate is `nix develop -c bash scripts/check.sh`; it builds the
+core, runs `nats-test`, and then runs the `transport-tcp` and `transport-ws`
+suites, `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure
+checks and flow contract, the echo build and the WebSocket scenario drivers.
+The auth-nkey live script runs separately. `scripts/packages-build.sh` is the
+separate build-only helper: the core build, `nats-test`, and every package and
+example build. `nix flake check` runs the gate in a sandbox. When a package
+pulls in a dependency, that dependency belongs in the flake's check inputs and
+in the package's own manifest — never in the core.
 
 ## Trust boundary
 

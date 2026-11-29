@@ -57,7 +57,7 @@ are outside this map's scope.
 | [Nats/Connection/Invariants/DeliveryOwnership.lean](../Nats/Connection/Invariants/DeliveryOwnership.lean) | the connection delivery carries the message's views | `deliver_emits_exact_views_after_sub_lookup` (`:9`) |
 | [Nats/Connection/Invariants.lean](../Nats/Connection/Invariants.lean) | the axiom gate command and connection registrations | `#assert_core_axioms` (`:46`), its ten registrations (`:83-184`) |
 | [Nats/Client/Invariants/](../Nats/Client/Invariants/) | theorems about the client model | the gated client-model and ownership results; `QueueOwnership.deliverTo_queue_retains_exact_msg` (`QueueOwnership.lean:37`), `RequestOwnership.deliverTo_request_settlement_preserves_msg` (`RequestOwnership.lean:29`) |
-| [NatsTest/](../NatsTest/Harness.lean) | the checks | `NatsTest.check` (`NatsTest/Harness.lean:18`), one `run` per module, `main` (`NatsTest/Main.lean:16`) |
+| [NatsTest/](../NatsTest/Harness.lean) | the checks | `NatsTest.check` (`NatsTest/Harness.lean:18`), one `run` per module, `main` (`NatsTest/Main.lean:18`) |
 
 The import graph runs one way from bytes to the session. `Nats.Info` imports
 `Nats.Wire`, `Nats.Auth` imports `Nats.Info`, `Nats.Connection` imports
@@ -181,11 +181,12 @@ them.
 
 ## Building and checking
 
-The toolchain comes from the flake. Both commands are the ones `AGENTS.md:5-11` gives:
+The toolchain comes from the flake. These commands are the ones `AGENTS.md:5-11` gives:
 
 ```bash
 nix develop -c lake build
 nix develop -c .lake/build/bin/nats-test
+nix develop -c bash scripts/check.sh
 ```
 
 `lake build` is enough to run the axiom gate: `Nats.lean:14` imports
@@ -199,6 +200,12 @@ names is elaborated (`Nats/Connection/Invariants.lean:19-25`,
 check whose assertion fails is reported only by `nats-test`, the run
 `nix flake check` and `scripts/packages-build.sh` perform. A check that does not
 elaborate fails `lake build`.
+
+`scripts/check.sh` is the workspace gate: it runs the core suite, the
+`transport-tcp` and `transport-ws` suites, `packages/auth/scripts/test.sh`
+(pure and live), the auth-nkey pure checks and flow contract, the echo build and
+the WebSocket scenario drivers. The auth-nkey live script is outside it.
+`nix flake check` runs that gate in a sandbox.
 
 ## Conventions
 

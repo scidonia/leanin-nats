@@ -88,8 +88,8 @@ nix develop -c lake build
 nix develop -c lake exe nats-auth-nkey-test      # 19 checks
 ```
 
-`nix flake check` builds this package's native target in the sandbox. The live
-checks need a real broker and are not sandbox checks.
+`nix flake check` builds this package's native target and runs its pure checks
+in the sandbox. The live checks need a real broker and are not sandbox checks.
 
 ## Evidence
 

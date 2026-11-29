@@ -772,7 +772,7 @@ the same read (`DecodeSliceMsgOwnership.lean:525`,
 
 `NatsTest/Harness.lean` is the whole harness: `Result` (`:8`), `check` (`:18`) and
 `checkEq` (`:26`) print one line per check, and `summarize` (`:30`) prints the tally
-and decides the exit status. `NatsTest/Main.lean:16` runs six groups in order and
+and decides the exit status. `NatsTest/Main.lean:18` runs six groups in order and
 returns 0 only when every check passed.
 
 | module | checks | registered at | subject |

@@ -131,7 +131,8 @@ mismatch gives a `lake` that tries to fetch a toolchain of its own.
 ```bash
 nix develop -c lake build                          # library, test library and test executable
 nix develop -c .lake/build/bin/nats-test           # run the checks
-nix flake check                                    # same build and run in a sandbox
+nix develop -c bash scripts/check.sh               # the workspace gate; steps in its header
+nix flake check                                    # the same gate in a sandbox
 ```
 
 `lake build` compiles the tests too: `NatsTest` and `nats-test` are default

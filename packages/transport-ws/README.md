@@ -169,16 +169,16 @@ The seventeen checks are:
 | service withdrawal failure | a setup whose withdrawal is refused reports the withdrawal's error, not the setup error |
 
 Each check has a finite deadline and a named failure. The checks are listed at
-`NatsTransportWsTest/Suite.lean:769`, and the executable's entry point is
+`NatsTransportWsTest/Suite.lean:771`, and the executable's entry point is
 `NatsTransportWsTest/Main.lean`.
 
 Each file under `tests/` states one scenario — its actor, the public boundary it
 drives, the observable outcome and the exact command — with the driver under
 `NatsTransportWsTest/` that runs it. Those drivers use a loopback WebSocket peer
 (no broker, no external network) so the scenario's own assertion is the thing
-observed. `nix flake check` builds the check executable in its sandbox, with
-`leanws` injected as a path override (`flake.nix:69-88`); it does not run the
-broker checks.
+observed. `nix flake check` builds and runs the check executable and the
+scenario drivers in its sandbox, with `leanws` injected as a path override
+(`flake.nix:69-88`).
 
 ## The dependency
 

@@ -182,7 +182,7 @@ the theorem state the property a reader had in mind.
 ## 2. What is checked
 
 231 checks are registered across six groups and run by `nats-test`
-(`NatsTest/Main.lean:16`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
+(`NatsTest/Main.lean:18`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
 (`NatsTest/Info.lean:113`), 66 credentials (`NatsTest/Auth.lean:694`), 74 machine
 (`NatsTest/Connection.lean:978`), 44 client-model checks
 (`NatsTest/Client.lean:17-24`) — 7 headers, 3 inbound, 5 subject, 6 queue, 7 request
@@ -349,7 +349,7 @@ configuration — delivery, request/reply, flush, drain and close against
   (`Nats/Connection/Invariants.lean:83-184`) name 65 theorems, the client gate's nine
   blocks (`Nats/Client/Invariants.lean:24-92`) name 36, the service gate's 35 blocks
   (`Nats/Service/Invariants.lean:17-250`) name 35, and the six `run` groups name
-  231 checks (`NatsTest/Main.lean:16`, `NatsTest/Client.lean:17-24`).
+  231 checks (`NatsTest/Main.lean:18`, `NatsTest/Client.lean:17-24`).
 - Rows in section 3 are re-checked by searching for the identifier's declaration and for
   an `example` beside it; a new witness would make a row stale.
 - The gate runs on `nix develop -c lake build`; the checks run on
