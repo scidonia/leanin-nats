@@ -225,9 +225,9 @@ audited under the same core axioms. -/
 #assert_core_axioms
   Nats.exactPattern_moreSpecific_than_other
 
-/-! The token/string round trip: joining valid subject tokens with periods and
-splitting the result recovers the exact token list, audited under the same core
-axioms. -/
+/-! The token/string round trip: joining valid subscription tokens with periods
+and splitting the result recovers the exact token list, audited under the same
+core axioms. -/
 
 #assert_core_axioms
   Nats.splitTokens_joinTokens_of_valid
