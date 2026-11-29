@@ -87,13 +87,16 @@ transport over Lean's `Std.Async` (`packages/transport-tcp`), which `examples/ec
 uses and the live auth checks run through, and a plaintext `ws://` WebSocket
 transport over the pinned `leanws` (`packages/transport-ws`; the upgrade and
 binary carrier are `NatsTransport/WS/Channel.lean:51-78`, and `start` is
-`NatsTransport/WS/Client.lean:499`). Neither adds reconnect or subscription replay,
+`NatsTransport/WS/Client.lean:504`). Neither adds reconnect or subscription replay,
 and neither speaks TLS: `wss` is left to an ingress. The WebSocket package's seventeen
 checks pass, nine of them against a plaintext `ws://` listener of `nats-server`
 v2.15.3 and eight against a loopback peer — one server build, not a promise about
 other versions. The core package holds one `IO` module, the transport-neutral
-responder runtime `Nats/Service/Runtime.lean:51-257`; it is outside `Nats.lean`'s
+responder runtime `Nats/Service/Runtime.lean:54-278`; it is outside `Nats.lean`'s
 import graph (`Nats.lean:10-25`) and the two transport packages import it directly.
+Its `start` subscribes only exact subject keys: a subject that is not one — a
+wildcard or a malformed token — is refused at start, loudly, before it is
+subscribed.
 There is no JetStream. A `publish` effect from `Nats.Service.Session` remains the
 responder asking for one response to be carried to a reply subject; the transport
 that carries it is the package's business. See [Roadmap](#roadmap).

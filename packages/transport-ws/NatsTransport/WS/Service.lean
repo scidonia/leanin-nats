@@ -32,6 +32,7 @@ open Nats.Service
 /-- The WebSocket operations the shared responder runtime drives. -/
 private def operations : Runtime.Ops Client Subscription ClientError where
   subscribe := fun client subject => client.subscribe subject
+  invalidSubject := fun subject => .subject subject
   unsubscribe := fun client subscription => client.unsubscribe subscription
   publish := fun client subject payload => client.publish subject payload
   flush := fun client timeoutMs => client.flush timeoutMs
@@ -63,6 +64,9 @@ end Responder
 
 /-- Start serving a service over a client: subscribe to each exact subject key
 once and answer every request with the model's response, until the client ends.
+
+A subject that is not an exact key — a wildcard or a malformed token — is
+refused at start with `ClientError.subject`, before it is subscribed.
 
 Every subscription is made first and the flush runs before this returns, so the
 server has processed the interest and a request sent after `start` cannot race

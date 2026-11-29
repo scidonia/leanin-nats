@@ -483,6 +483,34 @@ def checkServiceRollback (checks : Checks) : IO Unit :=
         pure (.error s!"the failed setup should have subscribed {subject} and then withdrawn that subscription; recorded: {text}")
     | .ok _ => pure (.error "a setup with an invalid subject should have failed")
 
+/-- A start handed a wildcard has no exact key to subscribe, and says so: the
+setup fails naming the subject, and the fake broker records no `SUB` for it.
+
+The rollback check above is the positive control for that observation: the same
+reader sees the `SUB` of a valid exact key in this suite's run, so an empty
+record here is the absence of a subscription rather than a reader that never
+matched. -/
+def checkServiceRejectsWildcardSubject (checks : Checks) : IO Unit :=
+  checks.check "service: a wildcard subject is refused at start, before it is subscribed" do
+    let (port, received) ← fakeBroker
+    let responder ← startClient checks port
+    let subject := "orders.>"
+    match ← Nats.Transport.TCP.Service.start responder (echoServiceAt "orders") [subject] with
+    | .error error =>
+      sleepMillis 300
+      let text ← received.get
+      let _ ← responder.close
+      let message := Nats.Transport.TCP.ClientError.message error
+      if (message.splitOn subject).length < 2 then
+        pure (.error s!"the refusal does not name the subject {repr subject}: {message}")
+      else if (message.splitOn "exact keys").length < 2 then
+        pure (.error s!"the refusal does not say only exact keys are accepted: {message}")
+      else if (text.splitOn s!"SUB {subject}").length > 1 then
+        pure (.error s!"the wildcard was subscribed; recorded: {text}")
+      else
+        pure (.ok ())
+    | .ok _ => pure (.error s!"the wildcard {repr subject} was accepted at start")
+
 /-- A setup whose flush is never acknowledged fails, and the subscription it
 made is withdrawn by id: the fake broker records the `SUB` and the matching
 `UNSUB`. -/
@@ -514,6 +542,7 @@ def runChecks (checks : Checks) (port : UInt16) : IO Unit := do
   checkService checks port
   checkServiceDuplicates checks port
   checkServiceRollback checks
+  checkServiceRejectsWildcardSubject checks
   checkServiceFlushRollback checks
 
 end Nats.Transport.TCP.Test
