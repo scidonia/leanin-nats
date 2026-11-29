@@ -22,11 +22,11 @@
     is expected, `tls_required:false` because this client speaks no TLS,
     `lang:"Lean"`, the package `version`, `protocol:1`, `echo:false` only when
     the server speaks protocol 1 or later (the option is not defined before
-    that), and `headers:true` only when the server announced header support.
-    `no_responders` is left out: it is a request/reply affordance, and this
-    machine has no request.  Advertising `headers` is safe here because the
-    machine already routes an `HMSG` to the subscription its sid names; it does
-    not yet publish a header block, and nothing it sends depends on the option.
+    that), and `headers:true` with `no_responders:true` only when the server
+    announced header support: the session's request layer reads the 503 that
+    settles a request as `noResponders`, and a server sends it only when the
+    option is advertised.  Advertising `headers` is safe because the machine
+    already routes an `HMSG` to the subscription its sid names.
   * `INFO` may arrive again at any time, so a later one is applied rather than
     treated as a violation.  It replaces the payload limit the machine
     enforces.  Its advertised addresses are never followed: the URL members are
@@ -242,7 +242,7 @@ def connectOptions (policy : OutboundPolicy) (fields : Auth.AuthFields) : String
     , ("protocol", "1")
     ]
   let base := if policy.proto >= 1 then base ++ [("echo", "false")] else base
-  let base := if policy.headers then base ++ [("headers", "true")] else base
+  let base := if policy.headers then base ++ [("headers", "true"), ("no_responders", "true")] else base
   let members := base ++ fields.map (fun field => (field.1, jsonString field.2))
   "{" ++ String.intercalate ","
     (members.map (fun member => jsonString member.1 ++ ":" ++ member.2)) ++ "}"
