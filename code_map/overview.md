@@ -203,8 +203,9 @@ elaborate fails `lake build`.
 
 `scripts/check.sh` is the workspace gate: it runs the core suite, the
 `transport-tcp` and `transport-ws` suites, `packages/auth/scripts/test.sh`
-(pure and live), the auth-nkey pure checks and flow contract, the echo build and
-the WebSocket scenario drivers. The auth-nkey live script is outside it.
+(pure and live), the auth-nkey pure checks, flow contract and live script, the
+echo build and the WebSocket scenario drivers, whose list it derives from the
+driver each file under `packages/transport-ws/tests/` names.
 `nix flake check` runs that gate in a sandbox.
 
 ## Conventions
