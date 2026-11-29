@@ -5,7 +5,7 @@ it lives in, and whether a concrete witness instantiates it. The identifiers are
 ones `README.md` and `docs/architecture.md` cite; the declarations are the ones the
 axiom gate audits.
 
-Four outcomes appear below:
+Four outcomes are defined below; no identifier currently sits in the last two.
 
 - **Gated** — the declaration is named in one of the gate's registrations, so
   `lake build` collects its complete axiom set and fails on anything outside the
@@ -22,9 +22,8 @@ Four outcomes appear below:
 `C1`–`C9` are behavioural requirements, with `C8` structural, and `C21`–`C25` are
 documentation and suite-structure requirements; their evidence is the code and checks
 in the [module map](modules.md), not theorems. `C10` is this directory. `C37`–`C72`
-are the client model's; of those, `C37` (the pure boundary), `C46` (the `dropOldest`
-condition with no separately gated theorem) and `C67` (the public name surface) are
-also behavioural or structural, and the rest resolve to declarations below. The
+are the client model's; of those, `C37` (the pure boundary) and `C67` (the public name
+surface) are behavioural or structural, and the rest resolve to declarations below. The
 message-ownership results and the service results are not C-numbered; each resolves in
 its own section below.
 
@@ -40,7 +39,7 @@ its own section below.
 | the view decoder | `Wire.decodeSlice_refines_decode` (`:2701`), over `SliceShape` (`:2587`) | the composed statement; the per-shape results at `:1755-2700` are its parts |
 
 Every one of those 22 C-numbered declarations is gated
-(`Nats/Connection/Invariants.lean:83-106`), and the same block's 23rd name is
+(`Nats/Connection/Invariants.lean:85-108`), and the same block's 23rd name is
 `Wire.decodeSlice_refines_decode`. C11 and C12 compare `encode` against the bundle's
 own renderers, `renderPub` (`:73`) and `renderHpub` (`:120`), so the comparison is not
 the encoder against itself. C14's
@@ -95,9 +94,8 @@ transport's contracts are the evidence for it.
 ## Client model results (C37–C72)
 
 The declarations live in `Nats/Client/Invariants/`; the registrations are the nine
-blocks of `Nats/Client/Invariants.lean:24-93`. `C37`, `C46` and `C67` have no single
-declaration: `C37` is the boundary, `C46`'s `dropOldest` condition is covered by the
-implementation and the public policy checks, and `C67` is the compiled public surface.
+blocks of `Nats/Client/Invariants.lean:24-94`. `C37` and `C67` have no single
+declaration: `C37` is the boundary and `C67` is the compiled public surface.
 
 ### Headers, message shape and surface (C38–C39, C67)
 
@@ -151,11 +149,11 @@ the caller's inbox id and always uses the `INBOX` prefix.
 
 | id | declarations | witness |
 | --- | --- | --- |
-| C45 | `Queue.queue_length_bounded` (`Nats/Client/Invariants/Queue.lean:183`), over valid options and a within-bounds starting queue | bound example `:821`; byte-cap examples `:777`, `:798` |
-| C46 | no separately gated atomic-eviction theorem; `receive` (`Nats/Client/Queue.lean:131-221`) and the public `exactDropPolicies` / `byteCapBoundary` checks | the blocked-arrival case is C47's theorem, `:651` |
-| C47 | `Nats.Client.Queue.queue_accounting_conserved` (`Nats/Client/Queue.lean:421`), `Queue.slow_consumer_event_edge_triggered` (`:574`), `Queue.receive_blocked_arrival_is_counted_drop` (`:651`) | literal blocked arrival `:760`; mixed and finite-full episodes `:1001`, `:1036` |
-| C48 | `Queue.delivered_is_fifo_subsequence` (`:256`) | 1 example, `:811`, a literal `dropOldest` run |
-| C49 | `Queue.closed_state_no_delivery` (`:639`) | 1 example, `:1046`, a literal close with queued messages |
+| C45 | `Queue.queue_length_bounded` (`Nats/Client/Invariants/Queue.lean:183`), over valid options and a within-bounds starting queue | bound example `:887`; byte-cap examples `:817`, `:838` |
+| C46 | `Queue.receive_dropOldest_atomic` (`Nats/Client/Invariants/Queue.lean:688`), over an open, unblocked subscription under `dropOldest` | 1 example, `:863`, a literal full queue that evicts its head and lands the arrival |
+| C47 | `Nats.Client.Queue.queue_accounting_conserved` (`Nats/Client/Queue.lean:421`), `Queue.slow_consumer_event_edge_triggered` (`:574`), `Queue.receive_blocked_arrival_is_counted_drop` (`:651`) | literal blocked arrival `:800`; mixed and finite-full episodes `:1067`, `:1102` |
+| C48 | `Queue.delivered_is_fifo_subsequence` (`:256`) | 1 example, `:851`, a literal `dropOldest` run |
+| C49 | `Queue.closed_state_no_delivery` (`:639`) | 1 example, `:1112`, a literal close with queued messages |
 
 C47's `slow_consumer_event_edge_triggered` is stated over `SlowConsumerEpisode`
 (`:488`): it proves exactly one report across the episode, `finish.slowConsumerArmed =
@@ -299,31 +297,31 @@ read, so a caller keeps the bytes an unfinished frame depends on; that obligatio
 the transport's, and it is stated in `docs/architecture.md`.
 
 All eight carry concrete witnesses and all eight are gated: six in the connection
-gate's ownership block (`Nats/Connection/Invariants.lean:171-197`) and two in the client
-gate (`Nats/Client/Invariants.lean:53-59`).
+gate's ownership block (`Nats/Connection/Invariants.lean:181-207`) and two in the client
+gate (`Nats/Client/Invariants.lean:54-60`).
 
 ## The axiom gate (C20)
 
-`Nats/Connection/Invariants.lean` defines the command and invokes it over eleven
+`Nats/Connection/Invariants.lean` defines the command and invokes it over twelve
 explicit lists; `Nats/Client/Invariants.lean` imports that module and invokes the same
 command over nine more, and `Nats/Service/Invariants.lean` imports it and invokes the
 command over thirteen more. The mechanism, in `#assert_core_axioms`
-(`Nats/Connection/Invariants.lean:46-79`):
+(`Nats/Connection/Invariants.lean:48-81`):
 
-1. The allowlist is `#[propext, Classical.choice, Quot.sound]` (`:47`); in the source
+1. The allowlist is `#[propext, Classical.choice, Quot.sound]` (`:49`); in the source
    each name is a Lean name literal with the double-backtick quoting dropped here.
 2. For each name, `realizeGlobalConstNoOverloadWithInfo` resolves it and
    `Environment.find?` looks the declaration up. A name that does not resolve is a
-   failure (`:50-54`).
+   failure (`:52-56`).
 3. The declaration must be a theorem — `.thmInfo`, not a `def` that would silently
    audit `[]` — and its type must be a proposition, checked with `Meta.isProp`
-   (`:57-61`).
+   (`:59-63`).
 4. `Lean.collectAxioms` returns the theorem's complete axiom set, which is the kernel's
    own record rather than the text `#print axioms` would print. The set is rendered,
    including `[]` when empty, and every name outside the allowlist is collected
-   (`:63-72`).
+   (`:65-74`).
 5. One line per theorem is logged as a pass or a failure; any failure raises
-   `throwError`, so the module — and therefore `lake build` — fails (`:68-79`).
+   `throwError`, so the module — and therefore `lake build` — fails (`:70-81`).
 
 Because it is an elaborator command, it runs when a module listing names is elaborated,
 and `Nats.lean:14`, `Nats.lean:24` and `Nats.lean:25` import the three gate modules, so
@@ -336,29 +334,30 @@ The registrations:
 
 | block | names | line range |
 | --- | --- | --- |
-| wire results, C11–C14, C32 and the view decoder | 23 | `Nats/Connection/Invariants.lean:83-106` |
-| machine results, C15–C19 | 28 | `:110-138` |
-| carrier-TLS handshake results | 6 | `:146-152` |
-| replacement results, C26–C30 | 7 | `:156-163` |
-| the refinement result, C34 | 1 | `:167-168` |
-| the frame copy | 1 | `:172-173` |
-| the field rebase | 1 | `:177-178` |
-| the `MSG` decode ownership | 1 | `:182-183` |
-| the `HMSG` decode ownership | 1 | `:187-188` |
-| the parsed header ranges | 1 | `:192-193` |
-| the delivery's view preservation | 1 | `:197-198` |
+| wire results, C11–C14, C32 and the view decoder | 23 | `Nats/Connection/Invariants.lean:85-108` |
+| machine results, C15–C19 | 28 | `:112-140` |
+| carrier-TLS handshake results | 6 | `:148-154` |
+| replacement results, C26–C30 | 7 | `:158-165` |
+| the fixed `INFO` object and the credentials payload, C35–C36 | 3 | `:169-172` |
+| the refinement result, C34 | 1 | `:176-177` |
+| the frame copy | 1 | `:181-182` |
+| the field rebase | 1 | `:186-187` |
+| the `MSG` decode ownership | 1 | `:191-192` |
+| the `HMSG` decode ownership | 1 | `:196-197` |
+| the parsed header ranges | 1 | `:201-202` |
+| the delivery's view preservation | 1 | `:206-207` |
 | headers and status, C38–C39 | 2 | `Nats/Client/Invariants.lean:24-26` |
 | the inbound payload limit, C40–C41 | 2 | `:30-32` |
 | subjects and inboxes, C42–C44 | 3 | `:36-39` |
-| bounded queues, C45–C49 | 6 | `:43-49` |
-| the queue's delivery ownership | 1 | `:53-54` |
-| the request settlement's ownership | 1 | `:58-59` |
-| requests, C51–C56 | 6 | `:63-69` |
-| the session, C57–C66 | 11 | `:73-84` |
-| caller dequeue, C68–C72 | 5 | `:88-93` |
+| bounded queues, C45–C49 | 7 | `:43-50` |
+| the queue's delivery ownership | 1 | `:54-55` |
+| the request settlement's ownership | 1 | `:59-60` |
+| requests, C51–C56 | 6 | `:64-70` |
+| the session, C57–C66 | 11 | `:74-85` |
+| caller dequeue, C68–C72 | 5 | `:89-94` |
 | the service results, not C-numbered | 13 | `Nats/Service/Invariants.lean:17,39,55,63,81,88,103,119,136,152,168,184,199` |
 
-That is 145 audited theorem names: 71 in the connection gate, 37 in the client gate and
+That is 149 audited theorem names: 74 in the connection gate, 38 in the client gate and
 37 in the service gate — the thirteen service results above plus the gate's fourteen
 wildcard-routing, six subject and four wildcard-cover names. The wildcard-routing
 and cover names are model-only: no runtime or transport route drives them; the
@@ -369,10 +368,9 @@ a silent pass. What the gate does not do is establish a statement's meaning; a c
 audit says which axioms the theorem used, not that its statement is the property a
 reader wants.
 
-C35 and C36 have no declaration and therefore no gate record. C35 leaves the
-`.creds` subject's fixed member evaluation without a concrete witness; the nearest
-evidence is the `readsPayloadSubject` check. C36 leaves C30 without its fixed
-`{"max_payload":8}` parse.
+C35 and C36 are fixed-input `decide +kernel` evaluations rather than universal claims,
+so they carry no hypothesis to witness; their declarations and gate records are their
+evidence, stated below.
 
 ## Replacement results and the suite (C26–C31)
 
@@ -382,23 +380,37 @@ evidence is the `readsPayloadSubject` check. C36 leaves C30 without its fixed
 | C27 | `Nats.Auth.decodeSeed_bad_crc_names_checksum` (`Nats/Auth.lean:608`), over `userSeedBytesWithBadCrc` (`:592`) | Present: `NatsTest/Auth.lean:368`, applying the theorem to the `seedBadChecksum` fixture |
 | C28 | `Machine.recoverable_err_step_reports_exact_text` (`Nats/Connection/Invariants/Machine.lean:1609`) | 2 examples, `:1623`, `:1631` |
 | C29 | `Machine.msg_step_delivery_names_frame_sid` (`:1418`), `Machine.hmsg_step_delivery_names_frame_sid` (`:1431`) | 2 examples, `:1449`, `:1459` |
-| C30 | `Machine.later_info_replaces_carried_max_payload` (`:464`) | Deferred: theorem proved and gated; the concrete INFO parse is blocked on the same reader |
+| C30 | `Machine.later_info_replaces_carried_max_payload` (`:464`) | Present: `Nats/Connection/Invariants/InfoWitness.lean:75`, a literal step from a carried `4` to the fixed frame's `8` |
 | C31 | no theorem: the suite's shape | `closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged` (`NatsTest/Connection.lean:908`) is the retired journey check, now ordinary |
 
-The seven theorems are gated (`Nats/Connection/Invariants.lean:156-163`). C26's two
+The seven theorems are gated (`Nats/Connection/Invariants.lean:158-165`). C26's two
 statements are universally quantified and proved, and the tree contains their concrete
 witnesses; the field checks `jwtFields` (`NatsTest/Auth.lean:596`) and
 `jwtFieldsSendTheTokenItself` (`:605`) cover the exact seeded and bearer `CONNECT`
-shapes. C30 remains proved but without a concrete witness, because the fixed `INFO` parse
-(C36) is absent; its nearest evidence is
-`aLaterGreetingReplacesTheEnforcedPayloadLimit` (`NatsTest/Connection.lean:463`). C35
-still leaves the `.creds` subject's fixed member evaluation to the
-`readsPayloadSubject` check (`NatsTest/Auth.lean:298`).
+shapes. C30's witness is the literal step whose `hparse` is C36's fixed `INFO`
+evaluation; the runtime check `aLaterGreetingReplacesTheEnforcedPayloadLimit`
+(`NatsTest/Connection.lean:463`) exercises the same path. C35's fixed member list is
+`InfoWitness.jwt_payload_members`; the runtime check `readsPayloadSubject`
+(`NatsTest/Auth.lean:298`) exercises the same payload.
 
 C31's other half is structural: the three separate sample-assertion modules are gone,
 and `NatsTest.lean:9-15` imports the harness and six check groups — INFO, wire, auth,
 connection, client and the JWT handshake, with the client through its six modules in
 `NatsTest.Client` — so no seventh top-level check group remains to be registered.
+
+## The fixed `INFO` object and the credentials payload (C35–C36)
+
+Both are fixed-input evaluations, not universal claims: `Nats.Info.members` on the
+credentials file's JWT payload, and `Nats.Info.parse` on `{"max_payload":8}`.  Each is
+declared as a theorem and reduced with `decide +kernel`, so the kernel performs the
+evaluation and the gate audits it; `native_decide` would have added its own axiom.
+`Nats.Info.Info` derives `DecidableEq`, and `InfoWitness` supplies the structural
+`Except` decision procedure over the results.
+
+| id | declarations | witness |
+| --- | --- | --- |
+| C35 | `InfoWitness.jwt_payload_members` (`Nats/Connection/Invariants/InfoWitness.lean:54`), `InfoWitness.jwt_payload_of_members` (`:63`) | none needed: a fixed-input evaluation |
+| C36 | `InfoWitness.info_parse_max_payload_eight` (`:41`) | none needed: a fixed-input evaluation |
 
 ## Splitter and refinement (C32–C34)
 
@@ -417,9 +429,3 @@ already terminal, and its malformed branch says the appended failure effects con
 `Send`. The view decoder's own agreement with the reference decoder is
 `Wire.decodeSlice_refines_decode` (`Nats/Connection/Invariants/Wire.lean:2701`), in the
 wire results above.
-
-C35 and C36 are open support criteria, not proved results: neither has a declaration or
-a gate record. Both are fixed-input parser evaluations, not universal claims:
-`Nats.Info.members` on the JWT fixture payload (`Nats/Info.lean:367`), and
-`Nats.Info.parse` on `{"max_payload":8}` (`:408`). No theorem, example or gate record
-names either.

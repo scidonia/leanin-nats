@@ -318,7 +318,7 @@ structure Info where
   headers : Bool := false
   /-- The server has JetStream enabled. -/
   jetstream : Bool := false
-  deriving Repr, Inhabited, BEq
+  deriving Repr, Inhabited, BEq, DecidableEq
 
 /-- The object's top-level members, in wire order, each with its value's raw
 JSON text.  Nested arrays and objects are skipped whole.

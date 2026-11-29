@@ -47,16 +47,17 @@ are outside this map's scope.
 | [Nats/Service/Session.lean](../Nats/Service/Session.lean) | the responder session: pending entries, the total transition and the lifecycle | `Pending` (`:78`), `State` (`:118`), `step` (`:225`), `Session.publishes` (`:419`) |
 | [Nats/Service/Runtime.lean](../Nats/Service/Runtime.lean) | the transport-neutral responder runtime: the explicit transport operations and the serving loops the packages drive | `Ops` (`:86`), `answerOne` (`:164`), `serveOne` (`:226`), `Responder` (`:273`), `nextFault` (`:294`), `Responder.drain` (`:342`), `start` (`:428`) |
 | [Nats/Service/Invariants.lean](../Nats/Service/Invariants.lean) | the service gate blocks | `#assert_core_axioms` (`:17-268`), 37 names in 37 blocks, four of them wildcard-cover results (`:259,262,265,268`) |
-| [Nats/Client/Invariants.lean](../Nats/Client/Invariants.lean) | the client gate blocks | `#assert_core_axioms` (`:24-88`), 37 names in nine blocks |
+| [Nats/Client/Invariants.lean](../Nats/Client/Invariants.lean) | the client gate blocks | `#assert_core_axioms` (`:24-94`), 38 names in nine blocks |
 | [Nats/Connection/Invariants/Wire.lean](../Nats/Connection/Invariants/Wire.lean) | theorems about the codec and the view decoder | `decode_success_strictly_consumes` (`:324`), the frame theorems (`:786-1054`), `decodeSlice_refines_decode` (`:2701`) |
 | [Nats/Connection/Invariants/Machine.lean](../Nats/Connection/Invariants/Machine.lean) | theorems about the machine | `Step` (`:61`), the carrier-TLS handshake results (`:208-247`), the C15–C19 results (`:377-2097`) |
+| [Nats/Connection/Invariants/InfoWitness.lean](../Nats/Connection/Invariants/InfoWitness.lean) | the fixed `INFO` object and the credentials payload, with the later-`INFO` step's witness | `info_parse_max_payload_eight` (`:41`), `jwt_payload_members` (`:54`), the later-`INFO` example (`:75`) |
 | [Nats/Connection/Invariants/OwnFrame.lean](../Nats/Connection/Invariants/OwnFrame.lean) | the one frame copy a completed message makes | `ownFrame_copies_exact_prefix` (`:10`) |
 | [Nats/Connection/Invariants/Rebase.lean](../Nats/Connection/Invariants/Rebase.lean) | moving a field onto its frame's copy | `rebase_owner_and_frame_offsets` (`:10`) |
 | [Nats/Connection/Invariants/DecodeSliceMsgOwnership.lean](../Nats/Connection/Invariants/DecodeSliceMsgOwnership.lean) | a decoded `MSG` owns its frame | `decodeSlice_msg_owner_and_suffix` (`:191`) |
 | [Nats/Connection/Invariants/DecodeSliceHMsgOwnership.lean](../Nats/Connection/Invariants/DecodeSliceHMsgOwnership.lean) | a decoded `HMSG` owns its frame | `decodeSlice_hmsg_owner_and_suffix` (`:216`) |
 | [Nats/Connection/Invariants/HeaderViewOwnership.lean](../Nats/Connection/Invariants/HeaderViewOwnership.lean) | parsed header fields stay ranges of the header view | `parseHeaders_views_within_raw` (`:170`) |
 | [Nats/Connection/Invariants/DeliveryOwnership.lean](../Nats/Connection/Invariants/DeliveryOwnership.lean) | the connection delivery carries the message's views | `deliver_emits_exact_views_after_sub_lookup` (`:9`) |
-| [Nats/Connection/Invariants.lean](../Nats/Connection/Invariants.lean) | the axiom gate command and connection registrations | `#assert_core_axioms` (`:46`), its eleven registrations (`:83-198`) |
+| [Nats/Connection/Invariants.lean](../Nats/Connection/Invariants.lean) | the axiom gate command and connection registrations | `#assert_core_axioms` (`:48`), its twelve registrations (`:85-207`) |
 | [Nats/Client/Invariants/](../Nats/Client/Invariants/) | theorems about the client model | the gated client-model and ownership results; `QueueOwnership.deliverTo_queue_retains_exact_msg` (`QueueOwnership.lean:37`), `RequestOwnership.deliverTo_request_settlement_preserves_msg` (`RequestOwnership.lean:29`) |
 | [NatsTest/](../NatsTest/Harness.lean) | the checks | `NatsTest.check` (`NatsTest/Harness.lean:18`), one `run` per module, `main` (`NatsTest/Main.lean:18`) |
 
@@ -82,8 +83,9 @@ the machine bundle for the phase facts its accounting lemmas use. That is what
 lets a production definition's termination be discharged by a proved bound
 rather than an assumption. The library root's imports of `Nats.lean:14`,
 `Nats.lean:24` and `Nats.lean:25` are the other direction: the gate runs because
-the root imports all three gate modules. The connection gate imports the six
-ownership bundles (`Nats/Connection/Invariants.lean:31-36`), the client gate the
+the root imports all three gate modules. The connection gate imports the two result
+bundles, the INFO witness bundle and the six ownership bundles
+(`Nats/Connection/Invariants.lean:29-38`), the client gate the
 two on the session path (`Nats/Client/Invariants.lean:15,17`), and the service
 gate the connection gate itself, for the command
 (`Nats/Service/Invariants.lean:10-12`).
@@ -164,10 +166,9 @@ gate the connection gate itself, for the command
 The identifiers `C11`–`C72` are the ones `README.md` and `docs/architecture.md` use, and
 the ones the theorem bundles group themselves by. `C11`–`C34` are the protocol and
 machine results; `C37`–`C72` are the pure client model's, except `C37` (the pure
-boundary), `C46`'s one-head `dropOldest` condition and `C67` (the public name surface),
-which are behavioural or structural and have no single theorem. Within the proved
-range, `C26` and `C30` carry theorems whose concrete witnesses are deferred; `C35` and
-`C36` are open support criteria with no declaration. The
+boundary) and `C67` (the public name surface), which are behavioural or structural and
+have no single theorem. Each proved identifier carries its concrete witness; `C35` and
+`C36` are fixed-input evaluations declared and gated beside them. The
 [proof map](proofs.md) resolves each identifier to declarations. `C1`–`C9` are
 behavioural requirements (`C8` structural): their evidence is the modules and the
 checks described in the [module map](modules.md). `C10` is this directory.
@@ -201,7 +202,7 @@ nix develop -c bash scripts/check.sh
 `Nats.Connection.Invariants`, `Nats.lean:24` imports `Nats.Client.Invariants`
 and `Nats.lean:25` imports `Nats.Service.Invariants`,
 and the gate is an elaborator command that runs whenever a module listing its
-names is elaborated (`Nats/Connection/Invariants.lean:19-25`,
+names is elaborated (`Nats/Connection/Invariants.lean:16-27`,
 `Nats/Client/Invariants.lean:1-18`, `Nats/Service/Invariants.lean:1-15`).
 `NatsTest` and `nats-test` are default targets (`lakefile.toml:5`), so
 `lake build` compiles the checks and the executable, but it does not run them: a

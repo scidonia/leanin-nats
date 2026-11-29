@@ -680,7 +680,7 @@ wildcard-routing model's (`Nats.Service.Wildcard`, `Nats/Service/Handler.lean:10
 `Nats.exactPattern_moreSpecific_than_other` and `Nats.splitTokens_joinTokens_of_valid`
 — and four are the wildcard-cover results audited at `:259,262,265,268` in
 `Nats/Subject/`. The allowlist, the mechanism and the failure behaviour are the
-connection gate's (`Nats/Connection/Invariants.lean:46-79`); this module adds names,
+connection gate's (`Nats/Connection/Invariants.lean:48-81`); this module adds names,
 and `Nats.lean:25` imports it, so the default library build runs all 37.
 
 The wildcard-routing model and the cover results are model-only: no runtime or
@@ -696,10 +696,10 @@ the runtime that drives it, against a broker or a loopback peer (see
 
 `Nats/Client/Invariants.lean` imports `Nats.Connection.Invariants`, so the
 connection registrations still run, and adds nine `#assert_core_axioms` blocks
-(`:24-93`): headers (2 names), the inbound payload limit (2), subjects (3), the
-queue (6), the queue's delivery ownership (1), the request settlement's ownership
-(1), requests (6), the session (11) and session dequeue (5). The 37 names are
-audited with the same allowlist and the same report as the connection's 71 and the
+(`:24-94`): headers (2 names), the inbound payload limit (2), subjects (3), the
+queue (7), the queue's delivery ownership (1), the request settlement's ownership
+(1), requests (6), the session (11) and session dequeue (5). The 38 names are
+audited with the same allowlist and the same report as the connection's 74 and the
 service gate's 37; the mechanism is the one in
 [proofs.md](proofs.md#the-axiom-gate-c20).
 
@@ -757,34 +757,46 @@ limit and refusals (C15, C19), fatal errors (C16), live sids (C17, C29), flush o
 group (`:208-247`) pins the handshake to the transport's fact:
 `handshake_tls_demand_met` (`:208`), `handshake_tls_requires_verified_carrier`
 (`:221`) and `handshake_accepts_verified_carrier` (`:231`), beside the three revised
-handshake proofs. Each theorem has a
-concrete witness `example` beside it.
+handshake proofs. Each machine theorem has a
+concrete witness `example` beside it; C30's is the literal later-`INFO` step in the
+INFO witness bundle below, because its hypothesis is a fixed parse.
 
 **Its stated limit.** `takeFrames` is private, so no statement in this module can name
 it; the malformed-frame result characterises the machine's answer to the splitter's
 report, not which bytes the splitter rejects. That link is `Nats.Connection`'s
 totality proof and `feed_refines_decoded_frames` (C34) (`:17-26`).
 
+## `Nats.Connection.Invariants.InfoWitness` — the fixed `INFO` object
+
+The bundle imports `Nats.Connection.Invariants.Machine` (`:11`). It declares the
+structural `Except` decision procedure the fixed-input results need (`:24`), the fixed
+`{"max_payload":8}` parse (C36, `:41`), the credentials payload's member list and
+member fold (C35, `:54`, `:63`), and the literal later-`INFO` step that witnesses C30
+(`:75`). The fixed-input theorems are closed with `decide +kernel`, so the kernel
+performs the evaluation and the gate can audit it; `Nats.Info.Info` derives
+`DecidableEq` for the same reason.
+
 ## `Nats.Connection.Invariants` — the axiom gate
 
-The module imports `Lean`, both result bundles and the six ownership bundles
-(`:28-36`) and defines one command, `#assert_core_axioms` (`:46-79`), then invokes it
-over eleven explicit lists (`:83-198`).
+The module imports `Lean`, the two result bundles, the INFO witness bundle and the six
+ownership bundles (`:29-38`) and defines one command, `#assert_core_axioms`
+(`:48-81`), then invokes it over twelve explicit lists (`:85-207`).
 
 For each name the command resolves the declaration, requires a theorem
 (`.thmInfo`) whose type is a proposition, collects its complete axiom set with
 `Lean.collectAxioms` — the kernel record rather than the text of `#print axioms` —
 prints one line with the rendered set (including `[]`), and fails compilation when a
 set contains `sorryAx` or any name outside `{propext, Classical.choice, Quot.sound}`
-(`:47-79`). The eleven lists are the 23 wire results, the 28 machine results, the six
+(`:49-81`). The twelve lists are the 23 wire results, the 28 machine results, the six
 carrier-TLS handshake results, the seven
-replacement results, the one refinement result and the six ownership results: 71
-audited theorems in this module's registrations (`:83-106`, `:110-138`, `:146-152`,
-`:156-163`, `:167-168`, `:172-198`).
+replacement results, the three fixed-`INFO`/credentials results, the one refinement
+result and the six ownership results: 74 audited theorems in this module's
+registrations (`:85-108`, `:112-140`, `:148-154`, `:158-165`, `:169-172`, `:176-177`,
+`:181-207`).
 
 There is no module sweep; every audited theorem is named in one of the lists, and the
 gate runs because `Nats.lean:14` imports this module, `Nats.lean:24` imports
-`Nats.Client.Invariants`, whose nine blocks add the client model's 37 names, and
+`Nats.Client.Invariants`, whose nine blocks add the client model's 38 names, and
 `Nats.lean:25` imports `Nats.Service.Invariants`, whose 37 blocks add the service
 gate's 37 names. It is described in detail in
 [proofs.md](proofs.md#the-axiom-gate-c20).

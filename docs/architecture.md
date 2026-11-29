@@ -468,8 +468,9 @@ deliveries, events, request settlements and at most one close. It adds no
 transport: a caller supplies the `INFO` it read, the bytes it read and the
 deadlines it observed, and carries out the effects itself. The model's invariant
 bundles live in `Nats/Client/Invariants/` and are audited by the same gate; `C37`
-(the pure boundary), `C46`'s one-head `dropOldest` condition and `C67` (the public
-names) are behavioural or structural, not theorems.
+(the pure boundary) and `C67` (the public names) are behavioural or structural, not
+theorems, and `C46`'s one-head `dropOldest` condition is
+`receive_dropOldest_atomic`.
 
 **Closed when** every model transition and rejection is exercised by scripted
 bytes, no check in this phase opens a socket, and the model's invariant bundles

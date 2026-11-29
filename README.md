@@ -133,7 +133,7 @@ for a bearer JWT. The live observations of those styles are the six results
 recorded in `packages/auth-nkey/README.md`; the client routes are covered by the
 core and package checks and the fake-peer scenarios.
 
-The axiom gate audits 145 theorem names — thirteen of them the service model's
+The axiom gate audits 149 theorem names — thirteen of them the service model's
 contract and lifecycle results, fourteen the wildcard-routing model's, eight the
 message-ownership results of the receive and hand-over path, six the carrier-TLS
 handshake results, and four the wildcard-cover results — and `nats-test` runs 233
@@ -387,8 +387,8 @@ the later ones build on the earlier ones.
    the caller's, and a transport that carries the effects belongs to phase 2b.
    It closes with every model transition and rejection exercised by scripted
    bytes, no check opening a socket, and the model's gated invariants proved and
-   audit-clean; C37, C46 and C67 are the pure boundary, the one-head `dropOldest`
-   condition and the public name surface rather than theorems. The responder side,
+   audit-clean; C37 and C67 are the pure boundary and the public name surface rather
+   than theorems, and C46's one-head `dropOldest` condition is proved. The responder side,
    `Nats.Service`, is proved to the same standard: its thirteen audited results
    fix the handler's answer proof and the responder session's pure acceptance,
    completion with an optional answer, interleaving and lifecycle. Its only `IO`
