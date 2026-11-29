@@ -193,9 +193,12 @@ nix develop -c .lake/build/bin/nats-test
 and `Nats.lean:25` imports `Nats.Service.Invariants`,
 and the gate is an elaborator command that runs whenever a module listing its
 names is elaborated (`Nats/Connection/Invariants.lean:19-25`,
-`Nats/Client/Invariants.lean:1-18`, `Nats/Service/Invariants.lean:1-15`). `NatsTest` and `nats-test` are default
-targets (`lakefile.toml:5`), so a broken check fails the build rather than
-waiting for someone to run the suite.
+`Nats/Client/Invariants.lean:1-18`, `Nats/Service/Invariants.lean:1-15`).
+`NatsTest` and `nats-test` are default targets (`lakefile.toml:5`), so
+`lake build` compiles the checks and the executable, but it does not run them: a
+check whose assertion fails is reported only by `nats-test`, the run
+`nix flake check` and `scripts/packages-build.sh` perform. A check that does not
+elaborate fails `lake build`.
 
 ## Conventions
 
