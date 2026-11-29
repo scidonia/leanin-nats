@@ -449,9 +449,12 @@ authentication happens above this package once a signer is supplied.
 Two parts of the phase are still missing. Reconnect and subscription replay are a
 machine transition over state the session already retains, and the loop does not
 perform them: a dropped connection ends the client with its cause. And `CONNECT`
-does not advertise `no_responders`: the core leaves it out on purpose and the model
-reads a status 503 from the response header block instead, so a request to a subject
-nobody subscribes to settles as `timeout` rather than `noResponders`.
+does not advertise `no_responders`: the core leaves it out on purpose, and a
+server sends the status-503 header only when the client advertises the option, so
+a request to a subject nobody subscribes to settles as `timeout` rather than
+`noResponders` over either transport. The model's `noResponders` settlement is
+checked against a scripted `HMSG` and stays unreachable over the wire until the
+option is advertised.
 
 **Open.** To close this phase, scenarios against a real `nats-server` must show
 delivery, single delivery per queue group, request/reply, flush ordering, a loud

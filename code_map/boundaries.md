@@ -276,8 +276,11 @@ The core library does not provide these, and no theorem is about them:
   exactly `publish`, `subscribe`, `unsubscribe`, `flush` and `close`
   (`Nats/Connection.lean:540-637`). A request is a pure model instance above the
   connection (`Nats/Client/Request.lean`), matched by its exact inbox; `no_responders`
-  is left out of `CONNECT` on purpose (`:26-27`, `:227-240`), and the model reads a
-  status 503 from the response header block instead.
+  is left out of `CONNECT` on purpose (`:26-27`, `:227-240`), and a server sends the
+  status-503 header only when the client advertises the option, so over these
+  transports a no-subscriber request settles as `timeout`. The model's 503 settlement
+  is checked against a scripted `HMSG` and is unreachable on the wire until the option
+  is advertised.
 - **TLS.** An `INFO` requiring TLS ends the connection with a cause rather than
   starting a handshake this client cannot complete (`Nats/Connection.lean:325-331`), and
   `CONNECT` declares `tls_required:false`.
