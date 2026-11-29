@@ -1,7 +1,9 @@
 /-
   The test suite's entry point: every check prints its own line, and the
-  process exits non-zero when any of them failed, so `lake build` and
-  `nix flake check` fail loudly rather than report a green build.
+  process exits non-zero when any of them failed.  `lake build` compiles this
+  executable without running it; the non-zero exit is what makes `nats-test`
+  and `nix flake check` — which runs the suite — fail rather than report a
+  green build.
 -/
 import NatsTest.Harness
 import NatsTest.Info

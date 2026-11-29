@@ -85,17 +85,18 @@ the Lean DSL `lakefile.lean`: an `openssl_o` target, a static
 ```bash
 cd packages/auth-nkey
 nix develop -c lake build
-nix develop -c lake exe nats-auth-nkey-test      # 17 checks
+nix develop -c lake exe nats-auth-nkey-test      # 19 checks
 ```
 
-`nix flake check` builds this package's native target in the sandbox. The live
-checks need a real broker and are not sandbox checks.
+`nix flake check` builds this package's native target and runs its pure checks
+in the sandbox. The live checks need a real broker and are not sandbox checks.
 
 ## Evidence
 
-The 17 focused checks cover RFC 8032 Ed25519 signatures and public keys,
-canonical base64url spelling and length, invalid seed sizes, `nkeyFromSeed`,
-strict `.creds`, `bearerJwt`, and the exact `CONNECT` field bindings. The core
+The 19 focused checks cover RFC 8032 Ed25519 signatures and public keys,
+canonical base64url spelling and length, invalid seed sizes at the Lean wrappers
+and at the raw entry points, `nkeyFromSeed`, strict `.creds`, `bearerJwt`, and
+the exact `CONNECT` field bindings. The core
 suite runs 231 checks, including the two public-NKey encoder checks. The three
 fake-peer scenarios in `examples/auth-nkey` are the client-route basis: NKey
 `nkey`+`sig`, seeded JWT `jwt`+`sig` with no `nkey`, and bearer JWT `jwt` alone

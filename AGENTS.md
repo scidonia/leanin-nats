@@ -7,7 +7,7 @@ Lean and Lake come from the flake. Run every toolchain command through it:
 ```bash
 nix develop -c lake build
 nix develop -c .lake/build/bin/nats-test
-nix develop -c bash scripts/packages-build.sh
+nix develop -c bash scripts/check.sh
 nix flake check
 ```
 
@@ -15,8 +15,13 @@ The core is the repository root, the Lake package `nats`, and has no Lake
 dependencies: every module elaborates from Lean's own library, so the core
 builds without a network beyond the flake's own inputs. Optional packages under
 `packages/` declare their own dependencies — a runtime, a crypto library, an
-HTTP library — and the core never imports them; `scripts/packages-build.sh`
-builds the core, runs `nats-test`, and builds every package where it lives.
+HTTP library — and the core never imports them; `scripts/check.sh` is the gate:
+it runs the core suite, the `transport-tcp` and `transport-ws` suites,
+`packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure checks, the
+auth-nkey flow contract, the echo build and the WebSocket scenario drivers. The
+auth-nkey live script stays outside it. `scripts/packages-build.sh` is the
+separate build-only helper (the core build, `nats-test`, and every package and
+example build).
 `packages/README.md` states the boundary and the interfaces a package plugs
 into. When a package adds a dependency, that dependency belongs in the flake's
 check inputs and in that package's manifest, never in the core.
@@ -40,9 +45,17 @@ says which instrument produced it.
   audit is not clean does not establish its invariant, however green the rest of
   the build.
 - Byte-level and API-level behavior is covered by a check in `NatsTest`, run by
-  `nats-test`. Both are default targets, so a broken check fails the build. A
-  check drives the public API with literal bytes and asserts on the ordered
-  effects a caller and a transport would carry out.
+  `nats-test`. The `NatsTest` library and `nats-test` executable are default
+  targets, so `lake build` compiles both; compiling a check does not run it, and
+  a failing assertion is reported only when `nats-test` runs, which
+  `scripts/packages-build.sh` and `nix flake check` make it do. A check drives
+  the public API with literal bytes and asserts on the ordered effects a caller
+  and a transport would carry out.
+- The `transport-tcp` and `transport-ws` suites, `packages/auth/scripts/test.sh`
+  (pure and live), the auth-nkey pure checks and flow contract, the echo build
+  and the WebSocket scenario drivers are run by `scripts/check.sh`;
+  `nix flake check` runs that gate in a sandbox. The auth-nkey live script is
+  outside it.
 - Server behavior is observed against a real broker once a transport lands, and
   a claim about it says what was observed and against which broker. Until then
   it is not claimed: a scripted byte sequence establishes what the client emits
@@ -54,8 +67,13 @@ says which instrument produced it.
 ## Tests
 
 - Checks live in `NatsTest/`, in the `NatsTest` library, and run from the
-  `nats-test` executable. Both are default targets, so `lake build` fails when a
-  check does; `nix flake check` runs the same build and the suite in a sandbox.
+  `nats-test` executable. Both are default targets, so a default `lake build`
+  compiles them, but it does not run them: a check that does not elaborate fails
+  `lake build`, while a check whose assertion fails is reported only by
+  `nats-test`. `scripts/check.sh` runs the core suite, the transport and auth
+  package suites, the auth-nkey pure checks and flow contract, the echo build
+  and the WebSocket drivers; `nix flake check` runs that gate in a sandbox, and
+  the auth-nkey live script is outside the gate.
 - A check names the property it establishes, not the function it calls:
   "HPUB reports the header size and the header-plus-payload total" rather than
   "encodeHpub works".

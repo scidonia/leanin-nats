@@ -10,9 +10,10 @@ defaultTargets = ["NatsAuth", "NatsAuthTest", "nats-auth-test"]
 name = "nats"
 path = "../.."
 
-# The checks are part of the default targets, so `lake build` fails when one of
-# them does.  The live checks need a broker and therefore run from
-# `scripts/test.sh`, which starts one; `lake build` builds their executable.
+# The checks are part of the default targets, so `lake build` compiles them,
+# and an elaboration failure fails the build; it does not run them.  The live
+# checks need a broker, so `scripts/test.sh` starts one and runs the executable
+# that `lake build` builds.
 [[lean_lib]]
 name = "NatsAuth"
 

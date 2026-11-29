@@ -588,16 +588,16 @@ it is given, and carries that client's inbound messages back to the session. It 
 the core's one `IO` module: `Nats.lean` does not import it, and the transport
 packages import it directly.
 
-**The transport record.** `Ops` (`:51`) is the smallest surface the loop needs,
+**The transport record.** `Ops` (`:54`) is the smallest surface the loop needs,
 parameterized by the client, the subscription and the error type: `subscribe`,
-`unsubscribe`, `publish`, `flush` (with the runtime's own timeout), the
-subscription's `next`, `waitClosed`, and `errorMessage`. Each transport keeps its own
-nominal `ClientError` and supplies the last one, so nothing here unifies the error
-types.
+`invalidSubject`, `unsubscribe`, `publish`, `flush` (with the runtime's own
+timeout), the subscription's `next`, `waitClosed`, and `errorMessage`. Each
+transport keeps its own nominal `ClientError` and supplies `errorMessage` and
+`invalidSubject`, so nothing here unifies the error types.
 
-**The loop.** `serveSubscription` (`:138`) takes the subscription's next message until
-it ends; `serveOne` (`:101`) applies it. Under one mutex it turns the message into a
-`Request` (`requestOf`, `:83`) — subject and reply only when they are UTF-8, the
+**The loop.** `serveSubscription` (`:144`) takes the subscription's next message until
+it ends; `serveOne` (`:107`) applies it. Under one mutex it turns the message into a
+`Request` (`requestOf`, `:89`) — subject and reply only when they are UTF-8, the
 payload as its exact bytes — advances a local id counter, runs `Session.step` for the
 accept and, unless that is refused, the complete, and then performs the model's
 `publish` effects in order. A publish the transport refuses is sent to the fault
@@ -605,16 +605,18 @@ channel; a refused request emits nothing, which is the protocol's own answer. Th
 state resets to the initial one whenever nothing is pending, so the model's
 accepted-id bookkeeping stays bounded to the pending window.
 
-**Starting and stopping.** `start` (`:235`) drops repeated exact keys
-(`uniqueSubjects`, `:215`), subscribes to each remaining subject once, flushes with a
-bounded 5000 ms, and withdraws what it made if a subscription or the flush fails
-(`subscribeAll`, `:190-209`, and `start`'s flush-failure branch, `:243-247`). A failed
+**Starting and stopping.** `start` (`:256`) drops repeated exact keys
+(`uniqueSubjects`, `:232`), refuses a subject that is not an exact key
+(`Ops.invalidSubject`) before subscribing it, subscribes to each remaining
+subject once, flushes with a bounded 5000 ms, and withdraws what it made if a
+subscription or the flush fails (`subscribeAll`, `:196-226`, and `start`'s
+flush-failure branch, `:264-268`). A failed
 withdrawal's own error is returned in place of the setup error that began the
 rollback, so an error never stands for a cleanup that did not finish
-(`withdrawAll`, `:170-188`). It then starts one serving task per subscription and
+(`withdrawAll`, `:176-194`). It then starts one serving task per subscription and
 one that closes the fault channel once `waitClosed` reports the client's end, and
-returns a `Responder` (`:152`) carrying the client and the faults.
-`Responder.nextFault` (`:165`) reads the fault channel. There is no responder-owned
+returns a `Responder` (`:158`) carrying the client and the faults.
+`Responder.nextFault` (`:171`) reads the fault channel. There is no responder-owned
 close: closing the client is what ends serving.
 
 **Left to other layers.** A transport supplies `Ops` and an error projection and
@@ -770,7 +772,7 @@ the same read (`DecodeSliceMsgOwnership.lean:525`,
 
 `NatsTest/Harness.lean` is the whole harness: `Result` (`:8`), `check` (`:18`) and
 `checkEq` (`:26`) print one line per check, and `summarize` (`:30`) prints the tally
-and decides the exit status. `NatsTest/Main.lean:16` runs six groups in order and
+and decides the exit status. `NatsTest/Main.lean:18` runs six groups in order and
 returns 0 only when every check passed.
 
 | module | checks | registered at | subject |
