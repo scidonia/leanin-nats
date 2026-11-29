@@ -5,8 +5,9 @@ A NATS client written in Lean 4.
 ## Status
 
 The client protocol and the client model above it are implemented as pure data,
-and checked against byte strings; the service side at the end of this list is pure
-data too, and its evidence is its audited theorems and their witnesses:
+and checked against byte strings; the service side's contract and responder
+session are pure data too, with one `IO` field where a handler does its work,
+and that side's evidence is its audited theorems and their witnesses:
 
 - `Nats.Wire` encodes the commands a client sends and decodes the frames a
   server sends, incrementally. The receive path grows one buffer and scans it
@@ -62,17 +63,26 @@ data too, and its evidence is its audited theorems and their witnesses:
 - `Nats.Service` is the responder side. Apart from its gate module, it depends on
   `Nats.Wire` alone. A subject key routes to a `Handler` that carries the contract
   its answers uphold: `accepts` says which request payloads it takes at all,
-  `relates` says which responses satisfy it for a given payload, and `fulfills`
-  carries the proof that every accepted payload's computed response stands in that
-  relation, so no handler can be built without that obligation.
-- `Nats.Service.Session` runs a handler behind the service's exact-key routing as
-  a responder session. Accepting a request stores one pending entry binding its
-  id, reply subject, payload, handler and the handler's acceptance proof; a
-  completion emits exactly one response to that entry's own reply subject,
-  carrying that handler's answer to that payload, and a repeated completion emits
-  nothing. A request with no reply subject is refused rather than answered
-  somewhere else, and two distinct requests completed one after the other keep
-  their own reply subjects and answers. The lifecycle is a fence: a drain stops
+  `relates` says which responses satisfy it for a given payload, and `respond` is
+  concrete `IO` work returning an `Answer` — the bytes to publish together with
+  the proof that those bytes stand in the contract's relation to the request. A
+  handler can therefore do whatever work its answer needs, while acceptance and
+  the relation stay pure: both are values, and only `respond` runs in `IO`.
+- `Nats.Service.Session` models accepted handler work behind the service's
+  exact-key routing as a pure responder session: it holds the pending entries,
+  enforces the lifecycle, and emits the publish effect. Accepting a request
+  stores one pending entry binding its id, reply subject, payload, handler and
+  the handler's acceptance proof, and reports exactly that entry as
+  `Outcome.scheduled`; a completion supplies the answer bytes the handler
+  returned, or `none` for no answer, emits a publish effect carrying exactly
+  those bytes to that entry's own reply subject, and removes the entry, and a
+  repeated completion emits nothing. The session runs no handler work:
+  `completeWith` emits the publish effect for the returned `Answer`'s own bytes,
+  and the answer's proof is what ties them to the entry's contract. A request
+  with no reply subject is refused rather than answered somewhere else, and two
+  distinct requests completed one after the other keep their own reply subjects
+  and
+  answers. The lifecycle is a fence: a drain stops
   acceptance while the outstanding requests complete, the completion of the last
   one publishes its response and then closes, a close with work outstanding is
   refused as `outstanding`, and a request on a session that is not `open` is
@@ -88,11 +98,12 @@ uses and the live auth checks run through, and a plaintext `ws://` WebSocket
 transport over the pinned `leanws` (`packages/transport-ws`; the upgrade and
 binary carrier are `NatsTransport/WS/Channel.lean:51-78`, and `start` is
 `NatsTransport/WS/Client.lean:504`). Neither adds reconnect or subscription replay,
-and neither speaks TLS: `wss` is left to an ingress. The WebSocket package's eighteen
-checks pass, ten of them against a plaintext `ws://` listener of `nats-server`
+and neither speaks TLS: `wss` is left to an ingress. The WebSocket package's nineteen
+checks pass, eleven of them against a plaintext `ws://` listener of `nats-server`
 v2.15.3 and eight against a loopback peer — one server build, not a promise about
-other versions. The core package holds one `IO` module, the transport-neutral
-responder runtime `Nats/Service/Runtime.lean:54-278`; it is outside `Nats.lean`'s
+other versions. In the core package, serving `IO` lives in the transport-neutral
+responder runtime `Nats/Service/Runtime.lean` (`:1-454`) and in a handler's
+`respond` field; the runtime is outside `Nats.lean`'s
 import graph (`Nats.lean:10-25`) and the two transport packages import it directly.
 Its `start` subscribes only exact subject keys: a subject that is not one — a
 wildcard or a malformed token — is refused at start, loudly, before it is
@@ -110,7 +121,7 @@ for a bearer JWT. The live observations of those styles are the six results
 recorded in `packages/auth-nkey/README.md`; the client routes are covered by the
 core and package checks and the fake-peer scenarios.
 
-The axiom gate audits 136 theorem names — eleven of them the service model's
+The axiom gate audits 138 theorem names — thirteen of them the service model's
 contract and lifecycle results, fourteen the wildcard-routing model's, eight the
 message-ownership results of the receive and hand-over path, and four the
 wildcard-cover results — and `nats-test` runs 232 checks. The gate runs during
@@ -143,9 +154,11 @@ nix flake check                                    # the same gate in a sandbox
 
 `scripts/check.sh` runs the core suite, the transport and auth package suites
 (the auth suites and the auth-nkey live script start their own brokers), the
-auth-nkey flow contract, the echo build and the WebSocket scenario drivers. The
-driver list is derived from the driver each `packages/transport-ws/tests/*.md`
-file names, so a new scenario is added there rather than in the script.
+auth-nkey flow contract, the echo build and each package's scenario drivers.
+Each package's driver list is derived from its own `tests/*.md` contract files —
+TCP from `packages/transport-tcp/tests/`, WebSocket from
+`packages/transport-ws/tests/` — so a new scenario is added there rather than in
+the script.
 
 `lake build` compiles the tests too: `NatsTest` and `nats-test` are default
 targets, so `lake build` compiles the test library and the executable. It does
@@ -169,7 +182,7 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 | `Nats/Subscription.lean` | `Options`, the three queue policies, and a subscription's bounded queue and counters |
 | `Nats/Request.lean` | `RequestError` and the `RequestResult` outcome of a request |
 | `Nats/Client.lean`, `Nats/Client/` | the pure client session: inbound limit, queues, request tracker, session, and `Nats.Event` |
-| `Nats/Service/` | the pure responder side: the handler and the contract it upholds, the responder session with its state invariants and total transition, and the service gate blocks |
+| `Nats/Service/` | the responder side: the contract, the handler whose `respond` work is `IO` and returns its answer with its proof, the pure responder session with its state invariants and total transition, and the service gate blocks |
 | `Nats/Service/Runtime.lean` | the transport-neutral responder runtime: the explicit transport operations and the serving loops the transport packages drive; not imported by `Nats.lean` |
 | `NatsTest/` | the checks and their harness; `NatsTest/Main.lean` is the executable's entry point |
 | `packages/` | one Lake package per dependency boundary: `auth` (token/user-password), `auth-nkey` (NKey, seeded JWT and bearer JWT via OpenSSL), `transport-tcp` and `transport-ws` (plaintext `ws://`); see `packages/README.md` |
@@ -264,16 +277,19 @@ The format is the one documented at
   a live settlement sends that `UNSUB`, and a fatal close suppresses it because
   there is no live connection. Closing settles every pending instance with the
   close's cause; status 503 settles its own instance as `noResponders`.
-- **A handler carries its obligation as a field.** `Handler.fulfills` states that
-  every payload its contract accepts has a response the contract's relation
-  admits, so `response_satisfies_contract` is that field read back for one payload
-  rather than a fact about a function someone might forget to prove. `accepts`
-  decides in `Bool` and `relates` is a `Prop` on purpose: refusing a request and
-  answering it wrongly are different failures, and the relation names the second
-  without folding it into the first.
+- **A handler carries its proof in its answer.** `respond` is concrete `IO` and
+  returns an `Answer` for an accepted payload: the bytes to publish and the proof
+  that those bytes stand in the contract's relation to that payload. So
+  `Handler.answer_satisfies_contract` is the answer's own field surfaced for one
+  payload, and the session can emit the publish effect for `answer.bytes`
+  without running handler work or trusting a response computed elsewhere.
+  `accepts` decides in `Bool` and `relates` is a `Prop` on purpose: refusing a
+  request and answering it wrongly are different failures, and the relation names
+  the second without folding it into the first.
 - **A pending request holds the inputs of its own answer.** A completion does not
-  look the answer up: the pending entry stores the handler, the payload that
-  handler accepted, the reply subject and the acceptance proof, so the emitted
+  look the handler or the payload up: the pending entry stores the handler, the
+  payload that handler accepted, the reply subject and the acceptance proof, and
+  the completion supplies the bytes that handler returned; so the emitted
   response is that handler's answer to that payload, addressed to that request's
   inbox. Pending ids are unique and already among the seen ids by the state's own
   invariant, so a completion removes exactly the selected entry and a repeat
@@ -355,10 +371,12 @@ the later ones build on the earlier ones.
    bytes, no check opening a socket, and the model's gated invariants proved and
    audit-clean; C37, C46 and C67 are the pure boundary, the one-head `dropOldest`
    condition and the public name surface rather than theorems. The responder side,
-   `Nats.Service`, is pure in the same way and proved to the same standard: its
-   eleven audited results fix the handler's contract and the responder session's
-   acceptance, completion, interleaving and lifecycle, and it too adds no
-   transport. The message-ownership results connect the view decoder to the
+   `Nats.Service`, is proved to the same standard: its thirteen audited results
+   fix the handler's answer proof and the responder session's pure acceptance,
+   completion with an optional answer, interleaving and lifecycle. Its only `IO`
+   is a handler's `respond`, which the runtime outside `Nats.lean`'s imports
+   runs; the model itself adds no transport. The message-ownership results
+   connect the view decoder to the
    model's hand-over:
    a completed message owns its frame, and its field and header ranges are views
    of that frame; the connection delivery, the subscription queue and a

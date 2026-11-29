@@ -489,63 +489,72 @@ public names: `Nats.Msg`, `Nats.Subscription`, `Nats.Options`, `Nats.Event`,
 `Nats.Connection.Subscription` is a distinct declaration — the machine's sid
 table — not an alias.
 
-## `Nats.Service.Handler` — the handler and its contract
+## `Nats.Service.Handler` — the handler and its answer
 
 `Nats/Service/Handler.lean` is the vocabulary of a service subject: what a
 service promises about its answers, and the responder that keeps the promise. It
 imports `Nats.Wire` and `Nats.Subject` and nothing else.
 
-**Values.** `Contract` (`:34`) is `accepts : Wire.Bytes → Bool` and
+**Values.** `Contract` (`:39`) is `accepts : Wire.Bytes → Bool` and
 `relates : Wire.Bytes → Wire.Bytes → Prop`: whether a request payload is taken at
 all, and which response payloads satisfy the contract for a request payload. The
 two are separate so a refusal and a wrong answer stay different failures.
-`Handler` (`:44`) is an exact subject key, a `Contract`,
-`respond : Wire.Bytes → Wire.Bytes`, and
-`fulfills : ∀ payload, accepts payload = true → relates payload (respond payload)`.
-That last field is the handler's obligation carried as data, so a handler cannot be
-built without its contract holding for every payload it accepts.
+`Answer` (`:51`) is the bytes to publish for one payload together with
+`satisfies : contract.relates payload bytes`, so the correctness proof travels in
+the value. `Handler` (`:62`) is an exact subject key, a `Contract`, and
+`respond : (payload : Wire.Bytes) → contract.accepts payload = true →
+IO (Answer contract payload)`: concrete `IO` work that returns its answer and its
+proof, so a handler can do whatever work the answer needs while the session that
+emits the publish effect for it stays pure.
 
-**The contract surface.** `response_satisfies_contract` (`:58`) reads `fulfills`
-back for one payload: an accepted payload's computed response stands in the
-contract's relation to it. `echoContract` (`:66`) takes every payload and requires
-the response to equal the request; `echoHandler` (`:72`) answers the key `"echo"`
-with the request's own bytes, and its witness instantiates the theorem at a literal
-payload (`:80-82`).
+**The contract surface.** `Handler.answer_satisfies_contract` (`:73`) surfaces an
+answer's own proof for one payload: its bytes stand in the handler's contract
+relation to that payload. `echoContract` (`:81`) takes every payload and requires
+the response to equal the request; `echoHandler` (`:87`) answers the key `"echo"`
+with the request's own bytes from `pure ⟨payload, rfl⟩`, and the two witnesses
+instantiate the theorem at a literal payload (`:94-101`).
 
 **Left to other layers.** Nothing here routes, accepts or emits: the subject key is
 held so a handler carries the key it answers, and matching a request to a handler
-belongs to `Nats.Service.Session`. A response is `Wire.Bytes`, so how those bytes
-leave the process is a later carrier's business; no transport is named in this
-module.
+belongs to `Nats.Service.Session`. A response is `Wire.Bytes` inside an `Answer`,
+so how those bytes leave the process is a later carrier's business; no transport
+is named in this module.
 
 ## `Nats.Service.Session` — the responder session
 
-`Nats/Service/Session.lean` runs a handler behind exact-key routing as a pure
-transition: a `State` and one `Input` give the next `State`, an ordered effect list
-and an optional refusal (`:1-36`).
+`Nats/Service/Session.lean` models accepted handler work behind exact-key
+routing as a pure transition: a `State` and one `Input` give the next `State`, an
+ordered effect list, the pending entry that an acceptance scheduled, and an
+optional refusal.
 
-**Values.** `Service` (`:45`) is `handlerFor : String → Option Handler` plus
+**Values.** `Service` (`:50`) is `handlerFor : String → Option Handler` plus
 `handlerFor_is_keyed`, so a handler returned for a key owns that key. `Request`
-(`:56`) is a caller-chosen id, a subject, an optional reply subject and a payload.
-`Pending` (`:73`) is an accepted request: id, reply subject, payload, the handler
+(`:61`) is a caller-chosen id, a subject, an optional reply subject and a payload.
+`Pending` (`:78`) is an accepted request: id, reply subject, payload, the handler
 that took it, and the proof that this handler's contract accepted this payload, so
-an entry cannot exist for a payload the handler would have refused. `Phase` (`:91`)
-is `open`, `draining` or `closed`. `State` (`:113`) is the phase, the seen ids and
+an entry cannot exist for a payload the handler would have refused. `Phase` (`:96`)
+is `open`, `draining` or `closed`. `State` (`:118`) is the phase, the seen ids and
 the pending entries, with two invariants of its own: pending ids are unique, and
-every pending id is already a seen id. `Refusal` (`:132`) names the failing
+every pending id is already a seen id. `Refusal` (`:137`) names the failing
 condition — `phase`, `stale`, `noReply`, `unknownSubject`, `rejected`,
-`outstanding`. `Input` (`:152`) is a request arriving, a completion naming one id,
-a drain or a close; `Effect` (`:168`) is one `publish` carrying a request id, a
-reply subject and a response, or the terminal `closed`; `Outcome` (`:176`) is a
-state, an effect list and an optional refusal.
+`outstanding`. `Input` (`:158`) is a request arriving, a completion naming one id
+and the answer bytes it publishes (`none` releases the entry without an answer),
+a drain or a close; `Effect` (`:175`) is one `publish` carrying a request id, a
+reply subject and a response, or the terminal `closed`; `Outcome` (`:183`) is a
+state, an effect list, the pending entry that an acceptance scheduled, and an optional
+refusal.
 
-**The transition.** `step` (`:211`) checks acceptance in a fixed order — phase, a
+**The transition.** `step` (`:225`) checks acceptance in a fixed order — phase, a
 seen id, a routed subject, a reply subject, the handler's contract — so a request
 that fails several is refused by the first one reached: `phase`, `stale`,
-`unknownSubject`, `noReply`, `rejected`. Acceptance appends exactly one `Pending`
-and records its id, emitting nothing. A completion finds the pending id, emits
-`publish id reply (handler.respond payload)` built from that record and filters the
-record out; because pending ids are unique, exactly the selected entry is removed.
+`unknownSubject`, `noReply`, `rejected`. Acceptance appends exactly one `Pending`,
+records its id, reports that exact entry as `Outcome.scheduled`, and emits
+nothing. A completion finds the pending id, emits `publish id reply bytes` from
+that record's reply subject and the supplied answer bytes, and filters the record
+out; because pending ids are unique, exactly the selected entry is removed, and a
+completion carrying `none` removes it and publishes nothing. `completeWith`
+(`:550`) is the same transition applied to a returned `Answer`: it publishes that
+answer's own bytes.
 While draining, a completion that leaves the pending list empty emits the response
 and then `closed` and moves to `closed`; a `closed` session refuses a completion as
 `phase`, and an id that is not pending is `stale`. A drain from `open` moves to
@@ -557,68 +566,91 @@ with one `closed` effect; a close in `closed` is refused as `phase`. A refusal i
 returned in `Outcome` beside an empty effect list, so a refused input emits
 nothing.
 
-**The effect projection.** `Session.publishes` (`:398`) reads an effect list as its
+**The effect projection.** `Session.publishes` (`:419`) reads an effect list as its
 ordered `(request id, reply subject, response)` tuples, dropping the terminal
 marker. The completion and interleaving results are stated over it, so "one
 response" is a statement about that list rather than about the shape of an effect
 list.
 
-**Its theorems.** Eleven gated results: `request_adds_one_pending` (`:331`),
-`complete_emits_exactly_once` (`:409`),
-`pending_response_satisfies_contract` (`:500`),
-`request_without_reply_has_no_response` (`:532`),
-`interleaved_completions_do_not_cross_talk` (`:627`),
-`drain_waits_for_outstanding` (`:755`),
-`drain_closes_after_last_completion` (`:804`),
-`close_refuses_while_pending` (`:865`), `close_completes_when_empty` (`:914`) and
-`nonopen_refuses_new_request` (`:944`), each with a literal witness beside it, plus
-the private `find?_filter_eq` (`:594`) that keeps a completion's search stable after
-another entry's id is filtered out. `echoService` (`:350`) routes `"echo"` to
-`echoHandler` and no other subject.
+**Its theorems.** Twelve gated results: `request_adds_one_pending` (`:343`),
+`completionPublishes` (`:435`), `complete_emits_exactly_once` (`:459`),
+`completeWith_publishes` (`:562`),
+`no_answer_completion_publishes_nothing` (`:632`),
+`request_without_reply_has_no_response` (`:698`),
+`interleaved_completions_do_not_cross_talk` (`:792`),
+`drain_waits_for_outstanding` (`:927`),
+`drain_closes_after_last_completion` (`:977`),
+`close_refuses_while_pending` (`:1040`), `close_completes_when_empty` (`:1089`) and
+`nonopen_refuses_new_request` (`:1119`), each with a literal witness beside it,
+plus the private `find?_filter_eq` (`:760`) that keeps a completion's search
+stable after another entry's id is filtered out. `echoService` (`:364`) routes
+`"echo"` to `echoHandler` and no other subject.
 
 **Left to other layers.** The module encodes nothing and sends nothing: it names the
-subject keys it answers and the effects it asks for. There is no wildcard matching
-and no server-side subscription, no clock — a completion is an input, not a timer —
-and the request id in an effect is local correlation metadata rather than a wire
-field.
+subject keys it answers and the effects it asks for, and it runs no handler work —
+a completion supplies the answer bytes that handler returned. There is no wildcard
+matching and no server-side subscription, no clock — a completion is an input, not
+a timer — and the request id in an effect is local correlation metadata rather
+than a wire field.
 
 ## `Nats.Service.Runtime` — the transport-neutral responder runtime
 
 `Nats/Service/Runtime.lean` carries a responder session's effects to whatever client
 it is given, and carries that client's inbound messages back to the session. It is
-the core's one `IO` module: `Nats.lean` does not import it, and the transport
-packages import it directly.
+where the core's serving `IO` lives — `Nats.lean` does not import it, and the
+transport packages import it directly — and a handler's `respond` field is the
+model's one `IO` hook.
 
-**The transport record.** `Ops` (`:54`) is the smallest surface the loop needs,
+**The transport record.** `Ops` (`:86`) is the smallest surface the loop needs,
 parameterized by the client, the subscription and the error type: `subscribe`,
 `invalidSubject`, `unsubscribe`, `publish`, `flush` (with the runtime's own
 timeout), the subscription's `next`, `waitClosed`, and `errorMessage`. Each
 transport keeps its own nominal `ClientError` and supplies `errorMessage` and
 `invalidSubject`, so nothing here unifies the error types.
 
-**The loop.** `serveSubscription` (`:144`) takes the subscription's next message until
-it ends; `serveOne` (`:107`) applies it. Under one mutex it turns the message into a
-`Request` (`requestOf`, `:89`) — subject and reply only when they are UTF-8, the
-payload as its exact bytes — advances a local id counter, runs `Session.step` for the
-accept and, unless that is refused, the complete, and then performs the model's
-`publish` effects in order. A publish the transport refuses is sent to the fault
-channel; a refused request emits nothing, which is the protocol's own answer. The
-state resets to the initial one whenever nothing is pending, so the model's
-accepted-id bookkeeping stays bounded to the pending window.
+**The loop.** `serveSubscription` (`:254`) takes the subscription's next message
+until it ends; `serveOne` (`:226`) admits it. Under the model mutex it turns the
+message into a `Request` (`requestOf`, `:121`) — subject and reply only when they
+are UTF-8, the payload as its exact bytes — advances a local id counter, and runs
+`Session.step` for the accept, whose `Outcome.scheduled` names the pending entry
+the completion will consume; in the same critical section it counts the accepted
+task. The handler's `respond` then runs in a task of its own with that mutex
+released (`answerOne`, `:164`); the completion is applied when
+it returns, under the mutex again, and the model's `publish` effects are performed
+after the mutex is released. The bytes published are the returned `Answer`'s own.
+A handler that raises is reported on the fault channel and completes its entry
+with `none`, so the accepted work is released rather than stranded; a publish the
+transport refuses is reported on the same channel and serving continues. A refused
+request emits nothing, which is the protocol's own answer, and a slow handler
+delays only its own request, so responses may reach the wire in an order other
+than arrival. Once an open session has nothing pending, the state resets to the
+initial one, so the model's accepted-id bookkeeping stays bounded to the pending
+window; a draining session instead keeps the phase its completion produced —
+draining, or closed once the last entry is gone — because resetting it would
+reopen admission while the drain is still in progress.
 
-**Starting and stopping.** `start` (`:256`) drops repeated exact keys
-(`uniqueSubjects`, `:232`), refuses a subject that is not an exact key
+**Starting and stopping.** `start` (`:428`) drops repeated exact keys
+(`uniqueSubjects`, `:402`), refuses a subject that is not an exact key
 (`Ops.invalidSubject`) before subscribing it, subscribes to each remaining
 subject once, flushes with a bounded 5000 ms, and withdraws what it made if a
-subscription or the flush fails (`subscribeAll`, `:196-226`, and `start`'s
-flush-failure branch, `:264-268`). A failed
+subscription or the flush fails (`subscribeAll`, `:380`, and `start`'s
+flush-failure branch). A failed
 withdrawal's own error is returned in place of the setup error that began the
 rollback, so an error never stands for a cleanup that did not finish
-(`withdrawAll`, `:176-194`). It then starts one serving task per subscription and
+(`withdrawAll`, `:306`). It then starts one serving task per subscription and
 one that closes the fault channel once `waitClosed` reports the client's end, and
-returns a `Responder` (`:158`) carrying the client and the faults.
-`Responder.nextFault` (`:171`) reads the fault channel. There is no responder-owned
-close: closing the client is what ends serving.
+returns a `Responder` (`:273`) whose public fields are the client and the faults.
+`Responder.nextFault` (`:294`) reads the fault channel. There is no
+`Responder.close`: `Responder.drain` (`:342`) is the graceful stop — under the
+model mutex it closes admission, moving the pure session to `draining` when
+accepted work is still pending and closing it immediately when none is; it then
+withdraws the subscriptions under the same bounded flush, keeps the client open
+for the accepted work, and returns, with no model lock held, once every accepted
+handler's publication attempt has finished (a refused withdrawal or flush is
+returned as its error after that work has still been awaited; success promises
+no broker delivery), leaving the caller to close the client. Closing the client
+directly is the abrupt route, which ends serving without waiting for accepted
+work.
 
 **Left to other layers.** A transport supplies `Ops` and an error projection and
 adds no protocol. The runtime names no clock and no socket, and it asks the core's
@@ -629,18 +661,19 @@ adds no protocol. The runtime names no clock and no socket, and it asks the core
 `Nats/Service/Invariants.lean` imports the connection gate (which brings the command
 and its registrations), `Nats.Service.Handler`, `Nats.Service.Session` and
 `Nats.Subject.CoverNormalFormEqOfSameLanguage`, and invokes `#assert_core_axioms` over
-35 blocks (`:17-250`), one theorem each. Eleven are the exact-key service model's: the
-handler's contract result, then the session's acceptance, completion,
-responder-side contract, no-reply, interleaving, drain, drain-completion,
-close-refusal, close-completion and phase-fence results. Fourteen are the
-wildcard-routing model's (`Nats.Service.Wildcard`, `Handler.lean:85-412` and
-`Session.lean:996-1885`), six are the subject results —
+37 blocks (`:17-269`), one theorem each. Thirteen are the exact-key service model's:
+the handler's answer result, then the session's acceptance, completion projection,
+exactly-once completion, `completeWith` contract, no-answer completion, no-reply,
+interleaving, drain, drain-completion, close-refusal, close-completion and
+phase-fence results. Fourteen are the
+wildcard-routing model's (`Nats.Service.Wildcard`, `Nats/Service/Handler.lean:103-430` and
+`Nats/Service/Session.lean:1171-2060`), six are the subject results —
 `Nats.subjectPatternsOverlap_iff`, the three `moreSpecific` properties,
 `Nats.exactPattern_moreSpecific_than_other` and `Nats.splitTokens_joinTokens_of_valid`
-— and four are the wildcard-cover results audited at `:240,243,246,249` in
+— and four are the wildcard-cover results audited at `:259,262,265,268` in
 `Nats/Subject/`. The allowlist, the mechanism and the failure behaviour are the
 connection gate's (`Nats/Connection/Invariants.lean:46-79`); this module adds names,
-and `Nats.lean:25` imports it, so the default library build runs all 35.
+and `Nats.lean:25` imports it, so the default library build runs all 37.
 
 The wildcard-routing model and the cover results are model-only: no runtime or
 transport route drives them; the cover functions are used by the subject model and
@@ -659,7 +692,7 @@ connection registrations still run, and adds nine `#assert_core_axioms` blocks
 queue (6), the queue's delivery ownership (1), the request settlement's ownership
 (1), requests (6), the session (10) and session dequeue (5). The 36 names are
 audited with the same allowlist and the same report as the connection's 65 and the
-service gate's 35; the mechanism is the one in
+service gate's 37; the mechanism is the one in
 [proofs.md](proofs.md#the-axiom-gate-c20).
 
 ## `Nats.Connection.Invariants.Wire` — theorems about the codec and the view decoder
@@ -739,8 +772,8 @@ audited theorems in this module's registrations (`:83-106`, `:110-138`, `:142-14
 There is no module sweep; every audited theorem is named in one of the lists, and the
 gate runs because `Nats.lean:14` imports this module, `Nats.lean:24` imports
 `Nats.Client.Invariants`, whose nine blocks add the client model's 36 names, and
-`Nats.lean:25` imports `Nats.Service.Invariants`, whose 35 blocks add the service
-gate's 35 names. It is described in detail in
+`Nats.lean:25` imports `Nats.Service.Invariants`, whose 37 blocks add the service
+gate's 37 names. It is described in detail in
 [proofs.md](proofs.md#the-axiom-gate-c20).
 
 ## The message-ownership bundles

@@ -18,9 +18,11 @@ builds without a network beyond the flake's own inputs. Optional packages under
 HTTP library — and the core never imports them; `scripts/check.sh` is the gate:
 it runs the core suite, the `transport-tcp` and `transport-ws` suites,
 `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure checks,
-the auth-nkey flow contract, the auth-nkey live script, the echo build and the
-WebSocket scenario drivers. The scenario driver list is derived from the driver
-each file under `packages/transport-ws/tests/` names, not listed in the script.
+the auth-nkey flow contract, the auth-nkey live script, the echo build and each
+package's scenario drivers. Each package's driver list is derived from the
+`Running` section of its contract files under `packages/transport-tcp/tests/` and
+`packages/transport-ws/tests/`, not listed in the script, and the gate prebuilds
+the modules each package's drivers need before running those drivers.
 `scripts/packages-build.sh` is the separate build-only helper (the core build,
 `nats-test`, and every package and example build).
 `packages/README.md` states the boundary and the interfaces a package plugs
@@ -54,8 +56,9 @@ says which instrument produced it.
   and a transport would carry out.
 - The `transport-tcp` and `transport-ws` suites, `packages/auth/scripts/test.sh`
   (pure and live), the auth-nkey pure checks, flow contract and live script, the
-  echo build and the WebSocket scenario drivers are run by `scripts/check.sh`;
-  `nix flake check` runs that gate in a sandbox.
+  echo build and each package's scenario drivers — TCP from
+  `packages/transport-tcp/tests/`, WebSocket from `packages/transport-ws/tests/` —
+  are run by `scripts/check.sh`; `nix flake check` runs that gate in a sandbox.
 - Server behavior is observed against a real broker once a transport lands, and
   a claim about it says what was observed and against which broker. Until then
   it is not claimed: a scripted byte sequence establishes what the client emits
@@ -72,8 +75,8 @@ says which instrument produced it.
   `lake build`, while a check whose assertion fails is reported only by
   `nats-test`. `scripts/check.sh` runs the core suite, the transport and auth
   package suites, the auth-nkey pure checks, flow contract and live script, the
-  echo build and the WebSocket drivers; `nix flake check` runs that gate in a
-  sandbox.
+  echo build and each package's scenario drivers; `nix flake check` runs that
+  gate in a sandbox.
 - A check names the property it establishes, not the function it calls:
   "HPUB reports the header size and the header-plus-payload total" rather than
   "encodeHpub works".

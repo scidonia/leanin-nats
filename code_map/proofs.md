@@ -217,26 +217,28 @@ suffix in FIFO order.
 
 ## The service results
 
-Eleven gated results state the responder side's contract and lifecycle. They live in
+Thirteen gated results state the responder side's contract and lifecycle. They live in
 `Nats/Service/Handler.lean` and `Nats/Service/Session.lean` and are registered in
-`Nats/Service/Invariants.lean:17,37,52,69,84,100,117,133,149,165,180`, one name per
-block. They are not C-numbered,
+`Nats/Service/Invariants.lean:17,39,55,63,81,88,103,119,136,152,168,184,199`, one
+name per block. They are not C-numbered,
 because they state one responder path's contract and lifecycle rather than a numbered
 behavioural invariant of the client, and each has a concrete witness beside it.
 
 | result | declaration | what it states | witness |
 | --- | --- | --- | --- |
-| the handler's contract | `Handler.response_satisfies_contract` (`Nats/Service/Handler.lean:58`) | a handler's computed response stands in its contract's relation to the payload, for every payload the contract accepts | example `:80`, the echo handler at a literal payload |
-| acceptance | `Session.request_adds_one_pending` (`Nats/Service/Session.lean:331`) | an accepted reply-bearing request is appended as one pending entry binding id, reply subject, payload, handler and acceptance proof, its id is recorded, and nothing is emitted | example `:370`, a literal request at id `7` |
-| completion | `Session.complete_emits_exactly_once` (`:409`) | a pending request's completion publishes exactly `(id, reply, handler.respond payload)` from its own record, and a repeat of that completion publishes nothing | example `:464`, id `7` completed twice |
-| the contract on the responder side | `Session.pending_response_satisfies_contract` (`:500`) | any pending entry's stored response stands in that entry's own handler's relation to the payload it stores | example `:513`, the echo entry, where the relation is byte equality |
-| no reply | `Session.request_without_reply_has_no_response` (`:532`) | a request whose reply is `none` publishes nothing | example `:559`, with a reply-bearing control that does publish |
-| interleaving | `Session.interleaved_completions_do_not_cross_talk` (`:627`) | two distinct pending requests completed one after the other publish each entry's own id, reply subject and response | example `:694`, completions `7` then `9` over a pending list holding `9` first |
-| drain | `Session.drain_waits_for_outstanding` (`:755`) | a drain from `open` with work outstanding moves to `draining`, keeps the pending list and emits nothing | example `:775`, the echo entry at id `7` |
-| drain completion | `Session.drain_closes_after_last_completion` (`:804`) | completing the last pending request while draining emits that response and then `closed`, and the phase is `closed` | example `:830`, the publish ordered before the close |
-| close refused | `Session.close_refuses_while_pending` (`:865`) | a close with work outstanding is refused as `outstanding`, emits nothing and leaves the state unchanged | example `:887`, the echo entry at id `7` |
-| close completed | `Session.close_completes_when_empty` (`:914`) | a close of an `open` session with nothing pending moves to `closed` with exactly one `closed` effect and no refusal | example `:929`, the default empty state |
-| the phase fence | `Session.nonopen_refuses_new_request` (`:944`) | a request on a session that is not `open` publishes nothing and is refused as `phase` | example `:965`, the same literal request against a draining and a closed session, with an open control that publishes |
+| the handler's answer | `Handler.answer_satisfies_contract` (`Nats/Service/Handler.lean:73`) | an `Answer`'s own proof: its bytes stand in the handler's contract relation to the payload they answer | examples `:94`, `:99`, the echo handler at a literal payload |
+| acceptance | `Session.request_adds_one_pending` (`Nats/Service/Session.lean:343`) | an accepted reply-bearing request is appended as one pending entry binding id, reply subject, payload, handler and acceptance proof, reported as `Outcome.scheduled`, and its id is recorded, with nothing emitted | example `:385`, a literal request at id `7` |
+| completion projection | `Session.completionPublishes` (`:435`) | a completion publishes the supplied answer bytes once on the pending entry's own reply subject — or nothing when it carries `none` — and removes that entry | examples `:514` (reply, id `7`), `:658` (`none`, same detector) |
+| exactly-once completion | `Session.complete_emits_exactly_once` (`:459`) | a pending request's first completion publishes the supplied response exactly once, and the repeat publishes nothing | example `:514`, id `7` completed twice |
+| the carried answer's contract | `Session.completeWith_publishes` (`:562`) | completing a pending entry with its handler's `Answer` publishes that answer's own bytes on the entry's reply subject, those bytes stand in the entry's own contract relation to its stored payload, and the entry is consumed | example `:597`, the echo answer at id `7` |
+| no-answer completion | `Session.no_answer_completion_publishes_nothing` (`:632`) | a completion carrying `none` publishes nothing and releases the pending entry | example `:658`, the same id-`7` entry released |
+| no reply | `Session.request_without_reply_has_no_response` (`:698`) | a request whose reply is `none` publishes nothing | example `:725`, with a reply-bearing control that does publish |
+| interleaving | `Session.interleaved_completions_do_not_cross_talk` (`:792`) | two distinct pending requests completed one after the other publish each entry's own id, reply subject and response | example `:864`, two completions in the opposite order from acceptance |
+| drain | `Session.drain_waits_for_outstanding` (`:927`) | a drain from `open` with work outstanding moves to `draining`, keeps the pending list and emits nothing | example `:947`, the echo entry at id `7` |
+| drain completion | `Session.drain_closes_after_last_completion` (`:977`) | completing the last pending request while draining emits that response and then `closed`, and the phase is `closed` | example `:1005`, the publish ordered before the close |
+| close refused | `Session.close_refuses_while_pending` (`:1040`) | a close with work outstanding is refused as `outstanding`, emits nothing and leaves the state unchanged | example `:1062`, the echo entry at id `7` |
+| close completed | `Session.close_completes_when_empty` (`:1089`) | a close of an `open` session with nothing pending moves to `closed` with exactly one `closed` effect and no refusal | example `:1104`, the default empty state |
+| the phase fence | `Session.nonopen_refuses_new_request` (`:1119`) | a request on a session that is not `open` emits nothing and is refused as `phase` | example `:1140`, the same literal request against a draining and a closed session, with an open control that emits the publish effect |
 
 What they establish stops where the effects do. The session returns a `publish` effect
 and a `closed` effect; no result here says a transport carries the publish, that a
@@ -245,7 +247,10 @@ is also opaque: `accepts` and `relates` are whatever a service supplies, so the
 contract results say the relation holds, not that it is the right relation for a
 particular subject. Routing is exact-key only, the completion is an input rather than a
 timer, and the request id in an effect is local correlation metadata rather than a wire
-field.
+field. The handler's `IO` work is outside these statements: no result here relates it
+to a clock, a socket, or another request's progress; it is the runtime that runs it
+off the model mutex, and the transport checks and scenarios that observe that
+behavior.
 
 ## The message ownership results
 
@@ -285,7 +290,8 @@ gate (`Nats/Client/Invariants.lean:53-59`).
 `Nats/Connection/Invariants.lean` defines the command and invokes it over ten
 explicit lists; `Nats/Client/Invariants.lean` imports that module and invokes the same
 command over nine more, and `Nats/Service/Invariants.lean` imports it and invokes the
-command over eleven more. The mechanism, in `#assert_core_axioms` (`:46-79`):
+command over thirteen more. The mechanism, in `#assert_core_axioms`
+(`Nats/Connection/Invariants.lean:46-79`):
 
 1. The allowlist is `#[propext, Classical.choice, Quot.sound]` (`:47`); in the source
    each name is a Lean name literal with the double-backtick quoting dropped here.
@@ -332,10 +338,10 @@ The registrations:
 | requests, C51–C56 | 6 | `:63-69` |
 | the session, C57–C66 | 10 | `:73-83` |
 | caller dequeue, C68–C72 | 5 | `:87-92` |
-| the service results, not C-numbered | 11 | `Nats/Service/Invariants.lean:17,37,52,69,84,100,117,133,149,165,180` |
+| the service results, not C-numbered | 13 | `Nats/Service/Invariants.lean:17,39,55,63,81,88,103,119,136,152,168,184,199` |
 
-That is 136 audited theorem names: 65 in the connection gate, 36 in the client gate and
-35 in the service gate — the eleven service results above plus the gate's fourteen
+That is 138 audited theorem names: 65 in the connection gate, 36 in the client gate and
+37 in the service gate — the thirteen service results above plus the gate's fourteen
 wildcard-routing, six subject and four wildcard-cover names. The wildcard-routing
 and cover names are model-only: no runtime or transport route drives them; the
 cover functions are used by the subject model and its proofs.

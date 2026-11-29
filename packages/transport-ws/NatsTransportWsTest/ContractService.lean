@@ -62,8 +62,7 @@ every payload and answers with `answerPayload`. -/
 private def handler : Nats.Service.Handler where
   subject := serviceSubject
   contract := { accepts := fun _ => true, relates := fun _ _ => True }
-  respond := fun _ => answerPayload
-  fulfills := fun _ _ => trivial
+  respond := fun _ _ => pure ⟨answerPayload, trivial⟩
 
 /-- The service routing `subject` to `handler`. -/
 private def service : Nats.Service.Service where
@@ -108,9 +107,9 @@ private def exercise (peer : ServicePeer) (client : Client) : IO Unit := do
       if publishedOn != carried then
         throw (IO.userError
           s!"the responder published on {repr publishedOn}, not the request's reply subject {repr carried}")
-      if publishedPayload != handler.respond requestPayload then
+      if publishedPayload != answerPayload then
         throw (IO.userError
-          s!"the response payload was {repr (String.fromUTF8? publishedPayload)}, not the handler's output {repr (String.fromUTF8? (handler.respond requestPayload))}")
+          s!"the response payload was {repr (String.fromUTF8? publishedPayload)}, not the handler's answer {repr (String.fromUTF8? answerPayload)}")
 
 /-- Run the check once and return the process status. -/
 private def run : IO UInt32 := do

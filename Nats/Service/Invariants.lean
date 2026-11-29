@@ -1,7 +1,7 @@
 /-
   The axiom audit for the service handler model.
 
-  `Nats.Service.Handler.response_satisfies_contract` is a claim about this
+  `Nats.Service.Handler.answer_satisfies_contract` is a claim about this
   repository's own handler vocabulary, so it must rest on nothing but Lean's
   core axioms: `propext`, `Classical.choice` and `Quot.sound`.  The audit
   command comes from `Nats.Connection.Invariants`, and `Nats.lean` imports this
@@ -15,7 +15,7 @@ import Nats.Subject.CoverNormalFormEqOfSameLanguage
 namespace Nats.Service.Invariants
 
 #assert_core_axioms
-  Nats.Service.Handler.response_satisfies_contract
+  Nats.Service.Handler.answer_satisfies_contract
 
 #assert_core_axioms
   Nats.Service.Wildcard.Handler.responses_satisfy_contract
@@ -32,7 +32,9 @@ namespace Nats.Service.Invariants
 /-! ## Session
 
 `Nats.Service.Session.request_adds_one_pending` is a claim about the responder
-session's transition, audited under the same core axioms. -/
+session's transition: an accepted request stores one pending entry and reports
+that exact entry as the input's scheduled request, audited under the same core
+axioms. -/
 
 #assert_core_axioms
   Nats.Service.Session.request_adds_one_pending
@@ -45,9 +47,18 @@ under the same core axioms. -/
 #assert_core_axioms
   Nats.Service.Wildcard.Session.request_adds_one_pending
 
+/-! `Nats.Service.Session.completionPublishes` is the completion projection
+claim: a completion publishes the supplied answer bytes once on the pending
+entry's own reply subject — or nothing when it carries `none` — and removes
+that entry, audited under the same core axioms. -/
+
+#assert_core_axioms
+  Nats.Service.Session.completionPublishes
+
 /-! `Nats.Service.Session.complete_emits_exactly_once` is the completion
-claim: a pending request's first completion emits its stored response exactly
-once, and the repeat emits none, audited under the same core axioms. -/
+claim: a pending request's first completion publishes the supplied answer
+exactly once, and the repeat publishes nothing, audited under the same core
+axioms. -/
 
 #assert_core_axioms
   Nats.Service.Session.complete_emits_exactly_once
@@ -61,13 +72,21 @@ same core axioms. -/
 #assert_core_axioms
   Nats.Service.Wildcard.Session.complete_emits_all_replies
 
-/-! `Nats.Service.Session.pending_response_satisfies_contract` is the contract
-claim on the responder side: the response a pending request will emit stands in
-that request's own handler's relation to the payload the record stores, audited
-under the same core axioms. -/
+/-! `Nats.Service.Session.completeWith_publishes` is the contract claim on the
+responder side: completing a pending request with the handler's `Answer`
+publishes exactly that answer's bytes on that same entry's reply subject, those
+bytes stand in that entry's own contract relation to its stored payload, and
+the entry is consumed, audited under the same core axioms. -/
 
 #assert_core_axioms
-  Nats.Service.Session.pending_response_satisfies_contract
+  Nats.Service.Session.completeWith_publishes
+
+/-! `Nats.Service.Session.no_answer_completion_publishes_nothing` is the
+no-answer claim: a completion carrying `none` publishes nothing and still
+releases the pending entry, audited under the same core axioms. -/
+
+#assert_core_axioms
+  Nats.Service.Session.no_answer_completion_publishes_nothing
 
 /-! `Nats.Service.Wildcard.Session.pending_response_satisfies_contract` is the
 wildcard pending entry's contract claim: its response stands in its handler's
@@ -127,7 +146,7 @@ audited under the same core axioms. -/
 
 /-! `Nats.Service.Session.drain_closes_after_last_completion` is the drain
 completion claim: completing the last pending request while draining publishes
-that request's response before the terminal close and moves the session to
+the supplied answer bytes before the terminal close and moves the session to
 `closed`, audited under the same core axioms. -/
 
 #assert_core_axioms

@@ -112,6 +112,12 @@ The public surface, all in `Nats.Transport.TCP`:
   IO (Except ClientError Responder)` — serve the core's service model on the
   client's exact subject keys; a subject that is not an exact key is refused
   at start
+- `Responder.drain : IO (Except ClientError Unit)`
+  (`NatsTransport/Service.lean:91`) — stop admitting, withdraw the service's
+  subscriptions, and wait for the handler work already accepted to finish and
+  publish; the client stays open for the caller to close
+- `Responder.nextFault : IO (Option String)`
+  (`NatsTransport/Service.lean:78`)
 - `ClientError` — `handshake`, `command`, `subject`, `connect`, or `transport`,
   kept apart because the repairs differ
 - `Channel` — the socket itself, for a caller that wants the bytes without the
@@ -125,33 +131,51 @@ module the WebSocket package drives (`packages/transport-ws/README.md`) — so
 this file supplies only the TCP operations: `subscribe`, `unsubscribe`,
 `publish`, `flush`, `next` and `waitClosed` pass straight through to the client,
 and `errorMessage` is this package's `ClientError.message`
-(`NatsTransport/Service.lean:32-41`). `Nats.Transport.TCP.Service.start client
-service subjects` keeps its name and type (`NatsTransport/Service.lean:77-83`):
+(`NatsTransport/Service.lean:44-52`). `Nats.Transport.TCP.Service.start client
+service subjects` keeps its name and type (`NatsTransport/Service.lean:111-117`):
 it subscribes to each exact subject key once (a repeated entry would answer
 every request twice), refuses a subject that is not an exact key — a wildcard
 or a malformed token — with `ClientError.subject` before subscribing it,
 flushes with a bounded 5000 ms so the broker has processed the interest before
-it returns, and answers every inbound request with the model's own response: the
-message becomes a `Nats.Service.Request` (the id is a local counter — NATS
-request/reply carries none), `Nats.Service.Session.step` accepts it, a
-completion emits the handler's response, and the model's `publish` effects go to
-the socket in that order under one lock (`Nats/Service/Runtime.lean:107-141`). A
-setup that fails on a later subscription, or on that flush, withdraws what it
-already made (`Nats/Service/Runtime.lean:196-226`, `:264-268`); when a
-withdrawal fails, that transport error is returned in place of the setup error,
-which the WebSocket package's suite checks. A request the
+it returns, and answers every inbound request through the same client and
+socket: the message becomes a `Nats.Service.Request` (the id is a local counter —
+NATS request/reply carries none), `Nats.Service.Session.step` accepts it under
+the model mutex, the handler's `respond` runs in a task of its own with that
+mutex released, the completion is applied under the mutex again, and the
+returned answer's bytes are published after it is released
+(`Nats/Service/Runtime.lean:226`, `:164`). A slow handler therefore delays only
+its own request, and responses may reach the socket in an order other than
+arrival. A setup that fails on a later subscription, or on that flush, withdraws
+what it already made (`Nats/Service/Runtime.lean:380`, and `start`'s
+flush-failure branch, `:438-443`); when a withdrawal fails, that transport error
+is returned in place of the setup error, which the WebSocket package's suite
+checks. A request the
 model refuses — no reply subject, a rejected payload, an unknown subject —
 produces no response, which is the protocol's own answer: the caller's request
-settles as its timeout. A response the transport refuses — a payload over the
-server's limit, an invalid reply subject — is reported on `Responder.nextFault`
-and serving continues, so the caller times out and the fault names why. The
-runtime's own ids are monotone, so its state resets to the initial one whenever
-nothing is pending, keeping the model's accepted-id bookkeeping bounded to the
-pending window. The runtime drives the model's accept and complete transitions;
-drain and close are the caller's transport-level lifecycle
-(`Client.drain`/`Client.close`). The caller stops a responder by closing the
-client, which the runtime observes through `waitClosed`; the responder adds no
-close route of its own.
+settles as its timeout. A handler that raises is reported on the fault channel
+and its pending entry is completed without an answer, so the accepted work is
+released and the caller times out. A response the transport refuses — a payload
+over the server's limit, an invalid reply subject — is reported on
+`Responder.nextFault` and serving continues, so the caller times out and the
+fault names why. The
+runtime's own ids are monotone, so an open session resets its state to the
+initial one whenever nothing is pending, keeping the model's accepted-id
+bookkeeping bounded to the pending window; a session that is draining keeps the
+phase its completion produced instead, so admission is not reopened while a
+drain is in progress. The runtime drives the model's accept, complete and drain
+transitions. `Responder.drain` is the graceful stop: under the model mutex it
+refuses new requests, then withdraws the service's subscriptions and flushes
+with the bounded 5000 ms, then waits, holding no model lock, until every
+accepted handler task has finished and its response publication attempt has
+completed. It keeps the same client open throughout, so the caller closes that
+client afterwards; `Client.drain` and `Client.close` remain the transport-level
+lifecycle, and `Client.close` is the abrupt route that does not wait for
+accepted handler tasks. A successful drain promises no broker delivery or
+acknowledgement: it promises that no accepted handler task remains and every
+publish attempt has finished. A withdrawal or that flush the transport refuses
+is returned as the typed `ClientError` after the accepted work has still been
+awaited, never as success, and there is no deadline — a handler that never
+returns keeps the drain pending.
 
 `examples/echo/` is a runnable server and client on this path, with its own
 contract, handler and routing; the `service` check in the suite drives the
@@ -171,7 +195,7 @@ nix develop -c lake build
 nix develop -c .lake/build/bin/nats-transport-tcp-test
 ```
 
-The thirteen checks are:
+The fourteen checks are:
 
 | check | property |
 |---|---|
@@ -184,10 +208,16 @@ The thirteen checks are:
 | drain | the client ends cleanly once the drain flush is acknowledged |
 | unsubscribe | a withdrawn subscription receives nothing more |
 | service | the echo model answers immediately with exactly the request's bytes, refuses what the model refuses (a reply-less publication, a rejected payload), and reports a response the transport refused while the caller times out |
+| service concurrency | a slow handler does not block an unrelated request: the fast request is answered while the slow handler is still held |
 | service duplicates | a repeated subject key creates one responder: one request is answered once on the wire |
 | service rollback | a setup that fails on a later subscription withdraws the one it made: the fake broker records the `SUB`, and the matching `UNSUB` after it |
 | service wildcard | a wildcard subject is refused at start naming the subject and the exact-key rule, and the fake broker records no `SUB` for it |
 | service flush rollback | a setup whose flush is never acknowledged fails, and the fake broker records the `SUB` and the matching `UNSUB` after it |
+
+Three scenario drivers under `NatsTransportTest/` — `ContractServiceConcurrency`,
+`ContractServiceDrain` and `ContractServiceFailure` — drive the public request,
+drain and fault paths through a loopback peer. `scripts/check.sh` derives them
+from the `Running` sections of `tests/*.md` rather than from a list.
 
 `nix flake check` builds and runs the checks' executable in its sandbox, so a
 change that breaks it fails the check. `nats-server` is among the check's inputs,

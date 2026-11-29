@@ -94,9 +94,11 @@ The public surface, all in `Nats.Transport.WS`:
 - `Subscription.next` (`:145`), `Client.nextEvent` (`:790`),
   `Client.waitClosed` (`:795`)
 - `Nats.Transport.WS.Service.start : Client → Service → List String →
-  IO (Except ClientError Responder)` (`NatsTransport/WS/Service.lean:78`),
-  with `Responder.nextFault` (`:60`); a subject that is not an exact key is
-  refused at start
+  IO (Except ClientError Responder)` (`NatsTransport/WS/Service.lean:109`),
+  with `Responder.nextFault` (`:76`) and `Responder.drain`
+  (`:89`, `IO (Except ClientError Unit)` — stop admitting and wait for accepted
+  work, leaving the client for the caller to close); a subject that is not an
+  exact key is refused at start
 - `ClientError` — `handshake`, `command`, `subject`, `connect`, or `transport`
   (`:95-105`), kept apart because the repairs differ
 - `Channel` — the session itself, for a caller that wants the bytes without the
@@ -109,23 +111,38 @@ client. The loop is `Nats.Service.Runtime` in the core — the same module the T
 package uses — so this file supplies only its WebSocket operations: each of
 `subscribe`, `unsubscribe`, `publish`, `flush`, `next` and `waitClosed` passes
 straight through to the client, and `errorMessage` is this package's
-`ClientError.message` (`Service.lean:33-41`). The core's
-`Nats.Service.Session` keeps its own pure transition: the runtime turns each
-inbound message into a `Request`, applies the model's accept and complete steps
-under one lock, and publishes the model's response effects in their order
-(`Nats/Service/Runtime.lean:54-71`, `:107-141`).
+`ClientError.message` (`Service.lean:42-50`). The core's
+`Nats.Service.Session` keeps its own pure transition: the runtime admits each
+inbound message as a `Request` under the model mutex, runs the handler's
+`respond` in a task of its own with that mutex released, applies the completion
+under the mutex again, and publishes the returned answer's bytes after releasing
+it (`Nats/Service/Runtime.lean:86-103`, `:226`, `:164`). A slow handler therefore
+delays only its own request, and responses may reach the socket in an order other
+than arrival.
 
 `Service.start` subscribes to each exact subject key once — a repeated key would
-answer every request twice (`Nats/Service/Runtime.lean:232`) — refuses a subject
+answer every request twice (`Nats/Service/Runtime.lean:402`) — refuses a subject
 that is not an exact key, a wildcard or a malformed token, with
 `ClientError.subject` before subscribing it, flushes with a bounded 5000 ms so
 the server has processed the interest before it returns, and withdraws what it
 subscribed if a later subscription or that flush fails, and reports a failed
 withdrawal's own error in place of the setup error
-(`:196-226`, and `:264-268` for the flush failure). Serving stops when the client
-ends; the responder observes that through `waitClosed` and has no close route of
-its own (`:256-278`). A response the transport refuses is reported on
-`Responder.nextFault` and serving continues.
+(`:380`, and `start`'s flush-failure branch, `:438-443`). `Responder.drain` is
+the graceful stop: under the model mutex it refuses new requests, then withdraws
+the subscriptions and flushes with the bounded 5000 ms, then waits, holding no
+model lock, until every accepted handler task has finished and its response
+publication attempt has completed. It keeps the same client open throughout, so
+the caller closes that client afterwards; a successful drain promises no broker
+delivery or acknowledgement, only that no accepted handler task remains and
+every publish attempt has finished. A withdrawal or that flush the transport
+refuses is returned as the typed `ClientError` after the accepted work has still
+been awaited, never as success, and there is no deadline: a handler that never
+returns keeps the drain pending. Closing the client directly is the abrupt
+route, and the runtime observes that end through `waitClosed`. A handler that
+raises is reported on the fault channel and its pending entry is completed
+without an answer, so the accepted work is released and the caller times out. A
+response the transport refuses is reported on `Responder.nextFault` and serving
+continues.
 
 ## Evidence
 
@@ -136,7 +153,7 @@ the plain `nats://` listener — and run against it. The others — the recovera
 error's text, the held-`PONG` drain, the post-close refusal and the five service
 checks — use a deterministic loopback peer, because the text a broker reports
 depends on server configuration this suite does not install, and those cases need a
-peer that holds or withholds a frame on command. Eighteen checks passed: ten
+peer that holds or withholds a frame on command. Nineteen checks passed: eleven
 against a `nats-server` v2.15.3 WebSocket listener and eight against that peer.
 
 Run them from this directory:
@@ -146,7 +163,7 @@ nix develop -c lake build
 nix develop -c .lake/build/bin/nats-transport-ws-test
 ```
 
-The eighteen checks are:
+The nineteen checks are:
 
 | check | property |
 |---|---|
@@ -164,18 +181,20 @@ The eighteen checks are:
 | close | a message handed over before the close is still returned, then `none` |
 | close | a publish after close is refused with the closed phase and adds no wire command |
 | service | the responder answers on the reply subject the peer sent, with the handler's payload |
+| service concurrency | a slow handler does not block an unrelated request: the fast request is answered while the slow handler is still held |
 | service duplicates | a repeated subject key creates one responder, so one request is answered once |
 | service rollback | a setup that fails on a later subscription withdraws it, by subscription id |
 | service flush rollback | a withheld flush acknowledgement withdraws the subscriptions and fails the setup |
 | service withdrawal failure | a setup whose withdrawal is refused reports the withdrawal's error, not the setup error |
 
 Each check has a finite deadline and a named failure. The checks are listed at
-`NatsTransportWsTest/Suite.lean:818`, and the executable's entry point is
+`NatsTransportWsTest/Suite.lean:909`, and the executable's entry point is
 `NatsTransportWsTest/Main.lean`.
 
 Each file under `tests/` states one scenario — its actor, the public boundary it
 drives, the observable outcome and the exact command — with the driver under
-`NatsTransportWsTest/` that runs it. Those drivers use a loopback WebSocket peer
+`NatsTransportWsTest/` that runs it. The fourteen files name fifteen drivers, one
+file naming two. Those drivers use a loopback WebSocket peer
 (no broker, no external network) so the scenario's own assertion is the thing
 observed. `nix flake check` builds and runs the check executable and the
 scenario drivers in its sandbox, with `leanws` injected as a path override
