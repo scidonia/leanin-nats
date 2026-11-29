@@ -207,8 +207,11 @@ The format is the one documented at
   server speaks protocol 1, because the option does not exist before that; and
   `headers:true` only when the server announced headers, which is safe because
   an `HMSG` is routed to the subscription its sid names. `no_responders` is
-  left out of `CONNECT`: the request layer recognizes status 503 from the
-  header block it parses, so that distinction does not depend on the option.
+  left out of `CONNECT`: a server sends the status-503 header only when the
+  client advertises the option, so a no-subscriber request settles as
+  `timeout` over either transport. The model's `noResponders` settlement is
+  checked against a scripted `HMSG`, and no server yields it until the option
+  is advertised.
 - **A later `INFO` is normal traffic.** The protocol lets a server re-send it
   whenever something changes, so the machine applies the payload limit it
   carries instead of failing. It never follows an advertised address: the URL
@@ -350,8 +353,11 @@ the later ones build on the earlier ones.
    the `IO`/async loop. The transport `Config` carries an optional credential and
    signer, so an unauthenticated `CONNECT` is one configuration rather than the
    only one. `no_responders` is not advertised in `CONNECT`: the core leaves it
-   out on purpose, and the model reads a status 503 from the response header block
-   instead. Reconnect and subscription replay remain outstanding: the machine
+   out on purpose, and a server sends the status-503 header only when the client
+   advertises the option, so a no-subscriber request settles as `timeout` over
+   either transport. The model's `noResponders` settlement is checked against a
+   scripted `HMSG` and is unreachable over the wire until the option is
+   advertised. Reconnect and subscription replay remain outstanding: the machine
    retains the subscription table and outbound policy for a later transition, but
    no reconnect transition or publish buffering across a drop exists. Scenarios
    against a real `nats-server` observe delivery, request/reply, flush ordering,
