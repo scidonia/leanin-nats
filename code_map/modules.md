@@ -203,9 +203,10 @@ binds the credential's fields through `Nats.Auth`, records
 `CONNECT` (`:327-342`). `connectOptions` (`:229`) writes the mandatory members first
 and in fixed order — `verbose:false`, `pedantic:false`, `tls_required:false`,
 `lang:"Lean"`, `version:"0.1.0"`, `protocol:1` — then `echo:false` when the server
-speaks protocol 1 or later, then `headers:true` when the server announced header
-support, then the auth fields in their bound order (`:223-242`). Auth values are
-escaped as JSON strings (`:184-206`), because a token or password may carry a quote.
+speaks protocol 1 or later, then `headers:true` and `no_responders:true` when the
+server announced header support, then the auth fields in their bound order
+(`:223-242`). Auth values are escaped as JSON strings (`:184-206`), because a token
+or password may carry a quote.
 
 **Frames.** `step` (`:472`) dispatches on phase: a terminal machine ignores every
 frame; before the greeting only `INFO`, `-ERR` and `+OK` are meaningful, and `PING`,
@@ -780,7 +781,7 @@ returns 0 only when every check passed.
 | `NatsTest/Wire.lean` | 31 | `:303` | encodings; each frame shape; incomplete versus malformed; two frames in one buffer; a completed message owning its frame, with every field a range of it |
 | `NatsTest/Info.lean` | 14 | `:113` | fields, unknown members, nested decoys, wrong types, escapes, trailing bytes |
 | `NatsTest/Auth.lean` | 66 | `:694` | creds blocks, base32/CRC, JWT subject, the public NKey encoder, the field bindings (NKey, seeded and bearer JWT) and their refusals |
-| `NatsTest/Connection.lean` | 74 | `:978` | handshake bytes, auth-value escaping, phase refusals, delivery routing, flush order, error classes, close and drain, `CONNECT` composition, a delivery keeping the decoded frame's bytes |
+| `NatsTest/Connection.lean` | 75 | `:991` | handshake bytes, auth-value escaping, phase refusals, delivery routing, flush order, error classes, close and drain, `CONNECT` composition, a delivery keeping the decoded frame's bytes |
 | `NatsTest/JwtHandshake.lean` | 2 | `:98` | the seeded JWT and bearer CONNECT shapes at the handshake |
 | `NatsTest/Client/Headers.lean` | 7 | `:105` | ordered and exact header fields, 503, wrong version, malformed status and pair, incomplete and trailing blocks |
 | `NatsTest/Client/Inbound.lean` | 3 | `:147` | the exact carried limit, one fatal close on an oversize payload, a later `INFO` moving the limit |
@@ -789,7 +790,7 @@ returns 0 only when every check passed.
 | `NatsTest/Client/Request.lean` | 7 | `:210` | the opening `SUB`/`PUB`, matching answer and timeout, late response and timeout, 503, close settlements |
 | `NatsTest/Client/Session.lean` | 16 | `:653` | invalid commands, typed handshake refusals, malformed and fatal frames, reports and drops, drain and deadline, caller close, dequeue, blocked-arrival drops, queued and settled messages keeping their frames |
 
-231 checks are registered in total. Each drives the public API with literal bytes or
+232 checks are registered in total. Each drives the public API with literal bytes or
 literal deadlines and asserts on the ordered effects or the exact value; none opens a
 socket, reads a file or uses a clock. The connection journey
 `closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged`
@@ -801,7 +802,7 @@ composes a dequeue, a dropped arrival, a pending request and the caller's clean
 close in one session trace. Three checks pin the ownership boundary from the public
 side: `decodeSliceOwnsMessages` (`NatsTest/Wire.lean:243`) decodes a literal
 three-frame read and asserts each field's frame and range,
-`aDeliveryKeepsTheDecodedFramesBytes` (`NatsTest/Connection.lean:908`) checks the
+`aDeliveryKeepsTheDecodedFramesBytes` (`NatsTest/Connection.lean:944`) checks the
 connection delivery, and `queuedAndSettledMessagesKeepTheirFrames`
 (`NatsTest/Client/Session.lean:581`) follows a message into a queue and into a
 request settlement.

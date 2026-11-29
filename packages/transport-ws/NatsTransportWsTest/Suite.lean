@@ -264,32 +264,65 @@ def checkRequestReply (checks : Checks) (broker : Broker) : IO Unit :=
               pure (.error
                 s!"the answer arrived on {repr (subjectText msg)}, not the request's reply subject {repr replyText}")
 
-/-- An unanswered request settles as the caller's timeout within a finite bound.
+/-- A request to a subject nobody subscribes to settles as the broker's
+`noResponders`, not as the caller's deadline.
 
-The request names a subject nothing is subscribed to and gives the transport a
-short deadline.  The check fails if the request settles some other way, or if it
-takes longer than a bounded multiple of the deadline, so a request that hangs
-cannot pass. -/
-def checkRequestTimeout (checks : Checks) (broker : Broker) : IO Unit :=
-  checks.check "request timeout: an unanswered request settles as timeout within its finite limit" do
+The client's `CONNECT` advertises `no_responders`, so the broker answers a
+request whose subject has no interest with a status-503 header on the request's
+inbox. The deadline is long enough that a timeout settlement cannot pass. -/
+def checkRequestNoResponders (checks : Checks) (broker : Broker) : IO Unit :=
+  checks.check "request: an unsubscribed request settles as noResponders" do
     let client ← startClient checks broker
-    let started ← IO.monoMsNow
-    let result ← client.request "transport.checks.no-responder" "unanswered".toUTF8 300
-    let elapsed := (← IO.monoMsNow) - started
+    let result ← client.request "transport.checks.no-responders" "unanswered".toUTF8 5000
+    let _ ← client.close
     match result with
-    | .error error => pure (.error s!"the request was refused: {error}")
-    | .ok (.ok msg) => pure (.error
-      s!"the unanswered request was answered on {repr (subjectText msg)}")
-    | .ok (.error .timeout) =>
-      if elapsed < 250 then
-        pure (.error
-          s!"the request settled as timeout after {elapsed} ms, before its 300 ms deadline")
-      else if elapsed > 3000 then
-        pure (.error
-          s!"the request settled after {elapsed} ms, past the 3000 ms bound")
-      else
-        pure (.ok ())
-    | .ok (.error error) => pure (.error s!"the request settled as {repr error}, not timeout")
+    | .ok (.error .noResponders) => pure (.ok ())
+    | other => pure (.error s!"expected a noResponders settlement, got: {describeRequest other}")
+
+/-- A request to a live subscriber that never answers settles as the caller's
+timeout within a finite bound.
+
+The subscriber is a second connection, so the request is not the requester's own
+echo: it takes the request from its subscription and withholds a reply. The
+check binds the observed delivery to the subscription, and fails if the request
+settles some other way or takes longer than a bounded multiple of the deadline,
+so a request that hangs cannot pass. -/
+def checkRequestTimeout (checks : Checks) (broker : Broker) : IO Unit :=
+  checks.check "request timeout: a subscriber that does not answer leaves the request to its deadline" do
+    let subscriber ← startClient checks broker
+    let client ← startClient checks broker
+    let subject := "transport.checks.unanswered"
+    match ← subscriber.subscribe subject with
+    | .error error => pure (.error s!"the subscriber could not subscribe: {error}")
+    | .ok subscription => do
+      match ← subscriber.flush 2000 with
+      | .error error => return .error s!"the subscriber's flush failed: {error}"
+      | .ok () => pure ()
+      let started ← IO.monoMsNow
+      let call ← IO.asTask (client.request subject "unanswered".toUTF8 300)
+      let seen ← nextWithin subscription 2000
+      let settled ← IO.wait call
+      let elapsed := (← IO.monoMsNow) - started
+      let _ ← subscriber.close
+      let _ ← client.close
+      match seen with
+      | none => pure (.error "the live subscriber received no request within 2000 ms")
+      | some _ =>
+        match settled with
+        | .error failure => pure (.error s!"the request task failed: {failure}")
+        | .ok (.error refusal) => pure (.error s!"the request was refused: {refusal}")
+        | .ok (.ok (.ok msg)) => pure (.error
+          s!"the request was answered on {repr (subjectText msg)}")
+        | .ok (.ok (.error .timeout)) =>
+          if elapsed < 250 then
+            pure (.error
+              s!"the request settled as timeout after {elapsed} ms, before its 300 ms deadline")
+          else if elapsed > 3000 then
+            pure (.error
+              s!"the request settled after {elapsed} ms, past the 3000 ms bound")
+          else
+            pure (.ok ())
+        | .ok (.ok (.error error)) => pure (.error s!"the request settled as {repr error}, not timeout")
 
 /-- A recoverable server report's exact text reaches the caller through
 `nextEvent`.
@@ -323,7 +356,8 @@ def checkEventText (checks : Checks) (_broker : Broker) : IO Unit :=
 
 /-- Draining waits for both a pending request and the broker's acknowledgement.
 
-An unanswered request is started and the establishing flush confirms its
+A live subscriber takes the outstanding request and withholds the reply, so the
+request stays pending until its deadline; the establishing flush confirms its
 `SUB`/`PUB` reached the broker.  The drain is then started with a longer finite
 deadline: while the request is still pending it must not have ended, the request
 settles as `.timeout`, and only then does the drain complete cleanly;
@@ -331,44 +365,57 @@ settles as `.timeout`, and only then does the drain complete cleanly;
 def checkDrain (checks : Checks) (broker : Broker) : IO Unit :=
   checks.check
     "drain: completes cleanly only after the outstanding request times out, and waitClosed reports the end" do
+    let subscriber ← startClient checks broker
     let client ← startClient checks broker
-    let call ← IO.asTask (client.request "transport.checks.drain" "unanswered".toUTF8 700)
-    match ← client.flush 2000 with
-    | .error error => return .error s!"the establishing flush failed: {error}"
-    | .ok () => pure ()
-    let draining ← IO.asTask (client.drain 3000)
-    -- The request is still pending, so the drain must still be waiting.
-    sleepMillis 150
-    if ← IO.hasFinished draining then
-      match ← IO.wait draining with
-      | .ok (.ok ()) =>
-        return .error "the drain ended before the outstanding request settled"
-      | .ok (.error error) =>
-        return .error s!"the drain failed before the request settled: {error}"
-      | .error failure =>
-        return .error s!"the drain could not run: {failure}"
-    let settled ← awaitWithin call 3000
-    match settled with
-    | none => return .error "the request did not settle within 3000 ms"
-    | some (.error failure) => return .error s!"the request task failed: {failure}"
-    | some (.ok (.error refusal)) => return .error s!"the request was refused: {refusal}"
-    | some (.ok (.ok (.ok msg))) =>
-      return .error s!"the unanswered request was answered on {repr (subjectText msg)}"
-    | some (.ok (.ok (.error .timeout))) => pure ()
-    | some (.ok (.ok (.error error))) =>
-      return .error s!"the request settled as {repr error}, not timeout"
-    let drained ← awaitWithin draining 3000
-    match drained with
-    | none => return .error "the drain did not return within 3000 ms"
-    | some (.error failure) => return .error s!"the drain task failed: {failure}"
-    | some (.ok (.ok ())) => pure ()
-    | some (.ok (.error error)) => return .error s!"the drain failed: {error}"
-    let closing ← IO.asTask client.waitClosed
-    match ← awaitWithin closing 2000 with
-    | none => return .error "waitClosed did not report the end within 2000 ms"
-    | some (.error failure) => return .error s!"waitClosed failed: {failure}"
-    | some (.ok none) => pure (.ok ())
-    | some (.ok (some text)) => return .error s!"waitClosed reported a cause: {text}"
+    let subject := "transport.checks.drain"
+    match ← subscriber.subscribe subject with
+    | .error error => return .error s!"the subscriber could not subscribe: {error}"
+    | .ok subscription => do
+      match ← subscriber.flush 2000 with
+      | .error error => return .error s!"the subscriber's flush failed: {error}"
+      | .ok () => pure ()
+      let call ← IO.asTask (client.request subject "unanswered".toUTF8 700)
+      -- The live subscriber takes the request and withholds the reply, so the
+      -- request cannot settle as noResponders.
+      match ← nextWithin subscription 2000 with
+      | none => return .error "the live subscriber received no request within 2000 ms"
+      | some _ => pure ()
+      match ← client.flush 2000 with
+      | .error error => return .error s!"the establishing flush failed: {error}"
+      | .ok () => pure ()
+      let draining ← IO.asTask (client.drain 3000)
+      -- The request is still pending, so the drain must still be waiting.
+      sleepMillis 150
+      if ← IO.hasFinished draining then
+        match ← IO.wait draining with
+        | .ok (.ok ()) =>
+          return .error "the drain ended before the outstanding request settled"
+        | .ok (.error error) =>
+          return .error s!"the drain failed before the request settled: {error}"
+        | .error failure =>
+          return .error s!"the drain could not run: {failure}"
+      let settled ← awaitWithin call 3000
+      match settled with
+      | none => return .error "the request did not settle within 3000 ms"
+      | some (.error failure) => return .error s!"the request task failed: {failure}"
+      | some (.ok (.error refusal)) => return .error s!"the request was refused: {refusal}"
+      | some (.ok (.ok (.ok msg))) =>
+        return .error s!"the unanswered request was answered on {repr (subjectText msg)}"
+      | some (.ok (.ok (.error .timeout))) => pure ()
+      | some (.ok (.ok (.error error))) =>
+        return .error s!"the request settled as {repr error}, not timeout"
+      let drained ← awaitWithin draining 3000
+      match drained with
+      | none => return .error "the drain did not return within 3000 ms"
+      | some (.error failure) => return .error s!"the drain task failed: {failure}"
+      | some (.ok (.ok ())) => pure ()
+      | some (.ok (.error error)) => return .error s!"the drain failed: {error}"
+      let closing ← IO.asTask client.waitClosed
+      match ← awaitWithin closing 2000 with
+      | none => return .error "waitClosed did not report the end within 2000 ms"
+      | some (.error failure) => return .error s!"waitClosed failed: {failure}"
+      | some (.ok none) => pure (.ok ())
+      | some (.ok (some text)) => return .error s!"waitClosed reported a cause: {text}"
 
 /-- A drain stays unresolved while its acknowledgement is held.
 
@@ -775,6 +822,7 @@ def runChecks (checks : Checks) (broker : Broker) : IO Unit := do
   checkSubscriptionOrder checks broker
   checkUnsubscribe checks broker
   checkRequestReply checks broker
+  checkRequestNoResponders checks broker
   checkRequestTimeout checks broker
   checkEventText checks broker
   checkDrain checks broker

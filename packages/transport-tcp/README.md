@@ -171,14 +171,15 @@ nix develop -c lake build
 nix develop -c .lake/build/bin/nats-transport-tcp-test
 ```
 
-The twelve checks are:
+The thirteen checks are:
 
 | check | property |
 |---|---|
 | start | the greeting's `CONNECT` completes and the server answers a flush |
 | publish/subscribe | three messages round-trip in publish order |
 | request/reply | a responder's answer settles the core session's request on its `INBOX.` subject |
-| request | an unanswered request settles as the caller's timeout |
+| request (no responders) | a request to a subject nobody subscribes to settles as the server's `noResponders` |
+| request | a request to a live subscriber that does not answer settles as the caller's timeout |
 | close | messages handed over before the close survive it, and later commands are refused |
 | drain | the client ends cleanly once the drain flush is acknowledged |
 | unsubscribe | a withdrawn subscription receives nothing more |
@@ -202,11 +203,10 @@ server; they do not establish it for every server or every interleaving.
 
 ## Limits
 
-- A request to a subject nobody subscribes to settles as `timeout`, not
-  `noResponders`: the core's `CONNECT` does not advertise `no_responders`, so
-  the server sends nothing for that inbox. The core's `RequestError.noResponders`
-  is therefore unreachable through this transport until the core advertises the
-  option. (Reported as an interface gap rather than worked around here.)
+- A request to a subject nobody subscribes to settles as `noResponders` on the
+  server's status-503 header, because `CONNECT` advertises `no_responders`
+  whenever the server announced headers. A request a live subscriber receives
+  but does not answer still settles as `timeout`, through the caller's deadline.
 - The loop drains each subscription's queue into its mailbox after every
   transition, so the core's queue bounds govern a single read's burst. A slow-consumer event
   is still possible — a read can enqueue more than the bound — but the checks do

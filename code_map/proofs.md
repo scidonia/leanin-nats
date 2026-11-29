@@ -357,7 +357,7 @@ evidence is the `readsPayloadSubject` check. C36 leaves C30 without its fixed
 | C28 | `Machine.recoverable_err_step_reports_exact_text` (`Nats/Connection/Invariants/Machine.lean:1581`) | 2 examples, `:1592`, `:1599` |
 | C29 | `Machine.msg_step_delivery_names_frame_sid` (`:1390`), `Machine.hmsg_step_delivery_names_frame_sid` (`:1403`) | 2 examples, `:1417`, `:1427` |
 | C30 | `Machine.later_info_replaces_carried_max_payload` (`:432`) | Deferred: theorem proved and gated; the concrete INFO parse is blocked on the same reader |
-| C31 | no theorem: the suite's shape | `closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged` (`NatsTest/Connection.lean:866`) is the retired journey check, now ordinary |
+| C31 | no theorem: the suite's shape | `closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged` (`NatsTest/Connection.lean:879`) is the retired journey check, now ordinary |
 
 The seven theorems are gated (`Nats/Connection/Invariants.lean:142-149`). C26's two
 statements are universally quantified and proved, and the tree contains their concrete
@@ -365,7 +365,7 @@ witnesses; the field checks `jwtFields` (`NatsTest/Auth.lean:596`) and
 `jwtFieldsSendTheTokenItself` (`:605`) cover the exact seeded and bearer `CONNECT`
 shapes. C30 remains proved but without a concrete witness, because the fixed `INFO` parse
 (C36) is absent; its nearest evidence is
-`aLaterGreetingReplacesTheEnforcedPayloadLimit` (`NatsTest/Connection.lean:421`). C35
+`aLaterGreetingReplacesTheEnforcedPayloadLimit` (`NatsTest/Connection.lean:434`). C35
 still leaves the `.creds` subject's fixed member evaluation to the
 `readsPayloadSubject` check (`NatsTest/Auth.lean:298`).
 
