@@ -182,7 +182,7 @@ the theorem state the property a reader had in mind.
 ## 2. What is checked
 
 231 checks are registered across six groups and run by `nats-test`
-(`NatsTest/Main.lean:16`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
+(`NatsTest/Main.lean:18`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
 (`NatsTest/Info.lean:113`), 66 credentials (`NatsTest/Auth.lean:694`), 74 machine
 (`NatsTest/Connection.lean:978`), 44 client-model checks
 (`NatsTest/Client.lean:17-24`) — 7 headers, 3 inbound, 5 subject, 6 queue, 7 request
@@ -276,8 +276,11 @@ The core library does not provide these, and no theorem is about them:
   exactly `publish`, `subscribe`, `unsubscribe`, `flush` and `close`
   (`Nats/Connection.lean:540-637`). A request is a pure model instance above the
   connection (`Nats/Client/Request.lean`), matched by its exact inbox; `no_responders`
-  is left out of `CONNECT` on purpose (`:26-27`, `:227-240`), and the model reads a
-  status 503 from the response header block instead.
+  is left out of `CONNECT` on purpose (`:26-27`, `:227-240`), and a server sends the
+  status-503 header only when the client advertises the option, so over these
+  transports a no-subscriber request settles as `timeout`. The model's 503 settlement
+  is checked against a scripted `HMSG` and is unreachable on the wire until the option
+  is advertised.
 - **TLS.** An `INFO` requiring TLS ends the connection with a cause rather than
   starting a handshake this client cannot complete (`Nats/Connection.lean:325-331`), and
   `CONNECT` declares `tls_required:false`.
@@ -300,7 +303,7 @@ The core library does not provide these, and no theorem is about them:
   `publish` and `closed` effects and carries no transport of its own
   (`Nats/Service/Session.lean:211`). The core's `Nats.Service.Runtime` takes an explicit
   operations record and carries those effects to whatever client it is given
-  (`Nats/Service/Runtime.lean:51-65,235-257`); the socket itself belongs to the transport
+  (`Nats/Service/Runtime.lean:54-71,256-278`); the socket itself belongs to the transport
   package. No theorem here says a request arrived or a response left the process.
 - **A completion from a clock or a server.** A `complete` is an input naming a request
   id, so the service session has no timer and no scheduler; the request id in an effect
@@ -346,7 +349,7 @@ configuration — delivery, request/reply, flush, drain and close against
   (`Nats/Connection/Invariants.lean:83-184`) name 65 theorems, the client gate's nine
   blocks (`Nats/Client/Invariants.lean:24-92`) name 36, the service gate's 35 blocks
   (`Nats/Service/Invariants.lean:17-250`) name 35, and the six `run` groups name
-  231 checks (`NatsTest/Main.lean:16`, `NatsTest/Client.lean:17-24`).
+  231 checks (`NatsTest/Main.lean:18`, `NatsTest/Client.lean:17-24`).
 - Rows in section 3 are re-checked by searching for the identifier's declaration and for
   an `example` beside it; a new witness would make a row stale.
 - The gate runs on `nix develop -c lake build`; the checks run on

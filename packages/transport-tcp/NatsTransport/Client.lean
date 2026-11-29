@@ -78,19 +78,22 @@ structure Config where
 
 /-- Why a client operation produced no result.
 
-The four cases name four repairs.  `handshake` is the core's refusal of the
+The five cases name five repairs.  `handshake` is the core's refusal of the
 server's greeting — TLS the client does not speak, or a credential it was not
 given.  `command` is the session's refusal of a caller command, a subject or a
-phase.  `connect` is the TCP connection itself never appearing — a server that
-is not listening yet is worth retrying.  `transport` is a client that ended
-under the operation: a failed read or write, a malformed frame, a peer's close,
-or a wait that ran out; it carries the cause, which is the string a caller had
-to match against the server's own report. -/
+phase.  `subject` is the service's refusal of a subject it cannot route — not
+an exact key — raised before it is subscribed.  `connect` is the TCP connection
+itself never appearing — a server that is not listening yet is worth retrying.
+`transport` is a client that ended under the operation: a failed read or write,
+a malformed frame, a peer's close, or a wait that ran out; it carries the cause,
+which is the string a caller had to match against the server's own report. -/
 inductive ClientError where
   /-- The server's greeting asked for something the client cannot supply. -/
   | handshake (error : Nats.Client.Session.ConnectError)
   /-- The session refused the command. -/
   | command (error : Nats.Client.Session.CommandError)
+  /-- The service refused a subject the exact-key lookup cannot match. -/
+  | subject (subject : String)
   /-- The TCP connection could not be established. -/
   | connect (message : String)
   /-- The client ended under the operation, with this cause. -/
@@ -107,6 +110,8 @@ def ClientError.message : ClientError → String
     s!"the credential could not be bound: {reason}"
   | .command error =>
     s!"the session refused the command: {repr error}"
+  | .subject key =>
+    s!"{key} is not an exact subject key; only exact keys are accepted"
   | .connect message => message
   | .transport message => message
 

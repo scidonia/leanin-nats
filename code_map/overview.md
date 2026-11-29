@@ -44,7 +44,7 @@ are outside this map's scope.
 | [Nats/Client.lean](../Nats/Client.lean) | the model's public names | `Nats.Event` (`:51`) |
 | [Nats/Service/Handler.lean](../Nats/Service/Handler.lean) | a subject-keyed handler and the contract its responses uphold | `Contract` (`:34`), `Handler` (`:44`), `response_satisfies_contract` (`:58`) |
 | [Nats/Service/Session.lean](../Nats/Service/Session.lean) | the responder session: pending entries, the total transition and the lifecycle | `Pending` (`:73`), `State` (`:113`), `step` (`:211`), `publishes` (`:398`) |
-| [Nats/Service/Runtime.lean](../Nats/Service/Runtime.lean) | the transport-neutral responder runtime: the explicit transport operations and the serving loops the packages drive | `Ops` (`:51`), `Responder` (`:152`), `nextFault` (`:165`), `start` (`:235`) |
+| [Nats/Service/Runtime.lean](../Nats/Service/Runtime.lean) | the transport-neutral responder runtime: the explicit transport operations and the serving loops the packages drive | `Ops` (`:54`), `Responder` (`:158`), `nextFault` (`:171`), `start` (`:256`) |
 | [Nats/Service/Invariants.lean](../Nats/Service/Invariants.lean) | the service gate blocks | `#assert_core_axioms` (`:17-250`), 35 names in 35 blocks, four of them wildcard-cover results (`:240,243,246,249`) |
 | [Nats/Client/Invariants.lean](../Nats/Client/Invariants.lean) | the client gate blocks | `#assert_core_axioms` (`:24-92`), 36 names in nine blocks |
 | [Nats/Connection/Invariants/Wire.lean](../Nats/Connection/Invariants/Wire.lean) | theorems about the codec and the view decoder | `decode_success_strictly_consumes` (`:324`), the frame theorems (`:786-1054`), `decodeSlice_refines_decode` (`:2701`) |
@@ -57,7 +57,7 @@ are outside this map's scope.
 | [Nats/Connection/Invariants/DeliveryOwnership.lean](../Nats/Connection/Invariants/DeliveryOwnership.lean) | the connection delivery carries the message's views | `deliver_emits_exact_views_after_sub_lookup` (`:9`) |
 | [Nats/Connection/Invariants.lean](../Nats/Connection/Invariants.lean) | the axiom gate command and connection registrations | `#assert_core_axioms` (`:46`), its ten registrations (`:83-184`) |
 | [Nats/Client/Invariants/](../Nats/Client/Invariants/) | theorems about the client model | the gated client-model and ownership results; `QueueOwnership.deliverTo_queue_retains_exact_msg` (`QueueOwnership.lean:37`), `RequestOwnership.deliverTo_request_settlement_preserves_msg` (`RequestOwnership.lean:29`) |
-| [NatsTest/](../NatsTest/Harness.lean) | the checks | `NatsTest.check` (`NatsTest/Harness.lean:18`), one `run` per module, `main` (`NatsTest/Main.lean:16`) |
+| [NatsTest/](../NatsTest/Harness.lean) | the checks | `NatsTest.check` (`NatsTest/Harness.lean:18`), one `run` per module, `main` (`NatsTest/Main.lean:18`) |
 
 The import graph runs one way from bytes to the session. `Nats.Info` imports
 `Nats.Wire`, `Nats.Auth` imports `Nats.Info`, `Nats.Connection` imports
@@ -194,9 +194,12 @@ nix develop -c bash scripts/check.sh
 and `Nats.lean:25` imports `Nats.Service.Invariants`,
 and the gate is an elaborator command that runs whenever a module listing its
 names is elaborated (`Nats/Connection/Invariants.lean:19-25`,
-`Nats/Client/Invariants.lean:1-18`, `Nats/Service/Invariants.lean:1-15`). `NatsTest` and `nats-test` are default
-targets (`lakefile.toml:5`), so a broken check fails the build rather than
-waiting for someone to run the suite.
+`Nats/Client/Invariants.lean:1-18`, `Nats/Service/Invariants.lean:1-15`).
+`NatsTest` and `nats-test` are default targets (`lakefile.toml:5`), so
+`lake build` compiles the checks and the executable, but it does not run them: a
+check whose assertion fails is reported only by `nats-test`, the run
+`nix flake check` and `scripts/packages-build.sh` perform. A check that does not
+elaborate fails `lake build`.
 
 `scripts/check.sh` is the workspace gate: it runs the core suite, the
 `transport-tcp` and `transport-ws` suites, `packages/auth/scripts/test.sh`

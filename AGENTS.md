@@ -45,9 +45,12 @@ says which instrument produced it.
   audit is not clean does not establish its invariant, however green the rest of
   the build.
 - Byte-level and API-level behavior is covered by a check in `NatsTest`, run by
-  `nats-test`. Both are default targets, so a broken check fails the build. A
-  check drives the public API with literal bytes and asserts on the ordered
-  effects a caller and a transport would carry out.
+  `nats-test`. The `NatsTest` library and `nats-test` executable are default
+  targets, so `lake build` compiles both; compiling a check does not run it, and
+  a failing assertion is reported only when `nats-test` runs, which
+  `scripts/packages-build.sh` and `nix flake check` make it do. A check drives
+  the public API with literal bytes and asserts on the ordered effects a caller
+  and a transport would carry out.
 - The `transport-tcp` and `transport-ws` suites, `packages/auth/scripts/test.sh`
   (pure and live), the auth-nkey pure checks and flow contract, the echo build
   and the WebSocket scenario drivers are run by `scripts/check.sh`;
@@ -64,11 +67,13 @@ says which instrument produced it.
 ## Tests
 
 - Checks live in `NatsTest/`, in the `NatsTest` library, and run from the
-  `nats-test` executable. Both are default targets, so `lake build` fails when a
-  check does; `scripts/check.sh` runs the core suite, the transport and auth
+  `nats-test` executable. Both are default targets, so a default `lake build`
+  compiles them, but it does not run them: a check that does not elaborate fails
+  `lake build`, while a check whose assertion fails is reported only by
+  `nats-test`. `scripts/check.sh` runs the core suite, the transport and auth
   package suites, the auth-nkey pure checks and flow contract, the echo build
-  and the WebSocket drivers, and `nix flake check` runs that gate in a sandbox.
-  The auth-nkey live script is outside the gate.
+  and the WebSocket drivers; `nix flake check` runs that gate in a sandbox, and
+  the auth-nkey live script is outside the gate.
 - A check names the property it establishes, not the function it calls:
   "HPUB reports the header size and the header-plus-payload total" rather than
   "encodeHpub works".

@@ -110,9 +110,10 @@ The public surface, all in `Nats.Transport.TCP`:
 - `Subscription.next`, `Client.nextEvent`, `Client.waitClosed`
 - `Nats.Transport.TCP.Service.start : Client → Service → List String →
   IO (Except ClientError Responder)` — serve the core's service model on the
-  client's exact subject keys
-- `ClientError` — `handshake`, `command`, `connect`, or `transport`, kept apart
-  because the repairs differ
+  client's exact subject keys; a subject that is not an exact key is refused
+  at start
+- `ClientError` — `handshake`, `command`, `subject`, `connect`, or `transport`,
+  kept apart because the repairs differ
 - `Channel` — the socket itself, for a caller that wants the bytes without the
   session
 
@@ -125,16 +126,18 @@ this file supplies only the TCP operations: `subscribe`, `unsubscribe`,
 `publish`, `flush`, `next` and `waitClosed` pass straight through to the client,
 and `errorMessage` is this package's `ClientError.message`
 (`NatsTransport/Service.lean:32-41`). `Nats.Transport.TCP.Service.start client
-service subjects` keeps its name and type (`:73-80`): it subscribes to each
-exact subject key once (a repeated entry would answer every request twice),
+service subjects` keeps its name and type (`NatsTransport/Service.lean:77-83`):
+it subscribes to each exact subject key once (a repeated entry would answer
+every request twice), refuses a subject that is not an exact key — a wildcard
+or a malformed token — with `ClientError.subject` before subscribing it,
 flushes with a bounded 5000 ms so the broker has processed the interest before
 it returns, and answers every inbound request with the model's own response: the
 message becomes a `Nats.Service.Request` (the id is a local counter — NATS
 request/reply carries none), `Nats.Service.Session.step` accepts it, a
 completion emits the handler's response, and the model's `publish` effects go to
-the socket in that order under one lock (`Nats/Service/Runtime.lean:101-135`). A
+the socket in that order under one lock (`Nats/Service/Runtime.lean:107-141`). A
 setup that fails on a later subscription, or on that flush, withdraws what it
-already made (`Nats/Service/Runtime.lean:190-209`, `:243-247`); when a
+already made (`Nats/Service/Runtime.lean:196-226`, `:264-268`); when a
 withdrawal fails, that transport error is returned in place of the setup error,
 which the WebSocket package's suite checks. A request the
 model refuses — no reply subject, a rejected payload, an unknown subject —
@@ -168,7 +171,7 @@ nix develop -c lake build
 nix develop -c .lake/build/bin/nats-transport-tcp-test
 ```
 
-The eleven checks are:
+The twelve checks are:
 
 | check | property |
 |---|---|
@@ -182,6 +185,7 @@ The eleven checks are:
 | service | the echo model answers immediately with exactly the request's bytes, refuses what the model refuses (a reply-less publication, a rejected payload), and reports a response the transport refused while the caller times out |
 | service duplicates | a repeated subject key creates one responder: one request is answered once on the wire |
 | service rollback | a setup that fails on a later subscription withdraws the one it made: the fake broker records the `SUB`, and the matching `UNSUB` after it |
+| service wildcard | a wildcard subject is refused at start naming the subject and the exact-key rule, and the fake broker records no `SUB` for it |
 | service flush rollback | a setup whose flush is never acknowledged fails, and the fake broker records the `SUB` and the matching `UNSUB` after it |
 
 `nix flake check` builds and runs the checks' executable in its sandbox, so a
