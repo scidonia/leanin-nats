@@ -300,7 +300,7 @@ The core library does not provide these, and no theorem is about them:
   `publish` and `closed` effects and carries no transport of its own
   (`Nats/Service/Session.lean:211`). The core's `Nats.Service.Runtime` takes an explicit
   operations record and carries those effects to whatever client it is given
-  (`Nats/Service/Runtime.lean:51-65,235-257`); the socket itself belongs to the transport
+  (`Nats/Service/Runtime.lean:54-71,256-278`); the socket itself belongs to the transport
   package. No theorem here says a request arrived or a response left the process.
 - **A completion from a clock or a server.** A `complete` is an input naming a request
   id, so the service session has no timer and no scheduler; the request id in an effect

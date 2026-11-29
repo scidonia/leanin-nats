@@ -43,7 +43,7 @@ carrier is identical whichever transport is underneath. The drivers that couple 
 pure session to a carrier are the transport packages — `packages/transport-tcp`
 over `Std.Async.TCP` and `packages/transport-ws` over the pinned `leanws` — and the
 responder loop they share is the core's one `IO` module, `Nats.Service.Runtime`
-(`Nats/Service/Runtime.lean:51-257`), which `Nats.lean` does not import. Neither
+(`Nats/Service/Runtime.lean:54-278`), which `Nats.lean` does not import. Neither
 package speaks TLS.
 
 ## Packages
@@ -85,7 +85,7 @@ bearer-JWT credentials. A `wss` transport for phase 4 is not in the tree.
 **A transport package supplies IO and no protocol.** The client seam is
 `Nats.Client.Session.feed` for the server's bytes plus the ordered effect list the
 session returns; the responder seam is the explicit operations record
-`Nats.Service.Runtime.Ops` (`Nats/Service/Runtime.lean:51-65`). Neither package
+`Nats.Service.Runtime.Ops` (`Nats/Service/Runtime.lean:54-71`). Neither package
 reimplements the protocol: the subscription table, flush correlation, the phases and
 the payload limit stay in the core, and a package carries the effects and reads the
 values the core exposes.
@@ -207,9 +207,9 @@ model holds no connection, no client session and no transport; only its audit mo
 imports anything further, and only for the gate command.
 
 The IO side is a separate module beside them. `Nats.Service.Runtime` takes an
-explicit operations record (`Ops`, `Nats/Service/Runtime.lean:51-65`) and runs the
+explicit operations record (`Ops`, `Nats/Service/Runtime.lean:54-71`) and runs the
 model's accept-and-complete transition once per inbound message, publishing the
-model's response effects in their order under one lock (`:101-135`). The model
+model's response effects in their order under one lock (`:107-141`). The model
 does not import it: the runtime is how a transport carries the model's effects,
 not a change to the responder session's semantics.
 
