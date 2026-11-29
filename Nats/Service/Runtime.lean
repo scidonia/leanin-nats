@@ -44,6 +44,9 @@ open Nats.Service
 /-- The transport operations the responder drives, at the smallest surface it
 needs.
 
+Each subject must be an exact key — one a publisher can name, which is what the
+service's lookup matches — and a wildcard or malformed token is refused at
+start rather than subscribed.  `invalidSubject` renders that refusal, and
 `errorMessage` renders a transport error for the fault channel, so each
 transport keeps its own error type rather than sharing one nominal type.
 `flush` takes the timeout the runtime passes: the setup flush is bounded, so a
@@ -51,6 +54,9 @@ transport that never acknowledges cannot hang `start`. -/
 structure Ops (Client Subscription Error : Type) where
   /-- Subscribe to one exact subject key. -/
   subscribe : Client → String → IO (Except Error Subscription)
+  /-- The transport's error for a subject the responder cannot route: a subject
+  that is not an exact key. -/
+  invalidSubject : String → Error
   /-- Withdraw a subscription. -/
   unsubscribe : Client → Subscription → IO (Except Error Unit)
   /-- Publish one response on the exact reply subject. -/
@@ -189,6 +195,12 @@ private partial def withdrawAll {Client Subscription Error : Type}
 
 /-- Subscribe to every subject, withdrawing the ones already made if one fails.
 
+A subject that is not an exact key is refused by `invalidSubject` before it is
+subscribed: the exact-key service lookup could never match a wildcard, so
+subscribing one would deliver requests no handler can own.  The claims already
+made are withdrawn by the same rule as a subscription error, and the refusal
+stands in that error's place.
+
 Every claim is withdrawn before this returns.  A withdrawal that fails is
 returned instead of the subscription error that triggered the rollback: the
 transport's own error is passed through unchanged as the reason cleanup failed,
@@ -201,12 +213,17 @@ private partial def subscribeAll {Client Subscription Error : Type}
   match subjects with
   | [] => return .ok claimed.reverse
   | subject :: rest =>
-    match ← ops.subscribe client subject with
-    | .error error =>
+    if Nats.isPublishSubject subject then
+      match ← ops.subscribe client subject with
+      | .error error =>
+        match ← withdrawAll ops client claimed none with
+        | some cleanup => return .error cleanup
+        | none => return .error error
+      | .ok subscription => subscribeAll ops client rest (subscription :: claimed)
+    else
       match ← withdrawAll ops client claimed none with
       | some cleanup => return .error cleanup
-      | none => return .error error
-    | .ok subscription => subscribeAll ops client rest (subscription :: claimed)
+      | none => return .error (ops.invalidSubject subject)
 
 /-- The subjects with repeated exact keys removed, keeping their first order.
 
@@ -220,6 +237,10 @@ private def uniqueSubjects (subjects : List String) : List String :=
 
 /-- Start serving a service over a client: subscribe to each exact subject key
 once and answer every request with the model's response, until the client ends.
+
+Every subject must be an exact key — a publish subject, which is what the
+service's lookup matches — and a wildcard or malformed token is refused at
+start, before anything is subscribed for it, with `ops.invalidSubject`.
 
 Every subscription is made first and the flush runs before this returns, so the
 server has processed the interest and a request sent after `start` cannot race
