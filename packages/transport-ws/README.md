@@ -236,9 +236,10 @@ The eighteen checks are:
 
 ### The `wss://` contracts
 
-Three non-default executables, built and run by `scripts/check.sh`
-(`lakefile.lean:79,118-123`), drive `wss://` against real listeners. Each has a
-contract under `tests/`:
+Three non-default executables, built and run by `scripts/check-slow.sh`
+(`lakefile.lean:79,118-123`), drive `wss://` against real listeners. They are the
+slow set, so the default `scripts/check.sh` gate skips them. Each has a contract
+under `tests/`:
 
 | contract | fixture | what it asserts |
 | --- | --- | --- |

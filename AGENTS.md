@@ -21,6 +21,10 @@ it runs the core suite, the `transport-tcp` and `transport-ws` suites,
 the auth-nkey flow contract, the auth-nkey live script, the echo build and the
 WebSocket scenario drivers. The scenario driver list is derived from the driver
 each file under `packages/transport-ws/tests/` names, not listed in the script.
+The three `wss://` contract executables are the slow set: they generate
+certificates and start real brokers, so `scripts/check-slow.sh` (or
+`NATS_LEAN_SLOW=1` with `scripts/check.sh`) runs them and the default gate skips
+them.
 `scripts/packages-build.sh` is the separate build-only helper (the core build,
 `nats-test`, and every package and example build).
 `packages/README.md` states the boundary and the interfaces a package plugs
@@ -55,7 +59,8 @@ says which instrument produced it.
 - The `transport-tcp` and `transport-ws` suites, `packages/auth/scripts/test.sh`
   (pure and live), the auth-nkey pure checks, flow contract and live script, the
   echo build and the WebSocket scenario drivers are run by `scripts/check.sh`;
-  `nix flake check` runs that gate in a sandbox.
+  the three `wss://` contract executables are the slow set under
+  `scripts/check-slow.sh`; `nix flake check` runs the default gate in a sandbox.
 - Server behavior is observed against a real broker once a transport lands, and
   a claim about it says what was observed and against which broker. Until then
   it is not claimed: a scripted byte sequence establishes what the client emits
@@ -72,8 +77,9 @@ says which instrument produced it.
   `lake build`, while a check whose assertion fails is reported only by
   `nats-test`. `scripts/check.sh` runs the core suite, the transport and auth
   package suites, the auth-nkey pure checks, flow contract and live script, the
-  echo build and the WebSocket drivers; `nix flake check` runs that gate in a
-  sandbox.
+  echo build and the WebSocket drivers; the three `wss://` contracts are the
+  slow set under `scripts/check-slow.sh`; `nix flake check` runs the default
+  gate in a sandbox.
 - A check names the property it establishes, not the function it calls:
   "HPUB reports the header size and the header-plus-payload total" rather than
   "encodeHpub works".

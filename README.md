@@ -151,14 +151,17 @@ mismatch gives a `lake` that tries to fetch a toolchain of its own.
 nix develop -c lake build                          # library, test library and test executable
 nix develop -c .lake/build/bin/nats-test           # run the checks
 nix develop -c bash scripts/check.sh               # the workspace gate; steps in its header
-nix flake check                                    # the same gate in a sandbox
+nix develop -c bash scripts/check-slow.sh          # the gate plus the slow WSS contracts
+nix flake check                                    # the default gate in a sandbox
 ```
 
 `scripts/check.sh` runs the core suite, the transport and auth package suites
 (the auth suites and the auth-nkey live script start their own brokers), the
 auth-nkey flow contract, the echo build and the WebSocket scenario drivers. The
 driver list is derived from the driver each `packages/transport-ws/tests/*.md`
-file names, so a new scenario is added there rather than in the script.
+file names, so a new scenario is added there rather than in the script. The three
+`wss://` contract executables are the slow set under `scripts/check-slow.sh`
+(`NATS_LEAN_SLOW=1`), so the default gate and `nix flake check` skip them.
 
 `lake build` compiles the tests too: `NatsTest` and `nats-test` are default
 targets, so `lake build` compiles the test library and the executable. It does

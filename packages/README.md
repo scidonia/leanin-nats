@@ -72,9 +72,10 @@ The workspace gate is `nix develop -c bash scripts/check.sh`; it builds the
 core, runs `nats-test`, and then runs the `transport-tcp` and `transport-ws`
 suites, `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure
 checks, flow contract and live script, the echo build, the WebSocket scenario
-drivers, and the three `wss://` contract executables (the `Channel` contract, the
-direct client and the pre-terminated client). The driver list is derived from
-`packages/transport-ws/tests/`, not listed by hand. `scripts/packages-build.sh` is
+drivers. The three `wss://` contract executables (the `Channel` contract, the
+direct client and the pre-terminated client) are the slow set, run by
+`scripts/check-slow.sh` or `NATS_LEAN_SLOW=1`, not by the default gate. The
+driver list is derived from `packages/transport-ws/tests/`, not listed by hand. `scripts/packages-build.sh` is
 the separate build-only helper: the core build, `nats-test`, and every package and
 example build. `nix flake check` runs the gate in a sandbox. When a package
 pulls in a dependency, that dependency belongs in the flake's check inputs and
