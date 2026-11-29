@@ -211,7 +211,7 @@ one or more, so two patterns overlap when their first tokens are compatible
 (equal, or either is `*`) and their remainders overlap; a pattern with a
 non-final `>` matches nothing, and the empty pattern matches only the empty
 subject. -/
-def subjectPatternsOverlap (left right : List String) : Bool :=
+private def subjectPatternsOverlap (left right : List String) : Bool :=
   match left, right with
   | [], [] => true
   | [], _ :: _ => false
@@ -870,7 +870,7 @@ example : subjectMatches "echo" "echo" := subjectMatches_exact_of_publish "echo"
 
 /-- A one-token `*` pattern matches exactly the single-token subjects: the
 protocol's "one token" meaning, as an exact statement. -/
-theorem matchSubjectTokens_star_iff_single (subject : List String) :
+private theorem matchSubjectTokens_star_iff_single (subject : List String) :
     matchSubjectTokens ["*"] subject = true ↔ ∃ token, subject = [token] := by
   constructor
   · intro h
@@ -908,7 +908,7 @@ private theorem validSubscribeTokens_cons_of_append_gt {t : String} {ts : List S
 pattern prefix matches and then continue with a nonempty suffix: the matched
 prefix is consumed, and `>` requires at least one token after it, under the
 grammar's subscription-validity hypothesis on the pattern. -/
-theorem matchSubjectTokens_greater_iff_suffix (patternPrefix subject : List String)
+private theorem matchSubjectTokens_greater_iff_suffix (patternPrefix subject : List String)
     (hvalid : validSubscribeTokens (patternPrefix ++ [">"]) = true) :
     matchSubjectTokens (patternPrefix ++ [">"]) subject = true ↔
       ∃ matchedPrefix suffix,
@@ -1066,7 +1066,7 @@ private theorem matchSubjectTokens_fuse_iff {c : List String}
 /-- The first unequal token decides: `>` ranks below `*`, which ranks below an
 ordinary literal; equal tokens recurse, and equal-rank or identical patterns are
 not more specific. -/
-def patternTokensMoreSpecific (left right : List String) : Bool :=
+private def patternTokensMoreSpecific (left right : List String) : Bool :=
   match left with
   | [] => false
   | l :: ls =>
@@ -1082,7 +1082,7 @@ def patternTokensMoreSpecific (left right : List String) : Bool :=
 
 /-- `left` is more specific than `right` for `subject` when both match it and the
 token comparison prefers `left`. -/
-def moreSpecific (left right subject : String) : Prop :=
+private def moreSpecific (left right subject : String) : Prop :=
   subjectMatches left subject ∧
     subjectMatches right subject ∧
     patternTokensMoreSpecific (splitTokens left) (splitTokens right) = true
@@ -1516,7 +1516,7 @@ example : moreSpecific "orders.created" "orders.*" "orders.created" := by
 
 /-- Two patterns have the same specificity for one subject when both match it and
 neither is more specific than the other. -/
-def sameSpecificity (left right subject : String) : Prop :=
+private def sameSpecificity (left right subject : String) : Prop :=
   subjectMatches left subject ∧ subjectMatches right subject ∧
     ¬ moreSpecific left right subject ∧ ¬ moreSpecific right left subject
 
@@ -6920,7 +6920,7 @@ rests on the basis-completeness and NF-canonicity obligations in the section
 comment, which are not proved here; that reading is the *semantic
 correspondence* obligation stated there.  `none` never stands for a size or
 search limit.  Invalid keys match nothing and are ignored. -/
-def coverSubjectPatterns (patterns : List String) : Option (List String) :=
+private def coverSubjectPatterns (patterns : List String) : Option (List String) :=
   let keys := patterns.filter (fun p => isSubscribeSubject p)
   match leastExcessCandidates keys (candidateCovers keys) with
   | none => none
