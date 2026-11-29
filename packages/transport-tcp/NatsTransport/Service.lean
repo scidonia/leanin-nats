@@ -2,17 +2,17 @@
   The service runtime: the core's service model driven over the TCP transport.
 
   `Nats.Service` is a pure model: a subject-keyed handler and the responder
-  session that accepts a request, completes it, and emits one response.  This
-  module supplies what the model deliberately lacks — the subscription that
-  receives requests and the socket that carries the responses — without adding
-  a second copy of the model's semantics: every inbound message becomes a
-  `Nats.Service.Request` for `Session.step`, and every `publish` effect is
-  carried out on the transport in the model's own order.
+  session that accepts a request, completes it, and emits one response.  The
+  serving loop itself is `Nats.Service.Runtime`, which is transport-neutral; this
+  module supplies its TCP operations — the subscription that receives requests,
+  the socket that carries the responses, and this package's error-to-text
+  projection — so the same runtime serves this client and the WebSocket one.
 
-  The id is the responder's own counter.  NATS request/reply correlates on the
-  reply subject and carries no request id, so the model's id is a local
-  scheduling key: it names the pending entry a completion consumes, and it
-  never reaches the wire as an extra field.
+  The public route is unchanged: `start` keeps its name and type, and
+  `Responder` keeps its fields and `nextFault`.  The id is the responder's own
+  counter.  NATS request/reply correlates on the reply subject and carries no
+  request id, so the model's id is a local scheduling key: it names the pending
+  entry a completion consumes, and it never reaches the wire as an extra field.
 
   A request the model refuses — no reply subject, a payload the contract
   rejects, or a subject no handler owns — produces no response.  That is the
@@ -22,91 +22,21 @@
   either way, and the fault names why the answer never reached the socket.
 -/
 import NatsTransport.Client
-import Nats.Service.Session
-import Std.Data.HashSet
-import Std.Sync.Mutex
+import Nats.Service.Runtime
 
 namespace Nats.Transport.TCP.Service
 
 open Nats.Service
 
-/-- The responder's model state and its next request id. -/
-private structure Model where
-  /-- The session the model keeps across requests. -/
-  state : State := {}
-  /-- The id the next request receives. -/
-  nextId : Nat := 0
-
-/-- One inbound message as the model's request, with the model advanced by one id.
-
-The subject must be UTF-8 to name a handler; a view that is not becomes a
-conversion error below and the message is dropped, because no handler can be
-named.  The reply stays optional and is passed to the model as it arrived: a
-message without one is the model's own `noReply` refusal, not a reason for this
-layer to skip the transition.  A reply that is not UTF-8 cannot name a subject,
-so it becomes `none`, and the model refuses it as `noReply` for the same
-reason: nothing can be answered. -/
-private def requestOf (model : Model) (message : Nats.Msg) :
-    Except String (Request × Model) :=
-  match Nats.Wire.viewText? message.subject with
-  | none => .error "the subject is not UTF-8"
-  | some subject =>
-    .ok ({ id := model.nextId
-           subject
-           reply := message.reply.bind (fun view => Nats.Wire.viewText? view)
-           payload := message.payload.toByteArray },
-         { model with nextId := model.nextId + 1 })
-
-/-- Serve one inbound message: accept it, complete it, and carry out the effects.
-
-The model's transition and its publish happen under one lock, so two
-subscriptions cannot interleave an accept and a completion, and the answers
-reach the socket in the order the model emitted them.  A publish the transport
-refuses is sent to the fault channel and the loop continues; a transport that
-has ended ends the subscription, which is what stops the loop. -/
-private def serveOne (client : Client) (service : Service) (model : Std.Mutex Model)
-    (faults : Std.CloseableChannel.Sync String) (message : Nats.Msg) : IO Unit :=
-  model.atomically do
-    let current ← get
-    match requestOf current message with
-    | .error _ => return ()
-    | .ok (request, advanced) =>
-      let accepted := Session.step service current.state (.request request)
-      match accepted.refusal with
-      | some _ =>
-        -- The model refused the request; no response is emitted, which is the
-        -- protocol's own behaviour (the caller's request times out).
-        set advanced
-      | none =>
-        let completed := Session.step service accepted.state (.complete request.id)
-        -- The runtime assigns its own monotonically increasing ids, so the
-        -- model's accepted-id history is never needed by it: once nothing is
-        -- pending the state resets to the initial one, keeping the bookkeeping
-        -- bounded to the pending window.  The state's invariant is the type's
-        -- own (the initial state carries it), and the fresh ids are the
-        -- counter's.
-        set { advanced with
-              state := if completed.state.pending.isEmpty then {} else completed.state }
-        for effect in completed.effects do
-          match effect with
-          | .publish _ reply response =>
-            match ← client.publish reply response with
-            | .ok () => pure ()
-            | .error error =>
-              Std.CloseableChannel.Sync.send faults error.message
-              pure ()
-          | .closed => pure ()
-
-/-- The loop one subscription runs: hand every message to the model until the
-subscription ends (the client closed or the connection failed). -/
-private partial def serveSubscription (client : Client) (service : Service)
-    (model : Std.Mutex Model) (faults : Std.CloseableChannel.Sync String)
-    (subscription : Subscription) : IO Unit := do
-  match ← subscription.next with
-  | some message => do
-    serveOne client service model faults message
-    serveSubscription client service model faults subscription
-  | none => pure ()
+/-- The TCP operations the shared responder runtime drives. -/
+private def operations : Runtime.Ops Client Subscription ClientError where
+  subscribe := fun client subject => client.subscribe subject
+  unsubscribe := fun client subscription => client.unsubscribe subscription
+  publish := fun client subject payload => client.publish subject payload
+  flush := fun client timeoutMs => client.flush timeoutMs
+  next := fun subscription => subscription.next
+  waitClosed := fun client => client.waitClosed
+  errorMessage := fun error => error.message
 
 /-- A running responder.
 
@@ -130,30 +60,6 @@ def nextFault (responder : Responder) : IO (Option String) :=
 
 end Responder
 
-/-- Subscribe to every subject, withdrawing the ones already made if one fails. -/
-private partial def subscribeAll (client : Client) (subjects : List String)
-    (claimed : List Subscription) : IO (Except ClientError (List Subscription)) := do
-  match subjects with
-  | [] => return .ok claimed.reverse
-  | subject :: rest =>
-    match ← client.subscribe subject with
-    | .error error =>
-      for subscription in claimed do
-        let _ ← client.unsubscribe subscription
-        pure ()
-      return .error error
-    | .ok subscription => subscribeAll client rest (subscription :: claimed)
-
-/-- The subjects with repeated exact keys removed, keeping their first order.
-
-Each key is subscribed once: a repeated entry would make the broker deliver
-every request to both subscriptions and the runtime answer twice on the wire. -/
-private def uniqueSubjects (subjects : List String) : List String :=
-  let (kept, _) := subjects.foldl (fun (kept, seen) subject =>
-    if seen.contains subject then (kept, seen)
-    else (subject :: kept, seen.insert subject)) ([], (∅ : Std.HashSet String))
-  kept.reverse
-
 /-- Start serving a service over a client: subscribe to each exact subject key
 once and answer every request with the model's response, until the client ends.
 
@@ -166,24 +72,8 @@ end is what stops the loops, so a caller stops a responder by closing the
 client. -/
 def start (client : Client) (service : Service) (subjects : List String) :
     IO (Except ClientError Responder) := do
-  let model ← Std.Mutex.new ({} : Model)
-  let faults ← Std.CloseableChannel.new (capacity := none)
-  match ← subscribeAll client (uniqueSubjects subjects) [] with
+  match ← Runtime.start operations client service subjects with
   | .error error => return .error error
-  | .ok subscriptions =>
-    match ← client.flush 5000 with
-    | .error error =>
-      for subscription in subscriptions do
-        let _ ← client.unsubscribe subscription
-        pure ()
-      return .error error
-    | .ok () =>
-      for subscription in subscriptions do
-        let _ ← IO.asTask (serveSubscription client service model faults subscription)
-        pure ()
-      let _ ← IO.asTask do
-        let _ ← client.waitClosed
-        Std.CloseableChannel.Sync.close faults
-      return .ok { client, faults }
+  | .ok responder => return .ok { client := responder.client, faults := responder.faults }
 
 end Nats.Transport.TCP.Service

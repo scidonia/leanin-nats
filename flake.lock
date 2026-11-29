@@ -1,5 +1,22 @@
 {
   "nodes": {
+    "leanws": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795548306,
+        "narHash": "sha256-RCJL4CH53OTB8acbX0awnMPkd4UrCRUtglJFIi6fyMA=",
+        "owner": "theoriclabs",
+        "repo": "leanws",
+        "rev": "f7619d85534f33309e328ee0da40d90089efcfcd",
+        "type": "github"
+      },
+      "original": {
+        "owner": "theoriclabs",
+        "repo": "leanws",
+        "rev": "f7619d85534f33309e328ee0da40d90089efcfcd",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1794890597,
@@ -18,6 +35,7 @@
     },
     "root": {
       "inputs": {
+        "leanws": "leanws",
         "nixpkgs": "nixpkgs"
       }
     }

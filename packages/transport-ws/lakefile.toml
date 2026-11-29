@@ -1,0 +1,41 @@
+name = "transport-ws"
+version = "0.1.0"
+license = "Apache-2.0"
+licenseFiles = ["../../LICENSE"]
+defaultTargets = ["NatsTransportWs", "NatsTransportWsTest", "nats-transport-ws-test"]
+
+# The package is built and checked against the repository's Lean 4.35.0 even
+# though the pinned leanws release declares 4.36.0.  That is a tested local
+# exception: the pin was built under 4.35.0 and shown to exchange WebSocket
+# traffic with `nats-server` 2.15.3.  Without this, `lake update` would raise
+# the package's toolchain to the dependency's declared version.
+fixedToolchain = true
+
+# The core is a path dependency, so a package build elaborates it from this
+# checkout rather than from a registry copy.  The WebSocket protocol library is
+# a git pin: outside Nix the source is fetched once into this package's own
+# `.lake/packages` directory.  The upstream release declares Lean 4.36.0; this
+# package is built and checked against the repository's 4.35.0 toolchain.
+[[require]]
+name = "nats"
+path = "../.."
+
+[[require]]
+name = "leanws"
+git = "https://github.com/theoriclabs/leanws"
+rev = "f7619d85534f33309e328ee0da40d90089efcfcd"
+
+[[lean_lib]]
+name = "NatsTransportWs"
+# The library's root module sits beside the library directory, and the
+# transport modules live under `NatsTransport/WS`.
+globs = ["NatsTransportWs", "NatsTransport.+"]
+
+# The package's checks drive a broker, so they are a separate library and
+# executable rather than default `lake build` steps of the library itself.
+[[lean_lib]]
+name = "NatsTransportWsTest"
+
+[[lean_exe]]
+name = "nats-transport-ws-test"
+root = "NatsTransportWsTest.Main"

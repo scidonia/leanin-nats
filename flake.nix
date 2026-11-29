@@ -3,10 +3,17 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # The WebSocket package's protocol library, pinned to the release commit.
+    # It is a plain source tree (no flake) so the sandbox check can place it at
+    # the path Lake is told to use, without a network fetch.
+    leanws = {
+      url = "github:theoriclabs/leanws/f7619d85534f33309e328ee0da40d90089efcfcd";
+      flake = false;
+    };
   };
 
   outputs =
-    { self, nixpkgs }:
+    { self, nixpkgs, leanws }:
     let
       lib = nixpkgs.lib;
       # aarch64-linux is deliberately absent: nixpkgs builds Lean from source
@@ -18,10 +25,10 @@
 
       # The toolchain is the one nixpkgs' `leanPackages` carries, and
       # `lean-toolchain` names the same version, so a `lake` invocation inside
-      # the shell never has to fetch a toolchain of its own.  The repository has
-      # no Lake dependencies: every module elaborates from Lean's own library,
-      # so there is no store-provided package whose read-only `.lake/build/ir`
-      # directory would need copying into a writable cache.
+      # the shell never has to fetch a toolchain of its own.  The core has no
+      # Lake dependencies; `packages/transport-ws` declares `leanws`, whose
+      # source the shell fetches once into that package's own `.lake/packages`
+      # directory.  Nothing is served from a build cache.
       shellPackages =
         pkgs: with pkgs; [
           leanPackages.lean4
@@ -59,6 +66,28 @@
           ''
             cp -r ${self} src
             chmod -R u+w src
+            # The check runs without network.  `packages/transport-ws` pins
+            # `leanws` as a git dependency, so the same source is committed as
+            # the flake input and placed where the sandbox-only override file
+            # points Lake at it.  The package's own manifest stays a normal git
+            # pin for builds outside Nix; the override lives only here and is
+            # never committed.
+            mkdir -p src/packages/transport-ws/.lake/packages
+            rm -rf src/packages/transport-ws/.lake/packages/leanws
+            cp -r ${leanws} src/packages/transport-ws/.lake/packages/leanws
+            chmod -R u+w src/packages/transport-ws/.lake/packages/leanws
+            cat > src/packages/transport-ws/.lake/package-overrides.json <<'EOF'
+            {"version": "1.3.0",
+             "packages": [
+               {"name": "leanws",
+                "scope": "",
+                "configFile": "lakefile.lean",
+                "manifestFile": null,
+                "inherited": false,
+                "type": "path",
+                "dir": ".lake/packages/leanws",
+                "copy": false}]}
+            EOF
             cd src
             export HOME=$TMPDIR
             export LAKE_NO_CACHE=1
