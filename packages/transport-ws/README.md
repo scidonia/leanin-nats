@@ -329,7 +329,9 @@ not skipped; nothing here proves that a verify call is correct.
 - No control-PING generation and no address discovery: the only `PING` this side
   originates is a flush's, and `INFO`'s `connect_urls` and `ws_connect_urls` are
   never followed.
-- No JetStream.
+- No JetStream service runtime, publish-with-ack client wrapper, KV or blob: the
+  transport carries bytes for whatever subject it is given and has no
+  JetStream-specific code.
 - A text frame from the server ends the client rather than being reinterpreted.
 - A request to a subject nobody subscribes to settles as `noResponders` on the
   broker's status-503 header, because `CONNECT` advertises `no_responders`

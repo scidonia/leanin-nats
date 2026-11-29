@@ -29,6 +29,7 @@ graph TD
   request["Nats.Request · settlement"] --> session
   machine --> session
   msg --> session
+  js["Nats.JetStream · pure JetStream base layer, not on the client path"]
   wire --> svc["Nats.Service · contract, IO handler answer, pure responder session"]
   svc --> runtime["Nats.Service.Runtime · admits under the model mutex, forks the handler, completes, publishes"]
   session --> tcp["packages/transport-tcp · Std.Async TCP"]
@@ -44,7 +45,11 @@ graph TD
 are pure: values in, values and effects out. `Nats.Service`'s contract and
 responder session are pure on the same terms; a handler's `respond` is the model's
 one `IO` field, and it returns its answer with the proof that it keeps the
-contract. Everything above the carrier is identical whichever transport is
+contract. The JetStream base layer, `Nats.JetStream`, is pure on the same terms:
+policy values, configuration and administration JSON, acknowledgement subjects and
+bodies, and the consumer's acknowledgement bookkeeping are values and functions,
+with no `IO` and no transport; `Nats.lean` imports only its axiom gate, so its JSON
+never reaches the root's import graph. Everything above the carrier is identical whichever transport is
 underneath; the one carrier fact the machine consults — whether verified TLS was
 established — changes only whether a server's TLS demand is answerable and what
 `CONNECT` declares. The drivers that couple the pure session to a carrier are the
@@ -65,7 +70,7 @@ the unit that decides what a consumer pulls in.
 
 | package | contents | dependencies | why it is separate |
 | --- | --- | --- | --- |
-| `nats` (root) | `Wire`, `Info`, `Auth` parsing and encoding, `Connection`, the pure client model — `Headers`, `Msg`, `Subject`, `Subscription`, `Request`, `Client` — the responder side, `Service`, and the transport-neutral responder runtime `Nats/Service/Runtime.lean` | none | the part every consumer wants, and it builds in a sandbox with nothing fetched |
+| `nats` (root) | `Wire`, `Info`, `Auth` parsing and encoding, `Connection`, the pure client model — `Headers`, `Msg`, `Subject`, `Subscription`, `Request`, `Client` — the responder side, `Service`, the transport-neutral responder runtime `Nats/Service/Runtime.lean`, and the pure JetStream base layer `Nats/JetStream/` | none | the part every consumer wants, and it builds in a sandbox with nothing fetched |
 | `nats-auth` | the user/password and token credentials; no crypto | the core | these styles need no cryptography, so they stay independent of the crypto package |
 | `nats-auth-nkey` | seed-only NKey, seeded `.creds` JWT and bearer JWT; Ed25519 via OpenSSL | the core, OpenSSL | crypto is a native dependency the pure core must not carry |
 | `transport-tcp` | the socket, the read loop, and the TCP operations over the shared responder runtime | the core, Lean's `Std.Async` | the runtime and socket choice is a dependency the pure core must not carry |
@@ -419,8 +424,10 @@ ingress is not a variation on a local socket; it changes the requirements.
 
 TLS in core — the core names no TLS type and holds no certificate, key or cipher; a
 carrier's TLS is the package's, and Lean's standard library still has no TLS client
-(`Std.Async.TCP.SSL` is an open PR, #14066). JetStream, which is a target after the four phases rather than a first-release
-component. The leafnode protocol, which is a server-to-server link (a leaf dials its hub on
+(`Std.Async.TCP.SSL` is an open PR, #14066). The JetStream runtime — push and pull
+service delivery, publish-with-ack, KV and blob — a target after the four phases
+rather than a first-release component; the pure base layer in `Nats/JetStream/` is in
+the tree, but it runs no exchange and observes no broker. The leafnode protocol, which is a server-to-server link (a leaf dials its hub on
 the hub's leafnode port, `7422` by default) and so can never be a client transport.
 Cluster discovery from `INFO.connect_urls`. TLS termination on the server side.
 
@@ -609,6 +616,31 @@ Running the client on leanin's executor is deferred, and not part of any phase: 
 own client half is `Std.Async`, `awaitAsyncE` is the seam, and nothing above the carrier
 would change.
 
+### The JetStream base layer
+
+`Nats/JetStream/` is a pure base layer for the JetStream phase, not a fifth capability
+phase: it supplies the values an exchange is made of and closes nothing. It holds the
+six policy value sets, the stream and consumer configuration records with their
+`Lean.Data.Json` decoding and encoding, the `$JS.API.STREAM` and `$JS.API.CONSUMER`
+create/info/delete subjects with typed success or error envelopes, the ADR-37 v1/v2
+acknowledgement-subject parser and the acknowledgement bodies, the publish
+acknowledgement, and the consumer's acknowledgement-pending and redelivery transition.
+The consumer transition's four audited results state its well-formedness invariant, its
+explicit and cumulative settlement rules, and the redelivery refresh, each with a
+concrete witness ([proof map](../code_map/proofs.md#the-jetstream-consumer-results)).
+
+`Nats.lean:26` imports only the group's axiom gate. The JSON configuration and
+administration modules stay outside the root import graph, and the two umbrellas
+`Nats/JetStream/Config.lean` and `Nats/JetStream/Api.lean` are compiled through the
+checks' coverage module (`NatsTest/JetStream/Umbrellas.lean:10-14`).
+
+What it does not do: no JetStream-aware service runtime (push or pull), no client
+publish-with-ack wrapper or submit-and-wait composition, no KV or blob, no transport or
+`IO` in these modules, and no check contacts a broker. Reasoning about JetStream
+delivery therefore remains a later phase's: a claim about messages is made under
+hypotheses named at the use site, never assumed as an axiom. The base layer supplies
+values and one pure transition, not a delivery claim.
+
 ## What a proof here can be about
 
 Three kinds of claim are kept apart, because confusing them is how a client comes to
@@ -633,6 +665,10 @@ promise something no server agreed to.
   to its own reply subject and a repeat emits none, a reply-less request emits
   nothing, distinct requests keep their own replies across completion order, and
   the drain, close and non-open cases hold over this session's states and effects.
+  The JetStream gate's four results in `Nats/JetStream/Invariants/` add the pure
+  acknowledgement-pending model's well-formedness invariant and its explicit,
+  cumulative and redelivery rules; they quantify over that model's pending list,
+  policy and input.
   The message-ownership
   results in `Nats/Connection/Invariants/` and `Nats/Client/Invariants/` add the byte
   boundary of the hand-over: the frame copy, the field and header ranges, and their
@@ -655,6 +691,7 @@ promise something no server agreed to.
 | wire, `INFO` and credentials | byte strings, no socket |
 | the machine | scripted byte sequences and effects, no socket and no broker |
 | the pure client model | commands, scripted server bytes, literal deadlines and effects, no socket and no broker |
+| the JetStream base layer | literal JSON, acknowledgement subjects and scripted consumer states, no socket and no broker |
 | core over TCP | a real `nats-server` started by the check, plaintext (`packages/transport-tcp`); one observation of that build, not a proof |
 | core over WebSocket | a real `nats-server` with a plaintext `websocket` listener (`no_tls: true`), started by the check (`packages/transport-ws`); ten of its eighteen checks run against `nats-server v2.15.3`, the rest against a loopback peer |
 | the `wss://` carrier and client | three contracts against a real `nats-server v2.15.3`: six `Channel` cases over a TLS WebSocket listener with `openssl`-generated fixture certificates, a direct `Config.scheme := .wss` publish and flush against that listener, and the same client against a `no_tls: true` listener behind a test-only C TLS terminator (`packages/transport-ws/NatsTransportWsTest/ContractWss*.lean`, run by `scripts/check-slow.sh`); observations of that build and those fixtures |

@@ -23,3 +23,4 @@ import Nats.Subject.CoverNormalFormEqOfSameLanguage
 import Nats.Client
 import Nats.Client.Invariants
 import Nats.Service.Invariants
+import Nats.JetStream.Invariants
