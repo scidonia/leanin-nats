@@ -336,7 +336,9 @@ The registrations:
 
 That is 136 audited theorem names: 65 in the connection gate, 36 in the client gate and
 35 in the service gate — the eleven service results above plus the gate's fourteen
-wildcard-routing, six subject and four wildcard-cover names.
+wildcard-routing, six subject and four wildcard-cover names. The wildcard-routing
+and cover names are model-only: no runtime or transport route drives them; the
+cover functions are used by the subject model and its proofs.
 The gate is the evidence for C20: a theorem resting on `sorryAx` or on any other axiom
 cannot pass, and the report makes each theorem's actual set visible rather than leaving
 a silent pass. What the gate does not do is establish a statement's meaning; a clean

@@ -236,6 +236,12 @@ service gate
 Neither route has a server-side subscription: matching is the model's own, and the
 runtime's setup subscribes only to the exact keys it is handed.
 
+The wildcard model is a model only. `Nats.Service.Runtime.Ops` subscribes one exact
+key and publishes one response per completion, so no transport serves the
+wildcard fan-out; the cover results under `Nats/Subject/` are retained theory,
+used by the subject model and its proofs, with no runtime or transport route
+using them. The served service is the exact-key model.
+
 **The session holds accepted work as data.** `Session.State` is a phase, the
 request ids already accepted, and the pending entries still waiting for
 completion, together with its own invariant: pending ids are unique and every one
