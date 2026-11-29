@@ -10,11 +10,10 @@ Everything described here is pure data and functions, except a service handler's
 `respond` work and the responder runtime that runs it. Neither the
 protocol nor the client model names `IO`, reads a clock, spawns a thread, opens a socket
 or touches a file (`Nats/Wire.lean:1-22`, `Nats/Auth.lean:1-35`,
-`Nats/Connection.lean:1-47`, `Nats/Headers.lean:1-29`,
-`Nats/Client/Session.lean:1-73`, `Nats/Service/Session.lean:1-41`). In the core, `IO`
-appears in a handler's `respond` field and in the transport-neutral responder
-runtime, `Nats/Service/Runtime.lean`,
-which is mapped below and is not in `Nats.lean`'s import graph. Other `IO` lives in the
+`Nats/Connection.lean:1-48`, `Nats/Headers.lean:1-29`,
+`Nats/Client/Session.lean:1-74`, `Nats/Service/Session.lean:1-41`). In the core,
+`IO` appears in a handler's `respond` field and in its one `IO` module, the
+transport-neutral responder runtime, `Nats/Service/Runtime.lean`,which is mapped below and is not in `Nats.lean`'s import graph. Other `IO` lives in the
 checks under `NatsTest/` and in the optional packages under `packages/`; the packages
 are outside this map's scope.
 
@@ -31,9 +30,9 @@ are outside this map's scope.
 | module | role | entry points |
 | --- | --- | --- |
 | [Nats/Wire.lean](../Nats/Wire.lean) | the protocol's byte format and the view decoder | `encode` (`Nats/Wire.lean:710`), `decode` (`Nats/Wire.lean:922`), `decodeSlice` (`:997`), `ownFrame` (`:529`), `rebase` (`:536`), `Buffer` (`:1120`) |
-| [Nats/Info.lean](../Nats/Info.lean) | the `INFO` options object | `Nats.Info.parse` (`Nats/Info.lean:407`) |
+| [Nats/Info.lean](../Nats/Info.lean) | the `INFO` options object | `Nats.Info.parse` (`Nats/Info.lean:408`) |
 | [Nats/Auth.lean](../Nats/Auth.lean) | credentials and `CONNECT` auth fields | `Nats.Auth.parseCreds` (`Nats/Auth.lean:334`), `Nats.Auth.jwtAuth` (`Nats/Auth.lean:444`) |
-| [Nats/Connection.lean](../Nats/Connection.lean) | the protocol machine | `Nats.Connection.start` (`:303`), `handshake` (`:327`), `deliver` (`:374`), `feed` (`:528`), `publish` (`:567`) |
+| [Nats/Connection.lean](../Nats/Connection.lean) | the protocol machine | `Nats.Connection.start` (`:334`), `tlsDemandUnmet` (`:358`), `handshake` (`:372`), `deliver` (`:421`), `feed` (`:575`), `publish` (`:614`) |
 | [Nats/Headers.lean](../Nats/Headers.lean) | the `HMSG` header block as ranges of the header view | `Nats.Headers.parseHeaders` (`:365`), `isNoResponders` (`:253`) |
 | [Nats/Msg.lean](../Nats/Msg.lean) | a delivered message, every byte field a view of its own frame | `Nats.Msg` (`:37`) |
 | [Nats/Subject.lean](../Nats/Subject.lean) | subjects, queue groups and inboxes | `isPublishSubject` (`:121`), `isSubscribeSubject` (`:140`), `inbox` (`:152`) |
@@ -42,22 +41,22 @@ are outside this map's scope.
 | [Nats/Client/Inbound.lean](../Nats/Client/Inbound.lean) | the inbound payload limit and the frame walk | `step` (`:78`), `takeFrames` (`:130`), `feed` (`:178`) |
 | [Nats/Client/Queue.lean](../Nats/Client/Queue.lean) | queue transitions and accounting | `receive` (`:131`), `deliver` (`:223`), `run` (`:325`) |
 | [Nats/Client/Request.lean](../Nats/Client/Request.lean) | the request tracker | `request` (`:145`), `settledResult` (`:163`), `respond` (`:174`), `timeout` (`:188`) |
-| [Nats/Client/Session.lean](../Nats/Client/Session.lean) | the pure client session | `connect` (`:533`), `feed` (`:629`), `publish` (`:641`), `request` (`:747`), `close` (`:1091`), `stepInput` (`:1152`) |
+| [Nats/Client/Session.lean](../Nats/Client/Session.lean) | the pure client session | `connect` (`:539`), `feed` (`:635`), `publish` (`:647`), `request` (`:753`), `close` (`:1097`), `stepInput` (`:1158`) |
 | [Nats/Client.lean](../Nats/Client.lean) | the model's public names | `Nats.Event` (`:51`) |
 | [Nats/Service/Handler.lean](../Nats/Service/Handler.lean) | a subject-keyed handler, its contract, and the proof-carrying answer its `IO` work returns | `Contract` (`:39`), `Answer` (`:51`), `Handler` (`:62`), `answer_satisfies_contract` (`:73`) |
-| [Nats/Service/Session.lean](../Nats/Service/Session.lean) | the responder session: pending entries, the total transition and the lifecycle | `Pending` (`:78`), `State` (`:118`), `step` (`:225`), `publishes` (`:419`) |
-| [Nats/Service/Runtime.lean](../Nats/Service/Runtime.lean) | the transport-neutral responder runtime: the explicit transport operations and the serving loops the packages drive | `Ops` (`:86`), `answerOne` (`:164`), `serveOne` (`:226`), `Responder` (`:273`), `nextFault` (`:294`), `drain` (`:342`), `start` (`:428`) |
-| [Nats/Service/Invariants.lean](../Nats/Service/Invariants.lean) | the service gate blocks | `#assert_core_axioms` (`:17-269`), 37 names in 37 blocks, four of them wildcard-cover results (`:259,262,265,268`) |
-| [Nats/Client/Invariants.lean](../Nats/Client/Invariants.lean) | the client gate blocks | `#assert_core_axioms` (`:24-92`), 36 names in nine blocks |
+| [Nats/Service/Session.lean](../Nats/Service/Session.lean) | the responder session: pending entries, the total transition and the lifecycle | `Pending` (`:78`), `State` (`:118`), `step` (`:225`), `Session.publishes` (`:419`) |
+| [Nats/Service/Runtime.lean](../Nats/Service/Runtime.lean) | the transport-neutral responder runtime: the explicit transport operations and the serving loops the packages drive | `Ops` (`:86`), `answerOne` (`:164`), `serveOne` (`:226`), `Responder` (`:273`), `nextFault` (`:294`), `Responder.drain` (`:342`), `start` (`:428`) |
+| [Nats/Service/Invariants.lean](../Nats/Service/Invariants.lean) | the service gate blocks | `#assert_core_axioms` (`:17-268`), 37 names in 37 blocks, four of them wildcard-cover results (`:259,262,265,268`) |
+| [Nats/Client/Invariants.lean](../Nats/Client/Invariants.lean) | the client gate blocks | `#assert_core_axioms` (`:24-88`), 37 names in nine blocks |
 | [Nats/Connection/Invariants/Wire.lean](../Nats/Connection/Invariants/Wire.lean) | theorems about the codec and the view decoder | `decode_success_strictly_consumes` (`:324`), the frame theorems (`:786-1054`), `decodeSlice_refines_decode` (`:2701`) |
-| [Nats/Connection/Invariants/Machine.lean](../Nats/Connection/Invariants/Machine.lean) | theorems about the machine | `Step` (`:61`), the C15–C19 results (`:345-2074`) |
+| [Nats/Connection/Invariants/Machine.lean](../Nats/Connection/Invariants/Machine.lean) | theorems about the machine | `Step` (`:61`), the carrier-TLS handshake results (`:208-247`), the C15–C19 results (`:377-2097`) |
 | [Nats/Connection/Invariants/OwnFrame.lean](../Nats/Connection/Invariants/OwnFrame.lean) | the one frame copy a completed message makes | `ownFrame_copies_exact_prefix` (`:10`) |
 | [Nats/Connection/Invariants/Rebase.lean](../Nats/Connection/Invariants/Rebase.lean) | moving a field onto its frame's copy | `rebase_owner_and_frame_offsets` (`:10`) |
 | [Nats/Connection/Invariants/DecodeSliceMsgOwnership.lean](../Nats/Connection/Invariants/DecodeSliceMsgOwnership.lean) | a decoded `MSG` owns its frame | `decodeSlice_msg_owner_and_suffix` (`:191`) |
 | [Nats/Connection/Invariants/DecodeSliceHMsgOwnership.lean](../Nats/Connection/Invariants/DecodeSliceHMsgOwnership.lean) | a decoded `HMSG` owns its frame | `decodeSlice_hmsg_owner_and_suffix` (`:216`) |
 | [Nats/Connection/Invariants/HeaderViewOwnership.lean](../Nats/Connection/Invariants/HeaderViewOwnership.lean) | parsed header fields stay ranges of the header view | `parseHeaders_views_within_raw` (`:170`) |
 | [Nats/Connection/Invariants/DeliveryOwnership.lean](../Nats/Connection/Invariants/DeliveryOwnership.lean) | the connection delivery carries the message's views | `deliver_emits_exact_views_after_sub_lookup` (`:9`) |
-| [Nats/Connection/Invariants.lean](../Nats/Connection/Invariants.lean) | the axiom gate command and connection registrations | `#assert_core_axioms` (`:46`), its ten registrations (`:83-184`) |
+| [Nats/Connection/Invariants.lean](../Nats/Connection/Invariants.lean) | the axiom gate command and connection registrations | `#assert_core_axioms` (`:46`), its eleven registrations (`:83-198`) |
 | [Nats/Client/Invariants/](../Nats/Client/Invariants/) | theorems about the client model | the gated client-model and ownership results; `QueueOwnership.deliverTo_queue_retains_exact_msg` (`QueueOwnership.lean:37`), `RequestOwnership.deliverTo_request_settlement_preserves_msg` (`RequestOwnership.lean:29`) |
 | [NatsTest/](../NatsTest/Harness.lean) | the checks | `NatsTest.check` (`NatsTest/Harness.lean:18`), one `run` per module, `main` (`NatsTest/Main.lean:18`) |
 
@@ -65,7 +64,7 @@ The import graph runs one way from bytes to the session. `Nats.Info` imports
 `Nats.Wire`, `Nats.Auth` imports `Nats.Info`, `Nats.Connection` imports
 `Nats.Auth`; `Nats.Headers` imports `Nats.Wire`, `Nats.Msg` imports
 `Nats.Headers`, `Nats.Subscription` imports `Nats.Msg`; and the client modules
-stack in order through `Nats/Client/Session.lean:74-79`, with `Nats/Client` as
+stack in order through `Nats/Client/Session.lean:75-80`, with `Nats/Client` as
 the facade. The service model's modules take only the wire and subject types:
 `Nats/Service/Session.lean` imports `Nats/Service/Handler`, which imports
 `Nats/Wire` and `Nats/Subject`, so the responder side holds no connection and no
@@ -75,10 +74,10 @@ client session.
 `Nats.lean`: the transport packages import it directly, so the root library carries
 no serving loop; a handler's `respond` field is the only `IO` in its import graph.
 
-Three library modules reach into a proof bundle. `Nats/Connection.lean:49`
+Three library modules reach into a proof bundle. `Nats/Connection.lean:51`
 imports the wire invariants so the frame splitter's termination is discharged
 by `decode_success_strictly_consumes`; `Nats/Client/Inbound.lean:28` imports the
-same theorem for its own frame walk; and `Nats/Client/Session.lean:79` imports
+same theorem for its own frame walk; and `Nats/Client/Session.lean:80` imports
 the machine bundle for the phase facts its accounting lemmas use. That is what
 lets a production definition's termination be discharged by a proved bound
 rather than an assumption. The library root's imports of `Nats.lean:14`,
@@ -105,27 +104,29 @@ gate the connection gate itself, for the command
 2. **Frames to effects.** `Nats.Connection.feed` appends the read to the state's
    `Buffer`, splits the window with the private `takeFrames` over `decodeSlice`,
    and applies each frame through `stepAll` and `step`, which return the next
-   `State` and the ordered `Effect`s (`Nats/Connection.lean:472-541`).
+   `State` and the ordered `Effect`s (`Nats/Connection.lean:519-593`).
 3. **Effects.** An `Effect` is `send` (bytes for a transport), `deliver` (a message for
    the subscription its sid names), `flushAcked` (a settled flush, by number),
    `report` (a recoverable server error) or `closed` (the end, with a cause)
-   (`Nats/Connection.lean:127-139`).
+   (`Nats/Connection.lean:129-146`).
 4. **Commands.** A caller command is a function from a `State` to an
    `Except String Outcome`. A refusal is an error and emits nothing, so a caller's
-   mistake never becomes bytes on the wire (`Nats/Connection.lean:551-649`).
+   mistake never becomes bytes on the wire (`Nats/Connection.lean:614-699`).
 5. **The greeting.** The first `INFO` reaches `handshake` through `greet`: the
-   options object is read by `Nats.Info.parse`, refused when it requires TLS or
-   authentication the caller cannot supply, and otherwise answered with `CONNECT`
-   built by `connectOptions` (`Nats/Connection.lean:327-342,229-241`). A later
+   options object is read by `Nats.Info.parse`, and the greeting is refused when it
+   demands TLS the carrier did not establish or authentication the caller cannot
+   supply (`tlsDemandUnmet`, `:358`; `handshake`, `:372`). Otherwise it is answered
+   with `CONNECT` built by `connectOptions` (`:245-259`), whose `tls_required` is the
+   carrier's fact. A later
    `INFO` goes through `update`, which applies the payload limit it carries and
-   rebuilds nothing (`Nats/Connection.lean:426-435`).
+   rebuilds nothing (`Nats/Connection.lean:473-482`).
 6. **Credentials.** Credential text → `Nats.Auth.parseCreds` → a `Creds` value; a
    chosen `Nats.Connection.Credential` becomes `CONNECT` auth fields through
    `Nats.Auth`'s four constructors (`Nats/Auth.lean:334-351,353-364`,
-   `Nats/Connection.lean:144-158,244-256`).
+   `Nats/Connection.lean:268-278`).
 7. **The session's read.** `Nats.Client.Session.feed` appends the bytes to the
    connection's buffer, splits the window with `Nats.Client.Inbound.takeFrames`
-   and applies each frame through `stepFrame` (`Nats/Client/Session.lean:584-632`).
+   and applies each frame through `stepFrame` (`Nats/Client/Session.lean:635-645`).
    An `HMSG`'s header view is parsed by `Nats.Headers.parseHeaders` into a
    `HeaderBlock` before delivery; the block's status description and pairs are
    ranges of that header view, which is a range of the message's own frame. A
@@ -136,14 +137,14 @@ gate the connection gate itself, for the command
    settled through `Nats.Client.Request.respond`, and the settlement carries that
    same `Msg` in its result; every other delivery is received into the subscription
    queue its sid names through `Nats.Client.Queue.receive`, which retains the same
-   `Msg` in the queue or in its one `block` slot (`Nats/Client/Session.lean:287-358`;
+   `Msg` in the queue or in its one `block` slot (`Nats/Client/Session.lean:294-365`;
    `Nats/Client/Invariants/QueueOwnership.lean:37`,
    `Nats/Client/Invariants/RequestOwnership.lean:29`).
 9. **The caller's inputs.** Commands return `Except CommandError Outcome`;
    `dequeue` is an `Input` applied by `stepInput`; `onTimeout` and
-   `onDrainDeadline` are the caller's deadlines (`Nats/Client/Session.lean:1105-1198`).
+   `onDrainDeadline` are the caller's deadlines (`Nats/Client/Session.lean:1111-1204`).
    The outcome's `Effect` list is `send`, `deliver`, `event`, `settle` or
-   `closed`, in order (`Nats/Client/Session.lean:120-131`).
+   `closed`, in order (`Nats/Client/Session.lean:121-134`).
 10. **The responder's answer.** On the service side,
     `Nats.Service.Session.step` takes a request, a completion naming one id and the
     answer bytes it publishes (or `none`), a drain or a close and returns the next

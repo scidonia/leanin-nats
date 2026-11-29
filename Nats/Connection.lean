@@ -19,14 +19,16 @@
 
   * The greeting is the only place the machine learns what the server can do.
     `CONNECT` is built from it — `verbose:false` and `pedantic:false` so no `+OK`
-    is expected, `tls_required:false` because this client speaks no TLS,
-    `lang:"Lean"`, the package `version`, `protocol:1`, `echo:false` only when
-    the server speaks protocol 1 or later (the option is not defined before
-    that), and `headers:true` with `no_responders:true` only when the server
-    announced header support: the session's request layer reads the 503 that
-    settles a request as `noResponders`, and a server sends it only when the
-    option is advertised.  Advertising `headers` is safe because the machine
-    already routes an `HMSG` to the subscription its sid names.
+    is expected, `tls_required` true exactly when the transport carrying this
+    connection established verified TLS (the machine speaks no TLS itself, so
+    the flag states what the carrier provides), `lang:"Lean"`, the package
+    `version`, `protocol:1`, `echo:false` only when the server speaks protocol 1
+    or later (the option is not defined before that), and `headers:true` with
+    `no_responders:true` only when the server announced header support: the
+    session's request layer reads the 503 that settles a request as
+    `noResponders`, and a server sends it only when the option is advertised.
+    Advertising `headers` is safe because the machine already routes an `HMSG`
+    to the subscription its sid names.
   * `INFO` may arrive again at any time, so a later one is applied rather than
     treated as a violation.  It replaces the payload limit the machine
     enforces.  Its advertised addresses are never followed: the URL members are
@@ -231,12 +233,21 @@ structure OutboundPolicy where
 The mandatory options come first and in a fixed order, then the options that
 depend on the server, then the credential's auth fields in the order
 `Nats.Auth` bound them.  Serializing the same values twice gives the same bytes,
-so a check can compare the whole command. -/
-def connectOptions (policy : OutboundPolicy) (fields : Auth.AuthFields) : String :=
+so a check can compare the whole command.
+
+`tls_required` states what the connection's carrier provides, not what this
+machine does: it is true for a `wss://` carrier that verified its peer and false
+for a plaintext `ws://` or TCP one.  The two topologies therefore differ only in
+the carrier: a direct TLS listener announces `tls_required:true` and a
+TLS-terminating ingress fronts a listener that announces `false`, while the
+client's `CONNECT` says `true` in both because the client-to-carrier hop is
+verified either way. -/
+def connectOptions (carrierTlsEstablished : Bool) (policy : OutboundPolicy)
+    (fields : Auth.AuthFields) : String :=
   let base : List (String × String) :=
     [ ("verbose", "false")
     , ("pedantic", "false")
-    , ("tls_required", "false")
+    , ("tls_required", if carrierTlsEstablished then "true" else "false")
     , ("lang", jsonString "Lean")
     , ("version", jsonString clientVersion)
     , ("protocol", "1")
@@ -279,7 +290,10 @@ def noSigner : Auth.Signer := fun _ _ => .error "the connection has no signer"
 may hand over whatever a read returned.  `pendingFlushes` is the flushes a
 `PONG` still owes an acknowledgement to, oldest first; `nextFlush` numbers the
 next one `flush` issues.  `subscriptions` and `policy` are the retained state a
-later reconnect would replay from. -/
+later reconnect would replay from.  `carrierTlsEstablished` is the transport's
+fact rather than the machine's: the machine speaks no TLS, so only a carrier
+that completed a verified TLS handshake — the `wss://` transport — sets it, and
+a plaintext `ws://` or TCP carrier leaves it false. -/
 structure State where
   /-- Where the connection is in its life. -/
   phase : Phase := .awaitingInfo
@@ -297,6 +311,11 @@ structure State where
   nextFlush : Nat := 1
   /-- The bytes of a frame that is not complete yet, as a grown buffer. -/
   buffer : Buffer := Buffer.empty
+  /-- Whether the transport carrying this connection established verified TLS.
+  A verified `wss://` carrier sets it; a plaintext `ws://` or TCP carrier leaves
+  it false.  It decides whether the server's demand for TLS can be answered and
+  whether `CONNECT` declares TLS. -/
+  carrierTlsEstablished : Bool := false
 
 /-- What one operation produced: the state to keep and the effects to carry out,
 in order. -/
@@ -307,7 +326,11 @@ structure Outcome where
   effects : List Effect := []
 
 /-- A machine waiting for the server's greeting, holding the credential to send
-when it arrives and the signer that answers its nonce. -/
+when it arrives and the signer that answers its nonce.
+
+The carrier's TLS fact starts false: this machine speaks no TLS, and only the
+transport that completed a verified TLS handshake sets `carrierTlsEstablished`
+on the state it hands over. -/
 def start (credential : Option Credential) (signer : Auth.Signer) : State :=
   { credential, signer }
 
@@ -325,16 +348,30 @@ def failure (state : State) (cause : String) : Outcome :=
     { state := { state with phase := .failed cause, buffer := Buffer.empty }
       effects := [.closed (some cause)] }
 
+/-- Whether the server's demand for TLS is one this connection cannot meet.
+
+The machine has no TLS of its own, so a greeting's `tls_required` is answerable
+only through the carrier: a `wss://` transport that verified its peer sets
+`carrierTlsEstablished`, and a plaintext `ws://` or TCP carrier cannot.  Both
+the handshake and the client session refuse under this same condition, so the
+typed refusal and the wire's absence of `CONNECT` never disagree. -/
+def tlsDemandUnmet (state : State) (info : Nats.Info.Info) : Bool :=
+  info.tlsRequired && !state.carrierTlsEstablished
+
 /-- Answer the server's greeting: refuse what this client cannot do, build
 `CONNECT` from the greeting and the credential, and enter the connected phase.
 
 A refusal becomes the connection's cause, and no bytes reach `Send`: an `INFO`
-that requires TLS cannot be answered by a plaintext client, and one that
-requires authentication with no credential supplied can only produce a doomed
-`CONNECT`. -/
+that requires TLS can be answered only when the carrier has established verified
+TLS, and one that requires authentication with no credential supplied can only
+produce a doomed `CONNECT`.
+
+`CONNECT`'s `tls_required` is the carrier's fact, so a verified `wss://`
+connection declares it whether the server is a direct TLS listener or a
+plaintext listener behind a TLS-terminating ingress. -/
 def handshake (state : State) (info : Nats.Info.Info) : Except String Outcome := do
-  if info.tlsRequired then
-    throw "the server requires TLS, which this client does not speak"
+  if tlsDemandUnmet state info then
+    throw "the server requires TLS, but this connection's carrier does not provide it"
   if info.authRequired && state.credential.isNone then
     throw "the server requires authentication and no credential was supplied"
   let fields ←
@@ -345,7 +382,9 @@ def handshake (state : State) (info : Nats.Info.Info) : Except String Outcome :=
   let policy : OutboundPolicy :=
     { maxPayload := info.maxPayload, proto, headers := info.headers, echo := proto < 1 }
   return { state := { state with phase := .connected, policy }
-           effects := [.send (encode (.connect (connectOptions policy fields)))] }
+           effects :=
+             [.send (encode (.connect
+               (connectOptions state.carrierTlsEstablished policy fields)))] }
 
 /-- Report a recoverable server complaint and keep the connection as it was, or
 end the connection carrying the server's text. -/
@@ -654,7 +693,11 @@ def close (state : State) : Except String Outcome := do
   | .failed cause => throw s!"close: the connection failed: {cause}"
 
 /-- Connect from a greeting the caller has already read: the same handshake
-`feed` performs when the greeting arrives as bytes. -/
+`feed` performs when the greeting arrives as bytes.
+
+The machine starts with a plaintext carrier's fact, so a greeting that demands
+TLS is refused here.  A transport that completed a verified TLS handshake sets
+`carrierTlsEstablished` on its own state and answers that greeting instead. -/
 def connect (info : Nats.Info.Info) (credential : Option Credential)
     (signer : Auth.Signer) : Except String Outcome :=
   handshake (start credential signer) info

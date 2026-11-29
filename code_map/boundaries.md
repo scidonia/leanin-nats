@@ -7,9 +7,9 @@ none of them establishes anything about a server.
 
 ## 1. What is proven
 
-138 theorems are audited by the gate: 65 in `Nats/Connection/Invariants.lean:83-184`,
-36 in `Nats/Client/Invariants.lean:24-92` and 37 in
-`Nats/Service/Invariants.lean:17-269`. What they establish, and where each statement
+145 theorems are audited by the gate: 71 in `Nats/Connection/Invariants.lean:83-198`,
+37 in `Nats/Client/Invariants.lean:24-88` and 37 in
+`Nats/Service/Invariants.lean:17-268`. What they establish, and where each statement
 stops:
 
 **Wire accounting (C11, C12).** `encode` produces exactly the bytes a separate
@@ -36,9 +36,9 @@ two is bridged by witnesses and checks, not by a theorem.
 **Strict consumption, total splitter, refinement (C32–C34).** A successful `decode`
 leaves strictly fewer bytes than it read (`:324`). The size bound the view decoder
 returns with its own suffix is what makes the private splitter `takeFrames`
-(`Nats/Connection.lean:512-519`) a total definition and not a `partial` one.
+(`Nats/Connection.lean:559`) a total definition and not a `partial` one.
 `feed_refines_decoded_frames`
-(`:790`) says that for arbitrary bytes on a nonterminal connection, the frames `feed`
+(`:841`) says that for arbitrary bytes on a nonterminal connection, the frames `feed`
 applies are exactly the frames a `DecodeTrace` takes, that an unfinished suffix stays
 in the state's buffer, and that a malformed tail appends the close after the valid
 prefix's effects and adds no `Send`.
@@ -49,7 +49,7 @@ more:
 - It is about **this client's** decoder and splitter. It does not say what a server
   sends or how a server will react to what this client sends.
 - `takeFrames` stays private. A statement can name its frames only through
-  `DecodeTrace` (`:665`), which is why the refinement is phrased over that relation.
+  `DecodeTrace` (`:716`), which is why the refinement is phrased over that relation.
   Privacy is an implementation choice, not an unproved part: totality is checked by
   Lean's termination checker and the refinement is proved over arbitrary bytes.
 - The no-`Send` conclusion covers the effects the malformed tail *appends*. The frames
@@ -61,18 +61,18 @@ caller commands, one decoded server frame, and one read's bytes; a refused comma
 no transition. So the statements cover every operation that can change state or emit an
 effect:
 
-- a successful publish is within a known `max_payload` (`:372`, `:384`);
+- a successful publish is within a known `max_payload` (`:404`, `:416`);
 - a non-recoverable `-ERR` leaves a terminal state and no later transition sends
-  (`:1544-1751`), and a feed outcome is the frames' effects or those followed by one
-  close (`:1697`);
-- a delivery names a sid live in the source state's table (`:1287`, `:1349`);
+  (`:1572-1779`), and a feed outcome is the frames' effects or those followed by one
+  close (`:1725`);
+- a delivery names a sid live in the source state's table (`:1315`, `:1377`);
 - each `PONG` settles the oldest outstanding flush, at most once, and only a `PONG`
-  settles one (`:812`, `:830`, `:1439`, `:1447`, `:1464`); the queue invariant is
-  preserved by frames, batches and feeds (`:968`, `:1003`, `:1016`);
-- a command that emits bytes succeeds only in `connected` (`:345-695`, `:1911`), each
-  refusal's exact error text is stated (`:318-343`, `:476-499`, `:568-591`, `:621-640`,
-  `:679-692`), and a terminal state ignores frames and refuses feeds (`:712`, `:720`,
-  `:1608`).
+  settles one (`:844`, `:862`, `:1467`, `:1475`, `:1492`); the queue invariant is
+  preserved by frames, batches and feeds (`:998`, `:1033`, `:1046`);
+- a command that emits bytes succeeds only in `connected` (`:377-727`, `:1939`), each
+  refusal's exact error text is stated (`:350-375`, `:508-531`, `:600-623`, `:653-672`,
+  `:711-724`), and a terminal state ignores frames and refuses feeds (`:744`, `:752`,
+  `:1636`).
 
 **Replacement results (C26–C30).** Every successful seeded `jwtAuth` binds the exact
 input JWT and the signer's nonempty result into `[jwt, sig]`
@@ -80,9 +80,9 @@ input JWT and the signer's nonempty result into `[jwt, sig]`
 nonce and signer (`:570`); every structurally valid user seed with a bad CRC is refused
 with a reason containing `checksum`, stated as an append decomposition (`:608`); every
 recoverable `-ERR` reports its exact text and stays connected
-(`Nats/Connection/Invariants/Machine.lean:1581`); each `MSG`/`HMSG` delivery carries the
-frame's live sid (`:1390`, `:1403`); a later `INFO` replaces the carried payload limit
-(`:432`).
+(`Nats/Connection/Invariants/Machine.lean:1609`); each `MSG`/`HMSG` delivery carries the
+frame's live sid (`:1418`, `:1431`); a later `INFO` replaces the carried payload limit
+(`:464`).
 
 **The pure client model (C37–C72).** The bundles in `Nats/Client/Invariants/` establish
 the model's own claims. A successful header parse is `WellFormed` and its field count is
@@ -104,14 +104,14 @@ instance settles at most once, a late answer or deadline does nothing, a 503 is
 with one inbox unsubscribe in the tracker's effects
 (`Nats/Client/Invariants/Request.lean:328-419`). A live settlement sends that `UNSUB`;
 a fatal close suppresses it because there is no live connection. The session keeps one
-failure channel per input (`Nats/Client/Invariants/Session.lean:2797`), completes its
-terminal accounting (`:3951`), refuses invalid commands with no effect (`:2628`), types
-the handshake refusals (`:2655`), preserves phase on reports and drops (`:3974`), keeps
-request failures local (`:2669`), refuses new interest while draining (`:2685`), hands
-over queued messages and closes once on a drain, a deadline or a caller close (`:2530`,
-`:2569`), and sends and delivers nothing after a terminal close (`:2726`). The
+failure channel per input (`Nats/Client/Invariants/Session.lean:2829`), completes its
+terminal accounting (`:3983`), refuses invalid commands with no effect (`:2627`), types
+the handshake refusals (`:2657`), preserves phase on reports and drops (`:4006`), keeps
+request failures local (`:2701`), refuses new interest while draining (`:2717`), hands
+over queued messages and closes once on a drain, a deadline or a caller close (`:2529`,
+`:2568`), and sends and delivers nothing after a terminal close (`:2758`). The
 open-phase dequeue delivers the FIFO head, keeps accounting, is inert where unavailable,
-leaves the frame alone, and composes with a clean close (`:4066-4252`).
+leaves the frame alone, and composes with a clean close (`:4098-4284`).
 
 `C37` is the boundary rather than a theorem: the core's import graph adds no driver, its
 pure client model names no `IO`, and the core's serving `IO` lives in a handler's
@@ -193,10 +193,10 @@ the theorem state the property a reader had in mind.
 
 ## 2. What is checked
 
-232 checks are registered across six groups and run by `nats-test`
+233 checks are registered across six groups and run by `nats-test`
 (`NatsTest/Main.lean:18`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
-(`NatsTest/Info.lean:113`), 66 credentials (`NatsTest/Auth.lean:694`), 75 machine
-(`NatsTest/Connection.lean:991`), 44 client-model checks
+(`NatsTest/Info.lean:113`), 66 credentials (`NatsTest/Auth.lean:694`), 76 machine
+(`NatsTest/Connection.lean:1020`), 44 client-model checks
 (`NatsTest/Client.lean:17-24`) — 7 headers, 3 inbound, 5 subject, 6 queue, 7 request
 and 16 session — and 2 JWT handshake checks (`NatsTest/JwtHandshake.lean:98`). Each
 drives a public function with literal bytes or a literal deadline and asserts on the
@@ -213,15 +213,15 @@ Checking establishes a different thing from proving. A check covers the bytes it
 passes; a theorem covers every input its statement quantifies over. The two are kept
 for what each does best:
 
-- exact command bytes for `CONNECT` composition (`NatsTest/Connection.lean:188-294`) and
-  each greeting refusal (`:283-302`);
+- exact command bytes for `CONNECT` composition (`NatsTest/Connection.lean:205-334`) and
+  the greeting checks, refusal and verified-carrier acceptance (`:300-334`);
 - the frame shapes and incomplete-versus-malformed distinction (`NatsTest/Wire.lean:97-211`);
 - the `INFO` reader's treatment of unknown members, nested decoys and wrong types
   (`NatsTest/Info.lean:38-111`);
 - the credentials parser's block structure, base32/CRC refusals, JWT subject rules and
   the public NKey encoder vectors (`NatsTest/Auth.lean:298-690`);
 - the machine's whole caller flows: handshake, delivery routing, flush order, every
-  `-ERR` class, close and drain (`NatsTest/Connection.lean:137-944`);
+  `-ERR` class, close and drain (`NatsTest/Connection.lean:146-1019`);
 - the client model's header block and refusals, exact-limit and over-limit payloads with
   a same-run control for the suppressed trailing `PING`, the three queue policies, the
   byte-cap boundary, request matching, late answers, 503 and close settlements
@@ -229,18 +229,18 @@ for what each does best:
   `NatsTest/Client/Queue.lean:37-348`, `NatsTest/Client/Request.lean:49-207`);
 - the session's invalid-command refusals, typed handshake refusals, malformed and fatal
   frames, reports and drops, drain and deadline, caller close, dequeue and the four
-  frames behind an occupied `block` slot (`NatsTest/Client/Session.lean:108-573`);
+  frames behind an occupied `block` slot (`NatsTest/Client/Session.lean:108-577`);
 - the ownership boundary from the public side: a literal three-frame read whose fields
   are the expected ranges of each message's frame (`decodeSliceOwnsMessages`,
   `NatsTest/Wire.lean:243`), a delivery keeping the decoded frame's bytes
-  (`aDeliveryKeepsTheDecodedFramesBytes`, `NatsTest/Connection.lean:944`), and a
+  (`aDeliveryKeepsTheDecodedFramesBytes`, `NatsTest/Connection.lean:973`), and a
   message followed into a queue and a request settlement
-  (`queuedAndSettledMessagesKeepTheirFrames`, `NatsTest/Client/Session.lean:581`).
+  (`queuedAndSettledMessagesKeepTheirFrames`, `NatsTest/Client/Session.lean:585`).
 
-The escaping in `escapeJson` (`Nats/Connection.lean:184-206`) is covered by
-`connectEscapesQuotesAndBackslashesInAuthValues` (`NatsTest/Connection.lean:251`): a
+The escaping in `escapeJson` (`Nats/Connection.lean:192-208`) is covered by
+`connectEscapesQuotesAndBackslashesInAuthValues` (`NatsTest/Connection.lean:268`): a
 token holding a quote and a backslash must produce the exact `CONNECT` effect carrying
-`\"` and `\\` and leave the connection connected (`:253-259`).
+`\"` and `\\` and leave the connection connected (`:270-276`).
 
 Where a theorem has no concrete witness (below), the checks are the only concrete
 evidence for that path. That is weaker than an instantiated theorem and stronger than
@@ -254,19 +254,19 @@ and C36 are different: they are support criteria with no declaration at all.
 
 | identifier | state |
 | --- | --- |
-| C30's concrete witness | `later_info_replaces_carried_max_payload` is proved and gated (`Nats/Connection/Invariants/Machine.lean:432`); no example instantiates it, because evaluating the fixed `INFO` object is not available. The nearest concrete evidence is `aLaterGreetingReplacesTheEnforcedPayloadLimit` (`NatsTest/Connection.lean:434`). |
-| C35 | Open support criterion. No declaration for the fixed JWT payload member evaluation (`Nats/Info.lean:366`), and no gate record. |
-| C36 | Open support criterion. No declaration for the fixed `{"max_payload":8}` parse evaluation (`Nats/Info.lean:407`), and no gate record. |
+| C30's concrete witness | `later_info_replaces_carried_max_payload` is proved and gated (`Nats/Connection/Invariants/Machine.lean:464`); no example instantiates it, because evaluating the fixed `INFO` object is not available. The nearest concrete evidence is `aLaterGreetingReplacesTheEnforcedPayloadLimit` (`NatsTest/Connection.lean:463`). |
+| C35 | Open support criterion. No declaration for the fixed JWT payload member evaluation (`Nats/Info.lean:396`), and no gate record. |
+| C36 | Open support criterion. No declaration for the fixed `{"max_payload":8}` parse evaluation (`Nats/Info.lean:408`), and no gate record. |
 
 C16 is not in this table. Its malformed-read example
-(`Nats/Connection/Invariants/Machine.lean:1774`) applies `feed_outcome_accounted`
+(`Nats/Connection/Invariants/Machine.lean:1802`) applies `feed_outcome_accounted`
 to `PING\r\nBOGUS\r\n` and shows the ping's effects followed by exactly one close,
 so its witness set is 3 of 3.
 
 C33 is a definition rather than a proposition, so it has no witness to instantiate; its
-totality is the accepted termination proof of `takeFrames` (`Nats/Connection.lean:512-519`).
+totality is the accepted termination proof of `takeFrames` (`Nats/Connection.lean:559`).
 The concrete evidence for what the splitter does with complete, incomplete and malformed
-reads is the C34 witnesses (`:996-1040`) and the connection checks.
+reads is the C34 witnesses (`:1047-1084`) and the connection checks.
 
 ## 4. What the core does not provide
 
@@ -276,7 +276,7 @@ The core library does not provide these, and no theorem is about them:
   loop, no carrier and no async/`IO` driver: the pure client model takes the `INFO` a
   caller read, the bytes a caller read and the deadlines a caller observed, and returns
   effects for the caller to carry out (`README.md`, "Status";
-  `Nats/Client/Session.lean:1-73`). A `deliver` effect is the model's hand-over to its
+  `Nats/Client/Session.lean:1-74`). A `deliver` effect is the model's hand-over to its
   caller, not a broker-delivery guarantee. The drivers are the optional packages —
   `packages/transport-tcp` over `Std.Async.TCP`, which `examples/echo/` uses and the
   auth live checks run through, and `packages/transport-ws` over the pinned `leanws` —
@@ -286,25 +286,27 @@ The core library does not provide these, and no theorem is about them:
   exists, and no publish is buffered across a drop (`Nats/Connection.lean:12-17,80-84`).
 - **Request/reply through a connection.** The `Nats.Connection` caller commands are
   exactly `publish`, `subscribe`, `unsubscribe`, `flush` and `close`
-  (`Nats/Connection.lean:540-637`). A request is a pure model instance above the
+  (`Nats/Connection.lean:614-687`). A request is a pure model instance above the
   connection (`Nats/Client/Request.lean`), matched by its exact inbox. `CONNECT`
   advertises `no_responders` whenever the server announced headers (`:23-29`,
-  `:227-240`), so a request to a subject nobody subscribes to settles as
+  `:252-258`), so a request to a subject nobody subscribes to settles as
   `noResponders` on the server's status-503 header, while a request a live
   subscriber receives but does not answer settles as `timeout`. The checks observe
   both outcomes against a real server.
-- **TLS.** An `INFO` requiring TLS ends the connection with a cause rather than
-  starting a handshake this client cannot complete (`Nats/Connection.lean:325-331`), and
-  `CONNECT` declares `tls_required:false`.
+- **TLS.** An `INFO` requiring TLS ends the connection with a cause only when the
+  carrier established no verified TLS (`Nats.Connection.tlsDemandUnmet`,
+  `Nats/Connection.lean:358`); a verified `wss://` carrier answers the same greeting, and
+  `CONNECT` then declares `tls_required:true`. A plaintext carrier declares
+  `tls_required:false`, and the core itself holds no certificate, key or cipher.
 - **Cryptography and authentication happening.** `Nats.Auth` assembles the `CONNECT`
   fields and encodes a user public NKey; it does not verify a JWT signature, derive a
   key from a seed, or sign anything. `packages/auth-nkey` supplies the OpenSSL Ed25519
   signer and the seed-only NKey, seeded JWT and bearer JWT credentials; `sig` is
   whatever the injected signer returns for a seeded or NKey credential, while a bearer
   JWT sends none and needs no signer. A signing credential with no signer refuses rather
-  than send an empty signature (`Nats/Connection.lean:261-274`).
+  than send an empty signature (`Nats/Connection.lean:272-285`).
 - **JetStream.** No stream, consumer, acknowledgement or JetStream frame exists. The
-  `INFO` reader does parse the `jetstream` flag (`Nats/Info.lean:319,402`), but neither
+  `INFO` reader does parse the `jetstream` flag (`Nats/Info.lean:320,402`), but neither
   `Nats.Connection` nor the client model reads it. JetStream is a target after the four
   phases, built on plain NATS (`README.md`, "Roadmap"; `docs/architecture.md`,
   "Phases").
@@ -326,9 +328,9 @@ The core library does not provide these, and no theorem is about them:
 The phases that own these are phase 2b (plaintext TCP and real-server scenarios, whose
 driver and TCP carrier are in `packages/transport-tcp`, without reconnect or replay),
 phase 3 (the auth packages with the real signer and the observed server modes) and
-phase 4 (other transports, of which the plaintext `ws://` transport is in
-`packages/transport-ws` and `wss` is not in the tree) (`docs/architecture.md`,
-"Phases").
+phase 4 (other transports: `packages/transport-ws` carries `ws://` and verified
+`wss://`, while reconnect, replay and client-certificate authentication are not in
+the tree) (`docs/architecture.md`, "Phases").
 
 ## 5. What no theorem here says
 
@@ -357,11 +359,11 @@ configuration — delivery, request/reply, flush, drain and close against
 
 ## 6. Re-deriving this page
 
-- Counts come from source: the connection gate's ten lists
-  (`Nats/Connection/Invariants.lean:83-184`) name 65 theorems, the client gate's nine
-  blocks (`Nats/Client/Invariants.lean:24-92`) name 36, the service gate's 37 blocks
-  (`Nats/Service/Invariants.lean:17-269`) name 37, and the six `run` groups name
-  232 checks (`NatsTest/Main.lean:18`, `NatsTest/Client.lean:17-24`).
+- Counts come from source: the connection gate's eleven lists
+  (`Nats/Connection/Invariants.lean:83-198`) name 71 theorems, the client gate's nine
+  blocks (`Nats/Client/Invariants.lean:24-88`) name 37, the service gate's 37 blocks
+  (`Nats/Service/Invariants.lean:17-268`) name 37, and the six `run` groups name
+  233 checks (`NatsTest/Main.lean:18`, `NatsTest/Client.lean:17-24`).
 - Rows in section 3 are re-checked by searching for the identifier's declaration and for
   an `example` beside it; a new witness would make a row stale.
 - The gate runs on `nix develop -c lake build`; the checks run on

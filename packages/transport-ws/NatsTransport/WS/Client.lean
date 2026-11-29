@@ -56,6 +56,19 @@ namespace WS
 open Std
 open Std.Async
 
+/-- The carrier's scheme.
+
+`ws` is the plaintext WebSocket upgrade; `wss` is the same upgrade over a TLS
+connection whose peer certificate chain and host name are verified first.  The
+default is plaintext so an existing caller keeps its behaviour, and there is no
+scheme that completes the upgrade over TLS without verifying the peer. -/
+inductive Scheme where
+  /-- Plaintext `ws://`. -/
+  | ws
+  /-- Verified `wss://`. -/
+  | wss
+  deriving Repr, BEq, DecidableEq, Inhabited
+
 /-- What a client needs to reach a server.
 
 The credential and the signer are the core's own values: this package chooses
@@ -63,12 +76,25 @@ the session, not the authentication.  `inboxId` is the caller-supplied token the
 core builds each request's reply inbox from (`INBOX.<inboxId>.<counter>`), and
 `connectTimeoutMs` bounds both the WebSocket upgrade and the wait for the
 server's `INFO`, so a listener that accepts a connection and never speaks does
-not hang the start. -/
+not hang the start.
+
+The scheme names the carrier, and the port is the listener's own: `ws` keeps
+the historical default of `80`, while a `wss` caller names the port its TLS
+listener or TLS-terminating ingress uses.  The port is never inferred from the
+scheme, so `wss` with the default port is a caller's explicit mistake rather
+than a silent rewrite. -/
 structure Config where
   /-- The host to connect to. -/
   host : String := "127.0.0.1"
+  /-- The carrier's scheme: plaintext `ws` or verified `wss`. -/
+  scheme : Scheme := .ws
   /-- The WebSocket listener's port. -/
   port : UInt16 := 80
+  /-- A PEM certificate-authority bundle added to the system roots for `wss`.
+  `none` trusts the system roots alone.  It is unused over `ws`, whose upgrade is
+  plaintext and whose TLS is whatever an ingress in front of the listener
+  terminates. -/
+  caFile : Option System.FilePath := none
   /-- The request target of the upgrade.  A NATS WebSocket listener answers
   its root path. -/
   path : String := "/"
@@ -84,14 +110,16 @@ structure Config where
 /-- Why a client operation produced no result.
 
 The five cases name five repairs.  `handshake` is the core's refusal of the
-server's greeting — TLS the client does not speak, or a credential it was not
-given.  `command` is the session's refusal of a caller command, a subject or a
-phase.  `subject` is the service's refusal of a subject it cannot route — not
-an exact key — raised before it is subscribed.  `connect` is the WebSocket
-upgrade never completing — a listener that is not up yet is worth retrying.
-`transport` is a client that ended under the operation: a failed read or write,
-a malformed frame, a peer's close, or a wait that ran out; it carries the cause,
-which is the string a caller had to match against the server's own report. -/
+server's greeting — a TLS demand this connection's carrier cannot meet, or a
+credential it was not given.  `command` is the session's refusal of a caller
+command, a subject or a phase.  `subject` is the service's refusal of a subject
+it cannot route — not an exact key — raised before it is subscribed.  `connect`
+is the WebSocket upgrade, or a `wss` connection's TLS handshake, never
+completing — a listener that is not up yet is worth retrying, while a refused
+certificate is reported with the check that refused it.  `transport` is a client
+that ended under the operation: a failed read or write, a malformed frame, a
+peer's close, or a wait that ran out; it carries the cause, which is the string
+a caller had to match against the server's own report. -/
 inductive ClientError where
   /-- The server's greeting asked for something the client cannot supply. -/
   | handshake (error : Nats.Client.Session.ConnectError)
@@ -108,7 +136,7 @@ inductive ClientError where
 /-- A `ClientError` in words, naming the repair where there is one. -/
 def ClientError.message : ClientError → String
   | .handshake .tlsRequired =>
-    "the server requires TLS, which this client does not speak"
+    "the server requires TLS, but this connection's carrier is not a verified TLS connection"
   | .handshake .authRequired =>
     "the server requires authentication and no credential was supplied"
   | .handshake (.credential reason) =>
@@ -496,19 +524,33 @@ private def endedError (engine : Engine) : ClientError :=
 
 /-- Connect and start a client.
 
+The carrier is chosen by the config's scheme.  `ws` is the plaintext WebSocket
+upgrade, exactly as before.  `wss` completes the TLS handshake first, verifying
+the peer's certificate chain and the configured host name, and only then runs
+the same upgrade over the verified stream; a refused certificate is reported
+with the check that refused it, never skipped.  The port is the caller's, so
+neither scheme infers one from the other.
+
 The WebSocket upgrade completes first, then the read loop starts, then the
 greeting's handshake completes; `start` returns only after the core has written
-`CONNECT`, so a caller's first publish is not racing the handshake.  An upgrade
-the listener refuses, a greeting the client cannot answer, and a server that
-never greets are the ways this returns an error, each with its own text. -/
+`CONNECT`, so a caller's first publish is not racing the handshake.  The
+transport records the carrier's TLS fact on the connection state it starts, so
+the core knows a server `INFO` announcing `tls_required:true` is answerable and
+that `CONNECT` must declare TLS.  An upgrade the listener refuses, a greeting the
+client cannot answer, and a server that never greets are the ways this returns an
+error, each with its own text. -/
 def start (config : Config) : IO (Except ClientError Client) := do
-  let target := s!"ws://{config.host}:{config.port}{config.path}"
+  let scheme :=
+    match config.scheme with
+    | .ws => "ws"
+    | .wss => "wss"
+  let target := s!"{scheme}://{config.host}:{config.port}{config.path}"
   let some uri := Std.Http.URI.parse? target
-    | return .error (.connect s!"{repr target} is not a parseable ws:// URI")
+    | return .error (.connect s!"{repr target} is not a parseable {scheme}:// URI")
   let options : LeanWs.ClientOptions :=
     { connectTimeoutMs := config.connectTimeoutMs
       handshakeTimeoutMs := config.connectTimeoutMs }
-  let connected ← attempt (Channel.connect uri options)
+  let connected ← attempt (Channel.connect uri options { caFile := config.caFile })
   let channel ← match connected with
     | .ok (.ok channel) => pure channel
     | .ok (.error error) =>
@@ -517,8 +559,16 @@ def start (config : Config) : IO (Except ClientError Client) := do
       return .error (.connect s!"connecting to {target} failed: {error}")
   let events ← Std.CloseableChannel.new (capacity := none)
   let stop ← Std.CloseableChannel.new (capacity := none)
+  -- The state learns this fact only after the connection has completed, and only
+  -- a `wss` connection reaches here with TLS verified by the carrier.
+  let carrierTlsEstablished :=
+    match config.scheme with
+    | .ws => false
+    | .wss => true
   let session : Nats.Client.Session.State :=
-    { connection := Nats.Connection.start config.credential config.signer }
+    { connection :=
+        { Nats.Connection.start config.credential config.signer with
+            carrierTlsEstablished } }
   let engine ← Std.Mutex.new ({ session, inboxId := config.inboxId } : Engine)
   let ready ← IO.Promise.new
   let done ← IO.Promise.new

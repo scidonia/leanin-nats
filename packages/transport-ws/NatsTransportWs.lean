@@ -13,9 +13,6 @@
   operations and this package's error-to-text projection to `Nats.Service.Runtime`,
   the transport-neutral loop in the core, so the same runtime serves this client and
   the TCP one.  Closing the client stops the responder.
-
-  Only plaintext `ws://` is supported; TLS is left to an ingress in front of the
-  server.
 -/
 import NatsTransport.WS.Channel
 import NatsTransport.WS.Client
