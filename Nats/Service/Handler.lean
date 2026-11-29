@@ -9,15 +9,19 @@
   wrongly are different failures, and the relation names the second one without
   folding it into the first.
 
-  A `Handler` owns one exact subject key, its contract, and the deterministic
-  function that computes the response from a request payload.  `fulfills` is the
-  handler's obligation carried as a field, so a handler cannot be built without
-  it: every payload its contract accepts has a response that stands in the
-  contract's relation to that payload.  The subject key is what routing matches
-  on; it is held here so a handler carries the key it answers, rather than
-  relying on a lookup table to agree with it.
+  A `Handler` owns one exact subject key, its contract, and the effectful work
+  that answers a request payload.  `respond` is concrete `IO`: a handler may do
+  whatever work its answer needs, and it returns an `Answer` carrying the bytes
+  to publish together with the proof that those bytes stand in the contract's
+  relation to the request payload.  Carrying the proof in the returned value is
+  what lets the responder session stay pure: the session never runs the
+  handler's work, it publishes the bytes of the `Answer` it is given, and the
+  `Answer`'s own proof is what ties those bytes to the pending entry's contract.
+  The subject key is what routing matches on; it is held here so a handler
+  carries the key it answers, rather than relying on a lookup table to agree
+  with it.
 
-  This module also states the contract-surfacing theorem and carries an echo
+  This module also states the relation-surfacing theorem and carries an echo
   handler as its concrete instance.  The responder session that accepts requests
   and emits response effects is a separate layer.
 -/
@@ -38,29 +42,39 @@ structure Contract where
   /-- Which response payloads satisfy the contract for a request payload. -/
   relates : Wire.Bytes → Wire.Bytes → Prop
 
+/-- A handler's answer to one accepted request payload.
+
+`bytes` is what the responder session publishes, and `satisfies` is the proof
+that those bytes stand in the contract's relation to the payload the answer was
+computed for.  Because the proof travels in the value, the session can publish
+`answer.bytes` for its pending entry without running any handler work itself. -/
+structure Answer (contract : Contract) (payload : Wire.Bytes) where
+  /-- The response bytes to publish. -/
+  bytes : Wire.Bytes
+  /-- The response stands in the contract's relation to the request payload. -/
+  satisfies : contract.relates payload bytes
+
 /-- A responder for one exact subject key.
 
-`respond` computes the answer; `fulfills` states that the computed answer
-satisfies the contract for every payload the contract accepts. -/
+`respond` is the effectful work that answers an accepted payload: it takes the
+proof that the contract accepts the payload and returns the `Answer` to
+publish. -/
 structure Handler where
   /-- The exact subject key this handler answers. -/
   subject : String
   /-- The contract the handler's responses uphold. -/
   contract : Contract
-  /-- The response this handler computes for a request payload. -/
-  respond : Wire.Bytes → Wire.Bytes
-  /-- Every accepted payload's response stands in the contract's relation to
-  that payload. -/
-  fulfills : ∀ payload, contract.accepts payload = true →
-    contract.relates payload (respond payload)
+  /-- The work that answers an accepted request payload. -/
+  respond : (payload : Wire.Bytes) → contract.accepts payload = true →
+    IO (Answer contract payload)
 
-/-- A handler's response satisfies its contract for every payload the contract
-accepts. -/
-theorem Handler.response_satisfies_contract
+/-- An answer's bytes stand in the handler's contract relation to the payload
+they answer: the `Answer`'s own proof, surfaced at the handler's contract. -/
+theorem Handler.answer_satisfies_contract
     (handler : Handler) (payload : Wire.Bytes)
-    (haccepted : handler.contract.accepts payload = true) :
-    handler.contract.relates payload (handler.respond payload) :=
-  handler.fulfills payload haccepted
+    (answer : Answer handler.contract payload) :
+    handler.contract.relates payload answer.bytes :=
+  answer.satisfies
 
 /-- The echo contract: it takes every payload, and its response must be
 byte-identical to the request. -/
@@ -69,18 +83,22 @@ def echoContract : Contract where
   relates := fun request response => request = response
 
 /-- A handler at subject `"echo"` that answers every request with the request's
-own payload. -/
+own payload and the equality proof the echo contract asks for. -/
 def echoHandler : Handler where
   subject := "echo"
   contract := echoContract
-  respond := fun payload => payload
-  fulfills := fun _ _ => rfl
+  respond := fun payload _ => pure ⟨payload, rfl⟩
 
-/-- The theorem instantiates for the echo handler at an arbitrary payload: the
-response is the payload itself, so the acceptance proof is `rfl`. -/
+/-- The echo handler answers a payload with exactly that payload: its `bytes`
+are the request bytes, and the proof is the equality the contract states. -/
 example (payload : Wire.Bytes) :
-    echoHandler.contract.relates payload (echoHandler.respond payload) :=
-  Handler.response_satisfies_contract echoHandler payload rfl
+    echoHandler.respond payload rfl = pure ⟨payload, rfl⟩ := rfl
+
+/-- The surfacing theorem at the echo handler: any answer to a payload stands in
+the echo contract's relation to it, which is byte equality. -/
+example (payload : Wire.Bytes) :
+    echoHandler.contract.relates payload payload :=
+  Handler.answer_satisfies_contract echoHandler payload ⟨payload, rfl⟩
 
 namespace Wildcard
 

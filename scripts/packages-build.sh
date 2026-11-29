@@ -3,7 +3,9 @@
 #
 # This is the build-only helper.  The full gate, which also runs the transport
 # and auth package suites, the auth-nkey pure checks and flow contract, the echo
-# build and the WebSocket scenario drivers, is `scripts/check.sh`;
+# build and each package's scenario drivers, whose lists are derived from the
+# contract files under `packages/transport-tcp/tests/` and
+# `packages/transport-ws/tests/`, is `scripts/check.sh`;
 # `nix flake check` runs that script in a sandbox.  The auth-nkey live script is
 # outside the gate.
 #

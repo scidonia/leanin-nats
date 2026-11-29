@@ -6,13 +6,14 @@ specification. `README.md` says what the client and the responder side do,
 `docs/architecture.md` fixes the layering and the phases, and the pages here point at
 the code that implements them.
 
-Everything described here is pure data and functions, with one exception. Neither the
+Everything described here is pure data and functions, except a service handler's
+`respond` work and the responder runtime that runs it. Neither the
 protocol nor the client model names `IO`, reads a clock, spawns a thread, opens a socket
 or touches a file (`Nats/Wire.lean:1-22`, `Nats/Auth.lean:1-35`,
 `Nats/Connection.lean:1-48`, `Nats/Headers.lean:1-29`,
-`Nats/Client/Session.lean:1-74`, `Nats/Service/Session.lean:1-36`). The core's one
-`IO` module is the transport-neutral responder runtime, `Nats/Service/Runtime.lean`,
-which is mapped below and is not in `Nats.lean`'s import graph. Other `IO` lives in the
+`Nats/Client/Session.lean:1-74`, `Nats/Service/Session.lean:1-41`). In the core,
+`IO` appears in a handler's `respond` field and in its one `IO` module, the
+transport-neutral responder runtime, `Nats/Service/Runtime.lean`,which is mapped below and is not in `Nats.lean`'s import graph. Other `IO` lives in the
 checks under `NatsTest/` and in the optional packages under `packages/`; the packages
 are outside this map's scope.
 
@@ -42,11 +43,11 @@ are outside this map's scope.
 | [Nats/Client/Request.lean](../Nats/Client/Request.lean) | the request tracker | `request` (`:145`), `settledResult` (`:163`), `respond` (`:174`), `timeout` (`:188`) |
 | [Nats/Client/Session.lean](../Nats/Client/Session.lean) | the pure client session | `connect` (`:539`), `feed` (`:635`), `publish` (`:647`), `request` (`:753`), `close` (`:1097`), `stepInput` (`:1158`) |
 | [Nats/Client.lean](../Nats/Client.lean) | the model's public names | `Nats.Event` (`:51`) |
-| [Nats/Service/Handler.lean](../Nats/Service/Handler.lean) | a subject-keyed handler and the contract its responses uphold | `Contract` (`:34`), `Handler` (`:44`), `response_satisfies_contract` (`:58`) |
-| [Nats/Service/Session.lean](../Nats/Service/Session.lean) | the responder session: pending entries, the total transition and the lifecycle | `Pending` (`:73`), `State` (`:113`), `step` (`:211`), `publishes` (`:398`) |
-| [Nats/Service/Runtime.lean](../Nats/Service/Runtime.lean) | the transport-neutral responder runtime: the explicit transport operations and the serving loops the packages drive | `Ops` (`:54`), `Responder` (`:158`), `nextFault` (`:171`), `start` (`:256`) |
-| [Nats/Service/Invariants.lean](../Nats/Service/Invariants.lean) | the service gate blocks | `#assert_core_axioms` (`:17-250`), 35 names in 35 blocks, four of them wildcard-cover results (`:240,243,246,249`) |
-| [Nats/Client/Invariants.lean](../Nats/Client/Invariants.lean) | the client gate blocks | `#assert_core_axioms` (`:24-93`), 37 names in nine blocks |
+| [Nats/Service/Handler.lean](../Nats/Service/Handler.lean) | a subject-keyed handler, its contract, and the proof-carrying answer its `IO` work returns | `Contract` (`:39`), `Answer` (`:51`), `Handler` (`:62`), `answer_satisfies_contract` (`:73`) |
+| [Nats/Service/Session.lean](../Nats/Service/Session.lean) | the responder session: pending entries, the total transition and the lifecycle | `Pending` (`:78`), `State` (`:118`), `step` (`:225`), `Session.publishes` (`:419`) |
+| [Nats/Service/Runtime.lean](../Nats/Service/Runtime.lean) | the transport-neutral responder runtime: the explicit transport operations and the serving loops the packages drive | `Ops` (`:86`), `answerOne` (`:164`), `serveOne` (`:226`), `Responder` (`:273`), `nextFault` (`:294`), `Responder.drain` (`:342`), `start` (`:428`) |
+| [Nats/Service/Invariants.lean](../Nats/Service/Invariants.lean) | the service gate blocks | `#assert_core_axioms` (`:17-268`), 37 names in 37 blocks, four of them wildcard-cover results (`:259,262,265,268`) |
+| [Nats/Client/Invariants.lean](../Nats/Client/Invariants.lean) | the client gate blocks | `#assert_core_axioms` (`:24-88`), 37 names in nine blocks |
 | [Nats/Connection/Invariants/Wire.lean](../Nats/Connection/Invariants/Wire.lean) | theorems about the codec and the view decoder | `decode_success_strictly_consumes` (`:324`), the frame theorems (`:786-1054`), `decodeSlice_refines_decode` (`:2701`) |
 | [Nats/Connection/Invariants/Machine.lean](../Nats/Connection/Invariants/Machine.lean) | theorems about the machine | `Step` (`:61`), the carrier-TLS handshake results (`:208-247`), the C15–C19 results (`:377-2097`) |
 | [Nats/Connection/Invariants/OwnFrame.lean](../Nats/Connection/Invariants/OwnFrame.lean) | the one frame copy a completed message makes | `ownFrame_copies_exact_prefix` (`:10`) |
@@ -70,8 +71,8 @@ the facade. The service model's modules take only the wire and subject types:
 client session.
 `Nats.lean:10-25` imports them all together with the three invariant roots.
 `Nats/Service/Runtime.lean` imports the model and `Std` only and is not imported by
-`Nats.lean`: the transport packages import it directly, so the root library's import
-graph stays free of `IO`.
+`Nats.lean`: the transport packages import it directly, so the root library carries
+no serving loop; a handler's `respond` field is the only `IO` in its import graph.
 
 Three library modules reach into a proof bundle. `Nats/Connection.lean:51`
 imports the wire invariants so the frame splitter's termination is discharged
@@ -145,14 +146,18 @@ gate the connection gate itself, for the command
    The outcome's `Effect` list is `send`, `deliver`, `event`, `settle` or
    `closed`, in order (`Nats/Client/Session.lean:121-134`).
 10. **The responder's answer.** On the service side,
-    `Nats.Service.Session.step` takes a request, a completion naming one id, a drain
-    or a close and returns the next state, ordered effects and an optional refusal
-    (`Nats/Service/Session.lean:211`). A request is accepted into a pending entry
-    carrying its handler, reply subject, payload and acceptance proof; a completion
-    emits `publish id reply (handler.respond payload)` from that record, to the reply
-    subject stored with that id (`:409`). `Session.publishes` (`:398`) reads the
-    ordered `(id, reply, response)` tuples out of an effect list, which is where "one
-    response" is counted.
+    `Nats.Service.Session.step` takes a request, a completion naming one id and the
+    answer bytes it publishes (or `none`), a drain or a close and returns the next
+    state, ordered effects, the pending entry that an acceptance scheduled, and an
+    optional refusal (`Nats/Service/Session.lean:225`). A request is accepted into a
+    pending entry carrying its handler, reply subject, payload and acceptance proof;
+    a completion emits `publish id reply bytes` from that record and the supplied
+    bytes, to the reply subject stored with that id (`:562`, where `completeWith`
+    publishes the returned `Answer`'s own bytes). `Session.publishes` (`:419`) reads
+    the ordered `(id, reply, response)` tuples out of an effect list, which is where
+    "one response" is counted. The runtime runs the handler's `IO` work off the
+    model lock: admission under it, `respond` in a forked task, completion under it
+    again, publication after releasing it (`Nats/Service/Runtime.lean:226`, `:164`).
 
 ## Invariant identifiers
 
@@ -174,11 +179,12 @@ results, the parsed header's ranges, the connection delivery, the subscription
 queue, and the request settlement. They are gated and witnessed like the rest;
 the [proof map](proofs.md#the-message-ownership-results) lists the declarations.
 
-The service results are not C-numbered either: eleven gated results state the
-responder side's contract and lifecycle — the handler's contract, acceptance,
-exactly-once completion, the responder-side contract, no reply, interleaving,
-drain, drain completion, close refusal, close completion and the phase fence — and
-each has a witness beside it. The [proof map](proofs.md#the-service-results) lists
+The service results are not C-numbered either: thirteen gated results state the
+responder side's contract and lifecycle — the handler's answer proof, acceptance
+with its scheduled entry, completion, exactly-once completion, the carried answer's
+contract, the no-answer completion, no reply, interleaving, drain, drain
+completion, close refusal, close completion and the phase fence — and each has a
+witness beside it. The [proof map](proofs.md#the-service-results) lists
 them.
 
 ## Building and checking
@@ -206,8 +212,9 @@ elaborate fails `lake build`.
 `scripts/check.sh` is the workspace gate: it runs the core suite, the
 `transport-tcp` and `transport-ws` suites, `packages/auth/scripts/test.sh`
 (pure and live), the auth-nkey pure checks, flow contract and live script, the
-echo build and the WebSocket scenario drivers, whose list it derives from the
-driver each file under `packages/transport-ws/tests/` names.
+echo build and each package's scenario drivers, whose lists it derives from the
+`Running` section of the contract files under `packages/transport-tcp/tests/` and
+`packages/transport-ws/tests/`.
 `nix flake check` runs that gate in a sandbox.
 
 ## Conventions

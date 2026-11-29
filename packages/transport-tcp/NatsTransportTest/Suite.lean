@@ -312,13 +312,12 @@ def checkService (checks : Checks) (port : UInt16) : IO Unit :=
     let rejectHandler : Nats.Service.Handler :=
       { subject := rejectSubject
         contract := { accepts := fun _ => false, relates := fun _ _ => False }
-        respond := fun payload => payload
-        fulfills := fun _ accepted => by simp at accepted }
+        respond := fun _ accepted => by cases accepted }
     let hugeHandler : Nats.Service.Handler :=
       { subject := hugeSubject
         contract := { accepts := fun _ => true, relates := fun _ _ => True }
-        respond := fun _ => ByteArray.mk (Array.replicate 1048577 0)
-        fulfills := fun _ _ => trivial }
+        respond := fun _ _ =>
+          pure ⟨ByteArray.mk (Array.replicate 1048577 0), trivial⟩ }
     let service : Nats.Service.Service :=
       { handlerFor := fun key =>
           if key = echoSubject then some echoHandler
@@ -392,6 +391,111 @@ def checkService (checks : Checks) (port : UInt16) : IO Unit :=
         else
           pure (.error s!"the echoed payload after the refusals: expected {request.size} bytes, got {answer.payload.size}")
       | other => pure (.error s!"the request after the refusals was not answered: {describeRequest other}")
+
+/-- Wait for a promise for at most `milliseconds`; `true` when it resolved. -/
+private partial def awaitPromise (promise : IO.Promise Unit) (milliseconds : Nat) : IO Bool := do
+  let deadline := (← IO.monoMsNow) + milliseconds
+  let rec poll : IO Bool := do
+    if ← promise.isResolved then
+      return true
+    else if (← IO.monoMsNow) ≥ deadline then
+      return false
+    else do
+      sleepMillis 5
+      poll
+  poll
+
+/-- A slow handler does not hold up an unrelated request.
+
+The service has a slow subject whose handler records that it was entered and
+then waits on the check's own release, and a fast subject that answers
+immediately.  The slow request is submitted in the background, the check waits
+until its handler is running, and the fast request is then sent while the slow
+handler is still blocked: a runtime that runs handler work under the model lock
+cannot admit the fast request until the slow answer is released, so the fast
+request's own answer is the observable that separates the two.  The release is
+resolved before any verdict is returned, so a failing run still releases the
+slow request instead of leaving it parked. -/
+def checkServiceConcurrency (checks : Checks) (port : UInt16) : IO Unit :=
+  checks.check "service: a slow handler does not block an unrelated request" do
+    let slowSubject := "transport.checks.service.slow"
+    let fastSubject := "transport.checks.service.fast"
+    let slowPayload := "the slow request".toUTF8
+    let fastPayload := "the fast request".toUTF8
+    let started ← IO.Promise.new (α := Unit)
+    let release ← IO.Promise.new (α := Unit)
+    let slowHandler : Nats.Service.Handler :=
+      { Nats.Service.echoHandler with
+        subject := slowSubject
+        respond := fun payload _ => do
+          started.resolve ()
+          let _ ← awaitPromise release 5000
+          pure ⟨payload, rfl⟩ }
+    let fastHandler : Nats.Service.Handler :=
+      { Nats.Service.echoHandler with subject := fastSubject }
+    let service : Nats.Service.Service :=
+      { handlerFor := fun key =>
+          if key = slowSubject then some slowHandler
+          else if key = fastSubject then some fastHandler
+          else none
+        handlerFor_is_keyed := by
+          intro key handler found
+          by_cases hs : key = slowSubject
+          · simp [hs] at found
+            cases found
+            rw [hs]
+          · by_cases hf : key = fastSubject
+            · simp [hf] at found
+              cases found
+              rw [hf]
+            · simp [hs, hf] at found }
+    let responder ← startClient checks port
+    match ← Nats.Transport.TCP.Service.start responder service
+        [slowSubject, fastSubject] with
+    | .error error => pure (.error s!"the responder could not serve: {error}")
+    | .ok _serving => do
+      -- One caller for both requests: the client numbers each request's inbox
+      -- under its engine, so two clients started with the same inbox token
+      -- would use the same reply subject and each answer would settle both
+      -- requests.  A single client also shows that the responder's lock is what
+      -- the check observes, not the caller's.
+      let caller ← startClient checks port
+      let slowCall ← IO.asTask (caller.request slowSubject slowPayload 8000)
+      if !(← awaitPromise started 3000) then
+        let _ ← release.resolve ()
+        return .error "the slow handler was not entered within 3000 ms"
+      -- The slow handler is running and has not answered.  The fast request
+      -- must be admitted and answered while the slow latch is still closed.
+      let fast ← caller.request fastSubject fastPayload 2000
+      let _ ← release.resolve ()
+      let slow ← IO.wait slowCall
+      let fastVerdict : Except String Unit :=
+        match fast with
+        | .error error => .error s!"the fast request was refused: {error}"
+        | .ok (.error .timeout) =>
+          .error
+            "the fast request settled as its timeout while the slow handler was blocked; handler work still holds the model lock"
+        | .ok (.error error) =>
+          .error s!"the fast request settled as {repr error} while the slow handler was blocked, not answered"
+        | .ok (.ok message) =>
+          if message.payload.toByteArray == fastPayload then .ok ()
+          else
+            .error
+              s!"the fast request was answered with {message.payload.size} bytes, not its own payload"
+      let slowVerdict : Except String Unit :=
+        match slow with
+        | .error failure => .error s!"the slow request task failed: {failure}"
+        | .ok (.error refusal) => .error s!"the slow request was refused: {refusal}"
+        | .ok (.ok (.error error)) =>
+          .error s!"the slow request settled as {repr error} after its release, not an answer"
+        | .ok (.ok (.ok message)) =>
+          if message.payload.toByteArray == slowPayload then .ok ()
+          else
+            .error
+              s!"the slow request was answered with {message.payload.size} bytes, not its own payload"
+      match fastVerdict with
+      | .ok () => return slowVerdict
+      | .error detail => return .error detail
 
 /-- The check's echo service at one subject. -/
 def echoServiceAt (subject : String) : Nats.Service.Service :=
@@ -575,6 +679,7 @@ def runChecks (checks : Checks) (port : UInt16) : IO Unit := do
   checkDrain checks port
   checkUnsubscribe checks port
   checkService checks port
+  checkServiceConcurrency checks port
   checkServiceDuplicates checks port
   checkServiceRollback checks
   checkServiceRejectsWildcardSubject checks

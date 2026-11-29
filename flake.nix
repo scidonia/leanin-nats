@@ -53,7 +53,9 @@
       # `nix flake check` runs the workspace gate in a sandbox: it builds the
       # core and every optional package, then runs the core suite, the transport
       # and auth package suites, the auth-nkey pure checks, flow contract and
-      # live checks, and the WebSocket scenario drivers.  The live checks
+      # live checks, and each package's scenario drivers, whose lists are derived
+      # from the contract files under `packages/transport-tcp/tests/` and
+      # `packages/transport-ws/tests/`.  The live checks
       # generate their credentials with `nats auth` and start their own brokers.
       # The echo example is built.  A change that breaks elaboration or a check
       # fails a check rather than waiting for someone to run the gate by hand.

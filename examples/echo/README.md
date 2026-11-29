@@ -59,22 +59,25 @@ byte-identical to the request.
 
 ### 2. The handler: the answer, and the proof it is right
 
-A handler owns one exact subject key, the contract, and the function that
-computes the answer. `fulfills` is the proof that every payload the contract
-accepts has an answer satisfying the contract — a field, not a comment, so the
-compiler refuses a handler without its correctness evidence.
+A handler owns one exact subject key, the contract, and the effectful work that
+computes the answer. `respond` is concrete `IO` and returns an `Answer`: the
+bytes to publish together with the proof that they satisfy the contract for that
+request. The proof travels in the value, so the compiler refuses a handler that
+cannot produce its correctness evidence, and the responder session emits the
+publish effect for those bytes without running the handler's work again; the
+runtime carries it to the socket.
 
 ```lean
 def echoHandler : Nats.Service.Handler where
   subject := "echo"
   contract := echoContract
-  respond := fun payload => payload
-  fulfills := fun _ _ => rfl
+  respond := fun payload _ => pure ⟨payload, rfl⟩
 ```
 
-For echo the response is the request, so the proof is `rfl`. A handler
-computing a digest would state its digest property as the contract's `relates`
-and prove it here; the shape does not change.
+For echo the answer is the request itself, so the proof is `rfl`. A handler
+computing a digest would do its work in `respond`'s `IO`, state its digest
+property as the contract's `relates`, and return the proof with its bytes; the
+shape does not change.
 
 ### 3. The service: which subject goes to which handler
 
@@ -114,12 +117,13 @@ The full wiring — connecting, serving, and the exit status on an unclean close
 is in `EchoServer.lean`.
 
 `start` subscribes to each exact subject key, flushes so the broker has
-processed the interest before it returns, and runs the model's accept and
-complete transitions for every inbound message: the message becomes a
-`Nats.Service.Request`, the session accepts it (the contract decides), the
-completion emits the handler's answer to the request's reply subject, and the
-model's `publish` effect goes to the socket in the model's order. The id is the
-responder's local counter — NATS request/reply carries none.
+processed the interest before it returns, and serves every inbound message on the
+same client and socket: the message becomes a `Nats.Service.Request`, the runtime
+admits it under the model mutex and runs the handler's `respond` in its own task,
+the completion is applied under the mutex again, and the answer's bytes are
+published after it is released. A slow handler therefore delays only its own
+request, and answers may reach the socket in an order other than arrival. The id
+is the responder's local counter — NATS request/reply carries none.
 
 ## What happens to what the service cannot answer
 
@@ -127,13 +131,20 @@ responder's local counter — NATS request/reply carries none.
   rejects, a subject no handler owns — produces no response. That is the
   protocol's own answer: the caller's request settles as its timeout, and the
   service invents nothing.
+- A handler that raises is reported on `Responder.nextFault` and its pending
+  entry is completed without an answer, so the accepted work is released and the
+  caller times out.
 - A response the transport refuses — a payload over the server's limit, an
   invalid reply subject — is reported on `Responder.nextFault` and serving
   continues, so the caller times out and the fault says why.
-- Draining and closing are the client's transport-level lifecycle
-  (`Client.drain`/`Client.close`); a responder's serving loops end with the
-  client, so those two model transitions are not driven through `Session.step`
-  here.
+- A responder stops gracefully with `Responder.drain`: it refuses new requests,
+  withdraws the `echo` subscription, and returns once every accepted handler has
+  finished and its response publication attempt has completed, keeping the same
+  client open so the caller closes it afterwards. A successful drain promises no
+  broker delivery or acknowledgement, only that no accepted handler task
+  remains; a handler that never returns keeps it pending. `Client.drain` and
+  `Client.close` remain the client's own transport-level lifecycle, and closing
+  the client directly is the abrupt route for a serving application.
 
 ## Watch it on the wire
 

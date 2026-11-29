@@ -1,19 +1,25 @@
 # Optional packages
 
 The core is the repository root: the Lake package `nats` holds the pure
-protocol, the client model, the service model — a handler with its contract, and
-the responder session that runs it — and their invariants and checks. It has
+protocol, the client model, the service model — a contract, a handler whose
+`respond` is `IO` and returns its answer together with the proof that it keeps
+the contract, and the pure responder session that holds the accepted work and
+emits the publish effect for that answer, which the runtime carries to the
+network — and their invariants and checks. It has
 **no Lake dependencies** — it elaborates from Lean's own library — and it never
 imports anything from this directory.
 
 It also holds the responder runtime both transports serve through,
-`Nats/Service/Runtime.lean`. That is the one core module whose functions return
-`IO` (`Nats/Service/Runtime.lean:54-278`); it is not in `Nats.lean`'s import graph
+`Nats/Service/Runtime.lean` (`:1-454`). The session is pure; the runtime is
+where serving happens in `IO`, and a handler's `respond` is the model's one
+`IO` hook. The runtime is not in `Nats.lean`'s import graph
 (`Nats.lean:10-25`), so a consumer of the pure model does not pull it in, and the
 transport packages import it directly. It adds no second copy of the model's
 semantics: each inbound message becomes a `Nats.Service.Request` for
-`Nats.Service.Session.step`, and the model's response effects are carried out in
-the model's own order.
+`Nats.Service.Session.step` under the model mutex, the handler's `respond` runs
+in a task of its own with that mutex released, the completion is applied under
+it, and the returned answer's bytes are published after it is released, in the
+model's own effect order.
 
 Everything that chooses a runtime, a crypto implementation, or a wire transport
 lives under `packages/` as its own Lake package:
@@ -71,13 +77,15 @@ The core establishes that these exist and never depends on an implementation:
 The workspace gate is `nix develop -c bash scripts/check.sh`; it builds the
 core, runs `nats-test`, and then runs the `transport-tcp` and `transport-ws`
 suites, `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure
-checks, flow contract and live script, the echo build, the WebSocket scenario
-drivers. The three `wss://` contract executables (the `Channel` contract, the
-direct client and the pre-terminated client) are the slow set, run by
-`scripts/check-slow.sh` or `NATS_LEAN_SLOW=1`, not by the default gate. The
-driver list is derived from `packages/transport-ws/tests/`, not listed by hand. `scripts/packages-build.sh` is
-the separate build-only helper: the core build, `nats-test`, and every package and
-example build. `nix flake check` runs the gate in a sandbox. When a package
+checks, flow contract and live script, the echo build and each package's
+scenario drivers. Each package's driver list is derived from its contract files
+under `packages/transport-tcp/tests/` and `packages/transport-ws/tests/`, not
+listed by hand. The three `wss://` contract executables (the `Channel` contract,
+the direct client and the pre-terminated client) are the slow set, run by
+`scripts/check-slow.sh` or `NATS_LEAN_SLOW=1`, not by the default gate.
+`scripts/packages-build.sh` is the separate build-only
+helper: the core build, `nats-test`, and every package and example build.
+`nix flake check` runs the gate in a sandbox. When a package
 pulls in a dependency, that dependency belongs in the flake's check inputs and
 in the package's own manifest — never in the core.
 

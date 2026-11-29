@@ -7,9 +7,9 @@ none of them establishes anything about a server.
 
 ## 1. What is proven
 
-143 theorems are audited by the gate: 71 in `Nats/Connection/Invariants.lean:83-198`,
-37 in `Nats/Client/Invariants.lean:24-93` and 35 in
-`Nats/Service/Invariants.lean:17-250`. What they establish, and where each statement
+145 theorems are audited by the gate: 71 in `Nats/Connection/Invariants.lean:83-198`,
+37 in `Nats/Client/Invariants.lean:24-88` and 37 in
+`Nats/Service/Invariants.lean:17-268`. What they establish, and where each statement
 stops:
 
 **Wire accounting (C11, C12).** `encode` produces exactly the bytes a separate
@@ -114,18 +114,23 @@ open-phase dequeue delivers the FIFO head, keeps accounting, is inert where unav
 leaves the frame alone, and composes with a clean close (`:4098-4284`).
 
 `C37` is the boundary rather than a theorem: the core's import graph adds no driver, its
-pure model names no `IO`, and the core's only `IO` module is the transport-neutral
-`Nats/Service/Runtime.lean`, which `Nats.lean` does not import. `C46`'s `dropOldest`
+pure client model names no `IO`, and the core's serving `IO` lives in a handler's
+`respond` field and in the transport-neutral `Nats/Service/Runtime.lean`, which
+`Nats.lean` does not import. `C46`'s `dropOldest`
 condition has no separately gated theorem;
 it is covered by `receive` and the public policy checks. `C67` is the compiled public
 name surface. None of these statements says what a server sends or accepts.
 
-**The service model.** The eleven service results
+**The service model.** The thirteen service results
 ([proof map](proofs.md#the-service-results)) establish the responder side's contract
-and lifecycle: an accepted request is one pending entry carrying its handler, reply
-subject, payload and acceptance proof; a completion publishes exactly that handler's
-answer to exactly that reply subject and a repeat publishes none; the carried answer
-stands in its own handler's contract relation to the stored payload; a reply-less
+and lifecycle: a handler's returned `Answer` carries the proof that its bytes stand in
+that handler's contract relation to the payload it answers, independently of any
+transition; an accepted request is one pending entry carrying its handler, reply
+subject, payload and acceptance proof, reported as `Outcome.scheduled`; a completion
+publishes the supplied answer bytes to exactly that reply subject, those bytes stand in
+the entry's own contract relation when the completion is the returned `Answer`
+(`completeWith_publishes`), and a repeat publishes none; a completion carrying `none`
+releases the entry without publishing; a reply-less
 request publishes nothing; two distinct requests keep their own replies across
 completion order; a drain waits for outstanding work, the last completion publishes
 before the close, a close with work outstanding is refused as `outstanding` with the
@@ -134,16 +139,17 @@ request that is not on an `open` session is refused as `phase`. The contract is
 opaque: `accepts` and `relates` are whatever a service supplies, so the results say
 the relation holds, not that it is the right relation for a particular subject. The
 effects also stop at the session: no result says a transport carried a publish or
-that a server delivered a request.
+that a server delivered a request, and the handler's `IO` work is outside the model —
+no result relates it to a clock, a socket, or another request's progress.
 
 **The rest of the service gate.** The same module audits the wildcard-routing model
-(`Nats.Service.Wildcard`, `Nats/Service/Handler.lean:85-412` and
-`Nats/Service/Session.lean:996-1885`) with fourteen results, the six subject results in
+(`Nats.Service.Wildcard`, `Nats/Service/Handler.lean:103-430` and
+`Nats/Service/Session.lean:1171-2060`) with fourteen results, the six subject results in
 `Nats/Subject.lean` — `subjectPatternsOverlap_iff` (`:539`), `moreSpecific_irrefl`
 (`:1231`), `moreSpecific_trans` (`:1247`), `moreSpecific_total` (`:1433`),
 `exactPattern_moreSpecific_than_other` (`:1501`) and `splitTokens_joinTokens_of_valid`
 (`:2264`) — and the four wildcard-cover results, audited at
-`Nats/Service/Invariants.lean:240,243,246,249`: `Nats.coverFuseAll_sorted`
+`Nats/Service/Invariants.lean:259,262,265,268`: `Nats.coverFuseAll_sorted`
 (`Nats/Subject/CoverFuseAllSorted.lean:10`) keeps a sorted valid pairwise-disjoint
 interest list sorted through bounded fusion; `Nats.coverSorted_fuse_detected`
 (`Nats/Subject/CoverSortedFuseDetected.lean:10`) says a fusable pair in a sorted list is
@@ -198,7 +204,7 @@ exact value or the ordered effects; none opens a socket, reads a file or consult
 clock.
 
 The service model has no group here. Its concrete evidence is the witness beside each
-of its eleven theorems, and the gate audits those theorems during the default build; no
+of its thirteen theorems, and the gate audits those theorems during the default build; no
 check in `NatsTest` drives `Nats.Service.Session` from the public side. The transport
 packages' `service` checks drive it through `Nats.Service.Runtime` against a broker or a
 loopback peer; those are observations of a transport, not additions to this suite.
@@ -311,7 +317,7 @@ The core library does not provide these, and no theorem is about them:
   `publish` and `closed` effects and carries no transport of its own
   (`Nats/Service/Session.lean:211`). The core's `Nats.Service.Runtime` takes an explicit
   operations record and carries those effects to whatever client it is given
-  (`Nats/Service/Runtime.lean:54-71,256-278`); the socket itself belongs to the transport
+  (`Nats/Service/Runtime.lean:86-103,428-454`); the socket itself belongs to the transport
   package. No theorem here says a request arrived or a response left the process.
 - **A completion from a clock or a server.** A `complete` is an input naming a request
   id, so the service session has no timer and no scheduler; the request id in an effect
@@ -355,8 +361,8 @@ configuration — delivery, request/reply, flush, drain and close against
 
 - Counts come from source: the connection gate's eleven lists
   (`Nats/Connection/Invariants.lean:83-198`) name 71 theorems, the client gate's nine
-  blocks (`Nats/Client/Invariants.lean:24-93`) name 37, the service gate's 35 blocks
-  (`Nats/Service/Invariants.lean:17-250`) name 35, and the six `run` groups name
+  blocks (`Nats/Client/Invariants.lean:24-88`) name 37, the service gate's 37 blocks
+  (`Nats/Service/Invariants.lean:17-268`) name 37, and the six `run` groups name
   233 checks (`NatsTest/Main.lean:18`, `NatsTest/Client.lean:17-24`).
 - Rows in section 3 are re-checked by searching for the identifier's declaration and for
   an `example` beside it; a new witness would make a row stale.

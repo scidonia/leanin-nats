@@ -26,19 +26,20 @@ def echoContract : Nats.Service.Contract where
   accepts := fun _ => true
   relates := fun request response => request = response
 
-/-- The handler: one exact subject, the contract, and the function that
-computes the answer.
+/-- The handler: one exact subject, the contract, and the effectful work that
+answers a request.
 
-`fulfills` is the proof that every payload the contract accepts has an answer
-that satisfies it.  It is a field, not a comment, so a handler cannot be
-declared without its correctness evidence: the compiler rejects it.  For echo,
-the response is the request, so the proof is `rfl`.  A handler that computed a
-digest would have to prove its digest characteristic here. -/
+`respond` returns an `Answer`: the bytes to publish together with the proof
+that they stand in the contract's relation to the request payload.  The proof
+travels in the value, so a handler cannot be written without its correctness
+evidence, and the responder session publishes exactly those bytes without
+running the handler's work again.  For echo the answer is the request itself, so
+the proof is `rfl`.  A handler that computed a digest would have to prove its
+digest characteristic here. -/
 def echoHandler : Nats.Service.Handler where
   subject := "echo"
   contract := echoContract
-  respond := fun payload => payload
-  fulfills := fun _ _ => rfl
+  respond := fun payload _ => pure ⟨payload, rfl⟩
 
 /-- The service: the routing from a subject key to its handler.
 
