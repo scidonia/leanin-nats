@@ -17,7 +17,9 @@ data too, and its evidence is its audited theorems and their witnesses:
   has to respect, with unknown members skipped whole rather than searched for.
 - `Nats.Auth` reads a credentials file's JWT and user NKey seed, validates the
   seed's base32 encoding and its CRC16 checksum, extracts the JWT's user
-  subject, and binds a token, a user and password, an NKey or a JWT to the
+  subject for the file, encodes a 32-byte user public key as the canonical NKey
+  text, and binds a token, a user and password, an NKey (`nkey` and `sig`) or a
+  JWT (`jwt` and `sig` when seeded, `jwt` alone when bearer) to the
   authentication fields `CONNECT` carries. The signature over the server's
   nonce comes from an injected signer; this module has no cryptography.
 - `Nats.Connection` is the protocol machine: it consumes scripted server bytes
@@ -76,24 +78,32 @@ data too, and its evidence is its audited theorems and their witnesses:
   refused as `outstanding`, and a request on a session that is not `open` is
   refused as `phase`.
 
-**There is no transport yet.** Nothing in this repository opens a socket, so
-there is no client that reaches a server, no reconnection, no async or `IO`
-driver, no TLS, no WebSocket transport and no JetStream. `Nats.Client.Session`'s
-`connect` takes an `INFO` the caller has already read, and its `feed` applies
-bytes the caller hands it; neither reads from a socket. A `deliver` effect is a
-message the model has accepted and left for the caller, not a broker-delivery
-guarantee. A `publish` effect from `Nats.Service.Session` is the same kind of
-value: the responder asking for one response to be carried to a reply subject, not
-a send it performs. See [Roadmap](#roadmap).
+**The plain TCP transport is `packages/transport-tcp`.** It couples
+`Nats.Client.Session` to `Std.Async.TCP` and executes the session's ordered
+effects; `examples/echo/` uses it, and the live auth checks run through it. TLS,
+WebSocket and JetStream are not in the tree. A `deliver` effect is a message the
+model has accepted and left for the caller, not a broker-delivery guarantee. A
+`publish` effect from `Nats.Service.Session` is the same kind of value: the
+responder asking for one response to be carried to a reply subject, not a send
+it performs. See [Roadmap](#roadmap).
 
-The axiom gate audits 111 theorem names — eleven of them the service model's
+The optional auth packages split by dependency: `packages/auth` (`nats-auth`)
+supplies token and user/password and no cryptography; `packages/auth-nkey`
+(`nats-auth-nkey`) supplies the OpenSSL Ed25519 signer and the seed-only NKey,
+seeded `.creds` JWT and bearer JWT constructors. `CONNECT` carries `nkey` and
+`sig` for an NKey, `jwt` and `sig` for a seeded JWT (no `nkey`), or `jwt` alone
+for a bearer JWT. The live observations of those styles are the six results
+recorded in `packages/auth-nkey/README.md`; the client routes are covered by the
+core and package checks and the fake-peer scenarios.
+
+The axiom gate audits 112 theorem names — eleven of them the service model's
 contract and lifecycle results, eight the message-ownership results of the
-receive and hand-over path — and `nats-test` runs 223 checks. The
+receive and hand-over path — and `nats-test` runs 231 checks. The
 gate runs during the default `Nats` build and the test executable is a default
 target, so a broken proof or check fails the build rather than waiting to be run
-by hand. Those 223 checks cover the protocol, the machine and the client model;
-the service side adds none, and its concrete evidence is the witness beside each
-of its audited theorems.
+by hand. Those 231 checks cover the protocol, the machine, the client model and
+the auth handshake; the service side adds none, and its concrete evidence is the
+witness beside each of its audited theorems.
 
 ## Building and testing
 
@@ -115,11 +125,11 @@ someone to run the suite by hand.
 
 | Path | Contents |
 | --- | --- |
-| `flake.nix`, `flake.lock` | Lean 4.35.0 from nixpkgs, a C compiler for linking, `nats-server` and `natscli` for later transport tests |
+| `flake.nix`, `flake.lock` | Lean 4.35.0 from nixpkgs, a C compiler and OpenSSL for the auth-nkey native bridge, and `nats-server`/`natscli` for the transport and live auth checks |
 | `lakefile.toml` | package `nats`: library `Nats`, test library `NatsTest`, executable `nats-test` |
 | `Nats/Wire.lean` | the protocol's byte format: `ClientCommand` encoding, the reference `ServerMessage` decoder, the view decoder and the grown receive buffer |
 | `Nats/Info.lean` | the `INFO` options object: nonce, payload limit, protocol generation, and the flags a client refuses to ignore |
-| `Nats/Auth.lean` | a credentials file: the JWT, the user NKey seed, their validation, and the `CONNECT` authentication fields |
+| `Nats/Auth.lean` | a credentials file: the JWT, the user NKey seed, their validation, the canonical user public NKey encoding, and the `CONNECT` authentication fields (token, user/password, nkey+sig, seeded jwt+sig, bearer jwt) |
 | `Nats/Connection.lean` | the protocol machine: phases, subscription table, flush correlation, payload limit, error classification, view deliveries |
 | `Nats/Headers.lean` | the `HMSG` header block as ranges of the header view: `NATS/1.0`, optional status, ordered fields, `HeaderError`, status 503 |
 | `Nats/Msg.lean` | a delivered message: subject, reply, parsed header block and payload, every byte field a view of the message's own frame |
@@ -129,9 +139,11 @@ someone to run the suite by hand.
 | `Nats/Client.lean`, `Nats/Client/` | the pure client session: inbound limit, queues, request tracker, session, and `Nats.Event` |
 | `Nats/Service/` | the responder side: the handler and the contract it upholds, the responder session with its state invariants and total transition, and the service gate blocks |
 | `NatsTest/` | the checks and their harness; `NatsTest/Main.lean` is the executable's entry point |
+| `packages/` | the optional packages: `auth` (token/user-password), `auth-nkey` (NKey, seeded JWT and bearer JWT via OpenSSL) and `transport-tcp`; see `packages/README.md` |
 | `code_map/` | the module, proof and boundary maps for the code in the tree |
 | `docs/architecture.md` | the layering: pure protocol core, protocol machine, pure client model, one package per dependency boundary |
 | `examples/echo/` | a runnable echo service and client: a complete service — its contract, handler and proof — served over the TCP transport |
+| `examples/auth-nkey/` | the fake-peer client-route scenarios and the live NKey/seeded/bearer broker checks |
 
 ## Protocol coverage
 
@@ -297,7 +309,9 @@ the later ones build on the earlier ones.
    `Nats.Subscription`/`Nats.Options`, `Nats.Request` and `Nats.Client.Session`
    above the machine: bounded queues and their accounting, request instances and
    their settlement, two delivery routes, an open-phase caller `dequeue`, drain
-   and close. This is the phase the repository is in. The model reads no clock,
+   and close. The pure model is complete, and authentication on the existing
+   route is complete (phase 3), while phase 2b's reconnect and replay remain
+   open. The model reads no clock,
    opens no socket and starts no thread: a deadline is an input, an inbox id is
    the caller's, and a transport that carries the effects belongs to phase 2b.
    It closes with every model transition and rejection exercised by scripted
@@ -314,19 +328,31 @@ the later ones build on the earlier ones.
    request settlement retain that same message. What it does not establish is a
    server: a `deliver` effect is the model's acceptance of a message, not a
    broker's delivery.
-2b. **Plain TCP, unauthenticated** — the driver that couples the session to a
-   carrier, the `Std.Async.TCP` carrier and the `IO`/async loop, with reconnect
-   and subscription replay as a machine transition. Its `CONNECT` carries no
-   credential fields at all. `no_responders` is added here, with the transport
-   that gives it a meaning. Scenarios run against a real `nats-server`, and what
-   they establish is an observation of that server: delivery, a loud protocol
-   failure, a subscription resumed after a drop. They are not a proof of a
-   delivery guarantee, and this client claims none.
-3. **Authentication** — authentication actually happening: the signer
-   `Nats.Auth` leaves as a seam, implemented with Ed25519 over `INFO`'s nonce,
-   and then token, user/password, NKey and JWT/creds each exercised end to end
-   against a `nats-server` configured for that mode. Reading the credentials and
-   binding their `CONNECT` fields is already done, in phase 1.
+2b. **Plain TCP driver and carrier** — `packages/transport-tcp` supplies the
+   driver that couples the session to a carrier, the `Std.Async.TCP` carrier and
+   the `IO`/async loop. The transport `Config` carries an optional credential and
+   signer, so an unauthenticated `CONNECT` is one configuration rather than the
+   only one. `no_responders` is not advertised in `CONNECT`: the core leaves it
+   out on purpose, and the model reads a status 503 from the response header block
+   instead. Reconnect and subscription replay remain outstanding: the machine
+   retains the subscription table and outbound policy for a later transition, but
+   no reconnect transition or publish buffering across a drop exists. This phase
+   remains open. The current auth live observations — the NKey, seeded-JWT and
+   bearer flows plus the carried token/user-password flows — do observe their own
+   SUB/PUB flush acknowledgements and their fatal `Authorization Violation`
+   refusals, but they do not cover the broader phase-2b closure scenarios:
+   queue-group delivery, request/reply, reconnect/replay, or a generic
+   protocol-error path. This client claims no delivery guarantee.
+3. **Authentication** — complete. `packages/auth` (`nats-auth`) supplies token
+   and user/password; `packages/auth-nkey` (`nats-auth-nkey`) supplies the
+   OpenSSL Ed25519 signer and the seed-only NKey, seeded `.creds` JWT and
+   bearer JWT constructors behind the existing `Nats.Auth.Signer` seam. The
+   client routes are covered by the core and package checks and the fake-peer
+   scenarios; the live observations against local `nats-server v2.15.3`
+   brokers, with credentials generated by `natscli 0.5.1` `nats auth`, are the
+   six results recorded in `packages/auth-nkey/README.md`. They are
+   observations of that setup, not a general server-acceptance guarantee.
+   Reading credentials and binding `CONNECT` fields was phase 1.
 4. **Transports beyond plain TCP** — `ws://` then `wss://` over LeanHttp's
    WebSocket binary messages, each supplying only a carrier. `tls://` follows
    only if a client must speak NATS TLS directly.

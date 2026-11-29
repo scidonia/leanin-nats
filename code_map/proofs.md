@@ -314,14 +314,14 @@ The registrations:
 | --- | --- | --- |
 | wire results, C11–C14, C32 and the view decoder | 23 | `Nats/Connection/Invariants.lean:83-106` |
 | machine results, C15–C19 | 28 | `:110-138` |
-| replacement results, C26–C30 | 6 | `:142-148` |
-| the refinement result, C34 | 1 | `:152-153` |
-| the frame copy | 1 | `:157-158` |
-| the field rebase | 1 | `:162-163` |
-| the `MSG` decode ownership | 1 | `:167-168` |
-| the `HMSG` decode ownership | 1 | `:172-173` |
-| the parsed header ranges | 1 | `:177-178` |
-| the delivery's view preservation | 1 | `:182-183` |
+| replacement results, C26–C30 | 7 | `:142-149` |
+| the refinement result, C34 | 1 | `:153-154` |
+| the frame copy | 1 | `:158-159` |
+| the field rebase | 1 | `:163-164` |
+| the `MSG` decode ownership | 1 | `:168-169` |
+| the `HMSG` decode ownership | 1 | `:173-174` |
+| the parsed header ranges | 1 | `:178-179` |
+| the delivery's view preservation | 1 | `:183-184` |
 | headers and status, C38–C39 | 2 | `Nats/Client/Invariants.lean:24-26` |
 | the inbound payload limit, C40–C41 | 2 | `:30-32` |
 | subjects and inboxes, C42–C44 | 3 | `:36-39` |
@@ -333,7 +333,7 @@ The registrations:
 | caller dequeue, C68–C72 | 5 | `:87-92` |
 | the service results, not C-numbered | 11 | `Nats/Service/Invariants.lean:16-94` |
 
-That is 111 audited theorem names: 64 in the connection gate, 36 in the client gate and
+That is 112 audited theorem names: 65 in the connection gate, 36 in the client gate and
 11 in the service gate.
 The gate is the evidence for C20: a theorem resting on `sorryAx` or on any other axiom
 cannot pass, and the report makes each theorem's actual set visible rather than leaving
@@ -341,37 +341,36 @@ a silent pass. What the gate does not do is establish a statement's meaning; a c
 audit says which axioms the theorem used, not that its statement is the property a
 reader wants.
 
-C35 and C36 have no declaration and therefore no gate record. The two parser
-evaluations they name — the JWT payload's ordered members and the fixed
-`{"max_payload":8}` object — are the ones whose absence leaves C26 and C30 without
-concrete witnesses.
+C35 and C36 have no declaration and therefore no gate record. C35 leaves the
+`.creds` subject's fixed member evaluation without a concrete witness; the nearest
+evidence is the `readsPayloadSubject` check. C36 leaves C30 without its fixed
+`{"max_payload":8}` parse.
 
 ## Replacement results and the suite (C26–C31)
 
 | id | declaration | witness |
 | --- | --- | --- |
-| C26 | `Nats.Auth.jwtAuth_success_binds_payload_subject` (`Nats/Auth.lean:465`) | Deferred: theorem proved and gated; the concrete fixture evaluation is blocked on the JWT member reader |
-| C27 | `Nats.Auth.decodeSeed_bad_crc_names_checksum` (`Nats/Auth.lean:532`), over `userSeedBytesWithBadCrc` (`:516`) | Present: `NatsTest/Auth.lean:333`, applying the theorem to the `seedBadChecksum` fixture |
+| C26 | `Nats.Auth.jwtAuth_seeded_success_fields` (`Nats/Auth.lean:529`) and `Nats.Auth.jwtAuth_bearer_success_fields` (`:570`) | Present: two `example` declarations at `NatsTest/Auth.lean:487` and `:507` |
+| C27 | `Nats.Auth.decodeSeed_bad_crc_names_checksum` (`Nats/Auth.lean:608`), over `userSeedBytesWithBadCrc` (`:592`) | Present: `NatsTest/Auth.lean:368`, applying the theorem to the `seedBadChecksum` fixture |
 | C28 | `Machine.recoverable_err_step_reports_exact_text` (`Nats/Connection/Invariants/Machine.lean:1581`) | 2 examples, `:1592`, `:1599` |
 | C29 | `Machine.msg_step_delivery_names_frame_sid` (`:1390`), `Machine.hmsg_step_delivery_names_frame_sid` (`:1403`) | 2 examples, `:1417`, `:1427` |
 | C30 | `Machine.later_info_replaces_carried_max_payload` (`:432`) | Deferred: theorem proved and gated; the concrete INFO parse is blocked on the same reader |
-| C31 | no theorem: the suite's shape | `closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged` (`NatsTest/Connection.lean:843`) is the retired journey check, now ordinary |
+| C31 | no theorem: the suite's shape | `closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged` (`NatsTest/Connection.lean:866`) is the retired journey check, now ordinary |
 
-The six theorems are gated (`Nats/Connection/Invariants.lean:142-150`). C26 and C30 are
-universally quantified and proved — `jwtAuth` success always binds the payload subject,
-and a later `INFO` always replaces the carried limit — but the tree contains no example
-instantiating either with the fixture bytes, because evaluating `jwtSubject` and
-`Nats.Info.parse` on those literals needs the fixed member results C35/C36 name. The
-concrete evidence for those two paths is the check suite:
-`readsPayloadSubject` (`NatsTest/Auth.lean:356`) and
-`jwtFieldsUsePayloadSubject` (`:493`) for the JWT subject,
-`aLaterGreetingReplacesTheEnforcedPayloadLimit` (`NatsTest/Connection.lean:398`) for the
-later `INFO`.
+The seven theorems are gated (`Nats/Connection/Invariants.lean:142-149`). C26's two
+statements are universally quantified and proved, and the tree contains their concrete
+witnesses; the field checks `jwtFields` (`NatsTest/Auth.lean:596`) and
+`jwtFieldsSendTheTokenItself` (`:605`) cover the exact seeded and bearer `CONNECT`
+shapes. C30 remains proved but without a concrete witness, because the fixed `INFO` parse
+(C36) is absent; its nearest evidence is
+`aLaterGreetingReplacesTheEnforcedPayloadLimit` (`NatsTest/Connection.lean:421`). C35
+still leaves the `.creds` subject's fixed member evaluation to the
+`readsPayloadSubject` check (`NatsTest/Auth.lean:298`).
 
 C31's other half is structural: the three separate sample-assertion modules are gone,
-and `NatsTest.lean:9-14` imports the harness and five check groups — INFO, wire, auth,
-connection and client, the last through its six modules in `NatsTest.Client` — so no
-sixth top-level check group remains to be registered.
+and `NatsTest.lean:9-15` imports the harness and six check groups — INFO, wire, auth,
+connection, client and the JWT handshake, with the client through its six modules in
+`NatsTest.Client` — so no seventh top-level check group remains to be registered.
 
 ## Splitter and refinement (C32–C34)
 

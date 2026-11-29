@@ -8,14 +8,15 @@
 
   This module reads those two blocks and validates the seed's encoding, then
   binds a chosen credential to the authentication fields a `CONNECT` carries:
-  a token, a user and password, an NKey's public key and signature, or a JWT
-  with its subject and signature.  It deliberately stops at the encoding and
-  the bindings:
+  a token, a user and password, an NKey's public key and signature, a seeded
+  JWT with its signature, or a bearer JWT on its own.  It deliberately stops at
+  the encoding and the bindings:
 
-  * It does not verify the JWT's signature, which is the server's decision and
-    would need Ed25519.
-  * It does not derive the public NKey from the seed: the public key is the
-    JWT's own `sub` claim, and deriving it would need the same cryptography.
+  * It does not verify the JWT's signature or its claims, which is the server's
+    decision and would need Ed25519.
+  * It does not derive the public NKey from the seed: a `.creds` file's JWT
+    names its public key in its own `sub` claim, and deriving it from the seed
+    would need the same cryptography.
   * It does not implement the signer.  A credential's `sig` is over a nonce the
     server supplies, so `nkeyAuth` and `jwtAuth` take a `Signer` seam and the
     `sig` value is whatever that returns; phase 3's Ed25519 implementation
@@ -55,14 +56,16 @@ structure Seed where
 /-- What a credentials file carries: the JWT text, its decoded seed, and the
 user public NKey the JWT names.
 
-`subject` is the JWT payload's `sub` claim, which is the `nkey` field a
-`CONNECT` needs beside the JWT itself. -/
+`subject` is the JWT payload's `sub` claim: the public user NKey the JWT names.
+It is the credential's identity, kept so a caller can read it without parsing
+the file again; the `CONNECT` binding sends the JWT and leaves claim and key
+matching to the server. -/
 structure Creds where
   /-- The JWT exactly as the file holds it, three base64url segments. -/
   jwt : String
   /-- The user NKey seed the JWT pairs with. -/
   seed : Seed
-  /-- The JWT payload's `sub`: the public user NKey. -/
+  /-- The JWT payload's `sub`: the public user NKey the JWT names. -/
   subject : String
   deriving Repr, Inhabited, BEq
 
@@ -160,6 +163,65 @@ private def crc16 (data : Bytes) : UInt16 :=
   let feedByte (crc : Nat) (byte : UInt8) : Nat :=
     (List.range 8).foldl shiftBit (crc ^^^ (byte.toNat <<< 8))
   UInt16.ofNat (data.foldl feedByte 0)
+
+/-! ## Encoding a user public NKey -/
+
+/-- The single-byte prefix of a user public NKey.
+
+It is the same user type value `userSeedType` names; a seed encoding splits
+that value over its first two bytes, while a public-key encoding starts with it
+as one byte. -/
+def userPublicPrefixByte : UInt8 := userSeedType
+
+/-- The character a base32 digit stands for: RFC 4648's uppercase alphabet,
+without padding. -/
+private def base32Char (digit : Nat) : Char :=
+  if digit < 26 then Char.ofNat (0x41 + digit)
+  else Char.ofNat (0x32 + (digit - 26))
+
+/-- Encode bytes as unpadded base32, the `nkeys` spelling.
+
+Each byte's bits are appended to a buffer and five-bit digits are taken from its
+high end; a final partial group is zero-filled, which is the canonical spelling
+`decodeBase` accepts.  Thirty-five bytes — a user public key's prefix, key and
+checksum — are exactly 56 digits, so no padding is ever written. -/
+private def encodeBase32 (data : Bytes) : String :=
+  let step (state : Nat × Nat × List Char) (byte : UInt8) : Nat × Nat × List Char :=
+    let (buf, pending, out) := state
+    let buf := (buf <<< 8) ||| byte.toNat
+    let pending := pending + 8
+    let rec emit (buf pending : Nat) (out : List Char) : Nat × Nat × List Char :=
+      if pending ≥ 5 then
+        let digit := (buf >>> (pending - 5)) &&& 0x1F
+        emit (buf &&& ((1 <<< (pending - 5)) - 1)) (pending - 5)
+          (base32Char digit :: out)
+      else
+        (buf, pending, out)
+    emit buf pending out
+  let (buf, pending, out) := data.foldl step (0, 0, [])
+  let out :=
+    if pending == 0 then out
+    else base32Char ((buf <<< (5 - pending)) &&& 0x1F) :: out
+  String.ofList out.reverse
+
+/-- The canonical user public NKey text for a 32-byte raw Ed25519 public key.
+
+The encoding is the `nkeys` one `decodeSeed` reads: the user type prefix, the
+key bytes, a little-endian CRC16/XMODEM, all base32 without padding.  A wrong
+key size is refused rather than encoded, because a shorter or longer body would
+name a different key.
+
+The key bytes are supplied by the caller; this function neither derives them
+nor verifies that they are a point on the curve, which belongs to the
+cryptography behind the seed. -/
+def encodeUserPublicNKey (publicKey : Bytes) : Except String String := do
+  if publicKey.size != seedKeyBytes then
+    throw s!"user public NKey: {publicKey.size} key bytes, expected {seedKeyBytes}"
+  let body := (ByteArray.empty.push userPublicPrefixByte) ++ publicKey
+  let checksum := crc16 body
+  let raw := body.push (UInt8.ofNat (checksum.toNat &&& 0xFF))
+    |>.push (UInt8.ofNat (checksum.toNat >>> 8))
+  return encodeBase32 raw
 
 /-! ## The seed -/
 
@@ -356,7 +418,8 @@ abbrev Signer := Seed → String → Except String String
 carry, in a fixed order.
 
 `tokenAuth` yields `auth_token`; `userPasswordAuth` yields `user` and `pass`;
-`nkeyAuth` yields `nkey` and `sig`; `jwtAuth` yields `jwt`, `nkey` and `sig`.
+`nkeyAuth` yields `nkey` and `sig`; a seeded `jwtAuth` yields `jwt` and `sig`,
+and a bearer `jwtAuth` yields `jwt` alone.
 A field a credential kind does not use is absent rather than empty, and no
 constructor emits a field whose value is empty.  The connection writes these
 into its options object; escaping a value as JSON text is the connection's job,
@@ -367,9 +430,10 @@ abbrev AuthFields := List (String × String)
 one.
 
 Absence is an error rather than a reason to send an unsigned credential: an NKey
-or JWT authenticates by signing the server's challenge, so a server that sent no
-nonce is not one these fields can authenticate to.  An empty nonce is treated
-the same way, because there is nothing to sign. -/
+or a seeded JWT authenticates by signing the server's challenge, so a server
+that sent no nonce is not one these fields can authenticate to.  An empty nonce
+is treated the same way, because there is nothing to sign.  A bearer JWT does
+not reach this check, because it sends no signature. -/
 private def nonceToSign (what : String) (nonce : Option String) : Except String String :=
   match nonce with
   | none => .error s!"{what}: no nonce was supplied to sign"
@@ -433,79 +497,91 @@ def nkeyAuth (publicKey : String) (seed : Seed) (nonce : Option String) (sign : 
   let signature ← signature "NKey authentication" sign seed nonce
   return [("nkey", publicKey), ("sig", signature)]
 
-/-- The fields a JWT credential sends: `jwt` is the JWT text, `nkey` is its
-payload's `sub`, and `sig` is the signer's signature over the `INFO` nonce.
+/-- The fields a JWT credential sends.
 
-The subject is read from the JWT here rather than taken from a caller's
-`Creds.subject`, so `nkey` always names the JWT that is actually sent.  The
-credential signs with the user seed its file pairs with the JWT, which is why
-the seed is an `Option`: a JWT with no seed cannot answer the nonce and is
-refused.  The nonce itself is required for the same reason. -/
+A seeded JWT sends the JWT itself and `sig`, the signer's signature over the
+`INFO` nonce: exactly those two fields, in that order.  The server matches the
+JWT's `sub` claim to the key that signs and verifies its claims, so this
+function neither reads the subject nor emits an `nkey` field.
+
+A JWT with no seed is a bearer credential: it sends `jwt` alone and needs
+neither a nonce nor a signer.  Nothing is signed, so a missing nonce or an
+unusable signer is irrelevant; an empty JWT is still refused, because an empty
+`jwt` field is not a credential. -/
 def jwtAuth (jwt : String) (seed : Option Seed) (nonce : Option String) (sign : Signer) :
     Except String AuthFields := do
   if jwt.isEmpty then
     throw "JWT authentication: no JWT was supplied"
-  let some seed := seed
-    | throw "JWT authentication: the credential has no user seed to sign with"
-  let subject ←
-    match jwtSubject jwt with
-    | .ok subject => pure subject
-    | .error message => throw s!"JWT authentication: {message}"
-  let nonce ← nonceToSign "JWT authentication" nonce
-  let signature ← signature "JWT authentication" sign seed nonce
-  return [("jwt", jwt), ("nkey", subject), ("sig", signature)]
+  match seed with
+  | none => return [("jwt", jwt)]
+  | some seed =>
+    let nonce ← nonceToSign "JWT authentication" nonce
+    let signature ← signature "JWT authentication" sign seed nonce
+    return [("jwt", jwt), ("sig", signature)]
 
-/-- Every successful JWT authentication sends the JWT it was given and binds
-`nkey` to the `sub` the JWT's own payload names, with the signature the seam
-returned.  A JWT therefore cannot authenticate as a subject other than the one
-it carries, whatever its header or its caller says.
+/-- Every successful seeded JWT authentication sends exactly the JWT it was
+given and the signer's nonempty signature over the greeting's nonempty nonce,
+in that order, and no other field.
 
-The subject is read and returned in the same step, so the field list a caller
-receives is the one built from the token actually sent. -/
-theorem jwtAuth_success_binds_payload_subject
-    {jwt : String} {seed : Option Seed} {nonce : Option String}
+The nonce is the challenge the signature answers, and the signature is the
+seam's exact result, so a seeded credential cannot authenticate with an empty
+challenge or with a signature some other input produced. -/
+theorem jwtAuth_seeded_success_fields
+    {jwt : String} {seed : Seed} {nonce : String}
     {sign : Signer} {fields : AuthFields}
-    (h : jwtAuth jwt seed nonce sign = .ok fields) :
-    ∃ subject signature,
-      jwtSubject jwt = .ok subject ∧
-      fields = [("jwt", jwt), ("nkey", subject), ("sig", signature)] := by
+    (h : jwtAuth jwt (some seed) (some nonce) sign = .ok fields) :
+    ∃ signature,
+      signature ≠ "" ∧
+      jwt ≠ "" ∧ nonce ≠ "" ∧
+      sign seed nonce = .ok signature ∧
+      fields = [("jwt", jwt), ("sig", signature)] := by
   by_cases hjwt : jwt.isEmpty
   · simp only [jwtAuth, hjwt, ite_true, Except.bind, Bind.bind] at h
     cases h
-  · cases hseed : seed with
-    | none =>
-      simp only [jwtAuth, hjwt, hseed, Except.bind, Bind.bind] at h
+  · have hjwtNe : jwt ≠ "" := by
+      intro hEq
+      subst hEq
+      simp at hjwt
+    by_cases hnonce : nonce = ""
+    · simp only [jwtAuth, hjwt, nonceToSign, hnonce, Bool.false_eq_true,
+        ite_false, Except.bind, Bind.bind] at h
       cases h
-    | some s =>
-      cases hsub : jwtSubject jwt with
+    · cases hs : sign seed nonce with
       | error e =>
-        simp only [jwtAuth, hjwt, hseed, hsub, Except.bind,
-          Bind.bind] at h
+        simp only [jwtAuth, hjwt, nonceToSign, signature, hs, Bool.false_eq_true,
+          ite_false, Except.bind, Bind.bind] at h
         cases h
-      | ok subject =>
-        cases hnonce : nonce with
-        | none =>
-          simp only [jwtAuth, hjwt, hseed, hsub, hnonce, nonceToSign,
-            Except.bind, Bind.bind] at h
+      | ok sig =>
+        by_cases hsig : sig = ""
+        · subst hsig
+          simp only [jwtAuth, hjwt, nonceToSign, signature, hs, Bool.false_eq_true,
+            ite_false, Except.bind, Bind.bind] at h
           cases h
-        | some n =>
-          by_cases hn : n = ""
-          · subst hn
-            simp only [jwtAuth, hjwt, hseed, hsub, hnonce, nonceToSign,
-              Except.bind, Bind.bind] at h
-            cases h
-          · cases hs : sign s n with
-            | error e =>
-              simp only [jwtAuth, hjwt, hseed, hsub, hnonce, nonceToSign, signature, hs, Except.bind, Bind.bind] at h
-              cases h
-            | ok sig =>
-              by_cases hsig : sig = ""
-              · subst hsig
-                simp only [jwtAuth, hjwt, hseed, hsub, hnonce, nonceToSign, signature, hs, Except.bind, Bind.bind] at h
-                cases h
-              · simp only [jwtAuth, hjwt, hseed, hsub, hnonce, nonceToSign, signature, hs, Except.bind, Bind.bind] at h
-                cases h
-                exact ⟨subject, sig, rfl, rfl⟩
+        · simp only [jwtAuth, hjwt, nonceToSign, signature, hs, Bool.false_eq_true,
+            ite_false, Except.bind, Bind.bind] at h
+          cases h
+          exact ⟨sig, hsig, hjwtNe, hnonce, rfl, rfl⟩
+
+/-- Every successful bearer JWT authentication sends exactly the nonempty JWT
+it was given, for any nonce and any signer.
+
+Nothing is signed in this mode, so an absent nonce or a signer that would
+refuse every request leaves the field list unchanged. -/
+theorem jwtAuth_bearer_success_fields
+    {jwt : String} {nonce : Option String} {sign : Signer} {fields : AuthFields}
+    (h : jwtAuth jwt none nonce sign = .ok fields) :
+    jwt ≠ "" ∧ fields = [("jwt", jwt)] := by
+  by_cases hjwt : jwt.isEmpty
+  · simp only [jwtAuth, hjwt, ite_true, Except.bind, Bind.bind] at h
+    cases h
+  · have hjwtNe : jwt ≠ "" := by
+      intro hEq
+      subst hEq
+      simp at hjwt
+    simp only [jwtAuth, hjwt, Bool.false_eq_true, ite_false, Except.bind,
+      Bind.bind] at h
+    cases h
+    exact ⟨hjwtNe, rfl⟩
 
 /-! ## A structurally valid user seed with a wrong checksum -/
 
