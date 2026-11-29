@@ -17,11 +17,12 @@ builds without a network beyond the flake's own inputs. Optional packages under
 `packages/` declare their own dependencies — a runtime, a crypto library, an
 HTTP library — and the core never imports them; `scripts/check.sh` is the gate:
 it runs the core suite, the `transport-tcp` and `transport-ws` suites,
-`packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure checks, the
-auth-nkey flow contract, the echo build and the WebSocket scenario drivers. The
-auth-nkey live script stays outside it. `scripts/packages-build.sh` is the
-separate build-only helper (the core build, `nats-test`, and every package and
-example build).
+`packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure checks,
+the auth-nkey flow contract, the auth-nkey live script, the echo build and the
+WebSocket scenario drivers. The scenario driver list is derived from the driver
+each file under `packages/transport-ws/tests/` names, not listed in the script.
+`scripts/packages-build.sh` is the separate build-only helper (the core build,
+`nats-test`, and every package and example build).
 `packages/README.md` states the boundary and the interfaces a package plugs
 into. When a package adds a dependency, that dependency belongs in the flake's
 check inputs and in that package's manifest, never in the core.
@@ -52,10 +53,9 @@ says which instrument produced it.
   the public API with literal bytes and asserts on the ordered effects a caller
   and a transport would carry out.
 - The `transport-tcp` and `transport-ws` suites, `packages/auth/scripts/test.sh`
-  (pure and live), the auth-nkey pure checks and flow contract, the echo build
-  and the WebSocket scenario drivers are run by `scripts/check.sh`;
-  `nix flake check` runs that gate in a sandbox. The auth-nkey live script is
-  outside it.
+  (pure and live), the auth-nkey pure checks, flow contract and live script, the
+  echo build and the WebSocket scenario drivers are run by `scripts/check.sh`;
+  `nix flake check` runs that gate in a sandbox.
 - Server behavior is observed against a real broker once a transport lands, and
   a claim about it says what was observed and against which broker. Until then
   it is not claimed: a scripted byte sequence establishes what the client emits
@@ -71,9 +71,9 @@ says which instrument produced it.
   compiles them, but it does not run them: a check that does not elaborate fails
   `lake build`, while a check whose assertion fails is reported only by
   `nats-test`. `scripts/check.sh` runs the core suite, the transport and auth
-  package suites, the auth-nkey pure checks and flow contract, the echo build
-  and the WebSocket drivers; `nix flake check` runs that gate in a sandbox, and
-  the auth-nkey live script is outside the gate.
+  package suites, the auth-nkey pure checks, flow contract and live script, the
+  echo build and the WebSocket drivers; `nix flake check` runs that gate in a
+  sandbox.
 - A check names the property it establishes, not the function it calls:
   "HPUB reports the header size and the header-plus-payload total" rather than
   "encodeHpub works".

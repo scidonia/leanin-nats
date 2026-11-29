@@ -135,6 +135,12 @@ nix develop -c bash scripts/check.sh               # the workspace gate; steps i
 nix flake check                                    # the same gate in a sandbox
 ```
 
+`scripts/check.sh` runs the core suite, the transport and auth package suites
+(the auth suites and the auth-nkey live script start their own brokers), the
+auth-nkey flow contract, the echo build and the WebSocket scenario drivers. The
+driver list is derived from the driver each `packages/transport-ws/tests/*.md`
+file names, so a new scenario is added there rather than in the script.
+
 `lake build` compiles the tests too: `NatsTest` and `nats-test` are default
 targets, so `lake build` compiles the test library and the executable. It does
 not run them, so a check whose assertion fails is reported only by `nats-test` —

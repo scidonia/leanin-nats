@@ -70,10 +70,11 @@ The core establishes that these exist and never depends on an implementation:
 The workspace gate is `nix develop -c bash scripts/check.sh`; it builds the
 core, runs `nats-test`, and then runs the `transport-tcp` and `transport-ws`
 suites, `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure
-checks and flow contract, the echo build and the WebSocket scenario drivers.
-The auth-nkey live script runs separately. `scripts/packages-build.sh` is the
-separate build-only helper: the core build, `nats-test`, and every package and
-example build. `nix flake check` runs the gate in a sandbox. When a package
+checks, flow contract and live script, the echo build and the WebSocket
+scenario drivers. The driver list is derived from `packages/transport-ws/tests/`,
+not listed by hand. `scripts/packages-build.sh` is the separate build-only
+helper: the core build, `nats-test`, and every package and example build.
+`nix flake check` runs the gate in a sandbox. When a package
 pulls in a dependency, that dependency belongs in the flake's check inputs and
 in the package's own manifest — never in the core.
 
