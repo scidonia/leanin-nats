@@ -289,8 +289,14 @@ private def withTraceBroker (action : TraceBroker → IO α) : IO α :=
       | some _ => pure ()
       | none => do
         child.kill
-        let _ ← child.wait
-        pure ()
+        sleepMillis 100
+        match ← child.tryWait with
+        | some _ => pure ()
+        | none => do
+          let _ ← IO.Process.output
+            { cmd := "kill", args := #["-9", toString child.pid] }
+          let _ ← child.wait
+          pure ()
     let trace : IO String := do
       stop
       match ← collected.get with

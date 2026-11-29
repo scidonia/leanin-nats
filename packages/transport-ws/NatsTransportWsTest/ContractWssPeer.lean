@@ -213,8 +213,14 @@ def withWssBroker (action : WssBroker → IO α) : IO α :=
       | some _ => pure ()
       | none => do
         child.kill
-        let _ ← child.wait
-        pure ()
+        sleepMillis 100
+        match ← child.tryWait with
+        | some _ => pure ()
+        | none => do
+          let _ ← IO.Process.output
+            { cmd := "kill", args := #["-9", toString child.pid] }
+          let _ ← child.wait
+          pure ()
     try
       let (url, port) ← waitForWss directory child stderrText 500
       action
