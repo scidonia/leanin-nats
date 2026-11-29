@@ -1,8 +1,20 @@
 name: check
 
+# A pull request's commits are checked by `pull_request`: opened, synchronize
+# and reopened are the defaults, and synchronize is what reruns the gate when
+# the branch gains a commit. `push` is limited to main so a feature-branch push
+# is not checked twice; the run on main is the default-branch safety net.
 on:
   push:
+    branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened]
+
+# A newer commit on the same pull request cancels the superseded run. The
+# default-branch run has its own group, so it is not cancelled by a PR.
+concurrency:
+  group: check-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   check:
