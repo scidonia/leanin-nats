@@ -641,6 +641,10 @@ wildcard-routing model's (`Nats.Service.Wildcard`, `Handler.lean:85-412` and
 connection gate's (`Nats/Connection/Invariants.lean:46-79`); this module adds names,
 and `Nats.lean:25` imports it, so the default library build runs all 35.
 
+The wildcard-routing model and the cover results are model-only: no runtime or
+transport route drives them; the cover functions are used by the subject model and
+its proofs. The exact-key model is the served one.
+
 The service model has no group in `NatsTest`: its concrete evidence is the witness
 beside each theorem, not a check. The transport packages' `service` checks exercise
 the runtime that drives it, against a broker or a loopback peer (see

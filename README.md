@@ -122,6 +122,12 @@ fails is reported when `nats-test` runs, which `scripts/packages-build.sh` and
 the client model and the auth handshake; the service side adds none, and its
 concrete evidence is the witness beside each of its audited theorems.
 
+The wildcard-routing model and the subject-cover results are proved models with no
+runtime route: `Nats.Service.Runtime` subscribes exact keys and publishes one
+response per completion; the cover functions are used by the subject model and
+its proofs, and no runtime or transport route uses them. They are retained as
+named model results, not served by either transport.
+
 ## Building and testing
 
 The toolchain comes from the flake. `lean-toolchain` names the same Lean version

@@ -154,6 +154,12 @@ one member of an equal sorted fusion-normal cover; and
 (`Nats/Subject/CoverNormalFormEqOfSameLanguage.lean:14`) gives two valid
 pairwise-disjoint covers of one publish-subject language the same normal form.
 
+Neither the wildcard-routing model nor the cover results has a runtime route: the
+responder runtime's `Ops` is exact-key and one response per completion. The cover
+functions are used by the subject model and its proofs, and no runtime or
+transport route uses them; their proofs and witnesses stand on their own, and the
+served service is the exact-key model.
+
 **Message ownership.** Eight further gated results state the byte boundary of the
 receive and hand-over path, and they are not C-numbered. The one frame copy
 (`OwnFrame.ownFrame_copies_exact_prefix`, `Nats/Connection/Invariants/OwnFrame.lean:10`)
