@@ -121,6 +121,9 @@ step "packages/transport-ws: wss contracts"
     nats-transport-ws-contract-wss-channel \
     nats-transport-ws-contract-wss-direct \
     nats-transport-ws-contract-wss-terminated \
+  && echo 'wss contract: channel' \
   && timeout 120 ./.lake/build/bin/nats-transport-ws-contract-wss-channel \
+  && echo 'wss contract: direct' \
   && timeout 120 ./.lake/build/bin/nats-transport-ws-contract-wss-direct \
+  && echo 'wss contract: terminated' \
   && timeout 120 ./.lake/build/bin/nats-transport-ws-contract-wss-terminated)
