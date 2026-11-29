@@ -138,6 +138,44 @@ def refusesWrongSeedSizes : IO Result :=
       refusesWith "expected 32" (NatsAuthNKey.publicKey empty))
     "one of the refusals did not name the expected size"
 
+/-! ## Raw entry points -/
+
+/-- A byte array of `size` zero bytes. -/
+def zeroBytes (size : Nat) : ByteArray :=
+  ByteArray.mk (Array.mk (List.replicate size (0 : UInt8)))
+
+/-- The raw entry points refuse a seed whose length is not the Ed25519 seed size.
+
+The signer and `publicKey` above refuse a wrong seed size before the bridge is
+called, so these checks call `signRaw` and `publicRaw` directly.  They pin the
+observable refusal without attributing it to `OpenSSL.c`'s own length check:
+OpenSSL also rejects a non-32-byte Ed25519 key, so the check cannot tell the two
+apart. -/
+def refusesRawWrongSeedSizes : IO Result :=
+  let sizes := [0, 31, 33]
+  let accepted := sizes.filter fun size =>
+    let seed := zeroBytes size
+    (NatsAuthNKey.publicRaw seed).isSome ||
+      (NatsAuthNKey.signRaw seed "nonce".toUTF8).isSome
+  check "the raw public-key and signing entry points refuse seeds of 0, 31 and 33 bytes"
+    accepted.isEmpty
+    s!"accepted the seed sizes {repr accepted}"
+
+/-- The raw entry points accept a 32-byte seed, so the refusal above is about
+the seed's length rather than the entry points never producing a value. -/
+def acceptsRawRfcSeed : IO Result :=
+  let name := "the raw public-key and signing entry points return a 32-byte key \
+    and a 64-byte signature for RFC 8032's seed"
+  match hexBytes? rfcSeed1 with
+  | none => check name false "the seed fixture is malformed"
+  | some seed =>
+    match NatsAuthNKey.publicRaw seed, NatsAuthNKey.signRaw seed "".toUTF8 with
+    | some key, some signature =>
+      check name (key.size == 32 && signature.size == 64)
+        s!"got a {key.size}-byte key and a {signature.size}-byte signature"
+    | key, signature =>
+      check name false s!"got {repr key} and {repr signature}"
+
 /-- Every check in this module. -/
 def run : IO (List Result) :=
   [ signsTheRfcEmptyMessage
@@ -147,6 +185,8 @@ def run : IO (List Result) :=
   , writesNoPadding
   , signatureUsesTheCanonicalSpelling
   , refusesWrongSeedSizes
+  , refusesRawWrongSeedSizes
+  , acceptsRawRfcSeed
   ].mapM id
 
 end NatsAuthNKeyTest.Signer
