@@ -181,11 +181,12 @@ them.
 
 ## Building and checking
 
-The toolchain comes from the flake. Both commands are the ones `AGENTS.md:5-11` gives:
+The toolchain comes from the flake. These commands are the ones `AGENTS.md:5-11` gives:
 
 ```bash
 nix develop -c lake build
 nix develop -c .lake/build/bin/nats-test
+nix develop -c bash scripts/check.sh
 ```
 
 `lake build` is enough to run the axiom gate: `Nats.lean:14` imports
@@ -196,6 +197,12 @@ names is elaborated (`Nats/Connection/Invariants.lean:19-25`,
 `Nats/Client/Invariants.lean:1-18`, `Nats/Service/Invariants.lean:1-15`). `NatsTest` and `nats-test` are default
 targets (`lakefile.toml:5`), so a broken check fails the build rather than
 waiting for someone to run the suite.
+
+`scripts/check.sh` is the workspace gate: it runs the core suite, the
+`transport-tcp` and `transport-ws` suites, `packages/auth/scripts/test.sh`
+(pure and live), the auth-nkey pure checks and flow contract, the echo build and
+the WebSocket scenario drivers. The auth-nkey live script is outside it.
+`nix flake check` runs that gate in a sandbox.
 
 ## Conventions
 

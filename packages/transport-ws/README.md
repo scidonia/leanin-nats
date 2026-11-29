@@ -173,9 +173,9 @@ Each file under `tests/` states one scenario — its actor, the public boundary 
 drives, the observable outcome and the exact command — with the driver under
 `NatsTransportWsTest/` that runs it. Those drivers use a loopback WebSocket peer
 (no broker, no external network) so the scenario's own assertion is the thing
-observed. `nix flake check` builds the check executable in its sandbox, with
-`leanws` injected as a path override (`flake.nix:69-88`); it does not run the
-broker checks.
+observed. `nix flake check` builds and runs the check executable and the
+scenario drivers in its sandbox, with `leanws` injected as a path override
+(`flake.nix:69-88`).
 
 ## The dependency
 

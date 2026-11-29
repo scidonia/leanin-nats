@@ -50,9 +50,13 @@
           jq
         ];
 
-      # `nix flake check` builds and runs the test executable in a sandbox, so a
-      # change that breaks elaboration or a wire check fails a check rather than
-      # waiting for someone to run the suite by hand.
+      # `nix flake check` runs the workspace gate in a sandbox: it builds the
+      # core and every optional package, then runs the core suite, the transport
+      # and auth package suites, the auth-nkey pure checks and flow contract,
+      # and the WebSocket scenario drivers.  The echo example is built; the
+      # auth-nkey live script is outside the gate.  A change that breaks
+      # elaboration or a check fails a check rather than waiting for someone to
+      # run the gate by hand.
       check =
         pkgs:
         pkgs.runCommand "nats-lean-check"
@@ -63,8 +67,8 @@
               openssl
               git
               coreutils
-              # The package checks drive a real broker; the test executable is
-              # built here, and a run needs `nats-server` on `PATH`.
+              # The transport and auth package suites drive a real broker; they
+              # are built here, and a run needs `nats-server` on `PATH`.
               nats-server
             ];
           }
@@ -96,7 +100,7 @@
             cd src
             export HOME=$TMPDIR
             export LAKE_NO_CACHE=1
-            bash scripts/packages-build.sh
+            bash scripts/check.sh
             touch $out
           '';
     in
