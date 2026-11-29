@@ -6,6 +6,15 @@ the responder session that runs it — and their invariants and checks. It has
 **no Lake dependencies** — it elaborates from Lean's own library — and it never
 imports anything from this directory.
 
+It also holds the responder runtime both transports serve through,
+`Nats/Service/Runtime.lean`. That is the one core module whose functions return
+`IO` (`Nats/Service/Runtime.lean:51-228`); it is not in `Nats.lean`'s import graph
+(`Nats.lean:10-21`), so a consumer of the pure model does not pull it in, and the
+transport packages import it directly. It adds no second copy of the model's
+semantics: each inbound message becomes a `Nats.Service.Request` for
+`Nats.Service.Session.step`, and the model's response effects are carried out in
+the model's own order.
+
 Everything that chooses a runtime, a crypto implementation, or a wire transport
 lives under `packages/` as its own Lake package:
 
@@ -13,11 +22,11 @@ lives under `packages/` as its own Lake package:
 |---|---|---|
 | `auth/` | the user/pass and token credentials; no crypto | the core |
 | `auth-nkey/` (planned) | a `Signer` for nkey/JWT via a chosen crypto library | the core, the crypto library |
-| `transport-tcp/` | the socket reader/writer and the feed loop | the core, its runtime (Lean's `Std.Async`) |
-| `transport-ws/` (planned) | the WebSocket framing over an HTTP library | the TCP package, the HTTP/WebSocket library |
+| `transport-tcp/` | the socket reader/writer, the feed loop, and the TCP operations over the shared responder runtime | the core, its runtime (Lean's `Std.Async`) |
+| `transport-ws/` | the RFC 6455 upgrade and binary carrier over the pinned `leanws` (`packages/transport-ws/lakefile.toml:23-26`), the read loop, and the WebSocket operations over the same responder runtime | the core, `leanws` |
 
-`auth/` and `transport-tcp/` exist; the other two do not yet. A package is
-added when its work starts, not before.
+`auth/`, `transport-tcp/` and `transport-ws/` exist; `auth-nkey/` does not yet. A
+package is added when its work starts, not before.
 
 Runnable examples live in `examples/`, outside the packages: they use the
 packages from outside, the way a caller does, and each is a worked use of a
@@ -37,7 +46,10 @@ The core establishes that these exist and never depends on an implementation:
   and calls that seam; the core never names a socket, a runtime thread, or a
   library.
 - **Service** — the handler and its contract relation (in the core). A package
-  may offer a facade over it but not an alternative semantics.
+  may offer a facade over it but not an alternative semantics: the transport
+  packages supply only the operations the core's transport-neutral runtime
+  (`Nats.Service.Runtime`) drives, and the pure responder session keeps its own
+  transition.
 
 ## Adding a package
 

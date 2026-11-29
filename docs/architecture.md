@@ -27,18 +27,23 @@ graph TD
   machine --> session
   msg --> session
   wire --> svc["Nats.Service · handler and responder session"]
-  session -.-> driver["driver · phase 2b, not present"]
-  driver -.-> carrier{{"Carrier · send / recv / close"}}
-  carrier -.-> tcp["Std.Async.TCP · in the toolchain"]
-  carrier -.-> wss["LeanHttp · WS binary messages over libcurl/TLS"]
-  signer["nats-auth · Ed25519 signer"] -.-> auth
+  svc --> runtime["Nats.Service.Runtime · transport-neutral responder loop"]
+  session --> tcp["packages/transport-tcp · Std.Async TCP"]
+  session --> ws["packages/transport-ws · leanws ws://"]
+  runtime --> tcp
+  runtime --> ws
+  signer["Signer seam · no implementation in the tree"] -.-> auth
 ```
 
 `Nats.Wire`, `Nats.Info`, `Nats.Auth`, `Nats.Connection`, `Nats.Headers`,
 `Nats.Msg`, `Nats.Subject`, `Nats.Subscription`, `Nats.Request`, `Nats.Client` and
-`Nats.Service` are pure: values in, values and effects out. Everything above
-`Carrier` is identical whichever transport is underneath; the driver that
-couples the pure session to a carrier is phase 2b and is not in the tree.
+`Nats.Service` are pure: values in, values and effects out. Everything above the
+carrier is identical whichever transport is underneath. The drivers that couple the
+pure session to a carrier are the transport packages — `packages/transport-tcp`
+over `Std.Async.TCP` and `packages/transport-ws` over the pinned `leanws` — and the
+responder loop they share is the core's one `IO` module, `Nats.Service.Runtime`
+(`Nats/Service/Runtime.lean:51-228`), which `Nats.lean` does not import. Neither
+package speaks TLS.
 
 ## Packages
 
@@ -47,9 +52,15 @@ the unit that decides what a consumer pulls in.
 
 | package | contents | dependencies | why it is separate |
 | --- | --- | --- | --- |
-| `nats` | `Wire`, `Info`, `Auth` parsing, `Connection`, the pure client model — `Headers`, `Msg`, `Subject`, `Subscription`, `Request`, `Client` — the responder side, `Service`, and, in phase 2b, the driver and TCP carrier | none | the part every consumer wants, and it builds in a sandbox with nothing fetched |
-| `nats-auth` | Ed25519 signing of `INFO`'s nonce, behind `Nats.Auth.Signer` | `openssl` via a C shim | crypto is a native dependency the pure core must not carry |
-| `nats-wss` | `Carrier` over LeanHttp's WebSocket binary messages | `leanhttp`, `leanws`, libcurl | TLS and WS framing are the only new dependencies |
+| `nats` (root) | `Wire`, `Info`, `Auth` parsing, `Connection`, the pure client model — `Headers`, `Msg`, `Subject`, `Subscription`, `Request`, `Client` — the responder side, `Service`, and the transport-neutral responder runtime `Nats/Service/Runtime.lean` | none | the part every consumer wants, and it builds in a sandbox with nothing fetched |
+| `packages/auth` | the user/pass and token credentials; no crypto | the core | credential binding without a signer implementation |
+| `packages/transport-tcp` | the socket, the read loop, and the TCP operations over the shared responder runtime | the core, Lean's `Std.Async` | a socket runtime is a choice the pure core must not make |
+| `packages/transport-ws` | the RFC 6455 upgrade and binary carrier, the read loop, and the WebSocket operations over the same runtime | the core, `leanws` (pinned v0.4.0) | WebSocket framing is a new dependency, and TLS is an ingress's job |
+
+A real `Nats.Auth.Signer` — Ed25519 over `INFO`'s nonce — is a phase 3 deliverable
+and is not in the tree; `Nats.Connection.noSigner` refuses to handshake rather than
+send an unsigned credential. A `wss` transport is a phase 4 deliverable and is not
+in the tree.
 
 Each package is a sibling directory with its own `lakefile`, `lake-manifest.json` and
 `lean-toolchain`; consumers outside this repository reach one with a git requirement and
@@ -61,14 +72,20 @@ Phase 1 filled in the `nats` row's `Wire`, `Info`, `Auth` and `Connection`.
 Phase 2a adds the pure client model: `Headers`, `Msg`, `Subject`,
 `Subscription`, `Request` and `Client`, and the responder side, `Nats.Service`,
 which is pure on the same terms — a handler whose contract is a field, and the
-session that runs it. The driver and the TCP carrier in that
-row arrive in phase 2b; the `nats-auth` implementer of the signer seam arrives
-in phase 3; the `nats-wss` package arrives in phase 4.
+session that runs it. Phase 2b's driver and TCP carrier are in
+`packages/transport-tcp`, without reconnect, replay or `no_responders`; the
+plaintext `ws://` transport is in `packages/transport-ws`. A signer
+implementation for phase 3 and a `wss` transport for phase 4 are not in the tree.
 
 ## The invariant
 
-**A transport package implements `Carrier` and nothing else.** `Carrier` is three
-operations: send a byte string, receive up to a bound or end-of-stream, close.
+**A transport package supplies IO and no protocol.** The client seam is
+`Nats.Client.Session.feed` for the server's bytes plus the ordered effect list the
+session returns; the responder seam is the explicit operations record
+`Nats.Service.Runtime.Ops` (`Nats/Service/Runtime.lean:51-65`). Neither package
+reimplements the protocol: the subscription table, flush correlation, the phases and
+the payload limit stay in the core, and a package carries the effects and reads the
+values the core exposes.
 
 Sid table, queue groups, flush correlation, `PING`/`PONG`, `max_payload`, `CONNECT`, error
 transitions and reconnect replay all live in the machine. Replay is a transition over the
@@ -118,9 +135,9 @@ The machine is data, which is why:
 - behaviour is identical across transports, and one transport's fix is every transport's;
 - it is testable with scripted bytes — `INFO`, `MSG`, `PING`, `+OK`, `-ERR`, a dropped
   connection — with no socket, no broker and no TLS;
-- a new runtime supplies a `Carrier`, not a protocol. If leanin grows a native client
-  socket (it has none today: its shim has no `np_uv_connect`), that driver changes and
-  this document does not.
+- a new transport supplies IO over that seam, not a protocol. If leanin grows a
+  native client socket (it has none today: its shim has no `np_uv_connect`), only the
+  driver changes and this document does not.
 
 ## The pure client session
 
@@ -185,6 +202,13 @@ same sense as the client model: values in, values and effects out. Its handler
 and session modules import `Nats.Wire` and each other alone, so the model holds
 no connection, no client session and no transport; only its audit module imports
 anything further, and only for the gate command.
+
+The IO side is a separate module beside them. `Nats.Service.Runtime` takes an
+explicit operations record (`Ops`, `Nats/Service/Runtime.lean:51-65`) and runs the
+model's accept-and-complete transition once per inbound message, publishing the
+model's response effects in their order under one lock (`:101-135`). The model
+does not import it: the runtime is how a transport carries the model's effects,
+not a change to the responder session's semantics.
 
 **A handler is a contract plus the proof it is kept.** A `Contract` has two
 parts: `accepts`, a `Bool`-valued decision on a request payload, and `relates`, a
@@ -301,7 +325,9 @@ decoder and the model's hand-over.
 
 ## The dev-machine transport
 
-`wss` over Cloudflare is not a variation on a local socket; it changes the requirements.
+No transport in the tree speaks `wss`; this section states what one has to satisfy when
+it arrives. `wss` over Cloudflare is not a variation on a local socket; it changes the
+requirements.
 
 - **Assume the connection drops.** A laptop sleeps, changes networks, or is closed. For
   this transport, reconnect with subscription replay is part of the first release, not a
@@ -331,8 +357,11 @@ Cluster discovery from `INFO.connect_urls`. TLS termination on the server side.
 ## Phases
 
 Four capability phases, each closed by something executable. The second has a
-pure-model part and a transport part, which close separately. A phase does not
-start until the previous one's closure holds.
+pure-model part and a transport part, which close separately. The phases are a
+capability order rather than a gate on what may be built: the tree already holds
+part of phase 2b's and phase 4's transport work while some of phase 2b's closure
+conditions are still unobserved, and each phase's closure paragraph states the
+evidence it still owes.
 
 ### 1. The protocol, with no socket
 
@@ -375,9 +404,11 @@ names) are behavioural or structural, not theorems.
 **Closed when** every model transition and rejection is exercised by scripted
 bytes, no check in this phase opens a socket, and the model's invariant bundles
 are proved with their complete axiom sets audited against `{propext,
-Classical.choice, Quot.sound}`. C37 fixes the boundary: the library adds no
-driver, and the only `IO` in the repository stays in `NatsTest`. What the
-evidence establishes is bounded: the header block's parse bounds and status-503
+Classical.choice, Quot.sound}`. C37 fixes the boundary: the core's import graph adds no
+driver, and the pure model names no `IO`. The tree also holds the responder runtime
+`Nats/Service/Runtime.lean` — the core's one `IO` module, outside `Nats.lean`'s
+imports — and the drivers in the transport packages, which are outside the core
+package. What the evidence establishes is bounded: the header block's parse bounds and status-503
 predicate (C38–C39); the inbound payload limit (C40–C41); the subject grammar
 and inbox injectivity (C42–C44); the queue's bounds, policies, accounting, FIFO
 order, closed state and blocked-arrival drops (C45–C49); one settlement per
@@ -397,18 +428,25 @@ caller.
 
 ### 2b. Plain TCP, unauthenticated
 
-The driver that runs the session over a carrier, the TCP carrier over
-`Std.Async.TCP`, and the `IO`/async loop — reconnect and subscription replay
-included, because replay is a machine state: building it while the machine is
-new is cheaper than retrofitting it, and it is testable by killing the broker.
-Its `CONNECT` carries no credential fields at all. `no_responders` is added
-here, with the transport that gives it a meaning.
+`packages/transport-tcp` holds the driver that runs the session over a socket: the
+TCP carrier over `Std.Async.TCP`, the `IO`/async loop, the effect executor, and the
+TCP operations over the shared responder runtime. Its `Config` carries the core's
+`Credential` and `Signer` unchanged, so authentication happens above this package
+when a signer is supplied.
+
+Two parts of the phase are still missing. Reconnect and subscription replay are a
+machine transition over state the session already retains, and the loop does not
+perform them: a dropped connection ends the client with its cause. And
+`CONNECT` does not advertise `no_responders`, so a request to a subject nobody
+subscribes to settles as `timeout` rather than `noResponders`.
 
 **Closed when** scenarios against a real `nats-server` show delivery, single delivery per
 queue group, request/reply, flush ordering, a loud failure on a protocol error, and a
 reconnect that replays a subscription and resumes delivery. Those scenarios are
 observations of that server: they show what this client did against it, and they are not a
-proof of a delivery guarantee.
+proof of a delivery guarantee. The package's checks observe delivery, request/reply,
+flush ordering, drain and close against `nats-server v2.15.3`; single delivery per queue
+group and a reconnect are not among them yet.
 
 ### 3. Authentication
 
@@ -427,16 +465,24 @@ phase 4.
 
 ### 4. Transports beyond plain TCP
 
-`ws://` first, over LeanHttp's WebSocket binary messages, then `wss://` for the dev-machine
-tunnel. Each transport supplies a `Carrier` and nothing else; the machine supplies
-reconnect, and each transport maps its own failures onto a reconnect trigger. A tunnelled
-client must ignore `connect_urls` and `ws_connect_urls`. `tls://` is built only if a
-client must speak NATS TLS directly, which is also what client-certificate authentication
-requires.
+The plaintext `ws://` transport exists in `packages/transport-ws`, over the pinned
+`leanws` (`theoriclabs/leanws` v0.4.0, commit
+`f7619d85534f33309e328ee0da40d90089efcfcd`). It carries the NATS byte stream in
+RFC 6455 binary messages, keeps one client over one session, and speaks no TLS: the
+server's WebSocket listener runs with `no_tls: true` in its checks, and an ingress
+terminates TLS in front of it.
+
+`wss://` for the dev-machine tunnel is not in the tree. A transport supplies the
+same seam and no protocol; the machine would supply reconnect, and a transport maps
+its own failures onto a reconnect trigger. A tunnelled client must ignore
+`connect_urls` and `ws_connect_urls`; the core never follows advertised addresses
+in any case. `tls://` is built only if a client must speak NATS TLS directly, which
+is also what client-certificate authentication requires.
 
 **Closed when** a dev machine reaches the cluster through `wss`, survives a dropped
 connection with subscriptions replayed, while a clustered service still talks plaintext to
-its own leaf.
+its own leaf. No part of that is observed yet: there is no `wss` transport and no
+reconnect.
 
 Running the client on leanin's executor is deferred, and not part of any phase: leanin's
 own client half is `Std.Async`, `awaitAsyncE` is the seam, and nothing above the carrier
@@ -488,16 +534,22 @@ promise something no server agreed to.
 | wire, `INFO` and credentials | byte strings, no socket |
 | the machine | scripted byte sequences and effects, no socket and no broker |
 | the pure client model | commands, scripted server bytes, literal deadlines and effects, no socket and no broker |
-| core over TCP | a real `nats-server` started by the scenario, plaintext |
-| `wss` | a `nats-server` with a `websocket` listener in the sandbox; Cloudflare only as a manual staging check |
+| core over TCP | a real `nats-server` started by the check, plaintext (`packages/transport-tcp`); one observation of that build, not a proof |
+| core over WebSocket | a real `nats-server` with a plaintext `websocket` listener (`no_tls: true`), started by the check (`packages/transport-ws`); nine of its sixteen checks run against `nats-server v2.15.3`, the rest against a loopback peer |
+| one scenario at a time | a deterministic loopback WebSocket peer, no broker (`packages/transport-ws/tests`, driven by `NatsTransportWsTest/Contract*.lean`) |
 
-The service side has no check group of its own: its concrete evidence is the
-witness beside each of its eleven theorems, and its theorems are audited by the
-default build.
+The service side's pure model has no check group of its own: its concrete evidence
+is the witness beside each of its eleven theorems, and its theorems are audited by
+the default build. The responder runtime that carries those effects to a socket is
+exercised by the `service` checks in each transport package: response routing on
+the request's exact reply subject, a repeated subject key, subscription rollback,
+and flush rollback. Those checks observe one transport against one server build or
+one loopback peer; they do not establish the model's semantics.
 
 ## Open decisions
 
-- Which HTTP client the service side uses (LeanHttp, leancurl, or the `curl` subprocess).
 - What a service does when its connection drops: exit for a supervisor to restart, or stay
   up and resume.
 - Where auth material comes from: a creds file path, an inline seed, or both.
+
+The WebSocket transport's library choice is settled: `leanws`, pinned at v0.4.0.

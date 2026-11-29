@@ -111,8 +111,10 @@ over queued messages and closes once on a drain, a deadline or a caller close (`
 open-phase dequeue delivers the FIFO head, keeps accounting, is inert where unavailable,
 leaves the frame alone, and composes with a clean close (`:4066-4252`).
 
-`C37` is the boundary rather than a theorem: the library adds no driver and the only
-`IO` stays in `NatsTest`. `C46`'s `dropOldest` condition has no separately gated theorem;
+`C37` is the boundary rather than a theorem: the core's import graph adds no driver, its
+pure model names no `IO`, and the core's only `IO` module is the transport-neutral
+`Nats/Service/Runtime.lean`, which `Nats.lean` does not import. `C46`'s `dropOldest`
+condition has no separately gated theorem;
 it is covered by `receive` and the public policy checks. `C67` is the compiled public
 name surface. None of these statements says what a server sends or accepts.
 
@@ -169,8 +171,10 @@ deadline and asserts on the exact value or the ordered effects; none opens a soc
 reads a file or consults a clock.
 
 The service model has no group here. Its concrete evidence is the witness beside each
-of its eleven theorems, and the gate audits those theorems during the default build;
-no check drives `Nats.Service.Session` from the public side.
+of its eleven theorems, and the gate audits those theorems during the default build; no
+check in `NatsTest` drives `Nats.Service.Session` from the public side. The transport
+packages' `service` checks drive it through `Nats.Service.Runtime` against a broker or a
+loopback peer; those are observations of a transport, not additions to this suite.
 
 Checking establishes a different thing from proving. A check covers the bytes it
 passes; a theorem covers every input its statement quantifies over. The two are kept
@@ -232,15 +236,18 @@ totality is the accepted termination proof of `takeFrames` (`Nats/Connection.lea
 The concrete evidence for what the splitter does with complete, incomplete and malformed
 reads is the C34 witnesses (`:996-1040`) and the connection checks.
 
-## 4. What is not in the tree at all
+## 4. What the core does not implement
 
-Nothing in the library implements these, and no theorem is about them:
+Nothing in the core library implements these, and no theorem is about them:
 
-- **A transport and a driver.** There is no socket, no read loop, no carrier and no
-  async or `IO` driver. The pure client model takes the `INFO` a caller read, the bytes
-  a caller read and the deadlines a caller observed, and returns effects for the caller
-  to carry out (`README.md`, "Status"; `Nats/Client/Session.lean:1-73`). A `deliver`
-  effect is the model's hand-over to its caller, not a broker-delivery guarantee.
+- **A transport and a driver in the core.** There is no socket, no read loop and no
+  async driver in the core package: the pure client model takes the `INFO` a caller
+  read, the bytes a caller read and the deadlines a caller observed, and returns effects
+  for the caller to carry out (`README.md`, "Status"; `Nats/Client/Session.lean:1-73`). A
+  `deliver` effect is the model's hand-over to its caller, not a broker-delivery
+  guarantee. The drivers are the optional packages — `packages/transport-tcp` over
+  `Std.Async.TCP` and `packages/transport-ws` over the pinned `leanws` — and neither adds
+  reconnect or subscription replay.
 - **Reconnect and replay.** The subscription table and the outbound policy are retained
   as state so a later reconnect can be a transition over them, but no such transition
   exists, and no publish is buffered across a drop (`Nats/Connection.lean:12-17,80-84`).
@@ -266,19 +273,23 @@ Nothing in the library implements these, and no theorem is about them:
 - **Leafnode.** The leafnode protocol is a server-to-server link, not a client
   transport, so it is not on the client's route at all (`README.md`, "Roadmap";
   `docs/architecture.md`, "Phases").
-- **A carrier for a responder's effects.** `Nats.Service.Session` returns `publish` and
-  `closed` effects, but nothing carries them: no module here encodes a response, opens
-  a subscription that would receive requests from a server, or sends bytes
-  (`Nats/Service/Session.lean:211`).
+- **A carrier for a responder's effects in the model.** `Nats.Service.Session` returns
+  `publish` and `closed` effects and carries no transport of its own
+  (`Nats/Service/Session.lean:211`). The core's `Nats.Service.Runtime` takes an explicit
+  operations record and carries those effects to whatever client it is given
+  (`Nats/Service/Runtime.lean:51-65,205-228`); the socket itself belongs to the transport
+  package. No theorem here says a request arrived or a response left the process.
 - **A completion from a clock or a server.** A `complete` is an input naming a request
   id, so the service session has no timer and no scheduler; the request id in an effect
   is local correlation metadata rather than a wire field, and routing is exact-key only,
   with no wildcard matching and no server-side subscription
   (`Nats/Service/Session.lean:1-36`, `:152-182`).
 
-The phases that own these are phase 2b (the driver, plaintext TCP and real-server
-scenarios, with no credential fields), phase 3 (a real signer and authentication against
-a configured server) and phase 4 (other transports) (`docs/architecture.md`, "Phases").
+The phases that own these are phase 2b (plaintext TCP and real-server scenarios, whose
+driver and TCP carrier now exist in `packages/transport-tcp`, without reconnect, replay
+or `no_responders`), phase 3 (a real signer and authentication against a configured
+server) and phase 4 (other transports, of which the plaintext `ws://` transport exists in
+`packages/transport-ws` and `wss` does not) (`docs/architecture.md`, "Phases").
 
 ## 5. What no theorem here says
 
@@ -300,9 +311,10 @@ That is the same split `docs/architecture.md` ("What a proof here can be about")
 between a proof, an observation and a hypothesis: a proof is about the code, an
 observation is what a scenario saw a server do, and a hypothesis is a named assumption a
 later phase reasons under. The tree has proofs and checks: the connection bundles and
-the client-model bundles. Their observations are of their own scripted bytes; the model
-makes no delivery guarantee, and phase 2b's real-server scenarios will be observations
-of that server build and configuration rather than guarantees.
+the client-model bundles, whose observations are of their own scripted bytes. The
+transport packages' broker checks are observations of one server build and
+configuration — delivery, request/reply, flush, drain and close against
+`nats-server v2.15.3` — and not guarantees.
 
 ## 6. Re-deriving this page
 

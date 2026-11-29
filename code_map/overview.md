@@ -6,12 +6,15 @@ specification. `README.md` says what the client and the responder side do,
 `docs/architecture.md` fixes the layering and the phases, and the pages here point at
 the code that implements them.
 
-Everything described here is pure data and functions. No module in the library names
-`IO`, and no module reads a clock, spawns a thread, opens a socket or touches a file
-(`Nats/Wire.lean:1-22`, `Nats/Auth.lean:1-35`, `Nats/Connection.lean:1-47`,
-`Nats/Headers.lean:1-29`, `Nats/Client/Session.lean:1-73`,
-`Nats/Service/Session.lean:1-36`). The only `IO` in the
-repository is in the checks under `NatsTest/`.
+Everything described here is pure data and functions, with one exception. Neither the
+protocol nor the client model names `IO`, reads a clock, spawns a thread, opens a socket
+or touches a file (`Nats/Wire.lean:1-22`, `Nats/Auth.lean:1-35`,
+`Nats/Connection.lean:1-47`, `Nats/Headers.lean:1-29`,
+`Nats/Client/Session.lean:1-73`, `Nats/Service/Session.lean:1-36`). The core's one
+`IO` module is the transport-neutral responder runtime, `Nats/Service/Runtime.lean`,
+which is mapped below and is not in `Nats.lean`'s import graph. Other `IO` lives in the
+checks under `NatsTest/` and in the optional packages under `packages/`; the packages
+are outside this map's scope.
 
 ## Pages
 
@@ -41,6 +44,7 @@ repository is in the checks under `NatsTest/`.
 | [Nats/Client.lean](../Nats/Client.lean) | the model's public names | `Nats.Event` (`:51`) |
 | [Nats/Service/Handler.lean](../Nats/Service/Handler.lean) | a subject-keyed handler and the contract its responses uphold | `Contract` (`:34`), `Handler` (`:44`), `response_satisfies_contract` (`:58`) |
 | [Nats/Service/Session.lean](../Nats/Service/Session.lean) | the responder session: pending entries, the total transition and the lifecycle | `Pending` (`:73`), `State` (`:113`), `step` (`:211`), `publishes` (`:398`) |
+| [Nats/Service/Runtime.lean](../Nats/Service/Runtime.lean) | the transport-neutral responder runtime: the explicit transport operations and the serving loops the packages drive | `Ops` (`:51`), `Responder` (`:152`), `nextFault` (`:165`), `start` (`:205`) |
 | [Nats/Service/Invariants.lean](../Nats/Service/Invariants.lean) | the service gate blocks | `#assert_core_axioms` (`:16-94`), 11 names in eleven blocks |
 | [Nats/Client/Invariants.lean](../Nats/Client/Invariants.lean) | the client gate blocks | `#assert_core_axioms` (`:24-92`), 36 names in nine blocks |
 | [Nats/Connection/Invariants/Wire.lean](../Nats/Connection/Invariants/Wire.lean) | theorems about the codec and the view decoder | `decode_success_strictly_consumes` (`:324`), the frame theorems (`:786-1054`), `decodeSlice_refines_decode` (`:2701`) |
@@ -64,6 +68,9 @@ the facade. The service model's modules take only the wire type:
 `Nats/Service/Session.lean` imports `Nats/Service/Handler`, which imports
 `Nats/Wire`, so the responder side holds no connection and no client session.
 `Nats.lean:10-21` imports them all together with the three invariant roots.
+`Nats/Service/Runtime.lean` imports the model and `Std` only and is not imported by
+`Nats.lean`: the transport packages import it directly, so the root library's import
+graph stays free of `IO`.
 
 Three library modules reach into a proof bundle. `Nats/Connection.lean:49`
 imports the wire invariants so the frame splitter's termination is discharged
@@ -195,5 +202,6 @@ waiting for someone to run the suite.
   paths. Line numbers move with edits; a named declaration is the durable pointer.
 - A claim in these pages is about this repository's code unless it names a document
   or a check as its source.
-- Nothing here describes a server, a transport or a later phase except to say it is
-  absent; see [Boundaries](boundaries.md).
+- Nothing here describes a server or a later phase except to say it is absent. The
+  transport packages under `packages/` are outside this map except where the shared
+  runtime is named; see [Boundaries](boundaries.md).

@@ -570,6 +570,43 @@ and no server-side subscription, no clock — a completion is an input, not a ti
 and the request id in an effect is local correlation metadata rather than a wire
 field.
 
+## `Nats.Service.Runtime` — the transport-neutral responder runtime
+
+`Nats/Service/Runtime.lean` carries a responder session's effects to whatever client
+it is given, and carries that client's inbound messages back to the session. It is
+the core's one `IO` module: `Nats.lean` does not import it, and the transport
+packages import it directly.
+
+**The transport record.** `Ops` (`:51`) is the smallest surface the loop needs,
+parameterized by the client, the subscription and the error type: `subscribe`,
+`unsubscribe`, `publish`, `flush` (with the runtime's own timeout), the
+subscription's `next`, `waitClosed`, and `errorMessage`. Each transport keeps its own
+nominal `ClientError` and supplies the last one, so nothing here unifies the error
+types.
+
+**The loop.** `serveSubscription` (`:138`) takes the subscription's next message until
+it ends; `serveOne` (`:101`) applies it. Under one mutex it turns the message into a
+`Request` (`requestOf`, `:83`) — subject and reply only when they are UTF-8, the
+payload as its exact bytes — advances a local id counter, runs `Session.step` for the
+accept and, unless that is refused, the complete, and then performs the model's
+`publish` effects in order. A publish the transport refuses is sent to the fault
+channel; a refused request emits nothing, which is the protocol's own answer. The
+state resets to the initial one whenever nothing is pending, so the model's
+accepted-id bookkeeping stays bounded to the pending window.
+
+**Starting and stopping.** `start` (`:205`) drops repeated exact keys
+(`uniqueSubjects`, `:189`), subscribes to each remaining subject once, flushes with a
+bounded 5000 ms, and withdraws what it made if a subscription or the flush fails
+(`subscribeAll`, `:171`). It then starts one serving task per subscription and one
+that closes the fault channel once `waitClosed` reports the client's end, and returns
+a `Responder` (`:152`) carrying the client and the faults. `Responder.nextFault`
+(`:165`) reads the fault channel. There is no responder-owned close: closing the
+client is what ends serving.
+
+**Left to other layers.** A transport supplies `Ops` and an error projection and
+adds no protocol. The runtime names no clock and no socket, and it asks the core's
+`Nats.Wire.viewText?` whether a subject or reply is text rather than parsing one.
+
 ## `Nats.Service.Invariants` — the service axiom gate
 
 `Nats/Service/Invariants.lean` imports the connection gate (which brings the command
@@ -583,7 +620,9 @@ mechanism and the failure behaviour are the connection gate's
 imports it, so the default library build runs these eleven.
 
 The service model has no group in `NatsTest`: its concrete evidence is the witness
-beside each theorem, not a check (see [boundaries](boundaries.md)).
+beside each theorem, not a check. The transport packages' `service` checks exercise
+the runtime that drives it, against a broker or a loopback peer (see
+[boundaries](boundaries.md)).
 
 ## `Nats.Client.Invariants` — the client axiom gate
 

@@ -76,15 +76,25 @@ data too, and its evidence is its audited theorems and their witnesses:
   refused as `outstanding`, and a request on a session that is not `open` is
   refused as `phase`.
 
-**There is no transport yet.** Nothing in this repository opens a socket, so
-there is no client that reaches a server, no reconnection, no async or `IO`
-driver, no TLS, no WebSocket transport and no JetStream. `Nats.Client.Session`'s
-`connect` takes an `INFO` the caller has already read, and its `feed` applies
-bytes the caller hands it; neither reads from a socket. A `deliver` effect is a
-message the model has accepted and left for the caller, not a broker-delivery
-guarantee. A `publish` effect from `Nats.Service.Session` is the same kind of
-value: the responder asking for one response to be carried to a reply subject, not
-a send it performs. See [Roadmap](#roadmap).
+**The core opens no socket.** `Nats.Client.Session`'s `connect` takes an `INFO`
+the caller has already read, and its `feed` applies bytes the caller hands it;
+neither reads from a socket, and a `deliver` effect is a message the model has
+accepted and left for the caller, not a broker-delivery guarantee. The drivers
+that carry those effects are optional packages under `packages/`: a plaintext TCP
+transport over Lean's `Std.Async` (`packages/transport-tcp`) and a plaintext
+`ws://` WebSocket transport over the pinned `leanws`
+(`packages/transport-ws`; the upgrade and binary carrier are
+`NatsTransport/WS/Channel.lean:51-78`, and `start` is
+`NatsTransport/WS/Client.lean:499`). Neither adds reconnect or subscription replay,
+and neither speaks TLS: `wss` is left to an ingress. The WebSocket package's sixteen
+checks pass, nine of them against a plaintext `ws://` listener of `nats-server`
+v2.15.3 and seven against a loopback peer — one server build, not a promise about
+other versions. The core package holds one `IO` module, the transport-neutral
+responder runtime `Nats/Service/Runtime.lean:51-228`; it is outside `Nats.lean`'s
+import graph (`Nats.lean:10-21`) and the two transport packages import it directly.
+There is no JetStream. A `publish` effect from `Nats.Service.Session` remains the
+responder asking for one response to be carried to a reply subject; the transport
+that carries it is the package's business. See [Roadmap](#roadmap).
 
 The axiom gate audits 111 theorem names — eleven of them the service model's
 contract and lifecycle results, eight the message-ownership results of the
@@ -115,7 +125,7 @@ someone to run the suite by hand.
 
 | Path | Contents |
 | --- | --- |
-| `flake.nix`, `flake.lock` | Lean 4.35.0 from nixpkgs, a C compiler for linking, `nats-server` and `natscli` for later transport tests |
+| `flake.nix`, `flake.lock` | Lean 4.35.0 from nixpkgs, a C compiler for linking, `nats-server` and `natscli` for the transport broker checks, and the pinned `leanws` input |
 | `lakefile.toml` | package `nats`: library `Nats`, test library `NatsTest`, executable `nats-test` |
 | `Nats/Wire.lean` | the protocol's byte format: `ClientCommand` encoding, the reference `ServerMessage` decoder, the view decoder and the grown receive buffer |
 | `Nats/Info.lean` | the `INFO` options object: nonce, payload limit, protocol generation, and the flags a client refuses to ignore |
@@ -127,7 +137,9 @@ someone to run the suite by hand.
 | `Nats/Subscription.lean` | `Options`, the three queue policies, and a subscription's bounded queue and counters |
 | `Nats/Request.lean` | `RequestError` and the `RequestResult` outcome of a request |
 | `Nats/Client.lean`, `Nats/Client/` | the pure client session: inbound limit, queues, request tracker, session, and `Nats.Event` |
-| `Nats/Service/` | the responder side: the handler and the contract it upholds, the responder session with its state invariants and total transition, and the service gate blocks |
+| `Nats/Service/` | the pure responder side: the handler and the contract it upholds, the responder session with its state invariants and total transition, and the service gate blocks |
+| `Nats/Service/Runtime.lean` | the transport-neutral responder runtime: the explicit transport operations and the serving loops the transport packages drive; not imported by `Nats.lean` |
+| `packages/` | one Lake package per dependency boundary: `auth`, `transport-tcp`, `transport-ws` |
 | `NatsTest/` | the checks and their harness; `NatsTest/Main.lean` is the executable's entry point |
 | `code_map/` | the module, proof and boundary maps for the code in the tree |
 | `docs/architecture.md` | the layering: pure protocol core, protocol machine, pure client model, one package per dependency boundary |
@@ -268,8 +280,9 @@ The format is the one documented at
 ## Roadmap
 
 `docs/architecture.md` fixes the layering — a pure protocol core, a connection state
-machine, a pure client session, and a carrier boundary for a later driver — and the
-four capability phases, with phase 2 split into a pure-model part and a transport part.
+machine, a pure client session, and a carrier boundary the transport packages
+implement — and the four capability phases, with phase 2 split into a pure-model part
+and a transport part.
 They are a capability order: each phase is something a client has to be able to do, and
 the later ones build on the earlier ones.
 
@@ -315,21 +328,27 @@ the later ones build on the earlier ones.
    server: a `deliver` effect is the model's acceptance of a message, not a
    broker's delivery.
 2b. **Plain TCP, unauthenticated** — the driver that couples the session to a
-   carrier, the `Std.Async.TCP` carrier and the `IO`/async loop, with reconnect
-   and subscription replay as a machine transition. Its `CONNECT` carries no
-   credential fields at all. `no_responders` is added here, with the transport
-   that gives it a meaning. Scenarios run against a real `nats-server`, and what
-   they establish is an observation of that server: delivery, a loud protocol
-   failure, a subscription resumed after a drop. They are not a proof of a
-   delivery guarantee, and this client claims none.
+   carrier, the `Std.Async.TCP` carrier and the `IO`/async loop. Those exist in
+   `packages/transport-tcp`: the client, the socket and the service facade, with
+   the core's `Credential` and `Signer` carried through unchanged. What the phase
+   still needs is reconnect and subscription replay — a machine transition over
+   state the session already retains — and `no_responders` in `CONNECT`: without
+   it a request to a subject nobody subscribes to settles as `timeout` rather
+   than `noResponders`. Scenarios run against a real `nats-server`, and what they
+   establish is an observation of that server: delivery and a loud protocol
+   failure. They are not a proof of a delivery guarantee, and this client claims
+   none.
 3. **Authentication** — authentication actually happening: the signer
    `Nats.Auth` leaves as a seam, implemented with Ed25519 over `INFO`'s nonce,
    and then token, user/password, NKey and JWT/creds each exercised end to end
    against a `nats-server` configured for that mode. Reading the credentials and
    binding their `CONNECT` fields is already done, in phase 1.
-4. **Transports beyond plain TCP** — `ws://` then `wss://` over LeanHttp's
-   WebSocket binary messages, each supplying only a carrier. `tls://` follows
-   only if a client must speak NATS TLS directly.
+4. **Transports beyond plain TCP** — `ws://` then `wss://`, each supplying only
+   a carrier. The plaintext `ws://` transport exists in `packages/transport-ws`
+   over the pinned `leanws`, and its broker checks run against a WebSocket
+   listener with `no_tls: true`. `wss://` — TLS, an ingress-terminated tunnel,
+   reconnect and replay — is not in the tree, and `tls://` follows only if a
+   client must speak NATS TLS directly.
 
 JetStream is a target after these four phases, not a replacement for them: it is
 built on plain NATS, so a client has to carry ordinary messages first. It remains a

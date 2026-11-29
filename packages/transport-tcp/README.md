@@ -11,7 +11,7 @@ here, and this package changes no core module.
 |---|---|
 | `NatsTransport/Channel.lean` | the socket: resolve, connect, read, write, flush, close |
 | `NatsTransport/Client.lean` | the read loop, the handshake, the effect executor, and the caller's commands |
-| `NatsTransport/Service.lean` | the service runtime: the core's responder model driven over this client |
+| `NatsTransport/Service.lean` | the TCP operations over the core's shared responder runtime |
 | `NatsTransportTest/` | the checks, run against a real `nats-server` |
 
 ## The runtime
@@ -118,24 +118,35 @@ The public surface, all in `Nats.Transport.TCP`:
 
 ## The service runtime
 
-`NatsTransport/Service.lean` runs the core's verified service model over this
-client. `Nats.Transport.TCP.Service.start client service subjects` subscribes to
-each exact subject key once (a repeated entry would answer every request
-twice), flushes so the broker has processed the interest before it returns, and answers every inbound request with the model's own response: the
+`NatsTransport/Service.lean` serves the core's verified service model over this
+client. The serving loop itself is `Nats.Service.Runtime` in the core — the same
+module the WebSocket package drives (`packages/transport-ws/README.md`) — so
+this file supplies only the TCP operations: `subscribe`, `unsubscribe`,
+`publish`, `flush`, `next` and `waitClosed` pass straight through to the client,
+and `errorMessage` is this package's `ClientError.message`
+(`NatsTransport/Service.lean:32-41`). `Nats.Transport.TCP.Service.start client
+service subjects` keeps its name and type (`:73-80`): it subscribes to each
+exact subject key once (a repeated entry would answer every request twice),
+flushes with a bounded 5000 ms so the broker has processed the interest before
+it returns, and answers every inbound request with the model's own response: the
 message becomes a `Nats.Service.Request` (the id is a local counter — NATS
 request/reply carries none), `Nats.Service.Session.step` accepts it, a
 completion emits the handler's response, and the model's `publish` effects go to
-the socket in that order under one lock. A request the model refuses — no reply
-subject, a rejected payload, an unknown subject — produces no response, which is
-the protocol's own answer: the caller's request settles as its timeout. A
-response the transport refuses — a payload over the server's limit, an invalid
-reply subject — is reported on `Responder.nextFault` and serving continues, so
-the caller times out and the fault names why. The runtime's own ids are
-monotone, so its state resets to the initial one whenever nothing is pending,
-keeping the model's accepted-id bookkeeping bounded to the pending window. The
-runtime drives the model's accept and complete transitions; drain and close are the caller's
-transport-level lifecycle (`Client.drain`/`Client.close`). The caller stops a
-responder by closing the client.
+the socket in that order under one lock (`Nats/Service/Runtime.lean:101-135`). A
+setup that fails on a later subscription, or on that flush, withdraws what it
+already made (`Nats/Service/Runtime.lean:171-187`, `:205-222`). A request the
+model refuses — no reply subject, a rejected payload, an unknown subject —
+produces no response, which is the protocol's own answer: the caller's request
+settles as its timeout. A response the transport refuses — a payload over the
+server's limit, an invalid reply subject — is reported on `Responder.nextFault`
+and serving continues, so the caller times out and the fault names why. The
+runtime's own ids are monotone, so its state resets to the initial one whenever
+nothing is pending, keeping the model's accepted-id bookkeeping bounded to the
+pending window. The runtime drives the model's accept and complete transitions;
+drain and close are the caller's transport-level lifecycle
+(`Client.drain`/`Client.close`). The caller stops a responder by closing the
+client, which the runtime observes through `waitClosed`; the responder adds no
+close route of its own.
 
 `examples/echo/` is a runnable server and client on this path, with its own
 contract, handler and routing; the `service` check in the suite drives the
@@ -197,6 +208,7 @@ server; they do not establish it for every server or every interleaving.
   not manufacture one, because TCP segmentation decides whether a burst arrives
   in one read.
 - No reconnect, no TLS, no WebSocket; a dropped connection ends the client with
-  its cause.
+  its cause. The WebSocket transport is a separate package (`packages/transport-ws`),
+  and this package does not depend on it.
 - `Channel.flush` is a no-op: writes are not buffered and `send` completes only
   after the socket took the bytes. The protocol's flush is `Client.flush`.
