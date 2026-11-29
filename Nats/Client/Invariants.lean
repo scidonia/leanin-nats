@@ -47,6 +47,7 @@ namespace Nats.Client.Invariants
   Queue.slow_consumer_event_edge_triggered
   Queue.closed_state_no_delivery
   Queue.receive_blocked_arrival_is_counted_drop
+  Queue.receive_dropOldest_atomic
 
 /-! ## Queue ownership on the delivery path -/
 

@@ -1,9 +1,10 @@
 /-
   The axiom audit for the invariant bundles.
 
-  Every theorem in `Nats.Connection.Invariants.Wire` and
-  `Nats.Connection.Invariants.Machine` is a claim about this repository's own
-  code, so each one must rest on nothing but Lean's core axioms: `propext`,
+  Every theorem in `Nats.Connection.Invariants.Wire`,
+  `Nats.Connection.Invariants.Machine` and
+  `Nats.Connection.Invariants.InfoWitness` is a claim about this repository's
+  own code, so each one must rest on nothing but Lean's core axioms: `propext`,
   `Classical.choice` and `Quot.sound`.  `sorryAx` and any other axiom would make
   the theorem say less than it appears to, so the audit fails compilation when it
   finds one.
@@ -28,6 +29,7 @@
 import Lean
 import Nats.Connection.Invariants.Wire
 import Nats.Connection.Invariants.Machine
+import Nats.Connection.Invariants.InfoWitness
 import Nats.Connection.Invariants.OwnFrame
 import Nats.Connection.Invariants.Rebase
 import Nats.Connection.Invariants.DecodeSliceMsgOwnership
@@ -161,6 +163,13 @@ statements that pin acceptance to the carrier's fact. -/
   Machine.msg_step_delivery_names_frame_sid
   Machine.hmsg_step_delivery_names_frame_sid
   Machine.later_info_replaces_carried_max_payload
+
+/-! ## The fixed `INFO` object and the credentials payload (C35–C36) -/
+
+#assert_core_axioms
+  InfoWitness.info_parse_max_payload_eight
+  InfoWitness.jwt_payload_members
+  InfoWitness.jwt_payload_of_members
 
 /-! ## The connection's refinement of its decoder (C34) -/
 

@@ -7,8 +7,8 @@ none of them establishes anything about a server.
 
 ## 1. What is proven
 
-145 theorems are audited by the gate: 71 in `Nats/Connection/Invariants.lean:83-198`,
-37 in `Nats/Client/Invariants.lean:24-88` and 37 in
+149 theorems are audited by the gate: 74 in `Nats/Connection/Invariants.lean:85-207`,
+38 in `Nats/Client/Invariants.lean:24-94` and 37 in
 `Nats/Service/Invariants.lean:17-268`. What they establish, and where each statement
 stops:
 
@@ -82,7 +82,8 @@ with a reason containing `checksum`, stated as an append decomposition (`:608`);
 recoverable `-ERR` reports its exact text and stays connected
 (`Nats/Connection/Invariants/Machine.lean:1609`); each `MSG`/`HMSG` delivery carries the
 frame's live sid (`:1418`, `:1431`); a later `INFO` replaces the carried payload limit
-(`:464`).
+(`:464`), witnessed by the literal step from a carried `4` to the fixed frame's `8`
+(`Nats/Connection/Invariants/InfoWitness.lean:75`).
 
 **The pure client model (C37–C72).** The bundles in `Nats/Client/Invariants/` establish
 the model's own claims. A successful header parse is `WellFormed` and its field count is
@@ -116,10 +117,9 @@ leaves the frame alone, and composes with a clean close (`:4098-4284`).
 `C37` is the boundary rather than a theorem: the core's import graph adds no driver, its
 pure client model names no `IO`, and the core's serving `IO` lives in a handler's
 `respond` field and in the transport-neutral `Nats/Service/Runtime.lean`, which
-`Nats.lean` does not import. `C46`'s `dropOldest`
-condition has no separately gated theorem;
-it is covered by `receive` and the public policy checks. `C67` is the compiled public
-name surface. None of these statements says what a server sends or accepts.
+`Nats.lean` does not import. `C46`'s one-head `dropOldest` condition is
+`receive_dropOldest_atomic` (`Nats/Client/Invariants/Queue.lean:688`), with its literal
+full-queue witness (`:863`). `C67` is the compiled public name surface. None of these statements says what a server sends or accepts.
 
 **The service model.** The thirteen service results
 ([proof map](proofs.md#the-service-results)) establish the responder side's contract
@@ -242,23 +242,22 @@ The escaping in `escapeJson` (`Nats/Connection.lean:192-208`) is covered by
 token holding a quote and a backslash must produce the exact `CONNECT` effect carrying
 `\"` and `\\` and leave the connection connected (`:270-276`).
 
-Where a theorem has no concrete witness (below), the checks are the only concrete
-evidence for that path. That is weaker than an instantiated theorem and stronger than
-nothing; the [proof map](proofs.md) says which paths are in this position.
+Every universal theorem in the map now has a concrete witness; a fixed-input
+evaluation is its own instance. The [proof map](proofs.md) resolves each path to its
+declarations.
 
 ## 3. What is absent from the tree
 
-These are gaps against the identifiers, not silent omissions. A row about a witness
-names a theorem that is proved and gated; only its concrete `example` is missing. C35
-and C36 are different: they are support criteria with no declaration at all.
+None of the identifiers this map tracks is absent. C30's concrete witness is the literal
+step at `Nats/Connection/Invariants/InfoWitness.lean:75`; C35 is the fixed member list
+and member fold at `InfoWitness.jwt_payload_members`/`jwt_payload_of_members`
+(`:54`, `:63`); C36 is the fixed `{"max_payload":8}` parse at
+`InfoWitness.info_parse_max_payload_eight` (`:41`); all three are gated
+(`Nats/Connection/Invariants.lean:169-172`). C46 is
+`Queue.receive_dropOldest_atomic` (`Nats/Client/Invariants/Queue.lean:688`) with its
+literal witness (`:863`).
 
-| identifier | state |
-| --- | --- |
-| C30's concrete witness | `later_info_replaces_carried_max_payload` is proved and gated (`Nats/Connection/Invariants/Machine.lean:464`); no example instantiates it, because evaluating the fixed `INFO` object is not available. The nearest concrete evidence is `aLaterGreetingReplacesTheEnforcedPayloadLimit` (`NatsTest/Connection.lean:463`). |
-| C35 | Open support criterion. No declaration for the fixed JWT payload member evaluation (`Nats/Info.lean:396`), and no gate record. |
-| C36 | Open support criterion. No declaration for the fixed `{"max_payload":8}` parse evaluation (`Nats/Info.lean:408`), and no gate record. |
-
-C16 is not in this table. Its malformed-read example
+C16 needs no gap entry. Its malformed-read example
 (`Nats/Connection/Invariants/Machine.lean:1802`) applies `feed_outcome_accounted`
 to `PING\r\nBOGUS\r\n` and shows the ping's effects followed by exactly one close,
 so its witness set is 3 of 3.
@@ -359,9 +358,9 @@ configuration — delivery, request/reply, flush, drain and close against
 
 ## 6. Re-deriving this page
 
-- Counts come from source: the connection gate's eleven lists
-  (`Nats/Connection/Invariants.lean:83-198`) name 71 theorems, the client gate's nine
-  blocks (`Nats/Client/Invariants.lean:24-88`) name 37, the service gate's 37 blocks
+- Counts come from source: the connection gate's twelve lists
+  (`Nats/Connection/Invariants.lean:85-207`) name 74 theorems, the client gate's nine
+  blocks (`Nats/Client/Invariants.lean:24-94`) name 38, the service gate's 37 blocks
   (`Nats/Service/Invariants.lean:17-268`) name 37, and the six `run` groups name
   233 checks (`NatsTest/Main.lean:18`, `NatsTest/Client.lean:17-24`).
 - Rows in section 3 are re-checked by searching for the identifier's declaration and for

@@ -674,6 +674,46 @@ theorem receive_blocked_arrival_is_counted_drop (options : Options)
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   all_goals first | rfl | trivial
 
+/-! ## The drop-oldest replacement -/
+
+/-- One arrival under `dropOldest` is accounted for exactly once: it lands
+within capacity, or it evicts exactly the oldest entry and lands at the tail, or
+it is refused with the queue unchanged.  It is never both accepted and refused,
+and never admitted without either fitting or an entry leaving.
+
+The admission test is the transition's own: the arrival fits as the queue
+stands, or it fits behind an eviction of the head.  An in-capacity arrival
+appends and drops nothing; an evicting arrival replaces the head with the
+arrival and counts one drop. -/
+theorem receive_dropOldest_atomic
+    (options : Options) (subscription : Subscription) (msg : Msg)
+    (hvalid : options.valid = true)
+    (hpolicy : options.queuePolicy = .dropOldest)
+    (hopen : subscription.closed = false)
+    (hblocked : subscription.blocked = none) :
+    let result := receive options subscription msg
+    result.subscription.received = subscription.received + 1 ∧
+    (result.accepted = some msg ↔
+      options.hasRoom subscription msg = true ∨
+        ∃ head tail, subscription.queue = head :: tail ∧ options.hasRoomIn tail msg = true) ∧
+    (options.hasRoom subscription msg = true →
+      result.subscription.queue = subscription.queue ++ [msg] ∧
+      result.subscription.dropped = subscription.dropped) ∧
+    (options.hasRoom subscription msg = false →
+      (∀ head tail, subscription.queue = head :: tail →
+        options.hasRoomIn tail msg = true →
+        result.subscription.queue = tail ++ [msg] ∧
+        result.subscription.dropped = subscription.dropped + 1) ∧
+      (¬ (∃ head tail, subscription.queue = head :: tail ∧
+            options.hasRoomIn tail msg = true) →
+        result.subscription.queue = subscription.queue ∧
+        result.subscription.dropped = subscription.dropped + 1)) := by
+  unfold receive
+  simp only [hopen, hvalid, hpolicy, hblocked, Option.isSome, Bool.not_true]
+  repeat' split
+  all_goals simp_all
+  all_goals try exact ⟨_, _, ⟨rfl, rfl⟩, by assumption⟩
+
 /-! ## Literal witnesses -/
 
 /-- A message with a one-character payload. -/
@@ -816,6 +856,32 @@ example :
         [.receive (small "a"), .receive (small "b"), .receive (small "c"),
           .deliver, .deliver]).accepted :=
   delivered_is_fifo_subsequence _ _ _
+
+/-- The atomicity statement on a literal full queue: capacity two holding
+`[a, b]`, the arrival `c` evicts the head and lands at the tail in one
+transition, counted as one receipt and one drop. -/
+example :
+    let options : Options := { capTwo with queuePolicy := .dropOldest }
+    let subscription : Subscription :=
+      { emptySub with queue := [small "a", small "b"], received := 2 }
+    let result := receive options subscription (small "c")
+    result.accepted = some (small "c") ∧
+      result.subscription.received = subscription.received + 1 ∧
+      result.subscription.queue = [small "b", small "c"] ∧
+      result.subscription.dropped = subscription.dropped + 1 := by
+  have h := receive_dropOldest_atomic
+    { capTwo with queuePolicy := .dropOldest }
+    { emptySub with queue := [small "a", small "b"], received := 2 }
+    (small "c") (by decide) (by decide) (by decide) (by decide)
+  have hroom : ({ capTwo with queuePolicy := .dropOldest } : Options).hasRoom
+      { emptySub with queue := [small "a", small "b"], received := 2 } (small "c") = false := by
+    decide
+  have hroomIn : ({ capTwo with queuePolicy := .dropOldest } : Options).hasRoomIn
+      [small "b"] (small "c") = true := by decide
+  obtain ⟨hqueue, hdropped⟩ :=
+    (h.2.2.2 hroom).1 (small "a") [small "b"] rfl hroomIn
+  exact ⟨h.2.1.mpr (Or.inr ⟨small "a", [small "b"], rfl, hroomIn⟩),
+    h.1, hqueue, hdropped⟩
 
 /-- The bound statement on a literal run. -/
 example :
