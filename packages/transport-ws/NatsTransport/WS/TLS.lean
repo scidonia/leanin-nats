@@ -317,6 +317,19 @@ private def readCipher (t : Stream) (deadline : Nat) :
   | .chunk bytes => return .ok bytes
   | .timeout => return .error .timeout
 
+/-- Wait for ciphertext during the pump's life, bounded by `milliseconds`.
+A timeout leaves no read pending (the selector cancels it), so the pump can
+notice a close request and stop instead of blocking on a socket that never
+delivers. -/
+private def waitCipher (t : Stream) (milliseconds : Nat) :
+    Async (Option (Option ByteArray)) := do
+  let event ← Selectable.one #[
+    .case (t.socket.recvSelector cipherChunkBytes.toUInt64)
+      (fun chunk => pure (some chunk)),
+    .case (← Selector.sleep (Time.Millisecond.Offset.ofNat milliseconds))
+      (fun _ => pure (Option.none : Option (Option ByteArray)))]
+  return event
+
 /-- Send ciphertext, bounded by the caller's deadline. -/
 private def sendWithin (t : Stream) (pieces : Array ByteArray) (deadline : Nat) :
     Async (Except LeanWs.ConnectError Unit) := do
@@ -447,14 +460,19 @@ private partial def pump (t : Stream) : Async Unit := do
                 (some "the TLS session asked for input after the transport ended")
             running := false
           else
-            match ← t.socket.recv? cipherChunkBytes.toUInt64 with
+            match ← waitCipher t 1000 with
             | none =>
+                -- No ciphertext for a second: loop and re-check whether the
+                -- connection is being closed, so the pump cannot block a
+                -- close on a socket that never delivers.
+                pure ()
+            | some none =>
                 -- The transport ended.  Tell the session and let it judge the
                 -- end: a close_notify ends the stream cleanly, and a stream
                 -- that stopped without one fails with the truncation error.
                 inputEnded := true
                 inputEof t
-            | some chunk =>
+            | some (some chunk) =>
                 match ← feed t chunk with
                 | .error message =>
                     t.failure.set (some message)
@@ -479,6 +497,18 @@ private def sendCloseNotify (t : Stream) (output : ByteArray) : IO Unit :=
     let expiring : Async Unit := sleep (Time.Millisecond.Offset.ofNat 1000)
     let _ ← Async.block (Async.race sending expiring)
     pure ()
+  catch _ => pure ()
+
+/-- Shut a socket's write side down, bounded so a libuv shutdown that never
+settles cannot hold a close forever.  A refused or timed-out shutdown is not
+reported: the caller is already tearing the connection down, and the handle is
+released with the socket. -/
+private def shutdownSocket (socket : Std.Async.TCP.Socket.Client) : IO Unit := do
+  try
+    let closing : Async Unit := socket.shutdown
+    let expiring : Async Unit :=
+      Async.sleep (Time.Millisecond.Offset.ofNat 1000)
+    Async.block (Async.race closing expiring)
   catch _ => pure ()
 
 /-- Release one connection exactly once.
@@ -519,7 +549,7 @@ private def dispose (t : Stream) (closeNotify : Bool) : IO Unit := do
     if !output.isEmpty then sendCloseNotify t output
   finally
     t.wire.unlock
-  try Async.block t.socket.shutdown catch _ => pure ()
+  shutdownSocket t.socket
   t.state.atomically do
     let state ← get
     if state.freed then pure ()
@@ -713,7 +743,7 @@ private def openSession (uri : Std.Http.URI) (host : String) (port : UInt16)
   let caFile := config.caFile.map toString
   match ← openRaw host caFile with
   | .error message =>
-      try Async.block socket.shutdown catch _ => pure ()
+      shutdownSocket socket
       return .error (.connect message)
   | .ok handle =>
       let stream ← newStream socket host handle options.session.recvChunkBytes
