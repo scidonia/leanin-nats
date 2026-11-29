@@ -9,7 +9,7 @@ imports anything from this directory.
 It also holds the responder runtime both transports serve through,
 `Nats/Service/Runtime.lean`. That is the one core module whose functions return
 `IO` (`Nats/Service/Runtime.lean:51-228`); it is not in `Nats.lean`'s import graph
-(`Nats.lean:10-21`), so a consumer of the pure model does not pull it in, and the
+(`Nats.lean:10-25`), so a consumer of the pure model does not pull it in, and the
 transport packages import it directly. It adds no second copy of the model's
 semantics: each inbound message becomes a `Nats.Service.Request` for
 `Nats.Service.Session.step`, and the model's response effects are carried out in
@@ -20,27 +20,30 @@ lives under `packages/` as its own Lake package:
 
 | directory | what it is | depends on |
 |---|---|---|
-| `auth/` | the user/pass and token credentials; no crypto | the core |
-| `auth-nkey/` (planned) | a `Signer` for nkey/JWT via a chosen crypto library | the core, the crypto library |
+| `auth/` | the user/password and token credentials; no crypto | the core |
+| `auth-nkey/` | seed-only NKey, seeded `.creds` JWT and bearer JWT; Ed25519 via OpenSSL | the core, OpenSSL |
 | `transport-tcp/` | the socket reader/writer, the feed loop, and the TCP operations over the shared responder runtime | the core, its runtime (Lean's `Std.Async`) |
 | `transport-ws/` | the RFC 6455 upgrade and binary carrier over the pinned `leanws` (`packages/transport-ws/lakefile.toml:23-26`), the read loop, and the WebSocket operations over the same responder runtime | the core, `leanws` |
 
-`auth/`, `transport-tcp/` and `transport-ws/` exist; `auth-nkey/` does not yet. A
-package is added when its work starts, not before.
+All four exist. A package is added when its work starts, not before.
 
 Runnable examples live in `examples/`, outside the packages: they use the
 packages from outside, the way a caller does, and each is a worked use of a
-published interface. `examples/echo/` is the echo service and client.
+published interface. `examples/echo/` is the echo service and client;
+`examples/auth-nkey/` holds the fake-peer client-route scenarios and the live
+NKey/seeded/bearer broker checks.
 
 ## The interfaces a package plugs into
 
 The core establishes that these exist and never depends on an implementation:
 
-- **Auth** — `Nats.Connection.Auth.Credential` (user/pass, token, nkey/JWT) and
-  `Nats.Connection.Auth.Signer` (a function answering the server's nonce). The
-  core carries a `Credential` and a `Signer`; `noSigner` refuses to handshake
-  rather than send an unsigned credential. A package supplies `Signer`
-  implementations; two packages may implement the same algorithm side by side.
+- **Auth** — `Nats.Connection.Credential` (user/password, token, NKey, or
+  JWT with an optional seed) and `Nats.Auth.Signer` (a function answering the
+  server's nonce). The core carries a `Credential` and a `Signer`; a seeded JWT
+  or NKey with no signer refuses to handshake rather than send an unsigned
+  credential, while a bearer JWT (no seed) needs no signer. `noSigner` is the
+  refusing default. A package supplies `Signer` implementations; two packages
+  may implement the same algorithm side by side.
 - **Transport** — the pure receive path (`Nats.Wire`/`Nats.Connection`/the
   client `feed` and the ordered effect list). A transport package owns the IO
   and calls that seam; the core never names a socket, a runtime thread, or a
@@ -55,8 +58,11 @@ The core establishes that these exist and never depends on an implementation:
 
 1. Create `packages/<name>/lakefile.toml` with `[[require]] name = "nats"` and a
    relative `path` back to the root; keep the package's own dependencies there.
+   The exception is a native C target: Lake 4.35's TOML has no key for a C
+   source, so `auth-nkey` uses `lakefile.lean` with its C target, archive and
+   `-lcrypto`, and OpenSSL is in the flake's shell and check inputs.
 2. Build it with `lake build` from its directory — the workspace check does the
-   same for every package it finds.
+   same for every package it finds (`lakefile.toml` or `lakefile.lean`).
 3. Say in the package's `README` what evidence it carries: the checks it runs,
    any proof it adds, and which dependency (a runtime, a crypto library) is
    trusted rather than proven.
@@ -71,4 +77,8 @@ package's own manifest — never in the core.
 
 The core's proofs are the core's evidence. A package's runtime, its crypto, and
 its HTTP library are the package's evidence and are named as such: a signature
-this repository did not prove is not a signature this repository proved.
+this repository did not prove is not a signature this repository proved. The
+`auth-nkey` OpenSSL bridge is trusted native code: it validates a 32-byte seed
+and moves raw Ed25519 signature and public-key bytes, while the base64url and
+NKey spellings are Lean code covered by checks. Its live evidence is limited to
+the server version and configuration named in `packages/auth-nkey/README.md`.

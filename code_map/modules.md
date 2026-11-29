@@ -129,44 +129,55 @@ follow `connect_urls`, `ws_connect_urls` or `ldm`; `parse` has no field for them
 
 ## `Nats.Auth` — credentials and `CONNECT` auth fields
 
-`Nats/Auth.lean` reads the two blocks of a `.creds` file and binds a credential to the
-authentication fields `CONNECT` carries. It stops at encoding and binding: it does not
-verify a JWT signature, derive a public key from a seed, or implement a signer
-(`:14-31`).
+`Nats/Auth.lean` reads the two blocks of a `.creds` file, encodes a user public NKey, and
+binds a credential to the authentication fields `CONNECT` carries. It stops at encoding
+and binding: it does not verify a JWT signature, derive a public key from a seed, or
+implement a signer (`:9-22`).
 
-**Seed.** `Seed` (`:48`) is the NKey type prefix and 32 secret bytes; `seedPrefixByte`
+**Seed.** `Seed` (`:49`) is the NKey type prefix and 32 secret bytes; `seedPrefixByte`
 is `144`, `userSeedType` is `160` (a user seed begins `SU`), and `seedKeyBytes` is 32
-(`:73-79`). `decodeBase` (`:112`) is canonical only: padding, a character outside the
+(`:76-82`). `decodeBase` (`:115`) is canonical only: padding, a character outside the
 alphabet, a length that does not end on a byte boundary and non-zero spare bits are
-all refused (`:101-140`). `crc16` (`:156`) is CRC16/XMODEM over prefix, type and key.
-`decodeSeed` (`:174`) checks the 36-byte size, the prefix, the user type and the
-little-endian checksum, and returns only the key bytes (`:174-205`).
+all refused (`:84-141`). `crc16` (`:159`) is CRC16/XMODEM over prefix, type and key.
+`decodeSeed` (`:236`) checks the 36-byte size, the prefix, the user type and the
+little-endian checksum, and returns only the key bytes (`:236-256`).
 
-**JWT.** `jwtSubject` (`:207`) splits the token into three base64url segments, decodes
+**Public NKey encoding.** `userPublicPrefixByte` (`:174`) is the user type byte, and
+`encodeUserPublicNKey` (`:217`) writes the prefix, the 32 raw Ed25519 bytes and a
+little-endian CRC16/XMODEM as unpadded base32, refusing any other key length
+(`:167-224`). The base32 alphabet and the checksum are this module's, not the optional
+package's.
+
+**JWT.** `jwtSubject` (`:269`) splits the token into three base64url segments, decodes
 all three for validity, and reads the payload with `Nats.Info.members`, so only a
 top-level `sub` counts: a nested `sub` is not this JWT's subject and a duplicate is
-ambiguous rather than last-wins (`:196-230`).
+ambiguous rather than last-wins (`:258-289`).
 
-**Creds text.** `parseCreds` (`:334`) requires exactly one JWT block and exactly one
+**Creds text.** `parseCreds` (`:396`) requires exactly one JWT block and exactly one
 seed block, in either order, each with one line of non-whitespace text; a second
 block, a nested or unclosed marker, an unknown marker, or an end without a begin is an
-error (`:232-333`). CRLF line endings are read (`:325-331`).
+error (`:291-405`). CRLF line endings are read. The subject stays part of the parsed
+credential; `jwtAuth` does not send it as `nkey`.
 
-**Auth fields.** `Signer` (`:353`) is `Seed → String → Except String String`; it is a
-seam, and `sig` is whatever it returns. `AuthFields` (`:364`) is an ordered list of
-member names and text. `tokenAuth` (`:399`) yields `auth_token`; `userPasswordAuth`
-(`:410`) yields `user`, `pass`; `nkeyAuth` (`:428`) yields `nkey`, `sig`, with the
-public key supplied by the caller because deriving it needs Ed25519; `jwtAuth` (`:444`)
-yields `jwt`, `nkey`, `sig`, reading `nkey` from the JWT it actually sends. An empty
-credential, a missing or empty nonce, a failing or empty-signature signer and a JWT
-without a seed are errors (`:373-397,399-463`).
+**Auth fields.** `Signer` (`:415`) is `Seed → String → Except String String`; it is a
+seam, and `sig` is whatever it returns. `AuthFields` (`:427`) is an ordered list of
+member names and text. `tokenAuth` (`:463`) yields `auth_token`; `userPasswordAuth`
+(`:474`) yields `user`, `pass`; `nkeyAuth` (`:492`) yields `nkey`, `sig`, with the
+public key supplied by the caller because deriving it needs Ed25519; `jwtAuth` (`:511`)
+yields `jwt`, `sig` when the credential is seeded and `jwt` alone when it is a bearer
+token, never emitting `nkey`. An empty JWT is refused; a seeded JWT needs a nonempty
+nonce and a signer, while a bearer JWT ignores both (`:407-527`).
 
-**The two results.** `jwtAuth_success_binds_payload_subject` (`:465`) says every
-successful `jwtAuth` result binds `nkey` to that JWT's payload subject;
-`decodeSeed_bad_crc_names_checksum` (`:532`) says every structurally valid user seed
+**The results.** `jwtAuth_seeded_success_fields` (`:529`) says a successful seeded
+`jwtAuth` has a nonempty signature, a nonempty JWT and nonce, the signer's exact result,
+and `fields = [("jwt", jwt), ("sig", signature)]`; `jwtAuth_bearer_success_fields`
+(`:570`) says a successful bearer `jwtAuth` has a nonempty JWT and
+`fields = [("jwt", jwt)]` for any nonce and signer;
+`decodeSeed_bad_crc_names_checksum` (`:608`) says every structurally valid user seed
 with a bad CRC is refused with a reason containing `checksum`, stated as the
 decomposition `pre ++ "checksum" ++ post` over the predicate
-`userSeedBytesWithBadCrc` (`:516`).
+`userSeedBytesWithBadCrc` (`:592`). The two JWT statements have concrete `example`
+declarations (`NatsTest/Auth.lean:487`, `:507`).
 
 ## `Nats.Connection` — the protocol machine
 
@@ -697,17 +708,17 @@ totality proof and `feed_refines_decoded_frames` (C34) (`:17-26`).
 
 The module imports `Lean`, both result bundles and the six ownership bundles
 (`:28-36`) and defines one command, `#assert_core_axioms` (`:46-79`), then invokes it
-over ten explicit lists (`:83-183`).
+over ten explicit lists (`:83-184`).
 
 For each name the command resolves the declaration, requires a theorem
 (`.thmInfo`) whose type is a proposition, collects its complete axiom set with
 `Lean.collectAxioms` — the kernel record rather than the text of `#print axioms` —
 prints one line with the rendered set (including `[]`), and fails compilation when a
 set contains `sorryAx` or any name outside `{propext, Classical.choice, Quot.sound}`
-(`:47-79`). The ten lists are the 23 wire results, the 28 machine results, the six
-replacement results, the one refinement result and the six ownership results: 64
-audited theorems in this module's registrations (`:83-106`, `:110-138`, `:142-148`,
-`:152-153`, `:157-183`).
+(`:47-79`). The ten lists are the 23 wire results, the 28 machine results, the seven
+replacement results, the one refinement result and the six ownership results: 65
+audited theorems in this module's registrations (`:83-106`, `:110-138`, `:142-149`,
+`:153-154`, `:158-184`).
 
 There is no module sweep; every audited theorem is named in one of the lists, and the
 gate runs because `Nats.lean:14` imports this module, `Nats.lean:20` imports
@@ -750,15 +761,16 @@ the same read (`DecodeSliceMsgOwnership.lean:525`,
 
 `NatsTest/Harness.lean` is the whole harness: `Result` (`:8`), `check` (`:18`) and
 `checkEq` (`:26`) print one line per check, and `summarize` (`:30`) prints the tally
-and decides the exit status. `NatsTest/Main.lean:15` runs five groups in order and
+and decides the exit status. `NatsTest/Main.lean:16` runs six groups in order and
 returns 0 only when every check passed.
 
 | module | checks | registered at | subject |
 | --- | --- | --- | --- |
 | `NatsTest/Wire.lean` | 31 | `:303` | encodings; each frame shape; incomplete versus malformed; two frames in one buffer; a completed message owning its frame, with every field a range of it |
 | `NatsTest/Info.lean` | 14 | `:113` | fields, unknown members, nested decoys, wrong types, escapes, trailing bytes |
-| `NatsTest/Auth.lean` | 62 | `:569` | creds blocks, base32/CRC, JWT subject, the four field bindings and their refusals |
-| `NatsTest/Connection.lean` | 72 | `:955` | handshake bytes, auth-value escaping, phase refusals, delivery routing, flush order, error classes, close and drain, `CONNECT` composition, a delivery keeping the decoded frame's bytes |
+| `NatsTest/Auth.lean` | 66 | `:694` | creds blocks, base32/CRC, JWT subject, the public NKey encoder, the field bindings (NKey, seeded and bearer JWT) and their refusals |
+| `NatsTest/Connection.lean` | 74 | `:978` | handshake bytes, auth-value escaping, phase refusals, delivery routing, flush order, error classes, close and drain, `CONNECT` composition, a delivery keeping the decoded frame's bytes |
+| `NatsTest/JwtHandshake.lean` | 2 | `:98` | the seeded JWT and bearer CONNECT shapes at the handshake |
 | `NatsTest/Client/Headers.lean` | 7 | `:105` | ordered and exact header fields, 503, wrong version, malformed status and pair, incomplete and trailing blocks |
 | `NatsTest/Client/Inbound.lean` | 3 | `:147` | the exact carried limit, one fatal close on an oversize payload, a later `INFO` moving the limit |
 | `NatsTest/Client/Subject.lean` | 5 | `:85` | wildcard publish refusal, subscription wildcard positions, token refusals, exact inbox bytes |
@@ -766,7 +778,7 @@ returns 0 only when every check passed.
 | `NatsTest/Client/Request.lean` | 7 | `:210` | the opening `SUB`/`PUB`, matching answer and timeout, late response and timeout, 503, close settlements |
 | `NatsTest/Client/Session.lean` | 16 | `:653` | invalid commands, typed handshake refusals, malformed and fatal frames, reports and drops, drain and deadline, caller close, dequeue, blocked-arrival drops, queued and settled messages keeping their frames |
 
-223 checks are registered in total. Each drives the public API with literal bytes or
+231 checks are registered in total. Each drives the public API with literal bytes or
 literal deadlines and asserts on the ordered effects or the exact value; none opens a
 socket, reads a file or uses a clock. The connection journey
 `closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged`
