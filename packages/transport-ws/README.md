@@ -136,7 +136,7 @@ the plain `nats://` listener — and run against it. The others — the recovera
 error's text, the held-`PONG` drain, the post-close refusal and the five service
 checks — use a deterministic loopback peer, because the text a broker reports
 depends on server configuration this suite does not install, and those cases need a
-peer that holds or withholds a frame on command. Seventeen checks passed: nine
+peer that holds or withholds a frame on command. Eighteen checks passed: ten
 against a `nats-server` v2.15.3 WebSocket listener and eight against that peer.
 
 Run them from this directory:
@@ -146,7 +146,7 @@ nix develop -c lake build
 nix develop -c .lake/build/bin/nats-transport-ws-test
 ```
 
-The seventeen checks are:
+The eighteen checks are:
 
 | check | property |
 |---|---|
@@ -156,7 +156,8 @@ The seventeen checks are:
 | subscription.next | messages are handed over in publish order |
 | unsubscribe | a first payload arrives, then unsubscribe+flush suppresses the second within a bounded deadline |
 | request/reply | the response's subject is the observed request's exact reply |
-| request timeout | an unanswered request settles as timeout within its finite limit |
+| request (no responders) | a request to a subject nobody subscribes to settles as the broker's `noResponders` |
+| request timeout | a request to a live subscriber that does not answer settles as timeout within its finite limit |
 | events | a recoverable `-ERR`'s exact text is returned by `nextEvent` |
 | drain | completes cleanly only after the outstanding request times out |
 | drain (held PONG) | stays unresolved while the peer holds its `PONG`, then ends cleanly |
@@ -169,7 +170,7 @@ The seventeen checks are:
 | service withdrawal failure | a setup whose withdrawal is refused reports the withdrawal's error, not the setup error |
 
 Each check has a finite deadline and a named failure. The checks are listed at
-`NatsTransportWsTest/Suite.lean:771`, and the executable's entry point is
+`NatsTransportWsTest/Suite.lean:818`, and the executable's entry point is
 `NatsTransportWsTest/Main.lean`.
 
 Each file under `tests/` states one scenario — its actor, the public boundary it
@@ -209,8 +210,9 @@ every interleaving, or every proxy.
   with its cause.
 - No JetStream.
 - A text frame from the server ends the client rather than being reinterpreted.
-- A request to a subject nobody subscribes to settles as `timeout`, not
-  `noResponders`: the core's `CONNECT` does not advertise `no_responders`, so the
-  server sends nothing for that inbox.
+- A request to a subject nobody subscribes to settles as `noResponders` on the
+  broker's status-503 header, because `CONNECT` advertises `no_responders`
+  whenever the server announced headers. A request a live subscriber receives
+  but does not answer still settles as `timeout`, through the caller's deadline.
 - The loop drains each subscription's queue into its mailbox after every
   transition, so the core's queue bounds govern what one message enqueues.

@@ -191,7 +191,7 @@ def connectSendsTheClientsOptionsAsSoonAsTheGreetingArrives : IO Result :=
   | .error message => check name false s!"expected a handshake, got error: {message}"
   | .ok outcome =>
     check name
-      (outcome.effects == [.send (connectCommand ",\"echo\":false,\"headers\":true")]
+      (outcome.effects == [.send (connectCommand ",\"echo\":false,\"headers\":true,\"no_responders\":true")]
         && outcome.state.phase == .connected)
       s!"effects {repr outcome.effects}, phase {phaseName outcome.state.phase}"
 
@@ -213,8 +213,8 @@ def connectOffersHeadersOnlyWhenTheServerAnnouncesThem : IO Result :=
       (outcome.effects == [.send (connectCommand ",\"echo\":false")])
       s!"effects {repr outcome.effects}"
 
-def connectLeavesOutNoResponders : IO Result :=
-  let name := "CONNECT advertises headers and not no_responders"
+def connectAdvertisesHeadersAndNoResponders : IO Result :=
+  let name := "CONNECT advertises headers and no_responders when the server announced headers"
   match runHandshake serverInfo with
   | .error message => check name false s!"expected a handshake, got error: {message}"
   | .ok outcome =>
@@ -222,7 +222,20 @@ def connectLeavesOutNoResponders : IO Result :=
     | [command] =>
       let text := render command
       check name
-        (mentions text "\"headers\":true" && !mentions text "no_responders")
+        (mentions text "\"headers\":true" && mentions text "\"no_responders\":true")
+        s!"the command was {repr text}"
+    | other => check name false s!"expected one command, got {repr other}"
+
+def connectOmitsHeadersAndNoRespondersWhenNotAnnounced : IO Result :=
+  let name := "CONNECT names neither headers nor no_responders when the server announced no headers"
+  match runHandshake "{\"proto\":1}" with
+  | .error message => check name false s!"expected a handshake, got error: {message}"
+  | .ok outcome =>
+    match sends outcome with
+    | [command] =>
+      let text := render command
+      check name
+        (!mentions text "\"headers\":true" && !mentions text "\"no_responders\":true")
         s!"the command was {repr text}"
     | other => check name false s!"expected one command, got {repr other}"
 
@@ -979,7 +992,8 @@ def run : IO (List Result) :=
   [ connectSendsTheClientsOptionsAsSoonAsTheGreetingArrives
   , connectOmitsEchoWhenTheServerSpeaksNoProtocolGeneration
   , connectOffersHeadersOnlyWhenTheServerAnnouncesThem
-  , connectLeavesOutNoResponders
+  , connectAdvertisesHeadersAndNoResponders
+  , connectOmitsHeadersAndNoRespondersWhenNotAnnounced
   , connectCarriesTheCredentialsAuthFields
   , connectEscapesQuotesAndBackslashesInAuthValues
   , connectSignsTheNonceTheGreetingCarries
