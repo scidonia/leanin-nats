@@ -154,6 +154,12 @@ one member of an equal sorted fusion-normal cover; and
 (`Nats/Subject/CoverNormalFormEqOfSameLanguage.lean:14`) gives two valid
 pairwise-disjoint covers of one publish-subject language the same normal form.
 
+Neither the wildcard-routing model nor the cover results has a runtime route: the
+responder runtime's `Ops` is exact-key and one response per completion. The cover
+functions are used by the subject model and its proofs, and no runtime or
+transport route uses them; their proofs and witnesses stand on their own, and the
+served service is the exact-key model.
+
 **Message ownership.** Eight further gated results state the byte boundary of the
 receive and hand-over path, and they are not C-numbered. The one frame copy
 (`OwnFrame.ownFrame_copies_exact_prefix`, `Nats/Connection/Invariants/OwnFrame.lean:10`)
@@ -181,10 +187,10 @@ the theorem state the property a reader had in mind.
 
 ## 2. What is checked
 
-232 checks are registered across six groups and run by `nats-test`
+233 checks are registered across six groups and run by `nats-test`
 (`NatsTest/Main.lean:18`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
-(`NatsTest/Info.lean:113`), 66 credentials (`NatsTest/Auth.lean:694`), 75 machine
-(`NatsTest/Connection.lean:1007`), 44 client-model checks
+(`NatsTest/Info.lean:113`), 66 credentials (`NatsTest/Auth.lean:694`), 76 machine
+(`NatsTest/Connection.lean:1020`), 44 client-model checks
 (`NatsTest/Client.lean:17-24`) — 7 headers, 3 inbound, 5 subject, 6 queue, 7 request
 and 16 session — and 2 JWT handshake checks (`NatsTest/JwtHandshake.lean:98`). Each
 drives a public function with literal bytes or a literal deadline and asserts on the
@@ -201,15 +207,15 @@ Checking establishes a different thing from proving. A check covers the bytes it
 passes; a theorem covers every input its statement quantifies over. The two are kept
 for what each does best:
 
-- exact command bytes for `CONNECT` composition (`NatsTest/Connection.lean:205-298`) and
-  the greeting checks, refusal and verified-carrier acceptance (`:300-331`);
+- exact command bytes for `CONNECT` composition (`NatsTest/Connection.lean:205-334`) and
+  the greeting checks, refusal and verified-carrier acceptance (`:300-334`);
 - the frame shapes and incomplete-versus-malformed distinction (`NatsTest/Wire.lean:97-211`);
 - the `INFO` reader's treatment of unknown members, nested decoys and wrong types
   (`NatsTest/Info.lean:38-111`);
 - the credentials parser's block structure, base32/CRC refusals, JWT subject rules and
   the public NKey encoder vectors (`NatsTest/Auth.lean:298-690`);
 - the machine's whole caller flows: handshake, delivery routing, flush order, every
-  `-ERR` class, close and drain (`NatsTest/Connection.lean:146-960`);
+  `-ERR` class, close and drain (`NatsTest/Connection.lean:146-1019`);
 - the client model's header block and refusals, exact-limit and over-limit payloads with
   a same-run control for the suppressed trailing `PING`, the three queue policies, the
   byte-cap boundary, request matching, late answers, 503 and close settlements
@@ -221,14 +227,14 @@ for what each does best:
 - the ownership boundary from the public side: a literal three-frame read whose fields
   are the expected ranges of each message's frame (`decodeSliceOwnsMessages`,
   `NatsTest/Wire.lean:243`), a delivery keeping the decoded frame's bytes
-  (`aDeliveryKeepsTheDecodedFramesBytes`, `NatsTest/Connection.lean:960`), and a
+  (`aDeliveryKeepsTheDecodedFramesBytes`, `NatsTest/Connection.lean:973`), and a
   message followed into a queue and a request settlement
   (`queuedAndSettledMessagesKeepTheirFrames`, `NatsTest/Client/Session.lean:585`).
 
 The escaping in `escapeJson` (`Nats/Connection.lean:192-208`) is covered by
-`connectEscapesQuotesAndBackslashesInAuthValues` (`NatsTest/Connection.lean:255`): a
+`connectEscapesQuotesAndBackslashesInAuthValues` (`NatsTest/Connection.lean:268`): a
 token holding a quote and a backslash must produce the exact `CONNECT` effect carrying
-`\"` and `\\` and leave the connection connected (`:257-263`).
+`\"` and `\\` and leave the connection connected (`:270-276`).
 
 Where a theorem has no concrete witness (below), the checks are the only concrete
 evidence for that path. That is weaker than an instantiated theorem and stronger than
@@ -242,8 +248,8 @@ and C36 are different: they are support criteria with no declaration at all.
 
 | identifier | state |
 | --- | --- |
-| C30's concrete witness | `later_info_replaces_carried_max_payload` is proved and gated (`Nats/Connection/Invariants/Machine.lean:464`); no example instantiates it, because evaluating the fixed `INFO` object is not available. The nearest concrete evidence is `aLaterGreetingReplacesTheEnforcedPayloadLimit` (`NatsTest/Connection.lean:450`). |
-| C35 | Open support criterion. No declaration for the fixed JWT payload member evaluation (`Nats/Info.lean:367`), and no gate record. |
+| C30's concrete witness | `later_info_replaces_carried_max_payload` is proved and gated (`Nats/Connection/Invariants/Machine.lean:464`); no example instantiates it, because evaluating the fixed `INFO` object is not available. The nearest concrete evidence is `aLaterGreetingReplacesTheEnforcedPayloadLimit` (`NatsTest/Connection.lean:463`). |
+| C35 | Open support criterion. No declaration for the fixed JWT payload member evaluation (`Nats/Info.lean:396`), and no gate record. |
 | C36 | Open support criterion. No declaration for the fixed `{"max_payload":8}` parse evaluation (`Nats/Info.lean:408`), and no gate record. |
 
 C16 is not in this table. Its malformed-read example
@@ -274,13 +280,13 @@ The core library does not provide these, and no theorem is about them:
   exists, and no publish is buffered across a drop (`Nats/Connection.lean:12-17,80-84`).
 - **Request/reply through a connection.** The `Nats.Connection` caller commands are
   exactly `publish`, `subscribe`, `unsubscribe`, `flush` and `close`
-  (`Nats/Connection.lean:579-676`). A request is a pure model instance above the
-  connection (`Nats/Client/Request.lean`), matched by its exact inbox; `no_responders`
-  is left out of `CONNECT` on purpose (`:26-27`, `:227-240`), and a server sends the
-  status-503 header only when the client advertises the option, so over these
-  transports a no-subscriber request settles as `timeout`. The model's 503 settlement
-  is checked against a scripted `HMSG` and is unreachable on the wire until the option
-  is advertised.
+  (`Nats/Connection.lean:614-687`). A request is a pure model instance above the
+  connection (`Nats/Client/Request.lean`), matched by its exact inbox. `CONNECT`
+  advertises `no_responders` whenever the server announced headers (`:23-29`,
+  `:252-258`), so a request to a subject nobody subscribes to settles as
+  `noResponders` on the server's status-503 header, while a request a live
+  subscriber receives but does not answer settles as `timeout`. The checks observe
+  both outcomes against a real server.
 - **TLS.** An `INFO` requiring TLS ends the connection with a cause only when the
   carrier established no verified TLS (`Nats.Connection.tlsDemandUnmet`,
   `Nats/Connection.lean:358`); a verified `wss://` carrier answers the same greeting, and
@@ -314,12 +320,11 @@ The core library does not provide these, and no theorem is about them:
   (`Nats/Service/Session.lean:1-36`, `:152-182`).
 
 The phases that own these are phase 2b (plaintext TCP and real-server scenarios, whose
-driver and TCP carrier are in `packages/transport-tcp`, without reconnect or replay and
-without advertising `no_responders`), phase 3 (the auth packages with the real signer
-and the observed server modes) and phase 4 (other transports: `packages/transport-ws`
-carries `ws://` and verified `wss://`, while reconnect, replay and client-certificate
-authentication are not in the tree)
-(`docs/architecture.md`, "Phases").
+driver and TCP carrier are in `packages/transport-tcp`, without reconnect or replay),
+phase 3 (the auth packages with the real signer and the observed server modes) and
+phase 4 (other transports: `packages/transport-ws` carries `ws://` and verified
+`wss://`, while reconnect, replay and client-certificate authentication are not in
+the tree) (`docs/architecture.md`, "Phases").
 
 ## 5. What no theorem here says
 
@@ -352,7 +357,7 @@ configuration — delivery, request/reply, flush, drain and close against
   (`Nats/Connection/Invariants.lean:83-198`) name 71 theorems, the client gate's nine
   blocks (`Nats/Client/Invariants.lean:24-93`) name 37, the service gate's 35 blocks
   (`Nats/Service/Invariants.lean:17-250`) name 35, and the six `run` groups name
-  232 checks (`NatsTest/Main.lean:18`, `NatsTest/Client.lean:17-24`).
+  233 checks (`NatsTest/Main.lean:18`, `NatsTest/Client.lean:17-24`).
 - Rows in section 3 are re-checked by searching for the identifier's declaration and for
   an `example` beside it; a new witness would make a row stale.
 - The gate runs on `nix develop -c lake build`; the checks run on

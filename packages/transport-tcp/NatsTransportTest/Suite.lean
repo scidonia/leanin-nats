@@ -126,20 +126,54 @@ def checkRequestReply (checks : Checks) (port : UInt16) : IO Unit :=
               s!"the answer was {repr answered} ({msg.payload.size} bytes) on {repr (subjectText msg)}, \
                  reply={repr msg.reply}; expected {repr "pong"} on an INBOX. subject with no reply")
 
-/-- A request nobody answers settles as the caller's deadline, through the
-core's timeout input rather than a hang.
+/-- A request to a subject nobody subscribes to settles as the server's
+`noResponders`, not as the caller's deadline.
 
-The handshake this client sends does not advertise `no_responders`, so the
-server sends nothing for an unsubscribed inbox; the deadline is what ends the
-request, and its settlement is the core's `timeout`. -/
-def checkRequestTimeout (checks : Checks) (port : UInt16) : IO Unit :=
-  checks.check "request: an unanswered request settles as the caller's timeout" do
+The client's `CONNECT` advertises `no_responders`, so the server answers a
+request whose subject has no interest with a status-503 header on the request's
+inbox. The core's request layer reads that header as `RequestError.noResponders`.
+The deadline is long enough that a settlement by timeout cannot pass. -/
+def checkRequestNoResponders (checks : Checks) (port : UInt16) : IO Unit :=
+  checks.check "request: a request to an unsubscribed subject settles as noResponders" do
     let client ← startClient checks port
-    let result ← client.request "transport.checks.unanswered" "x".toUTF8 400
+    let result ← client.request "transport.checks.no-responders" "x".toUTF8 5000
     let _ ← client.close
     match result with
-    | .ok (.error .timeout) => pure (.ok ())
-    | other => pure (.error s!"expected a timeout settlement, got: {describeRequest other}")
+    | .ok (.error .noResponders) => pure (.ok ())
+    | other => pure (.error s!"expected a noResponders settlement, got: {describeRequest other}")
+
+/-- A request to a live subscriber that never answers settles as the caller's
+deadline, through the core's timeout input rather than a hang.
+
+The subscriber is a second connection, so the request is not the requester's own
+echo: it takes the request from its subscription and withholds a reply. The
+check binds the observed delivery to the subscription, so the timeout can only be
+reported for a request a live subscriber saw. -/
+def checkRequestTimeout (checks : Checks) (port : UInt16) : IO Unit :=
+  checks.check "request: a subscriber that does not answer leaves the request to its timeout" do
+    let subscriber ← startClient checks port
+    let requester ← startClient checks port
+    let subject := "transport.checks.unanswered"
+    match ← subscriber.subscribe subject with
+    | .error error => pure (.error s!"the subscriber could not subscribe: {error}")
+    | .ok subscription => do
+      match ← subscriber.flush 2000 with
+      | .error error => return .error s!"the subscriber's flush failed: {error}"
+      | .ok () => pure ()
+      let call ← IO.asTask (requester.request subject "x".toUTF8 400)
+      let seen ← nextWithin subscription 2000
+      let settled ← IO.wait call
+      let _ ← subscriber.close
+      let _ ← requester.close
+      match seen with
+      | none => pure (.error "the live subscriber received no request within 2000 ms")
+      | some _ =>
+        match settled with
+        | .error failure => pure (.error s!"the request task failed: {failure}")
+        | .ok result =>
+          match result with
+          | .ok (.error .timeout) => pure (.ok ())
+          | other => pure (.error s!"expected a timeout settlement, got: {describeRequest other}")
 
 /-- A clean close hands over the messages already delivered, then ends the
 subscription, and refuses a command afterwards with the closed phase.
@@ -535,6 +569,7 @@ def runChecks (checks : Checks) (port : UInt16) : IO Unit := do
   checkHandshake checks port
   checkPubSub checks port
   checkRequestReply checks port
+  checkRequestNoResponders checks port
   checkRequestTimeout checks port
   checkClose checks port
   checkDrain checks port

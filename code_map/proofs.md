@@ -354,7 +354,9 @@ The registrations:
 
 That is 143 audited theorem names: 71 in the connection gate, 37 in the client gate and
 35 in the service gate — the eleven service results above plus the gate's fourteen
-wildcard-routing, six subject and four wildcard-cover names.
+wildcard-routing, six subject and four wildcard-cover names. The wildcard-routing
+and cover names are model-only: no runtime or transport route drives them; the
+cover functions are used by the subject model and its proofs.
 The gate is the evidence for C20: a theorem resting on `sorryAx` or on any other axiom
 cannot pass, and the report makes each theorem's actual set visible rather than leaving
 a silent pass. What the gate does not do is establish a statement's meaning; a clean
@@ -372,10 +374,10 @@ evidence is the `readsPayloadSubject` check. C36 leaves C30 without its fixed
 | --- | --- | --- |
 | C26 | `Nats.Auth.jwtAuth_seeded_success_fields` (`Nats/Auth.lean:529`) and `Nats.Auth.jwtAuth_bearer_success_fields` (`:570`) | Present: two `example` declarations at `NatsTest/Auth.lean:487` and `:507` |
 | C27 | `Nats.Auth.decodeSeed_bad_crc_names_checksum` (`Nats/Auth.lean:608`), over `userSeedBytesWithBadCrc` (`:592`) | Present: `NatsTest/Auth.lean:368`, applying the theorem to the `seedBadChecksum` fixture |
-| C28 | `Machine.recoverable_err_step_reports_exact_text` (`Nats/Connection/Invariants/Machine.lean:1609`) | 2 examples, `:1620`, `:1627` |
-| C29 | `Machine.msg_step_delivery_names_frame_sid` (`:1418`), `Machine.hmsg_step_delivery_names_frame_sid` (`:1431`) | 2 examples, `:1445`, `:1455` |
+| C28 | `Machine.recoverable_err_step_reports_exact_text` (`Nats/Connection/Invariants/Machine.lean:1609`) | 2 examples, `:1623`, `:1631` |
+| C29 | `Machine.msg_step_delivery_names_frame_sid` (`:1418`), `Machine.hmsg_step_delivery_names_frame_sid` (`:1431`) | 2 examples, `:1449`, `:1459` |
 | C30 | `Machine.later_info_replaces_carried_max_payload` (`:464`) | Deferred: theorem proved and gated; the concrete INFO parse is blocked on the same reader |
-| C31 | no theorem: the suite's shape | `closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged` (`NatsTest/Connection.lean:895`) is the retired journey check, now ordinary |
+| C31 | no theorem: the suite's shape | `closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged` (`NatsTest/Connection.lean:908`) is the retired journey check, now ordinary |
 
 The seven theorems are gated (`Nats/Connection/Invariants.lean:156-163`). C26's two
 statements are universally quantified and proved, and the tree contains their concrete
@@ -383,7 +385,7 @@ witnesses; the field checks `jwtFields` (`NatsTest/Auth.lean:596`) and
 `jwtFieldsSendTheTokenItself` (`:605`) cover the exact seeded and bearer `CONNECT`
 shapes. C30 remains proved but without a concrete witness, because the fixed `INFO` parse
 (C36) is absent; its nearest evidence is
-`aLaterGreetingReplacesTheEnforcedPayloadLimit` (`NatsTest/Connection.lean:450`). C35
+`aLaterGreetingReplacesTheEnforcedPayloadLimit` (`NatsTest/Connection.lean:463`). C35
 still leaves the `.creds` subject's fixed member evaluation to the
 `readsPayloadSubject` check (`NatsTest/Auth.lean:298`).
 

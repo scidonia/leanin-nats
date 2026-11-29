@@ -52,11 +52,11 @@
 
       # `nix flake check` runs the workspace gate in a sandbox: it builds the
       # core and every optional package, then runs the core suite, the transport
-      # and auth package suites, the auth-nkey pure checks and flow contract,
-      # and the WebSocket scenario drivers.  The echo example is built; the
-      # auth-nkey live script is outside the gate.  A change that breaks
-      # elaboration or a check fails a check rather than waiting for someone to
-      # run the gate by hand.
+      # and auth package suites, the auth-nkey pure checks, flow contract and
+      # live checks, and the WebSocket scenario drivers.  The live checks
+      # generate their credentials with `nats auth` and start their own brokers.
+      # The echo example is built.  A change that breaks elaboration or a check
+      # fails a check rather than waiting for someone to run the gate by hand.
       check =
         pkgs:
         pkgs.runCommand "nats-lean-check"
@@ -68,8 +68,11 @@
               git
               coreutils
               # The transport and auth package suites drive a real broker; they
-              # are built here, and a run needs `nats-server` on `PATH`.
+              # are built here, and a run needs `nats-server` on `PATH`.  The
+              # auth-nkey live script generates its operator and account
+              # credentials with `nats auth`, so the client is here too.
               nats-server
+              natscli
             ];
           }
           ''

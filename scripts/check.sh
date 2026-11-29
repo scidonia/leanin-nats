@@ -1,18 +1,22 @@
 #!/usr/bin/env bash
 # The workspace gate: build the core, run its checks, then build and run the
-# transport and auth package suites, the auth-nkey pure checks and flow
-# contract, the echo build, the WebSocket scenario drivers and the three
-# `wss://` contract executables (`nats-transport-ws-contract-wss-channel`,
-# `-wss-direct` and `-wss-terminated`).  The auth-nkey
-# live script runs separately.
+# transport and auth package suites, the auth-nkey pure, flow and live checks,
+# the echo build, the WebSocket scenario drivers and the three `wss://` contract
+# executables (`nats-transport-ws-contract-wss-channel`, `-wss-direct` and
+# `-wss-terminated`).
+#
+# The auth-nkey live script generates its own operator and account credentials
+# with `nats auth` and starts its own brokers, so the gate needs `natscli` but
+# no prepared credentials.
+#
+# The scenario drivers are the ones the `Running` sections of
+# `packages/transport-ws/tests/*.md` name; this script derives that list rather
+# than repeating it, so a new scenario enters the gate by adding its driver
+# there.
 #
 # This is the full gate; `scripts/packages-build.sh` is the separate build-only
 # helper, and `nix flake check` runs this script in a sandbox.  A step that
 # fails stops the run.
-#
-# The auth-nkey live script (`examples/auth-nkey/scripts/test.sh`) is not part
-# of this gate: it needs `natscli` and operator credentials it generates at run
-# time, so it runs on its own where those are available.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -43,6 +47,9 @@ step "examples/auth-nkey: build and run the flow contract"
   && lake build nats-auth-nkey-flow-contract \
   && ./.lake/build/bin/nats-auth-nkey-flow-contract)
 
+step "examples/auth-nkey: live checks (its own brokers)"
+bash examples/auth-nkey/scripts/test.sh
+
 step "examples/echo: build"
 (cd examples/echo && lake build)
 
@@ -58,20 +65,43 @@ step "packages/transport-ws: build the scenario peers"
     NatsTransportWsTest.ContractLifecyclePeer \
     NatsTransportWsTest.ContractServicePeer)
 
-drivers=(
-  ContractStart
-  ContractFlush
-  ContractPublish
-  ContractUnsubscribe
-  ContractRequestReply
-  ContractRequestTimeout
-  ContractNextEvent
-  ContractDrain
-  ContractDrainDeadline
-  ContractCloseDelivery
-  ContractPostCloseRefusal
-  ContractService
-)
+# The driver list is the one the scenario files name, not a second list here.
+# A scenario file that cannot be read is a failure, not a partial list: grep
+# exits 1 when nothing matches, which falls through to the empty-list error
+# below, and any higher status (an unreadable or missing file) stops the gate.
+step "packages/transport-ws: derive the scenario drivers"
+grep_status=0
+driver_matches="$(
+  grep -hoE 'lake env lean --run NatsTransportWsTest/[A-Za-z0-9_]+\.lean' \
+    packages/transport-ws/tests/*.md
+)" || grep_status=$?
+if (( grep_status > 1 )); then
+  echo "cannot read the scenario files under packages/transport-ws/tests/*.md" >&2
+  exit 1
+fi
+driver_names="$(
+  if [[ -n "$driver_matches" ]]; then
+    printf '%s\n' "$driver_matches" \
+      | sed -E 's#.*NatsTransportWsTest/([A-Za-z0-9_]+)\.lean#\1#' \
+      | sort -u
+  fi
+)"
+if [[ -z "$driver_names" ]]; then
+  echo "no scenario drivers named under packages/transport-ws/tests/*.md" >&2
+  exit 1
+fi
+
+drivers=()
+while IFS= read -r driver; do
+  if [[ ! -f "packages/transport-ws/NatsTransportWsTest/$driver.lean" ]]; then
+    echo "scenario driver NatsTransportWsTest/$driver.lean is named under" \
+      "packages/transport-ws/tests but has no file" >&2
+    exit 1
+  fi
+  drivers+=("$driver")
+done <<< "$driver_names"
+
+printf 'scenario drivers (%d): %s\n' "${#drivers[@]}" "${drivers[*]}"
 
 for driver in "${drivers[@]}"; do
   step "packages/transport-ws: driver $driver"

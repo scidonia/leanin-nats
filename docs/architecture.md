@@ -89,12 +89,12 @@ Phase 2a adds the pure client model: `Headers`, `Msg`, `Subject`,
 `Subscription`, `Request` and `Client`, and the responder side, `Nats.Service`,
 which is pure on the same terms — a handler whose contract is a field, and the
 session that runs it. Phase 2b's driver and TCP carrier are in
-`packages/transport-tcp`, without reconnect or replay and without advertising
-`no_responders`; the WebSocket transport in `packages/transport-ws` carries `ws://`
-and verified `wss://`. Phase 3's `packages/auth` supplies token and user/password
-credentials, and `packages/auth-nkey` implements the signer seam with the NKey,
-seeded-JWT and bearer-JWT credentials. Phase 4's `wss://` carrier exists; its
-reconnect and replay do not.
+`packages/transport-tcp`, without reconnect or replay; the WebSocket transport
+in `packages/transport-ws` carries `ws://` and verified `wss://`.
+Phase 3's `packages/auth` supplies token and user/password credentials, and
+`packages/auth-nkey` implements the signer seam with the NKey, seeded-JWT and
+bearer-JWT credentials. Phase 4's `wss://` carrier exists; its reconnect and
+replay do not.
 
 ## The invariant
 
@@ -121,13 +121,14 @@ Before the greeting nothing may be sent: `CONNECT` has to be the client's first
 command, so a publish, a subscribe or a flush in that phase is refused rather than
 queued. `CONNECT` is built from the greeting: no `+OK` is asked for, `tls_required`
 is true exactly when the carrier established verified TLS, `echo:false` is asked for
-only when the server speaks protocol 1 or later, and `headers:true` only when the
-server announced header support. A greeting that requires TLS over a carrier that
-established no verified TLS, or that requires authentication with no credential
-supplied, ends the connection instead of producing a command that cannot work. One
-predicate decides both halves — the refusal and the `CONNECT` flag read the
-carrier's fact (`Nats.Connection.tlsDemandUnmet`, `Nats/Connection.lean:358`) — so a
-verified `wss://` carrier answers a demand a plaintext one refuses.
+only when the server speaks protocol 1 or later, and `headers:true` with
+`no_responders:true` only when the server announced header support. A greeting that
+requires TLS over a carrier that established no verified TLS, or that requires
+authentication with no credential supplied, ends the connection instead of producing
+a command that cannot work. One predicate decides both halves — the refusal and the
+`CONNECT` flag read the carrier's fact (`Nats.Connection.tlsDemandUnmet`,
+`Nats/Connection.lean:358`) — so a verified `wss://` carrier answers a demand a
+plaintext one refuses.
 
 The subscription table is keyed by sid, and both it and the outbound policy — the
 payload limit, the protocol generation, the header and echo decisions — are plain
@@ -255,6 +256,12 @@ service gate
 (`Nats/Service/Invariants.lean:20,23,26,29,45,61,77,92,109,125,141,157,173,188`).
 Neither route has a server-side subscription: matching is the model's own, and the
 runtime's setup subscribes only to the exact keys it is handed.
+
+The wildcard model is a model only. `Nats.Service.Runtime.Ops` subscribes one exact
+key and publishes one response per completion, so no transport serves the
+wildcard fan-out; the cover results under `Nats/Subject/` are retained theory,
+used by the subject model and its proofs, with no runtime or transport route
+using them. The served service is the exact-key model.
 
 **The session holds accepted work as data.** `Session.State` is a phase, the
 request ids already accepted, and the pending entries still waiting for
@@ -472,15 +479,13 @@ TCP operations over the shared responder runtime. Its `Config` carries the core'
 an unauthenticated `CONNECT` is one configuration rather than the only one and
 authentication happens above this package once a signer is supplied.
 
-Two parts of the phase are still missing. Reconnect and subscription replay are a
+One part of the phase is still missing. Reconnect and subscription replay are a
 machine transition over state the session already retains, and the loop does not
-perform them: a dropped connection ends the client with its cause. And `CONNECT`
-does not advertise `no_responders`: the core leaves it out on purpose, and a
-server sends the status-503 header only when the client advertises the option, so
-a request to a subject nobody subscribes to settles as `timeout` rather than
-`noResponders` over either transport. The model's `noResponders` settlement is
-checked against a scripted `HMSG` and stays unreachable over the wire until the
-option is advertised.
+perform them: a dropped connection ends the client with its cause. `CONNECT`
+advertises `no_responders` whenever the server announced headers, so a request to
+a subject nobody subscribes to settles as `noResponders` on the server's
+status-503 header, and a request a live subscriber receives but does not answer
+still settles as `timeout`; the checks observe both against a real server.
 
 **Open.** To close this phase, scenarios against a real `nats-server` must show
 delivery, single delivery per queue group, request/reply, flush ordering, a loud
@@ -623,7 +628,7 @@ promise something no server agreed to.
 | the machine | scripted byte sequences and effects, no socket and no broker |
 | the pure client model | commands, scripted server bytes, literal deadlines and effects, no socket and no broker |
 | core over TCP | a real `nats-server` started by the check, plaintext (`packages/transport-tcp`); one observation of that build, not a proof |
-| core over WebSocket | a real `nats-server` with a plaintext `websocket` listener (`no_tls: true`), started by the check (`packages/transport-ws`); nine of its seventeen checks run against `nats-server v2.15.3`, the rest against a loopback peer |
+| core over WebSocket | a real `nats-server` with a plaintext `websocket` listener (`no_tls: true`), started by the check (`packages/transport-ws`); ten of its eighteen checks run against `nats-server v2.15.3`, the rest against a loopback peer |
 | the `wss://` carrier and client | three contracts against a real `nats-server v2.15.3`: six `Channel` cases over a TLS WebSocket listener with `openssl`-generated fixture certificates, a direct `Config.scheme := .wss` publish and flush against that listener, and the same client against a `no_tls: true` listener behind a test-only C TLS terminator (`packages/transport-ws/NatsTransportWsTest/ContractWss*.lean`, run by `scripts/check.sh`); observations of that build and those fixtures |
 | one scenario at a time | a deterministic loopback WebSocket peer, no broker (`packages/transport-ws/tests`, driven by `NatsTransportWsTest/Contract*.lean`) |
 

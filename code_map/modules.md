@@ -207,10 +207,10 @@ binds the credential's fields through `Nats.Auth`, records
 `CONNECT` (`:372-391`). `connectOptions` (`:245`) writes the mandatory members first
 and in fixed order — `verbose:false`, `pedantic:false`, `tls_required` from the
 carrier's fact, `lang:"Lean"`, `version:"0.1.0"`, `protocol:1` — then `echo:false`
-when the server speaks protocol 1 or later, then `headers:true` when the server
-announced header support, then the auth fields in their bound order (`:245-259`).
-Auth values are escaped as JSON strings (`:192-208`), because a token or password may
-carry a quote.
+when the server speaks protocol 1 or later, then `headers:true` and
+`no_responders:true` when the server announced header support, then the auth fields
+in their bound order (`:245-259`). Auth values are escaped as JSON strings
+(`:192-208`), because a token or password may carry a quote.
 
 **Frames.** `step` (`:519`) dispatches on phase: a terminal machine ignores every
 frame; before the greeting only `INFO`, `-ERR` and `+OK` are meaningful, and `PING`,
@@ -650,6 +650,10 @@ wildcard-routing model's (`Nats.Service.Wildcard`, `Handler.lean:85-412` and
 connection gate's (`Nats/Connection/Invariants.lean:46-79`); this module adds names,
 and `Nats.lean:25` imports it, so the default library build runs all 35.
 
+The wildcard-routing model and the cover results are model-only: no runtime or
+transport route drives them; the cover functions are used by the subject model and
+its proofs. The exact-key model is the served one.
+
 The service model has no group in `NatsTest`: its concrete evidence is the witness
 beside each theorem, not a check. The transport packages' `service` checks exercise
 the runtime that drives it, against a broker or a loopback peer (see
@@ -794,7 +798,7 @@ returns 0 only when every check passed.
 | `NatsTest/Wire.lean` | 31 | `:303` | encodings; each frame shape; incomplete versus malformed; two frames in one buffer; a completed message owning its frame, with every field a range of it |
 | `NatsTest/Info.lean` | 14 | `:113` | fields, unknown members, nested decoys, wrong types, escapes, trailing bytes |
 | `NatsTest/Auth.lean` | 66 | `:694` | creds blocks, base32/CRC, JWT subject, the public NKey encoder, the field bindings (NKey, seeded and bearer JWT) and their refusals |
-| `NatsTest/Connection.lean` | 75 | `:1007` | handshake bytes, auth-value escaping, the carrier's TLS fact in the handshake, phase refusals, delivery routing, flush order, error classes, close and drain, `CONNECT` composition, a delivery keeping the decoded frame's bytes |
+| `NatsTest/Connection.lean` | 76 | `:1020` | handshake bytes, auth-value escaping, the carrier's TLS fact in the handshake, phase refusals, delivery routing, flush order, error classes, close and drain, `CONNECT` composition, a delivery keeping the decoded frame's bytes |
 | `NatsTest/JwtHandshake.lean` | 2 | `:98` | the seeded JWT and bearer CONNECT shapes at the handshake |
 | `NatsTest/Client/Headers.lean` | 7 | `:105` | ordered and exact header fields, 503, wrong version, malformed status and pair, incomplete and trailing blocks |
 | `NatsTest/Client/Inbound.lean` | 3 | `:147` | the exact carried limit, one fatal close on an oversize payload, a later `INFO` moving the limit |
@@ -803,7 +807,7 @@ returns 0 only when every check passed.
 | `NatsTest/Client/Request.lean` | 7 | `:210` | the opening `SUB`/`PUB`, matching answer and timeout, late response and timeout, 503, close settlements |
 | `NatsTest/Client/Session.lean` | 16 | `:657` | invalid commands, typed handshake refusals, malformed and fatal frames, reports and drops, drain and deadline, caller close, dequeue, blocked-arrival drops, queued and settled messages keeping their frames |
 
-232 checks are registered in total. Each drives the public API with literal bytes or
+233 checks are registered in total. Each drives the public API with literal bytes or
 literal deadlines and asserts on the ordered effects or the exact value; none opens a
 socket, reads a file or uses a clock. The connection journey
 `closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged`
@@ -815,7 +819,7 @@ composes a dequeue, a dropped arrival, a pending request and the caller's clean
 close in one session trace. Three checks pin the ownership boundary from the public
 side: `decodeSliceOwnsMessages` (`NatsTest/Wire.lean:243`) decodes a literal
 three-frame read and asserts each field's frame and range,
-`aDeliveryKeepsTheDecodedFramesBytes` (`NatsTest/Connection.lean:960`) checks the
+`aDeliveryKeepsTheDecodedFramesBytes` (`NatsTest/Connection.lean:973`) checks the
 connection delivery, and `queuedAndSettledMessagesKeepTheirFrames`
 (`NatsTest/Client/Session.lean:585`) follows a message into a queue and into a
 request settlement.

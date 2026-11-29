@@ -7,7 +7,7 @@ effects land, and the service facade over the shared responder runtime. The core
 never imports anything from here.
 
 Two carriers are supported. `ws://` is the plaintext upgrade, where any TLS belongs
-to an ingress in front of the server; the seventeen-check suite runs the server's
+to an ingress in front of the server; the eighteen-check suite runs the server's
 WebSocket listener with `no_tls: true` for it
 (`NatsTransportWsTest/Broker.lean:87-93`). `wss://` is the same upgrade over a TLS
 connection this package establishes and verifies itself
@@ -201,7 +201,7 @@ the plain `nats://` listener — and run against it. The others — the recovera
 error's text, the held-`PONG` drain, the post-close refusal and the five service
 checks — use a deterministic loopback peer, because the text a broker reports
 depends on server configuration this suite does not install, and those cases need a
-peer that holds or withholds a frame on command. Seventeen checks passed: nine
+peer that holds or withholds a frame on command. Eighteen checks passed: ten
 against a `nats-server` v2.15.3 WebSocket listener and eight against that peer.
 
 Run them from this directory:
@@ -211,7 +211,7 @@ nix develop -c lake build
 nix develop -c .lake/build/bin/nats-transport-ws-test
 ```
 
-The seventeen checks are:
+The eighteen checks are:
 
 | check | property |
 |---|---|
@@ -221,7 +221,8 @@ The seventeen checks are:
 | subscription.next | messages are handed over in publish order |
 | unsubscribe | a first payload arrives, then unsubscribe+flush suppresses the second within a bounded deadline |
 | request/reply | the response's subject is the observed request's exact reply |
-| request timeout | an unanswered request settles as timeout within its finite limit |
+| request (no responders) | a request to a subject nobody subscribes to settles as the broker's `noResponders` |
+| request timeout | a request to a live subscriber that does not answer settles as timeout within its finite limit |
 | events | a recoverable `-ERR`'s exact text is returned by `nextEvent` |
 | drain | completes cleanly only after the outstanding request times out |
 | drain (held PONG) | stays unresolved while the peer holds its `PONG`, then ends cleanly |
@@ -246,7 +247,7 @@ contract under `tests/`:
 | WSS3 pre-terminated client (`tests/WSS3-client-uses-preterminated-wss.contract.md`) | a plaintext `websocket { no_tls: true }` listener plus a test-only C TLS terminator (`NatsTransportWsTest/ContractWssTerminator.c`) | the preflight `INFO` reports `tlsRequired = false` while the client's carrier is verified TLS; the `CONNECT` still declares `tls_required:true`, the exact payload reaches the broker, and no flush is asserted |
 
 The terminator is linked only into the WSS3 executable (`lakefile.lean:121-123`),
-never into `NatsTransportWs`, so neither the library nor the seventeen-check
+never into `NatsTransportWs`, so neither the library nor the eighteen-check
 executable carries test-only native code. Each fixture generates its certificates
 with the shell's `openssl` and reaches nothing outside loopback. A contract is an
 observation of `nats-server` 2.15.3, those fixture certificates and, for WSS3,
@@ -254,7 +255,7 @@ that terminator; none of them says anything about another server version or abou
 an ingress service this repository does not run.
 
 Each check has a finite deadline and a named failure. The checks are listed at
-`NatsTransportWsTest/Suite.lean:771`, and the executable's entry point is
+`NatsTransportWsTest/Suite.lean:818`, and the executable's entry point is
 `NatsTransportWsTest/Main.lean`.
 
 Each file under `tests/` states one scenario — its actor, the public boundary it
@@ -309,8 +310,9 @@ not skipped; nothing here proves that a verify call is correct.
   never followed.
 - No JetStream.
 - A text frame from the server ends the client rather than being reinterpreted.
-- A request to a subject nobody subscribes to settles as `timeout`, not
-  `noResponders`: the core's `CONNECT` does not advertise `no_responders`, so the
-  server sends nothing for that inbox.
+- A request to a subject nobody subscribes to settles as `noResponders` on the
+  broker's status-503 header, because `CONNECT` advertises `no_responders`
+  whenever the server announced headers. A request a live subscriber receives
+  but does not answer still settles as `timeout`, through the caller's deadline.
 - The loop drains each subscription's queue into its mailbox after every
   transition, so the core's queue bounds govern what one message enqueues.

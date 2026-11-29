@@ -98,8 +98,8 @@ verified-TLS fact and refuses a server `INFO` that demands TLS only when the
 carrier did not establish it (`Nats/Connection.lean:358`), so a direct TLS
 listener and a TLS-terminating ingress in front of a plaintext listener are both
 reachable while the core holds no certificate or cipher. Neither transport adds
-reconnect or subscription replay. The WebSocket package's seventeen checks pass —
-nine against a `nats-server` v2.15.3 WebSocket listener and eight against a
+reconnect or subscription replay. The WebSocket package's eighteen checks pass —
+ten against a `nats-server` v2.15.3 WebSocket listener and eight against a
 loopback peer — and three further contracts drive `wss://` against real listeners:
 six Channel cases, a direct TLS listener, and a pre-terminated listener behind a
 test-only TLS terminator. They are observations of that build and those fixtures,
@@ -125,15 +125,21 @@ core and package checks and the fake-peer scenarios.
 The axiom gate audits 143 theorem names — eleven of them the service model's
 contract and lifecycle results, fourteen the wildcard-routing model's, eight the
 message-ownership results of the receive and hand-over path, six the carrier-TLS
-handshake results, and four the wildcard-cover results — and `nats-test` runs 232
+handshake results, and four the wildcard-cover results — and `nats-test` runs 233
 checks. The gate runs during
 the default `Nats` build, so a broken proof fails `lake build`.
 The test library and the test executable are default targets, so `lake build`
 also compiles the checks, but it does not run them: a check whose assertion
 fails is reported when `nats-test` runs, which `scripts/packages-build.sh` and
-`nix flake check` make it do. Those 232 checks cover the protocol, the machine,
+`nix flake check` make it do. Those 233 checks cover the protocol, the machine,
 the client model and the auth handshake; the service side adds none, and its
 concrete evidence is the witness beside each of its audited theorems.
+
+The wildcard-routing model and the subject-cover results are proved models with no
+runtime route: `Nats.Service.Runtime` subscribes exact keys and publishes one
+response per completion; the cover functions are used by the subject model and
+its proofs, and no runtime or transport route uses them. They are retained as
+named model results, not served by either transport.
 
 ## Building and testing
 
@@ -147,6 +153,12 @@ nix develop -c .lake/build/bin/nats-test           # run the checks
 nix develop -c bash scripts/check.sh               # the workspace gate; steps in its header
 nix flake check                                    # the same gate in a sandbox
 ```
+
+`scripts/check.sh` runs the core suite, the transport and auth package suites
+(the auth suites and the auth-nkey live script start their own brokers), the
+auth-nkey flow contract, the echo build and the WebSocket scenario drivers. The
+driver list is derived from the driver each `packages/transport-ws/tests/*.md`
+file names, so a new scenario is added there rather than in the script.
 
 `lake build` compiles the tests too: `NatsTest` and `nats-test` are default
 targets, so `lake build` compiles the test library and the executable. It does
@@ -225,13 +237,13 @@ The format is the one documented at
   the machine itself speaks no TLS and the flag states what the carrier provides;
   `echo:false` only when the
   server speaks protocol 1, because the option does not exist before that; and
-  `headers:true` only when the server announced headers, which is safe because
-  an `HMSG` is routed to the subscription its sid names. `no_responders` is
-  left out of `CONNECT`: a server sends the status-503 header only when the
-  client advertises the option, so a no-subscriber request settles as
-  `timeout` over either transport. The model's `noResponders` settlement is
-  checked against a scripted `HMSG`, and no server yields it until the option
-  is advertised.
+  `headers:true` with `no_responders:true` only when the server announced
+  headers, which is safe because an `HMSG` is routed to the subscription its
+  sid names. `no_responders` is what makes a server answer a request to a
+  subject nobody subscribes to with a status-503 header on the request's
+  inbox, which `Request` settles as `noResponders`; a request a live subscriber
+  receives but does not answer still settles as `timeout`. Both transports
+  observe both outcomes against a real server.
 - **A later `INFO` is normal traffic.** The protocol lets a server re-send it
   whenever something changes, so the machine applies the payload limit it
   carries instead of failing. It never follows an advertised address: the URL
@@ -372,14 +384,14 @@ the later ones build on the earlier ones.
    driver that couples the session to a carrier, the `Std.Async.TCP` carrier and
    the `IO`/async loop. The transport `Config` carries an optional credential and
    signer, so an unauthenticated `CONNECT` is one configuration rather than the
-   only one. `no_responders` is not advertised in `CONNECT`: the core leaves it
-   out on purpose, and a server sends the status-503 header only when the client
-   advertises the option, so a no-subscriber request settles as `timeout` over
-   either transport. The model's `noResponders` settlement is checked against a
-   scripted `HMSG` and is unreachable over the wire until the option is
-   advertised. Reconnect and subscription replay remain outstanding: the machine
-   retains the subscription table and outbound policy for a later transition, but
-   no reconnect transition or publish buffering across a drop exists. Scenarios
+   only one. The client advertises `no_responders` in `CONNECT` whenever the
+   server announced headers, so a request to a subject nobody subscribes to
+   settles as `noResponders` on the server's status-503 header, and a request a
+   live subscriber receives but does not answer still settles as `timeout`; both
+   transports observe both outcomes against a real server. Reconnect and
+   subscription replay remain outstanding: the machine retains the subscription
+   table and outbound policy for a later transition, but no reconnect transition
+   or publish buffering across a drop exists. Scenarios
    against a real `nats-server` observe delivery, request/reply, flush ordering,
    drain and close, and their evidence is an observation of that server build, not
    a proof of a delivery guarantee; this client claims none. The current auth live
