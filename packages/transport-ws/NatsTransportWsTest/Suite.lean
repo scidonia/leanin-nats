@@ -736,6 +736,7 @@ def checkServiceWithdrawalFailure (checks : Checks) : IO Unit :=
       { subscribe := fun _ subject =>
           if subject == "first" then pure (.ok subject)
           else pure (.error subscriptionError)
+        invalidSubject := fun subject => s!"{subject} is not an exact subject key"
         unsubscribe := fun _ _ => pure (.error withdrawalError)
         publish := fun _ _ _ => pure (.ok ())
         flush := fun _ _ => pure (.ok ())
@@ -750,6 +751,7 @@ def checkServiceWithdrawalFailure (checks : Checks) : IO Unit :=
           s!"after a refused subscription, start returned {repr error}, not the refused withdrawal's {repr withdrawalError} (the subscription error was {repr subscriptionError})"
     let afterRefusedFlush : Nats.Service.Runtime.Ops Unit String String :=
       { subscribe := fun _ subject => pure (.ok subject)
+        invalidSubject := fun subject => s!"{subject} is not an exact subject key"
         unsubscribe := fun _ _ => pure (.error withdrawalError)
         publish := fun _ _ _ => pure (.ok ())
         flush := fun _ _ => pure (.error flushError)

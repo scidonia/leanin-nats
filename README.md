@@ -87,13 +87,16 @@ transport over Lean's `Std.Async` (`packages/transport-tcp`), which `examples/ec
 uses and the live auth checks run through, and a plaintext `ws://` WebSocket
 transport over the pinned `leanws` (`packages/transport-ws`; the upgrade and
 binary carrier are `NatsTransport/WS/Channel.lean:51-78`, and `start` is
-`NatsTransport/WS/Client.lean:499`). Neither adds reconnect or subscription replay,
+`NatsTransport/WS/Client.lean:504`). Neither adds reconnect or subscription replay,
 and neither speaks TLS: `wss` is left to an ingress. The WebSocket package's seventeen
 checks pass, nine of them against a plaintext `ws://` listener of `nats-server`
 v2.15.3 and eight against a loopback peer — one server build, not a promise about
 other versions. The core package holds one `IO` module, the transport-neutral
-responder runtime `Nats/Service/Runtime.lean:51-257`; it is outside `Nats.lean`'s
+responder runtime `Nats/Service/Runtime.lean:54-278`; it is outside `Nats.lean`'s
 import graph (`Nats.lean:10-25`) and the two transport packages import it directly.
+Its `start` subscribes only exact subject keys: a subject that is not one — a
+wildcard or a malformed token — is refused at start, loudly, before it is
+subscribed.
 There is no JetStream. A `publish` effect from `Nats.Service.Session` remains the
 responder asking for one response to be carried to a reply subject; the transport
 that carries it is the package's business. See [Roadmap](#roadmap).
@@ -208,8 +211,11 @@ The format is the one documented at
   server speaks protocol 1, because the option does not exist before that; and
   `headers:true` only when the server announced headers, which is safe because
   an `HMSG` is routed to the subscription its sid names. `no_responders` is
-  left out of `CONNECT`: the request layer recognizes status 503 from the
-  header block it parses, so that distinction does not depend on the option.
+  left out of `CONNECT`: a server sends the status-503 header only when the
+  client advertises the option, so a no-subscriber request settles as
+  `timeout` over either transport. The model's `noResponders` settlement is
+  checked against a scripted `HMSG`, and no server yields it until the option
+  is advertised.
 - **A later `INFO` is normal traffic.** The protocol lets a server re-send it
   whenever something changes, so the machine applies the payload limit it
   carries instead of failing. It never follows an advertised address: the URL
@@ -351,8 +357,11 @@ the later ones build on the earlier ones.
    the `IO`/async loop. The transport `Config` carries an optional credential and
    signer, so an unauthenticated `CONNECT` is one configuration rather than the
    only one. `no_responders` is not advertised in `CONNECT`: the core leaves it
-   out on purpose, and the model reads a status 503 from the response header block
-   instead. Reconnect and subscription replay remain outstanding: the machine
+   out on purpose, and a server sends the status-503 header only when the client
+   advertises the option, so a no-subscriber request settles as `timeout` over
+   either transport. The model's `noResponders` settlement is checked against a
+   scripted `HMSG` and is unreachable over the wire until the option is
+   advertised. Reconnect and subscription replay remain outstanding: the machine
    retains the subscription table and outbound policy for a later transition, but
    no reconnect transition or publish buffering across a drop exists. Scenarios
    against a real `nats-server` observe delivery, request/reply, flush ordering,
