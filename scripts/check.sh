@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # The workspace gate: build the core, run its checks, then build and run the
-# transport and auth package suites, the auth-nkey pure checks, flow contract
-# and live checks, the echo build and the WebSocket scenario drivers.
+# transport and auth package suites, the auth-nkey pure, flow and live checks,
+# the echo build, the WebSocket scenario drivers and the three `wss://` contract
+# executables (`nats-transport-ws-contract-wss-channel`, `-wss-direct` and
+# `-wss-terminated`).
 #
 # The auth-nkey live script generates its own operator and account credentials
 # with `nats auth` and starts its own brokers, so the gate needs `natscli` but
@@ -11,6 +13,11 @@
 # `packages/transport-ws/tests/*.md` name; this script derives that list rather
 # than repeating it, so a new scenario enters the gate by adding its driver
 # there.
+#
+# The three `wss://` contract executables are the slow set: each generates
+# temporary certificates and starts a real broker, so they are not part of the
+# default gate.  Set `NATS_LEAN_SLOW=1` (or run `scripts/check-slow.sh`) to
+# include them.
 #
 # This is the full gate; `scripts/packages-build.sh` is the separate build-only
 # helper, and `nix flake check` runs this script in a sandbox.  A step that
@@ -106,3 +113,27 @@ for driver in "${drivers[@]}"; do
   (cd packages/transport-ws \
     && timeout 120 lake env lean --run "NatsTransportWsTest/$driver.lean")
 done
+
+if [[ "${NATS_LEAN_SLOW:-0}" == "1" ]]; then
+  # The three `wss://` contracts are non-default executables, so the package
+  # build above does not produce them.  Each runs the public client against a
+  # real broker: the run needs the shell's `openssl` and `nats-server` on
+  # `PATH`, and each executable links the package's C targets — the OpenSSL
+  # session bridge for all three, and the pre-terminated TLS terminator for the
+  # third.  A driver that blocks turns into a failed step rather than a hung
+  # gate.  This is the slow set; the default gate skips it.
+  step "packages/transport-ws: wss contracts (slow set)"
+  (cd packages/transport-ws \
+    && lake build \
+      nats-transport-ws-contract-wss-channel \
+      nats-transport-ws-contract-wss-direct \
+      nats-transport-ws-contract-wss-terminated \
+    && echo 'wss contract: channel' \
+    && timeout 120 ./.lake/build/bin/nats-transport-ws-contract-wss-channel \
+    && echo 'wss contract: direct' \
+    && timeout 120 ./.lake/build/bin/nats-transport-ws-contract-wss-direct \
+    && echo 'wss contract: terminated' \
+    && timeout 120 ./.lake/build/bin/nats-transport-ws-contract-wss-terminated)
+else
+  printf '== packages/transport-ws: wss contracts (slow set; NATS_LEAN_SLOW=1 to run)\n'
+fi

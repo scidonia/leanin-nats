@@ -39,9 +39,10 @@
   An invalid subject, queue group, queue option or a command the phase does not
   allow is refused with a typed `CommandError` and no outcome at all, so no
   effect exists for it to carry out.  A handshake the client cannot complete is
-  refused with a typed `ConnectError`: a server that requires TLS and one that
-  requires credentials with none supplied are distinct values, because the
-  caller's repair differs.  Everything the protocol makes terminal — a
+  refused with a typed `ConnectError`: a server that demands TLS over a carrier
+  that established no verified TLS, and one that requires credentials with none
+  supplied, are distinct values because the caller's repair differs.  Everything
+  the protocol makes terminal — a
   malformed frame, a frame out of phase, an oversized payload, a fatal server
   `-ERR` — ends the session with one `closed (some cause)` carrying the cause,
   and nothing follows it.  A recoverable server `-ERR` is reported with the
@@ -223,12 +224,14 @@ inductive CommandError where
 /-- Why a handshake was refused.
 
 The server's greeting can ask for something this client cannot supply, and the
-two requests that matter to a caller differ in the repair: TLS is a transport
-this client does not speak, while authentication is a credential the caller
-could supply and retry.  A credential that is present but cannot bind its fields
-is refused with the binding's own reason. -/
+two requests that matter to a caller differ in the repair: TLS demanded over a
+carrier that establishes no verified TLS is a transport the caller chose wrong,
+while authentication is a credential the caller could supply and retry.  A
+credential that is present but cannot bind its fields is refused with the
+binding's own reason. -/
 inductive ConnectError where
-  /-- The server requires TLS, which this client does not speak. -/
+  /-- The server requires TLS, but this connection's carrier has not established
+  verified TLS.  The same greeting is accepted when the carrier has. -/
   | tlsRequired
   /-- The server requires authentication and the caller supplied no credential. -/
   | authRequired
@@ -526,12 +529,15 @@ def finishDrain (outcome : Outcome) : Outcome :=
 
 /-- Apply the server's greeting, refusing what this client cannot do.
 
-The two refusals a caller can repair differently are typed: TLS is a transport
-this client does not speak, and authentication is a credential the caller can
-supply.  A credential that cannot bind its fields is the third, with its own
-reason.  A refusal returns no outcome, so nothing reaches `Send`. -/
+The two refusals a caller can repair differently are typed: a TLS demand the
+carrier cannot meet — the carrier established no verified TLS, as a plaintext
+`ws://` or TCP transport does — and a missing credential.  A credential that
+cannot bind its fields is the third, with its own reason.  The carrier's fact is
+the connection state's, so a verified `wss://` transport answers the same
+greeting, and this check and the handshake's can never disagree.  A refusal
+returns no outcome, so nothing reaches `Send`. -/
 def connect (state : State) (info : Info.Info) : Except ConnectError Outcome := do
-  if info.tlsRequired then
+  if Connection.tlsDemandUnmet state.connection info then
     throw .tlsRequired
   if info.authRequired && state.connection.credential.isNone then
     throw .authRequired

@@ -26,8 +26,10 @@ data too, and its evidence is its audited theorems and their witnesses:
   and caller commands and returns the next state together with the effects a
   transport would carry out — bytes to send, a message to deliver, a flush
   acknowledged, a recoverable server error reported, the connection closed —
-  with the subscription table, the flush correlation, the payload limit and the
-  phase itself held as data.
+  with the subscription table, the flush correlation, the payload limit, the
+  phase itself, and the carrier's verified-TLS fact held as data. That fact
+  decides whether a greeting's TLS demand is answerable and whether `CONNECT`
+  declares `tls_required` (`Nats/Connection.lean:358`).
 - `Nats.Headers` and `Nats.Msg` read the header block an `HMSG` carries — the
   `NATS/1.0` line, an optional three-digit status and ordered `key: value`
   fields — keeping exact bytes and duplicate order, refusing a malformed or
@@ -84,14 +86,24 @@ neither reads from a socket, and a `deliver` effect is a message the model has
 accepted and left for the caller, not a broker-delivery guarantee. The drivers
 that carry those effects are optional packages under `packages/`: a plaintext TCP
 transport over Lean's `Std.Async` (`packages/transport-tcp`), which `examples/echo/`
-uses and the live auth checks run through, and a plaintext `ws://` WebSocket
-transport over the pinned `leanws` (`packages/transport-ws`; the upgrade and
-binary carrier are `NatsTransport/WS/Channel.lean:51-78`, and `start` is
-`NatsTransport/WS/Client.lean:504`). Neither adds reconnect or subscription replay,
-and neither speaks TLS: `wss` is left to an ingress. The WebSocket package's eighteen
-checks pass, ten of them against a plaintext `ws://` listener of `nats-server`
-v2.15.3 and eight against a loopback peer — one server build, not a promise about
-other versions. The core package holds one `IO` module, the transport-neutral
+uses and the live auth checks run through, and a WebSocket transport over the
+pinned `leanws` (`packages/transport-ws`; the upgrade and binary carrier are
+`NatsTransport/WS/Channel.lean:68-102`, and `start` is
+`NatsTransport/WS/Client.lean:542`). The WebSocket package carries `ws://` by
+default and verified `wss://` through its own OpenSSL handshake
+(`NatsTransport/WS/TLS.lean:760`): `Config.scheme` chooses the carrier and
+`Config.caFile` adds a PEM trust anchor to the system roots, and no configuration
+skips verification. The core itself speaks no TLS. It records the carrier's
+verified-TLS fact and refuses a server `INFO` that demands TLS only when the
+carrier did not establish it (`Nats/Connection.lean:358`), so a direct TLS
+listener and a TLS-terminating ingress in front of a plaintext listener are both
+reachable while the core holds no certificate or cipher. Neither transport adds
+reconnect or subscription replay. The WebSocket package's eighteen checks pass —
+ten against a `nats-server` v2.15.3 WebSocket listener and eight against a
+loopback peer — and three further contracts drive `wss://` against real listeners:
+six Channel cases, a direct TLS listener, and a pre-terminated listener behind a
+test-only TLS terminator. They are observations of that build and those fixtures,
+not a promise about other versions. The core package holds one `IO` module, the transport-neutral
 responder runtime `Nats/Service/Runtime.lean:54-278`; it is outside `Nats.lean`'s
 import graph (`Nats.lean:10-25`) and the two transport packages import it directly.
 Its `start` subscribes only exact subject keys: a subject that is not one — a
@@ -110,15 +122,16 @@ for a bearer JWT. The live observations of those styles are the six results
 recorded in `packages/auth-nkey/README.md`; the client routes are covered by the
 core and package checks and the fake-peer scenarios.
 
-The axiom gate audits 136 theorem names — eleven of them the service model's
+The axiom gate audits 143 theorem names — eleven of them the service model's
 contract and lifecycle results, fourteen the wildcard-routing model's, eight the
-message-ownership results of the receive and hand-over path, and four the
-wildcard-cover results — and `nats-test` runs 232 checks. The gate runs during
+message-ownership results of the receive and hand-over path, six the carrier-TLS
+handshake results, and four the wildcard-cover results — and `nats-test` runs 233
+checks. The gate runs during
 the default `Nats` build, so a broken proof fails `lake build`.
 The test library and the test executable are default targets, so `lake build`
 also compiles the checks, but it does not run them: a check whose assertion
 fails is reported when `nats-test` runs, which `scripts/packages-build.sh` and
-`nix flake check` make it do. Those 232 checks cover the protocol, the machine,
+`nix flake check` make it do. Those 233 checks cover the protocol, the machine,
 the client model and the auth handshake; the service side adds none, and its
 concrete evidence is the witness beside each of its audited theorems.
 
@@ -138,14 +151,17 @@ mismatch gives a `lake` that tries to fetch a toolchain of its own.
 nix develop -c lake build                          # library, test library and test executable
 nix develop -c .lake/build/bin/nats-test           # run the checks
 nix develop -c bash scripts/check.sh               # the workspace gate; steps in its header
-nix flake check                                    # the same gate in a sandbox
+nix develop -c bash scripts/check-slow.sh          # the gate plus the slow WSS contracts
+nix flake check                                    # the default gate in a sandbox
 ```
 
 `scripts/check.sh` runs the core suite, the transport and auth package suites
 (the auth suites and the auth-nkey live script start their own brokers), the
 auth-nkey flow contract, the echo build and the WebSocket scenario drivers. The
 driver list is derived from the driver each `packages/transport-ws/tests/*.md`
-file names, so a new scenario is added there rather than in the script.
+file names, so a new scenario is added there rather than in the script. The three
+`wss://` contract executables are the slow set under `scripts/check-slow.sh`
+(`NATS_LEAN_SLOW=1`), so the default gate and `nix flake check` skip them.
 
 `lake build` compiles the tests too: `NatsTest` and `nats-test` are default
 targets, so `lake build` compiles the test library and the executable. It does
@@ -157,7 +173,7 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 
 | Path | Contents |
 | --- | --- |
-| `flake.nix`, `flake.lock` | Lean 4.35.0 from nixpkgs, a C compiler and OpenSSL for the auth-nkey native bridge, `nats-server` and `natscli` for the transport broker checks and the live auth checks, and the pinned `leanws` input |
+| `flake.nix`, `flake.lock` | Lean 4.35.0 from nixpkgs, a C compiler and OpenSSL for the auth-nkey signer bridge and the WebSocket TLS bridge, `nats-server` and `natscli` for the transport broker checks and the live auth checks, and the pinned `leanws` input |
 | `lakefile.toml` | package `nats`: library `Nats`, test library `NatsTest`, executable `nats-test` |
 | `Nats/Wire.lean` | the protocol's byte format: `ClientCommand` encoding, the reference `ServerMessage` decoder, the view decoder and the grown receive buffer |
 | `Nats/Info.lean` | the `INFO` options object: nonce, payload limit, protocol generation, and the flags a client refuses to ignore |
@@ -172,7 +188,7 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 | `Nats/Service/` | the pure responder side: the handler and the contract it upholds, the responder session with its state invariants and total transition, and the service gate blocks |
 | `Nats/Service/Runtime.lean` | the transport-neutral responder runtime: the explicit transport operations and the serving loops the transport packages drive; not imported by `Nats.lean` |
 | `NatsTest/` | the checks and their harness; `NatsTest/Main.lean` is the executable's entry point |
-| `packages/` | one Lake package per dependency boundary: `auth` (token/user-password), `auth-nkey` (NKey, seeded JWT and bearer JWT via OpenSSL), `transport-tcp` and `transport-ws` (plaintext `ws://`); see `packages/README.md` |
+| `packages/` | one Lake package per dependency boundary: `auth` (token/user-password), `auth-nkey` (NKey, seeded JWT and bearer JWT via OpenSSL), `transport-tcp` (plaintext TCP) and `transport-ws` (`ws://` and verified `wss://`, the latter over OpenSSL); see `packages/README.md` |
 | `code_map/` | the module, proof and boundary maps for the code in the tree |
 | `docs/architecture.md` | the layering: pure protocol core, protocol machine, pure client model, one package per dependency boundary |
 | `examples/echo/` | a runnable echo service and client: a complete service — its contract, handler and proof — served over the TCP transport |
@@ -220,7 +236,9 @@ The format is the one documented at
   literals.
 - **`CONNECT` states what the client can do, not what it would like to.**
   `verbose:false` because the machine asks for no `+OK`; `pedantic:false`;
-  `tls_required:false` because it speaks no TLS; `echo:false` only when the
+  `tls_required` true exactly when the carrier established verified TLS, because
+  the machine itself speaks no TLS and the flag states what the carrier provides;
+  `echo:false` only when the
   server speaks protocol 1, because the option does not exist before that; and
   `headers:true` with `no_responders:true` only when the server announced
   headers, which is safe because an `HMSG` is routed to the subscription its
@@ -396,12 +414,23 @@ the later ones build on the earlier ones.
    six results recorded in `packages/auth-nkey/README.md`. They are
    observations of that setup, not a general server-acceptance guarantee.
    Reading credentials and binding `CONNECT` fields was phase 1.
-4. **Transports beyond plain TCP** — `ws://` then `wss://`, each supplying only
-   a carrier. The plaintext `ws://` transport exists in `packages/transport-ws`
-   over the pinned `leanws`, and its broker checks run against a WebSocket
-   listener with `no_tls: true`. `wss://` — TLS, an ingress-terminated tunnel,
-   reconnect and replay — is not in the tree, and `tls://` follows only if a
-   client must speak NATS TLS directly.
+4. **Transports beyond plain TCP** — `ws://` and verified `wss://`, each
+   supplying only a carrier. Both are in `packages/transport-ws` over the pinned
+   `leanws`: `Config.scheme` selects the plaintext upgrade or the same upgrade
+   over a TLS connection whose peer chain and host name are verified first, with
+   `Config.caFile` adding a PEM trust anchor to the system roots and no way to
+   skip verification. A listener that requires TLS announces `tls_required:true`
+   in its `INFO`; the client accepts that greeting because its carrier is
+   verified, and its `CONNECT` declares `tls_required:true`. A plaintext listener
+   (`no_tls: true`) behind a TLS-terminating ingress announces `false` while the
+   client's `CONNECT` still declares `true`, because the client-to-carrier hop is
+   verified either way. The `wss://` evidence is three contracts against local
+   `nats-server` builds: six Channel cases including certificate and host-name
+   refusals, a direct TLS listener, and the pre-terminated case through a
+   test-only TLS terminator. The phase is not closed: reconnect and subscription
+   replay do not exist, and no dev machine has reached a cluster through `wss`.
+   Client certificates and a direct `tls://` carrier are not in the tree, and
+   `tls://` follows only if a client must speak NATS TLS directly.
 
 JetStream is a target after these four phases, not a replacement for them: it is
 built on plain NATS, so a client has to carry ordinary messages first. It remains a

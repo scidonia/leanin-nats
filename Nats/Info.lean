@@ -309,7 +309,8 @@ structure Info where
   nonce : Option String := none
   /-- The server requires authentication. -/
   authRequired : Bool := false
-  /-- The server requires TLS, which this client does not speak. -/
+  /-- The server requires TLS.  The machine itself speaks no TLS, so this can be
+  answered only by a carrier that established verified TLS. -/
   tlsRequired : Bool := false
   /-- The server offers TLS. -/
   tlsAvailable : Bool := false
