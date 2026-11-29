@@ -4,10 +4,12 @@ license = "Apache-2.0"
 licenseFiles = ["LICENSE"]
 defaultTargets = ["Nats", "NatsTest", "nats-test"]
 
-# `NatsTest` and `nats-test` are default targets so that a change which breaks a
-# check fails `lake build`, rather than waiting for someone to run the suite by
-# hand.  The suite is pure: it decodes and encodes byte strings and needs no
-# broker.
+# `NatsTest` and `nats-test` are default targets so that `lake build` compiles
+# the checks with the library rather than leaving them to a separate invocation.
+# Compiling does not run them: a failing check is reported only by `nats-test`,
+# which `scripts/packages-build.sh` and `nix flake check` run.  A check that does
+# not elaborate fails `lake build`.  The suite is pure: it decodes and encodes
+# byte strings and needs no broker.
 
 [[lean_lib]]
 name = "Nats"

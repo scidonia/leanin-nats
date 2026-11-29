@@ -40,9 +40,12 @@ says which instrument produced it.
   audit is not clean does not establish its invariant, however green the rest of
   the build.
 - Byte-level and API-level behavior is covered by a check in `NatsTest`, run by
-  `nats-test`. Both are default targets, so a broken check fails the build. A
-  check drives the public API with literal bytes and asserts on the ordered
-  effects a caller and a transport would carry out.
+  `nats-test`. The `NatsTest` library and `nats-test` executable are default
+  targets, so `lake build` compiles both; compiling a check does not run it, and
+  a failing assertion is reported only when `nats-test` runs, which
+  `scripts/packages-build.sh` and `nix flake check` make it do. A check drives
+  the public API with literal bytes and asserts on the ordered effects a caller
+  and a transport would carry out.
 - Server behavior is observed against a real broker once a transport lands, and
   a claim about it says what was observed and against which broker. Until then
   it is not claimed: a scripted byte sequence establishes what the client emits
@@ -54,8 +57,11 @@ says which instrument produced it.
 ## Tests
 
 - Checks live in `NatsTest/`, in the `NatsTest` library, and run from the
-  `nats-test` executable. Both are default targets, so `lake build` fails when a
-  check does; `nix flake check` runs the same build and the suite in a sandbox.
+  `nats-test` executable. Both are default targets, so a default `lake build`
+  compiles them, but it does not run them: a check that does not elaborate fails
+  `lake build`, while a check whose assertion fails is reported only by
+  `nats-test`. `nix flake check` and `scripts/packages-build.sh` build both and
+  run the executable; `nix flake check` does so in a sandbox.
 - A check names the property it establishes, not the function it calls:
   "HPUB reports the header size and the header-plus-payload total" rather than
   "encodeHpub works".

@@ -113,12 +113,14 @@ core and package checks and the fake-peer scenarios.
 The axiom gate audits 136 theorem names — eleven of them the service model's
 contract and lifecycle results, fourteen the wildcard-routing model's, eight the
 message-ownership results of the receive and hand-over path, and four the
-wildcard-cover results — and `nats-test` runs 231 checks. The
-gate runs during the default `Nats` build and the test executable is a default
-target, so a broken proof or check fails the build rather than waiting to be run
-by hand. Those 231 checks cover the protocol, the machine, the client model and
-the auth handshake; the service side adds none, and its concrete evidence is the
-witness beside each of its audited theorems.
+wildcard-cover results — and `nats-test` runs 231 checks. The gate runs during
+the default `Nats` build, so a broken proof fails `lake build`.
+The test library and the test executable are default targets, so `lake build`
+also compiles the checks, but it does not run them: a check whose assertion
+fails is reported when `nats-test` runs, which `scripts/packages-build.sh` and
+`nix flake check` make it do. Those 231 checks cover the protocol, the machine,
+the client model and the auth handshake; the service side adds none, and its
+concrete evidence is the witness beside each of its audited theorems.
 
 ## Building and testing
 
@@ -132,9 +134,11 @@ nix develop -c .lake/build/bin/nats-test           # run the checks
 nix flake check                                    # same build and run in a sandbox
 ```
 
-`lake build` covers the tests too: `NatsTest` and `nats-test` are default
-targets, so a change that breaks a check fails the build rather than waiting for
-someone to run the suite by hand.
+`lake build` compiles the tests too: `NatsTest` and `nats-test` are default
+targets, so `lake build` compiles the test library and the executable. It does
+not run them, so a check whose assertion fails is reported only by `nats-test` —
+the run `nix flake check` and `scripts/packages-build.sh` perform. A check that
+does not elaborate fails `lake build`, because that is a compilation failure.
 
 ## Layout
 
