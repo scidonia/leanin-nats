@@ -219,7 +219,8 @@ suffix in FIFO order.
 
 Eleven gated results state the responder side's contract and lifecycle. They live in
 `Nats/Service/Handler.lean` and `Nats/Service/Session.lean` and are registered in
-`Nats/Service/Invariants.lean:16-94`, one name per block. They are not C-numbered,
+`Nats/Service/Invariants.lean:17,37,52,69,84,100,117,133,149,165,180`, one name per
+block. They are not C-numbered,
 because they state one responder path's contract and lifecycle rather than a numbered
 behavioural invariant of the client, and each has a concrete witness beside it.
 
@@ -302,7 +303,7 @@ command over eleven more. The mechanism, in `#assert_core_axioms` (`:46-79`):
    `throwError`, so the module — and therefore `lake build` — fails (`:68-79`).
 
 Because it is an elaborator command, it runs when a module listing names is elaborated,
-and `Nats.lean:14`, `Nats.lean:20` and `Nats.lean:21` import the three gate modules, so
+and `Nats.lean:14`, `Nats.lean:24` and `Nats.lean:25` import the three gate modules, so
 the default library build cannot skip any of them. A gate that no default target
 imported would be inert; this one is in the default target. The command takes names,
 not a module, so each audited theorem is listed explicitly in one of the blocks; there
@@ -331,10 +332,11 @@ The registrations:
 | requests, C51–C56 | 6 | `:63-69` |
 | the session, C57–C66 | 10 | `:73-83` |
 | caller dequeue, C68–C72 | 5 | `:87-92` |
-| the service results, not C-numbered | 11 | `Nats/Service/Invariants.lean:16-94` |
+| the service results, not C-numbered | 11 | `Nats/Service/Invariants.lean:17,37,52,69,84,100,117,133,149,165,180` |
 
-That is 112 audited theorem names: 65 in the connection gate, 36 in the client gate and
-11 in the service gate.
+That is 136 audited theorem names: 65 in the connection gate, 36 in the client gate and
+35 in the service gate — the eleven service results above plus the gate's fourteen
+wildcard-routing, six subject and four wildcard-cover names.
 The gate is the evidence for C20: a theorem resting on `sorryAx` or on any other axiom
 cannot pass, and the report makes each theorem's actual set visible rather than leaving
 a silent pass. What the gate does not do is establish a statement's meaning; a clean

@@ -492,7 +492,7 @@ table — not an alias.
 
 `Nats/Service/Handler.lean` is the vocabulary of a service subject: what a
 service promises about its answers, and the responder that keeps the promise. It
-imports `Nats.Wire` and nothing else.
+imports `Nats.Wire` and `Nats.Subject` and nothing else.
 
 **Values.** `Contract` (`:34`) is `accepts : Wire.Bytes → Bool` and
 `relates : Wire.Bytes → Wire.Bytes → Prop`: whether a request payload is taken at
@@ -621,14 +621,20 @@ adds no protocol. The runtime names no clock and no socket, and it asks the core
 ## `Nats.Service.Invariants` — the service axiom gate
 
 `Nats/Service/Invariants.lean` imports the connection gate (which brings the command
-and its registrations), `Nats.Service.Handler` and `Nats.Service.Session`, and
-invokes `#assert_core_axioms` over eleven blocks (`:16-94`), one theorem each: the
+and its registrations), `Nats.Service.Handler`, `Nats.Service.Session` and
+`Nats.Subject.CoverNormalFormEqOfSameLanguage`, and invokes `#assert_core_axioms` over
+35 blocks (`:17-250`), one theorem each. Eleven are the exact-key service model's: the
 handler's contract result, then the session's acceptance, completion,
 responder-side contract, no-reply, interleaving, drain, drain-completion,
-close-refusal, close-completion and phase-fence results. The allowlist, the
-mechanism and the failure behaviour are the connection gate's
-(`Nats/Connection/Invariants.lean:46-79`); this module adds names, and `Nats.lean:21`
-imports it, so the default library build runs these eleven.
+close-refusal, close-completion and phase-fence results. Fourteen are the
+wildcard-routing model's (`Nats.Service.Wildcard`, `Handler.lean:85-412` and
+`Session.lean:996-1885`), six are the subject results —
+`Nats.subjectPatternsOverlap_iff`, the three `moreSpecific` properties,
+`Nats.exactPattern_moreSpecific_than_other` and `Nats.splitTokens_joinTokens_of_valid`
+— and four are the wildcard-cover results audited at `:240,243,246,249` in
+`Nats/Subject/`. The allowlist, the mechanism and the failure behaviour are the
+connection gate's (`Nats/Connection/Invariants.lean:46-79`); this module adds names,
+and `Nats.lean:25` imports it, so the default library build runs all 35.
 
 The service model has no group in `NatsTest`: its concrete evidence is the witness
 beside each theorem, not a check. The transport packages' `service` checks exercise
@@ -642,8 +648,8 @@ connection registrations still run, and adds nine `#assert_core_axioms` blocks
 (`:24-92`): headers (2 names), the inbound payload limit (2), subjects (3), the
 queue (6), the queue's delivery ownership (1), the request settlement's ownership
 (1), requests (6), the session (10) and session dequeue (5). The 36 names are
-audited with the same allowlist and the same report as the connection's 64 and the
-service gate's 11; the mechanism is the one in
+audited with the same allowlist and the same report as the connection's 65 and the
+service gate's 35; the mechanism is the one in
 [proofs.md](proofs.md#the-axiom-gate-c20).
 
 ## `Nats.Connection.Invariants.Wire` — theorems about the codec and the view decoder
@@ -721,10 +727,10 @@ audited theorems in this module's registrations (`:83-106`, `:110-138`, `:142-14
 `:153-154`, `:158-184`).
 
 There is no module sweep; every audited theorem is named in one of the lists, and the
-gate runs because `Nats.lean:14` imports this module, `Nats.lean:20` imports
+gate runs because `Nats.lean:14` imports this module, `Nats.lean:24` imports
 `Nats.Client.Invariants`, whose nine blocks add the client model's 36 names, and
-`Nats.lean:21` imports `Nats.Service.Invariants`, whose eleven blocks add the service
-results' 11. It is described in detail in
+`Nats.lean:25` imports `Nats.Service.Invariants`, whose 35 blocks add the service
+gate's 35 names. It is described in detail in
 [proofs.md](proofs.md#the-axiom-gate-c20).
 
 ## The message-ownership bundles

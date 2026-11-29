@@ -107,9 +107,10 @@ for a bearer JWT. The live observations of those styles are the six results
 recorded in `packages/auth-nkey/README.md`; the client routes are covered by the
 core and package checks and the fake-peer scenarios.
 
-The axiom gate audits 112 theorem names — eleven of them the service model's
-contract and lifecycle results, eight the message-ownership results of the
-receive and hand-over path — and `nats-test` runs 231 checks. The
+The axiom gate audits 136 theorem names — eleven of them the service model's
+contract and lifecycle results, fourteen the wildcard-routing model's, eight the
+message-ownership results of the receive and hand-over path, and four the
+wildcard-cover results — and `nats-test` runs 231 checks. The
 gate runs during the default `Nats` build and the test executable is a default
 target, so a broken proof or check fails the build rather than waiting to be run
 by hand. Those 231 checks cover the protocol, the machine, the client model and

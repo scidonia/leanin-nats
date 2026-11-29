@@ -7,9 +7,9 @@ none of them establishes anything about a server.
 
 ## 1. What is proven
 
-112 theorems are audited by the gate: 65 in `Nats/Connection/Invariants.lean:83-184`,
-36 in `Nats/Client/Invariants.lean:24-92` and 11 in
-`Nats/Service/Invariants.lean:16-94`. What they establish, and where each statement
+136 theorems are audited by the gate: 65 in `Nats/Connection/Invariants.lean:83-184`,
+36 in `Nats/Client/Invariants.lean:24-92` and 35 in
+`Nats/Service/Invariants.lean:17-250`. What they establish, and where each statement
 stops:
 
 **Wire accounting (C11, C12).** `encode` produces exactly the bytes a separate
@@ -135,6 +135,24 @@ opaque: `accepts` and `relates` are whatever a service supplies, so the results 
 the relation holds, not that it is the right relation for a particular subject. The
 effects also stop at the session: no result says a transport carried a publish or
 that a server delivered a request.
+
+**The rest of the service gate.** The same module audits the wildcard-routing model
+(`Nats.Service.Wildcard`, `Nats/Service/Handler.lean:85-412` and
+`Nats/Service/Session.lean:996-1885`) with fourteen results, the six subject results in
+`Nats/Subject.lean` — `subjectPatternsOverlap_iff` (`:539`), `moreSpecific_irrefl`
+(`:1231`), `moreSpecific_trans` (`:1247`), `moreSpecific_total` (`:1433`),
+`exactPattern_moreSpecific_than_other` (`:1501`) and `splitTokens_joinTokens_of_valid`
+(`:2264`) — and the four wildcard-cover results, audited at
+`Nats/Service/Invariants.lean:240,243,246,249`: `Nats.coverFuseAll_sorted`
+(`Nats/Subject/CoverFuseAllSorted.lean:10`) keeps a sorted valid pairwise-disjoint
+interest list sorted through bounded fusion; `Nats.coverSorted_fuse_detected`
+(`Nats/Subject/CoverSortedFuseDetected.lean:10`) says a fusable pair in a sorted list is
+detected by the one-step scan; `Nats.interest_contains_pattern_of_cover`
+(`Nats/Subject/InterestContainsPatternOfCover.lean:563`) places each source interest in
+one member of an equal sorted fusion-normal cover; and
+`Nats.coverNormalForm_eq_of_same_language`
+(`Nats/Subject/CoverNormalFormEqOfSameLanguage.lean:14`) gives two valid
+pairwise-disjoint covers of one publish-subject language the same normal form.
 
 **Message ownership.** Eight further gated results state the byte boundary of the
 receive and hand-over path, and they are not C-numbered. The one frame copy
@@ -326,8 +344,8 @@ configuration — delivery, request/reply, flush, drain and close against
 
 - Counts come from source: the connection gate's ten lists
   (`Nats/Connection/Invariants.lean:83-184`) name 65 theorems, the client gate's nine
-  blocks (`Nats/Client/Invariants.lean:24-92`) name 36, the service gate's eleven blocks
-  (`Nats/Service/Invariants.lean:16-94`) name 11, and the six `run` groups name
+  blocks (`Nats/Client/Invariants.lean:24-92`) name 36, the service gate's 35 blocks
+  (`Nats/Service/Invariants.lean:17-250`) name 35, and the six `run` groups name
   231 checks (`NatsTest/Main.lean:16`, `NatsTest/Client.lean:17-24`).
 - Rows in section 3 are re-checked by searching for the identifier's declaration and for
   an `example` beside it; a new witness would make a row stale.

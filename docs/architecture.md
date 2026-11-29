@@ -201,9 +201,9 @@ something. The model has no socket, so it makes no delivery guarantee.
 
 `Nats.Service` is the responder half of request/reply, and it is pure in the
 same sense as the client model: values in, values and effects out. Its handler
-and session modules import `Nats.Wire` and each other alone, so the model holds
-no connection, no client session and no transport; only its audit module imports
-anything further, and only for the gate command.
+and session modules import `Nats.Wire`, `Nats.Subject` and each other alone, so the
+model holds no connection, no client session and no transport; only its audit module
+imports anything further, and only for the gate command.
 
 The IO side is a separate module beside them. `Nats.Service.Runtime` takes an
 explicit operations record (`Ops`, `Nats/Service/Runtime.lean:51-65`) and runs the
@@ -223,9 +223,17 @@ contract's relation to that payload. That field is why a handler cannot be built
 without its obligation, and `Handler.response_satisfies_contract` is the field
 read back for one payload. `Service.handlerFor` is exact-key lookup, and
 `handlerFor_is_keyed` says the handler returned for a key carries that key, so
-routing cannot answer a subject with a handler that names a different one. There
-is no wildcard matching and no server-side subscription: exact keys are the whole
-discovery story here.
+routing cannot answer a subject with a handler that names a different one, and the
+runtime subscribes once per distinct key it is handed. Beside that route sits a
+wildcard-routing model, `Nats.Service.Wildcard` (`Nats/Service/Handler.lean:85-412`,
+`Nats/Service/Session.lean:996-1885`): `Service.handlersFor` returns every listed
+handler whose pattern matches an arriving subject, and a pending entry stores the
+subject the request arrived on together with the proof that its handler's pattern
+matches it. Its fourteen results are audited with the exact-key model's in the
+service gate
+(`Nats/Service/Invariants.lean:20,23,26,29,45,61,77,92,109,125,141,157,173,188`).
+Neither route has a server-side subscription: matching is the model's own, and the
+runtime's setup subscribes only to the exact keys it is handed.
 
 **The session holds accepted work as data.** `Session.State` is a phase, the
 request ids already accepted, and the pending entries still waiting for

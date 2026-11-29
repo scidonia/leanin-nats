@@ -45,7 +45,7 @@ are outside this map's scope.
 | [Nats/Service/Handler.lean](../Nats/Service/Handler.lean) | a subject-keyed handler and the contract its responses uphold | `Contract` (`:34`), `Handler` (`:44`), `response_satisfies_contract` (`:58`) |
 | [Nats/Service/Session.lean](../Nats/Service/Session.lean) | the responder session: pending entries, the total transition and the lifecycle | `Pending` (`:73`), `State` (`:113`), `step` (`:211`), `publishes` (`:398`) |
 | [Nats/Service/Runtime.lean](../Nats/Service/Runtime.lean) | the transport-neutral responder runtime: the explicit transport operations and the serving loops the packages drive | `Ops` (`:51`), `Responder` (`:152`), `nextFault` (`:165`), `start` (`:205`) |
-| [Nats/Service/Invariants.lean](../Nats/Service/Invariants.lean) | the service gate blocks | `#assert_core_axioms` (`:16-94`), 11 names in eleven blocks |
+| [Nats/Service/Invariants.lean](../Nats/Service/Invariants.lean) | the service gate blocks | `#assert_core_axioms` (`:17-250`), 35 names in 35 blocks, four of them wildcard-cover results (`:240,243,246,249`) |
 | [Nats/Client/Invariants.lean](../Nats/Client/Invariants.lean) | the client gate blocks | `#assert_core_axioms` (`:24-92`), 36 names in nine blocks |
 | [Nats/Connection/Invariants/Wire.lean](../Nats/Connection/Invariants/Wire.lean) | theorems about the codec and the view decoder | `decode_success_strictly_consumes` (`:324`), the frame theorems (`:786-1054`), `decodeSlice_refines_decode` (`:2701`) |
 | [Nats/Connection/Invariants/Machine.lean](../Nats/Connection/Invariants/Machine.lean) | theorems about the machine | `Step` (`:61`), the C15–C19 results (`:345-2074`) |
@@ -64,10 +64,11 @@ The import graph runs one way from bytes to the session. `Nats.Info` imports
 `Nats.Auth`; `Nats.Headers` imports `Nats.Wire`, `Nats.Msg` imports
 `Nats.Headers`, `Nats.Subscription` imports `Nats.Msg`; and the client modules
 stack in order through `Nats/Client/Session.lean:74-79`, with `Nats/Client` as
-the facade. The service model's modules take only the wire type:
+the facade. The service model's modules take only the wire and subject types:
 `Nats/Service/Session.lean` imports `Nats/Service/Handler`, which imports
-`Nats/Wire`, so the responder side holds no connection and no client session.
-`Nats.lean:10-21` imports them all together with the three invariant roots.
+`Nats/Wire` and `Nats/Subject`, so the responder side holds no connection and no
+client session.
+`Nats.lean:10-25` imports them all together with the three invariant roots.
 `Nats/Service/Runtime.lean` imports the model and `Std` only and is not imported by
 `Nats.lean`: the transport packages import it directly, so the root library's import
 graph stays free of `IO`.
@@ -79,7 +80,7 @@ same theorem for its own frame walk; and `Nats/Client/Session.lean:79` imports
 the machine bundle for the phase facts its accounting lemmas use. That is what
 lets a production definition's termination be discharged by a proved bound
 rather than an assumption. The library root's imports of `Nats.lean:14`,
-`Nats.lean:20` and `Nats.lean:21` are the other direction: the gate runs because
+`Nats.lean:24` and `Nats.lean:25` are the other direction: the gate runs because
 the root imports all three gate modules. The connection gate imports the six
 ownership bundles (`Nats/Connection/Invariants.lean:31-36`), the client gate the
 two on the session path (`Nats/Client/Invariants.lean:15,17`), and the service
@@ -188,8 +189,8 @@ nix develop -c .lake/build/bin/nats-test
 ```
 
 `lake build` is enough to run the axiom gate: `Nats.lean:14` imports
-`Nats.Connection.Invariants`, `Nats.lean:20` imports `Nats.Client.Invariants`
-and `Nats.lean:21` imports `Nats.Service.Invariants`,
+`Nats.Connection.Invariants`, `Nats.lean:24` imports `Nats.Client.Invariants`
+and `Nats.lean:25` imports `Nats.Service.Invariants`,
 and the gate is an elaborator command that runs whenever a module listing its
 names is elaborated (`Nats/Connection/Invariants.lean:19-25`,
 `Nats/Client/Invariants.lean:1-18`, `Nats/Service/Invariants.lean:1-15`). `NatsTest` and `nats-test` are default
