@@ -23,7 +23,7 @@ lives under `packages/` as its own Lake package:
 | `auth/` | the user/password and token credentials; no crypto | the core |
 | `auth-nkey/` | seed-only NKey, seeded `.creds` JWT and bearer JWT; Ed25519 via OpenSSL | the core, OpenSSL |
 | `transport-tcp/` | the socket reader/writer, the feed loop, and the TCP operations over the shared responder runtime | the core, its runtime (Lean's `Std.Async`) |
-| `transport-ws/` | the RFC 6455 upgrade and binary carrier over the pinned `leanws` (`packages/transport-ws/lakefile.toml:23-26`), the read loop, and the WebSocket operations over the same responder runtime | the core, `leanws` |
+| `transport-ws/` | the RFC 6455 upgrade and binary carrier over the pinned `leanws` (`packages/transport-ws/lakefile.lean:36`), plaintext `ws://` or verified `wss://` through the package's OpenSSL TLS bridge (`NatsTransport/WS/OpenSSL.c`, linked with `-lssl -lcrypto` at `lakefile.lean:66`), the read loop, and the WebSocket operations over the same responder runtime | the core, `leanws`, OpenSSL |
 
 All four exist. A package is added when its work starts, not before.
 
@@ -59,8 +59,9 @@ The core establishes that these exist and never depends on an implementation:
 1. Create `packages/<name>/lakefile.toml` with `[[require]] name = "nats"` and a
    relative `path` back to the root; keep the package's own dependencies there.
    The exception is a native C target: Lake 4.35's TOML has no key for a C
-   source, so `auth-nkey` uses `lakefile.lean` with its C target, archive and
-   `-lcrypto`, and OpenSSL is in the flake's shell and check inputs.
+   source, so `auth-nkey` and `transport-ws` use `lakefile.lean` with their C
+   targets, archives and link libraries (`-lcrypto`; `-lssl -lcrypto`), and
+   OpenSSL is in the flake's shell and check inputs.
 2. Build it with `lake build` from its directory, and add its build and checks
    to `scripts/check.sh` so the workspace gate runs them.
 3. Say in the package's `README` what evidence it carries: the checks it runs,
@@ -70,8 +71,9 @@ The core establishes that these exist and never depends on an implementation:
 The workspace gate is `nix develop -c bash scripts/check.sh`; it builds the
 core, runs `nats-test`, and then runs the `transport-tcp` and `transport-ws`
 suites, `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure
-checks and flow contract, the echo build and the WebSocket scenario drivers.
-The auth-nkey live script runs separately. `scripts/packages-build.sh` is the
+checks and flow contract, the echo build, the WebSocket scenario drivers, and the
+three `wss://` contract executables (the `Channel` contract, the direct client
+and the pre-terminated client). The auth-nkey live script runs separately. `scripts/packages-build.sh` is the
 separate build-only helper: the core build, `nats-test`, and every package and
 example build. `nix flake check` runs the gate in a sandbox. When a package
 pulls in a dependency, that dependency belongs in the flake's check inputs and
@@ -86,3 +88,7 @@ this repository did not prove is not a signature this repository proved. The
 and moves raw Ed25519 signature and public-key bytes, while the base64url and
 NKey spellings are Lean code covered by checks. Its live evidence is limited to
 the server version and configuration named in `packages/auth-nkey/README.md`.
+The `transport-ws` OpenSSL bridge is trusted native code as well: OpenSSL makes
+the trust, chain and host-name decisions for a `wss://` peer, and the package's
+contracts observe the refusals and the accepted connections rather than proving
+that a peer was verified.

@@ -100,6 +100,15 @@ def options (extra : String) : String :=
 def connectCommand (extra : String) : Bytes :=
   bytes ("CONNECT " ++ options extra ++ "\r\n")
 
+/-- The `CONNECT` options object over a verified TLS carrier: the same mandatory
+members, with `tls_required` true, then `extra`. -/
+def optionsOverTls (extra : String) : String :=
+  "{\"verbose\":false,\"pedantic\":false,\"tls_required\":true,\"lang\":\"Lean\",\"version\":\"0.1.0\",\"protocol\":1" ++ extra ++ "}"
+
+/-- The `CONNECT` command over a verified TLS carrier. -/
+def connectCommandOverTls (extra : String) : Bytes :=
+  bytes ("CONNECT " ++ optionsOverTls extra ++ "\r\n")
+
 /-! ## Scripted servers -/
 
 /-- A greeting with the fields a 2.15 server sends a plaintext client. -/
@@ -137,6 +146,14 @@ def waiting : State := start none noSigner
 def runHandshake (json : String) (credential : Option Credential := none)
     (signer : Nats.Auth.Signer := noSigner) : Except String Outcome :=
   feed (start credential signer) (bytes s!"INFO {json}\r\n")
+
+/-- Serve one greeting to a machine whose carrier has, or has not, established
+verified TLS.  The plaintext `runHandshake` above leaves the fact false, so the
+two helpers differ only in what the transport told the machine. -/
+def runHandshakeOver (carrierTlsEstablished : Bool) (json : String)
+    (credential : Option Credential := none)
+    (signer : Nats.Auth.Signer := noSigner) : Except String Outcome :=
+  feed { start credential signer with carrierTlsEstablished } (bytes s!"INFO {json}\r\n")
 
 /-- Hand the greeting over, then apply `next` to the machine it produced. -/
 def afterGreeting (json : String) (next : State → Except String Outcome)
@@ -285,6 +302,18 @@ def aGreetingThatRequiresTlsIsRefusedWithItsCause : IO Result :=
   match runHandshake "{\"tls_required\":true}" with
   | .error message => check name false s!"expected a recorded failure, got error: {message}"
   | .ok outcome => checkEnded name outcome "TLS"
+
+def aGreetingThatRequiresTlsIsAcceptedOverAVerifiedCarrier : IO Result :=
+  let name :=
+    "a greeting that requires TLS is answered over a verified TLS carrier, and CONNECT declares it"
+  match runHandshakeOver true "{\"tls_required\":true}" with
+  | .error message => check name false s!"expected a handshake, got error: {message}"
+  | .ok outcome =>
+    check name
+      (outcome.effects == [.send (connectCommandOverTls "")]
+        && outcome.state.phase == .connected
+        && outcome.state.carrierTlsEstablished)
+      s!"effects {repr outcome.effects}, phase {phaseName outcome.state.phase}"
 
 def aGreetingThatRequiresAuthenticationWithoutACredentialIsRefused : IO Result :=
   let name := "a greeting that requires authentication with no credential ends the connection"
@@ -986,6 +1015,7 @@ def run : IO (List Result) :=
   , connectSendsOnlyTheJwtForABearerCredential
   , connectSendsOnlyTheJwtWithoutANonceForABearerCredential
   , aGreetingThatRequiresTlsIsRefusedWithItsCause
+  , aGreetingThatRequiresTlsIsAcceptedOverAVerifiedCarrier
   , aGreetingThatRequiresAuthenticationWithoutACredentialIsRefused
   , aSignerFailureEndsTheHandshakeWithItsReason
   , aMalformedGreetingIsRefused

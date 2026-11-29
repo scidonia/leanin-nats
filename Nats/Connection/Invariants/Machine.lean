@@ -203,26 +203,58 @@ theorem complaint_noAck (s : State) (message : String) :
   · simp
   · exact failure_noAck s message
 
+/-- A successful handshake was not refused for TLS: the greeting's demand is one
+the connection's carrier meets. -/
+theorem handshake_tls_demand_met {s : State} {info : Nats.Info.Info} {out : Outcome}
+    (h : handshake s info = .ok out) : tlsDemandUnmet s info = false := by
+  unfold handshake at h
+  by_cases hfailed : tlsDemandUnmet s info = true
+  · simp [hfailed] at h
+    cases h
+  · cases hidden : tlsDemandUnmet s info with
+    | false => rfl
+    | true => exact absurd hidden hfailed
+
+/-- A greeting that requires TLS is answered only over a carrier that
+established verified TLS: the machine speaks no TLS itself, so a plaintext
+carrier never emits its `CONNECT`. -/
+theorem handshake_tls_requires_verified_carrier {s : State} {info : Nats.Info.Info}
+    {out : Outcome} (h : handshake s info = .ok out) (htls : info.tlsRequired = true) :
+    s.carrierTlsEstablished = true := by
+  have hmet := handshake_tls_demand_met h
+  cases hcarrier : s.carrierTlsEstablished with
+  | true => rfl
+  | false => simp [tlsDemandUnmet, htls, hcarrier] at hmet
+
+/-- The greeting that requires TLS is accepted once the carrier has established
+verified TLS, and the `CONNECT` it produces declares TLS. -/
+theorem handshake_accepts_verified_carrier :
+    handshake { carrierTlsEstablished := true } { tlsRequired := true } =
+      .ok
+        { state := { carrierTlsEstablished := true, phase := .connected }
+          effects :=
+            [.send (encode (.connect
+              "{\"verbose\":false,\"pedantic\":false,\"tls_required\":true,\"lang\":\"Lean\",\"version\":\"0.1.0\",\"protocol\":1}"))] } := by
+  rfl
+
 /-- A successful handshake emits no flush acknowledgement: its only effect is
 `CONNECT`. -/
 theorem handshake_noAck {s : State} {info : Nats.Info.Info} {out : Outcome}
     (h : handshake s info = .ok out) : NoAck out.effects := by
+  have hmet : tlsDemandUnmet s info = false := handshake_tls_demand_met h
   unfold handshake at h
-  by_cases htls : info.tlsRequired = true
-  · simp [htls] at h
+  simp [hmet] at h
+  by_cases hauth : info.authRequired = true ∧ s.credential = none
+  · simp [hauth] at h
     cases h
-  · simp [htls] at h
-    by_cases hauth : info.authRequired = true ∧ s.credential = none
-    · simp [hauth] at h
-      cases h
-    · simp [hauth] at h
-      cases hcred : s.credential with
-      | none => simp [hcred] at h; cases h; simp [NoAck]
-      | some credential =>
-        simp [hcred] at h
-        cases hf : credential.fields info.nonce s.signer with
-        | error e => rw [hf] at h; cases h
-        | ok fields => rw [hf] at h; cases h; simp [NoAck]
+  · simp [hauth] at h
+    cases hcred : s.credential with
+    | none => simp [hcred] at h; cases h; simp [NoAck]
+    | some credential =>
+      simp [hcred] at h
+      cases hf : credential.fields info.nonce s.signer with
+      | error e => rw [hf] at h; cases h
+      | ok fields => rw [hf] at h; cases h; simp [NoAck]
 
 /-- Applying a greeting emits no flush acknowledgement: it is either a handshake
 or a `failure`. -/
@@ -930,22 +962,20 @@ and the policy, nothing else. -/
 theorem handshake_state {s : State} {info : Nats.Info.Info} {out : Outcome}
     (h : handshake s info = .ok out) :
     out.state.pendingFlushes = s.pendingFlushes ∧ out.state.nextFlush = s.nextFlush := by
+  have hmet : tlsDemandUnmet s info = false := handshake_tls_demand_met h
   unfold handshake at h
-  by_cases htls : info.tlsRequired = true
-  · simp [htls] at h
+  simp [hmet] at h
+  by_cases hauth : info.authRequired = true ∧ s.credential = none
+  · simp [hauth] at h
     cases h
-  · simp [htls] at h
-    by_cases hauth : info.authRequired = true ∧ s.credential = none
-    · simp [hauth] at h
-      cases h
-    · simp [hauth] at h
-      cases hcred : s.credential with
-      | none => simp [hcred] at h; cases h; exact ⟨rfl, rfl⟩
-      | some credential =>
-        simp [hcred] at h
-        cases hf : credential.fields info.nonce s.signer with
-        | error e => rw [hf] at h; cases h
-        | ok fields => rw [hf] at h; cases h; exact ⟨rfl, rfl⟩
+  · simp [hauth] at h
+    cases hcred : s.credential with
+    | none => simp [hcred] at h; cases h; exact ⟨rfl, rfl⟩
+    | some credential =>
+      simp [hcred] at h
+      cases hf : credential.fields info.nonce s.signer with
+      | error e => rw [hf] at h; cases h
+      | ok fields => rw [hf] at h; cases h; exact ⟨rfl, rfl⟩
 
 /-- A successful handshake keeps the flush queue well formed. -/
 theorem handshake_queue {s : State} {info : Nats.Info.Info} {out : Outcome}
@@ -1255,22 +1285,20 @@ theorem acknowledged_noDeliver (s : State) : NoDeliver (acknowledged s).effects 
 /-- A successful handshake emits no `Deliver`: its only effect is `CONNECT`. -/
 theorem handshake_noDeliver {s : State} {info : Nats.Info.Info} {out : Outcome}
     (h : handshake s info = .ok out) : NoDeliver out.effects := by
+  have hmet : tlsDemandUnmet s info = false := handshake_tls_demand_met h
   unfold handshake at h
-  by_cases htls : info.tlsRequired = true
-  · simp [htls] at h
+  simp [hmet] at h
+  by_cases hauth : info.authRequired = true ∧ s.credential = none
+  · simp [hauth] at h
     cases h
-  · simp [htls] at h
-    by_cases hauth : info.authRequired = true ∧ s.credential = none
-    · simp [hauth] at h
-      cases h
-    · simp [hauth] at h
-      cases hcred : s.credential with
-      | none => simp [hcred] at h; cases h; simp [NoDeliver]
-      | some credential =>
-        simp [hcred] at h
-        cases hf : credential.fields info.nonce s.signer with
-        | error e => rw [hf] at h; cases h
-        | ok fields => rw [hf] at h; cases h; simp [NoDeliver]
+  · simp [hauth] at h
+    cases hcred : s.credential with
+    | none => simp [hcred] at h; cases h; simp [NoDeliver]
+    | some credential =>
+      simp [hcred] at h
+      cases hf : credential.fields info.nonce s.signer with
+      | error e => rw [hf] at h; cases h
+      | ok fields => rw [hf] at h; cases h; simp [NoDeliver]
 
 /-- Applying a greeting emits no `Deliver`. -/
 theorem greet_noDeliver (s : State) (json : String) : NoDeliver (greet s json).effects := by

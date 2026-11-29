@@ -137,6 +137,20 @@ elab "#assert_core_axioms " ids:ident* : command => do
   Machine.step_terminal
   Machine.feed_terminal
 
+/-! ## Carrier TLS at the handshake
+
+A server's demand for TLS is met through the transport's verified carrier, not
+by the machine, so these rows cover the revised handshake proofs and the
+statements that pin acceptance to the carrier's fact. -/
+
+#assert_core_axioms
+  Machine.handshake_noAck
+  Machine.handshake_state
+  Machine.handshake_noDeliver
+  Machine.handshake_tls_demand_met
+  Machine.handshake_tls_requires_verified_carrier
+  Machine.handshake_accepts_verified_carrier
+
 /-! ## Replacement results (C26–C30) -/
 
 #assert_core_axioms

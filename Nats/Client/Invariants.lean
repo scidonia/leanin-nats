@@ -75,6 +75,7 @@ namespace Nats.Client.Invariants
   Session.transition_failure_complete
   Session.invalid_command_has_no_effect
   Session.connect_refusal_is_typed
+  Session.connect_accepts_verified_carrier
   Session.report_and_drop_preserve_phase
   Session.request_failure_is_local
   Session.drain_rejects_new_interest

@@ -77,10 +77,13 @@ private def sleepMillis (milliseconds : Nat) : IO Unit :=
 /-- The temporary server configuration: both listeners on a port the server
 chooses, with the WebSocket listener plaintext on loopback.
 
-`no_tls: true` is a development setting.  It is what makes `ws://` work at all —
-a TLS listener would require `wss://`, which this package does not speak — and
-the checks bind the listener to loopback so nothing outside the machine can
-reach it. -/
+`no_tls: true` is a development setting, and it is what this fixture keeps: its
+checks exercise the plaintext `ws://` carrier, whose `CONNECT` declares
+`tls_required:false`, so the listener must be plaintext for them to stay the
+same checks.  A TLS WebSocket listener would require `wss://`; the transport
+speaks that too, but its verified-peer path is covered by its own contract
+checks rather than by this broker.  The listener is bound to loopback so nothing
+outside the machine can reach it. -/
 private def configuration : String :=
   "port: -1\n" ++
   "websocket {\n" ++

@@ -129,7 +129,11 @@ def invalidCommandsHaveNoEffects : IO Result :=
     "one of the refusals was not the exact error it should be"
 
 /-- A server that requires authentication and one that requires TLS are refused
-with distinct exact `ConnectError` values on the direct `feed` call. -/
+with distinct exact `ConnectError` values on the direct `feed` call.
+
+The session here is carried by the plaintext default, which is what makes the
+TLS demand refusable; a carrier that established verified TLS answers the same
+greeting instead, and the connection checks cover that case. -/
 def handshakeRefusalsAreTyped : IO Result :=
   let name := "a required credential and a required TLS differ as typed refusals"
   let auth := errorOf (feed fresh "INFO {\"auth_required\":true}\r\n".toUTF8)

@@ -9,9 +9,16 @@
   `PING`/`PONG`, subscriptions and the rest — is the core's, so this module
   never looks at the bytes it carries.
 
-  Only plaintext `ws://` is supported: the upgrade's TLS is left to an ingress
-  in front of the server, and `nats-server`'s WebSocket listener is used with
-  `no_tls: true`, a development setting.
+  The carrier runs over `ws://` or `wss://`.  A plaintext connection is
+  `leanws`'s client unchanged: the upgrade's TLS is left to whatever sits in
+  front of the server, and `nats-server`'s WebSocket listener is used with
+  `no_tls: true`, a development setting.  A `wss://` connection is completed
+  through `NatsTransport.WS.TLS`: the socket first carries an OpenSSL handshake
+  that verifies the peer's certificate chain against the system roots (or, when
+  those cannot be loaded, against a certificate-authority file the caller
+  supplies) and verifies the certificate against the URI's host, and only then
+  does the upgrade run over that verified stream.  There is no insecure mode,
+  so a `wss://` connection either has a verified peer or fails.
 
   A text frame is not a NATS byte stream.  `read?` reports it as a failure
   instead of re-encoding it, because a text payload the peer chose to send as
@@ -21,6 +28,7 @@
 import LeanWs
 import Std.Http
 import Std.Sync.Mutex
+import NatsTransport.WS.TLS
 
 namespace Nats
 namespace Transport
@@ -29,8 +37,7 @@ namespace WS
 open Std
 open Std.Async
 
-/-- One open `ws://` connection: the protocol session and the shutdown
-bookkeeping.
+/-- One open connection: the protocol session and the shutdown bookkeeping.
 
 The session is a `leanws` client session, so every frame this side sends is
 masked and the peer's frames are unmasked as the RFC requires. -/
@@ -43,18 +50,34 @@ structure Channel where
 
 /-- Connect to `uri` and complete the WebSocket upgrade.
 
-`options` is `leanws`'s client configuration: the upgrade's own timeouts, the
-session limits, and any extra request headers.  A URI that is not `ws://`, a
-server that refuses the upgrade, and a socket that never answers are the
-library's typed failures, returned as they are so the caller's diagnostic names
-the actual cause. -/
-def Channel.connect (uri : Std.Http.URI) (options : LeanWs.ClientOptions := {}) :
-    IO (Except LeanWs.ConnectError Channel) := do
-  match ← Async.block (LeanWs.Client.connectDetailed uri options) with
-  | .error error => return .error error
-  | .ok connection => do
-    let closed ← Std.Mutex.new false
-    return .ok { session := connection.session, closed }
+`ws://` is the plaintext carrier: `options` is `leanws`'s client configuration,
+carrying the upgrade's own timeouts, the session limits, and any extra request
+headers.  A URI that is not `ws://`, a server that refuses the upgrade, and a
+socket that never answers are the library's typed failures, returned as they
+are so the caller's diagnostic names the actual cause.
+
+`wss://` is the same upgrade over a verified TLS connection: `tls` names an
+optional certificate-authority file.  It is added to the system roots; when the
+system roots cannot be loaded, a file that loads is the trust anchor on its
+own, and with no usable file the connection fails.  The URI's host is the name
+the peer's certificate must carry, and the handshake is bounded by `options`'s
+timeouts.  A certificate the trust store refuses, a certificate that does not
+carry the host's name, and a handshake the peer never completes are reported
+with the check that refused them; no configuration makes the connection skip
+them. -/
+def Channel.connect (uri : Std.Http.URI) (options : LeanWs.ClientOptions := {})
+    (tls : TLSConfig := {}) : IO (Except LeanWs.ConnectError Channel) := do
+  match uri.scheme.val with
+  | "wss" =>
+    match ← TLS.connect uri options tls with
+    | .error error => return .error error
+    | .ok session => return .ok { session, closed := ← Std.Mutex.new false }
+  | _ =>
+    match ← Async.block (LeanWs.Client.connectDetailed uri options) with
+    | .error error => return .error error
+    | .ok connection => do
+      let closed ← Std.Mutex.new false
+      return .ok { session := connection.session, closed }
 
 /-- Read one WebSocket message's payload.
 

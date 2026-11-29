@@ -662,22 +662,21 @@ private theorem handshake_ok_send (state : Connection.State) (info : Info.Info)
     (outcome : Connection.Outcome)
     (h : Connection.handshake state info = .ok outcome) :
     ∃ bytes, outcome.effects = [Connection.Effect.send bytes] := by
+  have hmet : Connection.tlsDemandUnmet state info = false :=
+    Connection.Invariants.Machine.handshake_tls_demand_met h
   unfold Connection.handshake at h
-  by_cases htls : info.tlsRequired = true
-  · simp [htls] at h
+  simp [hmet] at h
+  by_cases hauth : info.authRequired = true ∧ state.credential = none
+  · simp [hauth] at h
     cases h
-  · simp [htls] at h
-    by_cases hauth : info.authRequired = true ∧ state.credential = none
-    · simp [hauth] at h
-      cases h
-    · simp [hauth] at h
-      cases hcred : state.credential with
-      | none => simp [hcred] at h; cases h; exact ⟨_, rfl⟩
-      | some credential =>
-        simp [hcred] at h
-        cases hf : credential.fields info.nonce state.signer with
-        | error e => rw [hf] at h; cases h
-        | ok fields => rw [hf] at h; cases h; exact ⟨_, rfl⟩
+  · simp [hauth] at h
+    cases hcred : state.credential with
+    | none => simp [hcred] at h; cases h; exact ⟨_, rfl⟩
+    | some credential =>
+      simp [hcred] at h
+      cases hf : credential.fields info.nonce state.signer with
+      | error e => rw [hf] at h; cases h
+      | ok fields => rw [hf] at h; cases h; exact ⟨_, rfl⟩
 
 /-- A greeting's effects are a `CONNECT`, a close, or none. -/
 private theorem greet_shape (state : Connection.State) (json : String) :
@@ -1710,12 +1709,12 @@ private theorem connect_ok_send (state : State) (info : Info.Info) (outcome : Ou
       handshakeOutcome.effects = [Connection.Effect.send bytes] ∧
       outcome = absorb state handshakeOutcome none := by
   unfold connect at h
-  by_cases htls : info.tlsRequired = true
+  by_cases htls : Connection.tlsDemandUnmet state.connection info = true
   · simp [htls] at h
     change Except.error ConnectError.tlsRequired = Except.ok outcome at h
     cases h
-  · have htls' : info.tlsRequired = false := by
-      cases hb : info.tlsRequired with
+  · have htls' : Connection.tlsDemandUnmet state.connection info = false := by
+      cases hb : Connection.tlsDemandUnmet state.connection info with
       | false => rfl
       | true => exact absurd hb htls
     by_cases hauth : (info.authRequired && state.connection.credential.isNone) = true
@@ -1964,7 +1963,7 @@ private theorem connect_accounted (state : State) (info : Nats.Info.Info)
     (hconnect : connect state info = .ok outcome) :
     InterestsAccounted outcome.state.interests := by
   unfold connect at hconnect
-  cases htls : info.tlsRequired with
+  cases htls : Connection.tlsDemandUnmet state.connection info with
   | true =>
     rw [htls] at hconnect; dsimp only at hconnect; cases hconnect
   | false =>
@@ -2651,19 +2650,52 @@ theorem invalid_command_has_no_effect :
     subscribe_refused_options, request_refused_subject, request_refused_inbox,
     unsubscribe_refused_missing⟩
 
-/-- A handshake this client cannot complete is a typed refusal. -/
+/-- A handshake this client cannot complete is a typed refusal: a server that
+demands TLS over a plaintext carrier gets its own typed value rather than a
+credential-shaped one, and a required credential with none supplied gets the
+credential's. -/
 theorem connect_refusal_is_typed (state : State) (info : Info.Info) :
-    (info.tlsRequired = true → connect state info = .error .tlsRequired) ∧
+    (info.tlsRequired = true → state.connection.carrierTlsEstablished = false →
+      connect state info = .error .tlsRequired) ∧
     (info.tlsRequired = false → info.authRequired = true →
       state.connection.credential = none →
       connect state info = .error .authRequired) := by
   constructor
-  · intro htls
-    simp only [connect, htls]
+  · intro htls hcarrier
+    have hcond : Connection.tlsDemandUnmet state.connection info = true := by
+      simp [Connection.tlsDemandUnmet, htls, hcarrier]
+    simp [connect, hcond]
     rfl
   · intro htls hauth hcred
-    simp only [connect, htls, hauth, hcred]
+    have hcond : Connection.tlsDemandUnmet state.connection info = false := by
+      simp [Connection.tlsDemandUnmet, htls]
+    simp [connect, hcond, hauth, hcred]
     rfl
+
+/-- A handshake this client can complete is accepted: once the carrier has
+established verified TLS, the same TLS demand the plaintext carrier refuses is
+answered, provided no credential is needed.
+
+This is the other side of `connect_refusal_is_typed`, and the concrete witness
+below applies it to the exact `CONNECT` it puts on the wire. -/
+theorem connect_accepts_verified_carrier (state : State) (info : Info.Info) :
+    state.connection.credential = none →
+    info.tlsRequired = true → info.authRequired = false →
+    state.connection.carrierTlsEstablished = true →
+    ∃ outcome, connect state info = .ok outcome := by
+  intro hcred htls hauth hcarrier
+  have hcond : Connection.tlsDemandUnmet state.connection info = false := by
+    simp [Connection.tlsDemandUnmet, hcarrier]
+  obtain ⟨handshakeOutcome, hok⟩ :
+      ∃ o, Connection.handshake state.connection info = .ok o := by
+    unfold Connection.handshake
+    simp [hcond, hauth, hcred]
+    exact ⟨_, rfl⟩
+  refine ⟨absorb state handshakeOutcome none, ?_⟩
+  unfold connect
+  simp only [hcond, Bool.false_eq_true, ite_false, hauth, Bool.false_and]
+  rw [hok]
+  rfl
 
 /-- A request failure settles only the instance it names. -/
 theorem request_failure_is_local (state : State) (handle : Nat)
@@ -4423,9 +4455,24 @@ example : ∃ error, request witnessConnected "" "orders.created" "work".toUTF8 
   invalid_command_has_no_effect.2.2.2.2.2.1 witnessConnected "" "orders.created"
     "work".toUTF8 rfl
 
-/-- A greeting that requires TLS is refused with its own typed value. -/
+/-- A greeting that requires TLS is refused with its own typed value over a
+plaintext carrier. -/
 example : connect witnessConnected { tlsRequired := true } = .error .tlsRequired :=
-  (connect_refusal_is_typed witnessConnected { tlsRequired := true }).1 rfl
+  (connect_refusal_is_typed witnessConnected { tlsRequired := true }).1 rfl rfl
+
+/-- The same greeting is accepted once the carrier has established verified TLS,
+and the `CONNECT` the session puts on the wire declares it. -/
+example :
+    connect
+        { connection := { carrierTlsEstablished := true } }
+        { tlsRequired := true } =
+      .ok
+        { state :=
+            { connection := { carrierTlsEstablished := true, phase := .connected } }
+          effects :=
+            [.send (encode (.connect
+              "{\"verbose\":false,\"pedantic\":false,\"tls_required\":true,\"lang\":\"Lean\",\"version\":\"0.1.0\",\"protocol\":1}"))] } := by
+  rfl
 
 /-- A recoverable complaint is the report alone, and absorbing it reports that
 text and keeps both phases. -/
