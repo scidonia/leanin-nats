@@ -4,11 +4,14 @@ A server and a client that exchange one message over a JetStream stream and a
 durable pull consumer: the client submits work, the server pulls it, echoes the
 text to an inbox the payload names, and acknowledges the delivery.
 
-This is the repository's one worked JetStream use. `examples/echo/` is the
-ordinary request/reply echo; here the two sides do not meet on a subscription —
-the work is stored in a stream and pulled by a durable consumer, so work
-published after the stream exists waits there while the worker is down and is
-delivered to it when it runs.
+`examples/echo/` is the ordinary request/reply echo; here the two sides do not
+meet on a subscription — the work is stored in a stream and pulled by a durable
+consumer, so work published after the stream exists waits there while the
+worker is down and is delivered to it when it runs. The other worked JetStream
+examples build on different parts of the same base layer:
+`examples/jetstream-kv/` supplies the key-value bucket client and its seven
+live scenarios, and `examples/jetstream-object/` supplies the object-store
+client and its two.
 
 ## What the pair shows
 
@@ -159,3 +162,5 @@ three as separate steps:
 - `packages/transport-tcp/NatsTransport/Client.lean` for `Client.fetch` and
   `Client.publishWithReply`, and `packages/transport-tcp/tests/` for the
   scenarios that pin them.
+- `examples/jetstream-kv/README.md` and `examples/jetstream-object/README.md`
+  for the key-value and object-store layers built on the same base layer.

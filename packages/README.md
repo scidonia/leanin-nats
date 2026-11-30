@@ -5,9 +5,10 @@ protocol, the client model, the service model — a contract, a handler whose
 `respond` is `IO` and returns its typed `Response` (an optional header block and
 the bytes) together with the proof that it keeps the contract, and the pure
 responder session that holds the accepted work and emits the publish effect for
-that response, which the runtime carries to the network — the pure JetStream base
-layer with its pull request model and batch receive machine, and their invariants
-and checks. It has
+that response, which the runtime carries to the network — the JetStream base
+layer with its exchange values, message-get, key-value and object-store models and
+transport-neutral clients, its pull request model and batch receive
+machine, and their invariants and checks. It has
 **no Lake dependencies** — it elaborates from Lean's own library — and it never
 imports anything from this directory.
 
@@ -44,8 +45,32 @@ durable pull consumer, whose `scripts/test.sh` runs the round trip by default an
 the terminal-malformed-work and failed-publication contracts by selector, each
 against an isolated `nats-server` v2.15.3 with JetStream enabled, and whose
 non-default `jetstream-echo-fault-server` refuses the first echo so the
-redelivery is observable; `examples/auth-nkey/` holds the fake-peer client-route
+redelivery is observable; `examples/jetstream-kv/` supplies the TCP host for the
+core KV client and seven live contracts (KV1–KV7) over a bucket's writes, reads,
+deletes, purges, history and watches, each against an isolated `nats-server`
+v2.15.3 with JetStream enabled and a temporary store directory
+(`examples/jetstream-kv/scripts/test.sh:67-73`;
+`examples/jetstream-kv/README.md:108-109`); `examples/jetstream-object/` supplies
+the TCP adapter for the core object client and two contracts: a multi-chunk
+lifecycle against an isolated `nats-server` v2.15.3 with JetStream enabled and a
+temporary store (JO1,
+`examples/jetstream-object/tests/JO1-jetstream-object-operations.contract.md:119-121`)
+and a purge failure over a caller-supplied fake broker, with no broker process
+and no port (JO2,
+`examples/jetstream-object/tests/JO2-jetstream-object-purge-failure.contract.md:85-88`);
+`examples/auth-nkey/` holds the fake-peer client-route
 scenarios and the live NKey/seeded/bearer broker checks.
+
+The two JetStream clients are core modules, and their adapters are the examples':
+`Nats.JetStream.Kv.Client` sequences each bucket operation as a bounded
+request/reply exchange or a bounded pull through its `Host` callbacks, while
+`Nats.JetStream.Object.Client` sequences object operations over `Broker.request`
+and `Broker.publish` only, with no pull path
+(`Nats/JetStream/Object/Client.lean:64-74`). Neither imports a transport or a
+package, so the core carries no socket; the examples map those seams onto
+`Nats.Transport.TCP.Client` and own the connection's lifetime. The example
+packages' checks therefore build the adapters, while `nats-test` checks the
+models.
 
 ## The interfaces a package plugs into
 
@@ -117,8 +142,10 @@ core, runs `nats-test`, and then runs the `transport-tcp` and `transport-ws`
 suites, `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure
 checks, flow contract and live script, the echo and JetStream echo builds, the
 JetStream echo's three live scenarios (the round trip, terminal malformed work,
-and a failed echo publication recovered by redelivery), and each package's
-scenario drivers. Each
+and a failed echo publication recovered by redelivery), the JetStream KV
+example's seven contracts (KV1–KV7) and the object example's two (JO1 against an
+isolated broker, JO2 over a caller-supplied fake) as separate steps, and each
+package's scenario drivers. Each
 package's driver list is derived from its contract files
 under `packages/transport-tcp/tests/` and `packages/transport-ws/tests/`, not
 listed by hand; only the `lake env lean --run` drivers enter that list, so the
