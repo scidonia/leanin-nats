@@ -100,6 +100,11 @@ item branch is pushed, and no pull request is opened.
     `netuv` archive omitted must fail with unresolved `np_uv_*` symbols.
     A live TLS reference and the `leanintls` proof belong to L1, where TLS is
     actually called, and are not a reason to broaden L0.
+11. **Two inventory tables are L5's.** The `## Packages` table in
+    `docs/architecture.md` and the root `README.md` layout/inventory still
+    enumerate five packages and no `leanin`/libuv source input. L0 reports them
+    as documentation gaps and does not expand C6; L5 reconciles both to the
+    six-package tree and the pinned source input.
 
 ## Interfaces
 
@@ -320,7 +325,7 @@ carrier and the broker, and LeanIn's OpenSSL bridge remains trusted native code.
     {
       "id": "L5",
       "title": "Workspace gate, WebSocket service contracts and example",
-      "outcome": "The package is part of the repository's gate and documentation: `scripts/check.sh` builds it and runs its fast contracts, the slow `ws`/`wss` and TLS contracts run under `NATS_LEAN_SLOW=1`, the service is exercised over `ws://` and `wss://`, `packages/transport-leanin/README.md` and `packages/README.md` state its interfaces and trust boundary, and `examples/leanin-echo/` is a worked server and client on the public surface.",
+      "outcome": "The package is part of the repository's gate and documentation: `scripts/check.sh` builds it and runs its fast contracts, the slow `ws`/`wss` and TLS contracts run under `NATS_LEAN_SLOW=1`, the service is exercised over `ws://` and `wss://`, `packages/transport-leanin/README.md` and `packages/README.md` state its interfaces and trust boundary, `examples/leanin-echo/` is a worked server and client on the public surface, and the architecture `## Packages` table and root `README.md` layout table are reconciled to the six-package tree and the `leanin`/libuv source input.",
       "dependsOn": ["L3", "L4"],
       "ownedPaths": [
         "packages/transport-leanin/NatsTransportLeanIn.lean",
@@ -349,7 +354,8 @@ carrier and the broker, and LeanIn's OpenSSL bridge remains trusted native code.
         "`nix flake check` passes with the `leanin` source placed by the sandbox override and with `libuv` and OpenSSL present",
         "`nix develop -c bash -c 'cd examples/leanin-echo && lake build && <the example server and client commands>'` answers a request through a compiled machine handler and shows the client's typed surface",
         "a service over `ws://` and over `wss://` answers on the exact reply subject and drains cleanly, with the same observation over both carriers",
-        "the package README names the pinned LeanIn revision, the four carriers, the machine-handler surface, the trusted OpenSSL bridge and the contract commands; `packages/README.md` and `AGENTS.md` list the package and its gate step"
+        "the package README names the pinned LeanIn revision, the four carriers, the machine-handler surface, the trusted OpenSSL bridge and the contract commands; `packages/README.md` and `AGENTS.md` list the package and its gate step",
+        "`docs/architecture.md`'s `## Packages` table and `README.md`'s layout/inventory table list the sixth package and the `leanin`/libuv source input, with no five-package enumeration or LeanWS-only input claim remaining"
       ],
       "commit": "docs: integrate the leanin transport package"
     }
