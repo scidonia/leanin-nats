@@ -80,6 +80,14 @@ item branch is pushed, and no pull request is opened.
 7. **Exact-key service routing only.** The package serves the core's exact-key
    `Nats.Service`, as both existing transports do. Wildcard service routing is
    model-only in the core and is not part of this package.
+8. **One carried inaccuracy is corrected here.** `docs/architecture.md:182-184`
+   says LeanIn has no native client socket and `:638-640` says running the
+   client on LeanIn's executor is deferred. Both predate LeanIn's client work
+   and contradict this roadmap. L0 corrects exactly those two passages inside
+   its expanded boundary, pointing at this roadmap and stating that the NATS
+   transport over LeanIn is planned rather than delivered. No other
+   documentation changes in L0; the wiki stage reports rather than edits beyond
+   its owned paths.
 
 ## Interfaces
 
@@ -173,7 +181,8 @@ carrier and the broker, and LeanIn's OpenSSL bridge remains trusted native code.
         "packages/transport-leanin/lake-manifest.json",
         "packages/transport-leanin/lean-toolchain",
         "packages/transport-leanin/NatsTransportLeanInTest/Smoke.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/SmokePeer.lean"
+        "packages/transport-leanin/NatsTransportLeanInTest/SmokePeer.lean",
+        "docs/architecture.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
@@ -310,6 +319,7 @@ carrier and the broker, and LeanIn's OpenSSL bridge remains trusted native code.
         "packages/transport-leanin/tests/L5-service-wss.contract.md",
         "packages/README.md",
         "README.md",
+        "docs/architecture.md",
         "AGENTS.md",
         "scripts/check.sh",
         "scripts/packages-build.sh",
