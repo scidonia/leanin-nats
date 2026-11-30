@@ -42,6 +42,12 @@ touched only by the final pull request. The KV and object routes carry
 behavior contracts against a local `nats-server` with JetStream enabled; the
 broker observations are scoped to that version and build.
 
+The documentation item also owns one source docstring: the digest note in
+`Nats/JetStream/Object/Chunk.lean` said the digest checks chunk boundaries and
+count, but SHA-256 covers the assembled content, and re-splitting identical
+bytes preserves it. The documentation item corrects that statement; chunk
+count and size are asserted separately by the object contract.
+
 ```json
 {
   "version": 1,
@@ -74,6 +80,40 @@ broker observations are scoped to that version and build.
             "flake.nix"
           ],
           "basis": "boundary"
+        }
+      ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "D1's drift check found Object/Chunk.lean overstates what the digest proves; the inaccuracy lives in source, so the documentation item corrects that docstring while D1 is its owner",
+      "changes": [
+        {
+          "item": "D1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "README.md",
+            "docs/architecture.md",
+            "packages/README.md",
+            "code_map",
+            "AGENTS.md",
+            "examples/jetstream-echo/README.md",
+            "examples/jetstream-object/README.md",
+            "flake.nix"
+          ],
+          "to": [
+            "README.md",
+            "docs/architecture.md",
+            "packages/README.md",
+            "code_map",
+            "AGENTS.md",
+            "examples/jetstream-echo/README.md",
+            "examples/jetstream-object/README.md",
+            "flake.nix",
+            "Nats/JetStream/Object/Chunk.lean"
+          ],
+          "basis": "shared-surface"
         }
       ]
     }
@@ -259,7 +299,8 @@ broker observations are scoped to that version and build.
         "AGENTS.md",
         "examples/jetstream-echo/README.md",
         "examples/jetstream-object/README.md",
-        "flake.nix"
+        "flake.nix",
+        "Nats/JetStream/Object/Chunk.lean"
       ],
       "profile": "Standard",
       "workflow": "build-first",
