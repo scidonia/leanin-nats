@@ -145,7 +145,7 @@ broker observations are scoped to that version and build.
       "title": "KV and object documentation",
       "outcome": "The repository's README, architecture page, package boundary and code map describe the KV and object layers, their call paths and their evidence, with counts re-derived from the tree and broker claims scoped to the observed version.",
       "dependsOn": ["I1"],
-      "ownedPaths": ["README.md", "docs/architecture.md", "packages/README.md", "code_map/"],
+      "ownedPaths": ["README.md", "docs/architecture.md", "packages/README.md", "code_map/", "AGENTS.md", "examples/jetstream-echo/README.md"],
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": ["every added statement traces to the source or a contract", "counts re-derived from the build and suite", "broker claims name the observed server version", "taxonomy and citations are current"],
