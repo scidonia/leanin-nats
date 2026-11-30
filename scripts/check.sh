@@ -73,6 +73,7 @@ step "examples/echo: build"
 step "packages/transport-tcp: build the scenario modules"
 (cd packages/transport-tcp \
   && lake build \
+    NatsTransportTest.ContractCommandPeer \
     NatsTransportTest.ContractServicePeer \
     NatsTransportTest.ContractServiceFailure)
 
