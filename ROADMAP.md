@@ -88,6 +88,18 @@ item branch is pushed, and no pull request is opened.
    transport over LeanIn is planned rather than delivered. No other
    documentation changes in L0; the wiki stage reports rather than edits beyond
    its owned paths.
+9. **The package inventory is not left stale.** Adding the package makes
+   `packages/README.md` say five packages exist while six do. L0 also owns that
+   one file and corrects the count and inventory row, stating that the package
+   is a bootstrap only and the four carriers and service runtime are planned.
+   The package README and the gate wiring remain in L5.
+10. **Link evidence is archive sensitivity, not flag removal.** Lean 4.35's
+    `lean_get_linker_flags` already adds `-luv`, `-lssl` and `-lcrypto`, so
+    removing a duplicate package flag proves nothing. L0 observes the effective
+    final link command and the archive symbols; a controlled link with LeanIn's
+    `netuv` archive omitted must fail with unresolved `lean_netuv_*` symbols.
+    A live TLS reference and the `leanintls` proof belong to L1, where TLS is
+    actually called, and are not a reason to broaden L0.
 
 ## Interfaces
 
@@ -182,14 +194,15 @@ carrier and the broker, and LeanIn's OpenSSL bridge remains trusted native code.
         "packages/transport-leanin/lean-toolchain",
         "packages/transport-leanin/NatsTransportLeanInTest/Smoke.lean",
         "packages/transport-leanin/NatsTransportLeanInTest/SmokePeer.lean",
-        "docs/architecture.md"
+        "docs/architecture.md",
+        "packages/README.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
       "branch": "wi/l0-package-bootstrap",
       "evidence": [
         "`nix develop -c bash -c 'cd packages/transport-leanin && lake build && ./.lake/build/bin/nats-transport-leanin-smoke'` runs a LeanIn TCP exchange on loopback and observes the peer's exact bytes and clean close",
-        "the same link resolves LeanIn's `netuv` and `leanintls` archives and `-luv -lssl -lcrypto`; removing one flag fails the link rather than being silently tolerated",
+        "the effective final link command for the smoke executable names LeanIn's `netuv` archive and the built `leanintls` archive; the smoke's object references `lean_netuv_*` symbols, and a controlled link with the `netuv` archive omitted fails with unresolved symbols; duplicate `-luv`/`-lssl`/`-lcrypto` flags are not used as a sensitivity control because Lean 4.35's own linker flags already supply them",
         "`lake-manifest.json` records `leanin` at `be15e0f69ca6d922a05db50e3168d77bb2f314ba`, and `flake.nix` carries the same revision as a source-only input",
         "the package imports only `Nats` and `LeanIn`; the smoke program calls no `Std.Async` operation"
       ],
