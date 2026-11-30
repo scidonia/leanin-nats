@@ -24,7 +24,7 @@ wrongly are different failures.  The echo contract takes every payload and
 requires the response to be byte-identical to the request. -/
 def echoContract : Nats.Service.Contract where
   accepts := fun _ => true
-  relates := fun request response => request = response
+  relates := fun request _ response => request = response
 
 /-- The handler: one exact subject, the contract, and the effectful work that
 answers a request.
@@ -39,7 +39,7 @@ digest characteristic here. -/
 def echoHandler : Nats.Service.Handler where
   subject := "echo"
   contract := echoContract
-  respond := fun payload _ => pure ⟨payload, rfl⟩
+  respond := fun payload _ _ => pure ⟨{ headers := none, bytes := payload }, rfl⟩
 
 /-- The service: the routing from a subject key to its handler.
 

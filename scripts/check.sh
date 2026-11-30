@@ -87,6 +87,7 @@ bash examples/jetstream-echo/scripts/test.sh JE3
 step "packages/transport-tcp: build the scenario modules"
 (cd packages/transport-tcp \
   && lake build \
+    NatsTransportTest.ContractCommandPeer \
     NatsTransportTest.ContractServicePeer \
     NatsTransportTest.ContractServiceFailure)
 

@@ -41,7 +41,9 @@ points:
   connection's buffer across reads, and ends the session on a malformed frame or
   a fatal server error.
 - The session's commands: `publish`, `subscribe`, `unsubscribe`, `request`,
-  `dequeueInto`, `onTimeout`, `onDrainDeadline`, `drain`, `close`.
+  `dequeueInto`, `onTimeout`, `onDrainDeadline`, `drain`, `close`. `publish`
+  and `request` take an optional `Nats.Headers.HeaderBlock`; `none` keeps the
+  payload-only `PUB`, and `some` is sent as `HPUB` by the core.
 - `Session.absorb` over a `Nats.Connection.flush` outcome for `Client.flush`:
   the session has no flush command of its own, so the flush is the connection's
   numbered `PING`, absorbed into the session by the session's own `absorb`.
@@ -148,14 +150,16 @@ The public surface, all in `Nats.Transport.TCP`:
 
 - `start : Config → IO (Except ClientError Client)` (`Config.tls` selects the
   carrier; `none` is plaintext)
-- `Client.publish`, `Client.subscribe`, `Client.unsubscribe`
+- `Client.publish` (an optional `Nats.Headers.HeaderBlock`; `some` sends
+  `HPUB`, `none` sends `PUB`), `Client.subscribe`, `Client.unsubscribe`
 - `Client.publishWithReply client subject reply payload`
-  (`NatsTransport/Client.lean:828`) — the same publish with the caller's reply
+  (`NatsTransport/Client.lean:833`) — the same publish with the caller's reply
   subject in the `PUB` frame; an ordinary `Client.publish` still sends none
 - `Client.request` (the deadline is this transport's timer, reported to the core
-  as its timeout input)
+  as its timeout input; an optional `Nats.Headers.HeaderBlock` travels on the
+  request's own `HPUB`, while the generated inbox remains the reply subject)
 - `Client.fetch client stream consumer request timeoutMs`
-  (`NatsTransport/Client.lean:1055`) — one batch from one pull consumer. It publishes the request on
+  (`NatsTransport/Client.lean:1060`) — one batch from one pull consumer. It publishes the request on
   `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` with a reply inbox from its own
   `FETCH.<inboxId>.<counter>` namespace, classifies each reply and returns the
   `Nats.JetStream.Fetch.Batch` the receive machine retained. A local `timeoutMs`
@@ -185,25 +189,47 @@ The public surface, all in `Nats.Transport.TCP`:
   API
 - `Client.flush` (waits for the `PONG`), `Client.drain`, `Client.close`
 - `Subscription.next`, `Client.nextEvent`, `Client.waitClosedDetailed`
-  (`NatsTransport/Client.lean:1283`, the typed end cause: `.tls` for a verified
+  (`NatsTransport/Client.lean:1294`, the typed end cause: `.tls` for a verified
   stream end, `.transport` for another non-clean end, `none` for a clean one)
-  and `Client.waitClosed` (`:1289`, the same cause in words)
+  and `Client.waitClosed` (`:1300`, the same cause in words)
 - `Nats.Transport.TCP.Service.start : Client → Service → List String →
   IO (Except ClientError Responder)` — serve the core's service model on the
   client's exact subject keys; a subject that is not an exact key is refused
   at start
 - `Responder.drain : IO (Except ClientError Unit)`
-  (`NatsTransport/Service.lean:91`) — stop admitting, withdraw the service's
+  (`NatsTransport/Service.lean:93`) — stop admitting, withdraw the service's
   subscriptions, and wait for the handler work already accepted to finish and
   publish; the client stays open for the caller to close
 - `Responder.nextFault : IO (Option String)`
-  (`NatsTransport/Service.lean:78`)
+  (`NatsTransport/Service.lean:80`)
 - `ClientError` — `handshake`, `command`, `subject`, `connect`, `tls`,
   `fetchRequest` or `transport`, kept apart because the repairs differ; `tls`
   carries the shared `Nats.Transport.TLS.Error` for the direct-TLS carrier, and
   `fetchRequest` is a pull request refused before anything was sent
 - `Channel` — the socket itself, for a caller that wants the bytes without the
   session
+
+## Headers
+
+A caller supplies a typed `Nats.Headers.HeaderBlock` and the core encodes it;
+there is no wire-byte or builder API beyond `HeaderBlock.encode`. Passing
+`headers := some block` to `Client.publish` or `Client.request` sends `HPUB`,
+and `none` keeps `PUB`:
+
+- The server must have advertised header support in its `INFO`
+  (`headers:true`), or the command is refused before anything is written to the
+  socket.
+- The `maxPayload` check counts the encoded header block plus the payload; a
+  body of exactly the limit is accepted.
+- On `request`, the block travels on the request's own `HPUB`; the generated
+  inbox is still the reply field, so the matching answer settles the instance
+  and its parsed headers are on the returned `Nats.Msg`.
+
+Serving uses the same type on both sides: the handler's `respond` receives the
+inbound `Option HeaderBlock` as its second argument (inspectable metadata, not a
+contract operand), and its `Answer` carries a `Nats.Service.Response` whose
+`headers` and `bytes` the contract relation constrains. A response with a block
+is published as `HPUB`; a headerless response remains `PUB`.
 
 ## The service runtime
 
@@ -213,8 +239,8 @@ module the WebSocket package drives (`packages/transport-ws/README.md`) — so
 this file supplies only the TCP operations: `subscribe`, `unsubscribe`,
 `publish`, `flush`, `next` and `waitClosed` pass straight through to the client,
 and `errorMessage` is this package's `ClientError.message`
-(`NatsTransport/Service.lean:44-52`). `Nats.Transport.TCP.Service.start client
-service subjects` keeps its name and type (`NatsTransport/Service.lean:111-117`):
+(`NatsTransport/Service.lean:45-55`). `Nats.Transport.TCP.Service.start client
+service subjects` keeps its name and type (`NatsTransport/Service.lean:113-119`):
 it subscribes to each exact subject key once (a repeated entry would answer
 every request twice), refuses a subject that is not an exact key — a wildcard
 or a malformed token — with `ClientError.subject` before subscribing it,
@@ -224,12 +250,12 @@ socket: the message becomes a `Nats.Service.Request` (the id is a local counter 
 NATS request/reply carries none), `Nats.Service.Session.step` accepts it under
 the model mutex, the handler's `respond` runs in a task of its own with that
 mutex released, the completion is applied under the mutex again, and the
-returned answer's bytes are published after it is released
-(`Nats/Service/Runtime.lean:226`, `:164`). A slow handler therefore delays only
+returned answer's response — its optional header block and bytes — is published
+after it is released (`Nats/Service/Runtime.lean:231`, `:168`). A slow handler therefore delays only
 its own request, and responses may reach the socket in an order other than
 arrival. A setup that fails on a later subscription, or on that flush, withdraws
-what it already made (`Nats/Service/Runtime.lean:380`, and `start`'s
-flush-failure branch, `:438-443`); when a withdrawal fails, that transport error
+what it already made (`Nats/Service/Runtime.lean:393-401`, and `start`'s
+flush-failure branch, `:443-447`); when a withdrawal fails, that transport error
 is returned in place of the setup error, which the WebSocket package's suite
 checks. A request the
 model refuses — no reply subject, a rejected payload, an unknown subject —
@@ -297,17 +323,20 @@ The fifteen checks are:
 | service wildcard | a wildcard subject is refused at start naming the subject and the exact-key rule, and the fake broker records no `SUB` for it |
 | service flush rollback | a setup whose flush is never acknowledged fails, and the fake broker records the `SUB` and the matching `UNSUB` after it |
 
-Six scenario drivers under `NatsTransportTest/` drive the public paths through
+Nine scenario drivers under `NatsTransportTest/` drive the public paths through
 loopback peers, and `scripts/check.sh` derives them from the `Running` sections of
 `tests/*.md` rather than from a list: a default-gate run reports `scenario
-drivers, transport-tcp (6)`.
+drivers, transport-tcp (9)`.
 
 | driver | contract | what it asserts |
 | --- | --- | --- |
 | `ContractServiceConcurrency`, `ContractServiceDrain`, `ContractServiceFailure` | their own `tests/` files | the public request, drain and fault paths |
-| `ContractPublishWithReply` | `tests/TCP4-publish-with-reply.contract.md` | the peer's parsed `PUB` carries the caller's reply subject and payload, and a later ordinary publish on the same subject carries no reply field |
-| `ContractFetchBatch` | `tests/TCP5-pull-fetch-batch.contract.md` (TCP5–TCP5g) | a one-message 404 control whose request `PUB` subject is exact and whose reply is the fetch's own parsed `SUB`; two distinct deliveries in arrival order on a `batch = 2` call; the zero-batch, dotted-stream and dotted-consumer refusals with the peer's frame counts unchanged; a manual-clock expiry returning the partial batch with `status = none`; a server 408; a client close ending a pending fetch as `.transport`; and a live inbox-withdrawal refusal, armed once through the test-only constructor on a client of its own, returned as `ClientError.command (.subscription "injected-fetch-sid")` instead of that client's 404 batch, with no `UNSUB` parsed for it. Each completed fetch withdraws its inbox with a parsed `UNSUB` matching its `SUB` |
-| `ContractFetchStatus` | `tests/TCP6-pull-fetch-status.contract.md` | 404, 408, 409, a 100 idle heartbeat followed by a delivery, and an unrecognized 499 each classify to their typed outcome with the status line's exact description |
+| `ContractPublishHeaders` | `tests/TCP4-client-publish-headers.contract.md` | the peer's parsed `HPUB` carries the caller's subject, the supplied block's canonical header bytes and payload, declared sizes that agree, and no reply field |
+| `ContractRequestHeaders` | `tests/TCP5-client-request-headers.contract.md` | the request's `HPUB` carries the supplied block after a `SUB` for its own inbox, and the peer's `HMSG` answer carries its header block and payload back |
+| `ContractServiceHeaders` | `tests/TCP6-service-header-roundtrip.contract.md` | the response `HPUB` reaches the reply subject the request carried, with its `X-Observed` value equal to the request's `X-Request` value and the expected payload |
+| `ContractPublishWithReply` | `tests/TCP7-publish-with-reply.contract.md` | the peer's parsed `PUB` carries the caller's reply subject and payload, and a later ordinary publish on the same subject carries no reply field |
+| `ContractFetchBatch` | `tests/TCP8-pull-fetch-batch.contract.md` (TCP8–TCP8g) | a one-message 404 control whose request `PUB` subject is exact and whose reply is the fetch's own parsed `SUB`; two distinct deliveries in arrival order on a `batch = 2` call; the zero-batch, dotted-stream and dotted-consumer refusals with the peer's frame counts unchanged; a manual-clock expiry returning the partial batch with `status = none`; a server 408; a client close ending a pending fetch as `.transport`; and a live inbox-withdrawal refusal, armed once through the test-only constructor on a client of its own, returned as `ClientError.command (.subscription "injected-fetch-sid")` instead of that client's 404 batch, with no `UNSUB` parsed for it. Each completed fetch withdraws its inbox with a parsed `UNSUB` matching its `SUB` |
+| `ContractFetchStatus` | `tests/TCP9-pull-fetch-status.contract.md` | 404, 408, 409, a 100 idle heartbeat followed by a delivery, and an unrecognized 499 each classify to their typed outcome with the status line's exact description |
 
 `ContractFetchBatch` installs its deadline clock through
 `Client.Testing.startWithFetchClock`, so its expiry cases run on virtual time and

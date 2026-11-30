@@ -8,9 +8,10 @@
   story here: there is no wildcard matching and no server-side subscription.
 
   A `Request` is one inbound request: its caller-chosen id, the subject it
-  arrived on, the reply subject when the caller asked for an answer, and its
-  payload.  A `Pending` is an accepted request the session is holding.  It binds
-  the request id, the reply subject, the payload, the handler that took it, and
+  arrived on, the reply subject when the caller asked for an answer, its
+  payload, and the inbound header block when it carried one.  A `Pending` is an
+  accepted request the session is holding.  It binds the request id, the reply
+  subject, the payload, the inbound header block, the handler that took it, and
   the proof that the handler's contract accepted that payload; a pending entry
   therefore cannot exist for a payload the handler would have refused.
 
@@ -23,10 +24,11 @@
   entry.
 
   `Session.Input` is the linearized event the session reacts to: a request
-  arriving, a completion naming one id together with the answer bytes the
-  handler returned, a drain, or an explicit close.  A completion is a pure
-  scheduling event: the handler's work has already run, and the event says which
-  request is being answered and what bytes to publish for it.  A completion
+  arriving, a completion naming one id together with the typed `Response` — an
+  optional header block and payload bytes — the handler returned, a drain, or an
+  explicit close.  A completion is a pure scheduling event: the handler's work
+  has already run, and the event says which request is being answered and what
+  response to publish for it.  A completion
   carrying `none` says the handler produced no answer, so the entry is released
   without a publish.  `Effect` is what the session asks of the world, in order:
   one publish to a stored reply subject, with the request id as local
@@ -40,6 +42,7 @@
   `Session.completionPublishes`.
 -/
 import Nats.Service.Handler
+import Nats.Headers
 
 namespace Nats.Service
 
@@ -57,7 +60,9 @@ structure Service where
 /-- One inbound request.
 
 `reply` is the subject to answer on, present only when the caller asked for an
-answer; a request without one cannot be answered. -/
+answer; a request without one cannot be answered.  `headers` is the inbound
+header block the request carried, when it carried one: metadata the handler may
+inspect, never an operand of the contract's `accepts` or `relates`. -/
 structure Request where
   /-- The caller's request id. -/
   id : Nat
@@ -67,14 +72,17 @@ structure Request where
   reply : Option String
   /-- The request payload. -/
   payload : Wire.Bytes
+  /-- The inbound header block, when the request carried one. -/
+  headers : Option Headers.HeaderBlock
 
 /-- An accepted request the session is holding until completion.
 
-The record binds the request id, the reply subject, the payload, and the handler
-that took it, together with the proof that the handler's contract accepted that
-payload.  A completion names this id and supplies the bytes the handler returned
-for this payload, so the correlation is carried by the record rather than
-recovered by a lookup at completion time. -/
+The record binds the request id, the reply subject, the payload, the inbound
+header block, and the handler that took it, together with the proof that the
+handler's contract accepted that payload.  A completion names this id and
+supplies the typed `Response` — optional header block plus bytes — the handler
+returned for this payload, so the correlation is carried by the record rather
+than recovered by a lookup at completion time. -/
 structure Pending where
   /-- The request id this entry answers. -/
   id : Nat
@@ -82,6 +90,8 @@ structure Pending where
   reply : String
   /-- The request payload the handler's answer is computed for. -/
   payload : Wire.Bytes
+  /-- The inbound header block the request carried, when it carried one. -/
+  headers : Option Headers.HeaderBlock
   /-- The handler that accepted the request. -/
   handler : Handler
   /-- The handler's contract accepted this payload. -/
@@ -152,15 +162,15 @@ inductive Refusal where
 /-- One linearized event the session reacts to.
 
 `request` is a request arriving; `complete` names the request id whose handler
-work has finished and the bytes that answer it, with `none` when the handler
-produced no answer and the entry is only released; `drain` stops acceptance and
-waits for the pending requests; `close` ends the session. -/
+work has finished and the typed `Response` that answers it, with `none` when the
+handler produced no answer and the entry is only released; `drain` stops
+acceptance and waits for the pending requests; `close` ends the session. -/
 inductive Input where
   /-- A request arrived. -/
   | request (request : Request)
-  /-- The handler's work for this request id finished; these bytes answer it,
+  /-- The handler's work for this request id finished; this response answers it,
   or `none` releases it without an answer. -/
-  | complete (id : Nat) (response : Option Wire.Bytes)
+  | complete (id : Nat) (response : Option Response)
   /-- Stop accepting new requests and wait for the pending ones. -/
   | drain
   /-- End the session. -/
@@ -168,13 +178,14 @@ inductive Input where
 
 /-- What the session asks of the world after one input, in order.
 
-`publish` sends one response to the reply subject stored with the request id;
-`closed` reports that the session ended.  A refusal is not an effect: it is
-returned in `Outcome` instead, so nothing is emitted for an input that could not
-be carried out. -/
+`publish` sends one response's optional header block and bytes to the reply
+subject stored with the request id; `closed` reports that the session ended.  A
+refusal is not an effect: it is returned in `Outcome` instead, so nothing is
+emitted for an input that could not be carried out. -/
 inductive Effect where
   /-- One response to a request's reply subject. -/
-  | publish (requestId : Nat) (reply : String) (response : Wire.Bytes)
+  | publish (requestId : Nat) (reply : String)
+      (headers : Option Headers.HeaderBlock) (bytes : Wire.Bytes)
   /-- The session ended. -/
   | closed
 
@@ -203,8 +214,9 @@ reached: `phase`, `stale`, `unknownSubject`, `noReply`, then `rejected`.
 A request that is accepted stores its pending entry and reports that exact
 entry as `Outcome.scheduled`; a refused request schedules nothing.
 
-A completion publishes the supplied response bytes to the reply subject stored
-with that request id and removes that id's pending entry; a completion carrying
+A completion publishes the supplied response — its optional header block and
+bytes — to the reply subject stored with that request id and removes that id's
+pending entry; a completion carrying
 `none` removes that entry and publishes nothing.  An id that is not pending is
 refused as `stale` and emits nothing.  Removal filters by id, and `State`
 guarantees pending ids are unique, so exactly the selected entry is removed and
@@ -240,6 +252,7 @@ def step (service : Service) (state : State) : Input → Outcome
                 { id := request.id
                   reply := reply
                   payload := request.payload
+                  headers := request.headers
                   handler := handler
                   accepted := haccepted }
               have hnotPending : request.id ∉ state.pending.map Pending.id := by
@@ -297,7 +310,7 @@ def step (service : Service) (state : State) : Input → Outcome
           exact state.pending_ids_seen entry (List.mem_filter.1 hentry).1
         let published : List Effect :=
           match response with
-          | some bytes => [.publish pending.id pending.reply bytes]
+          | some output => [.publish pending.id pending.reply output.headers output.bytes]
           | none => []
         if decide (state.phase = .draining) && remaining.isEmpty then
           { state := { state with
@@ -349,8 +362,8 @@ theorem Session.request_adds_one_pending
     (hreply : request.reply = some reply)
     (haccepted : handler.contract.accepts request.payload = true) :
     let entry : Pending :=
-      { id := request.id, reply := reply, payload := request.payload,
-        handler := handler, accepted := haccepted }
+      { id := request.id, reply := reply, payload := request.payload
+        headers := request.headers, handler := handler, accepted := haccepted }
     let outcome := Session.step service state (.request request)
     outcome.state.pending = state.pending ++ [entry] ∧
     outcome.scheduled = some entry ∧
@@ -389,18 +402,21 @@ example :
       { id := 7
         subject := "echo"
         reply := some "_INBOX.7"
-        payload := "ping".toUTF8 }
+        payload := "ping".toUTF8
+        headers := none }
     let outcome := Session.step service state (.request request)
     outcome.state.pending =
         [{ id := 7
            reply := "_INBOX.7"
            payload := "ping".toUTF8
+           headers := none
            handler := echoHandler
            accepted := rfl }] ∧
       outcome.scheduled =
         some { id := 7
                reply := "_INBOX.7"
                payload := "ping".toUTF8
+               headers := none
                handler := echoHandler
                accepted := rfl } ∧
       outcome.state.seenIds = [7] ∧
@@ -411,54 +427,55 @@ example :
 
 /-- The publishes among the session's effects, in order.
 
-Each `publish` is retained as `(request id, reply subject, response)`; the
-terminal `closed` marker carries no response and is dropped.  This is the
-projection a caller reads the answers from: how many responses an input emitted,
-and which ones, is a question about this list rather than about the shape of the
-effect list. -/
+Each `publish` is retained as `(request id, reply subject, response)`, rebuilding
+the response's optional header block and bytes as one value; the terminal
+`closed` marker carries no response and is dropped.  This is the projection a
+caller reads the answers from: how many responses an input emitted, and which
+ones, is a question about this list rather than about the shape of the effect
+list. -/
 def Session.publishes (effects : List Session.Effect) :
-    List (Nat × String × Wire.Bytes) :=
+    List (Nat × String × Response) :=
   match effects with
   | [] => []
-  | .publish requestId reply response :: rest =>
-    (requestId, reply, response) :: Session.publishes rest
+  | .publish requestId reply headers bytes :: rest =>
+    (requestId, reply, { headers := headers, bytes := bytes }) :: Session.publishes rest
   | .closed :: rest => Session.publishes rest
 
 /-- What one completion publishes and which entry it consumes.
 
-A completion of a pending request supplies the bytes that answer it: those bytes
-are published once, to the reply subject stored with that request, and the
-request's pending entry is removed.  A completion carrying `none` publishes
-nothing and still removes the entry.  The reply subject and the published bytes
-come from the same pending entry and the same input, so neither can be
-attributed to a different request. -/
+A completion of a pending request supplies the typed `Response` that answers it:
+that response's optional header block and bytes are published once, to the reply
+subject stored with that request, and the request's pending entry is removed.  A
+completion carrying `none` publishes nothing and still removes the entry.  The
+reply subject comes from the pending entry and the published response from the
+input naming its id, so neither can be attributed to a different request. -/
 theorem Session.completionPublishes
     (service : Service) (state : State) (pending : Pending)
-    (response : Option Wire.Bytes)
+    (response : Option Response)
     (hactive : state.phase ≠ .closed)
     (hfind : state.pending.find? (fun current => current.id == pending.id) =
       some pending) :
     let completed := Session.step service state (.complete pending.id response)
     Session.publishes completed.effects =
         (match response with
-         | some bytes => [(pending.id, pending.reply, bytes)]
+         | some output => [(pending.id, pending.reply, output)]
          | none => []) ∧
       completed.state.pending =
         state.pending.filter (fun current => current.id != pending.id) := by
   simp only [Session.step, ite_eq_right hactive, hfind]
   cases response with
   | none => split <;> simp [Session.publishes]
-  | some bytes => split <;> simp [Session.publishes]
+  | some output => split <;> simp [Session.publishes]
 
 /-- Completing one pending request publishes the supplied answer once, to the
 reply subject stored with that request, and repeating the completion publishes
 nothing.
 
-The bytes are the ones the completion carries: a handler that produced no
+The response is the one the completion carries: a handler that produced no
 answer supplies `none`, and the entry is released without a publish. -/
 theorem Session.complete_emits_exactly_once
     (service : Service) (state : State) (pending : Pending)
-    (response : Option Wire.Bytes)
+    (response : Option Response)
     (hactive : state.phase ≠ .closed)
     (hfind : state.pending.find? (fun current => current.id == pending.id) =
       some pending) :
@@ -509,7 +526,7 @@ theorem Session.complete_emits_exactly_once
 The state holds the pending entry for the accepted echo request at id 7, its
 id recorded as seen; the pending id is unique and already among the seen ids,
 so the state is well formed.  The first completion publishes the supplied
-answer bytes to that entry's own reply subject, and repeating the completion
+response to that entry's own reply subject, and repeating the completion
 publishes nothing. -/
 example :
     let state : State :=
@@ -518,6 +535,7 @@ example :
           [{ id := 7
              reply := "_INBOX.7"
              payload := "ping".toUTF8
+             headers := none
              handler := echoHandler
              accepted := rfl }]
         pending_ids_nodup := by simp
@@ -526,39 +544,42 @@ example :
           simp only [List.mem_singleton] at hentry
           rw [hentry]
           simp }
-    let completed := Session.step echoService state (.complete 7 (some "ping".toUTF8))
+    let answer : Response := { headers := none, bytes := "ping".toUTF8 }
+    let completed := Session.step echoService state (.complete 7 (some answer))
     Session.publishes completed.effects =
-        [(7, "_INBOX.7", "ping".toUTF8)] ∧
+        [(7, "_INBOX.7", answer)] ∧
       Session.publishes
         (Session.step echoService completed.state
-          (.complete 7 (some "ping".toUTF8))).effects = [] := by
+          (.complete 7 (some answer))).effects = [] := by
   dsimp only
   exact Session.complete_emits_exactly_once echoService _
     { id := 7
       reply := "_INBOX.7"
       payload := "ping".toUTF8
+      headers := none
       handler := echoHandler
       accepted := rfl }
-    (some "ping".toUTF8) (by simp) (by simp)
+    (some { headers := none, bytes := "ping".toUTF8 }) (by simp) (by simp)
 
 /-- Complete the accepted request `pending` with the answer its handler returned
 for it.
 
-The answer's bytes are exactly what the session publishes for that entry, and
-the answer's own proof is what ties them to that entry's contract; the session
-runs no handler work itself. -/
+The answer's header block and bytes are exactly what the session publishes for
+that entry, and the answer's own proof is what ties them to that entry's
+contract; the session runs no handler work itself. -/
 def Session.completeWith (service : Service) (state : State) (pending : Pending)
     (answer : Answer pending.handler.contract pending.payload) : Outcome :=
-  Session.step service state (.complete pending.id (some answer.bytes))
+  Session.step service state (.complete pending.id (some answer.response))
 
 /-- Completing an accepted request with its handler's answer publishes exactly
-that answer's bytes on that pending entry's reply subject, those bytes stand in
-the contract of that same pending entry, and the entry is consumed.
+that answer's typed response — optional header block and bytes — on that pending
+entry's reply subject, that response stands in the contract of that same pending
+entry, and the entry is consumed.
 
-The published bytes and the relation are the same `Answer`'s: the entry's own
+The published response and the relation are the same `Answer`'s: the entry's own
 handler, payload and acceptance proof are what the answer's type is built from,
-so the bytes published for a request are the bytes its own contract relates to
-its own payload. -/
+so the block and bytes published for a request are the ones its own contract
+relates to its own payload. -/
 theorem Session.completeWith_publishes
     (service : Service) (state : State) (pending : Pending)
     (answer : Answer pending.handler.contract pending.payload)
@@ -567,11 +588,12 @@ theorem Session.completeWith_publishes
       some pending) :
     let completed := Session.completeWith service state pending answer
     Session.publishes completed.effects =
-        [(pending.id, pending.reply, answer.bytes)] ∧
-      pending.handler.contract.relates pending.payload answer.bytes ∧
+        [(pending.id, pending.reply, answer.response)] ∧
+      pending.handler.contract.relates pending.payload
+        answer.response.headers answer.response.bytes ∧
       pending ∉ completed.state.pending := by
   have hcompleted :=
-    Session.completionPublishes service state pending (some answer.bytes) hactive hfind
+    Session.completionPublishes service state pending (some answer.response) hactive hfind
   refine ⟨hcompleted.1, answer.satisfies, ?_⟩
   have hremaining :
       (Session.completeWith service state pending answer).state.pending =
@@ -584,16 +606,17 @@ theorem Session.completeWith_publishes
   exact hrejected rfl
 
 /-- The end-to-end echo witness: the accepted echo request completed with the
-echo handler's answer publishes exactly that answer's bytes for that same
+echo handler's answer publishes exactly that answer's response for that same
 pending entry.
 
-The state holds literally the id-`7` pending entry with reply `_INBOX.7` and
-payload `"ping"`, its id recorded as seen and the pending id unique, so the
-entry is well formed.  The answer is the echo handler's for the stored payload:
-its bytes are that payload.  All three parts of `completeWith_publishes` hold at
-this entry: those bytes are published once to that entry's own reply subject,
-they stand in that entry's own contract relation to its stored payload, and the
-entry is removed. -/
+The state holds literally the id-`7` pending entry with reply `_INBOX.7`,
+payload `"ping"` and no inbound header block, its id recorded as seen and the
+pending id unique, so the entry is well formed.  The answer is the echo
+handler's for the stored payload: its response carries no header block and its
+bytes are that payload.  All three parts of `completeWith_publishes` hold at
+this entry: that response is published once to that entry's own reply subject,
+its block and bytes stand in that entry's own contract relation to its stored
+payload, and the entry is removed. -/
 example :
     let state : State :=
       { seenIds := [7]
@@ -601,6 +624,7 @@ example :
           [{ id := 7
              reply := "_INBOX.7"
              payload := "ping".toUTF8
+             headers := none
              handler := echoHandler
              accepted := rfl }]
         pending_ids_nodup := by simp
@@ -613,21 +637,23 @@ example :
       { id := 7
         reply := "_INBOX.7"
         payload := "ping".toUTF8
+        headers := none
         handler := echoHandler
         accepted := rfl }
     let answer : Answer pending.handler.contract pending.payload :=
-      ⟨"ping".toUTF8, rfl⟩
+      ⟨{ headers := none, bytes := "ping".toUTF8 }, rfl⟩
     Session.publishes
         (Session.completeWith echoService state pending answer).effects =
-        [(7, "_INBOX.7", "ping".toUTF8)] ∧
-      pending.handler.contract.relates pending.payload answer.bytes ∧
+        [(7, "_INBOX.7", answer.response)] ∧
+      pending.handler.contract.relates pending.payload answer.response.headers
+        answer.response.bytes ∧
       pending ∉
         (Session.completeWith echoService state pending answer).state.pending := by
   dsimp only
   exact Session.completeWith_publishes echoService _ _ _ (by simp) (by simp)
 
 /-- A completion that carries no answer releases the pending entry without
-publishing anything: the handler produced no bytes for it, so nothing reaches
+publishing anything: the handler produced no response for it, so nothing reaches
 the stored reply subject and the entry is not left behind. -/
 theorem Session.no_answer_completion_publishes_nothing
     (service : Service) (state : State) (pending : Pending)
@@ -662,6 +688,7 @@ example :
           [{ id := 7
              reply := "_INBOX.7"
              payload := "ping".toUTF8
+             headers := none
              handler := echoHandler
              accepted := rfl }]
         pending_ids_nodup := by simp
@@ -674,6 +701,7 @@ example :
       { id := 7
         reply := "_INBOX.7"
         payload := "ping".toUTF8
+        headers := none
         handler := echoHandler
         accepted := rfl }
     Session.publishes
@@ -685,6 +713,7 @@ example :
     { id := 7
       reply := "_INBOX.7"
       payload := "ping".toUTF8
+      headers := none
       handler := echoHandler
       accepted := rfl }
     (by simp) (by simp)
@@ -718,7 +747,7 @@ that does.
 
 A reply-absent echo request from the open empty state is refused and publishes
 nothing.  A reply-bearing echo request accepted from that same open empty state
-is not refused; completing its id with answer bytes publishes exactly its own
+is not refused; completing its id with an answer publishes exactly its own
 `(id, reply, response)` tuple.  The empty list above is therefore the absence of
 a response for a request that named no destination, not a detector that never
 fires. -/
@@ -729,20 +758,24 @@ example :
       { id := 11
         subject := "echo"
         reply := none
-        payload := "ping".toUTF8 }
+        payload := "ping".toUTF8
+        headers := none }
     let answered : Request :=
       { id := 12
         subject := "echo"
         reply := some "_INBOX.12"
-        payload := "ping".toUTF8 }
+        payload := "ping".toUTF8
+        headers := none }
     Session.publishes
         (Session.step service state (.request unanswered)).effects = [] ∧
       let accepted := Session.step service state (.request answered)
       accepted.refusal = none ∧
         Session.publishes
             (Session.step service accepted.state
-              (.complete answered.id (some answered.payload))).effects =
-          [(answered.id, "_INBOX.12", answered.payload)] := by
+              (.complete answered.id
+                (some { headers := none, bytes := answered.payload }))).effects =
+          [(answered.id, "_INBOX.12",
+            { headers := none, bytes := answered.payload })] := by
   dsimp only
   refine ⟨?_, ?_, ?_⟩
   · exact Session.request_without_reply_has_no_response echoService _ _ rfl
@@ -784,14 +817,14 @@ private theorem find?_filter_eq {α : Type} {l : List α} {p q : α → Bool} {a
 /-- Two distinct pending requests completed one after the other each publish
 their own supplied response.
 
-The first completion publishes exactly the first entry's `(id, reply, bytes)`
+The first completion publishes exactly the first entry's `(id, reply, response)`
 tuple, and completing the second entry from the resulting state publishes
 exactly the second entry's tuple.  The selected id, stored reply subject and
-supplied bytes stay bound to their own entry across the interleaving, so
+supplied response stay bound to their own entry across the interleaving, so
 neither response can be attributed to the other request. -/
 theorem Session.interleaved_completions_do_not_cross_talk
     (service : Service) (state : State) (first second : Pending)
-    (firstResponse secondResponse : Wire.Bytes)
+    (firstResponse secondResponse : Response)
     (hactive : state.phase ≠ .closed)
     (hfirst : state.pending.find? (fun current => current.id == first.id) =
       some first)
@@ -843,7 +876,7 @@ theorem Session.interleaved_completions_do_not_cross_talk
     rw [hpendingAfterFirst]
     exact hsecondKeptFind
   have completes_one :
-      ∀ (s : State) (entry : Pending) (response : Wire.Bytes), s.phase ≠ .closed →
+      ∀ (s : State) (entry : Pending) (response : Response), s.phase ≠ .closed →
         s.pending.find? (fun current => current.id == entry.id) = some entry →
         Session.publishes
           (Session.step service s (.complete entry.id (some response))).effects =
@@ -868,11 +901,13 @@ example :
           [{ id := 9
              reply := "_INBOX.9"
              payload := "pong".toUTF8
+             headers := none
              handler := echoHandler
              accepted := rfl },
            { id := 7
              reply := "_INBOX.7"
              payload := "ping".toUTF8
+             headers := none
              handler := echoHandler
              accepted := rfl }]
         pending_ids_nodup := by simp
@@ -884,37 +919,44 @@ example :
       { id := 7
         reply := "_INBOX.7"
         payload := "ping".toUTF8
+        headers := none
         handler := echoHandler
         accepted := rfl }
     let second : Pending :=
       { id := 9
         reply := "_INBOX.9"
         payload := "pong".toUTF8
+        headers := none
         handler := echoHandler
         accepted := rfl }
+    let pingResponse : Response := { headers := none, bytes := "ping".toUTF8 }
+    let pongResponse : Response := { headers := none, bytes := "pong".toUTF8 }
     Session.publishes
         (Session.step echoService state
-          (.complete first.id (some "ping".toUTF8))).effects =
-          [(first.id, first.reply, "ping".toUTF8)] ∧
+          (.complete first.id (some pingResponse))).effects =
+          [(first.id, first.reply, pingResponse)] ∧
       Session.publishes
         (Session.step echoService
           (Session.step echoService state
-            (.complete first.id (some "ping".toUTF8))).state
-          (.complete second.id (some "pong".toUTF8))).effects =
-          [(second.id, second.reply, "pong".toUTF8)] := by
+            (.complete first.id (some pingResponse))).state
+          (.complete second.id (some pongResponse))).effects =
+          [(second.id, second.reply, pongResponse)] := by
   dsimp only
   exact Session.interleaved_completions_do_not_cross_talk echoService _
     { id := 7
       reply := "_INBOX.7"
       payload := "ping".toUTF8
+      headers := none
       handler := echoHandler
       accepted := rfl }
     { id := 9
       reply := "_INBOX.9"
       payload := "pong".toUTF8
+      headers := none
       handler := echoHandler
       accepted := rfl }
-    "ping".toUTF8 "pong".toUTF8
+    { headers := none, bytes := "ping".toUTF8 }
+    { headers := none, bytes := "pong".toUTF8 }
     (by decide) (by simp) (by simp) (by decide)
 
 /-- Draining with accepted work outstanding stops acceptance and keeps that
@@ -951,6 +993,7 @@ example :
           [{ id := 7
              reply := "_INBOX.7"
              payload := "ping".toUTF8
+             headers := none
              handler := echoHandler
              accepted := rfl }]
         pending_ids_nodup := by simp
@@ -967,23 +1010,24 @@ example :
   exact Session.drain_waits_for_outstanding echoService _ rfl (by simp)
 
 /-- Completing the last pending request during a drain publishes its supplied
-answer and then closes the session.
+response and then closes the session.
 
 With exactly one accepted request still outstanding in the draining phase, the
 completion emits the publish built from that entry's stored id and reply
-subject and the supplied bytes, followed by the terminal `closed`, and the state
-moves to `closed`: the final response is ordered before the close rather than
-after it.  A completion carrying `none` emits only the close. -/
+subject and the supplied response — its optional header block and bytes —
+followed by the terminal `closed`, and the state moves to `closed`: the final
+response is ordered before the close rather than after it.  A completion
+carrying `none` emits only the close. -/
 theorem Session.drain_closes_after_last_completion
     (service : Service) (state : State) (pending : Pending)
-    (response : Option Wire.Bytes)
+    (response : Option Response)
     (hdraining : state.phase = .draining)
     (hone : state.pending = [pending]) :
     let outcome := Session.step service state (.complete pending.id response)
     outcome.state.phase = .closed ∧
     outcome.effects =
       (match response with
-       | some bytes => [.publish pending.id pending.reply bytes]
+       | some output => [.publish pending.id pending.reply output.headers output.bytes]
        | none => []) ++ [.closed] := by
   have hfind : state.pending.find? (fun current => current.id == pending.id) =
       some pending := by
@@ -1010,6 +1054,7 @@ example :
           [{ id := 7
              reply := "_INBOX.7"
              payload := "ping".toUTF8
+             headers := none
              handler := echoHandler
              accepted := rfl }]
         pending_ids_nodup := by simp
@@ -1018,18 +1063,20 @@ example :
           simp only [List.mem_singleton] at hentry
           rw [hentry]
           simp }
-    let outcome := Session.step echoService state (.complete 7 (some "ping".toUTF8))
+    let outcome := Session.step echoService state
+      (.complete 7 (some { headers := none, bytes := "ping".toUTF8 }))
     outcome.state.phase = .closed ∧
       outcome.effects =
-        [.publish 7 "_INBOX.7" "ping".toUTF8, .closed] := by
+        [.publish 7 "_INBOX.7" none "ping".toUTF8, .closed] := by
   dsimp only
   exact Session.drain_closes_after_last_completion echoService _
     { id := 7
       reply := "_INBOX.7"
       payload := "ping".toUTF8
+      headers := none
       handler := echoHandler
       accepted := rfl }
-    (some "ping".toUTF8) rfl (by simp)
+    (some { headers := none, bytes := "ping".toUTF8 }) rfl (by simp)
 
 /-- An explicit close with accepted work outstanding is refused.
 
@@ -1066,6 +1113,7 @@ example :
           [{ id := 7
              reply := "_INBOX.7"
              payload := "ping".toUTF8
+             headers := none
              handler := echoHandler
              accepted := rfl }]
         pending_ids_nodup := by simp
@@ -1134,7 +1182,7 @@ The request asks the keyed subject `"echo"` for an answer on `"_INBOX.7"`.  In
 the `draining` phase and again in the `closed` phase the session publishes
 nothing and returns the typed `phase` refusal.  The control sends that same
 request to an `open` session: it is accepted with no refusal, and completing it
-with answer bytes publishes exactly its own `(id, reply, bytes)` tuple, so the
+with an answer publishes exactly its own `(id, reply, response)` tuple, so the
 empty publish lists above are the phase fence rather than a request the service
 could never answer. -/
 example :
@@ -1143,7 +1191,8 @@ example :
       { id := 7
         subject := "echo"
         reply := some "_INBOX.7"
-        payload := "ping".toUTF8 }
+        payload := "ping".toUTF8
+        headers := none }
     let draining : State := { phase := .draining }
     let closed : State := { phase := .closed }
     let accepting : State := {}
@@ -1155,8 +1204,9 @@ example :
       Session.publishes
           (Session.step service
             (Session.step service accepting (.request request)).state
-            (.complete request.id (some request.payload))).effects =
-        [(request.id, "_INBOX.7", request.payload)] := by
+            (.complete request.id
+              (some { headers := none, bytes := request.payload }))).effects =
+        [(request.id, "_INBOX.7", { headers := none, bytes := request.payload })] := by
   dsimp only
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
   · simp [Session.step, Session.publishes]
@@ -1166,28 +1216,247 @@ example :
   · simp [Session.step, echoService, echoHandler, echoContract]
   · simp [Session.step, Session.publishes, echoService, echoHandler, echoContract]
 
+/-! ## Header-aware witnesses
+
+Concrete instances showing the audited statements are not vacuous: a nonempty
+request block reaches the pending entry a response is published against, and a
+contract naming a response block relates exactly that block and body. -/
+
+/-- The nonempty inbound block the session witnesses carry. -/
+private def witnessRequestBlock : Headers.HeaderBlock :=
+  { status := none, fields := [(Nats.Wire.viewOfString "X-Request", Nats.Wire.viewOfString "marker")] }
+
+/-- The first distinct response block. -/
+private def witnessFirstBlock : Headers.HeaderBlock :=
+  { status := none, fields := [(Nats.Wire.viewOfString "X-Trace", Nats.Wire.viewOfString "first")] }
+
+/-- The second distinct response block. -/
+private def witnessSecondBlock : Headers.HeaderBlock :=
+  { status := none, fields := [(Nats.Wire.viewOfString "X-Trace", Nats.Wire.viewOfString "second")] }
+
+/-- The block a strict response contract requires. -/
+private def witnessStrictBlock : Headers.HeaderBlock :=
+  { status := none, fields := [(Nats.Wire.viewOfString "X-Result", Nats.Wire.viewOfString "ok")] }
+
+/-- The single pending entry the completion witnesses hold. -/
+private def witnessPending : Pending :=
+  { id := 7, reply := "_INBOX.7", payload := "ping".toUTF8,
+    headers := some witnessRequestBlock, handler := echoHandler, accepted := rfl }
+
+/-- The open state holding exactly `witnessPending`. -/
+private def witnessState : State :=
+  { seenIds := [7], pending := [witnessPending],
+    pending_ids_nodup := by simp [witnessPending],
+    pending_ids_seen := by
+      intro entry hentry
+      simp only [List.mem_singleton] at hentry
+      rw [hentry]
+      simp [witnessPending] }
+
+/-- The draining state holding exactly `witnessPending`. -/
+private def witnessDraining : State :=
+  { phase := .draining, seenIds := [7], pending := [witnessPending],
+    pending_ids_nodup := by simp [witnessPending],
+    pending_ids_seen := by
+      intro entry hentry
+      simp only [List.mem_singleton] at hentry
+      rw [hentry]
+      simp [witnessPending] }
+
+/-- A response carrying the first block and the `ack` body. -/
+private def witnessResponse : Response :=
+  { headers := some witnessFirstBlock, bytes := "ack".toUTF8 }
+
+/-- A strict contract: the response must carry `witnessStrictBlock` and the
+`ack` body. -/
+private def witnessStrictContract : Contract where
+  accepts := fun _ => true
+  relates := fun _ headers bytes =>
+    headers = some witnessStrictBlock ∧ bytes = "ack".toUTF8
+
+/-- The strict response. -/
+private def witnessStrictResponse : Response :=
+  { headers := some witnessStrictBlock, bytes := "ack".toUTF8 }
+
+/-- A handler whose answer is the strict response. -/
+private def witnessStrictHandler : Handler where
+  subject := "strict"
+  contract := witnessStrictContract
+  respond := fun _ _ _ => pure ⟨witnessStrictResponse, ⟨rfl, rfl⟩⟩
+
+/-- The pending entry answered under the strict contract. -/
+private def witnessStrictPending : Pending :=
+  { id := 8, reply := "_INBOX.8", payload := "ask".toUTF8,
+    headers := some witnessRequestBlock, handler := witnessStrictHandler, accepted := rfl }
+
+/-- The open state holding exactly `witnessStrictPending`. -/
+private def witnessStrictState : State :=
+  { seenIds := [8], pending := [witnessStrictPending],
+    pending_ids_nodup := by simp [witnessStrictPending],
+    pending_ids_seen := by
+      intro entry hentry
+      simp only [List.mem_singleton] at hentry
+      rw [hentry]
+      simp [witnessStrictPending] }
+
+/-- The strict answer at the stored payload. -/
+private def witnessStrictAnswer : Answer witnessStrictContract "ask".toUTF8 :=
+  ⟨witnessStrictResponse, ⟨rfl, rfl⟩⟩
+
+/-- The first response of the interleaving witness. -/
+private def witnessFirstResponse : Response :=
+  { headers := some witnessFirstBlock, bytes := "one".toUTF8 }
+
+/-- The second response of the interleaving witness. -/
+private def witnessSecondResponse : Response :=
+  { headers := some witnessSecondBlock, bytes := "two".toUTF8 }
+
+/-- The id-7 pending entry of the interleaving witness. -/
+private def witnessFirstPending : Pending :=
+  { id := 7, reply := "_INBOX.7", payload := "ping".toUTF8,
+    headers := some witnessRequestBlock, handler := echoHandler, accepted := rfl }
+
+/-- The id-9 pending entry of the interleaving witness. -/
+private def witnessSecondPending : Pending :=
+  { id := 9, reply := "_INBOX.9", payload := "pong".toUTF8,
+    headers := some witnessRequestBlock, handler := echoHandler, accepted := rfl }
+
+/-- The open state holding both interleaving pendings. -/
+private def witnessTwoState : State :=
+  { seenIds := [7, 9], pending := [witnessFirstPending, witnessSecondPending],
+    pending_ids_nodup := by simp [witnessFirstPending, witnessSecondPending],
+    pending_ids_seen := by
+      intro entry hentry
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hentry
+      rcases hentry with rfl | rfl <;> simp [witnessFirstPending, witnessSecondPending] }
+
+/-- An accepted request's nonempty block is stored in both the pending list and
+the reported `scheduled` entry. -/
+example :
+    let request : Request :=
+      { id := 7, subject := "echo", reply := some "_INBOX.7", payload := "ping".toUTF8,
+        headers := some witnessRequestBlock }
+    let outcome := Session.step echoService {} (.request request)
+    outcome.state.pending.map Pending.headers = [some witnessRequestBlock] ∧
+      outcome.scheduled.map Pending.headers = some (some witnessRequestBlock) := by
+  dsimp only
+  have h := Session.request_adds_one_pending echoService ({ } : State)
+    { id := 7, subject := "echo", reply := some "_INBOX.7", payload := "ping".toUTF8,
+      headers := some witnessRequestBlock } echoHandler "_INBOX.7"
+    rfl (by simp) (by simp [echoService]) rfl rfl
+  refine ⟨?_, ?_⟩
+  · rw [h.1]
+    simp [witnessRequestBlock]
+  · rw [h.2.1]
+    simp [witnessRequestBlock]
+
+/-- A header-bearing completion publishes that exact response once on the stored
+reply subject, and the `none` completion publishes nothing. -/
+example :
+    Session.publishes (Session.step echoService witnessState
+      (.complete witnessPending.id (some witnessResponse))).effects =
+        [(witnessPending.id, witnessPending.reply, witnessResponse)] ∧
+      Session.publishes (Session.step echoService witnessState
+        (.complete witnessPending.id none)).effects = [] := by
+  have hfind : witnessState.pending.find? (fun current => current.id == witnessPending.id) =
+      some witnessPending := by simp [witnessState, witnessPending]
+  refine ⟨?_, ?_⟩
+  · exact (Session.completionPublishes echoService witnessState witnessPending
+      (some witnessResponse) (by simp [witnessState]) hfind).1
+  · rw [(Session.completionPublishes echoService witnessState witnessPending none
+      (by simp [witnessState]) hfind).1]
+
+/-- A header-bearing completion still publishes exactly once: the repeat emits
+nothing. -/
+example :
+    Session.publishes (Session.step echoService witnessState
+      (.complete witnessPending.id (some witnessResponse))).effects =
+        [(witnessPending.id, witnessPending.reply, witnessResponse)] ∧
+      Session.publishes (Session.step echoService
+        (Session.step echoService witnessState
+          (.complete witnessPending.id (some witnessResponse))).state
+        (.complete witnessPending.id (some witnessResponse))).effects = [] :=
+  Session.complete_emits_exactly_once echoService witnessState witnessPending
+    (some witnessResponse) (by simp [witnessState]) (by simp [witnessState, witnessPending])
+
+/-- The contract-proven answer with a required nonempty block and distinct body
+is published once for the stored reply, stands in the strict relation, consumes
+the entry, and the same response with its block removed is not related. -/
+example :
+    Session.publishes (Session.completeWith echoService witnessStrictState
+        witnessStrictPending witnessStrictAnswer).effects =
+        [(witnessStrictPending.id, witnessStrictPending.reply, witnessStrictResponse)] ∧
+      witnessStrictPending.handler.contract.relates witnessStrictPending.payload
+        witnessStrictAnswer.response.headers witnessStrictAnswer.response.bytes ∧
+      witnessStrictPending ∉
+        (Session.completeWith echoService witnessStrictState witnessStrictPending
+          witnessStrictAnswer).state.pending ∧
+      ¬ witnessStrictPending.handler.contract.relates witnessStrictPending.payload
+        none witnessStrictAnswer.response.bytes := by
+  have hfind : witnessStrictState.pending.find?
+      (fun current => current.id == witnessStrictPending.id) = some witnessStrictPending := by
+    simp [witnessStrictState, witnessStrictPending]
+  have h := Session.completeWith_publishes echoService witnessStrictState witnessStrictPending
+    witnessStrictAnswer (by simp [witnessStrictState]) hfind
+  refine ⟨h.1, h.2.1, h.2.2, ?_⟩
+  simp [witnessStrictPending, witnessStrictHandler, witnessStrictContract]
+
+/-- Two completions emit their own distinct header block and body, bound to
+their own stored reply subject. -/
+example :
+    Session.publishes (Session.step echoService witnessTwoState
+      (.complete witnessFirstPending.id (some witnessFirstResponse))).effects =
+        [(witnessFirstPending.id, witnessFirstPending.reply, witnessFirstResponse)] ∧
+      Session.publishes (Session.step echoService
+        (Session.step echoService witnessTwoState
+          (.complete witnessFirstPending.id (some witnessFirstResponse))).state
+        (.complete witnessSecondPending.id (some witnessSecondResponse))).effects =
+        [(witnessSecondPending.id, witnessSecondPending.reply, witnessSecondResponse)] :=
+  Session.interleaved_completions_do_not_cross_talk echoService witnessTwoState
+    witnessFirstPending witnessSecondPending witnessFirstResponse witnessSecondResponse
+    (by simp [witnessTwoState])
+    (by simp [witnessTwoState, witnessFirstPending])
+    (by simp [witnessTwoState, witnessFirstPending, witnessSecondPending])
+    (by simp [witnessFirstPending, witnessSecondPending])
+
+/-- Draining completion places the whole header-bearing response before the
+terminal close. -/
+example :
+    let outcome := Session.step echoService witnessDraining
+      (.complete witnessPending.id (some witnessResponse))
+    outcome.state.phase = .closed ∧
+      outcome.effects =
+        [.publish witnessPending.id witnessPending.reply (some witnessFirstBlock) "ack".toUTF8,
+          .closed] := by
+  dsimp only
+  exact Session.drain_closes_after_last_completion echoService _ witnessPending
+    (some witnessResponse) rfl (by simp [witnessDraining])
+
 end Nats.Service
 
 namespace Nats.Service.Wildcard
 
 /-- One inbound request: its caller-chosen id, the subject it actually arrived
-on, the optional reply subject the caller named, and its payload. -/
+on, the optional reply subject the caller named, its payload, and the inbound
+header block when it carried one. -/
 structure Request where
   id : Nat
   subject : String
   reply : Option String
   payload : Wire.Bytes
+  headers : Option Headers.HeaderBlock
 
 /-- An accepted request the handler is holding: the request's id, subject,
-optional reply subject and payload, the handler that delivered it, and the
-proofs that the handler's pattern matches the subject, that its reply policy
-permits the reply, and that its contract accepts the actual subject and
-payload. -/
+optional reply subject, payload and inbound header block, the handler that
+delivered it, and the proofs that the handler's pattern matches the subject,
+that its reply policy permits the reply, and that its contract accepts the
+actual subject and payload. -/
 structure Pending where
   id : Nat
   subject : String
   reply : Option String
   payload : Wire.Bytes
+  headers : Option Headers.HeaderBlock
   handler : Handler
   subject_matches : subjectMatches handler.subject subject
   reply_policy_accepted : ReplyPolicy.permits handler.replyPolicy reply = true
@@ -1211,6 +1480,7 @@ private def ordersCreatedRequest (payload : Wire.Bytes) : Request where
   subject := "orders.created"
   reply := some "_INBOX.7"
   payload := payload
+  headers := none
 
 /-- The example request event, delivered by the wildcard handler. -/
 private def ordersCreatedInput (payload : Wire.Bytes) :
@@ -1225,6 +1495,7 @@ private def ordersCreatedPending (payload : Wire.Bytes) : Pending where
   subject := "orders.created"
   reply := some "_INBOX.7"
   payload := payload
+  headers := none
   handler := wildcardLike
   subject_matches := ⟨rfl, rfl, rfl⟩
   reply_policy_accepted := rfl
@@ -1238,6 +1509,7 @@ private def ordersPaidPending (q : Wire.Bytes) : Pending where
   subject := "orders.paid"
   reply := some "_INBOX.8"
   payload := q
+  headers := none
   handler := wildcardLike
   subject_matches := ⟨rfl, rfl, rfl⟩
   reply_policy_accepted := rfl
@@ -1296,12 +1568,13 @@ to a stored reply subject, the handled notification for an accepted replyless
 request, or the session's end. -/
 inductive Effect where
   /-- One response to a request's reply subject. -/
-  | publish (requestId : Nat) (reply : String) (response : Wire.Bytes)
+  | publish (requestId : Nat) (reply : String)
+      (headers : Option Headers.HeaderBlock) (bytes : Wire.Bytes)
   /-- An accepted replyless request was handled. -/
   | handled (requestId : Nat) (subject : String)
   /-- The session ended. -/
   | closed
-  deriving Repr, DecidableEq
+  deriving Repr
 
 /-- What one input produced: the state to keep, the effects to carry out, and
 the refusal when the input could not be carried out. -/
@@ -1310,25 +1583,84 @@ structure Outcome where
   effects : List Effect := []
   refusal : Option Refusal := none
 
-/-- Completion's effects for one pending request: one `publish` per response
-payload, in the handler's order, to the stored reply subject; or the single
-`handled` notification for an accepted replyless request. -/
+/-- Completion's effects for one pending request: one `publish` per response of
+the proof-bearing answer, in the handler's order, to the stored reply subject;
+or the single `handled` notification for an accepted replyless request. -/
 def completionEffects (pending : Pending) : List Effect :=
-  match pending.reply with
+  match hrequestReply : pending.reply with
   | none => [.handled pending.id pending.subject]
   | some reply =>
-    (pending.handler.respond (some reply) pending.subject pending.payload).map
-      (fun response => .publish pending.id reply response)
+    (pending.handler.fulfill (some reply) pending.subject pending.payload
+      pending.headers pending.subject_matches
+      (hrequestReply ▸ pending.reply_policy_accepted)
+      pending.accepted).responses.map
+      (fun response => .publish pending.id reply response.headers response.bytes)
 
 /-- The publishes among the session's effects, in order, as `(request id, reply
 subject, response)`; `handled` and `closed` carry no response and are dropped. -/
-def publishes (effects : List Effect) : List (Nat × String × Wire.Bytes) :=
+def publishes (effects : List Effect) : List (Nat × String × Response) :=
   match effects with
   | [] => []
-  | .publish requestId reply response :: rest =>
-    (requestId, reply, response) :: publishes rest
+  | .publish requestId reply headers bytes :: rest =>
+    (requestId, reply, { headers := headers, bytes := bytes }) :: publishes rest
   | .handled _ _ :: rest => publishes rest
   | .closed :: rest => publishes rest
+
+/-- A replyless pending entry's completion effects are exactly its handled
+notification; the header-bearing answer branch is not reached. -/
+theorem completionEffects_none (pending : Pending) (h : pending.reply = none) :
+    completionEffects pending = [.handled pending.id pending.subject] := by
+  unfold completionEffects
+  split
+  · rfl
+  · rename_i reply hsome
+    rw [h] at hsome
+    cases hsome
+
+/-- A reply-bearing pending entry's completion effects are one publish per
+response of its proof-bearing answer, in the handler's order. -/
+theorem completionEffects_some (pending : Pending) (reply : String)
+    (h : pending.reply = some reply) :
+    completionEffects pending =
+      (pending.handler.fulfill (some reply) pending.subject pending.payload
+        pending.headers pending.subject_matches (h ▸ pending.reply_policy_accepted)
+        pending.accepted).responses.map
+        (fun response => .publish pending.id reply response.headers response.bytes) := by
+  unfold completionEffects
+  split
+  · rename_i hnone
+    rw [h] at hnone
+    cases hnone
+  · rename_i rep hsome
+    rw [h] at hsome
+    cases hsome
+    rfl
+
+/-- The publish projection of a run of `publish` effects rebuilt from typed
+responses is the same run of `(id, reply, response)` tuples. -/
+theorem publishes_map_publish (requestId : Nat) (reply : String)
+    (responses : List Response) :
+    Session.publishes
+        (responses.map (fun response => Effect.publish requestId reply
+          response.headers response.bytes)) =
+      responses.map (fun response => (requestId, reply, response)) := by
+  induction responses with
+  | nil => rfl
+  | cons response rest ih =>
+    cases response with
+    | mk headers bytes => simp [Session.publishes, ih]
+
+/-- Appending the terminal `closed` marker does not change a publish
+projection: it carries no response. -/
+theorem publishes_append_closed (effects : List Effect) :
+    Session.publishes (effects ++ [Effect.closed]) = Session.publishes effects := by
+  induction effects with
+  | nil => rfl
+  | cons effect rest ih =>
+    cases effect with
+    | publish requestId reply headers bytes => simp [Session.publishes, ih]
+    | handled requestId subject => simp [Session.publishes, ih]
+    | closed => simp [Session.publishes, ih]
 
 /-- `subjectMatches` is a definition, so type-class search does not unfold it;
 this file-local instance makes the proposition decidable without classical
@@ -1392,6 +1724,7 @@ def step (service : Service) (state : State) : Input service → Outcome
                      subject := request.subject
                      reply := request.reply
                      payload := request.payload
+                     headers := request.headers
                      handler := handler
                      subject_matches := hmatch
                      reply_policy_accepted := hpolicy
@@ -1411,6 +1744,7 @@ def step (service : Service) (state : State) : Input service → Outcome
                              subject := request.subject
                              reply := request.reply
                              payload := request.payload
+                             headers := request.headers
                              handler := handler
                              subject_matches := hmatch
                              reply_policy_accepted := hpolicy
@@ -1496,6 +1830,7 @@ theorem Session.request_adds_one_pending (service : Service) (state : State)
            subject := request.subject
            reply := request.reply
            payload := request.payload
+           headers := request.headers
            handler := handler
            subject_matches := hmatch
            reply_policy_accepted := hpolicy
@@ -1585,30 +1920,80 @@ example (p : Wire.Bytes) :
     let completed := Session.step (Service.ofHandlers [wildcardLike]) state
       (.complete (ordersCreatedPending p).id)
     completed.effects = Session.completionEffects (ordersCreatedPending p) ++ [.closed] ∧
-      Session.publishes completed.effects = [(7, "_INBOX.7", p)] ∧
+      Session.publishes completed.effects = [(7, "_INBOX.7", { headers := none, bytes := p })] ∧
       (Session.step (Service.ofHandlers [wildcardLike]) completed.state
         (.complete (ordersCreatedPending p).id)).effects = [] := by
   dsimp only
   dsimp only [Session.step]
   refine ⟨?_, ?_, ?_⟩
-  · simp [Session.completionEffects, ordersCreatedPending, wildcardLike]
-  · simp [Session.completionEffects, Session.publishes, ordersCreatedPending, wildcardLike,
+  · simp [Session.completionEffects, Handler.fulfill, ordersCreatedPending, wildcardLike]
+  · simp [Session.completionEffects, Handler.fulfill, Session.publishes, ordersCreatedPending, wildcardLike,
       echoContract]
-  · simp [Session.completionEffects, ordersCreatedPending, wildcardLike]
+  · simp [Session.completionEffects, Handler.fulfill, ordersCreatedPending, wildcardLike]
 
-/-- A pending entry's response stands in its handler's contract relation for the
-stored reply subject, subject and payload. -/
+/-- Wildcard completion projects the exact proof-bearing response list,
+including every header block, to the stored reply: a reply-bearing entry
+publishes one tuple per answer response, in the handler's order, and a replyless
+entry publishes nothing.  The completion consumes the selected pending entry. -/
+theorem Session.completionPublishes (service : Service) (state : State)
+    (pending : Pending)
+    (hactive : state.phase ≠ .closed)
+    (hfind : state.pending.find? (fun current => current.id == pending.id) =
+      some pending) :
+    let completed := Session.step service state (.complete pending.id)
+    let answer := pending.handler.fulfill pending.reply pending.subject
+      pending.payload pending.headers pending.subject_matches
+      pending.reply_policy_accepted pending.accepted
+    Session.publishes completed.effects =
+      (match pending.reply with
+       | none => []
+       | some reply => answer.responses.map
+           (fun response => (pending.id, reply, response))) ∧
+    completed.state.pending =
+      state.pending.filter (fun current => current.id != pending.id) := by
+  have hpending : (Session.step service state (.complete pending.id)).state.pending =
+      state.pending.filter (fun current => current.id != pending.id) := by
+    simp only [Session.step, hfind]
+    split <;> rfl
+  have hpublishes : Session.publishes (completionEffects pending) =
+      (match pending.reply with
+       | none => []
+       | some reply =>
+         (pending.handler.fulfill pending.reply pending.subject pending.payload
+           pending.headers pending.subject_matches pending.reply_policy_accepted
+           pending.accepted).responses.map
+           (fun response => (pending.id, reply, response))) := by
+    obtain ⟨id, subject, replyOpt, payload, headers, handler, hmatch, hpolicy, haccepted⟩ :=
+      pending
+    cases replyOpt with
+    | none => simp [completionEffects, Session.publishes]
+    | some reply =>
+      rw [completionEffects_some _ reply rfl, publishes_map_publish]
+  refine ⟨?_, hpending⟩
+  simp only [Session.step, hfind]
+  split
+  · rw [publishes_append_closed, hpublishes]
+  · rw [hpublishes]
+
+/-- A pending entry's full response list — each response's header block and
+bytes — stands in its handler's relation for the stored reply, request subject,
+and request payload; the inbound request header block is handler context used
+to produce the response, not an operand of the relation: the stored handler's
+fulfillment proof surfaced through `Handler.fulfill`. -/
 theorem Session.pending_response_satisfies_contract (pending : Pending) :
     pending.handler.contract.relates pending.reply pending.subject pending.payload
-      (pending.handler.respond pending.reply pending.subject pending.payload) := by
-  exact pending.handler.fulfills pending.reply pending.subject pending.payload
-    pending.subject_matches pending.reply_policy_accepted pending.accepted
+      (pending.handler.fulfill pending.reply pending.subject pending.payload
+        pending.headers pending.subject_matches pending.reply_policy_accepted
+        pending.accepted).responses :=
+  pending.handler.fulfills pending.reply pending.subject pending.payload
+    pending.headers pending.subject_matches pending.reply_policy_accepted pending.accepted
 
 /-- The stored pending entry's response satisfies the echo contract: the echo
-responder returns `[p]`, and the echo relation requires exactly the request
-payload as the response. -/
+responder returns one headerless response carrying `p`, and the echo relation
+requires exactly the request payload as that response. -/
 example (p : Wire.Bytes) :
-    (ordersCreatedPending p).handler.contract.relates (some "_INBOX.7") "orders.created" p [p] :=
+    (ordersCreatedPending p).handler.contract.relates (some "_INBOX.7") "orders.created"
+      p [{ headers := none, bytes := p }] :=
   Session.pending_response_satisfies_contract (ordersCreatedPending p)
 
 /-- A reply-less alert handler at the wildcard pattern `"alerts.*"`: it takes
@@ -1623,17 +2008,17 @@ private def alertHandler : Handler where
     cases h
   replyPolicy := .replylessOnly
   contract := echoContract
-  respond := fun reply _ payload =>
+  respond := fun reply _ payload _ =>
     match reply with
-    | some _ => [payload]
+    | some _ => [{ headers := none, bytes := payload }]
     | none => []
   fulfills := by
-    intro reply requestSubject payload _ hpolicy _
+    intro reply requestSubject payload requestHeaders _ hpolicy _
     cases reply with
     | none => rfl
     | some _ => simp [ReplyPolicy.permits] at hpolicy
   silent_without_reply := by
-    intro requestSubject payload _ _ _
+    intro requestSubject payload requestHeaders _ _ _
     rfl
 
 /-- The private alert handler as an `Alert` model: reply-less only, with no
@@ -1642,7 +2027,7 @@ private def alertModel : Nats.Service.Wildcard.Alert where
   handler := alertHandler
   replyless_only := rfl
   zero_responses := by
-    intro requestSubject payload _ _
+    intro requestSubject payload requestHeaders _ _
     rfl
 
 /-- A policy-permitted reply-less request is accepted and completed as handled
@@ -1668,7 +2053,8 @@ theorem Session.replyless_request_is_accepted_and_handled (service : Service)
     exact hpolicy
   let entry : Pending :=
     { id := request.id, subject := request.subject, reply := request.reply,
-      payload := request.payload, handler := handler, subject_matches := hmatch,
+      payload := request.payload, headers := request.headers, handler := handler,
+      subject_matches := hmatch,
       reply_policy_accepted := hpolicy', accepted := haccepted }
   have h30 := Session.request_adds_one_pending service state request handler hopen hfresh
     hmember hmatch hpolicy' haccepted
@@ -1706,13 +2092,15 @@ theorem Session.replyless_request_is_accepted_and_handled (service : Service)
         (Session.step service state (.request request handler hmember)).state
         (.complete entry.id)).effects = [.handled request.id request.subject] := by
       rw [h31.1, hphase]
-      simp [hreply, Session.completionEffects, entry]
+      rw [completionEffects_none entry (by simpa [entry] using hreply)]
+      simp [entry]
     simpa using h
   · have h : Session.publishes (Session.step service
         (Session.step service state (.request request handler hmember)).state
         (.complete entry.id)).effects = [] := by
       rw [h31.1, hphase]
-      simp [hreply, Session.completionEffects, Session.publishes, entry]
+      rw [completionEffects_none entry (by simpa [entry] using hreply)]
+      simp [Session.publishes, entry]
     simpa using h
 
 /-- The concrete reply-less witness: the alert request on `alerts.created` is
@@ -1721,7 +2109,7 @@ with no publishes. -/
 example (p : Wire.Bytes) :
     let state : State := {}
     let request : Request :=
-      { id := 8, subject := "alerts.created", reply := none, payload := p }
+      { id := 8, subject := "alerts.created", reply := none, payload := p, headers := none }
     let accepted := Session.step (Service.ofHandlers [alertHandler]) state
       (.request request alertHandler (by simp [Service.ofHandlers]))
     let completed := Session.step (Service.ofHandlers [alertHandler]) accepted.state
@@ -1734,7 +2122,7 @@ example (p : Wire.Bytes) :
       (show subjectMatches "alerts.*" "alerts.created" from ⟨rfl, rfl, rfl⟩)
   have h := Session.replyless_request_is_accepted_and_handled
     (Service.ofHandlers [alertHandler]) {}
-    (⟨8, "alerts.created", none, p⟩ : Request) alertHandler rfl (by simp)
+    (⟨8, "alerts.created", none, p, none⟩ : Request) alertHandler rfl (by simp)
     (by simp [Service.ofHandlers]) hmatch rfl rfl rfl
   exact ⟨h.2.1, h.2.2⟩
 
@@ -1862,19 +2250,19 @@ example (p q : Wire.Bytes) :
     let afterSecond := Session.step (Service.ofHandlers [wildcardLike]) afterFirst.state
       (.complete (ordersPaidPending q).id)
     afterFirst.effects = Session.completionEffects (ordersCreatedPending p) ∧
-      Session.publishes afterFirst.effects = [(7, "_INBOX.7", p)] ∧
+      Session.publishes afterFirst.effects = [(7, "_INBOX.7", { headers := none, bytes := p })] ∧
       afterSecond.effects = Session.completionEffects (ordersPaidPending q) ++ [.closed] ∧
-      Session.publishes afterSecond.effects = [(8, "_INBOX.8", q)] := by
+      Session.publishes afterSecond.effects = [(8, "_INBOX.8", { headers := none, bytes := q })] := by
   dsimp only
   dsimp only [Session.step]
   refine ⟨?_, ?_, ?_, ?_⟩
-  · simp [Session.completionEffects, ordersCreatedPending, ordersPaidPending, wildcardLike,
+  · simp [Session.completionEffects, Handler.fulfill, ordersCreatedPending, ordersPaidPending, wildcardLike,
       echoContract]
-  · simp [Session.completionEffects, Session.publishes, ordersCreatedPending,
+  · simp [Session.completionEffects, Handler.fulfill, Session.publishes, ordersCreatedPending,
       ordersPaidPending, wildcardLike, echoContract]
-  · simp [Session.completionEffects, ordersCreatedPending, ordersPaidPending, wildcardLike,
+  · simp [Session.completionEffects, Handler.fulfill, ordersCreatedPending, ordersPaidPending, wildcardLike,
       echoContract]
-  · simp [Session.completionEffects, Session.publishes, ordersCreatedPending,
+  · simp [Session.completionEffects, Handler.fulfill, Session.publishes, ordersCreatedPending,
       ordersPaidPending, wildcardLike, echoContract]
 
 /-- An open session with outstanding accepted requests drains to `.draining`,
@@ -1929,11 +2317,11 @@ example (p : Wire.Bytes) :
       (.complete (ordersCreatedPending p).id)
     outcome.state.phase = .closed ∧
       outcome.effects = Session.completionEffects (ordersCreatedPending p) ++ [.closed] ∧
-      Session.publishes outcome.effects = [(7, "_INBOX.7", p)] := by
+      Session.publishes outcome.effects = [(7, "_INBOX.7", { headers := none, bytes := p })] := by
   dsimp only
   dsimp only [Session.step]
   refine ⟨?_, ?_, ?_⟩ <;>
-    simp [Session.completionEffects, Session.publishes, ordersCreatedPending, wildcardLike,
+    simp [Session.completionEffects, Handler.fulfill, Session.publishes, ordersCreatedPending, wildcardLike,
       echoContract]
 
 /-- An explicit close while an accepted request is still pending leaves the
@@ -2040,7 +2428,7 @@ publishes. -/
 example (p : Wire.Bytes) :
     let state : State := {}
     let request : Request :=
-      { id := 9, subject := "alerts.created", reply := none, payload := p }
+      { id := 9, subject := "alerts.created", reply := none, payload := p, headers := none }
     let accepted := Session.step (Service.ofHandlers [alertModel.handler]) state
       (.request request alertModel.handler (by simp [Service.ofHandlers]))
     let completed := Session.step (Service.ofHandlers [alertModel.handler]) accepted.state
@@ -2053,8 +2441,177 @@ example (p : Wire.Bytes) :
       (show subjectMatches "alerts.*" "alerts.created" from ⟨rfl, rfl, rfl⟩)
   have h := Session.replyless_request_is_accepted_and_handled
     (Service.ofHandlers [alertModel.handler]) {}
-    (⟨9, "alerts.created", none, p⟩ : Request) alertModel.handler rfl (by simp)
+    (⟨9, "alerts.created", none, p, none⟩ : Request) alertModel.handler rfl (by simp)
     (by simp [Service.ofHandlers]) hmatch rfl rfl rfl
   exact ⟨h.2.1, h.2.2⟩
+
+/-! ## Header-aware witnesses
+
+Concrete instances showing the wildcard audited statements are not vacuous: a
+required header-bearing response is related by its handler, and completion
+projects every typed response — including a headerless one — to the stored
+reply. -/
+
+/-- The first typed response: a header-bearing body. -/
+private def wildcardFirstResponse : Response :=
+  { headers := some witnessFirstBlock, bytes := "one".toUTF8 }
+
+/-- The second typed response: a headerless body, still a present response. -/
+private def wildcardSecondResponse : Response :=
+  { headers := none, bytes := "two".toUTF8 }
+
+/-- A contract requiring one header-bearing response. -/
+private def singleContract : Contract where
+  accepts := fun _ _ => true
+  relates := fun reply _ _ responses =>
+    match reply with
+    | some _ => responses = [wildcardFirstResponse]
+    | none => responses = []
+
+/-- A handler that answers a reply-bearing request with the single required
+response and a replyless one with nothing. -/
+private def singleHandler : Handler where
+  subject := "single.*"
+  subject_valid := rfl
+  queueGroup := none
+  queueGroup_valid := by
+    intro group h
+    cases h
+  replyPolicy := .either
+  contract := singleContract
+  respond := fun reply _ _ _ =>
+    match reply with
+    | some _ => [wildcardFirstResponse]
+    | none => []
+  fulfills := by
+    intro reply requestSubject payload requestHeaders _ _ _
+    cases reply <;> rfl
+  silent_without_reply := by
+    intro requestSubject payload requestHeaders _ _ _
+    rfl
+
+/-- The reply-bearing pending entry under the single-response contract. -/
+private def singlePending : Pending where
+  id := 11
+  subject := "single.created"
+  reply := some "_INBOX.11"
+  payload := "ask".toUTF8
+  headers := some witnessRequestBlock
+  handler := singleHandler
+  subject_matches := ⟨rfl, rfl, rfl⟩
+  reply_policy_accepted := rfl
+  accepted := rfl
+
+/-- A contract requiring two typed responses. -/
+private def twoContract : Contract where
+  accepts := fun _ _ => true
+  relates := fun reply _ _ responses =>
+    match reply with
+    | some _ => responses = [wildcardFirstResponse, wildcardSecondResponse]
+    | none => responses = []
+
+/-- A handler that answers a reply-bearing request with the two responses and a
+replyless one with nothing. -/
+private def twoHandler : Handler where
+  subject := "two.*"
+  subject_valid := rfl
+  queueGroup := none
+  queueGroup_valid := by
+    intro group h
+    cases h
+  replyPolicy := .either
+  contract := twoContract
+  respond := fun reply _ _ _ =>
+    match reply with
+    | some _ => [wildcardFirstResponse, wildcardSecondResponse]
+    | none => []
+  fulfills := by
+    intro reply requestSubject payload requestHeaders _ _ _
+    cases reply <;> rfl
+  silent_without_reply := by
+    intro requestSubject payload requestHeaders _ _ _
+    rfl
+
+/-- The reply-bearing pending entry under the two-response contract. -/
+private def twoPending : Pending where
+  id := 12
+  subject := "two.created"
+  reply := some "_INBOX.12"
+  payload := "ask".toUTF8
+  headers := some witnessRequestBlock
+  handler := twoHandler
+  subject_matches := ⟨rfl, rfl, rfl⟩
+  reply_policy_accepted := rfl
+  accepted := rfl
+
+/-- The replyless pending entry under the two-response contract. -/
+private def twoReplylessPending : Pending where
+  id := 13
+  subject := "two.created"
+  reply := none
+  payload := "ask".toUTF8
+  headers := some witnessRequestBlock
+  handler := twoHandler
+  subject_matches := ⟨rfl, rfl, rfl⟩
+  reply_policy_accepted := rfl
+  accepted := rfl
+
+/-- The open state holding the two-response pending entry. -/
+private def twoState : State :=
+  { seenIds := [12], pending := [twoPending],
+    pending_ids_nodup := by simp [twoPending],
+    pending_ids_seen := by
+      intro entry hentry
+      simp only [List.mem_singleton] at hentry
+      rw [hentry]
+      simp [twoPending] }
+
+/-- The open state holding the replyless pending entry. -/
+private def twoReplylessState : State :=
+  { seenIds := [13], pending := [twoReplylessPending],
+    pending_ids_nodup := by simp [twoReplylessPending],
+    pending_ids_seen := by
+      intro entry hentry
+      simp only [List.mem_singleton] at hentry
+      rw [hentry]
+      simp [twoReplylessPending] }
+
+/-- A pending entry's stored handler proof relates its required header-bearing
+response, and removing that response's block falsifies the relation. -/
+example :
+    singlePending.handler.contract.relates singlePending.reply singlePending.subject
+        singlePending.payload
+        (singlePending.handler.fulfill singlePending.reply singlePending.subject
+          singlePending.payload singlePending.headers singlePending.subject_matches
+          singlePending.reply_policy_accepted singlePending.accepted).responses ∧
+      ¬ singlePending.handler.contract.relates singlePending.reply singlePending.subject
+        singlePending.payload [{ headers := none, bytes := "one".toUTF8 }] := by
+  refine ⟨Session.pending_response_satisfies_contract _, ?_⟩
+  simp [singlePending, singleHandler, singleContract, wildcardFirstResponse]
+
+/-- Wildcard completion projects both typed responses — in handler order, with
+their own blocks and bodies, sharing the stored reply — and a replyless
+completion projects no publication. -/
+example :
+    Session.publishes (Session.step (Service.ofHandlers [twoHandler]) twoState
+      (.complete twoPending.id)).effects =
+        [(twoPending.id, "_INBOX.12", wildcardFirstResponse),
+         (twoPending.id, "_INBOX.12", wildcardSecondResponse)] ∧
+      Session.publishes (Session.step (Service.ofHandlers [twoHandler]) twoReplylessState
+        (.complete twoReplylessPending.id)).effects = [] := by
+  refine ⟨?_, ?_⟩
+  · have hfind : twoState.pending.find? (fun current => current.id == twoPending.id) =
+        some twoPending := by simp [twoState, twoPending]
+    have h := Session.completionPublishes (Service.ofHandlers [twoHandler]) twoState
+      twoPending (by simp [twoState]) hfind
+    rw [h.1]
+    simp [Handler.fulfill, twoHandler, twoPending, twoContract]
+  · have hfind : twoReplylessState.pending.find?
+        (fun current => current.id == twoReplylessPending.id) = some twoReplylessPending := by
+      simp [twoReplylessState, twoReplylessPending]
+    have h := Session.completionPublishes (Service.ofHandlers [twoHandler]) twoReplylessState
+      twoReplylessPending (by simp [twoReplylessState]) hfind
+    rw [h.1]
+    simp [twoReplylessPending, twoHandler]
 
 end Nats.Service.Wildcard

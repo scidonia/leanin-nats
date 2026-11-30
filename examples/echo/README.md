@@ -44,40 +44,48 @@ model and the runtime, and you supply the meaning of your subject.
 ### 1. The contract: what the service promises
 
 A contract separates two questions that are easy to confuse: which request
-payloads does the handler take at all (`accepts`), and which response payloads
-satisfy it for a given request (`relates`). Turning a request away and
-answering it wrongly are different failures, so they are different fields.
+payloads does the handler take at all (`accepts`), and which response header
+block and bytes satisfy it for a given request (`relates`). Turning a request
+away and answering it wrongly are different failures, so they are different
+fields. The response's optional header block is one of `relates`' operands, so
+a promised header is part of what the contract relates; an inbound request's
+header block is not.
 
 ```lean
 def echoContract : Nats.Service.Contract where
   accepts := fun _ => true
-  relates := fun request response => request = response
+  relates := fun request _ response => request = response
 ```
 
 The echo contract takes every payload and requires the response to be
-byte-identical to the request.
+byte-identical to the request. It says nothing about a response header block,
+so the echo handler sends none.
 
 ### 2. The handler: the answer, and the proof it is right
 
 A handler owns one exact subject key, the contract, and the effectful work that
-computes the answer. `respond` is concrete `IO` and returns an `Answer`: the
-bytes to publish together with the proof that they satisfy the contract for that
-request. The proof travels in the value, so the compiler refuses a handler that
-cannot produce its correctness evidence, and the responder session emits the
-publish effect for those bytes without running the handler's work again; the
-runtime carries it to the socket.
+computes the answer. `respond` is concrete `IO` and takes the request payload,
+the inbound optional header block and the proof that the contract accepts the
+payload; it returns an `Answer`: a typed `Response` — an optional header block
+and the bytes — together with the proof that the response satisfies the
+contract for that request. The proof travels in the value, so the compiler
+refuses a handler that cannot produce its correctness evidence, and the
+responder session emits the publish effect for that response without running the
+handler's work again; the runtime carries it to the socket. The inbound header
+block is there for the handler to inspect; it is not an operand of `accepts` or
+`relates`.
 
 ```lean
 def echoHandler : Nats.Service.Handler where
   subject := "echo"
   contract := echoContract
-  respond := fun payload _ => pure ⟨payload, rfl⟩
+  respond := fun payload _ _ => pure ⟨{ headers := none, bytes := payload }, rfl⟩
 ```
 
-For echo the answer is the request itself, so the proof is `rfl`. A handler
-computing a digest would do its work in `respond`'s `IO`, state its digest
-property as the contract's `relates`, and return the proof with its bytes; the
-shape does not change.
+For echo the answer is the request itself in a headerless response, so the proof
+is `rfl`. A handler computing a digest would do its work in `respond`'s `IO`,
+state its digest property as the contract's `relates`, and return the proof with
+its response; the shape does not change.
 
 ### 3. The service: which subject goes to which handler
 
@@ -120,10 +128,41 @@ is in `EchoServer.lean`.
 processed the interest before it returns, and serves every inbound message on the
 same client and socket: the message becomes a `Nats.Service.Request`, the runtime
 admits it under the model mutex and runs the handler's `respond` in its own task,
-the completion is applied under the mutex again, and the answer's bytes are
-published after it is released. A slow handler therefore delays only its own
-request, and answers may reach the socket in an order other than arrival. The id
+the completion is applied under the mutex again, and the answer's response — its
+optional header block and bytes — is published after it is released. A slow
+handler therefore delays only its own request, and answers may reach the socket
+in an order other than arrival. The id
 is the responder's local counter — NATS request/reply carries none.
+
+## Sending and answering headers
+
+The header block is a typed value at every boundary: `Nats.Headers.HeaderBlock`
+holds the optional status and the ordered `key: value` fields.
+`HeaderBlock.encode` is the only encoder and the only convenience API beyond
+that type — callers do not assemble wire bytes, and there is no builder layer.
+It writes the canonical block, or refuses one the parser could not have
+produced.
+
+- **Client.** `Client.request "echo" payload timeoutMs (headers := some block)`
+  sends the block on the request's own `HPUB`; `none` keeps `PUB`. The server
+  must have advertised `headers:true` in its `INFO`, or the call is refused
+  before anything is sent. The `maxPayload` check counts the encoded header
+  block plus the payload, and a body of exactly the limit is accepted. The
+  generated inbox remains the reply subject, so the matching answer settles the
+  request as before.
+- **Service.** `respond` receives the inbound `Option HeaderBlock` as its second
+  argument, so a handler can read a request header. It returns a `Response`; set
+  `headers := some block` to answer with `HPUB`, or `none` to answer with `PUB`.
+  A contract that promises a response header states it in `relates`, which takes
+  the request payload, the response's optional header block and the response
+  bytes. Inbound request headers remain inspectable metadata: they are not
+  operands of `accepts` or `relates`.
+
+A handler that answers with a header it read back would return something like
+`{ headers := some observed, bytes := "ack".toUTF8 }` and state in `relates`
+that `observed` is the block it produced; `EchoServer.lean` keeps the echo
+example headerless, and the transport packages' header round-trip contracts
+exercise the two-sided path on the wire.
 
 ## What happens to what the service cannot answer
 

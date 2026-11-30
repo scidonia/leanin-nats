@@ -361,7 +361,7 @@ private theorem settleForClose_kind (state : State) (cause : Option String) :
     | some cause => simp at hmap
     | none => exact Or.inr ⟨_, by simpa using hmap.symm⟩
   | subscribe subject sid => simp at hmap
-  | publish subject reply payload => simp at hmap
+  | publish subject reply payload headers => simp at hmap
 
 private theorem settleForClose_deliveries (state : State) (cause : Option String) :
     deliveriesOf (settleForClose state cause).2 = [] :=
@@ -1219,7 +1219,7 @@ private theorem closesOf_translate (effects : List Request.Effect) :
   | nil => rfl
   | cons effect rest ih =>
     cases effect with
-    | publish subject reply payload =>
+    | publish subject reply payload headers =>
       change closesOf (translateRequestEffects rest) = []
       exact ih
     | subscribe subject sid =>
@@ -1928,9 +1928,9 @@ private theorem startEffects_accounted (state : State) :
           cases heq
           exact startEffects_accounted (absorb state subscribed none).state rest
             (absorb_accounted state subscribed none h) pair.1 pair.2 hrec
-    | publish subject reply payload =>
+    | publish subject reply payload headers =>
       simp only [startEffects] at heq
-      cases hpub : Connection.publish state.connection subject (some reply) payload with
+      cases hpub : Connection.publish state.connection subject (some reply) payload headers with
       | error reason => rw [hpub] at heq; dsimp only at heq; cases heq
       | ok published =>
         rw [hpub] at heq; dsimp only at heq
@@ -2461,6 +2461,54 @@ private theorem stepInput_accounted (state : State) (input : Input)
     | ok outcome =>
       simp only [stepInput, hok]
       exact publish_accounted state subject reply payload outcome h hok
+  | publishWithHeaders subject reply payload headers =>
+    cases hok : publish state subject reply payload (some headers) with
+    | error e => simp only [stepInput, hok]; exact h
+    | ok outcome =>
+      simp only [stepInput, hok]
+      by_cases hsub : isPublishSubject subject = false
+      · simp only [publish, hsub] at hok
+        cases hok
+      · have hsub' : isPublishSubject subject = true := by
+          cases hval : isPublishSubject subject <;> simp_all
+        cases hrep : reply with
+        | none =>
+          rw [hrep] at hok
+          simp only [publish, hsub'] at hok
+          cases hphase : state.phase with
+          | closed cause => rw [hphase] at hok; dsimp only at hok; cases hok
+          | draining => rw [hphase] at hok; dsimp only at hok; cases hok
+          | «open» =>
+            rw [hphase] at hok; simp at hok
+            cases hconn : Connection.publish state.connection subject none payload
+                (some headers) with
+            | error reason => rw [hconn] at hok; dsimp only at hok; cases hok
+            | ok published =>
+              rw [hconn] at hok; simp at hok
+              injection hok with hout
+              rw [← hout]
+              exact absorb_accounted state published none h
+        | some target =>
+          rw [hrep] at hok
+          by_cases htarget : isPublishSubject target = false
+          · simp only [publish, hsub', htarget] at hok
+            cases hok
+          · have htarget' : isPublishSubject target = true := by
+              cases hval : isPublishSubject target <;> simp_all
+            simp only [publish, hsub', htarget'] at hok
+            cases hphase : state.phase with
+            | closed cause => rw [hphase] at hok; dsimp only at hok; cases hok
+            | draining => rw [hphase] at hok; dsimp only at hok; cases hok
+            | «open» =>
+              rw [hphase] at hok; simp at hok
+              cases hconn : Connection.publish state.connection subject (some target) payload
+                  (some headers) with
+              | error reason => rw [hconn] at hok; dsimp only at hok; cases hok
+              | ok published =>
+                rw [hconn] at hok; simp at hok
+                injection hok with hout
+                rw [← hout]
+                exact absorb_accounted state published none h
   | subscribe subject queueGroup options =>
     cases hok : subscribe state subject queueGroup options with
     | error e => simp only [stepInput, hok]; exact h
@@ -2482,6 +2530,42 @@ private theorem stepInput_accounted (state : State) (input : Input)
     | ok pair =>
       simp only [stepInput, hok]
       exact request_accounted state inboxId subject payload pair.1 pair.2 h hok
+  | requestWithHeaders inboxId subject payload headers =>
+    cases hok : request state inboxId subject payload (some headers) with
+    | error e => simp only [stepInput, hok]; exact h
+    | ok pair =>
+      simp only [stepInput, hok]
+      unfold request at hok
+      cases hcond1 : (!isPublishSubject subject) with
+      | true => rw [hcond1] at hok; dsimp only at hok; cases hok
+      | false =>
+        cases hcond2 : (!isToken inboxId) with
+        | true => rw [hcond1, hcond2] at hok; dsimp only at hok; cases hok
+        | false =>
+          rw [hcond1, hcond2] at hok; dsimp only at hok
+          cases hphase : state.phase with
+          | closed cause => rw [hphase] at hok; dsimp only at hok; cases hok
+          | draining => rw [hphase] at hok; dsimp only at hok; cases hok
+          | «open» =>
+            rw [hphase] at hok; dsimp only at hok
+            cases hstep : startEffects
+              { connection := state.connection, interests := state.interests,
+                requests :=
+                  (Request.request state.requests inboxId subject payload
+                    (some headers)).state,
+                phase := Phase.open, nextSid := state.nextSid }
+              (Request.request state.requests inboxId subject payload
+                (some headers)).effects with
+            | error reason => rw [hstep] at hok; dsimp only at hok; cases hok
+            | ok done =>
+              rw [hstep] at hok; dsimp only at hok; cases hok
+              exact startEffects_accounted
+                { connection := state.connection, interests := state.interests,
+                  requests :=
+                    (Request.request state.requests inboxId subject payload
+                      (some headers)).state,
+                  phase := Phase.open, nextSid := state.nextSid }
+                _ h done.1 done.2 hstep
   | drain =>
     cases hok : drain state with
     | error e => simp only [stepInput, hok]; exact h
@@ -3404,27 +3488,70 @@ private theorem feed_terminated (state : State) (bytes : Bytes) (outcome : Outco
           rw [← hout] at hmem ⊢
           exact hFo cause hmem
 
-/-- A successful connection publish emits only its `PUB`. -/
+/-- A successful connection publish emits no close, whether it is a `PUB` or
+an `HPUB`. -/
 private theorem connection_publish_sends (s : Connection.State) (subject : String)
-    (replyTo : Option String) (payload : Bytes) (out : Connection.Outcome)
-    (h : Connection.publish s subject replyTo payload = .ok out) :
+    (replyTo : Option String) (payload : Bytes) (headers : Option Headers.HeaderBlock)
+    (out : Connection.Outcome)
+    (h : Connection.publish s subject replyTo payload headers = .ok out) :
     ∀ c, Connection.Effect.closed c ∉ out.effects := by
-  have hphase := Connection.Invariants.Machine.publish_ok_phase s subject replyTo payload out h
-  cases hlimit : s.policy.maxPayload with
+  cases headers with
   | none =>
-    rw [Connection.Invariants.Machine.publish_connected_unlimited s subject replyTo payload
-      hphase hlimit] at h
-    injection h with hout
-    rw [← hout]
-    simp
-  | some limit =>
-    have hfits := Connection.Invariants.Machine.publish_body_within_limit s subject replyTo
-      payload limit out hlimit h
-    rw [Connection.Invariants.Machine.publish_connected_within_limit s subject replyTo payload
-      limit hphase hlimit hfits] at h
-    injection h with hout
-    rw [← hout]
-    simp
+    have hphase := Connection.Invariants.Machine.publish_ok_phase s subject replyTo payload
+      out h
+    cases hlimit : s.policy.maxPayload with
+    | none =>
+      rw [Connection.Invariants.Machine.publish_connected_unlimited s subject replyTo payload
+        hphase hlimit] at h
+      injection h with hout
+      rw [← hout]
+      simp
+    | some limit =>
+      have hfits := Connection.Invariants.Machine.publish_body_within_limit s subject replyTo
+        payload limit out hlimit h
+      rw [Connection.Invariants.Machine.publish_connected_within_limit s subject replyTo payload
+        limit hphase hlimit hfits] at h
+      injection h with hout
+      rw [← hout]
+      simp
+  | some block =>
+    have hphase := Connection.Invariants.Machine.publish_hpub_ok_phase s subject replyTo
+      payload block out h
+    cases hsupp : s.policy.headers with
+    | false =>
+      rw [Connection.Invariants.Machine.publish_hpub_unadvertised_headers s subject replyTo
+        payload block hphase hsupp] at h
+      cases h
+    | true =>
+      cases hmax : s.policy.maxPayload with
+      | none =>
+        cases henc : Headers.HeaderBlock.encode block with
+        | ok headerBytes =>
+          rw [Connection.Invariants.Machine.publish_hpub_connected_unlimited s subject replyTo
+            payload block headerBytes hphase hsupp hmax henc] at h
+          injection h with hout
+          rw [← hout]
+          simp
+        | error error =>
+          rw [Connection.Invariants.Machine.publish_hpub_invalid_header s subject replyTo
+            payload block error hphase hsupp (Or.inl hmax) henc] at h
+          cases h
+      | some limit =>
+        rcases Nat.lt_or_ge limit (block.encodedSize + payload.size) with hbig | hfit
+        · rw [Connection.Invariants.Machine.publish_hpub_oversize s subject replyTo payload
+            block limit hphase hsupp hmax hbig] at h
+          cases h
+        · cases henc : Headers.HeaderBlock.encode block with
+          | ok headerBytes =>
+            rw [Connection.Invariants.Machine.publish_hpub_connected_within_limit s subject
+              replyTo payload block headerBytes limit hphase hsupp hmax hfit henc] at h
+            injection h with hout
+            rw [← hout]
+            simp
+          | error error =>
+            rw [Connection.Invariants.Machine.publish_hpub_invalid_header s subject replyTo
+              payload block error hphase hsupp (Or.inr ⟨limit, hmax, hfit⟩) henc] at h
+            cases h
 
 /-- A successful connection subscribe emits only its `SUB`. -/
 private theorem connection_subscribe_sends (s : Connection.State) (subject : String)
@@ -3475,14 +3602,13 @@ private theorem connection_flush_sends (s : Connection.State) (out : Connection.
   rw [← hout]
   simp
 
-/-- A publish that succeeds closes nowhere. -/
+/-- A publish that succeeds closes nowhere, with or without a header block. -/
 private theorem publish_no_close (state : State) (subject : String) (reply : Option String)
-    (payload : Bytes) (outcome : Outcome)
-    (h : publish state subject reply payload = .ok outcome) :
+    (payload : Bytes) (headers : Option Headers.HeaderBlock) (outcome : Outcome)
+    (h : publish state subject reply payload headers = .ok outcome) :
     closesOf outcome.effects = [] := by
   by_cases hsub : isPublishSubject subject = false
-  · obtain ⟨error, hrefused⟩ := publish_refused_subject state subject reply payload hsub
-    rw [hrefused] at h
+  · simp only [publish, hsub] at h
     cases h
   · have hsub' : isPublishSubject subject = true := by
       cases hval : isPublishSubject subject <;> simp_all
@@ -3495,14 +3621,15 @@ private theorem publish_no_close (state : State) (subject : String) (reply : Opt
       | draining => rw [hphase] at h; dsimp only at h; cases h
       | «open» =>
         rw [hphase] at h; simp at h
-        cases hconn : Connection.publish state.connection subject none payload with
+        cases hconn : Connection.publish state.connection subject none payload headers with
         | error reason => rw [hconn] at h; dsimp only at h; cases h
         | ok published =>
           rw [hconn] at h; simp at h
           injection h with hout
           rw [← hout]
           exact absorb_closes_none state published none
-            (connection_publish_sends state.connection subject none payload published hconn)
+            (connection_publish_sends state.connection subject none payload headers
+              published hconn)
     | some target =>
       rw [hrep] at h
       by_cases htarget : isPublishSubject target = false
@@ -3516,14 +3643,15 @@ private theorem publish_no_close (state : State) (subject : String) (reply : Opt
         | draining => rw [hphase] at h; dsimp only at h; cases h
         | «open» =>
           rw [hphase] at h; simp at h
-          cases hconn : Connection.publish state.connection subject (some target) payload with
+          cases hconn : Connection.publish state.connection subject (some target) payload
+              headers with
           | error reason => rw [hconn] at h; dsimp only at h; cases h
           | ok published =>
             rw [hconn] at h; simp at h
             injection h with hout
             rw [← hout]
             exact absorb_closes_none state published none
-              (connection_publish_sends state.connection subject (some target) payload
+              (connection_publish_sends state.connection subject (some target) payload headers
                 published hconn)
 
 /-- A subscribe that succeeds closes nowhere. -/
@@ -3661,9 +3789,9 @@ private theorem startEffects_no_close (state : State) :
             (connection_subscribe_sends state.connection subject none sid published hconn)]
           exact startEffects_no_close (absorb state published none).state rest
             pair.1 pair.2 hrec
-    | publish subject reply payload =>
+    | publish subject reply payload headers =>
       simp only [startEffects] at heq
-      cases hconn : Connection.publish state.connection subject (some reply) payload with
+      cases hconn : Connection.publish state.connection subject (some reply) payload headers with
       | error reason => rw [hconn] at heq; cases heq
       | ok published =>
         rw [hconn] at heq
@@ -3677,7 +3805,7 @@ private theorem startEffects_no_close (state : State) :
           injection hout with hfinal hout'
           rw [← hout']
           rw [closesOf_append, absorb_closes_none state published none
-            (connection_publish_sends state.connection subject (some reply) payload
+            (connection_publish_sends state.connection subject (some reply) payload headers
               published hconn)]
           exact startEffects_no_close (absorb state published none).state rest
             pair.1 pair.2 hrec
@@ -3688,10 +3816,11 @@ private theorem startEffects_no_close (state : State) :
       simp only [startEffects] at heq
       exact startEffects_no_close state rest final out heq
 
-/-- A request that succeeds closes nowhere. -/
+/-- A request that succeeds closes nowhere, with or without a header block. -/
 private theorem request_no_close (state : State) (inboxId subject : String)
-    (payload : Bytes) (handle : Nat) (outcome : Outcome)
-    (h : request state inboxId subject payload = .ok (handle, outcome)) :
+    (payload : Bytes) (headers : Option Headers.HeaderBlock) (handle : Nat)
+    (outcome : Outcome)
+    (h : request state inboxId subject payload headers = .ok (handle, outcome)) :
     closesOf outcome.effects = [] := by
   unfold request at h
   cases hcond1 : (!isPublishSubject subject) with
@@ -3708,17 +3837,17 @@ private theorem request_no_close (state : State) (inboxId subject : String)
         rw [hphase] at h; dsimp only at h
         cases hstep : startEffects
           { connection := state.connection, interests := state.interests,
-            requests := (Request.request state.requests inboxId subject payload).state,
+            requests := (Request.request state.requests inboxId subject payload headers).state,
             phase := Phase.open, nextSid := state.nextSid }
-          (Request.request state.requests inboxId subject payload).effects with
+          (Request.request state.requests inboxId subject payload headers).effects with
         | error reason => rw [hstep] at h; dsimp only at h; cases h
         | ok pair =>
           rw [hstep] at h; dsimp only at h; cases h
           exact startEffects_no_close
             { connection := state.connection, interests := state.interests,
-              requests := (Request.request state.requests inboxId subject payload).state,
+              requests := (Request.request state.requests inboxId subject payload headers).state,
               phase := Phase.open, nextSid := state.nextSid }
-            (Request.request state.requests inboxId subject payload).effects
+            (Request.request state.requests inboxId subject payload headers).effects
             pair.1 pair.2 hstep
 
 /-- A drain that succeeds closes nowhere. -/
@@ -3800,7 +3929,15 @@ private theorem stepInput_terminated (state : State) (input : Input)
     | ok outcome =>
       simp only [stepInput, h] at hmem ⊢
       have hc := mem_closesOf hmem
-      rw [publish_no_close state subject reply payload outcome h] at hc
+      rw [publish_no_close state subject reply payload none outcome h] at hc
+      simp at hc
+  | publishWithHeaders subject reply payload headers =>
+    cases h : publish state subject reply payload (some headers) with
+    | error e => simp [stepInput, h] at hmem
+    | ok outcome =>
+      simp only [stepInput, h] at hmem ⊢
+      have hc := mem_closesOf hmem
+      rw [publish_no_close state subject reply payload (some headers) outcome h] at hc
       simp at hc
   | subscribe subject queueGroup options =>
     cases h : subscribe state subject queueGroup options with
@@ -3839,7 +3976,15 @@ private theorem stepInput_terminated (state : State) (input : Input)
     | ok pair =>
       simp only [stepInput, h] at hmem ⊢
       have hc := mem_closesOf hmem
-      rw [request_no_close state inboxId subject payload pair.1 pair.2 h] at hc
+      rw [request_no_close state inboxId subject payload none pair.1 pair.2 h] at hc
+      simp at hc
+  | requestWithHeaders inboxId subject payload headers =>
+    cases h : request state inboxId subject payload (some headers) with
+    | error e => simp [stepInput, h] at hmem
+    | ok pair =>
+      simp only [stepInput, h] at hmem ⊢
+      have hc := mem_closesOf hmem
+      rw [request_no_close state inboxId subject payload (some headers) pair.1 pair.2 h] at hc
       simp at hc
   | drain =>
     cases h : drain state with
@@ -3886,6 +4031,20 @@ private theorem stepInput_closed (state : State) (input : Input) (cause : Option
   | publish subject reply payload =>
     obtain ⟨error, herr⟩ := h.2.2.1 subject reply payload
     simp only [stepInput, herr]
+  | publishWithHeaders subject reply payload headers =>
+    have hclosedRefusal : ∃ error, publish state subject reply payload
+        (some headers) = .error error := by
+      cases hsubject : isPublishSubject subject with
+      | false => exact ⟨_, by simp only [publish, hsubject]; rfl⟩
+      | true =>
+        cases reply with
+        | none => exact ⟨_, by simp only [publish, hsubject, hclosed]; rfl⟩
+        | some target =>
+          cases htarget : isPublishSubject target with
+          | false => exact ⟨_, by simp only [publish, hsubject, htarget]; rfl⟩
+          | true => exact ⟨_, by simp only [publish, hsubject, htarget, hclosed]; rfl⟩
+    obtain ⟨error, herr⟩ := hclosedRefusal
+    simp only [stepInput, herr]
   | subscribe subject queueGroup options =>
     obtain ⟨error, herr⟩ := h.2.2.2.1 subject queueGroup options
     simp only [stepInput, herr]
@@ -3896,6 +4055,17 @@ private theorem stepInput_closed (state : State) (input : Input) (cause : Option
     simp only [stepInput, dequeueInto, hclosed]
   | request inboxId subject payload =>
     obtain ⟨error, herr⟩ := h.2.2.2.2.2.1 inboxId subject payload
+    simp only [stepInput, herr]
+  | requestWithHeaders inboxId subject payload headers =>
+    have hclosedRefusal : ∃ error, request state inboxId subject payload
+        (some headers) = .error error := by
+      cases hsubject : isPublishSubject subject with
+      | false => exact ⟨_, by simp only [request, hsubject]; rfl⟩
+      | true =>
+        cases hinbox : isToken inboxId with
+        | false => exact ⟨_, by simp only [request, hsubject, hinbox]; rfl⟩
+        | true => exact ⟨_, by simp only [request, hsubject, hinbox, hclosed]; rfl⟩
+    obtain ⟨error, herr⟩ := hclosedRefusal
     simp only [stepInput, herr]
   | drain =>
     obtain ⟨error, herr⟩ := h.2.2.2.2.2.2.1

@@ -1,18 +1,17 @@
-# WebSocket pull-fetch scenarios
+# TCP pull-fetch scenarios
 
-Each scenario below drives one `Client.fetch` call through the public WebSocket
-batch API against a deterministic loopback peer, and states the observable
-result and the peer-parsed frames. Every scenario starts its own peer and client
-(or clients) inside its own run, and a scenario whose Given needs a valid
-control establishes that control inside the same run, so no scenario reads
-another's counters or side effects. The peer, the manual clock and the scenario
-driver are described under **Fixture** and **Running** at the end.
+Each scenario below drives one `Client.fetch` call through the public TCP batch
+API against a deterministic loopback peer, and states the observable result and
+the peer-parsed frames. Every scenario starts its own peer and client (or
+clients) inside its own run, and a scenario whose Given needs a valid control
+establishes that control inside the same run, so no scenario reads another's
+counters or side effects. The peer, the manual clock and the scenario driver are
+described under **Fixture** and **Running** at the end.
 
-## WS16 — valid one-message batch control
+## TCP8 — valid one-message batch control
 
-- **Actor:** a NATS application caller using the public WebSocket batch-fetch
-  API.
-- **Boundary:** the `Client.fetch` result and the peer-parsed WebSocket `SUB`/`PUB`/`UNSUB`
+- **Actor:** a NATS application caller using the public TCP batch-fetch API.
+- **Boundary:** the `Client.fetch` result and the peer-parsed TCP `SUB`/`PUB`/`UNSUB`
   frames.
 - **Given:** a started client connected to the loopback peer; the peer answers
   a one-message request with the terminal `404 No Messages` status.
@@ -26,11 +25,10 @@ driver are described under **Fixture** and **Running** at the end.
   peer's parsed-frame record holds exactly one `UNSUB` whose sid is that fetch's
   parsed `SUB` sid.
 
-## WS16 — two-message batch
+## TCP8 — two-message batch
 
-- **Actor:** a NATS application caller using the public WebSocket batch-fetch
-  API.
-- **Boundary:** the `Client.fetch` result and the peer-parsed WebSocket `SUB`/`PUB`/`UNSUB`
+- **Actor:** a NATS application caller using the public TCP batch-fetch API.
+- **Boundary:** the `Client.fetch` result and the peer-parsed TCP `SUB`/`PUB`/`UNSUB`
   frames.
 - **Given:** a fresh client against the scenario's own loopback peer first runs
   its own valid one-message control: the call returns the terminal 404, the
@@ -50,12 +48,10 @@ driver are described under **Fixture** and **Running** at the end.
   peer's parsed-frame record holds exactly one `UNSUB` whose sid is that fetch's
   parsed `.1` `SUB` sid.
 
-## WS16a — zero-batch outgoing refusal
+## TCP8a — zero-batch outgoing refusal
 
-- **Actor:** a NATS application caller using the public WebSocket batch-fetch
-  API.
-- **Boundary:** the `Client.fetch` result and the peer-parsed WebSocket `PUB`
-  frames.
+- **Actor:** a NATS application caller using the public TCP batch-fetch API.
+- **Boundary:** the `Client.fetch` result and the peer-parsed TCP `PUB` frames.
 - **Given:** a fresh client against the scenario's own loopback peer first runs
   its own valid batch-1 control, whose parsed request `PUB` and matching
   `UNSUB` affirm the publication counter.
@@ -64,12 +60,11 @@ driver are described under **Fixture** and **Running** at the end.
 - **Then:** the call returns `ClientError.fetchRequest`; after a successful
   flush, the peer's publication count has not increased.
 
-## WS16b — invalid stream name refusal
+## TCP8b — invalid stream name refusal
 
-- **Actor:** a NATS application caller using the public WebSocket batch-fetch
-  API.
-- **Boundary:** the `Client.fetch` result and the peer-parsed WebSocket
-  `SUB`/`PUB` frames.
+- **Actor:** a NATS application caller using the public TCP batch-fetch API.
+- **Boundary:** the `Client.fetch` result and the peer-parsed TCP `SUB`/`PUB`
+  frames.
 - **Given:** a fresh client against the scenario's own loopback peer first runs
   its own valid batch-1 control, whose parsed `SUB`, request `PUB` and matching
   `UNSUB` affirm the subscription and publication counters.
@@ -78,12 +73,11 @@ driver are described under **Fixture** and **Running** at the end.
 - **Then:** the call returns `ClientError.fetchRequest`; after a successful
   flush, neither the peer's `SUB` nor its `PUB` count has increased.
 
-## WS16c — invalid consumer name refusal
+## TCP8c — invalid consumer name refusal
 
-- **Actor:** a NATS application caller using the public WebSocket batch-fetch
-  API.
-- **Boundary:** the `Client.fetch` result and the peer-parsed WebSocket
-  `SUB`/`PUB` frames.
+- **Actor:** a NATS application caller using the public TCP batch-fetch API.
+- **Boundary:** the `Client.fetch` result and the peer-parsed TCP `SUB`/`PUB`
+  frames.
 - **Given:** a fresh client against the scenario's own loopback peer first runs
   its own valid batch-1 control, whose parsed `SUB`, request `PUB` and matching
   `UNSUB` affirm the subscription and publication counters.
@@ -92,10 +86,9 @@ driver are described under **Fixture** and **Running** at the end.
 - **Then:** the call returns `ClientError.fetchRequest`; after a successful
   flush, neither the peer's `SUB` nor its `PUB` count has increased.
 
-## WS16d — locally expired partial batch
+## TCP8d — locally expired partial batch
 
-- **Actor:** a NATS application caller using the public WebSocket batch-fetch
-  API.
+- **Actor:** a NATS application caller using the public TCP batch-fetch API.
 - **Boundary:** the `Client.fetch` result, the manual clock's armed deadlines,
   and the peer-parsed `SUB`/`UNSUB` frames after a flush.
 - **Given:** a client started with `Client.Testing.startWithFetchClock` on a
@@ -112,10 +105,9 @@ driver are described under **Fixture** and **Running** at the end.
   subsequent flush succeeds, the peer's parsed-frame record holds exactly one
   `UNSUB` whose sid is the deadline call's parsed `SUB` sid.
 
-## WS16e — server 408 control
+## TCP8e — server 408 control
 
-- **Actor:** a NATS application caller using the public WebSocket batch-fetch
-  API.
+- **Actor:** a NATS application caller using the public TCP batch-fetch API.
 - **Boundary:** the `Client.fetch` result.
 - **Given:** a fresh client started with `Client.Testing.startWithFetchClock` on
   a manual fetch clock whose virtual time starts at zero, and a peer that
@@ -125,7 +117,7 @@ driver are described under **Fixture** and **Running** at the end.
 - **Then:** the call returns `Except.ok` with no messages and
   `status = some (.requestTimeout ...)` whose description is `Request Timeout`.
 
-## WS16f — pending fetch ended by client close
+## TCP8f — pending fetch ended by client close
 
 - **Actor:** a NATS application caller using the public batch-fetch API.
 - **Boundary:** the public `Client.close` result, the peer-observed client
@@ -144,11 +136,10 @@ driver are described under **Fixture** and **Running** at the end.
   advanced. No wire `UNSUB` is asserted for this case, since connection teardown
   releases the subscription.
 
-## WS16g — a live inbox-withdrawal refusal is returned to the caller
+## TCP8g — a live inbox-withdrawal refusal is returned to the caller
 
-- **Actor:** a NATS application caller using the public WebSocket `Client.fetch`
-  API.
-- **Boundary:** the `Client.fetch` result and the peer-parsed WebSocket
+- **Actor:** a NATS application caller using the public TCP `Client.fetch` API.
+- **Boundary:** the `Client.fetch` result and the peer-parsed TCP
   `SUB`/`PUB`/`UNSUB` frames.
 - **Given:** the scenario starts its own loopback peer and a fresh control
   client; one valid batch-1 fetch on that client returns the terminal 404 and
@@ -172,17 +163,16 @@ driver are described under **Fixture** and **Running** at the end.
 
 ## Fixture
 
-`NatsTransportWsTest/ContractFetchBatch.lean` contains the loopback peer inline.
-It binds loopback and an OS-chosen port, completes the RFC 6455 upgrade, writes
-one binary `INFO` greeting, answers `PING` with `PONG`, and reads the client's
-binary NATS commands. It records every `SUB` and `PUB` it parses, including a
-`PUB` body taken by the declared length, maintains the live subscription table
-that `SUB` inserts into and `UNSUB` removes from, and answers a request
-publication on the inbox the publication names. A request for two messages is
-answered with two `MSG` frames carrying distinct subjects, reply fields and
-bodies; any other request is answered with the `HMSG` header frame a server uses
-for `404 No Messages`, unless the run overrides the answer with a status or a
-single paced delivery.
+`NatsTransportTest/ContractFetchBatch.lean` contains the loopback peer inline.
+It binds loopback and an OS-chosen port, speaks one `INFO` greeting, answers
+`PING` with `PONG`, and reads the client's binary NATS commands. It records every
+`SUB` and `PUB` it parses, including a `PUB` body taken by the declared length,
+maintains the live subscription table that `SUB` inserts into and `UNSUB`
+removes from, records the sid of every `UNSUB` it parses, and answers a request
+publication on the inbox the publication names. A request for two messages is answered with two `MSG` frames carrying
+distinct subjects, reply fields and bodies; any other request is answered with
+the `HMSG` header frame a server uses for `404 No Messages`, unless the run
+overrides the answer with a status or a single paced delivery.
 
 The same file carries the manual `FetchClock` the deadline scenarios receive:
 virtual time starting at zero, an `armed` channel announcing each wait's
@@ -204,9 +194,9 @@ broker process and no other host.
 
 ## Running
 
-From `packages/transport-ws`:
+From `packages/transport-tcp`:
 
-    timeout 60 nix develop -c lake build NatsTransportWsTest.Checks NatsTransportWsTest.ContractFetchBatch && timeout 60 nix develop -c lake env lean --run NatsTransportWsTest/ContractFetchBatch.lean
+    timeout 60 nix develop -c lake build NatsTransportTest.Checks NatsTransportTest.ContractFetchBatch && timeout 60 nix develop -c lake env lean --run NatsTransportTest/ContractFetchBatch.lean
 
 A passing run prints one `PASS` line per scenario and exits `0`. A valid request
 that does not return its deliveries, a retained message whose parsed fields

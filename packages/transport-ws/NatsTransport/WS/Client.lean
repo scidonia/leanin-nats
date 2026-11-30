@@ -766,17 +766,22 @@ end Client.Testing
 
 /-! ## Commands -/
 
-/-- Publish one message on a subject.
+/-- Publish one message on a subject, optionally carrying a header block.
 
-The session's own checks apply: an invalid subject, a payload past the server's
-announced limit, or a phase that forbids publishing is its typed refusal.  A
-transport failure during the write ends the client and is reported as the
-session's failure. -/
-def Client.publish (client : Client) (subject : String) (payload : ByteArray) :
+The session's own checks apply: an invalid subject, a payload or complete body
+past the server's announced limit, or a phase that forbids publishing is its
+typed refusal.  A transport failure during the write ends the client and is
+reported as the session's failure.
+
+Supplying a header block sends `HPUB` and requires the server to have announced
+header support; the default sends `PUB` as before.  Replies come from
+`Client.request`, so a publication here carries no reply subject. -/
+def Client.publish (client : Client) (subject : String) (payload : ByteArray)
+    (headers : Option Nats.Headers.HeaderBlock := none) :
     IO (Except ClientError Unit) := do
   let (result, ended) ← client.engine.atomically do
     let engine ← get
-    match Nats.Client.Session.publish engine.session subject none payload with
+    match Nats.Client.Session.publish engine.session subject none payload headers with
     | .error error => return (Except.error (.command error), false)
     | .ok outcome =>
       let engine ← settleEffects client { engine with session := outcome.state } outcome.effects
@@ -1087,13 +1092,19 @@ The answer is the settled `RequestResult`: a message, or `noResponders`,
 subject or a phase that forbids publishing — is the outer error, because no
 request instance was begun.  `timeoutMs` is reported to the core as its timeout
 input, so the instance settles with `timeout` and its inbox is withdrawn exactly
-as a caller's timer would have done it. -/
+as a caller's timer would have done it.
+
+A supplied header block travels with the request's own `HPUB`, and the server
+must have announced header support; the generated inbox remains the reply
+subject either way, so the matching answer settles the same instance. -/
 def Client.request (client : Client) (subject : String) (payload : ByteArray)
-    (timeoutMs : Nat := 5000) : IO (Except ClientError Nats.RequestResult) := do
+    (timeoutMs : Nat := 5000)
+    (headers : Option Nats.Headers.HeaderBlock := none) :
+    IO (Except ClientError Nats.RequestResult) := do
   let settlement ← Std.CloseableChannel.new (capacity := none)
   let (result, ended) ← client.engine.atomically do
     let engine ← get
-    match Nats.Client.Session.request engine.session engine.inboxId subject payload with
+    match Nats.Client.Session.request engine.session engine.inboxId subject payload headers with
     | .error error => return (Except.error (.command error), false)
     | .ok (handle, outcome) =>
       let engine :=

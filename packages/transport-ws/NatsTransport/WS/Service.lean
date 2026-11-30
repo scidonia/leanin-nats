@@ -7,10 +7,11 @@
   responder session (`Session.step`) is a pure transition: it holds accepted
   requests as pending entries, enforces the lifecycle, and emits the publish
   effect.  A handler's `respond` is concrete `IO` —
-  `(payload : Wire.Bytes) → contract.accepts payload = true →
-  IO (Answer contract payload)` — so a handler may do its own `IO`, and its
-  `Answer` carries the bytes to publish together with the proof that they satisfy
-  the contract.  The serving loop that runs that work is
+  `(payload : Wire.Bytes) → (requestHeaders : Option HeaderBlock) →
+  contract.accepts payload = true → IO (Answer contract payload)` — so a handler
+  may do its own `IO`, may inspect the inbound header block, and its `Answer`
+  carries the `Response` — an optional header block and the bytes — to publish
+  together with the proof that it satisfies the contract.  The serving loop that runs that work is
   `Nats.Service.Runtime`, which is transport-neutral; this
   module supplies its WebSocket operations — the subscription that receives
   requests, the socket that carries the responses, and this package's
@@ -43,7 +44,8 @@ private def operations : Runtime.Ops Client Subscription ClientError where
   subscribe := fun client subject => client.subscribe subject
   invalidSubject := fun subject => .subject subject
   unsubscribe := fun client subscription => client.unsubscribe subscription
-  publish := fun client subject payload => client.publish subject payload
+  publish := fun client subject response =>
+    client.publish subject response.bytes response.headers
   flush := fun client timeoutMs => client.flush timeoutMs
   next := fun subscription => subscription.next
   waitClosed := fun client => client.waitClosed

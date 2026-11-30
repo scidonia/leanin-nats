@@ -133,17 +133,17 @@ private def startClientAt (peer : ServiceFailurePeer) : IO Client := do
 until the check releases it. -/
 private def slowHandler (entered release : IO.Promise Unit) : Nats.Service.Handler where
   subject := slowSubject
-  contract := { accepts := fun _ => true, relates := fun _ _ => True }
-  respond := fun _ _ => do
+  contract := { accepts := fun _ => true, relates := fun _ _ _ => True }
+  respond := fun _ _ _ => do
     IO.Promise.resolve () entered
     waitForRelease release ((← IO.monoMsNow) + releaseDeadlineMs)
-    pure ⟨slowAnswer, trivial⟩
+    pure ⟨{ headers := none, bytes := slowAnswer }, trivial⟩
 
 /-- The fast handler: it takes every payload and answers at once. -/
 private def fastHandler : Nats.Service.Handler where
   subject := fastSubject
-  contract := { accepts := fun _ => true, relates := fun _ _ => True }
-  respond := fun _ _ => pure ⟨fastAnswer, trivial⟩
+  contract := { accepts := fun _ => true, relates := fun _ _ _ => True }
+  respond := fun _ _ _ => pure ⟨{ headers := none, bytes := fastAnswer }, trivial⟩
 
 /-- The service routing each subject to its own handler. -/
 private def service (entered release : IO.Promise Unit) : Nats.Service.Service where
