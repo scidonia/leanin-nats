@@ -531,8 +531,10 @@ table — not an alias.
 ## The JetStream base layer
 
 `Nats/JetStream/` is a pure base layer for the JetStream phase: the configuration
-values, the administration exchanges, the acknowledgement vocabulary and the
-consumer's acknowledgement bookkeeping, as values and functions. It opens no socket,
+values, the administration exchanges, the acknowledgement vocabulary, the
+consumer's acknowledgement bookkeeping, a pull consumer's request and typed
+outcomes, and the receive machine that counts one batch, as values and functions.
+It opens no socket,
 starts no task and runs no exchange. Its JSON modules are not in `Nats.lean`'s import
 graph; the root imports only the group's axiom gate (`Nats.lean:26`). The two
 umbrellas, `Nats/JetStream/Config.lean` (`:12-14`) and `Nats/JetStream/Api.lean`
@@ -695,20 +697,98 @@ no bookkeeping, so either input leaves the state unchanged (`:75`). The model is
 and carries no proof field; its invariant is a statement about the states it
 produces (`:16-18`).
 
+### `Nats.JetStream.Fetch` — a pull request and its typed outcomes
+
+`Nats/JetStream/Fetch.lean` holds what a pull consumer's request is and what a reply
+on its inbox means. It imports `Nats.Msg` and no JSON library.
+
+**The request.** `FetchRequest` (`:41`) is `batch` — required, the number of messages
+wanted — beside the overrides `expires`, `no_wait`, `max_bytes` and
+`idle_heartbeat`; the two durations are nanoseconds, the server's wire unit, and
+every optional is an override whose absence leaves the server's default.
+
+**The reply.** `Status` (`:60`) is the status a reply carries instead of a delivery:
+`noMessages` (404), `requestTimeout` (408), `consumerDeleted` (409), `idleHeartbeat`
+(100) and `unknown code description` for any other code, each keeping the status
+line's exact description bytes. `Status.endsBatch` (`:78`) is the one nonterminal
+case: an idle heartbeat neither ends the batch nor fills a slot. `Classification`
+(`:86`) is a delivery or a status; `classifyStatus` (`:98`) maps a parsed code to its
+constructor and `classify` (`:112`) reads a delivered message's header block, so a
+message with no block or no status is a delivery and a status reply is never one.
+`Batch` (`:125`) is the retained messages in arrival order with the status that ended
+the batch, when one did.
+
+**Left to other layers.** The request is not an exchange: this module names no
+subject to publish on, sends nothing and reads no clock. Its JSON body is the leaf
+module below, and the counting decision is the receive machine's.
+
+### `Nats.JetStream.Fetch.Json` — the request's JSON body
+
+`Nats/JetStream/Fetch/Json.lean` is the leaf module that imports `Lean.Data.Json` for
+this model, and it is outside `Nats.lean`'s import graph like the configuration JSON.
+
+`FetchRequest.ofJson?` (`:76`) requires `batch` and refuses a value below one, reads
+the three numeric optionals and `no_wait` when present, and ignores a member the
+record does not model; a wrong-typed member and a document that is not an object are
+refusals naming the member and the value it saw. `optionalNat` (`:58`) keeps a present
+zero rather than reading it as an absent member, and `asNat` (`:42`) refuses a negative
+or non-integral number rather than wrapping it to `Nat`. `ofJsonString?` (`:97`) parses
+first. `toJson?` (`:111`) writes `batch` always, omits every absent optional and
+writes `no_wait` only when true; it returns an error for a `batch` below one, so a
+request the server would refuse cannot be written as JSON at all, and no total
+`ToJson FetchRequest` instance exists to bypass that check. `FromJson FetchRequest`
+(`:123`) is the decoder.
+
+**Left to other layers.** The encoding stops at the JSON value: converting it to bytes
+and publishing it on `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` is a transport's
+business.
+
+### `Nats.JetStream.Fetch.Receive` — the receive machine
+
+`Nats/JetStream/Fetch/Receive.lean` owns the counting decision between a fetch's
+replies: which received messages a batch retains, when a status ends it, and what an
+adapter hands back.
+
+`State` (`:43`) is the caller's `request`, the retained `messages` as an `Array Msg`,
+and the `status` that ended the batch when one did; `State.initial` (`:54`) is the
+request and nothing else, `State.finished` (`:58`) says a terminal status has ended it,
+and `State.hasRoom` (`:63`) is the retained count below the request's batch. `Event`
+(`:67`) is a received message to classify or an already-classified status.
+`recordStatus` (`:77`) records a terminal status once and ignores a later one and any
+heartbeat; `acceptDelivery` (`:84`) appends only while the batch is open and has room;
+`stepMessage` (`:91`) classifies a received message into one of those two branches and
+`step` (`:97`) is the same for one event. `State.toBatch` (`:104`) converts the array
+to the ordered list-valued `Batch` once, carrying the recorded status.
+
+The array is the representation choice: counting is `Array.size` and an accepted
+delivery appends in amortized constant time, so filling a batch does not re-copy the
+messages already retained. The transition is total and pure — it never reads or writes
+the wire and changes no component of `State.request`. Its proof is
+`Nats.JetStream.Invariants.FetchReceive.step_preserves_batchBound`, resolved in the
+[proof map](proofs.md#the-fetch-receive-result).
+
+**Left to other layers.** The machine decides and counts; subscribing to the reply
+inbox, publishing the request, racing a deadline and withdrawing the subscription are
+the transport adapter's, and the deadline is the caller's own clock.
+
 ### `Nats.JetStream.Invariants` — the JetStream axiom gate
 
-The module imports the connection gate for the audit command, the consumer model and
-the three result modules (`:11-15`), then registers four theorem names at `:19-23`.
+The module imports the connection gate for the audit command, the consumer model, its
+three result modules and the fetch receive result (`:11-16`), then registers five
+theorem names at `:20-25`.
 `Nats.lean:26` imports it, so the default library build audits them with the same
 allowlist and report as the other gates. The declarations and witnesses are resolved
-in the [proof map](proofs.md#the-jetstream-consumer-results).
+in the [proof map](proofs.md#the-jetstream-model-results) and its
+[fetch receive result](proofs.md#the-fetch-receive-result).
 
-**Left to other layers.** No JetStream-aware service runtime (push or pull), no
-client publish-with-ack wrapper or submit-and-wait composition, no KV or blob, and no
-transport or `IO` in these modules. An administration request stops at constructing
-a subject and a JSON object, and an acknowledgement stops at its bytes; carrying
-either is a client's business. No check in this group contacts a broker, so nothing
-here establishes a server's response to any JetStream exchange.
+**Left to other layers.** No completion-paced JetStream service runtime (push or
+pull), no client publish-with-ack wrapper or submit-and-wait composition, no KV or blob,
+and no transport or `IO` in these modules. An administration request stops at
+constructing a subject and a JSON object, an acknowledgement stops at its bytes, and a
+batch stops at the values the machine retains; carrying any of them is a client's
+business. The transport packages add the two one-shot primitives a pull needs —
+`Client.publishWithReply` and `Client.fetch` — and no check in this group contacts a
+broker, so nothing here establishes a server's response to any JetStream exchange.
 
 ## `Nats.Service.Handler` — the handler and its typed answer
 
@@ -1037,7 +1117,7 @@ gate runs because `Nats.lean:14` imports this module, `Nats.lean:24` imports
 `Nats.Client.Invariants`, whose nine blocks add the client model's 38 names,
 `Nats.lean:25` imports `Nats.Service.Invariants`, whose 38 blocks add the service
 gate's 38 names, and `Nats.lean:26` imports `Nats.JetStream.Invariants`, whose one
-block adds the four JetStream consumer names. It is described in detail in
+block adds the five JetStream names. It is described in detail in
 [proofs.md](proofs.md#the-axiom-gate-c20).
 
 ## The message-ownership bundles
@@ -1074,7 +1154,7 @@ the same read (`DecodeSliceMsgOwnership.lean:525`,
 
 `NatsTest/Harness.lean` is the whole harness: `Result` (`:8`), `check` (`:18`) and
 `checkEq` (`:26`) print one line per check, and `summarize` (`:30`) prints the tally
-and decides the exit status. `NatsTest/Main.lean:20-30` runs eight groups in order —
+and decides the exit status. `NatsTest/Main.lean:21-28` runs eight groups in order —
 wire, `INFO`, auth, the machine, the client model, JetStream, the JWT handshake and
 the service model — and returns 0 only when every check passed.
 
@@ -1097,9 +1177,11 @@ the service model — and returns 0 only when every check passed.
 | `NatsTest/JetStream/StreamApi.lean` | 14 | `:434` | stream administration subjects, request bodies and name refusals, typed success and error responses, `did_create` |
 | `NatsTest/JetStream/ConsumerApi.lean` | 12 | `:463` | consumer administration subjects and their refusals, the exact create body, typed success and error responses |
 | `NatsTest/JetStream/Consumer.lean` | 11 | `:161` | scripted ack-pending transitions under each policy, redelivery refresh, well-formedness of the scripted states |
+| `NatsTest/JetStream/Fetch.lean` | 13 | `:325` | the request's encoded member set with absent optionals omitted, a literal server-shaped decode, tolerated unknown members, wrong-typed and malformed refusals with same-input acceptances, the batch floor on both the decoder and the encoder, status classification with an unknown code kept, the heartbeat's nonterminal decision, a statusless delivery, and the batch shape |
+| `NatsTest/JetStream/FetchReceive.lean` | 7 | `:161` | arrival order across a batch, an over-count delivery dropped, the idle heartbeat's inertness, a terminal status recorded with later deliveries not retained, a status header recorded instead of a message, the tight bound at batch one, and the list-valued batch view |
 | `NatsTest/Service.lean` | 8 | `:332` | exact and wildcard requests copying inbound headers into their pending entries, the handler callback receiving them, `completeWith` projecting the answer's response, no-answer completion, a response relation's positive and negative controls, wildcard fulfillment and completion preserving every typed response |
 
-332 checks are registered in total. `NatsTest/JetStream/Umbrellas.lean` compiles the two
+352 checks are registered in total. `NatsTest/JetStream/Umbrellas.lean` compiles the two
 JetStream entry points and `#check`s one declaration from each; it registers no check.
 Each check drives the public API with literal bytes or
 literal deadlines and asserts on the ordered effects or the exact value; none opens a

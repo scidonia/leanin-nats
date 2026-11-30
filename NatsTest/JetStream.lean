@@ -10,6 +10,8 @@ import NatsTest.JetStream.Ack
 import NatsTest.JetStream.StreamApi
 import NatsTest.JetStream.ConsumerApi
 import NatsTest.JetStream.Consumer
+import NatsTest.JetStream.Fetch
+import NatsTest.JetStream.FetchReceive
 import NatsTest.JetStream.Umbrellas
 
 namespace NatsTest.JetStream
@@ -22,6 +24,9 @@ def run : IO (List Result) := do
   let streamApi ← StreamApi.run
   let consumerApi ← ConsumerApi.run
   let consumer ← Consumer.run
-  return streamConfig ++ consumerConfig ++ ack ++ streamApi ++ consumerApi ++ consumer
+  let fetch ← Fetch.run
+  let fetchReceive ← FetchReceive.run
+  return streamConfig ++ consumerConfig ++ ack ++ streamApi ++ consumerApi ++
+    consumer ++ fetch ++ fetchReceive
 
 end NatsTest.JetStream

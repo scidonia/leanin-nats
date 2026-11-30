@@ -5,7 +5,8 @@ protocol, the client model, the service model — a contract, a handler whose
 `respond` is `IO` and returns its typed `Response` (an optional header block and
 the bytes) together with the proof that it keeps the contract, and the pure
 responder session that holds the accepted work and emits the publish effect for
-that response, which the runtime carries to the network — and their invariants
+that response, which the runtime carries to the network — the pure JetStream base
+layer with its pull request model and batch receive machine, and their invariants
 and checks. It has
 **no Lake dependencies** — it elaborates from Lean's own library — and it never
 imports anything from this directory.
@@ -14,7 +15,7 @@ It also holds the responder runtime both transports serve through,
 `Nats/Service/Runtime.lean` (`:1-459`). The session is pure; the runtime is
 where serving happens in `IO`, and a handler's `respond` is the model's one
 `IO` hook. The runtime is not in `Nats.lean`'s import graph
-(`Nats.lean:10-25`), so a consumer of the pure model does not pull it in, and the
+(`Nats.lean:10-26`), so a consumer of the pure model does not pull it in, and the
 transport packages import it directly. It adds no second copy of the model's
 semantics: each inbound message becomes a `Nats.Service.Request` for
 `Nats.Service.Session.step` under the model mutex, the handler's `respond` runs
@@ -30,16 +31,21 @@ lives under `packages/` as its own Lake package:
 | `auth/` | the user/password and token credentials; no crypto | the core |
 | `auth-nkey/` | seed-only NKey, seeded `.creds` JWT and bearer JWT; Ed25519 via OpenSSL | the core, OpenSSL |
 | `transport-tls/` | the repository's one verified TLS stream: `Nats.Transport.TLS.Config`, `Error` and `establish` over a caller-owned socket, and the OpenSSL memory-BIO bridge (`NatsTransportTls/OpenSSL.c`, linked with `-lssl -lcrypto`) | OpenSSL only — no core, no `leanws`, no transport |
-| `transport-tcp/` | the socket reader/writer, the plaintext `nats://` feed loop, verified direct `tls://` on the same socket through `transport-tls`, and the TCP operations over the shared responder runtime | the core, its runtime (Lean's `Std.Async`), `transport-tls` |
-| `transport-ws/` | the RFC 6455 upgrade and binary carrier over the pinned `leanws` (`packages/transport-ws/lakefile.lean:39`), plaintext `ws://` or verified `wss://` through the shared `transport-tls` stream, the read loop, and the WebSocket operations over the same responder runtime | the core, `leanws`, `transport-tls` |
+| `transport-tcp/` | the socket reader/writer, the plaintext `nats://` feed loop, verified direct `tls://` on the same socket through `transport-tls`, the TCP operations over the shared responder runtime, and the two JetStream primitives a one-shot pull needs: a reply-capable publish and a batch fetch on a `FETCH.<inboxId>.<counter>` inbox, classified and counted by the core's `Nats.JetStream.Fetch` model | the core, its runtime (Lean's `Std.Async`), `transport-tls` |
+| `transport-ws/` | the RFC 6455 upgrade and binary carrier over the pinned `leanws` (`packages/transport-ws/lakefile.lean:39`), plaintext `ws://` or verified `wss://` through the shared `transport-tls` stream, the read loop, the WebSocket operations over the same responder runtime, and the same reply-capable publish and one-shot batch fetch as the TCP package | the core, `leanws`, `transport-tls` |
 
 All five exist. A package is added when its work starts, not before.
 
 Runnable examples live in `examples/`, outside the packages: they use the
 packages from outside, the way a caller does, and each is a worked use of a
 published interface. `examples/echo/` is the echo service and client;
-`examples/auth-nkey/` holds the fake-peer client-route scenarios and the live
-NKey/seeded/bearer broker checks.
+`examples/jetstream-echo/` is a worker and client over a JetStream stream and
+durable pull consumer, whose `scripts/test.sh` runs the round trip by default and
+the terminal-malformed-work and failed-publication contracts by selector, each
+against an isolated `nats-server` v2.15.3 with JetStream enabled, and whose
+non-default `jetstream-echo-fault-server` refuses the first echo so the
+redelivery is observable; `examples/auth-nkey/` holds the fake-peer client-route
+scenarios and the live NKey/seeded/bearer broker checks.
 
 ## The interfaces a package plugs into
 
@@ -109,8 +115,11 @@ a block `parseHeaders` could not have produced before writing any byte.
 The workspace gate is `nix develop -c bash scripts/check.sh`; it builds the
 core, runs `nats-test`, and then runs the `transport-tcp` and `transport-ws`
 suites, `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure
-checks, flow contract and live script, the echo build and each package's
-scenario drivers. Each package's driver list is derived from its contract files
+checks, flow contract and live script, the echo and JetStream echo builds, the
+JetStream echo's three live scenarios (the round trip, terminal malformed work,
+and a failed echo publication recovered by redelivery), and each package's
+scenario drivers. Each
+package's driver list is derived from its contract files
 under `packages/transport-tcp/tests/` and `packages/transport-ws/tests/`, not
 listed by hand; only the `lake env lean --run` drivers enter that list, so the
 slow-set executables stay out of it. The four `wss://` contract executables

@@ -29,7 +29,7 @@ graph TD
   request["Nats.Request · settlement"] --> session
   machine --> session
   msg --> session
-  js["Nats.JetStream · pure JetStream base layer, not on the client path"]
+  js["Nats.JetStream · pure JetStream base layer, not on the session path"]
   wire --> svc["Nats.Service · contract, IO handler answer, pure responder session"]
   svc --> runtime["Nats.Service.Runtime · admits under the model mutex, forks the handler, completes, publishes"]
   session --> tcp["packages/transport-tcp · Std.Async TCP, plaintext or verified tls://"]
@@ -48,7 +48,8 @@ responder session are pure on the same terms; a handler's `respond` is the model
 one `IO` field, and it returns its answer with the proof that it keeps the
 contract. The JetStream base layer, `Nats.JetStream`, is pure on the same terms:
 policy values, configuration and administration JSON, acknowledgement subjects and
-bodies, and the consumer's acknowledgement bookkeeping are values and functions,
+bodies, the consumer's acknowledgement bookkeeping, a pull request with its typed
+statuses, and the receive machine that counts one batch are values and functions,
 with no `IO` and no transport; `Nats.lean` imports only its axiom gate, so its JSON
 never reaches the root's import graph. Everything above the carrier is identical whichever transport is
 underneath; the one carrier fact the machine consults — whether verified TLS was
@@ -437,10 +438,12 @@ ingress is not a variation on a local socket; it changes the requirements.
 
 TLS in core — the core names no TLS type and holds no certificate, key or cipher; a
 carrier's TLS is the package's, and Lean's standard library still has no TLS client
-(`Std.Async.TCP.SSL` is an open PR, #14066). The JetStream runtime — push and pull
-service delivery, publish-with-ack, KV and blob — a target after the four phases
-rather than a first-release component; the pure base layer in `Nats/JetStream/` is in
-the tree, but it runs no exchange and observes no broker. The leafnode protocol, which is a server-to-server link (a leaf dials its hub on
+(`Std.Async.TCP.SSL` is an open PR, #14066). The completion-paced JetStream runtime —
+a service that keeps pulling while handlers run, push delivery, publish-with-ack, and
+KV and blob — remains a target after the four phases rather than a first-release
+component; the pure base layer in `Nats/JetStream/` is in the tree, and the transport
+packages add one-shot reply-capable publish and batch fetch over it, while the base
+layer itself runs no exchange and observes no broker. The leafnode protocol, which is a server-to-server link (a leaf dials its hub on
 the hub's leafnode port, `7422` by default) and so can never be a client transport.
 Cluster discovery from `INFO.connect_urls`. TLS termination on the server side.
 
@@ -644,22 +647,33 @@ six policy value sets, the stream and consumer configuration records with their
 `Lean.Data.Json` decoding and encoding, the `$JS.API.STREAM` and `$JS.API.CONSUMER`
 create/info/delete subjects with typed success or error envelopes, the ADR-37 v1/v2
 acknowledgement-subject parser and the acknowledgement bodies, the publish
-acknowledgement, and the consumer's acknowledgement-pending and redelivery transition.
-The consumer transition's four audited results state its well-formedness invariant, its
-explicit and cumulative settlement rules, and the redelivery refresh, each with a
-concrete witness ([proof map](../code_map/proofs.md#the-jetstream-consumer-results)).
+acknowledgement, the consumer's acknowledgement-pending and redelivery transition,
+a pull consumer's request options with their JSON body and typed 404/408/409/100
+outcomes, and the pure receive state machine that decides which received messages
+a batch retains, which status ends it and what a transport hands back. The consumer
+transition's four audited results state its well-formedness invariant, its
+explicit and cumulative settlement rules, and the redelivery refresh, and the
+receive transition's one states that a step never retains more messages than the
+request's own batch counts, each with a concrete witness
+([proof map](../code_map/proofs.md#the-jetstream-model-results)).
 
 `Nats.lean:26` imports only the group's axiom gate. The JSON configuration and
 administration modules stay outside the root import graph, and the two umbrellas
 `Nats/JetStream/Config.lean` and `Nats/JetStream/Api.lean` are compiled through the
 checks' coverage module (`NatsTest/JetStream/Umbrellas.lean:10-14`).
 
-What it does not do: no JetStream-aware service runtime (push or pull), no client
-publish-with-ack wrapper or submit-and-wait composition, no KV or blob, no transport or
-`IO` in these modules, and no check contacts a broker. Reasoning about JetStream
+What it does not do: no completion-paced JetStream service runtime (push or pull), no
+client publish-with-ack wrapper or submit-and-wait composition, no KV or blob, and no
+transport or `IO` in these modules. No check in this group contacts a broker: the
+transport packages carry the two one-shot primitives (`Client.publishWithReply` and
+`Client.fetch`), and the JetStream exchanges observed in the tree are
+`examples/jetstream-echo/`'s three real-broker scenarios — the round trip, terminal
+malformed work, and a failed echo publication recovered by redelivery — against a
+local `nats-server` v2.15.3, observations of that build, not delivery guarantees.
+Reasoning about JetStream
 delivery therefore remains a later phase's: a claim about messages is made under
 hypotheses named at the use site, never assumed as an axiom. The base layer supplies
-values and one pure transition, not a delivery claim.
+values and two pure transitions, not a delivery claim.
 
 ## What a proof here can be about
 
@@ -686,10 +700,11 @@ promise something no server agreed to.
   subject and a repeat emits none, a reply-less request emits nothing, distinct
   requests keep their own replies across completion order, and the drain, close
   and non-open cases hold over this session's states and effects.
-  The JetStream gate's four results in `Nats/JetStream/Invariants/` add the pure
+  The JetStream gate's five results in `Nats/JetStream/Invariants/` add the pure
   acknowledgement-pending model's well-formedness invariant and its explicit,
-  cumulative and redelivery rules; they quantify over that model's pending list,
-  policy and input.
+  cumulative and redelivery rules — quantifying over that model's pending list,
+  policy and input — and the receive transition's batch bound, which quantifies over
+  one fetch's state and event.
   The message-ownership
   results in `Nats/Connection/Invariants/` and `Nats/Client/Invariants/` add the byte
   boundary of the hand-over: the frame copy, the field and header ranges, and their
@@ -712,8 +727,10 @@ promise something no server agreed to.
 | wire, `INFO` and credentials | byte strings, no socket |
 | the machine | scripted byte sequences and effects, no socket and no broker |
 | the pure client model | commands, scripted server bytes, literal deadlines and effects, no socket and no broker |
-| the JetStream base layer | literal JSON, acknowledgement subjects and scripted consumer states, no socket and no broker |
+| the JetStream base layer | literal JSON, acknowledgement subjects, scripted consumer states and scripted fetch receive events, no socket and no broker |
 | the pure service model | literal header blocks and payloads through the responder session's transition, no socket and no broker |
+| the pull fetch, on both transports | three contracts per package against deterministic loopback peers, no broker (`packages/transport-tcp/tests/TCP7`–`TCP9`, `packages/transport-ws/tests/WS18`–`WS20`): a reply-capable publish's parsed reply field beside an ordinary publish's absent one, a batch arriving on the request's own `FETCH.<inboxId>.<counter>` inbox with its refusals, its locally expired partial batch, a server 408 and a client close, a live inbox-withdrawal refusal returned as its typed error rather than the batch, and statuses 404, 408, 409, 100 and an unrecognized one |
+| the JetStream echo | three scenarios, each against an isolated `nats-server` v2.15.3 with JetStream enabled and a temporary store directory (`examples/jetstream-echo/scripts/test.sh`, run by `scripts/check.sh`): the round trip's echo arrives on the inbox the published payload named with that payload's body; a malformed item is settled with an exact `+TERM` on its own delivery's reply-to, without exceeding a settled redelivery baseline, before a following valid item is echoed; and a failed echo publication is `-NAK`ed so the one stored item is delivered twice and the retry echoed before settlement. Each prints the broker version and one `PASS` line; observations of that server build, not delivery guarantees |
 | core over TCP | a real `nats-server` started by the check, plaintext (`packages/transport-tcp`); its fifteen checks include the plaintext-default check; one observation of that build, not a proof |
 | core over WebSocket | a real `nats-server` with a plaintext `websocket` listener (`no_tls: true`), started by the check (`packages/transport-ws`); eleven of its nineteen checks run against `nats-server v2.15.3`, the rest against a loopback peer |
 | the `wss://` carrier and client | four contracts against a real `nats-server v2.15.3` and a test-controlled peer: six `Channel` cases over a TLS WebSocket listener with `openssl`-generated fixture certificates, a direct `Config.scheme := .wss` publish and flush against that listener, the same client against a `no_tls: true` listener behind a test-only C TLS terminator, and the typed TLS errors of a refused chain, a refused name, a handshake deadline and a truncated stream (`packages/transport-ws/NatsTransportWsTest/ContractWss*.lean`, run by `scripts/check-slow.sh`); observations of that build and those fixtures |

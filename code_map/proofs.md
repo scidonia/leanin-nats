@@ -295,14 +295,16 @@ to a clock, a socket, or another request's progress; it is the runtime that runs
 off the model mutex, and the transport checks and scenarios that observe that
 behavior.
 
-## The JetStream consumer results
+## The JetStream model results
 
-Four gated results state the pure acknowledgement-pending bookkeeping in
-`Nats/JetStream/Consumer.lean`. They are not C-numbered: the repository's C
-identifiers name the wire, machine and client-model invariants, while these state one
-model's bookkeeping rather than a numbered behavioural invariant of the plain client.
-Each is registered at
-`Nats/JetStream/Invariants.lean:19-23` and has a concrete witness beside it.
+Five gated results state two pure JetStream models. Four are the
+acknowledgement-pending bookkeeping in `Nats/JetStream/Consumer.lean`; the fifth is
+the fetch receive transition's batch bound in
+`Nats/JetStream/Invariants/FetchReceive.lean`. They are not C-numbered: the
+repository's C identifiers name the wire, machine and client-model invariants, while
+these state one model's bookkeeping or one receive path's bound rather than a
+numbered behavioural invariant of the plain client. All five are registered at
+`Nats/JetStream/Invariants.lean:20-25` and each has a concrete witness beside it.
 
 | result | declaration | what it states | witness |
 | --- | --- | --- | --- |
@@ -323,6 +325,29 @@ Their limit is the model's. A delivery and an acknowledgement are inputs, a
 redelivery is a `Delivery` value rather than a timer, and no result says a server
 redelivers, accepts an acknowledgement, or agrees with the pending count. Nothing
 here observes a broker.
+
+### The fetch receive result
+
+One result states the pull consumer's receive bound, and it lives beside its model
+rather than in the consumer's result modules:
+
+| result | declaration | what it states | witness |
+| --- | --- | --- | --- |
+| the batch bound | `FetchReceive.step_preserves_batchBound` (`Nats/JetStream/Invariants/FetchReceive.lean:99`) | a receive state that holds no more messages than its request's `batch` counts holds no more than that after one `step` — a received message or an already-classified status | example `:127`: the empty initial state of a request for one message and one `.delivery` event carrying a concrete message, after which the retained count is one, equal to the requested batch, and the list-valued batch view carries that same message |
+
+The statement quantifies over `Fetch.Receive.step` (`Nats/JetStream/Fetch/Receive.lean:97`)
+and that module's `State` (`:43`), not over a second model of the transition. Only the
+branch that accepts a delivery can lengthen the retained array, and it appends only
+while `State.hasRoom` holds — the retained count below the request's batch (`:63`) —
+while the status branch records a terminal status without appending (`recordStatus`,
+`:77`). No transition rewrites `State.request`, so the post-state is held to the bound
+the pre-state carried. The theorem rests on `[propext]` alone: branch analysis over
+the two `Bool` conditions, with the accepting branch bounded by the room condition.
+
+Its limit is the model's too. A received message and a status are inputs rather than a
+broker's publications, and the bound says a batch never retains more than the caller
+asked for — not that a server sends no more, nor that an adapter stops reading at the
+right moment.
 
 ## The message ownership results
 
@@ -363,7 +388,7 @@ client gate (`Nats/Client/Invariants.lean:54-60`).
 explicit lists; `Nats/Client/Invariants.lean` imports that module and invokes the same
 command over nine more, `Nats/Service/Invariants.lean` imports it and invokes the
 command over thirty-eight more, and `Nats/JetStream/Invariants.lean` imports it and
-invokes the command over the four JetStream consumer results. The mechanism, in
+invokes the command over the five JetStream results. The mechanism, in
 `#assert_core_axioms` (`Nats/Connection/Invariants.lean:48-81`):
 
 1. The allowlist is `#[propext, Classical.choice, Quot.sound]` (`:49`); in the source
@@ -418,12 +443,13 @@ The registrations:
 | the wildcard service results, not C-numbered | 15 | among `Nats/Service/Invariants.lean:17-281` |
 | the subject results | 6 | among `Nats/Service/Invariants.lean:17-281` |
 | the wildcard-cover results | 4 | `Nats/Service/Invariants.lean:272,275,278,281` |
-| the JetStream consumer results, not C-numbered | 4 | `Nats/JetStream/Invariants.lean:19-23` |
+| the JetStream results, not C-numbered | 5 | `Nats/JetStream/Invariants.lean:20-25` |
 
-That is 162 audited theorem names: 82 in the connection gate, 38 in the client gate,
-38 in the service gate and 4 in the JetStream gate. The service gate's 38 are the
+That is 163 audited theorem names: 82 in the connection gate, 38 in the client gate,
+38 in the service gate and 5 in the JetStream gate. The service gate's 38 are the
 thirteen service results above plus its fifteen wildcard-routing, six subject and four
-wildcard-cover names. The wildcard-routing and cover names are model-only: no runtime
+wildcard-cover names. The JetStream gate's 5 are the four consumer results above and
+the fetch receive bound. The wildcard-routing and cover names are model-only: no runtime
 or transport route drives them; the cover functions are used by the subject model and
 its proofs.
 The gate is the evidence for C20: a theorem resting on `sorryAx` or on any other axiom
@@ -461,8 +487,8 @@ C31's other half is structural: the three separate sample-assertion modules are 
 and the suite is one entry point over one harness. `NatsTest/Main.lean:8-16` imports
 the eight check groups — wire, `INFO`, auth, the machine, the client model, JetStream,
 the JWT handshake and the service model — and `NatsTest/Main.lean:21-28` runs them.
-`NatsTest.JetStream` aggregates the base layer's six check modules
-(`NatsTest/JetStream.lean:7-12`), and the client model is six modules under
+`NatsTest.JetStream` aggregates the base layer's eight check modules
+(`NatsTest/JetStream.lean:7-14`), and the client model is six modules under
 `NatsTest.Client`.
 
 ## The fixed `INFO` object and the credentials payload (C35–C36)
