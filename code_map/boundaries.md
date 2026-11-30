@@ -36,9 +36,9 @@ two is bridged by witnesses and checks, not by a theorem.
 **Strict consumption, total splitter, refinement (C32–C34).** A successful `decode`
 leaves strictly fewer bytes than it read (`:324`). The size bound the view decoder
 returns with its own suffix is what makes the private splitter `takeFrames`
-(`Nats/Connection.lean:559`) a total definition and not a `partial` one.
+(`Nats/Connection.lean:561`) a total definition and not a `partial` one.
 `feed_refines_decoded_frames`
-(`:841`) says that for arbitrary bytes on a nonterminal connection, the frames `feed`
+(`:843`) says that for arbitrary bytes on a nonterminal connection, the frames `feed`
 applies are exactly the frames a `DecodeTrace` takes, that an unfinished suffix stays
 in the state's buffer, and that a malformed tail appends the close after the valid
 prefix's effects and adds no `Send`.
@@ -49,7 +49,7 @@ more:
 - It is about **this client's** decoder and splitter. It does not say what a server
   sends or how a server will react to what this client sends.
 - `takeFrames` stays private. A statement can name its frames only through
-  `DecodeTrace` (`:716`), which is why the refinement is phrased over that relation.
+  `DecodeTrace` (`:718`), which is why the refinement is phrased over that relation.
   Privacy is an implementation choice, not an unproved part: totality is checked by
   Lean's termination checker and the refinement is proved over arbitrary bytes.
 - The no-`Send` conclusion covers the effects the malformed tail *appends*. The frames
@@ -263,9 +263,9 @@ to `PING\r\nBOGUS\r\n` and shows the ping's effects followed by exactly one clos
 so its witness set is 3 of 3.
 
 C33 is a definition rather than a proposition, so it has no witness to instantiate; its
-totality is the accepted termination proof of `takeFrames` (`Nats/Connection.lean:559`).
+totality is the accepted termination proof of `takeFrames` (`Nats/Connection.lean:561`).
 The concrete evidence for what the splitter does with complete, incomplete and malformed
-reads is the C34 witnesses (`:1047-1084`) and the connection checks.
+reads is the C34 witnesses (`:1049-1086`) and the connection checks.
 
 ## 4. What the core does not provide
 
@@ -279,13 +279,15 @@ The core library does not provide these, and no theorem is about them:
   caller, not a broker-delivery guarantee. The drivers are the optional packages —
   `packages/transport-tcp` over `Std.Async.TCP`, which `examples/echo/` uses and the
   auth live checks run through, and `packages/transport-ws` over the pinned `leanws` —
-  and neither adds reconnect or subscription replay.
+  and neither adds reconnect or subscription replay. Both carriers' verified TLS is
+  the single `packages/transport-tls` stream, which depends on neither the core nor
+  `leanws`; direct `tls://` and `wss://` are its two adopters.
 - **Reconnect and replay.** The subscription table and the outbound policy are retained
   as state so a later reconnect can be a transition over them, but no such transition
   exists, and no publish is buffered across a drop (`Nats/Connection.lean:12-17,80-84`).
 - **Request/reply through a connection.** The `Nats.Connection` caller commands are
   exactly `publish`, `subscribe`, `unsubscribe`, `flush` and `close`
-  (`Nats/Connection.lean:614-687`). A request is a pure model instance above the
+  (`Nats/Connection.lean:616-689`). A request is a pure model instance above the
   connection (`Nats/Client/Request.lean`), matched by its exact inbox. `CONNECT`
   advertises `no_responders` whenever the server announced headers (`:23-29`,
   `:252-258`), so a request to a subject nobody subscribes to settles as
@@ -294,9 +296,18 @@ The core library does not provide these, and no theorem is about them:
   both outcomes against a real server.
 - **TLS.** An `INFO` requiring TLS ends the connection with a cause only when the
   carrier established no verified TLS (`Nats.Connection.tlsDemandUnmet`,
-  `Nats/Connection.lean:358`); a verified `wss://` carrier answers the same greeting, and
-  `CONNECT` then declares `tls_required:true`. A plaintext carrier declares
-  `tls_required:false`, and the core itself holds no certificate, key or cipher.
+  `Nats/Connection.lean:360`); a verified `wss://` or direct `tls://` carrier answers
+  the same greeting, and `CONNECT` then declares `tls_required:true`. A plaintext
+  carrier declares `tls_required:false`, and the core itself holds no certificate, key
+  or cipher. The verified stream is `packages/transport-tls`, the one OpenSSL
+  implementation both carriers use; its trust, chain and host-name decisions are
+  OpenSSL's, so no theorem here covers them. The direct route's startup boundary is the
+  TCP package's: `TCP.Config.tls` selects it, the server's first plaintext `INFO` is
+  read and bounded on the raw socket, that same socket is upgraded to TLS and verified,
+  and only then is `CONNECT` sent over the stream. Nothing here proves a server sends
+  `INFO` before its TLS handshake, or that a peer's certificate was valid; the TLS1–TLS9
+  contracts observe that sequence against a loopback `nats-server` 2.15.3 TLS listener
+  and two test-controlled peers.
 - **Cryptography and authentication happening.** `Nats.Auth` assembles the `CONNECT`
   fields and encodes a user public NKey; it does not verify a JWT signature, derive a
   key from a seed, or sign anything. `packages/auth-nkey` supplies the OpenSSL Ed25519
@@ -328,8 +339,9 @@ The phases that own these are phase 2b (plaintext TCP and real-server scenarios,
 driver and TCP carrier are in `packages/transport-tcp`, without reconnect or replay),
 phase 3 (the auth packages with the real signer and the observed server modes) and
 phase 4 (other transports: `packages/transport-ws` carries `ws://` and verified
-`wss://`, while reconnect, replay and client-certificate authentication are not in
-the tree) (`docs/architecture.md`, "Phases").
+`wss://`, and `packages/transport-tcp` carries direct `tls://`, both over the shared
+`packages/transport-tls`; reconnect, replay and client-certificate authentication are
+not in the tree) (`docs/architecture.md`, "Phases").
 
 ## 5. What no theorem here says
 
@@ -354,7 +366,10 @@ later phase reasons under. The tree has proofs and checks: the connection bundle
 the client-model bundles, whose observations are of their own scripted bytes. The
 transport packages' broker checks are observations of one server build and
 configuration — delivery, request/reply, flush, drain and close against
-`nats-server v2.15.3` — and not guarantees.
+`nats-server v2.15.3` — and not guarantees. Their TLS contracts add chain and name
+refusals, a bounded handshake and a typed stream failure against that build, two
+test-controlled peers and fixture certificates; none of them says anything about
+another server version, a proxy or a trust store.
 
 ## 6. Re-deriving this page
 

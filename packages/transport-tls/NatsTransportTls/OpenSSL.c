@@ -1,5 +1,5 @@
 /*
-  The OpenSSL TLS bridge under the WebSocket carrier.
+  The OpenSSL TLS bridge shared by every transport.
 
   A TLS connection here is driven entirely from Lean: the socket belongs to
   Lean's asynchronous IO, and this file never touches it.  Instead each
@@ -26,7 +26,7 @@
   peer's close_notify arrived (recorded as a received shutdown).  A transport
   that stops mid-connection is refused as a truncated stream instead of being
   reported as a clean end, so a cut connection cannot look like an orderly
-  WebSocket close.
+  close.
 
   Every OpenSSL object is freed on every path: `free` releases the session,
   its context and the remembered host, and it is the only place that does.
@@ -42,11 +42,11 @@
 
 /* Longest diagnostic this file builds; OpenSSL's own error strings are much
    shorter and the host name is bounded by the URI that produced it. */
-#define NATS_WS_TLS_MESSAGE_BYTES 640
+#define NATS_TRANSPORT_TLS_MESSAGE_BYTES 640
 
 /* Largest buffer handed to one `SSL_read`/`SSL_write` call, because both take
    an `int` length and the caller's buffer may be the whole frame. */
-#define NATS_WS_TLS_IO_BYTES (1024 * 1024)
+#define NATS_TRANSPORT_TLS_IO_BYTES (1024 * 1024)
 
 /* One TLS connection: the client context, its single session, and the host
    name the session is verified against. */
@@ -54,7 +54,7 @@ typedef struct {
   SSL_CTX *ctx;
   SSL *ssl;
   char *host;
-} nats_ws_tls;
+} nats_transport_tls;
 
 /*! ## Lean value construction */
 
@@ -110,7 +110,7 @@ static void tls_detail(char *message, size_t size, const char *what) {
 }
 
 /* Why a handshake did not complete, naming the check that refused it. */
-static void tls_handshake_failure(nats_ws_tls *tls, char *message, size_t size) {
+static void tls_handshake_failure(nats_transport_tls *tls, char *message, size_t size) {
   long verify = SSL_get_verify_result(tls->ssl);
   if (verify == X509_V_ERR_HOSTNAME_MISMATCH || verify == X509_V_ERR_IP_ADDRESS_MISMATCH) {
     snprintf(message, size, "the server's certificate does not match %s: %s",
@@ -173,7 +173,7 @@ replacing them.  If the system paths cannot be loaded, a supplied file alone
 anchors verification; with no file, or a file that cannot be read, setup fails
 closed.  Returns `Except.error` with a diagnostic when any part of the setup
 fails, and frees everything it allocated on the way out. */
-LEAN_EXPORT lean_obj_res lean_nats_ws_tls_new(b_lean_obj_arg host_obj,
+LEAN_EXPORT lean_obj_res lean_nats_transport_tls_new(b_lean_obj_arg host_obj,
                                              b_lean_obj_arg ca_file_obj) {
   const char *host = lean_string_cstr(host_obj);
   const char *ca_file = NULL;
@@ -181,7 +181,7 @@ LEAN_EXPORT lean_obj_res lean_nats_ws_tls_new(b_lean_obj_arg host_obj,
     ca_file = lean_string_cstr(lean_ctor_get(ca_file_obj, 0));
   }
 
-  char message[NATS_WS_TLS_MESSAGE_BYTES];
+  char message[NATS_TRANSPORT_TLS_MESSAGE_BYTES];
   ERR_clear_error();
 
   SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
@@ -316,7 +316,7 @@ LEAN_EXPORT lean_obj_res lean_nats_ws_tls_new(b_lean_obj_arg host_obj,
     }
   }
 
-  nats_ws_tls *tls = malloc(sizeof *tls);
+  nats_transport_tls *tls = malloc(sizeof *tls);
   char *remembered = strdup(host);
   if (tls == NULL || remembered == NULL) {
     free(tls);
@@ -337,9 +337,9 @@ LEAN_EXPORT lean_obj_res lean_nats_ws_tls_new(b_lean_obj_arg host_obj,
 `true` means the peer's chain and name were verified and the session is
 established; `false` means more ciphertext is needed.  A refusal names the
 check that refused it. */
-LEAN_EXPORT lean_obj_res lean_nats_ws_tls_handshake(size_t handle) {
-  nats_ws_tls *tls = (nats_ws_tls *)handle;
-  char message[NATS_WS_TLS_MESSAGE_BYTES];
+LEAN_EXPORT lean_obj_res lean_nats_transport_tls_handshake(size_t handle) {
+  nats_transport_tls *tls = (nats_transport_tls *)handle;
+  char message[NATS_TRANSPORT_TLS_MESSAGE_BYTES];
   ERR_clear_error();
   int result = SSL_do_handshake(tls->ssl);
   if (result == 1) {
@@ -354,9 +354,9 @@ LEAN_EXPORT lean_obj_res lean_nats_ws_tls_handshake(size_t handle) {
 }
 
 /*! Hand received ciphertext to the session. */
-LEAN_EXPORT lean_obj_res lean_nats_ws_tls_feed(size_t handle,
+LEAN_EXPORT lean_obj_res lean_nats_transport_tls_feed(size_t handle,
                                              b_lean_obj_arg bytes) {
-  nats_ws_tls *tls = (nats_ws_tls *)handle;
+  nats_transport_tls *tls = (nats_transport_tls *)handle;
   size_t length = lean_sarray_size(bytes);
   const unsigned char *data = lean_sarray_cptr(bytes);
   size_t offset = 0;
@@ -381,8 +381,8 @@ return to 0 makes the next `SSL_read` observe the end: it then reports the
 peer's close_notify as a clean end, or refuses a stream that ended without one.
 Leaving the retry sentinel (-1) in place would make an ended transport look
 like an idle one forever. */
-LEAN_EXPORT lean_obj_res lean_nats_ws_tls_input_eof(size_t handle) {
-  nats_ws_tls *tls = (nats_ws_tls *)handle;
+LEAN_EXPORT lean_obj_res lean_nats_transport_tls_input_eof(size_t handle) {
+  nats_transport_tls *tls = (nats_transport_tls *)handle;
   BIO *read_bio = SSL_get_rbio(tls->ssl);
   if (read_bio != NULL) {
     BIO_set_mem_eof_return(read_bio, 0);
@@ -391,8 +391,8 @@ LEAN_EXPORT lean_obj_res lean_nats_ws_tls_input_eof(size_t handle) {
 }
 
 /*! Ciphertext the session wants sent, in order.  Empty when there is none. */
-LEAN_EXPORT lean_obj_res lean_nats_ws_tls_take_output(size_t handle) {
-  nats_ws_tls *tls = (nats_ws_tls *)handle;
+LEAN_EXPORT lean_obj_res lean_nats_transport_tls_take_output(size_t handle) {
+  nats_transport_tls *tls = (nats_transport_tls *)handle;
   return tls_io_bytes(tls_take_output(tls->ssl));
 }
 
@@ -401,20 +401,20 @@ LEAN_EXPORT lean_obj_res lean_nats_ws_tls_take_output(size_t handle) {
 Constructors are `data`, `eof`, `wantRead`, `wantWrite`.  `wantWrite` means the
 session produced ciphertext that must be sent before it can continue, which is
 what `take_output` reports. */
-LEAN_EXPORT lean_obj_res lean_nats_ws_tls_read(size_t handle, uint32_t size) {
-  nats_ws_tls *tls = (nats_ws_tls *)handle;
+LEAN_EXPORT lean_obj_res lean_nats_transport_tls_read(size_t handle, uint32_t size) {
+  nats_transport_tls *tls = (nats_transport_tls *)handle;
   if (size == 0) {
     return lean_io_result_mk_ok(tls_except_ok(tls_read_want_read()));
   }
-  if (size > NATS_WS_TLS_IO_BYTES) {
-    size = NATS_WS_TLS_IO_BYTES;
+  if (size > NATS_TRANSPORT_TLS_IO_BYTES) {
+    size = NATS_TRANSPORT_TLS_IO_BYTES;
   }
   unsigned char *buffer = malloc(size);
   if (buffer == NULL) {
     return lean_io_result_mk_ok(
         tls_except_error("cannot allocate a TLS read buffer"));
   }
-  char message[NATS_WS_TLS_MESSAGE_BYTES];
+  char message[NATS_TRANSPORT_TLS_MESSAGE_BYTES];
   ERR_clear_error();
   int count = SSL_read(tls->ssl, buffer, (int)size);
   if (count > 0) {
@@ -469,19 +469,19 @@ The count of accepted bytes is returned; `0` means the session needs inbound
 data before it can continue, which the caller reports rather than retries
 behind the reader's back.  Ciphertext produced by the accepted bytes is drained
 by `take_output`. */
-LEAN_EXPORT lean_obj_res lean_nats_ws_tls_write(size_t handle,
+LEAN_EXPORT lean_obj_res lean_nats_transport_tls_write(size_t handle,
                                               b_lean_obj_arg bytes,
                                               size_t offset) {
-  nats_ws_tls *tls = (nats_ws_tls *)handle;
+  nats_transport_tls *tls = (nats_transport_tls *)handle;
   size_t length = lean_sarray_size(bytes);
   if (offset >= length) {
     return lean_io_result_mk_ok(tls_except_ok(lean_box_usize(0)));
   }
   size_t remaining = length - offset;
-  if (remaining > NATS_WS_TLS_IO_BYTES) {
-    remaining = NATS_WS_TLS_IO_BYTES;
+  if (remaining > NATS_TRANSPORT_TLS_IO_BYTES) {
+    remaining = NATS_TRANSPORT_TLS_IO_BYTES;
   }
-  char message[NATS_WS_TLS_MESSAGE_BYTES];
+  char message[NATS_TRANSPORT_TLS_MESSAGE_BYTES];
   ERR_clear_error();
   int count = SSL_write(tls->ssl, lean_sarray_cptr(bytes) + offset,
                         (int)remaining);
@@ -498,8 +498,8 @@ LEAN_EXPORT lean_obj_res lean_nats_ws_tls_write(size_t handle,
 }
 
 /*! Start the session's shutdown and return the close_notify to send. */
-LEAN_EXPORT lean_obj_res lean_nats_ws_tls_shutdown(size_t handle) {
-  nats_ws_tls *tls = (nats_ws_tls *)handle;
+LEAN_EXPORT lean_obj_res lean_nats_transport_tls_shutdown(size_t handle) {
+  nats_transport_tls *tls = (nats_transport_tls *)handle;
   ERR_clear_error();
   SSL_shutdown(tls->ssl);
   ERR_clear_error();
@@ -507,8 +507,8 @@ LEAN_EXPORT lean_obj_res lean_nats_ws_tls_shutdown(size_t handle) {
 }
 
 /*! Release the session, its context and the remembered host. */
-LEAN_EXPORT lean_obj_res lean_nats_ws_tls_free(size_t handle) {
-  nats_ws_tls *tls = (nats_ws_tls *)handle;
+LEAN_EXPORT lean_obj_res lean_nats_transport_tls_free(size_t handle) {
+  nats_transport_tls *tls = (nats_transport_tls *)handle;
   if (tls == NULL) {
     return lean_io_result_mk_ok(lean_box(0));
   }

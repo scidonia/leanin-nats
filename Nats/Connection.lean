@@ -236,12 +236,12 @@ depend on the server, then the credential's auth fields in the order
 so a check can compare the whole command.
 
 `tls_required` states what the connection's carrier provides, not what this
-machine does: it is true for a `wss://` carrier that verified its peer and false
-for a plaintext `ws://` or TCP one.  The two topologies therefore differ only in
-the carrier: a direct TLS listener announces `tls_required:true` and a
-TLS-terminating ingress fronts a listener that announces `false`, while the
-client's `CONNECT` says `true` in both because the client-to-carrier hop is
-verified either way. -/
+machine does: it is true for a carrier that verified its peer — a `wss://`
+connection or a direct TLS one — and false for a plaintext `ws://` or TCP one.
+The two topologies therefore differ only in the carrier: a direct TLS listener
+announces `tls_required:true` and a TLS-terminating ingress fronts a listener
+that announces `false`, while the client's `CONNECT` says `true` in either
+verified carrier because the client-to-carrier hop is verified either way. -/
 def connectOptions (carrierTlsEstablished : Bool) (policy : OutboundPolicy)
     (fields : Auth.AuthFields) : String :=
   let base : List (String × String) :=
@@ -292,8 +292,8 @@ may hand over whatever a read returned.  `pendingFlushes` is the flushes a
 next one `flush` issues.  `subscriptions` and `policy` are the retained state a
 later reconnect would replay from.  `carrierTlsEstablished` is the transport's
 fact rather than the machine's: the machine speaks no TLS, so only a carrier
-that completed a verified TLS handshake — the `wss://` transport — sets it, and
-a plaintext `ws://` or TCP carrier leaves it false. -/
+that completed a verified TLS handshake — the `wss://` transport or the direct
+TLS one — sets it, and a plaintext `ws://` or TCP carrier leaves it false. -/
 structure State where
   /-- Where the connection is in its life. -/
   phase : Phase := .awaitingInfo
@@ -312,9 +312,10 @@ structure State where
   /-- The bytes of a frame that is not complete yet, as a grown buffer. -/
   buffer : Buffer := Buffer.empty
   /-- Whether the transport carrying this connection established verified TLS.
-  A verified `wss://` carrier sets it; a plaintext `ws://` or TCP carrier leaves
-  it false.  It decides whether the server's demand for TLS can be answered and
-  whether `CONNECT` declares TLS. -/
+  A carrier that completed a verified handshake — `wss://` or direct TLS — sets
+  it; a plaintext `ws://` or TCP carrier leaves it false.  It decides whether
+  the server's demand for TLS can be answered and whether `CONNECT` declares
+  TLS. -/
   carrierTlsEstablished : Bool := false
 
 /-- What one operation produced: the state to keep and the effects to carry out,
@@ -351,10 +352,11 @@ def failure (state : State) (cause : String) : Outcome :=
 /-- Whether the server's demand for TLS is one this connection cannot meet.
 
 The machine has no TLS of its own, so a greeting's `tls_required` is answerable
-only through the carrier: a `wss://` transport that verified its peer sets
-`carrierTlsEstablished`, and a plaintext `ws://` or TCP carrier cannot.  Both
-the handshake and the client session refuse under this same condition, so the
-typed refusal and the wire's absence of `CONNECT` never disagree. -/
+only through the carrier: a carrier that verified its peer — `wss://` or direct
+TLS — sets `carrierTlsEstablished`, and a plaintext `ws://` or TCP carrier
+cannot.  Both the handshake and the client session refuse under this same
+condition, so the typed refusal and the wire's absence of `CONNECT` never
+disagree. -/
 def tlsDemandUnmet (state : State) (info : Nats.Info.Info) : Bool :=
   info.tlsRequired && !state.carrierTlsEstablished
 
@@ -366,9 +368,9 @@ that requires TLS can be answered only when the carrier has established verified
 TLS, and one that requires authentication with no credential supplied can only
 produce a doomed `CONNECT`.
 
-`CONNECT`'s `tls_required` is the carrier's fact, so a verified `wss://`
-connection declares it whether the server is a direct TLS listener or a
-plaintext listener behind a TLS-terminating ingress. -/
+`CONNECT`'s `tls_required` is the carrier's fact, so a verified `wss://` or
+direct TLS connection declares it whether the server is a direct TLS listener
+or a plaintext listener behind a TLS-terminating ingress. -/
 def handshake (state : State) (info : Nats.Info.Info) : Except String Outcome := do
   if tlsDemandUnmet state info then
     throw "the server requires TLS, but this connection's carrier does not provide it"

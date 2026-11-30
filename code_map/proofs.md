@@ -417,13 +417,13 @@ evaluation and the gate audits it; `native_decide` would have added its own axio
 | id | declaration | status |
 | --- | --- | --- |
 | C32 | `Wire.decode_success_strictly_consumes` (`Nats/Connection/Invariants/Wire.lean:324`), gated | witness at `:1286`: a `PING` frame plus one stray byte leaves a strictly smaller remainder |
-| C33 | `takeFrames` (`Nats/Connection.lean:559`) | structural: a private total definition whose recursion is measured by `buf.size`, with the strict-decrease proof `decodeSlice` returns in its own result (`:565`); no proposition to witness, and its behaviour is covered by the connection checks |
-| C34 | `Nats.Connection.feed_refines_decoded_frames` (`Nats/Connection.lean:841`), gated | 4 examples, `:1047` (the trace), `:1055` (the malformed feed), `:1073` (the failure suffix), `:1084` (an unfinished frame kept as the buffer) |
+| C33 | `takeFrames` (`Nats/Connection.lean:561`) | structural: a private total definition whose recursion is measured by `buf.size`, with the strict-decrease proof `decodeSlice` returns in its own result (`:567`); no proposition to witness, and its behaviour is covered by the connection checks |
+| C34 | `Nats.Connection.feed_refines_decoded_frames` (`Nats/Connection.lean:843`), gated | 4 examples, `:1049` (the trace), `:1057` (the malformed feed), `:1075` (the failure suffix), `:1086` (an unfinished frame kept as the buffer) |
 
-C34 is stated over `DecodeTrace` (`Nats/Connection.lean:716`), a three-constructor
+C34 is stated over `DecodeTrace` (`Nats/Connection.lean:718`), a three-constructor
 relation: stop on an incomplete frame, stop on a malformed one, or take a frame and
 continue. That is how a statement names the splitter's frames without naming the
-private definition; `takeFrames_trace` (`:741`) connects the definition to the relation.
+private definition; `takeFrames_trace` (`:743`) connects the definition to the relation.
 The theorem quantifies over arbitrary bytes and requires only that the connection is not
 already terminal, and its malformed branch says the appended failure effects contain no
 `Send`. The view decoder's own agreement with the reference decoder is

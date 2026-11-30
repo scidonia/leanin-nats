@@ -26,9 +26,11 @@
       # The toolchain is the one nixpkgs' `leanPackages` carries, and
       # `lean-toolchain` names the same version, so a `lake` invocation inside
       # the shell never has to fetch a toolchain of its own.  The core has no
-      # Lake dependencies; `packages/transport-ws` declares `leanws`, whose
-      # source the shell fetches once into that package's own `.lake/packages`
-      # directory.  Nothing is served from a build cache.
+      # Lake dependencies; the transports share `packages/transport-tls`, whose
+      # OpenSSL bridge this shell's compiler and OpenSSL build, and
+      # `packages/transport-ws` declares `leanws`, whose source the shell
+      # fetches once into that package's own `.lake/packages` directory.
+      # Nothing is served from a build cache.
       shellPackages =
         pkgs: with pkgs; [
           leanPackages.lean4
@@ -39,8 +41,9 @@
           # start a server and publish to it without reaching outside the shell.
           nats-server
           natscli
-          # The auth-nkey package's Ed25519 bridge compiles and links against
-          # OpenSSL; its C target and `-lcrypto` link need the library and
+          # The auth-nkey package's Ed25519 bridge and the shared
+          # `packages/transport-tls` bridge compile and link against OpenSSL;
+          # their C targets and `-lssl -lcrypto` links need the library and
           # headers in the shell.
           openssl
           git
@@ -55,10 +58,12 @@
       # and auth package suites, the auth-nkey pure checks, flow contract and
       # live checks, and each package's scenario drivers, whose lists are derived
       # from the contract files under `packages/transport-tcp/tests/` and
-      # `packages/transport-ws/tests/`.  The live checks
-      # generate their credentials with `nats auth` and start their own brokers.
-      # The echo example is built.  A change that breaks elaboration or a check
-      # fails a check rather than waiting for someone to run the gate by hand.
+      # `packages/transport-ws/tests/`.  The slow set — four `wss://` and nine
+      # direct-TLS contract executables — is not part of this check.  The live
+      # checks generate their credentials with `nats auth` and start their own
+      # brokers.  The echo example is built.  A change that breaks elaboration or
+      # a check fails a check rather than waiting for someone to run the gate by
+      # hand.
       check =
         pkgs:
         pkgs.runCommand "nats-lean-check"
