@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # The workspace gate: build the core, run its checks, then build and run the
 # transport and auth package suites, the auth-nkey pure, flow and live checks,
-# the echo build, the TCP and WebSocket scenario drivers (service scenarios
-# included), and — in the slow set — the four `wss://` contract executables
-# (`nats-transport-ws-contract-wss-channel`, `-wss-direct`, `-wss-terminated`
+# the echo and jetstream-echo builds and the three jetstream-echo live
+# scenarios (the round trip, terminal malformed work, and failed echo
+# publication with redelivery), the TCP and WebSocket scenario drivers
+# (service scenarios included), and — in the slow set — the four `wss://`
+# contract executables (`nats-transport-ws-contract-wss-channel`, `-wss-direct`, `-wss-terminated`
 # and `-wss-tls-errors`) and the nine direct-TLS contract executables
 # (`nats-transport-tcp-contract-tls-{direct,untrusted-ca,name-mismatch,timeout,plaintext-tail,subscribe,service,io,passive-close}`).
 #
@@ -63,6 +65,18 @@ bash examples/auth-nkey/scripts/test.sh
 
 step "examples/echo: build"
 (cd examples/echo && lake build)
+
+step "examples/jetstream-echo: build"
+(cd examples/jetstream-echo && lake build && lake build jetstream-echo-fault-server)
+
+step "examples/jetstream-echo: live round trip"
+bash examples/jetstream-echo/scripts/test.sh
+
+step "examples/jetstream-echo: terminal malformed work (JE2)"
+bash examples/jetstream-echo/scripts/test.sh JE2
+
+step "examples/jetstream-echo: failed echo publication and redelivery (JE3)"
+bash examples/jetstream-echo/scripts/test.sh JE3
 
 # The scenario drivers are modules with their own `main`, and they are run
 # directly against the built package.  The modules each driver's `Running`

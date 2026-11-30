@@ -9,6 +9,8 @@
 -/
 import Nats.JetStream.Config
 import Nats.JetStream.Api
+import Nats.JetStream.Fetch
 
 #check Nats.JetStream.StreamConfig
 #check Nats.JetStream.Api.Consumer.CreateResult
+#check Nats.JetStream.Fetch.FetchRequest

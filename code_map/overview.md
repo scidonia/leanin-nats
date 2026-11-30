@@ -23,7 +23,7 @@ are outside this map's scope.
 | page | what it answers |
 | --- | --- |
 | [Module map](modules.md) | What each module holds, its public surface, and what it deliberately does not do. |
-| [Proof map](proofs.md) | Which declaration carries each invariant C11–C72, each message-ownership result, each service result or each JetStream consumer result, where its witness is, and how the axiom gate works. |
+| [Proof map](proofs.md) | Which declaration carries each invariant C11–C72, each message-ownership result, each service result or each JetStream result, where its witness is, and how the axiom gate works. |
 | [Boundaries](boundaries.md) | What is proven, what is checked, what is deferred, and what is absent from the tree. |
 
 ## The layers
@@ -44,7 +44,7 @@ are outside this map's scope.
 | [Nats/Client/Request.lean](../Nats/Client/Request.lean) | the request tracker | `request` (`:145`), `settledResult` (`:163`), `respond` (`:174`), `timeout` (`:188`) |
 | [Nats/Client/Session.lean](../Nats/Client/Session.lean) | the pure client session | `connect` (`:539`), `feed` (`:635`), `publish` (`:647`), `request` (`:753`), `close` (`:1097`), `stepInput` (`:1158`) |
 | [Nats/Client.lean](../Nats/Client.lean) | the model's public names | `Nats.Event` (`:51`) |
-| [Nats/JetStream/](../Nats/JetStream/) | the pure JetStream base layer: policy values, stream and consumer configuration JSON, stream and consumer administration subjects and typed responses, acknowledgement subjects and bodies, the publish acknowledgement, and the consumer's ack-pending and redelivery bookkeeping | `Nats.JetStream.Config` (`Nats/JetStream/Config.lean`), `Nats.JetStream.Api` (`Nats/JetStream/Api.lean`), `Nats.JetStream.Consumer.step` (`Nats/JetStream/Consumer.lean:67`), the gate `Nats.JetStream.Invariants` (`Nats/JetStream/Invariants.lean:19-23`) |
+| [Nats/JetStream/](../Nats/JetStream/) | the pure JetStream base layer: policy values, stream and consumer configuration JSON, stream and consumer administration subjects and typed responses, acknowledgement subjects and bodies, the publish acknowledgement, the consumer's ack-pending and redelivery bookkeeping, a pull request with its JSON body and typed statuses, and the receive machine that counts a batch | `Nats.JetStream.Config` (`Nats/JetStream/Config.lean`), `Nats.JetStream.Api` (`Nats/JetStream/Api.lean`), `Nats.JetStream.Consumer.step` (`Nats/JetStream/Consumer.lean:67`), `Nats.JetStream.Fetch.FetchRequest.toJson?` (`Nats/JetStream/Fetch/Json.lean:111`), `Nats.JetStream.Fetch.Receive.step` (`Nats/JetStream/Fetch/Receive.lean:97`), the gate `Nats.JetStream.Invariants` (`Nats/JetStream/Invariants.lean:20-25`) |
 | [Nats/Service/Handler.lean](../Nats/Service/Handler.lean) | a subject-keyed handler, its contract, and the proof-carrying answer its `IO` work returns | `Contract` (`:39`), `Answer` (`:51`), `Handler` (`:62`), `answer_satisfies_contract` (`:73`) |
 | [Nats/Service/Session.lean](../Nats/Service/Session.lean) | the responder session: pending entries, the total transition and the lifecycle | `Pending` (`:78`), `State` (`:118`), `step` (`:225`), `Session.publishes` (`:419`) |
 | [Nats/Service/Runtime.lean](../Nats/Service/Runtime.lean) | the transport-neutral responder runtime: the explicit transport operations and the serving loops the packages drive | `Ops` (`:86`), `answerOne` (`:164`), `serveOne` (`:226`), `Responder` (`:273`), `nextFault` (`:294`), `Responder.drain` (`:342`), `start` (`:428`) |
@@ -95,8 +95,8 @@ two result bundles, the INFO witness bundle and the six ownership bundles
 two on the session path (`Nats/Client/Invariants.lean:15,17`), the service
 gate the connection gate itself, for the command
 (`Nats/Service/Invariants.lean:10-12`), and the JetStream gate the same
-command plus the consumer model and its three result modules
-(`Nats/JetStream/Invariants.lean:11-15`).
+command plus the consumer model, its three result modules and the fetch receive
+result (`Nats/JetStream/Invariants.lean:11-16`).
 
 ## One exchange
 
@@ -196,12 +196,14 @@ completion, close refusal, close completion and the phase fence — and each has
 witness beside it. The [proof map](proofs.md#the-service-results) lists
 them.
 
-The JetStream consumer results are not C-numbered for the same reason: four gated
-results state the pure ack-pending bookkeeping's invariant, explicit settlement,
-cumulative settlement and redelivery refresh, and each has a witness beside it. They
+The JetStream results are not C-numbered for the same reason: five gated results state
+the pure ack-pending bookkeeping's invariant, explicit settlement, cumulative
+settlement and redelivery refresh, and the fetch receive transition's batch bound, and
+each has a witness beside it. They
 carry no `C` identifier: the repository's register names the wire, machine and
 client-model invariants. The
-[proof map](proofs.md#the-jetstream-consumer-results) lists the declarations.
+[proof map](proofs.md#the-jetstream-model-results) lists the declarations, with the
+[fetch receive result](proofs.md#the-fetch-receive-result) beside them.
 
 ## Building and checking
 
@@ -220,7 +222,7 @@ nix develop -c bash scripts/check.sh
 and the gate is an elaborator command that runs whenever a module listing its
 names is elaborated (`Nats/Connection/Invariants.lean:16-27`,
 `Nats/Client/Invariants.lean:1-18`, `Nats/Service/Invariants.lean:1-15`,
-`Nats/JetStream/Invariants.lean:1-15`).
+`Nats/JetStream/Invariants.lean:1-27`).
 `NatsTest` and `nats-test` are default targets (`lakefile.toml:5`), so
 `lake build` compiles the checks and the executable, but it does not run them: a
 check whose assertion fails is reported only by `nats-test`, the run
@@ -230,7 +232,10 @@ elaborate fails `lake build`.
 `scripts/check.sh` is the workspace gate: it runs the core suite, the
 `transport-tcp` and `transport-ws` suites, `packages/auth/scripts/test.sh`
 (pure and live), the auth-nkey pure checks, flow contract and live script, the
-echo build and each package's scenario drivers, whose lists it derives from the
+echo and JetStream echo builds, the JetStream echo's three live scenarios (the
+round trip, terminal malformed work, and a failed echo publication recovered by
+redelivery), and each
+package's scenario drivers, whose lists it derives from the
 `Running` section of the contract files under `packages/transport-tcp/tests/` and
 `packages/transport-ws/tests/`.
 `nix flake check` runs that gate in a sandbox.

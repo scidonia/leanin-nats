@@ -62,7 +62,7 @@ used unchanged — the default port stays `4222`, and no URI is parsed.
 The server's protocol fixes the order. `start` opens the raw TCP socket, reads
 the first plaintext `INFO` frame, and only then upgrades that same connection
 through the shared `packages/transport-tls` stream
-(`NatsTransport/Client.lean:587`). The one `connectTimeoutMs` deadline covers
+(`NatsTransport/Client.lean:640-655`). The one `connectTimeoutMs` deadline covers
 the greeting and the handshake. After the peer is verified the saved `INFO` is
 fed to a session whose carrier fact says TLS, so the client sends `CONNECT`
 with `tls_required:true` over the TLS stream. No `CONNECT` is sent and no byte
@@ -149,13 +149,45 @@ The public surface, all in `Nats.Transport.TCP`:
 - `start : Config → IO (Except ClientError Client)` (`Config.tls` selects the
   carrier; `none` is plaintext)
 - `Client.publish`, `Client.subscribe`, `Client.unsubscribe`
+- `Client.publishWithReply client subject reply payload`
+  (`NatsTransport/Client.lean:828`) — the same publish with the caller's reply
+  subject in the `PUB` frame; an ordinary `Client.publish` still sends none
 - `Client.request` (the deadline is this transport's timer, reported to the core
   as its timeout input)
+- `Client.fetch client stream consumer request timeoutMs`
+  (`NatsTransport/Client.lean:1055`) — one batch from one pull consumer. It publishes the request on
+  `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` with a reply inbox from its own
+  `FETCH.<inboxId>.<counter>` namespace, classifies each reply and returns the
+  `Nats.JetStream.Fetch.Batch` the receive machine retained. A local `timeoutMs`
+  that wins returns the partial batch with `status = none`; a server 408 is
+  `status = some (.requestTimeout _)`; a client that ends under the call is
+  `ClientError.transport`. It is one-shot: a second batch is another `fetch`.
+  A stream or consumer name that is not one subject token, and a request the
+  encoder refuses (a `batch` below one), are `ClientError.fetchRequest`, and
+  neither publishes anything. A fetch inbox its still-open client refuses to
+  withdraw is returned as that refusal's `ClientError` rather than the batch it
+  would have reported; an earlier publish or receive failure stays the error the
+  call returns even when its cleanup also fails, and a refusal after the client
+  ended is benign because that end already released the subscription
+- `Client.Testing.startWithFetchClock : Config → FetchClock →
+  IO (Except ClientError Client)` (`NatsTransport/Client.lean:768`) — **test-only**: build a client whose
+  fetch deadline is read from the supplied clock instead of the system clock. It
+  is not part of the supported end-user API, and `Client.fetch` takes no clock
+  argument
+- `Client.Testing.startWithFetchClockAndUnsubscribeFailure : Config →
+  FetchClock → IO (Except ClientError Client)`
+  (`NatsTransport/Client.lean:783`) — **test-only**: the same constructor with one
+  armed refusal, so the client's next fetch-inbox withdrawal reports
+  `ClientError.command (.subscription "injected-fetch-sid")` instead of sending
+  its `UNSUB`. The refusal is injected once, for that withdrawal only: the
+  withdrawal that reports it sends no `UNSUB`, and a later fetch on the same
+  client withdraws its inbox normally. It is not part of the supported end-user
+  API
 - `Client.flush` (waits for the `PONG`), `Client.drain`, `Client.close`
 - `Subscription.next`, `Client.nextEvent`, `Client.waitClosedDetailed`
-  (`NatsTransport/Client.lean:930`, the typed end cause: `.tls` for a verified
+  (`NatsTransport/Client.lean:1283`, the typed end cause: `.tls` for a verified
   stream end, `.transport` for another non-clean end, `none` for a clean one)
-  and `Client.waitClosed` (`:936`, the same cause in words)
+  and `Client.waitClosed` (`:1289`, the same cause in words)
 - `Nats.Transport.TCP.Service.start : Client → Service → List String →
   IO (Except ClientError Responder)` — serve the core's service model on the
   client's exact subject keys; a subject that is not an exact key is refused
@@ -166,9 +198,10 @@ The public surface, all in `Nats.Transport.TCP`:
   publish; the client stays open for the caller to close
 - `Responder.nextFault : IO (Option String)`
   (`NatsTransport/Service.lean:78`)
-- `ClientError` — `handshake`, `command`, `subject`, `connect`, `tls`, or
-  `transport`, kept apart because the repairs differ; `tls` carries the shared
-  `Nats.Transport.TLS.Error` for the direct-TLS carrier
+- `ClientError` — `handshake`, `command`, `subject`, `connect`, `tls`,
+  `fetchRequest` or `transport`, kept apart because the repairs differ; `tls`
+  carries the shared `Nats.Transport.TLS.Error` for the direct-TLS carrier, and
+  `fetchRequest` is a pull request refused before anything was sent
 - `Channel` — the socket itself, for a caller that wants the bytes without the
   session
 
@@ -264,10 +297,24 @@ The fifteen checks are:
 | service wildcard | a wildcard subject is refused at start naming the subject and the exact-key rule, and the fake broker records no `SUB` for it |
 | service flush rollback | a setup whose flush is never acknowledged fails, and the fake broker records the `SUB` and the matching `UNSUB` after it |
 
-Three scenario drivers under `NatsTransportTest/` — `ContractServiceConcurrency`,
-`ContractServiceDrain` and `ContractServiceFailure` — drive the public request,
-drain and fault paths through a loopback peer. `scripts/check.sh` derives them
-from the `Running` sections of `tests/*.md` rather than from a list.
+Six scenario drivers under `NatsTransportTest/` drive the public paths through
+loopback peers, and `scripts/check.sh` derives them from the `Running` sections of
+`tests/*.md` rather than from a list: a default-gate run reports `scenario
+drivers, transport-tcp (6)`.
+
+| driver | contract | what it asserts |
+| --- | --- | --- |
+| `ContractServiceConcurrency`, `ContractServiceDrain`, `ContractServiceFailure` | their own `tests/` files | the public request, drain and fault paths |
+| `ContractPublishWithReply` | `tests/TCP4-publish-with-reply.contract.md` | the peer's parsed `PUB` carries the caller's reply subject and payload, and a later ordinary publish on the same subject carries no reply field |
+| `ContractFetchBatch` | `tests/TCP5-pull-fetch-batch.contract.md` (TCP5–TCP5g) | a one-message 404 control whose request `PUB` subject is exact and whose reply is the fetch's own parsed `SUB`; two distinct deliveries in arrival order on a `batch = 2` call; the zero-batch, dotted-stream and dotted-consumer refusals with the peer's frame counts unchanged; a manual-clock expiry returning the partial batch with `status = none`; a server 408; a client close ending a pending fetch as `.transport`; and a live inbox-withdrawal refusal, armed once through the test-only constructor on a client of its own, returned as `ClientError.command (.subscription "injected-fetch-sid")` instead of that client's 404 batch, with no `UNSUB` parsed for it. Each completed fetch withdraws its inbox with a parsed `UNSUB` matching its `SUB` |
+| `ContractFetchStatus` | `tests/TCP6-pull-fetch-status.contract.md` | 404, 408, 409, a 100 idle heartbeat followed by a delivery, and an unrecognized 499 each classify to their typed outcome with the status line's exact description |
+
+`ContractFetchBatch` installs its deadline clock through
+`Client.Testing.startWithFetchClock`, so its expiry cases run on virtual time and
+monotonic time is only a bounded-poll watchdog in the driver; the other drivers
+use an ordinary client. Its last section arms the one-shot withdrawal refusal
+through `Client.Testing.startWithFetchClockAndUnsubscribeFailure`, after a 404
+control on a separate client.
 
 ### The direct-TLS contracts
 
@@ -329,8 +376,12 @@ every server or every interleaving.
   and this package does not depend on it.
 - The direct-TLS carrier is INFO-before-TLS on an existing TCP socket, not a
   TLS-first handshake: the server's plaintext `INFO` is the protocol's first
-  bytes. There is no client certificate (mTLS), no session resumption, no
-  JetStream, and no setting that skips verification; the caller's host and port
+  bytes. There is no client certificate (mTLS), no session resumption, and no
+  setting that skips verification; the caller's host and port
   are used as given, with no separate TLS port rule.
+- The JetStream support is exactly the two one-shot primitives: a reply-capable
+  publish and a batch fetch that classifies and counts its replies through the
+  core's model. There is no completion-paced pull loop, no push delivery, no
+  publish-with-ack wrapper, and no KV or blob.
 - `Channel.flush` is a no-op: writes are not buffered and `send` completes only
   after the socket took the bytes. The protocol's flush is `Client.flush`.

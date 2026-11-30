@@ -7,10 +7,10 @@ none of them establishes anything about a server.
 
 ## 1. What is proven
 
-153 theorems are audited by the gate: 74 in `Nats/Connection/Invariants.lean:85-207`,
+154 theorems are audited by the gate: 74 in `Nats/Connection/Invariants.lean:85-207`,
 38 in `Nats/Client/Invariants.lean:24-94`, 37 in
-`Nats/Service/Invariants.lean:17-268` and 4 in
-`Nats/JetStream/Invariants.lean:19-23`. What they establish, and where each statement
+`Nats/Service/Invariants.lean:17-268` and 5 in
+`Nats/JetStream/Invariants.lean:20-25`. What they establish, and where each statement
 stops:
 
 **Wire accounting (C11, C12).** `encode` produces exactly the bytes a separate
@@ -167,19 +167,25 @@ functions are used by the subject model and its proofs, and no runtime or
 transport route uses them; their proofs and witnesses stand on their own, and the
 served service is the exact-key model.
 
-**The JetStream consumer model.** Four gated results
-([proof map](proofs.md#the-jetstream-consumer-results)) state the pure
-acknowledgement-pending bookkeeping
+**The JetStream models.** Five gated results state two pure JetStream models. Four
+([proof map](proofs.md#the-jetstream-model-results)) are the acknowledgement-pending
+bookkeeping
 (`Nats/JetStream/Consumer.lean:67`): every transition preserves the invariant that no
 two pending records share a stream sequence; an `explicit` acknowledgement leaves
 exactly the pre-state records whose sequence differs from the acknowledged one; an
 `all` acknowledgement leaves exactly those strictly later; and, under `explicit`, a
 delivery for an already pending sequence refreshes that one record — its count and
 acknowledgement subject change, its position does not — so the sequence stays
-represented once. Each has a concrete witness. They stop at the model: a delivery and
-an acknowledgement are inputs, a redelivery is a value rather than a timer, and no
-result says a server redelivered a message, accepted an acknowledgement, or agreed
-with the pending count.
+represented once. The fifth
+([the fetch receive result](proofs.md#the-fetch-receive-result)) is the pull
+consumer's receive bound, `FetchReceive.step_preserves_batchBound`
+(`Nats/JetStream/Invariants/FetchReceive.lean:99`): a state holding no more messages
+than its request's batch counts holds no more than that after one receive step, over
+`Fetch.Receive.step` (`Nats/JetStream/Fetch/Receive.lean:97`). Each has a concrete
+witness. They stop at the model: a delivery, an acknowledgement and a received
+message are inputs, a redelivery is a value rather than a timer, and no result says a
+server redelivered a message, accepted an acknowledgement, agreed with the pending
+count, or sent no more than the batch the caller asked for.
 
 **Message ownership.** Eight further gated results state the byte boundary of the
 receive and hand-over path, and they are not C-numbered. The one frame copy
@@ -208,14 +214,15 @@ the theorem state the property a reader had in mind.
 
 ## 2. What is checked
 
-307 checks are registered across seven groups and run by `nats-test`
+327 checks are registered across seven groups and run by `nats-test`
 (`NatsTest/Main.lean:19-31`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
 (`NatsTest/Info.lean:113`), 66 credentials (`NatsTest/Auth.lean:694`), 76 machine
 (`NatsTest/Connection.lean:1020`), 44 client-model checks
 (`NatsTest/Client.lean:17-24`) — 7 headers, 3 inbound, 5 subject, 6 queue, 7 request
-and 16 session — 74 JetStream checks (`NatsTest/JetStream.lean:18-25`) — 14 stream
+and 16 session — 94 JetStream checks (`NatsTest/JetStream.lean:7-14`) — 14 stream
 config, 9 consumer config, 14 acknowledgement, 14 stream administration, 12 consumer
-administration and 11 consumer transitions — and 2 JWT handshake checks
+administration, 11 consumer transitions, 13 pull request and status, and 7 fetch
+receive — and 2 JWT handshake checks
 (`NatsTest/JwtHandshake.lean:98`). Each drives a public function with literal bytes,
 JSON or a scripted state and asserts on the exact value or the ordered effects; none
 opens a socket, reads a file or consults a clock.
@@ -335,17 +342,23 @@ The core library does not provide these, and no theorem is about them:
 - **A JetStream runtime and exchange.** The pure base layer under `Nats/JetStream/`
   holds the stream and consumer configuration values, the stream and consumer
   administration subjects, request bodies and typed responses, the acknowledgement
-  subject parser and acknowledgement bodies, the publish acknowledgement, and the
-  consumer's acknowledgement-pending bookkeeping. It does not hold a JetStream-aware
-  service runtime (push or pull), a client publish-with-ack wrapper or submit-and-wait
-  composition, KV or blob, or any transport or `IO` in these modules. No check in the
-  group contacts a broker, so no JetStream exchange is observed; the `INFO` reader does
+  subject parser and acknowledgement bodies, the publish acknowledgement, the
+  consumer's acknowledgement-pending bookkeeping, the pull request with its typed
+  statuses, and the receive machine that counts one batch. It does not hold a
+  completion-paced JetStream service runtime (push or pull), a client publish-with-ack
+  wrapper or submit-and-wait composition, KV or blob, or any transport or `IO` in these
+  modules. No check in the group contacts a broker; the transport packages carry the
+  two one-shot primitives (`Client.publishWithReply`, `Client.fetch`) and drive them
+  against deterministic loopback peers, and the JetStream exchanges observed in the
+  tree are `examples/jetstream-echo/`'s three real-broker scenarios — the round trip,
+  terminal malformed work, and a failed echo publication recovered by redelivery —
+  against a local `nats-server` v2.15.3. The `INFO` reader does
   parse the `jetstream` flag (`Nats/Info.lean:320,402`), but neither `Nats.Connection`,
-  the client model nor the JetStream base layer reads it. The JetStream-aware service
-  runtime (push or pull), the client publish-with-ack wrapper and submit-and-wait
+  the client model nor the JetStream base layer reads it. The completion-paced
+  JetStream runtime, the client publish-with-ack wrapper and submit-and-wait
   composition, and KV/blob are later milestones built on plain NATS (`README.md`,
   "Roadmap"; `docs/architecture.md`, "Phases"); the base layer itself is present and
-  observes no exchange.
+  runs no exchange of its own.
 - **Leafnode.** The leafnode protocol is a server-to-server link, not a client
   transport, so it is not on the client's route at all (`README.md`, "Roadmap";
   `docs/architecture.md`, "Phases").
@@ -377,10 +390,10 @@ a subscription receives a message, or that a broker behaves as documented. A scr
 check establishes what the client emits for the bytes it was given, not what a server
 does with them. The service results are in the same position: they say the session's
 effect list and state are what each statement names, not that a transport carried a
-response or that a broker delivered a request. The JetStream consumer results say the
-pure transition's pending list and settlement rule are what each statement names, not
-that a server redelivered a message, accepted an acknowledgement, or agreed with a
-pending count.
+response or that a broker delivered a request. The JetStream results say the pure
+transition's pending list, settlement rule and retained batch are what each statement
+names, not that a server redelivered a message, accepted an acknowledgement, agreed
+with a pending count, or sent no more messages than a batch requested.
 
 The ownership results are in the same position. They say that a completed message owns
 its frame, that its field and header ranges are backed by that copy, and that the model
@@ -395,10 +408,11 @@ later phase reasons under. The tree has proofs and checks: the connection bundle
 the client-model bundles, whose observations are of their own scripted bytes. The
 transport packages' broker checks are observations of one server build and
 configuration — delivery, request/reply, flush, drain and close against
-`nats-server v2.15.3` — and not guarantees. Their TLS contracts add chain and name
-refusals, a bounded handshake and a typed stream failure against that build, two
-test-controlled peers and fixture certificates; none of them says anything about
-another server version, a proxy or a trust store.
+`nats-server v2.15.3` — and not guarantees, and the example's three JetStream
+scenarios are observations of that build and its temporary store. Their TLS
+contracts add chain and name refusals, a bounded handshake and a typed stream
+failure against that build, two test-controlled peers and fixture certificates;
+none of them says anything about another server version, a proxy or a trust store.
 
 ## 6. Re-deriving this page
 
@@ -406,9 +420,9 @@ another server version, a proxy or a trust store.
   (`Nats/Connection/Invariants.lean:85-207`) name 74 theorems, the client gate's nine
   blocks (`Nats/Client/Invariants.lean:24-94`) name 38, the service gate's 37 blocks
   (`Nats/Service/Invariants.lean:17-268`) name 37, the JetStream gate's one block
-  (`Nats/JetStream/Invariants.lean:19-23`) names 4, and the seven `run` groups name
-  307 checks (`NatsTest/Main.lean:19-31`, `NatsTest/Client.lean:17-24`,
-  `NatsTest/JetStream.lean:18-25`).
+  (`Nats/JetStream/Invariants.lean:20-25`) names 5, and the seven `run` groups name
+  327 checks (`NatsTest/Main.lean:19-31`, `NatsTest/Client.lean:17-24`,
+  `NatsTest/JetStream.lean:7-14`).
 - Rows in section 3 are re-checked by searching for the identifier's declaration and for
   an `example` beside it; a new witness would make a row stale.
 - The gate runs on `nix develop -c lake build`; the checks run on
