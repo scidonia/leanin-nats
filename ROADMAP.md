@@ -117,10 +117,11 @@ item branch is pushed, and no pull request is opened.
 | `MachineHandler` and `Service` | L4 | L5 | `start`, `Responder.drain`, `Responder.nextFault`, `Entry.cancel`, and the compiled-machine handler constructor |
 | workspace gate and docs | L5 | users | `scripts/check.sh`, package README, `packages/README.md`, the echo example |
 
-L0 declares these non-default executable targets so a later item only creates
-its root module and does not edit the manifest: `nats-transport-leanin-smoke`,
+L1 declares the package library and these non-default executable targets so a
+later item only creates its root module and does not edit the manifest:
 `nats-transport-leanin-contract-channel`, `-contract-client`, `-contract-ws`,
-`-contract-wss`, `-contract-service` and `-contract-service-ws`.
+`-contract-wss`, `-contract-service` and `-contract-service-ws`. L0 kept only
+the smoke executable; the build surface belongs to the first carrier item.
 
 ```mermaid
 graph TD
@@ -216,9 +217,10 @@ carrier and the broker, and LeanIn's OpenSSL bridge remains trusted native code.
     {
       "id": "L1",
       "title": "One byte channel over four carriers",
-      "outcome": "`Nats.Transport.LeanIn.Channel` connects over `nats://`, `tls://`, `ws://` and `wss://` from LeanIn's TCP, verified TLS and generic WebSocket clients; it carries bytes one reader and one writer at a time, its stop and deadline lose no bytes, its close wakes parked work and is idempotent, and connect, TLS, WebSocket and transport failures stay typed and distinct.",
+      "outcome": "`Nats.Transport.LeanIn.Channel` connects over `nats://`, `tls://`, `ws://` and `wss://` from LeanIn's TCP, verified TLS and generic WebSocket clients; it carries bytes one reader and one writer at a time, its stop and deadline lose no bytes, its close wakes parked work and is idempotent, and connect, TLS, WebSocket and transport failures stay typed and distinct. The package library and the non-default contract executable targets are declared here so later items add only their roots.",
       "dependsOn": ["L0"],
       "ownedPaths": [
+        "packages/transport-leanin/lakefile.lean",
         "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean",
         "packages/transport-leanin/NatsTransportLeanInTest/ContractChannel.lean",
         "packages/transport-leanin/NatsTransportLeanInTest/ChannelPeers.lean",
@@ -232,6 +234,7 @@ carrier and the broker, and LeanIn's OpenSSL bridge remains trusted native code.
       "workflow": "build-first",
       "branch": "wi/l1-byte-channel",
       "evidence": [
+        "`lakefile.lean` declares the `NatsTransportLeanIn` library and the non-default contract targets; `lake build` still builds only the library and smoke, and the channel contract builds by target name",
         "`nix develop -c ./.lake/build/bin/nats-transport-leanin-contract-channel` passes one contract per scheme against loopback `nats-server` 2.15.3 and test-controlled peers",
         "`nats://` and `ws://` exchange exact bytes; `tls://` reads `INFO` in plaintext and upgrades the same socket; `wss://` verifies before the WebSocket upgrade and carries the same bytes",
         "a parked read stopped or expired leaves the later bytes for the next read, and a second concurrent read is a typed `busy`, with the same-run control that an unstoppped read receives them",
