@@ -105,7 +105,7 @@ know is skipped whole rather than searched for (`:1-22`).
 `tlsAvailable`, `headers`, `jetstream`. Every field defaults, so an absent member
 keeps the protocol's reading. `Nats.Connection` reads six of them when it builds the
 handshake: `tlsRequired`, `authRequired`, `nonce`, `proto`, `maxPayload`, `headers`
-(`Nats/Connection.lean:372-386`). The rest are carried in the value and have no
+(`Nats/Connection.lean:375-390`). The rest are carried in the value and have no
 consumer in the machine.
 
 **Scanning.** `skipSpace` (`:38`), `skipString` (`:67`) and `skipValue` (`:146`) are
@@ -191,7 +191,7 @@ clock, and does not reconnect, replay subscriptions or buffer publishes across a
 `credential`, `signer`, `policy`, `subscriptions`, `pendingFlushes`, `nextFlush`,
 `buffer` and `carrierTlsEstablished`, the last being the transport's fact rather than
 the machine's. `Effect` (`:130`) is `send`, `deliver`, `flushAcked`, `report`, `closed`.
-`Outcome` (`:323`) pairs a state with its effects. `Subscription` (`:90`) keeps
+`Outcome` (`:324`) pairs a state with its effects. `Subscription` (`:90`) keeps
 subject, queue group, sid, delivered count and `UNSUB` limit; `Delivery` (`:109`) keeps
 subject, sid, reply subject, optional header and payload, each a `View` of the
 message's own frame.
@@ -199,12 +199,12 @@ message's own frame.
 **Start and greeting.** `start` (`:335`) is a machine awaiting `INFO`, holding the
 credential and signer; its `carrierTlsEstablished` starts false because the machine
 speaks no TLS, and only a transport that completed a verified handshake sets it
-(`:319`, `:335`). `handshake` (`:373`) refuses an `INFO` under `tlsDemandUnmet` (`:359`) —
+(`:319`, `:335`). `handshake` (`:375`) refuses an `INFO` under `tlsDemandUnmet` (`:361`) —
 a TLS demand over a carrier that established none, or authentication with no
 credential — before emitting anything; otherwise it
 binds the credential's fields through `Nats.Auth`, records
 `OutboundPolicy { maxPayload, proto, headers, echo := proto < 1 }`, and sends one
-`CONNECT` (`:373-392`). `connectOptions` (`:246`) writes the mandatory members first
+`CONNECT` (`:375-390`). `connectOptions` (`:246`) writes the mandatory members first
 and in fixed order — `verbose:false`, `pedantic:false`, `tls_required` from the
 carrier's fact, `lang:"Lean"`, `version:"0.1.0"`, `protocol:1` — then `echo:false`
 when the server speaks protocol 1 or later, then `headers:true` and
@@ -212,63 +212,63 @@ when the server speaks protocol 1 or later, then `headers:true` and
 in their bound order (`:246-260`). Auth values are escaped as JSON strings
 (`:193-209`), because a token or password may carry a quote.
 
-**Frames.** `step` (`:520`) dispatches on phase: a terminal machine ignores every
+**Frames.** `step` (`:522`) dispatches on phase: a terminal machine ignores every
 frame; before the greeting only `INFO`, `-ERR` and `+OK` are meaningful, and `PING`,
-`PONG`, `MSG` or `HMSG` end the connection (`:520-528`). In `connected` and
-`draining`, `applyFrame` (`:500`) updates on `INFO`, delivers `MSG`/`HMSG`, answers a
+`PONG`, `MSG` or `HMSG` end the connection (`:522-530`). In `connected` and
+`draining`, `applyFrame` (`:502`) updates on `INFO`, delivers `MSG`/`HMSG`, answers a
 server `PING` with `PONG`, settles a flush on `PONG`, drops `+OK`, and classifies
-`-ERR` through `complaint`. `stepAll` (`:542`) folds frames in order, so a frame that
+`-ERR` through `complaint`. `stepAll` (`:544`) folds frames in order, so a frame that
 ends the connection is followed by nothing.
 
 **Server errors.** `isRecoverable` (`:178`) lists the recoverable class by prefix —
 `Invalid Subject` and the two permission violations — so an error this client does not
-classify is fatal. `complaint` (`:392`) turns a recoverable error into a single
+classify is fatal. `complaint` (`:394`) turns a recoverable error into a single
 `report` and keeps the state; anything else goes through `failure` (`:344`), which
 leaves a terminal state alone and otherwise records `failed cause` with one `closed`
 effect.
 
-**Deliveries and flushes.** `deliver` (`:422`) routes to the sid the frame names
-through `findSubView` (`:406`), ends the connection on an unknown sid, and retires a
+**Deliveries and flushes.** `deliver` (`:424`) routes to the sid the frame names
+through `findSubView` (`:408`), ends the connection on an unknown sid, and retires a
 subscription after the delivery that reaches its `UNSUB` limit. The emitted `Delivery`
 is built from the views the frame already carries, so it copies no message bytes; that
-is the `deliver_emits_exact_views_after_sub_lookup` result. `acknowledged` (`:452`)
+is the `deliver_emits_exact_views_after_sub_lookup` result. `acknowledged` (`:454`)
 settles exactly the oldest pending flush and, in `draining`, closes when it settles the
 last one; a `PONG` with nothing outstanding settles nothing.
 
-**Later `INFO`.** `update` (`:474`) parses the object and applies the `max_payload` it
+**Later `INFO`.** `update` (`:476`) parses the object and applies the `max_payload` it
 carries, keeping the previous limit when the frame omits it. It rebuilds no
 `CONNECT`: what the handshake said about protocol generation and headers is already on
 the wire. Advertised addresses are never read, because `Nats.Info` drops them.
 
-**Caller commands.** `requireConnected` (`:599`) is the phase gate, and its refusals
-name the phase. `publish` (`:626`) takes an optional `Headers.HeaderBlock`: without a
+**Caller commands.** `requireConnected` (`:601`) is the phase gate, and its refusals
+name the phase. `publish` (`:628`) takes an optional `Headers.HeaderBlock`: without a
 block it emits `PUB` and checks `payload.size` against the known limit; with one it
 requires `policy.headers`, which is what the greeting's `INFO` advertised, checks the
 encoder's `block.encodedSize + payload.size` against the limit (a body of exactly the
 limit is accepted), and emits `HPUB` from `HeaderBlock.encode`'s bytes. The capability
 check precedes the size and encoding checks, and every refusal returns no `Outcome`
-and emits nothing. `subscribe` (`:654`) refuses an
-empty or duplicate sid. `unsubscribe` (`:672`) drops the subscription or records the
+and emits nothing. `subscribe` (`:656`) refuses an
+empty or duplicate sid. `unsubscribe` (`:674`) drops the subscription or records the
 message limit, and still writes the command because the server counts its own
-deliveries. `flush` (`:695`) numbers the flush and appends it to the queue. `close`
-(`:709`) closes at once before the greeting, closes at once when no flush is
+deliveries. `flush` (`:697`) numbers the flush and appends it to the queue. `close`
+(`:711`) closes at once before the greeting, closes at once when no flush is
 outstanding, enters `draining` when one is, and refuses the phases that are already
 ending or ended. Nothing is sent by `close`: the protocol has no close command.
 
-**Reads to frames.** `feed` (`:576`) refuses a terminal connection, appends the read to
+**Reads to frames.** `feed` (`:578`) refuses a terminal connection, appends the read to
 the buffered window through `Buffer.append`, applies the frames through `stepAll`,
 keeps any unfinished suffix as `Buffer.ofView leftover`, and ends the connection with
 the decoder's reason when the front of the window can never become a frame. The
-splitter `takeFrames` (`:560`) is private and total: it recurses on the decoded
+splitter `takeFrames` (`:562`) is private and total: it recurses on the decoded
 remainder, and `termination_by buf.size` is discharged by the size bound `decodeSlice`
-carries in its own return type (`:566-567`).
+carries in its own return type (`:568-569`).
 
-`DecodeTrace` (`:743`) records what the view decoder does to a window — stop
+`DecodeTrace` (`:745`) records what the view decoder does to a window — stop
 incomplete, stop malformed, or take one frame and continue — and
-`feed_refines_decoded_frames` (`:868`) proves that the frames `feed` applies are
+`feed_refines_decoded_frames` (`:870`) proves that the frames `feed` applies are
 exactly a trace's frames, that a malformed tail appends the close after the effects of
 the valid prefix, and that the appended failure effects contain no `Send`. Concrete
-witnesses for all three branches sit beside it (`:1074-1111`).
+witnesses for all three branches sit beside it (`:1076-1113`).
 
 ## `Nats.Headers` — the `HMSG` header block, as views
 
@@ -527,6 +527,188 @@ public names: `Nats.Msg`, `Nats.Subscription`, `Nats.Options`, `Nats.Event`,
 `Nats.RequestError` and `Nats.Headers.HeaderError`. The lower-level
 `Nats.Connection.Subscription` is a distinct declaration — the machine's sid
 table — not an alias.
+
+## The JetStream base layer
+
+`Nats/JetStream/` is a pure base layer for the JetStream phase: the configuration
+values, the administration exchanges, the acknowledgement vocabulary and the
+consumer's acknowledgement bookkeeping, as values and functions. It opens no socket,
+starts no task and runs no exchange. Its JSON modules are not in `Nats.lean`'s import
+graph; the root imports only the group's axiom gate (`Nats.lean:26`). The two
+umbrellas, `Nats/JetStream/Config.lean` (`:12-14`) and `Nats/JetStream/Api.lean`
+(`:11-13`), import their leaves and add no definitions; the compile-only coverage
+module under `NatsTest/` is what puts them in a default build
+(`NatsTest/JetStream/Umbrellas.lean:10-14`).
+
+### `Nats.JetStream.Types` — the policy values
+
+`Nats/JetStream/Types.lean` holds the six closed sets of wire spellings a
+configuration carries: `RetentionPolicy` (`:28`), `StoragePolicy` (`:57`),
+`DiscardPolicy` (`:82`), `AckPolicy` (`:111`), `DeliverPolicy` (`:144`) and
+`ReplayPolicy` (`:184`). Each policy has `wireValues`, the accepted spellings in
+protocol order, `toWire` and `ofWire`, so a caller compares against the protocol's
+string rather than a Lean constructor name. The module imports nothing: it holds no
+`Lean.Data.Json`, which is what lets the consumer model import it without a JSON
+library (`:10-16`).
+
+The sets are the spellings this layer supports, not every value a server accepts.
+`AckPolicy` omits the server's `flow_control` (`:120-122`); `DeliverPolicy` omits
+`last_per_subject` and the `undefined` compatibility spelling for `all`
+(`:157-161`). `AckPolicy.ofWire`'s fallthrough is written `Option.none` (`:135`), so
+the constructor named `none` cannot capture an unknown spelling. The configuration
+modules that own a policy's JSON define its `ToJson` and `FromJson` instances, which
+wrap `toWire` and `ofWire`.
+
+### `Nats.JetStream.Config.Stream` — a stream's configuration
+
+`StreamConfig` (`:45`) holds the modeled stream settings with the wire object's field
+names: `name`, `subjects`, `retention`, `storage`, the five signed limits
+`max_consumers`/`max_msgs`/`max_msgs_per_subject`/`max_bytes`/`max_msg_size` (with
+`-1` the unlimited sentinel), `max_age`, `discard`, `num_replicas`, `no_ack` and
+`duplicate_window`. Durations are integer nanoseconds, and the replica key is
+`num_replicas`, not `replicas` (`:12-16`).
+
+`StreamConfig.ofJson?` (`:224`) requires only `name`; a member it does not model is
+skipped whole, while a modeled member of the wrong type is a typed error. An absent
+or empty `subjects` becomes `[name]` (`:229-234`), the policy members default to
+`limits`, `file` and `old` (`:235-243`), the signed limits normalize a zero to `-1`
+(`limitMember`, `:187`), `num_replicas` normalizes a zero to `1` (`natMember`,
+`:196`), and `max_age` defaults to `0`. An absent or zero `duplicate_window` decodes
+as `defaultDuplicateWindow` (`:167`), two minutes, clamped to a shorter nonzero
+`max_age` by `duplicateWindowDefault` (`:173`); an explicit nonzero window above a
+nonzero `max_age` is refused (`:252-253`). `toJson` (`:279`) writes every modeled
+member, so the record's values are what re-encodes.
+
+The policy `FromJson` instances (`:102-121`) accept exactly the policy's
+`wireValues`; an unsupported spelling is refused with the accepted list named.
+
+### `Nats.JetStream.Config.Consumer` — a consumer's configuration
+
+`ConsumerConfig` (`:57`) holds the modeled consumer settings: `name` and
+`durable_name` as `Option String`, the three policy members `ack_policy`,
+`deliver_policy` and `replay_policy`, and the other optional settings
+`opt_start_seq`, `opt_start_time`, `ack_wait`, `max_deliver`, `filter_subject`,
+`deliver_subject`, `deliver_group`, `max_ack_pending` and `max_waiting`.
+
+`ConsumerConfig.ofJson?` (`:224`) requires no member. The policies default to
+`none`, `all` and `instant` (`:231-237`); an absent `Option` member is `none`; and
+`max_deliver`, `ack_wait`, `max_ack_pending` and `max_waiting` decode a present zero
+as `none` as well (`:235-242`), leaving the server's contextual default in place. A
+present `null` is a wrong-typed member rather than `none` (`:13-22`). The two name
+members must agree when both are present (`checkNames`, `:208`). `toJson` (`:272`)
+omits every `none` member, which is the wire form of no override. The policy
+`FromJson` instances (`:117-136`) refuse every spelling outside the supported set,
+including `flow_control`, `last_per_subject` and `undefined` (`:27-33`).
+
+### `Nats.JetStream.Api.Error` — the shared error object
+
+`ApiError` (`:28`) is `code : Int`, an optional `err_code : UInt16` and an optional
+`description : String`. `ApiError.ofJson?` (`:73`) requires `code`, decodes `err_code`
+as a number no greater than `maxErrCode` (`:66`, `:82-85`) rather than wrapping it,
+and takes `description` when it is a string; a member the record does not model is
+ignored. `toJson` (`:99`) writes only the members the value holds. The stream and
+consumer administration responses and the publish acknowledgement all decode their
+failure through this one type.
+
+### `Nats.JetStream.Api.Stream` — stream administration
+
+The subjects are `$JS.API.STREAM.CREATE.{stream}`, `.INFO.{stream}` and
+`.DELETE.{stream}` (`:62-71`), built by `StreamSubject.subject?` (`:55`), which
+refuses a stream name that is not one `Nats.isToken`. `CreateRequest.make?` (`:129`)
+also refuses a configuration whose `name` names another stream, and its `body`
+(`:136`) is that configuration's JSON. `InfoRequest.body` (`:161`) sends the empty
+object when the request carries no options, or an object with only the present
+`deleted_details`, `subjects_filter` and `offset` members (`:93-103`).
+`DeleteRequest.body` (`:183`) sends the empty object.
+
+Every response must carry a string `type` (`envelope`, `:342`). A present `error`
+decides the failure before the type is compared (`:377-381`), because a
+pre-dispatch failure can carry a generic system-response type. Otherwise the `type`
+must be the operation's own literal — `stream_create_response`,
+`stream_info_response` or `stream_delete_response` (`:368`, `:411`, `:452`) — and
+the success members are decoded. `StreamState` (`:251`) carries the message and byte
+counts, first and last sequence, consumer count and first/last timestamps. The
+create response (`:295`) carries `config`, `created`, `state`, `ts` and an optional
+`did_create` that means `false` when absent (`:388-391`). The info response (`:312`)
+adds `total`, `offset` and `limit`; the delete response (`:330`) carries `success`.
+
+### `Nats.JetStream.Api.Consumer` — consumer administration
+
+The subjects are `$JS.API.CONSUMER.CREATE.{stream}.{consumer}`, `.INFO` and
+`.DELETE` (`:66-75`), and both final tokens must be `Nats.isToken` (`subject?`,
+`:57`). `CreateRequest.make?` (`:125`) refuses a body whose `stream_name` differs
+from the subject's stream, and a configuration whose `name` or `durable_name` names
+another consumer (`:107-133`); the body (`:137`) is exactly
+`{stream_name, config, action:"create"}`. The info and delete bodies are the empty
+object.
+
+`SequenceInfo` (`:258`) is `consumer_seq`, `stream_seq` and an optional
+`last_active`. `ConsumerInfo` (`:287`) is the consumer description both create and
+info return: `stream_name`, `name`, `created`, `config`, `delivered`, `ack_floor`,
+`num_ack_pending`, `num_redelivered`, `num_waiting`, `num_pending` and `ts`. The
+response decoders use the same envelope rule as the stream ones — string `type`,
+error first, then the operation's literal `consumer_create_response`,
+`consumer_info_response` or `consumer_delete_response` (`:384`, `:419`, `:453`) —
+and a delete response carries `success`.
+
+### `Nats.JetStream.Ack.Protocol` — acknowledgement subjects and bodies
+
+`AckAddress` (`:50`) is the seven fields an acknowledgement subject carries:
+`stream`, `consumer`, `delivery`, `streamSeq`, `consumerSeq`, `timestamp` and
+`pending`. `AckAddress.parse` (`:122`) selects the ADR-37 form by token count: the
+v1 form is exactly nine tokens, the v2 form at least eleven, and ten is neither. In
+the v2 form the domain (`_` when absent), the account hash and any extension tokens
+after `pending` are opaque and unvalidated. The stream and consumer names must each
+be one subject token (`tokenField`, `:88`), and every numeric field is ASCII decimal
+only (`decimal?`, `:72`); the timestamp is Unix nanoseconds.
+
+`AckKind` (`:147`) is `ack`, `nak`, `nakWithDelay nanos`, `inProgress` or `term`, and
+`AckKind.body` (`:162`) writes its exact bytes: `+ACK`, `-NAK`,
+`-NAK {"delay": <decimal>}` with one space after the colon, `+WPI` and `+TERM`. The
+module imports `Nats.Subject` and `Nats.Wire` and carries no JSON.
+
+### `Nats.JetStream.Ack` — the publish acknowledgement
+
+`PubAck` (`:32`) is the stream name, the stored message's sequence and a `duplicate`
+flag. `PubAckResult` (`:43`) is `.ok PubAck` or `.error ApiError`.
+`PubAckResult.ofJson?` (`:87`) decodes a present `error` member as the failure
+outcome first, even when the object also carries a stream name and `seq: 0`;
+otherwise `stream` and `seq` are required and `duplicate` defaults to `false`
+(`:100-106`). The acknowledgement has no `type` discriminator, so none is required
+or validated, and unmodeled members such as `domain`, `val`, `batch` and `count` are
+ignored (`:11-16`).
+
+### `Nats.JetStream.Consumer` — ack-pending and redelivery bookkeeping
+
+`Delivery` (`:27`) is a pending delivery's stream sequence, delivery count and
+acknowledgement subject; `State` (`:37`) is the pending list; `State.wellFormed`
+(`:44`) says no two pending records share a stream sequence; `Input` (`:49`) is a
+delivery arriving or an acknowledgement for a sequence; and `step` (`:67`) is the
+transition under an `AckPolicy`.
+
+Under `explicit` and `all`, a delivery whose sequence is already pending refreshes
+that record in place — its count and acknowledgement subject change and its position
+does not — and a new sequence is appended (`:68-73`). An acknowledgement under
+`explicit` removes exactly its own sequence; under `all` it removes every pending
+sequence at or below the acknowledged one (`:77-85`). Under `none` the consumer keeps
+no bookkeeping, so either input leaves the state unchanged (`:75`). The model is pure
+and carries no proof field; its invariant is a statement about the states it
+produces (`:16-18`).
+
+### `Nats.JetStream.Invariants` — the JetStream axiom gate
+
+The module imports the connection gate for the audit command, the consumer model and
+the three result modules (`:11-15`), then registers four theorem names at `:19-23`.
+`Nats.lean:26` imports it, so the default library build audits them with the same
+allowlist and report as the other gates. The declarations and witnesses are resolved
+in the [proof map](proofs.md#the-jetstream-consumer-results).
+
+**Left to other layers.** No JetStream-aware service runtime (push or pull), no
+client publish-with-ack wrapper or submit-and-wait composition, no KV or blob, and no
+transport or `IO` in these modules. An administration request stops at constructing
+a subject and a JSON object, and an acknowledgement stops at its bytes; carrying
+either is a client's business. No check in this group contacts a broker, so nothing
+here establishes a server's response to any JetStream exchange.
 
 ## `Nats.Service.Handler` — the handler and its typed answer
 
@@ -852,9 +1034,10 @@ module's registrations (`:85-108`, `:112-140`, `:144-152`, `:160-166`, `:170-176
 
 There is no module sweep; every audited theorem is named in one of the lists, and the
 gate runs because `Nats.lean:14` imports this module, `Nats.lean:24` imports
-`Nats.Client.Invariants`, whose nine blocks add the client model's 38 names, and
+`Nats.Client.Invariants`, whose nine blocks add the client model's 38 names,
 `Nats.lean:25` imports `Nats.Service.Invariants`, whose 38 blocks add the service
-gate's 38 names. It is described in detail in
+gate's 38 names, and `Nats.lean:26` imports `Nats.JetStream.Invariants`, whose one
+block adds the four JetStream consumer names. It is described in detail in
 [proofs.md](proofs.md#the-axiom-gate-c20).
 
 ## The message-ownership bundles
@@ -891,8 +1074,9 @@ the same read (`DecodeSliceMsgOwnership.lean:525`,
 
 `NatsTest/Harness.lean` is the whole harness: `Result` (`:8`), `check` (`:18`) and
 `checkEq` (`:26`) print one line per check, and `summarize` (`:30`) prints the tally
-and decides the exit status. `NatsTest/Main.lean:19` runs seven groups in order and
-returns 0 only when every check passed.
+and decides the exit status. `NatsTest/Main.lean:20-30` runs eight groups in order —
+wire, `INFO`, auth, the machine, the client model, JetStream, the JWT handshake and
+the service model — and returns 0 only when every check passed.
 
 | module | checks | registered at | subject |
 | --- | --- | --- | --- |
@@ -907,9 +1091,17 @@ returns 0 only when every check passed.
 | `NatsTest/Client/Queue.lean` | 6 | `:353` | defaults and capacity, the three policies, the byte-cap boundary, block suspension and resumption, the slow-consumer edge, FIFO and closed state |
 | `NatsTest/Client/Request.lean` | 8 | `:233` | the opening `SUB`/`PUB`, the header-bearing opening's `SUB`-then-`HPUB` order, matching answer and timeout, late response and timeout, 503, close settlements |
 | `NatsTest/Client/Session.lean` | 20 | `:811` | invalid commands, typed handshake refusals, malformed and fatal frames, reports and drops, drain and deadline, caller close, dequeue, blocked-arrival drops, header-bearing publish and request, a header answer settling on the request inbox, queued and settled messages keeping their frames |
+| `NatsTest/JetStream/StreamConfig.lean` | 14 | `:307` | literal server-shaped stream JSON, omission and zero-sentinel defaults, the duplicate-window clamp and refusal, policy spellings and refusals, canonical re-encoding |
+| `NatsTest/JetStream/ConsumerConfig.lean` | 9 | `:299` | literal consumer JSON, canonical re-encoding, policy defaults and spellings, zero sentinels, push versus pull names, the name relation, refusals |
+| `NatsTest/JetStream/Ack.lean` | 14 | `:240` | v1/v2 acknowledgement subjects and their refusals, exact body bytes, `PubAck` field binding and the `UInt16` boundary |
+| `NatsTest/JetStream/StreamApi.lean` | 14 | `:434` | stream administration subjects, request bodies and name refusals, typed success and error responses, `did_create` |
+| `NatsTest/JetStream/ConsumerApi.lean` | 12 | `:463` | consumer administration subjects and their refusals, the exact create body, typed success and error responses |
+| `NatsTest/JetStream/Consumer.lean` | 11 | `:161` | scripted ack-pending transitions under each policy, redelivery refresh, well-formedness of the scripted states |
 | `NatsTest/Service.lean` | 8 | `:332` | exact and wildcard requests copying inbound headers into their pending entries, the handler callback receiving them, `completeWith` projecting the answer's response, no-answer completion, a response relation's positive and negative controls, wildcard fulfillment and completion preserving every typed response |
 
-258 checks are registered in total. Each drives the public API with literal bytes or
+332 checks are registered in total. `NatsTest/JetStream/Umbrellas.lean` compiles the two
+JetStream entry points and `#check`s one declaration from each; it registers no check.
+Each check drives the public API with literal bytes or
 literal deadlines and asserts on the ordered effects or the exact value; none opens a
 socket, reads a file or uses a clock. The connection journey
 `closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged`

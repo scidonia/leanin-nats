@@ -7,9 +7,10 @@ none of them establishes anything about a server.
 
 ## 1. What is proven
 
-158 theorems are audited by the gate: 82 in `Nats/Connection/Invariants.lean:85-219`,
-38 in `Nats/Client/Invariants.lean:24-94` and 38 in
-`Nats/Service/Invariants.lean:17-281`. What they establish, and where each statement
+162 theorems are audited by the gate: 82 in `Nats/Connection/Invariants.lean:85-219`,
+38 in `Nats/Client/Invariants.lean:24-94`, 38 in
+`Nats/Service/Invariants.lean:17-281` and 4 in
+`Nats/JetStream/Invariants.lean:19-23`. What they establish, and where each statement
 stops:
 
 **Wire accounting (C11, C12).** `encode` produces exactly the bytes a separate
@@ -36,9 +37,9 @@ two is bridged by witnesses and checks, not by a theorem.
 **Strict consumption, total splitter, refinement (C32–C34).** A successful `decode`
 leaves strictly fewer bytes than it read (`:324`). The size bound the view decoder
 returns with its own suffix is what makes the private splitter `takeFrames`
-(`Nats/Connection.lean:560`) a total definition and not a `partial` one.
+(`Nats/Connection.lean:562`) a total definition and not a `partial` one.
 `feed_refines_decoded_frames`
-(`:868`) says that for arbitrary bytes on a nonterminal connection, the frames `feed`
+(`:870`) says that for arbitrary bytes on a nonterminal connection, the frames `feed`
 applies are exactly the frames a `DecodeTrace` takes, that an unfinished suffix stays
 in the state's buffer, and that a malformed tail appends the close after the valid
 prefix's effects and adds no `Send`.
@@ -49,7 +50,7 @@ more:
 - It is about **this client's** decoder and splitter. It does not say what a server
   sends or how a server will react to what this client sends.
 - `takeFrames` stays private. A statement can name its frames only through
-  `DecodeTrace` (`:743`), which is why the refinement is phrased over that relation.
+  `DecodeTrace` (`:745`), which is why the refinement is phrased over that relation.
   Privacy is an implementation choice, not an unproved part: totality is checked by
   Lean's termination checker and the refinement is proved over arbitrary bytes.
 - The no-`Send` conclusion covers the effects the malformed tail *appends*. The frames
@@ -178,6 +179,20 @@ functions are used by the subject model and its proofs, and no runtime or
 transport route uses them; their proofs and witnesses stand on their own, and the
 served service is the exact-key model.
 
+**The JetStream consumer model.** Four gated results
+([proof map](proofs.md#the-jetstream-consumer-results)) state the pure
+acknowledgement-pending bookkeeping
+(`Nats/JetStream/Consumer.lean:67`): every transition preserves the invariant that no
+two pending records share a stream sequence; an `explicit` acknowledgement leaves
+exactly the pre-state records whose sequence differs from the acknowledged one; an
+`all` acknowledgement leaves exactly those strictly later; and, under `explicit`, a
+delivery for an already pending sequence refreshes that one record — its count and
+acknowledgement subject change, its position does not — so the sequence stays
+represented once. Each has a concrete witness. They stop at the model: a delivery and
+an acknowledgement are inputs, a redelivery is a value rather than a timer, and no
+result says a server redelivered a message, accepted an acknowledgement, or agreed
+with the pending count.
+
 **Message ownership.** Eight further gated results state the byte boundary of the
 receive and hand-over path, and they are not C-numbered. The one frame copy
 (`OwnFrame.ownFrame_copies_exact_prefix`, `Nats/Connection/Invariants/OwnFrame.lean:10`)
@@ -205,15 +220,18 @@ the theorem state the property a reader had in mind.
 
 ## 2. What is checked
 
-258 checks are registered across seven groups and run by `nats-test`
-(`NatsTest/Main.lean:19`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
+332 checks are registered across eight groups and run by `nats-test`
+(`NatsTest/Main.lean:21-28`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
 (`NatsTest/Info.lean:113`), 66 credentials (`NatsTest/Auth.lean:694`), 81 machine
 (`NatsTest/Connection.lean:1090`), 56 client-model checks
 (`NatsTest/Client.lean:17-24`) — 14 headers, 3 inbound, 5 subject, 6 queue, 8 request
-and 20 session — 2 JWT handshake checks (`NatsTest/JwtHandshake.lean:98`) and 8
-service checks (`NatsTest/Service.lean:332`). Each drives a public function with
-literal bytes or a literal deadline and asserts on the exact value or the ordered
-effects; none opens a socket, reads a file or consults a clock.
+and 20 session — 74 JetStream checks (`NatsTest/JetStream.lean:18-25`) — 14 stream
+config, 9 consumer config, 14 acknowledgement, 14 stream administration, 12 consumer
+administration and 11 consumer transitions — 2 JWT handshake checks
+(`NatsTest/JwtHandshake.lean:98`) and 8 service checks (`NatsTest/Service.lean:332`).
+Each drives a public function with literal bytes, JSON or a scripted state and
+asserts on the exact value or the ordered effects; none opens a socket, reads a
+file or consults a clock.
 
 The service model now has its own group. `NatsTest/Service.lean` drives the pure
 `Nats.Service.Session` from the public side with literal header blocks and payloads:
@@ -286,9 +304,9 @@ to `PING\r\nBOGUS\r\n` and shows the ping's effects followed by exactly one clos
 so its witness set is 3 of 3.
 
 C33 is a definition rather than a proposition, so it has no witness to instantiate; its
-totality is the accepted termination proof of `takeFrames` (`Nats/Connection.lean:560`).
+totality is the accepted termination proof of `takeFrames` (`Nats/Connection.lean:562`).
 The concrete evidence for what the splitter does with complete, incomplete and malformed
-reads is the C34 witnesses (`:1074-1111`) and the connection checks.
+reads is the C34 witnesses (`:1076-1113`) and the connection checks.
 
 ## 4. What the core does not provide
 
@@ -302,13 +320,15 @@ The core library does not provide these, and no theorem is about them:
   caller, not a broker-delivery guarantee. The drivers are the optional packages —
   `packages/transport-tcp` over `Std.Async.TCP`, which `examples/echo/` uses and the
   auth live checks run through, and `packages/transport-ws` over the pinned `leanws` —
-  and neither adds reconnect or subscription replay.
+  and neither adds reconnect or subscription replay. Both carriers' verified TLS is
+  the single `packages/transport-tls` stream, which depends on neither the core nor
+  `leanws`; direct `tls://` and `wss://` are its two adopters.
 - **Reconnect and replay.** The subscription table and the outbound policy are retained
   as state so a later reconnect can be a transition over them, but no such transition
   exists, and no publish is buffered across a drop (`Nats/Connection.lean:12-17,80-84`).
 - **Request/reply through a connection.** The `Nats.Connection` caller commands are
   exactly `publish`, `subscribe`, `unsubscribe`, `flush` and `close`
-  (`Nats/Connection.lean:626-719`). A request is a pure model instance above the
+  (`Nats/Connection.lean:628-722`). A request is a pure model instance above the
   connection (`Nats/Client/Request.lean`), matched by its exact inbox. `CONNECT`
   advertises `no_responders` whenever the server announced headers (`:23-29`,
   `:252-258`), so a request to a subject nobody subscribes to settles as
@@ -317,9 +337,18 @@ The core library does not provide these, and no theorem is about them:
   both outcomes against a real server.
 - **TLS.** An `INFO` requiring TLS ends the connection with a cause only when the
   carrier established no verified TLS (`Nats.Connection.tlsDemandUnmet`,
-  `Nats/Connection.lean:358`); a verified `wss://` carrier answers the same greeting, and
-  `CONNECT` then declares `tls_required:true`. A plaintext carrier declares
-  `tls_required:false`, and the core itself holds no certificate, key or cipher.
+  `Nats/Connection.lean:361`); a verified `wss://` or direct `tls://` carrier answers
+  the same greeting, and `CONNECT` then declares `tls_required:true`. A plaintext
+  carrier declares `tls_required:false`, and the core itself holds no certificate, key
+  or cipher. The verified stream is `packages/transport-tls`, the one OpenSSL
+  implementation both carriers use; its trust, chain and host-name decisions are
+  OpenSSL's, so no theorem here covers them. The direct route's startup boundary is the
+  TCP package's: `TCP.Config.tls` selects it, the server's first plaintext `INFO` is
+  read and bounded on the raw socket, that same socket is upgraded to TLS and verified,
+  and only then is `CONNECT` sent over the stream. Nothing here proves a server sends
+  `INFO` before its TLS handshake, or that a peer's certificate was valid; the TLS1–TLS9
+  contracts observe that sequence against a loopback `nats-server` 2.15.3 TLS listener
+  and two test-controlled peers.
 - **Cryptography and authentication happening.** `Nats.Auth` assembles the `CONNECT`
   fields and encodes a user public NKey; it does not verify a JWT signature, derive a
   key from a seed, or sign anything. `packages/auth-nkey` supplies the OpenSSL Ed25519
@@ -327,11 +356,20 @@ The core library does not provide these, and no theorem is about them:
   whatever the injected signer returns for a seeded or NKey credential, while a bearer
   JWT sends none and needs no signer. A signing credential with no signer refuses rather
   than send an empty signature (`Nats/Connection.lean:272-285`).
-- **JetStream.** No stream, consumer, acknowledgement or JetStream frame exists. The
-  `INFO` reader does parse the `jetstream` flag (`Nats/Info.lean:320,402`), but neither
-  `Nats.Connection` nor the client model reads it. JetStream is a target after the four
-  phases, built on plain NATS (`README.md`, "Roadmap"; `docs/architecture.md`,
-  "Phases").
+- **A JetStream runtime and exchange.** The pure base layer under `Nats/JetStream/`
+  holds the stream and consumer configuration values, the stream and consumer
+  administration subjects, request bodies and typed responses, the acknowledgement
+  subject parser and acknowledgement bodies, the publish acknowledgement, and the
+  consumer's acknowledgement-pending bookkeeping. It does not hold a JetStream-aware
+  service runtime (push or pull), a client publish-with-ack wrapper or submit-and-wait
+  composition, KV or blob, or any transport or `IO` in these modules. No check in the
+  group contacts a broker, so no JetStream exchange is observed; the `INFO` reader does
+  parse the `jetstream` flag (`Nats/Info.lean:320,402`), but neither `Nats.Connection`,
+  the client model nor the JetStream base layer reads it. The JetStream-aware service
+  runtime (push or pull), the client publish-with-ack wrapper and submit-and-wait
+  composition, and KV/blob are later milestones built on plain NATS (`README.md`,
+  "Roadmap"; `docs/architecture.md`, "Phases"); the base layer itself is present and
+  observes no exchange.
 - **Leafnode.** The leafnode protocol is a server-to-server link, not a client
   transport, so it is not on the client's route at all (`README.md`, "Roadmap";
   `docs/architecture.md`, "Phases").
@@ -351,8 +389,9 @@ The phases that own these are phase 2b (plaintext TCP and real-server scenarios,
 driver and TCP carrier are in `packages/transport-tcp`, without reconnect or replay),
 phase 3 (the auth packages with the real signer and the observed server modes) and
 phase 4 (other transports: `packages/transport-ws` carries `ws://` and verified
-`wss://`, while reconnect, replay and client-certificate authentication are not in
-the tree) (`docs/architecture.md`, "Phases").
+`wss://`, and `packages/transport-tcp` carries direct `tls://`, both over the shared
+`packages/transport-tls`; reconnect, replay and client-certificate authentication are
+not in the tree) (`docs/architecture.md`, "Phases").
 
 ## 5. What no theorem here says
 
@@ -362,7 +401,10 @@ a subscription receives a message, or that a broker behaves as documented. A scr
 check establishes what the client emits for the bytes it was given, not what a server
 does with them. The service results are in the same position: they say the session's
 effect list and state are what each statement names, not that a transport carried a
-response or that a broker delivered a request.
+response or that a broker delivered a request. The JetStream consumer results say the
+pure transition's pending list and settlement rule are what each statement names, not
+that a server redelivered a message, accepted an acknowledgement, or agreed with a
+pending count.
 
 The ownership results are in the same position. They say that a completed message owns
 its frame, that its field and header ranges are backed by that copy, and that the model
@@ -377,15 +419,20 @@ later phase reasons under. The tree has proofs and checks: the connection bundle
 the client-model bundles, whose observations are of their own scripted bytes. The
 transport packages' broker checks are observations of one server build and
 configuration — delivery, request/reply, flush, drain and close against
-`nats-server v2.15.3` — and not guarantees.
+`nats-server v2.15.3` — and not guarantees. Their TLS contracts add chain and name
+refusals, a bounded handshake and a typed stream failure against that build, two
+test-controlled peers and fixture certificates; none of them says anything about
+another server version, a proxy or a trust store.
 
 ## 6. Re-deriving this page
 
 - Counts come from source: the connection gate's thirteen lists
   (`Nats/Connection/Invariants.lean:85-219`) name 82 theorems, the client gate's nine
   blocks (`Nats/Client/Invariants.lean:24-94`) name 38, the service gate's 38 blocks
-  (`Nats/Service/Invariants.lean:17-281`) name 38, and the seven `run` groups name
-  258 checks (`NatsTest/Main.lean:19`, `NatsTest/Client.lean:17-24`).
+  (`Nats/Service/Invariants.lean:17-281`) name 38, the JetStream gate's one block
+  (`Nats/JetStream/Invariants.lean:19-23`) names 4, and the eight `run` groups name
+  332 checks (`NatsTest/Main.lean:21-28`, `NatsTest/Client.lean:17-24`,
+  `NatsTest/JetStream.lean:18-25`).
 - Rows in section 3 are re-checked by searching for the identifier's declaration and for
   an `example` beside it; a new witness would make a row stale.
 - The gate runs on `nix develop -c lake build`; the checks run on

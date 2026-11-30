@@ -29,10 +29,11 @@ lives under `packages/` as its own Lake package:
 |---|---|---|
 | `auth/` | the user/password and token credentials; no crypto | the core |
 | `auth-nkey/` | seed-only NKey, seeded `.creds` JWT and bearer JWT; Ed25519 via OpenSSL | the core, OpenSSL |
-| `transport-tcp/` | the socket reader/writer, the feed loop, and the TCP operations over the shared responder runtime | the core, its runtime (Lean's `Std.Async`) |
-| `transport-ws/` | the RFC 6455 upgrade and binary carrier over the pinned `leanws` (`packages/transport-ws/lakefile.lean:36`), plaintext `ws://` or verified `wss://` through the package's OpenSSL TLS bridge (`NatsTransport/WS/OpenSSL.c`, linked with `-lssl -lcrypto` at `lakefile.lean:66`), the read loop, and the WebSocket operations over the same responder runtime | the core, `leanws`, OpenSSL |
+| `transport-tls/` | the repository's one verified TLS stream: `Nats.Transport.TLS.Config`, `Error` and `establish` over a caller-owned socket, and the OpenSSL memory-BIO bridge (`NatsTransportTls/OpenSSL.c`, linked with `-lssl -lcrypto`) | OpenSSL only — no core, no `leanws`, no transport |
+| `transport-tcp/` | the socket reader/writer, the plaintext `nats://` feed loop, verified direct `tls://` on the same socket through `transport-tls`, and the TCP operations over the shared responder runtime | the core, its runtime (Lean's `Std.Async`), `transport-tls` |
+| `transport-ws/` | the RFC 6455 upgrade and binary carrier over the pinned `leanws` (`packages/transport-ws/lakefile.lean:39`), plaintext `ws://` or verified `wss://` through the shared `transport-tls` stream, the read loop, and the WebSocket operations over the same responder runtime | the core, `leanws`, `transport-tls` |
 
-All four exist. A package is added when its work starts, not before.
+All five exist. A package is added when its work starts, not before.
 
 Runnable examples live in `examples/`, outside the packages: they use the
 packages from outside, the way a caller does, and each is a worked use of a
@@ -94,8 +95,10 @@ a block `parseHeaders` could not have produced before writing any byte.
 1. Create `packages/<name>/lakefile.toml` with `[[require]] name = "nats"` and a
    relative `path` back to the root; keep the package's own dependencies there.
    The exception is a native C target: Lake 4.35's TOML has no key for a C
-   source, so `auth-nkey` and `transport-ws` use `lakefile.lean` with their C
-   targets, archives and link libraries (`-lcrypto`; `-lssl -lcrypto`), and
+   source, so `auth-nkey`, `transport-tls` and `transport-ws` use
+   `lakefile.lean` with their C targets, archives and link libraries
+   (`-lcrypto` for the signer; `-lssl -lcrypto` for the shared TLS stream;
+   `transport-ws`'s only native target is the test-only WSS3 terminator), and
    OpenSSL is in the flake's shell and check inputs.
 2. Build it with `lake build` from its directory, and add its build and checks
    to `scripts/check.sh` so the workspace gate runs them.
@@ -109,9 +112,13 @@ suites, `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure
 checks, flow contract and live script, the echo build and each package's
 scenario drivers. Each package's driver list is derived from its contract files
 under `packages/transport-tcp/tests/` and `packages/transport-ws/tests/`, not
-listed by hand. The three `wss://` contract executables (the `Channel` contract,
-the direct client and the pre-terminated client) are the slow set, run by
-`scripts/check-slow.sh` or `NATS_LEAN_SLOW=1`, not by the default gate.
+listed by hand; only the `lake env lean --run` drivers enter that list, so the
+slow-set executables stay out of it. The four `wss://` contract executables
+(the `Channel` contract, the direct client, the pre-terminated client and the
+typed TLS errors) and the nine direct-TLS contract executables (TLS1–TLS9) are
+the slow set, run by `scripts/check-slow.sh` or `NATS_LEAN_SLOW=1`, not by the
+default gate. The shared `transport-tls` package is built as a dependency of
+both transports.
 `scripts/packages-build.sh` is the separate build-only
 helper: the core build, `nats-test`, and every package and example build.
 `nix flake check` runs the gate in a sandbox. When a package
@@ -127,7 +134,8 @@ this repository did not prove is not a signature this repository proved. The
 and moves raw Ed25519 signature and public-key bytes, while the base64url and
 NKey spellings are Lean code covered by checks. Its live evidence is limited to
 the server version and configuration named in `packages/auth-nkey/README.md`.
-The `transport-ws` OpenSSL bridge is trusted native code as well: OpenSSL makes
-the trust, chain and host-name decisions for a `wss://` peer, and the package's
-contracts observe the refusals and the accepted connections rather than proving
-that a peer was verified.
+The `transport-tls` OpenSSL bridge is trusted native code as well, and it is
+the only TLS implementation in the tree: OpenSSL makes the trust, chain and
+host-name decisions for a `wss://` or direct `tls://` peer, and the contracts
+observe the refusals and the accepted connections rather than proving that a
+peer was verified. Neither transport reimplements those decisions.

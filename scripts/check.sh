@@ -2,9 +2,10 @@
 # The workspace gate: build the core, run its checks, then build and run the
 # transport and auth package suites, the auth-nkey pure, flow and live checks,
 # the echo build, the TCP and WebSocket scenario drivers (service scenarios
-# included), and the three `wss://` contract executables
-# (`nats-transport-ws-contract-wss-channel`, `-wss-direct` and
-# `-wss-terminated`).
+# included), and — in the slow set — the four `wss://` contract executables
+# (`nats-transport-ws-contract-wss-channel`, `-wss-direct`, `-wss-terminated`
+# and `-wss-tls-errors`) and the nine direct-TLS contract executables
+# (`nats-transport-tcp-contract-tls-{direct,untrusted-ca,name-mismatch,timeout,plaintext-tail,subscribe,service,io,passive-close}`).
 #
 # The auth-nkey live script generates its own operator and account credentials
 # with `nats auth` and starts its own brokers, so the gate needs `natscli` but
@@ -16,10 +17,13 @@
 # rather than repeating them, so a new scenario enters the gate by adding its
 # driver there.
 #
-# The three `wss://` contract executables are the slow set: each generates
-# temporary certificates and starts a real broker, so they are not part of the
-# default gate.  Set `NATS_LEAN_SLOW=1` (or run `scripts/check-slow.sh`) to
-# include them.
+# The four `wss://` contract executables and the nine direct-TLS contract
+# executables are the slow set: each generates temporary certificates and
+# starts a real broker or a test-controlled loopback peer, so they are not part
+# of the default gate.  Set `NATS_LEAN_SLOW=1` (or run `scripts/check-slow.sh`)
+# to include them.  Their `Running` sections name those non-default executables
+# rather than the `lake env lean --run` form, so the derived driver lists above
+# do not pick them up.
 #
 # This is the full gate; `scripts/packages-build.sh` is the separate build-only
 # helper, and `nix flake check` runs this script in a sandbox.  A step that
@@ -172,25 +176,59 @@ for driver in "${drivers[@]}"; do
 done
 
 if [[ "${NATS_LEAN_SLOW:-0}" == "1" ]]; then
-  # The three `wss://` contracts are non-default executables, so the package
-  # build above does not produce them.  Each runs the public client against a
-  # real broker: the run needs the shell's `openssl` and `nats-server` on
-  # `PATH`, and each executable links the package's C targets — the OpenSSL
-  # session bridge for all three, and the pre-terminated TLS terminator for the
-  # third.  A driver that blocks turns into a failed step rather than a hung
-  # gate.  This is the slow set; the default gate skips it.
+  # The `wss://` and direct-TLS contracts are non-default executables, so the
+  # package builds above do not produce them.  Each runs the public client
+  # against a real broker or a test-controlled loopback peer: the run needs the
+  # shell's `openssl` and `nats-server` on `PATH`, and every executable links
+  # the shared `transport-tls` OpenSSL archive (the WSS3 contract adds its own
+  # test-only terminator).  A step that blocks turns into a failed step rather
+  # than a hung gate.  This is the slow set; the default gate skips it.
   step "packages/transport-ws: wss contracts (slow set)"
   (cd packages/transport-ws \
     && lake build \
       nats-transport-ws-contract-wss-channel \
       nats-transport-ws-contract-wss-direct \
       nats-transport-ws-contract-wss-terminated \
+      nats-transport-ws-contract-wss-tls-errors \
     && echo 'wss contract: channel' \
-    && timeout 120 ./.lake/build/bin/nats-transport-ws-contract-wss-channel \
+    && timeout 180 ./.lake/build/bin/nats-transport-ws-contract-wss-channel \
     && echo 'wss contract: direct' \
-    && timeout 120 ./.lake/build/bin/nats-transport-ws-contract-wss-direct \
+    && timeout 180 ./.lake/build/bin/nats-transport-ws-contract-wss-direct \
     && echo 'wss contract: terminated' \
-    && timeout 120 ./.lake/build/bin/nats-transport-ws-contract-wss-terminated)
+    && timeout 180 ./.lake/build/bin/nats-transport-ws-contract-wss-terminated \
+    && echo 'wss contract: tls errors' \
+    && timeout 180 ./.lake/build/bin/nats-transport-ws-contract-wss-tls-errors)
+
+  step "packages/transport-tcp: direct-TLS contracts (slow set)"
+  (cd packages/transport-tcp \
+    && lake build \
+      nats-transport-tcp-contract-tls-direct \
+      nats-transport-tcp-contract-tls-untrusted-ca \
+      nats-transport-tcp-contract-tls-name-mismatch \
+      nats-transport-tcp-contract-tls-timeout \
+      nats-transport-tcp-contract-tls-plaintext-tail \
+      nats-transport-tcp-contract-tls-subscribe \
+      nats-transport-tcp-contract-tls-service \
+      nats-transport-tcp-contract-tls-io \
+      nats-transport-tcp-contract-tls-passive-close \
+    && echo 'tls contract: direct' \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-tls-direct \
+    && echo 'tls contract: untrusted-ca' \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-tls-untrusted-ca \
+    && echo 'tls contract: name-mismatch' \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-tls-name-mismatch \
+    && echo 'tls contract: timeout' \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-tls-timeout \
+    && echo 'tls contract: plaintext-tail' \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-tls-plaintext-tail \
+    && echo 'tls contract: subscribe' \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-tls-subscribe \
+    && echo 'tls contract: service' \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-tls-service \
+    && echo 'tls contract: io' \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-tls-io \
+    && echo 'tls contract: passive-close' \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-tls-passive-close)
 else
-  printf '== packages/transport-ws: wss contracts (slow set; NATS_LEAN_SLOW=1 to run)\n'
+  printf '== slow contracts (NATS_LEAN_SLOW=1 to run): four wss:// and nine direct-TLS executables\n'
 fi

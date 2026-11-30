@@ -99,9 +99,9 @@ required from outside.
 The 19 focused checks cover RFC 8032 Ed25519 signatures and public keys,
 canonical base64url spelling and length, invalid seed sizes at the Lean wrappers
 and at the raw entry points, `nkeyFromSeed`, strict `.creds`, `bearerJwt`, and
-the exact `CONNECT` field bindings. The core
-suite runs 233 checks, including the two public-NKey encoder checks. The three
-fake-peer scenarios in `examples/auth-nkey` are the client-route basis: NKey
+the exact `CONNECT` field bindings. The core suite (`NatsTest`, run by `nats-test`)
+includes the two public-NKey encoder checks. The three fake-peer scenarios in
+`examples/auth-nkey` are the client-route basis: NKey
 `nkey`+`sig`, seeded JWT `jwt`+`sig` with no `nkey`, and bearer JWT `jwt` alone
 with the signer never called. Run them with
 `cd examples/auth-nkey && nix develop -c lake exe nats-auth-nkey-flow-contract`

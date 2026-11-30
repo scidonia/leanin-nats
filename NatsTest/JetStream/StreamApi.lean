@@ -1,0 +1,452 @@
+/-
+  Checks for `Nats.JetStream.Api.Stream`: the stream administration subjects,
+  their request bodies and their typed responses.
+
+  Each subject fixture uses a different stream name, so a constructor wired to
+  another operation or to a fixed name cannot pass.  The subject refusals are
+  paired with the same constructors accepting a plain token in the same run.
+
+  The create request check binds the subject's stream to the configuration the
+  request encodes; the mismatch refusal is paired with the matching pair being
+  accepted in the same run.  The info request check asserts the exact
+  compressed body for an absent option set and for two different present
+  member sets, so an omitted member cannot be written as `null` and a present
+  member cannot be dropped.
+
+  The response decodes are driven by literal server-shaped JSON whose members
+  all carry distinct values, including a distinct stream state for the create
+  and info responses, and members this layer does not model.  A success
+  response of another operation's type, a missing `type`, and a non-string
+  `type` are refused while the correct type is accepted in the same run.  A
+  generic `system_response` type and a `success: false` beside an `error`
+  decode as `ApiError` failures, and the same delete decoder accepts a success
+  beside them.
+-/
+import Nats.JetStream.Api.Stream
+import NatsTest.Harness
+
+namespace NatsTest.JetStream.StreamApi
+
+open NatsTest
+open Lean
+open Nats.JetStream
+open Nats.JetStream.Api.Stream
+
+/-! ## Subjects -/
+
+/-- Each administration subject appends its own stream name as the final
+token; the fixtures use three different streams. -/
+def subjects : IO Result :=
+  let create := (StreamSubject.create? "ORDERS").toOption
+  let info := (StreamSubject.info? "PAYMENTS").toOption
+  let delete := (StreamSubject.delete? "INVOICES").toOption
+  check "stream create, info and delete subjects append their own stream at the name position"
+    (create == some "$JS.API.STREAM.CREATE.ORDERS" &&
+      info == some "$JS.API.STREAM.INFO.PAYMENTS" &&
+      delete == some "$JS.API.STREAM.DELETE.INVOICES")
+    s!"create {repr create}, info {repr info}, delete {repr delete}"
+
+/-- A name that is not a single subject token is refused by every subject
+constructor, while the same constructors accept a plain token in the same run.
+The empty name, a name carrying the subject separator, both wildcards and a
+name with a space are the refusals; `ORDERS` is the control. -/
+def subjectRefusals : IO Result :=
+  let name := "every stream subject constructor refuses a name that is not one subject token"
+  let invalid := ["", "OR.DERS", "*", ">", "OR DERS"]
+  let refused := invalid.all fun stream =>
+    (StreamSubject.create? stream).isOk == false &&
+      (StreamSubject.info? stream).isOk == false &&
+      (StreamSubject.delete? stream).isOk == false
+  let accepted :=
+    (StreamSubject.create? "ORDERS").isOk &&
+      (StreamSubject.info? "ORDERS").isOk &&
+      (StreamSubject.delete? "ORDERS").isOk
+  check name (refused && accepted) s!"refused {refused}, accepted {accepted}"
+
+/-! ## Request bodies -/
+
+/-- The configuration a create request carries; every member differs from the
+server default. -/
+private def ordersConfig : StreamConfig :=
+  { name := "ORDERS"
+    subjects := #["orders.created", "orders.shipped"]
+    retention := .workqueue
+    storage := .memory
+    max_consumers := 3
+    max_msgs := 100
+    max_msgs_per_subject := 10
+    max_bytes := 4096
+    max_age := 60000000000
+    max_msg_size := 1024
+    discard := .new
+    num_replicas := 3
+    no_ack := true
+    duplicate_window := 30000000000 }
+
+/-- A create request's subject names the stream the encoded configuration
+names. -/
+def createRequest : IO Result :=
+  let name := "a stream create request binds the subject's stream to the configuration it encodes"
+  match CreateRequest.make? "ORDERS" ordersConfig with
+  | .error message => check name false s!"build failed: {message}"
+  | .ok request =>
+    let body := CreateRequest.body request
+    let bodyName := (body.getObjVal? "name").toOption
+    let reparsed := (StreamConfig.ofJson? body).toOption
+    check name
+      (request.subject == "$JS.API.STREAM.CREATE.ORDERS" &&
+        bodyName == some (Json.str "ORDERS") &&
+        reparsed == some ordersConfig)
+      s!"subject {repr request.subject}, \
+        body name matches {bodyName == some (Json.str "ORDERS")}, \
+        reparsed to the configuration {reparsed == some ordersConfig}"
+
+/-- A create request refuses a configuration naming another stream and a name
+that is not a single subject token, while the matching pair is accepted in the
+same run. -/
+def createRequestRefusals : IO Result :=
+  let name := "a stream create request refuses a configuration naming another stream"
+  let mismatched := (CreateRequest.make? "ORDERS" { ordersConfig with name := "PAYMENTS" }).isOk
+  let matched := (CreateRequest.make? "ORDERS" ordersConfig).isOk
+  let badSubject := (CreateRequest.make? "OR.DERS" { ordersConfig with name := "OR.DERS" }).isOk
+  check name (!mismatched && matched && !badSubject)
+    s!"mismatched {mismatched}, matched {matched}, bad subject {badSubject}"
+
+/-- A stream info request writes only the members that are present; an absent
+option set is the empty object. -/
+def infoRequest : IO Result :=
+  let name := "a stream info request omits absent options and encodes the present ones"
+  let absent :=
+    match InfoRequest.make? "ORDERS" none with
+    | .error message => s!"build failed: {message}"
+    | .ok request => (InfoRequest.body request).compress
+  let details :=
+    match InfoRequest.make? "PAYMENTS" (some { deleted_details := some true, offset := some 5 }) with
+    | .error message => s!"build failed: {message}"
+    | .ok request => (InfoRequest.body request).compress
+  let filter :=
+    match InfoRequest.make? "INVOICES" (some { subjects_filter := some "orders.*" }) with
+    | .error message => s!"build failed: {message}"
+    | .ok request => (InfoRequest.body request).compress
+  check name
+    (absent == "{}" &&
+      details == "{\"deleted_details\":true,\"offset\":5}" &&
+      filter == "{\"subjects_filter\":\"orders.*\"}")
+    s!"absent {absent}, details {details}, filter {filter}"
+
+/-- A stream delete request carries the delete subject and an empty body. -/
+def deleteRequest : IO Result :=
+  let name := "a stream delete request carries the delete subject and an empty body"
+  match DeleteRequest.make? "INVOICES" with
+  | .error message => check name false s!"build failed: {message}"
+  | .ok request =>
+    let body := (DeleteRequest.body request).compress
+    check name
+      (request.subject == "$JS.API.STREAM.DELETE.INVOICES" && body == "{}")
+      s!"subject {repr request.subject}, body {body}"
+
+/-! ## Responses -/
+
+/-- A stream state as the server sends it, with a distinct value in every
+modeled field and one member this layer does not model. -/
+private def stateJson : String :=
+  "{\"messages\":7,\"bytes\":2048,\"first_seq\":3,\"last_seq\":11," ++
+  "\"consumer_count\":2,\"first_ts\":\"2026-11-29T10:00:00.000000001Z\"," ++
+  "\"last_ts\":\"2026-11-29T10:00:09.000000002Z\"," ++
+  "\"num_subjects\":5}"
+
+/-- The state `stateJson` decodes to. -/
+private def stateExpected : StreamState :=
+  { messages := 7
+    bytes := 2048
+    first_seq := 3
+    last_seq := 11
+    consumer_count := 2
+    first_ts := "2026-11-29T10:00:00.000000001Z"
+    last_ts := "2026-11-29T10:00:09.000000002Z" }
+
+/-- A stream state binds each count and timestamp to its own member. -/
+def streamState : IO Result :=
+  let name := "a stream state binds its counts and timestamps to their own members"
+  match StreamState.ofJsonString? stateJson with
+  | .error message => check name false s!"decode failed: {message}"
+  | .ok state => checkEq name stateExpected state
+
+/-- The state a create response reports; every field differs from the info
+response's state. -/
+private def createStateJson : String :=
+  "{\"messages\":11,\"bytes\":4096,\"first_seq\":5,\"last_seq\":17," ++
+  "\"consumer_count\":4,\"first_ts\":\"2026-11-29T10:00:02.000000003Z\"," ++
+  "\"last_ts\":\"2026-11-29T10:00:07.000000004Z\"}"
+
+/-- The state `createStateJson` decodes to. -/
+private def createState : StreamState :=
+  { messages := 11
+    bytes := 4096
+    first_seq := 5
+    last_seq := 17
+    consumer_count := 4
+    first_ts := "2026-11-29T10:00:02.000000003Z"
+    last_ts := "2026-11-29T10:00:07.000000004Z" }
+
+/-- The create response's success members without `did_create`, plus `domain`
+and `cluster`, which this layer does not model. -/
+private def createBaseMembers : String :=
+  "\"config\":" ++ Json.compress (Lean.toJson ordersConfig) ++ "," ++
+  "\"created\":\"2026-11-29T10:00:00Z\"," ++
+  "\"state\":" ++ createStateJson ++ "," ++
+  "\"ts\":\"2026-11-29T10:00:01Z\"," ++
+  "\"domain\":\"acc-eu\",\"cluster\":{\"name\":\"c1\"}"
+
+/-- The success members of a create response, without the `type` member. -/
+private def createMembers : String :=
+  createBaseMembers ++ ",\"did_create\":true"
+
+/-- A server-shaped create response. -/
+private def createResponseJson : String :=
+  "{\"type\":\"io.nats.jetstream.api.v1.stream_create_response\"," ++
+  createMembers ++ "}"
+
+/-- The create response a given `did_create` value decodes to. -/
+private def createShape (didCreate : Bool) : StreamCreateResponse :=
+  { config := ordersConfig
+    created := "2026-11-29T10:00:00Z"
+    state := createState
+    ts := "2026-11-29T10:00:01Z"
+    did_create := didCreate }
+
+/-- The response `createResponseJson` decodes to. -/
+private def createExpected : CreateResult :=
+  .ok (createShape true)
+
+/-- A create response binds its configuration, creation time, state, response
+time and creation flag to their own members. -/
+def createResponse : IO Result :=
+  let name := "a stream create response decodes its typed success shape"
+  match CreateResult.ofJsonString? createResponseJson with
+  | .error message => check name false s!"decode failed: {message}"
+  | .ok result => checkEq name createExpected result
+
+/-- `did_create` is optional: an omitted member and an explicit `false` both
+decode as `false`, an explicit `true` decodes as `true`, and a non-boolean
+member is refused while the omitted member is accepted by the same decoder in
+the same run. -/
+def createDidCreate : IO Result :=
+  let name := "an omitted or false did_create decodes as false while true stays true"
+  let decode (members : String) : Option CreateResult :=
+    (CreateResult.ofJsonString?
+      ("{\"type\":\"io.nats.jetstream.api.v1.stream_create_response\"," ++
+        members ++ "}")).toOption
+  let omitted := decode createBaseMembers == some (.ok (createShape false))
+  let explicitFalse :=
+    decode (createBaseMembers ++ ",\"did_create\":false") == some (.ok (createShape false))
+  let explicitTrue := decode createMembers == some (.ok (createShape true))
+  let wrongTyped := decode (createBaseMembers ++ ",\"did_create\":\"yes\"") == none
+  check name (omitted && explicitFalse && explicitTrue && wrongTyped)
+    s!"omitted and accepted {omitted}, explicit false {explicitFalse}, \
+      explicit true {explicitTrue}, non-boolean refused {wrongTyped}"
+
+/-- The configuration an info response reports; every member differs from the
+create request's configuration. -/
+private def paymentsConfig : StreamConfig :=
+  { name := "PAYMENTS"
+    subjects := #["payments.authorized", "payments.settled"]
+    retention := .interest
+    storage := .file
+    max_consumers := 5
+    max_msgs := 500
+    max_msgs_per_subject := 50
+    max_bytes := 8192
+    max_age := 120000000000
+    max_msg_size := 2048
+    discard := .old
+    num_replicas := 2
+    no_ack := false
+    duplicate_window := 60000000000 }
+
+/-- The state an info response reports; every field differs from the create
+response's state. -/
+private def infoStateJson : String :=
+  "{\"messages\":23,\"bytes\":8192,\"first_seq\":8,\"last_seq\":30," ++
+  "\"consumer_count\":6,\"first_ts\":\"2026-11-29T09:00:03.000000005Z\"," ++
+  "\"last_ts\":\"2026-11-29T09:00:08.000000006Z\"}"
+
+/-- The state `infoStateJson` decodes to. -/
+private def infoState : StreamState :=
+  { messages := 23
+    bytes := 8192
+    first_seq := 8
+    last_seq := 30
+    consumer_count := 6
+    first_ts := "2026-11-29T09:00:03.000000005Z"
+    last_ts := "2026-11-29T09:00:08.000000006Z" }
+
+/-- A server-shaped info response, with distinct paging values and `mirror`
+and `sources` members this layer does not model. -/
+private def infoResponseJson : String :=
+  "{\"type\":\"io.nats.jetstream.api.v1.stream_info_response\"," ++
+  "\"config\":" ++ Json.compress (Lean.toJson paymentsConfig) ++ "," ++
+  "\"created\":\"2026-11-29T09:00:00Z\"," ++
+  "\"state\":" ++ infoStateJson ++ "," ++
+  "\"ts\":\"2026-11-29T09:00:01Z\"," ++
+  "\"total\":42,\"offset\":7,\"limit\":100," ++
+  "\"mirror\":{\"name\":\"upstream\"},\"sources\":[]}"
+
+/-- The response `infoResponseJson` decodes to. -/
+private def infoExpected : InfoResult :=
+  .ok { config := paymentsConfig
+        created := "2026-11-29T09:00:00Z"
+        state := infoState
+        ts := "2026-11-29T09:00:01Z"
+        total := 42
+        offset := 7
+        limit := 100 }
+
+/-- An info response binds its configuration, creation time, state, response
+time and paging members to their own members. -/
+def infoResponse : IO Result :=
+  let name := "a stream info response decodes its typed success shape"
+  match InfoResult.ofJsonString? infoResponseJson with
+  | .error message => check name false s!"decode failed: {message}"
+  | .ok result => checkEq name infoExpected result
+
+/-- A server-shaped delete response. -/
+private def deleteResponseJson : String :=
+  "{\"type\":\"io.nats.jetstream.api.v1.stream_delete_response\",\"success\":true}"
+
+/-- A delete response binds its success flag to its own member. -/
+def deleteResponse : IO Result :=
+  let name := "a stream delete response decodes its success flag"
+  match DeleteResult.ofJsonString? deleteResponseJson with
+  | .error message => check name false s!"decode failed: {message}"
+  | .ok result => checkEq name (.ok { success := true }) result
+
+/-- A success response of another operation's type, one with no `type`, and one
+whose `type` is not a string are refused; the same decoder accepts the correct
+type in the same run. -/
+def wrongType : IO Result :=
+  let name := "a stream response requires its own success type and a string type member"
+  let otherOperation :=
+    "{\"type\":\"io.nats.jetstream.api.v1.stream_info_response\"," ++ createMembers ++ "}"
+  let noType := "{" ++ createMembers ++ "}"
+  let notAString := "{\"type\":42," ++ createMembers ++ "}"
+  let otherRefused := (CreateResult.ofJsonString? otherOperation).toOption.isNone
+  let missingRefused := (CreateResult.ofJsonString? noType).toOption.isNone
+  let typedRefused := (CreateResult.ofJsonString? notAString).toOption.isNone
+  let accepted := (CreateResult.ofJsonString? createResponseJson).isOk
+  check name (otherRefused && missingRefused && typedRefused && accepted)
+    s!"other operation {otherRefused}, missing type {missingRefused}, \
+      non-string type {typedRefused}, control {accepted}"
+
+/-- The API error a generic `system_response` carries. -/
+private def noResponders : ApiError :=
+  { code := 503, err_code := some 10039, description := some "no responders" }
+
+/-- The API error a delete failure carries. -/
+private def streamNotFound : ApiError :=
+  { code := 404, err_code := none, description := some "stream not found" }
+
+/-- A present `error` decides a response's outcome whatever its `type` says, for
+all three operations: the same generic `system_response` envelope decoded as a
+create response and as an info response is `noResponders`, and the operation's
+own delete type beside `success: false` is `streamNotFound`.  Each operation's
+decoder accepts a success in the same run.  The `type` is still required to be
+a string on an error response: an error envelope with no `type` and one with a
+non-string `type` are refused, and the same decoder accepts the generic
+envelope above. -/
+def errorResponses : IO Result :=
+  let name := "a server error decodes as an API error failure whatever the response type says"
+  let genericJson :=
+    "{\"type\":\"io.nats.jetstream.api.v1.system_response\"," ++
+    "\"error\":{\"code\":503,\"err_code\":10039,\"description\":\"no responders\"}}"
+  let createError :=
+    match CreateResult.ofJsonString? genericJson with
+    | .error message => s!"refused: {message}"
+    | .ok result => if result == .error noResponders then "failure" else "not the failure"
+  let infoError :=
+    match InfoResult.ofJsonString? genericJson with
+    | .error message => s!"refused: {message}"
+    | .ok result => if result == .error noResponders then "failure" else "not the failure"
+  let withSuccessJson :=
+    "{\"type\":\"io.nats.jetstream.api.v1.stream_delete_response\",\"success\":false," ++
+    "\"error\":{\"code\":404,\"description\":\"stream not found\"}}"
+  let withSuccess :=
+    match DeleteResult.ofJsonString? withSuccessJson with
+    | .error message => s!"refused: {message}"
+    | .ok result => if result == .error streamNotFound then "failure" else "not the failure"
+  let missingTypeRefused :=
+    (CreateResult.ofJsonString?
+      "{\"error\":{\"code\":503,\"description\":\"no responders\"}}").toOption.isNone
+  let typedTypeRefused :=
+    (CreateResult.ofJsonString? "{\"type\":42,\"error\":{\"code\":503}}").toOption.isNone
+  let deleteControl := (DeleteResult.ofJsonString? deleteResponseJson).isOk
+  let infoControl := (InfoResult.ofJsonString? infoResponseJson).toOption == some infoExpected
+  check name
+    (createError == "failure" && infoError == "failure" && withSuccess == "failure" &&
+      missingTypeRefused && typedTypeRefused && deleteControl && infoControl)
+    s!"generic create {createError}, generic info {infoError}, \
+      with success false {withSuccess}, missing type {missingTypeRefused}, \
+      non-string type {typedTypeRefused}, delete control {deleteControl}, \
+      info control {infoControl}"
+
+/-- Truncated text, a non-object document, a missing `type`, a non-string
+`type`, a wrong-typed configuration, a negative count, and a non-boolean
+`success` are refused, while the same decoders accept valid responses in the
+same run. -/
+def malformed : IO Result :=
+  let name := "malformed and wrongly typed stream responses are refused while valid ones decode"
+  let truncated :=
+    (CreateResult.ofJsonString?
+      "{\"type\":\"io.nats.jetstream.api.v1.stream_create_response\"").toOption.isNone
+  let notObject := (CreateResult.ofJsonString? "[]").toOption.isNone
+  let noType := (CreateResult.ofJsonString? ("{" ++ createMembers ++ "}")).toOption.isNone
+  let wrongTypedType :=
+    (CreateResult.ofJsonString? ("{\"type\":42," ++ createMembers ++ "}")).toOption.isNone
+  let wrongConfig :=
+    (CreateResult.ofJsonString?
+      ("{\"type\":\"io.nats.jetstream.api.v1.stream_create_response\"," ++
+        "\"config\":\"ORDERS\",\"created\":\"2026-11-29T10:00:00Z\"," ++
+        "\"state\":" ++ createStateJson ++ ",\"ts\":\"2026-11-29T10:00:01Z\"," ++
+        "\"did_create\":true}")).toOption.isNone
+  let negativeCount :=
+    (CreateResult.ofJsonString?
+      ("{\"type\":\"io.nats.jetstream.api.v1.stream_create_response\",\"config\":" ++
+        Json.compress (Lean.toJson ordersConfig) ++
+        ",\"created\":\"2026-11-29T10:00:00Z\"," ++
+        "\"state\":{\"messages\":-1,\"bytes\":4096,\"first_seq\":5,\"last_seq\":17," ++
+        "\"consumer_count\":4,\"first_ts\":\"a\",\"last_ts\":\"b\"}," ++
+        "\"ts\":\"2026-11-29T10:00:01Z\",\"did_create\":true}")).toOption.isNone
+  let wrongSuccess :=
+    (DeleteResult.ofJsonString?
+      "{\"type\":\"io.nats.jetstream.api.v1.stream_delete_response\",\"success\":\"yes\"}").toOption.isNone
+  let accepted :=
+    (CreateResult.ofJsonString? createResponseJson).isOk &&
+      (DeleteResult.ofJsonString? deleteResponseJson).isOk
+  check name
+    (truncated && notObject && noType && wrongTypedType && wrongConfig &&
+      negativeCount && wrongSuccess && accepted)
+    s!"truncated {truncated}, not an object {notObject}, missing type {noType}, \
+      non-string type {wrongTypedType}, wrong config {wrongConfig}, \
+      negative count {negativeCount}, non-boolean success {wrongSuccess}, \
+      control {accepted}"
+
+/-- Every stream administration check. -/
+def run : IO (List Result) := do
+  let subject ← subjects
+  let subjectRefused ← subjectRefusals
+  let create ← createRequest
+  let createRefused ← createRequestRefusals
+  let info ← infoRequest
+  let delete ← deleteRequest
+  let state ← streamState
+  let createResult ← createResponse
+  let createFlag ← createDidCreate
+  let infoResult ← infoResponse
+  let deleteResult ← deleteResponse
+  let otherType ← wrongType
+  let error ← errorResponses
+  let badInput ← malformed
+  return [subject, subjectRefused, create, createRefused, info, delete, state,
+    createResult, createFlag, infoResult, deleteResult, otherType, error, badInput]
+
+end NatsTest.JetStream.StreamApi

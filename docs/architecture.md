@@ -7,10 +7,10 @@ Lean processes speaking NATS, in two shapes:
 - **next to a broker** — a service in a cluster talks plaintext TCP to a NATS server on
   `127.0.0.1`, which is a leaf or cluster member and owns any encryption;
 - **from a dev machine** — a WebSocket carrier over `leanws`, plaintext `ws://` or
-  `wss://` with the peer verified by the carrier, because dev machines move and may
-  be a different machine every day. The core speaks no TLS in either case: a
-  `wss://` connection's certificate, host name and cipher belong to the carrier
-  that established it.
+  `wss://`, or the TCP carrier with verified `tls://`, because dev machines move and
+  may be a different machine every day. The peer's certificate, host name and cipher
+  belong to the carrier that established the verified TLS stream; the core speaks no
+  TLS in any case.
 
 The protocol is one thing. The way its bytes move is several. This document fixes the
 boundary between them.
@@ -29,11 +29,13 @@ graph TD
   request["Nats.Request · settlement"] --> session
   machine --> session
   msg --> session
+  js["Nats.JetStream · pure JetStream base layer, not on the client path"]
   wire --> svc["Nats.Service · contract, IO handler answer, pure responder session"]
   svc --> runtime["Nats.Service.Runtime · admits under the model mutex, forks the handler, completes, publishes"]
-  session --> tcp["packages/transport-tcp · Std.Async TCP"]
+  session --> tcp["packages/transport-tcp · Std.Async TCP, plaintext or verified tls://"]
   session --> ws["packages/transport-ws · leanws ws:// or verified wss://"]
-  ws -.-> tls["NatsTransport.WS.TLS · OpenSSL handshake, verified peer"]
+  tls["packages/transport-tls · Nats.Transport.TLS · OpenSSL handshake, verified peer"] -.-> tcp
+  tls -.-> ws
   runtime --> tcp
   runtime --> ws
   signer["packages/auth-nkey · Ed25519 signer"] -.-> auth
@@ -44,7 +46,11 @@ graph TD
 are pure: values in, values and effects out. `Nats.Service`'s contract and
 responder session are pure on the same terms; a handler's `respond` is the model's
 one `IO` field, and it returns its answer with the proof that it keeps the
-contract. Everything above the carrier is identical whichever transport is
+contract. The JetStream base layer, `Nats.JetStream`, is pure on the same terms:
+policy values, configuration and administration JSON, acknowledgement subjects and
+bodies, and the consumer's acknowledgement bookkeeping are values and functions,
+with no `IO` and no transport; `Nats.lean` imports only its axiom gate, so its JSON
+never reaches the root's import graph. Everything above the carrier is identical whichever transport is
 underneath; the one carrier fact the machine consults — whether verified TLS was
 established — changes only whether a server's TLS demand is answerable and what
 `CONNECT` declares. The drivers that couple the pure session to a carrier are the
@@ -52,11 +58,12 @@ transport packages — `packages/transport-tcp` over `Std.Async.TCP` and
 `packages/transport-ws` over the pinned `leanws` — and the responder loop they
 share, `Nats.Service.Runtime` (`Nats/Service/Runtime.lean:1-459`), is where that
 handler work and the transport's `IO` meet; `Nats.lean` does not import it. The
-TCP package speaks no TLS; the WebSocket package's carrier supplies `wss://` TLS
-itself: it verifies the peer's chain and host name before the upgrade runs, and
-reports that fact to the core, which then knows whether a server's TLS demand can
-be answered and what `CONNECT` must declare. No certificate, key or cipher
-reaches the core.
+two carriers' verified TLS is one shared package, `packages/transport-tls`: both
+the WebSocket upgrade for `wss://` and the TCP connection for direct `tls://`
+run over its stream, which verifies the peer's chain and host name before the
+carrier protocol proceeds. The carrier reports that fact to the core, which then
+knows whether a server's TLS demand can be answered and what `CONNECT` must
+declare. No certificate, key or cipher reaches the core.
 
 ## Packages
 
@@ -65,14 +72,19 @@ the unit that decides what a consumer pulls in.
 
 | package | contents | dependencies | why it is separate |
 | --- | --- | --- | --- |
-| `nats` (root) | `Wire`, `Info`, `Auth` parsing and encoding, `Connection`, the pure client model — `Headers`, `Msg`, `Subject`, `Subscription`, `Request`, `Client` — the responder side, `Service`, and the transport-neutral responder runtime `Nats/Service/Runtime.lean` | none | the part every consumer wants, and it builds in a sandbox with nothing fetched |
+| `nats` (root) | `Wire`, `Info`, `Auth` parsing and encoding, `Connection`, the pure client model — `Headers`, `Msg`, `Subject`, `Subscription`, `Request`, `Client` — the responder side, `Service`, the transport-neutral responder runtime `Nats/Service/Runtime.lean`, and the pure JetStream base layer `Nats/JetStream/` | none | the part every consumer wants, and it builds in a sandbox with nothing fetched |
 | `nats-auth` | the user/password and token credentials; no crypto | the core | these styles need no cryptography, so they stay independent of the crypto package |
 | `nats-auth-nkey` | seed-only NKey, seeded `.creds` JWT and bearer JWT; Ed25519 via OpenSSL | the core, OpenSSL | crypto is a native dependency the pure core must not carry |
-| `transport-tcp` | the socket, the read loop, and the TCP operations over the shared responder runtime | the core, Lean's `Std.Async` | the runtime and socket choice is a dependency the pure core must not carry |
-| `transport-ws` | the RFC 6455 upgrade and binary carrier over the pinned `leanws`, plaintext `ws://` or verified `wss://` through the package's own OpenSSL handshake (`NatsTransport/WS/TLS.lean`), the read loop, and the WebSocket operations over the same runtime | the core, `leanws` (pinned v0.4.0), OpenSSL | WebSocket framing and TLS are native dependencies the pure core must not carry |
+| `transport-tls` | the repository's one verified TLS stream: `Config`, `Error`, `establish` over a caller-owned socket, and the OpenSSL memory-BIO bridge | OpenSSL only — no core, no `leanws`, no transport | TLS and OpenSSL are dependencies the pure core must not carry, and one shared implementation keeps `wss://` and `tls://` from drifting |
+| `transport-tcp` | the socket, the read loop, plaintext `nats://` and verified direct `tls://` through the shared TLS stream, and the TCP operations over the shared responder runtime | the core, Lean's `Std.Async`, `transport-tls` | the runtime and socket choice is a dependency the pure core must not carry |
+| `transport-ws` | the RFC 6455 upgrade and binary carrier over the pinned `leanws`, plaintext `ws://` or verified `wss://` through the shared `transport-tls` stream, the read loop, and the WebSocket operations over the same runtime | the core, `leanws` (pinned v0.4.0), `transport-tls` | WebSocket framing is a native dependency the pure core must not carry; its TLS is the shared stream's |
 
-`wss://` is in the tree as well, and the topology does not change the boundary. A
-direct TLS listener announces `tls_required:true` in its `INFO`, and the client
+Both carriers' TLS is in the tree, and neither changes the boundary. Direct
+`tls://` is `TCP.Config.tls`: the server's plaintext `INFO` arrives first, the
+same socket is upgraded through the shared `packages/transport-tls` stream, and
+`CONNECT` then declares `tls_required:true`. `wss://` is the same shared stream
+under the WebSocket upgrade. A direct TLS listener announces `tls_required:true`
+in its `INFO`, and the client
 accepts that greeting because its carrier verified the peer. A TLS-terminating
 ingress in front of a plaintext listener (`no_tls: true`) passes an `INFO` that
 announces `false`, while the client's `CONNECT` still declares `tls_required:true`,
@@ -93,12 +105,14 @@ Phase 2a adds the pure client model: `Headers`, `Msg`, `Subject`,
 which is pure on the same terms — a contract, a handler that returns its answer
 with the proof that it keeps that contract, and the pure session that emits the
 publish effect for that answer. Phase 2b's driver and TCP carrier are in
-`packages/transport-tcp`, without reconnect or replay; the WebSocket transport in
-`packages/transport-ws` carries `ws://` and verified `wss://`.
+`packages/transport-tcp`, without reconnect or replay; that package also carries
+verified direct `tls://` through the shared `packages/transport-tls` stream. The
+WebSocket transport in `packages/transport-ws` carries `ws://` and verified
+`wss://` over the same stream.
 Phase 3's `packages/auth` supplies token and user/password credentials, and
 `packages/auth-nkey` implements the signer seam with the NKey, seeded-JWT and
-bearer-JWT credentials. Phase 4's `wss://` carrier exists; its reconnect and
-replay do not.
+bearer-JWT credentials. Phase 4's `wss://` and direct `tls://` carriers exist;
+their reconnect and replay do not.
 
 ## The invariant
 
@@ -131,8 +145,8 @@ requires TLS over a carrier that established no verified TLS, or that requires
 authentication with no credential supplied, ends the connection instead of producing
 a command that cannot work. One predicate decides both halves — the refusal and the
 `CONNECT` flag read the carrier's fact (`Nats.Connection.tlsDemandUnmet`,
-`Nats/Connection.lean:359`) — so a verified `wss://` carrier answers a demand a
-plaintext one refuses.
+`Nats/Connection.lean:361`) — so a verified `wss://` or direct `tls://` carrier
+answers a demand a plaintext one refuses.
 
 The subscription table is keyed by sid, and both it and the outbound policy — the
 payload limit, the protocol generation, the header and echo decisions — are plain
@@ -423,8 +437,10 @@ ingress is not a variation on a local socket; it changes the requirements.
 
 TLS in core — the core names no TLS type and holds no certificate, key or cipher; a
 carrier's TLS is the package's, and Lean's standard library still has no TLS client
-(`Std.Async.TCP.SSL` is an open PR, #14066). JetStream, which is a target after the four phases rather than a first-release
-component. The leafnode protocol, which is a server-to-server link (a leaf dials its hub on
+(`Std.Async.TCP.SSL` is an open PR, #14066). The JetStream runtime — push and pull
+service delivery, publish-with-ack, KV and blob — a target after the four phases
+rather than a first-release component; the pure base layer in `Nats/JetStream/` is in
+the tree, but it runs no exchange and observes no broker. The leafnode protocol, which is a server-to-server link (a leaf dials its hub on
 the hub's leafnode port, `7422` by default) and so can never be a client transport.
 Cluster discovery from `INFO.connect_urls`. TLS termination on the server side.
 
@@ -558,7 +574,7 @@ The run's trap removes the generated operator, account, system-account, user, cr
 configs.
 
 TLS client certificates are authentication but need a carrier that presents a
-certificate of its own, which the WebSocket TLS layer does not do, so they remain in
+certificate of its own, which the shared TLS layer does not do, so they remain in
 phase 4.
 
 ### 4. Transports beyond plain TCP
@@ -567,51 +583,83 @@ The WebSocket transport exists in `packages/transport-ws`, over the pinned
 `leanws` (`theoriclabs/leanws` v0.4.0, commit
 `f7619d85534f33309e328ee0da40d90089efcfcd`). It carries the NATS byte stream in
 RFC 6455 binary messages, keeps one client over one session, and carries `ws://` or
-`wss://` according to `Config.scheme`.
+`wss://` according to `Config.scheme`. Verified direct TLS is
+`packages/transport-tcp`'s `Config.tls`: the server's plaintext `INFO` arrives
+first, the same socket is upgraded through the shared stream, and `CONNECT` then
+declares `tls_required:true`.
 
-The `wss://` carrier is the package's own verified TLS layer
-(`NatsTransport/WS/TLS.lean:760`): the socket completes an OpenSSL handshake that
-requires a peer chain the trust store verifies and a certificate naming the URI's host,
-at TLS 1.2 or later, and `leanws`'s upgrade then runs over that verified stream. Trust
-is the system roots plus an optional PEM `Config.caFile`; when the system roots cannot
-be loaded a readable file is the anchor on its own, and with neither the connection
-fails before the handshake. No switch turns verification off, renegotiation is disabled,
-and no client certificate is presented.
+The `wss://` and `tls://` carriers run over one verified TLS layer,
+`packages/transport-tls` (`Nats.Transport.TLS.establish`): the socket completes
+an OpenSSL handshake that requires a peer chain the trust store verifies and a
+certificate naming the caller's host, at TLS 1.2 or later, and the WebSocket
+upgrade or the NATS stream then runs over that verified stream. Trust is the
+system roots plus an optional PEM `Config.caFile`; when the system roots cannot
+be loaded a readable file is the anchor on its own, and with neither the
+connection fails before the handshake. No switch turns verification off,
+renegotiation is disabled, and no client certificate is presented.
 
-Two topologies are supported and observed. A direct TLS listener announces
-`tls_required:true` in its `INFO`, and the client accepts that greeting because its
-carrier is verified, emitting `CONNECT` with `tls_required:true`. A plaintext listener
-(`websocket { no_tls: true }`) behind a TLS-terminating ingress passes an `INFO` that
-announces `false`, while the client still verifies the ingress and still declares
-`tls_required:true`. The evidence is three contracts: six `Channel` cases against a
-loopback TLS listener (a chain trusted through the default path, a distinct anchor
-supplied by `caFile`, the chain refusal with no usable default path, the same refusal
-relieved by a valid file, an unknown issuer, and a certificate that does not name the
-connected address); the direct client, whose server trace shows the `CONNECT` flag, the
-exact `PUB` payload and the flush's `PING`/`PONG`; and the pre-terminated client, whose
-trace shows the same `CONNECT` flag and the exact payload through a test-only C TLS
-terminator in front of the `no_tls` listener. Each is an observation of
-`nats-server v2.15.3`, `openssl`-generated fixture certificates and a loopback network —
-not a general server-acceptance or delivery guarantee.
+The `wss://` evidence is four contracts: six `Channel` cases against a loopback
+TLS listener (a chain trusted through the default path, a distinct anchor
+supplied by `caFile`, the chain refusal with no usable default path, the same
+refusal relieved by a valid file, an unknown issuer, and a certificate that does
+not name the connected address); the direct client, whose server trace shows the
+`CONNECT` flag, the exact `PUB` payload and the flush's `PING`/`PONG`; the
+pre-terminated client, whose trace shows the same `CONNECT` flag and the exact
+payload through a test-only C TLS terminator in front of the `no_tls` listener;
+and the typed TLS errors of an untrusted chain, a mismatched name, a stalled
+handshake and a stream cut without `close_notify`. The direct `tls://` evidence
+is nine contracts against a loopback `nats-server v2.15.3` TLS listener and two
+test-controlled peers: verified TLS before `CONNECT` on one connection, chain and
+name refusals, a bounded handshake, a refused plaintext tail, subscription
+delivery, service request/reply and drain, a typed TLS stream failure, and an
+idle client's typed passive close. Each
+is an observation of that build or a test-controlled peer, those fixture
+certificates and a loopback network — not a general server, proxy or trust-store
+guarantee.
 
 Reconnect remains absent. A transport supplies the same seam and no protocol; the
 machine retains the subscription table and outbound policy a reconnect transition would
 replay, but no such transition exists and nothing buffers across a drop. The machine also
 generates no periodic `PING`: it answers a server `PING` and issues a `PING` only for a
 flush. A tunnelled client must ignore `connect_urls` and `ws_connect_urls`; the core
-never follows advertised addresses in any case. `tls://` is not in the tree, and is built
-only if a client must speak NATS TLS directly, which is also what client-certificate
-authentication requires.
+never follows advertised addresses in any case. Client certificates (mTLS) are not in
+the tree.
 
 **Closed when** a dev machine reaches the cluster through `wss`, survives a dropped
 connection with subscriptions replayed, while a clustered service still talks plaintext to
-its own leaf. The `wss://` half is observed only against local listeners: nothing has
-reached a remote cluster through `wss`, no reconnect transition exists, and no publish is
-buffered across a drop. The phase stays open.
+its own leaf. The `wss://` and direct-`tls://` halves are observed only against local
+listeners and test-controlled peers: nothing has reached a remote cluster through `wss`,
+no reconnect transition exists, and no publish is buffered across a drop. The phase stays
+open.
 
 Running the client on leanin's executor is deferred, and not part of any phase: leanin's
 own client half is `Std.Async`, `awaitAsyncE` is the seam, and nothing above the carrier
 would change.
+
+### The JetStream base layer
+
+`Nats/JetStream/` is a pure base layer for the JetStream phase, not a fifth capability
+phase: it supplies the values an exchange is made of and closes nothing. It holds the
+six policy value sets, the stream and consumer configuration records with their
+`Lean.Data.Json` decoding and encoding, the `$JS.API.STREAM` and `$JS.API.CONSUMER`
+create/info/delete subjects with typed success or error envelopes, the ADR-37 v1/v2
+acknowledgement-subject parser and the acknowledgement bodies, the publish
+acknowledgement, and the consumer's acknowledgement-pending and redelivery transition.
+The consumer transition's four audited results state its well-formedness invariant, its
+explicit and cumulative settlement rules, and the redelivery refresh, each with a
+concrete witness ([proof map](../code_map/proofs.md#the-jetstream-consumer-results)).
+
+`Nats.lean:26` imports only the group's axiom gate. The JSON configuration and
+administration modules stay outside the root import graph, and the two umbrellas
+`Nats/JetStream/Config.lean` and `Nats/JetStream/Api.lean` are compiled through the
+checks' coverage module (`NatsTest/JetStream/Umbrellas.lean:10-14`).
+
+What it does not do: no JetStream-aware service runtime (push or pull), no client
+publish-with-ack wrapper or submit-and-wait composition, no KV or blob, no transport or
+`IO` in these modules, and no check contacts a broker. Reasoning about JetStream
+delivery therefore remains a later phase's: a claim about messages is made under
+hypotheses named at the use site, never assumed as an axiom. The base layer supplies
+values and one pure transition, not a delivery claim.
 
 ## What a proof here can be about
 
@@ -638,6 +686,10 @@ promise something no server agreed to.
   subject and a repeat emits none, a reply-less request emits nothing, distinct
   requests keep their own replies across completion order, and the drain, close
   and non-open cases hold over this session's states and effects.
+  The JetStream gate's four results in `Nats/JetStream/Invariants/` add the pure
+  acknowledgement-pending model's well-formedness invariant and its explicit,
+  cumulative and redelivery rules; they quantify over that model's pending list,
+  policy and input.
   The message-ownership
   results in `Nats/Connection/Invariants/` and `Nats/Client/Invariants/` add the byte
   boundary of the hand-over: the frame copy, the field and header ranges, and their
@@ -660,10 +712,12 @@ promise something no server agreed to.
 | wire, `INFO` and credentials | byte strings, no socket |
 | the machine | scripted byte sequences and effects, no socket and no broker |
 | the pure client model | commands, scripted server bytes, literal deadlines and effects, no socket and no broker |
+| the JetStream base layer | literal JSON, acknowledgement subjects and scripted consumer states, no socket and no broker |
 | the pure service model | literal header blocks and payloads through the responder session's transition, no socket and no broker |
-| core over TCP | a real `nats-server` started by the check, plaintext (`packages/transport-tcp`); one observation of that build, not a proof |
-| core over WebSocket | a real `nats-server` with a plaintext `websocket` listener (`no_tls: true`), started by the check (`packages/transport-ws`); ten of its eighteen checks run against `nats-server v2.15.3`, the rest against a loopback peer |
-| the `wss://` carrier and client | three contracts against a real `nats-server v2.15.3`: six `Channel` cases over a TLS WebSocket listener with `openssl`-generated fixture certificates, a direct `Config.scheme := .wss` publish and flush against that listener, and the same client against a `no_tls: true` listener behind a test-only C TLS terminator (`packages/transport-ws/NatsTransportWsTest/ContractWss*.lean`, run by `scripts/check-slow.sh`); observations of that build and those fixtures |
+| core over TCP | a real `nats-server` started by the check, plaintext (`packages/transport-tcp`); its fifteen checks include the plaintext-default check; one observation of that build, not a proof |
+| core over WebSocket | a real `nats-server` with a plaintext `websocket` listener (`no_tls: true`), started by the check (`packages/transport-ws`); eleven of its nineteen checks run against `nats-server v2.15.3`, the rest against a loopback peer |
+| the `wss://` carrier and client | four contracts against a real `nats-server v2.15.3` and a test-controlled peer: six `Channel` cases over a TLS WebSocket listener with `openssl`-generated fixture certificates, a direct `Config.scheme := .wss` publish and flush against that listener, the same client against a `no_tls: true` listener behind a test-only C TLS terminator, and the typed TLS errors of a refused chain, a refused name, a handshake deadline and a truncated stream (`packages/transport-ws/NatsTransportWsTest/ContractWss*.lean`, run by `scripts/check-slow.sh`); observations of that build and those fixtures |
+| the direct `tls://` carrier and client | nine contracts against a loopback `nats-server v2.15.3` TLS listener and two test-controlled peers (`packages/transport-tcp/NatsTransportTest/ContractTls*.lean`, run by `scripts/check-slow.sh`): verified TLS before `CONNECT` on one connection, chain and name refusals, a bounded handshake, a refused plaintext tail, subscription delivery, service request/reply and drain, a typed TLS stream failure, and an idle client's typed passive close; observations of that build and those fixtures |
 | one scenario at a time | deterministic loopback peers, no broker (`packages/transport-ws/tests` driven by `NatsTransportWsTest/Contract*.lean`, `packages/transport-tcp/tests` driven by `NatsTransportTest/Contract*.lean`) |
 
 The service side's pure model has its own check group, `NatsTest/Service.lean`: it
