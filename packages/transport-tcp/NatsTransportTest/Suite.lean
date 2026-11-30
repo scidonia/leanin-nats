@@ -8,6 +8,7 @@
 -/
 import NatsTransportTest.Broker
 import NatsTransportTest.Checks
+import NatsTransportTest.PlaintextPeer
 import NatsTransport.Service
 
 namespace Nats.Transport.TCP.Test
@@ -668,6 +669,38 @@ def checkServiceFlushRollback (checks : Checks) : IO Unit :=
         pure (.error s!"the failed setup should have subscribed {subject} and then withdrawn that subscription; recorded: {text}")
     | .ok _ => pure (.error "a withheld flush acknowledgement should have failed the setup")
 
+/-- Omitting the TLS configuration keeps the plaintext carrier, and the
+caller's configured host and port are the ones used.
+
+A local peer on a non-default port records the core's `CONNECT`, parsed with
+`Nats.Info.parse`, and the check reads `tls_required` from that field: `false`
+means no TLS handshake was attempted and the greeting was answered on the
+plaintext socket.  The default configuration is asserted too — `tls` is `none`
+and the port is still the protocol's 4222 — so selecting TLS is the only way to
+leave the plaintext carrier and no default port moved. -/
+def checkPlaintextDefault (checks : Checks) : IO Unit :=
+  checks.check "start: the default configuration is plaintext on the caller's port and declares tls_required:false" do
+    let default : Config := {}
+    if default.tls.isSome then
+      return .error "the default configuration selected TLS"
+    if default.port != 4222 then
+      return .error s!"the default port is {default.port}, not 4222"
+    let peer ← PlaintextPeer.start
+    try
+      if peer.port == 4222 then
+        return .error "the peer bound the default port 4222, so the configured port would not be distinguished"
+      let _client ← startClient checks peer.port
+      match ← peer.connectWithin 3000 with
+      | none => return .error "the peer read no CONNECT within 3000 ms"
+      | some (.error message) => return .error message
+      | some (.ok info) =>
+        if info.tlsRequired then
+          return .error "the CONNECT declared tls_required:true with TLS not configured"
+        else
+          return .ok ()
+    finally
+      peer.stop
+
 /-- Run every check against one broker. -/
 def runChecks (checks : Checks) (port : UInt16) : IO Unit := do
   checkHandshake checks port
@@ -684,5 +717,6 @@ def runChecks (checks : Checks) (port : UInt16) : IO Unit := do
   checkServiceRollback checks
   checkServiceRejectsWildcardSubject checks
   checkServiceFlushRollback checks
+  checkPlaintextDefault checks
 
 end Nats.Transport.TCP.Test

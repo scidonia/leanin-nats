@@ -33,7 +33,7 @@ are outside this map's scope.
 | [Nats/Wire.lean](../Nats/Wire.lean) | the protocol's byte format and the view decoder | `encode` (`Nats/Wire.lean:710`), `decode` (`Nats/Wire.lean:922`), `decodeSlice` (`:997`), `ownFrame` (`:529`), `rebase` (`:536`), `Buffer` (`:1120`) |
 | [Nats/Info.lean](../Nats/Info.lean) | the `INFO` options object | `Nats.Info.parse` (`Nats/Info.lean:408`) |
 | [Nats/Auth.lean](../Nats/Auth.lean) | credentials and `CONNECT` auth fields | `Nats.Auth.parseCreds` (`Nats/Auth.lean:334`), `Nats.Auth.jwtAuth` (`Nats/Auth.lean:444`) |
-| [Nats/Connection.lean](../Nats/Connection.lean) | the protocol machine | `Nats.Connection.start` (`:334`), `tlsDemandUnmet` (`:358`), `handshake` (`:372`), `deliver` (`:421`), `feed` (`:575`), `publish` (`:614`) |
+| [Nats/Connection.lean](../Nats/Connection.lean) | the protocol machine | `Nats.Connection.start` (`:335`), `tlsDemandUnmet` (`:360`), `handshake` (`:374`), `deliver` (`:423`), `feed` (`:577`), `publish` (`:616`) |
 | [Nats/Headers.lean](../Nats/Headers.lean) | the `HMSG` header block as ranges of the header view | `Nats.Headers.parseHeaders` (`:365`), `isNoResponders` (`:253`) |
 | [Nats/Msg.lean](../Nats/Msg.lean) | a delivered message, every byte field a view of its own frame | `Nats.Msg` (`:37`) |
 | [Nats/Subject.lean](../Nats/Subject.lean) | subjects, queue groups and inboxes | `isPublishSubject` (`:121`), `isSubscribeSubject` (`:140`), `inbox` (`:152`) |
@@ -114,22 +114,22 @@ command plus the consumer model and its three result modules
 2. **Frames to effects.** `Nats.Connection.feed` appends the read to the state's
    `Buffer`, splits the window with the private `takeFrames` over `decodeSlice`,
    and applies each frame through `stepAll` and `step`, which return the next
-   `State` and the ordered `Effect`s (`Nats/Connection.lean:519-593`).
+   `State` and the ordered `Effect`s (`Nats/Connection.lean:521-595`).
 3. **Effects.** An `Effect` is `send` (bytes for a transport), `deliver` (a message for
    the subscription its sid names), `flushAcked` (a settled flush, by number),
    `report` (a recoverable server error) or `closed` (the end, with a cause)
    (`Nats/Connection.lean:129-146`).
 4. **Commands.** A caller command is a function from a `State` to an
    `Except String Outcome`. A refusal is an error and emits nothing, so a caller's
-   mistake never becomes bytes on the wire (`Nats/Connection.lean:614-699`).
+   mistake never becomes bytes on the wire (`Nats/Connection.lean:616-701`).
 5. **The greeting.** The first `INFO` reaches `handshake` through `greet`: the
    options object is read by `Nats.Info.parse`, and the greeting is refused when it
    demands TLS the carrier did not establish or authentication the caller cannot
-   supply (`tlsDemandUnmet`, `:358`; `handshake`, `:372`). Otherwise it is answered
+   supply (`tlsDemandUnmet`, `:360`; `handshake`, `:374`). Otherwise it is answered
    with `CONNECT` built by `connectOptions` (`:245-259`), whose `tls_required` is the
    carrier's fact. A later
    `INFO` goes through `update`, which applies the payload limit it carries and
-   rebuilds nothing (`Nats/Connection.lean:473-482`).
+   rebuilds nothing (`Nats/Connection.lean:475-484`).
 6. **Credentials.** Credential text → `Nats.Auth.parseCreds` → a `Creds` value; a
    chosen `Nats.Connection.Credential` becomes `CONNECT` auth fields through
    `Nats.Auth`'s four constructors (`Nats/Auth.lean:334-351,353-364`,

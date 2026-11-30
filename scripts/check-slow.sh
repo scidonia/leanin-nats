@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Run the workspace gate including the slow WSS contract executables, which
-# generate certificates and start real brokers.  The default `scripts/check.sh`
+# Run the workspace gate including the slow contract executables: four `wss://`
+# clients and nine direct-TLS clients, which generate certificates and start
+# real brokers or test-controlled loopback peers.  The default `scripts/check.sh`
 # skips them for the fast CI gate.
 set -euo pipefail
 

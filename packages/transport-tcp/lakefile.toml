@@ -13,6 +13,11 @@ defaultTargets = ["NatsTransport", "NatsTransportTest", "nats-transport-tcp-test
 name = "nats"
 path = "../.."
 
+# The shared verified TLS stream.
+[[require]]
+name = "transport-tls"
+path = "../transport-tls"
+
 [[lean_lib]]
 name = "NatsTransport"
 
@@ -24,3 +29,39 @@ name = "NatsTransportTest"
 [[lean_exe]]
 name = "nats-transport-tcp-test"
 root = "NatsTransportTest.Main"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-tls-direct"
+root = "NatsTransportTest.ContractTlsDirect"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-tls-untrusted-ca"
+root = "NatsTransportTest.ContractTlsUntrustedCa"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-tls-name-mismatch"
+root = "NatsTransportTest.ContractTlsNameMismatch"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-tls-timeout"
+root = "NatsTransportTest.ContractTlsTimeout"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-tls-plaintext-tail"
+root = "NatsTransportTest.ContractTlsPlaintextTail"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-tls-subscribe"
+root = "NatsTransportTest.ContractTlsSubscribe"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-tls-service"
+root = "NatsTransportTest.ContractTlsService"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-tls-io"
+root = "NatsTransportTest.ContractTlsIo"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-tls-passive-close"
+root = "NatsTransportTest.ContractTlsPassiveClose"

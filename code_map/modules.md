@@ -105,7 +105,7 @@ know is skipped whole rather than searched for (`:1-22`).
 `tlsAvailable`, `headers`, `jetstream`. Every field defaults, so an absent member
 keeps the protocol's reading. `Nats.Connection` reads six of them when it builds the
 handshake: `tlsRequired`, `authRequired`, `nonce`, `proto`, `maxPayload`, `headers`
-(`Nats/Connection.lean:372-386`). The rest are carried in the value and have no
+(`Nats/Connection.lean:374-388`). The rest are carried in the value and have no
 consumer in the machine.
 
 **Scanning.** `skipSpace` (`:38`), `skipString` (`:67`) and `skipValue` (`:146`) are
@@ -191,20 +191,20 @@ clock, and does not reconnect, replay subscriptions or buffer publishes across a
 `credential`, `signer`, `policy`, `subscriptions`, `pendingFlushes`, `nextFlush`,
 `buffer` and `carrierTlsEstablished`, the last being the transport's fact rather than
 the machine's. `Effect` (`:129`) is `send`, `deliver`, `flushAcked`, `report`, `closed`.
-`Outcome` (`:322`) pairs a state with its effects. `Subscription` (`:89`) keeps
+`Outcome` (`:323`) pairs a state with its effects. `Subscription` (`:89`) keeps
 subject, queue group, sid, delivered count and `UNSUB` limit; `Delivery` (`:108`) keeps
 subject, sid, reply subject, optional header and payload, each a `View` of the
 message's own frame.
 
-**Start and greeting.** `start` (`:334`) is a machine awaiting `INFO`, holding the
+**Start and greeting.** `start` (`:335`) is a machine awaiting `INFO`, holding the
 credential and signer; its `carrierTlsEstablished` starts false because the machine
 speaks no TLS, and only a transport that completed a verified handshake sets it
-(`:318`, `:334`). `handshake` (`:372`) refuses an `INFO` under `tlsDemandUnmet` (`:358`) —
+(`:319`, `:335`). `handshake` (`:374`) refuses an `INFO` under `tlsDemandUnmet` (`:360`) —
 a TLS demand over a carrier that established none, or authentication with no
 credential — before emitting anything; otherwise it
 binds the credential's fields through `Nats.Auth`, records
 `OutboundPolicy { maxPayload, proto, headers, echo := proto < 1 }`, and sends one
-`CONNECT` (`:372-391`). `connectOptions` (`:245`) writes the mandatory members first
+`CONNECT` (`:374-393`). `connectOptions` (`:245`) writes the mandatory members first
 and in fixed order — `verbose:false`, `pedantic:false`, `tls_required` from the
 carrier's fact, `lang:"Lean"`, `version:"0.1.0"`, `protocol:1` — then `echo:false`
 when the server speaks protocol 1 or later, then `headers:true` and
@@ -212,58 +212,58 @@ when the server speaks protocol 1 or later, then `headers:true` and
 in their bound order (`:245-259`). Auth values are escaped as JSON strings
 (`:192-208`), because a token or password may carry a quote.
 
-**Frames.** `step` (`:519`) dispatches on phase: a terminal machine ignores every
+**Frames.** `step` (`:521`) dispatches on phase: a terminal machine ignores every
 frame; before the greeting only `INFO`, `-ERR` and `+OK` are meaningful, and `PING`,
-`PONG`, `MSG` or `HMSG` end the connection (`:519-527`). In `connected` and
-`draining`, `applyFrame` (`:499`) updates on `INFO`, delivers `MSG`/`HMSG`, answers a
+`PONG`, `MSG` or `HMSG` end the connection (`:521-529`). In `connected` and
+`draining`, `applyFrame` (`:501`) updates on `INFO`, delivers `MSG`/`HMSG`, answers a
 server `PING` with `PONG`, settles a flush on `PONG`, drops `+OK`, and classifies
-`-ERR` through `complaint`. `stepAll` (`:541`) folds frames in order, so a frame that
+`-ERR` through `complaint`. `stepAll` (`:543`) folds frames in order, so a frame that
 ends the connection is followed by nothing.
 
 **Server errors.** `isRecoverable` (`:177`) lists the recoverable class by prefix —
 `Invalid Subject` and the two permission violations — so an error this client does not
-classify is fatal. `complaint` (`:391`) turns a recoverable error into a single
-`report` and keeps the state; anything else goes through `failure` (`:343`), which
+classify is fatal. `complaint` (`:393`) turns a recoverable error into a single
+`report` and keeps the state; anything else goes through `failure` (`:344`), which
 leaves a terminal state alone and otherwise records `failed cause` with one `closed`
 effect.
 
-**Deliveries and flushes.** `deliver` (`:421`) routes to the sid the frame names
-through `findSubView` (`:405`), ends the connection on an unknown sid, and retires a
+**Deliveries and flushes.** `deliver` (`:423`) routes to the sid the frame names
+through `findSubView` (`:407`), ends the connection on an unknown sid, and retires a
 subscription after the delivery that reaches its `UNSUB` limit. The emitted `Delivery`
 is built from the views the frame already carries, so it copies no message bytes; that
-is the `deliver_emits_exact_views_after_sub_lookup` result. `acknowledged` (`:451`)
+is the `deliver_emits_exact_views_after_sub_lookup` result. `acknowledged` (`:453`)
 settles exactly the oldest pending flush and, in `draining`, closes when it settles the
 last one; a `PONG` with nothing outstanding settles nothing.
 
-**Later `INFO`.** `update` (`:473`) parses the object and applies the `max_payload` it
+**Later `INFO`.** `update` (`:475`) parses the object and applies the `max_payload` it
 carries, keeping the previous limit when the frame omits it. It rebuilds no
 `CONNECT`: what the handshake said about protocol generation and headers is already on
 the wire. Advertised addresses are never read, because `Nats.Info` drops them.
 
-**Caller commands.** `requireConnected` (`:598`) is the phase gate, and its refusals
-name the phase. `publish` (`:614`) checks `payload.size` against the known limit before
-emitting anything and returns no effects on refusal. `subscribe` (`:627`) refuses an
-empty or duplicate sid. `unsubscribe` (`:645`) drops the subscription or records the
+**Caller commands.** `requireConnected` (`:600`) is the phase gate, and its refusals
+name the phase. `publish` (`:616`) checks `payload.size` against the known limit before
+emitting anything and returns no effects on refusal. `subscribe` (`:629`) refuses an
+empty or duplicate sid. `unsubscribe` (`:647`) drops the subscription or records the
 message limit, and still writes the command because the server counts its own
-deliveries. `flush` (`:668`) numbers the flush and appends it to the queue. `close`
-(`:682`) closes at once before the greeting, closes at once when no flush is
+deliveries. `flush` (`:670`) numbers the flush and appends it to the queue. `close`
+(`:684`) closes at once before the greeting, closes at once when no flush is
 outstanding, enters `draining` when one is, and refuses the phases that are already
 ending or ended. Nothing is sent by `close`: the protocol has no close command.
 
-**Reads to frames.** `feed` (`:575`) refuses a terminal connection, appends the read to
+**Reads to frames.** `feed` (`:577`) refuses a terminal connection, appends the read to
 the buffered window through `Buffer.append`, applies the frames through `stepAll`,
 keeps any unfinished suffix as `Buffer.ofView leftover`, and ends the connection with
 the decoder's reason when the front of the window can never become a frame. The
-splitter `takeFrames` (`:559`) is private and total: it recurses on the decoded
+splitter `takeFrames` (`:561`) is private and total: it recurses on the decoded
 remainder, and `termination_by buf.size` is discharged by the size bound `decodeSlice`
-carries in its own return type (`:565-566`).
+carries in its own return type (`:567-568`).
 
-`DecodeTrace` (`:716`) records what the view decoder does to a window — stop
+`DecodeTrace` (`:718`) records what the view decoder does to a window — stop
 incomplete, stop malformed, or take one frame and continue — and
-`feed_refines_decoded_frames` (`:841`) proves that the frames `feed` applies are
+`feed_refines_decoded_frames` (`:843`) proves that the frames `feed` applies are
 exactly a trace's frames, that a malformed tail appends the close after the effects of
 the valid prefix, and that the appended failure effects contain no `Send`. Concrete
-witnesses for all three branches sit beside it (`:1039-1083`).
+witnesses for all three branches sit beside it (`:1041-1085`).
 
 ## `Nats.Headers` — the `HMSG` header block, as views
 
