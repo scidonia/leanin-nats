@@ -97,7 +97,7 @@ item branch is pushed, and no pull request is opened.
     `lean_get_linker_flags` already adds `-luv`, `-lssl` and `-lcrypto`, so
     removing a duplicate package flag proves nothing. L0 observes the effective
     final link command and the archive symbols; a controlled link with LeanIn's
-    `netuv` archive omitted must fail with unresolved `lean_netuv_*` symbols.
+    `netuv` archive omitted must fail with unresolved `np_uv_*` symbols.
     A live TLS reference and the `leanintls` proof belong to L1, where TLS is
     actually called, and are not a reason to broaden L0.
 
@@ -202,7 +202,7 @@ carrier and the broker, and LeanIn's OpenSSL bridge remains trusted native code.
       "branch": "wi/l0-package-bootstrap",
       "evidence": [
         "`nix develop -c bash -c 'cd packages/transport-leanin && lake build && ./.lake/build/bin/nats-transport-leanin-smoke'` runs a LeanIn TCP exchange on loopback and observes the peer's exact bytes and clean close",
-        "the effective final link command for the smoke executable names LeanIn's `netuv` archive and the built `leanintls` archive; the smoke's object references `lean_netuv_*` symbols, and a controlled link with the `netuv` archive omitted fails with unresolved symbols; duplicate `-luv`/`-lssl`/`-lcrypto` flags are not used as a sensitivity control because Lean 4.35's own linker flags already supply them",
+        "the effective final link command for the smoke executable names LeanIn's `netuv` archive and the built `leanintls` archive; the linked LeanIn module object (`LeanIn/Runtime/Io.c.o.export`) carries undefined `np_uv_*` symbols that `libnetuv.a` defines, and a controlled link with the `netuv` archive omitted fails with those unresolved symbols; duplicate `-luv`/`-lssl`/`-lcrypto` flags are not used as a sensitivity control because Lean 4.35's own linker flags already supply them",
         "`lake-manifest.json` records `leanin` at `be15e0f69ca6d922a05db50e3168d77bb2f314ba`, and `flake.nix` carries the same revision as a source-only input",
         "the package imports only `Nats` and `LeanIn`; the smoke program calls no `Std.Async` operation"
       ],
