@@ -11,7 +11,7 @@ Everything described here is pure data and functions, except a service handler's
 protocol nor the client model names `IO`, reads a clock, spawns a thread, opens a socket
 or touches a file (`Nats/Wire.lean:1-22`, `Nats/Auth.lean:1-35`,
 `Nats/Connection.lean:1-48`, `Nats/Headers.lean:1-29`,
-`Nats/Client/Session.lean:1-74`, `Nats/Service/Session.lean:1-41`). In the core,
+`Nats/Client/Session.lean:1-74`, `Nats/Service/Session.lean:1-43`). In the core,
 `IO` appears in a handler's `respond` field and in its one `IO` module, the
 transport-neutral responder runtime, `Nats/Service/Runtime.lean`,which is mapped below and is not in `Nats.lean`'s import graph. Other `IO` lives in the
 checks under `NatsTest/` and in the optional packages under `packages/`; the packages
@@ -32,24 +32,24 @@ are outside this map's scope.
 | [Nats/Wire.lean](../Nats/Wire.lean) | the protocol's byte format and the view decoder | `encode` (`Nats/Wire.lean:710`), `decode` (`Nats/Wire.lean:922`), `decodeSlice` (`:997`), `ownFrame` (`:529`), `rebase` (`:536`), `Buffer` (`:1120`) |
 | [Nats/Info.lean](../Nats/Info.lean) | the `INFO` options object | `Nats.Info.parse` (`Nats/Info.lean:408`) |
 | [Nats/Auth.lean](../Nats/Auth.lean) | credentials and `CONNECT` auth fields | `Nats.Auth.parseCreds` (`Nats/Auth.lean:334`), `Nats.Auth.jwtAuth` (`Nats/Auth.lean:444`) |
-| [Nats/Connection.lean](../Nats/Connection.lean) | the protocol machine | `Nats.Connection.start` (`:334`), `tlsDemandUnmet` (`:358`), `handshake` (`:372`), `deliver` (`:421`), `feed` (`:575`), `publish` (`:614`) |
-| [Nats/Headers.lean](../Nats/Headers.lean) | the `HMSG` header block as ranges of the header view | `Nats.Headers.parseHeaders` (`:365`), `isNoResponders` (`:253`) |
+| [Nats/Connection.lean](../Nats/Connection.lean) | the protocol machine | `Nats.Connection.start` (`:335`), `tlsDemandUnmet` (`:359`), `handshake` (`:373`), `deliver` (`:422`), `feed` (`:576`), `publish` (`:626`) |
+| [Nats/Headers.lean](../Nats/Headers.lean) | the `HMSG` header block as ranges of the header view, and its canonical encoder | `Nats.Headers.parseHeaders` (`:371`), `HeaderBlock.encode` (`:520`), `HeaderBlock.encodedSize` (`:397`), `isNoResponders` (`:259`) |
 | [Nats/Msg.lean](../Nats/Msg.lean) | a delivered message, every byte field a view of its own frame | `Nats.Msg` (`:37`) |
 | [Nats/Subject.lean](../Nats/Subject.lean) | subjects, queue groups and inboxes | `isPublishSubject` (`:121`), `isSubscribeSubject` (`:140`), `inbox` (`:152`) |
-| [Nats/Subscription.lean](../Nats/Subscription.lean) | bounded queue state and options | `Nats.Options` (`:46`), `Nats.Subscription` (`:106`) |
+| [Nats/Subscription.lean](../Nats/Subscription.lean) | bounded queue state and options | `Nats.Options` (`:46`), `Nats.Subscription` (`:83`) |
 | [Nats/Request.lean](../Nats/Request.lean) | a request's outcome | `RequestError` (`:23`), `RequestResult` (`:34`) |
 | [Nats/Client/Inbound.lean](../Nats/Client/Inbound.lean) | the inbound payload limit and the frame walk | `step` (`:78`), `takeFrames` (`:130`), `feed` (`:178`) |
 | [Nats/Client/Queue.lean](../Nats/Client/Queue.lean) | queue transitions and accounting | `receive` (`:131`), `deliver` (`:223`), `run` (`:325`) |
-| [Nats/Client/Request.lean](../Nats/Client/Request.lean) | the request tracker | `request` (`:145`), `settledResult` (`:163`), `respond` (`:174`), `timeout` (`:188`) |
-| [Nats/Client/Session.lean](../Nats/Client/Session.lean) | the pure client session | `connect` (`:539`), `feed` (`:635`), `publish` (`:647`), `request` (`:753`), `close` (`:1097`), `stepInput` (`:1158`) |
+| [Nats/Client/Request.lean](../Nats/Client/Request.lean) | the request tracker | `request` (`:149`), `settledResult` (`:167`), `respond` (`:178`), `timeout` (`:192`) |
+| [Nats/Client/Session.lean](../Nats/Client/Session.lean) | the pure client session | `connect` (`:539`), `feed` (`:635`), `publish` (`:651`), `request` (`:761`), `close` (`:1151`), `stepInput` (`:1218`) |
 | [Nats/Client.lean](../Nats/Client.lean) | the model's public names | `Nats.Event` (`:51`) |
-| [Nats/Service/Handler.lean](../Nats/Service/Handler.lean) | a subject-keyed handler, its contract, and the proof-carrying answer its `IO` work returns | `Contract` (`:39`), `Answer` (`:51`), `Handler` (`:62`), `answer_satisfies_contract` (`:73`) |
-| [Nats/Service/Session.lean](../Nats/Service/Session.lean) | the responder session: pending entries, the total transition and the lifecycle | `Pending` (`:78`), `State` (`:118`), `step` (`:225`), `Session.publishes` (`:419`) |
-| [Nats/Service/Runtime.lean](../Nats/Service/Runtime.lean) | the transport-neutral responder runtime: the explicit transport operations and the serving loops the packages drive | `Ops` (`:86`), `answerOne` (`:164`), `serveOne` (`:226`), `Responder` (`:273`), `nextFault` (`:294`), `Responder.drain` (`:342`), `start` (`:428`) |
-| [Nats/Service/Invariants.lean](../Nats/Service/Invariants.lean) | the service gate blocks | `#assert_core_axioms` (`:17-268`), 37 names in 37 blocks, four of them wildcard-cover results (`:259,262,265,268`) |
+| [Nats/Service/Handler.lean](../Nats/Service/Handler.lean) | a subject-keyed handler, its contract, and the proof-carrying typed answer its `IO` work returns | `Response` (`:46`), `Contract` (`:59`), `Answer` (`:73`), `Handler` (`:86`), `answer_satisfies_contract` (`:99`) |
+| [Nats/Service/Session.lean](../Nats/Service/Session.lean) | the responder session: pending entries, the total transition and the lifecycle | `Request` (`:66`), `Pending` (`:86`), `State` (`:128`), `step` (`:237`), `Session.publishes` (`:436`) |
+| [Nats/Service/Runtime.lean](../Nats/Service/Runtime.lean) | the transport-neutral responder runtime: the explicit transport operations and the serving loops the packages drive | `Ops` (`:87`), `answerOne` (`:168`), `serveOne` (`:231`), `Responder` (`:278`), `nextFault` (`:299`), `Responder.drain` (`:347`), `start` (`:433`) |
+| [Nats/Service/Invariants.lean](../Nats/Service/Invariants.lean) | the service gate blocks | `#assert_core_axioms` (`:17-281`), 38 names in 38 blocks, four of them wildcard-cover results (`:272,275,278,281`) |
 | [Nats/Client/Invariants.lean](../Nats/Client/Invariants.lean) | the client gate blocks | `#assert_core_axioms` (`:24-94`), 38 names in nine blocks |
 | [Nats/Connection/Invariants/Wire.lean](../Nats/Connection/Invariants/Wire.lean) | theorems about the codec and the view decoder | `decode_success_strictly_consumes` (`:324`), the frame theorems (`:786-1054`), `decodeSlice_refines_decode` (`:2701`) |
-| [Nats/Connection/Invariants/Machine.lean](../Nats/Connection/Invariants/Machine.lean) | theorems about the machine | `Step` (`:61`), the carrier-TLS handshake results (`:208-247`), the C15–C19 results (`:377-2097`) |
+| [Nats/Connection/Invariants/Machine.lean](../Nats/Connection/Invariants/Machine.lean) | theorems about the machine | `Step` (`:64`), the carrier-TLS handshake results (`:216-258`), the C15–C19 results (`:328-2384`) and the header-bearing publish results (`:474-605`) |
 | [Nats/Connection/Invariants/InfoWitness.lean](../Nats/Connection/Invariants/InfoWitness.lean) | the fixed `INFO` object and the credentials payload, with the later-`INFO` step's witness | `info_parse_max_payload_eight` (`:41`), `jwt_payload_members` (`:54`), the later-`INFO` example (`:75`) |
 | [Nats/Connection/Invariants/OwnFrame.lean](../Nats/Connection/Invariants/OwnFrame.lean) | the one frame copy a completed message makes | `ownFrame_copies_exact_prefix` (`:10`) |
 | [Nats/Connection/Invariants/Rebase.lean](../Nats/Connection/Invariants/Rebase.lean) | moving a field onto its frame's copy | `rebase_owner_and_frame_offsets` (`:10`) |
@@ -57,19 +57,19 @@ are outside this map's scope.
 | [Nats/Connection/Invariants/DecodeSliceHMsgOwnership.lean](../Nats/Connection/Invariants/DecodeSliceHMsgOwnership.lean) | a decoded `HMSG` owns its frame | `decodeSlice_hmsg_owner_and_suffix` (`:216`) |
 | [Nats/Connection/Invariants/HeaderViewOwnership.lean](../Nats/Connection/Invariants/HeaderViewOwnership.lean) | parsed header fields stay ranges of the header view | `parseHeaders_views_within_raw` (`:170`) |
 | [Nats/Connection/Invariants/DeliveryOwnership.lean](../Nats/Connection/Invariants/DeliveryOwnership.lean) | the connection delivery carries the message's views | `deliver_emits_exact_views_after_sub_lookup` (`:9`) |
-| [Nats/Connection/Invariants.lean](../Nats/Connection/Invariants.lean) | the axiom gate command and connection registrations | `#assert_core_axioms` (`:48`), its twelve registrations (`:85-207`) |
+| [Nats/Connection/Invariants.lean](../Nats/Connection/Invariants.lean) | the axiom gate command and connection registrations | `#assert_core_axioms` (`:48`), its thirteen registrations (`:85-219`) |
 | [Nats/Client/Invariants/](../Nats/Client/Invariants/) | theorems about the client model | the gated client-model and ownership results; `QueueOwnership.deliverTo_queue_retains_exact_msg` (`QueueOwnership.lean:37`), `RequestOwnership.deliverTo_request_settlement_preserves_msg` (`RequestOwnership.lean:29`) |
-| [NatsTest/](../NatsTest/Harness.lean) | the checks | `NatsTest.check` (`NatsTest/Harness.lean:18`), one `run` per module, `main` (`NatsTest/Main.lean:18`) |
+| [NatsTest/](../NatsTest/Harness.lean) | the checks | `NatsTest.check` (`NatsTest/Harness.lean:18`), one `run` per module, `main` (`NatsTest/Main.lean:19`) |
 
 The import graph runs one way from bytes to the session. `Nats.Info` imports
 `Nats.Wire`, `Nats.Auth` imports `Nats.Info`, `Nats.Connection` imports
 `Nats.Auth`; `Nats.Headers` imports `Nats.Wire`, `Nats.Msg` imports
 `Nats.Headers`, `Nats.Subscription` imports `Nats.Msg`; and the client modules
 stack in order through `Nats/Client/Session.lean:75-80`, with `Nats/Client` as
-the facade. The service model's modules take only the wire and subject types:
-`Nats/Service/Session.lean` imports `Nats/Service/Handler`, which imports
-`Nats/Wire` and `Nats/Subject`, so the responder side holds no connection and no
-client session.
+the facade. The service model's modules take only the wire, subject and header types:
+`Nats/Service/Handler` imports `Nats/Wire`, `Nats/Subject` and `Nats/Headers`,
+and `Nats/Service/Session` imports the handler and `Nats/Headers`, so the
+responder side holds no connection and no client session.
 `Nats.lean:10-25` imports them all together with the three invariant roots.
 `Nats/Service/Runtime.lean` imports the model and `Std` only and is not imported by
 `Nats.lean`: the transport packages import it directly, so the root library carries
@@ -106,22 +106,22 @@ gate the connection gate itself, for the command
 2. **Frames to effects.** `Nats.Connection.feed` appends the read to the state's
    `Buffer`, splits the window with the private `takeFrames` over `decodeSlice`,
    and applies each frame through `stepAll` and `step`, which return the next
-   `State` and the ordered `Effect`s (`Nats/Connection.lean:519-593`).
+   `State` and the ordered `Effect`s (`Nats/Connection.lean:520-598`).
 3. **Effects.** An `Effect` is `send` (bytes for a transport), `deliver` (a message for
    the subscription its sid names), `flushAcked` (a settled flush, by number),
    `report` (a recoverable server error) or `closed` (the end, with a cause)
-   (`Nats/Connection.lean:129-146`).
+   (`Nats/Connection.lean:130-147`).
 4. **Commands.** A caller command is a function from a `State` to an
    `Except String Outcome`. A refusal is an error and emits nothing, so a caller's
-   mistake never becomes bytes on the wire (`Nats/Connection.lean:614-699`).
+   mistake never becomes bytes on the wire (`Nats/Connection.lean:599-719`).
 5. **The greeting.** The first `INFO` reaches `handshake` through `greet`: the
    options object is read by `Nats.Info.parse`, and the greeting is refused when it
    demands TLS the carrier did not establish or authentication the caller cannot
-   supply (`tlsDemandUnmet`, `:358`; `handshake`, `:372`). Otherwise it is answered
+   supply (`tlsDemandUnmet`, `:358`; `handshake`, `:373`). Otherwise it is answered
    with `CONNECT` built by `connectOptions` (`:245-259`), whose `tls_required` is the
    carrier's fact. A later
    `INFO` goes through `update`, which applies the payload limit it carries and
-   rebuilds nothing (`Nats/Connection.lean:473-482`).
+   rebuilds nothing (`Nats/Connection.lean:474-483`).
 6. **Credentials.** Credential text → `Nats.Auth.parseCreds` → a `Creds` value; a
    chosen `Nats.Connection.Credential` becomes `CONNECT` auth fields through
    `Nats.Auth`'s four constructors (`Nats/Auth.lean:334-351,353-364`,
@@ -144,22 +144,24 @@ gate the connection gate itself, for the command
    `Nats/Client/Invariants/RequestOwnership.lean:29`).
 9. **The caller's inputs.** Commands return `Except CommandError Outcome`;
    `dequeue` is an `Input` applied by `stepInput`; `onTimeout` and
-   `onDrainDeadline` are the caller's deadlines (`Nats/Client/Session.lean:1111-1204`).
+   `onDrainDeadline` are the caller's deadlines (`Nats/Client/Session.lean:1165-1270`).
    The outcome's `Effect` list is `send`, `deliver`, `event`, `settle` or
    `closed`, in order (`Nats/Client/Session.lean:121-134`).
 10. **The responder's answer.** On the service side,
     `Nats.Service.Session.step` takes a request, a completion naming one id and the
-    answer bytes it publishes (or `none`), a drain or a close and returns the next
+    typed `Response` it publishes (or `none`), a drain or a close and returns the next
     state, ordered effects, the pending entry that an acceptance scheduled, and an
-    optional refusal (`Nats/Service/Session.lean:225`). A request is accepted into a
-    pending entry carrying its handler, reply subject, payload and acceptance proof;
-    a completion emits `publish id reply bytes` from that record and the supplied
-    bytes, to the reply subject stored with that id (`:562`, where `completeWith`
-    publishes the returned `Answer`'s own bytes). `Session.publishes` (`:419`) reads
-    the ordered `(id, reply, response)` tuples out of an effect list, which is where
-    "one response" is counted. The runtime runs the handler's `IO` work off the
-    model lock: admission under it, `respond` in a forked task, completion under it
-    again, publication after releasing it (`Nats/Service/Runtime.lean:226`, `:164`).
+    optional refusal (`Nats/Service/Session.lean:237`). A request is accepted into a
+    pending entry carrying its handler, reply subject, payload, inbound header block
+    and acceptance proof; a completion emits `publish id reply headers bytes` from
+    that record and the supplied response, to the reply subject stored with that id
+    (`:570`, where `completeWith` publishes the returned `Answer`'s own response).
+    `Session.publishes` (`:436`) reads the ordered `(id, reply, response)` tuples out
+    of an effect list, which is where "one response" is counted. The runtime passes
+    the message's parsed headers into the request and the pending entry's block into
+    `respond`, and runs that `IO` work off the model lock: admission under it,
+    `respond` in a forked task, completion under it again, publication of the
+    answer's response after releasing it (`Nats/Service/Runtime.lean:231`, `:168`).
 
 ## Invariant identifiers
 
@@ -180,12 +182,17 @@ results, the parsed header's ranges, the connection delivery, the subscription
 queue, and the request settlement. They are gated and witnessed like the rest;
 the [proof map](proofs.md#the-message-ownership-results) lists the declarations.
 
+The header-bearing publish commands add eight audited machine results
+(`Nats/Connection/Invariants.lean:144-152`).
+
 The service results are not C-numbered either: thirteen gated results state the
 responder side's contract and lifecycle — the handler's answer proof, acceptance
 with its scheduled entry, completion, exactly-once completion, the carried answer's
 contract, the no-answer completion, no reply, interleaving, drain, drain
 completion, close refusal, close completion and the phase fence — and each has a
-witness beside it. The [proof map](proofs.md#the-service-results) lists
+witness beside it. Their statements constrain each emitted response's optional
+header block as well as its bytes; inbound request headers are passed to the
+handler as metadata and are not relation operands. The [proof map](proofs.md#the-service-results) lists
 them.
 
 ## Building and checking

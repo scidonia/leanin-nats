@@ -67,8 +67,10 @@ two commands that begin an instance, `unsubscribe` withdraws its inbox, and
 inductive Effect where
   /-- `SUB <subject> <sid>`: interest in a request's reply inbox. -/
   | subscribe (subject sid : String)
-  /-- `PUB <subject> <reply> <payload>`: the request itself. -/
+  /-- The request itself: `PUB <subject> <reply> <payload>` without headers,
+  `HPUB` with the block. -/
   | publish (subject reply : String) (payload : Bytes)
+      (headers : Option Headers.HeaderBlock)
   /-- `UNSUB <sid>`: the inbox is no longer wanted. -/
   | unsubscribe (sid : String)
   /-- One request instance's outcome, handed to the caller. -/
@@ -134,16 +136,18 @@ structure Started where
   handle : Nat
   /-- The tracker state with the instance recorded as pending. -/
   state : State
-  /-- `SUB <inbox> <sid>` then `PUB <subject> <inbox> <payload>`, in order. -/
+  /-- `SUB <inbox> <sid>` then the request's publish, in order. -/
   effects : List Effect
 
 /-- Begin a request instance: allocate its handle, inbox and subscription id,
 record it as pending, and emit the commands that start it.
 
 The inbox is `INBOX.<inboxId>.<counter>` and the subscription id is the next
-one; every counter advances only here. -/
+one; every counter advances only here.  `headers` travels with the request's own
+publish; it is not stored, because an outgoing block is not part of how the
+answer is correlated—the generated inbox is. -/
 def request (state : State) (inboxId : String) (subject : String)
-    (payload : Bytes) : Started :=
+    (payload : Bytes) (headers : Option Headers.HeaderBlock := none) : Started :=
   let reply := inbox defaultInboxPrefix inboxId state.nextInbox
   let sid := toString state.nextSid
   let pending : Pending := { handle := state.nextHandle, inbox := reply, sid }
@@ -156,7 +160,7 @@ def request (state : State) (inboxId : String) (subject : String)
         nextSid := state.nextSid + 1 }
     effects :=
       [.subscribe pending.inbox pending.sid,
-       .publish subject pending.inbox payload] }
+       .publish subject pending.inbox payload headers] }
 
 /-- The outcome an answer settles as: a status-503 header means no subscriber
 answered on the inbox; every other answer carries the message. -/
@@ -212,6 +216,9 @@ def close (state : State) (cause : Option String) : State × List Effect :=
 inductive Event where
   /-- Begin an instance with the given inbox id, subject and payload. -/
   | request (inboxId : String) (subject : String) (payload : Bytes)
+  /-- Begin an instance whose request carries a header block. -/
+  | requestWithHeaders (inboxId : String) (subject : String) (payload : Bytes)
+      (headers : Headers.HeaderBlock)
   /-- An answer delivered on an instance's inbox. -/
   | respond (msg : Msg)
   /-- The caller's deadline for the instance with this handle elapsed. -/
@@ -224,6 +231,9 @@ inductive Event where
 def step (state : State) : Event → State × List Effect
   | .request inboxId subject payload =>
     let started := request state inboxId subject payload
+    (started.state, started.effects)
+  | .requestWithHeaders inboxId subject payload headers =>
+    let started := request state inboxId subject payload (some headers)
     (started.state, started.effects)
   | .respond msg => respond state msg
   | .timeout handle => timeout state handle

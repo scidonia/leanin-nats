@@ -597,8 +597,9 @@ private def fixedService (subject : String) (answer : ByteArray) : Nats.Service.
       if key = subject then
         some
           { subject
-            contract := { accepts := fun _ => true, relates := fun _ _ => True }
-            respond := fun _ _ => pure ⟨answer, trivial⟩ }
+            contract := { accepts := fun _ => true, relates := fun _ _ _ => True }
+            respond := fun _ _ _ =>
+              pure ⟨{ headers := none, bytes := answer }, trivial⟩ }
       else none
     handlerFor_is_keyed := by
       intro key handler h
@@ -677,10 +678,10 @@ def checkServiceConcurrency (checks : Checks) (broker : Broker) : IO Unit :=
     let slowHandler : Nats.Service.Handler :=
       { Nats.Service.echoHandler with
         subject := slowSubject
-        respond := fun payload _ => do
+        respond := fun payload _ _ => do
           started.resolve ()
           let _ ← awaitPromise release 5000
-          pure ⟨payload, rfl⟩ }
+          pure ⟨{ headers := none, bytes := payload }, rfl⟩ }
     let fastHandler : Nats.Service.Handler :=
       { Nats.Service.echoHandler with subject := fastSubject }
     let service : Nats.Service.Service :=

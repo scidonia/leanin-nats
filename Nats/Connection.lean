@@ -49,6 +49,7 @@
 -/
 import Nats.Auth
 import Nats.Connection.Invariants.Wire
+import Nats.Headers
 
 namespace Nats
 namespace Connection
@@ -604,20 +605,46 @@ def requireConnected (state : State) (what : String) : Except String Unit :=
   | .closed => throw s!"{what}: the connection is closed"
   | .failed cause => throw s!"{what}: the connection failed: {cause}"
 
-/-- Publish a message, refusing one larger than the server accepts before any
-byte is emitted.
+/-- Publish a message, refusing one the server will not accept before any byte
+is emitted.
 
-The limit is compared against the payload's byte count, which is what the server
-counts and what `PUB` writes into its header.  An over-limit payload is the
-caller's mistake, not a connection failure: the refusal returns no `Outcome`, so
-the caller keeps its state and the connection stays usable. -/
+Without a header block the command is `PUB`, and the limit is compared against
+the payload's byte count, which is what `PUB` writes into its header.  With one
+the command is `HPUB`, the block is encoded canonically, and the limit is
+compared against the complete body the protocol declares: the encoded header
+block plus the payload, where a body of exactly the limit is accepted.
+
+A header-bearing publish also requires the greeting to have advertised header
+support, because a server that did not announce `headers` did not promise to
+understand `HPUB`.  The capability is checked before the size and before the
+block is encoded, so a server without support reports that rather than a limit
+about a command it could not accept, and a malformed block is refused before
+anything is put on the wire.
+
+Every refusal is the caller's mistake, not a connection failure: it returns no
+`Outcome`, so the caller keeps its state and the connection stays usable. -/
 def publish (state : State) (subject : String) (replyTo : Option String)
-    (payload : Bytes) : Except String Outcome := do
+    (payload : Bytes) (headers : Option Headers.HeaderBlock := none) :
+    Except String Outcome := do
   requireConnected state "publish"
-  if let some limit := state.policy.maxPayload then
-    if payload.size > limit then
-      throw s!"publish: the payload is {payload.size} bytes and the server accepts at most {limit}"
-  return { state, effects := [.send (encode (.pub subject replyTo payload))] }
+  match headers with
+  | none =>
+    if let some limit := state.policy.maxPayload then
+      if payload.size > limit then
+        throw s!"publish: the payload is {payload.size} bytes and the server accepts at most {limit}"
+    return { state, effects := [.send (encode (.pub subject replyTo payload))] }
+  | some block =>
+    if state.policy.headers then
+      let total := block.encodedSize + payload.size
+      if let some limit := state.policy.maxPayload then
+        if total > limit then
+          throw s!"publish: the header block and payload are {total} bytes and the server accepts at most {limit}"
+      match Headers.HeaderBlock.encode block with
+      | .error error => throw s!"publish: invalid header block: {reprStr error}"
+      | .ok headerBytes =>
+        return { state, effects := [.send (encode (.hpub subject replyTo headerBytes payload))] }
+    else
+      throw "publish: server INFO does not advertise header support"
 
 /-- Subscribe to a subject, recording the subscription under the sid the
 deliveries will name.

@@ -50,7 +50,7 @@ established — changes only whether a server's TLS demand is answerable and wha
 `CONNECT` declares. The drivers that couple the pure session to a carrier are the
 transport packages — `packages/transport-tcp` over `Std.Async.TCP` and
 `packages/transport-ws` over the pinned `leanws` — and the responder loop they
-share, `Nats.Service.Runtime` (`Nats/Service/Runtime.lean:1-454`), is where that
+share, `Nats.Service.Runtime` (`Nats/Service/Runtime.lean:1-459`), is where that
 handler work and the transport's `IO` meet; `Nats.lean` does not import it. The
 TCP package speaks no TLS; the WebSocket package's carrier supplies `wss://` TLS
 itself: it verifies the peer's chain and host name before the upgrade runs, and
@@ -105,7 +105,7 @@ replay do not.
 **A transport package supplies IO and no protocol.** The client seam is
 `Nats.Client.Session.feed` for the server's bytes plus the ordered effect list the
 session returns; the responder seam is the explicit operations record
-`Nats.Service.Runtime.Ops` (`Nats/Service/Runtime.lean:86-103`). Neither package
+`Nats.Service.Runtime.Ops` (`Nats/Service/Runtime.lean:87-105`). Neither package
 reimplements the protocol: the subscription table, flush correlation, the phases and
 the payload limit stay in the core, and a package carries the effects and reads the
 values the core exposes.
@@ -131,7 +131,7 @@ requires TLS over a carrier that established no verified TLS, or that requires
 authentication with no credential supplied, ends the connection instead of producing
 a command that cannot work. One predicate decides both halves — the refusal and the
 `CONNECT` flag read the carrier's fact (`Nats.Connection.tlsDemandUnmet`,
-`Nats/Connection.lean:358`) — so a verified `wss://` carrier answers a demand a
+`Nats/Connection.lean:359`) — so a verified `wss://` carrier answers a demand a
 plaintext one refuses.
 
 The subscription table is keyed by sid, and both it and the outbound policy — the
@@ -144,7 +144,8 @@ A delivery reaches the subscription its sid names and nothing else; a sid that i
 live is a protocol violation, because the two ends then disagree about the connection.
 A flush is numbered, so each `PONG` settles exactly the flush it answers, in issue
 order, while a server `PING` is answered with `PONG` and settles nothing.
-`max_payload` is enforced by byte count before a publish becomes bytes, and a refusal
+`max_payload` is enforced by byte count — the payload alone for `PUB`, the encoded
+header block plus the payload for `HPUB` — before a publish becomes bytes, and a refusal
 returns no effect at all. A server `-ERR` is classified by the protocol's table:
 `Invalid Subject` and the permission violations arrive as a `Report` effect and the
 connection continues, and every other text closes the connection with the server's own
@@ -228,18 +229,18 @@ something. The model has no socket, so it makes no delivery guarantee.
 `Nats.Service` is the responder half of request/reply, and its contract and
 session are pure in the same sense as the client model: values in, values and
 effects out. Its handler and session modules import `Nats.Wire`,
-`Nats.Subject` and each other alone, so the
+`Nats.Subject`, `Nats.Headers` and each other alone, so the
 model holds no connection, no client session and no transport; only its audit module
 imports anything further, and only for the gate command. A handler's `respond`
 field is the model's one `IO` hook: the work is the handler author's, and it is
 not part of the transition.
 
 The IO side is a separate module beside them. `Nats.Service.Runtime` takes an
-explicit operations record (`Ops`, `Nats/Service/Runtime.lean:86-103`) and serves
+explicit operations record (`Ops`, `Nats/Service/Runtime.lean:87-105`) and serves
 subscriptions through one client. Admission runs under the model mutex: the
 message becomes a `Request`, and `Session.step` stores the pending entry
-(`serveOne`, `:226-250`). The handler's `respond` then runs in a task of its own
-with that mutex released (`answerOne`, `:164-208`); the pure completion is applied
+(`serveOne`, `:231-255`). The handler's `respond` then runs in a task of its own
+with that mutex released (`answerOne`, `:168-213`); the pure completion is applied
 when it finishes, under the mutex again, and the model's response effects are
 published after the mutex is released. A slow handler therefore delays only its
 own request, and completions may reach the wire in an order other than arrival.
@@ -248,28 +249,30 @@ effects, not a change to the responder session's semantics.
 
 **A handler is a contract plus the proof it keeps it.** A `Contract` has two
 parts: `accepts`, a `Bool`-valued decision on a request payload, and `relates`, a
-proposition saying which response payloads satisfy the contract for a request
-payload. Keeping them apart is deliberate, because turning a request away and
-answering it wrongly are different failures. A `Handler` owns one exact subject
-key, its contract, and `respond`: concrete `IO` work that takes the proof the
-contract accepts the payload and returns an `Answer` — the bytes to publish
-together with the proof that those bytes stand in the contract's relation to that
-payload. The proof travels in the returned value, so a handler cannot produce an
-answer without its obligation, and the session can emit the publish effect for
-those bytes without running handler work or trusting a value computed
-elsewhere.
+proposition saying which response header block and payload bytes satisfy the
+contract for a request payload. Keeping them apart is deliberate, because turning
+a request away and answering it wrongly are different failures. A `Handler` owns
+one exact subject key, its contract, and `respond`: concrete `IO` work that takes
+the payload, the inbound request's optional header block and the proof the contract
+accepts the payload, and returns an `Answer` — a `Response` (an optional header
+block and the bytes) together with the proof that it stands in the contract's
+relation to that payload. The inbound block is metadata the handler may read; it
+is not an operand of `accepts` or `relates`. The proof travels in the returned
+value, so a handler cannot produce an answer without its obligation, and the
+session can emit the publish effect for that response without running handler
+work or trusting a value computed elsewhere.
 `Handler.answer_satisfies_contract` surfaces that proof for one payload.
 `Service.handlerFor` is exact-key lookup, and
 `handlerFor_is_keyed` says the handler returned for a key carries that key, so
 routing cannot answer a subject with a handler that names a different one, and the
 runtime subscribes once per distinct key it is handed. Beside that route sits a
-wildcard-routing model, `Nats.Service.Wildcard` (`Nats/Service/Handler.lean:103-430`,
-`Nats/Service/Session.lean:1171-2060`): `Service.handlersFor` returns every listed
+wildcard-routing model, `Nats.Service.Wildcard` (`Nats/Service/Handler.lean:161-569`,
+`Nats/Service/Session.lean:1437-2617`): `Service.handlersFor` returns every listed
 handler whose pattern matches an arriving subject, and a pending entry stores the
 subject the request arrived on together with the proof that its handler's pattern
-matches it. Its fourteen results are audited with the exact-key model's in the
-service gate
-(`Nats/Service/Invariants.lean:20,23,26,29,47,72,96,111,128,144,160,176,192,207`).
+matches it. Its fifteen results are audited with the exact-key model's in the
+service gate (`Nats/Service/Invariants.lean`:
+`:21,24,27,30,48,73,82,109,124,141,157,173,189,205,220`).
 Neither route has a server-side subscription: matching is the model's own, and the
 runtime's setup subscribes only to the exact keys it is handed.
 
@@ -283,26 +286,27 @@ using them. The served service is the exact-key model.
 request ids already accepted, and the pending entries still waiting for
 completion, together with its own invariant: pending ids are unique and every one
 of them is already a seen id. A `Pending` entry binds the request id, the reply
-subject, the payload, the handler that accepted it and the proof of that
-acceptance, so an entry cannot exist for a payload its handler would have
-refused, and a completion needs no second lookup to find the handler, the payload
+subject, the payload, the inbound header block, the handler that accepted it and
+the proof of that acceptance, so an entry cannot exist for a payload its handler
+would have refused, and a completion needs no second lookup to find the handler,
+the payload
 or the destination: it supplies the answer the handler returned for them.
-`Session.Input` is a request arriving, a completion naming one id and the bytes
-that answer it (`none` releases the entry with no answer), a drain or a
+`Session.Input` is a request arriving, a completion naming one id and the typed
+`Response` that answers it (`none` releases the entry with no answer), a drain or a
 close; an `Outcome` is the next state, an ordered `Effect` list, the pending
 entry that an acceptance scheduled, and an optional refusal. An `Effect` is one
-publish to a stored reply subject, carrying the
-request id as local correlation metadata rather than as an extra wire field, or
-the terminal `closed`.
+publish to a stored reply subject, carrying the response's optional header block
+and bytes, with the request id as local correlation metadata rather than as an
+extra wire field, or the terminal `closed`.
 
 **What the transition guarantees.** Thirteen results, gated like the rest
 ([proof map](../code_map/proofs.md#the-service-results)), state the responder
 side's contract and lifecycle:
 
 - accepting a request appends exactly one pending entry carrying the stored
-  handler, reply subject, payload and acceptance proof, reports that exact entry
-  as `Outcome.scheduled`, records the id so it
-  cannot be accepted again, and emits nothing;
+  handler, reply subject, payload, inbound header block and acceptance proof,
+  reports that exact entry as `Outcome.scheduled`, records the id so it cannot be
+  accepted again, and emits nothing;
 - a completion publishes exactly one response carrying the supplied answer bytes,
   to the reply subject stored with that id, and a repeated
   completion publishes none; a completion carrying `none` releases the entry and
@@ -629,10 +633,11 @@ promise something no server agreed to.
   messages, queues, request instances and session states. The service results in
   `Nats/Service/Handler.lean` and `Nats/Service/Session.lean` add the responder
   side's contract and lifecycle: an accepted request is one pending entry carrying
-  its handler and acceptance proof, its completion emits exactly one stored answer
-  to its own reply subject and a repeat emits none, a reply-less request emits
-  nothing, distinct requests keep their own replies across completion order, and
-  the drain, close and non-open cases hold over this session's states and effects.
+  its handler, its inbound header block and acceptance proof, its completion emits
+  exactly one stored response — its header block and bytes — to its own reply
+  subject and a repeat emits none, a reply-less request emits nothing, distinct
+  requests keep their own replies across completion order, and the drain, close
+  and non-open cases hold over this session's states and effects.
   The message-ownership
   results in `Nats/Connection/Invariants/` and `Nats/Client/Invariants/` add the byte
   boundary of the hand-over: the frame copy, the field and header ranges, and their
@@ -655,15 +660,21 @@ promise something no server agreed to.
 | wire, `INFO` and credentials | byte strings, no socket |
 | the machine | scripted byte sequences and effects, no socket and no broker |
 | the pure client model | commands, scripted server bytes, literal deadlines and effects, no socket and no broker |
+| the pure service model | literal header blocks and payloads through the responder session's transition, no socket and no broker |
 | core over TCP | a real `nats-server` started by the check, plaintext (`packages/transport-tcp`); one observation of that build, not a proof |
 | core over WebSocket | a real `nats-server` with a plaintext `websocket` listener (`no_tls: true`), started by the check (`packages/transport-ws`); ten of its eighteen checks run against `nats-server v2.15.3`, the rest against a loopback peer |
 | the `wss://` carrier and client | three contracts against a real `nats-server v2.15.3`: six `Channel` cases over a TLS WebSocket listener with `openssl`-generated fixture certificates, a direct `Config.scheme := .wss` publish and flush against that listener, and the same client against a `no_tls: true` listener behind a test-only C TLS terminator (`packages/transport-ws/NatsTransportWsTest/ContractWss*.lean`, run by `scripts/check-slow.sh`); observations of that build and those fixtures |
 | one scenario at a time | deterministic loopback peers, no broker (`packages/transport-ws/tests` driven by `NatsTransportWsTest/Contract*.lean`, `packages/transport-tcp/tests` driven by `NatsTransportTest/Contract*.lean`) |
 
-The service side's pure model has no check group of its own: its concrete evidence
-is the witness beside each of its thirteen theorems, and its theorems are audited
-by the default build. The responder runtime that carries those effects to a socket
-is exercised by the `service` checks in each transport package: response routing on
+The service side's pure model has its own check group, `NatsTest/Service.lean`: it
+drives the transition with literal header blocks and payloads — an accepted exact or
+wildcard request copying its block into the pending entry, the handler receiving it,
+completion projecting the answer's typed response, a response relation accepting its
+block and rejecting every near miss, and wildcard fulfillment and completion
+preserving each typed response. Every audited service result also has a witness
+beside it, and its theorems are audited by the default build. The responder
+runtime that carries those effects to a socket is exercised by the `service`
+checks in each transport package: response routing on
 the request's exact reply subject, a repeated subject key, subscription rollback,
 flush rollback, and a slow handler that must not block an unrelated request. The
 WebSocket package also checks that a refused withdrawal's error is reported in

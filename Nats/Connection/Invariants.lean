@@ -139,6 +139,18 @@ elab "#assert_core_axioms " ids:ident* : command => do
   Machine.step_terminal
   Machine.feed_terminal
 
+/-! ## Header-bearing publish (C4) -/
+
+#assert_core_axioms
+  Machine.publish_hpub_ok_phase
+  Machine.publish_hpub_connected_unlimited
+  Machine.publish_hpub_connected_within_limit
+  Machine.publish_hpub_unadvertised_headers
+  Machine.publish_hpub_oversize
+  Machine.publish_hpub_invalid_header
+  Machine.publish_hpub_step_within_limit
+  Machine.publish_with_headers_state_eq
+
 /-! ## Carrier TLS at the handshake
 
 A server's demand for TLS is met through the transport's verified carrier, not

@@ -186,84 +186,89 @@ input give a next `State` and an ordered effect list. It opens no socket, reads 
 clock, and does not reconnect, replay subscriptions or buffer publishes across a drop
 (`:8-16`).
 
-**State and effects.** `Phase` (`:68`) is `awaitingInfo`, `connected`, `draining`,
-`closed`, `failed`; only the last two are terminal. `State` (`:297`) holds `phase`,
+**State and effects.** `Phase` (`:69`) is `awaitingInfo`, `connected`, `draining`,
+`closed`, `failed`; only the last two are terminal. `State` (`:298`) holds `phase`,
 `credential`, `signer`, `policy`, `subscriptions`, `pendingFlushes`, `nextFlush`,
 `buffer` and `carrierTlsEstablished`, the last being the transport's fact rather than
-the machine's. `Effect` (`:129`) is `send`, `deliver`, `flushAcked`, `report`, `closed`.
-`Outcome` (`:322`) pairs a state with its effects. `Subscription` (`:89`) keeps
-subject, queue group, sid, delivered count and `UNSUB` limit; `Delivery` (`:108`) keeps
+the machine's. `Effect` (`:130`) is `send`, `deliver`, `flushAcked`, `report`, `closed`.
+`Outcome` (`:323`) pairs a state with its effects. `Subscription` (`:90`) keeps
+subject, queue group, sid, delivered count and `UNSUB` limit; `Delivery` (`:109`) keeps
 subject, sid, reply subject, optional header and payload, each a `View` of the
 message's own frame.
 
-**Start and greeting.** `start` (`:334`) is a machine awaiting `INFO`, holding the
+**Start and greeting.** `start` (`:335`) is a machine awaiting `INFO`, holding the
 credential and signer; its `carrierTlsEstablished` starts false because the machine
 speaks no TLS, and only a transport that completed a verified handshake sets it
-(`:318`, `:334`). `handshake` (`:372`) refuses an `INFO` under `tlsDemandUnmet` (`:358`) —
+(`:319`, `:335`). `handshake` (`:373`) refuses an `INFO` under `tlsDemandUnmet` (`:359`) —
 a TLS demand over a carrier that established none, or authentication with no
 credential — before emitting anything; otherwise it
 binds the credential's fields through `Nats.Auth`, records
 `OutboundPolicy { maxPayload, proto, headers, echo := proto < 1 }`, and sends one
-`CONNECT` (`:372-391`). `connectOptions` (`:245`) writes the mandatory members first
+`CONNECT` (`:373-392`). `connectOptions` (`:246`) writes the mandatory members first
 and in fixed order — `verbose:false`, `pedantic:false`, `tls_required` from the
 carrier's fact, `lang:"Lean"`, `version:"0.1.0"`, `protocol:1` — then `echo:false`
 when the server speaks protocol 1 or later, then `headers:true` and
 `no_responders:true` when the server announced header support, then the auth fields
-in their bound order (`:245-259`). Auth values are escaped as JSON strings
-(`:192-208`), because a token or password may carry a quote.
+in their bound order (`:246-260`). Auth values are escaped as JSON strings
+(`:193-209`), because a token or password may carry a quote.
 
-**Frames.** `step` (`:519`) dispatches on phase: a terminal machine ignores every
+**Frames.** `step` (`:520`) dispatches on phase: a terminal machine ignores every
 frame; before the greeting only `INFO`, `-ERR` and `+OK` are meaningful, and `PING`,
-`PONG`, `MSG` or `HMSG` end the connection (`:519-527`). In `connected` and
-`draining`, `applyFrame` (`:499`) updates on `INFO`, delivers `MSG`/`HMSG`, answers a
+`PONG`, `MSG` or `HMSG` end the connection (`:520-528`). In `connected` and
+`draining`, `applyFrame` (`:500`) updates on `INFO`, delivers `MSG`/`HMSG`, answers a
 server `PING` with `PONG`, settles a flush on `PONG`, drops `+OK`, and classifies
-`-ERR` through `complaint`. `stepAll` (`:541`) folds frames in order, so a frame that
+`-ERR` through `complaint`. `stepAll` (`:542`) folds frames in order, so a frame that
 ends the connection is followed by nothing.
 
-**Server errors.** `isRecoverable` (`:177`) lists the recoverable class by prefix —
+**Server errors.** `isRecoverable` (`:178`) lists the recoverable class by prefix —
 `Invalid Subject` and the two permission violations — so an error this client does not
-classify is fatal. `complaint` (`:391`) turns a recoverable error into a single
-`report` and keeps the state; anything else goes through `failure` (`:343`), which
+classify is fatal. `complaint` (`:392`) turns a recoverable error into a single
+`report` and keeps the state; anything else goes through `failure` (`:344`), which
 leaves a terminal state alone and otherwise records `failed cause` with one `closed`
 effect.
 
-**Deliveries and flushes.** `deliver` (`:421`) routes to the sid the frame names
-through `findSubView` (`:405`), ends the connection on an unknown sid, and retires a
+**Deliveries and flushes.** `deliver` (`:422`) routes to the sid the frame names
+through `findSubView` (`:406`), ends the connection on an unknown sid, and retires a
 subscription after the delivery that reaches its `UNSUB` limit. The emitted `Delivery`
 is built from the views the frame already carries, so it copies no message bytes; that
-is the `deliver_emits_exact_views_after_sub_lookup` result. `acknowledged` (`:451`)
+is the `deliver_emits_exact_views_after_sub_lookup` result. `acknowledged` (`:452`)
 settles exactly the oldest pending flush and, in `draining`, closes when it settles the
 last one; a `PONG` with nothing outstanding settles nothing.
 
-**Later `INFO`.** `update` (`:473`) parses the object and applies the `max_payload` it
+**Later `INFO`.** `update` (`:474`) parses the object and applies the `max_payload` it
 carries, keeping the previous limit when the frame omits it. It rebuilds no
 `CONNECT`: what the handshake said about protocol generation and headers is already on
 the wire. Advertised addresses are never read, because `Nats.Info` drops them.
 
-**Caller commands.** `requireConnected` (`:598`) is the phase gate, and its refusals
-name the phase. `publish` (`:614`) checks `payload.size` against the known limit before
-emitting anything and returns no effects on refusal. `subscribe` (`:627`) refuses an
-empty or duplicate sid. `unsubscribe` (`:645`) drops the subscription or records the
+**Caller commands.** `requireConnected` (`:599`) is the phase gate, and its refusals
+name the phase. `publish` (`:626`) takes an optional `Headers.HeaderBlock`: without a
+block it emits `PUB` and checks `payload.size` against the known limit; with one it
+requires `policy.headers`, which is what the greeting's `INFO` advertised, checks the
+encoder's `block.encodedSize + payload.size` against the limit (a body of exactly the
+limit is accepted), and emits `HPUB` from `HeaderBlock.encode`'s bytes. The capability
+check precedes the size and encoding checks, and every refusal returns no `Outcome`
+and emits nothing. `subscribe` (`:654`) refuses an
+empty or duplicate sid. `unsubscribe` (`:672`) drops the subscription or records the
 message limit, and still writes the command because the server counts its own
-deliveries. `flush` (`:668`) numbers the flush and appends it to the queue. `close`
-(`:682`) closes at once before the greeting, closes at once when no flush is
+deliveries. `flush` (`:695`) numbers the flush and appends it to the queue. `close`
+(`:709`) closes at once before the greeting, closes at once when no flush is
 outstanding, enters `draining` when one is, and refuses the phases that are already
 ending or ended. Nothing is sent by `close`: the protocol has no close command.
 
-**Reads to frames.** `feed` (`:575`) refuses a terminal connection, appends the read to
+**Reads to frames.** `feed` (`:576`) refuses a terminal connection, appends the read to
 the buffered window through `Buffer.append`, applies the frames through `stepAll`,
 keeps any unfinished suffix as `Buffer.ofView leftover`, and ends the connection with
 the decoder's reason when the front of the window can never become a frame. The
-splitter `takeFrames` (`:559`) is private and total: it recurses on the decoded
+splitter `takeFrames` (`:560`) is private and total: it recurses on the decoded
 remainder, and `termination_by buf.size` is discharged by the size bound `decodeSlice`
-carries in its own return type (`:565-566`).
+carries in its own return type (`:566-567`).
 
-`DecodeTrace` (`:716`) records what the view decoder does to a window — stop
+`DecodeTrace` (`:743`) records what the view decoder does to a window — stop
 incomplete, stop malformed, or take one frame and continue — and
-`feed_refines_decoded_frames` (`:841`) proves that the frames `feed` applies are
+`feed_refines_decoded_frames` (`:868`) proves that the frames `feed` applies are
 exactly a trace's frames, that a malformed tail appends the close after the effects of
 the valid prefix, and that the appended failure effects contain no `Send`. Concrete
-witnesses for all three branches sit beside it (`:1039-1083`).
+witnesses for all three branches sit beside it (`:1074-1111`).
 
 ## `Nats.Headers` — the `HMSG` header block, as views
 
@@ -274,18 +279,19 @@ byte-structural: the status description, keys and values stay `View`s of the
 supplied segment, so a duplicate key keeps both occurrences in wire order, no
 declared length is trusted, and the parse copies no field.
 
-**Values.** `HeaderStatus` (`:172`) is a code and its description view;
-`HeaderBlock` (`:190`) is an optional status and ordered `View × View` pairs;
-`HeaderError` (`:224`) names the refusal — bad version, malformed or
+**Values.** `HeaderStatus` (`:178`) is a code and its description view;
+`HeaderBlock` (`:196`) is an optional status and ordered `View × View` pairs;
+`WellFormed` (`:210`) is what a successful parse promises about the block it
+returns; `HeaderError` (`:230`) names the refusal — bad version, malformed or
 unterminated status, an empty or invalid description, truncation, trailing
 bytes, a missing separator, an empty or invalid key, an invalid value.
-`isNoResponders` (`:253`) is `status.code == 503`.
+`isNoResponders` (`:259`) is `status.code == 503`.
 
 **Bounds and ranges.** Every scan carries fuel no greater than the bytes the
-segment still has (`allFrom` `:68`, `crlfFrom` `:93`, `findByteFrom` `:130`),
-and each field pair is cut from the supplied segment (`fieldKey` `:259`,
-`fieldValue` `:263`); a status description is a range too (`statusDescription`
-`:296`). `parseHeaders` (`:365`) accepts the statusless form and the status
+segment still has (`allFrom` `:74`, `crlfFrom` `:99`, `findByteFrom` `:136`),
+and each field pair is cut from the supplied segment (`fieldKey` `:265`,
+`fieldValue` `:269`); a status description is a range too (`statusDescription`
+`:302`). `parseHeaders` (`:371`) accepts the statusless form and the status
 form, then requires the terminating blank line with nothing after it. The
 gate's `parseHeaders_sound_bounds` proves a successful parse is `WellFormed` and
 its field count is at most the segment size
@@ -295,6 +301,20 @@ description, key and value is a range of the segment it was handed (an absent
 status, or one with no description, uses the empty default). Literal witnesses
 parse the no-responders block and a statusless block with duplicate keys
 (`Nats/Client/Invariants/Headers.lean:298`, `:314`).
+
+**The encoder.** `HeaderBlock.encodedSize` (`:397`) is the canonical byte count:
+the `NATS/1.0` line with its optional status on that same line, every field line
+in order with duplicates preserved, and the terminating blank line.
+`HeaderBlock.encode` (`:520`) writes exactly those bytes in one pre-sized buffer,
+or refuses a block `parseHeaders` could not have produced before writing a byte:
+a code outside 100–999, a description with a byte a line cannot hold, an empty
+key, a key with a non-key byte, or a value with a non-value byte. A parsed block
+always encodes, `parseHeaders` reads the result back as the same block, and the
+bytes are exactly `encodedSize` long. This serializer is the only convenience
+API beyond the typed block; there is no builder or field setter. The header
+checks pin the canonical forms, each refusal and the round trip
+(`NatsTest/Client/Headers.lean:111-241`), and the connection checks observe the same
+bytes inside an `HPUB` frame (`NatsTest/Connection.lean:720`).
 
 **Left to other layers.** It does not decide whether a block is fatal or what a
 503 means for a request. `Nats.Client.Session` ends on a parse error and
@@ -342,17 +362,18 @@ does not validate an arbitrary prefix.
 `queueByteCap`; `Options.valid` (`:58`) requires capacity at least one, so no
 configuration is unbounded.
 
-`Subscription` (`:106`) holds the subject, optional queue group, sid, the FIFO
+`Subscription` (`:83`) holds the subject, optional queue group, sid, the FIFO
 `queue`, at most one `blocked` message, the `received`, `delivered` and
 `dropped` counters, the `slowConsumerArmed` latch and the `closed` flag.
-`blockedCount` (`:130`) is zero or one, `queueBytes` (`:134`) sums the encoded
-sizes of the queue, and `Subscription.close` (`:139`) sets the terminal flag
+`blockedCount` (`:107`) is zero or one, `queueBytes` (`:111`) sums the encoded
+sizes of the queue, and `Subscription.close` (`:116`) sets the terminal flag
 while keeping the queued messages, which a closed subscription will not deliver.
 
-`HeaderBlock.encodedSize` (`:67`) and `Msg.encodedSize` (`:86`) define the bytes
-a message counts toward the byte cap: the canonical encoding of its header block
-plus its payload, and `messageBytes` (`:92`) sums a list. The cap is never a
-`String` length.
+`Msg.encodedSize` (`:63`) defines the bytes a message counts toward the byte cap:
+the canonical encoding of its header block when it carries one — the
+`HeaderBlock.encodedSize` formula, which lives in `Nats.Headers` and is used here
+through `Nats.Msg` — plus its payload. `messageBytes` (`:69`) sums a list. The
+cap is never a `String` length.
 
 ## `Nats.Request` — a request's outcome
 
@@ -414,27 +435,32 @@ episode and binds the final latch to the queue's space.
 
 `Nats/Client/Request.lean` holds the instances still waiting. `Settlement`
 (`:52`) is a handle, its inbox sid and its `RequestResult`; `Effect` (`:67`) is
-`subscribe`, `publish`, `unsubscribe` or `settle`; `Pending` (`:85`) is a
-handle, inbox and sid; `State` (`:100`) keeps `pending` in request order and the
-monotone `nextHandle`, `nextInbox` and `nextSid` counters.
+`subscribe`, `publish`, `unsubscribe` or `settle`, and its `publish` carries the
+request's optional `Headers.HeaderBlock` as well as its subject, reply and
+payload; `Pending` (`:87`) is a handle, inbox and sid; `State` (`:102`) keeps
+`pending` in request order and the monotone `nextHandle`, `nextInbox` and
+`nextSid` counters.
 
-`request` (`:145`) allocates from `Started` (`:132`), building
-`INBOX.<inboxId>.<counter>` and the sid, and emits `SUB` then `PUB`.
-`respond` (`:174`) settles only the instance whose exact inbox the message
-names, `timeout` (`:188`) only the named handle, and `close` (`:203`) every
+`request` (`:149`) allocates from `Started` (`:134`), building
+`INBOX.<inboxId>.<counter>` and the sid, and emits `SUB` then the request's own
+publish — `PUB` for `none` headers, `HPUB` for `some block`. The generated inbox
+is the publish's reply subject either way, and the block is not stored, because
+an outgoing request block is not how the answer is correlated.
+`respond` (`:178`) settles only the instance whose exact inbox the message
+names, `timeout` (`:192`) only the named handle, and `close` (`:207`) every
 pending instance with the close's cause. Removal of the pending entry is the
 fence, so a later answer or deadline does nothing. A settlement carries one
-unsubscribe of its inbox, and `settledResult` (`:163`) carries the answer
+unsubscribe of its inbox, and `settledResult` (`:167`) carries the answer
 itself: `.ok msg`, or `.error .noResponders` for a status-503 block. The message
 is the one the delivery path built, not a copy of its fields, which is
 `RequestOwnership.deliverTo_request_settlement_preserves_msg`
 (`Nats/Client/Invariants/RequestOwnership.lean:29`).
 
-The gated results are `request_settles_at_most_once` (`:328`),
-`late_response_is_discarded` (`:338`), `late_timeout_is_noop` (`:345`),
-`status503_settles_noResponders` (`:352`),
-`close_settles_every_pending_request` (`:366`) and
-`settlement_unsubscribes_inbox_once` (`:419`). The first is stated over a
+The gated results are `request_settles_at_most_once` (`:373`),
+`late_response_is_discarded` (`:383`), `late_timeout_is_noop` (`:390`),
+`status503_settles_noResponders` (`:397`),
+`close_settles_every_pending_request` (`:411`) and
+`settlement_unsubscribes_inbox_once` (`:466`). The first is stated over a
 tracker with distinct pending handles, each below `nextHandle`.
 
 ## `Nats.Client.Session` — the pure client session
@@ -457,12 +483,17 @@ the same greeting. Effect projections are
 **Inputs.** `connect` (`:539`) applies a greeting and refuses a TLS demand the
 carrier did not meet, or missing credentials, before any effect; `feed` (`:635`)
 applies server bytes, buffering an
-unfinished frame in the connection's grown buffer; `publish` (`:647`), `subscribe`
-(`:668`), `unsubscribe` (`:697`), `request` (`:753`), `drain` (`:1080`) and `close`
-(`:1097`) are the commands; `onTimeout` (`:1111`) and `onDrainDeadline` (`:1125`) are
-the caller's deadlines. `Input` (`:1133`) and `stepInput` (`:1158`) expose the trace
-surface, where a refused command contributes no effect; `run` (`:1200`) applies a
-trace.
+unfinished frame in the connection's grown buffer; `publish` (`:651`), `subscribe`
+(`:673`), `unsubscribe` (`:702`), `request` (`:761`), `drain` (`:1134`) and `close`
+(`:1151`) are the commands; `onTimeout` (`:1165`) and `onDrainDeadline` (`:1179`) are
+the caller's deadlines. `publish` and `request` take an optional
+`Headers.HeaderBlock`: `none` is the payload-only `PUB`, `some` is `HPUB`, and the
+connection's capability, combined-size and encoder refusals surface as
+`CommandError.connection` with no outcome. `request`'s generated inbox remains
+the reply subject either way. `Input` (`:1187`) and `stepInput` (`:1218`) expose
+the trace surface, where a refused command contributes no effect, and carry the
+header-bearing constructors `publishWithHeaders` and `requestWithHeaders`; `run`
+(`:1268`) applies a trace.
 
 **Routing and close.** `deliverTo` (`:350`) settles a pending request by exact
 inbox, otherwise `receiveInto` (`:294`) queues into the sid's subscription. It
@@ -475,16 +506,16 @@ and one close. `finishDrain` (`:520`) closes a draining session once its flush a
 requests are done.
 
 **Its theorems.** The gate registers eleven session results
-(`Nats/Client/Invariants/Session.lean`): `failure_channel_exclusive` (`:2829`),
-`transition_failure_complete` (`:3983`), `invalid_command_has_no_effect`
-(`:2627`), `connect_refusal_is_typed` (`:2657`),
-`connect_accepts_verified_carrier` (`:2681`),
-`report_and_drop_preserve_phase` (`:4006`), `request_failure_is_local`
-(`:2701`), `drain_rejects_new_interest` (`:2717`),
-`drain_emits_queued_messages_and_closes_once` (`:2529`),
-`caller_close_is_clean` (`:2568`) and
-`terminal_no_delivery_or_send_after_close` (`:2758`), plus the five dequeue
-results at `:4098-4284`. `Accounted` (`:46`), `QueuesEmpty` (`:49`),
+(`Nats/Client/Invariants/Session.lean`): `failure_channel_exclusive` (`:2913`),
+`transition_failure_complete` (`:4153`), `invalid_command_has_no_effect`
+(`:2711`), `connect_refusal_is_typed` (`:2741`),
+`connect_accepts_verified_carrier` (`:2765`),
+`report_and_drop_preserve_phase` (`:4176`), `request_failure_is_local`
+(`:2785`), `drain_rejects_new_interest` (`:2801`),
+`drain_emits_queued_messages_and_closes_once` (`:2613`),
+`caller_close_is_clean` (`:2652`) and
+`terminal_no_delivery_or_send_after_close` (`:2842`), plus the five dequeue
+results at `:4268-4454`. `Accounted` (`:46`), `QueuesEmpty` (`:49`),
 `queuedMessages` (`:53`) and the delivered/dropped projections are stated here
 rather than in the model.
 
@@ -497,36 +528,49 @@ public names: `Nats.Msg`, `Nats.Subscription`, `Nats.Options`, `Nats.Event`,
 `Nats.Connection.Subscription` is a distinct declaration — the machine's sid
 table — not an alias.
 
-## `Nats.Service.Handler` — the handler and its answer
+## `Nats.Service.Handler` — the handler and its typed answer
 
 `Nats/Service/Handler.lean` is the vocabulary of a service subject: what a
 service promises about its answers, and the responder that keeps the promise. It
-imports `Nats.Wire` and `Nats.Subject` and nothing else.
+imports `Nats.Wire`, `Nats.Subject` and `Nats.Headers`.
 
-**Values.** `Contract` (`:39`) is `accepts : Wire.Bytes → Bool` and
-`relates : Wire.Bytes → Wire.Bytes → Prop`: whether a request payload is taken at
-all, and which response payloads satisfy the contract for a request payload. The
-two are separate so a refusal and a wrong answer stay different failures.
-`Answer` (`:51`) is the bytes to publish for one payload together with
-`satisfies : contract.relates payload bytes`, so the correctness proof travels in
-the value. `Handler` (`:62`) is an exact subject key, a `Contract`, and
-`respond : (payload : Wire.Bytes) → contract.accepts payload = true →
-IO (Answer contract payload)`: concrete `IO` work that returns its answer and its
-proof, so a handler can do whatever work the answer needs while the session that
-emits the publish effect for it stays pure.
+**Values.** `Response` (`:46`) is an optional `Headers.HeaderBlock` and the
+payload bytes; `headers := none` is a response without a block, which is not the
+same as a present empty block, because the two follow `PUB` and `HPUB`. `Contract`
+(`:59`) is `accepts : Wire.Bytes → Bool` and
+`relates : Wire.Bytes → Option Headers.HeaderBlock → Wire.Bytes → Prop`: whether
+a request payload is taken at all, and which response block and bytes satisfy the
+contract for a request payload. The two are separate so a refusal and a wrong
+answer stay different failures, and the response's block is part of what the
+relation constrains. `Answer` (`:73`) is the `Response` to publish for one payload
+together with
+`satisfies : contract.relates payload response.headers response.bytes`, so the
+correctness proof travels in the value. `Handler` (`:86`) is an exact subject key,
+a `Contract`, and
+`respond : (payload : Wire.Bytes) → (requestHeaders : Option Headers.HeaderBlock) →
+contract.accepts payload = true → IO (Answer contract payload)`: concrete `IO`
+work that receives the inbound request's optional block — inspectable metadata,
+not a contract operand — and returns its typed answer and proof, so a handler can
+do whatever work the answer needs while the session that emits the publish effect
+for it stays pure.
 
-**The contract surface.** `Handler.answer_satisfies_contract` (`:73`) surfaces an
-answer's own proof for one payload: its bytes stand in the handler's contract
-relation to that payload. `echoContract` (`:81`) takes every payload and requires
-the response to equal the request; `echoHandler` (`:87`) answers the key `"echo"`
-with the request's own bytes from `pure ⟨payload, rfl⟩`, and the two witnesses
-instantiate the theorem at a literal payload (`:94-101`).
+**The contract surface.** `Handler.answer_satisfies_contract` (`:99`) surfaces an
+answer's own proof for one payload: its response block and bytes stand in the
+handler's contract relation to that payload. `echoContract` (`:107`) takes every
+payload and requires the response to equal the request, leaving the block
+unconstrained; `echoHandler` (`:114`) answers the key `"echo"` with the request's
+own bytes in a headerless response from
+`pure ⟨{ headers := none, bytes := payload }, rfl⟩`, and the witnesses instantiate
+the theorem at a literal payload (`:122`, `:128`). The same file's wildcard model
+(`Nats.Service.Wildcard`) relates a request to a `List Response`;
+`Handler.fulfill` (`:213`) packages a handler's response list with its proof, and
+`Handler.responses_satisfy_contract` (`:227`) surfaces it.
 
 **Left to other layers.** Nothing here routes, accepts or emits: the subject key is
 held so a handler carries the key it answers, and matching a request to a handler
-belongs to `Nats.Service.Session`. A response is `Wire.Bytes` inside an `Answer`,
-so how those bytes leave the process is a later carrier's business; no transport
-is named in this module.
+belongs to `Nats.Service.Session`. A response is a typed `Response`, so how its
+block and bytes leave the process is a later carrier's business; no transport is
+named in this module.
 
 ## `Nats.Service.Session` — the responder session
 
@@ -535,34 +579,36 @@ routing as a pure transition: a `State` and one `Input` give the next `State`, a
 ordered effect list, the pending entry that an acceptance scheduled, and an
 optional refusal.
 
-**Values.** `Service` (`:50`) is `handlerFor : String → Option Handler` plus
+**Values.** `Service` (`:53`) is `handlerFor : String → Option Handler` plus
 `handlerFor_is_keyed`, so a handler returned for a key owns that key. `Request`
-(`:61`) is a caller-chosen id, a subject, an optional reply subject and a payload.
-`Pending` (`:78`) is an accepted request: id, reply subject, payload, the handler
-that took it, and the proof that this handler's contract accepted this payload, so
-an entry cannot exist for a payload the handler would have refused. `Phase` (`:96`)
-is `open`, `draining` or `closed`. `State` (`:118`) is the phase, the seen ids and
-the pending entries, with two invariants of its own: pending ids are unique, and
-every pending id is already a seen id. `Refusal` (`:137`) names the failing
-condition — `phase`, `stale`, `noReply`, `unknownSubject`, `rejected`,
-`outstanding`. `Input` (`:158`) is a request arriving, a completion naming one id
-and the answer bytes it publishes (`none` releases the entry without an answer),
-a drain or a close; `Effect` (`:175`) is one `publish` carrying a request id, a
-reply subject and a response, or the terminal `closed`; `Outcome` (`:183`) is a
-state, an effect list, the pending entry that an acceptance scheduled, and an optional
-refusal.
+(`:66`) is a caller-chosen id, a subject, an optional reply subject, a payload and
+the inbound optional `Headers.HeaderBlock` (metadata the handler may inspect,
+never an operand of `accepts` or `relates`). `Pending` (`:86`) is an accepted
+request: id, reply subject, payload, that inbound block, the handler that took it,
+and the proof that this handler's contract accepted this payload, so an entry
+cannot exist for a payload the handler would have refused. `Phase` (`:106`) is
+`open`, `draining` or `closed`. `State` (`:128`) is the phase, the seen ids and the
+pending entries, with two invariants of its own: pending ids are unique, and every
+pending id is already a seen id. `Refusal` (`:147`) names the failing condition —
+`phase`, `stale`, `noReply`, `unknownSubject`, `rejected`, `outstanding`. `Input`
+(`:168`) is a request arriving, a completion naming one id and the typed
+`Response` it publishes (`none` releases the entry without an answer), a drain or
+a close; `Effect` (`:185`) is one `publish` carrying a request id, a reply
+subject, the response's optional header block and its bytes, or the terminal
+`closed`; `Outcome` (`:194`) is a state, an effect list, the pending entry that an
+acceptance scheduled, and an optional refusal.
 
-**The transition.** `step` (`:225`) checks acceptance in a fixed order — phase, a
+**The transition.** `step` (`:237`) checks acceptance in a fixed order — phase, a
 seen id, a routed subject, a reply subject, the handler's contract — so a request
 that fails several is refused by the first one reached: `phase`, `stale`,
 `unknownSubject`, `noReply`, `rejected`. Acceptance appends exactly one `Pending`,
-records its id, reports that exact entry as `Outcome.scheduled`, and emits
-nothing. A completion finds the pending id, emits `publish id reply bytes` from
-that record's reply subject and the supplied answer bytes, and filters the record
-out; because pending ids are unique, exactly the selected entry is removed, and a
-completion carrying `none` removes it and publishes nothing. `completeWith`
-(`:550`) is the same transition applied to a returned `Answer`: it publishes that
-answer's own bytes.
+records its id and its inbound header block, reports that exact entry as
+`Outcome.scheduled`, and emits nothing. A completion finds the pending id, emits
+`publish id reply headers bytes` from that record's reply subject and the supplied
+response, and filters the record out; because pending ids are unique, exactly the
+selected entry is removed, and a completion carrying `none` removes it and
+publishes nothing. `completeWith` (`:570`) is the same transition applied to a
+returned `Answer`: it publishes that answer's own `Response`.
 While draining, a completion that leaves the pending list empty emits the response
 and then `closed` and moves to `closed`; a `closed` session refuses a completion as
 `phase`, and an id that is not pending is `stale`. A drain from `open` moves to
@@ -574,29 +620,31 @@ with one `closed` effect; a close in `closed` is refused as `phase`. A refusal i
 returned in `Outcome` beside an empty effect list, so a refused input emits
 nothing.
 
-**The effect projection.** `Session.publishes` (`:419`) reads an effect list as its
-ordered `(request id, reply subject, response)` tuples, dropping the terminal
-marker. The completion and interleaving results are stated over it, so "one
-response" is a statement about that list rather than about the shape of an effect
-list.
+**The effect projection.** `Session.publishes` (`:436`) reads an effect list as its
+ordered `(request id, reply subject, response)` tuples, rebuilding each typed
+`Response` from the effect's block and bytes and dropping the terminal marker. The
+completion and interleaving results are stated over it, so "one response" is a
+statement about that list rather than about the shape of an effect list.
 
-**Its theorems.** Twelve gated results: `request_adds_one_pending` (`:343`),
-`completionPublishes` (`:435`), `complete_emits_exactly_once` (`:459`),
-`completeWith_publishes` (`:562`),
-`no_answer_completion_publishes_nothing` (`:632`),
-`request_without_reply_has_no_response` (`:698`),
-`interleaved_completions_do_not_cross_talk` (`:792`),
-`drain_waits_for_outstanding` (`:927`),
-`drain_closes_after_last_completion` (`:977`),
-`close_refuses_while_pending` (`:1040`), `close_completes_when_empty` (`:1089`) and
-`nonopen_refuses_new_request` (`:1119`), each with a literal witness beside it,
-plus the private `find?_filter_eq` (`:760`) that keeps a completion's search
-stable after another entry's id is filtered out. `echoService` (`:364`) routes
-`"echo"` to `echoHandler` and no other subject.
+**Its theorems.** Twelve gated results: `request_adds_one_pending` (`:356`),
+`completionPublishes` (`:452`), `complete_emits_exactly_once` (`:476`),
+`completeWith_publishes` (`:583`),
+`no_answer_completion_publishes_nothing` (`:658`),
+`request_without_reply_has_no_response` (`:727`),
+`interleaved_completions_do_not_cross_talk` (`:825`),
+`drain_waits_for_outstanding` (`:969`),
+`drain_closes_after_last_completion` (`:1021`),
+`close_refuses_while_pending` (`:1087`), `close_completes_when_empty` (`:1137`) and
+`nonopen_refuses_new_request` (`:1167`), each with a literal witness beside it,
+plus the private `find?_filter_eq` (`:793`) that keeps a completion's search
+stable after another entry's id is filtered out. `echoService` (`:377`) routes
+`"echo"` to `echoHandler` and no other subject. The wildcard session
+(`Nats.Service.Wildcard`, `:1437-2617`) mirrors the transition over a `List
+Response` and adds `completionPublishes` (`:1938`) to the gated results.
 
 **Left to other layers.** The module encodes nothing and sends nothing: it names the
 subject keys it answers and the effects it asks for, and it runs no handler work —
-a completion supplies the answer bytes that handler returned. There is no wildcard
+a completion supplies the typed response that handler returned. There is no wildcard
 matching and no server-side subscription, no clock — a completion is an input, not
 a timer — and the request id in an effect is local correlation metadata rather
 than a wire field.
@@ -609,23 +657,26 @@ where the core's serving `IO` lives — `Nats.lean` does not import it, and the
 transport packages import it directly — and a handler's `respond` field is the
 model's one `IO` hook.
 
-**The transport record.** `Ops` (`:86`) is the smallest surface the loop needs,
+**The transport record.** `Ops` (`:87`) is the smallest surface the loop needs,
 parameterized by the client, the subscription and the error type: `subscribe`,
-`invalidSubject`, `unsubscribe`, `publish`, `flush` (with the runtime's own
-timeout), the subscription's `next`, `waitClosed`, and `errorMessage`. Each
-transport keeps its own nominal `ClientError` and supplies `errorMessage` and
-`invalidSubject`, so nothing here unifies the error types.
+`invalidSubject`, `unsubscribe`, `publish` (one typed `Response`, its optional
+header block and bytes), `flush` (with the runtime's own timeout), the
+subscription's `next`, `waitClosed`, and `errorMessage`. Each transport keeps its
+own nominal `ClientError` and supplies `errorMessage` and `invalidSubject`, so
+nothing here unifies the error types.
 
-**The loop.** `serveSubscription` (`:254`) takes the subscription's next message
-until it ends; `serveOne` (`:226`) admits it. Under the model mutex it turns the
-message into a `Request` (`requestOf`, `:121`) — subject and reply only when they
-are UTF-8, the payload as its exact bytes — advances a local id counter, and runs
-`Session.step` for the accept, whose `Outcome.scheduled` names the pending entry
-the completion will consume; in the same critical section it counts the accepted
-task. The handler's `respond` then runs in a task of its own with that mutex
-released (`answerOne`, `:164`); the completion is applied when
-it returns, under the mutex again, and the model's `publish` effects are performed
-after the mutex is released. The bytes published are the returned `Answer`'s own.
+**The loop.** `serveSubscription` (`:259`) takes the subscription's next message
+until it ends; `serveOne` (`:231`) admits it. Under the model mutex it turns the
+message into a `Request` (`requestOf`, `:123`) — subject and reply only when they
+are UTF-8, the payload as its exact bytes, and the parsed header block as
+`message.headers` — advances a local id counter, and runs `Session.step` for the
+accept, whose `Outcome.scheduled` names the pending entry the completion will
+consume; in the same critical section it counts the accepted task. The handler's
+`respond` then runs in a task of its own with that mutex released
+(`answerOne`, `:168`), receiving the pending entry's payload and inbound header
+block; the completion is applied when it returns, under the mutex again, and the
+model's `publish` effects are performed after the mutex is released. The response
+published is the returned `Answer`'s own block and bytes.
 A handler that raises is reported on the fault channel and completes its entry
 with `none`, so the accepted work is released rather than stranded; a publish the
 transport refuses is reported on the same channel and serving continues. A refused
@@ -637,19 +688,19 @@ window; a draining session instead keeps the phase its completion produced —
 draining, or closed once the last entry is gone — because resetting it would
 reopen admission while the drain is still in progress.
 
-**Starting and stopping.** `start` (`:428`) drops repeated exact keys
-(`uniqueSubjects`, `:402`), refuses a subject that is not an exact key
+**Starting and stopping.** `start` (`:433`) drops repeated exact keys
+(`uniqueSubjects`, `:407`), refuses a subject that is not an exact key
 (`Ops.invalidSubject`) before subscribing it, subscribes to each remaining
 subject once, flushes with a bounded 5000 ms, and withdraws what it made if a
-subscription or the flush fails (`subscribeAll`, `:380`, and `start`'s
+subscription or the flush fails (`subscribeAll`, `:385`, and `start`'s
 flush-failure branch). A failed
 withdrawal's own error is returned in place of the setup error that began the
 rollback, so an error never stands for a cleanup that did not finish
-(`withdrawAll`, `:306`). It then starts one serving task per subscription and
+(`withdrawAll`, `:311`). It then starts one serving task per subscription and
 one that closes the fault channel once `waitClosed` reports the client's end, and
-returns a `Responder` (`:273`) whose public fields are the client and the faults.
-`Responder.nextFault` (`:294`) reads the fault channel. There is no
-`Responder.close`: `Responder.drain` (`:342`) is the graceful stop — under the
+returns a `Responder` (`:278`) whose public fields are the client and the faults.
+`Responder.nextFault` (`:299`) reads the fault channel. There is no
+`Responder.close`: `Responder.drain` (`:347`) is the graceful stop — under the
 model mutex it closes admission, moving the pure session to `draining` when
 accepted work is still pending and closing it immediately when none is; it then
 withdraws the subscriptions under the same bounded flush, keeps the client open
@@ -669,19 +720,20 @@ adds no protocol. The runtime names no clock and no socket, and it asks the core
 `Nats/Service/Invariants.lean` imports the connection gate (which brings the command
 and its registrations), `Nats.Service.Handler`, `Nats.Service.Session` and
 `Nats.Subject.CoverNormalFormEqOfSameLanguage`, and invokes `#assert_core_axioms` over
-37 blocks (`:17-269`), one theorem each. Thirteen are the exact-key service model's:
+38 blocks (`:17-281`), one theorem each. Thirteen are the exact-key service model's:
 the handler's answer result, then the session's acceptance, completion projection,
 exactly-once completion, `completeWith` contract, no-answer completion, no-reply,
 interleaving, drain, drain-completion, close-refusal, close-completion and
-phase-fence results. Fourteen are the
-wildcard-routing model's (`Nats.Service.Wildcard`, `Nats/Service/Handler.lean:103-430` and
-`Nats/Service/Session.lean:1171-2060`), six are the subject results —
+phase-fence results. Fifteen are the
+wildcard-routing model's (`Nats.Service.Wildcard`, `Nats/Service/Handler.lean:161-569` and
+`Nats/Service/Session.lean:1437-2617`), including the header-aware
+`completionPublishes` (`Nats/Service/Session.lean:1938`); six are the subject results —
 `Nats.subjectPatternsOverlap_iff`, the three `moreSpecific` properties,
 `Nats.exactPattern_moreSpecific_than_other` and `Nats.splitTokens_joinTokens_of_valid`
-— and four are the wildcard-cover results audited at `:259,262,265,268` in
-`Nats/Subject/`. The allowlist, the mechanism and the failure behaviour are the
-connection gate's (`Nats/Connection/Invariants.lean:48-81`); this module adds names,
-and `Nats.lean:25` imports it, so the default library build runs all 37.
+— and four are the wildcard-cover results audited at `:272,275,278,281`. The
+allowlist, the mechanism and the failure behaviour are the connection gate's
+(`Nats/Connection/Invariants.lean:48-81`); this module adds names,
+and `Nats.lean:25` imports it, so the default library build runs all 38.
 
 The wildcard-routing model and the cover results are model-only: no runtime or
 transport route drives them; the cover functions are used by the subject model and
@@ -699,8 +751,8 @@ connection registrations still run, and adds nine `#assert_core_axioms` blocks
 (`:24-94`): headers (2 names), the inbound payload limit (2), subjects (3), the
 queue (7), the queue's delivery ownership (1), the request settlement's ownership
 (1), requests (6), the session (11) and session dequeue (5). The 38 names are
-audited with the same allowlist and the same report as the connection's 74 and the
-service gate's 37; the mechanism is the one in
+audited with the same allowlist and the same report as the connection's 82 and the
+service gate's 38; the mechanism is the one in
 [proofs.md](proofs.md#the-axiom-gate-c20).
 
 ## `Nats.Connection.Invariants.Wire` — theorems about the codec and the view decoder
@@ -742,21 +794,25 @@ frames a server can send.
 The bundle imports `Nats.Connection` (`:28`).
 
 **The transition relation.** `Operation` (`:41`) is a caller command, one decoded
-server frame, or one read's bytes. `Step` (`:61`) has a constructor per accepted
+server frame, or one read's bytes. `Step` (`:64`) has a constructor per accepted
 operation, each carrying the equation that produced the outcome, so a refused command
-has no transition: its refusal is an `Except.error`. `Reachable` (`:96`) closes `Step`
-from `start`, and `Reaches` (`:106`) is the reflexive-transitive closure used for "no
-operation after this one". `NoSend` (`:116`), `NoAck` (`:120`), `Terminal` (`:124`),
-`NoDeliver` (`:1255`), `IsCommand` (`:1927`) and `FlushQueueOk` (`:787`) are the
-predicates the results are stated over; `stepBatch` (`:129`) is the frame batch `feed`
+has no transition: its refusal is an `Except.error`. `Reachable` (`:104`) closes `Step`
+from `start`, and `Reaches` (`:114`) is the reflexive-transitive closure used for "no
+operation after this one". `NoSend` (`:124`), `NoAck` (`:128`), `Terminal` (`:132`),
+`NoDeliver` (`:1527`), `IsCommand` (`:2211`) and `FlushQueueOk` (`:1056`) are the
+predicates the results are stated over; `stepBatch` (`:137`) is the frame batch `feed`
 starts from.
 
 **The results** group by identifier, resolved in the [proof map](proofs.md): payload
 limit and refusals (C15, C19), fatal errors (C16), live sids (C17, C29), flush order
-(C18), phase legality (C19), the later-`INFO` policy update (C30). The carrier-TLS
-group (`:208-247`) pins the handshake to the transport's fact:
-`handshake_tls_demand_met` (`:208`), `handshake_tls_requires_verified_carrier`
-(`:221`) and `handshake_accepts_verified_carrier` (`:231`), beside the three revised
+(C18), phase legality (C19), the later-`INFO` policy update (C30), and the
+header-bearing publish obligations (`:474-605`): the connected-phase premise,
+the exact `HPUB` send under an unlimited or fitting limit, the missing-capability
+and oversize refusals, the encoder refusal, the step-level combined-size bound,
+and the state-preservation lemma. The carrier-TLS
+group (`:216-258`) pins the handshake to the transport's fact:
+`handshake_tls_demand_met` (`:216`), `handshake_tls_requires_verified_carrier`
+(`:229`) and `handshake_accepts_verified_carrier` (`:239`), beside the three revised
 handshake proofs. Each machine theorem has a
 concrete witness `example` beside it; C30's is the literal later-`INFO` step in the
 INFO witness bundle below, because its hypothesis is a fixed parse.
@@ -780,25 +836,25 @@ performs the evaluation and the gate can audit it; `Nats.Info.Info` derives
 
 The module imports `Lean`, the two result bundles, the INFO witness bundle and the six
 ownership bundles (`:29-38`) and defines one command, `#assert_core_axioms`
-(`:48-81`), then invokes it over twelve explicit lists (`:85-207`).
+(`:48-81`), then invokes it over thirteen explicit lists (`:85-219`).
 
 For each name the command resolves the declaration, requires a theorem
 (`.thmInfo`) whose type is a proposition, collects its complete axiom set with
 `Lean.collectAxioms` — the kernel record rather than the text of `#print axioms` —
 prints one line with the rendered set (including `[]`), and fails compilation when a
 set contains `sorryAx` or any name outside `{propext, Classical.choice, Quot.sound}`
-(`:49-81`). The twelve lists are the 23 wire results, the 28 machine results, the six
-carrier-TLS handshake results, the seven
-replacement results, the three fixed-`INFO`/credentials results, the one refinement
-result and the six ownership results: 74 audited theorems in this module's
-registrations (`:85-108`, `:112-140`, `:148-154`, `:158-165`, `:169-172`, `:176-177`,
-`:181-207`).
+(`:49-81`). The thirteen lists are the 23 wire results, the 28 machine results,
+the eight header-bearing publish results, the six carrier-TLS handshake results,
+the seven replacement results, the three fixed-`INFO`/credentials results, the one
+refinement result and the six ownership results: 82 audited theorems in this
+module's registrations (`:85-108`, `:112-140`, `:144-152`, `:160-166`, `:170-176`,
+`:181-183`, `:188`, `:193`, `:198`, `:203`, `:208`, `:213`, `:218`).
 
 There is no module sweep; every audited theorem is named in one of the lists, and the
 gate runs because `Nats.lean:14` imports this module, `Nats.lean:24` imports
 `Nats.Client.Invariants`, whose nine blocks add the client model's 38 names, and
-`Nats.lean:25` imports `Nats.Service.Invariants`, whose 37 blocks add the service
-gate's 37 names. It is described in detail in
+`Nats.lean:25` imports `Nats.Service.Invariants`, whose 38 blocks add the service
+gate's 38 names. It is described in detail in
 [proofs.md](proofs.md#the-axiom-gate-c20).
 
 ## The message-ownership bundles
@@ -835,7 +891,7 @@ the same read (`DecodeSliceMsgOwnership.lean:525`,
 
 `NatsTest/Harness.lean` is the whole harness: `Result` (`:8`), `check` (`:18`) and
 `checkEq` (`:26`) print one line per check, and `summarize` (`:30`) prints the tally
-and decides the exit status. `NatsTest/Main.lean:18` runs six groups in order and
+and decides the exit status. `NatsTest/Main.lean:19` runs seven groups in order and
 returns 0 only when every check passed.
 
 | module | checks | registered at | subject |
@@ -843,28 +899,29 @@ returns 0 only when every check passed.
 | `NatsTest/Wire.lean` | 31 | `:303` | encodings; each frame shape; incomplete versus malformed; two frames in one buffer; a completed message owning its frame, with every field a range of it |
 | `NatsTest/Info.lean` | 14 | `:113` | fields, unknown members, nested decoys, wrong types, escapes, trailing bytes |
 | `NatsTest/Auth.lean` | 66 | `:694` | creds blocks, base32/CRC, JWT subject, the public NKey encoder, the field bindings (NKey, seeded and bearer JWT) and their refusals |
-| `NatsTest/Connection.lean` | 76 | `:1020` | handshake bytes, auth-value escaping, the carrier's TLS fact in the handshake, phase refusals, delivery routing, flush order, error classes, close and drain, `CONNECT` composition, a delivery keeping the decoded frame's bytes |
+| `NatsTest/Connection.lean` | 81 | `:1090` | handshake bytes, auth-value escaping, the carrier's TLS fact in the handshake, phase refusals, delivery routing, flush order, error classes, close and drain, `CONNECT` composition, header-bearing publishes (exact `HPUB`, missing capability, combined limit, invalid block), a delivery keeping the decoded frame's bytes |
 | `NatsTest/JwtHandshake.lean` | 2 | `:98` | the seeded JWT and bearer CONNECT shapes at the handshake |
-| `NatsTest/Client/Headers.lean` | 7 | `:105` | ordered and exact header fields, 503, wrong version, malformed status and pair, incomplete and trailing blocks |
+| `NatsTest/Client/Headers.lean` | 14 | `:247` | ordered and exact header fields, 503, wrong version, malformed status and pair, incomplete and trailing blocks; canonical encoding of statusless, statused and empty-description blocks; invalid status and field refusals; encode/parse round trip and agreement with `encodedSize` |
 | `NatsTest/Client/Inbound.lean` | 3 | `:147` | the exact carried limit, one fatal close on an oversize payload, a later `INFO` moving the limit |
 | `NatsTest/Client/Subject.lean` | 5 | `:85` | wildcard publish refusal, subscription wildcard positions, token refusals, exact inbox bytes |
 | `NatsTest/Client/Queue.lean` | 6 | `:353` | defaults and capacity, the three policies, the byte-cap boundary, block suspension and resumption, the slow-consumer edge, FIFO and closed state |
-| `NatsTest/Client/Request.lean` | 7 | `:210` | the opening `SUB`/`PUB`, matching answer and timeout, late response and timeout, 503, close settlements |
-| `NatsTest/Client/Session.lean` | 16 | `:657` | invalid commands, typed handshake refusals, malformed and fatal frames, reports and drops, drain and deadline, caller close, dequeue, blocked-arrival drops, queued and settled messages keeping their frames |
+| `NatsTest/Client/Request.lean` | 8 | `:233` | the opening `SUB`/`PUB`, the header-bearing opening's `SUB`-then-`HPUB` order, matching answer and timeout, late response and timeout, 503, close settlements |
+| `NatsTest/Client/Session.lean` | 20 | `:811` | invalid commands, typed handshake refusals, malformed and fatal frames, reports and drops, drain and deadline, caller close, dequeue, blocked-arrival drops, header-bearing publish and request, a header answer settling on the request inbox, queued and settled messages keeping their frames |
+| `NatsTest/Service.lean` | 8 | `:332` | exact and wildcard requests copying inbound headers into their pending entries, the handler callback receiving them, `completeWith` projecting the answer's response, no-answer completion, a response relation's positive and negative controls, wildcard fulfillment and completion preserving every typed response |
 
-233 checks are registered in total. Each drives the public API with literal bytes or
+258 checks are registered in total. Each drives the public API with literal bytes or
 literal deadlines and asserts on the ordered effects or the exact value; none opens a
 socket, reads a file or uses a clock. The connection journey
 `closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged`
-(`NatsTest/Connection.lean:895`) composes idle close, pending-flush drain, a server
+(`NatsTest/Connection.lean:978`) composes idle close, pending-flush drain, a server
 `PING`, delivery, command refusal, ordered `PONG` acknowledgements and the final close
 in one caller flow. The client's
-`sessionDequeuePreservesDropRequestAndClose` (`NatsTest/Client/Session.lean:494`)
+`sessionDequeuePreservesDropRequestAndClose` (`NatsTest/Client/Session.lean:521`)
 composes a dequeue, a dropped arrival, a pending request and the caller's clean
 close in one session trace. Three checks pin the ownership boundary from the public
 side: `decodeSliceOwnsMessages` (`NatsTest/Wire.lean:243`) decodes a literal
 three-frame read and asserts each field's frame and range,
-`aDeliveryKeepsTheDecodedFramesBytes` (`NatsTest/Connection.lean:973`) checks the
+`aDeliveryKeepsTheDecodedFramesBytes` (`NatsTest/Connection.lean:1043`) checks the
 connection delivery, and `queuedAndSettledMessagesKeepTheirFrames`
-(`NatsTest/Client/Session.lean:585`) follows a message into a queue and into a
+(`NatsTest/Client/Session.lean:739`) follows a message into a queue and into a
 request settlement.

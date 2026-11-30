@@ -7,7 +7,7 @@ effects land, and the service facade over the shared responder runtime. The core
 never imports anything from here.
 
 Two carriers are supported. `ws://` is the plaintext upgrade, where any TLS belongs
-to an ingress in front of the server; the eighteen-check suite runs the server's
+to an ingress in front of the server; its broker-driven checks run the server's
 WebSocket listener with `no_tls: true` for it
 (`NatsTransportWsTest/Broker.lean:87-93`). `wss://` is the same upgrade over a TLS
 connection this package establishes and verifies itself
@@ -151,23 +151,51 @@ The public surface, all in `Nats.Transport.WS`:
   `Channel.write` (`:103`) and `Channel.close` (`:114`) for a caller that wants
   the bytes without the client.
 - `start : Config → IO (Except ClientError Client)` (`Client.lean:542`).
-- `Client.publish` (`:615`), `Client.subscribe` (`:637`), `Client.unsubscribe` (`:664`)
-- `Client.request` (`:689`) — the deadline is this transport's timer, reported to
-  the core as its timeout input
-- `Client.flush` (`:736`, default 5000 ms; resolves on the `PONG`),
-  `Client.drain` (`:778`, default 5000 ms), `Client.close` (`:820`)
-- `Subscription.next` (`:173`), `Client.nextEvent` (`:840`),
-  `Client.waitClosed` (`:845`)
+- `Client.publish` (`:619`; an optional `Nats.Headers.HeaderBlock` — `some`
+  sends `HPUB`, `none` sends `PUB`), `Client.subscribe` (`:642`),
+  `Client.unsubscribe` (`:669`)
+- `Client.request` (`:698`) — the deadline is this transport's timer, reported to
+  the core as its timeout input; an optional `Nats.Headers.HeaderBlock` travels
+  on the request's own `HPUB`, while the generated inbox remains the reply
+  subject
+- `Client.flush` (`:747`, default 5000 ms; resolves on the `PONG`),
+  `Client.drain` (`:789`, default 5000 ms), `Client.close` (`:831`)
+- `Subscription.next` (`:173`), `Client.nextEvent` (`:851`),
+  `Client.waitClosed` (`:856`)
 - `Nats.Transport.WS.Service.start : Client → Service → List String →
-  IO (Except ClientError Responder)` (`NatsTransport/WS/Service.lean:109`),
-  with `Responder.nextFault` (`:76`) and `Responder.drain`
-  (`:89`, `IO (Except ClientError Unit)` — stop admitting and wait for accepted
+  IO (Except ClientError Responder)` (`NatsTransport/WS/Service.lean:111`),
+  with `Responder.nextFault` (`:78`) and `Responder.drain`
+  (`:91`, `IO (Except ClientError Unit)` — stop admitting and wait for accepted
   work, leaving the client for the caller to close); a subject that is not an
   exact key is refused at start
 - `ClientError` — `handshake`, `command`, `subject`, `connect`, or `transport`
   (`Client.lean:123-134`), kept apart because the repairs differ; `connect` is
   the upgrade or a `wss` TLS handshake never completing, and its text is the
   OpenSSL check's (`:137-150`)
+
+## Headers
+
+A caller supplies a typed `Nats.Headers.HeaderBlock` and the core encodes it;
+there is no wire-byte or builder API beyond `HeaderBlock.encode`. Passing
+`headers := some block` to `Client.publish` or `Client.request` sends `HPUB`
+inside the binary WebSocket message, and `none` keeps `PUB`. The transport
+carries the frame as bytes, so a block or payload that is not UTF-8, or that
+contains a line delimiter, still arrives unchanged:
+
+- The server must have advertised header support in its `INFO`
+  (`headers:true`), or the command is refused before anything is written to the
+  WebSocket session.
+- The `maxPayload` check counts the encoded header block plus the payload; a
+  body of exactly the limit is accepted.
+- On `request`, the block travels on the request's own `HPUB`; the generated
+  inbox is still the reply field, so the matching answer settles the instance
+  and its parsed headers are on the returned `Nats.Msg`.
+
+Serving uses the same type on both sides: the handler's `respond` receives the
+inbound `Option HeaderBlock` as its second argument (inspectable metadata, not a
+contract operand), and its `Answer` carries a `Nats.Service.Response` whose
+`headers` and `bytes` the contract relation constrains. A response with a block
+is published as `HPUB`; a headerless response remains `PUB`.
 
 ## The service route
 
@@ -176,23 +204,24 @@ client. The loop is `Nats.Service.Runtime` in the core — the same module the T
 package uses — so this file supplies only its WebSocket operations: each of
 `subscribe`, `unsubscribe`, `publish`, `flush`, `next` and `waitClosed` passes
 straight through to the client, and `errorMessage` is this package's
-`ClientError.message` (`Service.lean:42-50`). The core's
+`ClientError.message` (`Service.lean:43-53`). The core's
 `Nats.Service.Session` keeps its own pure transition: the runtime admits each
 inbound message as a `Request` under the model mutex, runs the handler's
 `respond` in a task of its own with that mutex released, applies the completion
-under the mutex again, and publishes the returned answer's bytes after releasing
-it (`Nats/Service/Runtime.lean:86-103`, `:226`, `:164`). A slow handler therefore
+under the mutex again, and publishes the returned answer's response — its
+optional header block and bytes — after releasing it
+(`Nats/Service/Runtime.lean:87-103`, `:231`, `:168`). A slow handler therefore
 delays only its own request, and responses may reach the socket in an order other
 than arrival.
 
 `Service.start` subscribes to each exact subject key once — a repeated key would
-answer every request twice (`Nats/Service/Runtime.lean:402`) — refuses a subject
+answer every request twice (`Nats/Service/Runtime.lean:407`) — refuses a subject
 that is not an exact key, a wildcard or a malformed token, with
 `ClientError.subject` before subscribing it, flushes with a bounded 5000 ms so
 the server has processed the interest before it returns, and withdraws what it
 subscribed if a later subscription or that flush fails, and reports a failed
 withdrawal's own error in place of the setup error
-(`:380`, and `start`'s flush-failure branch, `:438-443`). `Responder.drain` is
+(`:385`, and `start`'s flush-failure branch, `:443-447`). `Responder.drain` is
 the graceful stop: under the model mutex it refuses new requests, then withdraws
 the subscriptions and flushes with the bounded 5000 ms, then waits, holding no
 model lock, until every accepted handler task has finished and its response
@@ -266,7 +295,7 @@ under `tests/`:
 | WSS3 pre-terminated client (`tests/WSS3-client-uses-preterminated-wss.contract.md`) | a plaintext `websocket { no_tls: true }` listener plus a test-only C TLS terminator (`NatsTransportWsTest/ContractWssTerminator.c`) | the preflight `INFO` reports `tlsRequired = false` while the client's carrier is verified TLS; the `CONNECT` still declares `tls_required:true`, the exact payload reaches the broker, and no flush is asserted |
 
 The terminator is linked only into the WSS3 executable (`lakefile.lean:121-123`),
-never into `NatsTransportWs`, so neither the library nor the eighteen-check
+never into `NatsTransportWs`, so neither the library nor the default suite's
 executable carries test-only native code. Each fixture generates its certificates
 with the shell's `openssl` and reaches nothing outside loopback. A contract is an
 observation of `nats-server` 2.15.3, those fixture certificates and, for WSS3,
@@ -279,9 +308,11 @@ Each check has a finite deadline and a named failure. The checks are listed at
 
 Each file under `tests/` states one scenario — its actor, the public boundary it
 drives, the observable outcome and the exact command — with the driver under
-`NatsTransportWsTest/` that runs it. The `tests/` files name eighteen
-executables: fifteen scenario drivers from fourteen files, one file naming two,
-and three `wss://` contracts. The peer-based drivers use a loopback WebSocket
+`NatsTransportWsTest/` that runs it. The `tests/` files name twenty-one
+executables: eighteen scenario drivers from seventeen files, one file naming two,
+and three `wss://` contracts. The header routes are `WS15`–`WS17`
+(`ContractPublishHeaders`, `ContractRequestHeaders`, `ContractServiceHeaders`),
+beside the existing drivers. The peer-based drivers use a loopback WebSocket
 peer (no broker, no external network) so the scenario's own assertion is the
 thing observed; the three `wss://` contracts drive a real local broker.
 `nix flake check` builds and runs the check executable, the scenario drivers and
