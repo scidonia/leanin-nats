@@ -1,0 +1,22 @@
+name = "examples-jetstream-object"
+version = "0.1.0"
+license = "Apache-2.0"
+licenseFiles = ["../../LICENSE"]
+defaultTargets = ["JetStreamObjectTcp"]
+
+# The example uses the packages from outside: the core for the object model and
+# the transport-neutral object client, the TCP transport for the socket.  It
+# imports only published modules.
+[[require]]
+name = "nats"
+path = "../.."
+
+[[require]]
+name = "transport-tcp"
+path = "../../packages/transport-tcp"
+
+# The adapter is the package's whole surface: it maps the transport's request
+# and publish operations onto the object client's broker seam.  A scenario
+# driver runs through `lake env lean --run` and is not a default target.
+[[lean_lib]]
+name = "JetStreamObjectTcp"

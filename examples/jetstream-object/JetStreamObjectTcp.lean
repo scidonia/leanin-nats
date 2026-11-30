@@ -1,0 +1,62 @@
+/-
+  The object-store client's TCP adapter.
+
+  The core client is transport-neutral: it sends through a
+  `Nats.JetStream.Object.Broker` holding a request and a publish operation, so
+  the core imports no optional package.  This example supplies those two
+  operations from an already-started `Nats.Transport.TCP.Client`, mapping the
+  transport's typed failures onto the seam's strings.
+
+  The mapping keeps what a caller can act on.  A command refusal or a client
+  that ended under the operation is the transport's own message; a request that
+  did not produce a message — a deadline, no responder, or a close before the
+  answer — is named as such rather than reported as an empty reply.
+
+  This module is the package's default target, so `lake build` compiles it.  A
+  scenario driver is not a default target; it runs through
+  `lake env lean --run`.
+-/
+import NatsTransport
+import Nats.JetStream.Object.Client
+
+namespace JetStreamObjectTcp
+
+open Nats.Transport.TCP
+
+/-- Why a request produced no message, in words.
+
+The transport's `RequestError` is local to one request, so it is reported as a
+broker failure in the object client's own error type. -/
+def requestErrorText : Nats.RequestError → String
+  | .timeout => "the request timed out"
+  | .noResponders => "no responder answered the request"
+  | .closed none => "the client closed before the request was answered"
+  | .closed (some cause) =>
+    s!"the client closed before the request was answered: {cause}"
+
+/-- The object client's broker seam over a started TCP client.
+
+`request` maps the transport's command failure and the request's own settlement
+to the seam's string failure; `publish` maps the transport's command failure and
+passes the optional header block through, so the metadata publication's
+`Nats-Rollup` header reaches the wire. -/
+def brokerFor (transport : Client) : Nats.JetStream.Object.Broker :=
+  { request := fun subject payload timeoutMs => do
+      match ← Client.request transport subject payload timeoutMs with
+      | .error error => return .error error.message
+      | .ok (.ok message) => return .ok message
+      | .ok (.error error) => return .error (requestErrorText error)
+    publish := fun subject payload headers => do
+      match ← Client.publish transport subject payload headers with
+      | .error error => return .error error.message
+      | .ok () => return .ok () }
+
+/-- Build an object client for `bucket` over a started TCP client.
+
+The bucket is validated by the core client: it must be one subject token.  A
+refused bucket is the core client's typed `invalidInput` error. -/
+def clientFor (transport : Client) (bucket : String) (timeoutMs : Nat := 5000) :
+    IO (Except Nats.JetStream.Object.Client.Error Nats.JetStream.Object.Client) :=
+  Nats.JetStream.Object.Client.create (brokerFor transport) bucket timeoutMs
+
+end JetStreamObjectTcp
