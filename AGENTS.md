@@ -19,8 +19,11 @@ HTTP library, a shared TLS stream — and the core never imports them;
 `scripts/check.sh` is the gate: it runs the core suite, the `transport-tcp` and
 `transport-ws` suites (each of which builds the shared `packages/transport-tls`
 dependency), `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure
-checks, the auth-nkey flow contract, the auth-nkey live script, the echo build
-and each package's scenario drivers. Each package's driver list is derived from
+checks, the auth-nkey flow contract, the auth-nkey live script, the echo and
+JetStream echo builds, the JetStream echo's three live scenarios, the JetStream
+KV example's seven contracts (KV1–KV7), the object example's two (JO1 against an
+isolated broker, JO2 over a caller-supplied fake), and each package's scenario
+drivers. Each package's driver list is derived from
 the `Running` section of its contract files under
 `packages/transport-tcp/tests/` and `packages/transport-ws/tests/`, not listed
 in the script, and the gate prebuilds the modules each package's drivers need
@@ -96,8 +99,9 @@ says which instrument produced it.
   `lake build`, while a check whose assertion fails is reported only by
   `nats-test`. `scripts/check.sh` runs the core suite, the transport and auth
   package suites, the auth-nkey pure checks, flow contract and live script, the
-  echo build and each package's scenario drivers; the four `wss://` and nine
-  direct-TLS contracts are the slow set under `scripts/check-slow.sh`;
+  echo and JetStream echo builds and the JetStream examples' contract steps, and
+  each package's scenario drivers; the four `wss://` and nine direct-TLS
+  contracts are the slow set under `scripts/check-slow.sh`;
   `nix flake check` runs that gate in a sandbox.
 - A check names the property it establishes, not the function it calls:
   "HPUB reports the header size and the header-plus-payload total" rather than

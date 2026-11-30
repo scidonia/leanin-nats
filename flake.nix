@@ -58,12 +58,16 @@
       # and auth package suites, the auth-nkey pure checks, flow contract and
       # live checks, and each package's scenario drivers, whose lists are derived
       # from the contract files under `packages/transport-tcp/tests/` and
-      # `packages/transport-ws/tests/`.  The slow set — four `wss://` and nine
-      # direct-TLS contract executables — is not part of this check.  The live
-      # checks generate their credentials with `nats auth` and start their own
-      # brokers.  The echo example is built.  A change that breaks elaboration or
-      # a check fails a check rather than waiting for someone to run the gate by
-      # hand.
+      # `packages/transport-ws/tests/`.  It builds the echo example and both
+      # JetStream echo server entry points, and runs the JetStream examples'
+      # scenarios as separate steps: the echo round trip and its two contracts,
+      # the KV example's seven contracts (KV1–KV7), and the object example's
+      # two (JO1 against an isolated broker, JO2 over its caller-supplied fake).
+      # The slow set — four `wss://` and nine direct-TLS contract executables —
+      # is not part of this check.  The live checks generate their credentials
+      # with `nats auth` and start their own brokers.  A change that breaks
+      # elaboration or a check fails a check rather than waiting for someone to
+      # run the gate by hand.
       check =
         pkgs:
         pkgs.runCommand "nats-lean-check"
