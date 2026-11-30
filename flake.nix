@@ -10,10 +10,18 @@
       url = "github:theoriclabs/leanws/f7619d85534f33309e328ee0da40d90089efcfcd";
       flake = false;
     };
+    # The LeanIn runtime and its socket/TLS bridge, pinned to the revision the
+    # `transport-leanin` package's Lake dependency names.  A plain source tree
+    # (no flake), as `leanws` is; Lake fetches the pin from git into that
+    # package's own `.lake/packages` directory.
+    leanin = {
+      url = "github:scidonia/leanin/be15e0f69ca6d922a05db50e3168d77bb2f314ba";
+      flake = false;
+    };
   };
 
   outputs =
-    { self, nixpkgs, leanws }:
+    { self, nixpkgs, leanws, leanin }:
     let
       lib = nixpkgs.lib;
       # aarch64-linux is deliberately absent: nixpkgs builds Lean from source
@@ -26,11 +34,16 @@
       # The toolchain is the one nixpkgs' `leanPackages` carries, and
       # `lean-toolchain` names the same version, so a `lake` invocation inside
       # the shell never has to fetch a toolchain of its own.  The core has no
-      # Lake dependencies; the transports share `packages/transport-tls`, whose
-      # OpenSSL bridge this shell's compiler and OpenSSL build, and
-      # `packages/transport-ws` declares `leanws`, whose source the shell
-      # fetches once into that package's own `.lake/packages` directory.
-      # Nothing is served from a build cache.
+      # Lake dependencies; `packages/transport-tcp` and `packages/transport-ws`
+      # share `packages/transport-tls`, whose OpenSSL bridge this shell's
+      # compiler and OpenSSL build, and `packages/transport-ws` and
+      # `packages/transport-leanin` declare `leanws` and `leanin` as git
+      # dependencies: outside Nix, a `lake` invocation resolves each pin and
+      # fetches it into that package's own `.lake/packages` directory.  The dev
+      # shell fetches neither itself — Nix fetches the flake's own pinned copies
+      # when it evaluates the flake — and the offline check stages those copies
+      # at the same paths and writes each package's override file, because it
+      # runs without network.  Nothing is served from a build cache.
       shellPackages =
         pkgs: with pkgs; [
           leanPackages.lean4
@@ -46,6 +59,11 @@
           # their C targets and `-lssl -lcrypto` links need the library and
           # headers in the shell.
           openssl
+          # LeanIn's `netuv` socket shim compiles against libuv's headers
+          # (`uv.h`, in the `dev` output) and links `-luv`; the smoke
+          # executable links the same library, so both outputs are here.
+          libuv
+          libuv.dev
           git
           coreutils
           gnugrep
@@ -54,7 +72,7 @@
         ];
 
       # `nix flake check` runs the workspace gate in a sandbox: it builds the
-      # core and every optional package, then runs the core suite, the transport
+      # core and the packages under test, then runs the core suite, the transport
       # and auth package suites, the auth-nkey pure checks, flow contract and
       # live checks, and each package's scenario drivers, whose lists are derived
       # from the contract files under `packages/transport-tcp/tests/` and
@@ -72,6 +90,11 @@
               leanPackages.lean4
               llvmPackages.clang
               openssl
+              # LeanIn's `netuv` shim compiles against `uv.h` and links `-luv`;
+              # libuv is that package's other native dependency, alongside the
+              # OpenSSL `leanintls` uses.
+              libuv
+              libuv.dev
               git
               coreutils
               # The transport and auth package suites drive a real broker; they
@@ -86,11 +109,11 @@
             cp -r ${self} src
             chmod -R u+w src
             # The check runs without network.  `packages/transport-ws` pins
-            # `leanws` as a git dependency, so the same source is committed as
-            # the flake input and placed where the sandbox-only override file
-            # points Lake at it.  The package's own manifest stays a normal git
-            # pin for builds outside Nix; the override lives only here and is
-            # never committed.
+            # `leanws` and `packages/transport-leanin` pins `leanin`, each as a
+            # git dependency, so the same sources are committed as flake inputs
+            # and placed where the sandbox-only override files point Lake at
+            # them.  The packages' own manifests stay normal git pins for builds
+            # outside Nix; the overrides live only here and are never committed.
             mkdir -p src/packages/transport-ws/.lake/packages
             rm -rf src/packages/transport-ws/.lake/packages/leanws
             cp -r ${leanws} src/packages/transport-ws/.lake/packages/leanws
@@ -105,6 +128,22 @@
                 "inherited": false,
                 "type": "path",
                 "dir": ".lake/packages/leanws",
+                "copy": false}]}
+            EOF
+            mkdir -p src/packages/transport-leanin/.lake/packages
+            rm -rf src/packages/transport-leanin/.lake/packages/leanin
+            cp -r ${leanin} src/packages/transport-leanin/.lake/packages/leanin
+            chmod -R u+w src/packages/transport-leanin/.lake/packages/leanin
+            cat > src/packages/transport-leanin/.lake/package-overrides.json <<'EOF'
+            {"version": "1.3.0",
+             "packages": [
+               {"name": "leanin",
+                "scope": "",
+                "configFile": "lakefile.lean",
+                "manifestFile": null,
+                "inherited": false,
+                "type": "path",
+                "dir": ".lake/packages/leanin",
                 "copy": false}]}
             EOF
             cd src

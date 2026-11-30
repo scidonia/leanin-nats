@@ -179,9 +179,9 @@ The machine is data, which is why:
 - behaviour is identical across transports, and one transport's fix is every transport's;
 - it is testable with scripted bytes — `INFO`, `MSG`, `PING`, `+OK`, `-ERR`, a dropped
   connection — with no socket, no broker and no TLS;
-- a new transport supplies IO over that seam, not a protocol. If leanin grows a
-  native client socket (it has none today: its shim has no `np_uv_connect`), only the
-  driver changes and this document does not.
+- a new transport supplies IO over that seam, not a protocol. leanin now provides its
+  own TCP, verified TLS and WebSocket clients; the NATS transport over them is planned
+  in `ROADMAP.md`, not delivered.
 
 ## The pure client session
 
@@ -635,9 +635,10 @@ listeners and test-controlled peers: nothing has reached a remote cluster throug
 no reconnect transition exists, and no publish is buffered across a drop. The phase stays
 open.
 
-Running the client on leanin's executor is deferred, and not part of any phase: leanin's
-own client half is `Std.Async`, `awaitAsyncE` is the seam, and nothing above the carrier
-would change.
+LeanIn provides the client stack for running the client on its executor — TCP, verified
+TLS and WebSocket clients — and the NATS transport over them is planned in `ROADMAP.md`,
+not delivered. The protocol model above the carrier is unchanged: a LeanIn-backed
+transport supplies the same seam and no protocol.
 
 ### The JetStream base layer
 

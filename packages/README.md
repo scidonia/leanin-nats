@@ -33,8 +33,13 @@ lives under `packages/` as its own Lake package:
 | `transport-tls/` | the repository's one verified TLS stream: `Nats.Transport.TLS.Config`, `Error` and `establish` over a caller-owned socket, and the OpenSSL memory-BIO bridge (`NatsTransportTls/OpenSSL.c`, linked with `-lssl -lcrypto`) | OpenSSL only — no core, no `leanws`, no transport |
 | `transport-tcp/` | the socket reader/writer, the plaintext `nats://` feed loop, verified direct `tls://` on the same socket through `transport-tls`, the TCP operations over the shared responder runtime, and the two JetStream primitives a one-shot pull needs: a reply-capable publish and a batch fetch on a `FETCH.<inboxId>.<counter>` inbox, classified and counted by the core's `Nats.JetStream.Fetch` model | the core, its runtime (Lean's `Std.Async`), `transport-tls` |
 | `transport-ws/` | the RFC 6455 upgrade and binary carrier over the pinned `leanws` (`packages/transport-ws/lakefile.lean:39`), plaintext `ws://` or verified `wss://` through the shared `transport-tls` stream, the read loop, the WebSocket operations over the same responder runtime, and the same reply-capable publish and one-shot batch fetch as the TCP package | the core, `leanws`, `transport-tls` |
+| `transport-leanin/` | the LeanIn-backed package, currently the package bootstrap only: the pinned LeanIn dependency, its transitive `netuv` and `leanintls` native chain, and a loopback TCP smoke. The four carriers (`nats://`, `tls://`, `ws://`, `wss://`) and the service runtime are planned in `ROADMAP.md`, not delivered | the core, LeanIn (libuv and OpenSSL at the native layer) |
 
-All five exist. A package is added when its work starts, not before.
+All six exist. A package is added when its work starts, not before.
+
+The `transport-leanin` carriers and service runtime are the work tracked in
+`ROADMAP.md`; its package `README` and `scripts/check.sh` gate wiring land with the
+final integration item.
 
 Runnable examples live in `examples/`, outside the packages: they use the
 packages from outside, the way a caller does, and each is a worked use of a

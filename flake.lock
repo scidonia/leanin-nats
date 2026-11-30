@@ -1,5 +1,22 @@
 {
   "nodes": {
+    "leanin": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796062302,
+        "narHash": "sha256-t+gSg7zHRfmU3PqSCGIpKYgL360HAnmonNHyusTewpY=",
+        "owner": "scidonia",
+        "repo": "leanin",
+        "rev": "be15e0f69ca6d922a05db50e3168d77bb2f314ba",
+        "type": "github"
+      },
+      "original": {
+        "owner": "scidonia",
+        "repo": "leanin",
+        "rev": "be15e0f69ca6d922a05db50e3168d77bb2f314ba",
+        "type": "github"
+      }
+    },
     "leanws": {
       "flake": false,
       "locked": {
@@ -35,6 +52,7 @@
     },
     "root": {
       "inputs": {
+        "leanin": "leanin",
         "leanws": "leanws",
         "nixpkgs": "nixpkgs"
       }
