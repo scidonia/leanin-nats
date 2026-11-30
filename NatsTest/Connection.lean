@@ -122,6 +122,14 @@ def minimalInfo : String := "{\"server_id\":\"NDTEST\"}"
 /-- A greeting with protocol one, no header support, and a small payload limit. -/
 def smallInfo : String := "{\"proto\":1,\"max_payload\":4}"
 
+/-- A greeting with header support and a limit one byte short of the empty
+header block plus a two-byte payload. -/
+def headerLimit13Info : String := "{\"proto\":1,\"headers\":true,\"max_payload\":13}"
+
+/-- A greeting with header support and a limit of exactly the empty header
+block plus a two-byte payload. -/
+def headerLimit14Info : String := "{\"proto\":1,\"headers\":true,\"max_payload\":14}"
+
 /-- A greeting that demands a credential and carries the nonce to sign. -/
 def authInfo : String :=
   "{\"auth_required\":true,\"nonce\":\"nonce1\",\"proto\":1,\"max_payload\":100}"
@@ -699,6 +707,68 @@ def theConnectionPublishesAgainAfterARefusedPayload : IO Result :=
         (oversizedRefused && sends outcome == [bytes "PUB news 4\r\nhiya\r\n"])
         s!"the oversize publish was refused: {oversizedRefused}, sends {repr (sends outcome)}"
 
+/-! ## Header-bearing publishes -/
+
+/-- The empty header block: its canonical bytes are `NATS/1.0\r\n\r\n`, so it
+measures twelve bytes and a two-byte payload fills fourteen. -/
+def emptyHeaders : Nats.Headers.HeaderBlock := {}
+
+/-- The block with one `X-Test: yes` field: twenty-five canonical bytes. -/
+def xTestHeaders : Nats.Headers.HeaderBlock :=
+  { fields := [(viewOfString "X-Test", viewOfString "yes")] }
+
+def aHeaderPublishIsEmittedAsExactHpub : IO Result :=
+  let name := "a header publish is emitted as the exact HPUB frame"
+  match afterGreeting serverInfo
+      (fun state =>
+        publish state "events" (some "reply.inbox") (bytes "hi") (some xTestHeaders)) with
+  | .error message => check name false s!"the publish was refused: {message}"
+  | .ok outcome =>
+    check name
+      (sends outcome ==
+        [bytes "HPUB events reply.inbox 25 27\r\nNATS/1.0\r\nX-Test: yes\r\n\r\nhi\r\n"])
+      s!"sends {repr (sends outcome)}"
+
+def aHeaderPublishWithoutSupportIsRefusedBeforeSizeValidation : IO Result :=
+  let name := "a header publish without header support is refused before the size check"
+  match afterGreeting smallInfo
+      (fun state => publish state "events" none (bytes "hello") (some xTestHeaders)) with
+  | .error message =>
+    check name (mentions message "does not advertise header support")
+      s!"the refusal does not name the missing capability: {message}"
+  | .ok outcome => check name false s!"the header publish was sent: {repr (sends outcome)}"
+
+def aHeaderPublishOverCombinedLimitIsRefusedWithoutSend : IO Result :=
+  let name := "a header block and payload over max_payload are refused without sending"
+  match afterGreeting headerLimit13Info
+      (fun state => publish state "events" none (bytes "hi") (some emptyHeaders)) with
+  | .error message =>
+    check name (mentions message "14 bytes" && mentions message "at most 13")
+      s!"the refusal does not name the sizes: {message}"
+  | .ok outcome => check name false s!"the header publish was sent: {repr (sends outcome)}"
+
+def aHeaderPublishAtCombinedLimitIsSent : IO Result :=
+  let name := "a header block and payload of exactly max_payload are sent"
+  match afterGreeting headerLimit14Info
+      (fun state =>
+        publish state "events" (some "reply.inbox") (bytes "hi") (some emptyHeaders)) with
+  | .error message => check name false s!"the publish was refused: {message}"
+  | .ok outcome =>
+    check name
+      (sends outcome == [bytes "HPUB events reply.inbox 12 14\r\nNATS/1.0\r\n\r\nhi\r\n"])
+      s!"sends {repr (sends outcome)}"
+
+def anInvalidHeaderBlockIsRefusedWithoutSend : IO Result :=
+  let name := "an invalid header block is refused by the encoder without sending"
+  let invalid : Nats.Headers.HeaderBlock :=
+    { fields := [(viewOfString "", viewOfString "x")] }
+  match afterGreeting serverInfo
+      (fun state => publish state "events" none (bytes "hi") (some invalid)) with
+  | .error message =>
+    check name (mentions message "invalid header block" && mentions message "emptyKey")
+      s!"the refusal does not name the encoder error: {message}"
+  | .ok outcome => check name false s!"the header publish was sent: {repr (sends outcome)}"
+
 /-! ## Server errors -/
 
 def invalidSubjectIsReportedAndTheConnectionContinues : IO Result :=
@@ -1066,6 +1136,11 @@ def run : IO (List Result) :=
   , aPayloadOverTheLimitIsRefusedBeforeAnythingIsSent
   , aPayloadOfExactlyTheLimitIsSent
   , theConnectionPublishesAgainAfterARefusedPayload
+  , aHeaderPublishIsEmittedAsExactHpub
+  , aHeaderPublishWithoutSupportIsRefusedBeforeSizeValidation
+  , aHeaderPublishOverCombinedLimitIsRefusedWithoutSend
+  , aHeaderPublishAtCombinedLimitIsSent
+  , anInvalidHeaderBlockIsRefusedWithoutSend
   , invalidSubjectIsReportedAndTheConnectionContinues
   , aPublishPermissionViolationIsReportedAndTheConnectionContinues
   , aSubscriptionPermissionViolationIsReportedAndTheConnectionContinues

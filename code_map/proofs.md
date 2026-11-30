@@ -57,35 +57,52 @@ decoder, which is why it carries no C identifier of its own.
 ## Machine results (C15–C19)
 
 All declarations are in `Nats/Connection/Invariants/Machine.lean`. The 28 names in the
-gate's machine block (`Nats/Connection/Invariants.lean:110-138`) cover these results
+gate's machine block (`Nats/Connection/Invariants.lean:112-140`) cover these results
 except the C19 refusal theorems listed in its row, which are not separately registered.
 
 | id | declarations | witness |
 | --- | --- | --- |
-| C15 | `publish_body_within_limit` (`:404`), `publish_step_within_limit` (`:416`) | 2 examples, `:434`, `:444` |
-| C16 | `complaint_fatal_terminal` (`:1572`), `err_step_noSend` (`:1580`), `terminal_no_send` (`:1695`), `fatal_err_no_later_send` (`:1711`), `feed_outcome_accounted` (`:1725`) | 3 of 3: `:1785`, `:1793`, `:1802` |
-| C17 | `deliver_names_live_sid` (`:1315`), `frame_step_deliver_live` (`:1377`) | 2 examples, `:1388`, `:1399` |
-| C18 | `flush_ok` (`:644`), `flush_queue_ok` (`:1239`), `pong_settles_head` (`:844`), `acknowledged_ack_is_head` (`:862`), `step_ack_only_pong` (`:1467`), `step_ack_is_head` (`:1475`), `frame_step_ack` (`:1492`), `step_frame_queue` (`:998`), `stepAll_queue` (`:1033`), `feed_queue` (`:1046`) | 9 examples, `:1502-1568` |
-| C19 | `publish_ok_phase` (`:377`), `subscribe_ok_phase` (`:533`), `unsubscribe_ok_phase` (`:625`), `flush_ok_phase` (`:674`), `close_ok_phase` (`:727`), `command_step_connected` (`:1939`), `step_terminal` (`:744`), `feed_terminal` (`:752`), `terminal_step` (`:1636`), plus the refusal theorems `publish_*` (`:350-375`), `subscribe_*` (`:508-531`), `unsubscribe_*` (`:600-623`), `flush_*` (`:653-672`), `close_*` (`:711-724`) | 28 examples, `:1956-2097` |
+| C15 | `publish_body_within_limit` (`:412`), `publish_step_within_limit` (`:424`) | 2 examples, `:443`, `:453` |
+| C16 | `complaint_fatal_terminal` (`:1844`), `err_step_noSend` (`:1852`), `terminal_no_send` (`:1979`), `fatal_err_no_later_send` (`:1995`), `feed_outcome_accounted` (`:2009`) | 3 of 3: `:2069`, `:2077`, `:2086` |
+| C17 | `deliver_names_live_sid` (`:1587`), `frame_step_deliver_live` (`:1649`) | 2 examples, `:1660`, `:1671` |
+| C18 | `flush_ok` (`:913`), `flush_queue_ok` (`:1508`), `pong_settles_head` (`:1113`), `acknowledged_ack_is_head` (`:1131`), `step_ack_only_pong` (`:1739`), `step_ack_is_head` (`:1747`), `frame_step_ack` (`:1764`), `step_frame_queue` (`:1267`), `stepAll_queue` (`:1302`), `feed_queue` (`:1315`) | 9 examples, `:1774-1832` |
+| C19 | `publish_ok_phase` (`:385`), `subscribe_ok_phase` (`:802`), `unsubscribe_ok_phase` (`:894`), `flush_ok_phase` (`:943`), `close_ok_phase` (`:996`), `command_step_connected` (`:2224`), `step_terminal` (`:1013`), `feed_terminal` (`:1021`), `terminal_step` (`:1908`), plus the refusal theorems `publish_*` (`:348-378`), `subscribe_*` (`:751-796`), `unsubscribe_*` (`:822-888`), `flush_*` (`:913-938`), `close_*` (`:962-990`) | 28 examples, `:2243-2384` |
+
+**Header-bearing publish.** A separate eight-name block
+(`Nats/Connection/Invariants.lean:144-152`) audits the outbound header path.
+`publish_hpub_ok_phase` (`:474`) requires the connected phase;
+`publish_hpub_connected_unlimited` (`:508`) and
+`publish_hpub_connected_within_limit` (`:521`) give the exact `HPUB` send from the
+encoder's block, the second under
+`headers.encodedSize + payload.size ≤ limit`; `publish_hpub_unadvertised_headers`
+(`:536`) is the missing-capability refusal, taken before the size or the encoding
+is considered; `publish_hpub_oversize` (`:546`) refuses a combined body over the
+limit and names both counts; `publish_hpub_invalid_header` (`:558`) returns the
+encoder's diagnosis; `publish_hpub_step_within_limit` (`:575`) bounds every
+accepted `Step` whose operation is a header-bearing publish; and
+`publish_with_headers_state_eq` (`:605`) says an accepted header publish leaves
+the state unchanged, so the frame is the only effect. Literal witnesses beside
+them send `HPUB events reply.inbox 12 14\r\nNATS/1.0\r\n\r\nhi\r\n` and
+exercise each refusal (`:652-722`).
 
 C16's `feed_outcome_accounted` is proved and gated, and its statement is the machine's
 answer to a splitter report: a feed outcome is either the frames' effects and phase, or
 those effects followed by one `closed` with a cause, with a terminal state
-(`:1725-1779`). The link from a decoder error to that branch is C34's, in
+(`:2009-2063`). The link from a decoder error to that branch is C34's, in
 `Nats.Connection`; the module states that boundary at `:17-26`. The third example
-(`:1802`) is the malformed-read witness: it takes `PING\r\nBOGUS\r\n`, obtains that
+(`:2086`) is the malformed-read witness: it takes `PING\r\nBOGUS\r\n`, obtains that
 read's `DecodeTrace` and refined `feed` outcome from `feed_refines_decoded_frames`, and
-applies `feed_outcome_accounted` (`:1920`) to show the outcome's effects are the ping's
+applies `feed_outcome_accounted` to show the outcome's effects are the ping's
 effects followed by exactly one close. The two earlier examples cover a fatal `-ERR`
 followed by a frame.
 
 **Carrier TLS at the handshake.** The block registered at
-`Nats/Connection/Invariants.lean:146-152` states how a TLS demand is answered.
-`handshake_tls_demand_met` (`:208`) says a successful handshake is not refused for TLS:
+`Nats/Connection/Invariants.lean:160-166` states how a TLS demand is answered.
+`handshake_tls_demand_met` (`:216`) says a successful handshake is not refused for TLS:
 the connection's carrier met the demand. `handshake_tls_requires_verified_carrier`
-(`:221`) says an accepted `tls_required:true` greeting implies
+(`:229`) says an accepted `tls_required:true` greeting implies
 `carrierTlsEstablished`, so a plaintext carrier never emits that `CONNECT`.
-`handshake_accepts_verified_carrier` (`:231`) is the concrete accepting case, down to the
+`handshake_accepts_verified_carrier` (`:239`) is the concrete accepting case, down to the
 `CONNECT` bytes with `tls_required:true`. The three revised handshake proofs —
 `handshake_noAck`, `handshake_state` and `handshake_noDeliver` — take the first as their
 premise. None of these says a peer was verified: the carrier makes that claim, and the
@@ -107,13 +124,13 @@ declaration: `C37` is the boundary and `C67` is the compiled public surface.
 `parseHeaders_sound_bounds` concludes `WellFormed raw h` — three-digit status,
 nonempty printable keys, line-safe values, each key and value no longer than the
 supplied segment — and `h.fields.length ≤ raw.size`. The `WellFormed` structure is
-`Nats/Headers.lean:204`; the parse is `:365`. `C67` has no theorem: the names are
+`Nats/Headers.lean:210`; the parse is `:371`. `C67` has no theorem: the names are
 checked by compiling public uses (`NatsTest/Client/Session.lean:53-54`) and by the
 separate declarations `Nats.Msg` (`Nats/Msg.lean:37`), `Nats.Options`
-(`Nats/Subscription.lean:46`), `Nats.Subscription` (`:106`), `Nats.Event`
+(`Nats/Subscription.lean:46`), `Nats.Subscription` (`:83`), `Nats.Event`
 (`Nats/Client.lean:51`), `Nats.RequestError` (`Nats/Request.lean:23`) and
-`Nats.Headers.HeaderError` (`Nats/Headers.lean:224`). `Nats.Subscription` and
-`Nats.Connection.Subscription` (`Nats/Connection.lean:89`) are distinct structures, not
+`Nats.Headers.HeaderError` (`Nats/Headers.lean:230`). `Nats.Subscription` and
+`Nats.Connection.Subscription` (`Nats/Connection.lean:90`) are distinct structures, not
 an alias and a copy.
 
 ### The inbound payload limit (C40–C41)
@@ -141,7 +158,7 @@ same walk sends or delivers.
 
 C43's theorem covers accepted subscription tokens; the queue-group and inbox-id rule is
 the `isToken` definition enforced by `subscribe` and `request`
-(`Nats/Client/Session.lean:668-697,747-760`), and the public checks assert the refusals.
+(`Nats/Client/Session.lean:673-701,761-774`), and the public checks assert the refusals.
 The generic `inbox` formatter assumes valid prefix and id tokens; the session validates
 the caller's inbox id and always uses the `INBOX` prefix.
 
@@ -169,12 +186,12 @@ counted received and dropped, with the queue and pending message unchanged. The 
 | id | declarations | witness |
 | --- | --- | --- |
 | C50 | no theorem: `RequestResult` is definitionally `Except RequestError Msg` (`Nats/Request.lean:34`), with `closed : Option String` (`:23-31`) | public checks assert all five outcome shapes |
-| C51 | `Request.request_settles_at_most_once` (`Nats/Client/Invariants/Request.lean:328`) | example `:462`, distinct handles `7` and `8` |
-| C52 | `Request.late_response_is_discarded` (`:338`) | example `:473` |
-| C53 | `Request.late_timeout_is_noop` (`:345`) | example `:480` |
-| C54 | `Request.status503_settles_noResponders` (`:352`) | example `:485` |
-| C55 | `Request.close_settles_every_pending_request` (`:366`) | examples `:495` (fatal cause), `:506` (clean) |
-| C56 | `Request.settlement_unsubscribes_inbox_once` (`:419`) | example `:517` |
+| C51 | `Request.request_settles_at_most_once` (`Nats/Client/Invariants/Request.lean:373`) | example `:509`, distinct handles `7` and `8` |
+| C52 | `Request.late_response_is_discarded` (`:383`) | example `:520` |
+| C53 | `Request.late_timeout_is_noop` (`:390`) | example `:527` |
+| C54 | `Request.status503_settles_noResponders` (`:397`) | example `:532` |
+| C55 | `Request.close_settles_every_pending_request` (`:411`) | examples `:542` (fatal cause), `:553` (clean) |
+| C56 | `Request.settlement_unsubscribes_inbox_once` (`:466`) | example `:564` |
 
 C51 is stated over a tracker whose pending handles are distinct and each below
 `nextHandle`; its conclusion is that a trace's settlement handles are `Nodup`. C56
@@ -189,16 +206,16 @@ All declarations are in `Nats/Client/Invariants/Session.lean`.
 
 | id | declaration | witness |
 | --- | --- | --- |
-| C57 | `failure_channel_exclusive` (`:2829`) | example `:4584`: a recoverable complaint reports and closes nowhere |
-| C58 | `transition_failure_complete` (`:3983`) | example `:4549`: a clean close is the trace's one close and leaves nothing queued |
-| C59 | `invalid_command_has_no_effect` (`:2627`) | examples `:4445`, `:4449`, `:4454` |
-| C60 | `connect_refusal_is_typed` (`:2657`) | example `:4460` |
-| C61 | `report_and_drop_preserve_phase` (`:4006`) | example `:4479` |
-| C62 | `request_failure_is_local` (`:2701`) | example `:4491` |
-| C63 | `drain_rejects_new_interest` (`:2717`) | example `:4500` |
-| C64 | `drain_emits_queued_messages_and_closes_once` (`:2529`) | example `:4510` |
-| C65 | `caller_close_is_clean` (`:2568`) | examples `:4523`, `:4536` |
-| C66 | `terminal_no_delivery_or_send_after_close` (`:2758`) | example `:4573` |
+| C57 | `failure_channel_exclusive` (`:2913`) | example `:4754`: a recoverable complaint reports and closes nowhere |
+| C58 | `transition_failure_complete` (`:4153`) | example `:4719`: a clean close is the trace's one close and leaves nothing queued |
+| C59 | `invalid_command_has_no_effect` (`:2711`) | examples `:4615`, `:4619`, `:4624` |
+| C60 | `connect_refusal_is_typed` (`:2741`) | example `:4630` |
+| C61 | `report_and_drop_preserve_phase` (`:4176`) | example `:4635` |
+| C62 | `request_failure_is_local` (`:2785`) | example `:4661` |
+| C63 | `drain_rejects_new_interest` (`:2801`) | example `:4670` |
+| C64 | `drain_emits_queued_messages_and_closes_once` (`:2613`) | example `:4680` |
+| C65 | `caller_close_is_clean` (`:2652`) | examples `:4693`, `:4706` |
+| C66 | `terminal_no_delivery_or_send_after_close` (`:2842`) | example `:4743` |
 
 C58 is keyed by the close effect, not by a pre-existing terminal phase: a fatal
 `closed (some cause)` requires empty queues, no pending request and each subscription's
@@ -209,7 +226,7 @@ outcome. `Accounted` and `QueuesEmpty` are the invariant-layer predicates
 (`:46`, `:49`).
 
 C60 is conditional on the carrier. `connect_refusal_is_typed` refuses `tlsRequired` only
-when `carrierTlsEstablished` is false, and `connect_accepts_verified_carrier` (`:2681`)
+when `carrierTlsEstablished` is false, and `connect_accepts_verified_carrier` (`:2765`)
 is the separate success result: over a carrier that established verified TLS the same
 greeting is accepted, and its witness is the exact `CONNECT` the session emits.
 
@@ -217,11 +234,11 @@ greeting is accepted, and its witness is the exact `CONNECT` the session emits.
 
 | id | declaration | witness |
 | --- | --- | --- |
-| C68 | `stepInput_dequeue_delivers_head` (`:4098`) | example theorem `:4612` |
-| C69 | `stepInput_dequeue_preserves_accounting` (`:4136`) | example theorem `:4633` |
-| C70 | `stepInput_dequeue_is_inert_when_unavailable` (`:4146`) | example theorem `:4644` |
-| C71 | `stepInput_dequeue_preserves_frame` (`:4225`) | example theorem `:4681` |
-| C72 | `run_dequeue_then_clean_close_preserves_fifo` (`:4284`) | example theorem `:4702` |
+| C68 | `stepInput_dequeue_delivers_head` (`:4268`) | example theorem `:4782` |
+| C69 | `stepInput_dequeue_preserves_accounting` (`:4306`) | example theorem `:4803` |
+| C70 | `stepInput_dequeue_is_inert_when_unavailable` (`:4316`) | example theorem `:4814` |
+| C71 | `stepInput_dequeue_preserves_frame` (`:4395`) | example theorem `:4851` |
+| C72 | `run_dequeue_then_clean_close_preserves_fifo` (`:4454`) | example theorem `:4872` |
 
 C68 states the effect is exactly `[Effect.deliver sid head]`, the phase stays open and
 the subscription is advanced by `Queue.deliver`. C70 covers a non-open phase, an absent
@@ -232,28 +249,39 @@ suffix in FIFO order.
 
 ## The service results
 
-Thirteen gated results state the responder side's contract and lifecycle. They live in
-`Nats/Service/Handler.lean` and `Nats/Service/Session.lean` and are registered in
-`Nats/Service/Invariants.lean:17,39,55,63,81,88,103,119,136,152,168,184,199`, one
-name per block. They are not C-numbered,
-because they state one responder path's contract and lifecycle rather than a numbered
-behavioural invariant of the client, and each has a concrete witness beside it.
+Thirteen gated exact-key results state the responder side's contract and lifecycle.
+They live in `Nats/Service/Handler.lean` and `Nats/Service/Session.lean` and are
+registered among the file's 38 blocks
+(`Nats/Service/Invariants.lean:17-281`), one name per block, interleaved with the
+wildcard model's. They are not
+C-numbered, because they state one responder path's contract and lifecycle rather
+than a numbered behavioural invariant of the client, and each has a concrete witness
+beside it.
 
 | result | declaration | what it states | witness |
 | --- | --- | --- | --- |
-| the handler's answer | `Handler.answer_satisfies_contract` (`Nats/Service/Handler.lean:73`) | an `Answer`'s own proof: its bytes stand in the handler's contract relation to the payload they answer | examples `:94`, `:99`, the echo handler at a literal payload |
-| acceptance | `Session.request_adds_one_pending` (`Nats/Service/Session.lean:343`) | an accepted reply-bearing request is appended as one pending entry binding id, reply subject, payload, handler and acceptance proof, reported as `Outcome.scheduled`, and its id is recorded, with nothing emitted | example `:385`, a literal request at id `7` |
-| completion projection | `Session.completionPublishes` (`:435`) | a completion publishes the supplied answer bytes once on the pending entry's own reply subject — or nothing when it carries `none` — and removes that entry | examples `:514` (reply, id `7`), `:658` (`none`, same detector) |
-| exactly-once completion | `Session.complete_emits_exactly_once` (`:459`) | a pending request's first completion publishes the supplied response exactly once, and the repeat publishes nothing | example `:514`, id `7` completed twice |
-| the carried answer's contract | `Session.completeWith_publishes` (`:562`) | completing a pending entry with its handler's `Answer` publishes that answer's own bytes on the entry's reply subject, those bytes stand in the entry's own contract relation to its stored payload, and the entry is consumed | example `:597`, the echo answer at id `7` |
-| no-answer completion | `Session.no_answer_completion_publishes_nothing` (`:632`) | a completion carrying `none` publishes nothing and releases the pending entry | example `:658`, the same id-`7` entry released |
-| no reply | `Session.request_without_reply_has_no_response` (`:698`) | a request whose reply is `none` publishes nothing | example `:725`, with a reply-bearing control that does publish |
-| interleaving | `Session.interleaved_completions_do_not_cross_talk` (`:792`) | two distinct pending requests completed one after the other publish each entry's own id, reply subject and response | example `:864`, two completions in the opposite order from acceptance |
-| drain | `Session.drain_waits_for_outstanding` (`:927`) | a drain from `open` with work outstanding moves to `draining`, keeps the pending list and emits nothing | example `:947`, the echo entry at id `7` |
-| drain completion | `Session.drain_closes_after_last_completion` (`:977`) | completing the last pending request while draining emits that response and then `closed`, and the phase is `closed` | example `:1005`, the publish ordered before the close |
-| close refused | `Session.close_refuses_while_pending` (`:1040`) | a close with work outstanding is refused as `outstanding`, emits nothing and leaves the state unchanged | example `:1062`, the echo entry at id `7` |
-| close completed | `Session.close_completes_when_empty` (`:1089`) | a close of an `open` session with nothing pending moves to `closed` with exactly one `closed` effect and no refusal | example `:1104`, the default empty state |
-| the phase fence | `Session.nonopen_refuses_new_request` (`:1119`) | a request on a session that is not `open` emits nothing and is refused as `phase` | example `:1140`, the same literal request against a draining and a closed session, with an open control that emits the publish effect |
+| the handler's answer | `Handler.answer_satisfies_contract` (`Nats/Service/Handler.lean:99`) | an `Answer`'s own proof: its response block and bytes stand in the handler's contract relation to the payload they answer | examples `:122`, `:128`, the echo handler at a literal payload; `:150` at a contract naming a required block |
+| acceptance | `Session.request_adds_one_pending` (`Nats/Service/Session.lean:356`) | an accepted reply-bearing request is appended as one pending entry binding id, reply subject, payload, inbound header block, handler and acceptance proof, reported as `Outcome.scheduled`, and its id is recorded, with nothing emitted | example `:398`, a literal request at id `7` |
+| completion projection | `Session.completionPublishes` (`:452`) | a completion publishes the supplied response — its optional header block and bytes — once on the pending entry's own reply subject, or nothing when it carries `none`, and removes that entry | example `:531` (reply, id `7`), `:684` (`none`, same detector) |
+| exactly-once completion | `Session.complete_emits_exactly_once` (`:476`) | a pending request's first completion publishes the supplied response exactly once, and the repeat publishes nothing | example `:531`, id `7` completed twice |
+| the carried answer's contract | `Session.completeWith_publishes` (`:583`) | completing a pending entry with its handler's `Answer` publishes that answer's own response on the entry's reply subject, that block and those bytes stand in the entry's own contract relation to its stored payload, and the entry is consumed | example `:620`, the echo answer at id `7` |
+| no-answer completion | `Session.no_answer_completion_publishes_nothing` (`:658`) | a completion carrying `none` publishes nothing and releases the pending entry | example `:684`, the same id-`7` entry released |
+| no reply | `Session.request_without_reply_has_no_response` (`:727`) | a request whose reply is `none` publishes nothing | example `:754`, with a reply-bearing control that does publish |
+| interleaving | `Session.interleaved_completions_do_not_cross_talk` (`:825`) | two distinct pending requests completed one after the other publish each entry's own id, reply subject and response | example `:897`, two completions in the opposite order from acceptance |
+| drain | `Session.drain_waits_for_outstanding` (`:969`) | a drain from `open` with work outstanding moves to `draining`, keeps the pending list and emits nothing | example `:989`, the echo entry at id `7` |
+| drain completion | `Session.drain_closes_after_last_completion` (`:1021`) | completing the last pending request while draining emits that response and then `closed`, and the phase is `closed` | example `:1049`, the publish ordered before the close |
+| close refused | `Session.close_refuses_while_pending` (`:1087`) | a close with work outstanding is refused as `outstanding`, emits nothing and leaves the state unchanged | example `:1109`, the echo entry at id `7` |
+| close completed | `Session.close_completes_when_empty` (`:1137`) | a close of an `open` session with nothing pending moves to `closed` with exactly one `closed` effect and no refusal | example `:1152`, the default empty state |
+| the phase fence | `Session.nonopen_refuses_new_request` (`:1167`) | a request on a session that is not `open` emits nothing and is refused as `phase` | example `:1188`, the same literal request against a draining and a closed session, with an open control that emits the publish effect |
+
+The wildcard model mirrors the contract at every step: its `Contract.relates`
+operands are the reply, subject, payload and `List Response`, its handler's
+`respond` also takes the inbound header block, and its completion projection
+`Nats.Service.Wildcard.Session.completionPublishes`
+(`Nats/Service/Session.lean:1938`) is the newest of the wildcard model's fifteen
+gated results, registered at `Nats/Service/Invariants.lean:81`.
+The inbound request's header block is stored on the entry and passed to the
+handler; neither the exact-key nor the wildcard relation takes it as an operand.
 
 What they establish stops where the effects do. The session returns a `publish` effect
 and a `closed` effect; no result here says a transport carries the publish, that a
@@ -267,14 +295,16 @@ to a clock, a socket, or another request's progress; it is the runtime that runs
 off the model mutex, and the transport checks and scenarios that observe that
 behavior.
 
-## The JetStream consumer results
+## The JetStream model results
 
-Four gated results state the pure acknowledgement-pending bookkeeping in
-`Nats/JetStream/Consumer.lean`. They are not C-numbered: the repository's C
-identifiers name the wire, machine and client-model invariants, while these state one
-model's bookkeeping rather than a numbered behavioural invariant of the plain client.
-Each is registered at
-`Nats/JetStream/Invariants.lean:19-23` and has a concrete witness beside it.
+Five gated results state two pure JetStream models. Four are the
+acknowledgement-pending bookkeeping in `Nats/JetStream/Consumer.lean`; the fifth is
+the fetch receive transition's batch bound in
+`Nats/JetStream/Invariants/FetchReceive.lean`. They are not C-numbered: the
+repository's C identifiers name the wire, machine and client-model invariants, while
+these state one model's bookkeeping or one receive path's bound rather than a
+numbered behavioural invariant of the plain client. All five are registered at
+`Nats/JetStream/Invariants.lean:20-25` and each has a concrete witness beside it.
 
 | result | declaration | what it states | witness |
 | --- | --- | --- | --- |
@@ -295,6 +325,29 @@ Their limit is the model's. A delivery and an acknowledgement are inputs, a
 redelivery is a `Delivery` value rather than a timer, and no result says a server
 redelivers, accepts an acknowledgement, or agrees with the pending count. Nothing
 here observes a broker.
+
+### The fetch receive result
+
+One result states the pull consumer's receive bound, and it lives beside its model
+rather than in the consumer's result modules:
+
+| result | declaration | what it states | witness |
+| --- | --- | --- | --- |
+| the batch bound | `FetchReceive.step_preserves_batchBound` (`Nats/JetStream/Invariants/FetchReceive.lean:99`) | a receive state that holds no more messages than its request's `batch` counts holds no more than that after one `step` — a received message or an already-classified status | example `:127`: the empty initial state of a request for one message and one `.delivery` event carrying a concrete message, after which the retained count is one, equal to the requested batch, and the list-valued batch view carries that same message |
+
+The statement quantifies over `Fetch.Receive.step` (`Nats/JetStream/Fetch/Receive.lean:97`)
+and that module's `State` (`:43`), not over a second model of the transition. Only the
+branch that accepts a delivery can lengthen the retained array, and it appends only
+while `State.hasRoom` holds — the retained count below the request's batch (`:63`) —
+while the status branch records a terminal status without appending (`recordStatus`,
+`:77`). No transition rewrites `State.request`, so the post-state is held to the bound
+the pre-state carried. The theorem rests on `[propext]` alone: branch analysis over
+the two `Bool` conditions, with the accepting branch bounded by the room condition.
+
+Its limit is the model's too. A received message and a status are inputs rather than a
+broker's publications, and the bound says a batch never retains more than the caller
+asked for — not that a server sends no more, nor that an adapter stops reading at the
+right moment.
 
 ## The message ownership results
 
@@ -326,16 +379,16 @@ read, so a caller keeps the bytes an unfinished frame depends on; that obligatio
 the transport's, and it is stated in `docs/architecture.md`.
 
 All eight carry concrete witnesses and all eight are gated: six in the connection
-gate's ownership block (`Nats/Connection/Invariants.lean:181-207`) and two in the client
-gate (`Nats/Client/Invariants.lean:54-60`).
+gate's ownership blocks (`Nats/Connection/Invariants.lean:193-218`) and two in the
+client gate (`Nats/Client/Invariants.lean:54-60`).
 
 ## The axiom gate (C20)
 
-`Nats/Connection/Invariants.lean` defines the command and invokes it over twelve
+`Nats/Connection/Invariants.lean` defines the command and invokes it over thirteen
 explicit lists; `Nats/Client/Invariants.lean` imports that module and invokes the same
 command over nine more, `Nats/Service/Invariants.lean` imports it and invokes the
-command over thirteen more, and `Nats/JetStream/Invariants.lean` imports it and invokes
-the command over the four JetStream consumer results. The mechanism, in
+command over thirty-eight more, and `Nats/JetStream/Invariants.lean` imports it and
+invokes the command over the five JetStream results. The mechanism, in
 `#assert_core_axioms` (`Nats/Connection/Invariants.lean:48-81`):
 
 1. The allowlist is `#[propext, Classical.choice, Quot.sound]` (`:49`); in the source
@@ -366,16 +419,17 @@ The registrations:
 | --- | --- | --- |
 | wire results, C11–C14, C32 and the view decoder | 23 | `Nats/Connection/Invariants.lean:85-108` |
 | machine results, C15–C19 | 28 | `:112-140` |
-| carrier-TLS handshake results | 6 | `:148-154` |
-| replacement results, C26–C30 | 7 | `:158-165` |
-| the fixed `INFO` object and the credentials payload, C35–C36 | 3 | `:169-172` |
-| the refinement result, C34 | 1 | `:176-177` |
-| the frame copy | 1 | `:181-182` |
-| the field rebase | 1 | `:186-187` |
-| the `MSG` decode ownership | 1 | `:191-192` |
-| the `HMSG` decode ownership | 1 | `:196-197` |
-| the parsed header ranges | 1 | `:201-202` |
-| the delivery's view preservation | 1 | `:206-207` |
+| header-bearing publish results | 8 | `:144-152` |
+| carrier-TLS handshake results | 6 | `:160-166` |
+| replacement results, C26–C30 | 7 | `:170-176` |
+| the fixed `INFO` object and the credentials payload, C35–C36 | 3 | `:181-183` |
+| the refinement result, C34 | 1 | `:188` |
+| the frame copy | 1 | `:193` |
+| the field rebase | 1 | `:198` |
+| the `MSG` decode ownership | 1 | `:203` |
+| the `HMSG` decode ownership | 1 | `:208` |
+| the parsed header ranges | 1 | `:213` |
+| the delivery's view preservation | 1 | `:218` |
 | headers and status, C38–C39 | 2 | `Nats/Client/Invariants.lean:24-26` |
 | the inbound payload limit, C40–C41 | 2 | `:30-32` |
 | subjects and inboxes, C42–C44 | 3 | `:36-39` |
@@ -385,15 +439,19 @@ The registrations:
 | requests, C51–C56 | 6 | `:64-70` |
 | the session, C57–C66 | 11 | `:74-85` |
 | caller dequeue, C68–C72 | 5 | `:89-94` |
-| the service results, not C-numbered | 13 | `Nats/Service/Invariants.lean:17,39,55,63,81,88,103,119,136,152,168,184,199` |
-| the JetStream consumer results, not C-numbered | 4 | `Nats/JetStream/Invariants.lean:19-23` |
+| the service results, not C-numbered | 13 | among `Nats/Service/Invariants.lean:17-281` |
+| the wildcard service results, not C-numbered | 15 | among `Nats/Service/Invariants.lean:17-281` |
+| the subject results | 6 | among `Nats/Service/Invariants.lean:17-281` |
+| the wildcard-cover results | 4 | `Nats/Service/Invariants.lean:272,275,278,281` |
+| the JetStream results, not C-numbered | 5 | `Nats/JetStream/Invariants.lean:20-25` |
 
-That is 153 audited theorem names: 74 in the connection gate, 38 in the client gate,
-37 in the service gate and 4 in the JetStream gate. The service gate's 37 are the
-thirteen service results above plus its fourteen wildcard-routing, six subject and
-four wildcard-cover names. The wildcard-routing and cover names are model-only: no
-runtime or transport route drives them; the cover functions are used by the subject
-model and its proofs.
+That is 163 audited theorem names: 82 in the connection gate, 38 in the client gate,
+38 in the service gate and 5 in the JetStream gate. The service gate's 38 are the
+thirteen service results above plus its fifteen wildcard-routing, six subject and four
+wildcard-cover names. The JetStream gate's 5 are the four consumer results above and
+the fetch receive bound. The wildcard-routing and cover names are model-only: no runtime
+or transport route drives them; the cover functions are used by the subject model and
+its proofs.
 The gate is the evidence for C20: a theorem resting on `sorryAx` or on any other axiom
 cannot pass, and the report makes each theorem's actual set visible rather than leaving
 a silent pass. What the gate does not do is establish a statement's meaning; a clean
@@ -410,12 +468,12 @@ evidence, stated below.
 | --- | --- | --- |
 | C26 | `Nats.Auth.jwtAuth_seeded_success_fields` (`Nats/Auth.lean:529`) and `Nats.Auth.jwtAuth_bearer_success_fields` (`:570`) | Present: two `example` declarations at `NatsTest/Auth.lean:487` and `:507` |
 | C27 | `Nats.Auth.decodeSeed_bad_crc_names_checksum` (`Nats/Auth.lean:608`), over `userSeedBytesWithBadCrc` (`:592`) | Present: `NatsTest/Auth.lean:368`, applying the theorem to the `seedBadChecksum` fixture |
-| C28 | `Machine.recoverable_err_step_reports_exact_text` (`Nats/Connection/Invariants/Machine.lean:1609`) | 2 examples, `:1623`, `:1631` |
-| C29 | `Machine.msg_step_delivery_names_frame_sid` (`:1418`), `Machine.hmsg_step_delivery_names_frame_sid` (`:1431`) | 2 examples, `:1449`, `:1459` |
-| C30 | `Machine.later_info_replaces_carried_max_payload` (`:464`) | Present: `Nats/Connection/Invariants/InfoWitness.lean:75`, a literal step from a carried `4` to the fixed frame's `8` |
-| C31 | no theorem: the suite's shape | `closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged` (`NatsTest/Connection.lean:908`) is the retired journey check, now ordinary |
+| C28 | `Machine.recoverable_err_step_reports_exact_text` (`Nats/Connection/Invariants/Machine.lean:1881`) | 2 examples, `:1892`, `:1899` |
+| C29 | `Machine.msg_step_delivery_names_frame_sid` (`:1690`), `Machine.hmsg_step_delivery_names_frame_sid` (`:1703`) | 2 examples, `:1717`, `:1727` |
+| C30 | `Machine.later_info_replaces_carried_max_payload` (`:733`) | Present: `Nats/Connection/Invariants/InfoWitness.lean:75`, a literal step from a carried `4` to the fixed frame's `8` |
+| C31 | no theorem: the suite's shape | `closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged` (`NatsTest/Connection.lean:978`) is the retired journey check, now ordinary |
 
-The seven theorems are gated (`Nats/Connection/Invariants.lean:158-165`). C26's two
+The seven theorems are gated (`Nats/Connection/Invariants.lean:170-176`). C26's two
 statements are universally quantified and proved, and the tree contains their concrete
 witnesses; the field checks `jwtFields` (`NatsTest/Auth.lean:596`) and
 `jwtFieldsSendTheTokenItself` (`:605`) cover the exact seeded and bearer `CONNECT`
@@ -426,11 +484,11 @@ evaluation; the runtime check `aLaterGreetingReplacesTheEnforcedPayloadLimit`
 (`NatsTest/Auth.lean:298`) exercises the same payload.
 
 C31's other half is structural: the three separate sample-assertion modules are gone,
-and the suite is one entry point over one harness. `NatsTest/Main.lean:8-15` imports
-the seven check groups — INFO, wire, auth, connection, the client model, JetStream and
-the JWT handshake — and `NatsTest/Main.lean:19-31` runs them.
-`NatsTest.JetStream` aggregates the base layer's six check modules
-(`NatsTest/JetStream.lean:7-12`), and the client model is six modules under
+and the suite is one entry point over one harness. `NatsTest/Main.lean:8-16` imports
+the eight check groups — wire, `INFO`, auth, the machine, the client model, JetStream,
+the JWT handshake and the service model — and `NatsTest/Main.lean:21-28` runs them.
+`NatsTest.JetStream` aggregates the base layer's eight check modules
+(`NatsTest/JetStream.lean:7-14`), and the client model is six modules under
 `NatsTest.Client`.
 
 ## The fixed `INFO` object and the credentials payload (C35–C36)
@@ -452,13 +510,13 @@ evaluation and the gate audits it; `native_decide` would have added its own axio
 | id | declaration | status |
 | --- | --- | --- |
 | C32 | `Wire.decode_success_strictly_consumes` (`Nats/Connection/Invariants/Wire.lean:324`), gated | witness at `:1286`: a `PING` frame plus one stray byte leaves a strictly smaller remainder |
-| C33 | `takeFrames` (`Nats/Connection.lean:561`) | structural: a private total definition whose recursion is measured by `buf.size`, with the strict-decrease proof `decodeSlice` returns in its own result (`:567`); no proposition to witness, and its behaviour is covered by the connection checks |
-| C34 | `Nats.Connection.feed_refines_decoded_frames` (`Nats/Connection.lean:843`), gated | 4 examples, `:1049` (the trace), `:1057` (the malformed feed), `:1075` (the failure suffix), `:1086` (an unfinished frame kept as the buffer) |
+| C33 | `takeFrames` (`Nats/Connection.lean:562`) | structural: a private total definition whose recursion is measured by `buf.size`, with the strict-decrease proof `decodeSlice` returns in its own result (`:568`); no proposition to witness, and its behaviour is covered by the connection checks |
+| C34 | `Nats.Connection.feed_refines_decoded_frames` (`Nats/Connection.lean:870`), gated | 4 examples, `:1076` (the trace), `:1084` (the malformed feed), `:1102` (the failure suffix), `:1113` (an unfinished frame kept as the buffer) |
 
-C34 is stated over `DecodeTrace` (`Nats/Connection.lean:718`), a three-constructor
+C34 is stated over `DecodeTrace` (`Nats/Connection.lean:745`), a three-constructor
 relation: stop on an incomplete frame, stop on a malformed one, or take a frame and
 continue. That is how a statement names the splitter's frames without naming the
-private definition; `takeFrames_trace` (`:743`) connects the definition to the relation.
+private definition; `takeFrames_trace` (`:770`) connects the definition to the relation.
 The theorem quantifies over arbitrary bytes and requires only that the connection is not
 already terminal, and its malformed branch says the appended failure effects contain no
 `Send`. The view decoder's own agreement with the reference decoder is

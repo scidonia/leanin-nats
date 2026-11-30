@@ -30,15 +30,18 @@ and that side's evidence is its audited theorems and their witnesses:
   with the subscription table, the flush correlation, the payload limit, the
   phase itself, and the carrier's verified-TLS fact held as data. That fact
   decides whether a greeting's TLS demand is answerable and whether `CONNECT`
-  declares `tls_required` (`Nats/Connection.lean:360`).
-- `Nats.Headers` and `Nats.Msg` read the header block an `HMSG` carries — the
+  declares `tls_required` (`Nats/Connection.lean:361`).
+- `Nats.Headers` and `Nats.Msg` read and write the header block an `HMSG` carries — the
   `NATS/1.0` line, an optional three-digit status and ordered `key: value`
   fields — keeping exact bytes and duplicate order, refusing a malformed or
-  truncated block with `Nats.Headers.HeaderError`, and recognizing status 503
-  as `noResponders`. The status description and every field pair are ranges of
-  the header view, which is itself a range of the message's own frame, so the
-  parse copies no field. A delivered `Nats.Msg` carries the parsed block beside
-  the payload, and every byte range in it lies within the message's frame.
+  truncated block with `Nats.Headers.HeaderError`, and recognizing status 503 as
+  `noResponders`. The status description and every field pair are
+  ranges of the header view, which is itself a range of the message's own frame,
+  so the parse copies no field. `HeaderBlock.encode` is the canonical writer: it
+  emits exactly the `encodedSize` bytes, or refuses a block the parser could not
+  have produced, so a caller supplies the typed value rather than wire bytes. A
+  delivered `Nats.Msg` carries the parsed block beside the payload, and every
+  byte range in it lies within the message's frame.
 - `Nats.Subject` is the name grammar: a publish subject is nonempty tokens with
   no wildcard, a subscription allows `*` as any whole token and `>` only as the
   last, a queue group and an inbox id are one token, and an inbox is
@@ -67,31 +70,38 @@ and that side's evidence is its audited theorems and their witnesses:
   `$JS.API.STREAM` and `$JS.API.CONSUMER` administration subjects with their
   request bodies and typed success-or-error responses, the ADR-37
   acknowledgement-subject parser and the acknowledgement bodies, the publish
-  acknowledgement, and a consumer's acknowledgement-pending and redelivery
-  bookkeeping. Its four audited results are the consumer model's well-formedness
-  invariant and its settlement and redelivery rules
+  acknowledgement, a consumer's acknowledgement-pending and redelivery
+  bookkeeping, a pull consumer's request options with their JSON body and typed
+  statuses, and the pure receive machine that counts one fetch's batch. Its five
+  audited results are the consumer model's well-formedness invariant and its
+  settlement and redelivery rules, and the receive transition's batch bound
   (`Nats/JetStream/Invariants.lean`). It runs no JetStream exchange: it names no
   `IO` and no transport, and its JSON modules are outside `Nats.lean`'s import
   graph, which imports only its axiom gate (`Nats.lean:26`).
 - `Nats.Service` is the responder side. Apart from its gate module, it depends on
-  `Nats.Wire` alone. A subject key routes to a `Handler` that carries the contract
-  its answers uphold: `accepts` says which request payloads it takes at all,
-  `relates` says which responses satisfy it for a given payload, and `respond` is
-  concrete `IO` work returning an `Answer` — the bytes to publish together with
-  the proof that those bytes stand in the contract's relation to the request. A
-  handler can therefore do whatever work its answer needs, while acceptance and
-  the relation stay pure: both are values, and only `respond` runs in `IO`.
+  `Nats.Wire`, `Nats.Subject` and `Nats.Headers` alone. A subject key routes to a
+  `Handler` that carries the contract its answers uphold: `accepts` says which
+  request payloads it takes at all, `relates` says which response header block and
+  bytes satisfy it for a given request payload, and `respond` is concrete `IO`
+  work receiving the inbound request's optional header block and returning an
+  `Answer` — a typed `Response` (an optional header block and the bytes) together
+  with the proof that it stands in the contract's relation to the request. A
+  handler can therefore do whatever work its answer needs, and read request
+  headers while doing it, while acceptance and the relation stay pure: both are
+  values, and only `respond` runs in `IO`. Inbound request headers are metadata,
+  not operands of `accepts` or `relates`.
 - `Nats.Service.Session` models accepted handler work behind the service's
   exact-key routing as a pure responder session: it holds the pending entries,
   enforces the lifecycle, and emits the publish effect. Accepting a request
-  stores one pending entry binding its id, reply subject, payload, handler and
-  the handler's acceptance proof, and reports exactly that entry as
-  `Outcome.scheduled`; a completion supplies the answer bytes the handler
-  returned, or `none` for no answer, emits a publish effect carrying exactly
-  those bytes to that entry's own reply subject, and removes the entry, and a
-  repeated completion emits nothing. The session runs no handler work:
-  `completeWith` emits the publish effect for the returned `Answer`'s own bytes,
-  and the answer's proof is what ties them to the entry's contract. A request
+  stores one pending entry binding its id, reply subject, payload, inbound header
+  block, handler and the handler's acceptance proof, and reports exactly that
+  entry as `Outcome.scheduled`; a completion supplies the response — its optional
+  header block and bytes — the handler returned, or `none` for no answer, emits a
+  publish effect carrying exactly that response to that entry's own reply
+  subject, and removes the entry, and a repeated completion emits nothing. The
+  session runs no handler work: `completeWith` emits the publish effect for the
+  returned `Answer`'s own response, and the answer's proof is what ties it to the
+  entry's contract. A request
   with no reply subject is refused rather than answered somewhere else, and two
   distinct requests completed one after the other keep their own reply subjects
   and
@@ -108,10 +118,10 @@ accepted and left for the caller, not a broker-delivery guarantee. The drivers
 that carry those effects are optional packages under `packages/`: a TCP
 transport over Lean's `Std.Async` (`packages/transport-tcp`), which carries
 plaintext `nats://` by default and verified `tls://` when `Config.tls` is
-supplied (`NatsTransport/Client.lean:86`), and a WebSocket transport over the
+supplied (`NatsTransport/Client.lean:88`), and a WebSocket transport over the
 pinned `leanws` (`packages/transport-ws`; the upgrade and binary carrier are
 `NatsTransport/WS/Channel.lean:89-122`, and `start` is
-`NatsTransport/WS/Client.lean:593`). Both use the shared verified TLS stream in
+`NatsTransport/WS/Client.lean:727`). Both use the shared verified TLS stream in
 `packages/transport-tls` (`Nats.Transport.TLS.establish`): it is the
 repository's one TLS implementation, it has no core or `leanws` dependency, and
 neither transport duplicates it. The WebSocket package carries `ws://` by
@@ -120,7 +130,7 @@ configured. `Config.caFile` adds a PEM trust anchor to the system roots, the
 caller's host is the name the certificate must carry, and no configuration
 skips verification. The core itself speaks no TLS. It records the carrier's
 verified-TLS fact and refuses a server `INFO` that demands TLS only when the
-carrier did not establish it (`Nats/Connection.lean:360`), so a direct TLS
+carrier did not establish it (`Nats/Connection.lean:361`), so a direct TLS
 listener and a TLS-terminating ingress in front of a plaintext listener are both
 reachable while the core holds no certificate or cipher. Neither transport adds
 reconnect or subscription replay. The WebSocket package's nineteen checks pass —
@@ -129,16 +139,29 @@ loopback peer — and four further contracts drive `wss://` against real listene
 and loopback peers: six Channel cases, a direct `wss://` client against the TLS
 listener, a pre-terminated listener behind a test-only TLS terminator, and the
 typed TLS errors of a refused chain, a refused name, a handshake deadline and a
-truncated stream. The TCP package's fifteen
-checks cover the plaintext carrier, and nine further contracts drive direct
-`tls://` against a loopback `nats-server` 2.15.3 TLS listener and two
-test-controlled peers: verified TLS before `CONNECT`, chain and name refusals, a
-bounded handshake, a refused plaintext tail, subscription delivery, service
-request/reply and drain, a typed TLS stream failure, and an idle client's typed
-passive close. These are observations
-of that build, those peers and those fixtures, not a promise about other
-versions, proxies or trust stores. In the core package, serving `IO` lives in the transport-neutral
-responder runtime `Nats/Service/Runtime.lean:1-454` and in a handler's
+truncated stream. The TCP package's fifteen checks cover the plaintext carrier,
+and nine further contracts drive direct `tls://` against a loopback
+`nats-server` 2.15.3 TLS listener and two test-controlled peers: verified TLS
+before `CONNECT`, chain and name refusals, a bounded handshake, a refused
+plaintext tail, subscription delivery, service request/reply and drain, a typed
+TLS stream failure, and an idle client's typed passive close. The default gate
+also drives six contracts per package over deterministic loopback peers: a
+publish and a request carrying the caller's
+typed header block, whose peer-parsed `HPUB` holds the block's canonical bytes
+and whose request's `HMSG` answer keeps its own block; a service round trip that
+answers with the value its handler read from the request's block; a
+reply-capable publish, whose parsed `PUB` carries the caller's reply subject
+beside an ordinary publish that carries none; a pull fetch, whose batch arrives
+on the one `FETCH.<inboxId>.<counter>` inbox the request named, with its
+zero-batch and bad-name refusals, its locally expired partial batch, a server
+408 kept apart from that expiry, a pending fetch ended by the client's own
+close, and a live inbox-withdrawal refusal returned as its typed error instead
+of the batch; and the typed outcomes of statuses 404, 408, 409, 100 and an
+unrecognized one, where 100 is an idle heartbeat that fills no slot. These are
+observations of that build, those peers and those fixtures, not a promise about
+other versions, proxies or trust stores. In the core package, serving `IO` lives
+in the transport-neutral responder runtime `Nats/Service/Runtime.lean:1-459` and
+in a handler's
 `respond` field; the runtime is outside `Nats.lean`'s
 import graph (`Nats.lean:10-26`) and the two transport packages import it directly.
 Its `start` subscribes only exact subject keys: a subject that is not one — a
@@ -146,10 +169,22 @@ wildcard or a malformed token — is refused at start, loudly, before it is
 subscribed.
 There is no JetStream runtime. `Nats.JetStream` holds the pure base layer of the
 JetStream phase — configuration values, administration request and response
-shapes, acknowledgement subjects and bodies, the publish acknowledgement, and the
-consumer's acknowledgement-pending model — but no JetStream-aware service (push or
-pull), no client publish-with-ack wrapper or submit-and-wait composition, no KV or
-blob, and no transport or broker observation. A `publish` effect from
+shapes, acknowledgement subjects and bodies, the publish acknowledgement, the
+consumer's acknowledgement-pending model, a pull request with its typed statuses,
+and the pure receive machine that counts a batch — and the transport packages
+carry two one-shot primitives over it: `Client.publishWithReply`, which sends the
+reply field an ordinary publish leaves out, and `Client.fetch`, which pulls one
+batch from one pull consumer and returns it with the status that ended it. A
+fetch whose reply inbox its still-open client refuses to withdraw returns that
+refusal instead of the batch, so a cleanup failure is never reported as a
+successful fetch. What is absent is the runtime above those primitives: no
+completion-paced JetStream service (push or pull), no publish-with-ack wrapper or
+submit-and-wait composition, and no KV or blob. The core observes no broker and
+names no `IO` in this layer; the JetStream exchanges observed here are
+`examples/jetstream-echo/`'s three real-broker scenarios — the round trip,
+terminal malformed work, and a failed echo publication recovered by redelivery —
+against a local `nats-server` v2.15.3 (see [Layout](#layout) and
+[Roadmap](#roadmap)). A `publish` effect from
 `Nats.Service.Session` remains the responder asking for one response to be carried
 to a reply subject; the transport that carries it is the package's business. See
 [Roadmap](#roadmap).
@@ -163,20 +198,20 @@ for a bearer JWT. The live observations of those styles are the six results
 recorded in `packages/auth-nkey/README.md`; the client routes are covered by the
 core and package checks and the fake-peer scenarios.
 
-The axiom gate audits 153 theorem names — thirteen of them the service model's
-contract and lifecycle results, fourteen the wildcard-routing model's, eight the
+The axiom gate audits 163 theorem names — thirteen of them the service model's
+contract and lifecycle results, fifteen the wildcard-routing model's, eight the
 message-ownership results of the receive and hand-over path, six the carrier-TLS
-handshake results, four the wildcard-cover results, and four the JetStream
-consumer model's — and `nats-test` runs 307
+handshake results, four the wildcard-cover results, four the JetStream consumer
+model's, and one the fetch receiver's batch bound — and `nats-test` runs 352
 checks. The gate runs during
 the default `Nats` build, so a broken proof fails `lake build`.
 The test library and the test executable are default targets, so `lake build`
 also compiles the checks, but it does not run them: a check whose assertion
 fails is reported when `nats-test` runs, which `scripts/packages-build.sh` and
-`nix flake check` make it do. Those 307 checks cover the protocol, the machine,
-the client model, the JetStream base layer and the auth handshake; the service side
-adds none, and its concrete evidence is the witness beside each of its audited
-theorems.
+`nix flake check` make it do. Those 352 checks cover the protocol, the machine,
+the client model, the JetStream base layer, the auth handshake and the service
+model; the service model's group drives the pure transition with literal header
+blocks and payloads, and each audited service result also has a witness beside it.
 
 The wildcard-routing model and the subject-cover results are proved models with no
 runtime route: `Nats.Service.Runtime` subscribes exact keys and publishes one
@@ -200,7 +235,9 @@ nix flake check                                    # the default gate in a sandb
 
 `scripts/check.sh` runs the core suite, the transport and auth package suites
 (the auth suites and the auth-nkey live script start their own brokers), the
-auth-nkey flow contract, the echo build and each package's scenario drivers.
+auth-nkey flow contract, the echo and JetStream echo builds, the JetStream echo's
+three live scenarios — the round trip, terminal malformed work, and a failed echo
+publication recovered by redelivery — and each package's scenario drivers.
 Each package's driver list is derived from its own `tests/*.md` contract files —
 TCP from `packages/transport-tcp/tests/`, WebSocket from
 `packages/transport-ws/tests/` — so a new scenario is added there rather than in
@@ -224,13 +261,13 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 | `Nats/Info.lean` | the `INFO` options object: nonce, payload limit, protocol generation, and the flags a client refuses to ignore |
 | `Nats/Auth.lean` | a credentials file: the JWT, the user NKey seed, their validation, the canonical user public NKey encoding, and the `CONNECT` authentication fields (token, user/password, nkey+sig, seeded jwt+sig, bearer jwt) |
 | `Nats/Connection.lean` | the protocol machine: phases, subscription table, flush correlation, payload limit, error classification, view deliveries |
-| `Nats/Headers.lean` | the `HMSG` header block as ranges of the header view: `NATS/1.0`, optional status, ordered fields, `HeaderError`, status 503 |
+| `Nats/Headers.lean` | the `HMSG` header block as ranges of the header view, with its canonical encoder: `NATS/1.0`, optional status, ordered fields, `HeaderError`, status 503 |
 | `Nats/Msg.lean` | a delivered message: subject, reply, parsed header block and payload, every byte field a view of the message's own frame |
 | `Nats/Subject.lean` | the name grammar: publish and subscription subjects, queue groups, inboxes |
 | `Nats/Subscription.lean` | `Options`, the three queue policies, and a subscription's bounded queue and counters |
 | `Nats/Request.lean` | `RequestError` and the `RequestResult` outcome of a request |
 | `Nats/Client.lean`, `Nats/Client/` | the pure client session: inbound limit, queues, request tracker, session, and `Nats.Event` |
-| `Nats/JetStream/` | the pure JetStream base layer: policy values, stream and consumer configuration JSON, stream and consumer administration subjects and typed responses, acknowledgement subjects and bodies, the publish acknowledgement, and the consumer's ack-pending bookkeeping; the JSON modules are outside `Nats.lean`'s imports, which carry only the group's axiom gate |
+| `Nats/JetStream/` | the pure JetStream base layer: policy values, stream and consumer configuration JSON, stream and consumer administration subjects and typed responses, acknowledgement subjects and bodies, the publish acknowledgement, the consumer's ack-pending bookkeeping, a pull request with its JSON body and typed statuses, and the receive machine that counts a batch; the JSON modules are outside `Nats.lean`'s imports, which carry only the group's axiom gate |
 | `Nats/Service/` | the responder side: the contract, the handler whose `respond` work is `IO` and returns its answer with its proof, the pure responder session with its state invariants and total transition, and the service gate blocks |
 | `Nats/Service/Runtime.lean` | the transport-neutral responder runtime: the explicit transport operations and the serving loops the transport packages drive; not imported by `Nats.lean` |
 | `NatsTest/` | the checks and their harness; `NatsTest/Main.lean` is the executable's entry point |
@@ -238,6 +275,7 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 | `code_map/` | the module, proof and boundary maps for the code in the tree |
 | `docs/architecture.md` | the layering: pure protocol core, protocol machine, pure client model, one package per dependency boundary |
 | `examples/echo/` | a runnable echo service and client: a complete service — its contract, handler and proof — served over the TCP transport |
+| `examples/jetstream-echo/` | a runnable worker and client over a JetStream stream and durable pull consumer: the client submits work with its reply inbox in the payload, the worker echoes there and acknowledges the delivery. Its `scripts/test.sh` runs the round trip by default and the terminal-malformed-work and failed-publication contracts by selector, each against an isolated `nats-server` v2.15.3 with JetStream enabled; its non-default `jetstream-echo-fault-server` is the same worker with a first echo publication that fails, so the redelivery is observable |
 | `examples/auth-nkey/` | the fake-peer client-route scenarios and the live NKey/seeded/bearer broker checks |
 
 ## Protocol coverage
@@ -329,23 +367,25 @@ The format is the one documented at
   there is no live connection. Closing settles every pending instance with the
   close's cause; status 503 settles its own instance as `noResponders`.
 - **A handler carries its proof in its answer.** `respond` is concrete `IO` and
-  returns an `Answer` for an accepted payload: the bytes to publish and the proof
-  that those bytes stand in the contract's relation to that payload. So
+  returns an `Answer` for an accepted payload: the `Response` to publish — an
+  optional header block and the bytes — and the proof that it stands in the
+  contract's relation to that payload. So
   `Handler.answer_satisfies_contract` is the answer's own field surfaced for one
-  payload, and the session can emit the publish effect for `answer.bytes`
+  payload, and the session can emit the publish effect for the answer's response
   without running handler work or trusting a response computed elsewhere.
   `accepts` decides in `Bool` and `relates` is a `Prop` on purpose: refusing a
   request and answering it wrongly are different failures, and the relation names
   the second without folding it into the first.
 - **A pending request holds the inputs of its own answer.** A completion does not
   look the handler or the payload up: the pending entry stores the handler, the
-  payload that handler accepted, the reply subject and the acceptance proof, and
-  the completion supplies the bytes that handler returned; so the emitted
-  response is that handler's answer to that payload, addressed to that request's
-  inbox. Pending ids are unique and already among the seen ids by the state's own
-  invariant, so a completion removes exactly the selected entry and a repeat
-  publishes nothing — the entry is gone, so the second completion finds no pending
-  id and is refused as `stale`, or as `phase` once the session has closed. The
+  payload that handler accepted, the inbound header block, the reply subject and
+  the acceptance proof, and the completion supplies the response that handler
+  returned; so the emitted response is that handler's answer to that payload,
+  addressed to that request's inbox. Pending ids are unique and already among the
+  seen ids by the state's own invariant, so a completion removes exactly the
+  selected entry and a repeat publishes nothing — the entry is gone, so the
+  second completion finds no pending id and is refused as `stale`, or as `phase`
+  once the session has closed. The
   request id in the effect is local correlation metadata, not an extra wire field.
 - **The responder's lifecycle is a fence, and a refusal is not an effect.** A drain
   stops acceptance and lets the outstanding requests finish; the completion of the
@@ -424,7 +464,8 @@ the later ones build on the earlier ones.
    than theorems, and C46's one-head `dropOldest` condition is proved. The responder side,
    `Nats.Service`, is proved to the same standard: its thirteen audited results
    fix the handler's answer proof and the responder session's pure acceptance,
-   completion with an optional answer, interleaving and lifecycle. Its only `IO`
+   completion of each typed response (header block and bytes) or of no answer,
+   interleaving and lifecycle. Its only `IO`
    is a handler's `respond`, which the runtime outside `Nats.lean`'s imports
    runs; the model itself adds no transport. The message-ownership results
    connect the view decoder to the
@@ -501,10 +542,17 @@ The JetStream runtime is a target after these four phases, not a replacement for
 them: it is built on plain NATS, so a client has to carry ordinary messages first.
 The pure base layer is in the tree — `Nats.JetStream`'s policy values, stream and
 consumer configuration JSON, administration request and response shapes,
-acknowledgement subjects and bodies, publish acknowledgement, and consumer
-acknowledgement-pending model — and the runtime is a non-goal for the first release:
-no push or pull service delivery, publish-with-ack wrapper, submit-and-wait
-composition, KV, blob, or JetStream exchange observed against a broker. The leafnode
+acknowledgement subjects and bodies, publish acknowledgement, consumer
+acknowledgement-pending model, a pull request with its typed statuses, and the
+receive machine that counts a batch — and the transport packages add two one-shot
+primitives over it: `Client.publishWithReply` and `Client.fetch`. The
+completion-paced runtime remains a non-goal for the first release: no service that
+keeps pulling while handlers run, no push delivery, no publish-with-ack wrapper or
+submit-and-wait composition, and no KV or blob. The JetStream exchanges observed
+are `examples/jetstream-echo/`'s three real-broker scenarios — the round trip,
+terminal malformed work, and a failed echo publication recovered by redelivery —
+against a local `nats-server` v2.15.3, which is an observation of that build
+rather than a delivery guarantee. The leafnode
 protocol is not on this list at all — it is a server-to-server link, where a leaf dials
 its hub on the hub's leafnode port, and a local client always speaks the ordinary
 client protocol to the server nearest to it.

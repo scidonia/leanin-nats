@@ -4,7 +4,11 @@
   <https://github.com/nats-io/nats-architecture-and-design/blob/main/adr/ADR-37.md>
 
   A delivered message's reply subject is its acknowledgement subject: the
-  consumer publishes the acknowledgement body there, unchanged.  ADR-37 defines
+  consumer publishes the acknowledgement body there, unchanged.  It is not a
+  route back to the application, and nothing published there reaches the
+  producer of the stored message: a caller that wants an answer correlated with
+  its work carries its own reply inbox in the payload, and the worker publishes
+  the answer to that inbox beside the acknowledgement here.  ADR-37 defines
   two subject forms, and a consumer may receive either one:
 
   ```text

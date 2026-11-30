@@ -48,6 +48,8 @@
 import NatsTransport.WS.Channel
 import NatsTransportTls.TLS
 import Nats.Client
+import Nats.JetStream.Fetch.Json
+import Nats.JetStream.Fetch.Receive
 import Std.Async.Basic
 import Std.Async.Select
 import Std.Sync.Channel
@@ -113,7 +115,7 @@ structure Config where
 
 /-- Why a client operation produced no result.
 
-The six cases name six repairs.  `handshake` is the core's refusal of the
+The seven cases name seven repairs.  `handshake` is the core's refusal of the
 server's greeting — a TLS demand this connection's carrier cannot meet, or a
 credential it was not given.  `command` is the session's refusal of a caller
 command, a subject or a phase.  `subject` is the service's refusal of a subject
@@ -126,7 +128,9 @@ category, so a caller distinguishes a refused peer from a truncated stream.
 `transport` is a client that ended under the operation: a failed read or write,
 a malformed frame, a peer's close, or a wait that ran out; it carries the
 cause, which is the string a caller had to match against the server's own
-report. -/
+report.  `fetchRequest` is a pull request refused before anything was sent — a
+stream or consumer name that is not a single subject token, or a request the
+encoder will not write — carrying the refusal's own message. -/
 inductive ClientError where
   /-- The server's greeting asked for something the client cannot supply. -/
   | handshake (error : Nats.Client.Session.ConnectError)
@@ -140,6 +144,8 @@ inductive ClientError where
   | tls (error : Nats.Transport.TLS.Error)
   /-- The client ended under the operation, with this cause. -/
   | transport (message : String)
+  /-- The pull request was refused before anything was sent. -/
+  | fetchRequest (message : String)
   deriving Repr, BEq, DecidableEq
 
 /-- A `ClientError` in words, naming the repair where there is one. -/
@@ -157,6 +163,7 @@ def ClientError.message : ClientError → String
   | .connect message => message
   | .tls error => Nats.Transport.WS.TLS.errorMessage error
   | .transport message => message
+  | .fetchRequest message => message
 
 instance : ToString ClientError where
   toString := ClientError.message
@@ -227,6 +234,49 @@ private structure FlushWaiter where
   id : Nat
   channel : Std.CloseableChannel.Sync (Option End)
 
+/-! ## The test-only fetch clock
+
+`Client.Testing` is the construction seam a check uses to drive a fetch's local
+deadline without reading a wall clock.  It is not part of the supported
+end-user API: ordinary callers construct clients with `start`, which stores
+`FetchClock.system`. -/
+
+namespace Client.Testing
+
+/-- The clock a fetch's local deadline is read and waited on.
+
+`nowMs` is a monotonic reading in milliseconds, and `waitUntil target` starts a
+wait whose selector is ready once that absolute time is reached, so the receive
+loop can race it against its inbox.  This type is test-facing: a client holds
+`FetchClock.system` unless a check supplies another through
+`Client.Testing.startWithFetchClock`.  The wait is a `Selector` rather than a
+`Selectable` because `Selectable` carries its result type and so lives above
+`Type`, which `IO` cannot return. -/
+structure FetchClock where
+  /-- The current monotonic time, in milliseconds. -/
+  nowMs : IO Nat
+  /-- A wait that becomes ready once the absolute time `target` has been
+  reached. -/
+  waitUntil : Nat → IO (Selector Unit)
+
+/-- The system clock: `IO.monoMsNow`, and a wait that sleeps for the time left
+before its deadline.
+
+The timer is created by the wait and stays referenced by the selector it
+returns for the whole race, so a wait that loses to a delivery is cancelled
+with its timer instead of being left behind. -/
+def FetchClock.system : FetchClock :=
+  { nowMs := IO.monoMsNow
+    waitUntil := fun deadline => Async.block do
+      let now ← IO.monoMsNow
+      let remaining := if deadline ≤ now then 0 else deadline - now
+      let timer ← Sleep.mk (Std.Time.Millisecond.Offset.ofNat remaining)
+      return Sleep.selector timer }
+
+end Client.Testing
+
+open Client.Testing
+
 /-- Everything the transport keeps beside the session, guarded by the client's
 one mutex.
 
@@ -250,6 +300,20 @@ private structure Engine where
   cause : Option End := none
   /-- The token request inboxes are built from. -/
   inboxId : String := "transport"
+  /-- How many fetch reply inboxes this client has handed out; each fetch takes
+  the next number under the client's mutex, so concurrent fetches answer on
+  distinct `FETCH.<inboxId>.<counter>` inboxes. -/
+  fetchCounter : Nat := 0
+  /-- The clock a fetch's local deadline is read on.  `FetchClock.system` is the
+  ordinary value; only a check supplies another, through
+  `Client.Testing.startWithFetchClock` or
+  `Client.Testing.startWithFetchClockAndUnsubscribeFailure`. -/
+  fetchClock : FetchClock := .system
+  /-- Whether the next fetch-inbox withdrawal reports a refusal instead of
+  withdrawing the inbox.  Only
+  `Client.Testing.startWithFetchClockAndUnsubscribeFailure` arms it, and that
+  withdrawal consumes it, so the refusal is injected once. -/
+  fetchUnsubscribeFailure : Bool := false
 
 /-- A connected NATS client over one WebSocket session.
 
@@ -571,26 +635,10 @@ private def endedError (engine : Engine) : ClientError :=
 
 /-! ## Starting -/
 
-/-- Connect and start a client.
-
-The carrier is chosen by the config's scheme.  `ws` is the plaintext WebSocket
-upgrade, exactly as before.  `wss` completes the TLS handshake first, verifying
-the peer's certificate chain and the configured host name, and only then runs
-the same upgrade over the verified stream; a refused certificate is reported
-with the check that refused it, never skipped.  The port is the caller's, so
-neither scheme infers one from the other.
-
-The WebSocket upgrade completes first, then the read loop starts, then the
-greeting's handshake completes; `start` returns only after the core has written
-`CONNECT`, so a caller's first publish is not racing the handshake.  The
-transport records the carrier's TLS fact on the connection state it starts, so
-the core knows a server `INFO` announcing `tls_required:true` is answerable and
-that `CONNECT` must declare TLS.  A TLS failure — a refused certificate chain
-or host name, a handshake that ran out its deadline, or the stream over an
-established session failing — is returned as `ClientError.tls` with its shared
-category; an upgrade the listener refuses, a greeting the client cannot answer,
-and a server that never greets keep their own causes. -/
-def start (config : Config) : IO (Except ClientError Client) := do
+/-- The construction both public constructors share: the carrier's upgrade,
+the read loop's start, the greeting's handshake, and the clock a fetch reads. -/
+private def startInternal (config : Config) (fetchClock : FetchClock) :
+    IO (Except ClientError Client) := do
   let scheme :=
     match config.scheme with
     | .ws => "ws"
@@ -621,7 +669,8 @@ def start (config : Config) : IO (Except ClientError Client) := do
     { connection :=
         { Nats.Connection.start config.credential config.signer with
             carrierTlsEstablished } }
-  let engine ← Std.Mutex.new ({ session, inboxId := config.inboxId } : Engine)
+  let engine ← Std.Mutex.new
+    ({ session, inboxId := config.inboxId, fetchClock } : Engine)
   let ready ← IO.Promise.new
   let done ← IO.Promise.new
   let reader ← IO.mkRef (none : Option (Task (Except IO.Error Unit)))
@@ -656,19 +705,107 @@ def start (config : Config) : IO (Except ClientError Client) := do
     shutdownChannel client
     return .error (.transport "the readiness promise was dropped")
 
+/-- Connect and start a client.
+
+The carrier is chosen by the config's scheme.  `ws` is the plaintext WebSocket
+upgrade, exactly as before.  `wss` completes the TLS handshake first, verifying
+the peer's certificate chain and the configured host name, and only then runs
+the same upgrade over the verified stream; a refused certificate is reported
+with the check that refused it, never skipped.  The port is the caller's, so
+neither scheme infers one from the other.
+
+The WebSocket upgrade completes first, then the read loop starts, then the
+greeting's handshake completes; `start` returns only after the core has written
+`CONNECT`, so a caller's first publish is not racing the handshake.  The
+transport records the carrier's TLS fact on the connection state it starts, so
+the core knows a server `INFO` announcing `tls_required:true` is answerable and
+that `CONNECT` must declare TLS.  A TLS failure — a refused certificate chain
+or host name, a handshake that ran out its deadline, or the stream over an
+established session failing — is returned as `ClientError.tls` with its shared
+category; an upgrade the listener refuses, a greeting the client cannot answer,
+and a server that never greets keep their own causes. -/
+def start (config : Config) : IO (Except ClientError Client) :=
+  startInternal config .system
+
+namespace Client.Testing
+
+/-- **Test-only seam.**  Connect and start a client whose `fetch` reads
+`fetchClock` for its local deadline.
+
+Ordinary callers never call this: `start` stores `FetchClock.system`, and this
+constructor exists so a check can drive a fetch's deadline deterministically
+instead of waiting on a wall clock.  It is not part of the supported end-user
+API. -/
+def startWithFetchClock (config : Config) (fetchClock : FetchClock) :
+    IO (Except ClientError Client) :=
+  startInternal config fetchClock
+
+/-- **Test-only seam.**  Connect and start a client whose `fetch` reads
+`fetchClock` for its local deadline, and whose next fetch-inbox withdrawal
+reports a refused `UNSUB`.
+
+The refusal is exactly
+`ClientError.command (.subscription "injected-fetch-sid")`, injected once for
+the next fetch-inbox withdrawal only, so a check can observe that a successful
+fetch does not hide a cleanup failure while the client stays open.  The
+withdrawal that reports it sends no `UNSUB`, and a later fetch on the same
+client withdraws its inbox normally.  Like `startWithFetchClock`, this is not
+part of the supported end-user API. -/
+def startWithFetchClockAndUnsubscribeFailure (config : Config)
+    (fetchClock : FetchClock := .system) :
+    IO (Except ClientError Client) := do
+  match ← startInternal config fetchClock with
+  | .error error => return .error error
+  | .ok client =>
+    client.engine.atomically do
+      let engine ← get
+      set { engine with fetchUnsubscribeFailure := true }
+    return .ok client
+
+end Client.Testing
+
 /-! ## Commands -/
 
-/-- Publish one message on a subject.
+/-- Publish one message on a subject, optionally carrying a header block.
 
-The session's own checks apply: an invalid subject, a payload past the server's
-announced limit, or a phase that forbids publishing is its typed refusal.  A
-transport failure during the write ends the client and is reported as the
-session's failure. -/
-def Client.publish (client : Client) (subject : String) (payload : ByteArray) :
+The session's own checks apply: an invalid subject, a payload or complete body
+past the server's announced limit, or a phase that forbids publishing is its
+typed refusal.  A transport failure during the write ends the client and is
+reported as the session's failure.
+
+Supplying a header block sends `HPUB` and requires the server to have announced
+header support; the default sends `PUB` as before.  Replies come from
+`Client.request`, so a publication here carries no reply subject. -/
+def Client.publish (client : Client) (subject : String) (payload : ByteArray)
+    (headers : Option Nats.Headers.HeaderBlock := none) :
     IO (Except ClientError Unit) := do
   let (result, ended) ← client.engine.atomically do
     let engine ← get
-    match Nats.Client.Session.publish engine.session subject none payload with
+    match Nats.Client.Session.publish engine.session subject none payload headers with
+    | .error error => return (Except.error (.command error), false)
+    | .ok outcome =>
+      let engine ← settleEffects client { engine with session := outcome.state } outcome.effects
+      set engine
+      if engine.closed then
+        return (Except.error (endedError engine), true)
+      else
+        return (Except.ok (), false)
+  finishEnded client ended
+  return result
+
+/-- Publish one message on a subject, naming the subject a peer should answer on.
+
+The reply subject is carried in the `PUB` frame beside the message's own
+subject, and the session validates it with the same publish-subject rule: a
+malformed reply is the session's typed refusal, raised before any state is
+consulted, exactly like a malformed publish subject.  The payload limit and the
+phase checks are the ordinary publish's.  A transport failure during the write
+ends the client and is reported as the session's failure. -/
+def Client.publishWithReply (client : Client) (subject : String) (reply : String)
+    (payload : ByteArray) : IO (Except ClientError Unit) := do
+  let (result, ended) ← client.engine.atomically do
+    let engine ← get
+    match Nats.Client.Session.publish engine.session subject (some reply) payload with
     | .error error => return (Except.error (.command error), false)
     | .ok outcome =>
       let engine ← settleEffects client { engine with session := outcome.state } outcome.effects
@@ -729,6 +866,224 @@ def Client.unsubscribe (client : Client) (subscription : Subscription) :
   finishEnded client ended
   return result
 
+/-! ## Pulling a batch -/
+
+/-- What one wait on a fetch's reply inbox produced: a message, the client's
+end, or the local deadline. -/
+private inductive FetchWait where
+  /-- The fetch inbox handed over a message. -/
+  | message (msg : Nats.Msg)
+  /-- The client ended, closing the inbox with nothing left in it. -/
+  | ended
+  /-- The local deadline elapsed. -/
+  | deadline
+
+/-- The typed error a fetch reports when the client ended under it. -/
+private def fetchEndedError (client : Client) : IO ClientError := do
+  client.engine.atomically do
+    let engine ← get
+    return endedError engine
+
+/-- Withdraw a fetch's reply inbox, reporting a withdrawal that failed while the
+client was still open.
+
+Every path a fetch takes withdraws the inbox.  A client that has already ended
+refuses the withdrawal by phase, and that end is the fetch's own result or its
+own cause, so it is not reported a second time; any other refusal is returned
+for the caller to read.  A client built through
+`Client.Testing.startWithFetchClockAndUnsubscribeFailure` carries one armed
+refusal: this withdrawal consumes it and reports it while the client is open,
+without sending an `UNSUB`, which is what a refused withdrawal is. -/
+private def withdrawFetchInbox (client : Client) (subscription : Subscription) :
+    IO (Except ClientError Unit) := do
+  let (armed, ended) ← client.engine.atomically do
+    let engine ← get
+    if engine.fetchUnsubscribeFailure then
+      set { engine with fetchUnsubscribeFailure := false }
+      return (true, engine.closed)
+    else
+      return (false, engine.closed)
+  if armed then
+    if ended then
+      return .ok ()
+    else
+      return .error (.command (.subscription "injected-fetch-sid"))
+  match ← Client.unsubscribe client subscription with
+  | .ok () => return .ok ()
+  | .error error =>
+    let ended ← client.engine.atomically do
+      let engine ← get
+      return engine.closed
+    if ended then
+      return .ok ()
+    else
+      return .error error
+
+section Pull
+
+open Nats.JetStream
+open Nats.JetStream.Fetch
+
+/-- Finish a fetch at its local deadline: take a delivery the transport has
+already handed to the mailbox, and report the batch accumulated so far once the
+mailbox holds none.
+
+The mailbox is read without waiting, so a message that is already available is
+never dropped by the deadline, and its `status` stays `none` because the
+deadline is this client's rather than the server's. -/
+private partial def drainExpired (subscription : Subscription)
+    (state : Fetch.Receive.State) : IO (Except ClientError Fetch.Batch) := do
+  if state.finished || !state.hasRoom then
+    return .ok state.toBatch
+  match ← Std.CloseableChannel.tryRecv subscription.mailbox with
+  | some message => drainExpired subscription (Fetch.Receive.stepMessage state message)
+  | none => return .ok state.toBatch
+
+/-- Receive on a fetch's reply inbox until the batch is complete.
+
+The state machine's own decisions end the loop: a terminal status or the
+requested count returns the batch it holds.  Otherwise the inbox is raced
+against `clock`'s wait for the absolute `deadline`, and each message is fed to
+`Fetch.Receive.stepMessage`.  The wait is armed only while time remains, so a
+clock whose time has already reached the deadline is not asked to wait again.
+
+A client that ends closes the inbox and is the one case that returns an error —
+unless the deadline is due at the same moment, which wins, because a deadline
+ready together with the end is the pinned result.  If the wait wins, a delivery
+the transport has already handed to the mailbox is still taken first, and only
+then does the accumulated batch come back. -/
+private partial def receiveBatch (client : Client) (subscription : Subscription)
+    (clock : FetchClock) (deadline : Nat) (state : Fetch.Receive.State) :
+    IO (Except ClientError Fetch.Batch) := do
+  if state.finished || !state.hasRoom then
+    return .ok state.toBatch
+  else if deadline ≤ (← clock.nowMs) then
+    drainExpired subscription state
+  else
+    let wait ← clock.waitUntil deadline
+    let arriving : Selectable FetchWait :=
+      { selector := Std.CloseableChannel.recvSelector subscription.mailbox
+        cont := fun
+          | some message => pure (.message message)
+          | none => pure .ended }
+    let expiring : Selectable FetchWait :=
+      { selector := wait
+        cont := fun () => pure .deadline }
+    match ← Async.block (Selectable.one #[arriving, expiring]) with
+    | .message message =>
+      receiveBatch client subscription clock deadline
+        (Fetch.Receive.stepMessage state message)
+    | .deadline => drainExpired subscription state
+    | .ended =>
+      if deadline ≤ (← clock.nowMs) then
+        drainExpired subscription state
+      else
+        return .error (← fetchEndedError client)
+
+/-- Fetch one batch of messages from one pull consumer.
+
+The request is published on
+`$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` with a reply inbox from this
+client's fetch namespace: `FETCH.<inboxId>.<counter>`, where the counter is
+handed out under the client's own mutex.  It is a namespace of its own, so a
+fetch's inbox never collides with the request tracker's
+`INBOX.<inboxId>.<counter>`, and concurrent fetches on one client answer on
+distinct inboxes.  The inbox is subscribed before the request is published, so
+no reply can arrive before the subscription exists.
+
+Only a request this client can honestly send is sent.  A stream or consumer
+name that is not a single subject token is refused with
+`ClientError.fetchRequest`, and so is a request that
+`Nats.JetStream.Fetch.FetchRequest.toJson?` will not write — a batch below
+one, for instance.  Neither refusal publishes anything.
+
+Replies are classified by `Nats.JetStream.Fetch.classify` and counted by
+`Nats.JetStream.Fetch.Receive.stepMessage`: an ordinary delivery fills the
+batch in arrival order, an idle heartbeat changes nothing, and a terminal
+status (404 no messages, 408 request timeout, 409 consumer deleted, or an
+unrecognized one) ends the batch and is reported as the batch's own `status`.
+The call stops at the requested count, at a terminal status, when the client
+ends, or when `timeoutMs` elapses.
+
+`timeoutMs` is this client's local deadline, not the server's `expires`.  It is
+measured on the client's own clock from the moment the request was published: a
+client normally holds the system clock, and only a client built for a check
+holds another (see `Client.Testing.startWithFetchClock` and
+`Client.Testing.startWithFetchClockAndUnsubscribeFailure`).
+When the deadline elapses with part of the batch in hand, the call returns
+`Except.ok` with the deliveries already received and no status, so the deadline
+never discards them, and `Batch.messages.length` against `FetchRequest.batch`
+tells the caller how far the batch got.  A server's 408 is that status,
+reported separately when it arrives before the deadline.
+
+The call returns `Except.error` in two cases: a client that ends under it, with
+the end's typed cause, and a fetch inbox this open client refuses to withdraw,
+which is that refusal itself rather than the batch it would have reported.  A
+deadline that is due at the same moment as the end wins and returns the batch
+instead, and an earlier publish or receive failure stays the error the call
+returns even when its cleanup also fails.  A withdrawal refused after the
+client ended is benign, because that end has already released the subscription.
+
+The inbox is withdrawn on every completion, refusal and deadline path.  This is
+a one-shot batch primitive: it does not reuse `Client.request`'s
+single-settlement tracker, and a caller that wants another batch calls `fetch`
+again once the current batch has been processed. -/
+def Client.fetch (client : Client) (stream consumer : String)
+    (request : FetchRequest) (timeoutMs : Nat := 30000) :
+    IO (Except ClientError Fetch.Batch) := do
+  if !Nats.isToken stream then
+    return .error (.fetchRequest
+      s!"{stream} is not a stream name: a stream name is a single nonempty subject token")
+  if !Nats.isToken consumer then
+    return .error (.fetchRequest
+      s!"{consumer} is not a consumer name: a consumer name is a single nonempty subject token")
+  let payload ←
+    match FetchRequest.toJson? request with
+    | .ok json => pure json.compress.toUTF8
+    | .error message => return .error (.fetchRequest message)
+  let allocated : Except ClientError String ← client.engine.atomically do
+    let engine ← get
+    if engine.closed then
+      return .error (endedError engine)
+    else
+      let counter := engine.fetchCounter
+      set { engine with fetchCounter := counter + 1 }
+      return .ok s!"FETCH.{engine.inboxId}.{counter}"
+  let inbox ←
+    match allocated with
+    | .ok inbox => pure inbox
+    | .error error => return .error error
+  match ← Client.subscribe client inbox with
+  | .error error => return .error error
+  | .ok subscription =>
+    match ← Client.publishWithReply client
+        s!"$JS.API.CONSUMER.MSG.NEXT.{stream}.{consumer}" inbox payload with
+    | .error error =>
+      let _ ← withdrawFetchInbox client subscription
+      return .error error
+    | .ok () =>
+      -- The deadline is measured on the client's own clock, and starts once
+      -- the request is on the wire, so the wait bounds the receive rather
+      -- than the publication.
+      let clock ← client.engine.atomically do
+        let engine ← get
+        return engine.fetchClock
+      let started ← clock.nowMs
+      let result ← receiveBatch client subscription clock (started + timeoutMs)
+        (Fetch.Receive.State.initial request)
+      -- An earlier publish or receive failure stays the error the call
+      -- returns; when the receive succeeded, a withdrawal this client refused
+      -- is the failure the caller reads instead of the batch.
+      let cleanup ← withdrawFetchInbox client subscription
+      match result with
+      | .error error => return .error error
+      | .ok batch =>
+        match cleanup with
+        | .ok () => return .ok batch
+        | .error error => return .error error
+
+end Pull
+
 /-- Send one request and wait for its answer: the core's request/reply, with the
 transport supplying the deadline the core reads as an input.
 
@@ -737,13 +1092,19 @@ The answer is the settled `RequestResult`: a message, or `noResponders`,
 subject or a phase that forbids publishing — is the outer error, because no
 request instance was begun.  `timeoutMs` is reported to the core as its timeout
 input, so the instance settles with `timeout` and its inbox is withdrawn exactly
-as a caller's timer would have done it. -/
+as a caller's timer would have done it.
+
+A supplied header block travels with the request's own `HPUB`, and the server
+must have announced header support; the generated inbox remains the reply
+subject either way, so the matching answer settles the same instance. -/
 def Client.request (client : Client) (subject : String) (payload : ByteArray)
-    (timeoutMs : Nat := 5000) : IO (Except ClientError Nats.RequestResult) := do
+    (timeoutMs : Nat := 5000)
+    (headers : Option Nats.Headers.HeaderBlock := none) :
+    IO (Except ClientError Nats.RequestResult) := do
   let settlement ← Std.CloseableChannel.new (capacity := none)
   let (result, ended) ← client.engine.atomically do
     let engine ← get
-    match Nats.Client.Session.request engine.session engine.inboxId subject payload with
+    match Nats.Client.Session.request engine.session engine.inboxId subject payload headers with
     | .error error => return (Except.error (.command error), false)
     | .ok (handle, outcome) =>
       let engine :=

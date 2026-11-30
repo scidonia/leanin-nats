@@ -4,22 +4,26 @@
 
   A `Contract` is what a service subject promises about its answers.  `accepts`
   says whether a request payload is one the handler takes at all, and `relates`
-  says which response payloads satisfy the contract for a given request payload.
-  Keeping the two apart is deliberate: turning a request away and answering it
-  wrongly are different failures, and the relation names the second one without
-  folding it into the first.
+  says which response headers and bytes satisfy the contract for a given request
+  payload.  Keeping the two apart is deliberate: turning a request away and
+  answering it wrongly are different failures, and the relation names the second
+  one without folding it into the first.  The relation takes the response's
+  optional header block together with its bytes, so a promised header field is
+  part of what the contract relates rather than a decoration beside it.  The
+  inbound request's header block is metadata the handler may read; it is not an
+  operand of `accepts` or `relates`.
 
   A `Handler` owns one exact subject key, its contract, and the effectful work
   that answers a request payload.  `respond` is concrete `IO`: a handler may do
-  whatever work its answer needs, and it returns an `Answer` carrying the bytes
-  to publish together with the proof that those bytes stand in the contract's
-  relation to the request payload.  Carrying the proof in the returned value is
-  what lets the responder session stay pure: the session never runs the
-  handler's work, it publishes the bytes of the `Answer` it is given, and the
-  `Answer`'s own proof is what ties those bytes to the pending entry's contract.
-  The subject key is what routing matches on; it is held here so a handler
-  carries the key it answers, rather than relying on a lookup table to agree
-  with it.
+  whatever work its answer needs, and it returns an `Answer` carrying the
+  `Response` — an optional header block together with the bytes — to publish,
+  and the proof that response stands in the contract's relation to the request
+  payload.  Carrying the proof in the returned value is what lets the responder
+  session stay pure: the session never runs the handler's work, it publishes the
+  response of the `Answer` it is given, and the `Answer`'s own proof is what ties
+  that response to the pending entry's contract.  The subject key is what routing
+  matches on; it is held here so a handler carries the key it answers, rather
+  than relying on a lookup table to agree with it.
 
   This module also states the relation-surfacing theorem and carries an echo
   handler as its concrete instance.  The responder session that accepts requests
@@ -27,78 +31,132 @@
 -/
 import Nats.Subject
 import Nats.Wire
+import Nats.Headers
 
 namespace Nats.Service
+
+/-- The response a handler publishes: an optional header block together with the
+payload bytes.
+
+`headers` is `some` exactly when the response carries a header block; `none` is
+a response without one, which is not the same as a present empty block
+(`some { status := none, fields := [] }`).  The two follow different wire paths
+(`PUB` and `HPUB`), so the distinction is a required field rather than a
+default. -/
+structure Response where
+  /-- The response's header block, when it carries one. -/
+  headers : Option Headers.HeaderBlock
+  /-- The response's payload bytes. -/
+  bytes : Wire.Bytes
 
 /-- The request-to-response relation a service subject upholds, together with
 the payloads it takes.
 
 `accepts` decides a payload in `Bool`, so a handler can refuse without a
-proof obligation; `relates` is a proposition, because a response either stands
-in the contract's relation to its request or it does not. -/
+proof obligation; `relates` is a proposition over the request payload, the
+response's optional header block and the response bytes, because a response
+either stands in the contract's relation to its request or it does not. -/
 structure Contract where
   /-- Whether this contract takes a request payload. -/
   accepts : Wire.Bytes → Bool
-  /-- Which response payloads satisfy the contract for a request payload. -/
-  relates : Wire.Bytes → Wire.Bytes → Prop
+  /-- Which response header block and bytes satisfy the contract for a request
+  payload. -/
+  relates : Wire.Bytes → Option Headers.HeaderBlock → Wire.Bytes → Prop
 
 /-- A handler's answer to one accepted request payload.
 
-`bytes` is what the responder session publishes, and `satisfies` is the proof
-that those bytes stand in the contract's relation to the payload the answer was
-computed for.  Because the proof travels in the value, the session can publish
-`answer.bytes` for its pending entry without running any handler work itself. -/
+`response` is what the responder session publishes, and `satisfies` is the proof
+that its header block and bytes stand in the contract's relation to the payload
+the answer was computed for.  Because the proof travels in the value, the
+session can publish `answer.response` for its pending entry without running any
+handler work itself. -/
 structure Answer (contract : Contract) (payload : Wire.Bytes) where
-  /-- The response bytes to publish. -/
-  bytes : Wire.Bytes
+  /-- The response to publish. -/
+  response : Response
   /-- The response stands in the contract's relation to the request payload. -/
-  satisfies : contract.relates payload bytes
+  satisfies : contract.relates payload response.headers response.bytes
 
 /-- A responder for one exact subject key.
 
 `respond` is the effectful work that answers an accepted payload: it takes the
-proof that the contract accepts the payload and returns the `Answer` to
-publish. -/
+payload, the inbound request's optional header block, and the proof that the
+contract accepts the payload, and returns the `Answer` to publish.  The inbound
+header block is passed through for the handler to read; it is not one of the
+contract's operands. -/
 structure Handler where
   /-- The exact subject key this handler answers. -/
   subject : String
   /-- The contract the handler's responses uphold. -/
   contract : Contract
   /-- The work that answers an accepted request payload. -/
-  respond : (payload : Wire.Bytes) → contract.accepts payload = true →
-    IO (Answer contract payload)
+  respond : (payload : Wire.Bytes) →
+    (requestHeaders : Option Headers.HeaderBlock) →
+    contract.accepts payload = true → IO (Answer contract payload)
 
-/-- An answer's bytes stand in the handler's contract relation to the payload
-they answer: the `Answer`'s own proof, surfaced at the handler's contract. -/
+/-- An answer's response stands in the handler's contract relation to the
+payload it answers: the `Answer`'s own proof, surfaced at the handler's
+contract. -/
 theorem Handler.answer_satisfies_contract
     (handler : Handler) (payload : Wire.Bytes)
     (answer : Answer handler.contract payload) :
-    handler.contract.relates payload answer.bytes :=
+    handler.contract.relates payload answer.response.headers answer.response.bytes :=
   answer.satisfies
 
 /-- The echo contract: it takes every payload, and its response must be
-byte-identical to the request. -/
+byte-identical to the request.  The response carries no required header block. -/
 def echoContract : Contract where
   accepts := fun _ => true
-  relates := fun request response => request = response
+  relates := fun request _ response => request = response
 
 /-- A handler at subject `"echo"` that answers every request with the request's
-own payload and the equality proof the echo contract asks for. -/
+own payload and the equality proof the echo contract asks for.  The answer
+carries no header block. -/
 def echoHandler : Handler where
   subject := "echo"
   contract := echoContract
-  respond := fun payload _ => pure ⟨payload, rfl⟩
+  respond := fun payload _ _ => pure ⟨{ headers := none, bytes := payload }, rfl⟩
 
-/-- The echo handler answers a payload with exactly that payload: its `bytes`
-are the request bytes, and the proof is the equality the contract states. -/
+/-- The echo handler answers a payload with exactly that payload and no header
+block: its bytes are the request bytes, and the proof is the equality the
+contract states. -/
 example (payload : Wire.Bytes) :
-    echoHandler.respond payload rfl = pure ⟨payload, rfl⟩ := rfl
+    echoHandler.respond payload none rfl =
+      pure ⟨{ headers := none, bytes := payload }, rfl⟩ := rfl
 
 /-- The surfacing theorem at the echo handler: any answer to a payload stands in
 the echo contract's relation to it, which is byte equality. -/
 example (payload : Wire.Bytes) :
-    echoHandler.contract.relates payload payload :=
-  Handler.answer_satisfies_contract echoHandler payload ⟨payload, rfl⟩
+    echoHandler.contract.relates payload none payload :=
+  Handler.answer_satisfies_contract echoHandler payload
+    ⟨{ headers := none, bytes := payload }, rfl⟩
+
+/-- A nonempty response block carrying one required field. -/
+private def relatedBlock : Headers.HeaderBlock :=
+  { status := none, fields := [(Nats.Wire.viewOfString "X-Result", Nats.Wire.viewOfString "ok")] }
+
+/-- A contract that accepts only a response carrying `relatedBlock` and the
+`ack` body. -/
+private def relatedContract : Contract where
+  accepts := fun _ => true
+  relates := fun _ headers bytes => headers = some relatedBlock ∧ bytes = "ack".toUTF8
+
+/-- The answer `relatedContract` relates to any accepted request. -/
+private def relatedAnswer : Answer relatedContract "ask".toUTF8 :=
+  ⟨{ headers := some relatedBlock, bytes := "ack".toUTF8 }, ⟨rfl, rfl⟩⟩
+
+/-- The relation-surfacing theorem at a contract that names a response block:
+the typed answer's block and bytes are the related ones, while the same response
+with its block removed is not related. -/
+example :
+    relatedContract.relates "ask".toUTF8 (some relatedBlock) "ack".toUTF8 ∧
+      ¬ relatedContract.relates "ask".toUTF8 none "ack".toUTF8 := by
+  refine ⟨?_, ?_⟩
+  · exact Handler.answer_satisfies_contract
+      { subject := "related", contract := relatedContract,
+        respond := fun _ _ _ =>
+          pure ⟨{ headers := some relatedBlock, bytes := "ack".toUTF8 }, ⟨rfl, rfl⟩⟩ }
+      "ask".toUTF8 relatedAnswer
+  · simp [relatedContract]
 
 namespace Wildcard
 
@@ -117,7 +175,7 @@ def ReplyPolicy.permits (policy : ReplyPolicy) (reply : Option String) : Bool :=
 
 structure Contract where
   accepts : String → Wire.Bytes → Bool
-  relates : Option String → String → Wire.Bytes → List Wire.Bytes → Prop
+  relates : Option String → String → Wire.Bytes → List Response → Prop
 
 structure Handler where
   subject : String
@@ -126,44 +184,114 @@ structure Handler where
   queueGroup_valid : ∀ group, queueGroup = some group → isQueueGroup group = true
   replyPolicy : ReplyPolicy
   contract : Contract
-  respond : Option String → String → Wire.Bytes → List Wire.Bytes
-  fulfills : ∀ reply requestSubject payload,
+  respond : Option String → String → Wire.Bytes →
+    Option Headers.HeaderBlock → List Response
+  fulfills : ∀ reply requestSubject payload requestHeaders,
     subjectMatches subject requestSubject →
     ReplyPolicy.permits replyPolicy reply = true →
     contract.accepts requestSubject payload = true →
     contract.relates reply requestSubject payload
-      (respond reply requestSubject payload)
-  silent_without_reply : ∀ requestSubject payload,
+      (respond reply requestSubject payload requestHeaders)
+  silent_without_reply : ∀ requestSubject payload requestHeaders,
     subjectMatches subject requestSubject →
     ReplyPolicy.permits replyPolicy none = true →
     contract.accepts requestSubject payload = true →
-    respond none requestSubject payload = []
+    respond none requestSubject payload requestHeaders = []
+
+/-- A handler's answer to one accepted, policy-permitted message: the typed
+response list together with the proof that it stands in the contract's
+relation.  `fulfill` packages the handler's `respond` and `fulfills` fields at
+one request, so a caller never holds the list without its proof. -/
+structure Answer (contract : Contract) (reply : Option String)
+    (requestSubject : String) (payload : Wire.Bytes) where
+  /-- The responses to publish. -/
+  responses : List Response
+  /-- The responses stand in the contract's relation to the request. -/
+  satisfies : contract.relates reply requestSubject payload responses
+
+/-- Package a handler's responses and their fulfillment proof at one request. -/
+def Handler.fulfill (handler : Handler) (reply : Option String)
+    (requestSubject : String) (payload : Wire.Bytes)
+    (requestHeaders : Option Headers.HeaderBlock)
+    (hmatch : subjectMatches handler.subject requestSubject)
+    (hpolicy : ReplyPolicy.permits handler.replyPolicy reply = true)
+    (haccepted : handler.contract.accepts requestSubject payload = true) :
+    Answer handler.contract reply requestSubject payload :=
+  { responses := handler.respond reply requestSubject payload requestHeaders
+    satisfies := handler.fulfills reply requestSubject payload requestHeaders
+      hmatch hpolicy haccepted }
 
 /-- A handler's answer to an accepted, policy-permitted message on a subject its
 pattern matches stands in its contract's relation: the `fulfills` field surfaced
 as a theorem. -/
-theorem Handler.responses_satisfy_contract (handler : Handler) (reply : Option String)
-    (requestSubject : String) (payload : Wire.Bytes)
+theorem Handler.responses_satisfy_contract (handler : Handler)
+    (reply : Option String) (requestSubject : String) (payload : Wire.Bytes)
+    (requestHeaders : Option Headers.HeaderBlock)
     (hmatch : subjectMatches handler.subject requestSubject)
     (hpolicy : ReplyPolicy.permits handler.replyPolicy reply = true)
     (haccepted : handler.contract.accepts requestSubject payload = true) :
     handler.contract.relates reply requestSubject payload
-      (handler.respond reply requestSubject payload) :=
-  handler.fulfills reply requestSubject payload hmatch hpolicy haccepted
+      (handler.fulfill reply requestSubject payload requestHeaders
+        hmatch hpolicy haccepted).responses :=
+  handler.fulfills reply requestSubject payload requestHeaders hmatch hpolicy haccepted
+
+/-- A wildcard contract requiring one header-bearing response. -/
+private def requiredContract : Contract where
+  accepts := fun _ _ => true
+  relates := fun reply _ _ responses =>
+    match reply with
+    | some _ => responses = [{ headers := some relatedBlock, bytes := "ack".toUTF8 }]
+    | none => responses = []
+
+/-- A wildcard handler that answers a reply-bearing request with the required
+header-bearing response and a replyless one with nothing. -/
+private def requiredHandler : Handler where
+  subject := "required.*"
+  subject_valid := rfl
+  queueGroup := none
+  queueGroup_valid := by
+    intro group h
+    cases h
+  replyPolicy := .either
+  contract := requiredContract
+  respond := fun reply _ _ _ =>
+    match reply with
+    | some _ => [{ headers := some relatedBlock, bytes := "ack".toUTF8 }]
+    | none => []
+  fulfills := by
+    intro reply requestSubject payload requestHeaders _ _ _
+    cases reply <;> rfl
+  silent_without_reply := by
+    intro requestSubject payload requestHeaders _ _ _
+    rfl
+
+/-- The wildcard relation-surfacing theorem at a handler that names a response
+block: the fulfillment's response list is the related one, while the same
+response with its block removed is not related. -/
+example :
+    requiredHandler.contract.relates (some "_INBOX.7") "required.created" "ask".toUTF8
+        (requiredHandler.fulfill (some "_INBOX.7") "required.created" "ask".toUTF8 none
+          ⟨rfl, rfl, rfl⟩ rfl rfl).responses ∧
+      ¬ requiredHandler.contract.relates (some "_INBOX.7") "required.created" "ask".toUTF8
+        [{ headers := none, bytes := "ack".toUTF8 }] := by
+  refine ⟨?_, ?_⟩
+  · exact Handler.responses_satisfy_contract requiredHandler (some "_INBOX.7")
+      "required.created" "ask".toUTF8 none ⟨rfl, rfl, rfl⟩ rfl rfl
+  · simp [requiredHandler, requiredContract]
 
 /-- The echo contract: it takes every payload; a reply-bearing request is
-related to exactly its own payload as the response, and a replyless request is
-related to no response. -/
+related to exactly one headerless response carrying its own payload, and a
+replyless request is related to no response. -/
 def echoContract : Contract where
   accepts := fun _ _ => true
   relates := fun reply _ payload responses =>
     match reply with
-    | some _ => responses = [payload]
+    | some _ => responses = [{ headers := none, bytes := payload }]
     | none => responses = []
 
 /-- The echo handler at subject `"echo"`: it belongs to no queue group, answers
 reply-bearing requests only, and responds to every accepted request with the
-request's own payload. -/
+request's own payload and no header block. -/
 def echoHandler : Handler where
   subject := "echo"
   subject_valid := rfl
@@ -173,57 +301,66 @@ def echoHandler : Handler where
     cases h
   replyPolicy := .replyBearingOnly
   contract := echoContract
-  respond := fun reply _ payload =>
+  respond := fun reply _ payload _ =>
     match reply with
-    | some _ => [payload]
+    | some _ => [{ headers := none, bytes := payload }]
     | none => []
   fulfills := by
-    intro reply requestSubject payload _ hpolicy _
+    intro reply requestSubject payload requestHeaders _ hpolicy _
     cases reply with
     | none => simp [ReplyPolicy.permits] at hpolicy
     | some _ => rfl
   silent_without_reply := by
-    intro requestSubject payload _ hpolicy _
+    intro requestSubject payload requestHeaders _ hpolicy _
     simp [ReplyPolicy.permits] at hpolicy
 
 /-- The contract-surfacing theorem at the echo handler: the reply-bearing
-response is the request's own payload, and the handler's pattern matches the
-exact subject by the exact-publish result. -/
+response is the request's own payload in a headerless response, and the
+handler's pattern matches the exact subject by the exact-publish result. -/
 theorem echoHandler_echoes (inbox : String) (payload : Wire.Bytes) :
     echoHandler.contract.relates (some inbox) "echo" payload
-      (echoHandler.respond (some inbox) "echo" payload) :=
-  Handler.responses_satisfy_contract echoHandler (some inbox) "echo" payload
+      (echoHandler.respond (some inbox) "echo" payload none) :=
+  Handler.responses_satisfy_contract echoHandler (some inbox) "echo" payload none
     (Nats.subjectMatches_exact_of_publish "echo" (by decide)) rfl rfl
+
+/-- The echo handler's reply-bearing answer is exactly one headerless response
+carrying the request payload, and a replyless request still yields none. -/
+example :
+    echoHandler.contract.relates (some "_INBOX.7") "echo" "ping".toUTF8
+        [{ headers := none, bytes := "ping".toUTF8 }] ∧
+      echoHandler.respond none "echo" "ping".toUTF8 none = [] :=
+  ⟨by simpa [echoHandler] using echoHandler_echoes "_INBOX.7" "ping".toUTF8, rfl⟩
 
 /-- A reply-bearing, exactly-one-response specialization of a handler: its reply
 policy is `replyBearingOnly`, and every accepted request yields exactly one
-response payload. -/
+typed response. -/
 structure RequestResponse where
   handler : Handler
   reply_bearing_only : handler.replyPolicy = .replyBearingOnly
-  exactly_one_reply : ∀ replySubject requestSubject payload,
+  exactly_one_reply : ∀ replySubject requestSubject payload requestHeaders,
     subjectMatches handler.subject requestSubject →
     handler.contract.accepts requestSubject payload = true →
-    ∃ response : Wire.Bytes, handler.respond (some replySubject) requestSubject payload = [response]
+    ∃ response : Response,
+      handler.respond (some replySubject) requestSubject payload requestHeaders = [response]
 
 /-- The echo handler as a request/response handler: it is reply-bearing only and
-returns the request payload as its one response. -/
+returns the request payload in one headerless response. -/
 def echoRequestResponse : RequestResponse where
   handler := echoHandler
   reply_bearing_only := rfl
   exactly_one_reply := by
-    intro inbox subject payload _ _
-    exact ⟨payload, rfl⟩
+    intro inbox subject payload requestHeaders _ _
+    exact ⟨{ headers := none, bytes := payload }, rfl⟩
 
 /-- A reply-less, zero-response specialization of a handler: its reply policy is
-`replylessOnly`, and every accepted request produces no response payload. -/
+`replylessOnly`, and every accepted request produces no response. -/
 structure Alert where
   handler : Handler
   replyless_only : handler.replyPolicy = .replylessOnly
-  zero_responses : ∀ requestSubject payload,
+  zero_responses : ∀ requestSubject payload requestHeaders,
     subjectMatches handler.subject requestSubject →
     handler.contract.accepts requestSubject payload = true →
-    handler.respond none requestSubject payload = []
+    handler.respond none requestSubject payload requestHeaders = []
 
 /-- A service is its handler list. -/
 structure Service where
@@ -272,17 +409,17 @@ def wildcardLike : Handler where
     cases h
   replyPolicy := .replyBearingOnly
   contract := echoContract
-  respond := fun reply _ payload =>
+  respond := fun reply _ payload _ =>
     match reply with
-    | some _ => [payload]
+    | some _ => [{ headers := none, bytes := payload }]
     | none => []
   fulfills := by
-    intro reply requestSubject payload _ hpolicy _
+    intro reply requestSubject payload requestHeaders _ hpolicy _
     cases reply with
     | none => simp [ReplyPolicy.permits] at hpolicy
     | some _ => rfl
   silent_without_reply := by
-    intro requestSubject payload _ hpolicy _
+    intro requestSubject payload requestHeaders _ hpolicy _
     simp [ReplyPolicy.permits] at hpolicy
 
 /-- A reply-bearing echo handler at the exact subject `"orders.created"`: it
@@ -297,17 +434,17 @@ def specificLike : Handler where
     cases h
   replyPolicy := .replyBearingOnly
   contract := echoContract
-  respond := fun reply _ payload =>
+  respond := fun reply _ payload _ =>
     match reply with
-    | some _ => [payload]
+    | some _ => [{ headers := none, bytes := payload }]
     | none => []
   fulfills := by
-    intro reply requestSubject payload _ hpolicy _
+    intro reply requestSubject payload requestHeaders _ hpolicy _
     cases reply with
     | none => simp [ReplyPolicy.permits] at hpolicy
     | some _ => rfl
   silent_without_reply := by
-    intro requestSubject payload _ hpolicy _
+    intro requestSubject payload requestHeaders _ hpolicy _
     simp [ReplyPolicy.permits] at hpolicy
 
 /-- The lookup returns both handlers that match `orders.created`, in source
@@ -386,11 +523,12 @@ private def workersEchoA : Handler where
   contract := wildcardLike.contract
   respond := wildcardLike.respond
   fulfills := by
-    intro reply requestSubject payload hmatch hpolicy haccepted
-    exact wildcardLike.fulfills reply requestSubject payload hmatch hpolicy haccepted
+    intro reply requestSubject payload requestHeaders hmatch hpolicy haccepted
+    exact wildcardLike.fulfills reply requestSubject payload requestHeaders hmatch hpolicy haccepted
   silent_without_reply := by
-    intro requestSubject payload hmatch hpolicy haccepted
-    exact wildcardLike.silent_without_reply requestSubject payload hmatch hpolicy haccepted
+    intro requestSubject payload requestHeaders hmatch hpolicy haccepted
+    exact wildcardLike.silent_without_reply requestSubject payload requestHeaders hmatch hpolicy
+      haccepted
 
 /-- The second echo handler in the `workers` pool: the same shape as the first,
 joined to the same `workers` queue group. -/
@@ -407,11 +545,12 @@ private def workersEchoB : Handler where
   contract := workersEchoA.contract
   respond := workersEchoA.respond
   fulfills := by
-    intro reply requestSubject payload hmatch hpolicy haccepted
-    exact workersEchoA.fulfills reply requestSubject payload hmatch hpolicy haccepted
+    intro reply requestSubject payload requestHeaders hmatch hpolicy haccepted
+    exact workersEchoA.fulfills reply requestSubject payload requestHeaders hmatch hpolicy haccepted
   silent_without_reply := by
-    intro requestSubject payload hmatch hpolicy haccepted
-    exact workersEchoA.silent_without_reply requestSubject payload hmatch hpolicy haccepted
+    intro requestSubject payload requestHeaders hmatch hpolicy haccepted
+    exact workersEchoA.silent_without_reply requestSubject payload requestHeaders hmatch hpolicy
+      haccepted
 
 /-- The `workers` pool: the two echo handlers on `orders.*`, both joining the
 `workers` queue group. -/

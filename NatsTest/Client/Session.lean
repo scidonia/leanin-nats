@@ -29,6 +29,32 @@ private def live : State :=
   | .ok outcome => outcome.state
   | .error _ => fresh
 
+/-- The greeting of a server that advertises header support. -/
+private def headerGreeting : Bytes := "INFO {\"proto\":1,\"headers\":true}\r\n".toUTF8
+
+/-- A session after a greeting that advertised header support. -/
+private def liveHeaders : State :=
+  match feed fresh headerGreeting with
+  | .ok outcome => outcome.state
+  | .error _ => fresh
+
+/-- The subject, optional reply, declared header size and declared total of an
+`HPUB` control line, when `frame` begins with one. -/
+private def parseHpubControl (frame : Bytes) :
+    Option (String × Option String × Nat × Nat) := do
+  let text ← String.fromUTF8? frame
+  let control := (text.splitOn "\r\n").headD ""
+  match control.splitOn " " with
+  | ["HPUB", subject, reply, headerSize, total] =>
+    let headerSize ← headerSize.toNat?
+    let total ← total.toNat?
+    some (subject, some reply, headerSize, total)
+  | ["HPUB", subject, headerSize, total] =>
+    let headerSize ← headerSize.toNat?
+    let total ← total.toNat?
+    some (subject, none, headerSize, total)
+  | _ => none
+
 /-- A plain message frame on a subject and sid. -/
 private def msgFrame (subject sid payload : String) : Bytes :=
   s!"MSG {subject} {sid} {payload.toUTF8.size}\r\n{payload}\r\n".toUTF8
@@ -124,7 +150,8 @@ def invalidCommandsHaveNoEffects : IO Result :=
       && refusedWith requestBadInbox (fun error => error == .inboxId "")
       && refusedWith unsubscribeMissing (fun error => error == .subscription "nope")
       && (match control with
-          | .ok outcome => (sendsOf outcome.effects).length == 1
+          | .ok outcome =>
+            sendsOf outcome.effects == ["PUB orders.created 4\r\nwork\r\n".toUTF8]
           | .error _ => false))
     "one of the refusals was not the exact error it should be"
 
@@ -578,6 +605,133 @@ def sessionBlockedFramesAreDroppedAndReported : IO Result :=
 private def isRangeOf (owner : Bytes) (view : View) (start stop : Nat) : Bool :=
   view.byteArray == owner && view.start == start && view.stop == stop
 
+/-- A publish carrying a header block on a server that advertised headers emits
+exactly the `HPUB` frame: the control line names the reply and both declared
+sizes, the block is the caller's canonical encoding, and the payload follows. -/
+def publishWithHeadersIsExactHpub : IO Result :=
+  let name := "a session publish with headers emits the exact HPUB frame"
+  let block : Nats.Headers.HeaderBlock :=
+    { fields := [(viewOfString "X-Test", viewOfString "yes")] }
+  let expected : Bytes :=
+    "HPUB events reply.inbox 25 27\r\nNATS/1.0\r\nX-Test: yes\r\n\r\nhi\r\n".toUTF8
+  match publish liveHeaders "events" (some "reply.inbox") "hi".toUTF8 (some block) with
+  | .error error => check name false s!"the header publish was refused: {repr error}"
+  | .ok outcome =>
+    let sends := sendsOf outcome.effects
+    let encoded :=
+      match Nats.Headers.HeaderBlock.encode block with
+      | .ok headerBytes =>
+        Nats.Wire.encode (.hpub "events" (some "reply.inbox") headerBytes "hi".toUTF8)
+      | .error _ => "".toUTF8
+    let parsed :=
+      match sends with
+      | [frame] => parseHpubControl frame
+      | _ => none
+    let fields :=
+      match parsed with
+      | some (subject, some reply, headerSize, total) =>
+        subject == "events" && reply == "reply.inbox" && headerSize == 25 && total == 27
+      | _ => false
+    check name
+      (sends == [expected] && encoded == expected && fields
+        && outcome.state.phase == .open)
+      s!"sends {repr sends}, parsed {repr parsed}"
+
+/-- A request carrying a block opens with its `SUB` and then one `HPUB` whose
+reply is that instance's generated inbox; a request without a block still
+publishes with `PUB`. -/
+def requestWithHeadersPublishesHpub : IO Result :=
+  let name := "a request with headers publishes HPUB on its generated inbox"
+  let block : Nats.Headers.HeaderBlock :=
+    { fields := [(viewOfString "X-Test", viewOfString "yes")] }
+  match request liveHeaders "session42" "jobs.run" "work".toUTF8 (some block) with
+  | .error error => check name false s!"the request was refused: {repr error}"
+  | .ok (handle, outcome) =>
+    match outcome.state.requests.pending with
+    | [pending] =>
+      let expectedSub : Bytes :=
+        ("SUB " ++ pending.inbox ++ " " ++ pending.sid ++ "\r\n").toUTF8
+      let expectedHpub : Bytes :=
+        ("HPUB jobs.run " ++ pending.inbox
+          ++ " 25 29\r\nNATS/1.0\r\nX-Test: yes\r\n\r\nwork\r\n").toUTF8
+      let sends := sendsOf outcome.effects
+      let parsed :=
+        match sends with
+        | [_, frame] => parseHpubControl frame
+        | _ => none
+      let fields :=
+        match parsed with
+        | some (subject, some reply, headerSize, total) =>
+          subject == "jobs.run" && reply == pending.inbox
+            && headerSize == 25 && total == 29
+        | _ => false
+      check name
+        (handle == 0 && pending.inbox == "INBOX.session42.0"
+          && sends == [expectedSub, expectedHpub] && fields)
+        s!"handle {handle}, sends {repr sends}, parsed {repr parsed}"
+    | _ => check name false
+        s!"expected one pending instance, saw {repr outcome.state.requests.pending}"
+
+/-- The no-header control for the request path: the same opening `SUB`, then a
+plain `PUB` rather than an `HPUB`. -/
+def requestWithoutHeadersPublishesPub : IO Result :=
+  let name := "a request without headers publishes PUB on its generated inbox"
+  match request liveHeaders "session42" "jobs.run" "work".toUTF8 with
+  | .error error => check name false s!"the request was refused: {repr error}"
+  | .ok (_, outcome) =>
+    let sends := sendsOf outcome.effects
+    check name
+      (sends == ["SUB INBOX.session42.0 1\r\n".toUTF8,
+                 "PUB jobs.run INBOX.session42.0 4\r\nwork\r\n".toUTF8])
+      s!"sends {repr sends}"
+
+/-- A literal `HMSG` answer on one request's generated inbox settles that
+instance with the parsed status, field and payload, withdraws only its inbox,
+and leaves the other instance pending. -/
+def headerResponseOnRequestInboxSettles : IO Result :=
+  let name := "a header response settles only the request whose inbox it names"
+  let block : Nats.Headers.HeaderBlock :=
+    { fields := [(viewOfString "X-Test", viewOfString "yes")] }
+  match request liveHeaders "session42" "jobs.run" "work".toUTF8 (some block) with
+  | .error _ => check name false "the first request was refused"
+  | .ok (firstHandle, firstOutcome) =>
+    match request firstOutcome.state "session42" "jobs.run" "work".toUTF8 (some block) with
+    | .error _ => check name false "the second request was refused"
+    | .ok (secondHandle, secondOutcome) =>
+      let response : Bytes :=
+        "HMSG INBOX.session42.0 1 33 38\r\nNATS/1.0 200 OK\r\nX-Trace: abc\r\n\r\nAAAAA\r\n".toUTF8
+      match feed secondOutcome.state response with
+      | .error _ => check name false "the literal response did not decode"
+      | .ok outcome =>
+        match settlementsOf outcome.effects with
+        | [settlement] =>
+          let parsed :=
+            match settlement.result with
+            | .ok msg =>
+              (match msg.headers with
+               | some answer =>
+                 (match answer.status with
+                  | some status =>
+                    status.code == 200 && status.description == viewOfString "OK"
+                  | none => false)
+                   && answer.fields == [(viewOfString "X-Trace", viewOfString "abc")]
+               | none => false)
+                && msg.payload == viewOfString "AAAAA"
+                && msg.subject == viewOfString "INBOX.session42.0"
+            | .error _ => false
+          check name
+            (firstHandle == 0 && secondHandle == 1
+              && settlement.handle == firstHandle && settlement.sid == "1"
+              && parsed
+              && outcome.state.requests.pending.map
+                    (fun pending => (pending.handle, pending.inbox))
+                  == [(secondHandle, "INBOX.session42.1")]
+              && sendsOf outcome.effects == ["UNSUB 1\r\n".toUTF8])
+            s!"settlement {repr settlement}, parsed {parsed}, \
+pending {repr outcome.state.requests.pending}, sends {repr (sendsOf outcome.effects)}"
+        | _ => check name false
+            s!"expected one settlement, saw {repr (settlementsOf outcome.effects)}"
+
 /-- A message that reached the subscription queue or settled a request keeps the
 frame bytes the decoder copied: its fields and a parsed header block's status and
 fields are ranges of that frame, and the incomplete suffix stays in the receive
@@ -670,6 +824,10 @@ def run : IO (List Result) :=
   , sessionDequeueIsInertWhenUnavailable
   , sessionDequeuePreservesDropRequestAndClose
   , sessionBlockedFramesAreDroppedAndReported
+  , publishWithHeadersIsExactHpub
+  , requestWithHeadersPublishesHpub
+  , requestWithoutHeadersPublishesPub
+  , headerResponseOnRequestInboxSettles
   , queuedAndSettledMessagesKeepTheirFrames
   ].mapM id
 
