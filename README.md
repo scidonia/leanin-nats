@@ -62,6 +62,17 @@ and that side's evidence is its audited theorems and their witnesses:
   copies no message field.
 - `Nats.Client` is the model's public entry point, with `Nats.Event` as the
   event type the session reports.
+- `Nats.JetStream` is the pure JetStream base layer: the policy values a stream or
+  consumer configuration carries, the stream and consumer configuration JSON, the
+  `$JS.API.STREAM` and `$JS.API.CONSUMER` administration subjects with their
+  request bodies and typed success-or-error responses, the ADR-37
+  acknowledgement-subject parser and the acknowledgement bodies, the publish
+  acknowledgement, and a consumer's acknowledgement-pending and redelivery
+  bookkeeping. Its four audited results are the consumer model's well-formedness
+  invariant and its settlement and redelivery rules
+  (`Nats/JetStream/Invariants.lean`). It runs no JetStream exchange: it names no
+  `IO` and no transport, and its JSON modules are outside `Nats.lean`'s import
+  graph, which imports only its axiom gate (`Nats.lean:26`).
 - `Nats.Service` is the responder side. Apart from its gate module, it depends on
   `Nats.Wire` alone. A subject key routes to a `Handler` that carries the contract
   its answers uphold: `accepts` says which request payloads it takes at all,
@@ -129,13 +140,19 @@ of that build, those peers and those fixtures, not a promise about other
 versions, proxies or trust stores. In the core package, serving `IO` lives in the transport-neutral
 responder runtime `Nats/Service/Runtime.lean:1-454` and in a handler's
 `respond` field; the runtime is outside `Nats.lean`'s
-import graph (`Nats.lean:10-25`) and the two transport packages import it directly.
+import graph (`Nats.lean:10-26`) and the two transport packages import it directly.
 Its `start` subscribes only exact subject keys: a subject that is not one — a
 wildcard or a malformed token — is refused at start, loudly, before it is
 subscribed.
-There is no JetStream. A `publish` effect from `Nats.Service.Session` remains the
-responder asking for one response to be carried to a reply subject; the transport
-that carries it is the package's business. See [Roadmap](#roadmap).
+There is no JetStream runtime. `Nats.JetStream` holds the pure base layer of the
+JetStream phase — configuration values, administration request and response
+shapes, acknowledgement subjects and bodies, the publish acknowledgement, and the
+consumer's acknowledgement-pending model — but no JetStream-aware service (push or
+pull), no client publish-with-ack wrapper or submit-and-wait composition, no KV or
+blob, and no transport or broker observation. A `publish` effect from
+`Nats.Service.Session` remains the responder asking for one response to be carried
+to a reply subject; the transport that carries it is the package's business. See
+[Roadmap](#roadmap).
 
 The optional auth packages split by dependency: `packages/auth` (`nats-auth`)
 supplies token and user/password and no cryptography; `packages/auth-nkey`
@@ -146,18 +163,20 @@ for a bearer JWT. The live observations of those styles are the six results
 recorded in `packages/auth-nkey/README.md`; the client routes are covered by the
 core and package checks and the fake-peer scenarios.
 
-The axiom gate audits 149 theorem names — thirteen of them the service model's
+The axiom gate audits 153 theorem names — thirteen of them the service model's
 contract and lifecycle results, fourteen the wildcard-routing model's, eight the
 message-ownership results of the receive and hand-over path, six the carrier-TLS
-handshake results, and four the wildcard-cover results — and `nats-test` runs 233
+handshake results, four the wildcard-cover results, and four the JetStream
+consumer model's — and `nats-test` runs 307
 checks. The gate runs during
 the default `Nats` build, so a broken proof fails `lake build`.
 The test library and the test executable are default targets, so `lake build`
 also compiles the checks, but it does not run them: a check whose assertion
 fails is reported when `nats-test` runs, which `scripts/packages-build.sh` and
-`nix flake check` make it do. Those 233 checks cover the protocol, the machine,
-the client model and the auth handshake; the service side adds none, and its
-concrete evidence is the witness beside each of its audited theorems.
+`nix flake check` make it do. Those 307 checks cover the protocol, the machine,
+the client model, the JetStream base layer and the auth handshake; the service side
+adds none, and its concrete evidence is the witness beside each of its audited
+theorems.
 
 The wildcard-routing model and the subject-cover results are proved models with no
 runtime route: `Nats.Service.Runtime` subscribes exact keys and publishes one
@@ -211,6 +230,7 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 | `Nats/Subscription.lean` | `Options`, the three queue policies, and a subscription's bounded queue and counters |
 | `Nats/Request.lean` | `RequestError` and the `RequestResult` outcome of a request |
 | `Nats/Client.lean`, `Nats/Client/` | the pure client session: inbound limit, queues, request tracker, session, and `Nats.Event` |
+| `Nats/JetStream/` | the pure JetStream base layer: policy values, stream and consumer configuration JSON, stream and consumer administration subjects and typed responses, acknowledgement subjects and bodies, the publish acknowledgement, and the consumer's ack-pending bookkeeping; the JSON modules are outside `Nats.lean`'s imports, which carry only the group's axiom gate |
 | `Nats/Service/` | the responder side: the contract, the handler whose `respond` work is `IO` and returns its answer with its proof, the pure responder session with its state invariants and total transition, and the service gate blocks |
 | `Nats/Service/Runtime.lean` | the transport-neutral responder runtime: the explicit transport operations and the serving loops the transport packages drive; not imported by `Nats.lean` |
 | `NatsTest/` | the checks and their harness; `NatsTest/Main.lean` is the executable's entry point |
@@ -477,12 +497,17 @@ the later ones build on the earlier ones.
    Client certificates (mTLS) are not in the tree, and no direct-TLS or `wss://`
    observation covers a general server, proxy or trust store.
 
-JetStream is a target after these four phases, not a replacement for them: it is
-built on plain NATS, so a client has to carry ordinary messages first. It remains a
-non-goal for the first release. The leafnode protocol is not on this list at all —
-it is a server-to-server link, where a leaf dials its hub on the hub's leafnode port,
-and a local client always speaks the ordinary client protocol to the server nearest
-to it.
+The JetStream runtime is a target after these four phases, not a replacement for
+them: it is built on plain NATS, so a client has to carry ordinary messages first.
+The pure base layer is in the tree — `Nats.JetStream`'s policy values, stream and
+consumer configuration JSON, administration request and response shapes,
+acknowledgement subjects and bodies, publish acknowledgement, and consumer
+acknowledgement-pending model — and the runtime is a non-goal for the first release:
+no push or pull service delivery, publish-with-ack wrapper, submit-and-wait
+composition, KV, blob, or JetStream exchange observed against a broker. The leafnode
+protocol is not on this list at all — it is a server-to-server link, where a leaf dials
+its hub on the hub's leafnode port, and a local client always speaks the ordinary
+client protocol to the server nearest to it.
 
 Reasoning about JetStream delivery belongs to that later phase, and it will be
 conditional: a claim about messages is made under hypotheses named at the use site —

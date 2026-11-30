@@ -1,0 +1,14 @@
+/-
+  Compile-only coverage for the JetStream umbrellas.
+
+  `Nats.JetStream.Config` and `Nats.JetStream.Api` are entry points no root
+  module imports, so a default build would skip them.  The checks' aggregate
+  imports this module to put both umbrellas in that build's closure; the
+  `#check`s name one public declaration from each, so elaborating this module
+  is the evidence that each entry point resolves.
+-/
+import Nats.JetStream.Config
+import Nats.JetStream.Api
+
+#check Nats.JetStream.StreamConfig
+#check Nats.JetStream.Api.Consumer.CreateResult

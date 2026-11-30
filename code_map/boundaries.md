@@ -7,9 +7,10 @@ none of them establishes anything about a server.
 
 ## 1. What is proven
 
-149 theorems are audited by the gate: 74 in `Nats/Connection/Invariants.lean:85-207`,
-38 in `Nats/Client/Invariants.lean:24-94` and 37 in
-`Nats/Service/Invariants.lean:17-268`. What they establish, and where each statement
+153 theorems are audited by the gate: 74 in `Nats/Connection/Invariants.lean:85-207`,
+38 in `Nats/Client/Invariants.lean:24-94`, 37 in
+`Nats/Service/Invariants.lean:17-268` and 4 in
+`Nats/JetStream/Invariants.lean:19-23`. What they establish, and where each statement
 stops:
 
 **Wire accounting (C11, C12).** `encode` produces exactly the bytes a separate
@@ -166,6 +167,20 @@ functions are used by the subject model and its proofs, and no runtime or
 transport route uses them; their proofs and witnesses stand on their own, and the
 served service is the exact-key model.
 
+**The JetStream consumer model.** Four gated results
+([proof map](proofs.md#the-jetstream-consumer-results)) state the pure
+acknowledgement-pending bookkeeping
+(`Nats/JetStream/Consumer.lean:67`): every transition preserves the invariant that no
+two pending records share a stream sequence; an `explicit` acknowledgement leaves
+exactly the pre-state records whose sequence differs from the acknowledged one; an
+`all` acknowledgement leaves exactly those strictly later; and, under `explicit`, a
+delivery for an already pending sequence refreshes that one record — its count and
+acknowledgement subject change, its position does not — so the sequence stays
+represented once. Each has a concrete witness. They stop at the model: a delivery and
+an acknowledgement are inputs, a redelivery is a value rather than a timer, and no
+result says a server redelivered a message, accepted an acknowledgement, or agreed
+with the pending count.
+
 **Message ownership.** Eight further gated results state the byte boundary of the
 receive and hand-over path, and they are not C-numbered. The one frame copy
 (`OwnFrame.ownFrame_copies_exact_prefix`, `Nats/Connection/Invariants/OwnFrame.lean:10`)
@@ -193,15 +208,17 @@ the theorem state the property a reader had in mind.
 
 ## 2. What is checked
 
-233 checks are registered across six groups and run by `nats-test`
-(`NatsTest/Main.lean:18`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
+307 checks are registered across seven groups and run by `nats-test`
+(`NatsTest/Main.lean:19-31`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
 (`NatsTest/Info.lean:113`), 66 credentials (`NatsTest/Auth.lean:694`), 76 machine
 (`NatsTest/Connection.lean:1020`), 44 client-model checks
 (`NatsTest/Client.lean:17-24`) — 7 headers, 3 inbound, 5 subject, 6 queue, 7 request
-and 16 session — and 2 JWT handshake checks (`NatsTest/JwtHandshake.lean:98`). Each
-drives a public function with literal bytes or a literal deadline and asserts on the
-exact value or the ordered effects; none opens a socket, reads a file or consults a
-clock.
+and 16 session — 74 JetStream checks (`NatsTest/JetStream.lean:18-25`) — 14 stream
+config, 9 consumer config, 14 acknowledgement, 14 stream administration, 12 consumer
+administration and 11 consumer transitions — and 2 JWT handshake checks
+(`NatsTest/JwtHandshake.lean:98`). Each drives a public function with literal bytes,
+JSON or a scripted state and asserts on the exact value or the ordered effects; none
+opens a socket, reads a file or consults a clock.
 
 The service model has no group here. Its concrete evidence is the witness beside each
 of its thirteen theorems, and the gate audits those theorems during the default build; no
@@ -315,11 +332,20 @@ The core library does not provide these, and no theorem is about them:
   whatever the injected signer returns for a seeded or NKey credential, while a bearer
   JWT sends none and needs no signer. A signing credential with no signer refuses rather
   than send an empty signature (`Nats/Connection.lean:272-285`).
-- **JetStream.** No stream, consumer, acknowledgement or JetStream frame exists. The
-  `INFO` reader does parse the `jetstream` flag (`Nats/Info.lean:320,402`), but neither
-  `Nats.Connection` nor the client model reads it. JetStream is a target after the four
-  phases, built on plain NATS (`README.md`, "Roadmap"; `docs/architecture.md`,
-  "Phases").
+- **A JetStream runtime and exchange.** The pure base layer under `Nats/JetStream/`
+  holds the stream and consumer configuration values, the stream and consumer
+  administration subjects, request bodies and typed responses, the acknowledgement
+  subject parser and acknowledgement bodies, the publish acknowledgement, and the
+  consumer's acknowledgement-pending bookkeeping. It does not hold a JetStream-aware
+  service runtime (push or pull), a client publish-with-ack wrapper or submit-and-wait
+  composition, KV or blob, or any transport or `IO` in these modules. No check in the
+  group contacts a broker, so no JetStream exchange is observed; the `INFO` reader does
+  parse the `jetstream` flag (`Nats/Info.lean:320,402`), but neither `Nats.Connection`,
+  the client model nor the JetStream base layer reads it. The JetStream-aware service
+  runtime (push or pull), the client publish-with-ack wrapper and submit-and-wait
+  composition, and KV/blob are later milestones built on plain NATS (`README.md`,
+  "Roadmap"; `docs/architecture.md`, "Phases"); the base layer itself is present and
+  observes no exchange.
 - **Leafnode.** The leafnode protocol is a server-to-server link, not a client
   transport, so it is not on the client's route at all (`README.md`, "Roadmap";
   `docs/architecture.md`, "Phases").
@@ -351,7 +377,10 @@ a subscription receives a message, or that a broker behaves as documented. A scr
 check establishes what the client emits for the bytes it was given, not what a server
 does with them. The service results are in the same position: they say the session's
 effect list and state are what each statement names, not that a transport carried a
-response or that a broker delivered a request.
+response or that a broker delivered a request. The JetStream consumer results say the
+pure transition's pending list and settlement rule are what each statement names, not
+that a server redelivered a message, accepted an acknowledgement, or agreed with a
+pending count.
 
 The ownership results are in the same position. They say that a completed message owns
 its frame, that its field and header ranges are backed by that copy, and that the model
@@ -376,8 +405,10 @@ another server version, a proxy or a trust store.
 - Counts come from source: the connection gate's twelve lists
   (`Nats/Connection/Invariants.lean:85-207`) name 74 theorems, the client gate's nine
   blocks (`Nats/Client/Invariants.lean:24-94`) name 38, the service gate's 37 blocks
-  (`Nats/Service/Invariants.lean:17-268`) name 37, and the six `run` groups name
-  233 checks (`NatsTest/Main.lean:18`, `NatsTest/Client.lean:17-24`).
+  (`Nats/Service/Invariants.lean:17-268`) name 37, the JetStream gate's one block
+  (`Nats/JetStream/Invariants.lean:19-23`) names 4, and the seven `run` groups name
+  307 checks (`NatsTest/Main.lean:19-31`, `NatsTest/Client.lean:17-24`,
+  `NatsTest/JetStream.lean:18-25`).
 - Rows in section 3 are re-checked by searching for the identifier's declaration and for
   an `example` beside it; a new witness would make a row stale.
 - The gate runs on `nix develop -c lake build`; the checks run on

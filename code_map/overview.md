@@ -7,11 +7,12 @@ specification. `README.md` says what the client and the responder side do,
 the code that implements them.
 
 Everything described here is pure data and functions, except a service handler's
-`respond` work and the responder runtime that runs it. Neither the
-protocol nor the client model names `IO`, reads a clock, spawns a thread, opens a socket
-or touches a file (`Nats/Wire.lean:1-22`, `Nats/Auth.lean:1-35`,
+`respond` work and the responder runtime that runs it. Neither the protocol, the
+client model nor the JetStream base layer names `IO`, reads a clock, spawns a thread,
+opens a socket or touches a file (`Nats/Wire.lean:1-22`, `Nats/Auth.lean:1-35`,
 `Nats/Connection.lean:1-48`, `Nats/Headers.lean:1-29`,
-`Nats/Client/Session.lean:1-74`, `Nats/Service/Session.lean:1-41`). In the core,
+`Nats/Client/Session.lean:1-74`, `Nats/Service/Session.lean:1-41`,
+`Nats/JetStream/Consumer.lean:1-19`). In the core,
 `IO` appears in a handler's `respond` field and in its one `IO` module, the
 transport-neutral responder runtime, `Nats/Service/Runtime.lean`,which is mapped below and is not in `Nats.lean`'s import graph. Other `IO` lives in the
 checks under `NatsTest/` and in the optional packages under `packages/`; the packages
@@ -22,7 +23,7 @@ are outside this map's scope.
 | page | what it answers |
 | --- | --- |
 | [Module map](modules.md) | What each module holds, its public surface, and what it deliberately does not do. |
-| [Proof map](proofs.md) | Which declaration carries each invariant C11–C72, each message-ownership result or each service result, where its witness is, and how the axiom gate works. |
+| [Proof map](proofs.md) | Which declaration carries each invariant C11–C72, each message-ownership result, each service result or each JetStream consumer result, where its witness is, and how the axiom gate works. |
 | [Boundaries](boundaries.md) | What is proven, what is checked, what is deferred, and what is absent from the tree. |
 
 ## The layers
@@ -43,6 +44,7 @@ are outside this map's scope.
 | [Nats/Client/Request.lean](../Nats/Client/Request.lean) | the request tracker | `request` (`:145`), `settledResult` (`:163`), `respond` (`:174`), `timeout` (`:188`) |
 | [Nats/Client/Session.lean](../Nats/Client/Session.lean) | the pure client session | `connect` (`:539`), `feed` (`:635`), `publish` (`:647`), `request` (`:753`), `close` (`:1097`), `stepInput` (`:1158`) |
 | [Nats/Client.lean](../Nats/Client.lean) | the model's public names | `Nats.Event` (`:51`) |
+| [Nats/JetStream/](../Nats/JetStream/) | the pure JetStream base layer: policy values, stream and consumer configuration JSON, stream and consumer administration subjects and typed responses, acknowledgement subjects and bodies, the publish acknowledgement, and the consumer's ack-pending and redelivery bookkeeping | `Nats.JetStream.Config` (`Nats/JetStream/Config.lean`), `Nats.JetStream.Api` (`Nats/JetStream/Api.lean`), `Nats.JetStream.Consumer.step` (`Nats/JetStream/Consumer.lean:67`), the gate `Nats.JetStream.Invariants` (`Nats/JetStream/Invariants.lean:19-23`) |
 | [Nats/Service/Handler.lean](../Nats/Service/Handler.lean) | a subject-keyed handler, its contract, and the proof-carrying answer its `IO` work returns | `Contract` (`:39`), `Answer` (`:51`), `Handler` (`:62`), `answer_satisfies_contract` (`:73`) |
 | [Nats/Service/Session.lean](../Nats/Service/Session.lean) | the responder session: pending entries, the total transition and the lifecycle | `Pending` (`:78`), `State` (`:118`), `step` (`:225`), `Session.publishes` (`:419`) |
 | [Nats/Service/Runtime.lean](../Nats/Service/Runtime.lean) | the transport-neutral responder runtime: the explicit transport operations and the serving loops the packages drive | `Ops` (`:86`), `answerOne` (`:164`), `serveOne` (`:226`), `Responder` (`:273`), `nextFault` (`:294`), `Responder.drain` (`:342`), `start` (`:428`) |
@@ -70,7 +72,11 @@ the facade. The service model's modules take only the wire and subject types:
 `Nats/Service/Session.lean` imports `Nats/Service/Handler`, which imports
 `Nats/Wire` and `Nats/Subject`, so the responder side holds no connection and no
 client session.
-`Nats.lean:10-25` imports them all together with the three invariant roots.
+`Nats.lean:10-26` imports the core modules together with the four invariant roots. The
+JetStream configuration, administration and acknowledgement modules are one-way leaves:
+they import `Nats.Subject` and `Nats.Wire` where their subjects and bytes need them,
+but no root module imports their JSON, and the root imports only the group's axiom
+gate (`Nats.lean:26`).
 `Nats/Service/Runtime.lean` imports the model and `Std` only and is not imported by
 `Nats.lean`: the transport packages import it directly, so the root library carries
 no serving loop; a handler's `respond` field is the only `IO` in its import graph.
@@ -82,13 +88,15 @@ same theorem for its own frame walk; and `Nats/Client/Session.lean:80` imports
 the machine bundle for the phase facts its accounting lemmas use. That is what
 lets a production definition's termination be discharged by a proved bound
 rather than an assumption. The library root's imports of `Nats.lean:14`,
-`Nats.lean:24` and `Nats.lean:25` are the other direction: the gate runs because
-the root imports all three gate modules. The connection gate imports the two result
-bundles, the INFO witness bundle and the six ownership bundles
+`Nats.lean:24`, `Nats.lean:25` and `Nats.lean:26` are the other direction: the gate
+runs because the root imports all four gate modules. The connection gate imports the
+two result bundles, the INFO witness bundle and the six ownership bundles
 (`Nats/Connection/Invariants.lean:29-38`), the client gate the
-two on the session path (`Nats/Client/Invariants.lean:15,17`), and the service
+two on the session path (`Nats/Client/Invariants.lean:15,17`), the service
 gate the connection gate itself, for the command
-(`Nats/Service/Invariants.lean:10-12`).
+(`Nats/Service/Invariants.lean:10-12`), and the JetStream gate the same
+command plus the consumer model and its three result modules
+(`Nats/JetStream/Invariants.lean:11-15`).
 
 ## One exchange
 
@@ -188,6 +196,13 @@ completion, close refusal, close completion and the phase fence — and each has
 witness beside it. The [proof map](proofs.md#the-service-results) lists
 them.
 
+The JetStream consumer results are not C-numbered for the same reason: four gated
+results state the pure ack-pending bookkeeping's invariant, explicit settlement,
+cumulative settlement and redelivery refresh, and each has a witness beside it. They
+carry no `C` identifier: the repository's register names the wire, machine and
+client-model invariants. The
+[proof map](proofs.md#the-jetstream-consumer-results) lists the declarations.
+
 ## Building and checking
 
 The toolchain comes from the flake. These commands are the ones `AGENTS.md:5-11` gives:
@@ -199,11 +214,13 @@ nix develop -c bash scripts/check.sh
 ```
 
 `lake build` is enough to run the axiom gate: `Nats.lean:14` imports
-`Nats.Connection.Invariants`, `Nats.lean:24` imports `Nats.Client.Invariants`
-and `Nats.lean:25` imports `Nats.Service.Invariants`,
+`Nats.Connection.Invariants`, `Nats.lean:24` imports `Nats.Client.Invariants`,
+`Nats.lean:25` imports `Nats.Service.Invariants` and `Nats.lean:26` imports
+`Nats.JetStream.Invariants`,
 and the gate is an elaborator command that runs whenever a module listing its
 names is elaborated (`Nats/Connection/Invariants.lean:16-27`,
-`Nats/Client/Invariants.lean:1-18`, `Nats/Service/Invariants.lean:1-15`).
+`Nats/Client/Invariants.lean:1-18`, `Nats/Service/Invariants.lean:1-15`,
+`Nats/JetStream/Invariants.lean:1-15`).
 `NatsTest` and `nats-test` are default targets (`lakefile.toml:5`), so
 `lake build` compiles the checks and the executable, but it does not run them: a
 check whose assertion fails is reported only by `nats-test`, the run
