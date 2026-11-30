@@ -103,15 +103,15 @@ private def startClientAt (peer : ServiceFailurePeer) : IO Client := do
 `controlAnswer`. -/
 private def controlHandler : Nats.Service.Handler where
   subject := controlSubject
-  contract := { accepts := fun _ => true, relates := fun _ _ => True }
-  respond := fun _ _ => pure ⟨controlAnswer, trivial⟩
+  contract := { accepts := fun _ => true, relates := fun _ _ _ => True }
+  respond := fun _ _ _ => pure ⟨{ headers := none, bytes := controlAnswer }, trivial⟩
 
 /-- The failing handler: it records that it was entered, then raises
 `controlledFailure` instead of returning an answer. -/
 private def failureHandler (entered : IO.Ref Nat) : Nats.Service.Handler where
   subject := failureSubject
-  contract := { accepts := fun _ => true, relates := fun _ _ => True }
-  respond := fun _ _ => do
+  contract := { accepts := fun _ => true, relates := fun _ _ _ => True }
+  respond := fun _ _ _ => do
     entered.modify (· + 1)
     throw (IO.userError controlledFailure)
 

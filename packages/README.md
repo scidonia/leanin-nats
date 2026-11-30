@@ -2,15 +2,16 @@
 
 The core is the repository root: the Lake package `nats` holds the pure
 protocol, the client model, the service model — a contract, a handler whose
-`respond` is `IO` and returns its answer together with the proof that it keeps
-the contract, and the pure responder session that holds the accepted work and
-emits the publish effect for that answer, which the runtime carries to the
-network — and their invariants and checks. It has
+`respond` is `IO` and returns its typed `Response` (an optional header block and
+the bytes) together with the proof that it keeps the contract, and the pure
+responder session that holds the accepted work and emits the publish effect for
+that response, which the runtime carries to the network — and their invariants
+and checks. It has
 **no Lake dependencies** — it elaborates from Lean's own library — and it never
 imports anything from this directory.
 
 It also holds the responder runtime both transports serve through,
-`Nats/Service/Runtime.lean` (`:1-454`). The session is pure; the runtime is
+`Nats/Service/Runtime.lean` (`:1-459`). The session is pure; the runtime is
 where serving happens in `IO`, and a handler's `respond` is the model's one
 `IO` hook. The runtime is not in `Nats.lean`'s import graph
 (`Nats.lean:10-25`), so a consumer of the pure model does not pull it in, and the
@@ -18,8 +19,8 @@ transport packages import it directly. It adds no second copy of the model's
 semantics: each inbound message becomes a `Nats.Service.Request` for
 `Nats.Service.Session.step` under the model mutex, the handler's `respond` runs
 in a task of its own with that mutex released, the completion is applied under
-it, and the returned answer's bytes are published after it is released, in the
-model's own effect order.
+it, and the returned answer's response — its optional header block and bytes —
+is published after it is released, in the model's own effect order.
 
 Everything that chooses a runtime, a crypto implementation, or a wire transport
 lives under `packages/` as its own Lake package:
@@ -60,6 +61,34 @@ The core establishes that these exist and never depends on an implementation:
   packages supply only the operations the core's transport-neutral runtime
   (`Nats.Service.Runtime`) drives, and the pure responder session keeps its own
   transition.
+
+## Typed headers on the wire
+
+The header block a message carries is `Nats.Headers.HeaderBlock`: an optional
+three-digit status with its description, and the ordered `key: value` fields,
+each key and value a view of the segment the block came from. A caller supplies
+that value and does not assemble the wire segment. `HeaderBlock.encode`
+(`Nats/Headers.lean`) is the only encoder, and the only convenience API beyond
+the typed block; there is no builder or field-accessor layer. It writes the
+canonical `NATS/1.0` block at exactly `HeaderBlock.encodedSize` bytes, or refuses
+a block `parseHeaders` could not have produced before writing any byte.
+
+- The client `publish` and `request` commands take an optional block
+  (`headers := some block`). `none` keeps the payload-only `PUB`; `some` emits
+  `HPUB` with the block's canonical bytes and the same reply-subject handling
+  and payload. A header send requires the server's greeting to advertise header
+  support (the `INFO` `headers` member); without it the command is refused
+  before anything is sent, because a server that did not announce headers did
+  not promise to understand `HPUB`. The `maxPayload` check counts the complete
+  declared body — the encoded header block plus the payload — and refuses only
+  when that total exceeds the limit, so a body of exactly `maxPayload` is
+  accepted.
+- On the service side, an inbound request's optional block is
+  `Nats.Service.Request.headers`, and the handler's `respond` receives it as an
+  argument. It is inspectable metadata, not an operand of `accepts` or
+  `relates`. An answer is a `Nats.Service.Response` — an optional header block
+  and bytes — and the contract relation constrains the response block and bytes;
+  a response carrying a block leaves as `HPUB`, one without as `PUB`.
 
 ## Adding a package
 

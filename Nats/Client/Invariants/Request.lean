@@ -128,7 +128,52 @@ private theorem step_union (state : State) (event : Event) (prior : List Nat)
     simp only [step, request]
     have hsettle : (settlementsOf
         [.subscribe (inbox defaultInboxPrefix inboxId state.nextInbox) (toString state.nextSid),
-         .publish subject (inbox defaultInboxPrefix inboxId state.nextInbox) payload]).map
+         .publish subject (inbox defaultInboxPrefix inboxId state.nextInbox) payload none]).map
+          Settlement.handle = [] := rfl
+    rw [hsettle]
+    simp only [List.map_append, List.map_nil, List.append_nil, List.map_cons]
+    refine ⟨?_, ?_, ?_, ?_, ?_⟩
+    · rw [List.nodup_append]
+      refine ⟨hprior_nodup, ?_, ?_⟩
+      · rw [List.nodup_append]
+        refine ⟨hpending_nodup, by simp, ?_⟩
+        intro a ha b hb
+        simp only [List.mem_singleton] at hb
+        subst hb
+        rcases List.mem_map.mp ha with ⟨q, hq, rfl⟩
+        exact Nat.ne_of_lt (hpending_bound q hq)
+      · intro a ha b hb
+        rcases List.mem_append.mp hb with hb | hb
+        · exact fun heq => hprior_pending a ha (by rw [heq]; exact hb)
+        · simp only [List.mem_singleton] at hb
+          subst hb
+          exact Nat.ne_of_lt (hprior_bound a ha)
+    · intro c hc
+      exact Nat.lt_succ_of_lt (hprior_bound c hc)
+    · intro c hc hcon
+      rcases List.mem_append.mp hcon with hcon | hcon
+      · exact hprior_pending c hc hcon
+      · simp only [List.mem_singleton] at hcon
+        subst hcon
+        exact absurd (hprior_bound state.nextHandle hc) (by omega)
+    · rw [List.nodup_append]
+      refine ⟨hpending_nodup, by simp, ?_⟩
+      intro a ha b hb
+      simp only [List.mem_singleton] at hb
+      subst hb
+      rcases List.mem_map.mp ha with ⟨q, hq, rfl⟩
+      exact Nat.ne_of_lt (hpending_bound q hq)
+    · intro p hp
+      rcases List.mem_append.mp hp with hp | hp
+      · exact Nat.lt_succ_of_lt (hpending_bound p hp)
+      · simp only [List.mem_singleton] at hp
+        subst hp
+        simp
+  | requestWithHeaders inboxId subject payload headers =>
+    simp only [step, request]
+    have hsettle : (settlementsOf
+        [.subscribe (inbox defaultInboxPrefix inboxId state.nextInbox) (toString state.nextSid),
+         .publish subject (inbox defaultInboxPrefix inboxId state.nextInbox) payload (some headers)]).map
           Settlement.handle = [] := rfl
     rw [hsettle]
     simp only [List.map_append, List.map_nil, List.append_nil, List.map_cons]
@@ -405,6 +450,8 @@ private theorem step_unsubscribes (state : State) (event : Event) :
       (settlementsOf (step state event).2).map Settlement.sid := by
   cases event with
   | request inboxId subject payload =>
+    simp [step, request, settlementsOf, unsubscribesOf]
+  | requestWithHeaders inboxId subject payload headers =>
     simp [step, request, settlementsOf, unsubscribesOf]
   | respond msg =>
     cases h : state.findByInboxView msg.subject with

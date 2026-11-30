@@ -41,7 +41,9 @@ points:
   connection's buffer across reads, and ends the session on a malformed frame or
   a fatal server error.
 - The session's commands: `publish`, `subscribe`, `unsubscribe`, `request`,
-  `dequeueInto`, `onTimeout`, `onDrainDeadline`, `drain`, `close`.
+  `dequeueInto`, `onTimeout`, `onDrainDeadline`, `drain`, `close`. `publish`
+  and `request` take an optional `Nats.Headers.HeaderBlock`; `none` keeps the
+  payload-only `PUB`, and `some` is sent as `HPUB` by the core.
 - `Session.absorb` over a `Nats.Connection.flush` outcome for `Client.flush`:
   the session has no flush command of its own, so the flush is the connection's
   numbered `PING`, absorbed into the session by the session's own `absorb`.
@@ -148,29 +150,53 @@ The public surface, all in `Nats.Transport.TCP`:
 
 - `start : Config → IO (Except ClientError Client)` (`Config.tls` selects the
   carrier; `none` is plaintext)
-- `Client.publish`, `Client.subscribe`, `Client.unsubscribe`
+- `Client.publish` (an optional `Nats.Headers.HeaderBlock`; `some` sends
+  `HPUB`, `none` sends `PUB`), `Client.subscribe`, `Client.unsubscribe`
 - `Client.request` (the deadline is this transport's timer, reported to the core
-  as its timeout input)
+  as its timeout input; an optional `Nats.Headers.HeaderBlock` travels on the
+  request's own `HPUB`, while the generated inbox remains the reply subject)
 - `Client.flush` (waits for the `PONG`), `Client.drain`, `Client.close`
 - `Subscription.next`, `Client.nextEvent`, `Client.waitClosedDetailed`
-  (`NatsTransport/Client.lean:930`, the typed end cause: `.tls` for a verified
+  (`NatsTransport/Client.lean:941`, the typed end cause: `.tls` for a verified
   stream end, `.transport` for another non-clean end, `none` for a clean one)
-  and `Client.waitClosed` (`:936`, the same cause in words)
+  and `Client.waitClosed` (`:947`, the same cause in words)
 - `Nats.Transport.TCP.Service.start : Client → Service → List String →
   IO (Except ClientError Responder)` — serve the core's service model on the
   client's exact subject keys; a subject that is not an exact key is refused
   at start
 - `Responder.drain : IO (Except ClientError Unit)`
-  (`NatsTransport/Service.lean:91`) — stop admitting, withdraw the service's
+  (`NatsTransport/Service.lean:93`) — stop admitting, withdraw the service's
   subscriptions, and wait for the handler work already accepted to finish and
   publish; the client stays open for the caller to close
 - `Responder.nextFault : IO (Option String)`
-  (`NatsTransport/Service.lean:78`)
+  (`NatsTransport/Service.lean:80`)
 - `ClientError` — `handshake`, `command`, `subject`, `connect`, `tls`, or
   `transport`, kept apart because the repairs differ; `tls` carries the shared
   `Nats.Transport.TLS.Error` for the direct-TLS carrier
 - `Channel` — the socket itself, for a caller that wants the bytes without the
   session
+
+## Headers
+
+A caller supplies a typed `Nats.Headers.HeaderBlock` and the core encodes it;
+there is no wire-byte or builder API beyond `HeaderBlock.encode`. Passing
+`headers := some block` to `Client.publish` or `Client.request` sends `HPUB`,
+and `none` keeps `PUB`:
+
+- The server must have advertised header support in its `INFO`
+  (`headers:true`), or the command is refused before anything is written to the
+  socket.
+- The `maxPayload` check counts the encoded header block plus the payload; a
+  body of exactly the limit is accepted.
+- On `request`, the block travels on the request's own `HPUB`; the generated
+  inbox is still the reply field, so the matching answer settles the instance
+  and its parsed headers are on the returned `Nats.Msg`.
+
+Serving uses the same type on both sides: the handler's `respond` receives the
+inbound `Option HeaderBlock` as its second argument (inspectable metadata, not a
+contract operand), and its `Answer` carries a `Nats.Service.Response` whose
+`headers` and `bytes` the contract relation constrains. A response with a block
+is published as `HPUB`; a headerless response remains `PUB`.
 
 ## The service runtime
 
@@ -180,8 +206,8 @@ module the WebSocket package drives (`packages/transport-ws/README.md`) — so
 this file supplies only the TCP operations: `subscribe`, `unsubscribe`,
 `publish`, `flush`, `next` and `waitClosed` pass straight through to the client,
 and `errorMessage` is this package's `ClientError.message`
-(`NatsTransport/Service.lean:44-52`). `Nats.Transport.TCP.Service.start client
-service subjects` keeps its name and type (`NatsTransport/Service.lean:111-117`):
+(`NatsTransport/Service.lean:45-55`). `Nats.Transport.TCP.Service.start client
+service subjects` keeps its name and type (`NatsTransport/Service.lean:113-119`):
 it subscribes to each exact subject key once (a repeated entry would answer
 every request twice), refuses a subject that is not an exact key — a wildcard
 or a malformed token — with `ClientError.subject` before subscribing it,
@@ -191,12 +217,12 @@ socket: the message becomes a `Nats.Service.Request` (the id is a local counter 
 NATS request/reply carries none), `Nats.Service.Session.step` accepts it under
 the model mutex, the handler's `respond` runs in a task of its own with that
 mutex released, the completion is applied under the mutex again, and the
-returned answer's bytes are published after it is released
-(`Nats/Service/Runtime.lean:226`, `:164`). A slow handler therefore delays only
+returned answer's response — its optional header block and bytes — is published
+after it is released (`Nats/Service/Runtime.lean:231`, `:168`). A slow handler therefore delays only
 its own request, and responses may reach the socket in an order other than
 arrival. A setup that fails on a later subscription, or on that flush, withdraws
-what it already made (`Nats/Service/Runtime.lean:380`, and `start`'s
-flush-failure branch, `:438-443`); when a withdrawal fails, that transport error
+what it already made (`Nats/Service/Runtime.lean:393-401`, and `start`'s
+flush-failure branch, `:443-447`); when a withdrawal fails, that transport error
 is returned in place of the setup error, which the WebSocket package's suite
 checks. A request the
 model refuses — no reply subject, a rejected payload, an unknown subject —
@@ -264,10 +290,13 @@ The fifteen checks are:
 | service wildcard | a wildcard subject is refused at start naming the subject and the exact-key rule, and the fake broker records no `SUB` for it |
 | service flush rollback | a setup whose flush is never acknowledged fails, and the fake broker records the `SUB` and the matching `UNSUB` after it |
 
-Three scenario drivers under `NatsTransportTest/` — `ContractServiceConcurrency`,
-`ContractServiceDrain` and `ContractServiceFailure` — drive the public request,
-drain and fault paths through a loopback peer. `scripts/check.sh` derives them
-from the `Running` sections of `tests/*.md` rather than from a list.
+Six scenario drivers under `NatsTransportTest/` — `ContractPublishHeaders`,
+`ContractRequestHeaders`, `ContractServiceHeaders`, `ContractServiceConcurrency`,
+`ContractServiceDrain` and `ContractServiceFailure` — drive the public publish,
+request, header round-trip, drain and fault paths through deterministic loopback
+peers, one contract under `tests/` per driver (`TCP1`–`TCP6`).
+`scripts/check.sh` derives them from the `Running` sections of `tests/*.md`
+rather than from a list.
 
 ### The direct-TLS contracts
 

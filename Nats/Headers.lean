@@ -10,7 +10,8 @@
   frame; `Nats.Wire` already cuts it out of the body by the header size it read,
   as a view over the message's own frame bytes.
 
-  This module parses that view.  It is byte-structural on purpose:
+  This module parses that view and encodes a structured block back into it.  It
+  is byte-structural on purpose:
 
   * Keys, values and the status description are kept as views, so a check can
     assert the exact bytes of a pair, a duplicate key keeps both of its
@@ -26,6 +27,11 @@
   Status `503` means "no responders": a request was published and nobody was
   subscribed to its reply subject.  `isNoResponders` is the predicate the
   request layer uses to turn one into `RequestError.noResponders`.
+
+  `HeaderBlock.encode` is the way back: a caller that supplies headers does not
+  hand-assemble the wire segment, it hands the structured block and the encoder
+  produces the canonical bytes — or refuses a block `parseHeaders` could not
+  have produced, before any byte is written.
 -/
 import Nats.Wire
 
@@ -379,6 +385,145 @@ def parseHeaders (raw : View) : Except HeaderError HeaderBlock :=
       .error .badVersion
   else
     .error .badVersion
+
+/-! ## Encoding -/
+
+/-- The byte length of the canonical encoding of a header block: the
+`NATS/1.0` line, whose optional status continues on that same line, every
+`key: value` line in order, and the terminating blank line.  `parseHeaders`
+accepts only this form, so for a parsed block this is exactly the size of the
+segment it came from, and `HeaderBlock.encode` allocates exactly this many
+bytes. -/
+def HeaderBlock.encodedSize (block : HeaderBlock) : Nat :=
+  (match block.status with
+   | none =>
+     -- the version line's own CRLF
+     versionToken.size + 2
+   | some status =>
+     -- the same line continues: a space, the three-digit code, an optional
+     -- space and description, then one CRLF
+     versionToken.size + 1 + 3
+       + (if status.description.size = 0 then 0 else 1 + status.description.size) + 2)
+    + block.fields.foldl
+        (fun total pair => total + pair.1.size + 2 + pair.2.size + 2) 0
+    + 2
+
+/-- Append `n` bytes of `s` from index `i` to `buf`.
+
+Every read goes through the checked `viewGet?`, so a view shorter than `n` stops
+the copy rather than reading past its end, and each byte is written to `buf`
+exactly once. -/
+private def pushViewFrom (buf : Bytes) (s : View) (i : Nat) : Nat → Bytes
+  | 0 => buf
+  | n + 1 =>
+    match viewGet? s i with
+    | none => buf
+    | some byte => pushViewFrom (buf.push byte) s (i + 1) n
+
+/-- Append every byte of `s` to `buf`. -/
+private def pushView (buf : Bytes) (s : View) : Bytes :=
+  pushViewFrom buf s 0 s.size
+
+/-- Append `\r\n`, the terminator of the version line, a field line or the whole
+block. -/
+private def pushCrlf (buf : Bytes) : Bytes := (buf.push 0x0D).push 0x0A
+
+/-- One decimal digit's byte.  A validated status code is between 100 and 999,
+so each of its three digits is a value below ten. -/
+private def digitByte (digit : Nat) : UInt8 := UInt8.ofNat (0x30 + digit)
+
+/-- Write the version line, with an optional status continuing it on that same
+line: a space, the three-digit code, and — only when the description is
+nonempty — another space and the description. -/
+private def writeStatusLine (buf : Bytes) (status : Option HeaderStatus) : Bytes :=
+  let buf := pushView buf versionToken.toByteSlice
+  match status with
+  | none => pushCrlf buf
+  | some status =>
+    let buf := buf.push 0x20
+    let buf := buf.push (digitByte (status.code / 100 % 10))
+    let buf := buf.push (digitByte (status.code / 10 % 10))
+    let buf := buf.push (digitByte (status.code % 10))
+    if status.description.size = 0 then
+      pushCrlf buf
+    else
+      pushCrlf (pushView (buf.push 0x20) status.description)
+
+/-- Write one `key: value` line: the key's bytes, the `: ` separator, the
+value's bytes and one CRLF. -/
+private def writeField (buf : Bytes) (pair : View × View) : Bytes :=
+  let buf := pushView buf pair.1
+  let buf := (buf.push 0x3A).push 0x20
+  let buf := pushView buf pair.2
+  pushCrlf buf
+
+/-- Write every field line, in wire order, duplicate keys included. -/
+private def writeFields (buf : Bytes) : List (View × View) → Bytes
+  | [] => buf
+  | pair :: rest => writeFields (writeField buf pair) rest
+
+/-- Fill a buffer of exactly the canonical size with a block whose status and
+fields have already been validated.  The capacity is the final size, so the
+writes never grow the buffer and the block is copied in one pass. -/
+private def writeBlock (block : HeaderBlock) : Bytes :=
+  let buf := ByteArray.emptyWithCapacity block.encodedSize
+  pushCrlf (writeFields (writeStatusLine buf block.status) block.fields)
+
+/-- Whether a status is encodable: the code is three digits, so the block can be
+read back as the same status, and the description carries only bytes a line can
+hold.  An empty description is the form that omits the space and the text. -/
+private def validateStatus : Option HeaderStatus → Except HeaderError Unit
+  | none => .ok ()
+  | some status =>
+    if 100 ≤ status.code ∧ status.code ≤ 999 then
+      if descriptionValid status.description then
+        .ok ()
+      else
+        .error .invalidStatusDescription
+    else
+      .error .malformedStatus
+
+/-- Whether one field is encodable: a nonempty key of key bytes and a value of
+value bytes. -/
+private def validateField (pair : View × View) : Except HeaderError Unit :=
+  if pair.1.size = 0 then
+    .error .emptyKey
+  else if keyValid pair.1 then
+    if valueValid pair.2 then .ok () else .error .invalidValue
+  else
+    .error .invalidKey
+
+/-- Whether every field is encodable, in wire order. -/
+private def validateFields : List (View × View) → Except HeaderError Unit
+  | [] => .ok ()
+  | pair :: rest =>
+    match validateField pair with
+    | .error error => .error error
+    | .ok () => validateFields rest
+
+/-- The canonical wire bytes of a header block.
+
+The form is the one `HeaderBlock.encodedSize` measures: `NATS/1.0`, then on that
+same line ` <code>` when the block is statused and ` <description>` only when
+the description is nonempty, then CRLF; every `key: value` field in wire order,
+duplicates preserved, each ending in CRLF; and the terminating CRLF.
+
+A block is a value a caller can build directly, so the encoder refuses one
+`parseHeaders` could not have produced, before it writes any byte: a code
+outside 100–999 is `malformedStatus`, a description with a byte a line cannot
+hold is `invalidStatusDescription`, an empty key is `emptyKey`, a key with a
+non-key byte is `invalidKey`, and a value with a non-value byte is
+`invalidValue`.
+
+A parsed block always encodes, `parseHeaders` reads the result back as the same
+block, and the returned bytes are exactly `block.encodedSize` long. -/
+def HeaderBlock.encode (block : HeaderBlock) : Except HeaderError Bytes :=
+  match validateStatus block.status with
+  | .error error => .error error
+  | .ok () =>
+    match validateFields block.fields with
+    | .error error => .error error
+    | .ok () => .ok (writeBlock block)
 
 end Headers
 end Nats

@@ -312,13 +312,14 @@ def checkService (checks : Checks) (port : UInt16) : IO Unit :=
     let echoHandler : Nats.Service.Handler := { Nats.Service.echoHandler with subject := echoSubject }
     let rejectHandler : Nats.Service.Handler :=
       { subject := rejectSubject
-        contract := { accepts := fun _ => false, relates := fun _ _ => False }
-        respond := fun _ accepted => by cases accepted }
+        contract := { accepts := fun _ => false, relates := fun _ _ _ => False }
+        respond := fun _ _ accepted => by cases accepted }
     let hugeHandler : Nats.Service.Handler :=
       { subject := hugeSubject
-        contract := { accepts := fun _ => true, relates := fun _ _ => True }
-        respond := fun _ _ =>
-          pure ⟨ByteArray.mk (Array.replicate 1048577 0), trivial⟩ }
+        contract := { accepts := fun _ => true, relates := fun _ _ _ => True }
+        respond := fun _ _ _ =>
+          pure ⟨{ headers := none, bytes := ByteArray.mk (Array.replicate 1048577 0) },
+            trivial⟩ }
     let service : Nats.Service.Service :=
       { handlerFor := fun key =>
           if key = echoSubject then some echoHandler
@@ -428,10 +429,10 @@ def checkServiceConcurrency (checks : Checks) (port : UInt16) : IO Unit :=
     let slowHandler : Nats.Service.Handler :=
       { Nats.Service.echoHandler with
         subject := slowSubject
-        respond := fun payload _ => do
+        respond := fun payload _ _ => do
           started.resolve ()
           let _ ← awaitPromise release 5000
-          pure ⟨payload, rfl⟩ }
+          pure ⟨{ headers := none, bytes := payload }, rfl⟩ }
     let fastHandler : Nats.Service.Handler :=
       { Nats.Service.echoHandler with subject := fastSubject }
     let service : Nats.Service.Service :=

@@ -61,8 +61,8 @@ private def responseDeadlineMs : Nat := 3000
 every payload and answers with `answerPayload`. -/
 private def handler : Nats.Service.Handler where
   subject := serviceSubject
-  contract := { accepts := fun _ => true, relates := fun _ _ => True }
-  respond := fun _ _ => pure ⟨answerPayload, trivial⟩
+  contract := { accepts := fun _ => true, relates := fun _ _ _ => True }
+  respond := fun _ _ _ => pure ⟨{ headers := none, bytes := answerPayload }, trivial⟩
 
 /-- The service routing `subject` to `handler`. -/
 private def service : Nats.Service.Service where

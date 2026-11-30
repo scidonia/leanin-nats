@@ -41,6 +41,9 @@ server frame, or a read's worth of bytes. -/
 inductive Operation where
   /-- Publish a payload. -/
   | publish (subject : String) (replyTo : Option String) (payload : Bytes)
+  /-- Publish a payload with a header block. -/
+  | publishWithHeaders (subject : String) (replyTo : Option String) (payload : Bytes)
+      (headers : Nats.Headers.HeaderBlock)
   /-- Subscribe to a subject under a sid. -/
   | subscribe (subject : String) (queueGroup : Option String) (sid : String)
   /-- Unsubscribe, optionally after a number of messages. -/
@@ -64,6 +67,11 @@ inductive Step : State → Operation → List Effect → State → Prop where
       (out : Outcome)
       (h : Nats.Connection.publish s subject replyTo payload = .ok out) :
       Step s (.publish subject replyTo payload) out.effects out.state
+  /-- A header-bearing publish that was accepted. -/
+  | publishWithHeaders (s : State) (subject : String) (replyTo : Option String)
+      (payload : Bytes) (headers : Nats.Headers.HeaderBlock) (out : Outcome)
+      (h : Nats.Connection.publish s subject replyTo payload (some headers) = .ok out) :
+      Step s (.publishWithHeaders subject replyTo payload headers) out.effects out.state
   /-- A subscribe that was accepted. -/
   | subscribe (s : State) (subject : String) (queueGroup : Option String) (sid : String)
       (out : Outcome)
@@ -421,6 +429,7 @@ theorem publish_step_within_limit {s : State} {op : Operation} {e : List Effect}
   | publish subject0 replyTo0 payload0 out0 hpub =>
     cases hop
     exact publish_body_within_limit s subject replyTo payload limit out0 hlimit hpub
+  | publishWithHeaders subject0 replyTo0 payload0 headers0 out0 hp => cases hop
   | subscribe _ _ _ _ _ => cases hop
   | unsubscribe _ _ _ _ => cases hop
   | flush _ _ => cases hop
@@ -450,6 +459,266 @@ example : ("AB".toUTF8 : Bytes).size ≤ 3 := by
   exact publish_step_within_limit (Step.publish s "events" none "AB".toUTF8 out hpub)
     (subject := "events") (replyTo := none) (payload := "AB".toUTF8) (limit := 3)
     (hop := rfl) (hlimit := rfl)
+
+/-! ## C4 — the header-bearing publish
+
+`publish` with `some` headers is `HPUB`'s transition.  A server that did not
+announce header support is refused before the size is looked at, a body over the
+advertised limit is refused next, and only then is the block encoded, so a
+malformed block never becomes a frame.  Each theorem gives its branch's exact
+outcome; the refusals are `Except.error`, which carries no `Outcome` and so no
+effect list, and an accepted header publish leaves the state as it found it. -/
+
+/-- An accepted header publish is in the connected phase: every other phase is
+refused before the header block is looked at. -/
+theorem publish_hpub_ok_phase (s : State) (subject : String)
+    (replyTo : Option String) (payload : Bytes)
+    (headers : Nats.Headers.HeaderBlock) (out : Outcome)
+    (h : Nats.Connection.publish s subject replyTo payload (some headers) = .ok out) :
+    s.phase = .connected := by
+  cases hph : s.phase with
+  | connected => rfl
+  | awaitingInfo =>
+    have h2 : Nats.Connection.publish s subject replyTo payload (some headers)
+        = .error "publish: the server's INFO has not arrived, so no command is legal yet" := by
+      simp [publish, requireConnected, hph] <;> rfl
+    rw [h2] at h
+    cases h
+  | draining =>
+    have h2 : Nats.Connection.publish s subject replyTo payload (some headers)
+        = .error "publish: the connection is closing" := by
+      simp [publish, requireConnected, hph] <;> rfl
+    rw [h2] at h
+    cases h
+  | closed =>
+    have h2 : Nats.Connection.publish s subject replyTo payload (some headers)
+        = .error "publish: the connection is closed" := by
+      simp [publish, requireConnected, hph] <;> rfl
+    rw [h2] at h
+    cases h
+  | failed cause =>
+    have h2 : Nats.Connection.publish s subject replyTo payload (some headers)
+        = .error s!"publish: the connection failed: {cause}" := by
+      simp [publish, requireConnected, hph] <;> rfl
+    rw [h2] at h
+    cases h
+
+/-- An unlimited header publish in the connected phase is accepted and emits the
+`HPUB` frame built from the encoder's exact block and the payload. -/
+theorem publish_hpub_connected_unlimited (s : State) (subject : String)
+    (replyTo : Option String) (payload : Bytes)
+    (headers : Nats.Headers.HeaderBlock) (headerBytes : Bytes)
+    (hphase : s.phase = .connected) (hsupport : s.policy.headers = true)
+    (hlimit : s.policy.maxPayload = none)
+    (hencode : Nats.Headers.HeaderBlock.encode headers = .ok headerBytes) :
+    Nats.Connection.publish s subject replyTo payload (some headers) =
+      .ok { state := s, effects :=
+        [.send (Nats.Wire.encode (.hpub subject replyTo headerBytes payload))] } := by
+  simp [publish, requireConnected, hphase, hsupport, hlimit, hencode] <;> rfl
+
+/-- A header publish whose complete body fits the known limit is accepted and
+emits the `HPUB` frame built from the encoder's exact block and the payload. -/
+theorem publish_hpub_connected_within_limit (s : State) (subject : String)
+    (replyTo : Option String) (payload : Bytes)
+    (headers : Nats.Headers.HeaderBlock) (headerBytes : Bytes) (limit : Nat)
+    (hphase : s.phase = .connected) (hsupport : s.policy.headers = true)
+    (hlimit : s.policy.maxPayload = some limit)
+    (hsize : headers.encodedSize + payload.size <= limit)
+    (hencode : Nats.Headers.HeaderBlock.encode headers = .ok headerBytes) :
+    Nats.Connection.publish s subject replyTo payload (some headers) =
+      .ok { state := s, effects :=
+        [.send (Nats.Wire.encode (.hpub subject replyTo headerBytes payload))] } := by
+  have hnot : ¬ headers.encodedSize + payload.size > limit := Nat.not_lt.mpr hsize
+  simp [publish, requireConnected, hphase, hsupport, hlimit, hnot, hencode] <;> rfl
+
+/-- A header publish on a connected server that did not announce header support
+is refused before the size or the encoding is considered. -/
+theorem publish_hpub_unadvertised_headers (s : State) (subject : String)
+    (replyTo : Option String) (payload : Bytes)
+    (headers : Nats.Headers.HeaderBlock)
+    (hphase : s.phase = .connected) (hsupport : s.policy.headers = false) :
+    Nats.Connection.publish s subject replyTo payload (some headers) =
+      .error "publish: server INFO does not advertise header support" := by
+  simp [publish, requireConnected, hphase, hsupport] <;> rfl
+
+/-- A header publish whose encoded block and payload are larger than the known
+limit is refused with the complete body's byte count. -/
+theorem publish_hpub_oversize (s : State) (subject : String)
+    (replyTo : Option String) (payload : Bytes)
+    (headers : Nats.Headers.HeaderBlock) (limit : Nat)
+    (hphase : s.phase = .connected) (hsupport : s.policy.headers = true)
+    (hlimit : s.policy.maxPayload = some limit)
+    (hsize : headers.encodedSize + payload.size > limit) :
+    Nats.Connection.publish s subject replyTo payload (some headers) =
+      .error s!"publish: the header block and payload are {headers.encodedSize + payload.size} bytes and the server accepts at most {limit}" := by
+  simp [publish, requireConnected, hphase, hsupport, hlimit, hsize] <;> rfl
+
+/-- A header publish that passes the phase, capability and size checks but whose
+block the encoder refuses is refused with the encoder's diagnosis. -/
+theorem publish_hpub_invalid_header (s : State) (subject : String)
+    (replyTo : Option String) (payload : Bytes)
+    (headers : Nats.Headers.HeaderBlock) (error : Nats.Headers.HeaderError)
+    (hphase : s.phase = .connected) (hsupport : s.policy.headers = true)
+    (hwithin : s.policy.maxPayload = none ∨
+      ∃ limit, s.policy.maxPayload = some limit ∧
+        headers.encodedSize + payload.size ≤ limit)
+    (hencode : Nats.Headers.HeaderBlock.encode headers = .error error) :
+    Nats.Connection.publish s subject replyTo payload (some headers) =
+      .error s!"publish: invalid header block: {reprStr error}" := by
+  rcases hwithin with hlimit | ⟨limit, hlimit, hsize⟩
+  · simp [publish, requireConnected, hphase, hsupport, hlimit, hencode] <;> rfl
+  · have hnot : ¬ headers.encodedSize + payload.size > limit := Nat.not_lt.mpr hsize
+    simp [publish, requireConnected, hphase, hsupport, hlimit, hnot, hencode] <;> rfl
+
+/-- C4 over the transition relation: every accepted header-bearing transition
+sends a complete body that fits the server's stated limit. -/
+theorem publish_hpub_step_within_limit {s : State} {op : Operation}
+    {effects : List Effect} {t : State} (h : Step s op effects t)
+    {subject : String} {replyTo : Option String} {payload : Bytes}
+    {headers : Nats.Headers.HeaderBlock}
+    (hop : op = .publishWithHeaders subject replyTo payload headers)
+    {limit : Nat} (hlimit : s.policy.maxPayload = some limit) :
+    headers.encodedSize + payload.size <= limit := by
+  cases h with
+  | publish subject0 replyTo0 payload0 out0 hpub => cases hop
+  | publishWithHeaders subject0 replyTo0 payload0 headers0 out0 hpub =>
+    cases hop
+    have hphase := publish_hpub_ok_phase s subject replyTo payload headers out0 hpub
+    cases hsupp : s.policy.headers with
+    | false =>
+      rw [publish_hpub_unadvertised_headers s subject replyTo payload headers hphase hsupp] at hpub
+      cases hpub
+    | true =>
+      rcases Nat.lt_or_ge limit (headers.encodedSize + payload.size) with hbig | hfits
+      · rw [publish_hpub_oversize s subject replyTo payload headers limit hphase hsupp hlimit hbig] at hpub
+        cases hpub
+      · exact hfits
+  | subscribe _ _ _ _ _ => cases hop
+  | unsubscribe _ _ _ _ => cases hop
+  | flush _ _ => cases hop
+  | close _ _ => cases hop
+  | frame _ => cases hop
+  | feed _ _ _ => cases hop
+
+/-- A header-bearing publish that is accepted leaves the state as it found it:
+the frame is the only effect, and every refusal returns no `Outcome` at all. -/
+theorem publish_with_headers_state_eq {s : State} {subject : String}
+    {replyTo : Option String} {payload : Bytes}
+    {headers : Nats.Headers.HeaderBlock} {out : Outcome}
+    (h : publish s subject replyTo payload (some headers) = .ok out) : out.state = s := by
+  have hphase := publish_hpub_ok_phase s subject replyTo payload headers out h
+  cases hsupp : s.policy.headers with
+  | false =>
+    rw [publish_hpub_unadvertised_headers s subject replyTo payload headers hphase hsupp] at h
+    exact nomatch h
+  | true =>
+    cases hmax : s.policy.maxPayload with
+    | none =>
+      cases henc : Nats.Headers.HeaderBlock.encode headers with
+      | ok headerBytes =>
+        rw [publish_hpub_connected_unlimited s subject replyTo payload headers headerBytes
+          hphase hsupp hmax henc] at h
+        cases h
+        rfl
+      | error error =>
+        have hwithin : s.policy.maxPayload = none ∨
+            ∃ limit, s.policy.maxPayload = some limit ∧
+              headers.encodedSize + payload.size ≤ limit := Or.inl hmax
+        rw [publish_hpub_invalid_header s subject replyTo payload headers error
+          hphase hsupp hwithin henc] at h
+        exact nomatch h
+    | some limit =>
+      rcases Nat.lt_or_ge limit (headers.encodedSize + payload.size) with hbig | hfits
+      · rw [publish_hpub_oversize s subject replyTo payload headers limit hphase hsupp hmax hbig] at h
+        exact nomatch h
+      · cases henc : Nats.Headers.HeaderBlock.encode headers with
+        | ok headerBytes =>
+          rw [publish_hpub_connected_within_limit s subject replyTo payload headers headerBytes
+            limit hphase hsupp hmax hfits henc] at h
+          cases h
+          rfl
+        | error error =>
+          have hwithin : s.policy.maxPayload = none ∨
+              ∃ limit, s.policy.maxPayload = some limit ∧
+                headers.encodedSize + payload.size ≤ limit :=
+            Or.inr ⟨limit, hmax, hfits⟩
+          rw [publish_hpub_invalid_header s subject replyTo payload headers error
+            hphase hsupp hwithin henc] at h
+          exact nomatch h
+
+/-! ### Concretely instantiated witnesses for C4 -/
+
+/-- C4 witness: an accepted header publish is in the connected phase. -/
+example : ({ phase := .connected, policy := { headers := true } } : State).phase = .connected :=
+  publish_hpub_ok_phase _ "events" none "hi".toUTF8 ({} : Nats.Headers.HeaderBlock) _
+    (publish_hpub_connected_unlimited _ "events" none "hi".toUTF8
+      ({} : Nats.Headers.HeaderBlock) "NATS/1.0\r\n\r\n".toUTF8 rfl rfl rfl rfl)
+
+/-- C4 witness: the empty block encodes as `NATS/1.0\r\n\r\n`, so an unlimited
+header publish with the reply `reply.inbox` and the payload `hi` sends that
+literal `HPUB` frame. -/
+example :
+    publish { phase := .connected, policy := { headers := true } } "events" (some "reply.inbox")
+        "hi".toUTF8 (some ({} : Nats.Headers.HeaderBlock)) =
+      .ok { state := { phase := .connected, policy := { headers := true } },
+            effects :=
+              [.send "HPUB events reply.inbox 12 14\r\nNATS/1.0\r\n\r\nhi\r\n".toUTF8] } :=
+  publish_hpub_connected_unlimited _ _ _ _ _ "NATS/1.0\r\n\r\n".toUTF8 rfl rfl rfl rfl
+
+/-- C4 witness: the same twelve-byte block plus a two-byte payload is exactly a
+fourteen-byte body, and at that limit it is accepted and sent. -/
+example :
+    publish { phase := .connected, policy := { headers := true, maxPayload := some 14 } }
+        "events" (some "reply.inbox") "hi".toUTF8 (some ({} : Nats.Headers.HeaderBlock)) =
+      .ok { state :=
+              { phase := .connected, policy := { headers := true, maxPayload := some 14 } },
+            effects :=
+              [.send "HPUB events reply.inbox 12 14\r\nNATS/1.0\r\n\r\nhi\r\n".toUTF8] } :=
+  publish_hpub_connected_within_limit _ _ _ _ _ "NATS/1.0\r\n\r\n".toUTF8 14 rfl rfl rfl
+    (by decide) rfl
+
+/-- C4 witness: a connected server that announced no header support refuses a
+header publish before the size check, even though the body exceeds its limit
+of zero. -/
+example :
+    publish { phase := .connected, policy := { headers := false, maxPayload := some 0 } }
+        "events" none "hi".toUTF8 (some ({} : Nats.Headers.HeaderBlock)) =
+      .error "publish: server INFO does not advertise header support" :=
+  publish_hpub_unadvertised_headers _ _ _ _ _ rfl rfl
+
+/-- C4 witness: the twelve-byte block plus a two-byte payload is fourteen bytes,
+and a limit of thirteen refuses it naming both counts. -/
+example :
+    publish { phase := .connected, policy := { headers := true, maxPayload := some 13 } }
+        "events" none "hi".toUTF8 (some ({} : Nats.Headers.HeaderBlock)) =
+      .error "publish: the header block and payload are 14 bytes and the server accepts at most 13" :=
+  publish_hpub_oversize _ _ _ _ _ 13 rfl rfl rfl (by decide)
+
+/-- C4 witness: a block with an empty key is refused by the encoder, with its
+diagnosis, after the phase, capability and size checks pass. -/
+example :
+    publish { phase := .connected, policy := { headers := true } } "events" none
+        "hi".toUTF8
+        (some { fields := [(viewOfString "", viewOfString "x")] }) =
+      .error s!"publish: invalid header block: {reprStr Nats.Headers.HeaderError.emptyKey}" :=
+  publish_hpub_invalid_header _ _ _ _ _ Nats.Headers.HeaderError.emptyKey rfl rfl
+    (Or.inl rfl) rfl
+
+/-- C4 witness over the transition relation: the empty twelve-byte block and
+`hi` at a limit of exactly fourteen is a `Step.publishWithHeaders`, and its
+complete body fits. -/
+example : ({} : Nats.Headers.HeaderBlock).encodedSize + ("hi".toUTF8 : Bytes).size ≤ 14 := by
+  let s : State := { phase := .connected, policy := { headers := true, maxPayload := some 14 } }
+  let out : Outcome :=
+    { state := s, effects :=
+        [.send (encode (.hpub "events" none "NATS/1.0\r\n\r\n".toUTF8 "hi".toUTF8))] }
+  have hpub : publish s "events" none "hi".toUTF8 (some ({} : Nats.Headers.HeaderBlock))
+      = .ok out :=
+    publish_hpub_connected_within_limit s "events" none "hi".toUTF8
+      ({} : Nats.Headers.HeaderBlock) "NATS/1.0\r\n\r\n".toUTF8 14 rfl rfl rfl (by decide) rfl
+  exact publish_hpub_step_within_limit
+    (Step.publishWithHeaders s "events" none "hi".toUTF8 ({} : Nats.Headers.HeaderBlock) out hpub)
+    (headers := ({} : Nats.Headers.HeaderBlock)) (hop := rfl) (hlimit := rfl)
 
 /-! ## C30 — a later `INFO` replaces the payload limit it carries
 
@@ -1242,6 +1511,9 @@ theorem flush_queue_ok {s : State} (hs : Reachable s) : FlushQueueOk s := by
   | step hreach hstep ih =>
     cases hstep with
     | publish subject replyTo payload out hp => exact publish_queue hp ih
+    | publishWithHeaders subject replyTo payload headers out hp =>
+      rw [publish_with_headers_state_eq hp]
+      exact ih
     | subscribe subject queueGroup sid out hs => exact subscribe_queue hs ih
     | unsubscribe sid maxMsgs out hu => exact unsubscribe_queue hu ih
     | flush out hf => exact flush_queue hf ih
@@ -1640,6 +1912,12 @@ theorem terminal_step {s : State} {op : Operation} {e : List Effect} {t : State}
     | publish subject replyTo payload out hp =>
       rw [publish_closed s subject replyTo payload hclosed] at hp
       exact nomatch hp
+    | publishWithHeaders subject replyTo payload headers out hp =>
+      have hbad : publish s subject replyTo payload (some headers)
+          = .error "publish: the connection is closed" := by
+        simp [publish, requireConnected, hclosed] <;> rfl
+      rw [hbad] at hp
+      exact nomatch hp
     | subscribe subject queueGroup sid out hs =>
       rw [subscribe_closed s subject queueGroup sid hclosed] at hs
       exact nomatch hs
@@ -1662,6 +1940,12 @@ theorem terminal_step {s : State} {op : Operation} {e : List Effect} {t : State}
   · cases h with
     | publish subject replyTo payload out hp =>
       rw [publish_failed s subject replyTo payload cause hfailed] at hp
+      exact nomatch hp
+    | publishWithHeaders subject replyTo payload headers out hp =>
+      have hbad : publish s subject replyTo payload (some headers)
+          = .error s!"publish: the connection failed: {cause}" := by
+        simp [publish, requireConnected, hfailed] <;> rfl
+      rw [hbad] at hp
       exact nomatch hp
     | subscribe subject queueGroup sid out hs =>
       rw [subscribe_failed s subject queueGroup sid cause hfailed] at hs
@@ -1926,6 +2210,7 @@ example :
 sends nothing and a server frame is not a caller command, so neither is one. -/
 def IsCommand : Operation → Prop
   | .publish _ _ _ => True
+  | .publishWithHeaders _ _ _ _ => True
   | .subscribe _ _ _ => True
   | .unsubscribe _ _ => True
   | .flush => True
@@ -1941,6 +2226,8 @@ theorem command_step_connected {s : State} {op : Operation} {e : List Effect} {t
   cases h with
   | publish subject replyTo payload out hp =>
     exact publish_ok_phase s subject replyTo payload out hp
+  | publishWithHeaders subject replyTo payload headers out hp =>
+    exact publish_hpub_ok_phase s subject replyTo payload headers out hp
   | subscribe subject queueGroup sid out hs =>
     exact subscribe_ok_phase s subject queueGroup sid out hs
   | unsubscribe sid maxMsgs out hu =>

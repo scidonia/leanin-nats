@@ -6,10 +6,11 @@
   responder session (`Session.step`) is a pure transition: it holds accepted
   requests as pending entries, enforces the lifecycle, and emits the publish
   effect.  A handler's `respond` is concrete `IO` —
-  `(payload : Wire.Bytes) → contract.accepts payload = true →
-  IO (Answer contract payload)` — so a handler may do its own `IO`, and its
-  `Answer` carries the bytes to publish together with the proof that they satisfy
-  the contract.  This module is what runs that work and carries the emitted
+  `(payload : Wire.Bytes) → (requestHeaders : Option HeaderBlock) →
+  contract.accepts payload = true → IO (Answer contract payload)` — so a handler
+  may do its own `IO`, may inspect the inbound header block, and its `Answer`
+  carries the `Response` — an optional header block and the bytes — to publish
+  together with the proof that it satisfies the contract.  This module is what runs that work and carries the emitted
   effect to the wire: it supplies what the model deliberately lacks — the
   subscription that
   receives requests and the transport that carries the responses — without
@@ -91,8 +92,9 @@ structure Ops (Client Subscription Error : Type) where
   invalidSubject : String → Error
   /-- Withdraw a subscription. -/
   unsubscribe : Client → Subscription → IO (Except Error Unit)
-  /-- Publish one response on the exact reply subject. -/
-  publish : Client → String → ByteArray → IO (Except Error Unit)
+  /-- Publish one response — its optional header block and bytes — on the exact
+  reply subject. -/
+  publish : Client → String → Response → IO (Except Error Unit)
   /-- Wait for the transport's acknowledgement, up to the given milliseconds. -/
   flush : Client → Nat → IO (Except Error Unit)
   /-- The next message a subscription received, or `none` once it ended. -/
@@ -126,7 +128,8 @@ private def requestOf (model : Model) (message : Nats.Msg) :
     .ok ({ id := model.nextId
            subject
            reply := message.reply.bind (fun view => Nats.Wire.viewText? view)
-           payload := message.payload.toByteArray },
+           payload := message.payload.toByteArray
+           headers := message.headers },
          { model with nextId := model.nextId + 1 })
 
 /-- Report one fault on the responder's fault channel, when it is still open.
@@ -143,10 +146,11 @@ private def reportFault (faults : Std.CloseableChannel.Sync String) (fault : Str
 /-- Answer one accepted request: run its handler's work with no model lock held,
 then reacquire the mutex only for the pure completion and publish afterwards.
 
-The entry comes from admission, so its handler, payload and acceptance proof are
-fixed before this task starts.  An `Answer` completes that same entry with its
-own bytes: those bytes are what the session publishes, and the answer's own
-proof is what ties them to the entry's contract.  A handler that raises an
+The entry comes from admission, so its handler, payload, header block and
+acceptance proof are fixed before this task starts.  An `Answer` completes that
+same entry with its own response: those headers and bytes are what the session
+publishes, and the answer's own proof is what ties them to the entry's
+contract.  A handler that raises an
 exception is reported on the fault channel and completes the entry with `none`,
 releasing the accepted work without an answer.  A publish the transport refuses
 is reported on the same channel and the task ends, so serving continues.
@@ -170,7 +174,8 @@ private def answerOne {Client Subscription Error : Type}
     let answered :
         Option (Answer pending.handler.contract pending.payload) ←
       try
-        pure (some (← pending.handler.respond pending.payload pending.accepted))
+        pure (some (← pending.handler.respond pending.payload pending.headers
+          pending.accepted))
       catch error => do
         reportFault faults s!"the service handler failed: {error}"
         pure none
@@ -198,8 +203,8 @@ private def answerOne {Client Subscription Error : Type}
       return completed
     for effect in completed.effects do
       match effect with
-      | .publish _ reply response =>
-        match ← ops.publish client reply response with
+      | .publish _ reply headers bytes =>
+        match ← ops.publish client reply { headers := headers, bytes := bytes } with
         | .ok () => pure ()
         | .error error => reportFault faults (ops.errorMessage error)
       | .closed => pure ()

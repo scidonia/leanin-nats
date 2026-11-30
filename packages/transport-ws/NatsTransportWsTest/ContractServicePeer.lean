@@ -6,11 +6,13 @@
   binary `INFO` greeting, and reads the responder's binary NATS commands.  Once
   it reads a `SUB` for the configured subject it sends one request as an inbound
   `MSG` carrying the configured reply subject and payload, against the sid the
-  responder just subscribed with; every request is sent that way, so a responder
-  that made two subscriptions receives the request twice.
+  responder just subscribed with; when the configuration carries a header
+  block, that request is an `HMSG` instead.  Every request is sent that way, so
+  a responder that made two subscriptions receives the request twice.
 
-  It records every command line in order, the live subscription table, and the
-  subject and payload of each response `PUB` the responder writes.  A `PING` is
+  It records every command line in order, the live subscription table, the
+  subject and payload of each response `PUB` the responder writes, and the
+  subject, raw header bytes and payload of each response `HPUB`; a `PING` is
   answered with `PONG` unless the mode withholds it, which is what turns a
   withheld acknowledgement into a failed setup.  Nothing outside loopback is
   reached: no broker process and no other host.
@@ -38,10 +40,25 @@ structure ServiceConfig where
   requestReply : String
   /-- The payload the peer's request carries. -/
   requestPayload : ByteArray
+  /-- The raw header block the peer's request carries, when it sends an
+  `HMSG`; `none` sends a plain `MSG`. -/
+  requestHeader : Option ByteArray := none
   /-- Whether to send the request once the subscription is read. -/
   sendRequest : Bool := true
   /-- Whether to answer a flush `PING` with `PONG`. -/
   acknowledgeFlushes : Bool := true
+
+/-- One response `HPUB` the peer parsed: its subject, reply field, raw header
+bytes, and payload. -/
+structure HeaderResponse where
+  /-- The subject the response was published on. -/
+  subject : String
+  /-- The reply field the response carried, when it had one. -/
+  reply : Option String
+  /-- The raw header bytes the response carried. -/
+  header : ByteArray
+  /-- The response's payload. -/
+  payload : ByteArray
 
 /-- What the peer observes and records.  It is separate from the listener so the
 dialogue can keep it while the listener is still being created. -/
@@ -54,9 +71,13 @@ structure PeerState where
   subCount : IO.Ref Nat
   /-- The reply subject the peer's request carried, once it sent one. -/
   requestReply : IO.Ref (Option String)
+  /-- The raw header bytes the peer's request carried, once it sent one. -/
+  requestHeaderSent : IO.Ref (Option ByteArray)
   /-- The subject and payload of each response `PUB` the responder wrote. -/
   responses : IO.Ref (List (String × ByteArray))
-  /-- Resolves when the peer has read a response. -/
+  /-- Every response `HPUB` the peer parsed, with its raw header bytes. -/
+  headerResponses : IO.Ref (List HeaderResponse)
+  /-- Resolves when the peer has read a response, `PUB` or `HPUB`. -/
   responded : IO.Promise Unit
 
 /-- A running service peer. -/
@@ -83,9 +104,17 @@ def ServicePeer.subCount (peer : ServicePeer) : IO.Ref Nat :=
 def ServicePeer.requestReply (peer : ServicePeer) : IO.Ref (Option String) :=
   peer.state.requestReply
 
+/-- The raw header bytes the peer's request carried. -/
+def ServicePeer.requestHeaderSent (peer : ServicePeer) : IO.Ref (Option ByteArray) :=
+  peer.state.requestHeaderSent
+
 /-- The subject and payload of each response `PUB` the responder wrote. -/
 def ServicePeer.responses (peer : ServicePeer) : IO.Ref (List (String × ByteArray)) :=
   peer.state.responses
+
+/-- Every response `HPUB` the peer parsed, with its raw header bytes. -/
+def ServicePeer.headerResponses (peer : ServicePeer) : IO.Ref (List HeaderResponse) :=
+  peer.state.headerResponses
 
 /-- Resolves when the peer has read a response. -/
 def ServicePeer.responded (peer : ServicePeer) : IO.Promise Unit :=
@@ -130,10 +159,32 @@ private def pubFields (fields : List String) : Option (String × Option String �
   | ["PUB", subject, reply, sizeField] => some (subject, some reply, sizeField)
   | _ => none
 
+/-- One inbound request frame carrying a header block: an `HMSG` on the
+subscribed subject, against the responder's sid, with the reply subject, the
+declared header and total body lengths, and the block followed by the payload. -/
+private def hmsgFrame (config : ServiceConfig) (sid : String) (header : ByteArray) :
+    ByteArray :=
+  ("HMSG " ++ config.subject ++ " " ++ sid ++ " " ++ config.requestReply ++ " "
+    ++ toString header.size ++ " " ++ toString (header.size + config.requestPayload.size)
+    ++ "\r\n").toUTF8
+    ++ header ++ config.requestPayload ++ "\r\n".toUTF8
+
+/-- The `(subject, reply, header length field, total length field)` an `HPUB`
+line names, when it is one. -/
+private def hpubFields (fields : List String) :
+    Option (String × Option String × String × String) :=
+  match fields with
+  | ["HPUB", subject, headerField, totalField] =>
+    some (subject, none, headerField, totalField)
+  | ["HPUB", subject, reply, headerField, totalField] =>
+    some (subject, some reply, headerField, totalField)
+  | _ => none
+
 /-- Record a `SUB` and, when the peer sends requests, send one against its sid.
 
 The request is sent once per subscription the peer reads, so a repeated subject
-that produced two subscriptions produces two requests. -/
+that produced two subscriptions produces two requests.  A configured header
+block is sent as an `HMSG`; without one the request stays a plain `MSG`. -/
 private def onSubscribe (state : PeerState) (config : ServiceConfig)
     (session : LeanWs.Session) (subject sid : String) : Async Bool := do
   state.lines.modify (· ++ [s!"SUB {subject} {sid}"])
@@ -141,7 +192,12 @@ private def onSubscribe (state : PeerState) (config : ServiceConfig)
   state.subCount.modify (· + 1)
   if config.sendRequest && subject == config.subject then do
     state.requestReply.set (some config.requestReply)
-    match ← session.send (.binary (requestFrame config sid)) with
+    state.requestHeaderSent.set config.requestHeader
+    let frame :=
+      match config.requestHeader with
+      | some header => hmsgFrame config sid header
+      | none => requestFrame config sid
+    match ← session.send (.binary frame) with
     | .ok () => return true
     | .error _ => return false
   else
@@ -201,24 +257,45 @@ private partial def drive (state : PeerState) (config : ServiceConfig)
             (fun entries => entries.filter (fun entry => entry.2 != sid))
           drive state config session rest
         | _ =>
-          match pubFields fields with
-          | none =>
-            -- A command the responder's route does not use; record it and go on.
-            if !line.isEmpty then
-              state.lines.modify (· ++ [line])
-            drive state config session rest
-          | some (subject, _reply, sizeField) =>
+          match hpubFields fields with
+          | some (subject, reply, headerField, totalField) =>
             state.lines.modify (· ++ [line])
-            match Nats.Wire.parseNat sizeField with
-            | .error _ => return (rest, true)
-            | .ok size =>
-              match Nats.Wire.takeBody rest size with
+            match Nats.Wire.parseNat headerField, Nats.Wire.parseNat totalField with
+            | .ok headerSize, .ok totalSize =>
+              if totalSize < headerSize then
+                return (rest, true)
+              else
+                match Nats.Wire.takeBody rest totalSize with
+                | .error _ => return (rest, true)
+                | .ok none => return (buf, false)
+                | .ok (some (body, after)) => do
+                  let header := body.extract 0 headerSize
+                  let payload := body.extract headerSize body.size
+                  state.headerResponses.modify (fun entries =>
+                    entries ++ [{ subject := subject, reply := reply
+                                  header := header, payload := payload }])
+                  IO.Promise.resolve () state.responded
+                  drive state config session after
+            | _, _ => return (rest, true)
+          | none =>
+            match pubFields fields with
+            | none =>
+              -- A command the responder's route does not use; record it and go on.
+              if !line.isEmpty then
+                state.lines.modify (· ++ [line])
+              drive state config session rest
+            | some (subject, _reply, sizeField) =>
+              state.lines.modify (· ++ [line])
+              match Nats.Wire.parseNat sizeField with
               | .error _ => return (rest, true)
-              | .ok none => return (buf, false)
-              | .ok (some (payload, after)) => do
-                state.responses.modify (· ++ [(subject, payload)])
-                IO.Promise.resolve () state.responded
-                drive state config session after
+              | .ok size =>
+                match Nats.Wire.takeBody rest size with
+                | .error _ => return (rest, true)
+                | .ok none => return (buf, false)
+                | .ok (some (payload, after)) => do
+                  state.responses.modify (· ++ [(subject, payload)])
+                  IO.Promise.resolve () state.responded
+                  drive state config session after
 
 /-- Read the responder's binary messages until the session ends, keeping what a
 message boundary split off a command for the next one. -/
@@ -245,10 +322,13 @@ def ServicePeer.start (config : ServiceConfig) : IO ServicePeer := do
   let subscriptions ← IO.mkRef ([] : List (String × String))
   let subCount ← IO.mkRef 0
   let requestReply ← IO.mkRef (none : Option String)
+  let requestHeaderSent ← IO.mkRef (none : Option ByteArray)
   let responses ← IO.mkRef ([] : List (String × ByteArray))
+  let headerResponses ← IO.mkRef ([] : List HeaderResponse)
   let responded ← IO.Promise.new
   let state : PeerState :=
-    { lines, subscriptions, subCount, requestReply, responses, responded }
+    { lines, subscriptions, subCount, requestReply, requestHeaderSent, responses,
+      headerResponses, responded }
   let onUpgrade (request : Request.Head) (_ : LeanWs.RemoteAddr) :
       Async (Except LeanWs.Handshake.Reject LeanWs.Handshake.Accept) :=
     pure (LeanWs.Handshake.server request {})

@@ -639,13 +639,18 @@ def feed (state : State) (bytes : Bytes) : Except ConnectError Outcome :=
 
 /-! ## Caller commands -/
 
-/-- Publish a message on a subject, optionally naming the subject to answer on.
+/-- Publish a message on a subject, optionally naming the subject to answer on
+and optionally carrying a header block.
 
 The subject and the reply subject are checked before any state is consulted, so
 a malformed name is always refused the same way.  A publish during drain is
-refused: the caller has asked the session to stop. -/
+refused: the caller has asked the session to stop.  Without headers the command
+is `PUB`; with a block it is `HPUB`, and the connection refuses it on a server
+that did not announce header support or a complete body over its limit, so that
+refusal is returned here as `CommandError.connection` with no outcome. -/
 def publish (state : State) (subject : String) (reply : Option String)
-    (payload : Bytes) : Except CommandError Outcome := do
+    (payload : Bytes) (headers : Option Headers.HeaderBlock := none) :
+    Except CommandError Outcome := do
   if !isPublishSubject subject then
     throw (.publishSubject subject)
   if let some target := reply then
@@ -654,7 +659,7 @@ def publish (state : State) (subject : String) (reply : Option String)
   match state.phase with
   | .open => pure ()
   | phase => throw (.phase phase)
-  match Connection.publish state.connection subject reply payload with
+  match Connection.publish state.connection subject reply payload headers with
   | .error reason => throw (.connection reason)
   | .ok outcome => pure (absorb state outcome none)
 
@@ -713,10 +718,11 @@ def unsubscribe (state : State) (sid : String) : Except CommandError Outcome := 
 
 /-- Translate a request instance's opening commands into the connection's own.
 
-The tracker emits the `SUB` for the reply inbox and the `PUB` for the request
-itself, in that order; each becomes the connection's command, so the wire bytes
-and the connection's subscription table are the connection's.  A refusal has no
-outcome, so a payload the server would reject leaves no subscription behind.
+The tracker emits the `SUB` for the reply inbox and the request's publish, in
+that order; each becomes the connection's command, so the wire bytes and the
+connection's subscription table are the connection's.  A refusal has no
+outcome, so a payload or a header block the server would reject leaves no
+subscription behind.
 
 This is an internal implementation helper rather than caller-facing API: `request`
 is the caller's command, and the translation is exposed so the invariants above
@@ -734,8 +740,8 @@ def startEffects (state : State) :
         match startEffects absorbed.state rest with
         | .error reason => .error reason
         | .ok (state, effects) => .ok (state, absorbed.effects ++ effects)
-    | .publish subject reply payload =>
-      match Connection.publish state.connection subject (some reply) payload with
+    | .publish subject reply payload headers =>
+      match Connection.publish state.connection subject (some reply) payload headers with
       | .error reason => .error reason
       | .ok outcome =>
         let absorbed := absorb state outcome none
@@ -749,9 +755,12 @@ def startEffects (state : State) :
 The request's subject and the caller's inbox id are checked first, then the
 phase, so a malformed request is refused the same way in every phase.  The
 handle is allocated by the tracker, so a settled instance's handle is never
-handed out again. -/
+handed out again.  A header block travels with the request's own publish; the
+answer is still correlated by the generated inbox, which is the publish's reply
+subject whether the request is `PUB` or `HPUB`. -/
 def request (state : State) (inboxId : String) (subject : String)
-    (payload : Bytes) : Except CommandError (Nat × Outcome) := do
+    (payload : Bytes) (headers : Option Headers.HeaderBlock := none) :
+    Except CommandError (Nat × Outcome) := do
   if !isPublishSubject subject then
     throw (.publishSubject subject)
   if !isToken inboxId then
@@ -759,7 +768,7 @@ def request (state : State) (inboxId : String) (subject : String)
   match state.phase with
   | .open => pure ()
   | phase => throw (.phase phase)
-  let started := Request.request state.requests inboxId subject payload
+  let started := Request.request state.requests inboxId subject payload headers
   match startEffects { state with requests := started.state } started.effects with
   | .error reason => throw (.connection reason)
   | .ok (state, effects) => pure (started.handle, { state, effects })
@@ -840,13 +849,58 @@ private theorem startEffects_interests (sess : State) :
               cases hbytes
               exact absorb_send_interests sess ostate bytes
           rw [hsend]
-    | publish subject reply payload =>
+    | publish subject reply payload headers =>
       simp only [startEffects] at heq
-      cases hpub : Connection.publish sess.connection subject (some reply) payload with
+      cases hpub : Connection.publish sess.connection subject (some reply) payload headers with
       | error reason => rw [hpub] at heq; dsimp only at heq; cases heq
       | ok outcome =>
         rw [hpub] at heq; dsimp only at heq
-        obtain ⟨bytes, hbytes⟩ := connection_publish_sends sess.connection subject (some reply) payload outcome hpub
+        obtain ⟨bytes, hbytes⟩ := by
+          cases headers with
+          | none =>
+            exact connection_publish_sends sess.connection subject (some reply) payload
+              outcome hpub
+          | some block =>
+            have hphase := Connection.Invariants.Machine.publish_hpub_ok_phase
+              sess.connection subject (some reply) payload block outcome hpub
+            cases hsupp : sess.connection.policy.headers with
+            | false =>
+              rw [Connection.Invariants.Machine.publish_hpub_unadvertised_headers
+                sess.connection subject (some reply) payload block hphase hsupp] at hpub
+              cases hpub
+            | true =>
+              cases hmax : sess.connection.policy.maxPayload with
+              | none =>
+                cases henc : Headers.HeaderBlock.encode block with
+                | ok headerBytes =>
+                  rw [Connection.Invariants.Machine.publish_hpub_connected_unlimited
+                    sess.connection subject (some reply) payload block headerBytes
+                    hphase hsupp hmax henc] at hpub
+                  cases hpub
+                  exact ⟨_, rfl⟩
+                | error error =>
+                  rw [Connection.Invariants.Machine.publish_hpub_invalid_header
+                    sess.connection subject (some reply) payload block error
+                    hphase hsupp (Or.inl hmax) henc] at hpub
+                  cases hpub
+              | some limit =>
+                rcases Nat.lt_or_ge limit (block.encodedSize + payload.size) with hbig | hfit
+                · rw [Connection.Invariants.Machine.publish_hpub_oversize
+                    sess.connection subject (some reply) payload block limit
+                    hphase hsupp hmax hbig] at hpub
+                  cases hpub
+                · cases henc : Headers.HeaderBlock.encode block with
+                  | ok headerBytes =>
+                    rw [Connection.Invariants.Machine.publish_hpub_connected_within_limit
+                      sess.connection subject (some reply) payload block headerBytes
+                      limit hphase hsupp hmax hfit henc] at hpub
+                    cases hpub
+                    exact ⟨_, rfl⟩
+                  | error error =>
+                    rw [Connection.Invariants.Machine.publish_hpub_invalid_header
+                      sess.connection subject (some reply) payload block error
+                      hphase hsupp (Or.inr ⟨limit, hmax, hfit⟩) henc] at hpub
+                    cases hpub
         let absorbed := absorb sess outcome none
         cases hrec : startEffects absorbed.state rest with
         | error reason => rw [hrec] at heq; dsimp only at heq; cases heq
@@ -1133,6 +1187,9 @@ def onDrainDeadline (state : State) : Outcome :=
 inductive Input where
   /-- A publish command. -/
   | publish (subject : String) (reply : Option String) (payload : Bytes)
+  /-- A publish command carrying a header block. -/
+  | publishWithHeaders (subject : String) (reply : Option String) (payload : Bytes)
+      (headers : Headers.HeaderBlock)
   /-- A subscribe command. -/
   | subscribe (subject : String) (queueGroup : Option String) (options : Options)
   /-- An unsubscribe command. -/
@@ -1141,6 +1198,9 @@ inductive Input where
   | dequeue (sid : String)
   /-- A request command. -/
   | request (inboxId : String) (subject : String) (payload : Bytes)
+  /-- A request command carrying a header block. -/
+  | requestWithHeaders (inboxId : String) (subject : String) (payload : Bytes)
+      (headers : Headers.HeaderBlock)
   /-- A drain command. -/
   | drain
   /-- A close command. -/
@@ -1160,6 +1220,10 @@ def stepInput (state : State) : Input → State × List Effect
     match publish state subject reply payload with
     | .error _ => (state, [])
     | .ok outcome => (outcome.state, outcome.effects)
+  | .publishWithHeaders subject reply payload headers =>
+    match publish state subject reply payload (some headers) with
+    | .error _ => (state, [])
+    | .ok outcome => (outcome.state, outcome.effects)
   | .subscribe subject queueGroup options =>
     match subscribe state subject queueGroup options with
     | .error _ => (state, [])
@@ -1171,6 +1235,10 @@ def stepInput (state : State) : Input → State × List Effect
   | .dequeue sid => dequeueInto state sid
   | .request inboxId subject payload =>
     match request state inboxId subject payload with
+    | .error _ => (state, [])
+    | .ok (_, outcome) => (outcome.state, outcome.effects)
+  | .requestWithHeaders inboxId subject payload headers =>
+    match request state inboxId subject payload (some headers) with
     | .error _ => (state, [])
     | .ok (_, outcome) => (outcome.state, outcome.effects)
   | .drain =>

@@ -48,9 +48,9 @@ under the same core axioms. -/
   Nats.Service.Wildcard.Session.request_adds_one_pending
 
 /-! `Nats.Service.Session.completionPublishes` is the completion projection
-claim: a completion publishes the supplied answer bytes once on the pending
-entry's own reply subject — or nothing when it carries `none` — and removes
-that entry, audited under the same core axioms. -/
+claim: a completion publishes the supplied response — its optional header block
+and bytes — once on the pending entry's own reply subject, or nothing when it
+carries `none`, and removes that entry, audited under the same core axioms. -/
 
 #assert_core_axioms
   Nats.Service.Session.completionPublishes
@@ -72,11 +72,21 @@ same core axioms. -/
 #assert_core_axioms
   Nats.Service.Wildcard.Session.complete_emits_all_replies
 
+/-! `Nats.Service.Wildcard.Session.completionPublishes` is the wildcard
+completion projection claim: completion projects the exact proof-bearing
+response list — every header block and its bytes — to the stored reply, with a
+replyless entry publishing nothing, and removes the selected pending entry,
+audited under the same core axioms. -/
+
+#assert_core_axioms
+  Nats.Service.Wildcard.Session.completionPublishes
+
 /-! `Nats.Service.Session.completeWith_publishes` is the contract claim on the
 responder side: completing a pending request with the handler's `Answer`
-publishes exactly that answer's bytes on that same entry's reply subject, those
-bytes stand in that entry's own contract relation to its stored payload, and
-the entry is consumed, audited under the same core axioms. -/
+publishes exactly that answer's response — its optional header block and bytes —
+on that same entry's reply subject, that response stands in that entry's own
+contract relation to its stored payload, and the entry is consumed, audited
+under the same core axioms. -/
 
 #assert_core_axioms
   Nats.Service.Session.completeWith_publishes
@@ -89,9 +99,11 @@ releases the pending entry, audited under the same core axioms. -/
   Nats.Service.Session.no_answer_completion_publishes_nothing
 
 /-! `Nats.Service.Wildcard.Session.pending_response_satisfies_contract` is the
-wildcard pending entry's contract claim: its response stands in its handler's
-relation for the stored reply, subject and payload, audited under the same core
-axioms. -/
+wildcard pending entry's contract claim: its full response list — each
+response's header block and bytes — stands in its handler's relation for the
+stored reply subject, request subject and request payload; the inbound request
+header block is handler context used to produce the response, not an operand
+of the relation, audited under the same core axioms. -/
 
 #assert_core_axioms
   Nats.Service.Wildcard.Session.pending_response_satisfies_contract
@@ -146,8 +158,8 @@ audited under the same core axioms. -/
 
 /-! `Nats.Service.Session.drain_closes_after_last_completion` is the drain
 completion claim: completing the last pending request while draining publishes
-the supplied answer bytes before the terminal close and moves the session to
-`closed`, audited under the same core axioms. -/
+the supplied response's header block and bytes before the terminal close and
+moves the session to `closed`, audited under the same core axioms. -/
 
 #assert_core_axioms
   Nats.Service.Session.drain_closes_after_last_completion

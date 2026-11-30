@@ -45,28 +45,51 @@ private def answered : Nats.Msg :=
 
 /-- A request begins by subscribing to its reply inbox and publishing the
 request itself with that inbox as the reply subject: the returned handle is
-`7`, the inbox is `INBOX.session42.0`, the commands are ordered `SUB` then
-`PUB`, and the payload is the four-byte `work`. -/
+`7`, the inbox is `INBOX.session42.0`, the commands are ordered `SUB` then a
+header-less publish whose headers are exactly `none`, and the payload is the
+four-byte `work`. -/
 def beginsWithExactSubscribePublishEffects : IO Result :=
   let name := "a request begins with an ordered SUB and PUB and returns handle 7"
   let started := beginOne start
   let expected : List Effect :=
     [.subscribe "INBOX.session42.0" "1",
-     .publish "jobs.run" "INBOX.session42.0" "work".toUTF8]
-  let payloadSize :=
+     .publish "jobs.run" "INBOX.session42.0" "work".toUTF8 none]
+  let observed :=
     match started.effects with
-    | [.subscribe _ _, .publish _ _ payload] => payload.size
-    | _ => 0
+    | [.subscribe _ _, .publish _ reply payload headers] =>
+      payload.size == 4 && headers == none && reply == "INBOX.session42.0"
+    | _ => false
   check name
     (started.handle == 7
       && started.effects == expected
-      && payloadSize == 4
+      && observed
       && started.state.pending == [pending7]
       && started.state.nextHandle == 8
       && started.state.nextInbox == 1
       && started.state.nextSid == 2)
     s!"handle {started.handle}, effects {repr started.effects}, \
 pending {repr started.state.pending}"
+
+/-- A request begun with a header block keeps its `SUB` first and carries that
+exact block in the structured publish, whose reply is still the inbox the
+tracker generated for this instance. -/
+def beginsWithHeadersKeepsSubscribeFirst : IO Result :=
+  let name := "a header-bearing request subscribes first and carries its block"
+  let block : Nats.Headers.HeaderBlock :=
+    { fields := [(viewOfString "X-Test", viewOfString "yes")] }
+  let begun := step start (.requestWithHeaders "session42" "jobs.run" "work".toUTF8 block)
+  let expected : List Effect :=
+    [.subscribe "INBOX.session42.0" "1",
+     .publish "jobs.run" "INBOX.session42.0" "work".toUTF8 (some block)]
+  let carried :=
+    match begun.2 with
+    | [.subscribe subject sid, .publish published reply payload (some passed)] =>
+      subject == "INBOX.session42.0" && sid == "1" && reply == "INBOX.session42.0"
+        && payload == "work".toUTF8 && passed == block
+    | _ => false
+  check name
+    (begun.2 == expected && carried && begun.1.pending == [pending7])
+    s!"effects {repr begun.2}, pending {repr begun.1.pending}"
 
 /-- An answer on one instance's inbox settles exactly that handle: `7` gets the
 answer, its inbox is unsubscribed once, and `8` stays pending. -/
@@ -209,6 +232,7 @@ unsubscribes {repr (unsubscribesOf result.2)}, pending {repr result.1.pending}"
 /-- Every check in this module. -/
 def run : IO (List Result) :=
   [ beginsWithExactSubscribePublishEffects
+  , beginsWithHeadersKeepsSubscribeFirst
   , responseSettlesOnlyMatchingRequest
   , timeoutSettlesOnlySelectedRequest
   , lateResponseIsDiscarded

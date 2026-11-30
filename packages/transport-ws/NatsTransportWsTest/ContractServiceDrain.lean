@@ -48,24 +48,24 @@ private def startClientAt (peer : ServiceFailurePeer) : IO Client := do
 
 private def slowHandler (entered release : IO.Promise Unit) (entries : IO.Ref Nat) : Nats.Service.Handler where
   subject := slowSubject
-  contract := { accepts := fun _ => true, relates := fun _ _ => True }
-  respond := fun _ _ => do
+  contract := { accepts := fun _ => true, relates := fun _ _ _ => True }
+  respond := fun _ _ _ => do
     entries.modify (· + 1)
     IO.Promise.resolve () entered
     waitRelease release ((← IO.monoMsNow) + releaseDeadlineMs)
-    pure ⟨slowAnswer, trivial⟩
+    pure ⟨{ headers := none, bytes := slowAnswer }, trivial⟩
 
 private def laterHandler (entries : IO.Ref Nat) : Nats.Service.Handler where
   subject := laterSubject
-  contract := { accepts := fun _ => true, relates := fun _ _ => True }
-  respond := fun _ _ => do
+  contract := { accepts := fun _ => true, relates := fun _ _ _ => True }
+  respond := fun _ _ _ => do
     entries.modify (· + 1)
-    pure ⟨laterAnswer, trivial⟩
+    pure ⟨{ headers := none, bytes := laterAnswer }, trivial⟩
 
 private def controlHandler : Nats.Service.Handler where
   subject := controlSubject
-  contract := { accepts := fun _ => true, relates := fun _ _ => True }
-  respond := fun _ _ => pure ⟨controlAnswer, trivial⟩
+  contract := { accepts := fun _ => true, relates := fun _ _ _ => True }
+  respond := fun _ _ _ => pure ⟨{ headers := none, bytes := controlAnswer }, trivial⟩
 
 private def service (entered release : IO.Promise Unit) (entries : IO.Ref Nat) : Nats.Service.Service where
   handlerFor := fun key =>

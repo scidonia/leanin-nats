@@ -57,29 +57,6 @@ least one.  A queue with capacity zero is refused rather than treated as an
 unbounded or a dropping queue. -/
 def Options.valid (options : Options) : Bool := options.queueCapacity > 0
 
-namespace Headers
-
-/-- The byte length of the canonical encoding of a parsed header block: the
-`NATS/1.0` line, whose optional status continues on that same line, every
-`key: value` line in order, and the terminating blank line.  `parseHeaders`
-accepts only this form, so for a parsed block this is exactly the size of the
-segment it came from. -/
-def HeaderBlock.encodedSize (block : HeaderBlock) : Nat :=
-  (match block.status with
-   | none =>
-     -- the version line's own CRLF
-     versionToken.size + 2
-   | some status =>
-     -- the same line continues: a space, the three-digit code, an optional
-     -- space and description, then one CRLF
-     versionToken.size + 1 + 3
-       + (if status.description.size = 0 then 0 else 1 + status.description.size) + 2)
-    + block.fields.foldl
-        (fun total pair => total + pair.1.size + 2 + pair.2.size + 2) 0
-    + 2
-
-end Headers
-
 /-- The bytes one message contributes to a subscription's byte cap: its
 encoded header block when it carries one, plus its payload.  A plain `MSG`
 contributes only its payload. -/
