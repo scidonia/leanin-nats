@@ -3,8 +3,9 @@
 # transport and auth package suites, the auth-nkey pure, flow and live checks,
 # the echo and jetstream-echo builds and the three jetstream-echo live
 # scenarios (the round trip, terminal malformed work, and failed echo
-# publication with redelivery), the TCP and WebSocket scenario drivers
-# (service scenarios included), and — in the slow set — the four `wss://`
+# publication with redelivery), the seven JetStream KV scenarios (KV1–KV7) and
+# the two JetStream object scenarios (JO1–JO2), the TCP and WebSocket scenario
+# drivers (service scenarios included), and — in the slow set — the four `wss://`
 # contract executables (`nats-transport-ws-contract-wss-channel`, `-wss-direct`, `-wss-terminated`
 # and `-wss-tls-errors`) and the nine direct-TLS contract executables
 # (`nats-transport-tcp-contract-tls-{direct,untrusted-ca,name-mismatch,timeout,plaintext-tail,subscribe,service,io,passive-close}`).
@@ -12,6 +13,13 @@
 # The auth-nkey live script generates its own operator and account credentials
 # with `nats auth` and starts its own brokers, so the gate needs `natscli` but
 # no prepared credentials.
+#
+# Each JetStream KV and object scenario is its own step, so a failing scenario
+# is named in the output.  The step invokes the example's script with that
+# scenario's selector; the script builds the example, starts the broker the
+# scenario needs (JO2 runs a caller-supplied fake instead), and requires the
+# selected driver, so an absent driver fails the step rather than passing as a
+# build-only success.
 #
 # The scenario drivers are the ones the `Running` sections of
 # `packages/transport-tcp/tests/*.md` and `packages/transport-ws/tests/*.md`
@@ -77,6 +85,33 @@ bash examples/jetstream-echo/scripts/test.sh JE2
 
 step "examples/jetstream-echo: failed echo publication and redelivery (JE3)"
 bash examples/jetstream-echo/scripts/test.sh JE3
+
+step "examples/jetstream-kv: put, get and delete, absent and deleted keys (KV1)"
+bash examples/jetstream-kv/scripts/test.sh KV1
+
+step "examples/jetstream-kv: create-if-absent refuses an existing key (KV2)"
+bash examples/jetstream-kv/scripts/test.sh KV2
+
+step "examples/jetstream-kv: compare-and-update refuses a stale revision (KV3)"
+bash examples/jetstream-kv/scripts/test.sh KV3
+
+step "examples/jetstream-kv: bucket watch returns put, delete and purge in order (KV4)"
+bash examples/jetstream-kv/scripts/test.sh KV4
+
+step "examples/jetstream-kv: key watch filters another key's publish (KV5)"
+bash examples/jetstream-kv/scripts/test.sh KV5
+
+step "examples/jetstream-kv: history returns a key's revisions and delete marker (KV6)"
+bash examples/jetstream-kv/scripts/test.sh KV6
+
+step "examples/jetstream-kv: purge removes old revisions and history keeps the marker (KV7)"
+bash examples/jetstream-kv/scripts/test.sh KV7
+
+step "examples/jetstream-object: multi-chunk object round trip, list and delete (JO1)"
+bash examples/jetstream-object/scripts/test.sh JO1
+
+step "examples/jetstream-object: failed chunk purge after the tombstone is reported (JO2)"
+bash examples/jetstream-object/scripts/test.sh JO2
 
 # The scenario drivers are modules with their own `main`, and they are run
 # directly against the built package.  The modules each driver's `Running`
