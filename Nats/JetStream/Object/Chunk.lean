@@ -9,9 +9,9 @@
 
   The digest is one SHA-256 over the complete content, not a digest per chunk:
   `digest` writes it as `SHA-256=` followed by the padded base64url of the 32
-  digest bytes.  A reader that concatenates the received chunks and computes
-  the same digest has checked the whole object, including the chunk boundaries
-  and the chunk count.
+  digest bytes. Re-splitting identical bytes preserves the digest, so it
+  does not check chunk boundaries or count; the object contract checks chunk
+  sizes and count separately.
 
   SHA-256 is implemented here, in Lean, because the core has no cryptography
   dependency: the constants and rounds are FIPS 180-4's, and every addition is

@@ -7,14 +7,18 @@ specification. `README.md` says what the client and the responder side do,
 the code that implements them.
 
 Everything described here is pure data and functions, except a service handler's
-`respond` work and the responder runtime that runs it. Neither the protocol, the
-client model nor the JetStream base layer names `IO`, reads a clock, spawns a thread,
-opens a socket or touches a file (`Nats/Wire.lean:1-22`, `Nats/Auth.lean:1-35`,
+`respond` work, the responder runtime that runs it, and the two JetStream clients'
+caller-supplied callbacks. Neither the protocol, the client model nor the
+JetStream value and model modules name `IO`, read a clock, spawn a thread,
+open a socket or touch a file (`Nats/Wire.lean:1-22`, `Nats/Auth.lean:1-35`,
 `Nats/Connection.lean:1-48`, `Nats/Headers.lean:1-29`,
 `Nats/Client/Session.lean:1-74`, `Nats/Service/Session.lean:1-43`,
 `Nats/JetStream/Consumer.lean:1-19`). In the core,
-`IO` appears in a handler's `respond` field and in its one `IO` module, the
-transport-neutral responder runtime, `Nats/Service/Runtime.lean`,which is mapped below and is not in `Nats.lean`'s import graph. Other `IO` lives in the
+`IO` appears in a handler's `respond` field, in its one `IO` module, the
+transport-neutral responder runtime, `Nats/Service/Runtime.lean`,which is mapped below and is not in `Nats.lean`'s import graph, and in the
+`Host` and `Broker` callbacks the KV and object clients are given, beside the
+object client's identifier for one put.
+Other `IO` lives in the
 checks under `NatsTest/` and in the optional packages under `packages/`; the packages
 are outside this map's scope.
 
@@ -44,7 +48,7 @@ are outside this map's scope.
 | [Nats/Client/Request.lean](../Nats/Client/Request.lean) | the request tracker | `request` (`:149`), `settledResult` (`:167`), `respond` (`:178`), `timeout` (`:192`) |
 | [Nats/Client/Session.lean](../Nats/Client/Session.lean) | the pure client session | `connect` (`:539`), `feed` (`:635`), `publish` (`:651`), `request` (`:761`), `close` (`:1151`), `stepInput` (`:1218`) |
 | [Nats/Client.lean](../Nats/Client.lean) | the model's public names | `Nats.Event` (`:51`) |
-| [Nats/JetStream/](../Nats/JetStream/) | the pure JetStream base layer: policy values, stream and consumer configuration JSON, stream and consumer administration subjects and typed responses, acknowledgement subjects and bodies, the publish acknowledgement, the consumer's ack-pending and redelivery bookkeeping, a pull request with its JSON body and typed statuses, and the receive machine that counts a batch | `Nats.JetStream.Config` (`Nats/JetStream/Config.lean`), `Nats.JetStream.Api` (`Nats/JetStream/Api.lean`), `Nats.JetStream.Consumer.step` (`Nats/JetStream/Consumer.lean:67`), `Nats.JetStream.Fetch.FetchRequest.toJson?` (`Nats/JetStream/Fetch/Json.lean:111`), `Nats.JetStream.Fetch.Receive.step` (`Nats/JetStream/Fetch/Receive.lean:97`), the gate `Nats.JetStream.Invariants` (`Nats/JetStream/Invariants.lean:20-25`) |
+| [Nats/JetStream/](../Nats/JetStream/) | the JetStream base layer and its clients: policy values, stream and consumer configuration JSON, stream and consumer administration subjects and typed responses, acknowledgement subjects and bodies, the publish acknowledgement, the consumer's ack-pending and redelivery bookkeeping, a pull request with its JSON body and typed statuses, the receive machine that counts a batch, the `STREAM.MSG.GET` exchange, the KV key, bucket and mutation values with the pure watch model and the transport-neutral KV client, and the object metadata, chunk and digest values with the transport-neutral object client | `Nats.JetStream.Config` (`Nats/JetStream/Config.lean`), `Nats.JetStream.Api` (`Nats/JetStream/Api.lean`), `Nats.JetStream.Consumer.step` (`Nats/JetStream/Consumer.lean:67`), `Nats.JetStream.Fetch.FetchRequest.toJson?` (`Nats/JetStream/Fetch/Json.lean:111`), `Nats.JetStream.Fetch.Receive.step` (`Nats/JetStream/Fetch/Receive.lean:97`), `Nats.JetStream.Get.GetRequest.make?` (`Nats/JetStream/Get.lean:119`), `Nats.JetStream.Kv.Client.put` (`Nats/JetStream/Kv/Client.lean:423`), `Nats.JetStream.Kv.Watch.Entry` (`Nats/JetStream/Kv/Watch.lean:105`), `Nats.JetStream.Object.Client.put` (`Nats/JetStream/Object/Client.lean:314`), `Nats.JetStream.Object.Meta.metaSubjectFor` (`Nats/JetStream/Object/Meta.lean:138`), the gate `Nats.JetStream.Invariants` (`Nats/JetStream/Invariants.lean:20-25`) |
 | [Nats/Service/Handler.lean](../Nats/Service/Handler.lean) | a subject-keyed handler, its contract, and the proof-carrying typed answer its `IO` work returns | `Response` (`:46`), `Contract` (`:59`), `Answer` (`:73`), `Handler` (`:86`), `answer_satisfies_contract` (`:99`) |
 | [Nats/Service/Session.lean](../Nats/Service/Session.lean) | the responder session: pending entries, the total transition and the lifecycle | `Request` (`:66`), `Pending` (`:86`), `State` (`:128`), `step` (`:237`), `Session.publishes` (`:436`) |
 | [Nats/Service/Runtime.lean](../Nats/Service/Runtime.lean) | the transport-neutral responder runtime: the explicit transport operations and the serving loops the packages drive | `Ops` (`:87`), `answerOne` (`:168`), `serveOne` (`:231`), `Responder` (`:278`), `nextFault` (`:299`), `Responder.drain` (`:347`), `start` (`:433`) |
@@ -73,10 +77,19 @@ the facade. The service model's modules take only the wire, subject and header t
 and `Nats/Service/Session` imports the handler and `Nats/Headers`, so the
 responder side holds no connection and no client session.
 `Nats.lean:10-26` imports the core modules together with the four invariant roots. The
-JetStream configuration, administration and acknowledgement modules are one-way leaves:
-they import `Nats.Subject` and `Nats.Wire` where their subjects and bytes need them,
-but no root module imports their JSON, and the root imports only the group's axiom
-gate (`Nats.lean:26`).
+JetStream configuration, acknowledgement and stream/consumer administration modules are
+one-way leaves: they import `Nats.Subject`, `Nats.Wire` and each other where their
+subjects and bytes need them, and the root imports none of them. The root's own
+JetStream imports are the group's axiom gate and the three top-level exchange and
+value modules — `Nats/JetStream/Get`, `Nats/JetStream/Kv` and
+`Nats/JetStream/Object` (`Nats.lean:26-29`). `Get` brings `Lean.Data.Json` and the
+shared `Nats.JetStream.Api.Error` object into the closure, and the gate's own imports
+bring the consumer model, its result modules and the fetch receive machine; the
+configuration and stream/consumer administration modules, the KV client and watch, and
+the object metadata, chunk and client modules are not in that closure.
+The KV and object clients' `IO` is the caller's callbacks — plus, in the object
+client, the identifier it mints for one put — and no root module imports a
+transport.
 `Nats/Service/Runtime.lean` imports the model and `Std` only and is not imported by
 `Nats.lean`: the transport packages import it directly, so the root library carries
 no serving loop; a handler's `respond` field is the only `IO` in its import graph.
@@ -241,7 +254,9 @@ elaborate fails `lake build`.
 (pure and live), the auth-nkey pure checks, flow contract and live script, the
 echo and JetStream echo builds, the JetStream echo's three live scenarios (the
 round trip, terminal malformed work, and a failed echo publication recovered by
-redelivery), and each
+redelivery), the JetStream KV example's seven contracts (KV1–KV7) and the object
+example's two (JO1 against an isolated broker, JO2 over a caller-supplied fake)
+as separate steps (`scripts/check.sh:89-114`), and each
 package's scenario drivers, whose lists it derives from the
 `Running` section of the contract files under `packages/transport-tcp/tests/` and
 `packages/transport-ws/tests/`.

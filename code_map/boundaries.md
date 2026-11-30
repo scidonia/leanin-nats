@@ -226,15 +226,15 @@ the theorem state the property a reader had in mind.
 
 ## 2. What is checked
 
-352 checks are registered across eight groups and run by `nats-test`
-(`NatsTest/Main.lean:21-28`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
+374 checks are registered across eight groups and run by `nats-test`
+(`NatsTest/Main.lean:20-30`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
 (`NatsTest/Info.lean:113`), 66 credentials (`NatsTest/Auth.lean:694`), 81 machine
 (`NatsTest/Connection.lean:1090`), 56 client-model checks
 (`NatsTest/Client.lean:17-24`) — 14 headers, 3 inbound, 5 subject, 6 queue, 8 request
-and 20 session — 94 JetStream checks (`NatsTest/JetStream.lean:21-28`) — 14 stream
+and 20 session — 116 JetStream checks (`NatsTest/JetStream.lean:23-36`) — 14 stream
 config, 9 consumer config, 14 acknowledgement, 14 stream administration, 12 consumer
-administration, 11 consumer transitions, 13 pull request and status, and 7 fetch
-receive — 2 JWT handshake checks
+administration, 11 consumer transitions, 13 pull request and status, 7 fetch
+receive, 6 message get, 7 KV and 9 object — 2 JWT handshake checks
 (`NatsTest/JwtHandshake.lean:98`) and 8 service checks (`NatsTest/Service.lean:332`).
 Each drives a public function with literal bytes, JSON or a scripted state and
 asserts on the exact value or the ordered effects; none opens a socket, reads a
@@ -368,21 +368,27 @@ The core library does not provide these, and no theorem is about them:
   administration subjects, request bodies and typed responses, the acknowledgement
   subject parser and acknowledgement bodies, the publish acknowledgement, the
   consumer's acknowledgement-pending bookkeeping, the pull request with its typed
-  statuses, and the receive machine that counts one batch. It does not hold a
-  completion-paced JetStream service runtime (push or pull), a client publish-with-ack
-  wrapper or submit-and-wait composition, KV or blob, or any transport or `IO` in these
-  modules. No check in the group contacts a broker; the transport packages carry the
-  two one-shot primitives (`Client.publishWithReply`, `Client.fetch`) and drive them
-  against deterministic loopback peers, and the JetStream exchanges observed in the
-  tree are `examples/jetstream-echo/`'s three real-broker scenarios — the round trip,
-  terminal malformed work, and a failed echo publication recovered by redelivery —
-  against a local `nats-server` v2.15.3. The `INFO` reader does
-  parse the `jetstream` flag (`Nats/Info.lean:320,402`), but neither `Nats.Connection`,
-  the client model nor the JetStream base layer reads it. The completion-paced
-  JetStream runtime, the client publish-with-ack wrapper and submit-and-wait
-  composition, and KV/blob are later milestones built on plain NATS (`README.md`,
-  "Roadmap"; `docs/architecture.md`, "Phases"); the base layer itself is present and
-  runs no exchange of its own.
+  statuses, the receive machine that counts one batch, and the message-get,
+  key-value and object-store models. The two clients, `Kv.Client` and
+  `Object.Client`, sequence an operation into caller-supplied callbacks and import
+  no transport. The core holds no completion-paced JetStream service runtime (push
+  or pull) and no client publish-with-ack wrapper or submit-and-wait composition.
+  No check in the group contacts a broker; the transport packages carry the two
+  one-shot primitives (`Client.publishWithReply`, `Client.fetch`) and drive them
+  against deterministic loopback peers. The JetStream exchanges observed in the
+  tree are the example contracts: the echo example's three real-broker scenarios
+  (the round trip, terminal malformed work, and a failed echo publication
+  recovered by redelivery), the KV example's seven bucket contracts (KV1–KV7),
+  and the object example's multi-chunk lifecycle (JO1), against a local
+  `nats-server` v2.15.3; the object example's purge-failure contract (JO2) runs
+  over a caller-supplied fake and is not a broker observation. The `INFO` reader
+  does parse the `jetstream` flag (`Nats/Info.lean:320,402`), but neither
+  `Nats.Connection`, the client model nor the JetStream value and model modules
+  read it. The completion-paced
+  JetStream runtime and the client publish-with-ack wrapper and submit-and-wait
+  composition are later milestones built on plain NATS (`README.md`,
+  "Roadmap"; `docs/architecture.md`, "Phases"); the base layer itself is present
+  and its value and model modules run no exchange of their own.
 - **Leafnode.** The leafnode protocol is a server-to-server link, not a client
   transport, so it is not on the client's route at all (`README.md`, "Roadmap";
   `docs/architecture.md`, "Phases").
@@ -443,11 +449,26 @@ none of them says anything about another server version, a proxy or a trust stor
 - Counts come from source: the connection gate's thirteen lists
   (`Nats/Connection/Invariants.lean:85-219`) name 82 theorems, the client gate's nine
   blocks (`Nats/Client/Invariants.lean:24-94`) name 38, the service gate's 38 blocks
-  (`Nats/Service/Invariants.lean:17-281`) name 38, the JetStream gate's one block
-  (`Nats/JetStream/Invariants.lean:20-25`) names 5, and the eight `run` groups name
-  352 checks (`NatsTest/Main.lean:21-28`, `NatsTest/Client.lean:17-24`,
-  `NatsTest/JetStream.lean:21-28`).
+  (`Nats/Service/Invariants.lean:17-281`) name 38, and the JetStream gate's one block
+  (`Nats/JetStream/Invariants.lean:20-25`) names 5 — 163 in total, from the four
+  files' `#assert_core_axioms` registrations rather than a build-output summary. The
+  check counts come from `nix develop -c lake build nats-test` followed by
+  `nix develop -c .lake/build/bin/nats-test`, whose tally is `374 checks passed`; the
+  JetStream subtotal of 116 is the number the eleven modules under
+  `NatsTest/JetStream/` register — with `Get`, `Kv` and `Object` contributing 6, 7
+  and 9 — and it matches the contiguous JetStream block of that run's output.
 - Rows in section 3 are re-checked by searching for the identifier's declaration and for
   an `example` beside it; a new witness would make a row stale.
+- The 163 is a source count, not a build-output summary. A registration is one name
+  line at one indent inside a `#assert_core_axioms` block, so the four gate files
+  count with:
+
+  ```bash
+  sed -n '/^#assert_core_axioms/{:a;n;/^  [A-Za-z]/{p;ba}}' \
+    Nats/Connection/Invariants.lean Nats/Client/Invariants.lean \
+    Nats/Service/Invariants.lean Nats/JetStream/Invariants.lean | wc -l
+  ```
+
+  which prints `163` (82 + 38 + 38 + 5).
 - The gate runs on `nix develop -c lake build`; the checks run on
   `nix develop -c .lake/build/bin/nats-test` (`AGENTS.md:5-11`).
