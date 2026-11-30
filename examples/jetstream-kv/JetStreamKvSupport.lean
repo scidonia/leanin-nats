@@ -2,8 +2,9 @@
   The TCP adapter for the JetStream KV example.
 
   The core KV client is transport-neutral: it sequences the JetStream
-  request/reply exchanges and classifies their results, and a host supplies
-  one bounded request.  This module is that host for the TCP transport, and it
+  request/reply exchanges and bounded pulls and classifies their results, and a
+  host supplies one callback for each.  This module is that host for the TCP
+  transport, and it
   owns the connection lifecycle — start the client, run the caller's action,
   close the client.  Nothing here sequences a KV operation or maps a broker
   error; those decisions stay in the core client.
@@ -16,14 +17,18 @@ namespace JetStreamKv
 /-- The KV client's host over the TCP transport.
 
 Each exchange is one `Nats.Transport.TCP.Client.request` with the exchange's
-subject, payload, timeout and optional header block.  The transport's own
-`ClientError` is returned unchanged, so the KV client's transport-error case
-carries exactly what the transport reported. -/
+subject, payload, timeout and optional header block, and each pull is one
+`Nats.Transport.TCP.Client.fetch` with the stream, consumer, fetch request and
+timeout.  The transport's own `ClientError` is returned unchanged by both, so
+the KV client's transport-error case carries exactly what the transport
+reported. -/
 def host (tcp : Nats.Transport.TCP.Client) :
     Nats.JetStream.Kv.Client.Host Nats.Transport.TCP.ClientError :=
   { request := fun exchange =>
       Nats.Transport.TCP.Client.request tcp exchange.subject exchange.payload
-        exchange.timeoutMs exchange.headers }
+        exchange.timeoutMs exchange.headers
+    pullBatch := fun stream consumer request timeoutMs =>
+      Nats.Transport.TCP.Client.fetch tcp stream consumer request timeoutMs }
 
 /-- A KV client whose requests go through this TCP transport client.
 
