@@ -48,6 +48,9 @@ structure WssBroker where
   missingCaFile : System.FilePath
   /-- A path naming no certificate-authority directory. -/
   missingCertDir : System.FilePath
+  /-- Terminate the server abruptly, without a TLS `close_notify`: send it
+  `SIGKILL` and reap it.  Idempotent, and a later cleanup does nothing. -/
+  abruptStop : IO Unit
 
 /-- Sleep for a number of milliseconds without blocking the runtime's thread. -/
 private def sleepMillis (milliseconds : Nat) : IO Unit :=
@@ -221,6 +224,21 @@ def withWssBroker (action : WssBroker → IO α) : IO α :=
             { cmd := "kill", args := #["-9", toString child.pid] }
           let _ ← child.wait
           pure ()
+    -- An end of the peer that leaves no time for a TLS `close_notify`: the
+    -- broker is killed outright rather than asked to shut down, so the
+    -- connection its client holds is cut mid-stream.  Marking it stopped keeps
+    -- the ordinary cleanup below from signalling the reaped process again.
+    let abruptStop : IO Unit := do
+      if ← stopped.get then
+        return ()
+      stopped.set true
+      match ← child.tryWait with
+      | some _ => pure ()
+      | none => do
+        let _ ← IO.Process.output
+          { cmd := "kill", args := #["-9", toString child.pid] }
+        let _ ← child.wait
+        pure ()
     try
       let (url, port) ← waitForWss directory child stderrText 500
       action
@@ -228,7 +246,8 @@ def withWssBroker (action : WssBroker → IO α) : IO α :=
           caFile := authority.certificate
           otherCaFile := otherAuthority.certificate
           missingCaFile := directory / "no-such-ca.pem"
-          missingCertDir := directory / "no-such-ca-dir" }
+          missingCertDir := directory / "no-such-ca-dir"
+          abruptStop }
     finally
       stop
 

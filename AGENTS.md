@@ -15,17 +15,25 @@ The core is the repository root, the Lake package `nats`, and has no Lake
 dependencies: every module elaborates from Lean's own library, so the core
 builds without a network beyond the flake's own inputs. Optional packages under
 `packages/` declare their own dependencies — a runtime, a crypto library, an
-HTTP library — and the core never imports them; `scripts/check.sh` is the gate:
-it runs the core suite, the `transport-tcp` and `transport-ws` suites,
-`packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure checks,
-the auth-nkey flow contract, the auth-nkey live script, the echo build and each
-package's scenario drivers. Each package's driver list is derived from the
-`Running` section of its contract files under `packages/transport-tcp/tests/` and
-`packages/transport-ws/tests/`, not listed in the script, and the gate prebuilds
-the modules each package's drivers need before running those drivers. The three
-`wss://` contract executables are the slow set: they generate certificates and
-start real brokers, so `scripts/check-slow.sh` (or `NATS_LEAN_SLOW=1` with
-`scripts/check.sh`) runs them and the default gate skips them.
+HTTP library, a shared TLS stream — and the core never imports them;
+`scripts/check.sh` is the gate: it runs the core suite, the `transport-tcp` and
+`transport-ws` suites (each of which builds the shared `packages/transport-tls`
+dependency), `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure
+checks, the auth-nkey flow contract, the auth-nkey live script, the echo build
+and each package's scenario drivers. Each package's driver list is derived from
+the `Running` section of its contract files under
+`packages/transport-tcp/tests/` and `packages/transport-ws/tests/`, not listed
+in the script, and the gate prebuilds the modules each package's drivers need
+before running those drivers. The `transport-tcp` suite is 15 checks and the
+`transport-ws` suite 19. The four `wss://` contract executables (WSS1–WSS4) and
+the nine direct-TLS contract executables (TLS1–TLS9) are the slow set: they
+generate certificates and start real brokers or test-controlled loopback peers,
+so `scripts/check-slow.sh` (or `NATS_LEAN_SLOW=1` with `scripts/check.sh`) runs
+them and the default gate skips them. Their `Running` sections name those
+non-default executables rather than the `lake env lean --run` form, so the
+derived fast driver list does not pick them up. The verified TLS stream itself
+lives in `packages/transport-tls`, which depends on neither the core nor
+`leanws`; both transports use it for `wss://` and direct `tls://`.
 `scripts/packages-build.sh` is the separate build-only helper (the core build,
 `nats-test`, and every package and example build).
 `packages/README.md` states the boundary and the interfaces a package plugs
@@ -61,13 +69,21 @@ says which instrument produced it.
   (pure and live), the auth-nkey pure checks, flow contract and live script, the
   echo build and each package's scenario drivers — TCP from
   `packages/transport-tcp/tests/`, WebSocket from `packages/transport-ws/tests/` —
-  are run by `scripts/check.sh`; the three `wss://` contract executables are the
-  slow set under `scripts/check-slow.sh`; `nix flake check` runs that gate in a
-  sandbox.
+  are run by `scripts/check.sh`; the four `wss://` and nine direct-TLS contract
+  executables are the slow set under `scripts/check-slow.sh`; `nix flake check`
+  runs that gate in a sandbox.
 - Server behavior is observed against a real broker once a transport lands, and
   a claim about it says what was observed and against which broker. Until then
   it is not claimed: a scripted byte sequence establishes what the client emits
-  for those bytes, not what a server accepts.
+  for those bytes, not what a server accepts. The direct-TLS observations are a
+  loopback `nats-server` 2.15.3 TLS listener and two test-controlled peers; the
+  `wss://` observations are a loopback WebSocket listener, a test-controlled
+  TCP peer that withholds its TLS response, and, for the pre-terminated case, a
+  test-only terminator. None is a general server, proxy or trust-store guarantee.
+- The shared `transport-tls` OpenSSL bridge is trusted native code: OpenSSL
+  makes the trust, chain and host-name decisions for `wss://` and direct
+  `tls://`, and the contracts observe the refusals and the accepted connections
+  rather than proving that a peer was verified.
 - A focused observation is used only for a property that can be neither proven
   nor checked, and it is recorded with what was observed, because it does not
   repeat itself.
@@ -80,9 +96,9 @@ says which instrument produced it.
   `lake build`, while a check whose assertion fails is reported only by
   `nats-test`. `scripts/check.sh` runs the core suite, the transport and auth
   package suites, the auth-nkey pure checks, flow contract and live script, the
-  echo build and each package's scenario drivers; the three `wss://` contracts
-  are the slow set under `scripts/check-slow.sh`; `nix flake check` runs that
-  gate in a sandbox.
+  echo build and each package's scenario drivers; the four `wss://` and nine
+  direct-TLS contracts are the slow set under `scripts/check-slow.sh`;
+  `nix flake check` runs that gate in a sandbox.
 - A check names the property it establishes, not the function it calls:
   "HPUB reports the header size and the header-plus-payload total" rather than
   "encodeHpub works".

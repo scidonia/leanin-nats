@@ -9,7 +9,7 @@ here, and this package changes no core module.
 
 | file | what it is |
 |---|---|
-| `NatsTransport/Channel.lean` | the socket: resolve, connect, read, write, flush, close |
+| `NatsTransport/Channel.lean` | the socket: resolve, connect, read, write, flush, close, and the TLS upgrade over the connected socket |
 | `NatsTransport/Client.lean` | the read loop, the handshake, the effect executor, and the caller's commands |
 | `NatsTransport/Service.lean` | the TCP operations over the core's shared responder runtime |
 | `NatsTransportTest/` | the checks, run against a real `nats-server` |
@@ -51,6 +51,40 @@ points:
 The greeting is the core's handshake: the first `INFO` frame fed to the session
 produces `CONNECT`, and `start` returns only after that `CONNECT` has been
 written, so a caller's first publish does not race the handshake.
+
+## The direct-TLS carrier
+
+`Config.tls` is `Option Nats.Transport.TLS.Config` and defaults to `none`, which
+is the plaintext carrier the rest of this README describes. `some config`
+selects verified TLS on the same socket, and the caller's `host` and `port` are
+used unchanged — the default port stays `4222`, and no URI is parsed.
+
+The server's protocol fixes the order. `start` opens the raw TCP socket, reads
+the first plaintext `INFO` frame, and only then upgrades that same connection
+through the shared `packages/transport-tls` stream
+(`NatsTransport/Client.lean:587`). The one `connectTimeoutMs` deadline covers
+the greeting and the handshake. After the peer is verified the saved `INFO` is
+fed to a session whose carrier fact says TLS, so the client sends `CONNECT`
+with `tls_required:true` over the TLS stream. No `CONNECT` is sent and no byte
+falls back to plaintext on any failure: a greeting that does not end within the
+bound, an oversized or malformed `INFO`, bytes after its CRLF, a TLS alert, or a
+refused chain or name ends `start` with a diagnostic and closes the socket. This
+is INFO-before-TLS, not a TLS-first handshake.
+
+Trust is the shared stream's: the system roots plus, when supplied,
+`TLS.Config.caFile` as an additional PEM authority. The caller's host is the name
+the certificate must carry, an IP literal is checked as an address, and there is
+no configuration that skips verification. `ClientError.tls` carries the shared
+`Nats.Transport.TLS.Error` — `.connect` for a refused chain or name, `.timeout`
+for the bounded handshake, `.io` for a TLS stream failure — so a caller
+distinguishes those repairs from a plaintext `connect` or a `handshake` refusal.
+`Client.waitClosedDetailed` reports a verified stream that ends without
+`close_notify` as `.some (.tls (.io message))`, any other non-clean end as
+`.some (.transport message)`, and a clean end as `none`; `Client.waitClosed` is
+the same cause in words. The supported surface is the same public operations
+below: publish, subscribe, request, flush, drain, close, `Subscription.next`,
+`Client.nextEvent`, `Client.waitClosedDetailed`, `Client.waitClosed` and
+`Service.start`/`Responder.drain`.
 
 ## What the effect executor does
 
@@ -100,14 +134,28 @@ def main : IO Unit := do
       let _ ← client.close
 ```
 
+Direct TLS is the same call with the carrier selected and, when the listener's
+certificate is not trusted through the system roots, the anchor supplied:
+
+```lean
+  match ← start { host := "broker.example", port := 4222,
+                  tls := some { caFile := some "ca.pem" } } with
+  | .error error => IO.eprintln s!"could not connect over TLS: {error}"
+  | .ok _client => IO.println "connected over TLS"
+```
+
 The public surface, all in `Nats.Transport.TCP`:
 
-- `start : Config → IO (Except ClientError Client)`
+- `start : Config → IO (Except ClientError Client)` (`Config.tls` selects the
+  carrier; `none` is plaintext)
 - `Client.publish`, `Client.subscribe`, `Client.unsubscribe`
 - `Client.request` (the deadline is this transport's timer, reported to the core
   as its timeout input)
 - `Client.flush` (waits for the `PONG`), `Client.drain`, `Client.close`
-- `Subscription.next`, `Client.nextEvent`, `Client.waitClosed`
+- `Subscription.next`, `Client.nextEvent`, `Client.waitClosedDetailed`
+  (`NatsTransport/Client.lean:930`, the typed end cause: `.tls` for a verified
+  stream end, `.transport` for another non-clean end, `none` for a clean one)
+  and `Client.waitClosed` (`:936`, the same cause in words)
 - `Nats.Transport.TCP.Service.start : Client → Service → List String →
   IO (Except ClientError Responder)` — serve the core's service model on the
   client's exact subject keys; a subject that is not an exact key is refused
@@ -118,8 +166,9 @@ The public surface, all in `Nats.Transport.TCP`:
   publish; the client stays open for the caller to close
 - `Responder.nextFault : IO (Option String)`
   (`NatsTransport/Service.lean:78`)
-- `ClientError` — `handshake`, `command`, `subject`, `connect`, or `transport`,
-  kept apart because the repairs differ
+- `ClientError` — `handshake`, `command`, `subject`, `connect`, `tls`, or
+  `transport`, kept apart because the repairs differ; `tls` carries the shared
+  `Nats.Transport.TLS.Error` for the direct-TLS carrier
 - `Channel` — the socket itself, for a caller that wants the bytes without the
   session
 
@@ -195,11 +244,12 @@ nix develop -c lake build
 nix develop -c .lake/build/bin/nats-transport-tcp-test
 ```
 
-The fourteen checks are:
+The fifteen checks are:
 
 | check | property |
 |---|---|
 | start | the greeting's `CONNECT` completes and the server answers a flush |
+| start (plaintext default) | the default configuration is plaintext on the caller's port, and the observed greeting declares `tls_required:false` |
 | publish/subscribe | three messages round-trip in publish order |
 | request/reply | a responder's answer settles the core session's request on its `INBOX.` subject |
 | request (no responders) | a request to a subject nobody subscribes to settles as the server's `noResponders` |
@@ -219,17 +269,49 @@ Three scenario drivers under `NatsTransportTest/` — `ContractServiceConcurrenc
 drain and fault paths through a loopback peer. `scripts/check.sh` derives them
 from the `Running` sections of `tests/*.md` rather than from a list.
 
+### The direct-TLS contracts
+
+Nine non-default executables, built and run by `scripts/check-slow.sh`, drive
+`tls://` against a loopback `nats-server` 2.15.3 TLS listener and two
+test-controlled loopback peers. They are the slow set, so the default
+`scripts/check.sh` gate skips them. Each has a contract under `tests/`:
+
+| contract | fixture | what it asserts |
+| --- | --- | --- |
+| TLS1 (`tests/TLS1-direct-client-uses-verified-tls.contract.md`) | a TLS-required loopback listener with a generated CA and an `IP:127.0.0.1` certificate | the server trace binds one connection: verified TLS completes before that connection's parsed `CONNECT` with `tls_required:true`, then the exact `PUB` subject and payload and the flush's `PING`/`PONG` |
+| TLS2 (`tests/TLS2-direct-client-rejects-untrusted-ca.contract.md`) | the same listener, an unrelated `caFile` | a typed TLS chain refusal, no `CONNECT` on the attempted connection, with a same-run positive-control `CONNECT` through the same parser |
+| TLS3 (`tests/TLS3-direct-client-rejects-name-mismatch.contract.md`) | a trusted CA whose certificate names another address | a typed host-mismatch refusal, no `CONNECT`, with the same parser's positive control |
+| TLS4 (`tests/TLS4-direct-client-bounds-tls-handshake.contract.md`) | a local peer that sends valid `INFO` and then withholds its TLS response | `.tls .timeout` within the configured deadline plus a named scheduling margin, and no `CONNECT` |
+| TLS5 (`tests/TLS5-direct-client-rejects-plaintext-tail.contract.md`) | a local peer whose one write is `INFO` plus a plaintext suffix | the explicit pre-TLS tail diagnostic, with no suffix reinterpretation, ClientHello or `CONNECT`, after same-run controls observe a valid ClientHello and `CONNECT` |
+| TLS6 (`tests/TLS6-direct-client-subscriptions-over-tls.contract.md`) | a real TLS listener and two direct-TLS clients | the subscriber receives a parsed message whose exact `subject` and `payload` are the publisher's |
+| TLS7 (`tests/TLS7-direct-tls-service-drains-and-closes.contract.md`) | a real TLS listener, a service on one client and a requester on another, and a handler barrier | the request is answered while the drain is held pending; after release the exact response arrives, drain succeeds, and `Client.close` succeeds on the same service client |
+| TLS8 (`tests/TLS8-direct-client-reports-tls-io-failure.contract.md`) | a real TLS listener, terminated without `close_notify` after a trace-confirmed `PING` | a pending `Client.flush` returns `.tls (.io _)` |
+| TLS9 (`tests/TLS9-direct-client-reports-typed-passive-close.contract.md`) | an idle, already-started direct-TLS client whose real TLS listener is killed with `SIGKILL`, so the stream ends without `close_notify` | `Client.waitClosedDetailed` returns `.some (.tls (.io _))` with a non-empty diagnostic within 5,000 ms |
+
+The contracts name those non-default executables in their `Running` sections
+rather than the `lake env lean --run` form, so the fast derived driver list does
+not include them. Each fixture generates its certificates with the shell's
+`openssl` and reaches nothing outside loopback. A contract is an observation of
+`nats-server` 2.15.3, those fixture certificates and that peer behavior; none of
+them says anything about another server version, a proxy, or a trust store this
+repository does not run.
+
 `nix flake check` builds and runs the checks' executable in its sandbox, so a
 change that breaks it fails the check. `nats-server` is among the check's inputs,
-because the checks start a broker.
+because the checks start a broker. The sandbox runs the fast gate only; the
+direct-TLS contracts are the slow set and are skipped there.
 
 ## Trusted, not proven
 
 The core's proofs are the core's evidence. What this package trusts is Lean's
 standard library asynchronous IO and the libuv underneath it: socket connect,
 send, receive, timer and shutdown are library code, not this repository's
-proof. This package adds no theorem. The checks observe behavior against a real
-server; they do not establish it for every server or every interleaving.
+proof. For direct TLS it also trusts the shared `packages/transport-tls`
+OpenSSL bridge: OpenSSL makes the peer's trust, chain and host-name decisions,
+and the direct-TLS contracts observe the refusals and the accepted connections
+rather than proving that a peer was verified. This package adds no theorem. The
+checks observe behavior against a real server; they do not establish it for
+every server or every interleaving.
 
 ## Limits
 
@@ -242,8 +324,13 @@ server; they do not establish it for every server or every interleaving.
   is still possible — a read can enqueue more than the bound — but the checks do
   not manufacture one, because TCP segmentation decides whether a burst arrives
   in one read.
-- No reconnect, no TLS, no WebSocket; a dropped connection ends the client with
-  its cause. The WebSocket transport is a separate package (`packages/transport-ws`),
+- No reconnect and no WebSocket; a dropped connection ends the client with its
+  cause. The WebSocket transport is a separate package (`packages/transport-ws`),
   and this package does not depend on it.
+- The direct-TLS carrier is INFO-before-TLS on an existing TCP socket, not a
+  TLS-first handshake: the server's plaintext `INFO` is the protocol's first
+  bytes. There is no client certificate (mTLS), no session resumption, no
+  JetStream, and no setting that skips verification; the caller's host and port
+  are used as given, with no separate TLS port rule.
 - `Channel.flush` is a no-op: writes are not buffered and `send` completes only
   after the socket took the bytes. The protocol's flush is `Client.flush`.

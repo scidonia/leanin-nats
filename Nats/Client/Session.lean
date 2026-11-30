@@ -533,9 +533,9 @@ The two refusals a caller can repair differently are typed: a TLS demand the
 carrier cannot meet — the carrier established no verified TLS, as a plaintext
 `ws://` or TCP transport does — and a missing credential.  A credential that
 cannot bind its fields is the third, with its own reason.  The carrier's fact is
-the connection state's, so a verified `wss://` transport answers the same
-greeting, and this check and the handshake's can never disagree.  A refusal
-returns no outcome, so nothing reaches `Send`. -/
+the connection state's, so a verified `wss://` or direct TLS transport answers
+the same greeting, and this check and the handshake's can never disagree.  A
+refusal returns no outcome, so nothing reaches `Send`. -/
 def connect (state : State) (info : Info.Info) : Except ConnectError Outcome := do
   if Connection.tlsDemandUnmet state.connection info then
     throw .tlsRequired
