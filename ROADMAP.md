@@ -125,7 +125,7 @@ item branch is pushed, and no pull request is opened.
 | `MachineHandler` and `Service` | L4 | L5 | `start`, `Responder.drain`, `Responder.nextFault`, `Entry.cancel`, and the compiled-machine handler constructor |
 | workspace gate and docs | L5 | users | `scripts/check.sh`, package README, `packages/README.md`, the echo example |
 
-L0 declares the package library and the non-default executable targets in the package build surface; L1a and the later carrier items add their roots without editing the manifest. L0a pins the lower-layer revision and L1a's contracts consume that surface.
+L0 owns the initial build surface. L1a declares the `NatsTransportLeanIn` library and the `nats-transport-leanin-contract-channel` target in the shared package lakefile, while the later carrier items add only their roots. L0a shares the lakefile only for the dependency pin; it does not add carrier targets. The lakefile is an advisory shared surface between L1a and L0a, and the conductor reconciles the later pin.
 
 ```mermaid
 graph TD
@@ -199,6 +199,40 @@ carrier and the broker, and LeanIn's OpenSSL bridge remains trusted native code.
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "The first carrier item owns the package build surface: L1a declares the NatsTransportLeanIn library and channel target; L0a shares the lakefile only for the dependency pin.",
+      "changes": [
+        {
+          "item": "L1a",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractChannel.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ChannelPeers.lean",
+            "packages/transport-leanin/tests/L1-channel-tcp.contract.md",
+            "packages/transport-leanin/tests/L1-channel-tls.contract.md",
+            "packages/transport-leanin/tests/L1-channel-ws.contract.md",
+            "packages/transport-leanin/tests/L1-channel-wss.contract.md"
+          ],
+          "to": [
+            "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractChannel.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ChannelPeers.lean",
+            "packages/transport-leanin/tests/L1-channel-tcp.contract.md",
+            "packages/transport-leanin/tests/L1-channel-tls.contract.md",
+            "packages/transport-leanin/tests/L1-channel-ws.contract.md",
+            "packages/transport-leanin/tests/L1-channel-wss.contract.md",
+            "packages/transport-leanin/lakefile.lean"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    }
+  ],
   "collector": "leanin-transports",
   "base": "origin/main",
   "merge": "merge",
@@ -341,7 +375,6 @@ carrier and the broker, and LeanIn's OpenSSL bridge remains trusted native code.
     }
   ],
   "settlements": [],
-  "amendments": [],
   "items": [
     {
       "id": "L0",
@@ -414,7 +447,8 @@ carrier and the broker, and LeanIn's OpenSSL bridge remains trusted native code.
         "packages/transport-leanin/tests/L1-channel-tcp.contract.md",
         "packages/transport-leanin/tests/L1-channel-tls.contract.md",
         "packages/transport-leanin/tests/L1-channel-ws.contract.md",
-        "packages/transport-leanin/tests/L1-channel-wss.contract.md"
+        "packages/transport-leanin/tests/L1-channel-wss.contract.md",
+        "packages/transport-leanin/lakefile.lean"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
