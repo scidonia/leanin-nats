@@ -92,6 +92,28 @@ version it prints.
           ]
         }
       ]
+    },
+    {
+      "revision": 4,
+      "source": "#user",
+      "reason": "The user chose broker floor semantics: ACK, TERM and max-deliver exhaustion advance the contiguous floor, while NAK and working leave the delivery pending",
+      "changes": [
+        {
+          "item": "R1",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "literal transitions for ack, nak, working, term, ack-wait expiry and max-deliver exhaustion",
+            "the pending count stays within the bound and the floor advances only on ack",
+            "the delivery invariant is audited on the allowed axioms"
+          ],
+          "to": [
+            "literal transitions for ack, nak, working, term, ack-wait expiry and max-deliver exhaustion",
+            "the pending count stays within the bound and the floor advances on ack, term and max-deliver exhaustion while nak and working leave the delivery pending",
+            "the delivery invariant is audited on the allowed axioms"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/jetstream-runtime",
@@ -169,7 +191,7 @@ version it prints.
       "branch": "wi/r1",
       "evidence": [
         "literal transitions for ack, nak, working, term, ack-wait expiry and max-deliver exhaustion",
-        "the pending count stays within the bound and the floor advances only on ack",
+        "the pending count stays within the bound and the floor advances on ack, term and max-deliver exhaustion while nak and working leave the delivery pending",
         "the delivery invariant is audited on the allowed axioms"
       ],
       "commit": "jetstream: add the delivery and acknowledgement engine"
