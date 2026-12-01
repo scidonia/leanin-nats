@@ -144,7 +144,13 @@ version it prints.
       ]
     }
   ],
-  "settlements": [],
+  "settlements": [
+    {
+      "interface": "ACKEDPUB",
+      "commit": "3dbb336",
+      "reason": "publish-with-ack and submit-and-wait landed; adapters compile with focused edge checks, R6 owns the broker end-to-end"
+    }
+  ],
   "items": [
     {
       "id": "R1",
