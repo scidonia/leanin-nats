@@ -181,6 +181,11 @@ version it prints.
       "interface": "PULL",
       "commit": "92a54eb",
       "reason": "pull service runtime landed with 19 scripted checks; real-broker route owned by the example item"
+    },
+    {
+      "interface": "PUSH",
+      "commit": "a963895",
+      "reason": "push delivery runtime landed with nine grouped checks; two red-isolation residuals recorded"
     }
   ],
   "items": [
