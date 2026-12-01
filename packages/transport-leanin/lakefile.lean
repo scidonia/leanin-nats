@@ -6,9 +6,10 @@ open System Lake DSL
 
   The package builds against the LeanIn concurrency runtime, pinned to the
   revision this Lake dependency and the flake's source-only input both name.
-  Nothing here provides a NATS carrier yet: the package's one executable is a
-  loopback TCP smoke whose subject is `LeanIn.Net.Tcp` driven from a LeanIn
-  executor and scheduler.
+  The `NatsTransportLeanIn` library carries bytes over `nats://`, `tls://`,
+  `ws://` and `wss://`; the package's default executable is a loopback TCP
+  smoke whose subject is `LeanIn.Net.Tcp` driven from a LeanIn executor and
+  scheduler, and the channel contract driver is a non-default target.
 
   LeanIn builds its transitive `netuv` and `leanintls` extern libraries itself.
   Lake 4.35 links a dependency's transitive extern archives into a downstream
@@ -30,16 +31,29 @@ require nats from "../.."
 
 require leanin from git "https://github.com/scidonia/leanin" @ "a8e1252cf297a254e2ef1d2d36e361c163ecb7d6"
 
+/-! ## The transport library
+
+`NatsTransportLeanIn` is a default library.  Its modules live under
+`NatsTransport/`, and the globs name that whole tree rather than a single root
+module: this package has no `NatsTransportLeanIn.lean` beside the directory,
+and a root module is built from its source whether or not that file exists.
+A module added under the tree is compiled by the library without a further
+manifest edit.  The library has no native target or link setting of its own. -/
+
+@[default_target]
+lean_lib NatsTransportLeanIn where
+  globs := #[.submodules `NatsTransport]
+
 /-! ## The loopback smoke
 
 The smoke's root module imports its loopback peer, and an executable's root
 module is compiled on its own: the modules it imports must be provided by a
 library.  Both smoke modules are therefore one library target, which is what
 compiles `NatsTransportLeanInTest.SmokePeer` and puts its olean on the search
-path the executable is elaborated against.  The globs name the module tree
-rather than the library's default single root module: this package has no
-`NatsTransportLeanInTest.lean` beside the directory, and a root module is built
-from its source whether or not that file exists.  The library has no native
+path the executable is elaborated against.  The globs name the library's three
+modules one by one — the controlled channel peers, the smoke and its loopback
+peer — so the default build compiles those and not the non-default contract
+driver root, which its own executable declares.  The library has no native
 target or link setting of its own.
 
 `-luv` is the libuv that `netuv` wraps, and `-lssl -lcrypto` is the OpenSSL that
@@ -49,9 +63,22 @@ archives. -/
 
 @[default_target]
 lean_lib NatsTransportLeanInTest where
-  globs := #[.submodules `NatsTransportLeanInTest]
+  globs := #[.one `NatsTransportLeanInTest.ChannelPeers,
+             .one `NatsTransportLeanInTest.Smoke,
+             .one `NatsTransportLeanInTest.SmokePeer]
 
 @[default_target]
 lean_exe «nats-transport-leanin-smoke» where
   root := `NatsTransportLeanInTest.Smoke
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-! ## The channel contract driver
+
+The channel driver is non-default: a plain `lake build` builds the libraries
+and the smoke and does not require this driver's root module to exist.  It is
+built and run by target name once its root module is present, and it carries
+the same system libraries the smoke names. -/
+
+lean_exe «nats-transport-leanin-contract-channel» where
+  root := `NatsTransportLeanInTest.ContractChannel
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
