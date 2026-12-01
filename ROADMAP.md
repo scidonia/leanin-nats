@@ -192,6 +192,36 @@ version it prints.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 8,
+      "source": "#proposal",
+      "reason": "R7 landed the gate steps with JS2/JS3/JS4 labels that name different scenarios than their contracts; the labels are user-visible in the gate output, so the documentation item corrects those four label lines",
+      "changes": [
+        {
+          "item": "R8",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "README.md",
+            "docs/architecture.md",
+            "packages/README.md",
+            "code_map",
+            "AGENTS.md",
+            "flake.nix",
+            "examples/jetstream-service/README.md",
+            "packages/transport-tcp/README.md",
+            "packages/transport-ws/README.md"
+          ],
+          "to": [
+            "README.md",
+            "docs/architecture.md",
+            "code_map",
+            "scripts/check.sh"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/jetstream-runtime",
@@ -470,13 +500,8 @@ version it prints.
       "ownedPaths": [
         "README.md",
         "docs/architecture.md",
-        "packages/README.md",
         "code_map",
-        "AGENTS.md",
-        "flake.nix",
-        "examples/jetstream-service/README.md",
-        "packages/transport-tcp/README.md",
-        "packages/transport-ws/README.md"
+        "scripts/check.sh"
       ],
       "overlap": "advisory",
       "overlapNote": "documentation surfaces only; no other item writes them in this phase",
