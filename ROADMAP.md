@@ -26,6 +26,11 @@ and are not added to `Nats.lean`'s import graph.
 | `PULL` | R4 | the pull service runtime: a completion-paced fetch loop with an in-flight window | R6, R7 |
 | `ACKEDPUB` | R5 | publish-with-ack and submit-and-wait: the correlation and retry state machine and its transport adapters | R6, R7 |
 
+The flow item extends the push runtime's `Ops` with the raw publish, monotonic timer
+and accepted/started handler lifecycle it needs for the flow-control reply, idle
+heartbeats and ordered delivery; the push runtime's checks are rerun in that item so
+the extension is proven non-regressive.
+
 ## Delivery
 
 Items land on `dag/jetstream-runtime` by pull request, each cut from the current
