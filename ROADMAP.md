@@ -114,6 +114,28 @@ version it prints.
           ]
         }
       ]
+    },
+    {
+      "revision": 5,
+      "source": "#proposal",
+      "reason": "Flow control, heartbeat liveness and ordered delivery need publish, timer and handler-lifecycle hooks that the push runtime's Ops does not expose; the flow item extends that surface and reruns the push checks",
+      "changes": [
+        {
+          "item": "R3",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Nats/JetStream/Runtime/Flow.lean",
+            "NatsTest/JetStream/RuntimeFlow.lean"
+          ],
+          "to": [
+            "Nats/JetStream/Runtime/Flow.lean",
+            "NatsTest/JetStream/RuntimeFlow.lean",
+            "Nats/JetStream/Runtime/Push.lean"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/jetstream-runtime",
@@ -249,7 +271,8 @@ version it prints.
       ],
       "ownedPaths": [
         "Nats/JetStream/Runtime/Flow.lean",
-        "NatsTest/JetStream/RuntimeFlow.lean"
+        "NatsTest/JetStream/RuntimeFlow.lean",
+        "Nats/JetStream/Runtime/Push.lean"
       ],
       "overlap": "exclusive",
       "profile": "Standard",
