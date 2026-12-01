@@ -165,6 +165,33 @@ version it prints.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 7,
+      "source": "#proposal",
+      "reason": "Registering the push runtime's checks in the default suite exposes its RP8 concurrency assertion failing at execution; the fix belongs with the push runtime and its check module, so the wiring item takes those two files for one bounded correction",
+      "changes": [
+        {
+          "item": "R7",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Nats.lean",
+            "NatsTest/JetStream.lean",
+            "scripts/check.sh",
+            "Nats/JetStream/Invariants.lean"
+          ],
+          "to": [
+            "Nats.lean",
+            "NatsTest/JetStream.lean",
+            "scripts/check.sh",
+            "Nats/JetStream/Invariants.lean",
+            "Nats/JetStream/Runtime/Push.lean",
+            "NatsTest/JetStream/RuntimePush.lean"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/jetstream-runtime",
@@ -418,7 +445,9 @@ version it prints.
         "Nats.lean",
         "NatsTest/JetStream.lean",
         "scripts/check.sh",
-        "Nats/JetStream/Invariants.lean"
+        "Nats/JetStream/Invariants.lean",
+        "Nats/JetStream/Runtime/Push.lean",
+        "NatsTest/JetStream/RuntimePush.lean"
       ],
       "profile": "Standard",
       "workflow": "build-first",
