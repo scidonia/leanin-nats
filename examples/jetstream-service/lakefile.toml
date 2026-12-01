@@ -1,0 +1,58 @@
+name = "examples-jetstream-service"
+version = "0.1.0"
+license = "Apache-2.0"
+licenseFiles = ["../../LICENSE"]
+defaultTargets = ["jetstream-service-caller", "jetstream-service-push-server",
+  "jetstream-service-pull-server"]
+
+# The example uses the packages from outside: the core for the JetStream model,
+# the runtime loops and the administration/acknowledgement values, and the TCP
+# transport for the socket, the publish acknowledgement and the submit route.
+# It imports only published modules.
+[[require]]
+name = "nats"
+path = "../.."
+
+[[require]]
+name = "transport-tcp"
+path = "../../packages/transport-tcp"
+
+# The work payload, the stream and consumer configurations, and the
+# administration exchanges the entry points use.
+[[lean_lib]]
+name = "JetStreamServiceSupport"
+
+# The TCP operations the runtime loops are parameterized over: the push, flow
+# and pull surfaces, and the settlement commands they publish.
+[[lean_lib]]
+name = "JetStreamServiceTransport"
+
+# The push worker lives in a library module so the production entry point and a
+# test-only worker can run one implementation of the receive and settlement path.
+[[lean_lib]]
+name = "JetStreamServicePush"
+
+# The pull worker is a library module for the same reason: its entry point and a
+# test-only worker share the receive and settlement path.
+[[lean_lib]]
+name = "JetStreamServicePull"
+
+[[lean_exe]]
+name = "jetstream-service-caller"
+root = "JetStreamServiceCaller"
+
+[[lean_exe]]
+name = "jetstream-service-push-server"
+root = "JetStreamServicePushServer"
+
+[[lean_exe]]
+name = "jetstream-service-pull-server"
+root = "JetStreamServicePullServer"
+
+# A test-only executable: the same push worker with a publisher whose first
+# result publication is refused, so the refused publication's redelivery and
+# retry can be observed against a real broker.  It is not a default target; the
+# gate builds it by name before it runs the retry scenario.
+[[lean_exe]]
+name = "jetstream-service-push-fault-server"
+root = "JetStreamServicePushFaultServer"
