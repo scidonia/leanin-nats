@@ -26,10 +26,12 @@ and are not added to `Nats.lean`'s import graph.
 | `PULL` | R4 | the pull service runtime: a completion-paced fetch loop with an in-flight window | R6, R7 |
 | `ACKEDPUB` | R5 | publish-with-ack and submit-and-wait: the correlation and retry state machine and its transport adapters | R6, R7 |
 
-The flow item extends the push runtime's `Ops` with the raw publish, monotonic timer
-and accepted/started handler lifecycle it needs for the flow-control reply, idle
-heartbeats and ordered delivery; the push runtime's checks are rerun in that item so
-the extension is proven non-regressive.
+The flow layer wraps the push runtime's `Ops` instead of changing them: it counts a
+delivery as in flight when the wrapped `next` returns it (so a handler the runtime has
+spawned but not yet started is still counted) and clears it when the settlement returns,
+delays a flow-control reply until nothing is in flight, treats an idle heartbeat as
+liveness, and refuses a sequence gap in ordered mode. The push runtime's checks are
+re-run in that item so the wrapper is proven non-regressive.
 
 ## Delivery
 
@@ -137,6 +139,28 @@ version it prints.
             "Nats/JetStream/Runtime/Flow.lean",
             "NatsTest/JetStream/RuntimeFlow.lean",
             "Nats/JetStream/Runtime/Push.lean"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 6,
+      "source": "#proposal",
+      "reason": "The flow layer can count admitted deliveries at next-return and settlements at settle-return, so a spawned-but-not-started handler is still counted; no Push Ops change is needed and the surface stays with R2",
+      "changes": [
+        {
+          "item": "R3",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Nats/JetStream/Runtime/Flow.lean",
+            "NatsTest/JetStream/RuntimeFlow.lean",
+            "Nats/JetStream/Runtime/Push.lean"
+          ],
+          "to": [
+            "Nats/JetStream/Runtime/Flow.lean",
+            "NatsTest/JetStream/RuntimeFlow.lean"
           ],
           "basis": "shared-surface"
         }
@@ -276,8 +300,7 @@ version it prints.
       ],
       "ownedPaths": [
         "Nats/JetStream/Runtime/Flow.lean",
-        "NatsTest/JetStream/RuntimeFlow.lean",
-        "Nats/JetStream/Runtime/Push.lean"
+        "NatsTest/JetStream/RuntimeFlow.lean"
       ],
       "overlap": "exclusive",
       "profile": "Standard",
