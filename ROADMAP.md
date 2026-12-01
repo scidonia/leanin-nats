@@ -171,6 +171,11 @@ version it prints.
       "interface": "ACKEDPUB",
       "commit": "3dbb336",
       "reason": "publish-with-ack and submit-and-wait landed; adapters compile with focused edge checks, R6 owns the broker end-to-end"
+    },
+    {
+      "interface": "DELIVERY",
+      "commit": "563910f",
+      "reason": "delivery and acknowledgement engine landed; theorem audited, 13 focused checks"
     }
   ],
   "items": [
