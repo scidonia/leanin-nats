@@ -237,6 +237,11 @@ version it prints.
       "interface": "PUSH",
       "commit": "a963895",
       "reason": "push delivery runtime landed with nine grouped checks; two red-isolation residuals recorded"
+    },
+    {
+      "interface": "FLOW",
+      "commit": "1b4422b",
+      "reason": "flow control, heartbeats and ordered delivery landed with ten Flow checks plus R2's nine; two residuals recorded"
     }
   ],
   "items": [
