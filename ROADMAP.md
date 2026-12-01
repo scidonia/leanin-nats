@@ -176,6 +176,11 @@ version it prints.
       "interface": "DELIVERY",
       "commit": "563910f",
       "reason": "delivery and acknowledgement engine landed; theorem audited, 13 focused checks"
+    },
+    {
+      "interface": "PULL",
+      "commit": "92a54eb",
+      "reason": "pull service runtime landed with 19 scripted checks; real-broker route owned by the example item"
     }
   ],
   "items": [
