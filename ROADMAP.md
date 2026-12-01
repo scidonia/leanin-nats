@@ -1,316 +1,263 @@
-# Roadmap — JetStream KV and object store
+# Roadmap — JetStream runtime phase
 
-This roadmap adds two client layers over the existing JetStream base: a key-value
-store and an object (blob) store. Both sit on the one-shot transport primitives
-already in the tree — `Client.publishWithReply`, `Client.fetch`, `Client.request`
-and the acknowledgement model — plus one new broker verb, the stream-message get,
-which reads one stored message by sequence or by subject.
+This phase builds the runtime the previous layers left out: a delivery and
+acknowledgement engine, push and pull consumption with completion-paced
+settlement, the client's publish-with-ack and submit-and-wait composition, and
+an end-to-end service example. It sits on the merged pure base (configuration,
+administration, ack protocol, pull fetch, message get), the KV and object
+clients, and the one-shot transport primitives.
 
-The KV layer is additive: a bucket is a stream whose subjects are `$KV.<bucket>.>`
-with one message per subject, so a put is a publish whose acknowledgement is the
-store's error channel and a get is a stream-message get by subject. The object
-layer is a metadata subject per object and a sequence of chunk subjects, each
-chunk a stored message.
+This is one phase and one collector. The phase ends when every item is merged,
+the full gate is green, and one pull request lands on `main`; the next phase is
+cut from that new `main`, not from this collector. There is no separate program
+file: the phase boundary is the final pull request, recorded in the run state.
 
-Each item below is independently deliverable; the router below names the
-interfaces that cross item boundaries.
+The library root stays `IO`-free. The runtime modules are `IO` modules that live
+beside `Nats/Service/Runtime.lean`, are imported by the example and the checks,
+and are not added to `Nats.lean`'s import graph.
 
 ## Interfaces
 
-- **Stream-message get (G1).** `$JS.API.STREAM.MSG.GET.<stream>` request and
-  response: read one message by sequence, by last subject, or by next subject
-  after a given sequence. Its response carries the stored message's subject,
-  sequence, payload and headers, or a typed terminal status. K2, B2 and K3
-  consume this read path.
-- **KV bucket and key mapping (K1).** The `KV_<bucket>` stream configuration,
-  `$KV.<bucket>.<key>` subject mapping, key validity, and the operation and
-  expected-sequence headers a mutation carries. K2 and K3 consume it.
-- **Object metadata and chunking (B1).** The metadata JSON, the `$O.<bucket>.M.<name>`
-  and `$O.<bucket>.C.<nuid>` subject scheme, the chunk size and the digest rule.
-  B2 consumes it.
-- **Transport primitives (existing).** Both layers are callers of the one-shot
-  publish, request and fetch paths; neither adds a transport.
-- **Public surface and gate wiring (I1).** The library root imports, the check
-  registration, and the example gate steps that make the new modules and their
-  contracts part of the default build and suite.
+| Id | Owner | Surface | Consumed by |
+| --- | --- | --- | --- |
+| `DELIVERY` | R1 | the delivery and acknowledgement engine: pending delivery, ack wait, max deliver, redelivery, settlement outcomes | R2, R4, R5, R6, R7 |
+| `PUSH` | R2 | the push delivery runtime: subscribe to a delivery subject, hand each delivery to a handler, settle on completion | R3, R6, R7 |
+| `FLOW` | R3 | flow-control acknowledgement and idle-heartbeat monitoring for the push loop | R6, R7 |
+| `PULL` | R4 | the pull service runtime: a completion-paced fetch loop with an in-flight window | R6, R7 |
+| `ACKEDPUB` | R5 | publish-with-ack and submit-and-wait: the correlation and retry state machine and its transport adapters | R6, R7 |
 
 ## Delivery
 
-Items land on `dag/kv-blob` by pull request, each cut from the current collector
-tip and merged immediately, so the merged tree is the tested tree. `main` is
-touched only by the final pull request. The KV and object routes carry
-behavior contracts against a local `nats-server` with JetStream enabled; the
-broker observations are scoped to that version and build.
-
-The documentation item also owns one source docstring: the digest note in
-`Nats/JetStream/Object/Chunk.lean` said the digest checks chunk boundaries and
-count, but SHA-256 covers the assembled content, and re-splitting identical
-bytes preserves it. The documentation item corrects that statement; chunk
-count and size are asserted separately by the object contract.
+Items land on `dag/jetstream-runtime` by pull request, each cut from the current
+collector tip and merged immediately. The roadmap's `gate` is the workspace gate
+run at each acceptance and again on the whole collector before the final pull
+request. The example's broker observations are scoped to the `nats-server`
+version it prints.
 
 ```json
 {
-  "version": 1,
-  "amendments": [
-    {
-      "revision": 2,
-      "source": "#proposal",
-      "reason": "I1's wiki stage exposed two documentation surfaces with no owner: the flake gate-summary comment and the object example README; D1 owns the documentation surface and re-derives the gate inventories",
-      "changes": [
-        {
-          "item": "D1",
-          "field": "ownedPaths",
-          "kind": "ownership",
-          "from": [
-            "README.md",
-            "docs/architecture.md",
-            "packages/README.md",
-            "code_map",
-            "AGENTS.md",
-            "examples/jetstream-echo/README.md"
-          ],
-          "to": [
-            "README.md",
-            "docs/architecture.md",
-            "packages/README.md",
-            "code_map",
-            "AGENTS.md",
-            "examples/jetstream-echo/README.md",
-            "examples/jetstream-object/README.md",
-            "flake.nix"
-          ],
-          "basis": "boundary"
-        }
-      ]
-    },
-    {
-      "revision": 3,
-      "source": "#proposal",
-      "reason": "D1's drift check found Object/Chunk.lean overstates what the digest proves; the inaccuracy lives in source, so the documentation item corrects that docstring while D1 is its owner",
-      "changes": [
-        {
-          "item": "D1",
-          "field": "ownedPaths",
-          "kind": "ownership",
-          "from": [
-            "README.md",
-            "docs/architecture.md",
-            "packages/README.md",
-            "code_map",
-            "AGENTS.md",
-            "examples/jetstream-echo/README.md",
-            "examples/jetstream-object/README.md",
-            "flake.nix"
-          ],
-          "to": [
-            "README.md",
-            "docs/architecture.md",
-            "packages/README.md",
-            "code_map",
-            "AGENTS.md",
-            "examples/jetstream-echo/README.md",
-            "examples/jetstream-object/README.md",
-            "flake.nix",
-            "Nats/JetStream/Object/Chunk.lean"
-          ],
-          "basis": "shared-surface"
-        }
-      ]
-    }
-  ],
-  "collector": "dag/kv-blob",
+  "version": 2,
+  "collector": "dag/jetstream-runtime",
   "base": "origin/main",
   "merge": "merge",
   "delivery": "pr",
   "ci": "advisory",
+  "gate": "nix develop -c bash scripts/check.sh",
+  "interfaces": [
+    {
+      "id": "DELIVERY",
+      "name": "delivery and acknowledgement engine",
+      "owner": "R1",
+      "surface": ["Nats/JetStream/Delivery.lean"]
+    },
+    {
+      "id": "PUSH",
+      "name": "push delivery runtime",
+      "owner": "R2",
+      "surface": ["Nats/JetStream/Runtime/Push.lean"]
+    },
+    {
+      "id": "FLOW",
+      "name": "flow control and idle heartbeat",
+      "owner": "R3",
+      "surface": ["Nats/JetStream/Runtime/Flow.lean"]
+    },
+    {
+      "id": "PULL",
+      "name": "pull service runtime",
+      "owner": "R4",
+      "surface": ["Nats/JetStream/Runtime/Pull.lean"]
+    },
+    {
+      "id": "ACKEDPUB",
+      "name": "publish-with-ack and submit-and-wait",
+      "owner": "R5",
+      "surface": [
+        "Nats/JetStream/Submit.lean",
+        "packages/transport-tcp/NatsTransport/JetStream.lean",
+        "packages/transport-ws/NatsTransport/WS/JetStream.lean"
+      ]
+    }
+  ],
+  "settlements": [],
   "items": [
     {
-      "id": "G1",
-      "title": "Stream-message get model",
-      "outcome": "The pure model of the `$JS.API.STREAM.MSG.GET.<stream>` request and response: read one stored message by sequence, by last subject, or by next subject after a sequence, with the stored subject, sequence, payload and headers, or a typed terminal status; checked JSON on both directions and literal-byte checks.",
+      "id": "R1",
+      "title": "Delivery and acknowledgement engine",
+      "outcome": "A pure engine for one consumer's deliveries: a delivery is taken with its acknowledgement address, settles as ack, nak, working or term, is redelivered after its acknowledgement wait or its maximum delivery count, and reports the pending set and the acknowledged floor; a theorem states that a settlement removes exactly its delivery and that the pending count never exceeds the configured bound.",
       "dependsOn": [],
       "ownedPaths": [
-        "Nats/JetStream/Get.lean",
-        "NatsTest/JetStream/Get.lean"
+        "Nats/JetStream/Delivery.lean",
+        "Nats/JetStream/Invariants/Delivery.lean",
+        "NatsTest/JetStream/Delivery.lean"
       ],
-      "profile": "Assurance",
-      "workflow": "build-first",
-      "delivery": "pr",
-      "branch": "wi/g1",
-      "evidence": [
-        "checked request encoder and response decoder over literal JSON for each selector shape",
-        "a mixed-selector request is refused",
-        "terminal statuses decode to their typed outcome",
-        "the focused core check runs green"
-      ],
-      "commit": "jetstream: add the stream message get model"
-    },
-    {
-      "id": "K1",
-      "title": "KV bucket and key model",
-      "outcome": "The pure KV mapping: a bucket is the `KV_<bucket>` stream over `$KV.<bucket>.>` with one message per subject, allow-rollup, discard-new and the requested history/age/storage; keys are validated and mapped to subjects; mutations carry the delete/purge operation header and the expected-last-subject-sequence header for create and update. Backed by literal checks.",
-      "dependsOn": [],
-      "ownedPaths": [
-        "Nats/JetStream/Kv.lean",
-        "Nats/JetStream/Kv/Key.lean",
-        "Nats/JetStream/Kv/Bucket.lean",
-        "NatsTest/JetStream/Kv.lean"
-      ],
+      "overlap": "exclusive",
       "profile": "Standard",
       "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/r1",
       "evidence": [
-        "literal key-to-subject mapping and the rejected key shapes",
-        "the bucket stream configuration's literal fields",
-        "the operation and expected-sequence headers are built and read back",
-        "the focused core check runs green"
+        "literal transitions for ack, nak, working, term, ack-wait expiry and max-deliver exhaustion",
+        "the pending count stays within the bound and the floor advances only on ack",
+        "the delivery invariant is audited on the allowed axioms"
       ],
-      "commit": "jetstream: add the kv bucket and key model"
+      "commit": "jetstream: add the delivery and acknowledgement engine"
     },
     {
-      "id": "B1",
-      "title": "Object metadata and chunk model",
-      "outcome": "The pure object-store mapping: metadata JSON per object (name, bucket, description, size, chunk count, digest, modification time, deletion), the `$O.<bucket>.M.<name>` and `$O.<bucket>.C.<nuid>` subjects, and the chunking rule at a fixed chunk size with a content digest. Backed by literal checks.",
-      "dependsOn": [],
+      "id": "R2",
+      "title": "Push delivery runtime",
+      "outcome": "A runtime that subscribes to a push consumer's delivery subject, feeds each delivery to a caller-supplied handler, and settles it after the handler completes: ack on success, nak on failure, term on an explicit refusal, and nothing before completion; the loop carries the caller's transport operations and is transport-neutral.",
+      "dependsOn": ["R1"],
+      "consumes": ["DELIVERY"],
       "ownedPaths": [
-        "Nats/JetStream/Object.lean",
-        "Nats/JetStream/Object/Meta.lean",
-        "Nats/JetStream/Object/Chunk.lean",
-        "NatsTest/JetStream/Object.lean"
+        "Nats/JetStream/Runtime/Push.lean",
+        "NatsTest/JetStream/RuntimePush.lean"
       ],
+      "overlap": "exclusive",
       "profile": "Standard",
       "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/r2",
       "evidence": [
-        "metadata JSON round-trips its literal fields",
-        "the chunk/meta subject scheme and chunk boundaries",
-        "the digest covers the assembled content",
-        "the focused core check runs green"
+        "a scripted transport shows no settlement before the handler returns and ack on success",
+        "a failing handler produces nak and a refusing handler produces term",
+        "a concurrent redelivery is settled once, not twice"
       ],
-      "commit": "jetstream: add the object store metadata model"
+      "commit": "jetstream: add the push delivery runtime"
     },
     {
-      "id": "K2",
-      "title": "KV operations over a broker",
-      "outcome": "A caller can create a bucket, put, get, create-if-absent, compare-and-update and delete a key through the public client against a real broker, with the acknowledgement and the stream-message get as the only channels; the contract observes the typed conflicting-sequence and missing-key outcomes on a local JetStream broker.",
-      "dependsOn": [
-        "G1",
-        "K1"
-      ],
+      "id": "R3",
+      "title": "Flow control, heartbeats and ordered delivery",
+      "outcome": "The push loop answers a flow-control request on its reply subject after draining, monitors idle heartbeats and reports a missing heartbeat as a typed stall, and an ordered mode refuses a sequence gap instead of delivering out of order.",
+      "dependsOn": ["R2"],
+      "consumes": ["PUSH"],
       "ownedPaths": [
-        "Nats/JetStream/Kv/Client.lean",
-        "examples/jetstream-kv/"
+        "Nats/JetStream/Runtime/Flow.lean",
+        "NatsTest/JetStream/RuntimeFlow.lean"
       ],
-      "profile": "Assurance",
+      "overlap": "exclusive",
+      "profile": "Standard",
       "workflow": "build-first",
       "delivery": "pr",
-      "branch": "wi/k2",
+      "branch": "wi/r3",
       "evidence": [
-        "a real-broker contract for put/get/delete",
-        "create-if-absent over an existing key is refused with the typed conflict",
-        "compare-and-update refuses a stale sequence",
-        "the contract fails at its own assertion on the pre-fix route cut"
+        "a flow-control request is answered only after the in-flight handler returns",
+        "a missing idle heartbeat is reported as a typed stall after the configured interval",
+        "an ordered delivery refuses a sequence gap while accepting the next in-order delivery"
       ],
-      "commit": "jetstream: add kv operations over a broker"
+      "commit": "jetstream: add flow control, heartbeats and ordered delivery"
     },
     {
-      "id": "B2",
-      "title": "Object operations over a broker",
-      "outcome": "A caller can create a bucket, put an object of several chunks, get it back byte for byte, list the bucket and delete an object through the public client against a real broker; the contract observes whole-object integrity and the chunk layout on a local JetStream broker.",
-      "dependsOn": [
-        "G1",
-        "B1"
-      ],
+      "id": "R4",
+      "title": "Pull service runtime",
+      "outcome": "A completion-paced pull loop over the fetch primitive: it keeps an in-flight window filled, hands each delivery to a handler, settles each after completion, and stops cleanly at a caller-supplied deadline or close, without pulling a new batch while the window is full.",
+      "dependsOn": ["R1"],
+      "consumes": ["DELIVERY"],
       "ownedPaths": [
-        "Nats/JetStream/Object/Client.lean",
-        "examples/jetstream-object/"
+        "Nats/JetStream/Runtime/Pull.lean",
+        "NatsTest/JetStream/RuntimePull.lean"
       ],
-      "profile": "Assurance",
+      "overlap": "exclusive",
+      "profile": "Standard",
       "workflow": "build-first",
       "delivery": "pr",
-      "branch": "wi/b2",
+      "branch": "wi/r4",
       "evidence": [
-        "a real-broker contract for multi-chunk put and get",
-        "the assembled bytes and digest match the submitted object",
-        "the listing names the stored object",
-        "the contract fails at its own assertion on the pre-fix route cut"
+        "the in-flight window is respected: no new fetch while it is full",
+        "settlements happen only after the handler completes",
+        "a deadline or close ends the loop with its typed cause and no unsettled delivery"
       ],
-      "commit": "jetstream: add object store operations over a broker"
+      "commit": "jetstream: add the pull service runtime"
     },
     {
-      "id": "K3",
-      "title": "KV watch, history and purge",
-      "outcome": "A caller can read a key's history and purge a key's history, and can watch a bucket's keys from an initial position through an ordered pull consumer that reports updates and delete markers in sequence order; the contract observes a watch that sees a put and its delete.",
-      "dependsOn": [
-        "K2"
-      ],
+      "id": "R5",
+      "title": "Publish-with-ack and submit-and-wait",
+      "outcome": "A pure correlation machine and its two transport adapters: a publish that returns the stream acknowledgement, a submit that carries a reply inbox and settles when the caller's result or a bounded deadline arrives, and a retry path that reuses the message id within the stream's duplicate window instead of storing a second copy.",
+      "dependsOn": [],
       "ownedPaths": [
-        "Nats/JetStream/Kv/Watch.lean",
-        "Nats/JetStream/Kv/Client.lean",
-        "examples/jetstream-kv/"
+        "Nats/JetStream/Submit.lean",
+        "NatsTest/JetStream/Submit.lean",
+        "packages/transport-tcp/NatsTransport/JetStream.lean",
+        "packages/transport-ws/NatsTransport/WS/JetStream.lean"
       ],
-      "profile": "Assurance",
+      "overlap": "exclusive",
+      "profile": "Standard",
       "workflow": "build-first",
       "delivery": "pr",
-      "branch": "wi/k3",
+      "branch": "wi/r5",
       "evidence": [
-        "a real-broker watch contract observing a put and its delete marker in sequence order",
-        "history returns the key's stored revisions",
-        "purge removes the key's revisions",
-        "the contract fails at its own assertion on the pre-fix route cut"
+        "a publish acknowledgement is classified into stored, duplicate and refused",
+        "a submit settles on its reply inbox and times out with a typed outcome",
+        "a retry reuses the message id and the duplicate window reports one stored message"
       ],
-      "commit": "jetstream: add kv watch, history and purge"
+      "commit": "jetstream: add publish-with-ack and submit-and-wait"
     },
     {
-      "id": "I1",
+      "id": "R6",
+      "title": "JetStream service example",
+      "outcome": "An example package with a caller, a push service and a pull service over one stream: the caller submits work with a reply inbox and receives the service's result; the push and pull services settle each delivery after their handler returns; real-broker contracts observe the round trip, the ack after completion, and the retry of a failed handler.",
+      "dependsOn": ["R2", "R3", "R4", "R5"],
+      "consumes": ["PUSH", "FLOW", "PULL", "ACKEDPUB"],
+      "ownedPaths": ["examples/jetstream-service/"],
+      "overlap": "exclusive",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/r6",
+      "evidence": [
+        "a real-broker contract for the push service round trip with the ack after completion",
+        "a real-broker contract for the pull service with a bounded in-flight window",
+        "a failing handler is redelivered and the retry is what the caller receives",
+        "each scenario fails at its own assertion on an isolated cut"
+      ],
+      "commit": "jetstream: add the jetstream service example"
+    },
+    {
+      "id": "R7",
       "title": "Public surface and gate wiring",
-      "outcome": "The library root imports the new modules, the check suite registers their checks, and the workspace gate builds the KV and object example packages and runs their contracts as separate live steps; a missing selected driver is a nonzero failure.",
-      "dependsOn": [
-        "K1",
-        "B1",
-        "K2",
-        "B2",
-        "K3"
-      ],
-      "ownedPaths": [
-        "Nats.lean",
-        "NatsTest/JetStream.lean",
-        "scripts/check.sh"
-      ],
+      "outcome": "The pure modules are imported by the library root and the checks are registered in the suite; the example's selectors are separate gate steps; the IO runtime modules stay out of `Nats.lean`'s import graph and are imported directly by the example and the checks; a missing selected driver is a nonzero failure.",
+      "dependsOn": ["R1", "R2", "R3", "R4", "R5", "R6"],
+      "overlap": "advisory",
+      "overlapNote": "Nats.lean, NatsTest/JetStream.lean and scripts/check.sh are shared registration files; the conductor merges at acceptance and re-gates",
+      "ownedPaths": ["Nats.lean", "NatsTest/JetStream.lean", "scripts/check.sh"],
       "profile": "Standard",
       "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/r7",
       "evidence": [
-        "the default build imports every new module",
+        "the default build compiles the pure modules and leaves the IO runtime out of the root import graph",
         "the suite runs the new checks",
         "the gate runs each example contract and fails on an absent selected driver"
       ],
-      "commit": "jetstream: expose the kv and object surfaces"
+      "commit": "jetstream: expose the runtime surfaces"
     },
     {
-      "id": "D1",
-      "title": "KV and object documentation",
-      "outcome": "The repository's README, architecture page, package boundary and code map describe the KV and object layers, their call paths and their evidence, with counts re-derived from the tree and broker claims scoped to the observed version.",
-      "dependsOn": [
-        "I1"
-      ],
+      "id": "R8",
+      "title": "Runtime documentation",
+      "outcome": "The repository's README, architecture page, package boundary, code map and the example README describe the runtime layers, their call paths, their evidence and the phase boundary, with counts re-derived from the tree and broker claims scoped to the observed version.",
+      "dependsOn": ["R7"],
       "ownedPaths": [
         "README.md",
         "docs/architecture.md",
         "packages/README.md",
-        "code_map",
+        "code_map/",
         "AGENTS.md",
-        "examples/jetstream-echo/README.md",
-        "examples/jetstream-object/README.md",
         "flake.nix",
-        "Nats/JetStream/Object/Chunk.lean"
+        "examples/jetstream-service/README.md"
       ],
+      "overlap": "advisory",
+      "overlapNote": "documentation surfaces only; no other item writes them in this phase",
       "profile": "Standard",
       "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/r8",
       "evidence": [
         "every added statement traces to the source or a contract",
         "counts re-derived from the build and suite",
         "broker claims name the observed server version",
-        "taxonomy and citations are current"
+        "the phase boundary and the absent runtime pieces are stated"
       ],
-      "commit": "docs: describe the jetstream kv and object layers"
+      "commit": "docs: describe the jetstream runtime"
     }
   ]
 }
