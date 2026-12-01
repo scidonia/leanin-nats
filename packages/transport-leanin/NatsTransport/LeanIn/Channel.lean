@@ -412,11 +412,23 @@ def write (channel : Channel) (bytes : ByteArray) :
 
 /-- Release the connection.
 
-A plain TCP client closes its socket. A TLS stream sends `close_notify` and
-closes the socket it owns. A WebSocket route sends a normal close frame, waits
-for the peer's answer within the layer's bound, and releases the transport. A
-failure is the carrier's or the WebSocket layer's typed cause on
-`OperationError`; whether a repeated close reports the same completed result is
+The first close tears the connection down: a plain TCP client closes its
+socket. A TLS stream sends `close_notify` and closes the socket it owns. A
+WebSocket route sends a normal close frame, waits for the peer's answer within
+the layer's bound, and releases the transport.
+
+**A close after a successful close succeeds without closing again.** The
+carrier owns that result: a TCP client whose native close was acknowledged
+makes a later call a no-op, a TLS stream reports the first close's successful
+outcome without producing another `close_notify`, and a WebSocket client
+reports the outcome it recorded without writing a second close frame. Two
+sequential closes on one channel therefore both return `.ok ()`, on every
+route — `tcp`, `tls`, `ws` and `wss` — and the peer sees exactly one normal
+close exchange. This operation keeps no close state of its own.
+
+A close that fails, including the first, still reports the failure: the
+carrier's or the WebSocket layer's typed cause on `OperationError`. Whether a
+close attempted after a failed close retries or reports that failure again is
 the carrier's own behaviour, not a promise this operation adds.
 -/
 def close (channel : Channel) : LeanIn.Task.EAsync OperationError Unit :=

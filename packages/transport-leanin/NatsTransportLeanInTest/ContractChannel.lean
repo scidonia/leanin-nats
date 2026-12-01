@@ -2479,6 +2479,235 @@ private def runTls8 : IO UInt32 := do
   | none => cleanup; return 2
   | some (cert, key) => runTls8With cleanup cert key
 
+/-! ## `CAN5` — two sequential public closes on one channel per carrier -/
+
+/-- Connect one carrier's controlled endpoint through the public channel,
+reporting an establishment failure as setup. -/
+private def can5Connect (tag : String) (endpoint : Nats.Transport.LeanIn.Endpoint) :
+    Task.EAsync IO.Error Nats.Transport.LeanIn.Channel := do
+  match ← captureChannel (Nats.Transport.LeanIn.Channel.connect endpoint) with
+  | .ok channel => pure channel
+  | .error error =>
+    throw (IO.userError
+      s!"CAN5 {tag}: the public Channel.connect did not establish a channel \
+({renderChannelError error})")
+
+/-- Invoke public `Channel.close` twice on one channel. The first result is
+checked here: a first-close failure is setup, so the relation's second operand
+is only observed after the first close succeeded. -/
+private def can5ClosePair (tag : String) (channel : Nats.Transport.LeanIn.Channel) :
+    Task.EAsync IO.Error
+      (Except Nats.Transport.LeanIn.OperationError Unit
+        × Except Nats.Transport.LeanIn.OperationError Unit) := do
+  let first ← captureOperation (Nats.Transport.LeanIn.Channel.close channel)
+  match first with
+  | .error error =>
+    throw (IO.userError
+      s!"{tag}: the first public Channel.close failed ({renderOperationError error})")
+  | .ok () =>
+    let second ← captureOperation (Nats.Transport.LeanIn.Channel.close channel)
+    pure (first, second)
+
+/-- Await the peer's final trace and report its setup failure, if any. -/
+private def can5AwaitPeer (tag : String) (clock : Runtime.Clock) (cell : Task.Task Unit)
+    (failure : IO (Option ChannelPeers.Failure)) : Task.EAsync IO.Error Unit := do
+  awaitC2Peer tag clock cell
+  match ← Task.EAsync.ofAsync (Task.Async.ofIO failure) with
+  | some reported =>
+    throw (IO.userError s!"{tag}: the controlled peer reported: {reported.message}")
+  | none => pure ()
+
+/-- One route's relation: both close results must be `.ok ()` and the peer's
+structured observation must hold. -/
+private def can5Relation (route : String)
+    (first second : Except Nats.Transport.LeanIn.OperationError Unit)
+    (body : Bool) (bodyDetail : String) : C2Relation :=
+  let firstOk := match first with | .ok () => true | .error _ => false
+  let secondOk := match second with | .ok () => true | .error _ => false
+  { name := route
+    holds := firstOk && secondOk && body
+    detail := s!"first close {renderOperationResult first}; second close \
+{renderOperationResult second}; {bodyDetail}" }
+
+/-- Stop one route phase after its peer settled and its trace was read. -/
+private def can5FinishPhase {α : Type} (tag : String) (peerShutdown : IO Unit)
+    (poolShutdown : IO Unit) (outcome : Except IO.Error α) : IO α := do
+  peerShutdown
+  poolShutdown
+  stopRuntime tag
+  match outcome with
+  | .error error => throw (IO.userError s!"{tag}: {error}")
+  | .ok value => pure value
+
+/-- `CAN5` plain TCP: one accepted connection and the caller's orderly end. -/
+private def can5TcpPhase : IO C2Relation := do
+  let peer ← ChannelPeers.TcpClosePeer.start
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let body : Task.EAsync IO.Error C2Relation := do
+    let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+    let channel ← can5Connect "tcp" (.tcp "127.0.0.1" peer.port 3)
+    let (first, second) ← can5ClosePair "CAN5 tcp" channel
+    can5AwaitPeer "CAN5 tcp" clock
+      (← Task.EAsync.ofAsync (Task.Async.ofIO peer.settled)) peer.failure
+    let trace ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+    unless trace.accepted.isSome do
+      throw (IO.userError "CAN5 tcp: the peer recorded no accepted connection")
+    let body :=
+      match trace.accepted, trace.orderlyEnd with
+      | some accepted, some ended => ended.id == accepted.id
+      | _, _ => false
+    let detail :=
+      s!"the peer recorded the caller's orderly end on {renderEvent trace.orderlyEnd} \
+(accepted {renderEvent trace.accepted})"
+    pure (can5Relation "tcp" first second body detail)
+  let outcome ← Runtime.run executor body
+  can5FinishPhase "CAN5 tcp" peer.shutdown (pure ()) outcome
+
+/-- `CAN5` direct TLS: one accepted connection and the close-notify exchange. -/
+private def can5TlsPhase (cert key : System.FilePath) : IO C2Relation := do
+  let peer ← ChannelPeers.TlsClosePeer.start cert key
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let pool ← Runtime.BlockingPool.new 4
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let config : LeanIn.Net.Tls.Config := { caFile := some cert }
+  let body : Task.EAsync IO.Error C2Relation := do
+    let _ ← Task.MonadAsync.spawn (peer.serve hooks pool clock)
+    let channel ← can5Connect "tls" (.tls "127.0.0.1" peer.port config 3)
+    let (first, second) ← can5ClosePair "CAN5 tls" channel
+    can5AwaitPeer "CAN5 tls" clock
+      (← Task.EAsync.ofAsync (Task.Async.ofIO peer.settled)) peer.failure
+    let trace ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+    unless trace.accepted.isSome && trace.handshake.isSome do
+      throw (IO.userError
+        "CAN5 tls: the peer recorded no accepted connection with a completed handshake")
+    let body :=
+      match trace.accepted, trace.receivedCloseNotify, trace.sentCloseNotify,
+          trace.terminalEof with
+      | some accepted, some received, some sent, some ended =>
+        received.id == accepted.id && sent.id == accepted.id && ended.id == accepted.id
+          && received.order < sent.order
+          && trace.receivedCloseNotifyCount == 1
+          && trace.sentCloseNotifyCount == 1
+          && trace.anomalies.isEmpty
+      | _, _, _, _ => false
+    let detail :=
+      s!"the peer recorded {trace.receivedCloseNotifyCount} close_notify received \
+({renderEvent trace.receivedCloseNotify}) and {trace.sentCloseNotifyCount} sent \
+({renderEvent trace.sentCloseNotify}) in that order, {trace.anomalies.size} other alerts, \
+and the bounded terminal EOF {renderEvent trace.terminalEof} (accepted \
+{renderEvent trace.accepted})"
+    pure (can5Relation "tls" first second body detail)
+  let outcome ← Runtime.run executor body
+  can5FinishPhase "CAN5 tls" peer.shutdown
+    (Runtime.BlockingPool.shutdown pool) outcome
+
+/-- `CAN5` plain WebSocket: one Upgrade and one close-frame exchange. -/
+private def can5WsPhase : IO C2Relation := do
+  let peer ← ChannelPeers.WsClosePeer.start
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let body : Task.EAsync IO.Error C2Relation := do
+    let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+    let channel ← can5Connect "ws" (.ws "127.0.0.1" peer.port "/" 3)
+    let (first, second) ← can5ClosePair "CAN5 ws" channel
+    can5AwaitPeer "CAN5 ws" clock
+      (← Task.EAsync.ofAsync (Task.Async.ofIO peer.settled)) peer.failure
+    let trace ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+    unless trace.accepted.isSome && trace.upgrade.isSome && trace.upgradeResponse.isSome do
+      throw (IO.userError
+        "CAN5 ws: the peer recorded no completed Upgrade on its accepted connection")
+    let body :=
+      match trace.accepted, trace.closeRequest, trace.closeReply, trace.extraCloseRequest with
+      | some accepted, some request, some reply, none =>
+        request.id == accepted.id && reply.id == accepted.id && request.order < reply.order
+      | _, _, _, _ => false
+    let detail :=
+      s!"the peer parsed the close frame on {renderEvent trace.closeRequest} and replied on \
+{renderEvent trace.closeReply} (accepted {renderEvent trace.accepted}; extra request \
+{renderEvent trace.extraCloseRequest})"
+    pure (can5Relation "ws" first second body detail)
+  let outcome ← Runtime.run executor body
+  can5FinishPhase "CAN5 ws" peer.shutdown (pure ()) outcome
+
+/-- `CAN5` secure WebSocket: verified TLS, one Upgrade and one close-frame
+exchange. -/
+private def can5WssPhase (cert key : System.FilePath) : IO C2Relation := do
+  let peer ← ChannelPeers.WssClosePeer.start cert key
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let pool ← Runtime.BlockingPool.new 4
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let config : LeanIn.Net.Tls.Config := { caFile := some cert }
+  let body : Task.EAsync IO.Error C2Relation := do
+    let _ ← Task.MonadAsync.spawn (peer.serve hooks pool clock)
+    let channel ← can5Connect "wss" (.wss "127.0.0.1" peer.port config "/" 3)
+    let (first, second) ← can5ClosePair "CAN5 wss" channel
+    can5AwaitPeer "CAN5 wss" clock
+      (← Task.EAsync.ofAsync (Task.Async.ofIO peer.settled)) peer.failure
+    let trace ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+    unless trace.accepted.isSome && trace.handshake.isSome
+        && trace.upgrade.isSome && trace.upgradeResponse.isSome do
+      throw (IO.userError
+        "CAN5 wss: the peer recorded no completed handshake and Upgrade on its accepted \
+connection")
+    let body :=
+      match trace.accepted, trace.closeRequest, trace.closeReply,
+          trace.receivedCloseNotify, trace.sentCloseNotify, trace.terminalEof with
+      | some accepted, some request, some reply, some received, some sent, some ended =>
+        request.id == accepted.id && reply.id == accepted.id && request.order < reply.order
+          && received.id == accepted.id && sent.id == accepted.id && received.order < sent.order
+          && ended.id == accepted.id
+          && trace.receivedCloseNotifyCount == 1
+          && trace.sentCloseNotifyCount == 1
+          && trace.anomalies.isEmpty
+          && trace.closeNotifyFollowsApplication
+          && trace.callerApplicationBytes == trace.upgradeBytes + trace.closeRequestBytes
+      | _, _, _, _, _, _ => false
+    let detail :=
+      s!"the peer parsed the close frame on {renderEvent trace.closeRequest} and replied on \
+{renderEvent trace.closeReply}; the child reported {trace.receivedCloseNotifyCount} \
+close_notify received and {trace.sentCloseNotifyCount} sent, {trace.anomalies.size} other \
+alerts; the caller's {trace.callerApplicationBytes} application bytes account for the \
+{trace.upgradeBytes}-byte Upgrade and the {trace.closeRequestBytes}-byte close frame; bounded \
+terminal EOF {renderEvent trace.terminalEof} (accepted {renderEvent trace.accepted})"
+    pure (can5Relation "wss" first second body detail)
+  let outcome ← Runtime.run executor body
+  can5FinishPhase "CAN5 wss" peer.shutdown
+    (Runtime.BlockingPool.shutdown pool) outcome
+
+/-- `CAN5`: one route phase per carrier. The runtime shim serves one loopback
+listener at a time, so each carrier binds its own listener, opens one public
+channel to it, invokes public `Channel.close` twice on that channel, and reads
+that peer's structured close trace before the next route binds. The four route
+relations are printed together. -/
+private def runCan5 : IO UInt32 := do
+  unless ← checkC2OpenSsl "CAN5" do return 2
+  let dir ← IO.FS.createTempDir
+  let cleanup : IO Unit := removeScenarioDir "CAN5" dir
+  match ← generateC2Certificate "CAN5" dir "trusted" with
+  | none =>
+    cleanup
+    return 2
+  | some (cert, key) =>
+    try
+      let relations ← do
+        let tcp ← can5TcpPhase
+        let tls ← can5TlsPhase cert key
+        let ws ← can5WsPhase
+        let wss ← can5WssPhase cert key
+        pure [tcp, tls, ws, wss]
+      cleanup
+      reportC5 "CAN5" { relations, setup := none }
+    catch error =>
+      IO.eprintln s!"CAN5|setup|{error}"
+      (← IO.getStdout).flush
+      cleanup
+      pure 2
+
 end NatsTransportLeanInTest.ContractChannel
 
 open NatsTransportLeanInTest.ContractChannel
@@ -2516,6 +2745,7 @@ def main (args : List String) : IO UInt32 :=
   | ["wss1"] => runWss1
   | ["wss2"] => runWss2
   | ["wss3"] => runWss3
+  | ["can5"] => runCan5
   | selector => do
     IO.eprintln s!"channel-contract|setup|unknown selector {selector}"
     return 2

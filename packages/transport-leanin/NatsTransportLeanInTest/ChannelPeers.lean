@@ -2795,6 +2795,986 @@ partial def TlsFailurePeer.serve (p : TlsFailurePeer) (hooks : Runtime.Hooks)
       (p.serveConnection hooks pool clock id front))
   if id < 2 then p.serve hooks pool clock
 
+/-! ## Controlled peers for the `CAN5` repeated-close scenario
+
+`CAN5` drives one public channel per carrier and calls `Channel.close` twice on
+that same channel. Each peer here owns one loopback listener, accepts exactly
+one connection, and records the normal close exchange it observed on that
+connection: the caller's orderly end for plain TCP, the received and sent
+`close_notify` for direct TLS, and one parsed close-frame request with its reply
+for `ws://` and `wss://`. Every event carries the accepted connection's id and
+the order the peer learned it; no relation is read from concatenated output. -/
+
+/-- Forward the caller's bytes to a direct-TLS child. The caller's orderly end
+is left as it is: the child's write side stays open so it can answer the close. -/
+private partial def can5RelayFront (report : String → Task.EAsync IO.Error Unit)
+    (hooks : Runtime.Hooks) (id : Nat) (front backend : Runtime.Conn) :
+    Task.EAsync IO.Error Unit := do
+  match (← (capture (Runtime.Conn.recv front hooks 65536) :
+      Task.EAsync IO.Error (Except IO.Error (Option ByteArray)))) with
+  | .ok none => pure ()
+  | .ok (some bytes) =>
+    match (← (capture (Runtime.Conn.send backend hooks bytes) :
+        Task.EAsync IO.Error (Except IO.Error Unit))) with
+    | .error error =>
+      report s!"connection {id}: the peer could not relay the caller's bytes to its TLS child: \
+{error}"
+    | .ok () => can5RelayFront report hooks id front backend
+  | .error error =>
+    report s!"connection {id}: the peer could not read the caller's socket: {error}"
+
+/-- Forward a direct-TLS child's bytes to the caller. Once the caller's socket
+is gone, keep draining the child so its writes cannot park; any other failure
+is the peer's own and is reported as setup. -/
+private partial def can5RelayBackend (report : String → Task.EAsync IO.Error Unit)
+    (hooks : Runtime.Hooks) (id : Nat) (front backend : Runtime.Conn)
+    (frontGone : Bool) : Task.EAsync IO.Error Unit := do
+  match (← (capture (Runtime.Conn.recv backend hooks 65536) :
+      Task.EAsync IO.Error (Except IO.Error (Option ByteArray)))) with
+  | .ok none => pure ()
+  | .ok (some bytes) =>
+    if frontGone then
+      can5RelayBackend report hooks id front backend true
+    else
+      match (← (capture (Runtime.Conn.send front hooks bytes) :
+          Task.EAsync IO.Error (Except IO.Error Unit))) with
+      | .ok () => can5RelayBackend report hooks id front backend false
+      | .error error =>
+        if recognizedCallerClose error then
+          can5RelayBackend report hooks id front backend true
+        else
+          report s!"connection {id}: the peer could not write to the caller's socket: {error}"
+  | .error error =>
+    report s!"connection {id}: the peer could not read its TLS child's socket: {error}"
+
+/-- Decode one complete masked client frame of `opcode`, or `none` while more
+bytes are needed. A fragmented frame, the wrong opcode or an unmasked frame is a
+protocol finding rather than data. -/
+private def can5ParseClientFrame (opcode : UInt8) (buf : ByteArray) :
+    Except String (Option (ByteArray × ByteArray)) := do
+  if buf.size < 2 then return none
+  let b0 := buf.get! 0
+  let b1 := buf.get! 1
+  if b0 &&& 0x80 == 0 then throw "the client sent a fragmented frame"
+  let actual := b0 &&& 0x0F
+  if actual != opcode then throw s!"the client sent opcode {actual}, not {opcode}"
+  if b1 &&& 0x80 == 0 then throw "the client's frame was not masked"
+  let len7 := b1 &&& 0x7F
+  let mut off := 2
+  let len : Nat ←
+    if len7 < 126 then pure len7.toNat
+    else if len7 == 126 then
+      if buf.size < 4 then return none
+      off := 4
+      pure (((buf.get! 2).toNat <<< 8) ||| (buf.get! 3).toNat)
+    else
+      if buf.size < 10 then return none
+      off := 10
+      let mut n : Nat := 0
+      for i in [0:8] do
+        n := (n <<< 8) ||| (buf.get! (2 + i)).toNat
+      pure n
+  if buf.size < off + 4 + len then return none
+  let mask := buf.extract off (off + 4)
+  let payload := c2Unmask (buf.extract (off + 4) (off + 4 + len)) mask
+  let rest := buf.extract (off + 4 + len) buf.size
+  return some (payload, rest)
+
+/-- Read one complete `opcode` frame from a runtime connection. `ok none` is the
+connection ending cleanly with no complete frame; an error is malformed input. -/
+private partial def can5NextFrame (opcode : UInt8) (conn : Runtime.Conn)
+    (hooks : Runtime.Hooks) (acc : ByteArray) (fuel : Nat) :
+    Task.EAsync IO.Error (Except String (Option (ByteArray × ByteArray))) := do
+  match can5ParseClientFrame opcode acc with
+  | .error message => return .error message
+  | .ok (some result) => return .ok (some result)
+  | .ok none =>
+    if fuel == 0 then
+      return .error "the client's frame did not complete within its read budget"
+    else
+      match ← Runtime.Conn.recv conn hooks 65536 with
+      | some bytes => can5NextFrame opcode conn hooks (acc.append bytes) (fuel - 1)
+      | none => return .ok none
+
+/-- Read one complete `opcode` frame from a child's stdout. -/
+private partial def can5ReadFrameHandle (opcode : UInt8) (h : IO.FS.Handle)
+    (acc : ByteArray) (fuel : Nat) :
+    IO (Except String (ByteArray × ByteArray)) := do
+  match can5ParseClientFrame opcode acc with
+  | .error message => return .error message
+  | .ok (some result) => return .ok result
+  | .ok none =>
+    if fuel == 0 then
+      return .error "the client's frame did not complete within its read budget"
+    else
+      let chunk ← h.read 1
+      if chunk.isEmpty then
+        return .error "the child's output ended before a complete WebSocket frame"
+      else
+        can5ReadFrameHandle opcode h (acc.append chunk) (fuel - 1)
+
+/-- Read a child handle to its end, discarding the bytes. `ok ()` is the bounded
+terminal EOF the caller waits for; `error` is the read budget running out while
+the child was still producing. -/
+private partial def can5DrainToEof (h : IO.FS.Handle) (fuel : Nat) :
+    IO (Except String Unit) := do
+  if fuel == 0 then
+    return .error "the child's output did not end within its read budget"
+  else
+    let chunk ← h.read 65536
+    if chunk.isEmpty then return .ok ()
+    else can5DrainToEof h (fuel - 1)
+
+/-- Start one child whose protocol trace goes to `tracePath` and whose
+application-data view stays on stdout: default-mode `s_server` with `-trace`,
+`-msgfile` and `-naccept 1`. The child serves the sole connection and exits, so
+its stdout ending is a bounded terminal event and the trace file is complete
+when it arrives. -/
+private def can5SpawnTracedChild (cert key tracePath : System.FilePath) :
+    IO (IO.Process.Child serverStdio) :=
+  IO.Process.spawn {
+    cmd := "openssl"
+    args := #["s_server", "-accept", "127.0.0.1:0", "-tls1_3",
+              "-ciphersuites", "TLS_AES_256_GCM_SHA384",
+              "-cert", cert.toString, "-key", key.toString,
+              "-trace", "-msgfile", tracePath.toString, "-naccept", "1"]
+    stdin := .piped
+    stdout := .piped
+    stderr := .null }
+
+/-- The direction a child's protocol trace reported for one record block. -/
+private inductive TraceDirection where
+  | received
+  | sent
+
+/-- What one child's protocol trace reported about its sole connection: the
+direction-aware `close_notify` alerts and the plaintext bytes of the caller's
+application-data records. Orders are the trace's own record positions, so two
+events from the same trace are comparable. -/
+private structure TraceSummary where
+  /-- How many `close_notify` alerts the trace reported in each direction. -/
+  receivedCloseNotifies : Nat := 0
+  sentCloseNotifies : Nat := 0
+  /-- The trace position of each direction's first `close_notify`. -/
+  firstReceivedOrder : Option Nat := none
+  firstSentOrder : Option Nat := none
+  /-- The trace position of the caller's last application-data record. -/
+  lastReceivedApplicationOrder : Option Nat := none
+  /-- Plaintext bytes of the caller's application-data records. -/
+  receivedApplicationBytes : Nat := 0
+  /-- Anything the trace reported that one normal close does not: an alert other
+  than a warning `close_notify`, or a malformed application record. -/
+  anomalies : Array String := #[]
+
+private structure TraceScan where
+  summary : TraceSummary := {}
+  direction : Option TraceDirection := none
+  alertBlock : Bool := false
+  blockLength : Option Nat := none
+  order : Nat := 0
+
+/-- The level and description of one alert line the child's trace printed. -/
+private def traceAlertDescription (line : String) : Option (String × String) :=
+  match (line.splitOn "description=").drop 1 with
+  | rest :: _ =>
+    match rest.splitOn "(" with
+    | description :: _ => some ((line.splitOn ", ").head?.getD "", description)
+    | [] => none
+  | [] => none
+
+private def traceAnomaly (scan : TraceScan) (message : String) : TraceScan :=
+  { scan with summary := { scan.summary with
+      anomalies := scan.summary.anomalies.push message } }
+
+/-- Fold one line of the child's protocol trace into the scan. Direction comes
+from the record block's own header; a bare alert line is attributed only inside
+an alert block, and only a warning `close_notify` counts as the normal close. -/
+private def scanTraceLine (scan : TraceScan) (raw : String) : TraceScan :=
+  let line := raw.trimAscii.toString
+  if line.startsWith "Received TLS Record" then
+    { scan with direction := some .received, alertBlock := false,
+                 blockLength := none, order := scan.order + 1 }
+  else if line.startsWith "Sent TLS Record" then
+    { scan with direction := some .sent, alertBlock := false,
+                 blockLength := none, order := scan.order + 1 }
+  else if line.startsWith "Content Type = Alert (21)"
+      || line.startsWith "Inner Content Type = Alert (21)" then
+    { scan with alertBlock := true }
+  else if line.startsWith "Inner Content Type = ApplicationData (23)" then
+    match scan.direction, scan.blockLength with
+    | some .received, some length =>
+      if length < 17 then
+        traceAnomaly scan s!"a received application record of {length} bytes is shorter \
+than its tag"
+      else
+        { scan with summary := { scan.summary with
+            receivedApplicationBytes := scan.summary.receivedApplicationBytes + (length - 17),
+            lastReceivedApplicationOrder := some scan.order } }
+    | some .received, none =>
+      traceAnomaly scan "a received application record carried no length"
+    | _, _ => scan
+  else if line.startsWith "Length = " then
+    let length := match line.dropPrefix? "Length = " with
+      | some digits => digits.toNat?
+      | none => none
+    { scan with blockLength := length }
+  else if line.startsWith "Level=" then
+    if !scan.alertBlock then
+      traceAnomaly scan "an alert line appeared outside an alert record"
+    else
+      match traceAlertDescription line with
+      | none => traceAnomaly scan s!"an alert line the trace reader could not read: {line}"
+      | some (level, description) =>
+        if description != "close notify" || level != "Level=warning(1)" then
+          traceAnomaly scan s!"an unexpected alert ({level}, {description})"
+        else match scan.direction with
+          | some .received =>
+            { scan with summary := { scan.summary with
+                receivedCloseNotifies := scan.summary.receivedCloseNotifies + 1,
+                firstReceivedOrder :=
+                  match scan.summary.firstReceivedOrder with
+                  | some order => some order
+                  | none => some scan.order } }
+          | some .sent =>
+            { scan with summary := { scan.summary with
+                sentCloseNotifies := scan.summary.sentCloseNotifies + 1,
+                firstSentOrder :=
+                  match scan.summary.firstSentOrder with
+                  | some order => some order
+                  | none => some scan.order } }
+          | none => traceAnomaly scan "an alert line appeared outside a record block"
+  else scan
+
+/-- Summarize the trace file the child's `-msgfile` wrote. The file holds only
+the child's sole connection, because it served one and exited. -/
+private def can5TraceSummary (path : System.FilePath) : IO TraceSummary := do
+  let text ← IO.FS.readFile path
+  return (text.splitOn "\n").foldl scanTraceLine ({} : TraceScan) |>.summary
+
+/-- Read the child's protocol trace, reporting an unreadable file as a setup
+error rather than as a close observation. -/
+private def can5ReadTraceSummary (path : System.FilePath) :
+    IO (Except String TraceSummary) := do
+  try
+    return .ok (← can5TraceSummary path)
+  catch error => return .error (toString error)
+
+/-! ### `CAN5` plain TCP — one accepted connection, one orderly end -/
+
+/-- What the `CAN5` plain-TCP peer observed on its one accepted connection. -/
+structure TcpCloseTrace where
+  /-- The sole accepted connection. -/
+  accepted : Option ConnectionEvent := none
+  /-- The caller's orderly end on that connection. -/
+  orderlyEnd : Option ConnectionEvent := none
+
+private structure TcpCloseState where
+  events : Nat := 0
+  trace : TcpCloseTrace := {}
+  failure : Option Failure := none
+
+/-- A bound peer for one plain-TCP connection whose orderly end is the close
+exchange. -/
+structure TcpClosePeer where
+  private listener : Runtime.Listener
+  /-- The loopback port the listener accepted on. -/
+  port : UInt16
+  private state : Std.Mutex TcpCloseState
+  private settle : Task.Join Unit
+  private settleToken : Task.Cancel
+
+/-- Bind a loopback listener for one plain-TCP connection. -/
+def TcpClosePeer.start : IO TcpClosePeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ChannelPeers: the CAN5 TCP listener was bound to an IPv6 address")
+  let state ← Std.Mutex.new ({} : TcpCloseState)
+  let settle ← (Task.Join.new : IO (Task.Join Unit))
+  let settleToken ← (Task.Cancel.new : IO Task.Cancel)
+  return { listener, port, state, settle, settleToken }
+
+/-- The peer's trace so far. -/
+def TcpClosePeer.trace (p : TcpClosePeer) : IO TcpCloseTrace :=
+  p.state.atomically do return (← get).trace
+
+/-- The peer's first setup failure, if any. -/
+def TcpClosePeer.failure (p : TcpClosePeer) : IO (Option Failure) :=
+  p.state.atomically do return (← get).failure
+
+/-- The peer's settle cell. -/
+def TcpClosePeer.settled (p : TcpClosePeer) : IO (Task.Task Unit) :=
+  pure ⟨p.settle, p.settleToken⟩
+
+/-- This peer starts no child. -/
+def TcpClosePeer.shutdown (_ : TcpClosePeer) : IO Unit := pure ()
+
+private def TcpClosePeer.recordEvent (p : TcpClosePeer)
+    (setter : TcpCloseTrace → ConnectionEvent → TcpCloseTrace) (id : Nat) : IO Unit :=
+  p.state.atomically do
+    let s ← get
+    let event : ConnectionEvent := { id, order := s.events }
+    set { s with events := s.events + 1, trace := setter s.trace event }
+
+private def TcpClosePeer.failSetup (p : TcpClosePeer) (message : String) :
+    Task.EAsync IO.Error Unit := do
+  let recorded ← Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+    let s ← get
+    if s.failure.isNone then
+      set { s with failure := some { cause := .other, message } }
+      return true
+    else
+      return false))
+  if recorded then c2SettleNow p.settle else pure ()
+
+private partial def TcpClosePeer.drain (p : TcpClosePeer) (hooks : Runtime.Hooks)
+    (id : Nat) (front : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  match (← (capture (Runtime.Conn.recv front hooks 65536) :
+      Task.EAsync IO.Error (Except IO.Error (Option ByteArray)))) with
+  | .ok (some _) => p.drain hooks id front
+  | .ok none => do
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (p.recordEvent (fun trace event => { trace with orderlyEnd := some event }) id))
+    c2SettleNow p.settle
+  | .error error =>
+    p.failSetup s!"the peer could not read the caller's socket: {error}"
+
+/-- Accept one connection and read until the caller ends it. -/
+partial def TcpClosePeer.serve (p : TcpClosePeer) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Unit := do
+  let front ← Runtime.Listener.accept p.listener hooks
+  let id := 1
+  Task.EAsync.ofAsync (Task.Async.ofIO
+    (p.recordEvent (fun trace event => { trace with accepted := some event }) id))
+  p.drain hooks id front
+
+/-! ### `CAN5` direct TLS — one accepted connection, one close-notify exchange -/
+
+/-- What the `CAN5` direct-TLS peer observed on its one accepted connection.
+The two `close_notify` events carry the child's trace positions, so their order
+is the order the child reported; their counts are what rules a second exchange
+out. `terminalEof` is the bounded event that made the trace final. -/
+structure TlsCloseTrace where
+  /-- The sole accepted connection. -/
+  accepted : Option ConnectionEvent := none
+  /-- The child's completed `TLS_AES_256_GCM_SHA384` handshake. -/
+  handshake : Option ConnectionEvent := none
+  /-- The caller's `close_notify` as the child's protocol trace reported it. -/
+  receivedCloseNotify : Option ConnectionEvent := none
+  /-- The child's answering `close_notify`. -/
+  sentCloseNotify : Option ConnectionEvent := none
+  /-- How many `close_notify` alerts the trace reported in each direction. -/
+  receivedCloseNotifyCount : Nat := 0
+  sentCloseNotifyCount : Nat := 0
+  /-- Any trace event outside the single normal close exchange. -/
+  anomalies : Array String := #[]
+  /-- The bounded terminal event: the child's output ended after its sole
+  connection. -/
+  terminalEof : Option ConnectionEvent := none
+
+private structure TlsCloseState where
+  events : Nat := 0
+  trace : TlsCloseTrace := {}
+  failure : Option Failure := none
+
+/-- A bound peer that greets one direct-TLS connection in plaintext and serves
+its TLS through one pinned `openssl s_server` child. -/
+structure TlsClosePeer where
+  private listener : Runtime.Listener
+  /-- The loopback port the listener accepted on. -/
+  port : UInt16
+  private cert : System.FilePath
+  private key : System.FilePath
+  /-- Where the child writes its protocol trace, apart from its stdout. -/
+  private tracePath : System.FilePath
+  private state : Std.Mutex TlsCloseState
+  private settle : Task.Join Unit
+  private settleToken : Task.Cancel
+  private children : Std.Mutex (Array (IO.Process.Child serverStdio))
+
+/-- Bind a loopback listener for one direct-TLS connection presenting `cert`. -/
+def TlsClosePeer.start (cert key : System.FilePath) : IO TlsClosePeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ChannelPeers: the CAN5 TLS listener was bound to an IPv6 address")
+  let state ← Std.Mutex.new ({} : TlsCloseState)
+  let settle ← (Task.Join.new : IO (Task.Join Unit))
+  let settleToken ← (Task.Cancel.new : IO Task.Cancel)
+  let children ← Std.Mutex.new (#[] : Array (IO.Process.Child serverStdio))
+  let tracePath := System.FilePath.mk (cert.toString ++ ".can5-tls-trace")
+  return { listener, port, cert, key, tracePath, state, settle, settleToken, children }
+
+/-- The peer's trace so far. -/
+def TlsClosePeer.trace (p : TlsClosePeer) : IO TlsCloseTrace :=
+  p.state.atomically do return (← get).trace
+
+/-- The peer's first setup failure, if any. -/
+def TlsClosePeer.failure (p : TlsClosePeer) : IO (Option Failure) :=
+  p.state.atomically do return (← get).failure
+
+/-- The peer's settle cell. -/
+def TlsClosePeer.settled (p : TlsClosePeer) : IO (Task.Task Unit) :=
+  pure ⟨p.settle, p.settleToken⟩
+
+/-- Stop every child this peer started. A child that has already exited — the
+`-naccept 1` child does after its sole connection — is reaped rather than
+signalled, so teardown does not race the child's own exit. -/
+def TlsClosePeer.shutdown (p : TlsClosePeer) : IO Unit := do
+  let children ← p.children.atomically do
+    let cs ← get
+    set (#[] : Array (IO.Process.Child serverStdio))
+    return cs
+  let mut failures : Array String := #[]
+  for child in children do
+    let exitCode ← (try child.tryWait catch _ => pure none)
+    match exitCode with
+    | some _ => pure ()
+    | none =>
+      try child.kill catch error => failures := failures.push (toString error)
+  unless failures.isEmpty do
+    throw (IO.userError
+      s!"ChannelPeers: {failures.size} of the CAN5 TLS peer's children could not be killed: \
+{failures.toList.foldl (fun acc failure => acc ++ "; " ++ failure) ""}")
+
+private def TlsClosePeer.recordEvent (p : TlsClosePeer)
+    (setter : TlsCloseTrace → ConnectionEvent → TlsCloseTrace) (id : Nat) : IO Unit :=
+  p.state.atomically do
+    let s ← get
+    let event : ConnectionEvent := { id, order := s.events }
+    set { s with events := s.events + 1, trace := setter s.trace event }
+
+/-- Record the child's direction-aware close observation. The two alert events
+carry the trace's own record positions, so their relative order is the order the
+child reported and never a re-ordering by this peer. -/
+private def TlsClosePeer.recordSummary (p : TlsClosePeer) (id : Nat)
+    (summary : TraceSummary) : IO Unit :=
+  p.state.atomically do
+    let s ← get
+    let event (position : Option Nat) : Option ConnectionEvent :=
+      position.map fun position => ({ id, order := position } : ConnectionEvent)
+    set { s with events := s.events + 2,
+                 trace := { s.trace with
+                   receivedCloseNotify := event summary.firstReceivedOrder
+                   sentCloseNotify := event summary.firstSentOrder
+                   receivedCloseNotifyCount := summary.receivedCloseNotifies
+                   sentCloseNotifyCount := summary.sentCloseNotifies
+                   anomalies := summary.anomalies } }
+
+private def TlsClosePeer.failSetup (p : TlsClosePeer) (message : String) :
+    Task.EAsync IO.Error Unit := do
+  let recorded ← Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+    let s ← get
+    if s.failure.isNone then
+      set { s with failure := some { cause := .other, message } }
+      return true
+    else
+      return false))
+  if recorded then c2SettleNow p.settle else pure ()
+
+/-- Start the traced child that serves this peer's sole connection. Its
+protocol trace goes to `tracePath`; its stdout stays the decrypted-data view. -/
+private def TlsClosePeer.startChild (p : TlsClosePeer) :
+    IO (Option (IO.Process.Child serverStdio)) := do
+  try
+    let child ← can5SpawnTracedChild p.cert p.key p.tracePath
+    p.children.atomically do set ((← get).push child)
+    return some child
+  catch error => do
+    let _ ← p.state.atomically do
+      let s ← get
+      if s.failure.isNone then
+        set { s with failure := some { cause := .other, message :=
+          s!"the peer could not start its TLS child: {error}" } }
+        return true
+      else
+        return false
+    return none
+
+/-- Greet one connection in plaintext, serve its TLS through one traced child,
+and record the close-notify exchange the child reported. The child serves one
+connection and exits, so reading the summary only after its stdout has ended
+means the trace is complete: the exchange is learned from the child's own
+direction-aware trace, never from its status text and never from a kill. -/
+partial def TlsClosePeer.serve (p : TlsClosePeer) (hooks : Runtime.Hooks)
+    (pool : Runtime.BlockingPool) (clock : Runtime.Clock) :
+    Task.EAsync IO.Error Unit := do
+  let front ← Runtime.Listener.accept p.listener hooks
+  let id := 1
+  Task.EAsync.ofAsync (Task.Async.ofIO
+    (p.recordEvent (fun trace event => { trace with accepted := some event }) id))
+  match (← (capture (Runtime.Conn.send front hooks c2InfoLine) :
+      Task.EAsync IO.Error (Except IO.Error Unit))) with
+  | .error error => p.failSetup s!"the peer could not send its plaintext INFO: {error}"
+  | .ok () =>
+    match ← Task.EAsync.ofAsync (Task.Async.ofIO p.startChild) with
+    | none => c2SettleNow p.settle
+    | some child =>
+      match ← boundedBlocking pool hooks clock 20000
+          "the CAN5 TLS child's announcement read"
+          (c2ChildPort child.stdout ByteArray.empty) with
+      | none =>
+        p.failSetup "the TLS child's announcement read did not finish within its bound"
+      | some (.error message) => p.failSetup message
+      | some (.ok (port, rest)) =>
+        match (← (capture (liftTransport (LeanIn.Net.Tcp.connectHost "127.0.0.1" port)) :
+            Task.EAsync IO.Error (Except IO.Error LeanIn.Net.Tcp.Client))) with
+        | .error error => p.failSetup s!"the peer could not dial its TLS child: {error}"
+        | .ok client =>
+          match (← (capture (liftTransport (LeanIn.Net.Tcp.claim client)) :
+              Task.EAsync IO.Error (Except IO.Error Runtime.Conn))) with
+          | .error error =>
+            p.failSetup s!"the peer's client to the TLS child could not be claimed: {error}"
+          | .ok backend => do
+            let report : String → Task.EAsync IO.Error Unit := fun message =>
+              p.failSetup s!"connection {id}: {message}"
+            let reportBody : IO.Error → Task.EAsync IO.Error Unit := fun error =>
+              p.failSetup s!"connection {id}: {error}"
+            let _ ← Task.MonadAsync.spawn
+              (reportBodyFailure reportBody (can5RelayFront report hooks id front backend))
+            let _ ← Task.MonadAsync.spawn
+              (reportBodyFailure reportBody (can5RelayBackend report hooks id front backend false))
+            match ← boundedBlocking pool hooks clock 20000
+                "the CAN5 TLS child's cipher-marker read"
+                (c2ReadUntil child.stdout c2MarkerNeedle 262144 rest) with
+            | none =>
+              p.failSetup "the TLS child's cipher-marker read did not finish within its bound"
+            | some (.error message) => p.failSetup message
+            | some (.ok (_, _)) => do
+              Task.EAsync.ofAsync (Task.Async.ofIO
+                (p.recordEvent (fun trace event => { trace with handshake := some event }) id))
+              match ← boundedBlocking pool hooks clock 20000
+                  "the CAN5 TLS child's bounded terminal EOF"
+                  (can5DrainToEof child.stdout 4096) with
+              | none =>
+                p.failSetup "the TLS child did not reach its bounded terminal EOF"
+              | some (.error message) => p.failSetup message
+              | some (.ok ()) => do
+                Task.EAsync.ofAsync (Task.Async.ofIO
+                  (p.recordEvent (fun trace event => { trace with terminalEof := some event }) id))
+                match ← Task.EAsync.ofAsync
+                    (Task.Async.ofIO (can5ReadTraceSummary p.tracePath)) with
+                | .error message =>
+                  p.failSetup
+                    s!"the TLS peer could not read its child's protocol trace: {message}"
+                | .ok summary => do
+                  Task.EAsync.ofAsync (Task.Async.ofIO (p.recordSummary id summary))
+                  c2SettleNow p.settle
+
+/-! ### `CAN5` plain WebSocket — one Upgrade and one close-frame exchange -/
+
+/-- What the `CAN5` plain-WebSocket peer observed on its one accepted
+connection. -/
+structure WsCloseTrace where
+  /-- The sole accepted connection. -/
+  accepted : Option ConnectionEvent := none
+  /-- The parsed Upgrade request. -/
+  upgrade : Option ConnectionEvent := none
+  /-- The `101` response the peer sent. -/
+  upgradeResponse : Option ConnectionEvent := none
+  /-- The client's close-frame request. -/
+  closeRequest : Option ConnectionEvent := none
+  /-- The peer's close-frame reply. -/
+  closeReply : Option ConnectionEvent := none
+  /-- A second close-frame request, recorded only if one arrives. -/
+  extraCloseRequest : Option ConnectionEvent := none
+
+private structure WsCloseState where
+  events : Nat := 0
+  trace : WsCloseTrace := {}
+  failure : Option Failure := none
+
+/-- A bound peer for one plain-WebSocket connection. -/
+structure WsClosePeer where
+  private listener : Runtime.Listener
+  /-- The loopback port the listener accepted on. -/
+  port : UInt16
+  private state : Std.Mutex WsCloseState
+  private settle : Task.Join Unit
+  private settleToken : Task.Cancel
+
+/-- Bind a loopback listener for one plain-WebSocket connection. -/
+def WsClosePeer.start : IO WsClosePeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ChannelPeers: the CAN5 WS listener was bound to an IPv6 address")
+  let state ← Std.Mutex.new ({} : WsCloseState)
+  let settle ← (Task.Join.new : IO (Task.Join Unit))
+  let settleToken ← (Task.Cancel.new : IO Task.Cancel)
+  return { listener, port, state, settle, settleToken }
+
+/-- The peer's trace so far. -/
+def WsClosePeer.trace (p : WsClosePeer) : IO WsCloseTrace :=
+  p.state.atomically do return (← get).trace
+
+/-- The peer's first setup failure, if any. -/
+def WsClosePeer.failure (p : WsClosePeer) : IO (Option Failure) :=
+  p.state.atomically do return (← get).failure
+
+/-- The peer's settle cell. -/
+def WsClosePeer.settled (p : WsClosePeer) : IO (Task.Task Unit) :=
+  pure ⟨p.settle, p.settleToken⟩
+
+/-- This peer starts no child. -/
+def WsClosePeer.shutdown (_ : WsClosePeer) : IO Unit := pure ()
+
+private def WsClosePeer.recordEvent (p : WsClosePeer)
+    (setter : WsCloseTrace → ConnectionEvent → WsCloseTrace) (id : Nat) : IO Unit :=
+  p.state.atomically do
+    let s ← get
+    let event : ConnectionEvent := { id, order := s.events }
+    set { s with events := s.events + 1, trace := setter s.trace event }
+
+private def WsClosePeer.failSetup (p : WsClosePeer) (message : String) :
+    Task.EAsync IO.Error Unit := do
+  let recorded ← Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+    let s ← get
+    if s.failure.isNone then
+      set { s with failure := some { cause := .other, message } }
+      return true
+    else
+      return false))
+  if recorded then c2SettleNow p.settle else pure ()
+
+/-- After the reply, consume buffered and later frames until the connection ends.
+Every further close frame is recorded as an extra request and answered, so a
+second exchange cannot pass as one. -/
+private partial def WsClosePeer.awaitNoFurtherFrame (p : WsClosePeer)
+    (hooks : Runtime.Hooks) (id : Nat) (front : Runtime.Conn) (buffer : ByteArray) :
+    Task.EAsync IO.Error Unit := do
+  match ← can5NextFrame 0x8 front hooks buffer 256 with
+  | .error message => p.failSetup message
+  | .ok none => c2SettleNow p.settle
+  | .ok (some (payload, rest)) => do
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (p.recordEvent (fun trace event => { trace with extraCloseRequest := some event }) id))
+    match (← (capture (Runtime.Conn.send front hooks (c2EncodeServerFrame 0x8 payload)) :
+        Task.EAsync IO.Error (Except IO.Error Unit))) with
+    | .error error => p.failSetup s!"the peer could not answer the extra close frame: {error}"
+    | .ok () => p.awaitNoFurtherFrame hooks id front rest
+
+/-- Accept one connection, complete one Upgrade, read the client's close frame,
+and answer it. The connection's end, not a clock value, is the final event. -/
+partial def WsClosePeer.serve (p : WsClosePeer) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Unit := do
+  let front ← Runtime.Listener.accept p.listener hooks
+  let id := 1
+  Task.EAsync.ofAsync (Task.Async.ofIO
+    (p.recordEvent (fun trace event => { trace with accepted := some event }) id))
+  match ← readFrontUpgrade hooks front ByteArray.empty 16 with
+  | .error message => p.failSetup message
+  | .ok head =>
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (p.recordEvent (fun trace event => { trace with upgrade := some event }) id))
+    match head.headerValue? "sec-websocket-key".toUTF8 with
+    | none => p.failSetup "the Upgrade request carried no Sec-WebSocket-Key"
+    | some key =>
+      match (← (capture (Runtime.Conn.send front hooks (wss101 key).toUTF8) :
+          Task.EAsync IO.Error (Except IO.Error Unit))) with
+      | .error error => p.failSetup s!"the peer could not send its 101 response: {error}"
+      | .ok () => do
+        Task.EAsync.ofAsync (Task.Async.ofIO
+          (p.recordEvent (fun trace event => { trace with upgradeResponse := some event }) id))
+        match ← can5NextFrame 0x8 front hooks ByteArray.empty 256 with
+        | .error message => p.failSetup message
+        | .ok none => c2SettleNow p.settle
+        | .ok (some (payload, rest)) => do
+          Task.EAsync.ofAsync (Task.Async.ofIO
+            (p.recordEvent (fun trace event => { trace with closeRequest := some event }) id))
+          match (← (capture (Runtime.Conn.send front hooks (c2EncodeServerFrame 0x8 payload)) :
+              Task.EAsync IO.Error (Except IO.Error Unit))) with
+          | .error error => p.failSetup s!"the peer could not answer the close frame: {error}"
+          | .ok () => do
+            Task.EAsync.ofAsync (Task.Async.ofIO
+              (p.recordEvent (fun trace event => { trace with closeReply := some event }) id))
+            p.awaitNoFurtherFrame hooks id front rest
+
+/-! ### `CAN5` secure WebSocket — one Upgrade and one close-frame exchange -/
+
+/-- What the `CAN5` secure-WebSocket peer observed on its one accepted
+connection. The close-frame exchange comes from the decrypted stream; the
+`close_notify` pair and the caller's plaintext application bytes come from the
+child's separate, direction-aware protocol trace, so a second close frame would
+show up as application bytes the single parsed frame does not account for. -/
+structure WssCloseTrace where
+  /-- The sole accepted connection. -/
+  accepted : Option ConnectionEvent := none
+  /-- The child's completed handshake. -/
+  handshake : Option ConnectionEvent := none
+  /-- The parsed Upgrade request. -/
+  upgrade : Option ConnectionEvent := none
+  /-- The `101` response the peer sent. -/
+  upgradeResponse : Option ConnectionEvent := none
+  /-- The client's close-frame request. -/
+  closeRequest : Option ConnectionEvent := none
+  /-- The peer's close-frame reply. -/
+  closeReply : Option ConnectionEvent := none
+  /-- Plaintext bytes of the Upgrade request the peer parsed. -/
+  upgradeBytes : Nat := 0
+  /-- Encoded bytes of the caller's masked close frame, header and mask included. -/
+  closeRequestBytes : Nat := 0
+  /-- The caller's `close_notify` as the child's protocol trace reported it. -/
+  receivedCloseNotify : Option ConnectionEvent := none
+  /-- The child's answering `close_notify`. -/
+  sentCloseNotify : Option ConnectionEvent := none
+  /-- How many `close_notify` alerts the trace reported in each direction. -/
+  receivedCloseNotifyCount : Nat := 0
+  sentCloseNotifyCount : Nat := 0
+  /-- Whether the caller's `close_notify` follows its last application record. -/
+  closeNotifyFollowsApplication : Bool := false
+  /-- Plaintext application bytes the trace attributes to the caller. -/
+  callerApplicationBytes : Nat := 0
+  /-- Any trace event outside the single normal close exchange. -/
+  anomalies : Array String := #[]
+  /-- The bounded terminal event: the child's output ended after its sole
+  connection. -/
+  terminalEof : Option ConnectionEvent := none
+
+private structure WssCloseState where
+  events : Nat := 0
+  trace : WssCloseTrace := {}
+  failure : Option Failure := none
+
+/-- A bound peer for one secure-WebSocket connection. -/
+structure WssClosePeer where
+  private listener : Runtime.Listener
+  /-- The loopback port the listener accepted on. -/
+  port : UInt16
+  private cert : System.FilePath
+  private key : System.FilePath
+  /-- Where the child writes its protocol trace, apart from its stdout. -/
+  private tracePath : System.FilePath
+  private state : Std.Mutex WssCloseState
+  private settle : Task.Join Unit
+  private settleToken : Task.Cancel
+  private children : Std.Mutex (Array (IO.Process.Child serverStdio))
+
+/-- Bind a loopback listener for one secure-WebSocket connection. -/
+def WssClosePeer.start (cert key : System.FilePath) : IO WssClosePeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ChannelPeers: the CAN5 WSS listener was bound to an IPv6 address")
+  let state ← Std.Mutex.new ({} : WssCloseState)
+  let settle ← (Task.Join.new : IO (Task.Join Unit))
+  let settleToken ← (Task.Cancel.new : IO Task.Cancel)
+  let children ← Std.Mutex.new (#[] : Array (IO.Process.Child serverStdio))
+  let tracePath := System.FilePath.mk (cert.toString ++ ".can5-wss-trace")
+  return { listener, port, cert, key, tracePath, state, settle, settleToken, children }
+
+/-- The peer's trace so far. -/
+def WssClosePeer.trace (p : WssClosePeer) : IO WssCloseTrace :=
+  p.state.atomically do return (← get).trace
+
+/-- The peer's first setup failure, if any. -/
+def WssClosePeer.failure (p : WssClosePeer) : IO (Option Failure) :=
+  p.state.atomically do return (← get).failure
+
+/-- The peer's settle cell. -/
+def WssClosePeer.settled (p : WssClosePeer) : IO (Task.Task Unit) :=
+  pure ⟨p.settle, p.settleToken⟩
+
+/-- Stop every child this peer started. A child that has already exited — the
+`-naccept 1` child does after its sole connection — is reaped rather than
+signalled, so teardown does not race the child's own exit. -/
+def WssClosePeer.shutdown (p : WssClosePeer) : IO Unit := do
+  let children ← p.children.atomically do
+    let cs ← get
+    set (#[] : Array (IO.Process.Child serverStdio))
+    return cs
+  let mut failures : Array String := #[]
+  for child in children do
+    let exitCode ← (try child.tryWait catch _ => pure none)
+    match exitCode with
+    | some _ => pure ()
+    | none =>
+      try child.kill catch error => failures := failures.push (toString error)
+  unless failures.isEmpty do
+    throw (IO.userError
+      s!"ChannelPeers: {failures.size} of the CAN5 WSS peer's children could not be killed: \
+{failures.toList.foldl (fun acc failure => acc ++ "; " ++ failure) ""}")
+
+private def WssClosePeer.recordEvent (p : WssClosePeer)
+    (setter : WssCloseTrace → ConnectionEvent → WssCloseTrace) (id : Nat) : IO Unit :=
+  p.state.atomically do
+    let s ← get
+    let event : ConnectionEvent := { id, order := s.events }
+    set { s with events := s.events + 1, trace := setter s.trace event }
+
+/-- Record the child's direction-aware close observation and the caller's
+application-byte total. The alert events carry the trace's own record positions,
+so their relative order is the order the child reported. -/
+private def WssClosePeer.recordSummary (p : WssClosePeer) (id : Nat)
+    (summary : TraceSummary) : IO Unit :=
+  p.state.atomically do
+    let s ← get
+    let event (position : Option Nat) : Option ConnectionEvent :=
+      position.map fun position => ({ id, order := position } : ConnectionEvent)
+    let follows :=
+      match summary.firstReceivedOrder, summary.lastReceivedApplicationOrder with
+      | some alert, some application => decide (application < alert)
+      | some _, none => true
+      | none, _ => false
+    set { s with events := s.events + 2,
+                 trace := { s.trace with
+                   receivedCloseNotify := event summary.firstReceivedOrder
+                   sentCloseNotify := event summary.firstSentOrder
+                   receivedCloseNotifyCount := summary.receivedCloseNotifies
+                   sentCloseNotifyCount := summary.sentCloseNotifies
+                   closeNotifyFollowsApplication := follows
+                   callerApplicationBytes := summary.receivedApplicationBytes
+                   anomalies := summary.anomalies } }
+
+private def WssClosePeer.failSetup (p : WssClosePeer) (message : String) :
+    Task.EAsync IO.Error Unit := do
+  let recorded ← Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+    let s ← get
+    if s.failure.isNone then
+      set { s with failure := some { cause := .other, message } }
+      return true
+    else
+      return false))
+  if recorded then c2SettleNow p.settle else pure ()
+
+/-- Start the traced child that serves this peer's sole connection. Its
+protocol trace goes to `tracePath`; stdout stays the decrypted-data view. -/
+private def WssClosePeer.startChild (p : WssClosePeer) :
+    IO (Option (IO.Process.Child serverStdio)) := do
+  try
+    let child ← can5SpawnTracedChild p.cert p.key p.tracePath
+    p.children.atomically do set ((← get).push child)
+    return some child
+  catch error => do
+    let _ ← p.state.atomically do
+      let s ← get
+      if s.failure.isNone then
+        set { s with failure := some { cause := .other, message :=
+          s!"the peer could not start its TLS child: {error}" } }
+        return true
+      else
+        return false
+    return none
+
+/-- Accept one connection, complete verified TLS and one Upgrade, read the
+client's close frame, and write its answer through the child. -/
+partial def WssClosePeer.serve (p : WssClosePeer) (hooks : Runtime.Hooks)
+    (pool : Runtime.BlockingPool) (clock : Runtime.Clock) :
+    Task.EAsync IO.Error Unit := do
+  let front ← Runtime.Listener.accept p.listener hooks
+  let id := 1
+  Task.EAsync.ofAsync (Task.Async.ofIO
+    (p.recordEvent (fun trace event => { trace with accepted := some event }) id))
+  match ← Task.EAsync.ofAsync (Task.Async.ofIO p.startChild) with
+  | none => c2SettleNow p.settle
+  | some child =>
+    match ← boundedBlocking pool hooks clock 20000
+        "the CAN5 WSS child's announcement read"
+        (c2ChildPort child.stdout ByteArray.empty) with
+    | none => p.failSetup "the WSS child's announcement read did not finish within its bound"
+    | some (.error message) => p.failSetup message
+    | some (.ok (port, rest)) =>
+      match (← (capture (liftTransport (LeanIn.Net.Tcp.connectHost "127.0.0.1" port)) :
+          Task.EAsync IO.Error (Except IO.Error LeanIn.Net.Tcp.Client))) with
+      | .error error => p.failSetup s!"the peer could not dial its TLS child: {error}"
+      | .ok client =>
+        match (← (capture (liftTransport (LeanIn.Net.Tcp.claim client)) :
+            Task.EAsync IO.Error (Except IO.Error Runtime.Conn))) with
+        | .error error =>
+          p.failSetup s!"the peer's client to the TLS child could not be claimed: {error}"
+        | .ok backend => do
+          let ended ← Task.EAsync.ofAsync
+            (Task.Async.ofIO (IO.mkRef (none : Option CallerEnd)))
+          let _ ← Task.MonadAsync.spawn
+            (reportBodyFailure (fun message => p.failSetup s!"connection {id}: {message}")
+              (relayFront hooks front backend ended))
+          let _ ← Task.MonadAsync.spawn
+            (reportBodyFailure (fun message => p.failSetup s!"connection {id}: {message}")
+              (relay hooks backend front))
+          match ← boundedBlocking pool hooks clock 20000
+              "the CAN5 WSS child's cipher-marker read"
+              (c2ReadUntil child.stdout c2MarkerNeedle 262144 rest) with
+          | none => p.failSetup "the WSS marker read did not finish within its bound"
+          | some (.error message) => p.failSetup message
+          | some (.ok (_, rest1)) => do
+            Task.EAsync.ofAsync (Task.Async.ofIO
+              (p.recordEvent (fun trace event => { trace with handshake := some event }) id))
+            match ← boundedBlocking pool hooks clock 20000
+                "the CAN5 WSS child's banner read"
+                (c2ReadUntil child.stdout c2BannerNeedle 262144 rest1) with
+            | none => p.failSetup "the WSS banner read did not finish within its bound"
+            | some (.error message) => p.failSetup message
+            | some (.ok (_, rest2)) =>
+              match ← boundedBlocking pool hooks clock 20000
+                  "the CAN5 WSS child's upgrade-head read"
+                  (c2ReadHeadHandle child.stdout rest2 256) with
+              | none => p.failSetup "the WSS upgrade-head read did not finish within its bound"
+              | some (.error message) => p.failSetup message
+              | some (.ok (headBytes, rest3)) =>
+                match LeanIn.Http.H1.parseHead headBytes 0 {} with
+                | .incomplete => p.failSetup "the decrypted Upgrade head was incomplete"
+                | .failed error =>
+                  p.failSetup s!"the decrypted Upgrade head did not parse: {repr error}"
+                | .ok head _ =>
+                  Task.EAsync.ofAsync (Task.Async.ofIO
+                    (p.recordEvent (fun trace event =>
+                      { trace with upgrade := some event, upgradeBytes := headBytes.size }) id))
+                  match head.headerValue? "sec-websocket-key".toUTF8 with
+                  | none => p.failSetup "the Upgrade request carried no Sec-WebSocket-Key"
+                  | some key =>
+                    match ← Task.EAsync.ofAsync (Task.Async.ofIO
+                        (writeChild101 child key)) with
+                    | .error message => p.failSetup message
+                    | .ok () => do
+                      Task.EAsync.ofAsync (Task.Async.ofIO
+                        (p.recordEvent (fun trace event =>
+                          { trace with upgradeResponse := some event }) id))
+                      match ← boundedBlocking pool hooks clock 20000
+                          "the CAN5 WSS child's close-frame read"
+                          (can5ReadFrameHandle 0x8 child.stdout rest3 256) with
+                      | none =>
+                        p.failSetup
+                          "the CAN5 WSS child's close-frame read did not finish within its bound"
+                      | some (.error message) => p.failSetup message
+                      | some (.ok (payload, _)) => do
+                        if payload.size > 125 then
+                          p.failSetup "the close frame carried more than a control payload"
+                        else do
+                          Task.EAsync.ofAsync (Task.Async.ofIO
+                            (p.recordEvent (fun trace event =>
+                              { trace with closeRequest := some event,
+                                           closeRequestBytes := payload.size + 6 }) id))
+                          match ← Task.EAsync.ofAsync (Task.Async.ofIO
+                              (c2WriteChild child (c2EncodeServerFrame 0x8 payload))) with
+                          | .error message => p.failSetup message
+                          | .ok () => do
+                            Task.EAsync.ofAsync (Task.Async.ofIO
+                              (p.recordEvent (fun trace event =>
+                                { trace with closeReply := some event }) id))
+                            match ← boundedBlocking pool hooks clock 20000
+                                "the CAN5 WSS child's bounded terminal EOF"
+                                (can5DrainToEof child.stdout 4096) with
+                            | none =>
+                              p.failSetup "the WSS child did not reach its bounded terminal EOF"
+                            | some (.error message) => p.failSetup message
+                            | some (.ok ()) => do
+                              Task.EAsync.ofAsync (Task.Async.ofIO
+                                (p.recordEvent (fun trace event =>
+                                  { trace with terminalEof := some event }) id))
+                              match ← Task.EAsync.ofAsync
+                                  (Task.Async.ofIO (can5ReadTraceSummary p.tracePath)) with
+                              | .error message =>
+                                p.failSetup
+                                  s!"the WSS peer could not read its child's protocol trace: \
+{message}"
+                              | .ok summary => do
+                                Task.EAsync.ofAsync (Task.Async.ofIO (p.recordSummary id summary))
+                                c2SettleNow p.settle
+
 end NatsTransportLeanInTest.ChannelPeers
 
 end
