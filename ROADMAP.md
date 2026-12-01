@@ -253,6 +253,44 @@ version it prints.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 10,
+      "source": "#proposal",
+      "reason": "The invariants bundle's header docstring still lists only the Consumer and FetchReceive claims and omits the Delivery result; the documentation item corrects the comment without touching the audit or the registered names",
+      "changes": [
+        {
+          "item": "R8",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "README.md",
+            "docs/architecture.md",
+            "packages/README.md",
+            "code_map",
+            "AGENTS.md",
+            "flake.nix",
+            "examples/jetstream-service/README.md",
+            "packages/transport-tcp/README.md",
+            "packages/transport-ws/README.md",
+            "scripts/check.sh"
+          ],
+          "to": [
+            "README.md",
+            "docs/architecture.md",
+            "packages/README.md",
+            "code_map",
+            "AGENTS.md",
+            "flake.nix",
+            "examples/jetstream-service/README.md",
+            "packages/transport-tcp/README.md",
+            "packages/transport-ws/README.md",
+            "scripts/check.sh",
+            "Nats/JetStream/Invariants.lean"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/jetstream-runtime",
@@ -538,7 +576,8 @@ version it prints.
         "examples/jetstream-service/README.md",
         "packages/transport-tcp/README.md",
         "packages/transport-ws/README.md",
-        "scripts/check.sh"
+        "scripts/check.sh",
+        "Nats/JetStream/Invariants.lean"
       ],
       "overlap": "advisory",
       "overlapNote": "documentation surfaces only; no other item writes them in this phase",
