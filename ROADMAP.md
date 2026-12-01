@@ -222,6 +222,37 @@ version it prints.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 9,
+      "source": "#proposal",
+      "reason": "Restore the documentation item's full documentation surface and add the gate-label file: the previous amendment replaced the nine documentation paths instead of extending them",
+      "changes": [
+        {
+          "item": "R8",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "README.md",
+            "docs/architecture.md",
+            "code_map",
+            "scripts/check.sh"
+          ],
+          "to": [
+            "README.md",
+            "docs/architecture.md",
+            "packages/README.md",
+            "code_map",
+            "AGENTS.md",
+            "flake.nix",
+            "examples/jetstream-service/README.md",
+            "packages/transport-tcp/README.md",
+            "packages/transport-ws/README.md",
+            "scripts/check.sh"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/jetstream-runtime",
@@ -500,7 +531,13 @@ version it prints.
       "ownedPaths": [
         "README.md",
         "docs/architecture.md",
+        "packages/README.md",
         "code_map",
+        "AGENTS.md",
+        "flake.nix",
+        "examples/jetstream-service/README.md",
+        "packages/transport-tcp/README.md",
+        "packages/transport-ws/README.md",
         "scripts/check.sh"
       ],
       "overlap": "advisory",
