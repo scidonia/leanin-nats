@@ -3,8 +3,11 @@
 # transport and auth package suites, the auth-nkey pure, flow and live checks,
 # the echo and jetstream-echo builds and the three jetstream-echo live
 # scenarios (the round trip, terminal malformed work, and failed echo
-# publication with redelivery), the seven JetStream KV scenarios (KV1–KV7) and
-# the two JetStream object scenarios (JO1–JO2), the TCP and WebSocket scenario
+# publication with redelivery), the seven JetStream KV scenarios (KV1–KV7),
+# the two JetStream object scenarios (JO1–JO2), the JetStream service example's
+# build and its four separate live steps (JS1–JS4: publish, deliver and settle
+# over the service; an acknowledged submit and retry; a push fault and
+# withdrawal; and the pull loop and window), the TCP and WebSocket scenario
 # drivers (service scenarios included), and — in the slow set — the four `wss://`
 # contract executables (`nats-transport-ws-contract-wss-channel`, `-wss-direct`, `-wss-terminated`
 # and `-wss-tls-errors`) and the nine direct-TLS contract executables
@@ -112,6 +115,21 @@ bash examples/jetstream-object/scripts/test.sh JO1
 
 step "examples/jetstream-object: failed chunk purge after the tombstone is reported (JO2)"
 bash examples/jetstream-object/scripts/test.sh JO2
+
+step "examples/jetstream-service: build"
+(cd examples/jetstream-service && lake build)
+
+step "examples/jetstream-service: publish, deliver and settle over the service (JS1)"
+bash examples/jetstream-service/scripts/test.sh JS1
+
+step "examples/jetstream-service: acknowledged submit and retry (JS2)"
+bash examples/jetstream-service/scripts/test.sh JS2
+
+step "examples/jetstream-service: push fault and withdrawal (JS3)"
+bash examples/jetstream-service/scripts/test.sh JS3
+
+step "examples/jetstream-service: pull loop and window (JS4)"
+bash examples/jetstream-service/scripts/test.sh JS4
 
 # The scenario drivers are modules with their own `main`, and they are run
 # directly against the built package.  The modules each driver's `Running`

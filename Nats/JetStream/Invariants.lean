@@ -14,6 +14,7 @@ import Nats.JetStream.Invariants.ConsumerWellFormed
 import Nats.JetStream.Invariants.ConsumerAck
 import Nats.JetStream.Invariants.ConsumerRedelivery
 import Nats.JetStream.Invariants.FetchReceive
+import Nats.JetStream.Invariants.Delivery
 
 namespace Nats.JetStream.Invariants
 
@@ -23,5 +24,6 @@ namespace Nats.JetStream.Invariants
   Nats.JetStream.Invariants.Consumer.all_ack_membership_iff
   Nats.JetStream.Invariants.Consumer.redelivery_replaces_one_pending_record
   Nats.JetStream.Invariants.FetchReceive.step_preserves_batchBound
+  Nats.JetStream.Invariants.Delivery.step_preserves_delivery_invariant_and_exact_settlements_advance_floor
 
 end Nats.JetStream.Invariants

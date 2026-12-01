@@ -42,6 +42,8 @@
 -/
 import Nats.JetStream.Runtime.Push
 import NatsTest.Harness
+import Std.Async
+import Std.Sync.Channel
 
 namespace NatsTest.JetStream.RuntimePush
 
@@ -50,6 +52,7 @@ open Nats.Wire
 open Nats.JetStream
 open Nats.JetStream.Ack
 open Nats.JetStream.Runtime
+open Std.Async
 
 /-- The subject the consumer's server delivers messages to. -/
 private def deliverySubject : String := "deliveries.ORDERS.C"
@@ -353,6 +356,41 @@ private def withholdWindowMs : Nat := 1000
 
 /-- Sleep between two readings of what a scripted run produced. -/
 private def pause : IO Unit := IO.sleep 5
+
+/-- Sleep for a number of milliseconds without polling the clock. -/
+private def sleepMillis (milliseconds : Nat) : IO Unit :=
+  Async.block do
+    let sleep ← Sleep.mk (Std.Time.Millisecond.Offset.ofNat milliseconds)
+    Sleep.wait sleep
+
+/-- Wait for a signal on `channel` for at most `milliseconds`; `true` when it
+arrived.  The wait races a receive selector against a timer, so it neither
+polls the clock nor depends on when the scheduler next runs the signaller. -/
+private def awaitSignal (channel : Std.CloseableChannel.Sync Unit)
+    (milliseconds : Nat) : IO Bool := do
+  let timer ← Async.block do
+    let timer ← Sleep.mk (Std.Time.Millisecond.Offset.ofNat milliseconds)
+    return Sleep.selector timer
+  let arriving : Selectable Bool :=
+    { selector := Std.CloseableChannel.recvSelector channel
+      cont := fun _ => pure true }
+  let expiring : Selectable Bool :=
+    { selector := timer, cont := fun () => pure false }
+  Async.block (Selectable.one #[arriving, expiring])
+
+/-- Wait for a release signal on `channel` for at most `milliseconds`, so a
+run whose check never releases it still ends. -/
+private def awaitRelease (channel : Std.CloseableChannel.Sync Unit)
+    (milliseconds : Nat) : IO Unit := do
+  let timer ← Async.block do
+    let timer ← Sleep.mk (Std.Time.Millisecond.Offset.ofNat milliseconds)
+    return Sleep.selector timer
+  let arriving : Selectable Unit :=
+    { selector := Std.CloseableChannel.recvSelector channel
+      cont := fun _ => pure () }
+  let expiring : Selectable Unit :=
+    { selector := timer, cont := fun () => pure () }
+  Async.block (Selectable.one #[arriving, expiring])
 
 /-- Poll `ready` until it holds or the absolute `deadline` passes. -/
 private partial def pollUntil (deadline : Nat) (ready : IO Bool) : IO Bool := do
@@ -1261,7 +1299,14 @@ def noneDispatchesWithoutSettlement : IO Result := do
 /-- RP8: under `.all`, a later delivery's acknowledgement is withheld while an
 earlier handler has not decided.  The earlier handler holds a latch; the later
 handler returns at once, and its acknowledgement may only be published after
-the earlier handler is released. -/
+the earlier handler is released.
+
+The record marks a settlement premature when it arrives above a held earlier
+consumer sequence.  A fresh control script sets that same hold and publishes
+the later acknowledgement, so the control requires the detector to record it:
+the withheld run's empty record then means the detector observed no premature
+settlement, rather than that the detector never fires.  The control has its own
+script, so it leaves the run's settlement record untouched. -/
 private def cumulativeWithholdingRun : IO Observation := do
   let earlier := scriptedAddress 1 7 1
   let later := scriptedAddress 1 9 2
@@ -1269,8 +1314,10 @@ private def cumulativeWithholdingRun : IO Observation := do
   let laterMessage := addressedMessage later "orders.created:9"
   let laterReply := acknowledgementSubject later
   let script ← newScript [earlierMessage, laterMessage]
-  let release ← IO.Promise.new
-  let laterDone ← IO.Promise.new
+  let release ← Std.CloseableChannel.Sync.new (α := Unit)
+  let earlierHeldSignal ← Std.CloseableChannel.Sync.new (α := Unit)
+  let laterSignal ← Std.CloseableChannel.Sync.new (α := Unit)
+  let laterHeld ← IO.mkRef false
   let earlierSeen ← newSeen
   let laterSeen ← newSeen
   let handler : Nats.Msg → Option AckAddress → IO Push.Outcome :=
@@ -1278,41 +1325,62 @@ private def cumulativeWithholdingRun : IO Observation := do
       if message == earlierMessage then
         earlierSeen.set (some (message, address))
         script.heldConsumerSeq.set (some earlier.consumerSeq)
-        waitForRelease release ((← IO.monoMsNow) + gateDeadlineMs)
+        let _ ← Std.CloseableChannel.Sync.trySend earlierHeldSignal ()
+        awaitRelease release gateDeadlineMs
         script.heldConsumerSeq.set none
       else do
         laterSeen.set (some (message, address))
-        IO.Promise.resolve () laterDone
+        let _ ← awaitSignal earlierHeldSignal eventDeadlineMs
+        laterHeld.set
+          ((← script.heldConsumerSeq.get) == some earlier.consumerSeq)
+        let _ ← Std.CloseableChannel.Sync.trySend laterSignal ()
       pure .ack
   let task ← start script (configWith .all) handler
-  let laterRan ← awaitPromiseWithin laterDone eventDeadlineMs
-  let earlierHeld ← pollUntil ((← IO.monoMsNow) + eventDeadlineMs) (do
-    let current ← script.heldConsumerSeq.get
-    return current == some earlier.consumerSeq)
-  let _ ← pollUntil ((← IO.monoMsNow) + withholdWindowMs) (do
-    return !(← script.premature.get).isEmpty)
+  let started ← awaitSignal laterSignal eventDeadlineMs
+  let startedWhileHeld := started && (← laterHeld.get)
+  let current ← script.heldConsumerSeq.get
+  let earlierHeld := current == some earlier.consumerSeq
+  sleepMillis withholdWindowMs
   let premature ← script.premature.get
   let current ← script.heldConsumerSeq.get
   let stillHeld := current == some earlier.consumerSeq
-  IO.Promise.resolve () release
+  let _ ← Std.CloseableChannel.Sync.trySend release ()
   let outcome? ← awaitRun task
   let settlements ← script.settlements.get
   let earlierPair ← seenPair earlierSeen
   let laterPair ← seenPair laterSeen
   let laterSettled := settlements.contains (laterReply, Delivery.Settlement.ack)
+  let effects ← script.effects.get
+  let laterSettleObserved :=
+    (effects.filter (fun effect =>
+      match effect with
+      | .settle reply settlement =>
+        reply == laterReply && settlement == Delivery.Settlement.ack
+      | _ => false)).length == 1
+  let controlScript ← newScript []
+  controlScript.heldConsumerSeq.set (some earlier.consumerSeq)
+  let _ ← (scriptOps controlScript).settle () laterReply
+    Delivery.Settlement.ack
+  let controlPremature ← controlScript.premature.get
+  controlScript.heldConsumerSeq.set none
+  let detectorFires :=
+    controlPremature == [(laterReply, Delivery.Settlement.ack)]
   let completedRun :=
     match outcome? with
     | some (.ok ()) => true
     | _ => false
   pure
     { ok :=
-        laterRan && earlierHeld && stillHeld && premature.isEmpty &&
-          laterSettled && earlierPair == some (earlierMessage, some earlier) &&
+        startedWhileHeld && earlierHeld && stillHeld && premature.isEmpty &&
+          laterSettled && laterSettleObserved && detectorFires &&
+          earlierPair == some (earlierMessage, some earlier) &&
           laterPair == some (laterMessage, some later) && completedRun
       detail :=
-        s!"later handler returned {laterRan}, earlier held {earlierHeld}, \
-           held at release {stillHeld}, premature {repr premature}, \
-           settlements {repr settlements}, outcome {repr outcome?}" }
+        s!"later handler started while held {startedWhileHeld}, earlier held \
+           {earlierHeld}, held at release {stillHeld}, premature \
+           {repr premature}, settlements {repr settlements}, later settlement \
+           observed {laterSettleObserved}, detector recorded \
+           {repr controlPremature}, outcome {repr outcome?}" }
 
 /-- Under `.all`, a later acknowledgement is withheld until an earlier handler
 has decided. -/
