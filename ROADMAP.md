@@ -60,6 +60,38 @@ version it prints.
           ]
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "R5's wiki stage found the transport package READMEs naming the adapter surface and asserting the route's absence; the documentation item must own those two files to update them",
+      "changes": [
+        {
+          "item": "R8",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "README.md",
+            "docs/architecture.md",
+            "packages/README.md",
+            "code_map",
+            "AGENTS.md",
+            "flake.nix",
+            "examples/jetstream-service/README.md"
+          ],
+          "to": [
+            "README.md",
+            "docs/architecture.md",
+            "packages/README.md",
+            "code_map",
+            "AGENTS.md",
+            "flake.nix",
+            "examples/jetstream-service/README.md",
+            "packages/transport-tcp/README.md",
+            "packages/transport-ws/README.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/jetstream-runtime",
@@ -311,10 +343,12 @@ version it prints.
         "README.md",
         "docs/architecture.md",
         "packages/README.md",
-        "code_map/",
+        "code_map",
         "AGENTS.md",
         "flake.nix",
-        "examples/jetstream-service/README.md"
+        "examples/jetstream-service/README.md",
+        "packages/transport-tcp/README.md",
+        "packages/transport-ws/README.md"
       ],
       "overlap": "advisory",
       "overlapNote": "documentation surfaces only; no other item writes them in this phase",
