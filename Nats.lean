@@ -24,6 +24,8 @@ import Nats.Client
 import Nats.Client.Invariants
 import Nats.Service.Invariants
 import Nats.JetStream.Invariants
+import Nats.JetStream.Delivery
+import Nats.JetStream.Submit
 import Nats.JetStream.Get
 import Nats.JetStream.Kv
 import Nats.JetStream.Object

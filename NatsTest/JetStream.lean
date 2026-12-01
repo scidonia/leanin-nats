@@ -16,6 +16,11 @@ import NatsTest.JetStream.Get
 import NatsTest.JetStream.Kv
 import NatsTest.JetStream.Object
 import NatsTest.JetStream.Umbrellas
+import NatsTest.JetStream.Delivery
+import NatsTest.JetStream.Submit
+import NatsTest.JetStream.RuntimePush
+import NatsTest.JetStream.RuntimeFlow
+import NatsTest.JetStream.RuntimePull
 
 namespace NatsTest.JetStream
 
@@ -32,7 +37,13 @@ def run : IO (List Result) := do
   let get ← Get.run
   let kv ← Kv.run
   let objects ← Object.run
+  let delivery ← Delivery.run
+  let submit ← Submit.run
+  let runtimePush ← RuntimePush.run
+  let runtimeFlow ← RuntimeFlow.run
+  let runtimePull ← RuntimePull.run
   return streamConfig ++ consumerConfig ++ ack ++ streamApi ++ consumerApi ++
-    consumer ++ fetch ++ fetchReceive ++ get ++ kv ++ objects
+    consumer ++ fetch ++ fetchReceive ++ get ++ kv ++ objects ++ delivery ++
+    submit ++ runtimePush ++ runtimeFlow ++ runtimePull
 
 end NatsTest.JetStream
