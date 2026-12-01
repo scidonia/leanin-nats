@@ -72,11 +72,15 @@ item branch is pushed, and no pull request is opened.
    protocol decisions for `tls://` and `wss://`; `Config.caFile` is an
    additional PEM anchor, and there is no setting that skips verification. The
    package re-derives nothing and proves nothing about OpenSSL.
-6. **Pinned source.** `scidonia/leanin` is pinned at
-   `be15e0f69ca6d922a05db50e3168d77bb2f314ba` in the Lake manifest and as a
-   source-only flake input. Lake builds LeanIn's transitive `netuv` and
-   `leanintls` extern libraries into a dependent executable automatically; the
-   package supplies `-luv -lssl -lcrypto` in its package link arguments.
+6. **Pinned source, split at the lower-layer boundary.** The package's base
+   stays `be15e0f69ca6d922a05db50e3168d77bb2f314ba`; L0a pins the
+   `a8e1252cf2` lower-layer read-size/pong revision in the Lake manifest, the
+   package lakefile require and the flake source input, conditional on that
+   commit being published/landed. The tracked pin moves only with L0a; the
+   ignored test-only overlay is not the shipped pin. L1b and L1c consume that
+   revision; C1's cancellation finalizer is not in it, so L1c is
+   prerequisite-blocked until that lower-layer mechanism exists.
+
 7. **Exact-key service routing only.** The package serves the core's exact-key
    `Nats.Service`, as both existing transports do. Wildcard service routing is
    model-only in the core and is not part of this package.
@@ -110,27 +114,36 @@ item branch is pushed, and no pull request is opened.
 
 | artifact | produced by | consumed by | shape |
 |---|---|---|---|
-| package build surface | L0 | L1–L5 | `lakefile.lean`, pinned manifest, `netuv`/`leanintls` link args, the non-default executable targets below |
-| `Endpoint` and `Channel` | L1 | L2 | scheme, host, port, `ws` target, optional `caFile`, read size; `connect`, `read?`, `write`, `close`, and the recorded TLS failure |
-| `ClientError` and `Client` | L2 | L3, L4 | `start`, `publish`, `subscribe`, `unsubscribe`, `request`, `flush`, `drain`, `close`, `nextEvent`, `waitClosedDetailed`, `Subscription.next` |
+| package build surface | L0 | L0a, L1a, L2–L5 | `lakefile.lean`, pinned manifest, `netuv`/`leanintls` link args, the non-default executable targets |
+| lower-layer pin | L0a | L1b, L1c | the `a8e1252cf2` manifest/flake/require revision, conditional on publication |
+| `Endpoint` and channel core | L1a | L1b–L1d, L2 | scheme, host, port, `ws` target, optional `caFile`, read size; `connect`, `read?`, `write`, `close`, and the recorded TLS failure |
+| cancelable read | L1b | L1c, L5 | `readCancelable?` with stop/deadline, `readSize` and the bounded pong path |
+| overlapping-read admission | L1c | L5 | route-typed `.busy`, cancellation-safe release |
+| idempotent close | L1d | L5 | repeated `close` returns `.ok ()`, one peer close exchange |
+| `ClientError` and `Client` | L2 | L3, L4, L5 | `start`, `publish`, `subscribe`, `unsubscribe`, `request`, `flush`, `drain`, `close`, `nextEvent`, `waitClosedDetailed`, `Subscription.next` |
 | WebSocket contracts | L3 | L5 | the `ws://`/`wss://` fixtures and the public-client observations |
 | `MachineHandler` and `Service` | L4 | L5 | `start`, `Responder.drain`, `Responder.nextFault`, `Entry.cancel`, and the compiled-machine handler constructor |
 | workspace gate and docs | L5 | users | `scripts/check.sh`, package README, `packages/README.md`, the echo example |
 
-L1 declares the package library and these non-default executable targets so a
-later item only creates its root module and does not edit the manifest:
-`nats-transport-leanin-contract-channel`, `-contract-client`, `-contract-ws`,
-`-contract-wss`, `-contract-service` and `-contract-service-ws`. L0 kept only
-the smoke executable; the build surface belongs to the first carrier item.
+L0 declares the package library and the non-default executable targets in the package build surface; L1a and the later carrier items add their roots without editing the manifest. L0a pins the lower-layer revision and L1a's contracts consume that surface.
 
 ```mermaid
 graph TD
-  L0["L0 · pin, build, link"] --> L1["L1 · four-carrier channel"]
-  L1 --> L2["L2 · client engine"]
+  L0["L0 · pin, build, link"] --> L0a["L0a · lower-layer pin"]
+  L0 --> L1a["L1a · four-carrier channel"]
+  L1a --> L1b["L1b · cancelable reads"]
+  L0a --> L1b
+  L1b --> L1c["L1c · read admission"]
+  L0a --> L1c
+  L1a --> L1d["L1d · idempotent close"]
+  L1a --> L2["L2 · client engine"]
   L2 --> L3["L3 · WebSocket carriers"]
   L2 --> L4["L4 · service and machine handlers"]
   L3 --> L5["L5 · gate, docs, example"]
   L4 --> L5
+  L1b --> L5
+  L1c --> L5
+  L1d --> L5
 ```
 
 ## Items
@@ -138,15 +151,17 @@ graph TD
 | id | outcome | profile | workflow |
 |---|---|---|---|
 | L0 | the package builds and links LeanIn, and a LeanIn socket program runs from it | Standard | build-first |
-| L1 | one byte channel carries all four schemes with typed failures and lossless cancellation | Assurance | build-first |
+| L0a | the package pins the size-aware lower-layer `a8e1252cf2` revision, conditional on its publication | Standard | build-first |
+| L1a | the four-carrier byte channel carries bytes and keeps connect, TLS, WebSocket and transport failures typed | Assurance | build-first |
+| L1b | stop and deadline cancelable reads lose no bytes and respect `readSize` across all four carriers | Assurance | build-first |
+| L1c | a second overlapping read is typed `busy`, with cancellation-safe release; prerequisite-blocked on the lower-layer finalizer | Assurance | build-first |
+| L1d | two sequential closes succeed while the peer observes one normal close exchange on every carrier | Assurance | build-first |
 | L2 | the public client drives the core session over `nats://` and `tls://` | Assurance | build-first |
 | L3 | `ws://` and `wss://` work end to end through the same public client | Assurance | build-first |
 | L4 | the service model is served with compiled machine handlers and a counting drain | Assurance | build-first |
 | L5 | the package joins the workspace gate, documentation and a worked example | Standard | build-first |
 
-L3 and L4 are independent after L2: L3 owns only WebSocket contract fixtures,
-and L4 owns the service modules and their direct-carrier contracts. L5 depends
-on both.
+L0a and L1a are independent after L0. L1b depends on L1a and L0a; L1c depends on L1b and L0a; L1d depends on L1a. L2 depends on L1a. L3 and L4 are independent after L2. L5 depends on L3, L4, L1b, L1c and L1d.
 
 ## Verification
 
@@ -170,6 +185,9 @@ on both.
   `NATS_LEAN_SLOW=1`, `nix flake check`, and the example's own run against a
   local broker.
 
+- L0a's tracked pin is conditional on the lower-layer `a8e1252cf2` commit being published/landed; L1b's evidence may use the ignored test-only overlay in disposable roots, never as the shipped pin.
+- L1c is prerequisite-blocked on a cancellation-safe `Task.EAsync` finalizer or carrier-settle mechanism; no behavior-contract red is claimed until that lower-layer mechanism exists.
+
 ## Out of scope
 
 Reconnect, subscription replay, connection pooling, JetStream client operations,
@@ -180,12 +198,150 @@ carrier and the broker, and LeanIn's OpenSSL bridge remains trusted native code.
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "collector": "leanin-transports",
   "base": "origin/main",
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
+  "gate": "nix develop -c bash scripts/check.sh",
+  "interfaces": [
+    {
+      "id": "PKG0",
+      "name": "package build surface",
+      "owner": "L0",
+      "surface": [
+        "flake.nix",
+        "flake.lock",
+        "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json",
+        "packages/transport-leanin/lean-toolchain"
+      ]
+    },
+    {
+      "id": "LOW1",
+      "name": "lower-layer size-aware revision",
+      "owner": "L0a",
+      "surface": [
+        "flake.nix",
+        "flake.lock",
+        "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json"
+      ]
+    },
+    {
+      "id": "CHAN1",
+      "name": "Endpoint and channel core",
+      "owner": "L1a",
+      "surface": [
+        "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractChannel.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ChannelPeers.lean",
+        "packages/transport-leanin/tests/L1-channel-tcp.contract.md",
+        "packages/transport-leanin/tests/L1-channel-tls.contract.md",
+        "packages/transport-leanin/tests/L1-channel-ws.contract.md",
+        "packages/transport-leanin/tests/L1-channel-wss.contract.md"
+      ]
+    },
+    {
+      "id": "CANC2",
+      "name": "cancelable read surface",
+      "owner": "L1b",
+      "surface": [
+        "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractChannel.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ChannelPeers.lean",
+        "packages/transport-leanin/tests/L1-channel-cancellation.contract.md"
+      ]
+    },
+    {
+      "id": "ADM3",
+      "name": "overlapping-read admission surface",
+      "owner": "L1c",
+      "surface": [
+        "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractChannel.lean",
+        "packages/transport-leanin/tests/L1-channel-read-admission.contract.md"
+      ]
+    },
+    {
+      "id": "CLOS4",
+      "name": "idempotent close surface",
+      "owner": "L1d",
+      "surface": [
+        "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean",
+        "packages/transport-leanin/tests/L1-channel-close.contract.md"
+      ]
+    },
+    {
+      "id": "CLI5",
+      "name": "ClientError and Client",
+      "owner": "L2",
+      "surface": [
+        "packages/transport-leanin/NatsTransport/LeanIn/Client.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractClient.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ClientPeers.lean",
+        "packages/transport-leanin/tests/L2-client-tcp.contract.md",
+        "packages/transport-leanin/tests/L2-client-tls.contract.md",
+        "packages/transport-leanin/tests/L2-client-lifecycle.contract.md",
+        "packages/transport-leanin/tests/L2-client-errors.contract.md"
+      ]
+    },
+    {
+      "id": "WS6",
+      "name": "WebSocket contracts",
+      "owner": "L3",
+      "surface": [
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractWs.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractWss.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/WsPeers.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/WssFixture.lean",
+        "packages/transport-leanin/tests/L3-ws-client.contract.md",
+        "packages/transport-leanin/tests/L3-wss-client.contract.md",
+        "packages/transport-leanin/tests/L3-wss-tls-errors.contract.md"
+      ]
+    },
+    {
+      "id": "SERV7",
+      "name": "MachineHandler and Service",
+      "owner": "L4",
+      "surface": [
+        "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+        "packages/transport-leanin/NatsTransport/LeanIn/Handler.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ServicePeers.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/MachineHandler.lean",
+        "packages/transport-leanin/tests/L4-service.contract.md",
+        "packages/transport-leanin/tests/L4-service-drain.contract.md",
+        "packages/transport-leanin/tests/L4-service-failure.contract.md",
+        "packages/transport-leanin/tests/L4-machine-handler.contract.md"
+      ]
+    },
+    {
+      "id": "GATE8",
+      "name": "workspace gate and docs",
+      "owner": "L5",
+      "surface": [
+        "packages/transport-leanin/NatsTransportLeanIn.lean",
+        "packages/transport-leanin/README.md",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractServiceWs.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ServiceWsFixture.lean",
+        "packages/transport-leanin/tests/L5-service-ws.contract.md",
+        "packages/transport-leanin/tests/L5-service-wss.contract.md",
+        "packages/README.md",
+        "README.md",
+        "docs/architecture.md",
+        "AGENTS.md",
+        "scripts/check.sh",
+        "scripts/packages-build.sh",
+        "examples/leanin-echo",
+        "code_map/modules.md",
+        "code_map/boundaries.md"
+      ]
+    }
+  ],
+  "settlements": [],
+  "amendments": [],
   "items": [
     {
       "id": "L0",
@@ -215,39 +371,147 @@ carrier and the broker, and LeanIn's OpenSSL bridge remains trusted native code.
       "commit": "build: add the leanin transport package against the pinned runtime"
     },
     {
-      "id": "L1",
-      "title": "One byte channel over four carriers",
-      "outcome": "`Nats.Transport.LeanIn.Channel` connects over `nats://`, `tls://`, `ws://` and `wss://` from LeanIn's TCP, verified TLS and generic WebSocket clients; it carries bytes one reader and one writer at a time, its stop and deadline lose no bytes, its close wakes parked work and is idempotent, and connect, TLS, WebSocket and transport failures stay typed and distinct. The package library and the non-default contract executable targets are declared here so later items add only their roots.",
-      "dependsOn": ["L0"],
+      "id": "L0a",
+      "title": "Pin the size-aware lower-layer revision",
+      "outcome": "The package pins LeanIn `a8e1252cf2` in the Lake manifest, the package lakefile require and the flake source input; the package and the channel contract build against it; the change is limited to the dependency revision and is conditional on that commit being published/landed.",
+      "dependsOn": [
+        "L0"
+      ],
+      "consumes": [
+        "PKG0"
+      ],
       "ownedPaths": [
+        "flake.nix",
+        "flake.lock",
         "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/l0a-lower-layer-pin",
+      "evidence": [
+        "`a8e1252cf2` is published/landed; the Lake manifest, package `require leanin` and flake source input all name that revision",
+        "`lake-manifest.json` records the revision, the lakefile's base-relative delta is preserved except the require revision, and the package plus channel contract build against it",
+        "the lower-layer size-aware `recvSized?` and bounded WebSocket pong controls pass on the pinned revision",
+        "if the revision is not published, the item is blocked; no unpublished revision is pinned"
+      ],
+      "commit": "build: pin the size-aware leanin revision"
+    },
+    {
+      "id": "L1a",
+      "title": "Four-carrier byte channel",
+      "outcome": "`Nats.Transport.LeanIn.Channel` connects over `nats://`, `tls://`, `ws://` and `wss://` from LeanIn's TCP, verified TLS and generic WebSocket clients; it carries bytes one reader and one writer at a time, and connect, TLS, WebSocket and transport failures stay typed and distinct. Cancelable reads, overlapping-read admission and repeated-close idempotence are separate items.",
+      "dependsOn": [
+        "L0"
+      ],
+      "consumes": [
+        "PKG0"
+      ],
+      "ownedPaths": [
         "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean",
         "packages/transport-leanin/NatsTransportLeanInTest/ContractChannel.lean",
         "packages/transport-leanin/NatsTransportLeanInTest/ChannelPeers.lean",
         "packages/transport-leanin/tests/L1-channel-tcp.contract.md",
         "packages/transport-leanin/tests/L1-channel-tls.contract.md",
         "packages/transport-leanin/tests/L1-channel-ws.contract.md",
-        "packages/transport-leanin/tests/L1-channel-wss.contract.md",
-        "packages/transport-leanin/tests/L1-channel-cancellation.contract.md"
+        "packages/transport-leanin/tests/L1-channel-wss.contract.md"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
-      "branch": "wi/l1-byte-channel",
+      "branch": "wi/l1a-channel-core",
       "evidence": [
         "`lakefile.lean` declares the `NatsTransportLeanIn` library and the non-default contract targets; `lake build` still builds only the library and smoke, and the channel contract builds by target name",
         "`nix develop -c ./.lake/build/bin/nats-transport-leanin-contract-channel` passes one contract per scheme against loopback `nats-server` 2.15.3 and test-controlled peers",
         "`nats://` and `ws://` exchange exact bytes; `tls://` reads `INFO` in plaintext and upgrades the same socket; `wss://` verifies before the WebSocket upgrade and carries the same bytes",
-        "a parked read stopped or expired leaves the later bytes for the next read, and a second concurrent read is a typed `busy`, with the same-run control that an unstoppped read receives them",
         "an untrusted chain, a name mismatch, a stalled handshake, a plaintext tail before TLS and a truncation without `close_notify` each produce their typed failure, each with a positive control that the same path succeeds when the cause is removed",
-        "close is idempotent and wakes a parked read and write; the package source imports no `Std.Async` module and calls no `Async.block`"
+        "the package source imports no `Std.Async` module and calls no `Async.block`"
       ],
       "commit": "leanin: add the four-carrier byte channel"
+    },
+    {
+      "id": "L1b",
+      "title": "Cancelable reads",
+      "outcome": "A public `readCancelable?` returns the caller's stop and an optional deadline without consuming bytes, respects `readSize` across TCP/TLS/WS/WSS, and bounds WebSocket pong handling; the next public read returns the exact withheld bytes.",
+      "dependsOn": [
+        "L1a",
+        "L0a"
+      ],
+      "consumes": [
+        "CHAN1",
+        "LOW1"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/tests/L1-channel-cancellation.contract.md"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/l1b-cancelable-read",
+      "evidence": [
+        "the public `readCancelable?` returns outer `none` on stop and the typed `.transport .deadline` (or `.websocket (.transport .deadline)`) on expiry, with an exact 3-byte withheld payload and `readSize` 3; the next public read returns the exact bytes",
+        "CAN1 stop and CAN2 deadline each run over TCP/TLS/WS/WSS; intact relations are green ×3 and each of the eight route/scenario-local cuts reds only its named after-stop/after-deadline bytes relation ×3",
+        "the test-only `a8e1252cf2` archive overlay supplies the size-aware lower layer and the bounded pong path; no tracked pin is claimed here",
+        "all C1–C6 and L0 controls stay green in every cut root"
+      ],
+      "commit": "leanin: add stop and deadline cancelable reads"
+    },
+    {
+      "id": "L1c",
+      "title": "Overlapping read admission",
+      "outcome": "A second concurrent public read is typed `busy`; the first reader receives the bytes, and cancellation of a pending read releases the admission only after the carrier read settles.",
+      "dependsOn": [
+        "L1a",
+        "L1b",
+        "L0a"
+      ],
+      "consumes": [
+        "CHAN1",
+        "CANC2",
+        "LOW1"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/tests/L1-channel-read-admission.contract.md"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/l1c-read-admission",
+      "evidence": [
+        "two callers on one public channel: the second overlapping read returns the route-typed `.busy` and the first receives the exact peer bytes; a sequential control reads distinct bytes",
+        "cancelling a pending read releases the admission only after the carrier read settles; the guard is not left permanently busy",
+        "the lower-layer cancellation-safe EAsync finalizer / carrier-settle mechanism is required; without it this item is prerequisite-blocked and no red is claimed",
+        "the per-channel guard releases on success, EOF and error, with no byte loss or second consumer"
+      ],
+      "commit": "leanin: type overlapping reads as busy"
+    },
+    {
+      "id": "L1d",
+      "title": "Idempotent close",
+      "outcome": "Two sequential public closes both return `.ok ()` and the peer observes exactly one normal close exchange across TCP/TLS/WS/WSS.",
+      "dependsOn": [
+        "L1a"
+      ],
+      "consumes": [
+        "CHAN1"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/tests/L1-channel-close.contract.md"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/l1d-idempotent-close",
+      "evidence": [
+        "CAN5 is success-only: both sequential closes return `.ok ()` and the peer observes exactly one normal close exchange; a failed first close is setup, not the scenario",
+        "a route-local cut at the selected `Channel.close` `.ws` or `.wss` arm forces only the second close to a typed failure; only that route's CAN5 relation reds ×3, while the non-target route and C1–C6/L0 stay green",
+        "close wakes a parked read/write and is idempotent; the cut is route-local at the separate close dispatch arms"
+      ],
+      "commit": "leanin: make repeated close idempotent"
     },
     {
       "id": "L2",
       "title": "Client engine over the channel",
       "outcome": "`Nats.Transport.LeanIn.start` and the client commands drive the core `Nats.Client.Session` over the LeanIn channel for `nats://` and `tls://`: the greeting's `CONNECT` completes before `start` returns, effects run in the session's order, subscriptions deliver through their mailboxes, requests settle on answer, timeout, `noResponders` or close, flush waits for its `PONG`, drain ends cleanly and close is abrupt, with typed refusals and end causes.",
-      "dependsOn": ["L1"],
+      "dependsOn": [
+        "L1a"
+      ],
       "ownedPaths": [
         "packages/transport-leanin/NatsTransport/LeanIn/Client.lean",
         "packages/transport-leanin/NatsTransportLeanInTest/ContractClient.lean",
@@ -267,13 +531,18 @@ carrier and the broker, and LeanIn's OpenSSL bridge remains trusted native code.
         "`start` returns only after `CONNECT` is written, and a server that accepts and never greets is ended within `connectTimeoutMs`",
         "a direct-TLS refusal is `ClientError.tls` carrying the shared LeanIn `Tls.Error`, never a plaintext fallback or a generic transport message"
       ],
-      "commit": "leanin: add the client engine over the byte channel"
+      "commit": "leanin: add the client engine over the byte channel",
+      "consumes": [
+        "CHAN1"
+      ]
     },
     {
       "id": "L3",
       "title": "WebSocket carriers through the public client",
       "outcome": "The same public client carries `ws://` and `wss://` end to end: RFC 6455 binary messages reach the core unchanged, a text frame is refused rather than reinterpreted, fragmented messages and ping/pong behave, the close handshake is bounded, an upgrade refusal is `connect`, and a `wss://` chain, name, handshake or stream failure is the typed TLS cause.",
-      "dependsOn": ["L2"],
+      "dependsOn": [
+        "L2"
+      ],
       "ownedPaths": [
         "packages/transport-leanin/NatsTransportLeanInTest/ContractWs.lean",
         "packages/transport-leanin/NatsTransportLeanInTest/ContractWss.lean",
@@ -293,13 +562,18 @@ carrier and the broker, and LeanIn's OpenSSL bridge remains trusted native code.
         "an untrusted chain, a name mismatch, a stalled handshake and a cut without `close_notify` each report `ClientError.tls` with the matching constructor, and each is paired with a same-run accepted connection",
         "no scenario reaches outside loopback; certificates and the broker process do not outlive the run"
       ],
-      "commit": "leanin: cover the WebSocket carriers through the public client"
+      "commit": "leanin: cover the WebSocket carriers through the public client",
+      "consumes": [
+        "CLI5"
+      ]
     },
     {
       "id": "L4",
       "title": "Service runtime and machine handlers",
       "outcome": "`Nats.Transport.LeanIn.Service.start` serves the core responder model over the LeanIn client: requests are admitted through `Nats.Service.Session.step`, handlers are external compiled `async def` machines whose completion carries `Nats.Service.Answer contract payload`, accepted handler and publication work is counted and drained, cancellation settles an entry and publishes nothing, duplicate subjects answer once, and a handler or publication failure reaches the fault channel without stranding the accepted work.",
-      "dependsOn": ["L2"],
+      "dependsOn": [
+        "L2"
+      ],
       "ownedPaths": [
         "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
         "packages/transport-leanin/NatsTransport/LeanIn/Handler.lean",
@@ -323,17 +597,25 @@ carrier and the broker, and LeanIn's OpenSSL bridge remains trusted native code.
         "a wildcard subject is refused at start before a `SUB`, a repeated exact key creates one responder, and a failed setup or flush withdraws what it subscribed",
         "`NatsTransportLeanInTest/MachineHandler.lean` declares its handler in that module, awaits a timer and a pending operation across suspensions, and returns a proof-carrying `Answer`; an `IO` bridge handler is exercised only through the documented compatibility path"
       ],
-      "commit": "leanin: serve the service model with machine handlers"
+      "commit": "leanin: serve the service model with machine handlers",
+      "consumes": [
+        "CLI5"
+      ]
     },
     {
       "id": "L5",
       "title": "Workspace gate, WebSocket service contracts and example",
       "outcome": "The package is part of the repository's gate and documentation: `scripts/check.sh` builds it and runs its fast contracts, the slow `ws`/`wss` and TLS contracts run under `NATS_LEAN_SLOW=1`, the service is exercised over `ws://` and `wss://`, `packages/transport-leanin/README.md` and `packages/README.md` state its interfaces and trust boundary, `examples/leanin-echo/` is a worked server and client on the public surface, and the architecture `## Packages` table and root `README.md` layout table are reconciled to the six-package tree and the `leanin`/libuv source input.",
-      "dependsOn": ["L3", "L4"],
+      "dependsOn": [
+        "L3",
+        "L4",
+        "L1b",
+        "L1c",
+        "L1d"
+      ],
       "ownedPaths": [
         "packages/transport-leanin/NatsTransportLeanIn.lean",
         "packages/transport-leanin/README.md",
-        "packages/transport-leanin/lakefile.lean",
         "packages/transport-leanin/NatsTransportLeanInTest/ContractServiceWs.lean",
         "packages/transport-leanin/NatsTransportLeanInTest/ServiceWsFixture.lean",
         "packages/transport-leanin/tests/L5-service-ws.contract.md",
@@ -361,7 +643,16 @@ carrier and the broker, and LeanIn's OpenSSL bridge remains trusted native code.
         "`docs/architecture.md`'s `## Packages` table and `README.md`'s layout/inventory table list the sixth package and the `leanin`/libuv source input, with no five-package enumeration or LeanWS-only input claim remaining",
         "`packages/README.md`'s “Adding a package” guidance covers the `lakefile.lean` link-argument case this package uses, not only the native-C-target exception"
       ],
-      "commit": "docs: integrate the leanin transport package"
+      "commit": "docs: integrate the leanin transport package",
+      "consumes": [
+        "CHAN1",
+        "CLI5",
+        "WS6",
+        "SERV7",
+        "CANC2",
+        "ADM3",
+        "CLOS4"
+      ]
     }
   ]
 }
