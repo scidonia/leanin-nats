@@ -291,6 +291,46 @@ version it prints.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 11,
+      "source": "#proposal",
+      "reason": "The TCP JetStream adapter's source comment repeats the overbroad no-broker-contract claim; the documentation item corrects the comment to the observed service-composition coverage, with no behavior change",
+      "changes": [
+        {
+          "item": "R8",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "README.md",
+            "docs/architecture.md",
+            "packages/README.md",
+            "code_map",
+            "AGENTS.md",
+            "flake.nix",
+            "examples/jetstream-service/README.md",
+            "packages/transport-tcp/README.md",
+            "packages/transport-ws/README.md",
+            "scripts/check.sh",
+            "Nats/JetStream/Invariants.lean"
+          ],
+          "to": [
+            "README.md",
+            "docs/architecture.md",
+            "packages/README.md",
+            "code_map",
+            "AGENTS.md",
+            "flake.nix",
+            "examples/jetstream-service/README.md",
+            "packages/transport-tcp/README.md",
+            "packages/transport-ws/README.md",
+            "scripts/check.sh",
+            "Nats/JetStream/Invariants.lean",
+            "packages/transport-tcp/NatsTransport/JetStream.lean"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/jetstream-runtime",
@@ -577,7 +617,8 @@ version it prints.
         "packages/transport-tcp/README.md",
         "packages/transport-ws/README.md",
         "scripts/check.sh",
-        "Nats/JetStream/Invariants.lean"
+        "Nats/JetStream/Invariants.lean",
+        "packages/transport-tcp/NatsTransport/JetStream.lean"
       ],
       "overlap": "advisory",
       "overlapNote": "documentation surfaces only; no other item writes them in this phase",
