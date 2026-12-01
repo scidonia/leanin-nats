@@ -1,0 +1,281 @@
+# JetStream service
+
+A caller and two workers over a real JetStream broker: the push worker receives
+work through a durable push consumer, the pull worker asks for work through a
+durable pull consumer, and both store the work in one stream and answer on the
+inbox each work payload names.
+
+The caller publishes once per work item and receives the application result on
+its own inbox. It never reads from the stream: the worker that filters its work
+subject does. It does not create the stream either — a server ensures `SERVICE`
+and its consumer before it serves — so start a service before the first submit:
+a submit with no stream to store it is refused rather than retained, and the
+caller reports that nothing was subscribed to store the publication and exits
+`1`.
+
+All three executables reach the broker over TCP at `127.0.0.1` on the port
+argument, so the broker this example addresses is a local one.
+
+## The executables
+
+| executable | what it does |
+| --- | --- |
+| `jetstream-service-caller <push\|pull> [payload] [port]` | submits one work item on the mode's work subject, prints the service's result body on stdout, diagnostics on stderr |
+| `jetstream-service-push-server [port]` | ensures the stream and the durable push consumer, then serves push deliveries until stopped |
+| `jetstream-service-pull-server [port]` | ensures the stream and the durable pull consumer, then fetches and serves work until stopped |
+
+The port defaults to `4222`. The caller's first argument selects the mode and
+with it the work subject; the second is the payload (default `hello,
+jetstream`) and the third the port. An unknown mode or a missing mode exits `2`;
+the caller exits `0` only when both the storage acknowledgement and the result
+arrived, and `1` otherwise. A server reports a connection, administration or
+loop failure on stderr and exits `1`. A pull server whose broker connection ends
+abruptly reports that cause on stderr and exits nonzero, which the failure-only
+JS4 scenario observes.
+
+## One stream, two durable consumers
+
+The stream is `SERVICE`, with subjects `service.work.>`, limits retention, no
+count, size or age limit, and file storage, so the broker keeps the work and
+the durable consumers' positions for as long as its store directory exists.
+
+A consumer's delivery mode is part of the consumer, not of the stream, so the
+one stream carries two durable consumers:
+
+- `push-worker` filters `service.work.push` and names the delivery subject
+  `service.deliver.push`. The server pushes each delivery there, and the worker
+  holds a subscription on it. The delivery subject is deliberately outside the
+  stream's `service.work.>` subjects: a delivery published on a subject the
+  stream captured would be stored as new work, and the consumer would read its
+  own output.
+- `pull-worker` filters `service.work.pull` and has no delivery subject, so
+  nothing arrives until the worker asks for a batch. Its `max_waiting` is `4`,
+  described below.
+
+Both consumers use explicit acknowledgement, the `all` delivery policy and a
+30-second acknowledgement wait. Each mode's work subject is its consumer's
+filter, so a submission reaches exactly one of the two workers, and only while
+that mode's server is serving.
+
+A server ensures the stream and its consumer before serving: `STREAM.INFO` and
+`CONSUMER.INFO` decide, and only the server's 404 creates. A restart therefore
+reuses the stream and the durable consumer and resumes the consumer's position
+instead of deleting state. It also means a broker store that already holds them
+keeps its existing definitions; use a fresh store to start over after changing
+a configuration.
+
+## The work payload
+
+A delivery carries two addresses, and neither is a route back to the caller:
+the delivery's `subject` is where the stream stored the work, and its `reply`
+subject is the acknowledgement address the worker settles on. The answer
+therefore travels in the payload:
+
+```json
+{"reply": "_INBOX.jetstream.service.<tick>", "body": "<text>"}
+```
+
+The caller subscribes the inbox it names, with a tick so two runs do not share
+one, and every result is published on exactly that inbox. A payload member of
+the wrong type is a decode error rather than a default, and a delivery that is
+not this payload is terminated rather than acknowledged: there is nothing to
+answer, and leaving it unsettled would redeliver it forever.
+
+## The push service
+
+The consumer's `deliver_subject` means the server sends deliveries; the worker
+does not fetch. The worker runs the flow loop over its subscription: it answers
+a flow-control request on the reply subject that request names, recognises an
+idle heartbeat rather than mistaking it for work, and dispatches deliveries in
+arrival order. Heartbeat monitoring is off, because this consumer configures no
+heartbeat: a quiet stream is not reported as a stall, and each read waits for
+the delivery the server sends.
+
+For each delivery the worker decodes the work payload and publishes
+`push:` followed by the body on the payload's inbox. Only after that
+publication succeeds does it return `.ack`, and the flow loop then publishes
+`+ACK` on the delivery's own acknowledgement address. The result therefore
+precedes the settlement: a delivery is never acknowledged before its answer
+exists.
+
+A refused result publication returns `.nak` instead of raising. The flow loop
+publishes `-NAK` on the delivery's acknowledgement address, and the consumer
+delivers the same stored message again — the same stream sequence, a new
+delivery. The retry runs the same receive and settlement path, publishes the
+result on the same payload inbox, and only then is that delivery acknowledged.
+The retry is the consumer's redelivery of an unsettled message: the work
+payload has no retry field, and the push server takes only a port and exposes no
+failure or retry switch.
+
+## The pull service
+
+The pull consumer has no delivery subject, so work arrives only in answer to a
+fetch. The worker keeps a window of one item in flight (`pullWindow`), issues
+one fetch at a time for the window's free capacity, publishes `pull:` followed
+by the body on the payload's inbox, and acknowledges the delivery only after
+that publication succeeded. A window slot is held until the handler has
+returned and its settlement publication has completed, so the next fetch
+starts only after the previous item is settled. A refused result publication
+returns `.nak` from the handler rather than raising. What the consumer then
+does — the `-NAK` on the delivery's acknowledgement address, the redelivery of
+the same stored message and the retry's result — is documented for the push
+route, which is the one the refused-result scenario observes; this route is not
+covered by a scenario.
+
+The fetch's `batch` is that free capacity, so a window of one asks the server
+for exactly one delivery and the request completes as soon as that delivery
+arrives. That is deliberate: the fetch returns when it holds the requested
+count or the request ends, so a larger batch would hand an item to a handler
+only once the batch completed. With a larger window a lone item could sit in a
+partly filled batch until the batch filled or the request expired at the loop's
+deadline, trading single-item latency for more work admitted per request. The
+window, not the consumer's `max_waiting`, is what bounds this worker: with one
+worker, one item is handled at a time.
+
+`max_waiting` is `4`, and it bounds something else: the number of pull requests
+the server may hold waiting for this consumer. The worker issues one fetch at a
+time, so the value does not pace it and does not increase handler concurrency;
+it caps a burst of waiting requests, such as one from another process sharing
+the durable consumer, at the server.
+
+A pull loop runs against an absolute deadline of 60 seconds (`pullHorizonMs`)
+and then ends by draining the work it already accepted. The service starts a
+fresh loop with a new horizon, and because the durable consumer's position is
+on the server, the handover loses no work. In the observed JS4 path, the local
+broker is killed while the pull server is connected; the server prints
+`the server closed the connection` on stderr and exits `1`. The runtime's
+causeless end is produced by a caller-owned `Client.close` (the core's
+`Session.close`), which the serving path does not call, so the pull
+command-line service has no clean stop to report.
+
+## Running it by hand
+
+The commands run from the repository root unless a step says otherwise, and
+they expect the flake's shell, which supplies `nats-server`.
+
+1. Start a JetStream broker with a store directory of its own. The directory is
+   created first and is where the stream and the durable consumers live, so
+   removing it starts over:
+
+   ```bash
+   store="$(mktemp -d)/jetstream-service-store"
+   mkdir -p "$store"
+   nix develop -c nats-server -a 127.0.0.1 -js -sd "$store"
+   ```
+
+   The `-a` flag keeps the listener on loopback, which is where the executables
+   connect; the broker listens on `4222` and prints `Server is ready`; leave it
+   running.
+
+2. Build the package from its own directory. It fetches the core and the TCP
+   transport by path, so nothing needs installing:
+
+   ```bash
+   cd examples/jetstream-service
+   nix develop -c lake build
+   ```
+
+   The default targets are the caller and the two servers.
+
+3. In another terminal, run the service for the mode you will submit to. It
+   prints one line naming the stream, the consumer and, for the pull worker, its
+   window and `max_waiting`, then waits:
+
+   ```bash
+   cd examples/jetstream-service
+   nix develop -c ./.lake/build/bin/jetstream-service-push-server
+   ```
+
+   Replace the executable with `jetstream-service-pull-server` for the pull
+   mode. The only argument is the port; the default is `4222`.
+
+4. In a third terminal, submit one payload. The caller prints the result body
+   on stdout:
+
+   ```bash
+   cd examples/jetstream-service
+   nix develop -c ./.lake/build/bin/jetstream-service-caller push "7 x 3 = 21"
+   # push:7 x 3 = 21
+   ```
+
+   The pull service answers `pull:7 x 3 = 21`. The submit holds for five
+   seconds and prints the result only when the stream acknowledged storing the
+   work *and* the service answered on the payload's inbox; a result on its own
+   does not excuse a missing storage acknowledgement, and a storage
+   acknowledgement on its own is not a result.
+
+5. Stop the service and the broker. A broker that ends the connection abruptly
+   is not a graceful service stop: the pull server reports the transport cause
+   on stderr and exits nonzero, as JS4 observes after it sends the broker
+   `SIGKILL`. Restarting them against the same store directory reuses the stream
+   and the durable consumer, and the consumer resumes from where it left off.
+
+A caller that reaches its five-second deadline reports the timeout and exits
+`1`. The caller closes its connection when the submit ends, so the inbox it
+named is no longer subscribed.
+
+## The isolated scenarios
+
+`scripts/test.sh` runs one scenario without a broker of your own: it builds the
+package, starts `nats-server` on a kernel-chosen loopback port with JetStream
+enabled and a temporary store directory, runs the selected driver, and removes
+the broker, its log and the store on exit. JS1, JS2 and JS3 run the broker with
+its verbose protocol trace enabled and their drivers read publications,
+deliveries and settlements from it, so an acknowledgement is checked as a
+complete body. JS4 parses no trace: the harness passes its broker's process id
+to the driver, which waits for the pull server's ready line, sends the broker
+`SIGKILL`, and then checks only the child's exit status and stderr.
+
+From the repository root:
+
+```bash
+nix develop -c bash examples/jetstream-service/scripts/test.sh JS1
+nix develop -c bash examples/jetstream-service/scripts/test.sh JS2
+nix develop -c bash examples/jetstream-service/scripts/test.sh JS3
+nix develop -c bash examples/jetstream-service/scripts/test.sh JS4
+```
+
+No argument is `JS1`; a selector outside `JS1`–`JS4` exits `2`. A passing run
+prints the broker's version line and one `PASS` line naming the scenario, and
+exits `0`; a completed scenario whose contract assertion fails prints `FAIL`
+with the observed values and exits `1`. A failure before the checks — a failed
+build, a broker that never reports its port, or a missing driver — exits
+nonzero without that summary.
+
+| scenario | what a passing run shows |
+| --- | --- |
+| JS1, push completion | the result publication on the inbox the work payload named carries `push:` followed by that payload's body, it precedes the `+ACK` on that delivery's exact acknowledgement reply, and the push consumer's acknowledgement floor reaches the delivered stream sequence |
+| JS2, pull window | every pull request on `$JS.API.CONSUMER.MSG.NEXT.SERVICE.pull-worker` asks for a batch of 1; two concurrent submissions each receive `pull:` followed by their own body on their own inbox; the worker never holds more than one delivery unsettled; and the broker describes `pull-worker` with `max_waiting` 4 and no delivery subject, while the same run's `push-worker` reports `service.deliver.push` |
+| JS3, refused result publication | the first delivery's acknowledgement reply receives the complete body `-NAK`, the same stream sequence is delivered again, exactly one result publication follows the retry on the payload's inbox, and it precedes the `+ACK` on the retried delivery |
+| JS4, pull failure exit | the pull server prints its ready line for the broker's port; after the driver sends the broker `SIGKILL`, the child exits nonzero and its stderr carries the transport-end diagnostic whose cause is exactly `the server closed the connection` |
+
+## Scope of the broker evidence
+
+The four scenarios are observations of a real `nats-server` v2.15.3 started
+with JetStream enabled, one replica, a loopback listener and a temporary store
+directory; JS4 additionally ends that broker with `SIGKILL` while the pull
+server is connected. They say what that build and that store did in those runs,
+not what another broker version, a cluster, a different retention or
+replication configuration, or a proxy will do, and they are not delivery
+guarantees.
+
+## See also
+
+- `JetStreamServiceSupport.lean` for the work payload, the stream and consumer
+  configurations, and the administration exchanges that ensure them.
+- `JetStreamServicePush.lean` and `JetStreamServicePull.lean` for the two
+  receive-and-settle paths, their loop configurations, and the order in which
+  the answer and the acknowledgement are published.
+- `JetStreamServiceTransport.lean` for the TCP operations the loops are
+  parameterized over and the settlement bodies they publish.
+- `JetStreamServiceCaller.lean` for the submit, the two answers it requires and
+  the inbox it holds.
+- `tests/` for the four scenarios described above.
+- `Nats/JetStream/Runtime/Pull.lean` and `Nats/JetStream/Runtime/Flow.lean` for
+  the completion-paced pull loop and the flow loop, and
+  `Nats/JetStream/Submit.lean` with
+  `packages/transport-tcp/NatsTransport/JetStream.lean` for the submit that
+  waits for both answers.
+- `examples/jetstream-echo/README.md` for the smaller worker-and-client pair
+  built on the same base layer, and `examples/jetstream-kv/README.md` and
+  `examples/jetstream-object/README.md` for the store-shaped clients.
