@@ -37,6 +37,31 @@ version it prints.
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "R1's theorem must be registered in the central axiom gate after the invariant module lands; R7 owns the public surface and the gate files, so it takes the central registration too",
+      "changes": [
+        {
+          "item": "R7",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "Nats.lean",
+            "NatsTest/JetStream.lean",
+            "scripts/check.sh"
+          ],
+          "to": [
+            "Nats.lean",
+            "NatsTest/JetStream.lean",
+            "scripts/check.sh",
+            "Nats/JetStream/Invariants.lean"
+          ]
+        }
+      ]
+    }
+  ],
   "collector": "dag/jetstream-runtime",
   "base": "origin/main",
   "merge": "merge",
@@ -48,25 +73,33 @@ version it prints.
       "id": "DELIVERY",
       "name": "delivery and acknowledgement engine",
       "owner": "R1",
-      "surface": ["Nats/JetStream/Delivery.lean"]
+      "surface": [
+        "Nats/JetStream/Delivery.lean"
+      ]
     },
     {
       "id": "PUSH",
       "name": "push delivery runtime",
       "owner": "R2",
-      "surface": ["Nats/JetStream/Runtime/Push.lean"]
+      "surface": [
+        "Nats/JetStream/Runtime/Push.lean"
+      ]
     },
     {
       "id": "FLOW",
       "name": "flow control and idle heartbeat",
       "owner": "R3",
-      "surface": ["Nats/JetStream/Runtime/Flow.lean"]
+      "surface": [
+        "Nats/JetStream/Runtime/Flow.lean"
+      ]
     },
     {
       "id": "PULL",
       "name": "pull service runtime",
       "owner": "R4",
-      "surface": ["Nats/JetStream/Runtime/Pull.lean"]
+      "surface": [
+        "Nats/JetStream/Runtime/Pull.lean"
+      ]
     },
     {
       "id": "ACKEDPUB",
@@ -107,8 +140,12 @@ version it prints.
       "id": "R2",
       "title": "Push delivery runtime",
       "outcome": "A runtime that subscribes to a push consumer's delivery subject, feeds each delivery to a caller-supplied handler, and settles it after the handler completes: ack on success, nak on failure, term on an explicit refusal, and nothing before completion; the loop carries the caller's transport operations and is transport-neutral.",
-      "dependsOn": ["R1"],
-      "consumes": ["DELIVERY"],
+      "dependsOn": [
+        "R1"
+      ],
+      "consumes": [
+        "DELIVERY"
+      ],
       "ownedPaths": [
         "Nats/JetStream/Runtime/Push.lean",
         "NatsTest/JetStream/RuntimePush.lean"
@@ -129,8 +166,12 @@ version it prints.
       "id": "R3",
       "title": "Flow control, heartbeats and ordered delivery",
       "outcome": "The push loop answers a flow-control request on its reply subject after draining, monitors idle heartbeats and reports a missing heartbeat as a typed stall, and an ordered mode refuses a sequence gap instead of delivering out of order.",
-      "dependsOn": ["R2"],
-      "consumes": ["PUSH"],
+      "dependsOn": [
+        "R2"
+      ],
+      "consumes": [
+        "PUSH"
+      ],
       "ownedPaths": [
         "Nats/JetStream/Runtime/Flow.lean",
         "NatsTest/JetStream/RuntimeFlow.lean"
@@ -151,8 +192,12 @@ version it prints.
       "id": "R4",
       "title": "Pull service runtime",
       "outcome": "A completion-paced pull loop over the fetch primitive: it keeps an in-flight window filled, hands each delivery to a handler, settles each after completion, and stops cleanly at a caller-supplied deadline or close, without pulling a new batch while the window is full.",
-      "dependsOn": ["R1"],
-      "consumes": ["DELIVERY"],
+      "dependsOn": [
+        "R1"
+      ],
+      "consumes": [
+        "DELIVERY"
+      ],
       "ownedPaths": [
         "Nats/JetStream/Runtime/Pull.lean",
         "NatsTest/JetStream/RuntimePull.lean"
@@ -196,9 +241,21 @@ version it prints.
       "id": "R6",
       "title": "JetStream service example",
       "outcome": "An example package with a caller, a push service and a pull service over one stream: the caller submits work with a reply inbox and receives the service's result; the push and pull services settle each delivery after their handler returns; real-broker contracts observe the round trip, the ack after completion, and the retry of a failed handler.",
-      "dependsOn": ["R2", "R3", "R4", "R5"],
-      "consumes": ["PUSH", "FLOW", "PULL", "ACKEDPUB"],
-      "ownedPaths": ["examples/jetstream-service/"],
+      "dependsOn": [
+        "R2",
+        "R3",
+        "R4",
+        "R5"
+      ],
+      "consumes": [
+        "PUSH",
+        "FLOW",
+        "PULL",
+        "ACKEDPUB"
+      ],
+      "ownedPaths": [
+        "examples/jetstream-service/"
+      ],
       "overlap": "exclusive",
       "profile": "Standard",
       "workflow": "build-first",
@@ -216,10 +273,22 @@ version it prints.
       "id": "R7",
       "title": "Public surface and gate wiring",
       "outcome": "The pure modules are imported by the library root and the checks are registered in the suite; the example's selectors are separate gate steps; the IO runtime modules stay out of `Nats.lean`'s import graph and are imported directly by the example and the checks; a missing selected driver is a nonzero failure.",
-      "dependsOn": ["R1", "R2", "R3", "R4", "R5", "R6"],
+      "dependsOn": [
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5",
+        "R6"
+      ],
       "overlap": "advisory",
       "overlapNote": "Nats.lean, NatsTest/JetStream.lean and scripts/check.sh are shared registration files; the conductor merges at acceptance and re-gates",
-      "ownedPaths": ["Nats.lean", "NatsTest/JetStream.lean", "scripts/check.sh"],
+      "ownedPaths": [
+        "Nats.lean",
+        "NatsTest/JetStream.lean",
+        "scripts/check.sh",
+        "Nats/JetStream/Invariants.lean"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "pr",
@@ -235,7 +304,9 @@ version it prints.
       "id": "R8",
       "title": "Runtime documentation",
       "outcome": "The repository's README, architecture page, package boundary, code map and the example README describe the runtime layers, their call paths, their evidence and the phase boundary, with counts re-derived from the tree and broker claims scoped to the observed version.",
-      "dependsOn": ["R7"],
+      "dependsOn": [
+        "R7"
+      ],
       "ownedPaths": [
         "README.md",
         "docs/architecture.md",
