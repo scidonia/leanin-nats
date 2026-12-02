@@ -245,19 +245,31 @@ nonzero without that summary.
 | scenario | what a passing run shows |
 | --- | --- |
 | JS1, push completion | the result publication on the inbox the work payload named carries `push:` followed by that payload's body, it precedes the `+ACK` on that delivery's exact acknowledgement reply, and the push consumer's acknowledgement floor reaches the delivered stream sequence |
-| JS2, pull window | every pull request on `$JS.API.CONSUMER.MSG.NEXT.SERVICE.pull-worker` asks for a batch of 1; two concurrent submissions each receive `pull:` followed by their own body on their own inbox; the worker never holds more than one delivery unsettled; and the broker describes `pull-worker` with `max_waiting` 4 and no delivery subject, while the same run's `push-worker` reports `service.deliver.push` |
-| JS3, refused result publication | the first delivery's acknowledgement reply receives the complete body `-NAK`, the same stream sequence is delivered again, exactly one result publication follows the retry on the payload's inbox, and it precedes the `+ACK` on the retried delivery |
+| JS2, pull bounded window | every pull request on `$JS.API.CONSUMER.MSG.NEXT.SERVICE.pull-worker` asks for a batch of 1; two concurrent submissions each receive `pull:` followed by their own body on their own inbox; the worker never holds more than one delivery unsettled; and the broker describes `pull-worker` with `max_waiting` 4 and no delivery subject, while the same run's `push-worker` reports `service.deliver.push` |
+| JS3, failed-handler redelivery | the first delivery's acknowledgement reply receives the complete body `-NAK`, the same stream sequence is delivered again, exactly one result publication follows the retry on the payload's inbox, and it precedes the `+ACK` on the retried delivery |
 | JS4, pull failure exit | the pull server prints its ready line for the broker's port; after the driver sends the broker `SIGKILL`, the child exits nonzero and its stderr carries the transport-end diagnostic whose cause is exactly `the server closed the connection` |
 
 ## Scope of the broker evidence
 
-The four scenarios are observations of a real `nats-server` v2.15.3 started
-with JetStream enabled, one replica, a loopback listener and a temporary store
-directory; JS4 additionally ends that broker with `SIGKILL` while the pull
+The runtime loops' own evidence is separate: `NatsTest/JetStream/RuntimePush.lean`,
+`RuntimeFlow.lean` and `RuntimePull.lean` drive scripted fake operations and a
+check-supplied clock. They exercise selected loop paths but do not prove generic
+runtime IO completion or settlement, a broker acknowledgement or a delivery
+guarantee. JS1–JS4 remain separate `nats-server` v2.15.3 broker observations.
+`Nats.JetStream.Submit` is model-checked in `NatsTest/JetStream/Submit.lean`. The
+TCP submit adapter is not an advertised route; JS1–JS3 exercise its `submit` path
+through `JetStreamServiceCaller` under this service's local `nats-server` v2.15.3
+scenarios — service-composition coverage, not a dedicated adapter-package broker
+contract.
+
+The four scenarios' broker evidence is limited to a local `nats-server` v2.15.3
+started with JetStream enabled, one replica, a loopback listener and a temporary
+store directory; JS4 additionally ends that broker with `SIGKILL` while the pull
 server is connected. They say what that build and that store did in those runs,
 not what another broker version, a cluster, a different retention or
 replication configuration, or a proxy will do, and they are not delivery
-guarantees.
+guarantees. These are scenario observations, not rate measurements: no
+redelivery, breach, or hang rates are measured.
 
 ## See also
 
