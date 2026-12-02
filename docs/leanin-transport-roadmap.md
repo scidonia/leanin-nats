@@ -150,17 +150,22 @@ graph TD
   L2 --> L4["L4 · service and machine handlers"]
   L2 --> L6a["L6a · JetStream submit"]
   L3 --> L6a
-  L6a --> L6b["L6b · JetStream runtime"]
+  L6a --> L6b2["L6b2 · JetStream runtime"]
+  L2 --> L6b1["L6b1 · KV/object/admin"]
+  L3 --> L6b1
+  L1b --> L6b1
   L6a --> L6c["L6c · JetStream service"]
   L4 --> L6c
-  L3 --> L5["L5 · gate, docs, example"]
-  L4 --> L5
-  L6a --> L5
-  L6b --> L5
-  L6c --> L5
-  L1b --> L5
-  L1c --> L5
-  L1d --> L5
+  L3 --> L5b["L5b · gate, docs, example"]
+  L4 --> L5b
+  L6a --> L5b
+  L6b1 --> L5b
+  L6b2 --> L5b
+  L6c --> L5b
+  L1b --> L5b
+  L1c --> L5b
+  L1d --> L5b
+  L5a["L5a · docs"]
 ```
 
 ## Items
@@ -177,9 +182,11 @@ graph TD
 | L3 | `ws://` and `wss://` work end to end through the same public client | Assurance | build-first |
 | L4 | the service model is served with compiled machine handlers and a counting drain | Assurance | build-first |
 | L6a | the core `publishWithAck`/`submit` decisions run over the LeanIn public client | Assurance | build-first |
-| L6b | the core `Runtime/{Flow,Pull,Push}` and KV/object/admin surfaces run over the LeanIn carriers | Assurance | build-first |
+| L6b1 | the core KV/object/admin surfaces run over the LeanIn carriers | Assurance | build-first |
+| L6b2 | the core `Runtime/{Flow,Pull,Push}` loops run over the LeanIn carriers | Assurance | build-first |
 | L6c | the `JetStreamServiceCaller`/JS1–JS4 service composition runs over the L4 LeanIn service | Assurance | build-first |
-| L5 | the package joins the workspace gate, documentation and a worked example | Standard | build-first |
+| L5a | the package README and inventory/code-map documentation | Standard | build-first |
+| L5b | the package joins the workspace gate and a worked example | Standard | build-first |
 
 L0a and L1a are independent after L0. L1b depends on L1a and L0a; L1c depends on L1b and L0a; L1d depends on L1a. L2 depends on L1a. L3 and L4 are independent after L2. L6a depends on L2 and L3; L6b depends on L6a; L6c depends on L4 and L6a. L5 depends on L3, L4, L6a, L6b, L6c, L1b, L1c and L1d.
 
@@ -745,9 +752,7 @@ LeanIn's OpenSSL bridge remains trusted native code.
         "`NATS_LEAN_SLOW=1 nix develop -c bash scripts/check.sh` runs the `ws://`, `wss://`, direct-TLS and service-over-WebSocket contracts",
         "`nix flake check` passes with the `leanin` source placed by the sandbox override and with `libuv` and OpenSSL present",
         "`nix develop -c bash -c 'cd examples/leanin-echo && lake build && <the example server and client commands>'` answers a request through a compiled machine handler and shows the client's typed surface",
-        "a service over `ws://` and over `wss://` answers on the exact reply subject and drains cleanly, with the same observation over both carriers",
-        "`docs/architecture.md`'s `## Packages` table and `README.md`'s layout/inventory table list the sixth package and the `leanin`/libuv source input, with no five-package enumeration or LeanWS-only input claim remaining",
-        "`packages/README.md`'s “Adding a package” guidance covers the `lakefile.lean` link-argument case this package uses, not only the native-C-target exception"
+        "a service over `ws://` and over `wss://` answers on the exact reply subject and drains cleanly, with the same observation over both carriers"
       ],
       "commit": "docs: integrate the leanin transport package",
       "consumes": [
