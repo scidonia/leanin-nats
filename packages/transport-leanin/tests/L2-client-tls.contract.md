@@ -1,0 +1,202 @@
+# The public LeanIn client over direct TLS
+
+Five contracts drive `Nats.Transport.LeanIn.Client.start` over `Endpoint.tls`
+from the application caller's side. One starts and closes the accepted
+direct-TLS route against a real loopback `nats-server` 2.15.3; one holds the
+handshake `PONG` behind a controlled direct-TLS peer and binds the peer's
+parsed `CONNECT` to the public return; one gives a listener that accepts and
+never sends its plaintext `INFO` preface so the configured connect deadline has
+to return the TLS layer's timeout and close the hidden socket; one confirms
+that a real broker's deliveries over direct TLS reach the subscription whose
+`next` the caller holds; and one drives two public requests over direct TLS
+through a real broker with a second public client as responder, binding each
+caller result to the reply inbox the broker delivered for that request.
+
+A direct-TLS NATS listener sends its `INFO` greeting in plaintext on the
+accepted connection and only then begins the TLS handshake on that same
+connection. The accepted route therefore binds the broker's own `TLS handshake
+complete` trace row to the same accepted connection that carries the caller's
+parsed `CONNECT`. The controlled gated peer sends its own plaintext greeting,
+relays that socket to a pinned `openssl s_server` child, reads the child's
+decrypted command stream, and withholds the acknowledgement until released.
+
+Every action is a public `Client` operation. The real server is one process per
+success contract with a temporary configuration, OS-chosen loopback ports and a
+debug/trace log; the controlled peers are loopback listeners that serve only
+this process and record an ordered event log at the site each event was
+learned. No scenario reaches a network outside loopback.
+
+The driver is `NatsTransportLeanInTest.ContractClient`, built as the
+non-default `nats-transport-leanin-contract-client` target. The `tls` selector
+prints one `CLIENT|<relation>|PASS|…` or `CLIENT|<relation>|FAIL|…` line per
+relation and ends with `CLIENT|result|PASS|tls` or
+`CLIENT|result|FAIL|tls`. It exits `0` when every relation holds, `1` when a
+relation fails, and `2` when the run could not reach its observations — a
+missing or non-2.15.3 broker, a certificate, a child process or a peer event.
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-client'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-client tls'
+```
+
+## C1 — the accepted direct-TLS route starts and closes
+
+- **Actor:** an application caller supplying `Nats.Transport.LeanIn.Config` to
+  public `Nats.Transport.LeanIn.Client.start`, then calling public
+  `Client.close` on the returned client.
+- **Boundary:** public `Client.start` with
+  `endpoint = .tls "127.0.0.1" <port> { caFile := … } 65536` and
+  `connectTimeoutMs = 5000` against one real loopback TLS-enabled
+  `nats-server` 2.15.3, audited through the server's own debug/trace log.
+- **Given:** a broker whose TLS listener presents a leaf signed by a temporary
+  test authority the caller's configuration trusts; the server's ports file
+  names the direct-TLS endpoint and its trace log names every accepted
+  connection, its completed TLS handshake and every parsed command.
+- **When:** the caller invokes `Client.start` once and, on success, closes the
+  returned client.
+- **Then:** the start result and the release result are both `Except.ok`
+  (`start-succeeds`); the broker parsed the caller's `CONNECT` on an accepted
+  connection (`connect-parsed`); and on that same accepted connection the
+  broker's `TLS handshake complete` row precedes the parsed `CONNECT`
+  (`tls-handshake-before-connect`).
+
+**Why:** the direct-TLS route is only exercised by the preface-then-upgrade
+sequence if the greeting belongs to the socket that is then verified. Binding
+the handshake and the parsed `CONNECT` to one connection id, in that order, is
+what distinguishes a real upgrade from a caller that skipped verification or
+reconnected between the greeting and `CONNECT`. The accepted start and release
+are the same-run control for the deadline contract.
+
+## C2 — the peer has parsed `CONNECT` before `start` returns
+
+- **Actor:** an application caller invoking public `Client.start` once with
+  `.tls "127.0.0.1" <port> { caFile := … } 65536` and
+  `connectTimeoutMs = 5000`.
+- **Boundary:** that one public start call, observed against a controlled
+  loopback direct-TLS peer that sends the plaintext `INFO` on the accepted
+  socket, relays the socket to a pinned `openssl s_server` child, reads the
+  child's decrypted command stream, and withholds the `PONG` until released.
+- **Given:** the peer appends `TLS complete` when the child reports the
+  handshake, `CONNECT parsed` and `PING parsed` when it reads the decrypted
+  commands, and `PONG forwarded` only after the relay's send of the child's
+  response bytes to the front socket returned; the same log receives
+  `start returned` from the start call's own result callback.
+- **When:** the caller's start is driven behind the held acknowledgement; after
+  the peer has parsed the `PING`, the run waits 100 ms with the acknowledgement
+  still withheld, records whether the start had returned, then releases the
+  gate and lets the same start call finish.
+- **Then:** throughout the 100 ms with the `PONG` withheld the same start task
+  is still pending and neither `start returned` nor `start failed` appears
+  (`start-pending-while-pong-held`); the released start returns successfully
+  (`c2-start-succeeds`); and the shared sequence is exactly `TLS complete`
+  before `CONNECT parsed` before `PING parsed` before `PONG forwarded` before
+  `start returned` (`c2-ordered-sequence`).
+
+**Why:** on a direct-TLS socket the greeting, the verified handshake and the
+caller's commands all belong to one accepted connection, and a successful start
+must mean the peer has the handshake, not merely that the bytes reached the
+relay. Recording the forwarded acknowledgement only after its send completed,
+and comparing it with the same start task's return, fails if start returns while
+the acknowledgement is held, if the handshake is reported after `CONNECT`, or if
+the acknowledgement is recorded before it was sent.
+
+## C3 — a preface that never arrives is closed at the connect deadline
+
+- **Actor:** an application caller invoking public `Client.start` once with
+  `.tls "127.0.0.1" <port> {} 65536` and `connectTimeoutMs = 1000`.
+- **Boundary:** public `Client.start` against a controlled loopback peer that
+  accepts one socket and sends no plaintext `INFO` preface, so the direct-TLS
+  handshake never begins.
+- **Given:** the peer counts every accepted connection and resolves an event
+  cell when an accepted socket ends; the run measures monotonic time from
+  immediately before the start call and bounds the peer's close observation by
+  the same absolute instant, 1250 ms after the call's start.
+- **When:** the caller starts against the silent peer.
+- **Then:** start returns `ClientError.tls .timeout` — the TLS stage's timeout,
+  not the plaintext route's `connectTimeout` — (`no-greeting-deadline`); its
+  return is observed no later than 1250 ms from the call's start
+  (`deadline-bounds-start`); and the peer's accepted socket has ended by that
+  same absolute instant, with exactly one connection accepted and one seen
+  ended (`deadline-closes-socket`).
+
+**Why:** the preface is read on a TCP socket that the channel keeps hidden until
+the upgrade begins, so an unbounded preface read would leave both the caller and
+that socket parked forever. The deadline must therefore preserve the TLS
+layer's own `.timeout` constructor and close the socket the preface was admitted
+on, and the peer's own end event proves the hidden socket was released rather
+than silently abandoned.
+
+## C5 — a real direct-TLS broker's deliveries reach their own mailboxes
+
+- **Actor:** an application subscriber using public `Client.subscribe` and the
+  returned handle's public `Subscription.next`, and an application publisher
+  using a separate public `Client` and its `Client.publish`.
+- **Boundary:** two public clients over
+  `Endpoint.tls "127.0.0.1" <port> { caFile := … } 65536` against one real
+  loopback TLS-enabled `nats-server` 2.15.3, audited through the server's own
+  debug/trace log; the subscriber's target and decoy subscriptions on subjects
+  `l2.s2.c5.target` and `l2.s2.c5.decoy`.
+- **Given:** the broker presents a leaf signed by the temporary test authority
+  the caller's configuration trusts; its trace carries the accepted
+  connections, their completed handshakes and the parsed commands; the
+  subscriber's `SUB` rows record each handle's exact caller subject and
+  allocated sid on that one connection; the publisher is a distinct accepted
+  connection.
+- **When:** the publisher sends two distinct bodies to each exact subject in
+  interleaved order — target, decoy, target, decoy — and the run waits until
+  the broker's `MSG` rows record all four deliveries before it reads.
+- **Then:** each `MSG` row is bound to the subscriber's connection id and the
+  sid of the subscription on whose subject it was published, with its declared
+  body size, and the four rows appear in the publish order
+  (`c5-delivery-trace`); two `next` calls on the target handle return exactly
+  subject `l2.s2.c5.target` with `target-first` then `target-second`, and two
+  calls on the decoy handle return exactly subject `l2.s2.c5.decoy` with
+  `decoy-first` then `decoy-second` (`c5-own-mailbox-fifo`), oldest first on
+  each handle with no message from the other subject.
+
+**Why:** direct TLS is a different establishment path, but the delivery
+boundary after it is the same public one: the broker must deliver each message
+to the sid it names, and the client must hand it to the handle that owns that
+sid. Binding the trace's `SUB` and `MSG` rows to one accepted connection and
+then reading each handle's exact subject and payloads in publish order fails if
+either the TLS path or the mailbox routing collapses the two subscriptions.
+
+## C7 — a request's answer is bound to the inbox parsed for that call
+
+- **Actor:** an application caller that starts two public `Client.request`
+  calls to one service subject with distinct payloads, and a second application
+  client that subscribes as responder and answers through public
+  `Subscription.next` and `Client.publish`.
+- **Boundary:** two public clients over
+  `Endpoint.tls "127.0.0.1" <port> { caFile := … } 65536` against one real
+  loopback TLS-enabled `nats-server` 2.15.3: the caller's two `Client.request`
+  calls, and the responder's public `Client.subscribe`, `Subscription.next` and
+  `Client.publish`. The broker's own debug/trace log names the responder's
+  accepted connection, its completed TLS handshake and its parsed `SUB`, so the
+  requests are issued only after the broker holds the interest on that
+  connection.
+- **Given:** the broker has recorded the responder's subscription and completed
+  its TLS handshake before the caller starts either request; the two request
+  payloads are distinct (`c7-a`, `c7-b`); the responder parses each delivered
+  message's `reply` field, which is the inbox the caller's session allocated
+  for that request.
+- **When:** the caller starts both public requests concurrently to the service
+  subject; the responder reads both requests and then publishes each answer to
+  the reply inbox it parsed for that request, in reverse receive order; the
+  caller awaits both request results.
+- **Then:** the request whose payload was `c7-a` returns `.ok` with subject
+  exactly the reply inbox the responder parsed for that payload and body
+  exactly `answer-for-c7-a`; the request whose payload was `c7-b` returns `.ok`
+  with its own parsed inbox and `answer-for-c7-b`
+  (`c7-reply-inbox-binds-caller`). The relation binds the caller's payload to
+  the parsed inbox and to the result, so reversing the reply order cannot swap
+  the outcomes without failing it.
+
+**Why:** the direct-TLS route changes only how the socket is established; the
+request correlation after it is the same public boundary. Binding the caller's
+payload to the inbox the responder parsed and then to the returned message's
+subject and body catches a settlement routed to a sibling request even when
+both calls succeed over TLS and the responder answers in the opposite order.
+

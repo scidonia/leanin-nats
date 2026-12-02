@@ -1,0 +1,252 @@
+# The public LeanIn client over plaintext TCP
+
+Seven contracts drive `Nats.Transport.LeanIn.Client.start` over `Endpoint.tcp`
+from the application caller's side. One starts and closes the accepted
+plaintext route against a real loopback `nats-server` 2.15.3; one asks the
+public caller for the two WebSocket routes and requires each to be refused
+before a socket exists; one holds the handshake `PONG` and binds the peer's
+parsed `CONNECT` to the public return; one gives a listener that accepts and
+never greets so the configured connect deadline has to close it; one holds a
+two-input session transition open and starts a public publish from that pause;
+one confirms that a real broker's deliveries reach the subscription whose
+`next` the caller holds; and one drives two public requests through a real
+broker with a second public client as responder, binding each caller result to
+the reply inbox the broker delivered for that request.
+
+Every action is a public `Client` operation. The real server is one process per
+success contract, with a temporary configuration, OS-chosen loopback ports and
+a debug/trace log; the controlled peers are loopback listeners in
+`NatsTransportLeanInTest.ClientPeers` that serve only this process and record
+an ordered event log at the site each event was learned.
+
+The driver is `NatsTransportLeanInTest.ContractClient`, built as the
+non-default `nats-transport-leanin-contract-client` target. The `tcp` selector
+prints one `CLIENT|<relation>|PASS|…` or `CLIENT|<relation>|FAIL|…` line per
+relation and ends with `CLIENT|result|PASS|tcp` or
+`CLIENT|result|FAIL|tcp`. It exits `0` when every relation holds, `1` when a
+relation fails, and `2` when the run could not reach its observations — a
+missing or non-2.15.3 broker, a certificate, a child process or a peer event.
+No scenario reaches a network outside loopback.
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'unset NATS_LEANIN_C4_TEST_MODE; cd packages/transport-leanin && lake build nats-transport-leanin-contract-client'
+nix develop -c bash -c 'unset NATS_LEANIN_C4_TEST_MODE; cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-client tcp'
+```
+
+The C4 scenario uses the test-only seam `NATS_LEANIN_C4_TEST_MODE`, which is
+unset in every ordinary run. Capture the selector's standard error when running
+it: the seam must print exactly one
+`NATS_LEANIN_C4_SEAM|feed|pings=2|bytes=12` line. That line is what shows both
+`PING` frames entered one transition; without it the wire order does not
+establish this contract. The driver clears the variable before it returns.
+
+## C1 — the accepted plaintext route starts and closes
+
+- **Actor:** an application caller supplying `Nats.Transport.LeanIn.Config` to
+  public `Nats.Transport.LeanIn.Client.start`, then calling public
+  `Client.close` on the returned client.
+- **Boundary:** public `Client.start` with `endpoint = .tcp "127.0.0.1" <port>`
+  and `connectTimeoutMs = 5000` against one real loopback `nats-server` 2.15.3,
+  audited through the server's own debug/trace log.
+- **Given:** a broker whose listener the OS bound on loopback; the server's
+  ports file names its endpoint and its trace log names every accepted
+  connection and parsed command.
+- **When:** the caller invokes `Client.start` once and, on success, closes the
+  returned client.
+- **Then:** the start result is `Except.ok` and the release result is
+  `Except.ok` (`start-succeeds` reports success only when both succeeded), and
+  the broker's trace for an accepted connection carries the caller's parsed
+  `CONNECT` (`connect-parsed`).
+
+**Why:** the accepted route is the control every refusal and deadline in this
+file is read against. A client that refused everything would still satisfy a
+refusal contract, so the same public boundary must start and release a real
+client against a real server, and the server's own parsed `CONNECT` binds that
+success to a connection it accepted rather than to the caller's belief.
+
+## C1 — the WebSocket routes are refused before a socket exists
+
+- **Actor:** the same application caller invoking public `Client.start` with
+  `.ws "127.0.0.1" <port>` and, separately, `.wss "127.0.0.1" <port> { caFile }`.
+- **Boundary:** public `Client.start` at the caller's boundary, with three
+  separate loopback `nats-server` 2.15.3 processes: a plaintext control, a
+  WebSocket listener and a secure WebSocket listener, each with its own
+  temporary scheme-specific configuration, ports file and trace log.
+- **Given:** on each of the two WebSocket listeners, a same-run fixture-only
+  `Nats.Transport.LeanIn.Channel.connect` probe — not the subject under test —
+  has upgraded, read the listener's `INFO` greeting and closed, so that
+  listener's accepted-connection-id set is the baseline the public refusal must
+  not grow. The plaintext control listener is a separate process.
+- **When:** the caller invokes public `Client.start` once with `.tcp` on the
+  control listener and closes the returned client, then invokes `Client.start`
+  with `.ws` and with `.wss` at the probed ports.
+- **Then:** the plaintext control start and release both succeed
+  (`tcp-control-succeeds`); the `.ws` attempt returns exactly
+  `ClientError.unsupportedScheme "ws"` and the `.wss` attempt exactly
+  `ClientError.unsupportedScheme "wss"` (`ws-refused`, `wss-refused`); and each
+  WebSocket listener's accepted-connection-id set read from its trace log is
+  equal to its probe baseline after the refusals
+  (`ws-listener-no-new-accept`, `wss-listener-no-new-accept`).
+
+**Why:** the shared `Endpoint` type also spells the WebSocket routes, but this
+client builds only `nats://` and direct `tls://`. A refusal that still opened
+and upgraded a socket would satisfy a result-only assertion while reaching a
+listener the client promised not to use, so the assertion also binds the
+refusal to the absence of a new accepted connection on each probed listener,
+and the same-run control and probe show both detectors move when a connection
+is really made.
+
+## C2 — the peer has parsed `CONNECT` before `start` returns
+
+- **Actor:** an application caller invoking public `Client.start` once with
+  `.tcp "127.0.0.1" <port>` and `connectTimeoutMs = 5000`.
+- **Boundary:** that one public start call, observed against a controlled
+  loopback peer that sends the `INFO` greeting, parses the caller's `CONNECT`
+  and `PING`, and withholds the `PONG` until released.
+- **Given:** the peer appends `CONNECT parsed` and `PING parsed` to its ordered
+  event log when it has parsed each command; the same log receives
+  `start returned` from the start call's own result callback and
+  `PONG send completed` only after the peer's transport send of the `PONG`
+  returned.
+- **When:** the caller's start is driven behind the held `PONG`; after the peer
+  has parsed the `PING`, the run waits 100 ms with the acknowledgement still
+  withheld, records whether the start had returned, then releases the gate and
+  lets the same start call finish.
+- **Then:** throughout the 100 ms with the `PONG` withheld the same start task
+  is still pending and neither `start returned` nor `start failed` appears
+  (`start-pending-while-pong-held`); the released start returns successfully
+  (`c2-start-succeeds`); and the shared sequence is exactly
+  `CONNECT parsed` before `PING parsed` before `PONG send completed` before
+  `start returned` (`c2-ordered-sequence`).
+
+**Why:** successful establishment means the peer has the handshake, not that
+the bytes were accepted by a socket. Binding the peer's parsed `CONNECT` to the
+return of the same public start task, with the acknowledgement held in between,
+fails if start returns early, if the `CONNECT` was never parsed, or if the
+recorded acknowledgement precedes the bytes actually being sent. The 100 ms
+window is the observation gate, not a deadline the implementation may race.
+
+## C3 — a listener that never greets is closed at the connect deadline
+
+- **Actor:** an application caller invoking public `Client.start` once with
+  `.tcp "127.0.0.1" <port>` and `connectTimeoutMs = 1000`.
+- **Boundary:** public `Client.start` against a controlled loopback peer that
+  accepts one socket and sends no bytes.
+- **Given:** the peer counts every accepted connection and resolves an event
+  cell when an accepted socket ends; the run measures monotonic time from
+  immediately before the start call and bounds the peer's close observation by
+  the same absolute instant, 1250 ms after the call's start.
+- **When:** the caller starts against the silent peer.
+- **Then:** start returns `ClientError.connectTimeout 1000`
+  (`no-greeting-deadline`); its return is observed no later than 1250 ms from
+  the call's start (`deadline-bounds-start`); and the peer's accepted socket has
+  ended by that same absolute instant, with exactly one connection accepted and
+  one seen ended (`deadline-closes-socket`).
+
+**Why:** a listener that accepts and never speaks must not park the caller or
+leave a half-open connection behind. The typed deadline value names the
+configured budget, the 250 ms grace is the scheduling bound on the same
+absolute instant rather than an extra timeout, and the peer's own end event
+proves the accepted socket was released rather than merely abandoned.
+
+## C4 — a concurrent publish does not appear between a transition's effects
+
+- **Actor:** an application caller that has started public `Client.start` with
+  `.tcp "127.0.0.1" <port>` and then calls public `Client.publish` while one
+  session transition is still executing.
+- **Boundary:** public `Client.start` and public `Client.publish` against a
+  controlled loopback peer that greets, completes the handshake, sends exactly
+  two `PING` frames on request, and parses the caller's later commands.
+- **Given:** the peer has answered the accepted connection's `CONNECT`, `PING`
+  and `PONG`; the test-only seam `NATS_LEANIN_C4_TEST_MODE=batch-and-hold` is
+  set only after the public start returned, so the startup exchange is outside
+  it; the peer then sends the twelve bytes `PING\r\nPING\r\n`.
+- **When:** the client's reader accumulates both complete `PING` frames across
+  its raw reads and gives them to exactly one session transition; after the
+  first `PONG` of that transition has been sent and its second send is held, the
+  caller invokes `Client.publish "l2.s2.c4.concurrent" "caller-marker"`; the
+  run then releases the held send and waits for the publish to return.
+- **Then:** the peer's parsed command log is exactly
+  `PONG`, `PONG`, `PUB l2.s2.c4.concurrent caller-marker`
+  (`c4-no-interleave`), and the seam's standard-error line for that feed is
+  exactly `NATS_LEANIN_C4_SEAM|feed|pings=2|bytes=12`. Both operands of the
+  final `PUB` entry are the caller's subject and payload, and the command
+  sequence is compared as parsed values, not as concatenated text.
+
+**Why:** the serialized engine exists so one transition's effects are written
+whole before any caller's bytes can appear, including between two effects the
+session produced together. Holding the second send makes that promise
+observable: a publish that slips into the pause is parsed between the two
+`PONG`s and fails the exact sequence. The seam's own feed line establishes that
+the two `PING`s really were one transition rather than two separately fed
+frames, because two separate feeds would not exercise the held multi-effect
+walk at all.
+
+## C5 — a real broker's deliveries reach their own subscription mailboxes
+
+- **Actor:** an application subscriber using public `Client.subscribe` and the
+  returned handle's public `Subscription.next`, and an application publisher
+  using a separate public `Client` and its `Client.publish`.
+- **Boundary:** two public clients against one real loopback `nats-server`
+  2.15.3, audited through the server's own debug/trace log; the subscriber's
+  target and decoy subscriptions on subjects `l2.s2.c5.target` and
+  `l2.s2.c5.decoy`.
+- **Given:** the broker's trace carries the accepted connections and the
+  parsed commands; the subscriber's `SUB` rows record each handle's exact
+  caller subject and allocated sid on that one connection; the publisher is a
+  distinct accepted connection.
+- **When:** the publisher sends two distinct bodies to each exact subject in
+  interleaved order — target, decoy, target, decoy — and the run waits until
+  the broker's `MSG` rows record all four deliveries before it reads.
+- **Then:** each `MSG` row is bound to the subscriber's connection id and the
+  sid of the subscription on whose subject it was published, with its declared
+  body size, and the four rows appear in the publish order
+  (`c5-delivery-trace`); two `next` calls on the target handle return exactly
+  subject `l2.s2.c5.target` with `target-first` then `target-second`, and two
+  calls on the decoy handle return exactly subject `l2.s2.c5.decoy` with
+  `decoy-first` then `decoy-second` (`c5-own-mailbox-fifo`), oldest first on
+  each handle with no message from the other subject.
+
+**Why:** a subscriber that receives the union of every delivery would pass a
+single-subscription test while delivering the wrong message to the wrong
+handle. Two subscriptions on one connection whose subjects and sids are bound
+in the broker's own trace, with interleaved publishes, fail if a delivery is
+routed by subject name, by arrival order, or into one shared mailbox. Comparing
+each returned message's subject and payload with the caller's inputs makes the
+assertion relational rather than a token check.
+
+## C7 — a request's answer is bound to the inbox parsed for that call
+
+- **Actor:** an application caller that starts two public `Client.request`
+  calls to one service subject with distinct payloads, and a second application
+  client that subscribes as responder and answers through public
+  `Subscription.next` and `Client.publish`.
+- **Boundary:** two public clients against one real loopback `nats-server`
+  2.15.3: the caller's two `Client.request` calls, and the responder's public
+  `Client.subscribe`, `Subscription.next` and `Client.publish`. The broker's
+  own debug/trace log names the responder's accepted connection and parsed
+  `SUB`, so the requests are issued only after the broker holds the interest.
+- **Given:** the broker has recorded the responder's subscription before the
+  caller starts either request; the two request payloads are distinct
+  (`c7-a`, `c7-b`); the responder parses each delivered message's `reply`
+  field, which is the inbox the caller's session allocated for that request.
+- **When:** the caller starts both public requests concurrently to the service
+  subject; the responder reads both requests and then publishes each answer to
+  the reply inbox it parsed for that request, in reverse receive order; the
+  caller awaits both request results.
+- **Then:** the request whose payload was `c7-a` returns `.ok` with subject
+  exactly the reply inbox the responder parsed for that payload and body
+  exactly `answer-for-c7-a`; the request whose payload was `c7-b` returns `.ok`
+  with its own parsed inbox and `answer-for-c7-b`
+  (`c7-reply-inbox-binds-caller`). The relation binds the caller's payload to
+  the parsed inbox and to the result, so reversing the reply order cannot swap
+  the outcomes without failing it.
+
+**Why:** an answer is identified by the reply inbox the session allocated for
+that request, not by the order in which answers arrive. Binding the caller's
+payload to the inbox the responder parsed and then to the returned message's
+subject and body catches a settlement routed to a sibling request even when
+both calls succeed and the responder answers in the opposite order.
+

@@ -64,6 +64,7 @@ archives. -/
 @[default_target]
 lean_lib NatsTransportLeanInTest where
   globs := #[.one `NatsTransportLeanInTest.ChannelPeers,
+             .one `NatsTransportLeanInTest.ClientPeers,
              .one `NatsTransportLeanInTest.Smoke,
              .one `NatsTransportLeanInTest.SmokePeer]
 
@@ -81,4 +82,14 @@ the same system libraries the smoke names. -/
 
 lean_exe «nats-transport-leanin-contract-channel» where
   root := `NatsTransportLeanInTest.ContractChannel
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-! ## The client contract driver
+
+Like the channel driver, the client driver is non-default: it is built and run
+by target name once its root module is present, and it carries the same system
+libraries. -/
+
+lean_exe «nats-transport-leanin-contract-client» where
+  root := `NatsTransportLeanInTest.ContractClient
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
