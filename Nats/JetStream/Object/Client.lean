@@ -1,15 +1,16 @@
 /-
   The object store's broker client: create a bucket, report its status, change
-  its byte limit, delete it, put an object, read it back, list the bucket,
-  delete an object and watch the bucket's metadata subject through a transport
-  the caller supplies.
+  its byte limit, seal and delete it, put an object, read it back, list the
+  bucket, create an object or bucket link, read an object's metadata, update
+  its description and user metadata, delete an object and watch the bucket's
+  metadata subject through a transport the caller supplies.
 
-  This module is transport-neutral.  It owns no socket: the three operations it
-  needs are a [`Broker`] record's `request`, `publish` and `pullBatch`, so the
-  core — which has no Lake dependencies and never imports an optional package —
-  stays free of one, and an example adapts its transport to the seam.  Every
-  failure this layer reports is its own typed [`Error`]; the broker seam hands
-  an operation's failure over as the transport's own message.
+  This module is transport-neutral.  It owns no socket: the operations it needs
+  are a [`Broker`] record's `request`, `publish`, `publishAck` and `pullBatch`,
+  so the core — which has no Lake dependencies and never imports an optional
+  package — stays free of one, and an example adapts its transport to the seam.
+  Every failure this layer reports is its own typed [`Error`]; the broker seam
+  hands an operation's failure over as the transport's own message.
 
   ## The broker facts these paths rest on
 
@@ -37,7 +38,19 @@
     `error`.
   * `STREAM.UPDATE` requires the complete stream configuration; a partial
     update is refused (`10052`).  The server refuses a storage-policy change,
-    so the only setting this module changes through it is `max_bytes`.
+    so this module submits the configuration it read with only the intended
+    member replaced.
+  * `STREAM.UPDATE` with `sealed: true` seals the stream.  The observed server
+    also forces `deny_delete` and `deny_purge` true and `allow_rollup_hdrs`
+    false on it, and refuses a later unseal (`10052`), so sealing is one-way.
+  * A publish with a reply subject is acknowledged there.  A sealed stream
+    answers `{"error":{"code":400,"err_code":10109,"description":"invalid
+    operation on sealed stream"}}`, while the same publish without a reply
+    subject is dropped and reports nothing; an operation that must know
+    whether its message was stored therefore publishes with acknowledgement.
+  * A link is an ordinary metadata document under the link's own name whose
+    `options.link` names the target bucket and, for an object link, the target
+    object.  A bucket link omits the target name, and a link stores no chunks.
 
   ## Failure after a partial write
 
@@ -60,6 +73,7 @@ import Nats.JetStream.Object.Meta
 import Nats.JetStream.Object.Chunk
 import Nats.JetStream.Get
 import Nats.JetStream.Fetch
+import Nats.JetStream.Ack
 import Nats.JetStream.Api.Stream
 import Nats.JetStream.Api.Consumer
 import Nats.JetStream.Api.Error
@@ -74,20 +88,40 @@ open Lean
 
 `request` sends a payload on a subject and waits at most `timeoutMs` for one
 reply; `publish` sends one message, optionally carrying a header block, and
-returns once the transport accepted it; `pullBatch` performs one bounded pull
-against a pull consumer and returns the messages and terminal status it read.
-A failure is the transport's own message, which the client records as
+returns once the transport accepted it; `publishAck` sends one message the same
+way but returns the stream's acknowledgement; `pullBatch` performs one bounded
+pull against a pull consumer and returns the messages and terminal status it
+read.  A failure is the transport's own message, which the client records as
 [`Error.broker`] beside the operation it was carrying out.
 
-`pullBatch` has a default that reports the absence of a pull transport, so a
-broker that only serves creation, puts, reads and deletes keeps working
-unchanged; a watch over such a broker fails loudly rather than waiting. -/
+`publishAck` is the path a put, a link and a metadata update use, because a
+no-reply publish to a sealed stream is dropped without an error.  The default
+reports that the transport cannot acknowledge a publication instead of falling
+back to a no-reply publish, so an operation that needs the acknowledgement
+fails loudly rather than reporting a write the stream refused.  `pullBatch`
+has a default of the same kind for a watch. -/
 structure Broker where
   /-- Send a request and return the one reply, or the transport's failure. -/
   request : String → ByteArray → Nat → IO (Except String Nats.Msg)
   /-- Publish one message, optionally with a header block. -/
   publish : String → ByteArray → Option Nats.Headers.HeaderBlock →
     IO (Except String Unit)
+  /-- Publish one message with a reply subject and return the stream's
+  acknowledgement.
+
+  `subject` is the stream subject, `payload` the body, `headers` the optional
+  header block the message carries and `timeoutMs` the wait for the
+  acknowledgement.  The acknowledgement is the message the stream sent to the
+  reply subject: on a stored message its payload is the `stream`/`seq` object,
+  and on a refused one it is the `error` object.  A transport that published
+  without a reply subject cannot implement this, because the server then
+  reports nothing — the default reports that absence. -/
+  publishAck : String → ByteArray → Option Nats.Headers.HeaderBlock → Nat →
+    IO (Except String Nats.Msg) :=
+    fun _ _ _ _ =>
+      pure (.error
+        "this broker has no acknowledged publish transport, so a publish that \
+          needs the stream's acknowledgement cannot run over it")
   /-- Perform one bounded pull of a consumer and return its batch.
 
   `stream` and `consumer` address the pull consumer, `request` is the pull
@@ -123,7 +157,8 @@ namespace Client
 
 Each constructor names the repair or the state a caller can act on.  The
 `operation` a broker or API failure carries is the object-store operation that
-failed (`STREAM.CREATE`, `chunk publish`, `STREAM.MSG.GET`, `STREAM.INFO`,
+failed (`STREAM.CREATE`, `chunk publish`, `metadata publish`,
+`metadata tombstone publish`, `STREAM.MSG.GET`, `STREAM.INFO`,
 `STREAM.UPDATE`, `STREAM.DELETE`, `STREAM.PURGE`, `CONSUMER.CREATE`,
 `CONSUMER.DELETE`, `watch pull`, …), so a failure names where it happened
 rather than only that something went wrong. -/
@@ -142,6 +177,11 @@ inductive Error where
   | missingObject (name : String)
   /-- The named object's latest metadata is a deletion tombstone. -/
   | deletedObject (name : String)
+  /-- The named object is a bucket link, which names a bucket rather than an
+  object to read, or following the object links from it returned to an object
+  already read on the same path, which is a cycle.  Either way this content
+  read has no bytes to return.  Read the metadata to learn a link's target. -/
+  | linkObject (name : String)
   /-- A chunk the metadata requires is not stored on its chunk subject. -/
   | missingChunk (subject : String)
   /-- A stored message was selected for a chunk but was published on another
@@ -191,6 +231,10 @@ def Error.message : Error → String
     s!"object {reprStr name} is not stored in the bucket"
   | .deletedObject name =>
     s!"object {reprStr name} is deleted or was already deleted"
+  | .linkObject name =>
+    s!"object {reprStr name} is a bucket link or closes an object-link cycle, \
+      so this content read has no bytes to return: a bucket link names no \
+      object to read, and a repeated object link never reaches content"
   | .missingChunk subject =>
     s!"a chunk the metadata requires is not stored on {subject}"
   | .unexpectedChunkSubject expected actual =>
@@ -299,6 +343,43 @@ private def rollupBlock : Nats.Headers.HeaderBlock :=
     fields := [(Nats.Wire.viewOfString "Nats-Rollup",
       Nats.Wire.viewOfString "sub")] }
 
+/-- Classify one publish acknowledgement.
+
+The acknowledgement payload is the stream's answer on the publish's reply
+subject.  A stored message is success; a structured `error` is the stream's
+refusal, kept whole and named by `operation` — a sealed stream's `400/10109`
+arrives here — and a payload that is not an acknowledgement is
+[`Error.malformed`] rather than a stored message. -/
+private def acknowledged (operation : String) (message : Nats.Msg) :
+    Except Error Unit := do
+  let text ←
+    match String.fromUTF8? message.payload.toByteArray with
+    | some text => pure text
+    | none =>
+      throw (.malformed operation "the publish acknowledgement is not UTF-8")
+  match Ack.PubAckResult.ofJsonString? text with
+  | .ok (.ok _) => pure ()
+  | .ok (.error apiError) => throw (.api operation apiError)
+  | .error message =>
+    throw (.malformed operation
+      s!"the reply is not a publish acknowledgement: {message}")
+
+/-- Publish one message and require the stream's acknowledgement.
+
+The broker seam's `publishAck` returns the acknowledgement message, and this
+classifies it, so a write the stream refused is never reported as stored.  A
+broker whose transport only carries no-reply publications reports its absence
+through the seam's default, which is [`Error.broker`] here. -/
+private def publishAcked (client : Client) (operation subject : String)
+    (payload : ByteArray) (headers : Option Nats.Headers.HeaderBlock := none) :
+    IO (Except Error Unit) := do
+  match ← client.broker.publishAck subject payload headers client.timeoutMs with
+  | .error message => pure (.error (.broker operation message))
+  | .ok message =>
+    match acknowledged operation message with
+    | .error error => pure (.error error)
+    | .ok () => pure (.ok ())
+
 /-! ## Bucket creation -/
 
 /-- Create the `OBJ_<bucket>` stream a bucket needs.
@@ -377,9 +458,10 @@ def bucketStatus (client : Client) :
   | .ok (_, info) => return .ok info
 
 /-- The complete configuration a `STREAM.UPDATE` submits: the raw `config`
-object of a stream-info response with `max_bytes` replaced and every other
+object of a stream-info response with one member replaced and every other
 member, modeled or not, left exactly as the server wrote it. -/
-private def configWithMaxBytes (json : Json) (maxBytes : Int) : Except String Json := do
+private def configWith (json : Json) (key : String) (value : Json) :
+    Except String Json := do
   let config ←
     match json.getObjVal? "config" with
     | .ok config => pure config
@@ -388,17 +470,43 @@ private def configWithMaxBytes (json : Json) (maxBytes : Int) : Except String Js
     match config.getObj? with
     | .ok members => pure members
     | .error _ =>
-      throw s!"stream info response member config must be an object, got {config.compress}"
-  pure (Json.obj (members.insert "max_bytes" (Lean.toJson maxBytes)))
+      throw s!"stream info response member config must be an object, got \
+        {config.compress}"
+  pure (Json.obj (members.insert key value))
+
+/-- Submit a complete stream configuration to `$JS.API.STREAM.UPDATE`.
+
+`STREAM.UPDATE` replaces the stream's whole configuration rather than patching
+one member, and a partial submission is refused (`10052`), so a caller reads
+the complete configuration with `STREAM.INFO`, changes the one member it wants,
+and submits the rest exactly as the server wrote it.  A refusal is
+[`Error.api`] under `STREAM.UPDATE` and a reply of the wrong shape is
+[`Error.malformed`]; the returned description is the configuration the server
+applied. -/
+private def submitConfig (client : Client) (config : Json) :
+    IO (Except Error Api.Stream.StreamUpdateResponse) := do
+  match Api.Stream.StreamSubject.update? (streamName client.bucket) with
+  | .error message => return .error (.invalidInput message)
+  | .ok subject =>
+    match ← requestJson client "STREAM.UPDATE" subject config with
+    | .error error => return .error error
+    | .ok message =>
+      match responseJson "STREAM.UPDATE" message with
+      | .error error => return .error error
+      | .ok json =>
+        match Api.Stream.UpdateResult.ofJson? json with
+        | .error message =>
+          return .error (.malformed "STREAM.UPDATE" message)
+        | .ok (.error apiError) =>
+          return .error (.api "STREAM.UPDATE" apiError)
+        | .ok (.ok info) => return .ok info
 
 /-- Change the `OBJ_<bucket>` stream's byte limit to `maxBytes`.
 
 `maxBytes` is the server's signed limit: `-1` means unlimited, as the stream
-configuration's `max_bytes` carries it.  `STREAM.UPDATE` replaces the stream's
-whole configuration rather than patching one member, and a partial submission
-is refused (`10052`), so the exchange first reads the complete configuration
-with `STREAM.INFO`, replaces only `max_bytes`, and submits that configuration
-to `$JS.API.STREAM.UPDATE.OBJ_<bucket>`.
+configuration's `max_bytes` carries it.  The exchange reads the complete
+configuration with `STREAM.INFO`, replaces only `max_bytes`, and submits it to
+`$JS.API.STREAM.UPDATE.OBJ_<bucket>`.
 
 The configuration is kept as the raw JSON object the server returned, so every
 member this module does not model — `allow_rollup_hdrs`, a description,
@@ -408,32 +516,38 @@ update, so no parameter exposes it here.
 
 A refusal at either step is [`Error.api`] under the operation that failed
 (`STREAM.INFO` or `STREAM.UPDATE`); a reply of the wrong shape is
-[`Error.malformed`].  The returned description is the configuration the server
-applied. -/
+[`Error.malformed`]. -/
 def updateBucket (client : Client) (maxBytes : Int) :
     IO (Except Error Api.Stream.StreamUpdateResponse) := do
-  let stream := streamName client.bucket
-  match ← streamInfo client stream with
+  match ← streamInfo client (streamName client.bucket) with
   | .error error => return .error error
   | .ok (json, _) =>
-    match configWithMaxBytes json maxBytes with
+    match configWith json "max_bytes" (Lean.toJson maxBytes) with
     | .error message => return .error (.malformed "STREAM.INFO" message)
-    | .ok config =>
-      match Api.Stream.StreamSubject.update? stream with
-      | .error message => return .error (.invalidInput message)
-      | .ok subject =>
-        match ← requestJson client "STREAM.UPDATE" subject config with
-        | .error error => return .error error
-        | .ok message =>
-          match responseJson "STREAM.UPDATE" message with
-          | .error error => return .error error
-          | .ok json =>
-            match Api.Stream.UpdateResult.ofJson? json with
-            | .error message =>
-              return .error (.malformed "STREAM.UPDATE" message)
-            | .ok (.error apiError) =>
-              return .error (.api "STREAM.UPDATE" apiError)
-            | .ok (.ok info) => return .ok info
+    | .ok config => submitConfig client config
+
+/-- Seal the bucket so the stream stores no further message.
+
+The exchange reads the complete configuration with `STREAM.INFO`, sets
+`sealed` to `true`, and submits it to `$JS.API.STREAM.UPDATE.OBJ_<bucket>`, so
+every other member the server wrote is preserved.  Against the observed
+server, sealing also turns off `allow_rollup_hdrs` and turns on `deny_delete`
+and `deny_purge`, and a later unseal is refused (`10052`); a sealed bucket can
+still be deleted with [`deleteBucket`], and the objects it already holds can
+still be read.
+
+A put after this returns [`Error.api`] carrying the server's
+`400/10109 invalid operation on sealed stream` refusal, because its publications
+wait for an acknowledgement.  A refusal of the update itself is [`Error.api`]
+under `STREAM.INFO` or `STREAM.UPDATE`. -/
+def «seal» (client : Client) :
+    IO (Except Error Api.Stream.StreamUpdateResponse) := do
+  match ← streamInfo client (streamName client.bucket) with
+  | .error error => return .error error
+  | .ok (json, _) =>
+    match configWith json "sealed" (Json.bool true) with
+    | .error message => return .error (.malformed "STREAM.INFO" message)
+    | .ok config => submitConfig client config
 
 /-- Delete the `OBJ_<bucket>` stream and the messages it stores.
 
@@ -464,13 +578,14 @@ def deleteBucket (client : Client) : IO (Except Error Unit) := do
 
 /-! ## Put -/
 
-/-- Publish `chunks` in order on `subject`, stopping at the first failure. -/
+/-- Publish `chunks` in order on `subject`, each with the stream's
+acknowledgement, stopping at the first failure. -/
 private def publishChunks (client : Client) (subject : String) :
     List ByteArray → IO (Except Error Unit)
   | [] => pure (.ok ())
   | chunk :: rest => do
-    match ← client.broker.publish subject chunk none with
-    | .error message => pure (.error (.broker "chunk publish" message))
+    match ← publishAcked client "chunk publish" subject chunk with
+    | .error error => pure (.error error)
     | .ok () => publishChunks client subject rest
 
 /-- Store `data` as an object named `name`.
@@ -480,8 +595,13 @@ order, on `$O.<bucket>.C.<nuid>` under a fresh chunk-group identifier.  The
 metadata is published last on `$O.<bucket>.M.<name>` with `Nats-Rollup: sub`,
 carrying the byte count, the chunk count and the whole-content digest.  Because
 the metadata is last, a failure before it leaves unreferenced chunks but no
-stored object; the returned metadata is the one this call published, and the
-publish establishes the transport's acceptance rather than the broker's storage.
+stored object.
+
+Every publication waits for the stream's acknowledgement, so a refusal is
+[`Error.api`] naming the operation that was refused (`chunk publish` or
+`metadata publish`) — a sealed bucket's `400/10109` is one — and the returned
+metadata describes messages the stream acknowledged rather than payloads the
+transport merely accepted.
 
 `description` is the metadata's human-readable description.  An empty name has
 no metadata subject and is refused as [`Error.invalidInput`]. -/
@@ -501,38 +621,59 @@ def put (client : Client) (name : String) (data : ByteArray)
   match ← publishChunks client (chunkSubjectFor client.bucket nuid) (chunkify data) with
   | .error error => return .error error
   | .ok () =>
-    match ← client.broker.publish (metaSubjectFor client.bucket name)
+    match ← publishAcked client "metadata publish"
+        (metaSubjectFor client.bucket name)
         (Meta.toJson objectMeta).compress.toUTF8 (some rollupBlock) with
-    | .error message => return .error (.broker "metadata publish" message)
+    | .error error => return .error error
     | .ok () => return .ok objectMeta
 
 /-! ## Reading metadata -/
 
-/-- Parse the metadata document a stored message carries.
+/-- The stored metadata document as the raw member map the broker returned and
+the typed document it decodes to.
 
 A document that is not UTF-8 or does not decode as object metadata is
 [`Error.malformed`], naming the operation; it is never read as an empty
-object. -/
-private def metadataOf (operation : String) (bytes : ByteArray) : Except Error Meta := do
+object.  The raw member map is returned because an update resubmits it with
+only the members it changes, so the members this model does not carry survive
+the update. -/
+private def documentWithMembersOf (operation : String) (bytes : ByteArray) :
+    Except Error (Std.TreeMap.Raw String Json compare × Meta.Document) := do
   let text ←
     match String.fromUTF8? bytes with
     | some text => pure text
     | none => throw (.malformed operation "the stored metadata is not UTF-8")
-  match Meta.ofJsonString? text with
-  | .ok objectMeta => pure objectMeta
+  let json ←
+    match Json.parse text with
+    | .ok json => pure json
+    | .error message =>
+      throw (.malformed operation s!"the stored metadata is not JSON: {message}")
+  let members ←
+    match json.getObj? with
+    | .ok members => pure members
+    | .error _ =>
+      throw (.malformed operation
+        s!"the stored metadata must be a JSON object; got {json.compress}")
+  match Meta.Document.ofJson? json with
+  | .ok document => pure (members, document)
   | .error message =>
     throw (.malformed operation
       s!"the stored metadata is not an object metadata document: {message}")
 
-/-- The last metadata stored on `subject`, or `none` when nothing is stored
+/-- Parse the metadata document a stored message carries. -/
+private def documentOf (operation : String) (bytes : ByteArray) :
+    Except Error Meta.Document := do
+  let (_, document) ← documentWithMembersOf operation bytes
+  pure document
+
+/-- The last message stored on `subject`, or `none` when nothing is stored
 there.
 
 `last_by_subj` reads the subject's latest message, which is the object's
-current metadata; a deletion tombstone is returned as metadata with
-`deleted = true`, so the caller decides whether that is a get's `deleted` or a
-delete's not-found. -/
-private def readLatestMeta (client : Client) (subject : String) :
-    IO (Except Error (Option Meta)) := do
+current metadata; a deletion tombstone is returned as a stored message, so the
+caller decides whether that is a get's `deleted` or a delete's not-found. -/
+private def readLatestStored (client : Client) (subject : String) :
+    IO (Except Error (Option Get.StoredMessage)) := do
   match Get.GetRequest.make? (streamName client.bucket)
       ({ last_by_subj := some subject } : Get.GetSelector) with
   | .error message => pure (.error (.invalidInput message))
@@ -556,10 +697,45 @@ private def readLatestMeta (client : Client) (subject : String) :
             pure (.error (.api "STREAM.MSG.GET" apiError))
           | .ok (.apiError apiError) =>
             pure (.error (.api "STREAM.MSG.GET" apiError))
-          | .ok (.success stored) =>
-            match metadataOf "STREAM.MSG.GET" stored.data with
-            | .error error => pure (.error error)
-            | .ok objectMeta => pure (.ok (some objectMeta))
+          | .ok (.success stored) => pure (.ok (some stored))
+
+/-- The last metadata document stored on `subject`, or `none` when nothing is
+stored there. -/
+private def readLatestDocument (client : Client) (subject : String) :
+    IO (Except Error (Option Meta.Document)) := do
+  match ← readLatestStored client subject with
+  | .error error => pure (.error error)
+  | .ok none => pure (.ok none)
+  | .ok (some stored) =>
+    match documentOf "STREAM.MSG.GET" stored.data with
+    | .error error => pure (.error error)
+    | .ok document => pure (.ok (some document))
+
+/-- The last metadata stored on `subject`, or `none` when nothing is stored
+there. -/
+private def readLatestMeta (client : Client) (subject : String) :
+    IO (Except Error (Option Meta)) := do
+  match ← readLatestDocument client subject with
+  | .error error => pure (.error error)
+  | .ok none => pure (.ok none)
+  | .ok (some document) => pure (.ok (some document.objectMeta))
+
+/-- Read the metadata document of the object named `name` without reading its
+chunks.
+
+The document carries the core record plus the two members the core record does
+not model: a link's target and the user metadata map.  An object link decodes
+with `link.name = some target`, a bucket link with `link.name = none`, and an
+ordinary object has no link.  A deletion tombstone decodes with
+`objectMeta.deleted = true`, so a caller sees that state; no metadata at all
+is [`Error.missingObject`].  No chunk is read, so this is the cheap index a
+caller consults before deciding to read content. -/
+def metadata (client : Client) (name : String) :
+    IO (Except Error Meta.Document) := do
+  match ← readLatestDocument client (metaSubjectFor client.bucket name) with
+  | .error error => return .error error
+  | .ok none => return .error (.missingObject name)
+  | .ok (some document) => return .ok document
 
 /-! ## Get -/
 
@@ -618,38 +794,80 @@ private def readChunksFrom (client : Client) (chunkSubject : String)
                 readChunksFrom client chunkSubject (some stored.seq)
                   (acc.push stored.data) remaining
 
-/-- Read the object named `name` back byte for byte.
+/-- Resolve `name` in `client`'s bucket to stored content, following object
+links and refusing a bucket link or a repeated object.
 
-The latest metadata on `$O.<bucket>.M.<name>` decides the object's state: no
-message is [`Error.missingObject`] and a tombstone is [`Error.deletedObject`],
-never an empty object.  The metadata's chunk count, subject, `size` and `digest`
-are then enforced: exactly that many stored messages are read on the chunk
-subject, assembled in sequence order, and compared by both byte count and
-whole-content digest before the metadata and bytes are returned.
+`visited` holds the `(bucket, name)` pairs this path has already read, so a
+chain that returns to one of them is [`Error.linkObject`] naming the repeated
+object instead of an unbounded traversal.  An object link is followed by
+building the target bucket's client through [`create`] over the same broker
+and request deadline; a bucket link names no target object and is
+[`Error.linkObject`] for its own name.  A target with no metadata stays
+[`Error.missingObject`], and a target tombstone stays
+[`Error.deletedObject`].
 
-The metadata's `modified` is `none`: this layer reads no message timestamp. -/
-def get (client : Client) (name : String) : IO (Except Error StoredObject) := do
-  let metaSubject := metaSubjectFor client.bucket name
-  match ← readLatestMeta client metaSubject with
+For stored content, the metadata's chunk count, subject, `size` and `digest`
+are enforced exactly as they are by [`get`]. -/
+private partial def getFollowing (client : Client) (name : String)
+    (visited : List (String × String)) : IO (Except Error StoredObject) := do
+  if visited.contains (client.bucket, name) then
+    return .error (.linkObject name)
+  match ← readLatestDocument client (metaSubjectFor client.bucket name) with
   | .error error => return .error error
   | .ok none => return .error (.missingObject name)
-  | .ok (some objectMeta) =>
-    if objectMeta.deleted then
+  | .ok (some document) =>
+    if document.objectMeta.deleted then
       return .error (.deletedObject name)
     else
-      let chunkSubject := objectMeta.chunkSubject
-      match ← readChunksFrom client chunkSubject none #[] objectMeta.chunks with
-      | .error error => return .error error
-      | .ok chunks =>
-        let data := assemble chunks.toList
-        if data.size != objectMeta.size then
-          return .error (.sizeMismatch objectMeta.size data.size)
-        else
-          let actual := digest data
-          if actual != objectMeta.digest then
-            return .error (.digestMismatch objectMeta.digest actual)
+      match document.link with
+      | none =>
+        let objectMeta := document.objectMeta
+        let chunkSubject := objectMeta.chunkSubject
+        match ← readChunksFrom client chunkSubject none #[] objectMeta.chunks with
+        | .error error => return .error error
+        | .ok chunks =>
+          let data := assemble chunks.toList
+          if data.size != objectMeta.size then
+            return .error (.sizeMismatch objectMeta.size data.size)
           else
-            return .ok { metadata := objectMeta, data := data }
+            let actual := digest data
+            if actual != objectMeta.digest then
+              return .error (.digestMismatch objectMeta.digest actual)
+            else
+              return .ok { metadata := objectMeta, data := data }
+      | some link =>
+        match link.name with
+        | none => return .error (.linkObject name)
+        | some targetName =>
+          match ← create client.broker link.bucket client.timeoutMs with
+          | .error error => return .error error
+          | .ok target =>
+            getFollowing target targetName ((client.bucket, name) :: visited)
+
+/-- Read the object named `name` back byte for byte, following object links to
+their stored content.
+
+The latest metadata on `$O.<bucket>.M.<name>` decides the object's state: no
+message is [`Error.missingObject`], a tombstone is [`Error.deletedObject`], and
+a bucket link is [`Error.linkObject`] because it names a bucket rather than an
+object to read.  An object link is followed: the target bucket's client is
+built through [`create`] over the same broker and request deadline, and the
+read repeats until it reaches stored content.  A chain that returns to a
+`(bucket, object)` pair already read on the path is a cycle and ends as
+[`Error.linkObject`] naming the repeated object, so the read terminates.  A
+dangling target is [`Error.missingObject`] naming the target, and a deleted
+target is [`Error.deletedObject`] naming it.  None of these is ever an empty
+object.
+
+For stored content, the metadata's chunk count, subject, `size` and `digest`
+are then enforced: exactly that many stored messages are read on the chunk
+subject, assembled in sequence order, and compared by both byte count and
+whole-content digest before the content object's metadata and bytes are
+returned.  A link's own metadata is never returned as the read's metadata.
+
+The metadata's `modified` is `none`: this layer reads no message timestamp. -/
+def get (client : Client) (name : String) : IO (Except Error StoredObject) :=
+  getFollowing client name []
 
 /-! ## List -/
 
@@ -753,9 +971,12 @@ private def readMetas (client : Client) (subjects : List String) (acc : Array Me
 
 The listing asks `STREAM.INFO` for `$O.<bucket>.M.>`, paging by `offset` while
 the reported total demands it, then reads each listed subject's last metadata.
-Deletion tombstones are skipped, so a deleted object is not named.  The order
-of the returned records is whatever the paged subjects and their metadata
-yield, and is not part of this function's contract. -/
+Deletion tombstones are skipped, so a deleted object is not named.  A link is
+listed by its own metadata: the record names the link but carries neither the
+link target nor the user metadata map, because the core record has no field for
+them; [`metadata`] reads those for a name that needs them.  The order of the
+returned records is whatever the paged subjects and their metadata yield, and
+is not part of this function's contract. -/
 def list (client : Client) : IO (Except Error (Array Meta)) := do
   let stream := streamName client.bucket
   let filter := metaSubjectFilter client.bucket
@@ -898,6 +1119,138 @@ def delete (client : Client) (name : String) : IO (Except Error Unit) := do
                 return .error (.purgeFailed name detail)
               | .ok (.ok _) => return .ok ()
 
+/-! ## Links -/
+
+/-- Publish one link document under the link's own name and return it.
+
+The document stores no chunks: its `nuid` starts a chunk-group identifier that
+nothing is written to, its `size` and `chunks` are zero and its `digest` is
+empty, and the link target travels in `options.link`.  The publication waits
+for the stream's acknowledgement, so a refused publication is [`Error.api`].
+-/
+private def publishLink (client : Client) (name : String) (link : Meta.Link) :
+    IO (Except Error Meta.Document) := do
+  let nuid ← freshNuid client
+  let document : Meta.Document :=
+    { objectMeta :=
+        { name := name
+          bucket := client.bucket
+          nuid := nuid
+          size := 0
+          chunks := 0
+          digest := "" }
+      link := some link }
+  match ← publishAcked client "metadata publish"
+      (metaSubjectFor client.bucket name)
+      (Meta.Document.toJson document).compress.toUTF8 (some rollupBlock) with
+  | .error error => return .error error
+  | .ok () => return .ok document
+
+/-- Create an object link named `name` that points at `targetName` in
+`targetBucket`.
+
+The link is one metadata document whose `options.link` carries the target
+bucket and object, so a reader learns the target from the link's metadata
+without reading any object's bytes.  A link records the target as given; this
+call does not read the target, so a caller that needs the target to exist
+confirms it with [`metadata`] first, and a link to a name that is later deleted
+is left dangling.  A target bucket that is not one subject token is
+[`Error.invalidInput`], because every bucket name is one token.
+
+The publication on `$O.<bucket>.M.<name>` waits for the stream's
+acknowledgement, so a refusal is [`Error.api`] and the returned document is the
+one the stream stored. -/
+def link (client : Client) (name : String) (targetBucket : String)
+    (targetName : String) : IO (Except Error Meta.Document) := do
+  if name.isEmpty then
+    return .error (.invalidInput "an object name must be nonempty")
+  else if targetName.isEmpty then
+    return .error (.invalidInput "an object link needs a target object name")
+  else if !isToken targetBucket then
+    return .error (.invalidInput
+      s!"{reprStr targetBucket} is not a valid target bucket name: a bucket \
+        name is a single nonempty subject token")
+  else
+    publishLink client name { bucket := targetBucket, name := some targetName }
+
+/-- Create a bucket link named `name` that points at the whole `targetBucket`.
+
+A bucket link is the same document as an object link with an empty target name,
+so its `options.link` carries only the target bucket and the wire omits the
+`name` member.  A content read on a bucket link returns no bytes; a reader
+learns the target bucket from the link's metadata and opens that bucket itself.
+The target bucket must be one subject token, or the call is
+[`Error.invalidInput`]. -/
+def bucketLink (client : Client) (name : String) (targetBucket : String) :
+    IO (Except Error Meta.Document) := do
+  if name.isEmpty then
+    return .error (.invalidInput "an object name must be nonempty")
+  else if !isToken targetBucket then
+    return .error (.invalidInput
+      s!"{reprStr targetBucket} is not a valid target bucket name: a bucket \
+        name is a single nonempty subject token")
+  else
+    publishLink client name { bucket := targetBucket }
+
+/-! ## Metadata update -/
+
+/-- Update an object's description and user metadata without rewriting its
+chunks.
+
+The latest metadata document is read, and every member this call does not
+change survives exactly as stored: `nuid`, `size`, `chunks`, `digest`, `mtime`,
+a link's `options` and members this model does not carry.  A provided
+`description` replaces the stored one, and the empty string clears it; a
+provided `userMetadata` replaces the stored `metadata` map, and the empty list
+clears it; `none` leaves that field unchanged.  The updated document is
+published on the object's metadata subject with `Nats-Rollup: sub`, so it
+replaces the previous metadata and no chunk is published or rewritten.
+
+No metadata is [`Error.missingObject`], a tombstone is
+[`Error.deletedObject`], and a publication the stream refuses — including one
+to a sealed bucket — is [`Error.api`] naming `metadata publish`.  The returned
+document is the one this call published. -/
+def update (client : Client) (name : String)
+    (description : Option String := none)
+    (userMetadata : Option (List (String × String)) := none) :
+    IO (Except Error Meta.Document) := do
+  if name.isEmpty then
+    return .error (.invalidInput "an object name must be nonempty")
+  let metaSubject := metaSubjectFor client.bucket name
+  match ← readLatestStored client metaSubject with
+  | .error error => return .error error
+  | .ok none => return .error (.missingObject name)
+  | .ok (some stored) =>
+    match documentWithMembersOf "STREAM.MSG.GET" stored.data with
+    | .error error => return .error error
+    | .ok (members, document) =>
+      if document.objectMeta.deleted then
+        return .error (.deletedObject name)
+      else
+        let members :=
+          match description with
+          | none => members
+          | some description =>
+            if description.isEmpty then members.erase "description"
+            else members.insert "description" (Json.str description)
+        let members :=
+          match userMetadata with
+          | none => members
+          | some entries =>
+            if entries.isEmpty then members.erase "metadata"
+            else
+              members.insert "metadata"
+                (Json.mkObj (entries.map fun entry =>
+                  (entry.1, Json.str entry.2)))
+        let payload := (Json.obj members).compress.toUTF8
+        match ← publishAcked client "metadata publish" metaSubject payload
+            (some rollupBlock) with
+        | .error error => return .error error
+        | .ok () =>
+          match documentOf "metadata publish" payload with
+          | .error error => return .error error
+          | .ok updated => return .ok updated
+
 /-! ## Watch -/
 
 /-- The pull consumer a watch starts: a named ephemeral consumer of the bucket's
@@ -970,9 +1323,9 @@ private def classifyWatchBatch (batch : Fetch.Batch) :
       .error (.malformed "watch pull"
         "a bounded pull returned a delivery and a terminal status")
     | none =>
-      match metadataOf "watch pull" message.payload.toByteArray with
+      match documentOf "watch pull" message.payload.toByteArray with
       | .error error => .error error
-      | .ok objectMeta => .ok (some (Watch.Entry.ofMeta objectMeta))
+      | .ok document => .ok (some (Watch.Entry.ofMeta document.objectMeta))
   | messages =>
     .error (.malformed "watch pull"
       s!"a single-message pull returned {messages.length} messages, at most \
