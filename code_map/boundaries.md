@@ -386,9 +386,12 @@ The core library does not provide these, and no theorem is about them:
   key-value and object-store models. The runtime modules `Runtime/Push.lean`,
   `Flow.lean` and `Pull.lean` are transport-neutral IO loops over caller-supplied
   operations; they name no concrete transport, and `Nats.lean` does not import
-  them. The two clients, `Kv.Client` and
-  `Object.Client`, sequence an operation into caller-supplied callbacks and import
-  no transport. The runtime's checks drive scripted operations and fakes rather
+  them. The three clients — `Kv.Client`, `Object.Client` and `Admin.Client` —
+  sequence an operation into caller-supplied callbacks and import no transport;
+  the object client's `Broker` seam is a request, a publish, an acknowledged
+  `publishAck` and a bounded `pullBatch`, and the administration client's `Host`
+  is one bounded request/reply exchange per request, with a listing's pages
+  aggregated from the server-reported `offset + limit`. The runtime's checks drive scripted operations and fakes rather
   than a broker, and no theorem establishes its IO completion or settlement;
   `Submit` has no theorem. No check in the group contacts a broker; the transport
   packages carry the two one-shot primitives (`Client.publishWithReply`,
@@ -403,13 +406,13 @@ The core library does not provide these, and no theorem is about them:
   exchanges observed in the
   tree are the example contracts: the echo example's three real-broker scenarios
   (the round trip, terminal malformed work, and a failed echo publication
-  recovered by redelivery), the KV example's seven bucket contracts (KV1–KV7),
-  the object example's multi-chunk lifecycle (JO1), and the service example's
-  four scenarios (JS1 push completion and acknowledgement, JS2 pull bounded
-  window, JS3 failed-handler redelivery, JS4 pull failure exit), against a local
-  `nats-server` v2.15.3; the object example's purge-failure contract (JO2) runs
-  over a caller-supplied fake and is not a broker observation, and JS4 kills its
-  broker with `SIGKILL`. The `INFO` reader
+  recovered by redelivery), the KV example's ten bucket contracts (KV1–KV10),
+  the object example's eight contracts (JO1 and JO3–JO8 against a broker; JO2
+  over a caller-supplied fake), the administration example's three contracts
+  (AD1–AD3), and the service example's four scenarios (JS1 push completion and
+  acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4
+  pull failure exit), against a local `nats-server` v2.15.3; JO2 is not a broker
+  observation, and JS4 kills its broker with `SIGKILL`. The `INFO` reader
   does parse the `jetstream` flag (`Nats/Info.lean:320,402`), but neither
   `Nats.Connection`, the client model nor the JetStream value and model modules
   read it. The core supplies the JetStream models and the transport-neutral
@@ -421,6 +424,12 @@ The core library does not provide these, and no theorem is about them:
   contracts, and Flow's external control signal also lacks one. Reasoning about
   JetStream delivery remains conditional, and the value and model modules run no
   exchange of their own.
+- **NATS 2.11 administration features and direct get.** Consumer priority groups,
+  consumer pause, per-message TTL and subject transforms are not modelled by any
+  client here. The direct `STREAM.MSG.GET` API is also out of scope; it is not the
+  request/reply `STREAM.MSG.GET` that `Object.Client.get` uses to read metadata and
+  chunks (`Nats/JetStream/Object/Client.lean:869`). `wss://` and TLS work is tracked
+  outside this completion phase. No event rate is measured anywhere in this tree.
 - **Leafnode.** The leafnode protocol is a server-to-server link, not a client
   transport, so it is not on the client's route at all (`README.md`, "Roadmap";
   `docs/architecture.md`, "Phases").
@@ -472,8 +481,8 @@ later phase reasons under. The tree has proofs and checks: the connection bundle
 the client-model bundles, whose observations are of their own scripted bytes. The
 transport packages' broker checks are observations of one server build and
 configuration — delivery, request/reply, flush, drain and close against
-`nats-server v2.15.3` — and not guarantees, and the example's three JetStream
-scenarios are observations of that build and its temporary store. Their TLS
+`nats-server v2.15.3` — and not guarantees, and the examples' JetStream contract
+runs are observations of that build and its temporary store. Their TLS
 contracts add chain and name refusals, a bounded handshake and a typed stream
 failure against that build, two test-controlled peers and fixture certificates;
 none of them says anything about another server version, a proxy or a trust store.
