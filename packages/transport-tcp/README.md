@@ -12,6 +12,7 @@ here, and this package changes no core module.
 | `NatsTransport/Channel.lean` | the socket: resolve, connect, read, write, flush, close, and the TLS upgrade over the connected socket |
 | `NatsTransport/Client.lean` | the read loop, the handshake, the effect executor, and the caller's commands |
 | `NatsTransport/Service.lean` | the TCP operations over the core's shared responder runtime |
+| `NatsTransport/JetStream.lean` | the submit adapter: publish-with-acknowledgement and submit-and-wait over the client, driving the core's pure `Nats.JetStream.Submit` model; not an advertised route, and its `submit` path is exercised by JS1–JS3 through `JetStreamServiceCaller` under the service example's local `nats-server` v2.15.3 scenarios — service-composition coverage, not a dedicated adapter-package broker contract |
 | `NatsTransportTest/` | the checks, run against a real `nats-server` |
 
 ## The runtime
@@ -408,9 +409,17 @@ every server or every interleaving.
   bytes. There is no client certificate (mTLS), no session resumption, and no
   setting that skips verification; the caller's host and port
   are used as given, with no separate TLS port rule.
-- The JetStream support is exactly the two one-shot primitives: a reply-capable
-  publish and a batch fetch that classifies and counts its replies through the
-  core's model. There is no completion-paced pull loop, no push delivery, no
-  publish-with-ack wrapper, and no KV or blob.
+- The JetStream support in this package is the two one-shot primitives — a
+  reply-capable publish and a batch fetch that classifies and counts its replies
+  through the core's model — and the submit adapter in
+  `NatsTransport/JetStream.lean`, which compiles and drives the core's pure
+  `Nats.JetStream.Submit` model. The completion-paced push, flow and pull loops
+  are core modules under `Nats/JetStream/Runtime/`; they are transport-neutral,
+  outside this package, and `examples/jetstream-service/` supplies their TCP
+  operations. The submit adapter is not an advertised route; its `submit` path is
+  exercised by JS1–JS3 through `JetStreamServiceCaller` under the service
+  example's local `nats-server` v2.15.3 scenarios — service-composition coverage,
+  not a dedicated adapter-package broker contract — and this package carries no KV
+  or blob.
 - `Channel.flush` is a no-op: writes are not buffered and `send` completes only
   after the socket took the bytes. The protocol's flush is `Client.flush`.

@@ -61,8 +61,11 @@
       # `packages/transport-ws/tests/`.  It builds the echo example and both
       # JetStream echo server entry points, and runs the JetStream examples'
       # scenarios as separate steps: the echo round trip and its two contracts,
-      # the KV example's seven contracts (KV1–KV7), and the object example's
-      # two (JO1 against an isolated broker, JO2 over its caller-supplied fake).
+      # the KV example's seven contracts (KV1–KV7), the object example's
+      # two (JO1 against an isolated broker, JO2 over its caller-supplied fake),
+      # and the service example's build and four live scenarios (JS1 push
+      # completion and acknowledgement, JS2 pull bounded window, JS3
+      # failed-handler redelivery, JS4 pull failure exit).
       # The slow set — four `wss://` and nine direct-TLS contract executables —
       # is not part of this check.  The live checks generate their credentials
       # with `nats auth` and start their own brokers.  A change that breaks

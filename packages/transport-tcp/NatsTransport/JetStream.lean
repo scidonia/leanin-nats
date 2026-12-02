@@ -24,8 +24,10 @@
   application delivery into `Route.step`, and returns the joined
   `SubmitResult`; no correlation or duplicate-window state lives here.
 
-  This is a transport adapter, not an advertised route: the composition has no
-  broker contract yet.
+  This is a transport adapter, not an advertised route. Its `submit` path is
+  exercised by the service example's JS1–JS3 scenarios through
+  `JetStreamServiceCaller` against a local `nats-server` v2.15.3; that is
+  service-composition coverage, not a dedicated adapter-package broker contract.
 -/
 import NatsTransport.Client
 import Nats.JetStream.Submit

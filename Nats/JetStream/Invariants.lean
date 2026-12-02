@@ -1,12 +1,12 @@
 /-
   The axiom audit for the JetStream invariants.
 
-  The consumer state machine's invariants and acknowledgement-settlement
-  claims, and the receive transition's batch bound, are claims about this
-  repository's own model, so each must rest on nothing but Lean's core axioms:
-  `propext`, `Classical.choice` and `Quot.sound`.  The audit command comes from
-  `Nats.Connection.Invariants`, and `Nats.lean` imports this module, so a core
-  build runs it and reports every theorem's complete axiom set.
+  Six results are registered: four consumer results (well-formedness,
+  explicit settlement, cumulative settlement, redelivery refresh), the
+  fetch receive transition's batch bound, and the delivery engine's
+  pending-set invariant with exact-settlement floor advance.  Each is a claim
+  about this repository's own model, held by the audit command from
+  `Nats.Connection.Invariants` to `{propext, Classical.choice, Quot.sound}`.
 -/
 import Nats.Connection.Invariants
 import Nats.JetStream.Consumer

@@ -27,6 +27,7 @@ shared stream.
 | `NatsTransport/WS/TLS.lean` | the `wss://` connect over the shared verified TLS stream: URI authority, socket connect, the upgrade request and response, and the typed TLS-versus-upgrade distinction |
 | `NatsTransport/WS/Client.lean` | the read loop, the handshake, the effect executor, and the caller's commands |
 | `NatsTransport/WS/Service.lean` | the WebSocket operations over the shared responder runtime |
+| `NatsTransport/WS/JetStream.lean` | the submit adapter: publish-with-acknowledgement and submit-and-wait over the client, driving the core's pure `Nats.JetStream.Submit` model; not an advertised route and with no broker contract |
 | `lakefile.lean` | the package: the `leanws` pin, the test-only WSS3 terminator target, the libraries, and the contract executables |
 | `NatsTransportWsTest/` | the broker checks, the loopback scenario peers, the scenario drivers, and the `wss://` contract fixtures |
 | `tests/` | one scenario description per file, each naming its driver and command |
@@ -426,10 +427,15 @@ proves that a verify call is correct.
 - No control-PING generation and no address discovery: the only `PING` this side
   originates is a flush's, and `INFO`'s `connect_urls` and `ws_connect_urls` are
   never followed.
-- No JetStream service runtime, publish-with-ack client wrapper, KV or blob: its
-  JetStream support is exactly the two one-shot primitives, a reply-capable
-  publish and a batch fetch that classifies and counts its replies through the
-  core's model.
+- The JetStream support in this package is the two one-shot primitives — a
+  reply-capable publish and a batch fetch that classifies and counts its replies
+  through the core's model — and the submit adapter in
+  `NatsTransport/WS/JetStream.lean`, which compiles and drives the core's pure
+  `Nats.JetStream.Submit` model. The completion-paced push, flow and pull loops
+  are core modules under `Nats/JetStream/Runtime/`; they are transport-neutral,
+  outside this package, and their scripted checks use fakes rather than this
+  transport. The submit adapter is not an advertised route and has no broker
+  contract, and this package carries no KV or blob.
 - A text frame from the server ends the client rather than being reinterpreted.
 - A request to a subject nobody subscribes to settles as `noResponders` on the
   broker's status-503 header, because `CONNECT` advertises `no_responders`
