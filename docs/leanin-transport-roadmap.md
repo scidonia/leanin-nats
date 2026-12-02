@@ -625,15 +625,15 @@ LeanIn's OpenSSL bridge remains trusted native code.
     {
       "id": "L3",
       "title": "WebSocket carriers through the public client",
-      "outcome": "The same public client carries `ws://` and `wss://` end to end: RFC 6455 binary messages reach the core unchanged, a text frame is refused rather than reinterpreted, fragmented messages and ping/pong behave, the close handshake is bounded, an upgrade refusal is `connect`, and a `wss://` chain, name, handshake or stream failure is the typed TLS cause.",
+      "outcome": "The same public client carries `ws://` and `wss://` end to end: RFC 6455 binary messages reach the core unchanged, a text frame is refused rather than reinterpreted, fragmented messages and ping/pong behave, public `Client.close` releases the socket within the observed 2250 ms bound (the documented 2000 ms WebSocket close bound plus a 250 ms scheduling allowance) with peer-observed end and no Close-frame promise, a `ws://` Upgrade refusal is `connect`, WSS chain, name, TLS-handshake or WebSocket-Upgrade establishment failures are `ClientError.tls`, and post-handshake WSS stream truncation retains `ClientError.transport (.websocket (.transport (.io _)))`.",
       "dependsOn": [
         "L2"
       ],
       "ownedPaths": [
-        "packages/transport-leanin/NatsTransportLeanInTest/ContractWs.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ContractWss.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/WsPeers.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/WssFixture.lean",
+        "packages/transport-leanin/NatsTransport/LeanIn/Client.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ClientPeers.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractClient.lean",
+        "packages/transport-leanin/tests/L2-client-tcp.contract.md",
         "packages/transport-leanin/tests/L3-ws-client.contract.md",
         "packages/transport-leanin/tests/L3-wss-client.contract.md",
         "packages/transport-leanin/tests/L3-wss-tls-errors.contract.md"
@@ -642,10 +642,11 @@ LeanIn's OpenSSL bridge remains trusted native code.
       "workflow": "build-first",
       "branch": "wi/l3-websocket-carriers",
       "evidence": [
-        "`nix develop -c ./.lake/build/bin/nats-transport-leanin-contract-ws` drives the public client against a real `nats-server` WebSocket listener and against test peers for the refused upgrade, fragmented message and bounded close",
-        "`nix develop -c ./.lake/build/bin/nats-transport-leanin-contract-wss` drives verified `wss://` against a TLS WebSocket listener with a generated CA and observes the exact `CONNECT`, `PUB` and `PING`/`PONG` trace on that connection",
+        "`nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-client'` builds the non-default selector the `ws` and `wss` runs below drive",
+        "`nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-client ws'` drives the public client against a loopback NATS WebSocket listener and controlled peers for frames, Upgrade refusal, greeting timeout, and bounded socket release",
+        "`nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-client wss'` drives verified `wss://` against a loopback TLS WebSocket listener with a generated CA and observes the NATS trace on that connection",
         "a text frame ends the client as a typed transport failure; the binary control on the same peer delivers the payload byte for byte",
-        "an untrusted chain, a name mismatch, a stalled handshake and a cut without `close_notify` each report `ClientError.tls` with the matching constructor, and each is paired with a same-run accepted connection",
+        "an untrusted chain, a name mismatch, an immediate TLS handshake failure, and a refused WSS Upgrade each report `ClientError.tls`; a post-handshake cut without `close_notify` retains `ClientError.transport (.websocket (.transport (.io _)))`, and each establishment fault is paired with a same-run accepted connection",
         "no scenario reaches outside loopback; certificates and the broker process do not outlive the run"
       ],
       "commit": "leanin: cover the WebSocket carriers through the public client",
