@@ -3,6 +3,7 @@ module
 public import LeanIn.Net.Tcp
 public import LeanIn.Net.Tls
 public import LeanIn.Net.WebSocket
+public import LeanIn.Runtime.Time
 
 public section
 /-!
@@ -217,6 +218,43 @@ private def failPreface {α : Type} (tcp : LeanIn.Net.Tcp.Client)
       | .io message => .io (message ++ detail)
       | .timeout => .io ("the preface read timed out" ++ detail)))
 
+/-- Read the direct-TLS plaintext preface under an absolute deadline, reporting
+the deadline's expiry as the TLS layer's own `.timeout` constructor.
+
+`deadlineMs` is a monotonic-millisecond instant; when it has already passed the
+read is not started, and when the read is still outstanding at the instant the
+race resolves as `none`. Whatever the read had not yet delivered is left to
+`Tcp.close`, which the caller performs: the cancellation a timeout performs sets
+the read computation's token, and an outstanding raw read is released by closing
+the socket it was admitted on. -/
+private def readPrefaceUntil (tcp : LeanIn.Net.Tcp.Client) (deadlineMs : Nat) :
+    LeanIn.Task.EAsync Error (Except LeanIn.Net.Tls.Error ByteArray) := do
+  let now ← (liftIO IO.monoMsNow : LeanIn.Task.EAsync Error Nat)
+  if now >= deadlineMs then return .error .timeout
+  let hooks ← (liftIO LeanIn.Runtime.Hooks.new : LeanIn.Task.EAsync Error LeanIn.Runtime.Hooks)
+  let clock := LeanIn.Runtime.Clock.live hooks
+  let budget := deadlineMs - now
+  let bounded : LeanIn.Task.EAsync Error
+      (Option (Except LeanIn.Net.Tls.Error ByteArray)) :=
+    LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat budget)
+        (LeanIn.Net.Tls.readPreface tcp))
+  match ← bounded with
+  | none => pure (.error .timeout)
+  | some result => pure result
+
+/-- Report an expired preface deadline after closing the socket the preface read
+was admitted on. The failure stays the TLS layer's `.timeout`, as it would have
+been had the read itself timed out; a failed release is named inside
+`.tls (.io …)` instead, because then the connection was not left cleanly. -/
+private def failPrefaceTimeout {α : Type} (tcp : LeanIn.Net.Tcp.Client) :
+    LeanIn.Task.EAsync Error α := do
+  match (← captureAs (LeanIn.Net.Tcp.close tcp) : Except IO.Error Unit) with
+  | .ok () => throw (.tls .timeout)
+  | .error cleanup =>
+    throw (.tls (.io
+      s!"the preface read timed out and the TCP socket could not be closed: {cleanup}"))
+
 /-- Re-expose a byte-transport failure as an operation failure, constructor
 intact. -/
 private def fromTransport {α : Type}
@@ -307,10 +345,18 @@ client takes the stream over; its own failed upgrade closes the stream.
 For `ws://` the same WebSocket upgrade runs over the plain TCP client, with no
 TLS stage in between.
 
+A caller may bound the direct-TLS plaintext preface read with an absolute
+monotonic-millisecond deadline. When it expires while the preface is still
+outstanding, the TCP client socket — still hidden inside this computation — is
+closed before the failure is reported, and the failure is the TLS layer's
+`.timeout` constructor. No deadline leaves the preface read unbounded, which is
+how every call without one behaves.
+
 The returned channel exists only after establishment succeeded; every failure
 returns the pinned typed cause and leaves no channel.
 -/
-def connect (endpoint : Endpoint) : LeanIn.Task.EAsync Error Channel := do
+def connect (endpoint : Endpoint) (prefaceDeadlineMs : Option Nat := none) :
+    LeanIn.Task.EAsync Error Channel := do
   match endpoint with
   | .tcp host port readSize =>
     match (← captureAs (LeanIn.Net.Tcp.connectHost host port) :
@@ -322,8 +368,17 @@ def connect (endpoint : Endpoint) : LeanIn.Task.EAsync Error Channel := do
         Except LeanIn.Net.Error (LeanIn.Net.Tcp.Client)) with
     | .error error => throw (.connect error)
     | .ok tcp =>
-      match (← captureAs (LeanIn.Net.Tls.readPreface tcp) :
-          Except LeanIn.Net.Tls.Error ByteArray) with
+      let prefaceResult ← match prefaceDeadlineMs with
+        | none => captureAs (LeanIn.Net.Tls.readPreface tcp)
+        | some deadline => readPrefaceUntil tcp deadline
+      match prefaceResult with
+      | .error .timeout =>
+        -- With no caller deadline the preface read's own constructors are the
+        -- only ones that can reach here, so a timeout value keeps the
+        -- pre-existing reporting rather than becoming the deadline's.
+        match prefaceDeadlineMs with
+        | some _ => failPrefaceTimeout tcp
+        | none => failPreface tcp .timeout
       | .error error => failPreface tcp error
       | .ok info =>
         match (← captureAs (LeanIn.Net.Tls.start tcp host config) :
