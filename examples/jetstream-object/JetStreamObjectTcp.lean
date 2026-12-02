@@ -2,15 +2,20 @@
   The object-store client's TCP adapter.
 
   The core client is transport-neutral: it sends through a
-  `Nats.JetStream.Object.Broker` holding a request and a publish operation, so
-  the core imports no optional package.  This example supplies those two
-  operations from an already-started `Nats.Transport.TCP.Client`, mapping the
-  transport's typed failures onto the seam's strings.
+  `Nats.JetStream.Object.Broker` holding a request, a publish and a bounded pull
+  operation, so the core imports no optional package.  This example supplies
+  those three operations from an already-started
+  `Nats.Transport.TCP.Client`, mapping the transport's typed failures onto the
+  seam's strings.
 
   The mapping keeps what a caller can act on.  A command refusal or a client
   that ended under the operation is the transport's own message; a request that
   did not produce a message — a deadline, no responder, or a close before the
-  answer — is named as such rather than reported as an empty reply.
+  answer — is named as such rather than reported as an empty reply.  The pull
+  goes through `Client.fetch`, which publishes one `CONSUMER.MSG.NEXT` and
+  returns its batch; a pull reply arrives on the fetch's own inbox rather than
+  as the single answer a request exchange waits for, so it is not routed through
+  `Client.request`.
 
   This module is the package's default target, so `lake build` compiles it.  A
   scenario driver is not a default target; it runs through
@@ -39,7 +44,8 @@ def requestErrorText : Nats.RequestError → String
 `request` maps the transport's command failure and the request's own settlement
 to the seam's string failure; `publish` maps the transport's command failure and
 passes the optional header block through, so the metadata publication's
-`Nats-Rollup` header reaches the wire. -/
+`Nats-Rollup` header reaches the wire; `pullBatch` maps one `Client.fetch`
+exchange and returns the batch it read. -/
 def brokerFor (transport : Client) : Nats.JetStream.Object.Broker :=
   { request := fun subject payload timeoutMs => do
       match ← Client.request transport subject payload timeoutMs with
@@ -49,7 +55,11 @@ def brokerFor (transport : Client) : Nats.JetStream.Object.Broker :=
     publish := fun subject payload headers => do
       match ← Client.publish transport subject payload headers with
       | .error error => return .error error.message
-      | .ok () => return .ok () }
+      | .ok () => return .ok ()
+    pullBatch := fun stream consumer request timeoutMs => do
+      match ← Client.fetch transport stream consumer request timeoutMs with
+      | .error error => return .error error.message
+      | .ok batch => return .ok batch }
 
 /-- Build an object client for `bucket` over a started TCP client.
 

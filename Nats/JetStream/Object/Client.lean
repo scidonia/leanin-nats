@@ -1,13 +1,15 @@
 /-
-  The object store's broker client: create a bucket, put an object, read it back,
-  list the bucket and delete an object through a transport the caller supplies.
+  The object store's broker client: create a bucket, report its status, change
+  its byte limit, delete it, put an object, read it back, list the bucket,
+  delete an object and watch the bucket's metadata subject through a transport
+  the caller supplies.
 
-  This module is transport-neutral.  It owns no socket: the two operations it
-  needs are a [`Broker`] record's `request` and `publish`, so the core — which
-  has no Lake dependencies and never imports an optional package — stays free of
-  one, and an example adapts its transport to the seam.  Every failure this
-  layer reports is its own typed [`Error`]; the broker seam hands an operation's
-  failure over as the transport's own message.
+  This module is transport-neutral.  It owns no socket: the three operations it
+  needs are a [`Broker`] record's `request`, `publish` and `pullBatch`, so the
+  core — which has no Lake dependencies and never imports an optional package —
+  stays free of one, and an example adapts its transport to the seam.  Every
+  failure this layer reports is its own typed [`Error`]; the broker seam hands
+  an operation's failure over as the transport's own message.
 
   ## The broker facts these paths rest on
 
@@ -26,9 +28,16 @@
   * A filtered `STREAM.INFO` lists the matching metadata subjects in
     `state.subjects`; this module reads those keys from the raw response because
     the shared decoder models only the message counts.
+  * A `CONSUMER.MSG.NEXT` pull with `batch=1` and `no_wait=true` returns the
+    metadata messages already available.  Metadata publication is rolled up, so
+    a later write replaces the stored message for the same name; a watch that
+    reads between writes sees each name's latest state rather than its history.
   * `STREAM.PURGE` accepts a subject `filter` and answers a
     `stream_purge_response` carrying `success`, `purged` and, on failure, an
     `error`.
+  * `STREAM.UPDATE` requires the complete stream configuration; a partial
+    update is refused (`10052`).  The server refuses a storage-policy change,
+    so the only setting this module changes through it is `max_bytes`.
 
   ## Failure after a partial write
 
@@ -50,7 +59,9 @@ import Nats.JetStream.Object
 import Nats.JetStream.Object.Meta
 import Nats.JetStream.Object.Chunk
 import Nats.JetStream.Get
+import Nats.JetStream.Fetch
 import Nats.JetStream.Api.Stream
+import Nats.JetStream.Api.Consumer
 import Nats.JetStream.Api.Error
 
 namespace Nats
@@ -63,15 +74,30 @@ open Lean
 
 `request` sends a payload on a subject and waits at most `timeoutMs` for one
 reply; `publish` sends one message, optionally carrying a header block, and
-returns once the transport accepted it.  A failure is the transport's own
-message, which the client records as [`Error.broker`] beside the operation it
-was carrying out. -/
+returns once the transport accepted it; `pullBatch` performs one bounded pull
+against a pull consumer and returns the messages and terminal status it read.
+A failure is the transport's own message, which the client records as
+[`Error.broker`] beside the operation it was carrying out.
+
+`pullBatch` has a default that reports the absence of a pull transport, so a
+broker that only serves creation, puts, reads and deletes keeps working
+unchanged; a watch over such a broker fails loudly rather than waiting. -/
 structure Broker where
   /-- Send a request and return the one reply, or the transport's failure. -/
   request : String → ByteArray → Nat → IO (Except String Nats.Msg)
   /-- Publish one message, optionally with a header block. -/
   publish : String → ByteArray → Option Nats.Headers.HeaderBlock →
     IO (Except String Unit)
+  /-- Perform one bounded pull of a consumer and return its batch.
+
+  `stream` and `consumer` address the pull consumer, `request` is the pull
+  request body, and `timeoutMs` is the local deadline the transport applies to
+  the whole pull. -/
+  pullBatch : String → String → Fetch.FetchRequest → Nat →
+    IO (Except String Fetch.Batch) :=
+    fun _ _ _ _ =>
+      pure (.error
+        "this broker has no pull transport, so a watch cannot run over it")
 
 /-- One object-store client: a broker, the bucket it addresses, the request
 deadline it sends with, and the sequence its chunk-group identifiers advance.
@@ -98,8 +124,9 @@ namespace Client
 Each constructor names the repair or the state a caller can act on.  The
 `operation` a broker or API failure carries is the object-store operation that
 failed (`STREAM.CREATE`, `chunk publish`, `STREAM.MSG.GET`, `STREAM.INFO`,
-`STREAM.PURGE`, …), so a failure names where it happened rather than only that
-something went wrong. -/
+`STREAM.UPDATE`, `STREAM.DELETE`, `STREAM.PURGE`, `CONSUMER.CREATE`,
+`CONSUMER.DELETE`, `watch pull`, …), so a failure names where it happened
+rather than only that something went wrong. -/
 inductive Error where
   /-- A caller-supplied value the store cannot map, such as a bucket that is
   not one subject token. -/
@@ -128,6 +155,17 @@ inductive Error where
   object's chunks may remain on the broker.  This is a partial delete reported
   as an error, never as success. -/
   | purgeFailed (name : String) (detail : String)
+  /-- The server answered a bucket delete with `success: false`, so the stream
+  and its messages remain.  This is not a deletion. -/
+  | bucketNotDeleted (stream : String)
+  /-- The server answered a watch consumer delete with `success: false`, so the
+  consumer remains at the broker.  This is not a stopped watch. -/
+  | consumerNotDeleted (consumer : String)
+  /-- A watch pull reported that its consumer was deleted, so no further
+  metadata can arrive on that watch. -/
+  | watchConsumerDeleted
+  /-- A watch pull ended on a status this watch cannot continue, in words. -/
+  | watchStatus (description : String)
   deriving Repr, BEq, DecidableEq
 
 /-- A JetStream API error in words: its status pair and its description. -/
@@ -164,6 +202,17 @@ def Error.message : Error → String
   | .purgeFailed name detail =>
     s!"the metadata of object {reprStr name} was already tombstoned, but its \
       chunk purge failed: {detail}; the object's chunks may remain on the broker"
+  | .bucketNotDeleted stream =>
+    s!"the server answered the delete of stream {reprStr stream} with success \
+      false; the bucket was not deleted"
+  | .consumerNotDeleted consumer =>
+    s!"the server answered the delete of watch consumer {reprStr consumer} with \
+      success false; the consumer remains at the broker"
+  | .watchConsumerDeleted =>
+    "the watch consumer was deleted, so the watch cannot deliver another \
+      metadata change"
+  | .watchStatus description =>
+    s!"the watch pull ended on a status it cannot continue: {description}"
 
 instance : ToString Error := ⟨Error.message⟩
 
@@ -287,6 +336,131 @@ def createBucket (client : Client) (storage : StoragePolicy := .file) :
         | .error message => return .error (.malformed "STREAM.CREATE" message)
         | .ok (.error apiError) => return .error (.api "STREAM.CREATE" apiError)
         | .ok (.ok _) => return .ok ()
+
+/-! ## Bucket status, update and deletion -/
+
+/-- One plain `STREAM.INFO` exchange: the raw response JSON beside the typed
+description it carries.
+
+The response JSON is returned as well as the decoded description because a
+caller that resubmits the configuration must send the members this layer does
+not model, and the typed description drops them. -/
+private def streamInfo (client : Client) (stream : String) :
+    IO (Except Error (Json × Api.Stream.StreamInfoResponse)) := do
+  match Api.Stream.InfoRequest.make? stream none with
+  | .error message => return .error (.invalidInput message)
+  | .ok request =>
+    let body := Api.Stream.InfoRequest.body request
+    match ← requestJson client "STREAM.INFO" request.subject body with
+    | .error error => return .error error
+    | .ok message =>
+      match responseJson "STREAM.INFO" message with
+      | .error error => return .error error
+      | .ok json =>
+        match Api.Stream.InfoResult.ofJson? json with
+        | .error message => return .error (.malformed "STREAM.INFO" message)
+        | .ok (.error apiError) => return .error (.api "STREAM.INFO" apiError)
+        | .ok (.ok info) => return .ok (json, info)
+
+/-- Report the `OBJ_<bucket>` stream: the settings the server applied and its
+current state.
+
+The exchange is one `$JS.API.STREAM.INFO.OBJ_<bucket>` request with no options,
+so the answer describes the whole stream.  The decoded
+`Api.Stream.StreamInfoResponse` carries the configuration, the message counts
+and the first and last timestamps.  A server refusal is [`Error.api`] and a
+reply of the wrong shape is [`Error.malformed`], never an empty status. -/
+def bucketStatus (client : Client) :
+    IO (Except Error Api.Stream.StreamInfoResponse) := do
+  match ← streamInfo client (streamName client.bucket) with
+  | .error error => return .error error
+  | .ok (_, info) => return .ok info
+
+/-- The complete configuration a `STREAM.UPDATE` submits: the raw `config`
+object of a stream-info response with `max_bytes` replaced and every other
+member, modeled or not, left exactly as the server wrote it. -/
+private def configWithMaxBytes (json : Json) (maxBytes : Int) : Except String Json := do
+  let config ←
+    match json.getObjVal? "config" with
+    | .ok config => pure config
+    | .error _ => throw "stream info response has no member config"
+  let members ←
+    match config.getObj? with
+    | .ok members => pure members
+    | .error _ =>
+      throw s!"stream info response member config must be an object, got {config.compress}"
+  pure (Json.obj (members.insert "max_bytes" (Lean.toJson maxBytes)))
+
+/-- Change the `OBJ_<bucket>` stream's byte limit to `maxBytes`.
+
+`maxBytes` is the server's signed limit: `-1` means unlimited, as the stream
+configuration's `max_bytes` carries it.  `STREAM.UPDATE` replaces the stream's
+whole configuration rather than patching one member, and a partial submission
+is refused (`10052`), so the exchange first reads the complete configuration
+with `STREAM.INFO`, replaces only `max_bytes`, and submits that configuration
+to `$JS.API.STREAM.UPDATE.OBJ_<bucket>`.
+
+The configuration is kept as the raw JSON object the server returned, so every
+member this module does not model — `allow_rollup_hdrs`, a description,
+compression and members newer servers add — is preserved rather than dropped.
+The storage policy is not changed: the observed server refuses a storage
+update, so no parameter exposes it here.
+
+A refusal at either step is [`Error.api`] under the operation that failed
+(`STREAM.INFO` or `STREAM.UPDATE`); a reply of the wrong shape is
+[`Error.malformed`].  The returned description is the configuration the server
+applied. -/
+def updateBucket (client : Client) (maxBytes : Int) :
+    IO (Except Error Api.Stream.StreamUpdateResponse) := do
+  let stream := streamName client.bucket
+  match ← streamInfo client stream with
+  | .error error => return .error error
+  | .ok (json, _) =>
+    match configWithMaxBytes json maxBytes with
+    | .error message => return .error (.malformed "STREAM.INFO" message)
+    | .ok config =>
+      match Api.Stream.StreamSubject.update? stream with
+      | .error message => return .error (.invalidInput message)
+      | .ok subject =>
+        match ← requestJson client "STREAM.UPDATE" subject config with
+        | .error error => return .error error
+        | .ok message =>
+          match responseJson "STREAM.UPDATE" message with
+          | .error error => return .error error
+          | .ok json =>
+            match Api.Stream.UpdateResult.ofJson? json with
+            | .error message =>
+              return .error (.malformed "STREAM.UPDATE" message)
+            | .ok (.error apiError) =>
+              return .error (.api "STREAM.UPDATE" apiError)
+            | .ok (.ok info) => return .ok info
+
+/-- Delete the `OBJ_<bucket>` stream and the messages it stores.
+
+The exchange is one `$JS.API.STREAM.DELETE.OBJ_<bucket>` request with an empty
+body.  A success `type` carrying `success: true` is the deletion; a
+`success: false` answer is [`Error.bucketNotDeleted`] and a present `error` is
+the typed API error, so a bucket that is still there is never reported as
+deleted. -/
+def deleteBucket (client : Client) : IO (Except Error Unit) := do
+  match Api.Stream.DeleteRequest.make? (streamName client.bucket) with
+  | .error message => return .error (.invalidInput message)
+  | .ok request =>
+    let body := Api.Stream.DeleteRequest.body request
+    match ← requestJson client "STREAM.DELETE" request.subject body with
+    | .error error => return .error error
+    | .ok message =>
+      match responseJson "STREAM.DELETE" message with
+      | .error error => return .error error
+      | .ok json =>
+        match Api.Stream.DeleteResult.ofJson? json with
+        | .error message => return .error (.malformed "STREAM.DELETE" message)
+        | .ok (.error apiError) => return .error (.api "STREAM.DELETE" apiError)
+        | .ok (.ok response) =>
+          if response.success then
+            return .ok ()
+          else
+            return .error (.bucketNotDeleted (streamName client.bucket))
 
 /-! ## Put -/
 
@@ -723,6 +897,170 @@ def delete (client : Client) (name : String) : IO (Except Error Unit) := do
               | .ok (.refused detail) =>
                 return .error (.purgeFailed name detail)
               | .ok (.ok _) => return .ok ()
+
+/-! ## Watch -/
+
+/-- The pull consumer a watch starts: a named ephemeral consumer of the bucket's
+metadata subject that starts with new metadata, replays instantly and
+acknowledges nothing.
+
+The consumer is a pull consumer because `deliver_subject` is absent; the name is
+the caller's, and `deliver_policy: new` makes the watch a feed of the metadata
+published after it starts rather than a replay of what is already stored. -/
+private def watchConsumerConfig (consumer filterSubject : String) :
+    ConsumerConfig :=
+  { name := some consumer
+    durable_name := none
+    ack_policy := .none
+    deliver_policy := .new
+    opt_start_seq := none
+    opt_start_time := none
+    ack_wait := none
+    max_deliver := none
+    replay_policy := .instant
+    filter_subject := some filterSubject
+    deliver_subject := none
+    deliver_group := none
+    max_ack_pending := none
+    max_waiting := none }
+
+/-- A fetch status in words, with its exact description bytes.
+
+The description is the server's own status line, rendered as text when it is
+printable and as hex otherwise, so a caller reads what the server sent. -/
+private def watchStatusText : Fetch.Status → String
+  | .noMessages description =>
+    s!"404 {Nats.Wire.render description.toByteArray}"
+  | .requestTimeout description =>
+    s!"408 {Nats.Wire.render description.toByteArray}"
+  | .consumerDeleted description =>
+    s!"409 {Nats.Wire.render description.toByteArray}"
+  | .idleHeartbeat description =>
+    s!"100 {Nats.Wire.render description.toByteArray}"
+  | .unknown code description =>
+    s!"{code} {Nats.Wire.render description.toByteArray}"
+
+/-- Classify one bounded pull's batch as at most one entry, no entry, or a
+typed failure.
+
+A one-message pull accepts at most one message: more than one is malformed, and
+so is a delivery accompanied by a terminal status.  With no message, a 404 (no
+message available) and a 408 (the request's wait expired) both mean no metadata
+was available within this bounded pull, so they are `none`; a 409 is the
+consumer's deletion and every other status is its own typed failure rather than
+a fabricated absence.  A batch with neither a message nor a terminal status is
+malformed too, because the transport's deadline elapsed with nothing to report.
+One message alone is decoded as object metadata and classified by its `deleted`
+member. -/
+private def classifyWatchBatch (batch : Fetch.Batch) :
+    Except Error (Option Watch.Entry) :=
+  match batch.messages with
+  | [] =>
+    match batch.status with
+    | none =>
+      .error (.malformed "watch pull"
+        "a bounded pull returned neither a delivery nor a terminal status")
+    | some (.noMessages _) => .ok none
+    | some (.requestTimeout _) => .ok none
+    | some (.consumerDeleted _) => .error .watchConsumerDeleted
+    | some status => .error (.watchStatus (watchStatusText status))
+  | [message] =>
+    match batch.status with
+    | some _ =>
+      .error (.malformed "watch pull"
+        "a bounded pull returned a delivery and a terminal status")
+    | none =>
+      match metadataOf "watch pull" message.payload.toByteArray with
+      | .error error => .error error
+      | .ok objectMeta => .ok (some (Watch.Entry.ofMeta objectMeta))
+  | messages =>
+    .error (.malformed "watch pull"
+      s!"a single-message pull returned {messages.length} messages, at most \
+        one is accepted")
+
+/-- Start watching the bucket's metadata subject `$O.<bucket>.M.>` from the
+watch's creation.
+
+The exchange is one `CONSUMER.CREATE` for the caller's named ephemeral pull
+consumer: it filters `$O.<bucket>.M.>` and starts with `deliver_policy: new`,
+replays instantly and acknowledges nothing, so it delivers the metadata
+published after the watch exists and does not replay what is already stored.
+The returned `Watch.Handle` carries the stream and consumer the subsequent
+`watchNext` and `stopWatch` calls use.
+
+The watch is a per-name latest-state feed, not a history.  Metadata is
+published with `Nats-Rollup: sub`, so a later write replaces the stored message
+for the same metadata subject; a caller that reads between writes sees each
+name's latest state at the time of the read. -/
+def watch (client : Client) (consumer : String) :
+    IO (Except Error Watch.Handle) := do
+  let stream := streamName client.bucket
+  match Api.Consumer.CreateRequest.make? stream consumer stream
+      (watchConsumerConfig consumer (metaSubjectFilter client.bucket)) with
+  | .error message => return .error (.invalidInput message)
+  | .ok request =>
+    let body := Api.Consumer.CreateRequest.body request
+    match ← requestJson client "CONSUMER.CREATE" request.subject body with
+    | .error error => return .error error
+    | .ok message =>
+      match responseJson "CONSUMER.CREATE" message with
+      | .error error => return .error error
+      | .ok json =>
+        match Api.Consumer.CreateResult.ofJson? json with
+        | .error message => return .error (.malformed "CONSUMER.CREATE" message)
+        | .ok (.error apiError) =>
+          return .error (.api "CONSUMER.CREATE" apiError)
+        | .ok (.ok _) => return .ok { stream, consumer }
+
+/-- Pull at most one metadata change from a watch, without waiting.
+
+The pull is one `CONSUMER.MSG.NEXT` batch request with `batch: 1` and
+`no_wait: true`, performed by the broker seam's `pullBatch` and bounded by the
+client's deadline.  A 404 or 408 means no metadata was available within the
+pull, so it is `none`; a 409 is [`Error.watchConsumerDeleted`] and any other
+status is [`Error.watchStatus`].  One delivery is decoded as object metadata and
+classified as a put or a delete from its `deleted` member; more than one
+message, or a delivery accompanying a terminal status, is malformed.
+
+The entry carries no stream sequence: this layer reads no acknowledgement
+subject, so it promises neither sequence order nor a sequence field. -/
+def watchNext (client : Client) (handle : Watch.Handle) :
+    IO (Except Error (Option Watch.Entry)) := do
+  if client.timeoutMs == 0 then
+    return .error (.invalidInput
+      "a watch needs a positive broker deadline: 0 cannot bound a pull")
+  match ← client.broker.pullBatch handle.stream handle.consumer
+      { batch := 1, no_wait := true } client.timeoutMs with
+  | .error message => return .error (.broker "watch pull" message)
+  | .ok batch => return classifyWatchBatch batch
+
+/-- Stop a watch by deleting its consumer.
+
+The exchange is one `CONSUMER.DELETE`; the watch is stopped only when the
+response says `success: true`.  A response saying it did not delete is
+[`Error.consumerNotDeleted`], and a refusal keeps the whole `ApiError`, so a
+consumer that remains is never reported as stopped. -/
+def stopWatch (client : Client) (handle : Watch.Handle) :
+    IO (Except Error Unit) := do
+  match Api.Consumer.DeleteRequest.make? handle.stream handle.consumer with
+  | .error message => return .error (.invalidInput message)
+  | .ok request =>
+    let body := Api.Consumer.DeleteRequest.body request
+    match ← requestJson client "CONSUMER.DELETE" request.subject body with
+    | .error error => return .error error
+    | .ok message =>
+      match responseJson "CONSUMER.DELETE" message with
+      | .error error => return .error error
+      | .ok json =>
+        match Api.Consumer.DeleteResult.ofJson? json with
+        | .error message => return .error (.malformed "CONSUMER.DELETE" message)
+        | .ok (.error apiError) =>
+          return .error (.api "CONSUMER.DELETE" apiError)
+        | .ok (.ok response) =>
+          if response.success then
+            return .ok ()
+          else
+            return .error (.consumerNotDeleted handle.consumer)
 
 end Client
 
