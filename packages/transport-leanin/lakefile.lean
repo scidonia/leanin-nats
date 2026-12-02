@@ -65,6 +65,7 @@ archives. -/
 lean_lib NatsTransportLeanInTest where
   globs := #[.one `NatsTransportLeanInTest.ChannelPeers,
              .one `NatsTransportLeanInTest.ClientPeers,
+             .one `NatsTransportLeanInTest.JetStreamPeers,
              .one `NatsTransportLeanInTest.Smoke,
              .one `NatsTransportLeanInTest.SmokePeer]
 
@@ -92,4 +93,14 @@ libraries. -/
 
 lean_exe «nats-transport-leanin-contract-client» where
   root := `NatsTransportLeanInTest.ContractClient
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-! ## The JetStream contract driver
+
+Like the other contract drivers, the JetStream driver is non-default: it is
+built and run by target name once its root module is present, and it carries
+the same system libraries. -/
+
+lean_exe «nats-transport-leanin-contract-jetstream» where
+  root := `NatsTransportLeanInTest.ContractJetStream
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

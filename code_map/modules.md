@@ -1004,13 +1004,20 @@ folds acknowledgements into the store count a caller can inspect.
 **Left to other layers.** This model has no theorem: its classification,
 correlation and retry rules are established by `NatsTest/JetStream/Submit.lean`'s
 scripted checks. It names no `IO` and no transport; a transport supplies the
-answer, the deadline event and its own close. The TCP and WebSocket adapters
+answer, the deadline event and its own close. Three adapters build on this
+model and all three are unadvertised: the TCP and WebSocket adapters
 (`packages/transport-tcp/NatsTransport/JetStream.lean`,
-`packages/transport-ws/NatsTransport/WS/JetStream.lean`) build on this model and
-both are unadvertised. The TCP adapter's `submit` path is exercised by JS1–JS3
+`packages/transport-ws/NatsTransport/WS/JetStream.lean`) and the LeanIn
+adapter (`packages/transport-leanin/NatsTransport/LeanIn/JetStream.lean`),
+whose own header calls it a transport adapter, not an advertised route. The TCP
+adapter's `submit` path is exercised by JS1–JS3
 through `JetStreamServiceCaller` under the service's local `nats-server` v2.15.3
 scenarios — service-composition coverage, not a dedicated adapter-package broker
-contract — while the WebSocket adapter has no broker contract.
+contract — while the WebSocket adapter has no broker contract. The LeanIn
+adapter's public boundary is covered by
+`packages/transport-leanin/tests/L6-jetstream-submit.contract.md`, whose nine
+contracts drive `publishWithAck` and `submit` through loopback `nats-server`
+2.15.3 and controlled peers.
 
 ### `Nats.JetStream.Runtime` — push, flow and pull loops
 

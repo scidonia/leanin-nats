@@ -401,13 +401,16 @@ The core library does not provide these, and no theorem is about them:
   aggregated from the server-reported `offset + limit`. The runtime's checks drive scripted operations and fakes rather
   than a broker, and no theorem establishes its IO completion or settlement;
   `Submit` has no theorem. No check in the group contacts a broker; the transport
-  packages carry the two one-shot primitives (`Client.publishWithReply`,
-  `Client.fetch`) and a submit adapter (`NatsTransport/JetStream.lean`,
-  `NatsTransport/WS/JetStream.lean`) that compiles and drives the pure `Submit`
-  model. Both adapters are unadvertised; the TCP adapter's `submit` path is
-  exercised by JS1–JS3 through `JetStreamServiceCaller` under the service's local
-  `nats-server` v2.15.3 scenarios — service-composition coverage, not a dedicated
-  adapter-package broker contract — while the WebSocket adapter has no broker
+  packages carry the two one-shot primitives (`Client.publishWithReply`, `Client.fetch`)
+  and three submit adapters (`NatsTransport/JetStream.lean`,
+  `NatsTransport/WS/JetStream.lean` and `NatsTransport/LeanIn/JetStream.lean`) that
+  compile and drive the pure `Submit` model. All three are unadvertised. The LeanIn
+  adapter's public boundary is covered by its own dedicated broker and peer contract,
+  `packages/transport-leanin/tests/L6-jetstream-submit.contract.md`, nine contracts
+  against a loopback `nats-server` 2.15.3 and controlled peers; the TCP adapter's
+  `submit` path is exercised by JS1–JS3 through `JetStreamServiceCaller` under the
+  service's local `nats-server` v2.15.3 scenarios — service-composition coverage, not
+  a dedicated adapter-package broker contract — while the WebSocket adapter has no broker
   contract, and Flow has no broker contract for its external control signal. The
   JetStream
   exchanges observed in the
