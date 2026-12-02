@@ -297,14 +297,19 @@ behavior.
 
 ## The JetStream model results
 
-Five gated results state two pure JetStream models. Four are the
+Six gated results state three pure JetStream models. Four are the
 acknowledgement-pending bookkeeping in `Nats/JetStream/Consumer.lean`; the fifth is
 the fetch receive transition's batch bound in
-`Nats/JetStream/Invariants/FetchReceive.lean`. They are not C-numbered: the
+`Nats/JetStream/Invariants/FetchReceive.lean`; the sixth is the delivery engine's
+pending-set invariant and exact-settlement rule in
+`Nats/JetStream/Invariants/Delivery.lean`. They are not C-numbered: the
 repository's C identifiers name the wire, machine and client-model invariants, while
-these state one model's bookkeeping or one receive path's bound rather than a
-numbered behavioural invariant of the plain client. All five are registered at
-`Nats/JetStream/Invariants.lean:20-25` and each has a concrete witness beside it.
+these state one model's bookkeeping, one receive path's bound or one delivery
+engine's transition rather than a numbered behavioural invariant of the plain
+client. All six are registered at `Nats/JetStream/Invariants.lean:21-27` and each
+has a concrete witness beside it; the delivery theorem is also registered beside
+its model (`Nats/JetStream/Invariants/Delivery.lean:947-948`), so a build reports
+it twice while this list counts it once.
 
 | result | declaration | what it states | witness |
 | --- | --- | --- | --- |
@@ -349,6 +354,30 @@ broker's publications, and the bound says a batch never retains more than the ca
 asked for — not that a server sends no more, nor that an adapter stops reading at the
 right moment.
 
+### The delivery-engine result
+
+One result states the delivery engine's transition, and it lives beside its model
+rather than in the consumer's result modules:
+
+| result | declaration | what it states | witness |
+| --- | --- | --- | --- |
+| invariant and exact settlements | `Delivery.step_preserves_delivery_invariant_and_exact_settlements_advance_floor` (`Nats/JetStream/Invariants/Delivery.lean:778`) | one `Event` preserves `State.wellFormed`; under `AckPolicy.none` the state is unchanged; an `explicit` or `all` acknowledgement, a `term`, and max-deliver exhaustion settle their addressed delivery and advance the floor over the ordered prefix of delivered sequences no longer pending, while a negative or working acknowledgement leaves the floor and frontier in place | example `:1069`: an acknowledgement, a term and an exhaustion each settle sequence 11, advance the floor to it and leave the sequence-12 frontier entry; an `all` acknowledgement settles only sequence 12 and keeps the floor behind pending sequence 11 |
+
+The statement quantifies over `Delivery.step` (`Nats/JetStream/Delivery.lean:310`)
+and that module's `State` (`:101`) and `Event`, not over a second model of the
+transition. `State.wellFormed` (`:119`) is the pending-set invariant: distinct pending
+stream sequences, a finite `maxAckPending` bound, a strictly increasing frontier
+above the floor, every pending sequence in the frontier, and a pending head when the
+frontier is nonempty. The theorem is gated with the other five at
+`Nats/JetStream/Invariants.lean:21-27`, and none of the six JetStream names uses
+`Classical.choice`.
+
+Its limit is the model's. A delivery and a settlement are inputs, a redelivery is a
+`Pending` value rather than a timer, and no result says a server redelivered a
+message, accepted an acknowledgement, or agreed with a pending count or floor.
+`Submit` has no theorem: its classification, route correlation and retry identity
+are model-checked only.
+
 ## The message ownership results
 
 Eight gated results state the byte boundary of the receive and hand-over path. They are
@@ -388,7 +417,7 @@ client gate (`Nats/Client/Invariants.lean:54-60`).
 explicit lists; `Nats/Client/Invariants.lean` imports that module and invokes the same
 command over nine more, `Nats/Service/Invariants.lean` imports it and invokes the
 command over thirty-eight more, and `Nats/JetStream/Invariants.lean` imports it and
-invokes the command over the five JetStream results. The mechanism, in
+invokes the command over the six JetStream results. The mechanism, in
 `#assert_core_axioms` (`Nats/Connection/Invariants.lean:48-81`):
 
 1. The allowlist is `#[propext, Classical.choice, Quot.sound]` (`:49`); in the source
@@ -443,13 +472,16 @@ The registrations:
 | the wildcard service results, not C-numbered | 15 | among `Nats/Service/Invariants.lean:17-281` |
 | the subject results | 6 | among `Nats/Service/Invariants.lean:17-281` |
 | the wildcard-cover results | 4 | `Nats/Service/Invariants.lean:272,275,278,281` |
-| the JetStream results, not C-numbered | 5 | `Nats/JetStream/Invariants.lean:20-25` |
+| the JetStream results, not C-numbered | 6 | `Nats/JetStream/Invariants.lean:21-27` |
 
-That is 163 audited theorem names: 82 in the connection gate, 38 in the client gate,
-38 in the service gate and 5 in the JetStream gate. The service gate's 38 are the
+That is 164 audited theorem names: 82 in the connection gate, 38 in the client gate,
+38 in the service gate and 6 in the JetStream gate. The service gate's 38 are the
 thirteen service results above plus its fifteen wildcard-routing, six subject and four
-wildcard-cover names. The JetStream gate's 5 are the four consumer results above and
-the fetch receive bound. The wildcard-routing and cover names are model-only: no runtime
+wildcard-cover names. The JetStream gate's 6 are the four consumer results above, the
+fetch receive bound and the delivery-engine result; the delivery theorem is also
+audited beside its model (`Nats/JetStream/Invariants/Delivery.lean:947-948`), so a
+build reports it twice while the 164 counts it once. The wildcard-routing and cover
+names are model-only: no runtime
 or transport route drives them; the cover functions are used by the subject model and
 its proofs.
 The gate is the evidence for C20: a theorem resting on `sorryAx` or on any other axiom
@@ -487,9 +519,9 @@ C31's other half is structural: the three separate sample-assertion modules are 
 and the suite is one entry point over one harness. `NatsTest/Main.lean:8-16` imports
 the eight check groups — wire, `INFO`, auth, the machine, the client model, JetStream,
 the JWT handshake and the service model — and `NatsTest/Main.lean:21-28` runs them.
-`NatsTest.JetStream` imports the base layer's eleven check modules and the
-compile-only umbrella (`NatsTest/JetStream.lean:7-18`), and its `run` calls each
-module's checks (`:23-36`); the client model is six modules under
+`NatsTest.JetStream` imports seventeen check modules — sixteen that run and the
+compile-only umbrella (`NatsTest/JetStream.lean:7-23`) — and its `run` calls each
+run module's checks (`:28-47`); the client model is six modules under
 `NatsTest.Client`.
 
 ## The fixed `INFO` object and the credentials payload (C35–C36)

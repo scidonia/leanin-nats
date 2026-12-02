@@ -22,8 +22,10 @@ dependency), `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure
 checks, the auth-nkey flow contract, the auth-nkey live script, the echo and
 JetStream echo builds, the JetStream echo's three live scenarios, the JetStream
 KV example's seven contracts (KV1–KV7), the object example's two (JO1 against an
-isolated broker, JO2 over a caller-supplied fake), and each package's scenario
-drivers. Each package's driver list is derived from
+isolated broker, JO2 over a caller-supplied fake), the service example's build and
+four live scenarios (JS1 push completion and acknowledgement, JS2 pull bounded
+window, JS3 failed-handler redelivery, JS4 pull failure exit), and each package's
+scenario drivers. Each package's driver list is derived from
 the `Running` section of its contract files under
 `packages/transport-tcp/tests/` and `packages/transport-ws/tests/`, not listed
 in the script, and the gate prebuilds the modules each package's drivers need
@@ -70,7 +72,8 @@ says which instrument produced it.
   and a transport would carry out.
 - The `transport-tcp` and `transport-ws` suites, `packages/auth/scripts/test.sh`
   (pure and live), the auth-nkey pure checks, flow contract and live script, the
-  echo build and each package's scenario drivers — TCP from
+  echo and JetStream example builds and their contract steps (including the
+  service example's JS1–JS4) and each package's scenario drivers — TCP from
   `packages/transport-tcp/tests/`, WebSocket from `packages/transport-ws/tests/` —
   are run by `scripts/check.sh`; the four `wss://` and nine direct-TLS contract
   executables are the slow set under `scripts/check-slow.sh`; `nix flake check`
@@ -99,7 +102,8 @@ says which instrument produced it.
   `lake build`, while a check whose assertion fails is reported only by
   `nats-test`. `scripts/check.sh` runs the core suite, the transport and auth
   package suites, the auth-nkey pure checks, flow contract and live script, the
-  echo and JetStream echo builds and the JetStream examples' contract steps, and
+  echo and JetStream echo builds and the JetStream examples' contract steps
+  (including the service example's build and JS1–JS4), and
   each package's scenario drivers; the four `wss://` and nine direct-TLS
   contracts are the slow set under `scripts/check-slow.sh`;
   `nix flake check` runs that gate in a sandbox.

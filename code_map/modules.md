@@ -528,19 +528,22 @@ public names: `Nats.Msg`, `Nats.Subscription`, `Nats.Options`, `Nats.Event`,
 `Nats.Connection.Subscription` is a distinct declaration — the machine's sid
 table — not an alias.
 
-## The JetStream base layer
+## The JetStream layer and runtime
 
-`Nats/JetStream/` holds the JetStream base layer and the two clients beside it for
+`Nats/JetStream/` holds the JetStream layer, its clients and its runtime for
 the JetStream phase: the configuration values, the administration exchanges, the
-acknowledgement vocabulary, the consumer's acknowledgement bookkeeping, a pull
+acknowledgement vocabulary, the consumer's acknowledgement bookkeeping, the pure
+delivery engine, the pure publish-acknowledgement and submit model, a pull
 consumer's request and typed outcomes, the receive machine that counts one batch,
 and the merged message-get, key-value and object-store models, as values and
 functions.
 The value and model modules open no socket, start no task and run no exchange;
 the two clients sequence an operation into caller-supplied callbacks and name no
-transport. `Nats.lean:26-29` imports the group's axiom gate and the top-level
-`Get`, `Kv` and `Object` modules, so `Get`'s JSON is in the root's closure, while
-the KV client and watch, the object metadata, chunk and client modules, and the
+transport; the three runtime loops are IO over caller-supplied operations and name
+no concrete transport. `Nats.lean:26-31` imports the group's axiom gate and the
+top-level `Delivery`, `Submit`, `Get`, `Kv` and `Object` modules, so `Get`'s JSON
+is in the root's closure, while the KV client and watch, the object metadata, chunk
+and client modules, the runtime loops, and the
 configuration and stream/consumer administration modules are not. The two
 umbrellas, `Nats/JetStream/Config.lean` (`:12-14`) and `Nats/JetStream/Api.lean`
 (`:11-13`), import their leaves and add no definitions; the compile-only coverage
@@ -856,25 +859,128 @@ which the tombstone is published while the chunks may remain. Both this client
 and `Kv.Client` stay outside `Nats.lean`'s imports, and each example supplies its
 adapter.
 
+### `Nats.JetStream.Delivery` — the delivery and acknowledgement engine
+
+`Nats/JetStream/Delivery.lean` is one consumer's pending-delivery engine, pure
+except that every time it uses is an input. `Config` (`:73`) carries the
+acknowledgement policy, `ackWait`, `maxDeliver` and `maxAckPending`; `Pending`
+(`:91`) is a pending record's acknowledgement address and stored deadline;
+`State` (`:101`) is the pending list, the delivered
+`deliveredSeqs` frontier and the cumulative `ackFloor`; `Event` is a take, a
+settlement or an expiry. `take` (`:217`) admits a delivery subject to the pending
+bound, and `step` (`:310`) is the transition: an acknowledgement settles by
+policy, a `term` settles without redelivery, max-deliver exhaustion removes the
+record, and each settlement advances the floor over the ordered prefix of
+delivered sequences that are no longer pending. A negative acknowledgement, a
+working acknowledgement and an ordinary acknowledgement-wait expiry keep the
+record pending and model redelivery; `AckPolicy.none` keeps the no-op.
+
+`State.wellFormed` (`:119`) is the invariant the transition preserves: pending
+stream sequences are distinct, a finite `maxAckPending` bounds the list, the
+frontier is strictly increasing and above the floor, every pending sequence is in
+the frontier, and a nonempty frontier's head is pending. The theorem
+`Nats.JetStream.Invariants.Delivery.step_preserves_delivery_invariant_and_exact_settlements_advance_floor`
+(`Nats/JetStream/Invariants/Delivery.lean:778`) establishes preservation and the
+exact settlement result, and is resolved in the
+[proof map](proofs.md#the-delivery-engine-result).
+
+**Left to other layers.** The engine reads no clock, opens no socket and starts
+no task. A delivery, a settlement and an expiry are inputs, and a redelivery is a
+`Delivery` value rather than a timer; no result says a server redelivered a
+message or accepted a settlement.
+
+### `Nats.JetStream.Submit` — publish acknowledgement and submit state
+
+`Nats/JetStream/Submit.lean` is the pure classification, correlation and retry
+state for publish acknowledgements and application results. `Receipt` (`:73`)
+classifies a decoded `PubAckResult` as stored, duplicate or refused, keeping the
+stream and sequence; `publishOutcomeOfResult?` (`:143`) turns a bounded request's
+settled result into the typed `PublishOutcome`. `messageIdHeaders` (`:56`) writes the
+`Nats-Msg-Id` field, `messageIdOf` (`:62`) reads it, and `Attempt.retry` (`:196`) keeps a
+submission's message id while changing only its inbox, so a retry is the identity
+the stream's duplicate window deduplicates on. `Attempt.step` (`:266`) settles a
+bounded publish attempt from one event, and `Route` (`:296`) keeps the application
+inbox and the two settlements apart: an acknowledgement never settles the
+application outcome and an application result never settles the acknowledgement;
+`Route.step` (`:333`) and
+`Route.result?` (`:371`) compose them into the joined `SubmitResult`. `Window`
+folds acknowledgements into the store count a caller can inspect.
+
+**Left to other layers.** This model has no theorem: its classification,
+correlation and retry rules are established by `NatsTest/JetStream/Submit.lean`'s
+scripted checks. It names no `IO` and no transport; a transport supplies the
+answer, the deadline event and its own close. The TCP and WebSocket adapters
+(`packages/transport-tcp/NatsTransport/JetStream.lean`,
+`packages/transport-ws/NatsTransport/WS/JetStream.lean`) build on this model and
+both are unadvertised. The TCP adapter's `submit` path is exercised by JS1–JS3
+through `JetStreamServiceCaller` under the service's local `nats-server` v2.15.3
+scenarios — service-composition coverage, not a dedicated adapter-package broker
+contract — while the WebSocket adapter has no broker contract.
+
+### `Nats.JetStream.Runtime` — push, flow and pull loops
+
+`Nats/JetStream/Runtime/Push.lean` is the transport-neutral push-consumer loop.
+`Ops` (`:128`) supplies `subscribe`, `next`, `settle`, `flush`, `unsubscribe`,
+`nowMs` and an `errorMessage` projection; `run` (`:1000`) subscribes, orders the
+interest flush, reads one delivery at a time and hands it to a task of its own,
+while every delivery-engine decision and settlement is made under one coordinator
+mutex. A handler's outcome is published as a settlement on the delivery's own
+reply subject, a redelivery of a sequence whose handler is still running is
+remembered rather than dispatched again, and the loop waits for every handler task
+before returning. Under `.all` a cumulative acknowledgement is withheld until every
+earlier accepted delivery has a terminal decision.
+
+`Nats/JetStream/Runtime/Flow.lean` keeps Push's loop and adds `reply` and
+`nextWithin` to its `Ops` (`:153`); `run` (`:975`) intercepts a status-100
+flow-control request and answers its reply subject, recognizes a status-100 idle
+heartbeat (including a `Nats-Consumer-Stalled` reply subject), refreshes a
+liveness bound, supports drain and an ordered mode, and withholds a control reply
+until every piece of work the loop accepted has finished. It has no broker
+contract for its external control signal.
+
+`Nats/JetStream/Runtime/Pull.lean` is the completion-paced pull loop. `Ops`
+(`:143`) supplies a one-shot `fetch`, `settle`, `nowMs` and `ended`; `run`
+(`:704`) keeps one fetch in flight for the bounded window's free capacity, asks
+for that capacity as `batch`, passes the remaining deadline as `expires`
+nanoseconds and a local millisecond wait, dispatches each delivery to its own
+handler, and holds a window slot until
+that handler has returned and its settlement has completed. It refreshes the
+record for a redelivery while a handler is still active, drains accepted work when
+the deadline or the transport's end arrives, and turns a raising handler into a
+negative acknowledgement before reporting the failure.
+
+**Left to other layers.** All three loops are `IO` and none names a concrete
+transport; `examples/jetstream-service/` supplies the TCP operations. Their checks
+(`NatsTest/JetStream/RuntimePush.lean`, `RuntimeFlow.lean`, `RuntimePull.lean`)
+drive scripted operations, fakes and check-supplied clocks, not a broker, and no
+theorem establishes IO completion or settlement.
+
 ### `Nats.JetStream.Invariants` — the JetStream axiom gate
 
 The module imports the connection gate for the audit command, the consumer model, its
-three result modules and the fetch receive result (`:11-16`), then registers five
-theorem names at `:20-25`.
+three result modules, the fetch receive result and the delivery engine's result
+module (`:11-17`), then registers six
+theorem names at `:21-27`.
 `Nats.lean:26` imports it, so the default library build audits them with the same
-allowlist and report as the other gates. The declarations and witnesses are resolved
-in the [proof map](proofs.md#the-jetstream-model-results) and its
-[fetch receive result](proofs.md#the-fetch-receive-result).
+allowlist and report as the other gates. The delivery theorem is also audited beside
+its model (`Nats/JetStream/Invariants/Delivery.lean:947-948`), so a build reports it
+twice; the [proof map](proofs.md#the-jetstream-model-results) counts it once and
+resolves the declarations and witnesses, with the
+[fetch receive result](proofs.md#the-fetch-receive-result) and the
+[delivery-engine result](proofs.md#the-delivery-engine-result) beside them.
 
-**Left to other layers.** No completion-paced JetStream service runtime (push or
-pull), and no client publish-with-ack wrapper or submit-and-wait composition. An
+**Left to other layers.** An
 administration request stops at constructing a subject and a JSON object, an
-acknowledgement stops at its bytes, and a batch or a decoded get response stops at
-the values retained; carrying any of them is a client's business. The transport
-packages add the two one-shot primitives a pull needs — `Client.publishWithReply`
-and `Client.fetch` — and the example adapters carry the KV and object clients'
-exchanges. No check in this group contacts a
-broker, so nothing here establishes a server's response to any JetStream exchange.
+acknowledgement stops at its bytes, a delivery or settlement is an input to the
+delivery engine, and a batch or a decoded get response stops at the values retained;
+carrying any of them is a client's business. The transport packages add the two
+one-shot primitives a pull needs — `Client.publishWithReply` and `Client.fetch` — a
+submit adapter that compiles and drives the pure `Submit` model, and the example
+adapters carry the KV and object clients' exchanges and the runtime loops'
+operations. The runtime loops themselves are mapped above. No check in this group
+contacts a broker, so nothing here establishes a server's response to any JetStream
+exchange, and the runtime checks establish scripted operation effects rather than IO
+completion or settlement.
 
 ## `Nats.Service.Handler` — the handler and its typed answer
 
@@ -1001,9 +1107,10 @@ than a wire field.
 
 `Nats/Service/Runtime.lean` carries a responder session's effects to whatever client
 it is given, and carries that client's inbound messages back to the session. It is
-where the core's serving `IO` lives — `Nats.lean` does not import it, and the
-transport packages import it directly — and a handler's `respond` field is the
-model's one `IO` hook.
+where the core's responder serving `IO` lives — `Nats.lean` does not import it, and
+the transport packages import it directly — and a handler's `respond` field is the
+model's one `IO` hook. The JetStream runtime loops are the core's other serving
+`IO`, mapped above.
 
 **The transport record.** `Ops` (`:87`) is the smallest surface the loop needs,
 parameterized by the client, the subscription and the error type: `subscribe`,
@@ -1203,7 +1310,8 @@ gate runs because `Nats.lean:14` imports this module, `Nats.lean:24` imports
 `Nats.Client.Invariants`, whose nine blocks add the client model's 38 names,
 `Nats.lean:25` imports `Nats.Service.Invariants`, whose 38 blocks add the service
 gate's 38 names, and `Nats.lean:26` imports `Nats.JetStream.Invariants`, whose one
-block adds the five JetStream names. It is described in detail in
+block adds the six JetStream names. The delivery theorem is also audited beside its
+model, so a build reports that one twice. It is described in detail in
 [proofs.md](proofs.md#the-axiom-gate-c20).
 
 ## The message-ownership bundles
@@ -1268,17 +1376,25 @@ the service model — and returns 0 only when every check passed.
 | `NatsTest/JetStream/Get.lean` | 6 | `:317` | the get subject, the four selector combinations and their refusals beside same-run acceptances, the exact compressed request bodies, a literal server-shaped success decode with base64 payload and headers, the three terminal status pairs beside a generic error, and base64 refusals paired with valid decodes |
 | `NatsTest/JetStream/Kv.lean` | 7 | `:242` | the key grammar's refusals beside valid keys, the bucket's stream mapping, the exact header block a create, update, delete and purge carries, and the mutation's subject |
 | `NatsTest/JetStream/Object.lean` | 9 | `:292` | the metadata round trip and its encodings, the zero-time placeholder beside a nonzero in-memory value, omitted optionals, refusals paired with an accepted document, metadata and chunk subjects across the padding boundaries, the chunk boundary, an assembled-content digest over two chunks, and NIST's digest vectors |
+| `NatsTest/JetStream/Delivery.lean` | 13 | `:287` | literal acknowledgement addresses and times: an acknowledgement, a term and max-deliver exhaustion each settle their delivery and attempt contiguous floor advancement; an earlier active pending delivery blocks the advance; a never-delivered numeric gap is skipped; a negative acknowledgement, a working acknowledgement and an ordinary expiry keep the delivery pending |
+| `NatsTest/JetStream/Submit.lean` | 6 | `:304` | publish-acknowledgement classification of stored, duplicate and refused receipts; an attempt settling only on its exact inbox; deadline, no-responders and close outcomes; retry identity and the duplicate-window store count; route correlation keeping the two settlements apart |
+| `NatsTest/JetStream/RuntimePush.lean` | 9 | `:1482` | the push loop's scripted subscribe, flush, delivery, handler dispatch and settlement: settlement only after the handler returns, the time carried by negative and working decisions, term and no-address deliveries, a refused settlement, a raising handler's withdrawal, a redelivery while its handler runs, `.none` dispatch without settlement, and the cumulative acknowledgement withheld behind an earlier unfinished delivery |
+| `NatsTest/JetStream/RuntimeFlow.lean` | 10 | `:1307` | flow-control and idle-heartbeat replies, the control reply withheld until accepted work finishes, the deferred retry's ticket, the liveness stall, ordered mode's gap refusal, and a reply batch not overlapped by a later one |
+| `NatsTest/JetStream/RuntimePull.lean` | 19 | `:1287` | the bounded window's fill and free-capacity fetch, the window slot held through the settlement, deadline and transport-end draining, a raising handler's negative acknowledgement, a redelivery after a negative acknowledgement starting a fresh handler, and an in-flight redelivery republished on its refreshed subject |
 | `NatsTest/Service.lean` | 8 | `:332` | exact and wildcard requests copying inbound headers into their pending entries, the handler callback receiving them, `completeWith` projecting the answer's response, no-answer completion, a response relation's positive and negative controls, wildcard fulfillment and completion preserving every typed response |
 
-374 checks are registered in total, 116 of them in the JetStream group's eleven
-check modules — 14 stream config, 9 consumer config, 14 acknowledgement, 14
+431 checks are registered in total, 173 of them in the JetStream group's sixteen
+check modules (seventeen imports including the compile-only `Umbrellas`) — 14
+stream config, 9 consumer config, 14 acknowledgement, 14
 stream administration, 12 consumer administration, 11 consumer transitions, 13
-pull request and status, 7 fetch receive, 6 message get, 7 KV and 9 object.
+pull request and status, 7 fetch receive, 6 message get, 7 KV, 9 object, 13
+delivery, 6 submit, 9 runtime push, 10 runtime flow and 19 runtime pull.
 `NatsTest/JetStream/Umbrellas.lean` compiles the two
 JetStream entry points and `#check`s one declaration from each; it registers no check.
 Each check drives the public API with literal bytes or
 literal deadlines and asserts on the ordered effects or the exact value; none opens a
-socket, reads a file or uses a clock. The connection journey
+socket, reads a file or uses a wall clock, and the runtime checks use scripted
+operations, fakes and check-supplied clocks rather than a broker. The connection journey
 `closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged`
 (`NatsTest/Connection.lean:978`) composes idle close, pending-flush drain, a server
 `PING`, delivery, command refusal, ordered `PONG` acknowledgements and the final close
