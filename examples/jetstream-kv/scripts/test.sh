@@ -10,6 +10,7 @@
 #   KV5                key watch returns its key and not another key's publish: JetStreamKvKV5Contract.lean
 #   KV6                history returns a key's put revisions and delete marker: JetStreamKvKV6Contract.lean
 #   KV7                purge removes old revisions and history keeps the marker: JetStreamKvKV7Contract.lean
+#   KV8                bucket/key watches report writer events in order through a sentinel: JetStreamKvKV8Contract.lean
 #
 # The broker is `nats-server -js` with a store directory under this run's
 # temporary directory, listening on a kernel-chosen loopback port.  The store
@@ -24,7 +25,7 @@
 #
 # Run from the flake's shell:
 #
-#   nix develop -c bash examples/jetstream-kv/scripts/test.sh [KV2|KV3|KV4|KV5|KV6|KV7]
+#   nix develop -c bash examples/jetstream-kv/scripts/test.sh [KV2|KV3|KV4|KV5|KV6|KV7|KV8]
 set -euo pipefail
 
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -39,8 +40,9 @@ case "$selector" in
   KV5) driver="JetStreamKvKV5Contract.lean" ;;
   KV6) driver="JetStreamKvKV6Contract.lean" ;;
   KV7) driver="JetStreamKvKV7Contract.lean" ;;
+  KV8) driver="JetStreamKvKV8Contract.lean" ;;
   *)
-    echo "unknown scenario selector '$selector': expected KV1, KV2, KV3, KV4, KV5, KV6 or KV7" >&2
+    echo "unknown scenario selector '$selector': expected KV1, KV2, KV3, KV4, KV5, KV6, KV7 or KV8" >&2
     exit 2
     ;;
 esac

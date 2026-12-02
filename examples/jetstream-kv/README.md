@@ -1,6 +1,6 @@
 # JetStream KV
 
-A key-value client over a real JetStream broker, and the seven live scenarios
+A key-value client over a real JetStream broker, and the eight live scenarios
 that state what its operations return.
 
 A bucket is a stream `KV_<bucket>` over the subject filter `$KV.<bucket>.>`, with
@@ -89,7 +89,7 @@ a get returns the stored message.
 package, starts `nats-server -a 127.0.0.1 -p -1 -js -sd <temporary store>` on a
 kernel-chosen loopback port, runs the selected driver with that port, and
 removes the broker, its log and the store on exit. No argument runs KV1;
-`KV2` through `KV7` select the other six, and a selector that names no
+`KV2` through `KV8` select the other seven, and a selector that names no
 scenario exits `2`. From the repository root:
 
 ```bash
@@ -100,15 +100,18 @@ nix develop -c bash examples/jetstream-kv/scripts/test.sh KV4    # KV4
 nix develop -c bash examples/jetstream-kv/scripts/test.sh KV5    # KV5
 nix develop -c bash examples/jetstream-kv/scripts/test.sh KV6    # KV6
 nix develop -c bash examples/jetstream-kv/scripts/test.sh KV7    # KV7
+nix develop -c bash examples/jetstream-kv/scripts/test.sh KV8    # KV8
 ```
 
-A passing run prints the broker's version and one `PASS` line and exits `0`; a
-failed relation prints `FAIL` with the expected and observed values and exits
-`1`, and a run also fails when the selected driver is absent, so an advertised
-route cannot pass as a build-only success. The scenarios' broker claims are
-scoped to `nats-server v2.15.3` as provided by the flake's shell.
+A passing run prints the broker's version and one `PASS` line and exits
+`0`; KV8 also prints one line for each bucket entry as the reader receives it,
+in stream order through the sentinel. A failed relation prints `FAIL` with
+the expected and observed values and exits `1`, and a run also fails when
+the selected driver is absent, so an advertised route cannot pass as a
+build-only success. The scenarios' broker claims are scoped to
+`nats-server v2.15.3` as provided by the flake's shell.
 
-## The seven scenarios
+## The eight scenarios
 
 | scenario | driver | what a passing run shows |
 | --- | --- | --- |
@@ -119,6 +122,7 @@ scoped to `nats-server v2.15.3` as provided by the flake's shell.
 | KV5, key watch filter | `JetStreamKvKV5Contract.lean` | a key-target watch created at start sequence `2` after an earlier alpha put at sequence `1` delivers the later alpha put: its `streamSeq` equals that put's acknowledgement sequence and the requested `2`, and differs from the pre-watch put's sequence, with alpha's key subject, the submitted payload bytes and kind `.put`; after a beta-only publish the same watch's next `watchNext` returns `none` within its bounded wait, so another key's update is not delivered |
 | KV6, history revisions | `JetStreamKvKV6Contract.lean` | history returns exactly three entries in broker order — alpha's two put revisions and its delete marker — each `streamSeq` equal to its write's acknowledgement sequence, with the key subject, the submitted payload bytes and the matching kind |
 | KV7, purge history | `JetStreamKvKV7Contract.lean` | before the purge, history returns both put revisions in order and `get` returns the second revision as a value; after purge the same history route returns exactly the purge marker, whose `streamSeq` equals the purge acknowledgement's sequence, with an empty payload and kind `.purge`, so the older revisions are gone and the marker remains, and the post-purge `get` reports that marker as missing with `Missing.deleted`, never as a value |
+| KV8, bucket and key watches | `JetStreamKvKV8Contract.lean` | a bucket watch and a watch for `selected` start at stream sequence `1` before a second TCP connection writes; the six bucket entries (alpha put, delete, purge, selected put, other put, sentinel put) are printed and checked in writer order, each bound to its own acknowledgement sequence, subject, payload and kind; the bucket loop ends on the sentinel, the key watch delivers its selected put then returns `none` after another key's publish, and both watches and connections close |
 
 ## See also
 
@@ -129,6 +133,6 @@ scoped to `nats-server v2.15.3` as provided by the flake's shell.
   the headers a mutation carries.
 - `Nats/JetStream/Get.lean` and `Nats/JetStream/Ack.lean` for the stored-message
   and publish-acknowledgement models the client decodes.
-- `tests/` for the contract documents behind the seven scenarios, and
+- `tests/` for the contract documents behind the eight scenarios, and
   `JetStreamKvSupport.lean` for the TCP host and its `withClient` connection
   helper.
