@@ -7,8 +7,8 @@ the bytes) together with the proof that it keeps the contract, and the pure
 responder session that holds the accepted work and emits the publish effect for
 that response, which the runtime carries to the network — the JetStream layer
 with its exchange values, pure delivery engine and submit model, message-get,
-key-value and object-store models and transport-neutral clients, its pull request
-model and batch receive machine, its transport-neutral `Runtime/Push`,
+key-value, object-store and administration models and transport-neutral clients,
+its pull request model and batch receive machine, its transport-neutral `Runtime/Push`,
 `Runtime/Flow` and `Runtime/Pull` IO loops, and their invariants and checks. It has
 **no Lake dependencies** — it elaborates from Lean's own library — and it never
 imports anything from this directory.
@@ -17,7 +17,7 @@ It also holds the responder runtime both transports serve through,
 `Nats/Service/Runtime.lean` (`:1-459`). The session is pure; the runtime is
 where serving happens in `IO`, and a handler's `respond` is the model's one
 `IO` hook. The runtime is not in `Nats.lean`'s import graph
-(`Nats.lean:10-31`), so a consumer of the pure model does not pull it in, and the
+(`Nats.lean:10-33`), so a consumer of the pure model does not pull it in, and the
 transport packages import it directly. It adds no second copy of the model's
 semantics: each inbound message becomes a `Nats.Service.Request` for
 `Nats.Service.Session.step` under the model mutex, the handler's `respond` runs
@@ -67,18 +67,19 @@ the terminal-malformed-work and failed-publication contracts by selector, each
 against an isolated `nats-server` v2.15.3 with JetStream enabled, and whose
 non-default `jetstream-echo-fault-server` refuses the first echo so the
 redelivery is observable; `examples/jetstream-kv/` supplies the TCP host for the
-core KV client and seven live contracts (KV1–KV7) over a bucket's writes, reads,
-deletes, purges, history and watches, each against an isolated `nats-server`
-v2.15.3 with JetStream enabled and a temporary store directory
-(`examples/jetstream-kv/scripts/test.sh:67-73`;
-`examples/jetstream-kv/README.md:108-109`); `examples/jetstream-object/` supplies
-the TCP adapter for the core object client and two contracts: a multi-chunk
-lifecycle against an isolated `nats-server` v2.15.3 with JetStream enabled and a
-temporary store (JO1,
-`examples/jetstream-object/tests/JO1-jetstream-object-operations.contract.md:119-121`)
-and a purge failure over a caller-supplied fake broker, with no broker process
-and no port (JO2,
-`examples/jetstream-object/tests/JO2-jetstream-object-purge-failure.contract.md:85-88`);
+core KV client and ten live contracts (KV1–KV10) over a bucket's writes, reads,
+deletes, purges, history, watches, key enumeration and bucket lifecycle, each
+against an isolated `nats-server` v2.15.3 with JetStream enabled and a temporary
+store directory (`examples/jetstream-kv/README.md`); `examples/jetstream-object/`
+supplies the TCP adapter for the core object client and eight contracts: the
+multi-chunk lifecycle (JO1) and JO3–JO8 against an isolated `nats-server` v2.15.3
+with JetStream enabled and a temporary store, and a purge failure (JO2) over a
+caller-supplied fake broker, with no broker process and no port
+(`examples/jetstream-object/README.md`);
+`examples/jetstream-admin/` supplies the TCP host for the core administration
+client and three contracts (AD1–AD3) over a stream lifecycle, a consumer
+lifecycle and the list/names pages, each against an isolated `nats-server`
+v2.15.3 with JetStream enabled (`examples/jetstream-admin/README.md`);
 `examples/jetstream-service/` supplies the caller and the two workers that run
 the core's `Flow`-over-`Push` and `Pull` loops over TCP, with four
 real-broker scenarios (JS1 push completion and acknowledgement, JS2 pull bounded
@@ -88,14 +89,19 @@ with `SIGKILL`;
 `examples/auth-nkey/` holds the fake-peer client-route
 scenarios and the live NKey/seeded/bearer broker checks.
 
-The two JetStream clients and the three runtime loops are core modules, and their
-adapters are the examples':
+The three JetStream clients and the three runtime loops are core modules, and
+their adapters are the examples':
 `Nats.JetStream.Kv.Client` sequences each bucket operation as a bounded
-request/reply exchange or a bounded pull through its `Host` callbacks, while
-`Nats.JetStream.Object.Client` sequences object operations over `Broker.request`
-and `Broker.publish` only, with no pull path
-(`Nats/JetStream/Object/Client.lean:64-74`). Neither imports a transport or a
-package, so the core carries no socket; the examples map those seams onto
+request/reply exchange or a bounded pull through its `Host` callbacks;
+`Nats.JetStream.Object.Client` sequences object operations over
+`Broker.request`, `Broker.publish`, the acknowledged `Broker.publishAck` and the
+bounded `Broker.pullBatch` (`Nats/JetStream/Object/Client.lean:103`), with
+`publishAck` the path a metadata write uses because a sealed stream drops a
+no-reply publish; and `Nats.JetStream.Admin.Client` sequences the closed
+eleven-operation stream and consumer administration set through a `Host` of one
+bounded request/reply exchange per request, aggregating a listing's pages from
+the server-reported `offset + limit`. None imports a transport or a package, so the
+core carries no socket; the examples map those seams onto
 `Nats.Transport.TCP.Client` and own the connection's lifetime. The service
 example likewise supplies the runtime loops' operations. The TCP and WebSocket
 submit adapters are package modules
@@ -105,9 +111,9 @@ The TCP adapter's `submit` path is exercised by JS1–JS3 through
 `JetStreamServiceCaller` under the service's local `nats-server` v2.15.3
 scenarios — service-composition coverage, not a dedicated adapter-package broker
 contract — while the WebSocket adapter has no broker contract. The example
-packages' checks therefore build the KV and
-object adapters, while `nats-test` checks the models and drives the runtime loops
-through scripted operations and fakes.
+packages' checks therefore build the KV, object and administration adapters,
+while `nats-test` checks the models and drives the runtime loops through scripted
+operations and fakes.
 
 ## The interfaces a package plugs into
 
@@ -180,9 +186,10 @@ suites, `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure
 checks, flow contract and live script, the echo and JetStream echo builds, the
 JetStream echo's three live scenarios (the round trip, terminal malformed work,
 and a failed echo publication recovered by redelivery), the JetStream KV
-example's seven contracts (KV1–KV7), the object example's two (JO1 against an
-isolated broker, JO2 over a caller-supplied fake), and the service example's
-build and four live scenarios (JS1 push completion and acknowledgement, JS2 pull
+example's ten contracts (KV1–KV10), the object example's eight (JO1 and JO3–JO8
+against an isolated broker, JO2 over a caller-supplied fake), the administration
+example's build and three contracts (AD1–AD3), and the service example's build
+and four live scenarios (JS1 push completion and acknowledgement, JS2 pull
 bounded window, JS3 failed-handler redelivery, JS4 pull failure exit) as separate
 steps, and each package's scenario drivers. Each
 package's driver list is derived from its contract files

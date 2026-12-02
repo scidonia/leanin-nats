@@ -61,8 +61,9 @@
       # `packages/transport-ws/tests/`.  It builds the echo example and both
       # JetStream echo server entry points, and runs the JetStream examples'
       # scenarios as separate steps: the echo round trip and its two contracts,
-      # the KV example's seven contracts (KV1–KV7), the object example's
-      # two (JO1 against an isolated broker, JO2 over its caller-supplied fake),
+      # the KV example's ten contracts (KV1–KV10), the object example's eight
+      # (JO1 and JO3–JO8 against an isolated broker, JO2 over its caller-supplied
+      # fake), the administration example's build and three contracts (AD1–AD3),
       # and the service example's build and four live scenarios (JS1 push
       # completion and acknowledgement, JS2 pull bounded window, JS3
       # failed-handler redelivery, JS4 pull failure exit).
