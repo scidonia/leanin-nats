@@ -3142,6 +3142,1072 @@ private def runLbc4Wss : IO UInt32 := do
           | _ => false)
         "OperationError.websocket (.transport .deadline)" true none true
 
+/-! ## `L1C1`–`L1C4` — the read-admission contracts
+
+Each selector drives its scenario on the four routes TCP, TLS, WS and WSS:
+`L1C1`, `L1C3` and `L1C4` each drive four route cases, while `L1C2` drives the
+stop and the deadline variant on every route, eight route/mode cases in all.
+The actor is a package caller established through the test-only
+`Channel.Testing.connectWithHarnessClock` seam rather than the production
+`Channel.connect`, and uses public `Channel.read?`, `Channel.write` or
+`Channel.readCancelable?` against a controlled loopback peer.
+The peer records every exact payload array before sending it; a TCP/TLS relation
+collects public-read bytes until the
+peer-recorded length is reached and compares the concatenation, while a
+WebSocket relation compares one whole binary message per read. A setup failure
+is exit `2` and never a relation.
+
+The overlapping-read refusal is asserted on every route in every selector. On
+the archived base the TLS overlapping read does not report the required
+`OperationError.transport .busy`, and its observed result differs by selector:
+`L1C1` and `L1C3` observe the carrier's single-consumer
+`OperationError.transport .io`, whereas `L1C2`'s TLS overlapping read is
+admitted and returns `ok` — an `.ok` admission, not an `.io` observation and not
+the required `.busy` — and `L1C4`'s admitted TLS overlapping read observes the
+peer's TLS-truncation `OperationError.transport .io`. That TLS `.busy`
+assertion is the expected red; every other relation is reported separately and
+is not red evidence. -/
+
+/-- Render an operation result for a relation detail. -/
+private def l1cRenderOp {α : Type}
+    (result : Except Nats.Transport.LeanIn.OperationError α) : String :=
+  match result with
+  | .ok _ => "ok"
+  | .error error => renderOperationError error
+
+/-- Normalize a cancelable read's result to the ordinary read shape: a stop or
+an end of stream is `none`, data is its bytes. -/
+private def l1cNormalizeCancelable
+    (result : Except Nats.Transport.LeanIn.OperationError (Option (Option ByteArray))) :
+    Except Nats.Transport.LeanIn.OperationError (Option ByteArray) :=
+  match result with
+  | .ok none => .ok none
+  | .ok (some none) => .ok none
+  | .ok (some (some bytes)) => .ok (some bytes)
+  | .error error => .error error
+
+/-- The TCP/TLS read-admission refusal. -/
+private def l1cTcpBusy : Nats.Transport.LeanIn.OperationError → Bool
+  | .transport .busy => true
+  | _ => false
+
+/-- The WebSocket read-admission refusal. -/
+private def l1cWsBusy : Nats.Transport.LeanIn.OperationError → Bool
+  | .websocket .busy => true
+  | _ => false
+
+/-- Any read-admission refusal, on either layer. A public read taken after the
+carrier reported its terminal result must not report a refusal at all, and the
+route-specific `l1cTcpBusy` and `l1cWsBusy` each admit the other layer's `.busy`
+as if it were a post-terminal outcome. -/
+private def l1cAnyBusy : Nats.Transport.LeanIn.OperationError → Bool
+  | .transport .busy => true
+  | .websocket .busy => true
+  | .websocket (.transport .busy) => true
+  | _ => false
+
+/-- The TCP/TLS deadline result. -/
+private def l1cTcpDeadline : Nats.Transport.LeanIn.OperationError → Bool
+  | .transport .deadline => true
+  | _ => false
+
+/-- The WebSocket deadline result. -/
+private def l1cWsDeadline : Nats.Transport.LeanIn.OperationError → Bool
+  | .websocket (.transport .deadline) => true
+  | _ => false
+
+/-- A 1 MiB caller write leaves a bounded unread remainder at the reset peer,
+which closes without a shutdown so the kernel answers the pending read with a
+reset rather than a clean end of stream. -/
+private def l1cResetWrite : ByteArray :=
+  ByteArray.mk (Array.replicate 1048576 (0x52 : UInt8))
+
+/-- The distinct binary message a WebSocket error peer sends after its text
+frame, which the next public read must bind exactly. -/
+private def l1cPostError (tag : String) : ByteArray :=
+  s!"L1C-{tag}-post-error".toUTF8
+
+/-- One gated admission payload. -/
+private def l1cPayload (tag label : String) : ByteArray :=
+  s!"L1C-{tag}-{label}".toUTF8
+
+/-- Release a channel whose terminal result is the relation under test. A close
+that fails after an EOF or an operation error is not part of the relation and
+does not turn the scenario into a setup failure. -/
+private def l1cCloseIgnoring (channel : Nats.Transport.LeanIn.Channel) :
+    Task.EAsync IO.Error Unit := do
+  match ← captureOperation (Nats.Transport.LeanIn.Channel.close channel) with
+  | .ok _ => pure ()
+  | .error _ => pure ()
+
+/-- Collect public `read?` bytes until exactly `need` bytes have arrived. The
+peer records its payload before sending it, so the comparison is against that
+record; no assumption is made about how many bytes one carrier read returns. -/
+private partial def l1cCollect (channel : Nats.Transport.LeanIn.Channel)
+    (need : Nat) (acc : ByteArray) (fuel : Nat) :
+    Task.EAsync IO.Error (Except String ByteArray) := do
+  if acc.size > need then
+    return .error s!"the public reads returned {acc.size} bytes for a {need}-byte peer payload"
+  else if acc.size == need then
+    return .ok acc
+  else if fuel == 0 then
+    return .error "the peer payload was not completed within the read budget"
+  else
+    match ← captureOperation (Nats.Transport.LeanIn.Channel.read? channel) with
+    | .error error => return .error s!"the public read failed ({renderOperationError error})"
+    | .ok none => return .error "the stream ended before the peer payload was complete"
+    | .ok (some bytes) => l1cCollect channel need (acc.append bytes) (fuel - 1)
+
+/-- Read one whole WebSocket binary message and compare its ownership to the
+caller, leaving the comparison to the relation. -/
+private def l1cReadWhole (channel : Nats.Transport.LeanIn.Channel) :
+    Task.EAsync IO.Error (Except String ByteArray) := do
+  match ← captureOperation (Nats.Transport.LeanIn.Channel.read? channel) with
+  | .ok (some bytes) => pure (.ok bytes)
+  | .ok none => pure (.error "the stream ended instead of returning the peer's message")
+  | .error error => pure (.error s!"the public read failed ({renderOperationError error})")
+
+/-- Run one `L1C` scenario on a fresh executor and virtual clock, with a
+selector-wide setup bound. A body that does not finish is reported as setup,
+so the peer/child cleanup below always runs rather than leaving a live child or
+writer after a wrapper timeout. One live clock is created here and threaded to
+every setup-only wait; the scenario's scheduled stop/deadline actions keep the
+harness clock. -/
+private def l1cRunBounded (tag : String)
+    (serve : Runtime.Hooks → Runtime.BlockingPool → Task.EAsync IO.Error Unit)
+    (body : Runtime.Clock → Runtime.HarnessClock → (Task.Item → BaseIO Unit) →
+      Task.EAsync IO.Error (List C2Relation))
+    (cleanup : IO Unit) : IO UInt32 := do
+  let harness ← Runtime.HarnessClock.new
+  let hooks ← Runtime.Hooks.new
+  let setupClock := Runtime.Clock.live hooks
+  let pool ← Runtime.BlockingPool.new 4
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let bounded : Task.EAsync IO.Error (Except IO.Error (List C2Relation)) := do
+    match ← Task.EAsync.ofAsync
+        (Runtime.withTimeout setupClock
+          (Std.Time.Millisecond.Offset.ofNat 120000)
+          (body setupClock harness (Runtime.sharedPush executor))) with
+    | none =>
+      pure (.error (IO.userError
+        s!"{tag}: the scenario did not finish within its setup bound"))
+    | some result => pure result
+  let wrapped ← Runtime.runVirtual harness executor (do
+    let _ ← Task.MonadAsync.spawn (serve hooks pool)
+    bounded)
+  let outcome : Except IO.Error (List C2Relation) :=
+    match wrapped with
+    | .ok result => result
+    | .error error => .error error
+  cleanup
+  Runtime.BlockingPool.shutdown pool
+  stopRuntime tag
+  reportLbc tag outcome
+
+/-- Run one admission peer scenario on a fresh executor and virtual clock. -/
+private def l1cRunAdmission (tag : String) (peer : ChannelPeers.AdmissionPeer)
+    (body : Runtime.Clock → Runtime.HarnessClock → (Task.Item → BaseIO Unit) →
+      Task.EAsync IO.Error (List C2Relation)) : IO UInt32 :=
+  l1cRunBounded tag (fun hooks pool => peer.serve hooks pool) body peer.shutdown
+
+/-- Await a peer's settle cell under a setup bound. -/
+private def l1cAwaitSettled (tag : String) (setupClock : Runtime.Clock)
+    (settled : IO (Task.Task Unit)) : Task.EAsync IO.Error Unit := do
+  let cell ← Task.EAsync.ofAsync (Task.Async.ofIO settled)
+  awaitC2Peer tag setupClock cell
+
+/-- Await a spawned public operation under a setup bound. Expiry is a setup
+failure, never a relation and never an unbounded hang. -/
+private def l1cAwaitSpawnBounded {α : Type} (tag : String) (setupClock : Runtime.Clock)
+    (handle : Task.Task (Except IO.Error α)) : Task.EAsync IO.Error α := do
+  let wait : Task.EAsync IO.Error α :=
+    ⟨fun k ctx => (Task.Async.await handle).step k ctx⟩
+  match ← Task.EAsync.ofAsync
+      (Runtime.withTimeout setupClock
+        (Std.Time.Millisecond.Offset.ofNat 30000) wait) with
+  | none =>
+    throw (IO.userError s!"{tag}: a public operation did not settle within its setup bound")
+  | some (.ok value) => pure value
+  | some (.error error) => throw error
+
+/-- Bounded await for a spawned public `read?`. -/
+private def l1cAwaitReadBounded (tag : String) (setupClock : Runtime.Clock)
+    (handle : Task.Task (Except IO.Error
+      (Except Nats.Transport.LeanIn.OperationError (Option ByteArray)))) :
+    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.OperationError (Option ByteArray)) :=
+  l1cAwaitSpawnBounded tag setupClock handle
+
+/-- Bounded await for a spawned public `readCancelable?`. -/
+private def l1cAwaitCancelBounded (tag : String) (setupClock : Runtime.Clock)
+    (handle : Task.Task (Except IO.Error
+      (Except Nats.Transport.LeanIn.OperationError (Option (Option ByteArray))))) :
+    Task.EAsync IO.Error
+      (Except Nats.Transport.LeanIn.OperationError (Option (Option ByteArray))) :=
+  l1cAwaitSpawnBounded tag setupClock handle
+
+/-- Bounded await for a spawned public `write`. -/
+private def l1cAwaitWriteBounded (tag : String) (setupClock : Runtime.Clock)
+    (handle : Task.Task (Except IO.Error
+      (Except Nats.Transport.LeanIn.OperationError Unit))) :
+    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.OperationError Unit) :=
+  l1cAwaitSpawnBounded tag setupClock handle
+
+/-- Arm and await one harness-clock gate, so a spawned public operation has run
+its admission step before the scenario releases the peer. -/
+private def l1cGate (harness : Runtime.HarnessClock)
+    (push : Task.Item → BaseIO Unit) (instant : Nat) : Task.EAsync IO.Error Unit := do
+  let cell ← Task.EAsync.ofAsync (Task.Async.ofIO (Task.Join.new : IO (Task.Join Unit)))
+  let token ← Task.EAsync.ofAsync (Task.Async.ofIO (Task.Cancel.new : IO Task.Cancel))
+  Task.EAsync.ofAsync (Task.Async.ofIO
+    (lbcArm harness instant (Task.Join.resolve cell push ())))
+  Task.EAsync.ofAsync (Task.Async.await ⟨cell, token⟩)
+
+/-- Start a public `read?` without awaiting it, so the peer's release can follow
+the admission attempt. -/
+private def l1cSpawnRead (channel : Nats.Transport.LeanIn.Channel) :
+    Task.EAsync IO.Error (Task.Task (Except IO.Error
+      (Except Nats.Transport.LeanIn.OperationError (Option ByteArray)))) :=
+  Task.MonadAsync.spawn (captureOperation (Nats.Transport.LeanIn.Channel.read? channel))
+
+/-- Close a channel under a setup bound; only a close that both settled and
+reported success is setup-clean. A typed close failure, an `IO` failure of the
+capture, and a close that did not settle are all setup failures carrying the
+channel's tag. -/
+private def l1cCloseBounded (tag : String) (setupClock : Runtime.Clock)
+    (channel : Nats.Transport.LeanIn.Channel) : Task.EAsync IO.Error Unit := do
+  let close : Task.EAsync IO.Error (Except Nats.Transport.LeanIn.OperationError Unit) :=
+    captureOperation (Nats.Transport.LeanIn.Channel.close channel)
+  match ← Task.EAsync.ofAsync
+      (Runtime.withTimeout setupClock
+        (Std.Time.Millisecond.Offset.ofNat 30000) close) with
+  | none =>
+    throw (IO.userError s!"{tag}: the channel close did not settle within its setup bound")
+  | some (.ok (.ok ())) => pure ()
+  | some (.ok (.error error)) =>
+    throw (IO.userError s!"{tag}: the channel close failed ({renderOperationError error})")
+  | some (.error error) =>
+    throw (IO.userError s!"{tag}: the channel close failed ({error})")
+
+/-- Check a peer's first setup failure after its settle. -/
+private def l1cCheckFailure (tag : String) (failure : IO (Option ChannelPeers.Failure)) :
+    Task.EAsync IO.Error Unit := do
+  match (← Task.EAsync.ofAsync (Task.Async.ofIO failure)) with
+  | some failure => throw (IO.userError s!"{tag}: the controlled peer reported: {failure.message}")
+  | none => pure ()
+
+/-- **`L1C1`:** a second overlapping read is route-typed `.busy`; the first
+reader's collected bytes equal the peer's exact payload A; the sequential
+control consumes the distinct peer payloads B and C. `bytesRoute` selects the
+byte collector for TCP/TLS and one whole message per read for WS/WSS. -/
+private def l1c1Scenario (tag : String) (setupClock : Runtime.Clock)
+    (harness : Runtime.HarnessClock)
+    (push : Task.Item → BaseIO Unit) (peer : ChannelPeers.AdmissionPeer)
+    (connect : Task.EAsync Nats.Transport.LeanIn.Error Nats.Transport.LeanIn.Channel)
+    (drain : Bool) (bytesRoute : Bool)
+    (isBusy : Nats.Transport.LeanIn.OperationError → Bool) :
+    Task.EAsync IO.Error (List C2Relation) := do
+  let channel ←
+    match ← captureChannel connect with
+    | .ok channel => pure channel
+    | .error error =>
+      throw (IO.userError s!"{tag}: the public Channel.connect failed ({renderChannelError error})")
+  if drain then
+    let before ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+    drainPreface channel before.infoBytes
+  let start ← Task.EAsync.ofAsync (Task.Async.ofIO (Runtime.HarnessClock.now harness))
+  let firstHandle ← Task.MonadAsync.spawn
+    (captureOperation (Nats.Transport.LeanIn.Channel.read? channel))
+  l1cGate harness push (start + 1)
+  let secondHandle ← l1cSpawnRead channel
+  l1cGate harness push (start + 2)
+  let beforeSecond ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+  let cellA ← Task.EAsync.ofAsync (Task.Async.ofIO (peer.releaseCell 0))
+  Task.EAsync.ofAsync (Task.Async.ofIO (Task.Join.resolve cellA push ()))
+  let second ← l1cAwaitReadBounded tag setupClock secondHandle
+  let firstResult ← l1cAwaitReadBounded tag setupClock firstHandle
+  let traceA ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+  let aExpected? : Option ByteArray :=
+    if traceA.payloads.size >= 1 then some traceA.payloads[0]! else none
+  let firstChunk? : Option ByteArray :=
+    match firstResult with
+    | .ok (some bytes) => some bytes
+    | _ => none
+  let firstFailure? : Option String :=
+    match firstResult with
+    | .error error => some s!"the first public read failed ({renderOperationError error})"
+    | .ok none => some "the first public read returned end of stream"
+    | .ok (some _) => none
+  let aOutcome ←
+    match firstFailure?, firstChunk?, aExpected? with
+    | some message, _, _ => pure (.error message)
+    | none, some bytes, some expected =>
+      if bytesRoute then
+        if bytes.size > expected.size then
+          pure (.error s!"the first public read returned {bytes.size} bytes for the \
+peer's {expected.size}-byte payload")
+        else l1cCollect channel expected.size bytes 64
+      else pure (.ok bytes)
+    | none, none, _ => pure (.error "the first public read returned no bytes")
+    | none, _, none => pure (.error "the peer recorded no payload for the first read")
+  let firstHolds :=
+    match aExpected?, aOutcome with
+    | some expected, .ok bytes => bytes == expected
+    | _, .ok _ => false
+    | _, .error _ => false
+  let firstDetail :=
+    match aExpected?, aOutcome with
+    | some expected, .ok bytes =>
+      s!"the first public reader collected {renderBytes bytes}; the peer recorded \
+{renderBytes expected}"
+    | some expected, .error message =>
+      s!"{message}; the peer recorded {renderBytes expected}"
+    | none, _ => "the peer recorded no payload for the first read"
+  -- Sequential control: B and C are gated and recorded separately.
+  let bExpected? ← Task.EAsync.ofAsync (Task.Async.ofIO (peer.payloadAt 1))
+  let bExpected ←
+    match bExpected? with
+    | some bytes => pure bytes
+    | none => throw (IO.userError s!"{tag}: the peer has no gated payload B")
+  let cellB ← Task.EAsync.ofAsync (Task.Async.ofIO (peer.releaseCell 1))
+  Task.EAsync.ofAsync (Task.Async.ofIO (Task.Join.resolve cellB push ()))
+  let bOutcome ←
+    if bytesRoute then l1cCollect channel bExpected.size ByteArray.empty 64
+    else l1cReadWhole channel
+  let traceB ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+  let bHolds :=
+    match bOutcome with
+    | .ok bytes =>
+      traceB.payloads.size >= 2 && bytes == traceB.payloads[1]! && traceB.payloads[1]! == bExpected
+    | .error _ => false
+  let bDetail :=
+    match bOutcome with
+    | .ok bytes =>
+      s!"the public reads collected {renderBytes bytes}; the peer recorded \
+{renderBytes bExpected}"
+    | .error message => s!"{message}; the peer recorded {renderBytes bExpected}"
+  let cExpected? ← Task.EAsync.ofAsync (Task.Async.ofIO (peer.payloadAt 2))
+  let cExpected ←
+    match cExpected? with
+    | some bytes => pure bytes
+    | none => throw (IO.userError s!"{tag}: the peer has no gated payload C")
+  let cellC ← Task.EAsync.ofAsync (Task.Async.ofIO (peer.releaseCell 2))
+  Task.EAsync.ofAsync (Task.Async.ofIO (Task.Join.resolve cellC push ()))
+  let cOutcome ←
+    if bytesRoute then l1cCollect channel cExpected.size ByteArray.empty 64
+    else l1cReadWhole channel
+  let traceC ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+  let cHolds :=
+    match cOutcome with
+    | .ok bytes =>
+      traceC.payloads.size >= 3 && bytes == traceC.payloads[2]! && traceC.payloads[2]! == cExpected
+    | .error _ => false
+  let cDetail :=
+    match cOutcome with
+    | .ok bytes =>
+      s!"the public reads collected {renderBytes bytes}; the peer recorded \
+{renderBytes cExpected}"
+    | .error message => s!"{message}; the peer recorded {renderBytes cExpected}"
+  let distinctHolds :=
+    traceC.payloads.size >= 3 && traceC.payloads[1]! != traceC.payloads[2]!
+  let sequenceHolds := bHolds && cHolds && distinctHolds
+  let busyHolds :=
+    match second with
+    | .error error => isBusy error
+    | .ok _ => false
+  let busyDetail :=
+    s!"the second public read returned {l1cRenderOp second}; the peer had recorded \
+{beforeSecond.payloads.size} payload(s) when it was attempted"
+  let releaseSuccessHolds :=
+    match bOutcome with
+    | .ok _ => true
+    | .error _ => false
+  l1cAwaitSettled tag setupClock peer.settled
+  l1cCheckFailure tag peer.failure
+  l1cCloseBounded tag setupClock channel
+  return [ { name := "busy", holds := busyHolds, detail := busyDetail },
+      { name := "first-reader", holds := firstHolds, detail := firstDetail },
+      { name := "sequence", holds := sequenceHolds,
+        detail := s!"{bDetail}; then {cDetail}; the peer's two records differ: \
+{distinctHolds}" },
+      { name := "release-after-success", holds := releaseSuccessHolds,
+        detail := s!"the read after the successful first read was admitted with result \
+{bDetail}" } ]
+
+/-- **`L1C2`:** a pending public cancelable read refuses an overlapping read
+with the route's `.busy`; the supported stop or deadline result is the
+prescribed one; the admission is released after the carrier read settles and a
+later public read recovers the peer's exact payload. `bytesRoute` selects the
+bounded prefix/suffix recovery for TCP/TLS and one whole message for WS/WSS. -/
+private def l1c2Scenario (tag : String) (setupClock : Runtime.Clock)
+    (harness : Runtime.HarnessClock)
+    (push : Task.Item → BaseIO Unit) (peer : ChannelPeers.CancelPeer)
+    (connect : Task.EAsync Nats.Transport.LeanIn.Error Nats.Transport.LeanIn.Channel)
+    (drain : Bool) (bytesRoute : Bool) (readSize : Nat) (stopMode : Bool)
+    (isBusy : Nats.Transport.LeanIn.OperationError → Bool)
+    (isDeadline : Nats.Transport.LeanIn.OperationError → Bool) :
+    Task.EAsync IO.Error (List C2Relation) := do
+  let channel ←
+    match ← captureChannel connect with
+    | .ok channel => pure channel
+    | .error error =>
+      throw (IO.userError s!"{tag}: the public Channel.connect failed ({renderChannelError error})")
+  if drain then
+    let before ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+    drainPreface channel before.infoBytes
+  let start ← Task.EAsync.ofAsync (Task.Async.ofIO (Runtime.HarnessClock.now harness))
+  let stop ← Task.EAsync.ofAsync (Task.Async.ofIO newCancelTask)
+  if stopMode then
+    let _ ← Task.MonadAsync.spawn
+      (Task.EAsync.ofAsync (Task.Async.await stop))
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (lbcArm harness (start + lbcCancelOffset) (Task.Join.resolve stop.cell push ())))
+  else
+    pure ()
+  Task.EAsync.ofAsync (Task.Async.ofIO
+    (lbcArm harness (start + lbcReleaseOffset)
+      (Task.Join.resolve peer.releaseCell push ())))
+  let deadline :=
+    if stopMode then none else some (Std.Time.Millisecond.Offset.ofNat lbcCancelOffset)
+  let readHandle ← Task.MonadAsync.spawn
+    (captureOperation (Nats.Transport.LeanIn.Channel.readCancelable? channel stop deadline))
+  l1cGate harness push (start + 1)
+  let secondHandle ← l1cSpawnRead channel
+  l1cGate harness push (start + 2)
+  let result ← l1cAwaitCancelBounded tag setupClock readHandle
+  let returnedAt ← Task.EAsync.ofAsync (Task.Async.ofIO (Runtime.HarnessClock.now harness))
+  let traceAt ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+  let second ← l1cAwaitReadBounded tag setupClock secondHandle
+  let busyHolds :=
+    match second with
+    | .error error => isBusy error
+    | .ok _ => false
+  let recordedAtBusy := if traceAt.payloadSent.isSome then 1 else 0
+  let busyDetail :=
+    s!"the second public read returned {l1cRenderOp second}; the peer had recorded \
+{recordedAtBusy} payload(s) when it was attempted"
+  let cancelHolds :=
+    match result with
+    | .ok none => stopMode
+    | .error error => !stopMode && isDeadline error
+    | _ => false
+  let cancelDetail :=
+    match result with
+    | .ok none => "outer none (the caller's stop)"
+    | .ok (some none) => "end of stream"
+    | .ok (some (some bytes)) => s!"data {renderBytes bytes}"
+    | .error error => renderOperationError error
+  let instantHolds := returnedAt == start + lbcCancelOffset && traceAt.payloadSent.isNone
+  let instantDetail :=
+    s!"the public cancelable read returned at virtual {returnedAt - start} ms with the peer's \
+payload event {traceAt.payloadSent.isSome}; the cancellation instant was \
+{lbcCancelOffset} ms and the peer's release {lbcReleaseOffset} ms"
+  let after1 ← captureOperation (Nats.Transport.LeanIn.Channel.read? channel)
+  let after2? ←
+    if bytesRoute then
+      match after1 with
+      | .ok (some first) => do
+        if first.size == readSize then
+          let second ← captureOperation (Nats.Transport.LeanIn.Channel.read? channel)
+          pure (some second)
+        else pure none
+      | _ => pure none
+    else
+      pure none
+  let traceAfter ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+  let expected := traceAfter.payloadBytes
+  let recoveredHolds :=
+    if bytesRoute then
+      match after1, after2? with
+      | .ok (some first), some (.ok (some second)) =>
+        first.size == readSize
+          && second.size == expected.size - readSize
+          && first == expected.extract 0 readSize
+          && second == expected.extract readSize expected.size
+          && first.append second == expected
+      | _, _ => false
+    else
+      match after1 with
+      | .ok (some bytes) => bytes.size > 0 && bytes == expected
+      | _ => false
+  let recoveredDetail :=
+    if bytesRoute then
+      match after1, after2? with
+      | .ok (some first), some (.ok (some second)) =>
+        s!"the later public reads returned {renderBytes first} and then \
+{renderBytes second}; the peer recorded {renderBytes expected}"
+      | .ok (some first), some (.error message) =>
+        s!"the later suffix read failed ({renderOperationError message}); the peer recorded \
+{renderBytes expected}"
+      | .ok (some first), some (.ok none) =>
+        s!"the later suffix read ended the stream after the prefix {renderBytes first}; the \
+peer recorded {renderBytes expected}"
+      | .ok (some first), none =>
+        s!"the later prefix read returned {renderBytes first}; no suffix read followed; the \
+peer recorded {renderBytes expected}"
+      | .ok none, _ => s!"the later read ended the stream; the peer recorded \
+{renderBytes expected}"
+      | .error error, _ => s!"the later read failed ({renderOperationError error}); the peer \
+recorded {renderBytes expected}"
+    else
+      match after1 with
+      | .ok (some bytes) => s!"the later public read returned {renderBytes bytes}; the peer \
+recorded {renderBytes expected}"
+      | .ok none => s!"the later public read ended the stream; the peer recorded \
+{renderBytes expected}"
+      | .error error => s!"the later public read failed ({renderOperationError error}); the \
+peer recorded {renderBytes expected}"
+  l1cAwaitSettled tag setupClock peer.settled
+  l1cCheckFailure tag peer.failure
+  l1cCloseBounded tag setupClock channel
+  return [ { name := "busy", holds := busyHolds, detail := busyDetail },
+      { name := "cancel-result", holds := cancelHolds, detail := cancelDetail },
+      { name := "cancel-instant", holds := instantHolds, detail := instantDetail },
+      { name := "recovered-bytes", holds := recoveredHolds, detail := recoveredDetail } ]
+
+/-- **`L1C3`:** a pending public read refuses an overlapping read with the
+route's `.busy`; the peer then ends the stream cleanly and the admitted read's
+EOF is `none` on TCP, WS and WSS. A later public read is not `.busy`: TCP
+reports `none`, while WS/WSS observe their terminal
+`OperationError.websocket (.transport .closed)` rather than `none`. -/
+private def l1c3Scenario (tag : String) (setupClock : Runtime.Clock)
+    (harness : Runtime.HarnessClock)
+    (push : Task.Item → BaseIO Unit) (peer : ChannelPeers.AdmissionPeer)
+    (connect : Task.EAsync Nats.Transport.LeanIn.Error Nats.Transport.LeanIn.Channel)
+    (drain : Bool) (wsRoute : Bool)
+    (isBusy : Nats.Transport.LeanIn.OperationError → Bool) :
+    Task.EAsync IO.Error (List C2Relation) := do
+  let channel ←
+    match ← captureChannel connect with
+    | .ok channel => pure channel
+    | .error error =>
+      throw (IO.userError s!"{tag}: the public Channel.connect failed ({renderChannelError error})")
+  if drain then
+    let before ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+    drainPreface channel before.infoBytes
+  let start ← Task.EAsync.ofAsync (Task.Async.ofIO (Runtime.HarnessClock.now harness))
+  let firstHandle ← Task.MonadAsync.spawn
+    (captureOperation (Nats.Transport.LeanIn.Channel.read? channel))
+  l1cGate harness push (start + 1)
+  let secondHandle ← l1cSpawnRead channel
+  l1cGate harness push (start + 2)
+  let beforeSecond ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+  Task.EAsync.ofAsync (Task.Async.ofIO (peer.triggerTerminal push))
+  let second ← l1cAwaitReadBounded tag setupClock secondHandle
+  let firstResult ← l1cAwaitReadBounded tag setupClock firstHandle
+  l1cAwaitSettled tag setupClock peer.settled
+  l1cCheckFailure tag peer.failure
+  let after ← captureOperation (Nats.Transport.LeanIn.Channel.read? channel)
+  let busyHolds :=
+    match second with
+    | .error error => isBusy error
+    | .ok _ => false
+  let busyDetail :=
+    s!"the second public read returned {l1cRenderOp second}; the peer had recorded \
+{beforeSecond.payloads.size} payload(s) when it was attempted"
+  let eofHolds :=
+    match firstResult with
+    | .ok none => true
+    | _ => false
+  let eofDetail :=
+    match firstResult with
+    | .ok none => "the admitted public read returned end of stream (none)"
+    | .ok (some bytes) => s!"the admitted public read returned data {renderBytes bytes} instead of end of stream"
+    | .error error => s!"the admitted public read failed ({renderOperationError error})"
+  let afterHolds :=
+    match after with
+    | .ok none => !wsRoute
+    | .error (.websocket (.transport .closed)) => wsRoute
+    | _ => false
+  let afterDetail :=
+    match after with
+    | .ok none => "the subsequent public read returned end of stream (none)"
+    | .ok (some bytes) => s!"the subsequent public read returned data {renderBytes bytes}"
+    | .error error => s!"the subsequent public read failed ({renderOperationError error})"
+  -- The admitted read observed the route's terminal result: on WS/WSS that read
+  -- already released the transport, so `Channel.close` reports the recorded
+  -- success, and on TCP the caller still owns an open socket. Success is the
+  -- only expected outcome here; any failure is a setup failure, not a detail to
+  -- drop.
+  l1cCloseBounded tag setupClock channel
+  return [ { name := "busy", holds := busyHolds, detail := busyDetail },
+      { name := "eof-read", holds := eofHolds, detail := eofDetail },
+      { name := "after-eof", holds := afterHolds, detail := afterDetail } ]
+
+/-- Collect public `read?` bytes until the stream ends, reporting whether the
+terminal `none` was observed. -/
+private partial def l1cCollectUntilEof (channel : Nats.Transport.LeanIn.Channel)
+    (acc : ByteArray) (fuel : Nat) :
+    Task.EAsync IO.Error (Except String (ByteArray × Bool)) := do
+  if fuel == 0 then
+    return .error "the response did not end within the read budget"
+  match ← captureOperation (Nats.Transport.LeanIn.Channel.read? channel) with
+  | .error error => return .error s!"the public read failed ({renderOperationError error})"
+  | .ok none => return .ok (acc, true)
+  | .ok (some bytes) => l1cCollectUntilEof channel (acc.append bytes) (fuel - 1)
+
+/-- **`L1C3` direct TLS:** the pending read refuses an overlapping read; the
+caller's public request releases the pinned `-www` response and `close_notify`;
+the response is collected and bound to the peer's handshake/terminal trace, a
+later read is EOF (`none`), and the read after that EOF is not `.busy`. -/
+private def l1c3TlsScenario (tag : String) (setupClock : Runtime.Clock)
+    (harness : Runtime.HarnessClock)
+    (push : Task.Item → BaseIO Unit) (peer : ChannelPeers.AdmissionPeer)
+    (connect : Task.EAsync Nats.Transport.LeanIn.Error Nats.Transport.LeanIn.Channel)
+    (drain : Bool) (isBusy : Nats.Transport.LeanIn.OperationError → Bool) :
+    Task.EAsync IO.Error (List C2Relation) := do
+  let channel ←
+    match ← captureChannel connect with
+    | .ok channel => pure channel
+    | .error error =>
+      throw (IO.userError s!"{tag}: the public Channel.connect failed ({renderChannelError error})")
+  if drain then
+    let before ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+    drainPreface channel before.infoBytes
+  let start ← Task.EAsync.ofAsync (Task.Async.ofIO (Runtime.HarnessClock.now harness))
+  let firstHandle ← Task.MonadAsync.spawn
+    (captureOperation (Nats.Transport.LeanIn.Channel.read? channel))
+  l1cGate harness push (start + 1)
+  let secondHandle ← l1cSpawnRead channel
+  l1cGate harness push (start + 2)
+  let beforeSecond ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+  Task.EAsync.ofAsync (Task.Async.ofIO (peer.triggerTerminal push))
+  let request := "GET / HTTP/1.0\r\n\r\n".toUTF8
+  match ← captureOperation (Nats.Transport.LeanIn.Channel.write channel request) with
+  | .error error =>
+    throw (IO.userError s!"{tag}: the public request write failed ({renderOperationError error})")
+  | .ok () =>
+    let second ← l1cAwaitReadBounded tag setupClock secondHandle
+    let firstResult ← l1cAwaitReadBounded tag setupClock firstHandle
+    let firstChunk? : Option ByteArray :=
+      match firstResult with
+      | .ok (some bytes) => some bytes
+      | _ => none
+    let firstFailure? : Option String :=
+      match firstResult with
+      | .error error => some s!"the first public read failed ({renderOperationError error})"
+      | .ok none => some "the first public read returned end of stream before the response"
+      | .ok (some _) => none
+    let response ←
+      match firstFailure? with
+      | some message => pure (.error message)
+      | none => l1cCollectUntilEof channel (firstChunk?.getD ByteArray.empty) 64
+    let trace ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+    l1cAwaitSettled tag setupClock peer.settled
+    l1cCheckFailure tag peer.failure
+    let after ← captureOperation (Nats.Transport.LeanIn.Channel.read? channel)
+    let busyHolds :=
+      match second with
+      | .error error => isBusy error
+      | .ok _ => false
+    let busyDetail :=
+      s!"the second public read returned {l1cRenderOp second}; the peer had recorded {beforeSecond.payloads.size} payload(s) when it was attempted"
+    let responseHolds :=
+      match response with
+      | .ok (bytes, true) =>
+        bytes.size > 0 && trace.handshake.isSome && trace.terminal.isSome
+      | _ => false
+    let responseDetail :=
+      match response with
+      | .ok (bytes, sawEof) =>
+        s!"the public reads collected {bytes.size} bytes and then the end of the stream {sawEof}; the peer recorded its handshake {trace.handshake.isSome} and terminal {trace.terminal.isSome}"
+      | .error message => message
+    let eofHolds :=
+      match response with
+      | .ok (_, true) => true
+      | _ => false
+    let eofDetail :=
+      match response with
+      | .ok (_, true) => "a public read after the response returned end of stream (none)"
+      | .ok (_, false) => "the response collection did not reach end of stream"
+      | .error message => message
+    let afterHolds :=
+      match after with
+      | .ok _ => true
+      | .error error => !l1cAnyBusy error
+    let afterDetail :=
+      match after with
+      | .ok none => "the read after EOF returned end of stream (none)"
+      | .ok (some bytes) => s!"the read after EOF returned {renderBytes bytes}"
+      | .error error => s!"the read after EOF failed ({renderOperationError error})"
+    -- The close_notify ended the admitted read's stream while the caller's own
+    -- connection was still open, so releasing it is expected to succeed; a
+    -- failure is a setup failure, not a terminal result to drop.
+    l1cCloseBounded tag setupClock channel
+    return [ { name := "busy", holds := busyHolds, detail := busyDetail },
+        { name := "response-read", holds := responseHolds, detail := responseDetail },
+        { name := "eof-read", holds := eofHolds, detail := eofDetail },
+        { name := "after-eof", holds := afterHolds, detail := afterDetail } ]
+
+/-- **`L1C4`:** a pending public read refuses an overlapping read with the
+route's `.busy`; the peer then produces a controlled read error; the subsequent
+public read is not `.busy`, and on a WebSocket route it binds the peer's
+post-error binary message exactly. -/
+private def l1c4Scenario (tag : String) (setupClock : Runtime.Clock)
+    (harness : Runtime.HarnessClock)
+    (push : Task.Item → BaseIO Unit) (peer : ChannelPeers.AdmissionPeer)
+    (connect : Task.EAsync Nats.Transport.LeanIn.Error Nats.Transport.LeanIn.Channel)
+    (drain : Bool) (bytesRoute : Bool) (resetWrite : Bool)
+    (isBusy : Nats.Transport.LeanIn.OperationError → Bool)
+    (expectError : Nats.Transport.LeanIn.OperationError → Bool) :
+    Task.EAsync IO.Error (List C2Relation) := do
+  let channel ←
+    match ← captureChannel connect with
+    | .ok channel => pure channel
+    | .error error =>
+      throw (IO.userError s!"{tag}: the public Channel.connect failed ({renderChannelError error})")
+  if drain then
+    let before ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+    drainPreface channel before.infoBytes
+  let start ← Task.EAsync.ofAsync (Task.Async.ofIO (Runtime.HarnessClock.now harness))
+  let firstHandle ← Task.MonadAsync.spawn
+    (captureOperation (Nats.Transport.LeanIn.Channel.read? channel))
+  l1cGate harness push (start + 1)
+  let secondHandle ← l1cSpawnRead channel
+  l1cGate harness push (start + 2)
+  let beforeSecond ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+  let writeHandle? ←
+    if resetWrite then
+      let handle ← Task.MonadAsync.spawn
+        (captureOperation (Nats.Transport.LeanIn.Channel.write channel l1cResetWrite))
+      pure (some handle)
+    else pure none
+  Task.EAsync.ofAsync (Task.Async.ofIO (peer.triggerTerminal push))
+  let second ← l1cAwaitReadBounded tag setupClock secondHandle
+  let firstResult ← l1cAwaitReadBounded tag setupClock firstHandle
+  -- The reset write is a setup action, not a relation. It is joined after the
+  -- reset so a passing selector cannot leave a live writer behind.
+  match writeHandle? with
+  | some handle =>
+    let _ ← l1cAwaitWriteBounded tag setupClock handle
+    pure ()
+  | none => pure ()
+  l1cAwaitSettled tag setupClock peer.settled
+  l1cCheckFailure tag peer.failure
+  let afterRead : Option (Except Nats.Transport.LeanIn.OperationError
+      (Option ByteArray)) ←
+    if bytesRoute then
+      -- The carrier is dead; a public cancelable read with an already-resolved
+      -- caller stop proves admission without depending on the carrier's
+      -- terminal wakeup.
+      let stop ← Task.EAsync.ofAsync (Task.Async.ofIO newCancelTask)
+      Task.EAsync.ofAsync (Task.Async.ofIO (Task.Join.resolve stop.cell push ()))
+      let result ← captureOperation
+        (Nats.Transport.LeanIn.Channel.readCancelable? channel stop none)
+      pure (some (l1cNormalizeCancelable result))
+    else
+      let result ← captureOperation (Nats.Transport.LeanIn.Channel.read? channel)
+      pure (some result)
+  let busyHolds :=
+    match second with
+    | .error error => isBusy error
+    | .ok _ => false
+  let busyDetail :=
+    s!"the second public read returned {l1cRenderOp second}; the peer had recorded \
+{beforeSecond.payloads.size} payload(s) when it was attempted"
+  let errorHolds :=
+    match firstResult with
+    | .error error => expectError error
+    | _ => false
+  let errorDetail :=
+    match firstResult with
+    | .error error => s!"the admitted public read failed \
+({renderOperationError error})"
+    | .ok none => "the admitted public read returned end of stream (none), not a \
+controlled read error"
+    | .ok (some bytes) => s!"the admitted public read returned data \
+{renderBytes bytes}, not a controlled read error"
+  let traceAfter ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+  let afterHolds :=
+    match afterRead with
+    | some (.ok _) => true
+    | some (.error error) => !l1cAnyBusy error
+    | none => false
+  let afterDetail :=
+    match afterRead with
+    | some (.ok (some bytes)) => s!"the subsequent public read returned \
+{renderBytes bytes}"
+    | some (.ok none) =>
+      if bytesRoute then
+        "the subsequent public read was admitted and returned the caller's stop (outer none)"
+      else
+        "the subsequent public read returned end of stream (none)"
+    | some (.error error) => s!"the subsequent public read failed \
+({renderOperationError error})"
+    | none => "the subsequent public read was not made"
+  let postErrorHolds :=
+    match traceAfter.postErrorSent, afterRead with
+    | some _, some (.ok (some bytes)) => bytes == traceAfter.postErrorBytes
+    | _, _ => false
+  let postErrorDetail :=
+    match traceAfter.postErrorSent, afterRead with
+    | some _, some (.ok (some bytes)) =>
+      s!"the subsequent public read returned {renderBytes bytes}; the peer recorded \
+{renderBytes traceAfter.postErrorBytes} after its text frame"
+    | _, _ => "the peer sent no post-error binary message, or the subsequent read did not \
+return one"
+  -- The carrier is already dead; closing it is not part of the relation and a
+  -- terminal close is not awaited.
+  if bytesRoute then
+    return [ { name := "busy", holds := busyHolds, detail := busyDetail },
+        { name := "error-read", holds := errorHolds, detail := errorDetail },
+        { name := "after-error", holds := afterHolds, detail := afterDetail } ]
+  else
+    return [ { name := "busy", holds := busyHolds, detail := busyDetail },
+        { name := "error-read", holds := errorHolds, detail := errorDetail },
+        { name := "after-error", holds := afterHolds, detail := afterDetail },
+        { name := "post-error-bytes", holds := postErrorHolds, detail := postErrorDetail } ]
+
+/-- The worst status of a selector's route runs. -/
+private def l1cWorst (codes : List UInt32) : UInt32 :=
+  codes.foldl (fun worst code =>
+    if code == 2 || worst == 2 then 2
+    else if code == 1 || worst == 1 then 1
+    else 0) 0
+
+/-- Report a selector's aggregate status. -/
+private def l1cReportSelector (tag : String) (codes : List UInt32) : IO UInt32 := do
+  let worst := l1cWorst codes
+  IO.println s!"{tag}|result|exit={worst}"
+  (← IO.getStdout).flush
+  pure worst
+
+/-- Run one `L1C2` stop or deadline scenario over a `CancelPeer`. -/
+private def l1cRunCancel (tag : String) (peer : ChannelPeers.CancelPeer)
+    (connect : Runtime.HarnessClock → Task.EAsync Nats.Transport.LeanIn.Error
+      Nats.Transport.LeanIn.Channel)
+    (drain : Bool) (bytesRoute : Bool) (readSize : Nat) (stopMode : Bool)
+    (isBusy : Nats.Transport.LeanIn.OperationError → Bool)
+    (isDeadline : Nats.Transport.LeanIn.OperationError → Bool) : IO UInt32 :=
+  l1cRunBounded tag (fun hooks pool => peer.serve hooks pool)
+    (fun setupClock harness push =>
+      l1c2Scenario tag setupClock harness push peer (connect harness) drain bytesRoute readSize
+        stopMode isBusy isDeadline)
+    peer.shutdown
+
+/-! ### `L1C1` route runs -/
+
+private def l1c1Tcp : IO UInt32 := do
+  let tag := "L1C1/TCP"
+  let payloads := #[l1cPayload "L1C1" "A", l1cPayload "L1C1" "B", l1cPayload "L1C1" "C"]
+  let peer ← ChannelPeers.AdmissionPeer.start .tcp none payloads .none none
+  l1cRunAdmission tag peer fun setupClock harness push =>
+    l1c1Scenario tag setupClock harness push peer
+      (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+        (.tcp "127.0.0.1" peer.port 64))
+      false true l1cTcpBusy
+
+private def l1c1Tls : IO UInt32 := do
+  let tag := "L1C1/TLS"
+  withLbcCertificate tag fun cert key => do
+    let payloads := #[l1cPayload "L1C1" "A", l1cPayload "L1C1" "B", l1cPayload "L1C1" "C"]
+    let peer ← ChannelPeers.AdmissionPeer.start .tls (some (cert, key)) payloads .none none
+    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
+    l1cRunAdmission tag peer fun setupClock harness push =>
+      l1c1Scenario tag setupClock harness push peer
+        (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+          (.tls "127.0.0.1" peer.port config 64))
+        true true l1cTcpBusy
+
+private def l1c1Ws : IO UInt32 := do
+  let tag := "L1C1/WS"
+  let payloads := #[l1cPayload "L1C1" "A", l1cPayload "L1C1" "B", l1cPayload "L1C1" "C"]
+  let peer ← ChannelPeers.AdmissionPeer.start .ws none payloads .none none
+  l1cRunAdmission tag peer fun setupClock harness push =>
+    l1c1Scenario tag setupClock harness push peer
+      (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+        (.ws "127.0.0.1" peer.port "/" 512))
+      false false l1cWsBusy
+
+private def l1c1Wss : IO UInt32 := do
+  let tag := "L1C1/WSS"
+  withLbcCertificate tag fun cert key => do
+    let payloads := #[l1cPayload "L1C1" "A", l1cPayload "L1C1" "B", l1cPayload "L1C1" "C"]
+    let peer ← ChannelPeers.AdmissionPeer.start .wss (some (cert, key)) payloads .none none
+    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
+    l1cRunAdmission tag peer fun setupClock harness push =>
+      l1c1Scenario tag setupClock harness push peer
+        (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+          (.wss "127.0.0.1" peer.port config "/" 512))
+        false false l1cWsBusy
+
+/-! ### `L1C2` route runs -/
+
+private def l1c2Tcp (stopMode : Bool) : IO UInt32 := do
+  let tag := if stopMode then "L1C2/TCP/stop" else "L1C2/TCP/deadline"
+  let peer ← ChannelPeers.CancelPeer.start .tcp none lbcBytePayload none
+  l1cRunCancel tag peer
+    (fun harness => Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+      (.tcp "127.0.0.1" peer.port lbcByteReadSize))
+    false true lbcByteReadSize.toNat stopMode l1cTcpBusy l1cTcpDeadline
+
+private def l1c2Tls (stopMode : Bool) : IO UInt32 := do
+  let tag := if stopMode then "L1C2/TLS/stop" else "L1C2/TLS/deadline"
+  withLbcCertificate tag fun cert key => do
+    let peer ← ChannelPeers.CancelPeer.start .tls (some (cert, key)) lbcBytePayload none
+    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
+    l1cRunCancel tag peer
+      (fun harness => Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+        (.tls "127.0.0.1" peer.port config lbcByteReadSize))
+      true true lbcByteReadSize.toNat stopMode l1cTcpBusy l1cTcpDeadline
+
+private def l1c2Ws (stopMode : Bool) : IO UInt32 := do
+  let tag := if stopMode then "L1C2/WS/stop" else "L1C2/WS/deadline"
+  let peer ← ChannelPeers.CancelPeer.start .ws none lbcLargeMessage none
+  l1cRunCancel tag peer
+    (fun harness => Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+      (.ws "127.0.0.1" peer.port "/" 512))
+    false false 512 stopMode l1cWsBusy l1cWsDeadline
+
+private def l1c2Wss (stopMode : Bool) : IO UInt32 := do
+  let tag := if stopMode then "L1C2/WSS/stop" else "L1C2/WSS/deadline"
+  withLbcCertificate tag fun cert key => do
+    let peer ← ChannelPeers.CancelPeer.start .wss (some (cert, key)) lbcLargeMessage none
+    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
+    l1cRunCancel tag peer
+      (fun harness => Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+        (.wss "127.0.0.1" peer.port config "/" 512))
+      false false 512 stopMode l1cWsBusy l1cWsDeadline
+
+/-! ### `L1C3` route runs -/
+
+private def l1c3Tcp : IO UInt32 := do
+  let tag := "L1C3/TCP"
+  let peer ← ChannelPeers.AdmissionPeer.start .tcp none (#[] : Array ByteArray) .eof none
+  l1cRunAdmission tag peer fun setupClock harness push =>
+    l1c3Scenario tag setupClock harness push peer
+      (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+        (.tcp "127.0.0.1" peer.port 64))
+      false false l1cTcpBusy
+
+private def l1c3Tls : IO UInt32 := do
+  let tag := "L1C3/TLS"
+  withLbcCertificate tag fun cert key => do
+    let peer ← ChannelPeers.AdmissionPeer.start .tls (some (cert, key))
+      (#[] : Array ByteArray) .www none
+    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
+    l1cRunAdmission tag peer fun setupClock harness push =>
+      l1c3TlsScenario tag setupClock harness push peer
+        (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+          (.tls "127.0.0.1" peer.port config 65536))
+        true l1cTcpBusy
+
+private def l1c3Ws : IO UInt32 := do
+  let tag := "L1C3/WS"
+  let peer ← ChannelPeers.AdmissionPeer.start .ws none (#[] : Array ByteArray) .eof none
+  l1cRunAdmission tag peer fun setupClock harness push =>
+    l1c3Scenario tag setupClock harness push peer
+      (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+        (.ws "127.0.0.1" peer.port "/" 512))
+      false true l1cWsBusy
+
+private def l1c3Wss : IO UInt32 := do
+  let tag := "L1C3/WSS"
+  withLbcCertificate tag fun cert key => do
+    let peer ← ChannelPeers.AdmissionPeer.start .wss (some (cert, key))
+      (#[] : Array ByteArray) .eof none
+    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
+    l1cRunAdmission tag peer fun setupClock harness push =>
+      l1c3Scenario tag setupClock harness push peer
+        (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+          (.wss "127.0.0.1" peer.port config "/" 512))
+        false true l1cWsBusy
+
+/-! ### `L1C4` route runs -/
+
+private def l1c4Tcp : IO UInt32 := do
+  let tag := "L1C4/TCP"
+  let peer ← ChannelPeers.AdmissionPeer.start .tcp none (#[] : Array ByteArray) .error none
+  l1cRunAdmission tag peer fun setupClock harness push =>
+    l1c4Scenario tag setupClock harness push peer
+      (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+        (.tcp "127.0.0.1" peer.port 64))
+      false true true l1cTcpBusy
+      (fun error => match error with
+        | .transport (.io _) => true
+        | _ => false)
+
+private def l1c4Tls : IO UInt32 := do
+  let tag := "L1C4/TLS"
+  withLbcCertificate tag fun cert key => do
+    let peer ← ChannelPeers.AdmissionPeer.start .tls (some (cert, key))
+      (#[] : Array ByteArray) .error none
+    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
+    l1cRunAdmission tag peer fun setupClock harness push =>
+      l1c4Scenario tag setupClock harness push peer
+        (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+          (.tls "127.0.0.1" peer.port config 64))
+        true true false l1cTcpBusy
+        (fun error => match error with
+          | .transport (.io _) => true
+          | _ => false)
+
+private def l1c4Ws : IO UInt32 := do
+  let tag := "L1C4/WS"
+  let post := l1cPostError tag
+  let peer ← ChannelPeers.AdmissionPeer.start .ws none (#[] : Array ByteArray) .error
+    (some post)
+  l1cRunAdmission tag peer fun setupClock harness push =>
+    l1c4Scenario tag setupClock harness push peer
+      (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+        (.ws "127.0.0.1" peer.port "/" 512))
+      false false false l1cWsBusy
+      (fun error => match error with
+        | .websocket (.protocol _) => true
+        | _ => false)
+
+private def l1c4Wss : IO UInt32 := do
+  let tag := "L1C4/WSS"
+  withLbcCertificate tag fun cert key => do
+    let post := l1cPostError tag
+    let peer ← ChannelPeers.AdmissionPeer.start .wss (some (cert, key))
+      (#[] : Array ByteArray) .error (some post)
+    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
+    l1cRunAdmission tag peer fun setupClock harness push =>
+      l1c4Scenario tag setupClock harness push peer
+        (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+          (.wss "127.0.0.1" peer.port config "/" 512))
+        false false false l1cWsBusy
+        (fun error => match error with
+          | .websocket (.protocol _) => true
+          | _ => false)
+
+/-- `l1c1`: concurrent admission, the first reader's bytes, and a distinct
+sequential control on all four routes. -/
+private def runL1c1 : IO UInt32 := do
+  let c1 ← l1c1Tcp
+  let c2 ← l1c1Tls
+  let c3 ← l1c1Ws
+  let c4 ← l1c1Wss
+  l1cReportSelector "L1C1" [c1, c2, c3, c4]
+
+/-- `l1c2`: stop and deadline admission recovery on all four routes. -/
+private def runL1c2 : IO UInt32 := do
+  let c1 ← l1c2Tcp true
+  let c2 ← l1c2Tcp false
+  let c3 ← l1c2Tls true
+  let c4 ← l1c2Tls false
+  let c5 ← l1c2Ws true
+  let c6 ← l1c2Ws false
+  let c7 ← l1c2Wss true
+  let c8 ← l1c2Wss false
+  l1cReportSelector "L1C2" [c1, c2, c3, c4, c5, c6, c7, c8]
+
+/-- `l1c3`: server-initiated EOF releases admission on all four routes. -/
+private def runL1c3 : IO UInt32 := do
+  let c1 ← l1c3Tcp
+  let c2 ← l1c3Tls
+  let c3 ← l1c3Ws
+  let c4 ← l1c3Wss
+  l1cReportSelector "L1C3" [c1, c2, c3, c4]
+
+/-- `l1c4`: a controlled operation error releases admission on all four routes. -/
+private def runL1c4 : IO UInt32 := do
+  let c1 ← l1c4Tcp
+  let c2 ← l1c4Tls
+  let c3 ← l1c4Ws
+  let c4 ← l1c4Wss
+  l1cReportSelector "L1C4" [c1, c2, c3, c4]
+
 end NatsTransportLeanInTest.ContractChannel
 
 open NatsTransportLeanInTest.ContractChannel
@@ -3190,6 +4256,10 @@ def main (args : List String) : IO UInt32 :=
   | ["lbc2wss"] => runLbc2Wss
   | ["lbc4ws"] => runLbc4Ws
   | ["lbc4wss"] => runLbc4Wss
+  | ["l1c1"] => runL1c1
+  | ["l1c2"] => runL1c2
+  | ["l1c3"] => runL1c3
+  | ["l1c4"] => runL1c4
   | selector => do
     IO.eprintln s!"channel-contract|setup|unknown selector {selector}"
     return 2

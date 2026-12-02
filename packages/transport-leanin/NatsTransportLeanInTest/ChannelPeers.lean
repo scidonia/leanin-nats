@@ -4176,6 +4176,556 @@ partial def CancelPeer.serve (p : CancelPeer) (hooks : Runtime.Hooks)
     let recorded ← Task.EAsync.ofAsync (Task.Async.ofIO (p.noteFailure (toString error)))
     if recorded then c2SettleNow p.settle
 
+/-! ## `ADM` — a route-aware peer for read-admission scenarios
+
+The read-admission contracts need one accepted connection whose payloads are
+released through separate gates and whose terminal event is withheld until the
+scenario asks for it. `CancelPeer` withholds exactly one payload and has no
+terminal action, so this companion peer reuses its carrier/child helpers and
+adds the sequence, terminal and post-error sends the admission scenarios need.
+It records every exact payload array before the corresponding send, so a
+caller's collected bytes are compared with the peer's own record rather than
+with a retyped literal.
+
+The route mappings are the channel's own: TCP and direct TLS return collected
+byte chunks, while the WebSocket routes deliver one whole binary message per
+public read. A direct-TLS connection sends its plaintext `INFO` first and
+relays the caller's socket to one pinned `openssl s_server` child; a verified
+WebSocket does the same and runs the Upgrade inside the verified session. -/
+
+/-- The carrier an admission peer serves. -/
+inductive AdmissionRoute where
+  /-- A plain TCP connection. -/
+  | tcp
+  /-- A direct-TLS connection with a plaintext `INFO` preface. -/
+  | tls
+  /-- A plain WebSocket connection. -/
+  | ws
+  /-- A verified TLS WebSocket connection. -/
+  | wss
+  deriving Repr, BEq
+
+/-- How an admission peer ends the connection after its gated payloads. -/
+inductive AdmissionTerminal where
+  /-- Keep the connection open; the caller closes it. -/
+  | none
+  /-- End the stream cleanly: TCP write-side shutdown, TLS `close_notify`, or
+  a WebSocket close frame. -/
+  | eof
+  /-- Fail the caller's read: TCP reset, TLS truncation, or a WebSocket text
+  frame followed by the optional post-error binary message. -/
+  | error
+  /-- A direct-TLS HTTP responder: the caller's request releases the pinned
+  `openssl s_server -www` response, which the child closes with `close_notify`. -/
+  | www
+  deriving Repr, BEq
+
+private structure AdmissionStep where
+  cell : Task.Join Unit
+  token : Task.Cancel
+  bytes : ByteArray
+
+/-- What the peer observed, each event bound to the one accepted connection and
+to the order the peer learned it. `payloads` holds every gated payload's exact
+array, in send order, and is recorded before the send. -/
+structure AdmissionTrace where
+  /-- The accepted connection. -/
+  accepted : Option ConnectionEvent := none
+  /-- The plaintext `INFO` line sent on a direct-TLS connection. -/
+  infoSent : Option ConnectionEvent := none
+  /-- The exact plaintext `INFO` bytes the peer sent. -/
+  infoBytes : ByteArray := ByteArray.empty
+  /-- A child completed the pinned TLS handshake. -/
+  handshake : Option ConnectionEvent := none
+  /-- The peer parsed the WebSocket Upgrade request. -/
+  upgrade : Option ConnectionEvent := none
+  /-- The peer sent the `101` response. -/
+  upgradeResponse : Option ConnectionEvent := none
+  /-- The exact gated payload arrays, in send order. -/
+  payloads : Array ByteArray := #[]
+  /-- The peer sent its terminal event. -/
+  terminal : Option ConnectionEvent := none
+  /-- The peer sent the distinct binary message that follows a WebSocket text
+  frame. -/
+  postErrorSent : Option ConnectionEvent := none
+  /-- The exact post-error binary payload the peer sent. -/
+  postErrorBytes : ByteArray := ByteArray.empty
+  deriving BEq
+
+/-- The peer's mutable record: the event ordinal, the trace and the first setup
+failure. -/
+private structure AdmissionState where
+  events : Nat := 0
+  trace : AdmissionTrace := {}
+  failure : Option Failure := none
+
+/-- A bound peer whose one accepted connection releases gated payloads and then
+performs its configured terminal action when the scenario resolves
+`terminalCell`. -/
+structure AdmissionPeer where
+  private listener : Runtime.Listener
+  /-- The loopback port the listener accepted on. -/
+  port : UInt16
+  private route : AdmissionRoute
+  private cert : Option (System.FilePath × System.FilePath)
+  private steps : Array AdmissionStep
+  private terminal : AdmissionTerminal
+  private postError : Option ByteArray
+  private state : Std.Mutex AdmissionState
+  private settle : Task.Join Unit
+  private settleToken : Task.Cancel
+  private terminalCell : Task.Join Unit
+  private terminalToken : Task.Cancel
+  private children : Std.Mutex (Array (IO Unit))
+  private backend : Std.Mutex (Option Runtime.Conn)
+
+/-- Bind a loopback listener for one accepted connection on `route`. Each array
+in `payloads` is one gated payload; the scenario resolves that step's release.
+`terminal` is performed only after the scenario resolves the terminal gate, and
+`postError` is the binary message a WebSocket error route sends after its text
+frame. A `tls` or `wss` route needs the certificate and key its child presents. -/
+def AdmissionPeer.start (route : AdmissionRoute)
+    (cert : Option (System.FilePath × System.FilePath))
+    (payloads : Array ByteArray) (terminal : AdmissionTerminal)
+    (postError : Option ByteArray) : IO AdmissionPeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "AdmissionPeer: the loopback listener was bound to an IPv6 address")
+  let mut steps := #[]
+  for bytes in payloads do
+    let cell ← (Task.Join.new : IO (Task.Join Unit))
+    let token ← (Task.Cancel.new : IO Task.Cancel)
+    steps := steps.push { cell, token, bytes }
+  let state ← Std.Mutex.new ({} : AdmissionState)
+  let settle ← (Task.Join.new : IO (Task.Join Unit))
+  let settleToken ← (Task.Cancel.new : IO Task.Cancel)
+  let terminalCell ← (Task.Join.new : IO (Task.Join Unit))
+  let terminalToken ← (Task.Cancel.new : IO Task.Cancel)
+  let children ← Std.Mutex.new (#[] : Array (IO Unit))
+  let backend ← Std.Mutex.new (none : Option Runtime.Conn)
+  return { listener, port, route, cert, steps, terminal, postError,
+           state, settle, settleToken, terminalCell, terminalToken, children, backend }
+
+/-- The peer's trace so far. -/
+def AdmissionPeer.trace (p : AdmissionPeer) : IO AdmissionTrace :=
+  p.state.atomically do return (← get).trace
+
+/-- The peer's first setup failure, if any. -/
+def AdmissionPeer.failure (p : AdmissionPeer) : IO (Option Failure) :=
+  p.state.atomically do return (← get).failure
+
+/-- The peer's settle cell, resolved once its gated payloads are recorded or its
+terminal action has been performed, and on any setup failure. -/
+def AdmissionPeer.settled (p : AdmissionPeer) : IO (Task.Task Unit) :=
+  pure ⟨p.settle, p.settleToken⟩
+
+/-- The release cell of gated payload `index`. -/
+def AdmissionPeer.releaseCell (p : AdmissionPeer) (index : Nat) : IO (Task.Join Unit) := do
+  if h : index < p.steps.size then
+    return (p.steps[index]'h).cell
+  else
+    throw (IO.userError s!"AdmissionPeer: payload step {index} does not exist")
+
+/-- The configured bytes of gated payload `index`, the array the peer records
+before sending it. -/
+def AdmissionPeer.payloadAt (p : AdmissionPeer) (index : Nat) : IO (Option ByteArray) := do
+  if h : index < p.steps.size then
+    return some (p.steps[index]'h).bytes
+  else
+    return none
+
+/-- Release the peer's terminal action. -/
+def AdmissionPeer.triggerTerminal (p : AdmissionPeer)
+    (push : Task.Item → BaseIO Unit) : IO Unit :=
+  Task.Join.resolve p.terminalCell push ()
+
+/-- The number of gated payloads. -/
+def AdmissionPeer.stepCount (p : AdmissionPeer) : Nat := p.steps.size
+
+/-- Kill every child this peer started. -/
+def AdmissionPeer.shutdown (p : AdmissionPeer) : IO Unit := do
+  let kills ← p.children.atomically do
+    let ks ← get
+    set (#[] : Array (IO Unit))
+    return ks
+  let mut failures : Array String := #[]
+  for kill in kills do
+    try kill catch error => failures := failures.push (toString error)
+  unless failures.isEmpty do
+    throw (IO.userError
+      s!"AdmissionPeer: {failures.size} of the peer's children could not be killed: \
+{failures.toList.foldl (fun acc failure => acc ++ "; " ++ failure) ""}")
+
+private def AdmissionPeer.recordEvent (p : AdmissionPeer)
+    (setter : AdmissionTrace → ConnectionEvent → AdmissionTrace) (id : Nat) : IO Unit :=
+  p.state.atomically do
+    let s ← get
+    set { s with events := s.events + 1,
+                 trace := setter s.trace { id, order := s.events } }
+
+private def AdmissionPeer.noteFailure (p : AdmissionPeer) (message : String) : IO Bool :=
+  p.state.atomically do
+    let s ← get
+    if s.failure.isNone then
+      set { s with failure := some { cause := .other, message } }
+      return true
+    else
+      return false
+
+private def AdmissionPeer.recordPayload (p : AdmissionPeer) (bytes : ByteArray) : IO Unit :=
+  p.state.atomically do
+    let s ← get
+    set { s with trace := { s.trace with payloads := s.trace.payloads.push bytes } }
+
+private def AdmissionPeer.settleNow (p : AdmissionPeer) : Task.EAsync IO.Error Unit :=
+  c2SettleNow p.settle
+
+/-- Await the scenario's terminal release. -/
+private def AdmissionPeer.awaitTerminal (p : AdmissionPeer) : Task.EAsync IO.Error Unit :=
+  Task.EAsync.ofAsync (Task.Async.await ⟨p.terminalCell, p.terminalToken⟩)
+
+/-- Record the terminal action on the accepted connection. -/
+private def AdmissionPeer.recordTerminal (p : AdmissionPeer) (id : Nat) :
+    Task.EAsync IO.Error Unit :=
+  Task.EAsync.ofAsync (Task.Async.ofIO
+    (p.recordEvent (fun trace event => { trace with terminal := some event }) id))
+
+/-- Send every gated payload, recording each exact array before the send. -/
+private def AdmissionPeer.runSteps (p : AdmissionPeer)
+    (send : ByteArray → Task.EAsync IO.Error Unit) : Task.EAsync IO.Error Unit := do
+  for step in p.steps do
+    Task.EAsync.ofAsync (Task.Async.await ⟨step.cell, step.token⟩)
+    Task.EAsync.ofAsync (Task.Async.ofIO (p.recordPayload step.bytes))
+    send step.bytes
+  if p.steps.size > 0 then p.settleNow
+
+/-- Settle after the terminal action when there were no gated payloads. -/
+private def AdmissionPeer.settleAfterTerminal (p : AdmissionPeer) :
+    Task.EAsync IO.Error Unit :=
+  if p.steps.size == 0 then p.settleNow else pure ()
+
+/-- Start one child for this peer and keep it alive for the peer's lifetime. -/
+private def AdmissionPeer.startChild (p : AdmissionPeer) :
+    Task.EAsync IO.Error (IO.Process.Child serverStdio) := do
+  let some (cert, key) := p.cert
+    | throw (IO.userError "AdmissionPeer: the route needs a certificate for its TLS child")
+  let child ← Task.EAsync.ofAsync (Task.Async.ofIO (spawnChildWith cert key))
+  Task.EAsync.ofAsync (Task.Async.ofIO
+    (p.children.atomically do set ((← get).push child.kill)))
+  pure child
+
+/-- Relay the caller's socket to the child and back; a relay failure is setup. -/
+private def AdmissionPeer.relays (p : AdmissionPeer) (hooks : Runtime.Hooks)
+    (front backend : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  let ended ← Task.EAsync.ofAsync (Task.Async.ofIO (IO.mkRef (none : Option CallerEnd)))
+  let report (error : IO.Error) : Task.EAsync IO.Error Unit := do
+    let recorded ← Task.EAsync.ofAsync (Task.Async.ofIO (p.noteFailure (toString error)))
+    if recorded then p.settleNow
+  let _ ← Task.MonadAsync.spawn
+    (reportBodyFailure report (relayFront hooks front backend ended))
+  let _ ← Task.MonadAsync.spawn
+    (reportBodyFailure report (relay hooks backend front))
+  pure ()
+
+/-- Read the child's handshake marker and banner, then record the handshake. -/
+private def AdmissionPeer.handshake (p : AdmissionPeer) (pool : Runtime.BlockingPool)
+    (hooks : Runtime.Hooks) (child : IO.Process.Child serverStdio) (rest : ByteArray)
+    (id : Nat) : Task.EAsync IO.Error ByteArray := do
+  let (_, rest1) ← cancelChildStep pool hooks "the TLS child's cipher-marker read"
+    (c2ReadUntil child.stdout c2MarkerNeedle 262144 rest)
+  let (_, rest2) ← cancelChildStep pool hooks "the TLS child's banner read"
+    (c2ReadUntil child.stdout c2BannerNeedle 262144 rest1)
+  Task.EAsync.ofAsync (Task.Async.ofIO
+    (p.recordEvent (fun trace event => { trace with handshake := some event }) id))
+  pure rest2
+
+/-- Read until the caller has delivered `need` bytes, or its socket ends. -/
+private partial def admissionDrainPrefix (front : Runtime.Conn) (hooks : Runtime.Hooks)
+    (need seen : Nat) : Task.EAsync IO.Error Unit := do
+  if seen >= need then pure ()
+  else
+    match (← (capture (Runtime.Conn.recv front hooks 65536) :
+        Task.EAsync IO.Error (Except IO.Error (Option ByteArray)))) with
+    | .error _ => pure ()
+    | .ok none => pure ()
+    | .ok (some bytes) => admissionDrainPrefix front hooks need (seen + bytes.size)
+
+/-- Read the caller's WebSocket close frame and answer it, if one arrives. -/
+private def admissionAnswerClose (front : Runtime.Conn) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Unit := do
+  match ← can5NextFrame 0x8 front hooks ByteArray.empty 256 with
+  | .ok (some (payload, _)) =>
+    match (← (capture (Runtime.Conn.send front hooks (c2EncodeServerFrame 0x8 payload)) :
+        Task.EAsync IO.Error (Except IO.Error Unit))) with
+    | .error _ => pure ()
+    | .ok () => pure ()
+  | _ => pure ()
+
+/-- Answer the caller's close frame on a verified-WebSocket child. -/
+private def admissionAnswerCloseChild (pool : Runtime.BlockingPool) (hooks : Runtime.Hooks)
+    (child : IO.Process.Child serverStdio) : Task.EAsync IO.Error Unit := do
+  match (← cancelChildRead pool hooks "the caller's close frame"
+      (can5ReadFrameHandle 0x8 child.stdout ByteArray.empty 256)) with
+  | .ok (payload, _) =>
+    match (← cancelChildRead pool hooks "the close reply"
+        (c2WriteChild child (c2EncodeServerFrame 0x8 payload))) with
+    | _ => pure ()
+  | _ => pure ()
+
+/-- Serve one plain TCP connection: gated payloads, then the configured
+terminal action. -/
+private def AdmissionPeer.serveTcp (p : AdmissionPeer) (hooks : Runtime.Hooks) (id : Nat)
+    (front : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  p.runSteps (fun bytes => Runtime.Conn.send front hooks bytes)
+  match p.terminal with
+  | .none => pure ()
+  | .www => pure ()
+  | .eof =>
+    p.awaitTerminal
+    match (← (capture (Runtime.Conn.shutdown front hooks) :
+        Task.EAsync IO.Error (Except IO.Error Unit))) with
+    | .error error =>
+      throw (IO.userError s!"the admission peer could not end its stream: {error}")
+    | .ok () => pure ()
+    p.recordTerminal id
+  | .error =>
+    p.awaitTerminal
+    -- Leave a bounded remainder of the caller's data unread, then close
+    -- without a shutdown, so the kernel answers with a reset rather than FIN.
+    admissionDrainPrefix front hooks 4096 0
+    match (← (capture (Runtime.Io.closeWait front) :
+        Task.EAsync IO.Error (Except IO.Error Unit))) with
+    | .error error =>
+      throw (IO.userError s!"the admission peer could not reset the connection: {error}")
+    | .ok () => pure ()
+    p.recordTerminal id
+  p.settleAfterTerminal
+  if p.terminal != .error then cancelDrainConn front hooks 64
+
+/-- Serve one direct-TLS HTTP-responder connection: `INFO`, one pinned
+`openssl s_server -www` child, and the caller's request releasing the response
+and `close_notify`. The child's `-trace` output supplies the handshake event and
+its terminal EOF. -/
+private def AdmissionPeer.serveTlsWww (p : AdmissionPeer) (hooks : Runtime.Hooks)
+    (pool : Runtime.BlockingPool) (id : Nat) (front : Runtime.Conn) :
+    Task.EAsync IO.Error Unit := do
+  match (← (capture (Runtime.Conn.send front hooks c2InfoLine) :
+      Task.EAsync IO.Error (Except IO.Error Unit))) with
+  | .error error =>
+    throw (IO.userError s!"the admission peer could not send its INFO line: {error}")
+  | .ok () =>
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (p.recordEvent (fun trace event =>
+        { trace with infoSent := some event, infoBytes := c2InfoLine }) id))
+    let some (cert, key) := p.cert
+      | throw (IO.userError "AdmissionPeer: the -www route needs a certificate")
+    let child ← Task.EAsync.ofAsync (Task.Async.ofIO (spawnChildWww cert key))
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (p.children.atomically do set ((← get).push child.kill)))
+    let (backend, rest0) ← cancelDialChild pool hooks child
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (p.backend.atomically do set (some backend)))
+    let ended ← Task.EAsync.ofAsync
+      (Task.Async.ofIO (IO.mkRef (none : Option CallerEnd)))
+    let reportText (message : String) : Task.EAsync IO.Error Unit := do
+      let recorded ← Task.EAsync.ofAsync (Task.Async.ofIO (p.noteFailure message))
+      if recorded then p.settleNow
+    let reportBody (error : IO.Error) : Task.EAsync IO.Error Unit :=
+      reportText (toString error)
+    let _ ← Task.MonadAsync.spawn
+      (reportBodyFailure reportBody (relayFront hooks front backend ended))
+    let _ ← Task.MonadAsync.spawn
+      (relayReport reportText (relay hooks backend front))
+    match (← cancelChildRead pool hooks "the -www child's handshake trace"
+        (readWwwTrace child.stdout 4096 0)) with
+    | .error message => throw (IO.userError message)
+    | .ok () =>
+      Task.EAsync.ofAsync (Task.Async.ofIO
+        (p.recordEvent (fun trace event => { trace with handshake := some event }) id))
+      -- The child's `-trace` output continues after the handshake; drain it so
+      -- the child never blocks on a full stdout pipe.
+      let _ ← Task.MonadAsync.spawn
+        (cancelChildRead pool hooks "the -www trace drain"
+          (can5DrainToEof child.stdout 1000000))
+      p.awaitTerminal
+      p.recordTerminal id
+      p.settleAfterTerminal
+
+/-- Serve one direct-TLS connection: `INFO`, one child, gated application
+payloads through the child, then the configured terminal action. -/
+private def AdmissionPeer.serveTlsOrdinary (p : AdmissionPeer) (hooks : Runtime.Hooks)
+    (pool : Runtime.BlockingPool) (id : Nat) (front : Runtime.Conn) :
+    Task.EAsync IO.Error Unit := do
+  match (← (capture (Runtime.Conn.send front hooks c2InfoLine) :
+      Task.EAsync IO.Error (Except IO.Error Unit))) with
+  | .error error =>
+    throw (IO.userError s!"the admission peer could not send its INFO line: {error}")
+  | .ok () =>
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (p.recordEvent (fun trace event =>
+        { trace with infoSent := some event, infoBytes := c2InfoLine }) id))
+    let child ← p.startChild
+    let (backend, rest0) ← cancelDialChild pool hooks child
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (p.backend.atomically do set (some backend)))
+    p.relays hooks front backend
+    let _ ← p.handshake pool hooks child rest0 id
+    p.runSteps (fun bytes => cancelChildSend pool hooks child bytes)
+    match p.terminal with
+    | .none => pure ()
+    | .www => pure ()
+    | .eof =>
+      p.awaitTerminal
+      let backend? ← Task.EAsync.ofAsync (Task.Async.ofIO
+        (p.backend.atomically do return (← get)))
+      match backend? with
+      | none => throw (IO.userError "the admission peer has no TLS backend to end")
+      | some backend =>
+        match (← (capture (Runtime.Conn.shutdown backend hooks) :
+            Task.EAsync IO.Error (Except IO.Error Unit))) with
+        | .error error =>
+          throw (IO.userError s!"the admission peer could not end its TLS stream: {error}")
+        | .ok () => pure ()
+      p.recordTerminal id
+    | .error =>
+      p.awaitTerminal
+      -- A transport end without `close_notify` is the TLS layer's truncation.
+      match (← (capture (Runtime.Conn.shutdown front hooks) :
+          Task.EAsync IO.Error (Except IO.Error Unit))) with
+      | .error error =>
+        throw (IO.userError s!"the admission peer could not truncate the TLS stream: {error}")
+      | .ok () => pure ()
+      p.recordTerminal id
+    p.settleAfterTerminal
+
+/-- Serve one plain WebSocket connection: Upgrade, gated binary messages, then
+the configured terminal action. -/
+private def AdmissionPeer.serveWs (p : AdmissionPeer) (hooks : Runtime.Hooks) (id : Nat)
+    (front : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  match ← readFrontUpgrade hooks front ByteArray.empty 16 with
+  | .error message => throw (IO.userError message)
+  | .ok head =>
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (p.recordEvent (fun trace event => { trace with upgrade := some event }) id))
+    match head.headerValue? "sec-websocket-key".toUTF8 with
+    | none => throw (IO.userError "the Upgrade request carried no Sec-WebSocket-Key")
+    | some key =>
+      Runtime.Conn.send front hooks (wss101 key).toUTF8
+      Task.EAsync.ofAsync (Task.Async.ofIO
+        (p.recordEvent (fun trace event =>
+          { trace with upgradeResponse := some event }) id))
+      p.runSteps (fun bytes =>
+        Runtime.Conn.send front hooks (c2EncodeServerFrame 0x2 bytes))
+      match p.terminal with
+      | .none => admissionAnswerClose front hooks
+      | .www => pure ()
+      | .eof =>
+        p.awaitTerminal
+        Runtime.Conn.send front hooks (c2EncodeServerFrame 0x8 ByteArray.empty)
+        p.recordTerminal id
+        p.settleAfterTerminal
+        admissionAnswerClose front hooks
+      | .error =>
+        p.awaitTerminal
+        Runtime.Conn.send front hooks (c2EncodeServerFrame 0x1 "L1C text".toUTF8)
+        p.recordTerminal id
+        match p.postError with
+        | some bytes =>
+          Runtime.Conn.send front hooks (c2EncodeServerFrame 0x2 bytes)
+          Task.EAsync.ofAsync (Task.Async.ofIO
+            (p.recordEvent (fun trace event =>
+              { trace with postErrorSent := some event, postErrorBytes := bytes }) id))
+        | none => pure ()
+        p.settleAfterTerminal
+        cancelDrainConn front hooks 64
+
+/-- Serve one verified-WebSocket connection: `INFO`, one TLS child, the
+Upgrade inside the verified session, gated binary messages, then the configured
+terminal action. -/
+private def AdmissionPeer.serveWss (p : AdmissionPeer) (hooks : Runtime.Hooks)
+    (pool : Runtime.BlockingPool) (id : Nat) (front : Runtime.Conn) :
+    Task.EAsync IO.Error Unit := do
+  let child ← p.startChild
+  let (backend, rest0) ← cancelDialChild pool hooks child
+  Task.EAsync.ofAsync (Task.Async.ofIO
+    (p.backend.atomically do set (some backend)))
+  p.relays hooks front backend
+  let rest2 ← p.handshake pool hooks child rest0 id
+  let (headBytes, _rest3) ← cancelChildStep pool hooks "the decrypted Upgrade head read"
+    (c2ReadHeadHandle child.stdout rest2 256)
+  match LeanIn.Http.H1.parseHead headBytes 0 {} with
+  | .incomplete => throw (IO.userError "the decrypted Upgrade head was incomplete")
+  | .failed error =>
+    throw (IO.userError s!"the decrypted Upgrade head did not parse: {repr error}")
+  | .ok head _ =>
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (p.recordEvent (fun trace event => { trace with upgrade := some event }) id))
+    match head.headerValue? "sec-websocket-key".toUTF8 with
+    | none => throw (IO.userError "the decrypted Upgrade carried no Sec-WebSocket-Key")
+    | some key =>
+      cancelChildSend pool hooks child (wss101 key).toUTF8
+      Task.EAsync.ofAsync (Task.Async.ofIO
+        (p.recordEvent (fun trace event =>
+          { trace with upgradeResponse := some event }) id))
+      p.runSteps (fun bytes =>
+        cancelChildSend pool hooks child (c2EncodeServerFrame 0x2 bytes))
+      match p.terminal with
+      | .none => admissionAnswerCloseChild pool hooks child
+      | .www => pure ()
+      | .eof =>
+        p.awaitTerminal
+        cancelChildSend pool hooks child (c2EncodeServerFrame 0x8 ByteArray.empty)
+        p.recordTerminal id
+        p.settleAfterTerminal
+        admissionAnswerCloseChild pool hooks child
+      | .error =>
+        p.awaitTerminal
+        cancelChildSend pool hooks child (c2EncodeServerFrame 0x1 "L1C text".toUTF8)
+        p.recordTerminal id
+        match p.postError with
+        | some bytes =>
+          cancelChildSend pool hooks child (c2EncodeServerFrame 0x2 bytes)
+          Task.EAsync.ofAsync (Task.Async.ofIO
+            (p.recordEvent (fun trace event =>
+              { trace with postErrorSent := some event, postErrorBytes := bytes }) id))
+        | none => pure ()
+        p.settleAfterTerminal
+
+/-- Serve one direct-TLS connection: the HTTP-responder mode when configured,
+otherwise the gated-payload mode. -/
+private def AdmissionPeer.serveTls (p : AdmissionPeer) (hooks : Runtime.Hooks)
+    (pool : Runtime.BlockingPool) (id : Nat) (front : Runtime.Conn) :
+    Task.EAsync IO.Error Unit :=
+  if p.terminal == .www then p.serveTlsWww hooks pool id front
+  else p.serveTlsOrdinary hooks pool id front
+
+/-- Serve the one accepted connection according to the peer's route. -/
+private def AdmissionPeer.serveRoute (p : AdmissionPeer) (hooks : Runtime.Hooks)
+    (pool : Runtime.BlockingPool) (id : Nat) (front : Runtime.Conn) :
+    Task.EAsync IO.Error Unit :=
+  match p.route with
+  | .tcp => p.serveTcp hooks id front
+  | .tls => p.serveTls hooks pool id front
+  | .ws => p.serveWs hooks id front
+  | .wss => p.serveWss hooks pool id front
+
+/-- Accept one connection and serve it. A setup failure makes the trace final
+with that failure, which the scenario reports rather than reading as data. -/
+partial def AdmissionPeer.serve (p : AdmissionPeer) (hooks : Runtime.Hooks)
+    (pool : Runtime.BlockingPool) : Task.EAsync IO.Error Unit := do
+  let front ← Runtime.Listener.accept p.listener hooks
+  let id := 1
+  Task.EAsync.ofAsync (Task.Async.ofIO
+    (p.recordEvent (fun trace event => { trace with accepted := some event }) id))
+  match (← (capture (p.serveRoute hooks pool id front) :
+      Task.EAsync IO.Error (Except IO.Error Unit))) with
+  | .ok () => pure ()
+  | .error error =>
+    let recorded ← Task.EAsync.ofAsync (Task.Async.ofIO (p.noteFailure (toString error)))
+    if recorded then c2SettleNow p.settle
+
 end NatsTransportLeanInTest.ChannelPeers
 
 end
