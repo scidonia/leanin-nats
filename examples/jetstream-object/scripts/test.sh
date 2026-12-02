@@ -6,6 +6,8 @@
 #
 #   (no argument)  JO1  object operations: JetStreamObjectContract.lean
 #   JO2            purge failure:      JetStreamObjectPurgeFailureContract.lean
+#   JO3            metadata watch:     JetStreamObjectWatchContract.lean
+#   JO4            bucket lifecycle:   JetStreamObjectBucketLifecycleContract.lean
 #
 # JO1 runs against an isolated real broker: `nats-server -js` with a store
 # directory under this run's temporary directory, listening on a kernel-chosen
@@ -14,6 +16,16 @@
 #
 # JO2 starts no broker.  Its driver builds its own caller-supplied fake broker,
 # so no process, socket or external file is involved.
+#
+# JO3 runs against the same isolated real broker as JO1.  Its driver creates an
+# empty bucket, starts a `.new` metadata watch, and consumes each entry between
+# the put, delete and sentinel put it performs, so no pull depends on a sleep,
+# clock or retry schedule.
+#
+# JO4 runs against the same isolated real broker as JO1.  Its driver reads the
+# bucket status, puts one object, updates the max bytes and deletes the bucket
+# through the public client, and observes the raw configuration and the
+# post-delete absence over a second TCP connection.
 #
 # The example's adapter is built first.  The selected driver is run through
 # `lake env lean --run` from this directory, so it sees this package's own
@@ -26,6 +38,8 @@
 #
 #   nix develop -c bash examples/jetstream-object/scripts/test.sh JO1
 #   nix develop -c bash examples/jetstream-object/scripts/test.sh JO2
+#   nix develop -c bash examples/jetstream-object/scripts/test.sh JO3
+#   nix develop -c bash examples/jetstream-object/scripts/test.sh JO4
 set -euo pipefail
 
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -41,8 +55,16 @@ case "$selector" in
     driver="JetStreamObjectPurgeFailureContract.lean"
     with_broker=0
     ;;
+  JO3)
+    driver="JetStreamObjectWatchContract.lean"
+    with_broker=1
+    ;;
+  JO4)
+    driver="JetStreamObjectBucketLifecycleContract.lean"
+    with_broker=1
+    ;;
   *)
-    echo "unknown scenario selector '$selector': expected JO1 or JO2" >&2
+    echo "unknown scenario selector '$selector': expected JO1, JO2, JO3 or JO4" >&2
     exit 2
     ;;
 esac

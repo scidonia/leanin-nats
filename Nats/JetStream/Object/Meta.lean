@@ -25,6 +25,12 @@
   padded base64url of the raw name's UTF-8 bytes, so a slash, whitespace or
   non-ASCII character in the name cannot change the subject's shape.
 
+  The module also holds the pure shape of a metadata watch: a delivered
+  metadata document is a [`Watch.Entry`], and its [`Watch.Kind`] is `delete`
+  when the document is a tombstone and `put` otherwise, so the classification
+  reads the decoded metadata's `deleted` member rather than a header or a
+  subject.  A [`Watch.Handle`] names the pull consumer a watch owns.
+
   This is the leaf module that imports `Lean.Data.Json`; the object values stay
   in `Nats.JetStream.Object` and import no JSON library.
 -/
@@ -141,6 +147,69 @@ def metaSubjectFor (bucket name : String) : String :=
 /-- The metadata subject of an object's record. -/
 def Meta.metaSubject (objectMeta : Meta) : String :=
   metaSubjectFor objectMeta.bucket objectMeta.name
+
+/-! ## Watch events -/
+
+/- The pure shape of a metadata watch: what one metadata delivery reports and
+the consumer the watch owns.
+
+A watch reads `$O.<bucket>.M.>` through a pull consumer, so every delivery is a
+metadata document for one object.  A tombstone is a deletion and every other
+document is a put; the classification comes from the document's `deleted`
+member, because the metadata subject is per object and the message itself does
+not name the operation.  This module holds no IO and no client, so a client
+classifies a delivery into these values and a caller reads them without a
+socket.
+-/
+namespace Watch
+
+/-- What one metadata delivery reports. -/
+inductive Kind where
+  /-- A live metadata record: the object was put. -/
+  | put
+  /-- A deletion tombstone: the object was deleted. -/
+  | delete
+  deriving Repr, DecidableEq, BEq
+
+namespace Kind
+
+/-- Classify a metadata record: a tombstone is a deletion, anything else a put. -/
+def ofMeta (objectMeta : Meta) : Kind :=
+  if objectMeta.deleted then .delete else .put
+
+end Kind
+
+/-- One metadata change a watch delivered. -/
+structure Entry where
+  /-- The metadata document the broker delivered. -/
+  metadata : Meta
+  /-- Whether the document is a put or a deletion tombstone. -/
+  kind : Kind
+  deriving Repr, DecidableEq, BEq
+
+namespace Entry
+
+/-- The object name the entry reports. -/
+def name (entry : Entry) : String := entry.metadata.name
+
+/-- Classify one decoded metadata record as a watch entry. -/
+def ofMeta (objectMeta : Meta) : Entry :=
+  { metadata := objectMeta, kind := Kind.ofMeta objectMeta }
+
+end Entry
+
+/-- The pull consumer a watch owns.
+
+The handle names the consumer a caller's `stopWatch` deletes, so it carries the
+stream and consumer names unchanged. -/
+structure Handle where
+  /-- The bucket's stream: `OBJ_<bucket>`. -/
+  stream : String
+  /-- The consumer's name. -/
+  consumer : String
+  deriving Repr, DecidableEq, BEq
+
+end Watch
 
 end Object
 end JetStream
