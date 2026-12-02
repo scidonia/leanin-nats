@@ -193,22 +193,67 @@ it once more before the pull request opens.
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#user",
+      "reason": "The user accepted the v2.15.3 limitation: a non-destructive storage change is impossible, so the criterion is history and max-age updates, with a storage change a typed refusal that leaves data intact",
+      "changes": [
+        {
+          "item": "K2",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The KV client enumerates a bucket's keys, reports a bucket's stream settings and state, updates its history, age and storage, and deletes the bucket and its consumers, each with its own typed error.",
+          "to": "The KV client enumerates a bucket's keys, reports a bucket's stream settings, state and per-key retained message counts, updates its history and max age, and deletes the bucket and its consumers, each with its own typed error; a storage-type change is a typed refusal that leaves the bucket unchanged on nats-server v2.15.3."
+        }
+      ]
+    }
+  ],
   "gate": "nix develop -c bash scripts/check.sh",
   "collector": "feat/jetstream-completion",
   "interfaces": [
-    {"id": "KVKEYS", "name": "KV enumeration and bucket lifecycle", "owner": "K2", "surface": ["Nats/JetStream/Kv/Client.lean"]},
-    {"id": "OBJWATCH", "name": "object meta watch and bucket lifecycle", "owner": "O1", "surface": ["Nats/JetStream/Object/Client.lean"]},
-    {"id": "OBJLINK", "name": "object link, seal and metadata update", "owner": "O2", "surface": ["Nats/JetStream/Object/Client.lean"]},
-    {"id": "ADMIN", "name": "stream and consumer administration client", "owner": "A1", "surface": ["Nats/JetStream/Admin/Client.lean"]}
+    {
+      "id": "KVKEYS",
+      "name": "KV enumeration and bucket lifecycle",
+      "owner": "K2",
+      "surface": [
+        "Nats/JetStream/Kv/Client.lean"
+      ]
+    },
+    {
+      "id": "OBJWATCH",
+      "name": "object meta watch and bucket lifecycle",
+      "owner": "O1",
+      "surface": [
+        "Nats/JetStream/Object/Client.lean"
+      ]
+    },
+    {
+      "id": "OBJLINK",
+      "name": "object link, seal and metadata update",
+      "owner": "O2",
+      "surface": [
+        "Nats/JetStream/Object/Client.lean"
+      ]
+    },
+    {
+      "id": "ADMIN",
+      "name": "stream and consumer administration client",
+      "owner": "A1",
+      "surface": [
+        "Nats/JetStream/Admin/Client.lean"
+      ]
+    }
   ],
-  "amendments": [],
   "items": [
     {
       "id": "K1",
       "title": "KV live watch demo",
       "outcome": "One driver watches a bucket from a chosen sequence while a second connection puts, deletes and purges keys; every event is reported in stream order until a sentinel key arrives, the watch and its consumer stop cleanly, and a single-key watch filters another key's publish.",
       "dependsOn": [],
-      "ownedPaths": ["examples/jetstream-kv"],
+      "ownedPaths": [
+        "examples/jetstream-kv"
+      ],
       "overlap": "exclusive",
       "profile": "Standard",
       "workflow": "build-first",
@@ -224,10 +269,18 @@ it once more before the pull request opens.
     {
       "id": "K2",
       "title": "KV keys and bucket lifecycle",
-      "outcome": "The KV client enumerates a bucket's keys, reports a bucket's stream settings and state, updates its history, age and storage, and deletes the bucket and its consumers, each with its own typed error.",
-      "dependsOn": ["K1"],
-      "consumes": ["KVKEYS"],
-      "ownedPaths": ["Nats/JetStream/Kv/Client.lean", "Nats/JetStream/Kv/Bucket.lean", "examples/jetstream-kv"],
+      "outcome": "The KV client enumerates a bucket's keys, reports a bucket's stream settings, state and per-key retained message counts, updates its history and max age, and deletes the bucket and its consumers, each with its own typed error; a storage-type change is a typed refusal that leaves the bucket unchanged on nats-server v2.15.3.",
+      "dependsOn": [
+        "K1"
+      ],
+      "consumes": [
+        "KVKEYS"
+      ],
+      "ownedPaths": [
+        "Nats/JetStream/Kv/Client.lean",
+        "Nats/JetStream/Kv/Bucket.lean",
+        "examples/jetstream-kv"
+      ],
       "overlap": "exclusive",
       "profile": "Standard",
       "workflow": "build-first",
@@ -245,8 +298,14 @@ it once more before the pull request opens.
       "title": "Object meta watch and bucket lifecycle",
       "outcome": "The object client watches a bucket's metadata subject and yields each metadata change as a put or delete with its name; it reports bucket status, updates the bucket's max bytes and deletes the bucket.",
       "dependsOn": [],
-      "consumes": ["OBJWATCH"],
-      "ownedPaths": ["Nats/JetStream/Object/Client.lean", "Nats/JetStream/Object/Meta.lean", "examples/jetstream-object"],
+      "consumes": [
+        "OBJWATCH"
+      ],
+      "ownedPaths": [
+        "Nats/JetStream/Object/Client.lean",
+        "Nats/JetStream/Object/Meta.lean",
+        "examples/jetstream-object"
+      ],
       "overlap": "exclusive",
       "profile": "Standard",
       "workflow": "build-first",
@@ -263,9 +322,17 @@ it once more before the pull request opens.
       "id": "O2",
       "title": "Object link, seal and metadata update",
       "outcome": "The object client creates and reads a link to an object or a bucket, seals a bucket so later puts are refused with a typed error, and updates an object's description and metadata without re-uploading its chunks.",
-      "dependsOn": ["O1"],
-      "consumes": ["OBJLINK"],
-      "ownedPaths": ["Nats/JetStream/Object/Client.lean", "Nats/JetStream/Object/Meta.lean", "examples/jetstream-object"],
+      "dependsOn": [
+        "O1"
+      ],
+      "consumes": [
+        "OBJLINK"
+      ],
+      "ownedPaths": [
+        "Nats/JetStream/Object/Client.lean",
+        "Nats/JetStream/Object/Meta.lean",
+        "examples/jetstream-object"
+      ],
       "overlap": "exclusive",
       "profile": "Standard",
       "workflow": "build-first",
@@ -283,8 +350,15 @@ it once more before the pull request opens.
       "title": "Stream and consumer administration client",
       "outcome": "A transport-neutral administration client drives create, info, update, delete, list and names for streams and create, info, delete, list and names for consumers over the existing request shapes, adding the missing list and names builders, with one example demonstrating the lifecycles and listings.",
       "dependsOn": [],
-      "consumes": ["ADMIN"],
-      "ownedPaths": ["Nats/JetStream/Admin/Client.lean", "Nats/JetStream/Api/Stream.lean", "Nats/JetStream/Api/Consumer.lean", "examples/jetstream-admin"],
+      "consumes": [
+        "ADMIN"
+      ],
+      "ownedPaths": [
+        "Nats/JetStream/Admin/Client.lean",
+        "Nats/JetStream/Api/Stream.lean",
+        "Nats/JetStream/Api/Consumer.lean",
+        "examples/jetstream-admin"
+      ],
       "overlap": "exclusive",
       "profile": "Standard",
       "workflow": "build-first",
@@ -301,9 +375,23 @@ it once more before the pull request opens.
       "id": "T1",
       "title": "Register the new surfaces and gate steps",
       "outcome": "The pure additions are imported where they are pure, the new check modules run in the default suite, and the gate builds and runs the new example contracts, failing when a selected driver is absent.",
-      "dependsOn": ["K2", "O1", "O2", "A1"],
-      "consumes": ["KVKEYS", "OBJWATCH", "OBJLINK", "ADMIN"],
-      "ownedPaths": ["Nats.lean", "NatsTest/JetStream.lean", "scripts/check.sh"],
+      "dependsOn": [
+        "K2",
+        "O1",
+        "O2",
+        "A1"
+      ],
+      "consumes": [
+        "KVKEYS",
+        "OBJWATCH",
+        "OBJLINK",
+        "ADMIN"
+      ],
+      "ownedPaths": [
+        "Nats.lean",
+        "NatsTest/JetStream.lean",
+        "scripts/check.sh"
+      ],
       "overlap": "advisory",
       "overlapNote": "Nats.lean, NatsTest/JetStream.lean and scripts/check.sh are shared registration files; the conductor merges at acceptance and re-gates",
       "profile": "Standard",
@@ -321,9 +409,27 @@ it once more before the pull request opens.
       "id": "D1",
       "title": "Document the completion surfaces",
       "outcome": "The repository pages and the three example READMEs describe the watch, enumeration, administration and object parity surfaces with re-derived counts, separated live and scripted evidence, the observed broker version, and the explicit out-of-scope list.",
-      "dependsOn": ["T1"],
-      "consumes": ["KVKEYS", "OBJWATCH", "OBJLINK", "ADMIN"],
-      "ownedPaths": ["README.md", "docs/architecture.md", "packages/README.md", "code_map", "AGENTS.md", "flake.nix", "examples/jetstream-kv/README.md", "examples/jetstream-object/README.md", "examples/jetstream-admin/README.md", "scripts/check.sh"],
+      "dependsOn": [
+        "T1"
+      ],
+      "consumes": [
+        "KVKEYS",
+        "OBJWATCH",
+        "OBJLINK",
+        "ADMIN"
+      ],
+      "ownedPaths": [
+        "README.md",
+        "docs/architecture.md",
+        "packages/README.md",
+        "code_map",
+        "AGENTS.md",
+        "flake.nix",
+        "examples/jetstream-kv/README.md",
+        "examples/jetstream-object/README.md",
+        "examples/jetstream-admin/README.md",
+        "scripts/check.sh"
+      ],
       "overlap": "advisory",
       "overlapNote": "documentation surfaces only; scripts/check.sh follows T1's registration edit",
       "profile": "Standard",
