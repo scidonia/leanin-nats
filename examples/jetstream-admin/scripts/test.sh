@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Run a JetStream administration scenario against an isolated real broker.
+#
+# The optional first argument selects the scenario; no argument runs AD1.
+#
+#   (no argument)  AD1  stream create/info/update/delete: JetStreamAdminAD1Contract.lean
+#   AD2                consumer create/info/delete:      JetStreamAdminAD2Contract.lean
+#   AD3                stream and consumer list/names:   JetStreamAdminAD3Contract.lean
+#
+# The broker is `nats-server -js` with a store directory under this run's
+# temporary directory, listening on a kernel-chosen loopback port.  The script
+# prints the broker's observed version, and the store directory and the broker
+# are both removed by the exit trap, so a run leaves no process and no state
+# behind.  No external network is used.
+#
+# The example package is built first; the selected driver is run through
+# `lake env lean --run` from this directory, so it sees this package's own
+# dependencies, and it receives the broker's port as its first argument and in
+# `NATS_JETSTREAM_ADMIN_PORT`.  The driver is required: a run without it fails,
+# because an absent scenario check must not become a build-only success.
+#
+# Run from the flake's shell:
+#
+#   nix develop -c bash examples/jetstream-admin/scripts/test.sh [AD2|AD3]
+set -euo pipefail
+
+package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$package"
+
+selector="${1:-AD1}"
+case "$selector" in
+  AD1) driver="JetStreamAdminAD1Contract.lean" ;;
+  AD2) driver="JetStreamAdminAD2Contract.lean" ;;
+  AD3) driver="JetStreamAdminAD3Contract.lean" ;;
+  *)
+    echo "unknown scenario selector '$selector': expected AD1, AD2 or AD3" >&2
+    exit 2
+    ;;
+esac
+
+tmp="$(mktemp -d)"
+mkdir -p "$tmp/store"
+broker_pid=""
+port=""
+
+cleanup() {
+  if [[ -n "$broker_pid" ]] && kill -0 "$broker_pid" 2>/dev/null; then
+    kill "$broker_pid" 2>/dev/null || true
+    for _ in {1..50}; do
+      kill -0 "$broker_pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -KILL "$broker_pid" 2>/dev/null || true
+    wait "$broker_pid" 2>/dev/null || true
+  fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT INT TERM
+
+echo "== $(nats-server --version)"
+
+lake build
+
+# `-p -1` lets the kernel choose a free port; the server reports it on its
+# readiness line, which is what this loop reads.
+nats-server -a 127.0.0.1 -p -1 -js -sd "$tmp/store" > "$tmp/broker.log" 2>&1 &
+broker_pid=$!
+
+for _ in {1..200}; do
+  if ! kill -0 "$broker_pid" 2>/dev/null; then
+    echo "nats-server exited before it was ready:" >&2
+    cat "$tmp/broker.log" >&2
+    exit 1
+  fi
+  text=""
+  if [[ -f "$tmp/broker.log" ]]; then
+    text="$(< "$tmp/broker.log")"
+  fi
+  if [[ "$text" == *"Server is ready"* ]]; then
+    rest="${text##*Listening for client connections on }"
+    rest="${rest%%$'\n'*}"
+    candidate="${rest##*:}"
+    if [[ "$candidate" =~ ^[0-9]+$ ]]; then
+      port="$candidate"
+      break
+    fi
+  fi
+  sleep 0.05
+done
+
+if [[ -z "$port" ]]; then
+  echo "nats-server did not report a client port:" >&2
+  cat "$tmp/broker.log" >&2
+  exit 1
+fi
+
+if [[ ! -f "$driver" ]]; then
+  echo "$driver is absent: the $selector driver is required," >&2
+  echo "so the broker on 127.0.0.1:$port was started but nothing could run." >&2
+  exit 1
+fi
+
+NATS_JETSTREAM_ADMIN_PORT="$port" timeout 120 lake env lean --run "$driver" "$port"

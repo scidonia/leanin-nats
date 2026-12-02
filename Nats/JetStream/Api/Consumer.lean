@@ -2,11 +2,13 @@
   The consumer administration exchanges: the `$JS.API.CONSUMER` request
   subjects, their request bodies and the typed responses.
 
-  A consumer is addressed by two names, the stream it belongs to and the
+  A consumer operation addresses two names, the stream it belongs to and the
   consumer's own name, and both are tokens of the administration subject.  A
   name that is not a single subject token would change the subject's token
   count or inject a wildcard, so the subject constructors refuse it instead of
-  building a subject the server would route elsewhere.
+  building a subject the server would route elsewhere.  `CONSUMER.LIST` and
+  `CONSUMER.NAMES` address only the stream: they list that stream's consumers
+  and carry no consumer token.
 
   `CONSUMER.CREATE` names its stream twice: once as the subject's stream and
   once in the body's `stream_name` member.  The server requires the two to
@@ -14,7 +16,9 @@
   configuration that names its consumer through `name` or `durable_name` must
   name the same consumer as the subject; a configuration whose two name
   members disagree is already refused by the configuration decoder.
-  `CONSUMER.INFO` and `CONSUMER.DELETE` carry an empty object.
+  `CONSUMER.INFO` and `CONSUMER.DELETE` carry an empty object.  `CONSUMER.LIST`
+  and `CONSUMER.NAMES` carry the paging offset, omitted when absent; the
+  server's consumer listing has no subject filter.
 
   Every response carries a `type` string.  On success the value must be the
   operation's own literal; on a present `error` the type is not compared,
@@ -25,7 +29,10 @@
   refusals; a member this layer does not model is ignored.
 
   `CONSUMER.CREATE` and `CONSUMER.INFO` answer with the same consumer
-  description, and `CONSUMER.DELETE` with a success flag.
+  description, and `CONSUMER.DELETE` with a success flag.  `CONSUMER.LIST`
+  answers with an array of those consumer descriptions and `CONSUMER.NAMES`
+  with an array of names; both carry the paging totals once at the top level,
+  and each listed consumer description has no envelope `type` of its own.
 -/
 import Lean.Data.Json
 import Nats.Subject
@@ -73,6 +80,25 @@ def info? (stream consumer : String) : Except String String :=
 /-- The `$JS.API.CONSUMER.DELETE.{stream}.{consumer}` subject. -/
 def delete? (stream consumer : String) : Except String String :=
   subject? "DELETE" stream consumer
+
+/-- Build a consumer-listing subject whose final token is the stream, not a
+consumer name.
+
+The stream is checked exactly as it is for the consumer-addressed subjects; a
+stream name that is not a single subject token would build a subject the
+server would route elsewhere. -/
+private def streamSubject? (operation stream : String) : Except String String := do
+  if !isToken stream then
+    throw s!"{stream} is not a stream name: a stream name is a single nonempty subject token"
+  pure s!"{subjectPrefix}.{operation}.{stream}"
+
+/-- The `$JS.API.CONSUMER.LIST.{stream}` subject. -/
+def list? (stream : String) : Except String String :=
+  streamSubject? "LIST" stream
+
+/-- The `$JS.API.CONSUMER.NAMES.{stream}` subject. -/
+def names? (stream : String) : Except String String :=
+  streamSubject? "NAMES" stream
 
 end ConsumerSubject
 
@@ -161,6 +187,60 @@ def body (_request : InfoRequest) : Json := emptyBody
 
 end InfoRequest
 
+/-- The body a `CONSUMER.LIST` or `CONSUMER.NAMES` request carries: the paging
+offset, omitted when absent. -/
+private def pageBody (offset : Option Int) : Json :=
+  Json.mkObj <|
+    (match offset with
+     | some value => [("offset", Lean.toJson value)]
+     | none => [])
+
+/-- A `CONSUMER.LIST` exchange: the stream-addressed request subject and the
+offset this page starts at.  Consumer listing has no subject filter. -/
+structure ListRequest where
+  /-- `$JS.API.CONSUMER.LIST.{stream}`. -/
+  subject : String
+  /-- How many matching consumers to skip before this page. -/
+  offset : Option Int := none
+  deriving Repr, DecidableEq, BEq
+
+namespace ListRequest
+
+/-- Build a consumer-list request for `stream`, refusing a stream name that is
+not a single subject token. -/
+def make? (stream : String) (offset : Option Int) : Except String ListRequest := do
+  let subject ← ConsumerSubject.list? stream
+  pure { subject, offset }
+
+/-- The request body: the present paging offset. -/
+def body (request : ListRequest) : Json :=
+  pageBody request.offset
+
+end ListRequest
+
+/-- A `CONSUMER.NAMES` exchange: the stream-addressed request subject and the
+offset this page starts at.  Consumer names have no subject filter. -/
+structure NamesRequest where
+  /-- `$JS.API.CONSUMER.NAMES.{stream}`. -/
+  subject : String
+  /-- How many matching consumer names to skip before this page. -/
+  offset : Option Int := none
+  deriving Repr, DecidableEq, BEq
+
+namespace NamesRequest
+
+/-- Build a consumer-names request for `stream`, refusing a stream name that is
+not a single subject token. -/
+def make? (stream : String) (offset : Option Int) : Except String NamesRequest := do
+  let subject ← ConsumerSubject.names? stream
+  pure { subject, offset }
+
+/-- The request body: the present paging offset. -/
+def body (request : NamesRequest) : Json :=
+  pageBody request.offset
+
+end NamesRequest
+
 /-- A `CONSUMER.DELETE` exchange: the request subject and an empty body. -/
 structure DeleteRequest where
   /-- `$JS.API.CONSUMER.DELETE.{stream}.{consumer}`. -/
@@ -242,6 +322,21 @@ private def boolMember (label : String) (key : String) (json : Json) : Except St
 private def decodedMember [FromJson α] (label : String) (key : String) (json : Json) :
     Except String α := do
   asDecoded label key (← member label json key)
+
+/-- A required array member, left as its elements for the caller to decode.
+
+A JSON `null` is an empty array, the encoding a server can use for an
+uninitialized list slice.  A non-null member that is not an array is still a
+typed refusal. -/
+private def arrayMember (label : String) (key : String) (json : Json) :
+    Except String (Array Json) := do
+  let value ← member label json key
+  match value with
+  | .null => pure #[]
+  | _ =>
+    match value.getArr? with
+    | .ok elements => pure elements
+    | .error _ => throw s!"{label} member {key} must be an array, got {value.compress}"
 
 /-- An optional string member; an absent key is `none` and a present value
 must be a string.  Only the key's absence means "not reported". -/
@@ -342,6 +437,32 @@ instance : FromJson ConsumerInfo := ⟨ofJson?⟩
 
 end ConsumerInfo
 
+/-- A `CONSUMER.LIST` success: one page of consumer descriptions and the
+paging totals the server reported for them. -/
+structure ConsumerListResponse where
+  /-- The consumers this page lists. -/
+  consumers : Array ConsumerInfo
+  /-- How many matching consumers exist in total. -/
+  total : Int
+  /-- How many matching consumers this page skips. -/
+  offset : Int
+  /-- How many matching consumers this page may list. -/
+  limit : Int
+  deriving Repr, DecidableEq, BEq
+
+/-- A `CONSUMER.NAMES` success: one page of consumer names and the paging
+totals the server reported for them. -/
+structure ConsumerNamesResponse where
+  /-- The consumer names this page lists. -/
+  consumers : Array String
+  /-- How many matching consumer names exist in total. -/
+  total : Int
+  /-- How many matching consumer names this page skips. -/
+  offset : Int
+  /-- How many matching consumer names this page may list. -/
+  limit : Int
+  deriving Repr, DecidableEq, BEq
+
 /-- The consumer-delete response. -/
 structure ConsumerDeleteResponse where
   /-- Whether the server deleted the consumer. -/
@@ -438,6 +559,86 @@ def ofJsonString? (text : String) : Except String InfoResult :=
   Json.parse text >>= ofJson?
 
 end InfoResult
+
+/-- A consumer-list response, or the API error the server reported. -/
+inductive ListResult where
+  /-- The server answered with the operation's success shape. -/
+  | ok (response : ConsumerListResponse)
+  /-- The server refused the request or could not carry it out. -/
+  | error (error : ApiError)
+  deriving Repr, DecidableEq, BEq
+
+namespace ListResult
+
+/-- The success `type` value this operation's responses carry. -/
+private def responseType : String :=
+  "io.nats.jetstream.api.v1.consumer_list_response"
+
+/-- Decode a consumer-list response.
+
+A present `error` decides the outcome whatever the `type` says.  Otherwise the
+`type` must be exactly this operation's success literal and each `consumers`
+entry is decoded as the same consumer description `CONSUMER.INFO` carries.
+Members this layer does not model, such as the clustered `missing` and
+`offline` lists, are ignored. -/
+def ofJson? (json : Json) : Except String ListResult := do
+  let (type, error?) ← envelope "consumer list response" json
+  match error? with
+  | some apiError => pure (.error apiError)
+  | none => do
+    if type != responseType then
+      throw s!"consumer list response has type {repr type}, expected {repr responseType}"
+    let elements ← arrayMember "consumer list response" "consumers" json
+    let consumers ← elements.mapM ConsumerInfo.ofJson?
+    let total ← intMember "consumer list response" "total" json
+    let offset ← intMember "consumer list response" "offset" json
+    let limit ← intMember "consumer list response" "limit" json
+    pure (.ok { consumers, total, offset, limit })
+
+/-- Decode a consumer-list response from a JSON document. -/
+def ofJsonString? (text : String) : Except String ListResult :=
+  Json.parse text >>= ofJson?
+
+end ListResult
+
+/-- A consumer-names response, or the API error the server reported. -/
+inductive NamesResult where
+  /-- The server answered with the operation's success shape. -/
+  | ok (response : ConsumerNamesResponse)
+  /-- The server refused the request or could not carry it out. -/
+  | error (error : ApiError)
+  deriving Repr, DecidableEq, BEq
+
+namespace NamesResult
+
+/-- The success `type` value this operation's responses carry. -/
+private def responseType : String :=
+  "io.nats.jetstream.api.v1.consumer_names_response"
+
+/-- Decode a consumer-names response.
+
+A present `error` decides the outcome whatever the `type` says.  Otherwise the
+`type` must be exactly this operation's success literal and the `consumers`
+member is decoded as an array of names. -/
+def ofJson? (json : Json) : Except String NamesResult := do
+  let (type, error?) ← envelope "consumer names response" json
+  match error? with
+  | some apiError => pure (.error apiError)
+  | none => do
+    if type != responseType then
+      throw s!"consumer names response has type {repr type}, expected {repr responseType}"
+    let elements ← arrayMember "consumer names response" "consumers" json
+    let consumers ← elements.mapM (asString "consumer names response" "consumers")
+    let total ← intMember "consumer names response" "total" json
+    let offset ← intMember "consumer names response" "offset" json
+    let limit ← intMember "consumer names response" "limit" json
+    pure (.ok { consumers, total, offset, limit })
+
+/-- Decode a consumer-names response from a JSON document. -/
+def ofJsonString? (text : String) : Except String NamesResult :=
+  Json.parse text >>= ofJson?
+
+end NamesResult
 
 /-- A consumer-delete response, or the API error the server reported. -/
 inductive DeleteResult where

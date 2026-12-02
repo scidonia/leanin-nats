@@ -2,17 +2,23 @@
   The stream administration exchanges: the `$JS.API.STREAM` request subjects,
   their request bodies and the typed responses.
 
-  A stream name is the final token of every administration subject, and a name
-  that is not a single subject token would change the subject's token count or
-  inject a wildcard.  The subject constructors therefore refuse such a name
-  instead of building a malformed subject; a caller gets an `Except` refusal
-  rather than a subject the server would route differently.
+  A stream name is the final token of every administration subject that
+  addresses one stream, and a name that is not a single subject token would
+  change the subject's token count or inject a wildcard.  The subject
+  constructors therefore refuse such a name instead of building a malformed
+  subject; a caller gets an `Except` refusal rather than a subject the server
+  would route differently.  The account-wide `STREAM.LIST` and `STREAM.NAMES`
+  subjects address no stream and carry no name.
 
-  `STREAM.CREATE` carries the stream configuration itself, and the server
-  refuses a configuration whose `name` does not match the subject's stream, so
-  the request constructor refuses that mismatch too.  `STREAM.INFO` carries
-  either an object of optional members — each omitted from the object when it
-  is `none` — or no options, written as an empty object.  `STREAM.DELETE`
+  `STREAM.CREATE` and `STREAM.UPDATE` carry the stream configuration itself,
+  and the server refuses a configuration whose `name` does not match the
+  subject's stream, so the request constructors refuse that mismatch too.  An
+  update is a full configuration submission rather than a patch, so a setting
+  outside this layer's `StreamConfig` is not preserved by an update built
+  here.  `STREAM.INFO` carries either an object of optional members — each
+  omitted from the object when it is `none` — or no options, written as an
+  empty object.  `STREAM.LIST` and `STREAM.NAMES` carry the paging offset and
+  the optional subject filter, each omitted when absent.  `STREAM.DELETE`
   carries an empty object.
 
   Every response carries a `type` string.  On success the value must be the
@@ -25,8 +31,11 @@
 
   The success shapes model only the members this milestone supports: a stream's
   `config`, `created`, `state`, `ts`, an optional `did_create`, the paging
-  members of `STREAM.INFO`, and the delete `success` flag.  `StreamState`
-  carries the message counts and first/last timestamps.
+  members of `STREAM.INFO`, `STREAM.LIST` and `STREAM.NAMES`, and the delete
+  `success` flag.  A `STREAM.LIST` entry is a stream description without an
+  envelope `type`, without paging members and without `did_create`; the list
+  response carries the paging totals once.  `StreamState` carries the message
+  counts and first/last timestamps.
 -/
 import Lean.Data.Json
 import Nats.Subject
@@ -69,6 +78,21 @@ def info? (stream : String) : Except String String :=
 /-- The `$JS.API.STREAM.DELETE.{stream}` subject. -/
 def delete? (stream : String) : Except String String :=
   subject? "DELETE" stream
+
+/-- The `$JS.API.STREAM.UPDATE.{stream}` subject. -/
+def update? (stream : String) : Except String String :=
+  subject? "UPDATE" stream
+
+/-- The account-wide `$JS.API.STREAM.LIST` subject.  It has no stream token and
+cannot fail, but returns the same `Except` shape as the stream-addressed
+constructors so a caller builds every subject the same way. -/
+def list? : Except String String :=
+  pure s!"{subjectPrefix}.LIST"
+
+/-- The account-wide `$JS.API.STREAM.NAMES` subject.  It has no stream token
+and cannot fail; it returns the same `Except` shape as the other constructors. -/
+def names? : Except String String :=
+  pure s!"{subjectPrefix}.NAMES"
 
 end StreamSubject
 
@@ -138,6 +162,38 @@ def body (request : CreateRequest) : Json :=
 
 end CreateRequest
 
+/-- A `STREAM.UPDATE` exchange: the request subject and the full configuration
+the server applies.
+
+An update is a full configuration submission, not a patch.  The body is the
+complete `StreamConfig` JSON, so a server member this layer does not model — a
+description, compression, mirror or source settings, alternates, and other
+members added by newer servers — is not sent and is not preserved by an update
+built here.  The server applies the submitted configuration as the stream's
+configuration. -/
+structure UpdateRequest where
+  /-- `$JS.API.STREAM.UPDATE.{stream}`. -/
+  subject : String
+  /-- The complete stream configuration; its `name` is the subject's stream. -/
+  config : StreamConfig
+  deriving Repr, DecidableEq, BEq
+
+namespace UpdateRequest
+
+/-- Build an update request for `stream`, refusing a name that is not a single
+subject token and a configuration naming another stream. -/
+def make? (stream : String) (config : StreamConfig) : Except String UpdateRequest := do
+  let subject ← StreamSubject.update? stream
+  if config.name != stream then
+    throw s!"an update request for stream {stream} carries a configuration naming {config.name}"
+  pure { subject, config }
+
+/-- The request body: the complete stream configuration as a JSON object. -/
+def body (request : UpdateRequest) : Json :=
+  StreamConfig.toJson request.config
+
+end UpdateRequest
+
 /-- A `STREAM.INFO` exchange: the request subject and the optional request
 members. -/
 structure InfoRequest where
@@ -164,6 +220,74 @@ def body (request : InfoRequest) : Json :=
   | none => emptyBody
 
 end InfoRequest
+
+/-- The body a `STREAM.LIST` or `STREAM.NAMES` request carries: the paging
+offset and the optional subject filter, each omitted when absent.
+
+The filter is written under the protocol's `subject` key; the field is named
+`subject_filter` so it is not confused with the request's own subject. -/
+private def pageBody (offset : Option Int) (subject_filter : Option String) : Json :=
+  Json.mkObj <|
+    (match offset with
+     | some value => [("offset", Lean.toJson value)]
+     | none => []) ++
+    (match subject_filter with
+     | some value => [("subject", Lean.toJson value)]
+     | none => [])
+
+/-- A `STREAM.LIST` exchange: the account-wide request subject, the offset this
+page starts at, and the optional subject filter. -/
+structure ListRequest where
+  /-- `$JS.API.STREAM.LIST`. -/
+  subject : String
+  /-- How many matching streams to skip before this page. -/
+  offset : Option Int := none
+  /-- Restrict the listing to streams whose subjects collide with this filter.
+  It is sent under the protocol's `subject` member. -/
+  subject_filter : Option String := none
+  deriving Repr, DecidableEq, BEq
+
+namespace ListRequest
+
+/-- Build a stream-list request.  The subject is account-wide, so no stream
+name is checked. -/
+def make? (offset : Option Int) (subject_filter : Option String) :
+    Except String ListRequest := do
+  let subject ← StreamSubject.list?
+  pure { subject, offset, subject_filter }
+
+/-- The request body: the present paging and filter members. -/
+def body (request : ListRequest) : Json :=
+  pageBody request.offset request.subject_filter
+
+end ListRequest
+
+/-- A `STREAM.NAMES` exchange: the account-wide request subject, the offset
+this page starts at, and the optional subject filter. -/
+structure NamesRequest where
+  /-- `$JS.API.STREAM.NAMES`. -/
+  subject : String
+  /-- How many matching stream names to skip before this page. -/
+  offset : Option Int := none
+  /-- Restrict the names to streams whose subjects collide with this filter.
+  It is sent under the protocol's `subject` member. -/
+  subject_filter : Option String := none
+  deriving Repr, DecidableEq, BEq
+
+namespace NamesRequest
+
+/-- Build a stream-names request.  The subject is account-wide, so no stream
+name is checked. -/
+def make? (offset : Option Int) (subject_filter : Option String) :
+    Except String NamesRequest := do
+  let subject ← StreamSubject.names?
+  pure { subject, offset, subject_filter }
+
+/-- The request body: the present paging and filter members. -/
+def body (request : NamesRequest) : Json :=
+  pageBody request.offset request.subject_filter
+
+end NamesRequest
 
 /-- A `STREAM.DELETE` exchange: the request subject and an empty body. -/
 structure DeleteRequest where
@@ -247,6 +371,22 @@ private def decodedMember [FromJson α] (label : String) (key : String) (json : 
     Except String α := do
   asDecoded label key (← member label json key)
 
+/-- A required array member, left as its elements for the caller to decode.
+
+A JSON `null` is an empty array.  The server encodes an uninitialized Go slice
+as `null`, which is how an empty `STREAM.NAMES` response can be written even
+though an empty `STREAM.LIST` response is written as `[]`.  A non-null member
+that is not an array is still a typed refusal. -/
+private def arrayMember (label : String) (key : String) (json : Json) :
+    Except String (Array Json) := do
+  let value ← member label json key
+  match value with
+  | .null => pure #[]
+  | _ =>
+    match value.getArr? with
+    | .ok elements => pure elements
+    | .error _ => throw s!"{label} member {key} must be an array, got {value.compress}"
+
 /-- The message counts and first/last timestamps a stream's state reports. -/
 structure StreamState where
   /-- How many messages the stream holds. -/
@@ -289,6 +429,80 @@ def ofJsonString? (text : String) : Except String StreamState :=
 instance : FromJson StreamState := ⟨ofJson?⟩
 
 end StreamState
+
+/-- A stream description: the configuration the server holds, when the stream
+was created, its state, and when the description was produced.
+
+A `STREAM.INFO` success, a `STREAM.UPDATE` success and each entry of a
+`STREAM.LIST` success carry these members.  A list entry has no envelope
+`type`, no paging members and no `did_create`, so this record models only the
+description those shapes share. -/
+structure StreamInfo where
+  /-- The stream's configuration. -/
+  config : StreamConfig
+  /-- When the stream was created. -/
+  created : String
+  /-- The stream's state at the time of the response. -/
+  state : StreamState
+  /-- When the description was produced. -/
+  ts : String
+  deriving Repr, DecidableEq, BEq
+
+/-- Decode a stream description under `label`, so a caller's failure names the
+shape it was reading.  Members this layer does not model are ignored. -/
+private def decodeStreamInfo (label : String) (json : Json) : Except String StreamInfo := do
+  match json.getObj? with
+  | .ok _ => pure ()
+  | .error _ => throw s!"{label} must be a JSON object; got {json.compress}"
+  let config : StreamConfig ← decodedMember label "config" json
+  let created ← stringMember label "created" json
+  let state : StreamState ← decodedMember label "state" json
+  let ts ← stringMember label "ts" json
+  pure { config, created, state, ts }
+
+namespace StreamInfo
+
+/-- Decode a stream description from a JSON object. -/
+def ofJson? (json : Json) : Except String StreamInfo :=
+  decodeStreamInfo "stream info" json
+
+/-- Decode a stream description from a JSON document. -/
+def ofJsonString? (text : String) : Except String StreamInfo :=
+  Json.parse text >>= ofJson?
+
+instance : FromJson StreamInfo := ⟨ofJson?⟩
+
+end StreamInfo
+
+/-- The `STREAM.UPDATE` success shape: the stream description the server
+applied.  It carries no `did_create` and no paging members. -/
+abbrev StreamUpdateResponse := StreamInfo
+
+/-- A `STREAM.LIST` success: one page of stream descriptions and the paging
+totals the server reported for them. -/
+structure StreamListResponse where
+  /-- The streams this page lists. -/
+  streams : Array StreamInfo
+  /-- How many matching streams exist in total. -/
+  total : Int
+  /-- How many matching streams this page skips. -/
+  offset : Int
+  /-- How many matching streams this page may list. -/
+  limit : Int
+  deriving Repr, DecidableEq, BEq
+
+/-- A `STREAM.NAMES` success: one page of stream names and the paging totals
+the server reported for them. -/
+structure StreamNamesResponse where
+  /-- The stream names this page lists. -/
+  streams : Array String
+  /-- How many matching stream names exist in total. -/
+  total : Int
+  /-- How many matching stream names this page skips. -/
+  offset : Int
+  /-- How many matching stream names this page may list. -/
+  limit : Int
+  deriving Repr, DecidableEq, BEq
 
 /-- The stream-create response: the configuration the server applied and the
 stream it describes. -/
@@ -381,15 +595,17 @@ def ofJson? (json : Json) : Except String CreateResult := do
   | none => do
     if type != responseType then
       throw s!"stream create response has type {repr type}, expected {repr responseType}"
-    let config : StreamConfig ← decodedMember "stream create response" "config" json
-    let created ← stringMember "stream create response" "created" json
-    let state : StreamState ← decodedMember "stream create response" "state" json
-    let ts ← stringMember "stream create response" "ts" json
+    let info ← decodeStreamInfo "stream create response" json
     let did_create ←
       match json.getObjVal? "did_create" with
       | .ok value => asBool "stream create response" "did_create" value
       | .error _ => pure false
-    pure (.ok { config, created, state, ts, did_create })
+    pure (.ok
+      { config := info.config
+        created := info.created
+        state := info.state
+        ts := info.ts
+        did_create })
 
 /-- Decode a stream-create response from a JSON document. -/
 def ofJsonString? (text : String) : Except String CreateResult :=
@@ -423,20 +639,137 @@ def ofJson? (json : Json) : Except String InfoResult := do
   | none => do
     if type != responseType then
       throw s!"stream info response has type {repr type}, expected {repr responseType}"
-    let config : StreamConfig ← decodedMember "stream info response" "config" json
-    let created ← stringMember "stream info response" "created" json
-    let state : StreamState ← decodedMember "stream info response" "state" json
-    let ts ← stringMember "stream info response" "ts" json
+    let info ← decodeStreamInfo "stream info response" json
     let total ← intMember "stream info response" "total" json
     let offset ← intMember "stream info response" "offset" json
     let limit ← intMember "stream info response" "limit" json
-    pure (.ok { config, created, state, ts, total, offset, limit })
+    pure (.ok
+      { config := info.config
+        created := info.created
+        state := info.state
+        ts := info.ts
+        total, offset, limit })
 
 /-- Decode a stream-info response from a JSON document. -/
 def ofJsonString? (text : String) : Except String InfoResult :=
   Json.parse text >>= ofJson?
 
 end InfoResult
+
+/-- A stream-update response, or the API error the server reported. -/
+inductive UpdateResult where
+  /-- The server answered with the operation's success shape. -/
+  | ok (response : StreamUpdateResponse)
+  /-- The server refused the request or could not carry it out. -/
+  | error (error : ApiError)
+  deriving Repr, DecidableEq, BEq
+
+namespace UpdateResult
+
+/-- The success `type` value this operation's responses carry. -/
+private def responseType : String :=
+  "io.nats.jetstream.api.v1.stream_update_response"
+
+/-- Decode a stream-update response.
+
+A present `error` decides the outcome whatever the `type` says.  Otherwise the
+`type` must be exactly this operation's success literal and the stream
+description is decoded.  The update success shape carries neither `did_create`
+nor paging members. -/
+def ofJson? (json : Json) : Except String UpdateResult := do
+  let (type, error?) ← envelope "stream update response" json
+  match error? with
+  | some apiError => pure (.error apiError)
+  | none => do
+    if type != responseType then
+      throw s!"stream update response has type {repr type}, expected {repr responseType}"
+    pure (.ok (← decodeStreamInfo "stream update response" json))
+
+/-- Decode a stream-update response from a JSON document. -/
+def ofJsonString? (text : String) : Except String UpdateResult :=
+  Json.parse text >>= ofJson?
+
+end UpdateResult
+
+/-- A stream-list response, or the API error the server reported. -/
+inductive ListResult where
+  /-- The server answered with the operation's success shape. -/
+  | ok (response : StreamListResponse)
+  /-- The server refused the request or could not carry it out. -/
+  | error (error : ApiError)
+  deriving Repr, DecidableEq, BEq
+
+namespace ListResult
+
+/-- The success `type` value this operation's responses carry. -/
+private def responseType : String :=
+  "io.nats.jetstream.api.v1.stream_list_response"
+
+/-- Decode a stream-list response.
+
+A present `error` decides the outcome whatever the `type` says.  Otherwise the
+`type` must be exactly this operation's success literal and each entry is
+decoded as a stream description without a per-entry `type` or paging members.
+Members this layer does not model, such as the clustered `missing` and
+`offline` lists, are ignored. -/
+def ofJson? (json : Json) : Except String ListResult := do
+  let (type, error?) ← envelope "stream list response" json
+  match error? with
+  | some apiError => pure (.error apiError)
+  | none => do
+    if type != responseType then
+      throw s!"stream list response has type {repr type}, expected {repr responseType}"
+    let elements ← arrayMember "stream list response" "streams" json
+    let streams ← elements.mapM (decodeStreamInfo "stream list response entry")
+    let total ← intMember "stream list response" "total" json
+    let offset ← intMember "stream list response" "offset" json
+    let limit ← intMember "stream list response" "limit" json
+    pure (.ok { streams, total, offset, limit })
+
+/-- Decode a stream-list response from a JSON document. -/
+def ofJsonString? (text : String) : Except String ListResult :=
+  Json.parse text >>= ofJson?
+
+end ListResult
+
+/-- A stream-names response, or the API error the server reported. -/
+inductive NamesResult where
+  /-- The server answered with the operation's success shape. -/
+  | ok (response : StreamNamesResponse)
+  /-- The server refused the request or could not carry it out. -/
+  | error (error : ApiError)
+  deriving Repr, DecidableEq, BEq
+
+namespace NamesResult
+
+/-- The success `type` value this operation's responses carry. -/
+private def responseType : String :=
+  "io.nats.jetstream.api.v1.stream_names_response"
+
+/-- Decode a stream-names response.
+
+A present `error` decides the outcome whatever the `type` says.  Otherwise the
+`type` must be exactly this operation's success literal and the `streams`
+member is decoded as an array of names. -/
+def ofJson? (json : Json) : Except String NamesResult := do
+  let (type, error?) ← envelope "stream names response" json
+  match error? with
+  | some apiError => pure (.error apiError)
+  | none => do
+    if type != responseType then
+      throw s!"stream names response has type {repr type}, expected {repr responseType}"
+    let elements ← arrayMember "stream names response" "streams" json
+    let streams ← elements.mapM (asString "stream names response" "streams")
+    let total ← intMember "stream names response" "total" json
+    let offset ← intMember "stream names response" "offset" json
+    let limit ← intMember "stream names response" "limit" json
+    pure (.ok { streams, total, offset, limit })
+
+/-- Decode a stream-names response from a JSON document. -/
+def ofJsonString? (text : String) : Except String NamesResult :=
+  Json.parse text >>= ofJson?
+
+end NamesResult
 
 /-- A stream-delete response, or the API error the server reported. -/
 inductive DeleteResult where
