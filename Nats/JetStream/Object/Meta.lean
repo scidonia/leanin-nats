@@ -31,6 +31,20 @@
   reads the decoded metadata's `deleted` member rather than a header or a
   subject.  A [`Watch.Handle`] names the pull consumer a watch owns.
 
+  The document also carries two members the core record does not model.  A
+  link's target is `options.link`: an object link names the target bucket and
+  object, and a bucket link names only the target bucket because its target
+  name is empty, so the wire omits that member.  The user metadata map is the
+  `metadata` member, whose values are strings.  A [`Document`] decodes those
+  two alongside the core record, so a reader learns a link's target or an
+  object's user metadata without extending the core `Meta` record.
+
+  A link document carries no content, so the reference client omits its
+  `digest` member; decoding accepts that omission when the document carries a
+  link, and requires `digest` on every other document.  `description` and
+  `deleted` are optional everywhere, because the reference client omits them
+  when they hold their zero values.
+
   This is the leaf module that imports `Lean.Data.Json`; the object values stay
   in `Nats.JetStream.Object` and import no JSON library.
 -/
@@ -147,6 +161,176 @@ def metaSubjectFor (bucket name : String) : String :=
 /-- The metadata subject of an object's record. -/
 def Meta.metaSubject (objectMeta : Meta) : String :=
   metaSubjectFor objectMeta.bucket objectMeta.name
+
+/-! ## Links and user metadata -/
+
+namespace Meta
+
+/-- A link target recorded in an object's metadata document.
+
+An object link names another object: its `bucket` and `name` are the target's
+bucket and object name.  A bucket link names a whole bucket, so its `name` is
+`none` and the wire omits the member; an empty target name in a document is
+read as `none` too, because the reference client writes a bucket link that way.
+-/
+structure Link where
+  /-- The bucket the link points at. -/
+  bucket : String
+  /-- The target object, or `none` for a bucket-wide link. -/
+  name : Option String := none
+  deriving Repr, BEq, DecidableEq
+
+namespace Link
+
+/-- Decode a link target from its `options.link` object.
+
+The target bucket is required.  The target name is optional and an empty name
+decodes as `none`, because a bucket link is the same record with no target
+object. -/
+def ofJson? (json : Json) : Except String Link := do
+  match json.getObj? with
+  | .ok _ => pure ()
+  | .error _ => throw s!"object link must be a JSON object; got {json.compress}"
+  let bucket ← asString "bucket" (← member json "bucket")
+  let name ←
+    match json.getObjVal? "name" with
+    | .error _ => pure none
+    | .ok value =>
+      match value.getStr? with
+      | .ok text => pure (if text.isEmpty then none else some text)
+      | .error _ =>
+        throw s!"object link member name must be a string, got {value.compress}"
+  return { bucket, name }
+
+/-- Encode a link target as its `options.link` object.  A bucket link carries
+no `name` member, matching the reference client's empty target name. -/
+def toJson (link : Link) : Json :=
+  let name : List (String × Json) :=
+    match link.name with
+    | some name => [("name", Json.str name)]
+    | none => []
+  Json.mkObj ([("bucket", Json.str link.bucket)] ++ name)
+
+end Link
+
+/-- One object metadata document as the wire carries it: the core record plus
+the members the core record does not model.
+
+`objectMeta` holds the name, content identity and description; `link` is the
+target of a link document, and `userMetadata` is the document's free-form
+`metadata` map in key order.  The record stays separate from the core `Meta`
+so the pure object values do not grow a JSON surface.
+-/
+structure Document where
+  /-- The fields the core metadata record models. -/
+  objectMeta : Meta
+  /-- The link target, when this document is an object or bucket link. -/
+  link : Option Link := none
+  /-- The user metadata map: free-form string pairs, in key order. -/
+  userMetadata : List (String × String) := []
+  deriving Repr, BEq, DecidableEq
+
+namespace Document
+
+/-- Decode one metadata document from a JSON value.
+
+The identifying and content members are typed; `digest` is required on every
+document without a link and optional on a link document, which carries no
+content.  `description` and `deleted` fall back to their zero values.  `mtime`
+must be a string but is discarded, as [`Meta.ofJson?`] does, because the
+metadata message's timestamp is the read time.  A present `options` must carry
+a `link`; a present `metadata` must be an object of string values.
+-/
+def ofJson? (json : Json) : Except String Document := do
+  match json.getObj? with
+  | .ok _ => pure ()
+  | .error _ =>
+    throw s!"object metadata must be a JSON object; got {json.compress}"
+  let name ← asString "name" (← member json "name")
+  let bucket ← asString "bucket" (← member json "bucket")
+  let nuid ← asString "nuid" (← member json "nuid")
+  let size ← asNat "size" (← member json "size")
+  let _mtime ← asString "mtime" (← member json "mtime")
+  let chunks ← asNat "chunks" (← member json "chunks")
+  let link ←
+    match json.getObjVal? "options" with
+    | .error _ => pure none
+    | .ok options =>
+      match options.getObjVal? "link" with
+      | .error _ => throw "object metadata member options has no member link"
+      | .ok linkJson => pure (some (← Link.ofJson? linkJson))
+  let digest ←
+    match json.getObjVal? "digest" with
+    | .ok value => asString "digest" value
+    | .error _ =>
+      match link with
+      | some _ => pure ""
+      | none => throw "object metadata has no member digest"
+  let description ← optionalString json "description" ""
+  let deleted ← optionalBool json "deleted" false
+  let userMetadata ←
+    match json.getObjVal? "metadata" with
+    | .error _ => pure []
+    | .ok value =>
+      match value.getObj? with
+      | .error _ =>
+        throw s!"object metadata member metadata must be an object, \
+          got {value.compress}"
+      | .ok entries =>
+        entries.toList.mapM fun entry =>
+          match entry.2.getStr? with
+          | .ok text => pure (entry.1, text)
+          | .error _ =>
+            throw s!"object metadata member metadata.{entry.1} must be a \
+              string, got {entry.2.compress}"
+  let objectMeta : Meta :=
+    { name, bucket, nuid, size, chunks, digest, description, deleted }
+  return { objectMeta := objectMeta, link := link, userMetadata := userMetadata }
+
+/-- Decode one metadata document from a JSON document. -/
+def ofJsonString? (text : String) : Except String Document :=
+  Json.parse text >>= Document.ofJson?
+
+/-- Encode one metadata document as a JSON object.
+
+The members the reference client omits when they hold their zero value are
+omitted here too: a bucket link has no target `name`, a link has no `digest`,
+an empty description or user metadata map writes no member, and `deleted` is
+written only for a tombstone.  `size`, `chunks`, `name`, `bucket`, `nuid` and
+`mtime` are always written, as the reference client writes them.  `mtime` is
+the zero-time placeholder for the same reason [`Meta.toJson`] writes it: the
+read time is the metadata message's timestamp.
+-/
+def toJson (document : Document) : Json :=
+  let core := document.objectMeta
+  let description : List (String × Json) :=
+    if core.description.isEmpty then []
+    else [("description", Json.str core.description)]
+  let digest : List (String × Json) :=
+    if core.digest.isEmpty then [] else [("digest", Json.str core.digest)]
+  let deleted : List (String × Json) :=
+    if core.deleted then [("deleted", Json.bool true)] else []
+  let link : List (String × Json) :=
+    match document.link with
+    | some link => [("options", Json.mkObj [("link", Link.toJson link)])]
+    | none => []
+  let metadata : List (String × Json) :=
+    if document.userMetadata.isEmpty then []
+    else
+      [("metadata", Json.mkObj (document.userMetadata.map fun entry =>
+        (entry.1, Json.str entry.2)))]
+  Json.mkObj <|
+    [ ("name", Json.str core.name)
+    , ("bucket", Json.str core.bucket)
+    , ("nuid", Json.str core.nuid)
+    , ("size", Lean.toJson core.size)
+    , ("mtime", Json.str zeroTime)
+    , ("chunks", Lean.toJson core.chunks)
+    ] ++ description ++ digest ++ deleted ++ link ++ metadata
+
+end Document
+
+end Meta
 
 /-! ## Watch events -/
 

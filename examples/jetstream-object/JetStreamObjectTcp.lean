@@ -2,9 +2,9 @@
   The object-store client's TCP adapter.
 
   The core client is transport-neutral: it sends through a
-  `Nats.JetStream.Object.Broker` holding a request, a publish and a bounded pull
-  operation, so the core imports no optional package.  This example supplies
-  those three operations from an already-started
+  `Nats.JetStream.Object.Broker` holding a request, a publish, an acknowledged
+  publish and a bounded pull operation, so the core imports no optional
+  package.  This example supplies those operations from an already-started
   `Nats.Transport.TCP.Client`, mapping the transport's typed failures onto the
   seam's strings.
 
@@ -44,8 +44,12 @@ def requestErrorText : Nats.RequestError → String
 `request` maps the transport's command failure and the request's own settlement
 to the seam's string failure; `publish` maps the transport's command failure and
 passes the optional header block through, so the metadata publication's
-`Nats-Rollup` header reaches the wire; `pullBatch` maps one `Client.fetch`
-exchange and returns the batch it read. -/
+`Nats-Rollup` header reaches the wire; `publishAck` sends through
+`Client.request`, whose generated reply inbox receives the stream's
+acknowledgement and whose optional header block carries `Nats-Rollup` on an
+acknowledged metadata publication, and returns the raw acknowledgement message
+for the core to classify; `pullBatch` maps one `Client.fetch` exchange and
+returns the batch it read. -/
 def brokerFor (transport : Client) : Nats.JetStream.Object.Broker :=
   { request := fun subject payload timeoutMs => do
       match ← Client.request transport subject payload timeoutMs with
@@ -56,6 +60,11 @@ def brokerFor (transport : Client) : Nats.JetStream.Object.Broker :=
       match ← Client.publish transport subject payload headers with
       | .error error => return .error error.message
       | .ok () => return .ok ()
+    publishAck := fun subject payload headers timeoutMs => do
+      match ← Client.request transport subject payload timeoutMs headers with
+      | .error error => return .error error.message
+      | .ok (.ok message) => return .ok message
+      | .ok (.error error) => return .error (requestErrorText error)
     pullBatch := fun stream consumer request timeoutMs => do
       match ← Client.fetch transport stream consumer request timeoutMs with
       | .error error => return .error error.message
