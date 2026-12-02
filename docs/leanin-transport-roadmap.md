@@ -691,14 +691,37 @@ LeanIn's OpenSSL bridge remains trusted native code.
       ]
     },
     {
-      "id": "L5",
+      "id": "L5a",
+      "title": "Package documentation and inventory reconciliation",
+      "outcome": "`packages/transport-leanin/README.md` states the package's interfaces, pinned LeanIn revision, four carriers, machine-handler surface, trusted OpenSSL bridge and contract commands; `packages/README.md`, `docs/architecture.md`, the root `README.md`, `AGENTS.md` and the code-map are reconciled to the LeanIn package and its source input.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "packages/transport-leanin/README.md",
+        "packages/README.md",
+        "README.md",
+        "docs/architecture.md",
+        "AGENTS.md",
+        "code_map/modules.md",
+        "code_map/boundaries.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/l5a-docs",
+      "evidence": [
+        "the package README names the pinned LeanIn revision, the four carriers, the machine-handler surface, the trusted OpenSSL bridge and the contract commands; `packages/README.md` and `AGENTS.md` list the package and its gate step",
+        "no five-package enumeration or LeanWS-only input claim remains in the architecture/root inventory; the code-map includes the package's modules"
+      ]
+    },
+    {
+      "id": "L5b",
       "title": "Workspace gate, WebSocket service contracts and example",
-      "outcome": "The package is part of the repository's gate and documentation: `scripts/check.sh` builds it and runs its fast contracts, the slow `ws`/`wss` and TLS contracts run under `NATS_LEAN_SLOW=1`, the service is exercised over `ws://` and `wss://`, `packages/transport-leanin/README.md` and `packages/README.md` state its interfaces and trust boundary, `examples/leanin-echo/` is a worked server and client on the public surface, and the architecture `## Packages` table and root `README.md` layout table are reconciled to the six-package tree and the `leanin`/libuv source input.",
+      "outcome": "`scripts/check.sh` builds the package and runs its fast contracts, the slow `ws`/`wss` and TLS contracts run under `NATS_LEAN_SLOW=1`, the service is exercised over `ws://` and `wss://`, `examples/leanin-echo/` is a worked server and client on the public surface, and `nix flake check` passes.",
       "dependsOn": [
         "L3",
         "L4",
         "L6a",
-        "L6b",
+        "L6b1",
+        "L6b2",
         "L6c",
         "L1b",
         "L1c",
@@ -706,31 +729,23 @@ LeanIn's OpenSSL bridge remains trusted native code.
       ],
       "ownedPaths": [
         "packages/transport-leanin/NatsTransportLeanIn.lean",
-        "packages/transport-leanin/README.md",
         "packages/transport-leanin/NatsTransportLeanInTest/ContractServiceWs.lean",
         "packages/transport-leanin/NatsTransportLeanInTest/ServiceWsFixture.lean",
         "packages/transport-leanin/tests/L5-service-ws.contract.md",
         "packages/transport-leanin/tests/L5-service-wss.contract.md",
-        "packages/README.md",
-        "README.md",
-        "docs/architecture.md",
-        "AGENTS.md",
         "scripts/check.sh",
         "scripts/packages-build.sh",
-        "examples/leanin-echo",
-        "code_map/modules.md",
-        "code_map/boundaries.md"
+        "examples/leanin-echo"
       ],
       "profile": "Standard",
       "workflow": "build-first",
-      "branch": "wi/l5-integration",
+      "branch": "wi/l5b-gate",
       "evidence": [
         "`nix develop -c bash scripts/check.sh` builds the package and runs its fast channel, client and service contracts with the core and the existing transports",
         "`NATS_LEAN_SLOW=1 nix develop -c bash scripts/check.sh` runs the `ws://`, `wss://`, direct-TLS and service-over-WebSocket contracts",
         "`nix flake check` passes with the `leanin` source placed by the sandbox override and with `libuv` and OpenSSL present",
         "`nix develop -c bash -c 'cd examples/leanin-echo && lake build && <the example server and client commands>'` answers a request through a compiled machine handler and shows the client's typed surface",
         "a service over `ws://` and over `wss://` answers on the exact reply subject and drains cleanly, with the same observation over both carriers",
-        "the package README names the pinned LeanIn revision, the four carriers, the machine-handler surface, the trusted OpenSSL bridge and the contract commands; `packages/README.md` and `AGENTS.md` list the package and its gate step",
         "`docs/architecture.md`'s `## Packages` table and `README.md`'s layout/inventory table list the sixth package and the `leanin`/libuv source input, with no five-package enumeration or LeanWS-only input claim remaining",
         "`packages/README.md`'s “Adding a package” guidance covers the `lakefile.lean` link-argument case this package uses, not only the native-C-target exception"
       ],
@@ -777,9 +792,36 @@ LeanIn's OpenSSL bridge remains trusted native code.
       ]
     },
     {
-      "id": "L6b",
-      "title": "JetStream runtime, KV, object and admin over LeanIn",
-      "outcome": "The core `Nats.JetStream.Runtime/{Flow,Pull,Push}`, `Kv`, `Object` and `Admin` surfaces run over the LeanIn carriers: the fetch/pull loop, the KV watch and key enumeration and bucket lifecycle, object store meta watch/link/seal/status/metadata, and the stream and consumer administration calls, each with the same loopback broker scenario the TCP/WS examples use.",
+      "id": "L6b1",
+      "title": "JetStream KV, object and admin over LeanIn",
+      "outcome": "The core `Nats.JetStream.Kv`, `Object` and `Admin` surfaces run over the LeanIn carriers: the KV watch and key enumeration and bucket lifecycle, object store meta watch/link/seal/status/metadata, and the stream and consumer administration calls, with the same loopback broker observations as the TCP/WS examples.",
+      "dependsOn": [
+        "L1b",
+        "L2",
+        "L3"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/NatsTransport/LeanIn/JetStreamKvObjectAdmin.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractJetStreamKvObjectAdmin.lean",
+        "packages/transport-leanin/tests/L6-jetstream-kv-object-admin.contract.md",
+        "packages/transport-leanin/lakefile.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/l6b1-jetstream-kv-object-admin",
+      "evidence": [
+        "the KV, object-store and administration clients answer against a loopback `nats-server` 2.15.3 with JetStream enabled, with the same contracts' observations as `examples/jetstream-kv`, `jetstream-object` and `jetstream-admin`",
+        "no transport or server-version claim is widened beyond the observed loopback broker"
+      ],
+      "consumes": [
+        "CLI5",
+        "WS6"
+      ]
+    },
+    {
+      "id": "L6b2",
+      "title": "JetStream runtime Flow/Pull/Push over LeanIn",
+      "outcome": "The core `Nats.JetStream.Runtime/{Flow,Pull,Push}` loops run over the LeanIn carriers with the same ordered flow and delivery relations as the TCP examples.",
       "dependsOn": [
         "L6a"
       ],
@@ -787,15 +829,13 @@ LeanIn's OpenSSL bridge remains trusted native code.
         "packages/transport-leanin/NatsTransport/LeanIn/JetStreamRuntime.lean",
         "packages/transport-leanin/NatsTransportLeanInTest/ContractJetStreamRuntime.lean",
         "packages/transport-leanin/tests/L6-jetstream-runtime.contract.md",
-        "packages/transport-leanin/tests/L6-jetstream-kv-object-admin.contract.md",
         "packages/transport-leanin/lakefile.lean"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
-      "branch": "wi/l6b-jetstream-runtime",
+      "branch": "wi/l6b2-jetstream-runtime",
       "evidence": [
         "the core `Runtime/Flow`, `Pull` and `Push` loops run over the LeanIn carrier and observe the same ordered flow and delivery relations as the TCP examples",
-        "the KV, object-store and administration clients answer against a loopback `nats-server` 2.15.3 with JetStream enabled, with the same contracts' observations as `examples/jetstream-kv`, `jetstream-object` and `jetstream-admin`",
         "no transport or server-version claim is widened beyond the observed loopback broker"
       ],
       "consumes": [

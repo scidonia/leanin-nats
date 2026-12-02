@@ -1,0 +1,314 @@
+# transport-leanin
+
+The LeanIn-backed transport for the core's pure client. The core is the
+repository root; this package owns the socket, the LeanIn runtime surface, and
+the place where the client's effects land. The core never imports anything from
+here, and this package changes no core module.
+
+One package carries all four NATS carriers — `nats://`, `tls://`, `ws://` and
+`wss://` — over LeanIn's own TCP, TLS and WebSocket clients. There is one
+channel value and one client engine, not four implementations.
+
+## Files
+
+| file | what it is |
+|---|---|
+| `NatsTransport/LeanIn/Channel.lean` | the one socket value: `Endpoint`, `connect`, `read?`, the cancelable `readCancelable?`, `write` and `close` over LeanIn's TCP, TLS and WebSocket clients |
+| `NatsTransport/LeanIn/Client.lean` | the public client: `Config`, `start`, the greeting and `CONNECT` handshake, the serialized effect executor, the subscription and event mailboxes, and the caller's commands |
+| `NatsTransportLeanInTest/` | the loopback TCP smoke, the controlled channel and client peers, and the two non-default contract drivers |
+| `tests/` | the channel and client contracts, one file per carrier or lifecycle family |
+
+The package declares the `NatsTransportLeanIn` library, whose globs compile
+everything under `NatsTransport/`, and the `NatsTransportLeanInTest` library
+that compiles the smoke and the controlled peers. The default executable is the
+loopback TCP smoke `nats-transport-leanin-smoke`; the channel and client
+contract drivers are non-default executables built by target name, and each
+compiles its own root module. The executables name `-luv`, `-lssl` and
+`-lcrypto`, the system libraries `netuv` and `leanintls` wrap; LeanIn builds
+those two archives itself.
+
+## The pinned LeanIn source
+
+LeanIn is a git pin, not a vendored tree:
+
+`a8e1252cf297a254e2ef1d2d36e361c163ecb7d6`
+(`https://github.com/scidonia/leanin`)
+
+The same revision is named in four places: the package's Lake `require`
+(`lakefile.lean:32`), its `lake-manifest.json`, the flake's `leanin` source
+input (`flake.nix:17-19`) and `flake.lock`. Outside Nix, Lake fetches that pin
+into this package's own `.lake/packages` directory; inside the sandbox the
+flake places the same source there. A change to the revision moves the Lake
+`require`, the manifest and the flake input together.
+
+LeanIn supplies the native runtime below this package: `LeanIn.Net.Tcp` for
+sockets, `LeanIn.Net.Tls` for verified TLS, `LeanIn.Net.WebSocket` for the
+RFC 6455 upgrade and binary carrier, and `LeanIn.Task`/`LeanIn.Runtime` for the
+async surface. The package adds no executor, no `IO` client facade and no
+`Std.Async` socket reactor.
+
+## The channel and its four carriers
+
+`Nats.Transport.LeanIn.Channel` is the package's only socket value. An
+`Endpoint` states where and how to connect; `Channel.connect` returns a
+`Channel` only after that connection is established, and the connected value
+carries bytes.
+
+| endpoint | scheme | how it is established |
+|---|---|---|
+| `.tcp host port readSize` | `nats://` | one `LeanIn.Net.Tcp.Client`; no framing is added, every read is the carrier's chunk and every write is one whole buffer |
+| `.tls host port config readSize` | `tls://` | connect TCP, read the server's plaintext `INFO` greeting with `LeanIn.Net.Tls.readPreface`, then upgrade that same client with `Tls.start` |
+| `.ws host port target readSize` | `ws://` | connect TCP, then upgrade that client with `LeanIn.Net.WebSocket.connectOver` to `target` |
+| `.wss host port config target readSize` | `wss://` | connect TCP, complete verified TLS with `Tls.start`, then upgrade the verified stream with `WebSocket.connectOver` |
+
+`readSize` defaults to `65536` on every endpoint. On a byte route it bounds the
+carrier read; on a WebSocket route it is the upgrade's internal transport-chunk
+bound, so a message payload is delivered whole. `target` defaults to `/`.
+
+The direct-TLS route follows the server's protocol order: the greeting is read
+in plaintext on the accepted connection before the handshake, `Tls.start`
+claims that same client, and `read?` returns the exact greeting bytes — at most
+`readSize` per call — before any TLS application byte. The preface is never
+fed to TLS and never dropped. For `wss://` the TLS stage runs first and the
+Upgrade request travels inside the verified session, so a peer the TLS stage
+refuses never receives an Upgrade.
+
+The public operations are:
+
+- `connect : Endpoint → Option Nat → Task.EAsync Error Channel` — the option is
+  an absolute monotonic-millisecond deadline for the direct-TLS plaintext
+  preface; an expired preface closes the hidden TCP socket and reports the TLS
+  layer's `.timeout`.
+- `read? : Channel → Task.EAsync OperationError (Option ByteArray)` — the next
+  chunk, one binary message payload on a WebSocket route, or `none` at end of
+  stream.
+- `readCancelable? : Channel → Task.Task Unit → Option Std.Time.Millisecond.Offset →
+  Task.EAsync OperationError (Option (Option ByteArray))` — outer `none` is the
+  caller's stop, `some none` the end of stream, `some (some bytes)` data, and an
+  expired deadline is the route's typed `.deadline`. On a byte route a stop or
+  deadline consumes no byte; on a WebSocket route the message stays whole and a
+  pending pong write stays with the layer.
+- `write : Channel → ByteArray → Task.EAsync OperationError Unit` — one whole
+  buffer, completed after the carrier accepted it; one binary message on a
+  WebSocket route.
+- `close : Channel → Task.EAsync OperationError Unit` — releases the
+  connection. A second close after a successful one succeeds without closing
+  again, so the peer observes one close exchange on every route.
+
+`Channel.Error` keeps establishment stages apart: `.connect` carries
+`LeanIn.Net.Error`, `.tls` carries `LeanIn.Net.Tls.Error`, and `.websocket`
+carries `LeanIn.Net.WebSocket.Error`. A read, write or close after
+establishment reports `OperationError`, whose `.transport` carries the byte
+carrier's typed cause and whose `.websocket` carries the WebSocket layer's,
+with its lower cause still nested inside `.transport`. No frozen message is
+parsed to recover a category.
+
+## The client
+
+`Nats.Transport.LeanIn.Client.start` opens one `Channel` and drives one
+`Nats.Client.Session` over it. `Config` holds the endpoint, an optional
+credential, the signer, the request-inbox token and the connect deadline:
+
+```lean
+structure Config where
+  endpoint : Endpoint := .tcp "127.0.0.1" 4222
+  credential : Option Nats.Connection.Credential := none
+  signer : Nats.Auth.Signer := Nats.Connection.noSigner
+  inboxId : String := "transport"
+  connectTimeoutMs : Nat := 5000
+```
+
+The endpoint is the channel's own value, so host, port, read size and the TLS
+trust configuration are stated once. There is no URL parser and no second copy
+of those fields.
+
+`start` reads the server's `INFO`, feeds it to the session, writes the
+`CONNECT` the session produced, and then issues one connection flush: the
+`PING` follows `CONNECT` on the same socket and the server's `PONG` proves it
+parsed the handshake. A successful `start` means the peer answered, not merely
+that the socket took bytes. The greeting wait is bounded by
+`connectTimeoutMs`; a listener that accepts and never speaks is closed rather
+than left half-open.
+
+Once the handshake completes, one reader drives the channel and every
+transition — a caller command or a read — runs under one LeanIn-task gate with
+its effects in order. A write is written whole before that transition's next
+effect, and no second writer can appear between them. Deliveries go to the
+mailbox of the sid they name; session reports go to one event mailbox; both are
+unbounded FIFOs.
+
+`ClientError` names the layer that failed: `.connect`, `.connectTimeout`,
+`.tls`, `.handshake`, `.command`, `.transport`, `.protocol`, `.peerClosed` and
+`.flushTimeout`, each carrying the lower typed value where one exists.
+`.unsupportedScheme` is declared (`Client.lean:153-155`) but never constructed at
+this revision, and its message is stale — it still says the client connects only
+TCP and TLS. It promises no scheme-rejection route: the client accepts the four
+`Endpoint` constructors and parses no URL.
+
+The public operations are:
+
+- `Client.start` (the configuration above, plus an optional clock parameter
+  used by the greeting-deadline contracts)
+- `Client.publish client subject payload` — one `PUB` in the transition's
+  effect order. This client carries no header-block argument on `publish`.
+- `Client.subscribe client subject options` — returns a `Subscription` whose
+  `Subscription.next` takes the oldest message, then `none` after
+  `unsubscribe` or the client's end.
+- `Client.unsubscribe client subscription` — sends `UNSUB`, removes the sid
+  from delivery routing and ends that subscription's mailbox after its queued
+  prefix.
+- `Client.request client subject payload timeoutMs headers?` — allocates a
+  request inbox and handle, settles on its own handle, and returns the core's
+  `Nats.RequestResult`: an answer, `.timeout`, `.noResponders`, or `.closed`
+  with the close's cause. An optional `Nats.Headers.HeaderBlock` travels on the
+  request's own publish.
+- `Client.flush client timeoutMs?` — absorbs the connection's numbered flush
+  into the session and completes only when its own `PONG` arrives; an expired
+  deadline is `.flushTimeout` while the core's id stays pending.
+- `Client.drain client timeoutMs?` — enters the session's `draining` phase,
+  waits for pending requests and its own flush, or closes cleanly at the drain
+  deadline.
+- `Client.close client` — abrupt: settles pending requests as `.closed`, hands
+  over the queued prefix and releases the channel; no drain `PING` is sent.
+- `Client.nextEvent client` — the next recoverable session event, or `none`
+  once the client ended and the queued events were taken.
+- `Client.waitClosedDetailed client` — the latched terminal cause, replayed to
+  every later caller; `none` is a clean end.
+
+A terminal end is latched once: the first typed cause is recorded, pending
+requests and flushes settle, the mailboxes end, and the channel is released.
+Later cleanup never replaces the recorded cause, and other public commands after
+that end are refused with the session's typed phase refusal before they write; a
+later `Client.close` replays a stored release failure instead.
+
+A caller runs the client program with `LeanIn.Runtime.run` on an executor it
+created; this package owns no executor, and every public computation is
+`LeanIn.Task.EAsync` on a typed error channel.
+
+## Planned: service runtime and machine handlers
+
+The service surface is designed in `docs/leanin-transport-roadmap.md` and is
+**not in this tree** at this revision. No service module, contract or driver
+exists here, so no service command is documented and none is advertised as
+supported.
+
+The planned surface is `Nats.Transport.LeanIn.Service.start` serving the core
+responder model over this client, with `Responder.drain`, `Responder.nextFault`
+and `Entry.cancel`. A service handler is planned as an external compiled
+`async def` machine over the accepted payload and its acceptance proof; its
+completion carries a `Nats.Service.Answer contract payload`, so the answer's
+proof travels in the value. An `IO` handler would remain usable only through an
+explicitly documented compatibility bridge that runs as one carrier step, not
+as the recommended route. Admission, completion, drain counting and publication
+would go through the core's `Nats.Service.Session` and `Nats.Service.Runtime`
+unchanged.
+
+The roadmap likewise tracks the JetStream adapter, runtime and service
+composition for this package; none of that is present here. The current package
+carries ordinary publish, subscribe, request, flush, drain and close, plus the
+four channel carriers — no JetStream and no service responder.
+
+## Contract commands
+
+The channel and client drivers are non-default targets. Build a driver by target
+name, then run one selector. These are the commands from the contracts' own
+`Focused runs` blocks, run from the repository root:
+
+```bash
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-channel'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel tcp1'
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-client'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-client lifecycle'
+```
+
+The channel driver's selectors, each from a contract's `Focused runs` block:
+
+| selector | what it drives |
+|---|---|
+| `tcp1`, `tcp2` | plaintext TCP delivery and a typed connect refusal |
+| `tls1` … `tls8` | direct TLS: greeting before the exchange, one-connection handshake, preface refusal, chain and name refusals, handshake bound, plaintext tail refusal, truncation, typed read failure |
+| `ws1`, `ws2` | plaintext WebSocket delivery and a refused Upgrade |
+| `wss1`, `wss2`, `wss3` | verified WebSocket delivery, untrusted chain, nested failure after TLS and Upgrade |
+| `can5` | two sequential closes succeed with one peer close exchange |
+| `lbc1tcp`, `lbc1tls`, `lbc1ws`, `lbc1wss` | a stop ends a pending read and consumes no byte |
+| `lbc2tcp`, `lbc2tls`, `lbc2ws`, `lbc2wss` | an expired deadline ends a pending read and consumes no byte |
+| `lbc4ws`, `lbc4wss` | a caller deadline crosses a pending WebSocket ping/pong |
+
+With no selector the channel driver runs only the four success contracts —
+`tcp1`, `tls1`, `ws1` and `wss1` — and prints a summary line for each. It is
+not a fifth scenario and does not run the failure or cancellation selectors.
+
+The client driver's selectors:
+
+| selector | what it drives |
+|---|---|
+| `tcp` | the accepted plaintext route, the handshake `CONNECT`, the greeting deadline, effect ordering, subscriptions and request/reply |
+| `tls` | the accepted direct-TLS route and the same startup behavior over TLS |
+| `lifecycle` | unsubscribe, events, request deadlines, no-responders, close, numbered flush, drain and abrupt close |
+| `errors` | typed establishment, transport, protocol and terminal failures, including the latched terminal result |
+| `ws` | the plaintext WebSocket route through the public client |
+| `wss` | the verified WebSocket route and its typed establishment failures |
+
+With no selector the client driver runs only `tcp`, `tls`, `lifecycle` and
+`errors`; `ws` and `wss` are named selectors of their own. The `tcp` contract's
+`Focused runs` block also unsets the test-only `NATS_LEANIN_C4_TEST_MODE` seam
+before building and running.
+
+Every driver exits `0` when every relation holds, `1` when a relation fails,
+and `2` when it could not reach its observations — a missing broker,
+certificate, child process or peer event.
+
+## Evidence
+
+The contracts drive a real loopback `nats-server` 2.15.3 or test-controlled
+loopback peers; no scenario reaches a network outside loopback, and no broker,
+peer or certificate outlives the invocation that created it. The real broker's
+debug/trace log is parsed for the accepted connection, any TLS handshake and the
+commands it parsed, so a `CONNECT` is observed where the server read it rather
+than inferred from the caller's bytes. The controlled peers live in
+`NatsTransportLeanInTest/ChannelPeers.lean` and `ClientPeers.lean` and record an
+ordered event log at the site each event was learned.
+
+The direct-TLS fixtures generate certificates with the shell's `openssl`; the
+controlled TLS peers relay their accepted socket to a pinned `openssl s_server`
+child (OpenSSL 3.5.9) and record the greeting, handshake and application
+exchange against the same connection id. The `wss://` fixtures generate a
+run-local authority and peer certificates the same way.
+
+The thirteen contract files are `L1-channel-cancellation`, `L1-channel-close`,
+`L1-channel-tcp`, `L1-channel-tls`, `L1-channel-ws`, `L1-channel-wss`,
+`L2-client-errors`, `L2-client-lifecycle`, `L2-client-tcp`,
+`L2-client-tls`, `L3-ws-client`, `L3-wss-client` and
+`L3-wss-tls-errors`. They are observations of that broker build, those peer
+behaviors and those fixture certificates — not a promise about another server
+version, a proxy or a trust store this repository does not run.
+
+## Trusted, not proven
+
+The core's proofs are the core's evidence. This package adds no theorem.
+It trusts LeanIn's native layer: libuv and LeanIn's `netuv` shim for socket
+connect, send, receive and shutdown; LeanIn's `LeanIn.Net.Tls` and its
+`leanintls` OpenSSL bridge for the verified `tls://` and `wss://` routes; and
+LeanIn's WebSocket implementation for framing. OpenSSL makes the trust, chain
+and host-name decisions, and the contracts observe the refusals and the
+accepted connections rather than proving that a peer was verified.
+
+This package does not use the repository's `packages/transport-tls` stream, and
+no LeanIn TLS decision is attributed to `transport-tls` or to the core. The
+caller's host is the name the certificate must carry,
+`LeanIn.Net.Tls.Config.caFile` is an additional PEM trust anchor, and there is no
+setting that skips verification.
+
+## Limits
+
+- There is no reconnect and no subscription replay; a dropped connection ends
+  the client with its typed cause.
+- Headers are supported on `Client.request`; `Client.publish` in this package
+  has no header-block argument.
+- There is no service responder, machine-handler surface or JetStream adapter
+  in this tree; those are roadmap items.
+- `scripts/check.sh` does not build or run this package at this base. That
+  workspace-gate integration is the final roadmap item, so the commands above
+  are package-local until it lands.
+- The `Client.start` clock parameter exists for the greeting-deadline
+  contracts; it is not a second production configuration.
