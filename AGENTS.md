@@ -26,11 +26,11 @@ JO3–JO8 against an isolated broker, JO2 over a caller-supplied fake), the
 administration example's build and three contracts (AD1–AD3), the service
 example's build and four live scenarios (JS1 push completion and acknowledgement,
 JS2 pull bounded window, JS3 failed-handler redelivery, JS4 pull failure exit),
-and each package's scenario drivers. Each package's driver list is derived from
-the `Running` section of its contract files under
+and the TCP and WebSocket packages' scenario drivers. Each of those driver
+lists is derived from the `Running` section of its contract files under
 `packages/transport-tcp/tests/` and `packages/transport-ws/tests/`, not listed
-in the script, and the gate prebuilds the modules each package's drivers need
-before running those drivers. The `transport-tcp` suite is 15 checks and the
+in the script, and the gate prebuilds the modules those drivers need
+before running them. The `transport-tcp` suite is 15 checks and the
 `transport-ws` suite 19. The four `wss://` contract executables (WSS1–WSS4) and
 the nine direct-TLS contract executables (TLS1–TLS9) are the slow set: they
 generate certificates and start real brokers or test-controlled loopback peers,
@@ -39,12 +39,34 @@ them and the default gate skips them. Their `Running` sections name those
 non-default executables rather than the `lake env lean --run` form, so the
 derived fast driver list does not pick them up. The verified TLS stream itself
 lives in `packages/transport-tls`, which depends on neither the core nor
-`leanws`; both transports use it for `wss://` and direct `tls://`.
+`leanws`; the TCP and WebSocket transports use it for `wss://` and direct
+`tls://`, while `packages/transport-leanin` uses LeanIn's own `leanintls`
+OpenSSL bridge.
 `scripts/packages-build.sh` is the separate build-only helper (the core build,
 `nats-test`, and every package and example build).
 `packages/README.md` states the boundary and the interfaces a package plugs
 into. When a package adds a dependency, that dependency belongs in the flake's
 check inputs and in that package's manifest, never in the core.
+
+`packages/transport-leanin` is not part of that gate at this base. Build and
+drive it from its own directory:
+
+```bash
+nix develop -c bash -c 'cd packages/transport-leanin && lake build'
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-channel'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel tcp1'
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-client'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-client lifecycle'
+```
+
+Its contracts live in its own `tests/`; the channel driver's other selectors
+(`tcp2`, `tls1`–`tls8`, `ws1`–`ws2`, `wss1`–`wss3`, `can5`, the `lbc*` set)
+and the client's `tcp`, `tls`, `lifecycle`, `ws`, `wss` and `errors` selectors
+are listed in
+`packages/transport-leanin/README.md`. There is no service driver in the tree:
+the service runtime and machine handlers are roadmap items. Wiring this package
+into `scripts/check.sh` is the final roadmap item, so until it lands these
+commands are package-local and the workspace gate does not build or run them.
 
 `lean-toolchain` and the flake's `leanPackages.lean4` are one unit: moving one
 without the other gives a `lake` that tries to fetch a toolchain of its own, and
@@ -74,11 +96,14 @@ says which instrument produced it.
 - The `transport-tcp` and `transport-ws` suites, `packages/auth/scripts/test.sh`
   (pure and live), the auth-nkey pure checks, flow contract and live script, the
   echo and JetStream example builds and their contract steps (including the
-  service example's JS1–JS4) and each package's scenario drivers — TCP from
+  service example's JS1–JS4) and the TCP and WebSocket packages' scenario
+  drivers — TCP from
   `packages/transport-tcp/tests/`, WebSocket from `packages/transport-ws/tests/` —
   are run by `scripts/check.sh`; the four `wss://` and nine direct-TLS contract
   executables are the slow set under `scripts/check-slow.sh`; `nix flake check`
-  runs that gate in a sandbox.
+  runs that gate in a sandbox. The `transport-leanin` contracts are not in that
+  list: they run from the package's own directory until the final roadmap item
+  wires them into the gate.
 - Server behavior is observed against a real broker once a transport lands, and
   a claim about it says what was observed and against which broker. Until then
   it is not claimed: a scripted byte sequence establishes what the client emits
@@ -105,8 +130,8 @@ says which instrument produced it.
   package suites, the auth-nkey pure checks, flow contract and live script, the
   echo and JetStream echo builds and the JetStream examples' contract steps
   (including the service example's build and JS1–JS4), and
-  each package's scenario drivers; the four `wss://` and nine direct-TLS
-  contracts are the slow set under `scripts/check-slow.sh`;
+  the TCP and WebSocket packages' scenario drivers; the four `wss://` and nine
+  direct-TLS contracts are the slow set under `scripts/check-slow.sh`;
   `nix flake check` runs that gate in a sandbox.
 - A check names the property it establishes, not the function it calls:
   "HPUB reports the header size and the header-plus-payload total" rather than
