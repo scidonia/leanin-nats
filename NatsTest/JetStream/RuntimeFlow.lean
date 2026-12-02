@@ -995,9 +995,12 @@ private def orderedGapRun : IO Observation := do
   let expectedReport : Flow.Report :=
     { gaps := [{ expected := 8, received := 9 }] }
   let completed : Bool := runReport? outcome == some expectedReport
+  -- Handlers execute concurrently, so their completion order is not asserted;
+  -- each expected message must be handled exactly once.
   pure
     { ok :=
-        handled == [firstMessage, filledMessage] && completed &&
+        handled.length == 2 && handled.contains firstMessage &&
+          handled.contains filledMessage && completed &&
           !handled.contains missingMessage
       detail :=
         s!"handled {repr handled}, outcome {repr outcome}" }
