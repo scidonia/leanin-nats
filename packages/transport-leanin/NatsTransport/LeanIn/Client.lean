@@ -36,11 +36,6 @@ release boundary, so a failed `start` closes the channel it opened and reports
 the first typed cause. A close that itself fails is reported as the channel's
 typed `.transport` cause, which is the actionable fact about the failed release.
 
-**The scheme is checked before anything is connected.** `Endpoint.tcp` and
-`Endpoint.tls` are the two routes this client built; the shared endpoint type
-also spells the WebSocket routes for the channel, and a client asked for one of
-those reports `ClientError.unsupportedScheme` without opening a socket.
-
 **Failure categories stay distinct.** A refused or failed TCP connection is
 `ClientError.connect`, a failed direct-TLS establishment — including the
 preface's own deadline — is `ClientError.tls`, a greeting the session refuses is
@@ -149,21 +144,20 @@ structure Config where
 
 Each case names the layer that refused or failed, and carries that layer's own
 typed value where it has one, so a caller can branch on the kind without
-matching text. `unsupportedScheme` is decided here, before any connection;
-`connect` and `tls` are the channel's establishment stages; `handshake` is the
-session's refusal of the greeting; `command` is the session's refusal of a
-caller command; `transport` is an established channel whose read, write or close
-failed; `protocol` is a session that ended on input it could not accept;
-`peerClosed` is the peer's end of stream; and the two deadlines are named by the
-configuration values that produced them. -/
+matching text. `connect` and `tls` are the channel's establishment stages;
+`handshake` is the session's refusal of the greeting; `command` is the session's
+refusal of a caller command; `transport` is an established channel whose read,
+write or close failed; `protocol` is a session that ended on input it could not
+accept; `peerClosed` is the peer's end of stream; and the two deadlines are named
+by the configuration values that produced them. -/
 inductive ClientError where
   /-- A route this client does not build was asked for; the scheme is named. -/
   | unsupportedScheme (scheme : String)
-  /-- The TCP connection could not be established; the pinned transport cause. -/
+  /-- The connection could not be established; the pinned transport cause. -/
   | connect (error : LeanIn.Net.Error)
   /-- The greeting did not arrive within the configured deadline. -/
   | connectTimeout (timeoutMs : Nat)
-  /-- Direct-TLS establishment failed; the pinned TLS cause, including `.timeout`
+  /-- Secure establishment failed; the pinned TLS cause, including `.timeout`
   for an expired preface deadline. -/
   | tls (error : LeanIn.Net.Tls.Error)
   /-- The session refused the server's greeting. -/
@@ -1126,7 +1120,14 @@ private def initialState (config : Config) (carrierTlsEstablished : Bool) :
 
 /-- Establish the channel, keeping the channel's establishment stages distinct.
 The optional deadline bounds the direct-TLS preface inside the channel, where
-the TCP socket it reads from is still reachable for cleanup. -/
+the TCP socket it reads from is still reachable for cleanup.
+
+The WebSocket stage is establishment on both WebSocket routes, so its refusal
+takes the route's establishment category: `ClientError.connect` on the plaintext
+route, and `ClientError.tls` once the secure route's TLS handshake has already
+succeeded. The refusal carries the WebSocket layer's description on the channel's
+own `.connect` constructor, because that layer has no constructor this client's
+error type could carry instead. -/
 private def openChannel (endpoint : Endpoint) (prefaceDeadlineMs : Option Nat) :
     LeanIn.Task.EAsync ClientError Channel := do
   match ← captureAs (Channel.connect endpoint prefaceDeadlineMs) with
@@ -1134,9 +1135,19 @@ private def openChannel (endpoint : Endpoint) (prefaceDeadlineMs : Option Nat) :
   | .error (.connect error) => throw (.connect error)
   | .error (.tls error) => throw (.tls error)
   | .error (.websocket error) =>
-    throw (.protocol
-      s!"the channel reported a WebSocket establishment failure for an endpoint this client \
-connects only over tcp or tls: {LeanIn.Net.WebSocket.Error.describe error}")
+    match endpoint with
+    | .ws _ _ _ _ =>
+      throw (.connect (.connect (LeanIn.Net.WebSocket.Error.describe error)))
+    | .wss _ _ _ _ _ =>
+      throw (.tls (.connect (LeanIn.Net.WebSocket.Error.describe error)))
+    | .tcp _ _ _ =>
+      throw (.protocol
+        s!"the channel reported a WebSocket establishment failure for a tcp endpoint: \
+{LeanIn.Net.WebSocket.Error.describe error}")
+    | .tls _ _ _ _ =>
+      throw (.protocol
+        s!"the channel reported a WebSocket establishment failure for a direct-TLS \
+endpoint: {LeanIn.Net.WebSocket.Error.describe error}")
 
 /-- Release the channel after a failure, reporting the release's own failure when
 it has one.
@@ -1452,32 +1463,57 @@ private def applyFlushTimeout (client : Client) (id timeoutMs : Nat) :
 
 namespace Client
 
+/-- Read the greeting when its budget starts only after establishment.
+
+The budget starts when this runs, which is after `Channel.connect` has returned,
+so it does not cover the channel's establishment work. `clock` is the caller's
+optional override or the production live clock, and it is the only deadline in
+`start` that reads it. -/
+private def awaitWebSocketGreeting (config : Config) (clock : LeanIn.Runtime.Clock)
+    (channel : Channel) (events : Mailbox Nats.Event)
+    (initial : Nats.Client.Session.State) :
+    LeanIn.Task.EAsync ClientError Nats.Client.Session.State := do
+  match ← within clock config.connectTimeoutMs (awaitGreeting channel events initial) with
+  | none => throw (.connectTimeout config.connectTimeoutMs)
+  | some state => pure state
+
 /-- Complete an establishment whose channel is already open.
 
 Every step from the runtime setup through the handshake `PONG` reports its typed
 failure to the caller, which owns the establishment's one channel release. No
 failure branch here closes the channel, so a failed start cannot release it
-twice. -/
+twice. `greetingClockOverride` replaces only the clock for the greeting budget
+that starts after establishment; the handshake acknowledgement and the client's
+later deadlines keep the production live clock. -/
 private def completeStart (config : Config) (endpoint : Endpoint)
-    (carrierTlsEstablished : Bool) (channel : Channel) (deadline : Nat) :
+    (carrierTlsEstablished : Bool) (channel : Channel) (deadline : Nat)
+    (greetingClockOverride : Option LeanIn.Runtime.Clock) :
     LeanIn.Task.EAsync ClientError Client := do
   StartSeam.afterChannelOpen
   let hooks ← (liftIO LeanIn.Runtime.Hooks.new : LeanIn.Task.EAsync ClientError LeanIn.Runtime.Hooks)
   let clock := LeanIn.Runtime.Clock.live hooks
+  let greetingClock := greetingClockOverride.getD clock
   let events ← (liftIO (Mailbox.new Nats.Event) :
     LeanIn.Task.EAsync ClientError (Mailbox Nats.Event))
   let initial := initialState config carrierTlsEstablished
-  -- The plaintext route's greeting wait is raced against the deadline here. The
-  -- direct-TLS route's only network wait before the greeting is the preface,
-  -- already bounded inside the channel, so the greeting is read from that
-  -- channel's buffer.
+  -- The plaintext route's greeting wait is raced against the deadline taken
+  -- before the channel was opened, so it shares its budget with the connect and
+  -- the direct-TLS preface. The direct-TLS route's only network wait before the
+  -- greeting is that preface, already bounded inside the channel, so the
+  -- greeting is read from the channel's buffer. A route whose establishment
+  -- precedes the greeting is already established by now, so it starts a fresh
+  -- greeting budget on the selected clock; that clock is used nowhere else.
   let state ←
     match endpoint with
     | .tcp _ _ _ => do
       match ← within clock (← remainingMs deadline) (awaitGreeting channel events initial) with
       | none => throw (.connectTimeout config.connectTimeoutMs)
       | some state => pure state
-    | _ => awaitGreeting channel events initial
+    | .ws _ _ _ _ =>
+      awaitWebSocketGreeting config greetingClock channel events initial
+    | .wss _ _ _ _ _ =>
+      awaitWebSocketGreeting config greetingClock channel events initial
+    | .tls _ _ _ _ => awaitGreeting channel events initial
   -- Send the flush's PING after CONNECT and wait for its PONG: that answer is
   -- the peer's proof that it parsed the handshake.
   match Nats.Connection.flush state.connection with
@@ -1511,28 +1547,49 @@ private def completeStart (config : Config) (endpoint : Endpoint)
 
 /-- Connect one channel and complete the NATS handshake.
 
-The scheme is checked first, so a WebSocket endpoint is refused before any
-socket exists. The connect deadline is taken as an absolute monotonic instant so
-the plaintext greeting wait and the direct-TLS preface bound share one budget.
-Once the channel is open, every later failure passes through this call's one
-release boundary: the channel is closed once, and an error from that close is
-reported as the channel's typed `.transport` cause in place of the first one. A
-successful result hands back a client whose session has sent `CONNECT`, whose
-peer has answered the flush that follows it, and whose reader now drives every
-later read over the same channel. -/
-def start (config : Config := {}) : LeanIn.Task.EAsync ClientError Client := do
-  let started ← (liftIO IO.monoMsNow : LeanIn.Task.EAsync ClientError Nat)
-  let deadline := started + config.connectTimeoutMs
-  let (endpoint, carrierTlsEstablished) ← match config.endpoint with
-    | .tcp _ _ _ => pure (config.endpoint, false)
-    | .tls _ _ _ _ => pure (config.endpoint, true)
-    | .ws _ _ _ _ => throw (.unsupportedScheme "ws")
-    | .wss _ _ _ _ _ => throw (.unsupportedScheme "wss")
+The endpoint is handed to `Channel.connect` unchanged. On the plaintext and
+direct-TLS routes the connect deadline is taken as an absolute monotonic instant
+before the channel is opened, so the plaintext greeting wait and the direct-TLS
+preface bound share one budget; a route whose greeting budget starts after
+establishment begins it once `Channel.connect` has returned.
+`greetingClockOverride` supplies the clock for that later greeting budget; `none`
+is the production live clock, and it changes no other deadline and is never
+passed to the channel or the TLS layer. Once the channel is open, every later
+failure passes through this call's one release boundary: the channel is closed
+once, and an error from that close is reported as the channel's typed
+`.transport` cause in place of the first one. A successful result hands back a
+client whose session has sent `CONNECT`, whose peer has answered the flush that
+follows it, and whose reader now drives every later read over the same
+channel. -/
+def start (config : Config := {})
+    (greetingClockOverride : Option LeanIn.Runtime.Clock := none) :
+    LeanIn.Task.EAsync ClientError Client := do
+  -- The absolute deadline is the unchanged plaintext/direct-TLS budget. A route
+  -- whose greeting budget starts after establishment never observes it, so that
+  -- route takes no live-clock reading here and passes an unread placeholder
+  -- through `completeStart`.
+  let deadline ←
+    match config.endpoint with
+    | .tcp _ _ _ => do
+      let started ← (liftIO IO.monoMsNow : LeanIn.Task.EAsync ClientError Nat)
+      pure (started + config.connectTimeoutMs)
+    | .tls _ _ _ _ => do
+      let started ← (liftIO IO.monoMsNow : LeanIn.Task.EAsync ClientError Nat)
+      pure (started + config.connectTimeoutMs)
+    | .ws _ _ _ _ => pure 0
+    | .wss _ _ _ _ _ => pure 0
+  let carrierTlsEstablished :=
+    match config.endpoint with
+    | .tls _ _ _ _ => true
+    | .wss _ _ _ _ _ => true
+    | .tcp _ _ _ => false
+    | .ws _ _ _ _ => false
   let channel ←
-    match endpoint with
-    | .tls _ _ _ _ => openChannel endpoint (some deadline)
-    | _ => openChannel endpoint none
-  match ← captureAs (completeStart config endpoint carrierTlsEstablished channel deadline) with
+    match config.endpoint with
+    | .tls _ _ _ _ => openChannel config.endpoint (some deadline)
+    | _ => openChannel config.endpoint none
+  match ← captureAs (completeStart config config.endpoint carrierTlsEstablished channel
+      deadline greetingClockOverride) with
   | .ok client => pure client
   | .error error => releaseAndFail channel error
 

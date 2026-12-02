@@ -1,17 +1,17 @@
 # The public LeanIn client over plaintext TCP
 
-Seven contracts drive `Nats.Transport.LeanIn.Client.start` over `Endpoint.tcp`
+Six contracts drive `Nats.Transport.LeanIn.Client.start` over `Endpoint.tcp`
 from the application caller's side. One starts and closes the accepted
-plaintext route against a real loopback `nats-server` 2.15.3; one asks the
-public caller for the two WebSocket routes and requires each to be refused
-before a socket exists; one holds the handshake `PONG` and binds the peer's
-parsed `CONNECT` to the public return; one gives a listener that accepts and
-never greets so the configured connect deadline has to close it; one holds a
-two-input session transition open and starts a public publish from that pause;
-one confirms that a real broker's deliveries reach the subscription whose
-`next` the caller holds; and one drives two public requests through a real
-broker with a second public client as responder, binding each caller result to
-the reply inbox the broker delivered for that request.
+plaintext route against a real loopback `nats-server` 2.15.3 and records the
+independent plaintext control the transport suite is read against; one holds
+the handshake `PONG` and binds the peer's parsed `CONNECT` to the public
+return; one gives a listener that accepts and never greets so the configured
+connect deadline has to close it; one holds a two-input session transition open
+and starts a public publish from that pause; one confirms that a real broker's
+deliveries reach the subscription whose `next` the caller holds; and one drives
+two public requests through a real broker with a second public client as
+responder, binding each caller result to the reply inbox the broker delivered
+for that request.
 
 Every action is a public `Client` operation. The real server is one process per
 success contract, with a temporary configuration, OS-chosen loopback ports and
@@ -56,47 +56,19 @@ establish this contract. The driver clears the variable before it returns.
 - **When:** the caller invokes `Client.start` once and, on success, closes the
   returned client.
 - **Then:** the start result is `Except.ok` and the release result is
-  `Except.ok` (`start-succeeds` reports success only when both succeeded), and
-  the broker's trace for an accepted connection carries the caller's parsed
-  `CONNECT` (`connect-parsed`).
+  `Except.ok` (`start-succeeds` reports success only when both succeeded), the
+  broker's trace for an accepted connection carries the caller's parsed
+  `CONNECT` (`connect-parsed`), and an independent public start and release of
+  the plaintext route against its own broker also succeeds
+  (`tcp-control-succeeds`).
 
-**Why:** the accepted route is the control every refusal and deadline in this
-file is read against. A client that refused everything would still satisfy a
-refusal contract, so the same public boundary must start and release a real
-client against a real server, and the server's own parsed `CONNECT` binds that
-success to a connection it accepted rather than to the caller's belief.
-
-## C1 — the WebSocket routes are refused before a socket exists
-
-- **Actor:** the same application caller invoking public `Client.start` with
-  `.ws "127.0.0.1" <port>` and, separately, `.wss "127.0.0.1" <port> { caFile }`.
-- **Boundary:** public `Client.start` at the caller's boundary, with three
-  separate loopback `nats-server` 2.15.3 processes: a plaintext control, a
-  WebSocket listener and a secure WebSocket listener, each with its own
-  temporary scheme-specific configuration, ports file and trace log.
-- **Given:** on each of the two WebSocket listeners, a same-run fixture-only
-  `Nats.Transport.LeanIn.Channel.connect` probe — not the subject under test —
-  has upgraded, read the listener's `INFO` greeting and closed, so that
-  listener's accepted-connection-id set is the baseline the public refusal must
-  not grow. The plaintext control listener is a separate process.
-- **When:** the caller invokes public `Client.start` once with `.tcp` on the
-  control listener and closes the returned client, then invokes `Client.start`
-  with `.ws` and with `.wss` at the probed ports.
-- **Then:** the plaintext control start and release both succeed
-  (`tcp-control-succeeds`); the `.ws` attempt returns exactly
-  `ClientError.unsupportedScheme "ws"` and the `.wss` attempt exactly
-  `ClientError.unsupportedScheme "wss"` (`ws-refused`, `wss-refused`); and each
-  WebSocket listener's accepted-connection-id set read from its trace log is
-  equal to its probe baseline after the refusals
-  (`ws-listener-no-new-accept`, `wss-listener-no-new-accept`).
-
-**Why:** the shared `Endpoint` type also spells the WebSocket routes, but this
-client builds only `nats://` and direct `tls://`. A refusal that still opened
-and upgraded a socket would satisfy a result-only assertion while reaching a
-listener the client promised not to use, so the assertion also binds the
-refusal to the absence of a new accepted connection on each probed listener,
-and the same-run control and probe show both detectors move when a connection
-is really made.
+**Why:** the accepted route is the control the rest of this file is read
+against. A client that refused everything would still satisfy a deadline
+contract, so the same public boundary must start and release a real client
+against a real server, and the server's own parsed `CONNECT` binds that success
+to a connection it accepted rather than to the caller's belief. The independent
+control relation records the same plaintext success through a second broker, so
+the suite keeps a plaintext control when it is read on its own.
 
 ## C2 — the peer has parsed `CONNECT` before `start` returns
 

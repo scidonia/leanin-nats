@@ -1,6 +1,7 @@
 module
 
 public import LeanIn.Net.Tcp
+public import LeanIn.Net.WebSocket.Crypto
 public import LeanIn.Runtime.Blocking
 public import LeanIn.Runtime.Net
 public import LeanIn.Runtime.Time
@@ -300,6 +301,13 @@ stderr is discarded so a failed handshake cannot interleave with the decrypted
 command stream. -/
 private def childStdio : IO.Process.StdioConfig :=
   { stdin := .piped, stdout := .piped, stderr := .null }
+
+/-- The stdio a secure TLS child is given. Its stdin is the FIFO the spawning
+shell redirects, so the child keeps polling its socket instead of stopping on an
+end-of-input stream; its stdout is the decrypted application stream; its stderr
+is discarded. -/
+def wssChildStdio : IO.Process.StdioConfig :=
+  { stdin := .null, stdout := .piped, stderr := .null }
 
 /-- The port in the child's `ACCEPT 127.0.0.1:<port>` line, or why it never
 arrived. -/
@@ -2175,7 +2183,7 @@ def TransportCausePeer.release (p : TransportCausePeer) : Task.EAsync IO.Error U
 /-- Wait for the run's release, then close the accepted connection without a
 shutdown. -/
 private def TransportCausePeer.resetWhenAsked (p : TransportCausePeer)
-    (hooks : Runtime.Hooks) (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+    (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
   Task.EAsync.ofAsync (Task.Async.await p.trigger.handle)
   match ← captureAs (Runtime.Io.closeWait conn) with
   | .ok () => peerLiftIO (p.log.note "close completed")
@@ -2216,7 +2224,7 @@ private partial def TransportCausePeer.readLoop (p : TransportCausePeer)
       match pubFrameHeader? line with
       | some (subject, _, size) => do
         peerLiftIO (p.log.note s!"PUB header {subject} {size}")
-        TransportCausePeer.resetWhenAsked p hooks conn
+        TransportCausePeer.resetWhenAsked p conn
       | none => TransportCausePeer.readLoop p hooks conn rest
 
 /-- Serve one accepted socket. -/
@@ -2321,6 +2329,999 @@ partial def RawConnectPeer.serve (p : RawConnectPeer) (hooks : Runtime.Hooks) :
   let conn ← Runtime.Listener.accept p.listener hooks
   let _ ← Task.MonadAsync.spawn (RawConnectPeer.serveConnection p hooks conn)
   RawConnectPeer.serve p hooks
+
+/-! ## The public WebSocket-route peers
+
+The `ws://` and `wss://` client contracts drive the public client against a peer
+whose frame sequence the run chooses: one binary message carrying a `MSG`, one
+text frame, one message split into two fragments, one ping whose pong is read
+back, a public close whose socket end the peer observes (that relation promises
+no Close frame or close handshake), a refused Upgrade, or an Upgrade whose
+greeting is withheld. The plaintext peers bind a loopback `Runtime.Listener` and
+speak RFC 6455 themselves; the secure peers relay the accepted socket to one
+pinned `openssl s_server` child, whose decrypted stream carries the same frames.
+The peers are fixtures: nats-lean's production client still delegates framing to
+LeanIn and owns no RFC 6455 code.
+
+**A peer records only what it parsed.** Every event is appended to the peer's
+ordered log at the site it was learned, and the frame and command values the
+contract compares are stored on the peer's state, so a driver assertion can
+bind the application's result to the peer's own bytes rather than to text the
+driver composed.
+
+**No bound is an observation.** Reads are bounded by the peer's subprocess
+bound and the driver's own safety bound; neither is asserted as behavior.
+-/
+
+/-- One server frame: unmasked, with the shortest length encoding. -/
+private def wsServerFrame (opcode : UInt8) (fin : Bool) (payload : ByteArray) :
+    ByteArray :=
+  Id.run do
+    let n := payload.size
+    let mut out := ByteArray.empty
+    out := out.push ((if fin then 0x80 else 0x00) ||| opcode)
+    if n ≤ 125 then
+      out := out.push n.toUInt8
+    else if n ≤ 65535 then
+      out := out.push 126
+      out := out.push ((n >>> 8).toUInt8)
+      out := out.push n.toUInt8
+    else
+      out := out.push 127
+      for i in [0:8] do
+        out := out.push ((n >>> (56 - i * 8)).toUInt8)
+    return out ++ payload
+
+/-- One client frame as the peer decoded it. -/
+structure WsClientFrame where
+  /-- Whether this frame ends its message. -/
+  fin : Bool
+  /-- The frame's opcode. -/
+  opcode : UInt8
+  /-- The frame's unmasked payload. -/
+  payload : ByteArray
+  deriving BEq
+
+/-- Decode one masked client frame, or `none` while the header or payload is
+still incomplete. -/
+private def wsDecodeFrame (input : ByteArray) :
+    Except String (Option (WsClientFrame × ByteArray)) := do
+  if input.size < 2 then return none
+  let b0 := input[0]!
+  let b1 := input[1]!
+  if b0 &&& 0x70 != 0 then throw "a frame has non-zero RSV bits"
+  let fin := b0 &&& 0x80 != 0
+  let opcode := b0 &&& 0x0F
+  if b1 &&& 0x80 == 0 then throw "a client frame is not masked"
+  let len7 := b1 &&& 0x7F
+  let mut off := 2
+  let len : Nat ←
+    if len7 < 126 then pure len7.toNat
+    else if len7 == 126 then
+      if input.size < 4 then return none
+      off := 4
+      pure ((input[2]!.toNat <<< 8) ||| input[3]!.toNat)
+    else
+      if input.size < 10 then return none
+      off := 10
+      let mut n : Nat := 0
+      for i in [0:8] do
+        n := (n <<< 8) ||| input[2 + i]!.toNat
+      pure n
+  if input.size < off + 4 + len then return none
+  let mask := input.extract off (off + 4)
+  let body := input.extract (off + 4) (off + 4 + len)
+  let payload := Id.run do
+    let mut out := ByteArray.empty
+    for i in [0:len] do
+      out := out.push (body[i]! ^^^ mask[i % 4]!)
+    return out
+  return some ({ fin, opcode, payload }, input.extract (off + 4 + len) input.size)
+
+/-- The end of an HTTP head in a byte buffer: the index just past the blank
+line, when the head is complete. -/
+private def wsHeadEnd? (buffer : ByteArray) : Option Nat :=
+  Id.run do
+    if buffer.size < 4 then return none
+    let mut i := 0
+    while i + 4 ≤ buffer.size do
+      if buffer.get! i == 13 && buffer.get! (i + 1) == 10 &&
+          buffer.get! (i + 2) == 13 && buffer.get! (i + 3) == 10 then
+        return some (i + 4)
+      i := i + 1
+    return none
+
+/-- One header field of an HTTP head, matched case-insensitively by name. -/
+private def wsHeaderField (head : String) (name : String) : Option String :=
+  let needle := name.toLower ++ ":"
+  (head.splitOn "\r\n").findSome? fun line =>
+    if line.toLower.startsWith needle then
+      some ((String.ofList (line.toList.drop needle.length)).trimAscii.toString)
+    else none
+
+/-- The one valid `101` response for the observed random key. -/
+private def ws101Response (key : String) : ByteArray :=
+  let accept := LeanIn.Net.WebSocket.Crypto.acceptKey key
+  ("HTTP/1.1 101 Switching Protocols\r\n" ++
+    "Upgrade: websocket\r\n" ++
+    "Connection: Upgrade\r\n" ++
+    s!"Sec-WebSocket-Accept: {accept}\r\n\r\n").toUTF8
+
+/-- A deterministic Upgrade refusal: a non-101 status with no body. -/
+private def wsRefusalResponse : ByteArray :=
+  "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toUTF8
+
+/-- The greeting a plaintext WebSocket peer sends inside one binary message. -/
+private def wsInfoLine : ByteArray :=
+  "INFO {\"server_id\":\"transport-leanin-ws-peer\"}\r\n".toUTF8
+
+/-- The fixed ping payload the ping/pong contract sends and reads back. -/
+def wsPingPayload : ByteArray := ByteArray.mk #[0xDE, 0xAD, 0xBE, 0xEF]
+
+/-- The payload the binary-delivery contract's `MSG` carries: it includes bytes
+that are neither printable ASCII nor valid UTF-8 on their own. -/
+def wsBinaryPayload : ByteArray := ByteArray.mk #[0x00, 0xFF, 0x7F, 0x41, 0xC3]
+
+/-- The subject the binary- and text-frame contracts use. -/
+def wsFrameSubject : String := "l3.ws.frame"
+
+/-- The subject the fragmented-message contract subscribes on. -/
+def wsFragmentedSubject : String := "l3.ws.fragmented"
+
+/-- The payload the fragmented-message contract's `MSG` carries; it includes
+bytes that are not valid UTF-8 on their own. The serialized NATS `MSG` is
+split in its header across WebSocket fragments. -/
+def wsFragmentedPayload : ByteArray :=
+  ByteArray.mk #[0x00, 0xFF, 0x66, 0x72, 0x61, 0x67, 0x80]
+
+/-- What one plaintext WebSocket peer was asked to do. -/
+inductive WsPeerMode where
+  /-- Deliver a binary `MSG` after the caller's `SUB`. -/
+  | binaryDelivery
+  /-- Deliver a text frame whose body would parse as a `MSG`. -/
+  | textRefusal
+  /-- Deliver one `MSG` as an initial binary fragment plus its continuation. -/
+  | fragmentedMsg
+  /-- Send one ping and read back the client's pong. -/
+  | pingPong
+  /-- Refuse the HTTP Upgrade. -/
+  | refuseUpgrade
+  /-- Complete the Upgrade and withhold the greeting. -/
+  | withholdInfo
+  /-- Parse the Upgrade request, hold its `101` response until the driver
+  releases it, then withhold the greeting. -/
+  | heldUpgrade
+  deriving Repr, BEq
+
+/-- What one plaintext WebSocket peer parsed. -/
+structure WsPeerState where
+  /-- The sid the caller's `SUB` named, when one was parsed. -/
+  subSubject : Option String := none
+  /-- The sid the caller's `SUB` named. -/
+  subSid : Option String := none
+  /-- The subject of the `MSG` this peer delivered, when it delivered one. -/
+  deliveredSubject : Option String := none
+  /-- The payload of the `MSG` this peer delivered, when it delivered one. -/
+  deliveredPayload : Option ByteArray := none
+  /-- Whether a binary frame carrying the `MSG` was written. -/
+  binarySent : Bool := false
+  /-- Whether a text frame carrying a `MSG` body was written. -/
+  textSent : Bool := false
+  /-- Whether the application `MSG` was written as an initial binary fragment
+  plus a continuation. -/
+  fragmentedMsgSent : Bool := false
+  /-- The payload of the ping this peer sent. -/
+  pingSent : ByteArray := ByteArray.empty
+  /-- The payload of the client's pong, once read. -/
+  pongReceived : Option ByteArray := none
+  /-- Whether the client's Close was parsed. -/
+  closeSeen : Bool := false
+  /-- Whether the client's connection end was observed. -/
+  endSeen : Bool := false
+  /-- The commands the client sent, in parsed order. -/
+  commands : List String := []
+
+/-- A controlled loopback WebSocket peer. -/
+structure WsPeer where
+  listener : Runtime.Listener
+  /-- The loopback port the listener accepted on. -/
+  port : UInt16
+  mode : WsPeerMode
+  log : EventLog
+  state : Std.Mutex WsPeerState
+  /-- The gate that releases a held Upgrade's `101` response. -/
+  upgrade : Signal
+
+/-- Bind a loopback listener for one mode. Nothing is served until `serve`. -/
+def WsPeer.start (mode : WsPeerMode) : IO WsPeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ClientPeers: the WebSocket peer was bound to an IPv6 address")
+  return { listener, port, mode, log := ← EventLog.new,
+           state := ← Std.Mutex.new {}, upgrade := ← Signal.new }
+
+/-- The peer's ordered event log so far. -/
+def WsPeer.events (p : WsPeer) : IO (List String) := p.log.read
+
+/-- The peer's parsed state so far. -/
+def WsPeer.observation (p : WsPeer) : IO WsPeerState :=
+  p.state.atomically do return (← get)
+
+/-- Release a held Upgrade so the peer answers it. Idempotent: the first release
+wins and a later one is ignored, so a cleanup path may fire it unconditionally. -/
+def WsPeer.releaseUpgrade (p : WsPeer) : Task.EAsync IO.Error Unit := p.upgrade.fire
+
+/-- Read one complete HTTP head from a plaintext socket. -/
+private partial def wsReadPlainHead (hooks : Runtime.Hooks) (conn : Runtime.Conn)
+    (buffer : ByteArray) (fuel : Nat) :
+    Task.EAsync IO.Error (Except String (ByteArray × ByteArray)) := do
+  match wsHeadEnd? buffer with
+  | some stop => pure (.ok (buffer.extract 0 stop, buffer.extract stop buffer.size))
+  | none =>
+    if fuel == 0 then pure (.error "the upgrade head did not complete within its budget")
+    else
+      match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
+      | .error error => pure (.error s!"the upgrade head read failed: {error}")
+      | .ok none => pure (.error "the socket ended before a complete upgrade head")
+      | .ok (some bytes) => wsReadPlainHead hooks conn (buffer ++ bytes) (fuel - 1)
+
+/-- Send one binary message carrying the greeting, when the mode sends one. -/
+private def WsPeer.sendInfo (p : WsPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  match ← captureAs (Runtime.Conn.send conn hooks
+      (wsServerFrame 0x2 true wsInfoLine)) with
+  | .ok () => peerLiftIO (p.log.note "INFO sent")
+  | .error _ => pure ()
+
+/-- Send the ping the ping/pong contract reads back, once. -/
+private def WsPeer.maybeSendPing (p : WsPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  if p.mode == .pingPong then
+    let already ← Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+      let s ← get
+      if s.pingSent.isEmpty then do
+        set { s with pingSent := wsPingPayload }
+        pure false
+      else pure true))
+    unless already do
+      match ← captureAs (Runtime.Conn.send conn hooks
+          (wsServerFrame 0x9 true wsPingPayload)) with
+      | .ok () => peerLiftIO (p.log.note "ping frame sent")
+      | .error _ => pure ()
+  else pure ()
+
+/-- Deliver the mode's one message when the caller's `SUB` has been parsed. -/
+private def WsPeer.deliverOnSubscribe (p : WsPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) (subject sid : String) : Task.EAsync IO.Error Unit := do
+  match p.mode with
+  | .binaryDelivery => do
+    let frame := wsServerFrame 0x2 true (serverMsg subject sid wsBinaryPayload)
+    match ← captureAs (Runtime.Conn.send conn hooks frame) with
+    | .ok () => do
+      peerLiftIO (p.state.atomically do
+        let s ← get
+        set { s with binarySent := true, deliveredSubject := some subject,
+                       deliveredPayload := some wsBinaryPayload })
+      peerLiftIO (p.log.note "binary MSG sent")
+    | .error _ => pure ()
+  | .textRefusal => do
+    -- The positive control: a valid binary `MSG` on the same subscription,
+    -- recorded before the text frame that must not be parsed as a value.
+    let control := wsServerFrame 0x2 true (serverMsg subject sid wsBinaryPayload)
+    match ← captureAs (Runtime.Conn.send conn hooks control) with
+    | .ok () => do
+      peerLiftIO (p.state.atomically do
+        let s ← get
+        set { s with binarySent := true, deliveredSubject := some subject,
+                       deliveredPayload := some wsBinaryPayload })
+      peerLiftIO (p.log.note "binary MSG sent")
+      let frame := wsServerFrame 0x1 true (serverMsg subject sid wsInfoLine)
+      match ← captureAs (Runtime.Conn.send conn hooks frame) with
+      | .ok () => do
+        peerLiftIO (p.state.atomically do
+          let s ← get
+          set { s with textSent := true })
+        peerLiftIO (p.log.note "text frame sent")
+      | .error _ => pure ()
+    | .error _ => pure ()
+  | .fragmentedMsg => do
+    -- One `MSG`, written as an initial binary fragment that ends inside the
+    -- message followed by the continuation that finishes it.
+    let message := serverMsg subject sid wsFragmentedPayload
+    let cut := message.size / 2
+    match ← captureAs (Runtime.Conn.send conn hooks
+        (wsServerFrame 0x2 false (message.extract 0 cut))) with
+    | .error _ => pure ()
+    | .ok () => do
+      peerLiftIO (p.log.note "MSG first binary fragment sent")
+      match ← captureAs (Runtime.Conn.send conn hooks
+          (wsServerFrame 0x0 true (message.extract cut message.size))) with
+      | .error _ => pure ()
+      | .ok () => do
+        peerLiftIO (p.state.atomically do
+          let s ← get
+          set { s with fragmentedMsgSent := true, deliveredSubject := some subject,
+                         deliveredPayload := some wsFragmentedPayload })
+        peerLiftIO (p.log.note "MSG continuation fragment sent")
+  | _ => pure ()
+
+/-- Handle every complete command line the caller has sent. -/
+private partial def WsPeer.consume (p : WsPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) (buffer : String) : Task.EAsync IO.Error String := do
+  match splitLine buffer with
+  | none => pure buffer
+  | some (line, rest) =>
+    if line.startsWith "CONNECT " then do
+      peerLiftIO (p.log.note "CONNECT parsed")
+      peerLiftIO (p.state.atomically do
+        let s ← get
+        set { s with commands := s.commands ++ ["CONNECT"] })
+      WsPeer.consume p hooks conn rest
+    else if line == "PING" then do
+      peerLiftIO (p.log.note "PING parsed")
+      match ← captureAs (Runtime.Conn.send conn hooks
+          (wsServerFrame 0x2 true peerPongLine)) with
+      | .ok () => peerLiftIO (p.log.note "PONG sent")
+      | .error _ => pure ()
+      WsPeer.maybeSendPing p hooks conn
+      WsPeer.consume p hooks conn rest
+    else if line.startsWith "SUB " then
+      match line.splitOn " " with
+      | ["SUB", subject, sid] => do
+        peerLiftIO (p.log.note s!"SUB {subject} {sid}")
+        peerLiftIO (p.state.atomically do
+          let s ← get
+          set { s with subSubject := some subject, subSid := some sid })
+        WsPeer.deliverOnSubscribe p hooks conn subject sid
+        WsPeer.consume p hooks conn rest
+      | _ => WsPeer.consume p hooks conn rest
+    else
+      match pubHeader? line with
+      | some (subject, size) =>
+        if rest.length < size + 2 then pure buffer
+        else do
+          let payload := String.ofList (rest.toList.take size)
+          peerLiftIO (p.log.note s!"PUB {subject} {payload}")
+          peerLiftIO (p.state.atomically do
+            let s ← get
+            set { s with commands := s.commands ++ [s!"PUB {subject} {payload}"] })
+          WsPeer.consume p hooks conn (String.ofList (rest.toList.drop (size + 2)))
+      | none => WsPeer.consume p hooks conn rest
+
+/-- Read and handle the caller's frames until the socket ends. -/
+private partial def WsPeer.serveFrames (p : WsPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) (pending : IO.Ref ByteArray) (commands : IO.Ref String) :
+    Task.EAsync IO.Error Unit := do
+  let buffer ← Task.EAsync.ofAsync (Task.Async.ofIO pending.get)
+  match wsDecodeFrame buffer with
+  | .error message => peerLiftIO (p.log.note s!"frame decode failed: {message}")
+  | .ok (some (frame, rest)) => do
+    peerLiftIO (pending.set rest)
+    match frame.opcode with
+    | 0x8 => do
+      peerLiftIO (p.log.note "close observed")
+      peerLiftIO (p.state.atomically do
+        let s ← get
+        set { s with closeSeen := true })
+      match ← captureAs (Runtime.Conn.send conn hooks
+          (wsServerFrame 0x8 true frame.payload)) with
+      | .ok () => peerLiftIO (p.log.note "close answered")
+      | .error _ => pure ()
+      WsPeer.serveFrames p hooks conn pending commands
+    | 0x9 => do
+      peerLiftIO (p.log.note "ping frame received")
+      match ← captureAs (Runtime.Conn.send conn hooks
+          (wsServerFrame 0xA true frame.payload)) with
+      | .ok () => pure ()
+      | .error _ => pure ()
+      WsPeer.serveFrames p hooks conn pending commands
+    | 0xA => do
+      peerLiftIO (p.state.atomically do
+        let s ← get
+        set { s with pongReceived := some frame.payload })
+      peerLiftIO (p.log.note "pong frame received")
+      WsPeer.serveFrames p hooks conn pending commands
+    | _ => do
+      let text := bytesText frame.payload
+      let current ← Task.EAsync.ofAsync (Task.Async.ofIO commands.get)
+      let remaining ← WsPeer.consume p hooks conn (current ++ text)
+      peerLiftIO (commands.set remaining)
+      WsPeer.serveFrames p hooks conn pending commands
+  | .ok none =>
+    match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
+    | .error error => peerLiftIO (p.log.note s!"read failed: {error}")
+    | .ok none => do
+      peerLiftIO (p.log.note "connection ended")
+      peerLiftIO (p.state.atomically do
+        let s ← get
+        set { s with endSeen := true })
+    | .ok (some bytes) => do
+      peerLiftIO (pending.set (buffer ++ bytes))
+      WsPeer.serveFrames p hooks conn pending commands
+
+/-- Serve one accepted plaintext socket: answer or refuse the Upgrade, then run
+the mode's frame sequence. -/
+private def WsPeer.serveConnection (p : WsPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  match ← wsReadPlainHead hooks conn ByteArray.empty 64 with
+  | .error message => peerLiftIO (p.log.note s!"upgrade head failed: {message}")
+  | .ok (head, restHead) =>
+    match wsHeaderField (bytesText head) "sec-websocket-key" with
+    | none => peerLiftIO (p.log.note "upgrade request carried no key")
+    | some key => do
+      peerLiftIO (p.log.note "upgrade request parsed")
+      if p.mode == .refuseUpgrade then do
+        match ← captureAs (Runtime.Conn.send conn hooks wsRefusalResponse) with
+        | .ok () => peerLiftIO (p.log.note "upgrade refused")
+        | .error _ => pure ()
+        try Runtime.Conn.shutdown conn hooks catch _ => pure ()
+      else do
+        if p.mode == .heldUpgrade then do
+          peerLiftIO (p.log.note "upgrade held")
+          Task.EAsync.ofAsync (Task.Async.await p.upgrade.handle)
+        match ← captureAs (Runtime.Conn.send conn hooks (ws101Response key)) with
+        | .error _ => pure ()
+        | .ok () => do
+          peerLiftIO (p.log.note "upgrade complete")
+          let pending ← Task.EAsync.ofAsync (Task.Async.ofIO (IO.mkRef restHead))
+          let commands ← Task.EAsync.ofAsync (Task.Async.ofIO (IO.mkRef ""))
+          match p.mode with
+          | .withholdInfo =>
+            WsPeer.serveFrames p hooks conn pending commands
+          | .heldUpgrade =>
+            WsPeer.serveFrames p hooks conn pending commands
+          | _ => do
+            WsPeer.sendInfo p hooks conn
+            WsPeer.serveFrames p hooks conn pending commands
+
+/-- **Serve until the runtime stops.** -/
+partial def WsPeer.serve (p : WsPeer) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Unit := do
+  let conn ← Runtime.Listener.accept p.listener hooks
+  let _ ← Task.MonadAsync.spawn (WsPeer.serveConnection p hooks conn)
+  WsPeer.serve p hooks
+
+/-! ### The secure WebSocket peer
+
+The `wss://` contracts whose peer must decide the frames cannot use the real
+broker. This peer starts one pinned `openssl s_server` child on a loopback port
+the OS chooses and reports that port as its endpoint, so the caller's TLS
+connection terminates in the pinned child. The peer speaks the plaintext
+WebSocket stream the child writes to its stdout and reads from its stdin: a
+refusal answers the Upgrade head with a non-101 status; an established peer
+answers the head, sends the greeting as one binary message, and answers the
+handshake; a cut kills the child, which closes the caller's TLS connection
+without a `close_notify`. -/
+
+/-- What one secure WebSocket peer was asked to do. -/
+inductive WssPeerMode where
+  /-- Complete TLS and refuse the WebSocket Upgrade. -/
+  | refuseUpgrade
+  /-- Complete TLS and Upgrade, then withhold the greeting. -/
+  | withholdInfo
+  /-- Complete TLS and parse the Upgrade request, hold its `101` response until
+  the driver releases it, then withhold the greeting. -/
+  | heldUpgrade
+  /-- Complete the handshake, then cut the caller's connection on request. -/
+  | establishedCut
+  deriving Repr, BEq
+
+/-- The state a secure peer records. -/
+structure WssPeerState where
+  /-- Whether the child completed its TLS handshake. -/
+  tlsComplete : Bool := false
+  /-- Whether the decrypted Upgrade request was parsed and answered. -/
+  upgradeComplete : Bool := false
+  /-- Whether the greeting was written. -/
+  infoSent : Bool := false
+  /-- Whether the caller's `CONNECT` was parsed. -/
+  connectParsed : Bool := false
+  /-- Whether the caller's handshake `PING` was parsed. -/
+  pingParsed : Bool := false
+  /-- Whether the handshake `PONG` was written. -/
+  pongSent : Bool := false
+  /-- Whether the caller's Close was answered. -/
+  closeAnswered : Bool := false
+  /-- Whether the caller's connection was cut. -/
+  cutPerformed : Bool := false
+  /-- Whether the caller's end of the TLS session was observed. -/
+  endSeen : Bool := false
+  /-- The commands the caller sent, in parsed order. -/
+  commands : List String := []
+
+/-- A secure loopback WebSocket peer over a pinned `openssl s_server` child. -/
+structure WssPeer where
+  listener : Runtime.Listener
+  /-- The loopback port the caller's endpoint names. -/
+  port : UInt16
+  /-- The loopback port the TLS child listens on. -/
+  childPort : UInt16
+  cert : System.FilePath
+  key : System.FilePath
+  mode : WssPeerMode
+  log : EventLog
+  pool : Runtime.BlockingPool
+  child : IO.Process.Child wssChildStdio
+  childAlive : IO.Ref Bool
+  /-- The open writer end that keeps the child's stdin a live, pollable stream. -/
+  keep : IO.FS.Handle
+  fifoDir : System.FilePath
+  fronts : Std.Mutex (List Runtime.Conn)
+  cut : Signal
+  state : Std.Mutex WssPeerState
+  /-- The gate that releases a held Upgrade's `101` response. -/
+  upgrade : Signal
+
+/-- Start the pinned TLS child on a reserved loopback port and bind the front
+listener the caller dials. The child's stdin is a FIFO held open by this peer,
+which keeps the child polling its socket; its quiet stdout carries exactly the
+decrypted application stream, and `-naccept 1` ends it once the relayed session
+is over. -/
+def WssPeer.start (mode : WssPeerMode) (cert key : System.FilePath) : IO WssPeer := do
+  let childPort ← reserveClosedLoopbackPort
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ClientPeers: the secure WebSocket peer was bound to an IPv6 address")
+  let fifoDir ← IO.FS.createTempDir
+  let fifo := fifoDir / "stdin"
+  let made ← IO.Process.output { cmd := "mkfifo", args := #[fifo.toString] }
+  if made.exitCode != 0 then
+    throw (IO.userError s!"ClientPeers: mkfifo exited {made.exitCode}: {made.stderr.trimAscii}")
+  let keep ← IO.FS.Handle.mk fifo .readWrite
+  let command :=
+    "exec openssl s_server -quiet -naccept 1 -accept " ++
+      s!"127.0.0.1:{childPort} -tls1_3 -ciphersuites TLS_AES_256_GCM_SHA384 " ++
+      s!"-cert '{cert}' -key '{key}' < '{fifo}'"
+  let child ← (IO.Process.spawn {
+    cmd := "bash"
+    args := #["-c", command]
+    stdin := .null
+    stdout := .piped
+    stderr := .null } : IO (IO.Process.Child wssChildStdio))
+  return { listener, port, childPort, cert, key, mode, log := ← EventLog.new,
+           pool := ← Runtime.BlockingPool.new 4, child,
+           childAlive := ← IO.mkRef true, keep, fifoDir,
+           fronts := ← Std.Mutex.new [],
+           cut := ← Signal.new, state := ← Std.Mutex.new {},
+           upgrade := ← Signal.new }
+
+/-- The peer's ordered event log so far. -/
+def WssPeer.events (p : WssPeer) : IO (List String) := p.log.read
+
+/-- The peer's parsed state so far. -/
+def WssPeer.observation (p : WssPeer) : IO WssPeerState :=
+  p.state.atomically do return (← get)
+
+/-- Ask the peer to cut the caller's connection without a TLS `close_notify`. -/
+def WssPeer.cutNow (p : WssPeer) : Task.EAsync IO.Error Unit := p.cut.fire
+
+/-- Release a held Upgrade so the peer answers it. Idempotent: the first release
+wins and a later one is ignored, so a cleanup path may fire it unconditionally. -/
+def WssPeer.releaseUpgrade (p : WssPeer) : Task.EAsync IO.Error Unit := p.upgrade.fire
+
+/-- Run a blocking child-pipe action on the pool under the live clock. The
+bound is the peer's subprocess bound; it is never an observation. -/
+private def WssPeer.bounded (p : WssPeer) (hooks : Runtime.Hooks)
+    (clock : Runtime.Clock) (milliseconds : Nat) (operation : String) (act : IO α) :
+    Task.EAsync IO.Error (Option α) := do
+  let job := Runtime.spawnBlockingE p.pool hooks act
+  match ← Task.EAsync.ofAsync (Runtime.withTimeout clock
+      (Std.Time.Millisecond.Offset.ofNat milliseconds) job) with
+  | none => pure none
+  | some (.ok value) => pure (some value)
+  | some (.error error) => throw (IO.userError s!"{operation}: {error}")
+
+/-- Run one bounded child-pipe write. A write that does not finish within the
+bound is a failure rather than a completed step, so its caller records success
+only after this returns. -/
+private def WssPeer.boundedWrite (p : WssPeer) (hooks : Runtime.Hooks)
+    (clock : Runtime.Clock) (milliseconds : Nat) (operation : String) (act : IO Unit) :
+    Task.EAsync IO.Error Unit := do
+  match ← p.bounded hooks clock milliseconds operation act with
+  | some () => pure ()
+  | none =>
+    throw (IO.userError s!"WssPeer.serveDecrypted: {operation} did not finish within \
+{milliseconds} ms")
+
+/-- Kill the TLS child once. Its exit closes the caller's accepted connection
+without a TLS `close_notify`. The child is marked dead only once a `tryWait`
+or a `wait` confirms it exited, so the FIFO and directory are removed only
+after the process is reaped. A kill that races with the child's own exit is
+tolerated when a fresh `tryWait` confirms the exit; every other failure is
+reported rather than suppressed. -/
+private def WssPeer.killChild (p : WssPeer) : IO Unit := do
+  if ← p.childAlive.get then do
+    match ← p.child.tryWait with
+    | some _ => p.childAlive.set false
+    | none => do
+      let killed ←
+        try
+          p.child.kill
+          pure true
+        catch error => do
+          match ← p.child.tryWait with
+          | some _ =>
+            p.childAlive.set false
+            pure false
+          | none =>
+            throw (IO.userError s!"ClientPeers: cannot kill the secure WebSocket child \
+(pid {p.child.pid}) during cleanup: {error}")
+      if killed then do
+        IO.sleep 100
+        match ← p.child.tryWait with
+        | some _ => p.childAlive.set false
+        | none => do
+          let forced ←
+            try
+              let output ←
+                IO.Process.output { cmd := "kill", args := #["-9", toString p.child.pid] }
+              pure (some output)
+            catch error => do
+              match ← p.child.tryWait with
+              | some _ => pure none
+              | none =>
+                throw (IO.userError s!"ClientPeers: cannot force-kill the secure WebSocket \
+child (pid {p.child.pid}) during cleanup: {error}")
+          match forced with
+          | none => p.childAlive.set false
+          | some signal =>
+            if signal.exitCode == 0 then do
+              let _ ← p.child.wait
+              p.childAlive.set false
+            else
+              match ← p.child.tryWait with
+              | some _ => p.childAlive.set false
+              | none =>
+                throw (IO.userError s!"ClientPeers: force-killing the secure WebSocket child \
+(pid {p.child.pid}) during cleanup exited {signal.exitCode}: {signal.stderr.trimAscii}")
+
+/-- Kill the child, stop the peer's blocking pool, and remove the FIFO
+directory. An already removed FIFO or directory is the only tolerated removal
+failure; every other filesystem error is reported with its path. -/
+def WssPeer.shutdown (p : WssPeer) : IO Unit := do
+  p.killChild
+  Runtime.BlockingPool.shutdown p.pool
+  let fifo := p.fifoDir / "stdin"
+  try
+    IO.FS.removeFile fifo
+  catch error =>
+    match error with
+    | .noFileOrDirectory .. => pure ()
+    | _ =>
+      throw (IO.userError s!"ClientPeers: cannot remove the secure WebSocket FIFO \
+{fifo} during cleanup: {error}")
+  try
+    IO.FS.removeDirAll p.fifoDir
+  catch error =>
+    match error with
+    | .noFileOrDirectory .. => pure ()
+    | _ =>
+      throw (IO.userError s!"ClientPeers: cannot remove the secure WebSocket temporary \
+directory {p.fifoDir} during cleanup: {error}")
+
+/-- Connect the relay to the TLS child, retrying until the child is listening. -/
+private partial def WssPeer.dialChild (p : WssPeer) (hooks : Runtime.Hooks)
+    (clock : Runtime.Clock) (attempts : Nat) :
+    Task.EAsync IO.Error (Option Runtime.Conn) := do
+  if attempts == 0 then pure none
+  else
+    match ← captureAs (peerLiftTransport
+        (LeanIn.Net.Tcp.connectHost "127.0.0.1" p.childPort)) with
+    | .error _ => do
+      Task.EAsync.ofAsync
+        (Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat 10))
+      WssPeer.dialChild p hooks clock (attempts - 1)
+    | .ok client =>
+      match ← captureAs (peerLiftTransport (LeanIn.Net.Tcp.claim client)) with
+      | .error _ => pure none
+      | .ok backend => pure (some backend)
+
+/-- One complete TLS record of the front's ciphertext, with the rest. -/
+private def tlsRecordSplit? (buffer : ByteArray) : Option (ByteArray × ByteArray) :=
+  if buffer.size < 5 then none
+  else
+    let length := (buffer.get! 3).toNat * 256 + (buffer.get! 4).toNat
+    if buffer.size < 5 + length then none
+    else some (buffer.extract 0 (5 + length), buffer.extract (5 + length) buffer.size)
+
+/-- How long the relay pauses between the client's ciphertext records. It keeps
+the client's Finished and its first application record from arriving in one
+read, which a `select`-driven TLS child would otherwise never replay on its
+stdout. The pause is fixture pacing, never an observation. -/
+private def wssPaceMs : Nat := 100
+
+/-- Send the complete records in `buffer` one at a time, pausing between them,
+and return the incomplete tail. -/
+private partial def wsPacedSend (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (sink : Runtime.Conn) (buffer : ByteArray) : Task.EAsync IO.Error ByteArray := do
+  match tlsRecordSplit? buffer with
+  | none => pure buffer
+  | some (record, rest) =>
+    match ← captureAs (Runtime.Conn.send sink hooks record) with
+    | .error error => throw error
+    | .ok () => do
+      Task.EAsync.ofAsync
+        (Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat wssPaceMs))
+      wsPacedSend hooks clock sink rest
+
+/-- Forward the caller's ciphertext to the child, one record at a time. -/
+private partial def wsPacedForward (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (source sink : Runtime.Conn) (pending : ByteArray) : Task.EAsync IO.Error Unit := do
+  let rest ← wsPacedSend hooks clock sink pending
+  match ← captureAs (Runtime.Conn.recv source hooks 65536) with
+  | .error _ => pure ()
+  | .ok none =>
+    try Runtime.Conn.shutdown sink hooks catch _ => pure ()
+  | .ok (some bytes) => wsPacedForward hooks clock source sink (rest ++ bytes)
+
+/-- Forward one socket's bytes to the other without pacing. -/
+private partial def wsForward (hooks : Runtime.Hooks) (source sink : Runtime.Conn) :
+    Task.EAsync IO.Error Unit := do
+  match ← captureAs (Runtime.Conn.recv source hooks 65536) with
+  | .error _ => pure ()
+  | .ok none =>
+    try Runtime.Conn.shutdown sink hooks catch _ => pure ()
+  | .ok (some bytes) =>
+    match ← captureAs (Runtime.Conn.send sink hooks bytes) with
+    | .error _ => pure ()
+    | .ok () => wsForward hooks source sink
+
+/-- Read one whole decrypted HTTP head, keeping the bytes after it. The read asks
+for one byte at a time so it returns as soon as a byte is available; a larger
+read would wait for its whole count on a pipe. -/
+private partial def wsReadChildHead (h : IO.FS.Handle) (buffer : ByteArray) :
+    IO (Except String (ByteArray × ByteArray)) := do
+  match wsHeadEnd? buffer with
+  | some stop => pure (.ok (buffer.extract 0 stop, buffer.extract stop buffer.size))
+  | none =>
+    let byte ← h.read 1
+    if byte.isEmpty then pure (.error "the child output ended before the upgrade head")
+    else wsReadChildHead h (buffer ++ byte)
+
+/-- Write bytes to the child's plaintext side through the FIFO this peer holds
+open. -/
+private def wsWriteChild (keep : IO.FS.Handle) (bytes : ByteArray) : IO Unit := do
+  keep.write bytes
+  keep.flush
+
+/-- Handle the caller's decrypted command text for a secure peer. -/
+private partial def WssPeer.consumeChild (p : WssPeer) (hooks : Runtime.Hooks)
+    (clock : Runtime.Clock) (child : IO.Process.Child wssChildStdio)
+    (carry : String) (text : String) : Task.EAsync IO.Error String := do
+  let buffer := carry ++ text
+  match splitLine buffer with
+  | none => pure buffer
+  | some (line, rest) =>
+    if line.startsWith "CONNECT " then do
+      peerLiftIO (p.log.note "CONNECT parsed")
+      peerLiftIO (p.state.atomically do
+        let s ← get
+        set { s with connectParsed := true, commands := s.commands ++ ["CONNECT"] })
+      WssPeer.consumeChild p hooks clock child rest ""
+    else if line == "PING" then do
+      peerLiftIO (p.log.note "PING parsed")
+      peerLiftIO (p.state.atomically do
+        let s ← get
+        set { s with pingParsed := true })
+      p.boundedWrite hooks clock 20000 "the handshake PONG write"
+        (wsWriteChild p.keep (wsServerFrame 0x2 true peerPongLine))
+      peerLiftIO (p.log.note "PONG sent")
+      peerLiftIO (p.state.atomically do
+        let s ← get
+        set { s with pongSent := true })
+      WssPeer.consumeChild p hooks clock child rest ""
+    else WssPeer.consumeChild p hooks clock child rest ""
+
+/-- Answer the child's decrypted stream for `withholdInfo`, `heldUpgrade`, and
+`establishedCut`. -/
+private partial def WssPeer.serveChildFrames (p : WssPeer) (hooks : Runtime.Hooks)
+    (clock : Runtime.Clock) (child : IO.Process.Child wssChildStdio)
+    (pending : IO.Ref ByteArray) (commands : IO.Ref String) :
+    Task.EAsync IO.Error Unit := do
+  let buffer ← Task.EAsync.ofAsync (Task.Async.ofIO pending.get)
+  if (bytesText buffer).contains "SSL SESSION PARAMETERS" then do
+    peerLiftIO (p.log.note "connection ended")
+    peerLiftIO (p.state.atomically do
+      let s ← get
+      set { s with endSeen := true })
+  else
+    match wsDecodeFrame buffer with
+    | .error message => peerLiftIO (p.log.note s!"frame decode failed: {message}")
+    | .ok (some (frame, rest)) => do
+      peerLiftIO (pending.set rest)
+      match frame.opcode with
+      | 0x8 => do
+        peerLiftIO (p.log.note "close observed")
+        p.boundedWrite hooks clock 20000 "the close answer write"
+          (wsWriteChild p.keep (wsServerFrame 0x8 true frame.payload))
+        peerLiftIO (p.log.note "close answered")
+        peerLiftIO (p.state.atomically do
+          let s ← get
+          set { s with closeAnswered := true })
+      | 0x9 => do
+        p.boundedWrite hooks clock 20000 "the pong frame write"
+          (wsWriteChild p.keep (wsServerFrame 0xA true frame.payload))
+        WssPeer.serveChildFrames p hooks clock child pending commands
+      | 0xA => WssPeer.serveChildFrames p hooks clock child pending commands
+      | _ => do
+        let text := bytesText frame.payload
+        let current ← Task.EAsync.ofAsync (Task.Async.ofIO commands.get)
+        let remaining ← p.consumeChild hooks clock child current text
+        peerLiftIO (commands.set remaining)
+        WssPeer.serveChildFrames p hooks clock child pending commands
+    | .ok none =>
+      match ← p.bounded hooks clock 20000 "the TLS child's byte"
+          (child.stdout.read 1) with
+      | none => peerLiftIO (p.log.note "the TLS child's read did not finish within its bound")
+      | some chunk =>
+        if chunk.isEmpty then do
+          peerLiftIO (p.log.note "TLS child output ended")
+          peerLiftIO (p.state.atomically do
+            let s ← get
+            set { s with endSeen := true })
+        else if (bytesText chunk).contains "SSL SESSION PARAMETERS" then do
+          peerLiftIO (p.log.note "connection ended")
+          peerLiftIO (p.state.atomically do
+            let s ← get
+            set { s with endSeen := true })
+        else do
+          peerLiftIO (pending.set (buffer ++ chunk))
+          WssPeer.serveChildFrames p hooks clock child pending commands
+
+/-- Watch for the run's cut request and kill the TLS child, closing the
+caller's connection without a `close_notify`. A front that cannot be closed is
+reported with its failure, and the cut is recorded only once every front
+closed. -/
+private def WssPeer.watchCut (p : WssPeer) : Task.EAsync IO.Error Unit := do
+  Task.EAsync.ofAsync (Task.Async.await p.cut.handle)
+  peerLiftIO (p.killChild)
+  let fronts ← peerLiftIO (p.fronts.atomically do return (← get))
+  if fronts.isEmpty then
+    throw (IO.userError "WssPeer.watchCut: no accepted front connection was available to close")
+  for front in fronts do
+    match ← captureAs (Runtime.Io.closeWait front) with
+    | .ok () => pure ()
+    | .error error =>
+      throw (IO.userError s!"WssPeer.watchCut: closing the accepted front connection \
+failed: {error}")
+  peerLiftIO (p.log.note "front closed")
+  peerLiftIO (p.state.atomically do
+    let s ← get
+    set { s with cutPerformed := true })
+
+/-- Answer the child's decrypted Upgrade head and run the mode's frames. -/
+private def WssPeer.serveDecrypted (p : WssPeer) (hooks : Runtime.Hooks)
+    (clock : Runtime.Clock) : Task.EAsync IO.Error Unit := do
+  match ← p.bounded hooks clock 20000 "the upgrade head read"
+      (wsReadChildHead p.child.stdout ByteArray.empty) with
+  | none => peerLiftIO (p.log.note "upgrade head read did not finish")
+  | some (.error message) => peerLiftIO (p.log.note message)
+  | some (.ok (head, restHead)) =>
+    peerLiftIO (p.log.note "TLS complete")
+    peerLiftIO (p.state.atomically do
+      let s ← get
+      set { s with tlsComplete := true })
+    match wsHeaderField (bytesText head) "sec-websocket-key" with
+    | none => peerLiftIO (p.log.note "upgrade request carried no key")
+    | some key =>
+      peerLiftIO (p.log.note "upgrade request parsed")
+      if p.mode == .refuseUpgrade then do
+        p.boundedWrite hooks clock 20000 "the refusal write"
+          (wsWriteChild p.keep wsRefusalResponse)
+        peerLiftIO (p.log.note "upgrade refused")
+      else do
+        if p.mode == .heldUpgrade then do
+          peerLiftIO (p.log.note "upgrade held")
+          Task.EAsync.ofAsync (Task.Async.await p.upgrade.handle)
+        p.boundedWrite hooks clock 20000 "the 101 write"
+          (wsWriteChild p.keep (ws101Response key))
+        peerLiftIO (p.log.note "upgrade complete")
+        peerLiftIO (p.state.atomically do
+          let s ← get
+          set { s with upgradeComplete := true })
+        let pending ← Task.EAsync.ofAsync
+          (Task.Async.ofIO (IO.mkRef restHead))
+        let commands ← Task.EAsync.ofAsync
+          (Task.Async.ofIO (IO.mkRef ""))
+        if p.mode == .withholdInfo || p.mode == .heldUpgrade then
+          WssPeer.serveChildFrames p hooks clock p.child pending commands
+        else do
+          p.boundedWrite hooks clock 20000 "the greeting write"
+            (wsWriteChild p.keep (wsServerFrame 0x2 true wsInfoLine))
+          peerLiftIO (p.log.note "INFO sent")
+          peerLiftIO (p.state.atomically do
+            let s ← get
+            set { s with infoSent := true })
+          let _ ← Task.MonadAsync.spawn (p.watchCut)
+          WssPeer.serveChildFrames p hooks clock p.child pending commands
+
+/-- Serve one accepted caller connection: relay its ciphertext to the TLS child
+and read the child's decrypted Upgrade, answering or refusing it, then run the
+mode's frames. -/
+private def WssPeer.serveConnection (p : WssPeer) (hooks : Runtime.Hooks)
+    (clock : Runtime.Clock) (front : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  match ← p.dialChild hooks clock 500 with
+  | none => peerLiftIO (p.log.note "the relay could not dial the TLS child")
+  | some backend => do
+    let _ ← Task.MonadAsync.spawn
+      (wsPacedForward hooks clock front backend ByteArray.empty)
+    let _ ← Task.MonadAsync.spawn (wsForward hooks backend front)
+    WssPeer.serveDecrypted p hooks clock
+
+/-- **Serve until the runtime stops.** -/
+partial def WssPeer.serve (p : WssPeer) (hooks : Runtime.Hooks)
+    (clock : Runtime.Clock) : Task.EAsync IO.Error Unit := do
+  let front ← Runtime.Listener.accept p.listener hooks
+  peerLiftIO (p.fronts.atomically do set ((← get) ++ [front]))
+  let _ ← Task.MonadAsync.spawn (p.serveConnection hooks clock front)
+  WssPeer.serve p hooks clock
+
+/-! ### The immediate TLS-alert peer
+
+The invalid-handshake contract needs a peer that begins a real TLS endpoint and
+then refuses it: it reads the client's TLS record header and answers one fatal
+alert. That makes the failure immediate rather than a stall, and the recorded
+header is the control that the client really began TLS on this connection. -/
+
+/-- A `fatal alert` record carrying `handshake_failure (40)`. -/
+private def tlsAlertRecord : ByteArray :=
+  ByteArray.mk #[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]
+
+/-- A loopback peer that reads one TLS record header and answers one fatal
+alert. -/
+structure TlsAlertPeer where
+  listener : Runtime.Listener
+  /-- The loopback port the listener accepted on. -/
+  port : UInt16
+  log : EventLog
+  hello : Std.Mutex ByteArray
+
+/-- Bind a loopback listener for the alert peer. -/
+def TlsAlertPeer.start : IO TlsAlertPeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ClientPeers: the TLS alert peer was bound to an IPv6 address")
+  return { listener, port, log := ← EventLog.new, hello := ← Std.Mutex.new ByteArray.empty }
+
+/-- The peer's ordered event log so far. -/
+def TlsAlertPeer.events (p : TlsAlertPeer) : IO (List String) := p.log.read
+
+/-- The TLS record header the peer read, when it read one. -/
+def TlsAlertPeer.helloBytes (p : TlsAlertPeer) : IO ByteArray :=
+  p.hello.atomically do return (← get)
+
+/-- Read the client's TLS record header, answer one fatal alert, and close. -/
+private partial def TlsAlertPeer.serveConnection (p : TlsAlertPeer)
+    (hooks : Runtime.Hooks) (conn : Runtime.Conn) (buffer : ByteArray) (fuel : Nat) :
+    Task.EAsync IO.Error Unit := do
+  if buffer.size ≥ 5 then do
+    peerLiftIO (p.hello.atomically do set buffer)
+    peerLiftIO (p.log.note "client hello header")
+    match ← captureAs (Runtime.Conn.send conn hooks tlsAlertRecord) with
+    | .ok () => peerLiftIO (p.log.note "alert sent")
+    | .error _ => pure ()
+    try Runtime.Conn.shutdown conn hooks catch _ => pure ()
+  else if fuel == 0 then
+    peerLiftIO (p.log.note "no client hello")
+  else
+    match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
+    | .error _ => pure ()
+    | .ok none => pure ()
+    | .ok (some bytes) =>
+      TlsAlertPeer.serveConnection p hooks conn (buffer ++ bytes) (fuel - 1)
+
+/-- **Serve until the runtime stops.** -/
+partial def TlsAlertPeer.serve (p : TlsAlertPeer) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Unit := do
+  let conn ← Runtime.Listener.accept p.listener hooks
+  let _ ← Task.MonadAsync.spawn (TlsAlertPeer.serveConnection p hooks conn ByteArray.empty 64)
+  TlsAlertPeer.serve p hooks
 
 end NatsTransportLeanInTest.ClientPeers
 

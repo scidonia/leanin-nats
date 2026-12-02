@@ -7,12 +7,17 @@ import NatsTransportLeanInTest.ClientPeers
 Each selector is one behavior contract at the public client boundary: a caller
 builds a `Nats.Transport.LeanIn.Config`, calls `Nats.Transport.LeanIn.Client.start`
 and reads the typed result. The `tcp` selector drives the accepted plaintext
-route against a real loopback `nats-server` 2.15.3, the refusal of the two
-WebSocket routes against separate loopback servers, one controlled peer that
-withholds the handshake `PONG`, and one controlled peer that accepts and never
-greets. The `tls` selector drives the same startup behavior over direct TLS,
-including a controlled peer that relays its socket to a pinned `openssl s_server`
-child.
+route against a real loopback `nats-server` 2.15.3, the plaintext control, one
+controlled peer that withholds the handshake `PONG`, and one controlled peer
+that accepts and never greets. The `tls` selector drives the same startup
+behavior over direct TLS, including a controlled peer that relays its socket to
+a pinned `openssl s_server` child. The `ws` selector drives the plaintext
+WebSocket route: a real broker for publication and controlled loopback peers for
+binary delivery, text refusal, fragmentation, ping/pong, the bounded close, the
+refused Upgrade and the greeting deadline. The `wss` selector drives the
+verified route over a run-generated authority and peer certificates, including
+the same broker publication plus the chain, name, handshake, Upgrade-refusal,
+truncation and greeting-deadline faults.
 
 Every relation is printed as one `CLIENT|<relation>|PASS|…` or
 `CLIENT|<relation>|FAIL|…` line and the selector ends with
@@ -172,9 +177,29 @@ private def withBroker {α : Type} (scheme : String) (certFile keyFile : System.
         match ← child.tryWait with
         | some _ => pure ()
         | none => do
-          let _ ← IO.Process.output { cmd := "kill", args := #["-9", toString child.pid] }
-          let _ ← child.wait
-          pure ()
+          let forced ←
+            try
+              let output ←
+                IO.Process.output { cmd := "kill", args := #["-9", toString child.pid] }
+              pure (some output)
+            catch error => do
+              match ← child.tryWait with
+              | some _ => pure none
+              | none =>
+                throw <| IO.userError s!"cannot force-kill the broker (pid {child.pid}) \
+during cleanup: {error}"
+          match forced with
+          | none => pure ()
+          | some signal =>
+            if signal.exitCode == 0 then do
+              let _ ← child.wait
+              pure ()
+            else
+              match ← child.tryWait with
+              | some _ => pure ()
+              | none =>
+                throw <| IO.userError s!"force-killing the broker (pid {child.pid}) during \
+cleanup exited {signal.exitCode}: {signal.stderr.trimAscii}"
     let log : IO String := do
       try
         IO.FS.readFile logFile
@@ -270,11 +295,6 @@ private def rowsOf (rows : List TraceRow) (cid : Nat) : List TraceRow :=
 private def firstIndexOf (rows : List TraceRow) (test : TraceRow → Bool) : Option Nat :=
   (rows.zipIdx.find? (fun (row, _) => test row)).map (fun (_, index) => index)
 
-/-- The accepted connection ids the log names, in the order the log names them. -/
-private def acceptedIds (rows : List TraceRow) : List Nat :=
-  rows.foldl (fun acc row =>
-    if acc.contains row.cid then acc else acc ++ [row.cid]) []
-
 /-- Poll the broker's log until `ready` holds, or return the last read when the
 deadline passes. The bound is the peer's subprocess bound and never becomes an
 observation. -/
@@ -289,12 +309,6 @@ private partial def pollTraceUntil (broker : Broker) (deadline : Nat)
 private def pollTrace (broker : Broker) (ready : List TraceRow → Bool)
     (milliseconds : Nat) : IO (List TraceRow) := do
   pollTraceUntil broker ((← IO.monoMsNow) + milliseconds) ready
-
-/-- Poll the broker's log until it names at least one accepted connection, then
-return the accepted-id set it names. -/
-private def acceptedIdsOf (broker : Broker) (milliseconds : Nat) : IO (List Nat) := do
-  let rows ← pollTrace broker (fun rows => !(acceptedIds rows).isEmpty) milliseconds
-  pure (acceptedIds rows)
 
 /-- Create one fixed-validity certificate the client trusts and the peer
 presents. -/
@@ -323,18 +337,6 @@ driver's `IO.Error` channel. -/
 private def captureClient {α : Type}
     (a : Task.EAsync Nats.Transport.LeanIn.ClientError α) :
     Task.EAsync IO.Error (Except Nats.Transport.LeanIn.ClientError α) :=
-  ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
-
-/-- Reveal a channel establishment failure as its `Except` value. -/
-private def captureChannel {α : Type}
-    (a : Task.EAsync Nats.Transport.LeanIn.Error α) :
-    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.Error α) :=
-  ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
-
-/-- Reveal a channel operation failure as its `Except` value. -/
-private def captureOperation {α : Type}
-    (a : Task.EAsync Nats.Transport.LeanIn.OperationError α) :
-    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.OperationError α) :=
   ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
 /-- Stop the runtime loop for cleanup. A stopped loop that reports a failure is a
@@ -381,12 +383,6 @@ private def attempt (config : Nats.Transport.LeanIn.Config) :
 private def renderAttempt : Except Nats.Transport.LeanIn.ClientError Unit → String
   | .ok () => "the client started and released"
   | .error error => s!"the client refused the attempt: {error.message}"
-
-/-- Whether the attempt refused the named scheme before connecting. -/
-private def unsupportedOf (scheme : String) :
-    Except Nats.Transport.LeanIn.ClientError Unit → Bool
-  | .error (.unsupportedScheme refused) => refused == scheme
-  | _ => false
 
 /-! ## `C1/TCP` and `C1/TLS` — the accepted routes -/
 
@@ -451,95 +447,22 @@ private def scenarioC1Tls : IO (List Relation) := do
             (fun rows => rows.any TraceRow.connect && rows.any TraceRow.tlsComplete) 3000
           pure (c1TlsRelations result rows)
 
-/-! ## `C1/TCP` — the WebSocket routes are refused before a socket exists -/
+/-! ## `C1/TCP` — the plaintext control the L2 relations are read against -/
 
-/-- Read one `INFO` line from a fixture-only `Channel.connect` probe and release
-it. The probe is the WebSocket listener's same-run positive control: it proves
-the listener upgrades and greets before the public refusal is required not to
-reach it. -/
-private def probeInforms (endpoint : Nats.Transport.LeanIn.Endpoint) :
-    Task.EAsync IO.Error Unit := do
-  match ← captureChannel (Nats.Transport.LeanIn.Channel.connect endpoint) with
-  | .error _ => throw (IO.userError "the fixture probe could not establish a channel")
-  | .ok channel =>
-    match ← captureOperation (Nats.Transport.LeanIn.Channel.read? channel) with
-    | .error _ => throw (IO.userError "the fixture probe's read failed")
-    | .ok none => throw (IO.userError "the fixture probe's listener ended before its INFO")
-    | .ok (some bytes) =>
-      let text := (String.fromUTF8? bytes).getD ""
-      let greeted := text.startsWith "INFO "
-      match ← captureOperation (Nats.Transport.LeanIn.Channel.close channel) with
-      | .error _ => throw (IO.userError "the fixture probe's close failed")
-      | .ok () =>
-        if greeted then pure ()
-        else throw (IO.userError s!"the fixture probe read {repr text}, not an INFO line")
-
-/-- Connect both WebSocket listeners through the fixture-only probe. -/
-private def probeBody (wsPort wssPort : UInt16) (cert : System.FilePath) :
-    Task.EAsync IO.Error Unit := do
-  probeInforms (.ws "127.0.0.1" wsPort)
-  probeInforms (.wss "127.0.0.1" wssPort { caFile := some cert })
-
-/-- The control and the two refusals, all through the public boundary: one
-successful plaintext start/release, then the exact unsupported-scheme results. -/
-private def refusalBody (tcpPort wsPort wssPort : UInt16) (cert : System.FilePath) :
-    Task.EAsync IO.Error
-      (Except Nats.Transport.LeanIn.ClientError Unit ×
-       Except Nats.Transport.LeanIn.ClientError Unit ×
-       Except Nats.Transport.LeanIn.ClientError Unit) := do
-  let control ← attempt
-    { endpoint := .tcp "127.0.0.1" tcpPort 65536, connectTimeoutMs := 5000 }
-  let ws ← attempt { endpoint := .ws "127.0.0.1" wsPort, connectTimeoutMs := 5000 }
-  let wss ← attempt
-    { endpoint := .wss "127.0.0.1" wssPort { caFile := some cert }, connectTimeoutMs := 5000 }
-  pure (control, ws, wss)
-
-/-- The relations the unsupported-route contract states: the plaintext control
-succeeds, each WebSocket scheme is refused with its own name, and each listener's
-accepted-id set equals the baseline its fixture probe established. -/
-private def refusalRelations
-    (control ws wss : Except Nats.Transport.LeanIn.ClientError Unit)
-    (wsBase wssBase wsFinal wssFinal : List Nat) : List Relation :=
-  [ { name := "tcp-control-succeeds", holds := control.isOk,
-      detail := renderAttempt control },
-    { name := "ws-refused", holds := unsupportedOf "ws" ws,
-      detail := renderAttempt ws },
-    { name := "wss-refused", holds := unsupportedOf "wss" wss,
-      detail := renderAttempt wss },
-    { name := "ws-listener-no-new-accept", holds := wsFinal == wsBase,
-      detail := s!"the ws listener's accepted ids were {repr wsBase} before the refusal and \
-{repr wsFinal} after it" },
-    { name := "wss-listener-no-new-accept", holds := wssFinal == wssBase,
-      detail := s!"the wss listener's accepted ids were {repr wssBase} before the refusal and \
-{repr wssFinal} after it" } ]
-
-/-- Run the unsupported-route contract against three separate brokers: a
-plaintext control, a WebSocket listener and a secure WebSocket listener. -/
-private def scenarioC1Unsupported : IO (List Relation) := do
-  IO.FS.withTempDir fun directory => do
-    match ← generateCertificate directory with
-    | none => throw (IO.userError "openssl could not create the secure WebSocket test certificate")
-    | some (cert, key) =>
-      withBroker "tcp" "" "" fun tcpBroker =>
-        withBroker "ws" "" "" fun wsBroker =>
-          withBroker "wss" cert key fun wssBroker => do
-            match ← runClient "C1/WebSocket probes" (probeBody wsBroker.port wssBroker.port cert) with
-            | .error error => throw (IO.userError s!"the WebSocket fixture probe failed: {error}")
-            | .ok () => pure ()
-            let wsBase ← acceptedIdsOf wsBroker 3000
-            let wssBase ← acceptedIdsOf wssBroker 3000
-            unless wsBase.length >= 1 do
-              throw (IO.userError "the ws listener recorded no accepted connection for its probe")
-            unless wssBase.length >= 1 do
-              throw (IO.userError "the wss listener recorded no accepted connection for its probe")
-            match ← runClient "C1/WebSocket refusals"
-                (refusalBody tcpBroker.port wsBroker.port wssBroker.port cert) with
-            | .error error => throw (IO.userError s!"the WebSocket refusal scenario failed: {error}")
-            | .ok (control, ws, wss) =>
-              IO.sleep 750
-              let wsFinal := acceptedIds (traceRows (← wsBroker.log))
-              let wssFinal := acceptedIds (traceRows (← wssBroker.log))
-              pure (refusalRelations control ws wss wsBase wssBase wsFinal wssFinal)
+/-- Run the plaintext control once through the public boundary: one start and
+release against a real loopback broker. The relation is the control the other
+`tcp` scenarios are read against, and it is retained now that the WebSocket
+schemes are served by their own selectors. -/
+private def scenarioC1Control : IO (List Relation) := do
+  withBroker "tcp" "" "" fun broker => do
+    let outcome ← runClient "C1/control" (attempt
+      { endpoint := .tcp "127.0.0.1" broker.port 65536, connectTimeoutMs := 5000 })
+    match outcome with
+    | .error error => throw (IO.userError s!"C1/control: {error}")
+    | .ok result =>
+      pure
+        [ { name := "tcp-control-succeeds", holds := result.isOk,
+            detail := renderAttempt result } ]
 
 /-! ## `C2/TCP` and `C2/TLS` — the parsed CONNECT precedes the start return -/
 
@@ -3475,6 +3398,1133 @@ private def c20TransportTerminal : IO (List Relation) := do
   | .error error => throw (IO.userError s!"C20/transport: {error}")
   | .ok relations => pure relations
 
+/-! ## The `ws://` and `wss://` client contracts
+
+Each scenario drives the public `Client` over an existing WebSocket route. The
+success contracts use the real loopback broker; the frame, refusal, close and
+greeting contracts use the controlled peers of
+`NatsTransportLeanInTest.ClientPeers`. The fake-clock greeting contracts pass
+`HarnessClock` as `Client.start`'s optional clock, which the client uses only for
+the greeting budget that begins after `Channel.connect`; the WebSocket Upgrade
+and WSS TLS establishment keep their own live clock below the client. -/
+
+/-- The subject the WS success contract publishes on. -/
+private def ws1Subject : String := "l3.ws1.payload"
+
+/-- The payload the WS success contract publishes. -/
+private def ws1Payload : ByteArray := "ws1-payload-2f7c".toUTF8
+
+/-- The subject the WSS success contract publishes on. -/
+private def wss1Subject : String := "l3.wss1.payload"
+
+/-- The payload the WSS success contract publishes. -/
+private def wss1Payload : ByteArray := "wss1-payload-8b3d".toUTF8
+
+/-- The subject the ping/pong contract publishes on after the control exchange. -/
+private def ws5Subject : String := "l3.ws5.ping.pong"
+
+/-- The payload the ping/pong contract publishes. -/
+private def ws5Payload : ByteArray := "after-ping".toUTF8
+
+/-- The WebSocket layer's documented close wait, measured from before the close
+frame is written. -/
+private def closeWaitMs : Nat := 2000
+private def closeSchedulingGraceMs : Nat := 250
+
+/-- The accepted elapsed observation threshold: the layer wait plus scheduler
+slack, without changing the underlying close wait. -/
+private def closeObservedLimitMs : Nat := closeWaitMs + closeSchedulingGraceMs
+
+/-- The outer watchdog on the close observation. It bounds a regression that
+never returns the public call; it is not the close contract. -/
+private def closeWatchdogMs : Nat := 3500
+
+/-- One hexadecimal digit. -/
+private def hexDigit (n : Nat) : Char :=
+  if n < 10 then Char.ofNat (0x30 + n) else Char.ofNat (0x61 + (n - 10))
+
+/-- A byte string as lowercase hexadecimal, for a detail that cannot print it. -/
+private def bytesHex (bytes : ByteArray) : String :=
+  String.ofList (bytes.toList.flatMap fun byte =>
+    [hexDigit (byte.toNat / 16), hexDigit (byte.toNat % 16)])
+
+/-- The subject and declared size of a traced `PUB`. -/
+private def TraceRow.publication (row : TraceRow) : Option (String × Nat) := do
+  let inner ← row.text.dropPrefix? "<<- [PUB "
+  let inner ← inner.dropSuffix? "]"
+  match inner.toString.splitOn " " with
+  | subject :: rest =>
+    match rest.reverse with
+    | sizeText :: _ =>
+      match sizeText.toNat? with
+      | some size => some (subject, size)
+      | none => none
+    | [] => none
+  | [] => none
+
+/-- The exact text a traced `MSG_PAYLOAD` carries. -/
+private def TraceRow.payloadText (row : TraceRow) : Option String := do
+  let inner ← row.text.dropPrefix? "<<- MSG_PAYLOAD: [\""
+  let inner ← inner.dropSuffix? "\"]"
+  some inner.toString
+
+/-- Whether this row is a received NATS `PING`. -/
+private def TraceRow.pingReceived (row : TraceRow) : Bool :=
+  row.text == "<<- [PING]"
+
+/-- Whether this row is a sent NATS `PONG`. -/
+private def TraceRow.pongSent (row : TraceRow) : Bool :=
+  row.text == "->> [PONG]"
+
+/-- The first row after `index` that satisfies `test`, with its position. -/
+private def firstAfter (rows : List TraceRow) (index : Nat) (test : TraceRow → Bool) :
+    Option (Nat × TraceRow) :=
+  (rows.zipIdx.find? (fun (row, position) => position > index && test row)).map
+    (fun (row, position) => (position, row))
+
+/-- Whether the trace carries a `PUB` for this exact subject and byte count. -/
+private def publicationPresent (rows : List TraceRow) (subject : String)
+    (payload : ByteArray) : Bool :=
+  rows.any fun row =>
+    match row.publication with
+    | some (published, size) => published == subject && size == payload.size
+    | none => false
+
+/-- The publication relation's remaining rows: the `MSG_PAYLOAD` immediately
+after the `PUB`, then the flush's `[PING]` answered by `->> [PONG]`, all within
+the rows bound to one accepted connection. -/
+private def publicationPayloadDetail (bound : List TraceRow) (payload : ByteArray)
+    (pubIndex : Nat) : Option String :=
+  match firstAfter bound pubIndex (fun row => row.payloadText.isSome) with
+  | none =>
+    some s!"the trace has no MSG_PAYLOAD after the PUB; the connection's rows were \
+{repr (bound.map (fun row => row.text))}"
+  | some (payloadIndex, payloadRow) =>
+    if payloadIndex != pubIndex + 1 then
+      some s!"the MSG_PAYLOAD is at row {payloadIndex}, not immediately after the PUB at {pubIndex}"
+    else
+      match payloadRow.payloadText with
+      | none => some "the MSG_PAYLOAD row did not parse"
+      | some observed =>
+        let expected := (String.fromUTF8? payload).getD (bytesHex payload)
+        if observed != expected then
+          some s!"the MSG_PAYLOAD was {repr observed}, not {repr expected}"
+        else
+          match firstAfter bound payloadIndex TraceRow.pingReceived with
+          | none => some "the trace has no [PING] after the payload"
+          | some (pingIndex, _) =>
+            match firstAfter bound pingIndex TraceRow.pongSent with
+            | none => some "the trace has no ->> [PONG] after the flush [PING]"
+            | some _ => none
+
+/-- The trace assertion for a success route: exactly one `PUB` for the caller's
+subject and byte count, its immediate `MSG_PAYLOAD` carrying the caller's exact
+bytes, and the flush's `[PING]` answered by `->> [PONG]`, all on the same
+accepted connection the `PUB` names. When `requireConnect` holds, that same
+connection must also carry the `CONNECT` the broker parsed, before the `PUB`. -/
+private def publicationTraceDetail (rows : List TraceRow) (subject : String)
+    (payload : ByteArray) (requireConnect : Bool) : Option String :=
+  match rows.filter (fun row =>
+      match row.publication with
+      | some (published, size) => published == subject && size == payload.size
+      | none => false) with
+  | [] => some s!"the trace has no PUB row naming {repr subject} with {payload.size} bytes"
+  | [pubRow] =>
+    let bound := rowsOf rows pubRow.cid
+    match firstIndexOf bound (fun row =>
+        match row.publication with
+        | some (published, size) => published == subject && size == payload.size
+        | none => false) with
+    | none => some "the PUB row's connection lost its publication line"
+    | some pubIndex =>
+      let connectDetail : Option String :=
+        if requireConnect then
+          match firstIndexOf bound TraceRow.connect with
+          | none =>
+            some s!"the accepted connection {pubRow.cid} has no CONNECT the broker parsed; its \
+rows were {repr (bound.map (fun row => row.text))}"
+          | some connectIndex =>
+            if connectIndex > pubIndex then
+              some s!"the parsed CONNECT is at row {connectIndex}, after the PUB at {pubIndex}"
+            else none
+        else none
+      match connectDetail with
+      | some detail => some detail
+      | none => publicationPayloadDetail bound payload pubIndex
+  | _ => some s!"the trace names the subject {repr subject} more than once"
+
+/-! ### Certificate material for the secure fixtures -/
+
+/-- One generated certificate authority. -/
+private structure Authority where
+  key : System.FilePath
+  certificate : System.FilePath
+
+/-- The material one secure scenario's broker and peers use. -/
+private structure WssMaterial where
+  /-- The authority that signs the listener's certificate. -/
+  ca : System.FilePath
+  /-- A second authority that does not vouch for the listener. -/
+  otherCa : System.FilePath
+  /-- The listener certificate. -/
+  cert : System.FilePath
+  /-- The listener key. -/
+  key : System.FilePath
+
+/-- Run an external tool, reporting its diagnostics when it fails. -/
+private def runTool (command : String) (args : Array String) : IO Unit := do
+  let output ← IO.Process.output { cmd := command, args }
+  if output.exitCode != 0 then
+    throw (IO.userError
+      s!"{command} exited with status {output.exitCode}: {output.stderr.trimAscii.toString}")
+
+/-- Generate one self-signed certificate authority. -/
+private def makeAuthority (directory : System.FilePath) (stem : String) : IO Authority := do
+  let key := directory / s!"{stem}.key"
+  let certificate := directory / s!"{stem}.pem"
+  runTool "openssl" #["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
+    "-days", "2", "-keyout", key.toString, "-out", certificate.toString,
+    "-subj", s!"/CN={stem}",
+    "-addext", "basicConstraints=critical,CA:TRUE",
+    "-addext", "keyUsage=critical,keyCertSign,cRLSign"]
+  return { key, certificate }
+
+/-- Sign one listener certificate carrying exactly `subjectAltName`. -/
+private def makeLeaf (directory : System.FilePath) (stem : String)
+    (authority : Authority) (subjectAltName : String) :
+    IO (System.FilePath × System.FilePath) := do
+  let key := directory / s!"{stem}.key"
+  let request := directory / s!"{stem}.csr"
+  let certificate := directory / s!"{stem}.pem"
+  let extensions := directory / s!"{stem}.ext"
+  IO.FS.writeFile extensions <|
+    "basicConstraints=critical,CA:FALSE\n" ++
+    "keyUsage=critical,digitalSignature,keyEncipherment\n" ++
+    "extendedKeyUsage=serverAuth\n" ++
+    s!"subjectAltName={subjectAltName}\n"
+  runTool "openssl" #["req", "-new", "-newkey", "rsa:2048", "-nodes", "-sha256",
+    "-keyout", key.toString, "-out", request.toString, "-subj", s!"/CN={stem}"]
+  runTool "openssl" #["x509", "-req", "-in", request.toString,
+    "-CA", authority.certificate.toString, "-CAkey", authority.key.toString,
+    "-CAserial", (directory / s!"{stem}.srl").toString, "-CAcreateserial",
+    "-days", "2", "-sha256", "-out", certificate.toString,
+    "-extfile", extensions.toString]
+  return (certificate, key)
+
+/-- Generate one run's two authorities and its listener certificate, whose only
+subject alternative name is `IP:127.0.0.1`. -/
+private def withWssMaterial (action : WssMaterial → IO α) : IO α :=
+  IO.FS.withTempDir fun directory => do
+    let authority ← makeAuthority directory "ca"
+    let other ← makeAuthority directory "other-ca"
+    let (cert, key) ← makeLeaf directory "server" authority "IP:127.0.0.1"
+    action { ca := authority.certificate, otherCa := other.certificate, cert, key }
+
+/-! ### Shared start and observation helpers -/
+
+/-- The public `Client.start` result with its client kept, so a scenario can
+check the start before it acts on the returned value. -/
+private abbrev StartResult :=
+  Except Nats.Transport.LeanIn.ClientError Nats.Transport.LeanIn.Client
+
+/-- Render a start that either returned a client or failed. -/
+private def renderStart : StartResult → String
+  | .ok _ => "the public Client.start returned the established client"
+  | .error error => s!"the public Client.start failed: {error.message}"
+
+/-- The relations a success route states when its start was refused before any
+connection existed. Every named relation fails on the public result rather than
+throwing, so the refusal is an assertion-level observation of the same names the
+success path reports. -/
+private def startFailureRelations (startName : String) (peerNames : List String)
+    (error : Nats.Transport.LeanIn.ClientError) : List Relation :=
+  { name := startName, holds := false, detail := renderAttempt (.error error) } ::
+    peerNames.map (fun name =>
+      { name, holds := false,
+        detail := "the refused start made no connection for the peer or broker to observe" })
+
+/-- Whether a start returned the configured greeting deadline. -/
+private def greetingTimedOut (timeoutMs : Nat) : Except Nats.Transport.LeanIn.ClientError Unit → Bool
+  | .error (.connectTimeout reported) => reported == timeoutMs
+  | _ => false
+
+/-- Whether a start returned a typed TLS establishment failure carrying a
+non-empty diagnostic. -/
+private def tlsConnectRefusal : Except Nats.Transport.LeanIn.ClientError Unit → Bool
+  | .error (.tls (.connect message)) => !message.isEmpty
+  | _ => false
+
+/-- Whether a start returned the plaintext WebSocket Upgrade refusal. -/
+private def wsUpgradeRefusal : Except Nats.Transport.LeanIn.ClientError Unit → Bool
+  | .error (.connect (.connect _)) => true
+  | _ => false
+
+/-- The description a typed error carries, when it has one. -/
+private def connectDescription : Except Nats.Transport.LeanIn.ClientError Unit → String
+  | .error (.connect (.connect message)) => message
+  | .error (.tls (.connect message)) => message
+  | .error error => error.message
+  | .ok () => "the client started and released"
+
+/-- Whether the detailed terminal result is the text-frame refusal, carrying a
+non-empty diagnostic. -/
+private def detailedTextRefusal : Option DetailedOutcome → Bool :=
+  detailedMatches fun
+    | .transport (.websocket (.protocol message)) => !message.isEmpty
+    | _ => false
+
+/-- Whether the detailed terminal result is the nested WebSocket/transport
+failure an established secure stream reports when it is cut. -/
+private def detailedWebSocketTransportIo : Option DetailedOutcome → Bool :=
+  detailedMatches fun
+    | .transport (.websocket (.transport (.io _))) => true
+    | _ => false
+
+/-- The separate outcomes of one control attempt: the start/publish/flush
+chain's first failure or success, and the release that followed it. A failed
+start leaves the release absent because no client existed to release. -/
+private structure ControlAttempt where
+  operation : Except Nats.Transport.LeanIn.ClientError Unit
+  released : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+
+/-- Whether the control's operation chain and its release both succeeded. -/
+private def ControlAttempt.succeeded (attempt : ControlAttempt) : Bool :=
+  attempt.operation.isOk &&
+    (match attempt.released with
+    | some result => result.isOk
+    | none => false)
+
+/-- Render both outcomes of a control attempt, so a release failure stays
+visible on the operation-error path as well as on the success path. -/
+private def renderControl (attempt : ControlAttempt) : String :=
+  let operation :=
+    match attempt.operation with
+    | .ok () => "the start, publish and flush succeeded"
+    | .error error => s!"the start, publish or flush failed: {error.message}"
+  let release :=
+    match attempt.released with
+    | none => "the release was not attempted because the start failed"
+    | some (.ok ()) => "the release succeeded"
+    | some (.error error) => s!"the release failed: {error.message}"
+  s!"{operation}; {release}"
+
+/-- Publish, flush and release one control client, keeping the operation
+chain's result and the release result apart so neither can hide the other. -/
+private def startFlushAttempt (config : Nats.Transport.LeanIn.Config) :
+    Task.EAsync IO.Error ControlAttempt := do
+  match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+  | .error error =>
+    pure ({ operation := .error error, released := none } : ControlAttempt)
+  | .ok client => do
+    let published ← captureClient
+      (Nats.Transport.LeanIn.Client.publish client "l3.control.publish" "control".toUTF8)
+    let operation ← match published with
+      | .error error =>
+        pure (.error error : Except Nats.Transport.LeanIn.ClientError Unit)
+      | .ok () =>
+        captureClient (Nats.Transport.LeanIn.Client.flush client 2000)
+    let released ← captureClient (Nats.Transport.LeanIn.Client.close client)
+    pure ({ operation := operation, released := some released } : ControlAttempt)
+
+/-- Start, publish, flush and close one client, keeping each public result. -/
+private def publishFlushClose (client : Nats.Transport.LeanIn.Client)
+    (subject : String) (payload : ByteArray) :
+    Task.EAsync IO.Error
+      (Except Nats.Transport.LeanIn.ClientError Unit ×
+       Option (Except Nats.Transport.LeanIn.ClientError Unit) ×
+       Except Nats.Transport.LeanIn.ClientError Unit) := do
+  let published ← captureClient
+    (Nats.Transport.LeanIn.Client.publish client subject payload)
+  let flushed ← match published with
+    | .ok () => do
+      let result ← captureClient (Nats.Transport.LeanIn.Client.flush client 2000)
+      pure (some result)
+    | .error _ => pure none
+  let closed ← captureClient (Nats.Transport.LeanIn.Client.close client)
+  pure (published, flushed, closed)
+
+/-- The start result a fake-clock scenario reads without awaiting it repeatedly. -/
+private structure StartCell where
+  result : Std.Mutex (Option (Except Nats.Transport.LeanIn.ClientError Unit))
+
+/-- An empty start cell. -/
+private def StartCell.new : IO StartCell := do
+  return { result := ← Std.Mutex.new none }
+
+/-- The start result, once the attempt recorded one. -/
+private def StartCell.read (cell : StartCell) :
+    IO (Option (Except Nats.Transport.LeanIn.ClientError Unit)) :=
+  cell.result.atomically do return (← get)
+
+/-- Record the attempt's result. -/
+private def StartCell.write (cell : StartCell)
+    (value : Except Nats.Transport.LeanIn.ClientError Unit) : IO Unit :=
+  cell.result.atomically do set (some value)
+
+/-- Start with an optional greeting clock and release a client that started. -/
+private def attemptWithClock (config : Nats.Transport.LeanIn.Config)
+    (clock : Option LeanIn.Runtime.Clock) :
+    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.ClientError Unit) := do
+  match ← captureClient (Nats.Transport.LeanIn.Client.start config clock) with
+  | .error error => pure (.error error)
+  | .ok client =>
+    match ← captureClient (Nats.Transport.LeanIn.Client.close client) with
+    | .error error => pure (.error error)
+    | .ok () => pure (.ok ())
+
+/-- Run one start attempt with the optional greeting clock and record it. -/
+private def attemptWithClockInto (cell : StartCell) (config : Nats.Transport.LeanIn.Config)
+    (clock : Option LeanIn.Runtime.Clock) : Task.EAsync IO.Error Unit := do
+  let result ← attemptWithClock config clock
+  Task.EAsync.ofAsync (Task.Async.ofIO (cell.write result))
+
+/-- Wait until the peer records `name` or the start returns, whichever is first.
+`false` means the start returned before the peer observed anything. -/
+private partial def awaitUpgradeOrStart (clock : Runtime.Clock) (events : IO (List String))
+    (name : String) (cell : StartCell) (deadlineNs : Nat) :
+    Task.EAsync IO.Error Bool := do
+  match ← liftIOAsync cell.read with
+  | some _ => pure false
+  | none =>
+    let entries ← liftIOAsync events
+    if entries.contains name then pure true
+    else
+      let now ← liftIOAsync clock.now
+      if now ≥ deadlineNs then
+        throw (IO.userError
+          s!"the peer did not record {repr name} and the start did not return within its bound")
+      else do
+        sleepMs clock 5
+        awaitUpgradeOrStart clock events name cell deadlineNs
+
+/-- Wait for the start cell to be filled, bounded by the absolute instant. -/
+private partial def awaitCell (clock : Runtime.Clock) (cell : StartCell) (deadlineNs : Nat) :
+    Task.EAsync IO.Error (Option (Except Nats.Transport.LeanIn.ClientError Unit)) := do
+  match ← liftIOAsync cell.read with
+  | some value => pure (some value)
+  | none =>
+    let now ← liftIOAsync clock.now
+    if now ≥ deadlineNs then pure none
+    else do
+      sleepMs clock 5
+      awaitCell clock cell deadlineNs
+
+/-- Run a scenario body on a fresh executor. -/
+private def scenarioFrom (tag : String)
+    (action : Task.EAsync IO.Error (List Relation)) : IO (List Relation) := do
+  match ← runClient tag action with
+  | .error error => throw (IO.userError s!"{tag}: {error}")
+  | .ok relations => pure relations
+
+/-- The absolute instant a peer-event wait may run to. -/
+private def peerDeadline (clock : Runtime.Clock) (milliseconds : Nat) :
+    Task.EAsync IO.Error Nat := do
+  return (← liftIOAsync clock.now) + milliseconds * 1000000
+
+/-! ### The held-Upgrade observations -/
+
+/-- Reveal a computation's `IO.Error` failure as its `Except` value without
+losing the channel it already carries. -/
+private def captureIO {α : Type} (a : Task.EAsync IO.Error α) :
+    Task.EAsync IO.Error (Except IO.Error α) :=
+  ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+
+/-- Schedule an inert marker one `offsetMs` past the harness clock's current
+instant and advance to the earliest pending timer. The marker is what lets a
+clock with no timer advance at all; the value is the instant reached, and `none`
+means nothing was pending. -/
+private def advanceHarnessTo (harness : LeanIn.Runtime.HarnessClock) (offsetMs : Nat) :
+    Task.EAsync IO.Error (Option Nat) := do
+  let now ← liftIOAsync (LeanIn.Runtime.HarnessClock.now harness)
+  liftIOAsync (LeanIn.Runtime.HarnessClock.schedule harness (now + offsetMs) (pure ()))
+  let advanced ← liftIOAsync (LeanIn.Runtime.HarnessClock.advance harness)
+  if advanced then
+    pure (some (← liftIOAsync (LeanIn.Runtime.HarnessClock.now harness)))
+  else pure none
+
+/-- Wait on the live clock until the harness clock has a pending timer, returning
+its count. `none` is the live safety bound expiring first; the count is only ever
+reported as evidence, never used as a deadline. -/
+private partial def awaitHarnessTimers (clock : Runtime.Clock)
+    (harness : LeanIn.Runtime.HarnessClock) (deadlineNs : Nat) :
+    Task.EAsync IO.Error (Option Nat) := do
+  let pending ← liftIOAsync (LeanIn.Runtime.HarnessClock.pending harness)
+  if pending > 0 then pure (some pending)
+  else
+    let now ← liftIOAsync clock.now
+    if now ≥ deadlineNs then pure none
+    else do
+      sleepMs clock 5
+      awaitHarnessTimers clock harness deadlineNs
+
+/-- Render a harness instant, or the absence of one, for a relation detail. -/
+private def renderInstant : Option Nat → String
+  | some instant => toString instant
+  | none => "no instant"
+
+/-- Render a harness timer count, or the absence of one, for a relation detail. -/
+private def renderCount : Option Nat → String
+  | some count => toString count
+  | none => "no"
+
+/-- The four relations a held-Upgrade scenario reports when it could not reach
+its observations: every named assertion fails on the result rather than the run
+exiting as a setup error. -/
+private def heldUpgradeFailureRelations (scheme : String) (detail : String) :
+    List Relation :=
+  [ s!"{scheme}-start-pending-while-upgrade-held",
+    s!"{scheme}-start-pending-at-4999-ms",
+    s!"{scheme}-greeting-timeout-after-upgrade",
+    s!"{scheme}-greeting-timeout-closes-socket" ].map fun name =>
+    { name := name, holds := false, detail := detail }
+
+/-- The held-Upgrade observations shared by `WS8` and `WSS7`: with the `101`
+withheld, advance 6000 ms past the 5000 ms budget and require the start still
+pending; release the `101`, require exactly one freshly armed greeting timer,
+advance to 4999 ms of that budget and require the start still pending at that
+exact instant, then advance the final millisecond and require the typed timeout
+at exactly 5000 ms and the peer's end observation. No step waits out live time
+for the greeting. -/
+private def heldUpgradeMeasure (scheme : String) (clock : Runtime.Clock)
+    (harness : LeanIn.Runtime.HarnessClock) (cell : StartCell)
+    (holdDeadlineNs : Nat) (events : IO (List String))
+    (release : Task.EAsync IO.Error Unit) (closeEvent : String)
+    (observeEnd : IO (Bool × String)) :
+    Task.EAsync IO.Error (List Relation) := do
+  let held ← awaitUpgradeOrStart clock events "upgrade request parsed" cell holdDeadlineNs
+  if !held then do
+    match ← liftIOAsync cell.read with
+    | some result =>
+      pure (heldUpgradeFailureRelations scheme
+        s!"the public Client.start returned {renderAttempt result} before the peer parsed and \
+held the Upgrade request")
+    | none =>
+      pure (heldUpgradeFailureRelations scheme
+        "the peer never parsed the Upgrade request and the start had not returned within the \
+driver's live bound")
+  else do
+    let heldInstant ← advanceHarnessTo harness 6000
+    let heldCell ← liftIOAsync cell.read
+    let heldPending ← liftIOAsync (LeanIn.Runtime.HarnessClock.pending harness)
+    let heldOk := heldInstant == some 6000 && heldCell.isNone && heldPending == 0
+    release
+    let armDeadline ← peerDeadline clock 5000
+    let armed ← if heldOk then awaitHarnessTimers clock harness armDeadline else pure none
+    let armedInstant ← liftIOAsync (LeanIn.Runtime.HarnessClock.now harness)
+    let at4999 ← if armed == some 1 then advanceHarnessTo harness 4999 else pure none
+    let pending4999 ← liftIOAsync (LeanIn.Runtime.HarnessClock.pending harness)
+    let cell4999 ← liftIOAsync cell.read
+    let at4999Ok := armed == some 1 && at4999 == some 10999 &&
+      pending4999 == 1 && cell4999.isNone
+    let finalInstant ← if at4999 == some 10999 then advanceHarnessTo harness 1 else pure none
+    let resultDeadline ← peerDeadline clock 5000
+    let result? ← if finalInstant.isSome then awaitCell clock cell resultDeadline else pure none
+    let timedOut := match result? with
+      | some result => greetingTimedOut 5000 result
+      | none => false
+    let startOutcome := match result? with
+      | some result => s!"returned {renderAttempt result}"
+      | none => "had not returned within the driver's live bound"
+    let closeDeadline ← peerDeadline clock 5000
+    let closeEvents? ← awaitPeerLog clock events
+      (fun entries => entries.contains closeEvent) closeDeadline
+    let (endSeen, closeDetail) ← liftIOAsync observeEnd
+    pure
+      [ { name := s!"{scheme}-start-pending-while-upgrade-held", holds := heldOk,
+          detail := s!"the peer parsed the Upgrade request and withheld its 101; the 6000 ms \
+advance reached {renderInstant heldInstant}, the start cell was empty: {heldCell.isNone}, and \
+{heldPending} harness timer(s) were pending" },
+        { name := s!"{scheme}-start-pending-at-4999-ms", holds := at4999Ok,
+          detail := s!"the released greeting wait was observed with {renderCount armed} pending \
+timer(s) at harness instant {renderInstant armedInstant}; the advance to 4999 ms of that fresh \
+budget reached \
+{renderInstant at4999} with {pending4999} timer(s) pending and the start cell empty: \
+{cell4999.isNone}" },
+        { name := s!"{scheme}-greeting-timeout-after-upgrade",
+          holds := finalInstant == some 11000 && timedOut,
+          detail := s!"the final millisecond advance reached {renderInstant finalInstant} of the \
+fresh 5000 ms budget and the start {startOutcome}" },
+        { name := s!"{scheme}-greeting-timeout-closes-socket",
+          holds := endSeen && closeEvents?.isSome,
+          detail := s!"the peer's end observation: {closeDetail}; its log was \
+{repr (closeEvents?.getD [])}" } ]
+
+/-! ### `WS1` and `WSS1` — publish and flush through the real broker -/
+
+private def successTraceBody (broker : Broker) (scheme subject : String)
+    (payload : ByteArray) (cert : System.FilePath) :
+    Task.EAsync IO.Error (List Relation) := do
+  let endpoint :=
+    if scheme == "wss" then
+      Nats.Transport.LeanIn.Endpoint.wss "127.0.0.1" broker.port
+        { caFile := some cert }
+    else
+      Nats.Transport.LeanIn.Endpoint.ws "127.0.0.1" broker.port
+  match ← captureClient (Nats.Transport.LeanIn.Client.start
+      { endpoint, connectTimeoutMs := 5000 }) with
+  | .error error =>
+    pure (startFailureRelations s!"{scheme}-start-succeeds"
+      [s!"{scheme}-trace-binds-publication"] error)
+  | .ok client => do
+    let (published, flushed, closed) ← publishFlushClose client subject payload
+    let traceDetail ← match published, flushed with
+      | .ok (), some (.ok ()) => do
+        let rows ← liftIOAsync (pollTrace broker
+          (fun rows => publicationPresent rows subject payload) 5000)
+        pure (publicationTraceDetail rows subject payload (scheme == "wss"))
+      | _, _ => pure (some "the publish and flush did not both succeed")
+    let flushOk := match flushed with
+      | some result => result.isOk
+      | none => false
+    pure
+      [ { name := s!"{scheme}-start-succeeds", holds := true,
+          detail := "the public Client.start returned the established client" },
+        { name := s!"{scheme}-publish-and-flush",
+          holds := published.isOk && flushOk,
+          detail := s!"the publish returned {renderAttempt published}; the flush \
+{match flushed with | none => "was not attempted" | some result => renderAttempt result}" },
+        { name := s!"{scheme}-release-succeeds", holds := closed.isOk,
+          detail := renderAttempt closed },
+        { name := s!"{scheme}-trace-binds-publication", holds := traceDetail.isNone,
+          detail := traceDetail.getD
+            (if scheme == "wss" then
+              "the broker's trace binds the accepted connection to the CONNECT it parsed, the \
+PUB, its exact payload, and the flush PING/PONG"
+            else
+              "the broker's trace binds the accepted connection to the PUB, its exact payload, \
+and the flush PING/PONG") } ]
+
+/-- `WS1`: the public client publishes and flushes over the loopback WebSocket
+broker. -/
+private def scenarioWs1 : IO (List Relation) := do
+  withBroker "ws" "" "" fun broker => do
+    scenarioFrom "WS1" (successTraceBody broker "ws" ws1Subject ws1Payload "")
+
+/-- `WSS1`: the public client publishes and flushes over the verified loopback
+TLS WebSocket broker. -/
+private def scenarioWss1 : IO (List Relation) :=
+  withWssMaterial fun material =>
+    withBroker "wss" material.cert material.key fun broker => do
+      scenarioFrom "WSS1" (successTraceBody broker "wss" wss1Subject wss1Payload material.ca)
+
+/-! ### `WS2`–`WS8` — the controlled plaintext peers -/
+
+/-- `WS2`: a binary WebSocket message carries the peer's `MSG`, and the
+application reads exactly the peer's subject and payload bytes. -/
+private def ws2Body (peer : NatsTransportLeanInTest.ClientPeers.WsPeer) :
+    Task.EAsync IO.Error (List Relation) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  match ← captureClient (Nats.Transport.LeanIn.Client.start
+      { endpoint := .ws "127.0.0.1" peer.port, connectTimeoutMs := 5000 }) with
+  | .error error =>
+    pure (startFailureRelations "ws-start-succeeds" ["ws-binary-binds-peer-msg"] error)
+  | .ok client => do
+    match ← captureClient
+        (Nats.Transport.LeanIn.Client.subscribe client
+          NatsTransportLeanInTest.ClientPeers.wsFrameSubject) with
+    | .error error => do
+      closeClient client
+      pure
+        [ { name := "ws-start-succeeds", holds := true,
+            detail := "the public Client.start returned the established client" },
+          { name := "ws-binary-binds-peer-msg", holds := false,
+            detail := s!"the public Client.subscribe failed: {error.message}" } ]
+    | .ok subscription => do
+      let next ← nextWithin clock 5000 subscription
+      let observed ← liftIOAsync peer.observation
+      let holds :=
+        match next, observed.deliveredSubject, observed.deliveredPayload with
+        | some (.ok (.ok (some msg))), some peerSubject, some peerPayload =>
+          messageSubject msg == peerSubject &&
+            msg.payload.toByteArray == peerPayload && observed.binarySent
+        | _, _, _ => false
+      closeClient client
+      let peerPayload := observed.deliveredPayload.getD ByteArray.empty
+      let appPayload := match next with
+        | some (.ok (.ok (some msg))) => bytesHex msg.payload.toByteArray
+        | _ => "no message"
+      pure
+        [ { name := "ws-start-succeeds", holds := true,
+            detail := "the public Client.start returned the established client" },
+          { name := "ws-binary-binds-peer-msg", holds := holds,
+            detail := s!"the application read payload {appPayload} with \
+{renderNext next}; the peer's binary MSG named subject {repr observed.deliveredSubject} with \
+payload {bytesHex peerPayload}" } ]
+
+/-- `WS3`: a text frame ends the public read without a value, and the client's
+typed terminal result is the text-frame refusal. -/
+private def ws3Body (peer : NatsTransportLeanInTest.ClientPeers.WsPeer) :
+    Task.EAsync IO.Error (List Relation) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  match ← captureClient (Nats.Transport.LeanIn.Client.start
+      { endpoint := .ws "127.0.0.1" peer.port, connectTimeoutMs := 5000 }) with
+  | .error error =>
+    pure (startFailureRelations "ws-start-succeeds"
+      ["ws-text-frame-positive-control", "ws-text-frame-no-value",
+       "ws-text-frame-typed-cause"] error)
+  | .ok client => do
+    match ← captureClient
+        (Nats.Transport.LeanIn.Client.subscribe client
+          NatsTransportLeanInTest.ClientPeers.wsFrameSubject) with
+    | .error error => do
+      let _ ← captureClient (Nats.Transport.LeanIn.Client.close client)
+      pure
+        [ { name := "ws-start-succeeds", holds := true,
+            detail := "the public Client.start returned the established client" },
+          { name := "ws-text-frame-positive-control", holds := false,
+            detail := s!"the public Client.subscribe failed before the control read: \
+{error.message}" },
+          { name := "ws-text-frame-no-value", holds := false,
+            detail := s!"the public Client.subscribe failed before a next result: {error.message}" },
+          { name := "ws-text-frame-typed-cause", holds := false,
+            detail := s!"the public Client.subscribe failed before the terminal assertion: \
+{error.message}" } ]
+    | .ok subscription => do
+      let control ← nextWithin clock 5000 subscription
+      let afterText ← nextWithin clock 5000 subscription
+      let detailed ← detailedWithin clock 5000 client
+      let observed ← liftIOAsync peer.observation
+      let controlPayload := observed.deliveredPayload.getD ByteArray.empty
+      let positiveControl :=
+        match control, observed.deliveredSubject, observed.deliveredPayload with
+        | some (.ok (.ok (some msg))), some peerSubject, some peerPayload =>
+          !endedNext control && observed.binarySent &&
+            messageSubject msg == peerSubject &&
+            msg.payload.toByteArray == peerPayload
+        | _, _, _ => false
+      let noValue := endedNext afterText && observed.textSent
+      pure
+        [ { name := "ws-start-succeeds", holds := true,
+            detail := "the public Client.start returned the established client" },
+          { name := "ws-text-frame-positive-control", holds := positiveControl,
+            detail := s!"the first Subscription.next returned {renderNext control} (endedNext \
+{endedNext control}); the peer's binary MSG named subject {repr observed.deliveredSubject} with \
+payload {bytesHex controlPayload}, and its binary frame was sent: {observed.binarySent}" },
+          { name := "ws-text-frame-no-value", holds := noValue,
+            detail := s!"the second Subscription.next returned {renderNext afterText} (endedNext \
+{endedNext afterText}); the peer sent a text frame: {observed.textSent}" },
+          { name := "ws-text-frame-typed-cause", holds := detailedTextRefusal detailed,
+            detail := renderDetailed detailed } ]
+
+/-- `WS4`: the peer delivers one application `MSG` as an initial binary
+fragment plus its continuation, and the application reads exactly the peer's
+subject and payload bytes. -/
+private def ws4Body (peer : NatsTransportLeanInTest.ClientPeers.WsPeer) :
+    Task.EAsync IO.Error (List Relation) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  match ← captureClient (Nats.Transport.LeanIn.Client.start
+      { endpoint := .ws "127.0.0.1" peer.port, connectTimeoutMs := 5000 }) with
+  | .error error =>
+    pure (startFailureRelations "ws-start-succeeds"
+      ["ws-fragmented-msg-binds-peer-msg", "ws-fragmented-msg-peer-observed"] error)
+  | .ok client => do
+    match ← captureClient
+        (Nats.Transport.LeanIn.Client.subscribe client
+          NatsTransportLeanInTest.ClientPeers.wsFragmentedSubject) with
+    | .error error => do
+      closeClient client
+      pure
+        [ { name := "ws-start-succeeds", holds := true,
+            detail := "the public Client.start returned the established client" },
+          { name := "ws-fragmented-msg-binds-peer-msg", holds := false,
+            detail := s!"the public Client.subscribe failed: {error.message}" },
+          { name := "ws-fragmented-msg-peer-observed", holds := false,
+            detail := "no subscription existed for the peer to deliver its fragmented MSG to" } ]
+    | .ok subscription => do
+      let next ← nextWithin clock 5000 subscription
+      let deadline ← peerDeadline clock 5000
+      let events? ← awaitPeerLog clock peer.events
+        (fun entries =>
+          entries.contains "MSG first binary fragment sent" &&
+            entries.contains "MSG continuation fragment sent") deadline
+      let observed ← liftIOAsync peer.observation
+      let binds :=
+        match next, observed.deliveredSubject, observed.deliveredPayload with
+        | some (.ok (.ok (some msg))), some peerSubject, some peerPayload =>
+          messageSubject msg == peerSubject &&
+            msg.payload.toByteArray == peerPayload
+        | _, _, _ => false
+      closeClient client
+      let peerPayload := observed.deliveredPayload.getD ByteArray.empty
+      let appPayload := match next with
+        | some (.ok (.ok (some msg))) => bytesHex msg.payload.toByteArray
+        | _ => "no message"
+      pure
+        [ { name := "ws-start-succeeds", holds := true,
+            detail := "the public Client.start returned the established client" },
+          { name := "ws-fragmented-msg-binds-peer-msg", holds := binds,
+            detail := s!"the application read payload {appPayload} with {renderNext next}; \
+the peer's fragmented MSG named subject {repr observed.deliveredSubject} with payload \
+{bytesHex peerPayload}" },
+          { name := "ws-fragmented-msg-peer-observed",
+            holds := observed.fragmentedMsgSent && events?.isSome,
+            detail := s!"the peer wrote the MSG as an initial binary fragment and a \
+continuation: {observed.fragmentedMsgSent}; its log was {repr (events?.getD [])}" } ]
+
+/-- `WS5`: the peer's ping is answered with its exact payload, and the public
+client then completes a publish. -/
+private def ws5Body (peer : NatsTransportLeanInTest.ClientPeers.WsPeer) :
+    Task.EAsync IO.Error (List Relation) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  match ← captureClient (Nats.Transport.LeanIn.Client.start
+      { endpoint := .ws "127.0.0.1" peer.port, connectTimeoutMs := 5000 }) with
+  | .error error =>
+    pure (startFailureRelations "ws-start-succeeds"
+      ["ws-ping-pong-payload", "ws-usable-after-ping"] error)
+  | .ok client => do
+    let pongDeadline ← peerDeadline clock 5000
+    let pong? ← awaitPeerLog clock peer.events
+      (fun entries => entries.contains "pong frame received") pongDeadline
+    let published ← captureClient
+      (Nats.Transport.LeanIn.Client.publish client ws5Subject ws5Payload)
+    let publishDeadline ← peerDeadline clock 5000
+    let publishEntry := s!"PUB {ws5Subject} {(String.fromUTF8? ws5Payload).getD ""}"
+    let pub? ← awaitPeerLog clock peer.events
+      (fun entries => entries.contains publishEntry) publishDeadline
+    let observed ← liftIOAsync peer.observation
+    closeClient client
+    pure
+      [ { name := "ws-start-succeeds", holds := true,
+          detail := "the public Client.start returned the established client" },
+        { name := "ws-ping-pong-payload",
+          holds := observed.pongReceived == some NatsTransportLeanInTest.ClientPeers.wsPingPayload &&
+            pong?.isSome,
+          detail := s!"the peer sent {bytesHex NatsTransportLeanInTest.ClientPeers.wsPingPayload} \
+and read {match observed.pongReceived with | none => "no pong" | some bytes => bytesHex bytes}" },
+        { name := "ws-usable-after-ping",
+          holds := published.isOk && pub?.isSome,
+          detail := s!"the public publish returned {renderAttempt published}; the peer parsed \
+{repr publishEntry}: {pub?.isSome}" } ]
+
+/-- `WS6`: public `Client.close` releases the socket within the observed bound;
+the contract makes no Close-frame promise while the Client's read lease is held. -/
+private def ws6Body (peer : NatsTransportLeanInTest.ClientPeers.WsPeer) :
+    Task.EAsync IO.Error (List Relation) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  match ← captureClient (Nats.Transport.LeanIn.Client.start
+      { endpoint := .ws "127.0.0.1" peer.port, connectTimeoutMs := 5000 }) with
+  | .error error =>
+    pure (startFailureRelations "ws-start-succeeds"
+      ["ws-close-bounded", "ws-close-observed"] error)
+  | .ok client => do
+    let begun ← liftIOAsync IO.monoMsNow
+    let closed? ← closeWithin clock closeWatchdogMs client
+    let ended ← liftIOAsync IO.monoMsNow
+    let elapsed := ended - begun
+    let closeOk := match closed? with
+      | some (.ok (.ok ())) => true
+      | _ => false
+    let deadline ← peerDeadline clock 5000
+    let events? ← awaitPeerLog clock peer.events
+      (fun entries => entries.contains "connection ended")
+      deadline
+    let observed ← liftIOAsync peer.observation
+    pure
+      [ { name := "ws-start-succeeds", holds := true,
+          detail := "the public Client.start returned the established client" },
+        { name := "ws-close-bounded", holds := closeOk && elapsed ≤ closeObservedLimitMs,
+          detail := s!"the public Client.close returned {renderUnit closed?} after {elapsed} ms; \
+the WebSocket wait is {closeWaitMs} ms, the observation allowance is {closeSchedulingGraceMs} ms \
+(threshold {closeObservedLimitMs} ms), and the {closeWatchdogMs} ms watchdog only bounds a hang" },
+        { name := "ws-close-observed",
+          holds := observed.endSeen && events?.isSome,
+          detail := s!"the peer observed the connection end: {observed.endSeen}; its log was \
+{repr (events?.getD [])}" } ]
+
+/-- `WS7`: a refused plaintext Upgrade is the channel's establishment `connect`
+failure. -/
+private def ws7Body (peer : NatsTransportLeanInTest.ClientPeers.WsPeer) :
+    Task.EAsync IO.Error (List Relation) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  let result ← attempt { endpoint := .ws "127.0.0.1" peer.port, connectTimeoutMs := 5000 }
+  let refusalIsConnect :=
+    wsUpgradeRefusal result && (connectDescription result).contains "HTTP 403"
+  let events? ← if refusalIsConnect then do
+    let deadline ← peerDeadline clock 5000
+    awaitPeerLog clock peer.events
+      (fun entries => entries.contains "upgrade refused") deadline
+  else
+    pure none
+  pure
+    [ { name := "ws-upgrade-refusal-is-connect",
+        holds := refusalIsConnect,
+        detail := s!"the public Client.start returned {renderAttempt result}; the description \
+was {repr (connectDescription result)}" },
+      { name := "ws-upgrade-refused-observed", holds := events?.isSome,
+        detail := s!"the peer's log was {repr (events?.getD [])}" } ]
+
+/-- `WS8`: the greeting deadline begins after the Upgrade and is driven by the
+injected harness clock. The peer holds its 101 until the driver releases it, so
+the 6000 ms advance happens while `Client.start` is still in `Channel.connect`. -/
+private def ws8Body (peer : NatsTransportLeanInTest.ClientPeers.WsPeer) :
+    Task.EAsync IO.Error (List Relation) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let harness ← liftIOAsync LeanIn.Runtime.HarnessClock.new
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  let cell ← liftIOAsync StartCell.new
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .ws "127.0.0.1" peer.port, connectTimeoutMs := 5000 }
+  let deadline ← peerDeadline clock 5000
+  let _ ← Task.MonadAsync.spawn
+    (attemptWithClockInto cell config (some (LeanIn.Runtime.HarnessClock.clock harness)))
+  let outcome ← captureIO (heldUpgradeMeasure "ws" clock harness cell deadline
+    peer.events peer.releaseUpgrade "connection ended"
+    (do
+      let observed ← peer.observation
+      pure (observed.endSeen,
+        s!"the socket ended: {observed.endSeen} (a Close frame was parsed: \
+{observed.closeSeen})")))
+  peer.releaseUpgrade
+  match outcome with
+  | .ok relations => pure relations
+  | .error error =>
+    pure (heldUpgradeFailureRelations "ws"
+      s!"the held-Upgrade observations were not reached: {error}")
+
+/-- Run a plaintext peer scenario and shut its runtime down afterwards. -/
+private def plainWsScenario (tag : String) (mode : NatsTransportLeanInTest.ClientPeers.WsPeerMode)
+    (body : NatsTransportLeanInTest.ClientPeers.WsPeer → Task.EAsync IO.Error (List Relation)) :
+    IO (List Relation) := do
+  let peer ← NatsTransportLeanInTest.ClientPeers.WsPeer.start mode
+  scenarioFrom tag (body peer)
+
+/-! ### `WSS2`–`WSS7` — verified route faults and the secure greeting timeout -/
+
+/-- `WSS2`: an untrusted chain is a typed TLS establishment failure, and the
+matching-trust control completes. -/
+private def wss2Body (material : WssMaterial) (broker : Broker) :
+    Task.EAsync IO.Error (List Relation) := do
+  let failing ← attempt
+    { endpoint := .wss "127.0.0.1" broker.port { caFile := some material.otherCa },
+      connectTimeoutMs := 5000 }
+  let control ← startFlushAttempt
+    { endpoint := .wss "127.0.0.1" broker.port { caFile := some material.ca },
+      connectTimeoutMs := 5000 }
+  pure
+    [ { name := "wss-untrusted-chain-is-tls", holds := tlsConnectRefusal failing,
+        detail := s!"the public Client.start returned {renderAttempt failing}; the description \
+was {repr (connectDescription failing)}" },
+      { name := "wss-trusted-control-succeeds", holds := control.succeeded,
+        detail := renderControl control } ]
+
+/-- `WSS3`: a certificate that does not name the configured address is a typed
+TLS establishment failure, and the matching-address control completes. -/
+private def wss3Body (material : WssMaterial) (broker : Broker) :
+    Task.EAsync IO.Error (List Relation) := do
+  let failing ← attempt
+    { endpoint := .wss "0.0.0.0" broker.port { caFile := some material.ca },
+      connectTimeoutMs := 5000 }
+  let control ← startFlushAttempt
+    { endpoint := .wss "127.0.0.1" broker.port { caFile := some material.ca },
+      connectTimeoutMs := 5000 }
+  pure
+    [ { name := "wss-name-mismatch-is-tls", holds := tlsConnectRefusal failing,
+        detail := s!"the public Client.start returned {renderAttempt failing}; the description \
+was {repr (connectDescription failing)}" },
+      { name := "wss-matching-host-control-succeeds", holds := control.succeeded,
+        detail := renderControl control } ]
+
+/-- `WSS4`: a peer that ends the handshake with a fatal alert is a typed TLS
+establishment failure, paired with an accepted control. -/
+private def wss4Body (material : WssMaterial) (broker : Broker)
+    (peer : NatsTransportLeanInTest.ClientPeers.TlsAlertPeer) :
+    Task.EAsync IO.Error (List Relation) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  let control ← startFlushAttempt
+    { endpoint := .wss "127.0.0.1" broker.port { caFile := some material.ca },
+      connectTimeoutMs := 5000 }
+  let failing ← attempt
+    { endpoint := .wss "127.0.0.1" peer.port {}, connectTimeoutMs := 5000 }
+  let hello ← liftIOAsync peer.helloBytes
+  let helloOk := hello.size ≥ 5 && hello.get! 0 == (0x16 : UInt8) &&
+    hello.get! 1 == (0x03 : UInt8)
+  let events ← liftIOAsync peer.events
+  pure
+    [ { name := "wss-invalid-handshake-is-tls", holds := tlsConnectRefusal failing,
+        detail := s!"the public Client.start returned {renderAttempt failing}; the description \
+was {repr (connectDescription failing)}" },
+      { name := "wss-invalid-handshake-peer-observed", holds := helloOk,
+        detail := s!"the peer read the client's TLS record header: {bytesHex hello}" },
+      { name := "wss-invalid-handshake-alert-sent", holds := events.contains "alert sent",
+        detail := s!"the peer's log was {repr events}" },
+      { name := "wss-accepted-control-succeeds", holds := control.succeeded,
+        detail := renderControl control } ]
+
+/-- `WSS5`: a TLS-valid peer that refuses the Upgrade is a typed TLS
+establishment failure, paired with an accepted control. -/
+private def wss5Body (material : WssMaterial) (broker : Broker)
+    (peer : NatsTransportLeanInTest.ClientPeers.WssPeer) :
+    Task.EAsync IO.Error (List Relation) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks clock)
+  let control ← startFlushAttempt
+    { endpoint := .wss "127.0.0.1" broker.port { caFile := some material.ca },
+      connectTimeoutMs := 5000 }
+  let failing ← attempt
+    { endpoint := .wss "127.0.0.1" peer.port { caFile := some material.ca },
+      connectTimeoutMs := 5000 }
+  let refusalIsTls :=
+    tlsConnectRefusal failing && (connectDescription failing).contains "HTTP 403"
+  let events? ← if refusalIsTls then do
+    let deadline ← peerDeadline clock 5000
+    awaitPeerLog clock peer.events
+      (fun entries => entries.contains "upgrade refused") deadline
+  else
+    pure none
+  pure
+    [ { name := "wss-upgrade-refusal-is-tls",
+        holds := refusalIsTls,
+        detail := s!"the public Client.start returned {renderAttempt failing}; the description \
+was {repr (connectDescription failing)}" },
+      { name := "wss-upgrade-refused-observed", holds := events?.isSome,
+        detail := s!"the peer's log was {repr (events?.getD [])}" },
+      { name := "wss-accepted-control-succeeds", holds := control.succeeded,
+        detail := renderControl control } ]
+
+/-- `WSS6`: after a successful public start, cutting the secure stream without
+`close_notify` keeps the nested WebSocket/transport cause. -/
+private def wss6Body (material : WssMaterial)
+    (peer : NatsTransportLeanInTest.ClientPeers.WssPeer) :
+    Task.EAsync IO.Error (List Relation) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks clock)
+  match ← captureClient (Nats.Transport.LeanIn.Client.start
+      { endpoint := .wss "127.0.0.1" peer.port { caFile := some material.ca },
+        connectTimeoutMs := 5000 }) with
+  | .error error =>
+    pure (startFailureRelations "wss-start-succeeds"
+      ["wss-truncation-keeps-nested-transport", "wss-truncation-peer-observed"] error)
+  | .ok client => do
+    peer.cutNow
+    let detailed ← detailedWithin clock 5000 client
+    let deadline ← peerDeadline clock 5000
+    let events? ← awaitPeerLog clock peer.events
+      (fun entries => entries.contains "front closed") deadline
+    let cutPerformed ← liftIOAsync (do return (← peer.observation).cutPerformed)
+    pure
+      [ { name := "wss-start-succeeds", holds := true,
+          detail := "the public Client.start returned the established client" },
+        { name := "wss-truncation-keeps-nested-transport",
+          holds := detailedWebSocketTransportIo detailed,
+          detail := renderDetailed detailed },
+        { name := "wss-truncation-peer-observed",
+          holds := cutPerformed && events?.isSome,
+          detail := s!"the peer cut the connection: {cutPerformed}; its log was \
+{repr (events?.getD [])}" } ]
+
+/-- `WSS7`: the secure greeting deadline begins after the Upgrade and is driven
+by the injected harness clock. The peer completes TLS, then holds its 101 until
+the driver releases it, so the 6000 ms advance happens while `Client.start` is
+still in `Channel.connect`. -/
+private def wss7Body (material : WssMaterial)
+    (peer : NatsTransportLeanInTest.ClientPeers.WssPeer) :
+    Task.EAsync IO.Error (List Relation) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let harness ← liftIOAsync LeanIn.Runtime.HarnessClock.new
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks clock)
+  let cell ← liftIOAsync StartCell.new
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .wss "127.0.0.1" peer.port { caFile := some material.ca },
+      connectTimeoutMs := 5000 }
+  let deadline ← peerDeadline clock 10000
+  let _ ← Task.MonadAsync.spawn
+    (attemptWithClockInto cell config (some (LeanIn.Runtime.HarnessClock.clock harness)))
+  let outcome ← captureIO (heldUpgradeMeasure "wss" clock harness cell deadline
+    peer.events peer.releaseUpgrade "TLS child output ended"
+    (do
+      let observed ← peer.observation
+      pure (observed.endSeen,
+        s!"the TLS session ended: {observed.endSeen} (a Close frame was answered: \
+{observed.closeAnswered})")))
+  peer.releaseUpgrade
+  match outcome with
+  | .ok relations => pure relations
+  | .error error =>
+    pure (heldUpgradeFailureRelations "wss"
+      s!"the held-Upgrade observations were not reached: {error}")
+
+private def scenarioWs2 : IO (List Relation) :=
+  plainWsScenario "WS2" .binaryDelivery ws2Body
+
+private def scenarioWs3 : IO (List Relation) :=
+  plainWsScenario "WS3" .textRefusal ws3Body
+
+private def scenarioWs4 : IO (List Relation) :=
+  plainWsScenario "WS4" .fragmentedMsg ws4Body
+
+private def scenarioWs5 : IO (List Relation) :=
+  plainWsScenario "WS5" .pingPong ws5Body
+
+private def scenarioWs6 : IO (List Relation) :=
+  plainWsScenario "WS6" .binaryDelivery ws6Body
+
+private def scenarioWs7 : IO (List Relation) :=
+  plainWsScenario "WS7" .refuseUpgrade ws7Body
+
+private def scenarioWs8 : IO (List Relation) :=
+  plainWsScenario "WS8" .heldUpgrade ws8Body
+
+private def scenarioWss2 : IO (List Relation) :=
+  withWssMaterial fun material =>
+    withBroker "wss" material.cert material.key fun broker => do
+      scenarioFrom "WSS2" (wss2Body material broker)
+
+private def scenarioWss3 : IO (List Relation) :=
+  withWssMaterial fun material =>
+    withBroker "wss" material.cert material.key fun broker => do
+      scenarioFrom "WSS3" (wss3Body material broker)
+
+private def scenarioWss4 : IO (List Relation) :=
+  withWssMaterial fun material =>
+    withBroker "wss" material.cert material.key fun broker => do
+      let peer ← NatsTransportLeanInTest.ClientPeers.TlsAlertPeer.start
+      scenarioFrom "WSS4" (wss4Body material broker peer)
+
+private def scenarioWss5 : IO (List Relation) :=
+  withWssMaterial fun material =>
+    withBroker "wss" material.cert material.key fun broker => do
+      let peer ← NatsTransportLeanInTest.ClientPeers.WssPeer.start
+        .refuseUpgrade material.cert material.key
+      try
+        scenarioFrom "WSS5" (wss5Body material broker peer)
+      finally
+        peer.shutdown
+
+private def scenarioWss6 : IO (List Relation) :=
+  withWssMaterial fun material => do
+    let peer ← NatsTransportLeanInTest.ClientPeers.WssPeer.start
+      .establishedCut material.cert material.key
+    try
+      scenarioFrom "WSS6" (wss6Body material peer)
+    finally
+      peer.shutdown
+
+private def scenarioWss7 : IO (List Relation) :=
+  withWssMaterial fun material => do
+    let peer ← NatsTransportLeanInTest.ClientPeers.WssPeer.start
+      .heldUpgrade material.cert material.key
+    try
+      scenarioFrom "WSS7" (wss7Body material peer)
+    finally
+      peer.shutdown
+
 /-! ## Selector entry points -/
 
 /-- Emit one scenario's relations, remembering whether any failed. -/
@@ -3499,7 +4549,7 @@ private def finishAccumulated (name : String) (failedRef : IO.Ref Bool) :
 private def step (failedRef : IO.Ref Bool) (action : IO (List Relation)) : IO Unit := do
   emitScenario failedRef (← action)
 
-/-- The `tcp` selector: the accepted route, the WebSocket refusals, the gated
+/-- The `tcp` selector: the accepted route, the plaintext control, the gated
 handshake, the no-greeting deadline, the held transition's wire order, and the
 real broker's per-subscription deliveries. -/
 private def runTcp : IO UInt32 := do
@@ -3507,7 +4557,7 @@ private def runTcp : IO UInt32 := do
   let failedRef ← IO.mkRef false
   try
     step failedRef scenarioC1Tcp
-    step failedRef scenarioC1Unsupported
+    step failedRef scenarioC1Control
     step failedRef scenarioC2Tcp
     step failedRef scenarioC3Tcp
     step failedRef scenarioC4
@@ -3516,6 +4566,41 @@ private def runTcp : IO UInt32 := do
     finishAccumulated "tcp" failedRef
   catch error =>
     setupFailure s!"tcp: {error}"
+
+/-- The `ws` selector: the binary, text, fragmentation, ping/pong, bounded
+close, Upgrade-refusal and greeting-deadline contracts over `ws://`. -/
+private def runWs : IO UInt32 := do
+  unless ← checkBrokerVersion do return 2
+  let failedRef ← IO.mkRef false
+  try
+    step failedRef scenarioWs1
+    step failedRef scenarioWs2
+    step failedRef scenarioWs3
+    step failedRef scenarioWs4
+    step failedRef scenarioWs5
+    step failedRef scenarioWs6
+    step failedRef scenarioWs7
+    step failedRef scenarioWs8
+    finishAccumulated "ws" failedRef
+  catch error =>
+    setupFailure s!"ws: {error}"
+
+/-- The `wss` selector: the verified route and the chain, name, handshake,
+Upgrade-refusal, truncation and greeting-deadline contracts over `wss://`. -/
+private def runWss : IO UInt32 := do
+  unless ← checkBrokerVersion do return 2
+  let failedRef ← IO.mkRef false
+  try
+    step failedRef scenarioWss1
+    step failedRef scenarioWss2
+    step failedRef scenarioWss3
+    step failedRef scenarioWss4
+    step failedRef scenarioWss5
+    step failedRef scenarioWss6
+    step failedRef scenarioWss7
+    finishAccumulated "wss" failedRef
+  catch error =>
+    setupFailure s!"wss: {error}"
 
 /-- The `tls` selector: the accepted direct-TLS route, the gated handshake, the
 no-greeting preface deadline, and the real broker's per-subscription deliveries
@@ -3605,13 +4690,14 @@ private partial def runAll : List (String × IO UInt32) → UInt32 → IO UInt32
       else 0
     runAll rest next
 
-/-- The driver's entry point: no argument runs every scheme and lifecycle
-contract; a named selector runs that one scenario family. -/
+/-- The driver's entry point: a named selector runs that one scenario family. -/
 def main (args : List String) : IO UInt32 :=
   match args with
   | [] => runAll [("tcp", runTcp), ("tls", runTls), ("lifecycle", runLifecycle),
                   ("errors", runErrors)] 0
   | ["tcp"] => runTcp
+  | ["ws"] => runWs
+  | ["wss"] => runWss
   | ["tls"] => runTls
   | ["lifecycle"] => runLifecycle
   | ["errors"] => runErrors
