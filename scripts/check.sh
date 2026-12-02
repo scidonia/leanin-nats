@@ -3,8 +3,13 @@
 # transport and auth package suites, the auth-nkey pure, flow and live checks,
 # the echo and jetstream-echo builds and the three jetstream-echo live
 # scenarios (the round trip, terminal malformed work, and failed echo
-# publication with redelivery), the TCP and WebSocket scenario drivers
-# (service scenarios included), and — in the slow set — the four `wss://`
+# publication with redelivery), the ten JetStream KV scenarios (KV1–KV10),
+# the eight JetStream object scenarios (JO1–JO8), the JetStream administration
+# example's build and its three scenarios (AD1–AD3), the JetStream service
+# example's build and its four separate live steps (JS1–JS4: push completion
+# and acknowledgement; a pull bounded window; a failed-handler redelivery; and
+# a pull failure exit), the TCP and WebSocket scenario
+# drivers (service scenarios included), and — in the slow set — the four `wss://`
 # contract executables (`nats-transport-ws-contract-wss-channel`, `-wss-direct`, `-wss-terminated`
 # and `-wss-tls-errors`) and the nine direct-TLS contract executables
 # (`nats-transport-tcp-contract-tls-{direct,untrusted-ca,name-mismatch,timeout,plaintext-tail,subscribe,service,io,passive-close}`).
@@ -12,6 +17,13 @@
 # The auth-nkey live script generates its own operator and account credentials
 # with `nats auth` and starts its own brokers, so the gate needs `natscli` but
 # no prepared credentials.
+#
+# Each JetStream KV, object and administration scenario is its own step, so a
+# failing scenario is named in the output.  The step invokes the example's
+# script with that scenario's selector; the script builds the example, starts
+# the broker the scenario needs (JO2 runs a caller-supplied fake instead), and
+# requires the selected driver, so an absent driver fails the step rather than
+# passing as a build-only success.
 #
 # The scenario drivers are the ones the `Running` sections of
 # `packages/transport-tcp/tests/*.md` and `packages/transport-ws/tests/*.md`
@@ -77,6 +89,87 @@ bash examples/jetstream-echo/scripts/test.sh JE2
 
 step "examples/jetstream-echo: failed echo publication and redelivery (JE3)"
 bash examples/jetstream-echo/scripts/test.sh JE3
+
+step "examples/jetstream-kv: put, get and delete, absent and deleted keys (KV1)"
+bash examples/jetstream-kv/scripts/test.sh KV1
+
+step "examples/jetstream-kv: create-if-absent refuses an existing key (KV2)"
+bash examples/jetstream-kv/scripts/test.sh KV2
+
+step "examples/jetstream-kv: compare-and-update refuses a stale revision (KV3)"
+bash examples/jetstream-kv/scripts/test.sh KV3
+
+step "examples/jetstream-kv: bucket watch returns put, delete and purge in order (KV4)"
+bash examples/jetstream-kv/scripts/test.sh KV4
+
+step "examples/jetstream-kv: key watch filters another key's publish (KV5)"
+bash examples/jetstream-kv/scripts/test.sh KV5
+
+step "examples/jetstream-kv: history returns a key's revisions and delete marker (KV6)"
+bash examples/jetstream-kv/scripts/test.sh KV6
+
+step "examples/jetstream-kv: purge removes old revisions and history keeps the marker (KV7)"
+bash examples/jetstream-kv/scripts/test.sh KV7
+
+step "examples/jetstream-kv: bucket and key watches report writer events in order (KV8)"
+bash examples/jetstream-kv/scripts/test.sh KV8
+
+step "examples/jetstream-kv: live bucket keys omit markers and return after a put (KV9)"
+bash examples/jetstream-kv/scripts/test.sh KV9
+
+step "examples/jetstream-kv: bucket info, counts, update, storage refusal and delete (KV10)"
+bash examples/jetstream-kv/scripts/test.sh KV10
+
+step "examples/jetstream-object: multi-chunk object round trip, list and delete (JO1)"
+bash examples/jetstream-object/scripts/test.sh JO1
+
+step "examples/jetstream-object: failed chunk purge after the tombstone is reported (JO2)"
+bash examples/jetstream-object/scripts/test.sh JO2
+
+step "examples/jetstream-object: metadata watch delivers puts and delete as typed entries (JO3)"
+bash examples/jetstream-object/scripts/test.sh JO3
+
+step "examples/jetstream-object: bucket lifecycle applies settings and deletes the stream (JO4)"
+bash examples/jetstream-object/scripts/test.sh JO4
+
+step "examples/jetstream-object: object and bucket links name the target bucket (JO5)"
+bash examples/jetstream-object/scripts/test.sh JO5
+
+step "examples/jetstream-object: seal succeeds and a later put is refused as sealed (JO6)"
+bash examples/jetstream-object/scripts/test.sh JO6
+
+step "examples/jetstream-object: metadata update replaces description and user metadata (JO7)"
+bash examples/jetstream-object/scripts/test.sh JO7
+
+step "examples/jetstream-object: link get follows a chain and refuses bucket and cyclic links (JO8)"
+bash examples/jetstream-object/scripts/test.sh JO8
+
+step "examples/jetstream-admin: build"
+(cd examples/jetstream-admin && lake build)
+
+step "examples/jetstream-admin: stream create, info, update and delete (AD1)"
+bash examples/jetstream-admin/scripts/test.sh AD1
+
+step "examples/jetstream-admin: consumer create, info and delete (AD2)"
+bash examples/jetstream-admin/scripts/test.sh AD2
+
+step "examples/jetstream-admin: stream and consumer lists and names report created objects (AD3)"
+bash examples/jetstream-admin/scripts/test.sh AD3
+
+step "examples/jetstream-service: build"
+(cd examples/jetstream-service && lake build)
+
+step "examples/jetstream-service: publish, deliver and settle over the service (JS1)"
+bash examples/jetstream-service/scripts/test.sh JS1
+
+step "examples/jetstream-service: pull bounded window (JS2)"
+bash examples/jetstream-service/scripts/test.sh JS2
+
+step "examples/jetstream-service: failed-handler redelivery (JS3)"
+bash examples/jetstream-service/scripts/test.sh JS3
+
+step "examples/jetstream-service: pull failure exit (JS4)"
+bash examples/jetstream-service/scripts/test.sh JS4
 
 # The scenario drivers are modules with their own `main`, and they are run
 # directly against the built package.  The modules each driver's `Running`

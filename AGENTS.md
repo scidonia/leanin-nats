@@ -19,7 +19,13 @@ HTTP library, a shared TLS stream — and the core never imports them;
 `scripts/check.sh` is the gate: it runs the core suite, the `transport-tcp` and
 `transport-ws` suites (each of which builds the shared `packages/transport-tls`
 dependency), `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure
-checks, the auth-nkey flow contract, the auth-nkey live script, the echo build
+checks, the auth-nkey flow contract, the auth-nkey live script, the echo and
+JetStream echo builds, the JetStream echo's three live scenarios, the JetStream
+KV example's ten contracts (KV1–KV10), the object example's eight (JO1 and
+JO3–JO8 against an isolated broker, JO2 over a caller-supplied fake), the
+administration example's build and three contracts (AD1–AD3), the service
+example's build and four live scenarios (JS1 push completion and acknowledgement,
+JS2 pull bounded window, JS3 failed-handler redelivery, JS4 pull failure exit),
 and each package's scenario drivers. Each package's driver list is derived from
 the `Running` section of its contract files under
 `packages/transport-tcp/tests/` and `packages/transport-ws/tests/`, not listed
@@ -67,7 +73,8 @@ says which instrument produced it.
   and a transport would carry out.
 - The `transport-tcp` and `transport-ws` suites, `packages/auth/scripts/test.sh`
   (pure and live), the auth-nkey pure checks, flow contract and live script, the
-  echo build and each package's scenario drivers — TCP from
+  echo and JetStream example builds and their contract steps (including the
+  service example's JS1–JS4) and each package's scenario drivers — TCP from
   `packages/transport-tcp/tests/`, WebSocket from `packages/transport-ws/tests/` —
   are run by `scripts/check.sh`; the four `wss://` and nine direct-TLS contract
   executables are the slow set under `scripts/check-slow.sh`; `nix flake check`
@@ -96,8 +103,10 @@ says which instrument produced it.
   `lake build`, while a check whose assertion fails is reported only by
   `nats-test`. `scripts/check.sh` runs the core suite, the transport and auth
   package suites, the auth-nkey pure checks, flow contract and live script, the
-  echo build and each package's scenario drivers; the four `wss://` and nine
-  direct-TLS contracts are the slow set under `scripts/check-slow.sh`;
+  echo and JetStream echo builds and the JetStream examples' contract steps
+  (including the service example's build and JS1–JS4), and
+  each package's scenario drivers; the four `wss://` and nine direct-TLS
+  contracts are the slow set under `scripts/check-slow.sh`;
   `nix flake check` runs that gate in a sandbox.
 - A check names the property it establishes, not the function it calls:
   "HPUB reports the header size and the header-plus-payload total" rather than

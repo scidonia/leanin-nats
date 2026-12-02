@@ -528,15 +528,24 @@ public names: `Nats.Msg`, `Nats.Subscription`, `Nats.Options`, `Nats.Event`,
 `Nats.Connection.Subscription` is a distinct declaration — the machine's sid
 table — not an alias.
 
-## The JetStream base layer
+## The JetStream layer and runtime
 
-`Nats/JetStream/` is a pure base layer for the JetStream phase: the configuration
-values, the administration exchanges, the acknowledgement vocabulary, the
-consumer's acknowledgement bookkeeping, a pull consumer's request and typed
-outcomes, and the receive machine that counts one batch, as values and functions.
-It opens no socket,
-starts no task and runs no exchange. Its JSON modules are not in `Nats.lean`'s import
-graph; the root imports only the group's axiom gate (`Nats.lean:26`). The two
+`Nats/JetStream/` holds the JetStream layer, its clients and its runtime for
+the JetStream phase: the configuration values, the administration exchanges, the
+acknowledgement vocabulary, the consumer's acknowledgement bookkeeping, the pure
+delivery engine, the pure publish-acknowledgement and submit model, a pull
+consumer's request and typed outcomes, the receive machine that counts one batch,
+and the merged message-get, key-value and object-store models, the administration
+client, as values and functions.
+The value and model modules open no socket, start no task and run no exchange; the
+three clients sequence an operation into caller-supplied callbacks and name no
+transport; the three runtime loops are IO over caller-supplied operations and name
+no concrete transport. `Nats.lean:26-27` imports the two administration leaves, and
+`Nats.lean:28-33` imports the group's axiom gate and the top-level `Delivery`,
+`Submit`, `Get`, `Kv` and `Object` modules, so `Get`'s and the administration
+leaves' JSON is in the root's closure along with the stream/consumer configuration
+records, while the three clients, the KV watch, the object metadata and chunk
+modules, and the runtime loops are not. The two
 umbrellas, `Nats/JetStream/Config.lean` (`:12-14`) and `Nats/JetStream/Api.lean`
 (`:11-13`), import their leaves and add no definitions; the compile-only coverage
 module under `NatsTest/` is what puts them in a default build
@@ -614,44 +623,64 @@ failure through this one type.
 
 ### `Nats.JetStream.Api.Stream` — stream administration
 
-The subjects are `$JS.API.STREAM.CREATE.{stream}`, `.INFO.{stream}` and
-`.DELETE.{stream}` (`:62-71`), built by `StreamSubject.subject?` (`:55`), which
-refuses a stream name that is not one `Nats.isToken`. `CreateRequest.make?` (`:129`)
-also refuses a configuration whose `name` names another stream, and its `body`
-(`:136`) is that configuration's JSON. `InfoRequest.body` (`:161`) sends the empty
-object when the request carries no options, or an object with only the present
-`deleted_details`, `subjects_filter` and `offset` members (`:93-103`).
-`DeleteRequest.body` (`:183`) sends the empty object.
+The per-stream subjects are `$JS.API.STREAM.CREATE.{stream}`, `.INFO.{stream}`,
+`.UPDATE.{stream}` and `.DELETE.{stream}` (`:71-83`), built by
+`StreamSubject.subject?` (`:64`), which refuses a stream name that is not one
+`Nats.isToken`; the account-wide `$JS.API.STREAM.LIST` and `.NAMES` (`:89`, `:94`)
+address no stream. `CreateRequest.make?` (`:153`) also refuses a configuration
+whose `name` names another stream, and its `body` (`:160`) is that configuration's
+JSON. `InfoRequest.body` (`:217`) sends the empty object when the request carries no
+options, or an object with only the present `deleted_details`, `subjects_filter`
+and `offset` members. `DeleteRequest.body` (`:307`) sends the empty object.
 
-Every response must carry a string `type` (`envelope`, `:342`). A present `error`
-decides the failure before the type is compared (`:377-381`), because a
-pre-dispatch failure can carry a generic system-response type. Otherwise the `type`
-must be the operation's own literal — `stream_create_response`,
-`stream_info_response` or `stream_delete_response` (`:368`, `:411`, `:452`) — and
-the success members are decoded. `StreamState` (`:251`) carries the message and byte
-counts, first and last sequence, consumer count and first/last timestamps. The
-create response (`:295`) carries `config`, `created`, `state`, `ts` and an optional
-`did_create` that means `false` when absent (`:388-391`). The info response (`:312`)
-adds `total`, `offset` and `limit`; the delete response (`:330`) carries `success`.
+`ListRequest` (`:240`) and `NamesRequest` (`:267`) carry an optional paging
+`offset` and an optional subject `filter` under the protocol's `subject` member;
+`make?` (`:254`, `:281`) builds the account-wide subject and `body` (`:260`,
+`:287`) emits only the present members. `ListResult` (`:695`) decodes a
+`stream_list_response` into `StreamListResponse` (`:483`): each entry is a stream
+description without a per-entry `type`, and the page carries `total`, `offset` and
+`limit`. `NamesResult` (`:736`) decodes a `stream_names_response` into
+`StreamNamesResponse` (`:496`), whose `streams` are names; the clustered `missing`
+and `offline` lists are ignored.
+
+Every response must carry a string `type` (`envelope`, `:556`). A present `error`
+decides the failure before the type is compared (`CreateResult.ofJson?`, `:591`),
+because a pre-dispatch failure can carry a generic system-response type. Otherwise
+the `type` must be the operation's own literal and the success members are decoded.
+`StreamState` (`:391`) carries the message and byte counts, first and last
+sequence, consumer count and first/last timestamps. The create response (`:509`)
+carries `config`, `created`, `state`, `ts` and an optional `did_create` that means
+`false` when absent. The info response (`:526`) adds `total`, `offset` and `limit`;
+the delete response (`:544`) carries `success`.
 
 ### `Nats.JetStream.Api.Consumer` — consumer administration
 
 The subjects are `$JS.API.CONSUMER.CREATE.{stream}.{consumer}`, `.INFO` and
-`.DELETE` (`:66-75`), and both final tokens must be `Nats.isToken` (`subject?`,
-`:57`). `CreateRequest.make?` (`:125`) refuses a body whose `stream_name` differs
-from the subject's stream, and a configuration whose `name` or `durable_name` names
-another consumer (`:107-133`); the body (`:137`) is exactly
+`.DELETE` (`:73-83`), and both final tokens must be `Nats.isToken` (`subject?`,
+`:64`); `CONSUMER.LIST.{stream}` and `.NAMES.{stream}` (`:96`, `:100`) address only
+the stream. `CreateRequest.make?` (`:151`) refuses a body whose `stream_name`
+differs from the subject's stream, and a configuration whose `name` or
+`durable_name` names another consumer; the body (`:163`) is exactly
 `{stream_name, config, action:"create"}`. The info and delete bodies are the empty
 object.
 
-`SequenceInfo` (`:258`) is `consumer_seq`, `stream_seq` and an optional
-`last_active`. `ConsumerInfo` (`:287`) is the consumer description both create and
+`ListRequest` (`:200`) and `NamesRequest` (`:223`) carry an optional paging
+`offset`, omitted when absent; `make?` (`:211`, `:234`) builds the stream-addressed
+subject and `body` (`:216`, `:239`) emits the present offset. `ListResult` (`:564`)
+decodes a `consumer_list_response` into `ConsumerListResponse` (`:442`), each entry
+a `ConsumerInfo`, with the page's `total`, `offset` and `limit`; `NamesResult`
+(`:605`) decodes a `consumer_names_response` into `ConsumerNamesResponse` (`:455`),
+whose `consumers` are names.
+
+`SequenceInfo` (`:353`) is `consumer_seq`, `stream_seq` and an optional
+`last_active`. `ConsumerInfo` (`:382`) is the consumer description both create and
 info return: `stream_name`, `name`, `created`, `config`, `delivered`, `ack_floor`,
 `num_ack_pending`, `num_redelivered`, `num_waiting`, `num_pending` and `ts`. The
 response decoders use the same envelope rule as the stream ones — string `type`,
 error first, then the operation's literal `consumer_create_response`,
-`consumer_info_response` or `consumer_delete_response` (`:384`, `:419`, `:453`) —
-and a delete response carries `success`.
+`consumer_info_response`, `consumer_list_response`, `consumer_names_response` or
+`consumer_delete_response` (`envelope`, `:479`) — and a delete response (`:467`)
+carries `success`.
 
 ### `Nats.JetStream.Ack.Protocol` — acknowledgement subjects and bodies
 
@@ -771,24 +800,282 @@ the wire and changes no component of `State.request`. Its proof is
 inbox, publishing the request, racing a deadline and withdrawing the subscription are
 the transport adapter's, and the deadline is the caller's own clock.
 
+### `Nats.JetStream.Get` — the stream-message get exchange
+
+`Nats/JetStream/Get.lean` models one `$JS.API.STREAM.MSG.GET.<stream>` request:
+`get?` (`:57`) builds the subject, `GetSelector` (`:73`) carries the members of
+one of the four accepted combinations — `seq`, `last_by_subj`, `next_by_subj`, or
+`seq` with `next_by_subj` — and `validate?` (`:91`) refuses an absent selector,
+`seq` with `last_by_subj`, and `last_by_subj` with `next_by_subj` before anything
+reaches the wire. `GetRequest.make?` (`:119`) pairs a stream with a validated
+selector, and `body?` (`:130`) builds the JSON body value with every absent
+member omitted. `StoredMessage` (`:300`) decodes a success response's `subject`, `seq`,
+payload `data`, optional raw `hdrs` (both standard base64) and the store `time`
+as the server's RFC3339 text; `GetResponse` (`:350`) keeps the operation's three
+terminal status pairs — `(404, 10037)`, `(404, 10059)` and `(400, 10003)` — with
+the full error object, and any other API failure stays `apiError` rather than
+being guessed into one of them. The module is pure and imports
+`Lean.Data.Json`, `Nats.Subject` and the shared error object; it is the
+message-get exchange the root imports, and the two administration leaves bring
+JSON into the same closure.
+
+### `Nats.JetStream.Kv` — the key-value mapping, client and watch
+
+`Nats/JetStream/Kv.lean` is the mapping's entry point. A bucket is the stream
+`KV_<bucket>` over `$KV.<bucket>.>`; `Kv.Key` holds the key grammar — `valid`
+(`Nats/JetStream/Kv/Key.lean:52`) and the subject builders `subjectPrefix`,
+`subjectFilter` and `subject?` (`:60`, `:66`, `:79`) — and `Kv.Bucket` maps a
+`BucketConfig` (`Nats/JetStream/Kv/Bucket.lean:40`) onto the stream members a
+bucket decides (`BucketStreamConfig`, `:58`; `streamName`, `:100`;
+`streamConfig`, `:110`). `Kv.Operation` (`:67`) is `DEL` or `PURGE`, `Mutation`
+(`:86`) is a create, update, delete or purge, and `Mutation.subject?` (`:135`)
+and `Mutation.headers` (`:148`) name the publish: a create or update carries
+`Nats-Expected-Last-Subject-Sequence`, a delete carries `KV-Operation: DEL`, and
+a purge carries `KV-Operation: PURGE` with `Nats-Rollup: sub`.
+
+`Kv.Client` is the transport-neutral client. `Exchange`
+(`Nats/JetStream/Kv/Client.lean:103`) is one bounded request/reply, `Host`
+(`:121`) supplies `request` and `pullBatch`, and `Client` (`:141`) holds a host
+and the deadline its requests carry. One typed error type per operation keeps the
+client's own outcome apart from the transport's message — `CreateError` (`:152`),
+`MutationError` (`:166`), `GetError` (`:199`) with `Missing` (`:191`),
+`ConsumerError` (`:223`), `NextError` (`:246`), `HistoryError` (`:271`),
+`KeysError` (`:295`), `BucketInfoError` (`:316`), `UpdateBucketError` (`:357`)
+and `DeleteBucketError` (`:378`), beside `UpdateSettings` (`:335`).
+`createBucket` (`:501`), `put` (`:566`), `createIfAbsent` (`:579`),
+`compareAndUpdate` (`:592`), `delete` (`:604`), `purge` (`:617`) and `get`
+(`:671`) are request/reply exchanges or publishes. `bucketInfo` (`:947`) reads
+the stream with filtered, offset-paged `STREAM.INFO` requests and collects the
+per-subject counts, `updateBucket` (`:978`) reads the current configuration and
+resubmits it with only the requested history, max age and storage replaced, and
+`deleteBucket` (`:1031`) removes the stream and its consumers. `history`
+(`:1316`) reads a key's revisions through a caller-named ephemeral pull consumer,
+one no-wait single-message pull per revision; `keys` (`:1437`) folds a bucket's
+delivered operations by key suffix and returns only keys whose latest operation
+is a put and whose order is unspecified; `watch` (`:1466`), `watchNext` (`:1490`) and `stopWatch` (`:1504`)
+create, advance and stop a watch. `Kv.Watch` is the pure model those deliveries
+are classified into: `Target` is one key or the whole bucket
+(`Nats/JetStream/Kv/Watch.lean:38`), `Kind` is put, delete or purge (`:61`), and
+`Entry` (`:105`) carries the subject, payload bytes, parsed header block, stream
+sequence and kind; `Handle` (`:125`) is the consumer a watch owns. A pull
+delivery carries no stored `time`, and the model invents none.
+
+### `Nats.JetStream.Object` — metadata, chunks and the object client
+
+`Nats/JetStream/Object.lean` holds the object-store values and imports nothing:
+`Meta` (`:51`) is the metadata record, `chunkSize` (`:32`) is the fixed 128 KiB
+boundary, `zeroTime` (`:40`) is the placeholder the wire document carries
+instead of an in-memory modification time, and `base64UrlEncode` (`:89`) is the
+padded spelling the subjects and digest rest on. `Object.Meta` is the JSON leaf:
+`Meta.ofJson?` (`Nats/JetStream/Object/Meta.lean:111`) and `Meta.toJson` (`:137`)
+decode and encode the document, and `metaSubjectFor` (`:158`) builds
+`$O.<bucket>.M.<base64url name>`. The same leaf models a link's `options.link`
+target (`Link`, `:176`) and a document's user-metadata map (`Document`, `:224`).
+`Object.Chunk` holds the chunk subject `chunkSubjectFor`
+(`Nats/JetStream/Object/Chunk.lean:34`), the chunking rule and the content digest
+(`:165`), a SHA-256 implemented in Lean so the core needs no cryptography
+dependency.
+
+`Object.Client` is the transport-neutral client, and its `Broker`
+(`Nats/JetStream/Object/Client.lean:103`) is a request, a publish, an
+acknowledged `publishAck` and a bounded `pullBatch`; `Client` (`:144`) is a
+broker, a bucket, a deadline and the chunk-group sequence it has handed out. The
+`publishAck` path is the one a put, an object link or bucket link, and a
+metadata update use, because a sealed stream drops a no-reply publish without
+reporting it. `create` (`:296`) validates the bucket as one subject token and
+builds the client, `createBucket` (`:393`) creates `OBJ_<bucket>`,
+`bucketStatus` (`:454`) reads the bucket stream, `updateBucket` (`:520`)
+replaces only the requested max-bytes member of the configuration it read,
+`seal` (`:543`) seals the bucket, and `deleteBucket` (`:559`) removes the
+stream. `put` (`:608`) publishes the chunks and then the rolled-up metadata,
+`metadata` (`:733`) reads one document, `get` (`:869`) reads metadata and
+chunks into a `StoredObject` (`:744`) while following object links, `list`
+(`:980`) reads a subject-filtered `STREAM.INFO`, and `delete` (`:1081`)
+publishes the tombstone and then purges the chunks. `link` (`:1163`) and
+`bucketLink` (`:1184`) publish a link document, `update` (`:1213`) replaces
+only the description and user-metadata members while keeping the chunks and
+digest, and `watch` (`:1348`), `watchNext` (`:1380`) and `stopWatch` (`:1396`)
+create, advance and stop the metadata watch. That watch is new-only and
+replays no history: metadata publication carries `Nats-Rollup: sub`, so each
+name's latest state replaces its previous message, and one bounded
+`CONSUMER.MSG.NEXT` pull with `batch=1` and `no_wait=true` yields a
+`Watch.Entry` (`Nats/JetStream/Object/Meta.lean:367`) classified as a put or a
+delete from the document's `deleted` member. A watch entry carries no stream
+sequence, and the acknowledged `publishAck` transport shared by a put, an
+object link or bucket link, and a metadata update is what makes a
+sealed-stream refusal observable; JO3 confirms each mutation in `list` before
+pulling, as a visibility barrier. `Error` (`:165`) is the layer's own outcome:
+a broker failure, an invalid input, `api` for a server refusal that keeps the
+whole `ApiError`, `malformed` for an answer this layer cannot decode, a missing
+or already-deleted object, `linkObject` for a bucket link or a link cycle, a
+missing or mismatched chunk, a size or digest mismatch, `purgeFailed` for the
+state in which the tombstone is published while the chunks may remain,
+`bucketNotDeleted` and `consumerNotDeleted` for a `success: false` delete, and
+the watch's consumer deleted/status failures. Both this client and `Kv.Client`
+stay outside `Nats.lean`'s imports, and each example supplies its adapter.
+
+### `Nats.JetStream.Admin.Client` — stream and consumer administration
+
+`Nats/JetStream/Admin/Client.lean` is the transport-neutral administration
+client. It imports `Lean.Data.Json`, `Nats.Request` and the two API leaves, and
+no transport. `Exchange` (`:49`) is one bounded request/reply — subject, body and
+deadline — `Host` (`:63`) performs it and returns the transport's own error or
+the core's `Nats.RequestResult`, and `Client` (`:76`) holds a host and the
+deadline every operation passes on.
+
+`Error` (`:92`) keeps the outcomes distinct: `invalidRequest` for a name or
+input the leaf builders refuse, `request` for a request that settled without an
+answer, `transport` for the host's failure, `malformed` for a reply this layer
+cannot decode, `apiError` for a server refusal — the whole `ApiError` — and
+`notDeleted` for a delete answered `success: false`, which is never reported as
+a deletion. Each request is exactly one exchange, and a listing is a bounded
+sequence of page exchanges; no other operation issues more than one.
+There is no retry, no implicit read before an update or delete, and no request
+passthrough.
+
+The closed operation set is eleven operations. Streams: `createStream` (`:172`)
+sends the complete `StreamConfig` and returns `StreamCreateResponse` with its
+`did_create`; `infoStream` (`:188`) takes the optional `StreamInfoRequest` and
+returns `StreamInfoResponse`; `updateStream` (`:210`) resubmits the complete
+configuration and returns the applied `StreamUpdateResponse`; `deleteStream`
+(`:228`) returns `StreamDeleteResponse`; `listStreams` (`:292`) and
+`streamNames` (`:333`) take an optional subject filter. Consumers:
+`createConsumer` (`:346`) sends one
+`$JS.API.CONSUMER.CREATE.{stream}.{consumer}` request and returns
+`ConsumerInfo`; `infoConsumer` (`:362`) returns the same description;
+`deleteConsumer` (`:380`) returns `ConsumerDeleteResponse`; `listConsumers`
+(`:437`) and `consumerNames` (`:478`) are addressed by stream and take no filter.
+
+A listing aggregates every page: the next page starts at the server-reported
+`offset + limit`, not at the number of entries the page returned, because a
+clustered response can omit a missing or offline entry while still counting it in
+`total` (`collectStreams`, `:269`; `collectConsumers`, `:419`). A page whose
+`offset + limit` does not advance past the requested offset is `malformed` rather
+than a loop that never ends. The client stays outside `Nats.lean`'s imports, and
+`examples/jetstream-admin/` supplies the TCP host.
+
+### `Nats.JetStream.Delivery` — the delivery and acknowledgement engine
+
+`Nats/JetStream/Delivery.lean` is one consumer's pending-delivery engine, pure
+except that every time it uses is an input. `Config` (`:73`) carries the
+acknowledgement policy, `ackWait`, `maxDeliver` and `maxAckPending`; `Pending`
+(`:91`) is a pending record's acknowledgement address and stored deadline;
+`State` (`:101`) is the pending list, the delivered
+`deliveredSeqs` frontier and the cumulative `ackFloor`; `Event` is a take, a
+settlement or an expiry. `take` (`:217`) admits a delivery subject to the pending
+bound, and `step` (`:310`) is the transition: an acknowledgement settles by
+policy, a `term` settles without redelivery, max-deliver exhaustion removes the
+record, and each settlement advances the floor over the ordered prefix of
+delivered sequences that are no longer pending. A negative acknowledgement, a
+working acknowledgement and an ordinary acknowledgement-wait expiry keep the
+record pending and model redelivery; `AckPolicy.none` keeps the no-op.
+
+`State.wellFormed` (`:119`) is the invariant the transition preserves: pending
+stream sequences are distinct, a finite `maxAckPending` bounds the list, the
+frontier is strictly increasing and above the floor, every pending sequence is in
+the frontier, and a nonempty frontier's head is pending. The theorem
+`Nats.JetStream.Invariants.Delivery.step_preserves_delivery_invariant_and_exact_settlements_advance_floor`
+(`Nats/JetStream/Invariants/Delivery.lean:778`) establishes preservation and the
+exact settlement result, and is resolved in the
+[proof map](proofs.md#the-delivery-engine-result).
+
+**Left to other layers.** The engine reads no clock, opens no socket and starts
+no task. A delivery, a settlement and an expiry are inputs, and a redelivery is a
+`Delivery` value rather than a timer; no result says a server redelivered a
+message or accepted a settlement.
+
+### `Nats.JetStream.Submit` — publish acknowledgement and submit state
+
+`Nats/JetStream/Submit.lean` is the pure classification, correlation and retry
+state for publish acknowledgements and application results. `Receipt` (`:73`)
+classifies a decoded `PubAckResult` as stored, duplicate or refused, keeping the
+stream and sequence; `publishOutcomeOfResult?` (`:143`) turns a bounded request's
+settled result into the typed `PublishOutcome`. `messageIdHeaders` (`:56`) writes the
+`Nats-Msg-Id` field, `messageIdOf` (`:62`) reads it, and `Attempt.retry` (`:196`) keeps a
+submission's message id while changing only its inbox, so a retry is the identity
+the stream's duplicate window deduplicates on. `Attempt.step` (`:266`) settles a
+bounded publish attempt from one event, and `Route` (`:296`) keeps the application
+inbox and the two settlements apart: an acknowledgement never settles the
+application outcome and an application result never settles the acknowledgement;
+`Route.step` (`:333`) and
+`Route.result?` (`:371`) compose them into the joined `SubmitResult`. `Window`
+folds acknowledgements into the store count a caller can inspect.
+
+**Left to other layers.** This model has no theorem: its classification,
+correlation and retry rules are established by `NatsTest/JetStream/Submit.lean`'s
+scripted checks. It names no `IO` and no transport; a transport supplies the
+answer, the deadline event and its own close. The TCP and WebSocket adapters
+(`packages/transport-tcp/NatsTransport/JetStream.lean`,
+`packages/transport-ws/NatsTransport/WS/JetStream.lean`) build on this model and
+both are unadvertised. The TCP adapter's `submit` path is exercised by JS1–JS3
+through `JetStreamServiceCaller` under the service's local `nats-server` v2.15.3
+scenarios — service-composition coverage, not a dedicated adapter-package broker
+contract — while the WebSocket adapter has no broker contract.
+
+### `Nats.JetStream.Runtime` — push, flow and pull loops
+
+`Nats/JetStream/Runtime/Push.lean` is the transport-neutral push-consumer loop.
+`Ops` (`:128`) supplies `subscribe`, `next`, `settle`, `flush`, `unsubscribe`,
+`nowMs` and an `errorMessage` projection; `run` (`:1000`) subscribes, orders the
+interest flush, reads one delivery at a time and hands it to a task of its own,
+while every delivery-engine decision and settlement is made under one coordinator
+mutex. A handler's outcome is published as a settlement on the delivery's own
+reply subject, a redelivery of a sequence whose handler is still running is
+remembered rather than dispatched again, and the loop waits for every handler task
+before returning. Under `.all` a cumulative acknowledgement is withheld until every
+earlier accepted delivery has a terminal decision.
+
+`Nats/JetStream/Runtime/Flow.lean` keeps Push's loop and adds `reply` and
+`nextWithin` to its `Ops` (`:153`); `run` (`:975`) intercepts a status-100
+flow-control request and answers its reply subject, recognizes a status-100 idle
+heartbeat (including a `Nats-Consumer-Stalled` reply subject), refreshes a
+liveness bound, supports drain and an ordered mode, and withholds a control reply
+until every piece of work the loop accepted has finished. It has no broker
+contract for its external control signal.
+
+`Nats/JetStream/Runtime/Pull.lean` is the completion-paced pull loop. `Ops`
+(`:143`) supplies a one-shot `fetch`, `settle`, `nowMs` and `ended`; `run`
+(`:704`) keeps one fetch in flight for the bounded window's free capacity, asks
+for that capacity as `batch`, passes the remaining deadline as `expires`
+nanoseconds and a local millisecond wait, dispatches each delivery to its own
+handler, and holds a window slot until
+that handler has returned and its settlement has completed. It refreshes the
+record for a redelivery while a handler is still active, drains accepted work when
+the deadline or the transport's end arrives, and turns a raising handler into a
+negative acknowledgement before reporting the failure.
+
+**Left to other layers.** All three loops are `IO` and none names a concrete
+transport; `examples/jetstream-service/` supplies the TCP operations. Their checks
+(`NatsTest/JetStream/RuntimePush.lean`, `RuntimeFlow.lean`, `RuntimePull.lean`)
+drive scripted operations, fakes and check-supplied clocks, not a broker, and no
+theorem establishes IO completion or settlement.
+
 ### `Nats.JetStream.Invariants` — the JetStream axiom gate
 
 The module imports the connection gate for the audit command, the consumer model, its
-three result modules and the fetch receive result (`:11-16`), then registers five
-theorem names at `:20-25`.
-`Nats.lean:26` imports it, so the default library build audits them with the same
-allowlist and report as the other gates. The declarations and witnesses are resolved
-in the [proof map](proofs.md#the-jetstream-model-results) and its
-[fetch receive result](proofs.md#the-fetch-receive-result).
+three result modules, the fetch receive result and the delivery engine's result
+module (`:11-17`), then registers six
+theorem names at `:21-27`.
+`Nats.lean:28` imports it, so the default library build audits them with the same
+allowlist and report as the other gates. The delivery theorem is also audited beside
+its model (`Nats/JetStream/Invariants/Delivery.lean:947-948`), so a build reports it
+twice; the [proof map](proofs.md#the-jetstream-model-results) counts it once and
+resolves the declarations and witnesses, with the
+[fetch receive result](proofs.md#the-fetch-receive-result) and the
+[delivery-engine result](proofs.md#the-delivery-engine-result) beside them.
 
-**Left to other layers.** No completion-paced JetStream service runtime (push or
-pull), no client publish-with-ack wrapper or submit-and-wait composition, no KV or blob,
-and no transport or `IO` in these modules. An administration request stops at
-constructing a subject and a JSON object, an acknowledgement stops at its bytes, and a
-batch stops at the values the machine retains; carrying any of them is a client's
-business. The transport packages add the two one-shot primitives a pull needs —
-`Client.publishWithReply` and `Client.fetch` — and no check in this group contacts a
-broker, so nothing here establishes a server's response to any JetStream exchange.
+**Left to other layers.** An
+administration request stops at constructing a subject and a JSON object, an
+acknowledgement stops at its bytes, a delivery or settlement is an input to the
+delivery engine, and a batch or a decoded get response stops at the values retained;
+carrying any of them is a client's business. The transport packages add the two
+one-shot primitives a pull needs — `Client.publishWithReply` and `Client.fetch` — a
+submit adapter that compiles and drives the pure `Submit` model, and the example
+adapters carry the KV, object and administration clients' exchanges and the
+runtime loops' operations. The runtime loops themselves are mapped above. No check in this group
+contacts a broker, so nothing here establishes a server's response to any JetStream
+exchange, and the runtime checks establish scripted operation effects rather than IO
+completion or settlement.
 
 ## `Nats.Service.Handler` — the handler and its typed answer
 
@@ -915,9 +1202,10 @@ than a wire field.
 
 `Nats/Service/Runtime.lean` carries a responder session's effects to whatever client
 it is given, and carries that client's inbound messages back to the session. It is
-where the core's serving `IO` lives — `Nats.lean` does not import it, and the
-transport packages import it directly — and a handler's `respond` field is the
-model's one `IO` hook.
+where the core's responder serving `IO` lives — `Nats.lean` does not import it, and
+the transport packages import it directly — and a handler's `respond` field is the
+model's one `IO` hook. The JetStream runtime loops are the core's other serving
+`IO`, mapped above.
 
 **The transport record.** `Ops` (`:87`) is the smallest surface the loop needs,
 parameterized by the client, the subscription and the error type: `subscribe`,
@@ -1116,8 +1404,9 @@ There is no module sweep; every audited theorem is named in one of the lists, an
 gate runs because `Nats.lean:14` imports this module, `Nats.lean:24` imports
 `Nats.Client.Invariants`, whose nine blocks add the client model's 38 names,
 `Nats.lean:25` imports `Nats.Service.Invariants`, whose 38 blocks add the service
-gate's 38 names, and `Nats.lean:26` imports `Nats.JetStream.Invariants`, whose one
-block adds the five JetStream names. It is described in detail in
+gate's 38 names, and `Nats.lean:28` imports `Nats.JetStream.Invariants`, whose one
+block adds the six JetStream names. The delivery theorem is also audited beside its
+model, so a build reports that one twice. It is described in detail in
 [proofs.md](proofs.md#the-axiom-gate-c20).
 
 ## The message-ownership bundles
@@ -1179,13 +1468,28 @@ the service model — and returns 0 only when every check passed.
 | `NatsTest/JetStream/Consumer.lean` | 11 | `:161` | scripted ack-pending transitions under each policy, redelivery refresh, well-formedness of the scripted states |
 | `NatsTest/JetStream/Fetch.lean` | 13 | `:325` | the request's encoded member set with absent optionals omitted, a literal server-shaped decode, tolerated unknown members, wrong-typed and malformed refusals with same-input acceptances, the batch floor on both the decoder and the encoder, status classification with an unknown code kept, the heartbeat's nonterminal decision, a statusless delivery, and the batch shape |
 | `NatsTest/JetStream/FetchReceive.lean` | 7 | `:161` | arrival order across a batch, an over-count delivery dropped, the idle heartbeat's inertness, a terminal status recorded with later deliveries not retained, a status header recorded instead of a message, the tight bound at batch one, and the list-valued batch view |
+| `NatsTest/JetStream/Get.lean` | 6 | `:317` | the get subject, the four selector combinations and their refusals beside same-run acceptances, the exact compressed request bodies, a literal server-shaped success decode with base64 payload and headers, the three terminal status pairs beside a generic error, and base64 refusals paired with valid decodes |
+| `NatsTest/JetStream/Kv.lean` | 7 | `:242` | the key grammar's refusals beside valid keys, the bucket's stream mapping, the exact header block a create, update, delete and purge carries, and the mutation's subject |
+| `NatsTest/JetStream/Object.lean` | 9 | `:292` | the metadata round trip and its encodings, the zero-time placeholder beside a nonzero in-memory value, omitted optionals, refusals paired with an accepted document, metadata and chunk subjects across the padding boundaries, the chunk boundary, an assembled-content digest over two chunks, and NIST's digest vectors |
+| `NatsTest/JetStream/Delivery.lean` | 13 | `:287` | literal acknowledgement addresses and times: an acknowledgement, a term and max-deliver exhaustion each settle their delivery and attempt contiguous floor advancement; an earlier active pending delivery blocks the advance; a never-delivered numeric gap is skipped; a negative acknowledgement, a working acknowledgement and an ordinary expiry keep the delivery pending |
+| `NatsTest/JetStream/Submit.lean` | 6 | `:304` | publish-acknowledgement classification of stored, duplicate and refused receipts; an attempt settling only on its exact inbox; deadline, no-responders and close outcomes; retry identity and the duplicate-window store count; route correlation keeping the two settlements apart |
+| `NatsTest/JetStream/RuntimePush.lean` | 9 | `:1482` | the push loop's scripted subscribe, flush, delivery, handler dispatch and settlement: settlement only after the handler returns, the time carried by negative and working decisions, term and no-address deliveries, a refused settlement, a raising handler's withdrawal, a redelivery while its handler runs, `.none` dispatch without settlement, and the cumulative acknowledgement withheld behind an earlier unfinished delivery |
+| `NatsTest/JetStream/RuntimeFlow.lean` | 10 | `:1310` | flow-control and idle-heartbeat replies, the control reply withheld until accepted work finishes, the deferred retry's ticket, the liveness stall, ordered mode's gap refusal, and a reply batch not overlapped by a later one |
+| `NatsTest/JetStream/RuntimePull.lean` | 19 | `:1287` | the bounded window's fill and free-capacity fetch, the window slot held through the settlement, deadline and transport-end draining, a raising handler's negative acknowledgement, a redelivery after a negative acknowledgement starting a fresh handler, and an in-flight redelivery republished on its refreshed subject |
 | `NatsTest/Service.lean` | 8 | `:332` | exact and wildcard requests copying inbound headers into their pending entries, the handler callback receiving them, `completeWith` projecting the answer's response, no-answer completion, a response relation's positive and negative controls, wildcard fulfillment and completion preserving every typed response |
 
-352 checks are registered in total. `NatsTest/JetStream/Umbrellas.lean` compiles the two
+431 checks are registered in total, 173 of them in the JetStream group's sixteen
+check modules (seventeen imports including the compile-only `Umbrellas`) — 14
+stream config, 9 consumer config, 14 acknowledgement, 14
+stream administration, 12 consumer administration, 11 consumer transitions, 13
+pull request and status, 7 fetch receive, 6 message get, 7 KV, 9 object, 13
+delivery, 6 submit, 9 runtime push, 10 runtime flow and 19 runtime pull.
+`NatsTest/JetStream/Umbrellas.lean` compiles the two
 JetStream entry points and `#check`s one declaration from each; it registers no check.
 Each check drives the public API with literal bytes or
 literal deadlines and asserts on the ordered effects or the exact value; none opens a
-socket, reads a file or uses a clock. The connection journey
+socket, reads a file or uses a wall clock, and the runtime checks use scripted
+operations, fakes and check-supplied clocks rather than a broker. The connection journey
 `closeIsImmediateWhenIdleAndDrainsUntilTheLastFlushIsAcknowledged`
 (`NatsTest/Connection.lean:978`) composes idle close, pending-flush drain, a server
 `PING`, delivery, command refusal, ordered `PONG` acknowledgements and the final close

@@ -7,11 +7,13 @@ none of them establishes anything about a server.
 
 ## 1. What is proven
 
-163 theorems are audited by the gate: 82 in `Nats/Connection/Invariants.lean:85-219`,
+164 theorems are audited by the gate: 82 in `Nats/Connection/Invariants.lean:85-219`,
 38 in `Nats/Client/Invariants.lean:24-94`, 38 in
-`Nats/Service/Invariants.lean:17-281` and 5 in
-`Nats/JetStream/Invariants.lean:20-25`. What they establish, and where each statement
-stops:
+`Nats/Service/Invariants.lean:17-281` and 6 in
+`Nats/JetStream/Invariants.lean:21-27`. The delivery theorem is also audited beside
+its own model (`Nats/JetStream/Invariants/Delivery.lean:947-948`), so a build reports
+it twice while this count includes it once. What they establish, and where each
+statement stops:
 
 **Wire accounting (C11, C12).** `encode` produces exactly the bytes a separate
 specification-side renderer says a `PUB` or `HPUB` frame must be, with the payload
@@ -122,8 +124,8 @@ leaves the frame alone, and composes with a clean close (`:4268-4454`).
 
 `C37` is the boundary rather than a theorem: the core's import graph adds no driver, its
 pure client model names no `IO`, and the core's serving `IO` lives in a handler's
-`respond` field and in the transport-neutral `Nats/Service/Runtime.lean`, which
-`Nats.lean` does not import. `C46`'s one-head `dropOldest` condition is
+`respond` field and in the transport-neutral `Nats/Service/Runtime.lean` and
+`Nats/JetStream/Runtime/`, neither of which `Nats.lean` imports. `C46`'s one-head `dropOldest` condition is
 `receive_dropOldest_atomic` (`Nats/Client/Invariants/Queue.lean:688`), with its literal
 full-queue witness (`:863`). `C67` is the compiled public name surface. None of these statements says what a server sends or accepts.
 
@@ -179,7 +181,7 @@ functions are used by the subject model and its proofs, and no runtime or
 transport route uses them; their proofs and witnesses stand on their own, and the
 served service is the exact-key model.
 
-**The JetStream models.** Five gated results state two pure JetStream models. Four
+**The JetStream models.** Six gated results state three pure JetStream models. Four
 ([proof map](proofs.md#the-jetstream-model-results)) are the acknowledgement-pending
 bookkeeping
 (`Nats/JetStream/Consumer.lean:67`): every transition preserves the invariant that no
@@ -193,11 +195,19 @@ represented once. The fifth
 consumer's receive bound, `FetchReceive.step_preserves_batchBound`
 (`Nats/JetStream/Invariants/FetchReceive.lean:99`): a state holding no more messages
 than its request's batch counts holds no more than that after one receive step, over
-`Fetch.Receive.step` (`Nats/JetStream/Fetch/Receive.lean:97`). Each has a concrete
+`Fetch.Receive.step` (`Nats/JetStream/Fetch/Receive.lean:97`). The sixth
+([the delivery-engine result](proofs.md#the-delivery-engine-result)) is
+`Delivery.step_preserves_delivery_invariant_and_exact_settlements_advance_floor`
+(`Nats/JetStream/Invariants/Delivery.lean:778`): every event preserves the engine's
+pending-set invariant, under `AckPolicy.none` it leaves the state unchanged, an
+`explicit` or `all` acknowledgement or a `term` settles its addressed delivery and
+advances the floor over the unblocked settled prefix, and a negative or working
+acknowledgement leaves the floor and frontier in place. Each has a concrete
 witness. They stop at the model: a delivery, an acknowledgement and a received
 message are inputs, a redelivery is a value rather than a timer, and no result says a
 server redelivered a message, accepted an acknowledgement, agreed with the pending
-count, or sent no more than the batch the caller asked for.
+count, or sent no more than the batch the caller asked for. `Submit` has no theorem:
+its classification, route correlation and retry identity are model-checked only.
 
 **Message ownership.** Eight further gated results state the byte boundary of the
 receive and hand-over path, and they are not C-numbered. The one frame copy
@@ -226,19 +236,21 @@ the theorem state the property a reader had in mind.
 
 ## 2. What is checked
 
-352 checks are registered across eight groups and run by `nats-test`
-(`NatsTest/Main.lean:21-28`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
+431 checks are registered across eight groups and run by `nats-test`
+(`NatsTest/Main.lean:20-30`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
 (`NatsTest/Info.lean:113`), 66 credentials (`NatsTest/Auth.lean:694`), 81 machine
 (`NatsTest/Connection.lean:1090`), 56 client-model checks
 (`NatsTest/Client.lean:17-24`) — 14 headers, 3 inbound, 5 subject, 6 queue, 8 request
-and 20 session — 94 JetStream checks (`NatsTest/JetStream.lean:21-28`) — 14 stream
+and 20 session — 173 JetStream checks (`NatsTest/JetStream.lean:7-47`) — 14 stream
 config, 9 consumer config, 14 acknowledgement, 14 stream administration, 12 consumer
-administration, 11 consumer transitions, 13 pull request and status, and 7 fetch
-receive — 2 JWT handshake checks
+administration, 11 consumer transitions, 13 pull request and status, 7 fetch
+receive, 6 message get, 7 KV, 9 object, 13 delivery, 6 submit, 9 runtime push, 10
+runtime flow and 19 runtime pull — 2 JWT handshake checks
 (`NatsTest/JwtHandshake.lean:98`) and 8 service checks (`NatsTest/Service.lean:332`).
 Each drives a public function with literal bytes, JSON or a scripted state and
 asserts on the exact value or the ordered effects; none opens a socket, reads a
-file or consults a clock.
+file or consults a wall clock, and the runtime checks use check-supplied operations,
+fakes and clocks rather than a broker.
 
 The service model now has its own group. `NatsTest/Service.lean` drives the pure
 `Nats.Service.Session` from the public side with literal header blocks and payloads:
@@ -363,26 +375,61 @@ The core library does not provide these, and no theorem is about them:
   whatever the injected signer returns for a seeded or NKey credential, while a bearer
   JWT sends none and needs no signer. A signing credential with no signer refuses rather
   than send an empty signature (`Nats/Connection.lean:272-285`).
-- **A JetStream runtime and exchange.** The pure base layer under `Nats/JetStream/`
+- **A dedicated adapter-package broker contract.** The JetStream
+  layer under `Nats/JetStream/`
   holds the stream and consumer configuration values, the stream and consumer
   administration subjects, request bodies and typed responses, the acknowledgement
   subject parser and acknowledgement bodies, the publish acknowledgement, the
-  consumer's acknowledgement-pending bookkeeping, the pull request with its typed
-  statuses, and the receive machine that counts one batch. It does not hold a
-  completion-paced JetStream service runtime (push or pull), a client publish-with-ack
-  wrapper or submit-and-wait composition, KV or blob, or any transport or `IO` in these
-  modules. No check in the group contacts a broker; the transport packages carry the
-  two one-shot primitives (`Client.publishWithReply`, `Client.fetch`) and drive them
-  against deterministic loopback peers, and the JetStream exchanges observed in the
-  tree are `examples/jetstream-echo/`'s three real-broker scenarios — the round trip,
-  terminal malformed work, and a failed echo publication recovered by redelivery —
-  against a local `nats-server` v2.15.3. The `INFO` reader does
-  parse the `jetstream` flag (`Nats/Info.lean:320,402`), but neither `Nats.Connection`,
-  the client model nor the JetStream base layer reads it. The completion-paced
-  JetStream runtime, the client publish-with-ack wrapper and submit-and-wait
-  composition, and KV/blob are later milestones built on plain NATS (`README.md`,
-  "Roadmap"; `docs/architecture.md`, "Phases"); the base layer itself is present and
-  runs no exchange of its own.
+  consumer's acknowledgement-pending bookkeeping, the pure delivery engine, the
+  pure submit model, the pull request with its typed
+  statuses, the receive machine that counts one batch, and the message-get,
+  key-value and object-store models. The runtime modules `Runtime/Push.lean`,
+  `Flow.lean` and `Pull.lean` are transport-neutral IO loops over caller-supplied
+  operations; they name no concrete transport, and `Nats.lean` does not import
+  them. The three clients — `Kv.Client`, `Object.Client` and `Admin.Client` —
+  sequence an operation into caller-supplied callbacks and import no transport;
+  the object client's `Broker` seam is a request, a publish, an acknowledged
+  `publishAck` and a bounded `pullBatch`, and the administration client's `Host`
+  is one bounded request/reply exchange per request, with a listing's pages
+  aggregated from the server-reported `offset + limit`. The runtime's checks drive scripted operations and fakes rather
+  than a broker, and no theorem establishes its IO completion or settlement;
+  `Submit` has no theorem. No check in the group contacts a broker; the transport
+  packages carry the two one-shot primitives (`Client.publishWithReply`,
+  `Client.fetch`) and a submit adapter (`NatsTransport/JetStream.lean`,
+  `NatsTransport/WS/JetStream.lean`) that compiles and drives the pure `Submit`
+  model. Both adapters are unadvertised; the TCP adapter's `submit` path is
+  exercised by JS1–JS3 through `JetStreamServiceCaller` under the service's local
+  `nats-server` v2.15.3 scenarios — service-composition coverage, not a dedicated
+  adapter-package broker contract — while the WebSocket adapter has no broker
+  contract, and Flow has no broker contract for its external control signal. The
+  JetStream
+  exchanges observed in the
+  tree are the example contracts: the echo example's three real-broker scenarios
+  (the round trip, terminal malformed work, and a failed echo publication
+  recovered by redelivery), the KV example's ten bucket contracts (KV1–KV10),
+  the object example's eight contracts (JO1 and JO3–JO8 against a broker; JO2
+  over a caller-supplied fake), the administration example's three contracts
+  (AD1–AD3), and the service example's four scenarios (JS1 push completion and
+  acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4
+  pull failure exit), against a local `nats-server` v2.15.3; JO2 is not a broker
+  observation, and JS4 kills its broker with `SIGKILL`. The `INFO` reader
+  does parse the `jetstream` flag (`Nats/Info.lean:320,402`), but neither
+  `Nats.Connection`, the client model nor the JetStream value and model modules
+  read it. The core supplies the JetStream models and the transport-neutral
+  `Push`, `Flow` and `Pull` loops; the optional TCP and WebSocket packages
+  supply their `Submit` adapters. JS1–JS3 exercise the TCP adapter only through
+  `JetStreamServiceCaller` service composition against a local `nats-server`
+  v2.15.3, not as a dedicated adapter-package broker contract; the WebSocket
+  adapter has no broker contract. The scripted runtime checks are not broker
+  contracts, and Flow's external control signal also lacks one. Reasoning about
+  JetStream delivery remains conditional, and the value and model modules run no
+  exchange of their own.
+- **NATS 2.11 administration features and direct get.** Consumer priority groups,
+  consumer pause, per-message TTL and subject transforms are not modelled by any
+  client here. The direct `STREAM.MSG.GET` API is also out of scope; it is not the
+  request/reply `STREAM.MSG.GET` that `Object.Client.get` uses to read metadata and
+  chunks (`Nats/JetStream/Object/Client.lean:869`). `wss://` and TLS work is tracked
+  outside this completion phase. No event rate is measured anywhere in this tree.
 - **Leafnode.** The leafnode protocol is a server-to-server link, not a client
   transport, so it is not on the client's route at all (`README.md`, "Roadmap";
   `docs/architecture.md`, "Phases").
@@ -415,9 +462,11 @@ check establishes what the client emits for the bytes it was given, not what a s
 does with them. The service results are in the same position: they say the session's
 effect list and state are what each statement names, not that a transport carried a
 response or that a broker delivered a request. The JetStream results say the pure
-transition's pending list, settlement rule and retained batch are what each statement
-names, not that a server redelivered a message, accepted an acknowledgement, agreed
-with a pending count, or sent no more messages than a batch requested.
+transition's pending list, settlement rule, floor advance and retained batch are what
+each statement names, not that a server redelivered a message, accepted an
+acknowledgement, agreed with a pending count, or sent no more messages than a batch
+requested. `Submit` has no theorem, and none of the runtime checks says an operation
+completed or a settlement reached a server.
 
 The ownership results are in the same position. They say that a completed message owns
 its frame, that its field and header ranges are backed by that copy, and that the model
@@ -432,8 +481,8 @@ later phase reasons under. The tree has proofs and checks: the connection bundle
 the client-model bundles, whose observations are of their own scripted bytes. The
 transport packages' broker checks are observations of one server build and
 configuration — delivery, request/reply, flush, drain and close against
-`nats-server v2.15.3` — and not guarantees, and the example's three JetStream
-scenarios are observations of that build and its temporary store. Their TLS
+`nats-server v2.15.3` — and not guarantees, and the examples' JetStream contract
+runs are observations of that build and its temporary store. Their TLS
 contracts add chain and name refusals, a bounded handshake and a typed stream
 failure against that build, two test-controlled peers and fixture certificates;
 none of them says anything about another server version, a proxy or a trust store.
@@ -443,11 +492,32 @@ none of them says anything about another server version, a proxy or a trust stor
 - Counts come from source: the connection gate's thirteen lists
   (`Nats/Connection/Invariants.lean:85-219`) name 82 theorems, the client gate's nine
   blocks (`Nats/Client/Invariants.lean:24-94`) name 38, the service gate's 38 blocks
-  (`Nats/Service/Invariants.lean:17-281`) name 38, the JetStream gate's one block
-  (`Nats/JetStream/Invariants.lean:20-25`) names 5, and the eight `run` groups name
-  352 checks (`NatsTest/Main.lean:21-28`, `NatsTest/Client.lean:17-24`,
-  `NatsTest/JetStream.lean:21-28`).
+  (`Nats/Service/Invariants.lean:17-281`) name 38, and the JetStream gate's one block
+  (`Nats/JetStream/Invariants.lean:21-27`) names 6 — 164 unique names in total, from
+  the four files' `#assert_core_axioms` registrations rather than a build-output
+  summary; the delivery theorem is registered a second time beside its model
+  (`Nats/JetStream/Invariants/Delivery.lean:947-948`), so the four-file count names
+  it once while a build reports it twice. The
+  check counts come from `nix develop -c lake build nats-test` followed by
+  `nix develop -c .lake/build/bin/nats-test`, whose tally is `431 checks passed`; the
+  JetStream subtotal of 173 is the number the sixteen run modules under
+  `NatsTest/JetStream/` register (seventeen imports including the compile-only
+  `Umbrellas`) — the original eleven contribute 14, 9, 14, 14, 12, 11, 13, 7, 6, 7
+  and 9, and `Delivery`, `Submit`, `RuntimePush`, `RuntimeFlow` and `RuntimePull`
+  contribute 13, 6, 9, 10 and 19 — and it matches the contiguous JetStream block of
+  that run's output.
 - Rows in section 3 are re-checked by searching for the identifier's declaration and for
   an `example` beside it; a new witness would make a row stale.
+- The 164 is a source count, not a build-output summary. A registration is one name
+  line at one indent inside a `#assert_core_axioms` block, so the four gate files
+  count with:
+
+  ```bash
+  sed -n '/^#assert_core_axioms/{:a;n;/^  [A-Za-z]/{p;ba}}' \
+    Nats/Connection/Invariants.lean Nats/Client/Invariants.lean \
+    Nats/Service/Invariants.lean Nats/JetStream/Invariants.lean | wc -l
+  ```
+
+  which prints `164` (82 + 38 + 38 + 6).
 - The gate runs on `nix develop -c lake build`; the checks run on
   `nix develop -c .lake/build/bin/nats-test` (`AGENTS.md:5-11`).

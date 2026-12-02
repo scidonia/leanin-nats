@@ -1,200 +1,194 @@
-# LeanIn transport for nats-lean
+# JetStream completion phase — roadmap
 
-## Purpose
+Base: `origin/main` at `a711ee1` (the runtime phase, PR #49). One collector
+`feat/jetstream-completion`, one pull request to `main` at the end, each item cut
+from the collector tip and merged immediately.
 
-`packages/transport-leanin` adds a fifth optional package to this repository: a
-LeanIn-backed implementation of all four NATS carriers (`nats://`, `tls://`,
-`ws://`, `wss://`) and of the service responder over LeanIn's runtime. The
-package owns no NATS protocol semantics. It drives `Nats.Client.Session`,
-`Nats.Service.Session`, `Nats.Service.Contract` and `Nats.Service.Answer`
-unchanged, and supplies only the socket, the runtime, the effect executor and
-the service scheduling that the core deliberately leaves to a package.
+## Goal
 
-LeanIn already provides the primitives:
+Close the remaining generic JetStream client surfaces on top of the merged layer:
+continuous watches, KV enumeration and bucket lifecycle, a general stream and
+consumer administration client, and object-store parity (meta watch, link, seal,
+status, metadata update). Every new API states its observable outcome in a live
+broker contract; no transport or server-version claim is widened.
 
-- `LeanIn.Net.Transport` with the cancelable `recv?` whose stop or deadline
-  consumes no byte;
-- `LeanIn.Net.Tcp` with typed connect/DNS/deadline errors, IPv4 and IPv6, and
-  the exclusive `claim` handoff;
-- `LeanIn.Net.Tls` with verified TLS over an already-connected TCP client,
-  `readPreface` for NATS direct TLS's plaintext `INFO`, `close_notify` and
-  truncation detection;
-- `LeanIn.Net.WebSocket`, generic over `Net.Transport`, with `ws://` and
-  `wss://` composition;
-- `LeanIn.Task.Sync`'s closeable channel, wait group, mutex and semaphore;
-- `LeanIn.Async.Service` and `LeanIn.Async` compiled `async def` machines.
+## In scope
 
-The package is one package, not four, because every carrier is LeanIn-backed
-and shares one channel, one client engine and one service runtime. The core
-never imports it, and it never imports `NatsTransport` or `NatsTransportWs`.
-
-## Collector and delivery
-
-| parameter | value |
-|---|---|
-| collector | `leanin-transports` |
-| base | `origin/main` |
-| merge | `merge` |
-| delivery | `branch` |
-| CI | `advisory` |
-| final pull request | none; the user has not asked for one |
-
-The collector is first brought to `origin/main` (the current worktree is an
-earlier ancestor) before the first item is dispatched. The roadmap then stays
-static; item branches are cut at the collector tip and merged back locally. No
-item branch is pushed, and no pull request is opened.
-
-## Decisions
-
-1. **Native runtime surface.** The package's public API is LeanIn-native:
-   `Task.EAsync`/`Task.Async` in, typed errors on the error channel. It does not
-   own an executor, does not export an `IO` client facade, and never calls
-   `Async.block` or the stock `Std.Async` socket reactor. A caller runs the
-   client program with `LeanIn.Runtime.run`, as every LeanIn executable does.
-2. **One channel over four carriers.** `Nats.Transport.LeanIn.Channel` is the
-   package's only socket value. Its `Endpoint` selects the scheme; `nats://`
-   and `ws://` connect TCP, `tls://` reads the plaintext `INFO` and upgrades
-   that same socket with `Tls.start`, and `wss://` upgrades and then upgrades
-   again with `WebSocket.connectOver`. No carrier has a second channel
-   implementation.
-3. **No second protocol or service semantics.** The client engine feeds bytes
-   to `Nats.Client.Session.feed` and carries out the session's ordered effects.
-   The service runtime admits requests through `Nats.Service.Session.step`,
-   completes them through `Session.completeWith`, and publishes the answer the
-   `Answer`'s proof covers. The package adds no transition of its own.
-4. **Machine handlers are the handler surface.** A service handler is an
-   external `async def` machine over the accepted payload and its acceptance
-   proof; its `Completion` carries `Nats.Service.Answer contract payload`, so
-   the answer's proof still travels in the value. The existing `IO` handler
-   remains usable only through an explicitly documented compatibility bridge
-   that runs as one carrier step; it is not the route the package recommends.
-5. **Trust is LeanIn's.** OpenSSL in `LeanIn.Net.Tls` makes the chain, name and
-   protocol decisions for `tls://` and `wss://`; `Config.caFile` is an
-   additional PEM anchor, and there is no setting that skips verification. The
-   package re-derives nothing and proves nothing about OpenSSL.
-6. **Pinned source, split at the lower-layer boundary.** The package's base
-   stays `be15e0f69ca6d922a05db50e3168d77bb2f314ba`; L0a pins the
-   `a8e1252cf2` lower-layer read-size/pong revision in the Lake manifest, the
-   package lakefile require and the flake source input, conditional on that
-   commit being published/landed. The tracked pin moves only with L0a; the
-   ignored test-only overlay is not the shipped pin. L1b and L1c consume that
-   revision; C1's cancellation finalizer is not in it, so L1c is
-   prerequisite-blocked until that lower-layer mechanism exists.
-
-7. **Exact-key service routing only.** The package serves the core's exact-key
-   `Nats.Service`, as both existing transports do. Wildcard service routing is
-   model-only in the core and is not part of this package.
-8. **One carried inaccuracy is corrected here.** `docs/architecture.md:182-184`
-   says LeanIn has no native client socket and `:638-640` says running the
-   client on LeanIn's executor is deferred. Both predate LeanIn's client work
-   and contradict this roadmap. L0 corrects exactly those two passages inside
-   its expanded boundary, pointing at this roadmap and stating that the NATS
-   transport over LeanIn is planned rather than delivered. No other
-   documentation changes in L0; the wiki stage reports rather than edits beyond
-   its owned paths.
-9. **The package inventory is not left stale.** Adding the package makes
-   `packages/README.md` say five packages exist while six do. L0 also owns that
-   one file and corrects the count and inventory row, stating that the package
-   is a bootstrap only and the four carriers and service runtime are planned.
-   The package README and the gate wiring remain in L5.
-10. **Link evidence is archive sensitivity, not flag removal.** Lean 4.35's
-    `lean_get_linker_flags` already adds `-luv`, `-lssl` and `-lcrypto`, so
-    removing a duplicate package flag proves nothing. L0 observes the effective
-    final link command and the archive symbols; a controlled link with LeanIn's
-    `netuv` archive omitted must fail with unresolved `np_uv_*` symbols.
-    A live TLS reference and the `leanintls` proof belong to L1, where TLS is
-    actually called, and are not a reason to broaden L0.
-11. **Two inventory tables are L5's.** The `## Packages` table in
-    `docs/architecture.md` and the root `README.md` layout/inventory still
-    enumerate five packages and no `leanin`/libuv source input. L0 reports them
-    as documentation gaps and does not expand C6; L5 reconciles both to the
-    six-package tree and the pinned source input.
-
-## Interfaces
-
-| artifact | produced by | consumed by | shape |
-|---|---|---|---|
-| package build surface | L0 | L0a, L1a, L2–L5 | `lakefile.lean`, pinned manifest, `netuv`/`leanintls` link args, the non-default executable targets |
-| lower-layer pin | L0a | L1b, L1c | the `a8e1252cf2` manifest/flake/require revision, conditional on publication |
-| `Endpoint` and channel core | L1a | L1b–L1d, L2 | scheme, host, port, `ws` target, optional `caFile`, read size; `connect`, `read?`, `write`, `close`, and the recorded TLS failure |
-| cancelable read | L1b | L1c, L5 | `readCancelable?` with stop/deadline, `readSize` and the bounded pong path |
-| overlapping-read admission | L1c | L5 | route-typed `.busy`, cancellation-safe release |
-| idempotent close | L1d | L5 | repeated `close` returns `.ok ()`, one peer close exchange |
-| `ClientError` and `Client` | L2 | L3, L4, L5 | `start`, `publish`, `subscribe`, `unsubscribe`, `request`, `flush`, `drain`, `close`, `nextEvent`, `waitClosedDetailed`, `Subscription.next` |
-| WebSocket contracts | L3 | L5 | the `ws://`/`wss://` fixtures and the public-client observations |
-| `MachineHandler` and `Service` | L4 | L5 | `start`, `Responder.drain`, `Responder.nextFault`, `Entry.cancel`, and the compiled-machine handler constructor |
-| workspace gate and docs | L5 | users | `scripts/check.sh`, package README, `packages/README.md`, the echo example |
-
-L0 owns the initial build surface. L1a declares the `NatsTransportLeanIn` library and the `nats-transport-leanin-contract-channel` target in the shared package lakefile, while the later carrier items add only their roots. L0a shares the lakefile only for the dependency pin; it does not add carrier targets. The lakefile is an advisory shared surface between L1a and L0a, and the conductor reconciles the later pin.
-
-```mermaid
-graph TD
-  L0["L0 · pin, build, link"] --> L0a["L0a · lower-layer pin"]
-  L0 --> L1a["L1a · four-carrier channel"]
-  L1a --> L1b["L1b · cancelable reads"]
-  L0a --> L1b
-  L1b --> L1c["L1c · read admission"]
-  L0a --> L1c
-  L1a --> L1d["L1d · idempotent close"]
-  L1a --> L2["L2 · client engine"]
-  L2 --> L3["L3 · WebSocket carriers"]
-  L2 --> L4["L4 · service and machine handlers"]
-  L3 --> L5["L5 · gate, docs, example"]
-  L4 --> L5
-  L1b --> L5
-  L1c --> L5
-  L1d --> L5
-```
-
-## Items
-
-| id | outcome | profile | workflow |
-|---|---|---|---|
-| L0 | the package builds and links LeanIn, and a LeanIn socket program runs from it | Standard | build-first |
-| L0a | the package pins the size-aware lower-layer `a8e1252cf2` revision, conditional on its publication | Standard | build-first |
-| L1a | the four-carrier byte channel carries bytes and keeps connect, TLS, WebSocket and transport failures typed | Assurance | build-first |
-| L1b | stop and deadline cancelable reads lose no bytes and respect `readSize` across all four carriers | Assurance | build-first |
-| L1c | a second overlapping read is typed `busy`, with cancellation-safe release; prerequisite-blocked on the lower-layer finalizer | Assurance | build-first |
-| L1d | two sequential closes succeed while the peer observes one normal close exchange on every carrier | Assurance | build-first |
-| L2 | the public client drives the core session over `nats://` and `tls://` | Assurance | build-first |
-| L3 | `ws://` and `wss://` work end to end through the same public client | Assurance | build-first |
-| L4 | the service model is served with compiled machine handlers and a counting drain | Assurance | build-first |
-| L5 | the package joins the workspace gate, documentation and a worked example | Standard | build-first |
-
-L0a and L1a are independent after L0. L1b depends on L1a and L0a; L1c depends on L1b and L0a; L1d depends on L1a. L2 depends on L1a. L3 and L4 are independent after L2. L5 depends on L3, L4, L1b, L1c and L1d.
-
-## Verification
-
-- Every behavior item writes its scenarios under
-  `packages/transport-leanin/tests/`, with the actor, the public boundary, the
-  observable outcome and the exact command, in the idiom of the existing
-  packages.
-- The contract gate is the Assurance floor's: each scenario's own `Then`
-  assertion is observed failing before the implementation is accepted. Where a
-  behavior is greenfield, the planner names an authorized staged cut (the
-  public entry point wired to a refusing path that still has a caller on the
-  scenario's boundary) and records that observation; a missing module,
-  unresolved import or compile error is not accepted as a red.
-- Carrier evidence uses loopback `nats-server` 2.15.3, test-controlled peers and
-  generated certificates only. No scenario reaches a non-loopback address.
-- The fast set is the package's channel, client and service contracts, run by
-  `scripts/check.sh`. The `ws://`, `wss://`, direct-TLS and service-over-WebSocket
-  contracts are the slow set under `NATS_LEAN_SLOW=1`, because they generate
-  certificates or drive a real WebSocket listener.
-- The final gate is `nix develop -c bash scripts/check.sh`, the slow set with
-  `NATS_LEAN_SLOW=1`, `nix flake check`, and the example's own run against a
-  local broker.
-
-- L0a's tracked pin is conditional on the lower-layer `a8e1252cf2` commit being published/landed; L1b's evidence may use the ignored test-only overlay in disposable roots, never as the shipped pin.
-- L1c is prerequisite-blocked on a cancellation-safe `Task.EAsync` finalizer or carrier-settle mechanism; no behavior-contract red is claimed until that lower-layer mechanism exists.
+- KV: a live watch demo that receives updates while another client writes; key
+  enumeration; bucket info, update and delete.
+- Object store: a meta watch over `$O.<bucket>.M.>`; bucket status/update/delete;
+  object link, bucket link, seal and metadata update.
+- A transport-neutral administration client over the existing request/reply
+  shapes: stream and consumer create, info, update, delete, list and names, with
+  one example and its contracts.
+- Registration and documentation for everything above.
 
 ## Out of scope
 
-Reconnect, subscription replay, connection pooling, JetStream client operations,
-KV/object store, wildcard service routing, client certificates, proxies, HTTP/2
-or QUIC, an `IO` client facade, and any change to the core's pure model or its
-proofs. The package does not add a theorem; its evidence is behavior against the
-carrier and the broker, and LeanIn's OpenSSL bridge remains trusted native code.
+- **wss/TLS** — in progress elsewhere.
+- **Newer server features** — consumer priority groups and pause, per-message
+  TTL, subject transforms.
+- **Direct get** — excluded with the newer-feature set for this phase; it can be
+  a later small item.
+- Formal/invariant work beyond shape checks: the new clients are `IO`; the pure
+  request builders already carry checks, and no new theorem is claimed.
+- Reconnect/replay, streaming/resumable object transfer, and cross-host
+  placement APIs.
+
+## Interfaces
+
+| Interface | Owner | Surface | Consumed by |
+| --- | --- | --- | --- |
+| `KVKEYS` | K2 | `Kv.keys`, `Kv.bucketInfo`, `Kv.updateBucket`, `Kv.deleteBucket` | T1, D1 |
+| `OBJWATCH` | O1 | `Object.watch` (meta consumer handle, `next`, `stop`), `Object.bucketStatus`, `Object.deleteBucket`, `Object.updateBucket` | T1, D1 |
+| `OBJLINK` | O2 | `Object.link`, `Object.bucketLink`, `Object.seal`, `Object.update` (metadata) | T1, D1 |
+| `ADMIN` | A1 | `Admin.createStream/infoStream/updateStream/deleteStream/listStreams/streamNames`, `Admin.createConsumer/infoConsumer/deleteConsumer/listConsumers/consumerNames`, plus the list/names builders in `Api/Stream` and `Api/Consumer` | T1, D1 |
+
+K1 adds no interface: it is the live demo over the existing
+`Kv.watch`/`watchNext`/`stopWatch`.
+
+## Items
+
+| Id | Title | Depends | Size |
+| --- | --- | --- | --- |
+| K1 | KV live watch demo | — | S |
+| K2 | KV keys and bucket lifecycle | K1 | M |
+| O1 | Object meta watch and bucket lifecycle | — | M |
+| O2 | Object link, seal and metadata update | O1 | M |
+| A1 | Stream and consumer administration client | — | L |
+| T1 | Register the new surfaces and gate steps | K2, O1, O2, A1 | S |
+| D1 | Document the completion surfaces | T1 | M |
+
+```mermaid
+flowchart LR
+  K1[K1 KV live watch] --> K2[K2 keys + bucket lifecycle]
+  O1[O1 object meta watch] --> O2[O2 link/seal/update]
+  A1[A1 admin client]
+  K2 --> T1[T1 wiring]
+  O1 --> T1
+  O2 --> T1
+  A1 --> T1
+  T1 --> D1[D1 docs]
+```
+
+### K1 — KV live watch demo
+
+Outcome: one driver watches a bucket from a chosen sequence while a second
+connection puts, deletes and purges keys; it prints each event in stream order
+until a sentinel key arrives, stops cleanly, and leaves no consumer behind. A
+second variant watches one key and shows another key's publish filtered out.
+The demo is deterministic: the writer runs only after the watch consumer exists,
+and the loop ends on the sentinel rather than a timer.
+
+Owned: `examples/jetstream-kv` (driver, support, contract KV8).
+Evidence: KV8 live, the seven existing KV contracts still green.
+No core change expected; if the loop needs an additive helper, the planner adds
+`Nats/JetStream/Kv/Client.lean` to this item and states why.
+
+### K2 — KV keys and bucket lifecycle
+
+Outcome: `keys` lists a bucket's live keys from a filtered consumer (deleted keys
+excluded, tombstones named as the contract decides); `bucketInfo` reports the
+stream settings, message counts and subjects; `updateBucket` changes history,
+max age and storage; `deleteBucket` removes the stream and its consumers. The
+client keeps its typed error per operation.
+
+Owned: `Nats/JetStream/Kv/Client.lean`, `Nats/JetStream/Kv/Bucket.lean`,
+`examples/jetstream-kv`.
+Contracts: KV9 keys enumeration; KV10 bucket status/update/delete.
+Decision for the planner: whether keys reports deleted keys and how a key with a
+live delete marker is represented; the choice is stated and demonstrated.
+
+### O1 — Object meta watch and bucket lifecycle
+
+Outcome: `watch` follows `$O.<bucket>.M.>` and yields each metadata change as
+put or delete with its name; the demo writes, reads and deletes objects and the
+watch reports them in order. `bucketStatus` reports the bucket stream;
+`updateBucket` changes max bytes; `deleteBucket` removes the bucket stream.
+
+Owned: `Nats/JetStream/Object/Client.lean`, `Nats/JetStream/Object/Meta.lean`,
+`examples/jetstream-object`.
+Contracts: JO3 meta watch; JO4 bucket status/update/delete.
+
+### O2 — Object link, seal and metadata update
+
+Outcome: a link is a metadata document that names another object or bucket and
+is created and read back through the client; a sealed bucket refuses new puts
+with a typed error; `update` edits an object's description/metadata without
+re-uploading chunks. The protocol details (link member shape, seal marker) are
+read from the upstream documentation and the observed 2.15.3 server before the
+contract is fixed; the contract states what was observed.
+
+Owned: `Nats/JetStream/Object/Client.lean`, `Nats/JetStream/Object/Meta.lean`,
+`examples/jetstream-object`.
+Contracts: JO5 link create/read; JO6 seal refuses a put; JO7 metadata update
+preserves chunks and digest.
+
+### A1 — Stream and consumer administration client
+
+Outcome: a transport-neutral `Admin.Client` over one exchange operation drives
+the existing `Api/Stream` and `Api/Consumer` request shapes and classifies their
+responses: create, info, update, delete, list and names for streams; create,
+info, delete, list and names for consumers. It adds the missing list/names
+builders to the two `Api` modules, with their exact subjects and response
+shapes, and one example (`examples/jetstream-admin`) demonstrates a stream
+lifecycle, a consumer lifecycle and the listings against a local broker.
+
+Owned: `Nats/JetStream/Admin/Client.lean` (new), `Nats/JetStream/Api/Stream.lean`,
+`Nats/JetStream/Api/Consumer.lean`, `examples/jetstream-admin` (new).
+Contracts: AD1 stream create/info/update/delete; AD2 consumer
+create/info/delete; AD3 stream and consumer list/names.
+Decision for the planner: a closed operation set (no request passthrough) and
+typed errors per operation; the client does not grow a generic "call".
+
+### T1 — Register the new surfaces and gate steps
+
+Outcome: the pure additions are reachable from the root where they are pure,
+the new check modules run in `nats-test`, and `scripts/check.sh` builds and runs
+the new example contracts. Shared files are owned here only.
+
+Owned: `Nats.lean`, `NatsTest/JetStream.lean`, `scripts/check.sh`.
+Evidence: the default build compiles the new pure modules; the suite runs the
+new checks; each contract runs from the gate; a selected driver that is absent
+fails the gate.
+
+### D1 — Document the completion surfaces
+
+Outcome: README, architecture, package boundary, code map, AGENTS and the three
+example READMEs describe the watch, enumeration, administration and object
+parity surfaces, with counts and line anchors re-derived from the tree, the live
+and scripted evidence separated, and the out-of-scope list stated (wss/TLS, the
+2.11 features, direct get). Stale absence claims are corrected, not deferred.
+
+Owned: `README.md`, `docs/architecture.md`, `packages/README.md`, `code_map`,
+`AGENTS.md`, `flake.nix`, `examples/jetstream-kv/README.md`,
+`examples/jetstream-object/README.md`, `examples/jetstream-admin/README.md`,
+`scripts/check.sh`.
+Evidence: a stale-literal scan over the changed pages; counts re-derived from
+the build and suite; the observed broker version named.
+
+## Gate
+
+`nix develop -c bash scripts/check.sh` runs at every item acceptance and on the
+whole collector before the final pull request; a clean clone of the branch runs
+it once more before the pull request opens.
+
+## Risks and decisions
+
+- **Non-terminating watch.** Every watch contract ends on a sentinel the writer
+  publishes after the consumer exists, never on a clock; the writer is driven by
+  the same script that proves the watch received the earlier events.
+- **Object link and seal protocol shape** is not modeled today; O2's planner
+  reads the upstream documents and observes the 2.15.3 server before fixing the
+  contract, and states any version dependence.
+- **Keys semantics** (deleted keys, delete markers, filters) are decided in K2
+  and demonstrated rather than inferred.
+- **Admin surface growth** is contained by the closed operation set; a new
+  operation is a new contract, not an untyped passthrough.
+- **Example-only demos** stay in `examples/`; the core clients stay transport
+  neutral, and the socket stays in the example adapter.
+
+## JSON worklist
 
 ```json
 {
@@ -202,491 +196,252 @@ carrier and the broker, and LeanIn's OpenSSL bridge remains trusted native code.
   "amendments": [
     {
       "revision": 2,
-      "source": "#proposal",
-      "reason": "The first carrier item owns the package build surface: L1a declares the NatsTransportLeanIn library and channel target; L0a shares the lakefile only for the dependency pin.",
+      "source": "#user",
+      "reason": "The user accepted the v2.15.3 limitation: a non-destructive storage change is impossible, so the criterion is history and max-age updates, with a storage change a typed refusal that leaves data intact",
       "changes": [
         {
-          "item": "L1a",
-          "field": "ownedPaths",
-          "kind": "ownership",
-          "from": [
-            "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean",
-            "packages/transport-leanin/NatsTransportLeanInTest/ContractChannel.lean",
-            "packages/transport-leanin/NatsTransportLeanInTest/ChannelPeers.lean",
-            "packages/transport-leanin/tests/L1-channel-tcp.contract.md",
-            "packages/transport-leanin/tests/L1-channel-tls.contract.md",
-            "packages/transport-leanin/tests/L1-channel-ws.contract.md",
-            "packages/transport-leanin/tests/L1-channel-wss.contract.md"
-          ],
-          "to": [
-            "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean",
-            "packages/transport-leanin/NatsTransportLeanInTest/ContractChannel.lean",
-            "packages/transport-leanin/NatsTransportLeanInTest/ChannelPeers.lean",
-            "packages/transport-leanin/tests/L1-channel-tcp.contract.md",
-            "packages/transport-leanin/tests/L1-channel-tls.contract.md",
-            "packages/transport-leanin/tests/L1-channel-ws.contract.md",
-            "packages/transport-leanin/tests/L1-channel-wss.contract.md",
-            "packages/transport-leanin/lakefile.lean"
-          ],
-          "basis": "shared-surface"
+          "item": "K2",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The KV client enumerates a bucket's keys, reports a bucket's stream settings and state, updates its history, age and storage, and deletes the bucket and its consumers, each with its own typed error.",
+          "to": "The KV client enumerates a bucket's keys, reports a bucket's stream settings, state and per-key retained message counts, updates its history and max age, and deletes the bucket and its consumers, each with its own typed error; a storage-type change is a typed refusal that leaves the bucket unchanged on nats-server v2.15.3."
         }
       ]
     }
   ],
-  "collector": "leanin-transports",
-  "base": "origin/main",
-  "merge": "merge",
-  "delivery": "branch",
-  "ci": "advisory",
   "gate": "nix develop -c bash scripts/check.sh",
+  "collector": "feat/jetstream-completion",
   "interfaces": [
     {
-      "id": "PKG0",
-      "name": "package build surface",
-      "owner": "L0",
+      "id": "KVKEYS",
+      "name": "KV enumeration and bucket lifecycle",
+      "owner": "K2",
       "surface": [
-        "flake.nix",
-        "flake.lock",
-        "packages/transport-leanin/lakefile.lean",
-        "packages/transport-leanin/lake-manifest.json",
-        "packages/transport-leanin/lean-toolchain"
+        "Nats/JetStream/Kv/Client.lean"
       ]
     },
     {
-      "id": "LOW1",
-      "name": "lower-layer size-aware revision",
-      "owner": "L0a",
+      "id": "OBJWATCH",
+      "name": "object meta watch and bucket lifecycle",
+      "owner": "O1",
       "surface": [
-        "flake.nix",
-        "flake.lock",
-        "packages/transport-leanin/lakefile.lean",
-        "packages/transport-leanin/lake-manifest.json"
+        "Nats/JetStream/Object/Client.lean"
       ]
     },
     {
-      "id": "CHAN1",
-      "name": "Endpoint and channel core",
-      "owner": "L1a",
+      "id": "OBJLINK",
+      "name": "object link, seal and metadata update",
+      "owner": "O2",
       "surface": [
-        "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ContractChannel.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ChannelPeers.lean",
-        "packages/transport-leanin/tests/L1-channel-tcp.contract.md",
-        "packages/transport-leanin/tests/L1-channel-tls.contract.md",
-        "packages/transport-leanin/tests/L1-channel-ws.contract.md",
-        "packages/transport-leanin/tests/L1-channel-wss.contract.md"
+        "Nats/JetStream/Object/Client.lean"
       ]
     },
     {
-      "id": "CANC2",
-      "name": "cancelable read surface",
-      "owner": "L1b",
+      "id": "ADMIN",
+      "name": "stream and consumer administration client",
+      "owner": "A1",
       "surface": [
-        "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ContractChannel.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ChannelPeers.lean",
-        "packages/transport-leanin/tests/L1-channel-cancellation.contract.md"
-      ]
-    },
-    {
-      "id": "ADM3",
-      "name": "overlapping-read admission surface",
-      "owner": "L1c",
-      "surface": [
-        "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ContractChannel.lean",
-        "packages/transport-leanin/tests/L1-channel-read-admission.contract.md"
-      ]
-    },
-    {
-      "id": "CLOS4",
-      "name": "idempotent close surface",
-      "owner": "L1d",
-      "surface": [
-        "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean",
-        "packages/transport-leanin/tests/L1-channel-close.contract.md"
-      ]
-    },
-    {
-      "id": "CLI5",
-      "name": "ClientError and Client",
-      "owner": "L2",
-      "surface": [
-        "packages/transport-leanin/NatsTransport/LeanIn/Client.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ContractClient.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ClientPeers.lean",
-        "packages/transport-leanin/tests/L2-client-tcp.contract.md",
-        "packages/transport-leanin/tests/L2-client-tls.contract.md",
-        "packages/transport-leanin/tests/L2-client-lifecycle.contract.md",
-        "packages/transport-leanin/tests/L2-client-errors.contract.md"
-      ]
-    },
-    {
-      "id": "WS6",
-      "name": "WebSocket contracts",
-      "owner": "L3",
-      "surface": [
-        "packages/transport-leanin/NatsTransportLeanInTest/ContractWs.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ContractWss.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/WsPeers.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/WssFixture.lean",
-        "packages/transport-leanin/tests/L3-ws-client.contract.md",
-        "packages/transport-leanin/tests/L3-wss-client.contract.md",
-        "packages/transport-leanin/tests/L3-wss-tls-errors.contract.md"
-      ]
-    },
-    {
-      "id": "SERV7",
-      "name": "MachineHandler and Service",
-      "owner": "L4",
-      "surface": [
-        "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
-        "packages/transport-leanin/NatsTransport/LeanIn/Handler.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ServicePeers.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/MachineHandler.lean",
-        "packages/transport-leanin/tests/L4-service.contract.md",
-        "packages/transport-leanin/tests/L4-service-drain.contract.md",
-        "packages/transport-leanin/tests/L4-service-failure.contract.md",
-        "packages/transport-leanin/tests/L4-machine-handler.contract.md"
-      ]
-    },
-    {
-      "id": "GATE8",
-      "name": "workspace gate and docs",
-      "owner": "L5",
-      "surface": [
-        "packages/transport-leanin/NatsTransportLeanIn.lean",
-        "packages/transport-leanin/README.md",
-        "packages/transport-leanin/NatsTransportLeanInTest/ContractServiceWs.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ServiceWsFixture.lean",
-        "packages/transport-leanin/tests/L5-service-ws.contract.md",
-        "packages/transport-leanin/tests/L5-service-wss.contract.md",
-        "packages/README.md",
-        "README.md",
-        "docs/architecture.md",
-        "AGENTS.md",
-        "scripts/check.sh",
-        "scripts/packages-build.sh",
-        "examples/leanin-echo",
-        "code_map/modules.md",
-        "code_map/boundaries.md"
+        "Nats/JetStream/Admin/Client.lean"
       ]
     }
   ],
-  "settlements": [],
   "items": [
     {
-      "id": "L0",
-      "title": "Pin LeanIn and make the package build",
-      "outcome": "`packages/transport-leanin` is a Lake package against the pinned `scidonia/leanin` source; it builds LeanIn's transitive `netuv` and `leanintls` extern libraries with libuv and OpenSSL, and a package executable connects and exchanges bytes through `LeanIn.Net.Tcp` from a LeanIn executor and scheduler.",
+      "id": "K1",
+      "title": "KV live watch demo",
+      "outcome": "One driver watches a bucket from a chosen sequence while a second connection puts, deletes and purges keys; every event is reported in stream order until a sentinel key arrives, the watch and its consumer stop cleanly, and a single-key watch filters another key's publish.",
       "dependsOn": [],
       "ownedPaths": [
-        "flake.nix",
-        "flake.lock",
-        "packages/transport-leanin/lakefile.lean",
-        "packages/transport-leanin/lake-manifest.json",
-        "packages/transport-leanin/lean-toolchain",
-        "packages/transport-leanin/NatsTransportLeanInTest/Smoke.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/SmokePeer.lean",
-        "docs/architecture.md",
-        "packages/README.md"
+        "examples/jetstream-kv"
       ],
+      "overlap": "exclusive",
       "profile": "Standard",
       "workflow": "build-first",
-      "branch": "wi/l0-package-bootstrap",
+      "delivery": "pr",
+      "branch": "wi/kv-watch",
       "evidence": [
-        "`nix develop -c bash -c 'cd packages/transport-leanin && lake build && ./.lake/build/bin/nats-transport-leanin-smoke'` runs a LeanIn TCP exchange on loopback and observes the peer's exact bytes and clean close",
-        "the effective final link command for the smoke executable names LeanIn's `netuv` archive and the built `leanintls` archive; the linked LeanIn module object (`LeanIn/Runtime/Io.c.o.export`) carries undefined `np_uv_*` symbols that `libnetuv.a` defines, and a controlled link with the `netuv` archive omitted fails with those unresolved symbols; duplicate `-luv`/`-lssl`/`-lcrypto` flags are not used as a sensitivity control because Lean 4.35's own linker flags already supply them",
-        "`lake-manifest.json` records `leanin` at `be15e0f69ca6d922a05db50e3168d77bb2f314ba`, and `flake.nix` carries the same revision as a source-only input",
-        "the package imports only `Nats` and `LeanIn`; the smoke program calls no `Std.Async` operation"
+        "a live watch receives put, delete and purge events in order while another connection writes",
+        "the watch stops on the sentinel and leaves no consumer",
+        "a key watch sees its key and not another key's publish"
       ],
-      "commit": "build: add the leanin transport package against the pinned runtime"
+      "commit": "jetstream: add the live kv watch example"
     },
     {
-      "id": "L0a",
-      "title": "Pin the size-aware lower-layer revision",
-      "outcome": "The package pins LeanIn `a8e1252cf2` in the Lake manifest, the package lakefile require and the flake source input; the package and the channel contract build against it; the change is limited to the dependency revision and is conditional on that commit being published/landed.",
+      "id": "K2",
+      "title": "KV keys and bucket lifecycle",
+      "outcome": "The KV client enumerates a bucket's keys, reports a bucket's stream settings, state and per-key retained message counts, updates its history and max age, and deletes the bucket and its consumers, each with its own typed error; a storage-type change is a typed refusal that leaves the bucket unchanged on nats-server v2.15.3.",
       "dependsOn": [
-        "L0"
+        "K1"
       ],
       "consumes": [
-        "PKG0"
+        "KVKEYS"
       ],
       "ownedPaths": [
-        "flake.nix",
-        "flake.lock",
-        "packages/transport-leanin/lakefile.lean",
-        "packages/transport-leanin/lake-manifest.json"
+        "Nats/JetStream/Kv/Client.lean",
+        "Nats/JetStream/Kv/Bucket.lean",
+        "examples/jetstream-kv"
       ],
+      "overlap": "exclusive",
       "profile": "Standard",
       "workflow": "build-first",
-      "branch": "wi/l0a-lower-layer-pin",
+      "delivery": "pr",
+      "branch": "wi/kv-keys",
       "evidence": [
-        "`a8e1252cf2` is published/landed; the Lake manifest, package `require leanin` and flake source input all name that revision",
-        "`lake-manifest.json` records the revision, the lakefile's base-relative delta is preserved except the require revision, and the package plus channel contract build against it",
-        "the lower-layer size-aware `recvSized?` and bounded WebSocket pong controls pass on the pinned revision",
-        "if the revision is not published, the item is blocked; no unpublished revision is pinned"
+        "keys lists the live keys and the contract states how deleted keys appear",
+        "bucket info reports the created settings and state",
+        "update changes the settings and delete removes the stream"
       ],
-      "commit": "build: pin the size-aware leanin revision"
+      "commit": "jetstream: add kv keys and bucket lifecycle"
     },
     {
-      "id": "L1a",
-      "title": "Four-carrier byte channel",
-      "outcome": "`Nats.Transport.LeanIn.Channel` connects over `nats://`, `tls://`, `ws://` and `wss://` from LeanIn's TCP, verified TLS and generic WebSocket clients; it carries bytes one reader and one writer at a time, and connect, TLS, WebSocket and transport failures stay typed and distinct. Cancelable reads, overlapping-read admission and repeated-close idempotence are separate items.",
+      "id": "O1",
+      "title": "Object meta watch and bucket lifecycle",
+      "outcome": "The object client watches a bucket's metadata subject and yields each metadata change as a put or delete with its name; it reports bucket status, updates the bucket's max bytes and deletes the bucket.",
+      "dependsOn": [],
+      "consumes": [
+        "OBJWATCH"
+      ],
+      "ownedPaths": [
+        "Nats/JetStream/Object/Client.lean",
+        "Nats/JetStream/Object/Meta.lean",
+        "examples/jetstream-object"
+      ],
+      "overlap": "exclusive",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/object-watch",
+      "evidence": [
+        "the watch reports a put and a delete in order",
+        "bucket status reflects the settings and state",
+        "update changes max bytes and delete removes the bucket"
+      ],
+      "commit": "jetstream: add the object meta watch and bucket lifecycle"
+    },
+    {
+      "id": "O2",
+      "title": "Object link, seal and metadata update",
+      "outcome": "The object client creates and reads a link to an object or a bucket, seals a bucket so later puts are refused with a typed error, and updates an object's description and metadata without re-uploading its chunks.",
       "dependsOn": [
-        "L0"
+        "O1"
       ],
       "consumes": [
-        "PKG0"
+        "OBJLINK"
       ],
       "ownedPaths": [
-        "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ContractChannel.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ChannelPeers.lean",
-        "packages/transport-leanin/tests/L1-channel-tcp.contract.md",
-        "packages/transport-leanin/tests/L1-channel-tls.contract.md",
-        "packages/transport-leanin/tests/L1-channel-ws.contract.md",
-        "packages/transport-leanin/tests/L1-channel-wss.contract.md",
-        "packages/transport-leanin/lakefile.lean"
+        "Nats/JetStream/Object/Client.lean",
+        "Nats/JetStream/Object/Meta.lean",
+        "examples/jetstream-object"
       ],
-      "profile": "Assurance",
+      "overlap": "exclusive",
+      "profile": "Standard",
       "workflow": "build-first",
-      "branch": "wi/l1a-channel-core",
+      "delivery": "pr",
+      "branch": "wi/object-link",
       "evidence": [
-        "`lakefile.lean` declares the `NatsTransportLeanIn` library and the non-default contract targets; `lake build` still builds only the library and smoke, and the channel contract builds by target name",
-        "`nix develop -c ./.lake/build/bin/nats-transport-leanin-contract-channel` passes one contract per scheme against loopback `nats-server` 2.15.3 and test-controlled peers",
-        "`nats://` and `ws://` exchange exact bytes; `tls://` reads `INFO` in plaintext and upgrades the same socket; `wss://` verifies before the WebSocket upgrade and carries the same bytes",
-        "an untrusted chain, a name mismatch, a stalled handshake, a plaintext tail before TLS and a truncation without `close_notify` each produce their typed failure, each with a positive control that the same path succeeds when the cause is removed",
-        "the package source imports no `Std.Async` module and calls no `Async.block`"
+        "a link is created and read back naming its target",
+        "a sealed bucket refuses a put with the typed error",
+        "metadata update keeps the stored chunks and digest"
       ],
-      "commit": "leanin: add the four-carrier byte channel"
+      "commit": "jetstream: add object links, sealing and metadata update"
     },
     {
-      "id": "L1b",
-      "title": "Cancelable reads",
-      "outcome": "A public `readCancelable?` returns the caller's stop and an optional deadline without consuming bytes, respects `readSize` across TCP/TLS/WS/WSS, and bounds WebSocket pong handling; the next public read returns the exact withheld bytes.",
+      "id": "A1",
+      "title": "Stream and consumer administration client",
+      "outcome": "A transport-neutral administration client drives create, info, update, delete, list and names for streams and create, info, delete, list and names for consumers over the existing request shapes, adding the missing list and names builders, with one example demonstrating the lifecycles and listings.",
+      "dependsOn": [],
+      "consumes": [
+        "ADMIN"
+      ],
+      "ownedPaths": [
+        "Nats/JetStream/Admin/Client.lean",
+        "Nats/JetStream/Api/Stream.lean",
+        "Nats/JetStream/Api/Consumer.lean",
+        "examples/jetstream-admin"
+      ],
+      "overlap": "exclusive",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/admin",
+      "evidence": [
+        "a stream is created, inspected, updated and deleted",
+        "a consumer is created, inspected and deleted",
+        "list and names report the created objects and a deleted one is gone"
+      ],
+      "commit": "jetstream: add the stream and consumer administration client"
+    },
+    {
+      "id": "T1",
+      "title": "Register the new surfaces and gate steps",
+      "outcome": "The pure additions are imported where they are pure, the new check modules run in the default suite, and the gate builds and runs the new example contracts, failing when a selected driver is absent.",
       "dependsOn": [
-        "L1a",
-        "L0a"
+        "K2",
+        "O1",
+        "O2",
+        "A1"
       ],
       "consumes": [
-        "CHAN1",
-        "LOW1"
+        "KVKEYS",
+        "OBJWATCH",
+        "OBJLINK",
+        "ADMIN"
       ],
       "ownedPaths": [
-        "packages/transport-leanin/tests/L1-channel-cancellation.contract.md"
+        "Nats.lean",
+        "NatsTest/JetStream.lean",
+        "scripts/check.sh"
       ],
-      "profile": "Assurance",
+      "overlap": "advisory",
+      "overlapNote": "Nats.lean, NatsTest/JetStream.lean and scripts/check.sh are shared registration files; the conductor merges at acceptance and re-gates",
+      "profile": "Standard",
       "workflow": "build-first",
-      "branch": "wi/l1b-cancelable-read",
+      "delivery": "pr",
+      "branch": "wi/wiring",
       "evidence": [
-        "the public `readCancelable?` returns outer `none` on stop and the typed `.transport .deadline` (or `.websocket (.transport .deadline)`) on expiry, with an exact 3-byte withheld payload and `readSize` 3; the next public read returns the exact bytes",
-        "CAN1 stop and CAN2 deadline each run over TCP/TLS/WS/WSS; intact relations are green ×3 and each of the eight route/scenario-local cuts reds only its named after-stop/after-deadline bytes relation ×3",
-        "the test-only `a8e1252cf2` archive overlay supplies the size-aware lower layer and the bounded pong path; no tracked pin is claimed here",
-        "all C1–C6 and L0 controls stay green in every cut root"
+        "the default build compiles the new pure modules and leaves the IO clients out of the root",
+        "the suite runs the new checks",
+        "the gate runs every new contract and fails on an absent selected driver"
       ],
-      "commit": "leanin: add stop and deadline cancelable reads"
+      "commit": "jetstream: register the completion surfaces"
     },
     {
-      "id": "L1c",
-      "title": "Overlapping read admission",
-      "outcome": "A second concurrent public read is typed `busy`; the first reader receives the bytes, and cancellation of a pending read releases the admission only after the carrier read settles.",
+      "id": "D1",
+      "title": "Document the completion surfaces",
+      "outcome": "The repository pages and the three example READMEs describe the watch, enumeration, administration and object parity surfaces with re-derived counts, separated live and scripted evidence, the observed broker version, and the explicit out-of-scope list.",
       "dependsOn": [
-        "L1a",
-        "L1b",
-        "L0a"
+        "T1"
       ],
       "consumes": [
-        "CHAN1",
-        "CANC2",
-        "LOW1"
+        "KVKEYS",
+        "OBJWATCH",
+        "OBJLINK",
+        "ADMIN"
       ],
       "ownedPaths": [
-        "packages/transport-leanin/tests/L1-channel-read-admission.contract.md"
-      ],
-      "profile": "Assurance",
-      "workflow": "build-first",
-      "branch": "wi/l1c-read-admission",
-      "evidence": [
-        "two callers on one public channel: the second overlapping read returns the route-typed `.busy` and the first receives the exact peer bytes; a sequential control reads distinct bytes",
-        "cancelling a pending read releases the admission only after the carrier read settles; the guard is not left permanently busy",
-        "the lower-layer cancellation-safe EAsync finalizer / carrier-settle mechanism is required; without it this item is prerequisite-blocked and no red is claimed",
-        "the per-channel guard releases on success, EOF and error, with no byte loss or second consumer"
-      ],
-      "commit": "leanin: type overlapping reads as busy"
-    },
-    {
-      "id": "L1d",
-      "title": "Idempotent close",
-      "outcome": "Two sequential public closes both return `.ok ()` and the peer observes exactly one normal close exchange across TCP/TLS/WS/WSS.",
-      "dependsOn": [
-        "L1a"
-      ],
-      "consumes": [
-        "CHAN1"
-      ],
-      "ownedPaths": [
-        "packages/transport-leanin/tests/L1-channel-close.contract.md"
-      ],
-      "profile": "Assurance",
-      "workflow": "build-first",
-      "branch": "wi/l1d-idempotent-close",
-      "evidence": [
-        "CAN5 is success-only: both sequential closes return `.ok ()` and the peer observes exactly one normal close exchange; a failed first close is setup, not the scenario",
-        "a route-local cut at the selected `Channel.close` `.ws` or `.wss` arm forces only the second close to a typed failure; only that route's CAN5 relation reds ×3, while the non-target route and C1–C6/L0 stay green",
-        "close wakes a parked read/write and is idempotent; the cut is route-local at the separate close dispatch arms"
-      ],
-      "commit": "leanin: make repeated close idempotent"
-    },
-    {
-      "id": "L2",
-      "title": "Client engine over the channel",
-      "outcome": "`Nats.Transport.LeanIn.start` and the client commands drive the core `Nats.Client.Session` over the LeanIn channel for `nats://` and `tls://`: the greeting's `CONNECT` completes before `start` returns, effects run in the session's order, subscriptions deliver through their mailboxes, requests settle on answer, timeout, `noResponders` or close, flush waits for its `PONG`, drain ends cleanly and close is abrupt, with typed refusals and end causes.",
-      "dependsOn": [
-        "L1a"
-      ],
-      "ownedPaths": [
-        "packages/transport-leanin/NatsTransport/LeanIn/Client.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ContractClient.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ClientPeers.lean",
-        "packages/transport-leanin/tests/L2-client-tcp.contract.md",
-        "packages/transport-leanin/tests/L2-client-tls.contract.md",
-        "packages/transport-leanin/tests/L2-client-lifecycle.contract.md",
-        "packages/transport-leanin/tests/L2-client-errors.contract.md"
-      ],
-      "profile": "Assurance",
-      "workflow": "build-first",
-      "branch": "wi/l2-client-engine",
-      "evidence": [
-        "`nix develop -c ./.lake/build/bin/nats-transport-leanin-contract-client` drives `start`, publish/subscribe, request/reply, `noResponders`, timeout, flush, drain, close, `nextEvent` and `waitClosedDetailed` over `nats://` and `tls://` against a real broker",
-        "the wire order is the session's effect order: a publish and its flush are observed by the server in that order, and no second writer can interleave between two effects of one transition",
-        "a malformed frame, a peer close, a TLS truncation and a failed command each report their own typed `ClientError`; a command after close is refused and adds no wire command",
-        "`start` returns only after `CONNECT` is written, and a server that accepts and never greets is ended within `connectTimeoutMs`",
-        "a direct-TLS refusal is `ClientError.tls` carrying the shared LeanIn `Tls.Error`, never a plaintext fallback or a generic transport message"
-      ],
-      "commit": "leanin: add the client engine over the byte channel",
-      "consumes": [
-        "CHAN1"
-      ]
-    },
-    {
-      "id": "L3",
-      "title": "WebSocket carriers through the public client",
-      "outcome": "The same public client carries `ws://` and `wss://` end to end: RFC 6455 binary messages reach the core unchanged, a text frame is refused rather than reinterpreted, fragmented messages and ping/pong behave, the close handshake is bounded, an upgrade refusal is `connect`, and a `wss://` chain, name, handshake or stream failure is the typed TLS cause.",
-      "dependsOn": [
-        "L2"
-      ],
-      "ownedPaths": [
-        "packages/transport-leanin/NatsTransportLeanInTest/ContractWs.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ContractWss.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/WsPeers.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/WssFixture.lean",
-        "packages/transport-leanin/tests/L3-ws-client.contract.md",
-        "packages/transport-leanin/tests/L3-wss-client.contract.md",
-        "packages/transport-leanin/tests/L3-wss-tls-errors.contract.md"
-      ],
-      "profile": "Assurance",
-      "workflow": "build-first",
-      "branch": "wi/l3-websocket-carriers",
-      "evidence": [
-        "`nix develop -c ./.lake/build/bin/nats-transport-leanin-contract-ws` drives the public client against a real `nats-server` WebSocket listener and against test peers for the refused upgrade, fragmented message and bounded close",
-        "`nix develop -c ./.lake/build/bin/nats-transport-leanin-contract-wss` drives verified `wss://` against a TLS WebSocket listener with a generated CA and observes the exact `CONNECT`, `PUB` and `PING`/`PONG` trace on that connection",
-        "a text frame ends the client as a typed transport failure; the binary control on the same peer delivers the payload byte for byte",
-        "an untrusted chain, a name mismatch, a stalled handshake and a cut without `close_notify` each report `ClientError.tls` with the matching constructor, and each is paired with a same-run accepted connection",
-        "no scenario reaches outside loopback; certificates and the broker process do not outlive the run"
-      ],
-      "commit": "leanin: cover the WebSocket carriers through the public client",
-      "consumes": [
-        "CLI5"
-      ]
-    },
-    {
-      "id": "L4",
-      "title": "Service runtime and machine handlers",
-      "outcome": "`Nats.Transport.LeanIn.Service.start` serves the core responder model over the LeanIn client: requests are admitted through `Nats.Service.Session.step`, handlers are external compiled `async def` machines whose completion carries `Nats.Service.Answer contract payload`, accepted handler and publication work is counted and drained, cancellation settles an entry and publishes nothing, duplicate subjects answer once, and a handler or publication failure reaches the fault channel without stranding the accepted work.",
-      "dependsOn": [
-        "L2"
-      ],
-      "ownedPaths": [
-        "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
-        "packages/transport-leanin/NatsTransport/LeanIn/Handler.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ServicePeers.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/MachineHandler.lean",
-        "packages/transport-leanin/tests/L4-service.contract.md",
-        "packages/transport-leanin/tests/L4-service-drain.contract.md",
-        "packages/transport-leanin/tests/L4-service-failure.contract.md",
-        "packages/transport-leanin/tests/L4-machine-handler.contract.md"
-      ],
-      "profile": "Assurance",
-      "workflow": "build-first",
-      "branch": "wi/l4-service-handlers",
-      "evidence": [
-        "`nix develop -c ./.lake/build/bin/nats-transport-leanin-contract-service` serves requests over a real broker and observes the handler's bytes on the request's exact reply subject",
-        "a slow machine handler does not block an unrelated request: the fast request is answered while the slow handler is still held, and the same run controls that the slow answer arrives after release",
-        "drain stays pending while an accepted handler runs, stays pending while its publication runs, and returns only after both finish; closing the client directly remains the abrupt route",
-        "a failing handler is reported on `nextFault` and its accepted unit is released; a non-failing handler on the same service publishes through the same detector",
-        "`Entry.cancel` retires a running entry, publishes nothing and leaves drain unblocked, with a non-cancelled control entry on the same service that does publish",
-        "a wildcard subject is refused at start before a `SUB`, a repeated exact key creates one responder, and a failed setup or flush withdraws what it subscribed",
-        "`NatsTransportLeanInTest/MachineHandler.lean` declares its handler in that module, awaits a timer and a pending operation across suspensions, and returns a proof-carrying `Answer`; an `IO` bridge handler is exercised only through the documented compatibility path"
-      ],
-      "commit": "leanin: serve the service model with machine handlers",
-      "consumes": [
-        "CLI5"
-      ]
-    },
-    {
-      "id": "L5",
-      "title": "Workspace gate, WebSocket service contracts and example",
-      "outcome": "The package is part of the repository's gate and documentation: `scripts/check.sh` builds it and runs its fast contracts, the slow `ws`/`wss` and TLS contracts run under `NATS_LEAN_SLOW=1`, the service is exercised over `ws://` and `wss://`, `packages/transport-leanin/README.md` and `packages/README.md` state its interfaces and trust boundary, `examples/leanin-echo/` is a worked server and client on the public surface, and the architecture `## Packages` table and root `README.md` layout table are reconciled to the six-package tree and the `leanin`/libuv source input.",
-      "dependsOn": [
-        "L3",
-        "L4",
-        "L1b",
-        "L1c",
-        "L1d"
-      ],
-      "ownedPaths": [
-        "packages/transport-leanin/NatsTransportLeanIn.lean",
-        "packages/transport-leanin/README.md",
-        "packages/transport-leanin/NatsTransportLeanInTest/ContractServiceWs.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ServiceWsFixture.lean",
-        "packages/transport-leanin/tests/L5-service-ws.contract.md",
-        "packages/transport-leanin/tests/L5-service-wss.contract.md",
-        "packages/README.md",
         "README.md",
         "docs/architecture.md",
+        "packages/README.md",
+        "code_map",
         "AGENTS.md",
-        "scripts/check.sh",
-        "scripts/packages-build.sh",
-        "examples/leanin-echo",
-        "code_map/modules.md",
-        "code_map/boundaries.md"
+        "flake.nix",
+        "examples/jetstream-kv/README.md",
+        "examples/jetstream-object/README.md",
+        "examples/jetstream-admin/README.md",
+        "scripts/check.sh"
       ],
+      "overlap": "advisory",
+      "overlapNote": "documentation surfaces only; scripts/check.sh follows T1's registration edit",
       "profile": "Standard",
       "workflow": "build-first",
-      "branch": "wi/l5-integration",
+      "delivery": "pr",
+      "branch": "wi/docs",
       "evidence": [
-        "`nix develop -c bash scripts/check.sh` builds the package and runs its fast channel, client and service contracts with the core and the existing transports",
-        "`NATS_LEAN_SLOW=1 nix develop -c bash scripts/check.sh` runs the `ws://`, `wss://`, direct-TLS and service-over-WebSocket contracts",
-        "`nix flake check` passes with the `leanin` source placed by the sandbox override and with `libuv` and OpenSSL present",
-        "`nix develop -c bash -c 'cd examples/leanin-echo && lake build && <the example server and client commands>'` answers a request through a compiled machine handler and shows the client's typed surface",
-        "a service over `ws://` and over `wss://` answers on the exact reply subject and drains cleanly, with the same observation over both carriers",
-        "the package README names the pinned LeanIn revision, the four carriers, the machine-handler surface, the trusted OpenSSL bridge and the contract commands; `packages/README.md` and `AGENTS.md` list the package and its gate step",
-        "`docs/architecture.md`'s `## Packages` table and `README.md`'s layout/inventory table list the sixth package and the `leanin`/libuv source input, with no five-package enumeration or LeanWS-only input claim remaining",
-        "`packages/README.md`'s “Adding a package” guidance covers the `lakefile.lean` link-argument case this package uses, not only the native-C-target exception"
+        "every added statement traces to the source or a contract",
+        "counts re-derived from the build and suite",
+        "a stale-literal scan over the changed pages passes"
       ],
-      "commit": "docs: integrate the leanin transport package",
-      "consumes": [
-        "CHAN1",
-        "CLI5",
-        "WS6",
-        "SERV7",
-        "CANC2",
-        "ADM3",
-        "CLOS4"
-      ]
+      "commit": "docs: document the completion surfaces"
     }
   ]
 }

@@ -65,19 +65,51 @@ and that side's evidence is its audited theorems and their witnesses:
   copies no message field.
 - `Nats.Client` is the model's public entry point, with `Nats.Event` as the
   event type the session reports.
-- `Nats.JetStream` is the pure JetStream base layer: the policy values a stream or
-  consumer configuration carries, the stream and consumer configuration JSON, the
+- `Nats.JetStream` is the JetStream layer. Its pure base layer carries the
+  policy values a stream or consumer configuration holds, the stream and
+  consumer configuration JSON, the
   `$JS.API.STREAM` and `$JS.API.CONSUMER` administration subjects with their
   request bodies and typed success-or-error responses, the ADR-37
   acknowledgement-subject parser and the acknowledgement bodies, the publish
   acknowledgement, a consumer's acknowledgement-pending and redelivery
   bookkeeping, a pull consumer's request options with their JSON body and typed
-  statuses, and the pure receive machine that counts one fetch's batch. Its five
-  audited results are the consumer model's well-formedness invariant and its
-  settlement and redelivery rules, and the receive transition's batch bound
-  (`Nats/JetStream/Invariants.lean`). It runs no JetStream exchange: it names no
-  `IO` and no transport, and its JSON modules are outside `Nats.lean`'s import
-  graph, which imports only its axiom gate (`Nats.lean:26`).
+  statuses, and the pure receive machine that counts one fetch's batch. Beside
+  those values sit the three merged modules: `Nats.JetStream.Get` (the
+  `STREAM.MSG.GET` selector, request body and typed response),
+  `Nats.JetStream.Kv` (the key grammar, the bucket mapping and the header block
+  each mutation carries, beside the transport-neutral `Kv.Client` — bucket
+  create, info, update and delete, the put/create-if-absent/compare-and-update/
+  delete/purge mutations, get, history, keys enumeration, and the watch — and
+  the pure `Kv.Watch` model), and `Nats.JetStream.Object` (the metadata record,
+  chunk layout and digest, beside `Object.Meta`, `Object.Chunk` and the
+  transport-neutral `Object.Client` — bucket create, status, update, seal and
+  delete, put, get, list and delete, object and bucket links, metadata update,
+  and the metadata watch). The two administration leaves, `Nats.JetStream.Api.Stream`
+  and `Api.Consumer`, hold the closed administration operation set those
+  requests are built from, including the `STREAM.LIST`/`STREAM.NAMES` and
+  `CONSUMER.LIST`/`CONSUMER.NAMES` page builders, and `Nats.JetStream.Admin.Client`
+  is the transport-neutral client over them: eleven operations — stream create,
+  info, update, delete, list and names, consumer create, info, delete, list and
+  names — where each request is one bounded request/reply exchange and a
+  listing aggregates the server-reported pages. The group's six audited results are the consumer
+  model's well-formedness invariant and its settlement and redelivery rules, the
+  receive transition's batch bound, and the delivery engine's pending-set
+  invariant with its settled-prefix floor advance (`Nats/JetStream/Invariants.lean`).
+  The value and model modules run no JetStream exchange and name no `IO`; the
+  delivery engine and the publish-acknowledgement and submit model are pure
+  transitions with explicit time, answer and close inputs, and `Submit` has no
+  audited theorem — its classification, correlation and retry identity are
+  established by scripted checks. The three clients sequence an operation into
+  caller-supplied callbacks and hold no transport; the object client's `Broker`
+  seam is a request, a publish, an acknowledged `publishAck` and a bounded
+  `pullBatch`, and the administration client's `Host` is one bounded
+  request/reply exchange. The root names the group's axiom gate, `Delivery`,
+  `Submit`, `Get`, `Kv` and `Object` (`Nats.lean:28-33`) and imports the two
+  administration leaves (`Nats.lean:26-27`); `Get`, `Api.Stream` and
+  `Api.Consumer` are the JSON-bearing modules, and `Api.Stream`/`Api.Consumer`
+  bring their configuration records into the closure. The root does not import
+  the three clients, the object metadata and chunk modules, or the
+  transport-neutral runtime loops under `Nats/JetStream/Runtime/`.
 - `Nats.Service` is the responder side. Apart from its gate module, it depends on
   `Nats.Wire`, `Nats.Subject` and `Nats.Headers` alone. A subject key routes to a
   `Handler` that carries the contract its answers uphold: `accepts` says which
@@ -159,35 +191,69 @@ close, and a live inbox-withdrawal refusal returned as its typed error instead
 of the batch; and the typed outcomes of statuses 404, 408, 409, 100 and an
 unrecognized one, where 100 is an idle heartbeat that fills no slot. These are
 observations of that build, those peers and those fixtures, not a promise about
-other versions, proxies or trust stores. In the core package, serving `IO` lives
-in the transport-neutral responder runtime `Nats/Service/Runtime.lean:1-459` and
-in a handler's
-`respond` field; the runtime is outside `Nats.lean`'s
-import graph (`Nats.lean:10-26`) and the two transport packages import it directly.
+other versions, proxies or trust stores. In the core package, the responder's
+serving `IO` lives in the transport-neutral runtime
+`Nats/Service/Runtime.lean:1-459` and in a handler's
+`respond` field; that runtime is outside `Nats.lean`'s
+import graph (`Nats.lean:10-33`) and the two transport packages import it directly.
 Its `start` subscribes only exact subject keys: a subject that is not one — a
 wildcard or a malformed token — is refused at start, loudly, before it is
 subscribed.
-There is no JetStream runtime. `Nats.JetStream` holds the pure base layer of the
-JetStream phase — configuration values, administration request and response
+`Nats.JetStream` holds the JetStream layer and its transport-neutral runtime. A
+pure base layer — configuration values, administration request and response
 shapes, acknowledgement subjects and bodies, the publish acknowledgement, the
 consumer's acknowledgement-pending model, a pull request with its typed statuses,
-and the pure receive machine that counts a batch — and the transport packages
-carry two one-shot primitives over it: `Client.publishWithReply`, which sends the
+the receive machine that counts a batch, and the merged message-get, key-value
+and object-store models — sits beside the pure delivery engine (`Delivery`) and
+the publish-acknowledgement and submit model (`Submit`), plus three
+transport-neutral clients — the KV client, the object client and the
+administration client. The runtime modules `Nats/JetStream/Runtime/Push.lean`,
+`Flow.lean` and `Pull.lean` are IO loops over caller-supplied operations: Push
+dispatches handler tasks while serializing delivery-engine decisions and
+settlements, Flow adds
+flow-control and idle-heartbeat replies, drain, a heartbeat bound and an ordered
+mode over Push, and Pull keeps a bounded completion-paced window, fetches free
+capacity, settles after handler completion and drains accepted work. They name
+no concrete transport and `Nats.lean` does not import them; the core embeds no
+transport.
+The transport packages
+carry two one-shot primitives of their own: `Client.publishWithReply`, which sends the
 reply field an ordinary publish leaves out, and `Client.fetch`, which pulls one
 batch from one pull consumer and returns it with the status that ended it. A
 fetch whose reply inbox its still-open client refuses to withdraw returns that
 refusal instead of the batch, so a cleanup failure is never reported as a
-successful fetch. What is absent is the runtime above those primitives: no
-completion-paced JetStream service (push or pull), no publish-with-ack wrapper or
-submit-and-wait composition, and no KV or blob. The core observes no broker and
-names no `IO` in this layer; the JetStream exchanges observed here are
-`examples/jetstream-echo/`'s three real-broker scenarios — the round trip,
-terminal malformed work, and a failed echo publication recovered by redelivery —
-against a local `nats-server` v2.15.3 (see [Layout](#layout) and
-[Roadmap](#roadmap)). A `publish` effect from
-`Nats.Service.Session` remains the responder asking for one response to be carried
-to a reply subject; the transport that carries it is the package's business. See
-[Roadmap](#roadmap).
+successful fetch. Each also carries a submit adapter,
+`NatsTransport/JetStream.lean` and `NatsTransport/WS/JetStream.lean`; each
+adapter module compiles, the core `Submit` model it drives is checked by scripted
+checks, and neither adapter is an advertised route. The TCP adapter's `submit`
+path is exercised by JS1–JS3 through `JetStreamServiceCaller` under the service's
+local `nats-server` v2.15.3 scenarios — service-composition coverage, not a
+dedicated adapter-package broker contract — while the WebSocket adapter has no
+broker contract. The
+core sequences each KV, object
+or administration operation and hands it to caller-supplied callbacks; the
+examples under `examples/` supply the TCP hosts. The runtime IO checks drive scripted operations
+and fakes, not a broker, and no theorem establishes IO completion or settlement;
+Flow has no broker contract for its external control signal either.
+The core observes no broker; the listed broker evidence is limited to a local
+`nats-server` v2.15.3. The JetStream exchanges observed here are
+`examples/jetstream-echo/`'s three real-broker scenarios (the round trip,
+terminal malformed work, and a failed echo publication recovered by redelivery),
+`examples/jetstream-kv/`'s ten bucket contracts (KV1–KV10),
+`examples/jetstream-object/`'s eight object contracts (JO1 and JO3–JO8 against a
+broker; JO2 over a caller-supplied fake), `examples/jetstream-admin/`'s three
+administration contracts (AD1–AD3), and
+`examples/jetstream-service/`'s four service scenarios (JS1 push completion and
+acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4 pull
+failure exit), the broker-backed runs against that local `nats-server` v2.15.3; the object example's
+purge-failure scenario (JO2) runs over a caller-supplied fake rather than a
+broker, and JS4 kills its broker with `SIGKILL` (see [Layout](#layout) and
+[Roadmap](#roadmap)). These are scenario observations, not rate measurements: no
+redelivery, breach, or hang rates are measured, and every broker claim is scoped
+to the observed `nats-server` v2.15.3 rather than to another version or a
+cluster. A `publish` effect from `Nats.Service.Session` remains the
+responder asking for one response to be carried to a reply subject; the transport
+that carries it is the package's business. See [Roadmap](#roadmap).
 
 The optional auth packages split by dependency: `packages/auth` (`nats-auth`)
 supplies token and user/password and no cryptography; `packages/auth-nkey`
@@ -198,20 +264,39 @@ for a bearer JWT. The live observations of those styles are the six results
 recorded in `packages/auth-nkey/README.md`; the client routes are covered by the
 core and package checks and the fake-peer scenarios.
 
-The axiom gate audits 163 theorem names — thirteen of them the service model's
+The axiom gate audits 164 theorem names — thirteen of them the service model's
 contract and lifecycle results, fifteen the wildcard-routing model's, eight the
 message-ownership results of the receive and hand-over path, six the carrier-TLS
 handshake results, four the wildcard-cover results, four the JetStream consumer
-model's, and one the fetch receiver's batch bound — and `nats-test` runs 352
-checks. The gate runs during
+model's, one the fetch receiver's batch bound, and one the delivery engine's
+pending-set invariant and exact-settlement rule — and `nats-test` runs 431
+checks, 173 of them in the JetStream group. The six JetStream names are registered at
+`Nats/JetStream/Invariants.lean:21-27`; the delivery theorem also has an audit
+beside its own model (`Nats/JetStream/Invariants/Delivery.lean:947-948`), so a
+build reports it twice while the 164 counts it once. None of the six uses
+`Classical.choice`. The gate runs during
 the default `Nats` build, so a broken proof fails `lake build`.
 The test library and the test executable are default targets, so `lake build`
 also compiles the checks, but it does not run them: a check whose assertion
 fails is reported when `nats-test` runs, which `scripts/packages-build.sh` and
-`nix flake check` make it do. Those 352 checks cover the protocol, the machine,
-the client model, the JetStream base layer, the auth handshake and the service
-model; the service model's group drives the pure transition with literal header
+`nix flake check` make it do. Those 431 checks cover the protocol, the machine,
+the client model, the auth handshake and the service model, and the JetStream
+group's sixteen run modules (seventeen imports including the compile-only
+`Umbrellas`): the original eleven model checks plus `Delivery` (13), `Submit` (6)
+and the three scripted runtime checks — `RuntimePush` (9), `RuntimeFlow` (10) and
+`RuntimePull` (19). The service model's group drives the
+pure transition with literal header
 blocks and payloads, and each audited service result also has a witness beside it.
+The KV, object and administration clients are not among them: their TCP adapters
+are built and exercised by the example packages' contracts, which run against a
+broker or a caller-supplied fake.
+The 431 and 173 figures are the rebuilt runner's tally
+(`nix develop -c lake build nats-test`, then
+`nix develop -c .lake/build/bin/nats-test`: `431 checks passed`), and the
+JetStream subtotal is the sum of that group's sixteen check modules; the 164
+names are counted from the four `#assert_core_axioms` registration files rather
+than read from a build summary, and `code_map/boundaries.md` prints the counting
+command.
 
 The wildcard-routing model and the subject-cover results are proved models with no
 runtime route: `Nats.Service.Runtime` subscribes exact keys and publishes one
@@ -237,7 +322,13 @@ nix flake check                                    # the default gate in a sandb
 (the auth suites and the auth-nkey live script start their own brokers), the
 auth-nkey flow contract, the echo and JetStream echo builds, the JetStream echo's
 three live scenarios — the round trip, terminal malformed work, and a failed echo
-publication recovered by redelivery — and each package's scenario drivers.
+publication recovered by redelivery — the JetStream KV example's ten
+contracts (KV1–KV10), the object example's eight (JO1 and JO3–JO8 against an
+isolated broker, JO2 over a caller-supplied fake), the administration example's
+build and three contracts (AD1–AD3), the service example's build and four live
+scenarios (JS1 push completion and acknowledgement, JS2 pull bounded window, JS3
+failed-handler redelivery, JS4 pull failure exit), and each package's scenario
+drivers.
 Each package's driver list is derived from its own `tests/*.md` contract files —
 TCP from `packages/transport-tcp/tests/`, WebSocket from
 `packages/transport-ws/tests/` — so a new scenario is added there rather than in
@@ -267,7 +358,7 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 | `Nats/Subscription.lean` | `Options`, the three queue policies, and a subscription's bounded queue and counters |
 | `Nats/Request.lean` | `RequestError` and the `RequestResult` outcome of a request |
 | `Nats/Client.lean`, `Nats/Client/` | the pure client session: inbound limit, queues, request tracker, session, and `Nats.Event` |
-| `Nats/JetStream/` | the pure JetStream base layer: policy values, stream and consumer configuration JSON, stream and consumer administration subjects and typed responses, acknowledgement subjects and bodies, the publish acknowledgement, the consumer's ack-pending bookkeeping, a pull request with its JSON body and typed statuses, and the receive machine that counts a batch; the JSON modules are outside `Nats.lean`'s imports, which carry only the group's axiom gate |
+| `Nats/JetStream/` | the JetStream base layer, its clients and its runtime: policy values, stream and consumer configuration JSON, stream and consumer administration subjects and typed responses (including the LIST/NAMES page builders), acknowledgement subjects and bodies, the publish acknowledgement, the consumer's ack-pending bookkeeping, the pure `Delivery` engine, the pure `Submit` classification and retry model, a pull request with its JSON body and typed statuses, the receive machine that counts a batch, the transport-neutral `Runtime/Push`, `Runtime/Flow` and `Runtime/Pull` IO loops over caller-supplied operations, and the merged `Get` exchange and `Kv`/`Object` models with their transport-neutral clients, beside the transport-neutral administration client; the value and model modules are pure, the runtime loops name no concrete transport, the clients hold no transport, and `Nats.lean` imports the two administration leaves (`:26-27`), the group's axiom gate and `Delivery`, `Submit`, `Get`, `Kv` and `Object` (`:28-33`) while the runtime loops, the three clients, the object metadata and chunk modules stay outside its closure; `Get` and the administration leaves are the JSON-bearing ones |
 | `Nats/Service/` | the responder side: the contract, the handler whose `respond` work is `IO` and returns its answer with its proof, the pure responder session with its state invariants and total transition, and the service gate blocks |
 | `Nats/Service/Runtime.lean` | the transport-neutral responder runtime: the explicit transport operations and the serving loops the transport packages drive; not imported by `Nats.lean` |
 | `NatsTest/` | the checks and their harness; `NatsTest/Main.lean` is the executable's entry point |
@@ -276,6 +367,10 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 | `docs/architecture.md` | the layering: pure protocol core, protocol machine, pure client model, one package per dependency boundary |
 | `examples/echo/` | a runnable echo service and client: a complete service — its contract, handler and proof — served over the TCP transport |
 | `examples/jetstream-echo/` | a runnable worker and client over a JetStream stream and durable pull consumer: the client submits work with its reply inbox in the payload, the worker echoes there and acknowledges the delivery. Its `scripts/test.sh` runs the round trip by default and the terminal-malformed-work and failed-publication contracts by selector, each against an isolated `nats-server` v2.15.3 with JetStream enabled; its non-default `jetstream-echo-fault-server` is the same worker with a first echo publication that fails, so the redelivery is observable |
+| `examples/jetstream-kv/` | the TCP host for the core KV client and ten live contracts: put/get/delete, create-if-absent, compare-and-update, the bucket and key watches in order, history, purge with its marker, a two-connection live watch, keys enumeration, and bucket info/update/storage-refusal/delete. Its `scripts/test.sh` runs one scenario per selector (KV1–KV10), each against an isolated `nats-server` v2.15.3 with JetStream enabled; see `examples/jetstream-kv/README.md` |
+| `examples/jetstream-object/` | the TCP adapter for the core object client and eight contracts: the multi-chunk lifecycle (JO1), a delete whose chunk purge fails after the tombstone (JO2, over a caller-supplied fake), the metadata watch (JO3), bucket lifecycle (JO4), links (JO5), seal refusal (JO6), metadata update (JO7), and link-chain get with bucket-link and cycle refusals (JO8). Its `scripts/test.sh` runs one contract per selector; see `examples/jetstream-object/README.md` |
+| `examples/jetstream-admin/` | the TCP host for the transport-neutral administration client and three contracts: stream create/info/update/delete (AD1), consumer create/info/delete (AD2), and the stream/consumer list and names pages (AD3), each against an isolated `nats-server` v2.15.3 with JetStream enabled; see `examples/jetstream-admin/README.md` |
+| `examples/jetstream-service/` | a caller and two workers over one JetStream stream and two durable consumers: the push server runs the `Nats.JetStream.Runtime.Flow` loop over `Runtime.Push` (flow-control replies, heartbeat bound, ordered mode and drain), and the pull server runs the completion-paced `Nats.JetStream.Runtime.Pull`, while the caller submits with `Nats.JetStream.Submit` over the TCP adapter. Its `scripts/test.sh` runs one real-broker scenario per selector (JS1 push completion and acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4 pull failure exit), each against an isolated `nats-server` v2.15.3 with JetStream enabled, except that JS4 kills its broker with `SIGKILL`; see `examples/jetstream-service/README.md` |
 | `examples/auth-nkey/` | the fake-peer client-route scenarios and the live NKey/seeded/bearer broker checks |
 
 ## Protocol coverage
@@ -538,24 +633,64 @@ the later ones build on the earlier ones.
    Client certificates (mTLS) are not in the tree, and no direct-TLS or `wss://`
    observation covers a general server, proxy or trust store.
 
-The JetStream runtime is a target after these four phases, not a replacement for
-them: it is built on plain NATS, so a client has to carry ordinary messages first.
-The pure base layer is in the tree — `Nats.JetStream`'s policy values, stream and
+The JetStream runtime is built on plain NATS, after these four phases rather than
+as a replacement for them: a client has to carry ordinary messages first.
+The JetStream base layer is in the tree — `Nats.JetStream`'s policy values, stream and
 consumer configuration JSON, administration request and response shapes,
 acknowledgement subjects and bodies, publish acknowledgement, consumer
-acknowledgement-pending model, a pull request with its typed statuses, and the
+acknowledgement-pending model, the pure `Delivery` engine, the pure `Submit`
+classification and retry model, a pull request with its typed statuses, and the
 receive machine that counts a batch — and the transport packages add two one-shot
 primitives over it: `Client.publishWithReply` and `Client.fetch`. The
-completion-paced runtime remains a non-goal for the first release: no service that
-keeps pulling while handlers run, no push delivery, no publish-with-ack wrapper or
-submit-and-wait composition, and no KV or blob. The JetStream exchanges observed
-are `examples/jetstream-echo/`'s three real-broker scenarios — the round trip,
-terminal malformed work, and a failed echo publication recovered by redelivery —
-against a local `nats-server` v2.15.3, which is an observation of that build
-rather than a delivery guarantee. The leafnode
+key-value, object-store and administration surfaces with their transport-neutral
+clients are in the tree too:
+`Nats.JetStream.Kv` maps a bucket's keys, stream settings and mutation
+headers and drives key enumeration and the bucket lifecycle through `Kv.Client`;
+`Nats.JetStream.Object` holds an object's metadata, chunk layout and digest and
+drives bucket lifecycle, links, sealing, metadata update and the metadata watch
+through `Object.Client`; and `Nats.JetStream.Admin.Client` drives the closed
+eleven-operation stream and consumer administration set over the `Api.Stream`
+and `Api.Consumer` request shapes, with `ListRequest`/`NamesRequest` in both
+leaves and listings paged by the server-reported `offset + limit`. Each client
+sequences each operation through caller-supplied callbacks, and the examples
+under `examples/` supply the TCP adapters. The completion-paced runtime is the three transport-neutral IO loops
+under `Nats/JetStream/Runtime/` — `Push`, `Flow` and `Pull` — and
+`examples/jetstream-service/` runs them over TCP. Their evidence is the scripted
+runtime checks and fakes, not a broker contract, and Flow has no broker contract
+for its external control signal; the TCP and WebSocket `Submit` adapters compile
+and drive the scripted-checked pure model, and neither is an advertised route. The
+TCP adapter's `submit` path is exercised by JS1–JS3 through
+`JetStreamServiceCaller` under the service's local `nats-server` v2.15.3
+scenarios — service-composition coverage, not a dedicated adapter-package broker
+contract — while the WebSocket adapter has no broker contract. The core embeds no
+concrete transport. The listed broker evidence is limited to a local
+`nats-server` v2.15.3. The JetStream
+exchanges observed
+are `examples/jetstream-echo/`'s three real-broker scenarios (the round trip,
+terminal malformed work, and a failed echo publication recovered by redelivery),
+`examples/jetstream-kv/`'s ten bucket contracts (KV1–KV10),
+`examples/jetstream-object/`'s eight object contracts (JO1 and JO3–JO8 against a
+broker; JO2 over a caller-supplied fake), `examples/jetstream-admin/`'s three
+administration contracts (AD1–AD3), and
+`examples/jetstream-service/`'s four service scenarios (JS1 push completion and
+acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4 pull
+failure exit), the broker-backed runs against that local `nats-server` v2.15.3, which is an observation
+of that build rather than a delivery guarantee; the object example's purge-failure
+contract (JO2) runs over a caller-supplied fake and is not a broker observation,
+and JS4 kills its broker with `SIGKILL`. These are scenario observations, not rate
+measurements: no redelivery, breach, or hang rates are measured. The leafnode
 protocol is not on this list at all — it is a server-to-server link, where a leaf dials
 its hub on the hub's leafnode port, and a local client always speaks the ordinary
 client protocol to the server nearest to it.
+
+Deliberately out of this completion phase: **wss/TLS work**, which is tracked
+elsewhere; the NATS 2.11 features — consumer priority groups, consumer pause,
+per-message TTL and subject transforms — which no client surface here models; and
+the direct `STREAM.MSG.GET` API, which is distinct from the request/reply
+`STREAM.MSG.GET` that `Object.Client.get` already uses to read metadata and
+chunks. The completion phase also makes no theorem claim about the new clients:
+they are `IO`, their pure request builders carry the shipped checks, and no rate
+or delivery guarantee is claimed.
 
 Reasoning about JetStream delivery belongs to that later phase, and it will be
 conditional: a claim about messages is made under hypotheses named at the use site —
