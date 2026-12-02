@@ -1,17 +1,22 @@
 # JetStream KV
 
-A key-value client over a real JetStream broker, and the seven live scenarios
-that state what its operations return.
+A key-value client over a real JetStream broker, and the ten live scenarios
+that state what its public operations return.
 
 A bucket is a stream `KV_<bucket>` over the subject filter `$KV.<bucket>.>`, with
 each key one subject under that filter and the subject retaining up to the
-bucket's history revisions. The example is two layers. `Nats/JetStream/Kv/Client.lean`
-is the transport-neutral client: each write, read, bucket create and consumer
-administration request is one JetStream request/reply exchange whose reply the
-client classifies; history is a bounded sequence of consumer administration plus
-single-message no-wait pulls, one per revision, and a watch performs one bounded
-single-message pull per `watchNext` after its consumer is created.
-`JetStreamKvSupport.lean` is that host for the TCP transport: it supplies the
+bucket's history revisions.
+
+The example is two layers. `Nats/JetStream/Kv/Client.lean`
+is the transport-neutral client: each write, read, bucket create, bucket delete
+and consumer administration request is one JetStream request/reply exchange
+whose reply the client classifies. `bucketInfo` uses filtered, offset-paged
+`STREAM.INFO` requests to collect per-subject counts, and `updateBucket` reads
+the current stream configuration then sends it back with only the requested
+history, maximum age and storage members replaced. History and key enumeration
+use an initial `num_pending` count and one no-wait, single-message pull per
+retained message; a watch makes one bounded single-message pull per
+`watchNext`. `JetStreamKvSupport.lean` is that host for the TCP transport: it supplies the
 exchange and the pull, and owns the connection's lifetime. The scenario drivers
 here run the adapter against a local broker that `scripts/test.sh` starts.
 
@@ -64,14 +69,43 @@ here run the adapter against a local broker that `scripts/test.sh` starts.
   `$KV.<bucket>.>` filter, limits retention, the requested storage,
   `max_msgs_per_subject` from the bucket's history, the maximum age, `new`
   discard, and the server's `allow_rollup_hdrs` from the bucket's rollup
-  setting.
+  setting. History must be at least one; a zero-history request is rejected
+  before an exchange.
+- **Keys enumerates live names from a bounded message read.** `keys` creates a
+  caller-named ephemeral consumer filtered to `$KV.<bucket>.>`, reads its
+  initial `num_pending`, and pulls up to that many retained messages. It folds
+  delivered operations by key suffix and returns a name only when the latest
+  delivered operation is a put: delete and purge markers leave a key out, and
+  a later put makes it live again. Dotted suffixes are preserved and result
+  order is unspecified. This is not an atomic snapshot; concurrent writes and
+  per-subject retention eviction can change what is delivered.
+- **Bucket info includes actual per-subject counts.** `bucketInfo` returns the
+  first typed stream-info response and counts from `state.subjects` across
+  filtered, offset-paged `$KV.<bucket>.>` info requests. The configured subject
+  filter is not a substitute for the stored per-key counts. Since pages are
+  separate exchanges, the result is not an atomic snapshot under concurrent
+  writes, deletes or retention.
+- **Bucket updates preserve settings the caller did not request.**
+  `updateBucket` sends the current full stream configuration with only history,
+  maximum age and storage replaced, then checks that the response reports those
+  settings. On `nats-server v2.15.3`, storage-policy changes are refused by the
+  server and are not supported; the typed API error is preserved and the
+  configuration is left unchanged rather than recreated, with the stream's
+  message count, last sequence, per-key counts and retained values reported
+  unchanged after the refusal.
+- **Deleting a bucket deletes its stream and consumers.** `deleteBucket`
+  returns a typed result; after success the bucket's info is a not-found API
+  error, and a recreated bucket can use the deleted consumer's name again.
 - **Every exchange is bounded.** A single-exchange operation is exactly one
-  host request/reply call, and history and a watch are bounded sequences of such
-  exchanges and pulls, one pull per entry. There is no retry and no implicit
-  read before a write, so compare-and-update's operand is the caller's revision
-  alone. The deadline defaults to 5000 ms, is client configuration rather than a
-  hidden constant, and is passed to the host unchanged; a transport timeout is
-  never converted into a broker outcome.
+  host request/reply call. History and key enumeration use the initial
+  `num_pending` count and one no-wait, single-message pull per retained message;
+  a watch performs one bounded pull per `watchNext`. `bucketInfo` makes one
+  bounded filtered info request per page until the reported total is covered.
+  There is no retry and no implicit read before a write beyond `updateBucket`'s
+  documented configuration read, so compare-and-update's operand is the
+  caller's revision alone. The deadline defaults to 5000 ms, is
+  client configuration rather than a hidden constant, and is passed to the
+  host unchanged; a transport timeout is never converted into a broker outcome.
 
 ## The bucket and the key
 
@@ -89,7 +123,7 @@ a get returns the stored message.
 package, starts `nats-server -a 127.0.0.1 -p -1 -js -sd <temporary store>` on a
 kernel-chosen loopback port, runs the selected driver with that port, and
 removes the broker, its log and the store on exit. No argument runs KV1;
-`KV2` through `KV7` select the other six, and a selector that names no
+`KV2` through `KV10` select the other nine, and a selector that names no
 scenario exits `2`. From the repository root:
 
 ```bash
@@ -100,15 +134,20 @@ nix develop -c bash examples/jetstream-kv/scripts/test.sh KV4    # KV4
 nix develop -c bash examples/jetstream-kv/scripts/test.sh KV5    # KV5
 nix develop -c bash examples/jetstream-kv/scripts/test.sh KV6    # KV6
 nix develop -c bash examples/jetstream-kv/scripts/test.sh KV7    # KV7
+nix develop -c bash examples/jetstream-kv/scripts/test.sh KV8    # KV8
+nix develop -c bash examples/jetstream-kv/scripts/test.sh KV9    # KV9
+nix develop -c bash examples/jetstream-kv/scripts/test.sh KV10   # KV10
 ```
 
-A passing run prints the broker's version and one `PASS` line and exits `0`; a
-failed relation prints `FAIL` with the expected and observed values and exits
-`1`, and a run also fails when the selected driver is absent, so an advertised
-route cannot pass as a build-only success. The scenarios' broker claims are
-scoped to `nats-server v2.15.3` as provided by the flake's shell.
+A passing run prints the broker's version and one `PASS` line and exits
+`0`; KV8 also prints one line for each bucket entry as the reader receives it,
+in stream order through the sentinel. A failed relation prints `FAIL` with
+the expected and observed values and exits `1`, and a run also fails when
+the selected driver is absent, so an advertised route cannot pass as a
+build-only success. The scenarios' broker claims are scoped to
+`nats-server v2.15.3` as provided by the flake's shell.
 
-## The seven scenarios
+## The ten scenarios
 
 | scenario | driver | what a passing run shows |
 | --- | --- | --- |
@@ -119,16 +158,19 @@ scoped to `nats-server v2.15.3` as provided by the flake's shell.
 | KV5, key watch filter | `JetStreamKvKV5Contract.lean` | a key-target watch created at start sequence `2` after an earlier alpha put at sequence `1` delivers the later alpha put: its `streamSeq` equals that put's acknowledgement sequence and the requested `2`, and differs from the pre-watch put's sequence, with alpha's key subject, the submitted payload bytes and kind `.put`; after a beta-only publish the same watch's next `watchNext` returns `none` within its bounded wait, so another key's update is not delivered |
 | KV6, history revisions | `JetStreamKvKV6Contract.lean` | history returns exactly three entries in broker order — alpha's two put revisions and its delete marker — each `streamSeq` equal to its write's acknowledgement sequence, with the key subject, the submitted payload bytes and the matching kind |
 | KV7, purge history | `JetStreamKvKV7Contract.lean` | before the purge, history returns both put revisions in order and `get` returns the second revision as a value; after purge the same history route returns exactly the purge marker, whose `streamSeq` equals the purge acknowledgement's sequence, with an empty payload and kind `.purge`, so the older revisions are gone and the marker remains, and the post-purge `get` reports that marker as missing with `Missing.deleted`, never as a value |
+| KV8, bucket and key watches | `JetStreamKvKV8Contract.lean` | a bucket watch and a watch for `selected` start at stream sequence `1` before a second TCP connection writes; the six bucket entries (alpha put, delete, purge, selected put, other put, sentinel put) are printed and checked in writer order, each bound to its own acknowledgement sequence, subject, payload and kind; the bucket loop ends on the sentinel, the key watch delivers its selected put then returns `none` after another key's publish, and both watches and connections close |
+| KV9, live bucket keys | `JetStreamKvKV9Contract.lean` | the same keys `gone` and `purged` are returned before their delete and purge markers and omitted after them; a later put restores a key, dotted suffixes are preserved, and the ephemeral consumer can be reused after cleanup |
+| KV10, bucket lifecycle | `JetStreamKvKV10Contract.lean` | filtered paged bucket info reports settings, aggregate state and exact per-key counts; history and maximum age update while other raw config is preserved; storage changes are refused by `nats-server v2.15.3` and leave the config and stored state (message count, last sequence, per-key counts and values) unchanged; purge, consumer deletion, bucket recreation and same-name consumer reuse succeed |
 
 ## See also
 
-- `Nats/JetStream/Kv/Client.lean` for the host record, the eleven operations
-  and their typed outcomes.
+- `Nats/JetStream/Kv/Client.lean` for the host record, public operations and
+  their typed outcomes.
 - `Nats/JetStream/Kv.lean`, `Nats/JetStream/Kv/Bucket.lean` and
   `Nats/JetStream/Kv/Key.lean` for the bucket settings, the subject mapping and
   the headers a mutation carries.
 - `Nats/JetStream/Get.lean` and `Nats/JetStream/Ack.lean` for the stored-message
   and publish-acknowledgement models the client decodes.
-- `tests/` for the contract documents behind the seven scenarios, and
+- `tests/` for the contract documents behind the ten scenarios, and
   `JetStreamKvSupport.lean` for the TCP host and its `withClient` connection
   helper.

@@ -1,0 +1,25 @@
+name = "examples-jetstream-admin"
+version = "0.1.0"
+license = "Apache-2.0"
+licenseFiles = ["../../LICENSE"]
+defaultTargets = ["JetStreamAdmin"]
+
+# The example uses the packages from outside: the core for the transport-neutral
+# administration client and the TCP transport for the socket.  It imports only
+# published modules, and the transport stays in the example rather than in the
+# core client.
+[[require]]
+name = "nats"
+path = "../.."
+
+[[require]]
+name = "transport-tcp"
+path = "../../packages/transport-tcp"
+
+# The library target is `JetStreamAdmin`; its root module is the adapter
+# `JetStreamAdminSupport`, and the default glob for that root builds it.  The
+# scenario drivers are not library roots: `scripts/test.sh` runs them through
+# `lake env lean --run`, and no executable and no driver is a default target.
+[[lean_lib]]
+name = "JetStreamAdmin"
+roots = ["JetStreamAdminSupport"]

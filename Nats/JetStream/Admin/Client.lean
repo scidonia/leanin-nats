@@ -1,0 +1,485 @@
+/-
+  The JetStream administration client: stream and consumer create, info,
+  update, delete, list and names over a transport-neutral host of bounded
+  request/reply exchanges.
+
+  The module is transport-neutral.  A `Host` supplies one bounded callback that
+  performs a request/reply exchange — subject, payload, timeout — and returns
+  the transport's own error type or the core's `Nats.RequestResult`.  The
+  client owns the request construction, the sequencing and the classification;
+  a transport adapter owns the socket and the connection lifecycle.
+
+  Each request is exactly one exchange against a checked subject: there is no
+  retry, no implicit read before an update or delete, and no fallback route.  A
+  listing is a bounded sequence of page requests, one exchange each, and no
+  other operation issues more than one exchange.  A transport timeout, a
+  no-responders answer and a closed client stay the request error the core
+  reported rather than being turned into a broker outcome.  A reply this layer
+  cannot decode is `malformed`, and a server refusal is `apiError`, both
+  distinct from a transport or request failure.
+
+  The listing operations aggregate every page: a page that reports more
+  matching entries than it covered is followed from the server-reported
+  `offset + limit`, not from the number of entries the page returned, because a
+  clustered response can omit a missing or offline entry while still counting
+  it in `total`.  A page that does not advance past the requested offset is a
+  malformed response rather than a loop that never ends.
+-/
+import Lean.Data.Json
+import Nats.Request
+import Nats.JetStream.Api.Stream
+import Nats.JetStream.Api.Consumer
+
+namespace Nats
+namespace JetStream
+namespace Admin
+
+open Lean
+
+namespace Client
+
+/-! ## The transport host -/
+
+/-- One bounded request/reply exchange an administration operation hands to its
+transport host.
+
+`subject` is the request subject, `payload` the request body, and `timeoutMs`
+the deadline the host applies to the whole exchange.  Administration requests
+carry no header block. -/
+structure Exchange where
+  /-- The subject the request is published on. -/
+  subject : String
+  /-- The request body. -/
+  payload : ByteArray
+  /-- How long the host may wait for the answer, in milliseconds. -/
+  timeoutMs : Nat := 5000
+
+/-- The transport an administration client runs over.
+
+The callback performs one bounded request/reply exchange and returns either the
+transport's own error or the core's `Nats.RequestResult`.  Keeping the
+transport error a type parameter lets the client report it unchanged in every
+operation's outcome without importing a transport. -/
+structure Host (transportError : Type) where
+  /-- Perform one request/reply exchange and return its settled result. -/
+  request : Exchange → IO (Except transportError Nats.RequestResult)
+
+end Client
+
+/-- An administration client: the host it runs over and the deadline its
+requests carry.
+
+`timeoutMs` is the default every operation passes to the host.  A caller that
+needs a different bound builds a client with another value, so the deadline is
+client configuration rather than a hidden constant; it is never converted into
+a broker outcome. -/
+structure Client (transportError : Type) where
+  /-- The transport that performs the exchanges. -/
+  host : Client.Host transportError
+  /-- The deadline every request carries, in milliseconds. -/
+  timeoutMs : Nat := 5000
+
+namespace Client
+
+/-! ## Outcomes -/
+
+/-- Why an administration operation produced no typed response.
+
+The cases stay distinct so a caller can tell a refused input from a transport
+failure, a request that settled without an answer, a reply this layer cannot
+decode, and a server refusal.  `notDeleted` is a delete response that answered
+`success: false`, which is not a deletion. -/
+inductive Error (transportError : Type) where
+  /-- An input or a name could not be made into a checked request. -/
+  | invalidRequest (message : String)
+  /-- The core's request settled without an answer. -/
+  | request (error : Nats.RequestError)
+  /-- The transport failed the exchange. -/
+  | transport (error : transportError)
+  /-- The reply was not a decodable response. -/
+  | malformed (message : String)
+  /-- The server refused the request. -/
+  | apiError (error : ApiError)
+  /-- The server answered a delete with `success: false`. -/
+  | notDeleted (message : String)
+
+/-- The settled exchange results before an operation classifies them. -/
+private inductive ExchangeError (transportError : Type) where
+  /-- The transport failed the exchange. -/
+  | transport (error : transportError)
+  /-- The core's request settled without an answer. -/
+  | request (error : Nats.RequestError)
+
+namespace ExchangeError
+
+/-- The exchange outcome as an administration outcome. -/
+private def toError : ExchangeError transportError → Error transportError
+  | .transport error => .transport error
+  | .request error => .request error
+
+end ExchangeError
+
+/-! ## Request plumbing -/
+
+/-- Perform one request through the client's host.
+
+The host's transport error and the core's request error stay distinct, so a
+caller can tell a socket failure from a timeout or a no-responders answer. -/
+private def request (client : Client transportError) (subject : String)
+    (payload : ByteArray) :
+    IO (Except (ExchangeError transportError) Nats.Msg) := do
+  match ← client.host.request
+      { subject := subject, payload := payload, timeoutMs := client.timeoutMs } with
+  | .error error => return .error (.transport error)
+  | .ok (.error error) => return .error (.request error)
+  | .ok (.ok message) => return .ok message
+
+/-- The reply's payload as text, or a message naming what could not be read.
+
+The JetStream API answers are JSON documents, so a reply that is not UTF-8 text
+is a malformed response rather than an empty or failed result. -/
+private def responseText (label : String) (message : Nats.Msg) : Except String String :=
+  match String.fromUTF8? message.payload.toByteArray with
+  | some text => pure text
+  | none =>
+    throw s!"{label} is not UTF-8 text: {message.payload.size} bytes"
+
+/-- Perform one request and parse its reply as a JSON document.
+
+The request's own body is encoded with `compress.toUTF8`, the same body
+encoding the leaf API builders produce.  A transport failure, a request without
+an answer, a non-UTF-8 reply and a reply that is not JSON each keep their own
+`Error` case. -/
+private def requestJson (client : Client transportError) (label subject : String)
+    (body : Json) : IO (Except (Error transportError) Json) := do
+  match ← request client subject body.compress.toUTF8 with
+  | .error error => return .error (ExchangeError.toError error)
+  | .ok message =>
+    match responseText label message with
+    | .error text => return .error (.malformed text)
+    | .ok text =>
+      match Json.parse text with
+      | .error message => return .error (.malformed message)
+      | .ok json => return .ok json
+
+/-! ## Stream administration -/
+
+/-- Create a stream and return the broker's stream-create response.
+
+The exchange is one `$JS.API.STREAM.CREATE.{stream}` request whose body is the
+complete configuration.  The configuration's `name` is the stream the request
+addresses, and a mismatch is refused before anything is sent. -/
+def createStream (client : Client transportError) (config : StreamConfig) :
+    IO (Except (Error transportError) Api.Stream.StreamCreateResponse) := do
+  match Api.Stream.CreateRequest.make? config.name config with
+  | .error message => return .error (.invalidRequest message)
+  | .ok request =>
+    match ← requestJson client "the stream create response" request.subject
+        (Api.Stream.CreateRequest.body request) with
+    | .error error => return .error error
+    | .ok json =>
+      match Api.Stream.CreateResult.ofJson? json with
+      | .error message => return .error (.malformed message)
+      | .ok (.error apiError) => return .error (.apiError apiError)
+      | .ok (.ok response) => return .ok response
+
+/-- Read a stream's description, with the optional `STREAM.INFO` request
+members. -/
+def infoStream (client : Client transportError) (stream : String)
+    (options : Option Api.Stream.StreamInfoRequest := none) :
+    IO (Except (Error transportError) Api.Stream.StreamInfoResponse) := do
+  match Api.Stream.InfoRequest.make? stream options with
+  | .error message => return .error (.invalidRequest message)
+  | .ok request =>
+    match ← requestJson client "the stream info response" request.subject
+        (Api.Stream.InfoRequest.body request) with
+    | .error error => return .error error
+    | .ok json =>
+      match Api.Stream.InfoResult.ofJson? json with
+      | .error message => return .error (.malformed message)
+      | .ok (.error apiError) => return .error (.apiError apiError)
+      | .ok (.ok response) => return .ok response
+
+/-- Update a stream and return the description the server applied.
+
+The exchange is one `$JS.API.STREAM.UPDATE.{stream}` request carrying the
+complete configuration.  An update is a full configuration submission rather
+than a patch, so a server member outside this layer's `StreamConfig` is neither
+sent nor preserved: the configuration the caller passes becomes the stream's
+configuration. -/
+def updateStream (client : Client transportError) (config : StreamConfig) :
+    IO (Except (Error transportError) Api.Stream.StreamUpdateResponse) := do
+  match Api.Stream.UpdateRequest.make? config.name config with
+  | .error message => return .error (.invalidRequest message)
+  | .ok request =>
+    match ← requestJson client "the stream update response" request.subject
+        (Api.Stream.UpdateRequest.body request) with
+    | .error error => return .error error
+    | .ok json =>
+      match Api.Stream.UpdateResult.ofJson? json with
+      | .error message => return .error (.malformed message)
+      | .ok (.error apiError) => return .error (.apiError apiError)
+      | .ok (.ok response) => return .ok response
+
+/-- Delete a stream and return the broker's delete response.
+
+A response carrying `success: false` without an `error` member is
+`notDeleted`, never a successful deletion. -/
+def deleteStream (client : Client transportError) (stream : String) :
+    IO (Except (Error transportError) Api.Stream.StreamDeleteResponse) := do
+  match Api.Stream.DeleteRequest.make? stream with
+  | .error message => return .error (.invalidRequest message)
+  | .ok request =>
+    match ← requestJson client "the stream delete response" request.subject
+        (Api.Stream.DeleteRequest.body request) with
+    | .error error => return .error error
+    | .ok json =>
+      match Api.Stream.DeleteResult.ofJson? json with
+      | .error message => return .error (.malformed message)
+      | .ok (.error apiError) => return .error (.apiError apiError)
+      | .ok (.ok response) =>
+        if response.success then
+          return .ok response
+        else
+          return .error (.notDeleted
+            s!"the server reported success=false deleting stream {repr stream}")
+
+/-- One page of the stream listing. -/
+private def streamListPage (client : Client transportError)
+    (subjectFilter : Option String) (offset : Int) :
+    IO (Except (Error transportError) Api.Stream.StreamListResponse) := do
+  match Api.Stream.ListRequest.make? (some offset) subjectFilter with
+  | .error message => return .error (.invalidRequest message)
+  | .ok request =>
+    match ← requestJson client "the stream list response" request.subject
+        (Api.Stream.ListRequest.body request) with
+    | .error error => return .error error
+    | .ok json =>
+      match Api.Stream.ListResult.ofJson? json with
+      | .error message => return .error (.malformed message)
+      | .ok (.error apiError) => return .error (.apiError apiError)
+      | .ok (.ok response) => return .ok response
+
+/-- Page through the stream listing until the reported total is covered.
+
+The next page starts at the server-reported `offset + limit` rather than at the
+number of entries this page returned, because a clustered response can omit a
+missing or offline stream while still counting it in `total`.  A page whose
+`offset + limit` does not advance past the requested offset is malformed. -/
+private partial def collectStreams (client : Client transportError)
+    (subjectFilter : Option String) (offset : Int)
+    (acc : Array Api.Stream.StreamInfo) :
+    IO (Except (Error transportError) (Array Api.Stream.StreamInfo)) := do
+  match ← streamListPage client subjectFilter offset with
+  | .error error => return .error error
+  | .ok page =>
+    let collected := acc ++ page.streams
+    let next := page.offset + page.limit
+    if next >= page.total then
+      return .ok collected
+    else if next <= offset then
+      return .error (.malformed
+        s!"the stream list page at offset {page.offset} reports limit \
+           {page.limit}, which does not advance past the requested offset {offset}")
+    else
+      collectStreams client subjectFilter next collected
+
+/-- List every stream, aggregating all pages, with an optional subject filter.
+
+The returned order is the server's page order.  The filter is the protocol's
+`subject` member and restricts the listing to streams whose subjects collide
+with it. -/
+def listStreams (client : Client transportError) (subjectFilter : Option String := none) :
+    IO (Except (Error transportError) (Array Api.Stream.StreamInfo)) :=
+  collectStreams client subjectFilter 0 #[]
+
+/-- One page of the stream-name listing. -/
+private def streamNamesPage (client : Client transportError)
+    (subjectFilter : Option String) (offset : Int) :
+    IO (Except (Error transportError) Api.Stream.StreamNamesResponse) := do
+  match Api.Stream.NamesRequest.make? (some offset) subjectFilter with
+  | .error message => return .error (.invalidRequest message)
+  | .ok request =>
+    match ← requestJson client "the stream names response" request.subject
+        (Api.Stream.NamesRequest.body request) with
+    | .error error => return .error error
+    | .ok json =>
+      match Api.Stream.NamesResult.ofJson? json with
+      | .error message => return .error (.malformed message)
+      | .ok (.error apiError) => return .error (.apiError apiError)
+      | .ok (.ok response) => return .ok response
+
+/-- Page through the stream names until the reported total is covered, with the
+same server-reported advance and non-progress refusal as the stream listing. -/
+private partial def collectStreamNames (client : Client transportError)
+    (subjectFilter : Option String) (offset : Int) (acc : Array String) :
+    IO (Except (Error transportError) (Array String)) := do
+  match ← streamNamesPage client subjectFilter offset with
+  | .error error => return .error error
+  | .ok page =>
+    let collected := acc ++ page.streams
+    let next := page.offset + page.limit
+    if next >= page.total then
+      return .ok collected
+    else if next <= offset then
+      return .error (.malformed
+        s!"the stream names page at offset {page.offset} reports limit \
+           {page.limit}, which does not advance past the requested offset {offset}")
+    else
+      collectStreamNames client subjectFilter next collected
+
+/-- List every stream name, aggregating all pages, with an optional subject
+filter. -/
+def streamNames (client : Client transportError) (subjectFilter : Option String := none) :
+    IO (Except (Error transportError) (Array String)) :=
+  collectStreamNames client subjectFilter 0 #[]
+
+/-! ## Consumer administration -/
+
+/-- Create a consumer on `stream` and return the consumer description the
+server reports.
+
+The exchange is one `$JS.API.CONSUMER.CREATE.{stream}.{consumer}` request.  The
+body names the stream and the server requires that name to equal the subject's;
+the request constructor refuses a mismatch, and a configuration naming a
+different consumer than the subject is refused too. -/
+def createConsumer (client : Client transportError) (stream consumer : String)
+    (config : ConsumerConfig) :
+    IO (Except (Error transportError) Api.Consumer.ConsumerInfo) := do
+  match Api.Consumer.CreateRequest.make? stream consumer stream config with
+  | .error message => return .error (.invalidRequest message)
+  | .ok request =>
+    match ← requestJson client "the consumer create response" request.subject
+        (Api.Consumer.CreateRequest.body request) with
+    | .error error => return .error error
+    | .ok json =>
+      match Api.Consumer.CreateResult.ofJson? json with
+      | .error message => return .error (.malformed message)
+      | .ok (.error apiError) => return .error (.apiError apiError)
+      | .ok (.ok response) => return .ok response
+
+/-- Read a consumer's description. -/
+def infoConsumer (client : Client transportError) (stream consumer : String) :
+    IO (Except (Error transportError) Api.Consumer.ConsumerInfo) := do
+  match Api.Consumer.InfoRequest.make? stream consumer with
+  | .error message => return .error (.invalidRequest message)
+  | .ok request =>
+    match ← requestJson client "the consumer info response" request.subject
+        (Api.Consumer.InfoRequest.body request) with
+    | .error error => return .error error
+    | .ok json =>
+      match Api.Consumer.InfoResult.ofJson? json with
+      | .error message => return .error (.malformed message)
+      | .ok (.error apiError) => return .error (.apiError apiError)
+      | .ok (.ok response) => return .ok response
+
+/-- Delete a consumer and return the broker's delete response.
+
+A response carrying `success: false` without an `error` member is
+`notDeleted`, never a successful deletion. -/
+def deleteConsumer (client : Client transportError) (stream consumer : String) :
+    IO (Except (Error transportError) Api.Consumer.ConsumerDeleteResponse) := do
+  match Api.Consumer.DeleteRequest.make? stream consumer with
+  | .error message => return .error (.invalidRequest message)
+  | .ok request =>
+    match ← requestJson client "the consumer delete response" request.subject
+        (Api.Consumer.DeleteRequest.body request) with
+    | .error error => return .error error
+    | .ok json =>
+      match Api.Consumer.DeleteResult.ofJson? json with
+      | .error message => return .error (.malformed message)
+      | .ok (.error apiError) => return .error (.apiError apiError)
+      | .ok (.ok response) =>
+        if response.success then
+          return .ok response
+        else
+          return .error (.notDeleted
+            s!"the server reported success=false deleting consumer {repr consumer} \
+               on stream {repr stream}")
+
+/-- One page of the consumer listing. -/
+private def consumerListPage (client : Client transportError) (stream : String)
+    (offset : Int) :
+    IO (Except (Error transportError) Api.Consumer.ConsumerListResponse) := do
+  match Api.Consumer.ListRequest.make? stream (some offset) with
+  | .error message => return .error (.invalidRequest message)
+  | .ok request =>
+    match ← requestJson client "the consumer list response" request.subject
+        (Api.Consumer.ListRequest.body request) with
+    | .error error => return .error error
+    | .ok json =>
+      match Api.Consumer.ListResult.ofJson? json with
+      | .error message => return .error (.malformed message)
+      | .ok (.error apiError) => return .error (.apiError apiError)
+      | .ok (.ok response) => return .ok response
+
+/-- Page through a stream's consumer listing until the reported total is
+covered, with the same server-reported advance and non-progress refusal as the
+stream listing. -/
+private partial def collectConsumers (client : Client transportError) (stream : String)
+    (offset : Int) (acc : Array Api.Consumer.ConsumerInfo) :
+    IO (Except (Error transportError) (Array Api.Consumer.ConsumerInfo)) := do
+  match ← consumerListPage client stream offset with
+  | .error error => return .error error
+  | .ok page =>
+    let collected := acc ++ page.consumers
+    let next := page.offset + page.limit
+    if next >= page.total then
+      return .ok collected
+    else if next <= offset then
+      return .error (.malformed
+        s!"the consumer list page at offset {page.offset} reports limit \
+           {page.limit}, which does not advance past the requested offset {offset}")
+    else
+      collectConsumers client stream next collected
+
+/-- List every consumer of `stream`, aggregating all pages. -/
+def listConsumers (client : Client transportError) (stream : String) :
+    IO (Except (Error transportError) (Array Api.Consumer.ConsumerInfo)) :=
+  collectConsumers client stream 0 #[]
+
+/-- One page of the consumer-name listing. -/
+private def consumerNamesPage (client : Client transportError) (stream : String)
+    (offset : Int) :
+    IO (Except (Error transportError) Api.Consumer.ConsumerNamesResponse) := do
+  match Api.Consumer.NamesRequest.make? stream (some offset) with
+  | .error message => return .error (.invalidRequest message)
+  | .ok request =>
+    match ← requestJson client "the consumer names response" request.subject
+        (Api.Consumer.NamesRequest.body request) with
+    | .error error => return .error error
+    | .ok json =>
+      match Api.Consumer.NamesResult.ofJson? json with
+      | .error message => return .error (.malformed message)
+      | .ok (.error apiError) => return .error (.apiError apiError)
+      | .ok (.ok response) => return .ok response
+
+/-- Page through a stream's consumer names until the reported total is covered,
+with the same server-reported advance and non-progress refusal as the stream
+listing. -/
+private partial def collectConsumerNames (client : Client transportError)
+    (stream : String) (offset : Int) (acc : Array String) :
+    IO (Except (Error transportError) (Array String)) := do
+  match ← consumerNamesPage client stream offset with
+  | .error error => return .error error
+  | .ok page =>
+    let collected := acc ++ page.consumers
+    let next := page.offset + page.limit
+    if next >= page.total then
+      return .ok collected
+    else if next <= offset then
+      return .error (.malformed
+        s!"the consumer names page at offset {page.offset} reports limit \
+           {page.limit}, which does not advance past the requested offset {offset}")
+    else
+      collectConsumerNames client stream next collected
+
+/-- List every consumer name of `stream`, aggregating all pages. -/
+def consumerNames (client : Client transportError) (stream : String) :
+    IO (Except (Error transportError) (Array String)) :=
+  collectConsumerNames client stream 0 #[]
+
+end Client
+end Admin
+end JetStream
+end Nats
