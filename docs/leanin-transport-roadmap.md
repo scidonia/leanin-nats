@@ -78,8 +78,10 @@ item branch is pushed, and no pull request is opened.
    package lakefile require and the flake source input, conditional on that
    commit being published/landed. The tracked pin moves only with L0a; the
    ignored test-only overlay is not the shipped pin. L1b and L1c consume that
-   revision; C1's cancellation finalizer is not in it, so L1c is
-   prerequisite-blocked until that lower-layer mechanism exists.
+   revision, which LeanIn merged as `a4381a9` (PR #31). L1c is narrowed to the
+   supported stop/deadline read release; explicit `Task.cancel`/carrier-settle
+   is out of scope per LeanIn's recorded decision, so it is no longer
+   prerequisite-blocked.
 
 7. **Exact-key service routing only.** The package serves the core's exact-key
    `Nats.Service`, as both existing transports do. Wildcard service routing is
@@ -121,10 +123,10 @@ item branch is pushed, and no pull request is opened.
 | artifact | produced by | consumed by | shape |
 |---|---|---|---|
 | package build surface | L0 | L0a, L1a, L2–L5 | `lakefile.lean`, pinned manifest, `netuv`/`leanintls` link args, the non-default executable targets |
-| lower-layer pin | L0a | L1b, L1c | the `a8e1252cf2` manifest/flake/require revision, conditional on publication |
+| lower-layer pin | L0a | L1b, L1c | the `a8e1252cf2` manifest/flake/require revision, published/landed as LeanIn `a4381a9` |
 | `Endpoint` and channel core | L1a | L1b–L1d, L2 | scheme, host, port, `ws` target, optional `caFile`, read size; `connect`, `read?`, `write`, `close`, and the recorded TLS failure |
 | cancelable read | L1b | L1c, L5 | `readCancelable?` with stop/deadline, `readSize` and the bounded pong path |
-| overlapping-read admission | L1c | L5 | route-typed `.busy`, cancellation-safe release |
+| overlapping-read admission | L1c | L5 | route-typed `.busy`, release on stop/deadline; explicit `Task.cancel`/carrier-settle out |
 | idempotent close | L1d | L5 | repeated `close` returns `.ok ()`, one peer close exchange |
 | `ClientError` and `Client` | L2 | L3, L4, L5 | `start`, `publish`, `subscribe`, `unsubscribe`, `request`, `flush`, `drain`, `close`, `nextEvent`, `waitClosedDetailed`, `Subscription.next` |
 | WebSocket contracts | L3 | L5 | the `ws://`/`wss://` fixtures and the public-client observations |
@@ -140,7 +142,7 @@ graph TD
   L0 --> L1a["L1a · four-carrier channel"]
   L1a --> L1b["L1b · cancelable reads"]
   L0a --> L1b
-  L1b --> L1c["L1c · read admission"]
+  L1b --> L1c["L1c · read admission (stop/deadline)"]
   L0a --> L1c
   L1a --> L1d["L1d · idempotent close"]
   L1a --> L2["L2 · client engine"]
@@ -169,7 +171,7 @@ graph TD
 | L0a | the package pins the size-aware lower-layer `a8e1252cf2` revision, conditional on its publication | Standard | build-first |
 | L1a | the four-carrier byte channel carries bytes and keeps connect, TLS, WebSocket and transport failures typed | Assurance | build-first |
 | L1b | stop and deadline cancelable reads lose no bytes and respect `readSize` across all four carriers | Assurance | build-first |
-| L1c | a second overlapping read is typed `busy`, with cancellation-safe release; prerequisite-blocked on the lower-layer finalizer | Assurance | build-first |
+| L1c | a second overlapping read is typed `busy`, and stop/deadline cancellation releases the admission; explicit `Task.cancel`/carrier-settle is out per LeanIn's decision | Assurance | build-first |
 | L1d | two sequential closes succeed while the peer observes one normal close exchange on every carrier | Assurance | build-first |
 | L2 | the public client drives the core session over `nats://` and `tls://` | Assurance | build-first |
 | L3 | `ws://` and `wss://` work end to end through the same public client | Assurance | build-first |
@@ -204,7 +206,7 @@ L0a and L1a are independent after L0. L1b depends on L1a and L0a; L1c depends on
   local broker.
 
 - L0a's tracked pin is conditional on the lower-layer `a8e1252cf2` commit being published/landed; L1b's evidence may use the ignored test-only overlay in disposable roots, never as the shipped pin.
-- L1c is prerequisite-blocked on a cancellation-safe `Task.EAsync` finalizer or carrier-settle mechanism; no behavior-contract red is claimed until that lower-layer mechanism exists.
+- L1c uses LeanIn's supported stop/deadline cancellation only; explicit `Task.cancel`/carrier-settle is out of scope per LeanIn `a8e1252`'s decision, so no red is claimed for that path.
 
 ## Out of scope
 
@@ -456,7 +458,7 @@ LeanIn's OpenSSL bridge remains trusted native code.
     {
       "id": "L0a",
       "title": "Pin the size-aware lower-layer revision",
-      "outcome": "The package pins LeanIn `a8e1252cf2` in the Lake manifest, the package lakefile require and the flake source input; the package and the channel contract build against it; the change is limited to the dependency revision and is conditional on that commit being published/landed.",
+      "outcome": "The package pins LeanIn `a8e1252cf2` in the Lake manifest, the package lakefile require and the flake source input; the package and the channel contract build against it; the change is limited to the dependency revision; that commit is now published/landed as LeanIn `a4381a9` (PR #31).",
       "dependsOn": [
         "L0"
       ],
@@ -541,7 +543,7 @@ LeanIn's OpenSSL bridge remains trusted native code.
     {
       "id": "L1c",
       "title": "Overlapping read admission",
-      "outcome": "A second concurrent public read is typed `busy`; the first reader receives the bytes, and cancellation of a pending read releases the admission only after the carrier read settles.",
+      "outcome": "A second concurrent public read is typed `busy`; the first reader receives the bytes, and a stop/deadline cancellation releases the admission without leaving the guard permanently busy. Explicit `Task.cancel`/carrier-settle is out of scope per LeanIn `a8e1252`'s decision.",
       "dependsOn": [
         "L1a",
         "L1b",
@@ -561,7 +563,7 @@ LeanIn's OpenSSL bridge remains trusted native code.
       "evidence": [
         "two callers on one public channel: the second overlapping read returns the route-typed `.busy` and the first receives the exact peer bytes; a sequential control reads distinct bytes",
         "cancelling a pending read releases the admission only after the carrier read settles; the guard is not left permanently busy",
-        "the lower-layer cancellation-safe EAsync finalizer / carrier-settle mechanism is required; without it this item is prerequisite-blocked and no red is claimed",
+        "the supported cancellation is stop/deadline; explicit `Task.cancel`/carrier-settle is out of scope per LeanIn `a8e1252`'s decision; no red is claimed for the explicit-cancel path",
         "the per-channel guard releases on success, EOF and error, with no byte loss or second consumer"
       ],
       "commit": "leanin: type overlapping reads as busy"
