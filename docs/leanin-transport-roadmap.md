@@ -536,7 +536,8 @@ LeanIn's OpenSSL bridge remains trusted native code.
         "the public `readCancelable?` returns outer `none` on stop and the typed `.transport .deadline` (or `.websocket (.transport .deadline)`) on expiry, with an exact 3-byte withheld payload and `readSize` 3; the next public read returns the exact bytes",
         "CAN1 stop and CAN2 deadline each run over TCP/TLS/WS/WSS; intact relations are green ×3 and each of the eight route/scenario-local cuts reds only its named after-stop/after-deadline bytes relation ×3",
         "the test-only `a8e1252cf2` archive overlay supplies the size-aware lower layer and the bounded pong path; no tracked pin is claimed here",
-        "all C1–C6 and L0 controls stay green in every cut root"
+        "all C1–C6 and L0 controls stay green in every cut root",
+        "the WS/WSS internal `readSize` chunk bound is not observable through the public channel API and is waived by the user (`scidonia/nats-lean#73`); the public whole-message behavior is tested and the internal chunk wiring is source-audited"
       ],
       "commit": "leanin: add stop and deadline cancelable reads"
     },

@@ -2612,7 +2612,7 @@ private def can5WsPhase : IO C2Relation := do
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
   let body : Task.EAsync IO.Error C2Relation := do
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
-    let channel ← can5Connect "ws" (.ws "127.0.0.1" peer.port "/" 3)
+    let channel ← can5Connect "ws" (.ws "127.0.0.1" peer.port "/")
     let (first, second) ← can5ClosePair "CAN5 ws" channel
     can5AwaitPeer "CAN5 ws" clock
       (← Task.EAsync.ofAsync (Task.Async.ofIO peer.settled)) peer.failure
@@ -2644,7 +2644,7 @@ private def can5WssPhase (cert key : System.FilePath) : IO C2Relation := do
   let config : LeanIn.Net.Tls.Config := { caFile := some cert }
   let body : Task.EAsync IO.Error C2Relation := do
     let _ ← Task.MonadAsync.spawn (peer.serve hooks pool clock)
-    let channel ← can5Connect "wss" (.wss "127.0.0.1" peer.port config "/" 3)
+    let channel ← can5Connect "wss" (.wss "127.0.0.1" peer.port config "/")
     let (first, second) ← can5ClosePair "CAN5 wss" channel
     can5AwaitPeer "CAN5 wss" clock
       (← Task.EAsync.ofAsync (Task.Async.ofIO peer.settled)) peer.failure
@@ -2708,6 +2708,440 @@ private def runCan5 : IO UInt32 := do
       cleanup
       pure 2
 
+/-! ## `LBC1`, `LBC2`, `LBC4` — cancelable channel reads
+
+Each scenario runs one `Runtime.runVirtual` computation. The controlled peer
+completes its carrier first, while no timer is armed; the scenario then arms
+the caller's stop or deadline instant and the peer's payload release on the
+harness clock, and only then starts the public read. `runVirtual` advances the
+clock on an idle round, so the stop or deadline instant cannot fire until the
+read has registered its lower readiness wait, and the payload release is
+strictly later. Nothing here sleeps, polls or reads a wall clock.
+
+The relations bind each operand to its source: the result shape to the caller's
+own stop or deadline, the return instant to the scheduled cancellation instant,
+the following public reads to the peer's recorded payload — in `readSize`-
+bounded prefix and exact suffix on the byte carriers, as one whole message on
+the WebSocket carriers — and — for the Ping scenarios — the peer's parsed Pong
+to the payload it sent. A setup failure is exit `2` and is never a relation. -/
+
+/-- The virtual instant, in harness milliseconds from the read's start, at which
+the caller's stop or deadline resolves. -/
+private def lbcCancelOffset : Nat := 250
+
+/-- The virtual instant, in harness milliseconds from the read's start, at which
+the controlled peer releases its payload. -/
+private def lbcReleaseOffset : Nat := 1500
+
+/-- The deterministic binary message the WebSocket peers withhold: 513 bytes,
+one more than the endpoints' 512-byte internal chunk bound, so a whole-message
+read proves the message crossed the bound unsplit. -/
+private def lbcLargeMessage : ByteArray := Id.run do
+  let mut out := ByteArray.empty
+  for i in [0:513] do
+    out := out.push (UInt8.ofNat (0x41 + i % 26))
+  return out
+
+/-- The `readSize` the TCP/TLS cancellation endpoints give `Channel.connect`.
+The public reads after the cancellation result must honour it, so the peer's
+payload arrives as a `lbcByteReadSize`-byte prefix and the exact suffix after
+it, never as one oversized chunk. -/
+private def lbcByteReadSize : UInt64 := 3
+
+/-- The deterministic ASCII payload the TCP/TLS peers withhold: one byte more
+than `lbcByteReadSize`, so a public read that ignored the bound would take the
+whole payload instead of the bounded prefix, and the byte after the bound is
+the exact suffix the next read must return. -/
+private def lbcBytePayload : ByteArray := "L1B!".toUTF8
+
+/-- An unresolved handle a public cancelable read can accept as its stop when the
+scenario's cancellation input is the deadline instead. -/
+private def newCancelTask : IO (Task.Task Unit) := do
+  let cell ← Task.Join.new
+  let token ← Task.Cancel.new
+  return ⟨cell, token⟩
+
+/-- Arm one harness-clock fire at an absolute virtual instant. -/
+private def lbcArm (harness : Runtime.HarnessClock) (instant : Nat) (fire : IO Unit) : IO Unit := do
+  let now ← Runtime.HarnessClock.now harness
+  let cancel ← Task.Cancel.new
+  (Runtime.HarnessClock.clock harness).schedule
+    (Std.Time.Millisecond.Offset.ofNat (instant - now)) cancel fire
+
+/-- Report a scenario's relations, or its setup failure. -/
+private def reportLbc (tag : String) (outcome : Except IO.Error (List C2Relation)) : IO UInt32 :=
+  match outcome with
+  | .error error => do
+    IO.eprintln s!"{tag}|setup|{error}"
+    (← IO.getStdout).flush
+    return 2
+  | .ok relations => reportC2 tag relations
+
+/-- One cancelable-read scenario at the public channel boundary.
+
+The connection is established first, with no timer armed. The scenario then
+arms the stop instant (when the scenario supplies one), the release instant and
+— for a deadline scenario — passes the deadline to the public read itself, and
+observes the result, its instant, the peer's trace at that instant, the
+following public reads and the peer's final trace. When `byteBound` names a
+`readSize`, the first following read must return exactly that many bytes and
+the second the exact remaining suffix; otherwise one whole WebSocket message
+is expected. -/
+private def lbcScenario (tag : String) (harness : Runtime.HarnessClock)
+    (push : Task.Item → BaseIO Unit) (peer : ChannelPeers.CancelPeer)
+    (connect : Task.EAsync Nats.Transport.LeanIn.Error Nats.Transport.LeanIn.Channel)
+    (drain : Bool) (stopAt : Option Nat) (deadline : Option Std.Time.Millisecond.Offset)
+    (expect : Except Nats.Transport.LeanIn.OperationError (Option (Option ByteArray)) → Bool)
+    (expectDetail : String) (checkPong : Bool) (byteBound : Option Nat) (large : Bool) :
+    Task.EAsync IO.Error (List C2Relation) := do
+  let channel ←
+    match ← captureChannel connect with
+    | .ok channel => pure channel
+    | .error error =>
+      throw (IO.userError
+        s!"{tag}: the public channel did not establish ({renderChannelError error})")
+  if drain then
+    let before ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+    drainPreface channel before.infoBytes
+  let start ← Task.EAsync.ofAsync (Task.Async.ofIO (Runtime.HarnessClock.now harness))
+  let stop ← Task.EAsync.ofAsync (Task.Async.ofIO newCancelTask)
+  match stopAt with
+  | some offset =>
+    -- A stop resolution enqueues the read's own continuation when the read is
+    -- pending. This second waiter keeps that resolution an observable event for
+    -- the virtual driver even when the read has already ended another way, so
+    -- the driver reaches the later release instant instead of parking.
+    let _ ← Task.MonadAsync.spawn
+      (Task.EAsync.ofAsync (Task.Async.await stop))
+    Task.EAsync.ofAsync (Task.Async.ofIO (lbcArm harness (start + offset)
+      (Task.Join.resolve stop.cell push ())))
+  | none => pure ()
+  Task.EAsync.ofAsync (Task.Async.ofIO (lbcArm harness (start + lbcReleaseOffset)
+    (Task.Join.resolve peer.releaseCell push ())))
+  let result ← captureOperation
+    (Nats.Transport.LeanIn.Channel.readCancelable? channel stop deadline)
+  let atResult ← Task.EAsync.ofAsync (Task.Async.ofIO (Runtime.HarnessClock.now harness))
+  let traceAtResult ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+  let shapeHolds := expect result
+  let nextRead : Option (Except String (Option ByteArray)) ←
+    if shapeHolds then
+      match ← captureOperation (Nats.Transport.LeanIn.Channel.read? channel) with
+      | .ok value => pure (some (.ok value))
+      | .error error => pure (some (.error (renderOperationError error)))
+    else pure none
+  let suffixRead : Option (Except String (Option ByteArray)) ←
+    match byteBound, nextRead with
+    | some bound, some (.ok (some first)) =>
+      if first.size == bound then
+        match ← captureOperation (Nats.Transport.LeanIn.Channel.read? channel) with
+        | .ok value => pure (some (.ok value))
+        | .error error => pure (some (.error (renderOperationError error)))
+      else pure none
+    | _, _ => pure none
+  closeQuietly tag channel
+  let cell ← Task.EAsync.ofAsync (Task.Async.ofIO peer.settled)
+  Task.EAsync.ofAsync (Task.Async.await cell)
+  match (← Task.EAsync.ofAsync (Task.Async.ofIO peer.failure)) with
+  | some failure =>
+    throw (IO.userError s!"{tag}: the controlled peer reported: {failure.message}")
+  | none => pure ()
+  let traceAfter ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+  let cancelRelation : C2Relation :=
+    { name := "cancel", holds := shapeHolds,
+      detail := s!"the public read returned {renderOperationResult result}; expected \
+{expectDetail}" }
+  let beforeRelation : C2Relation :=
+    { name := "before-release",
+      holds := atResult == start + lbcCancelOffset && traceAtResult.payloadSent.isNone,
+      detail := s!"the public read returned at virtual {atResult - start} ms with the peer's \
+payload event {traceAtResult.payloadSent.isSome}; the cancellation instant was \
+{lbcCancelOffset} ms and the peer's release {lbcReleaseOffset} ms" }
+  let payloadRelation : C2Relation :=
+    match byteBound with
+    | some bound =>
+      let recorded := traceAfter.payloadBytes
+      match nextRead with
+      | some (.ok (some first)) =>
+        if first.size != bound then
+          { name := "payload", holds := false,
+            detail := s!"the next public read returned {first.size} bytes for readSize \
+{bound}; the peer recorded {renderBytes recorded} after its release, so the bounded \
+prefix and its exact suffix were not delivered" }
+        else
+          match suffixRead with
+          | some (.ok (some second)) =>
+            { name := "payload",
+              holds := traceAfter.payloadSent.isSome
+                && first.size == bound
+                && first == recorded.extract 0 bound
+                && second.size == recorded.size - bound
+                && second == recorded.extract bound recorded.size
+                && first.append second == recorded,
+              detail := s!"the next public reads returned {renderBytes first} and then \
+{renderBytes second} for readSize {bound}; the peer recorded {renderBytes recorded} \
+after its release" }
+          | some (.ok none) =>
+            { name := "payload", holds := false,
+              detail := s!"the bounded public read returned {renderBytes first}, then the \
+stream ended instead of returning the peer's suffix; the peer recorded \
+{renderBytes recorded}" }
+          | some (.error message) =>
+            { name := "payload", holds := false,
+              detail := s!"the second public read failed ({message}) instead of returning the \
+peer's suffix; the peer recorded {renderBytes recorded}" }
+          | none =>
+            { name := "payload", holds := false,
+              detail := "the bounded public read was not followed by the suffix read" }
+      | some (.ok none) =>
+        { name := "payload", holds := false,
+          detail := "the next public read ended the stream instead of returning the peer's \
+payload prefix" }
+      | some (.error message) =>
+        { name := "payload", holds := false,
+          detail := s!"the next public read failed ({message}) instead of returning the \
+peer's payload prefix" }
+      | none =>
+        { name := "payload", holds := false,
+          detail := s!"the first read did not stop or reach the typed deadline, so it consumed \
+the peer's payload and left no byte for the next reads (peer payload \
+{renderBytes recorded})" }
+    | none =>
+      match nextRead with
+      | some (.ok (some bytes)) =>
+        { name := "payload",
+          holds := traceAfter.payloadSent.isSome && bytes.size > 0
+            && bytes == traceAfter.payloadBytes
+            && (if large then bytes.size > 512 && traceAfter.payloadBytes.size > 512 else true),
+          detail := s!"the next public read returned {renderBytes bytes}; the peer recorded \
+{renderBytes traceAfter.payloadBytes} after its release" ++
+            (if large then s!"; the read is one whole message larger than 512 bytes" else "") }
+      | some (.ok none) =>
+        { name := "payload", holds := false,
+          detail := "the next public read ended the stream instead of returning the peer's payload" }
+      | some (.error message) =>
+        { name := "payload", holds := false,
+          detail := s!"the next public read failed ({message}) instead of returning the peer's \
+payload" }
+      | none =>
+        { name := "payload", holds := false,
+          detail := s!"the first read did not stop or reach the typed deadline, so it consumed \
+the peer's payload and left no byte for the next read (peer payload \
+{renderBytes traceAfter.payloadBytes})" }
+  let pongRelation : C2Relation :=
+    let expectedPing := peer.pingPayload.getD ByteArray.empty
+    let ordered :=
+      match traceAfter.pongReceived, traceAfter.payloadSent with
+      | some pong, some payload => pong.order < payload.order
+      | _, _ => false
+    let orderDetail :=
+      match traceAfter.pongReceived, traceAfter.payloadSent with
+      | some pong, some payload =>
+        s!"the Pong was learned at order {pong.order} and the payload was sent at order \
+{payload.order}"
+      | _, _ => "the trace is missing the Pong or the payload release"
+    { name := "pong",
+      holds := traceAfter.pingSent.isSome && traceAfter.pongReceived.isSome
+        && traceAfter.pongBytes == expectedPing && ordered,
+      detail := s!"during the exchange, before the peer released its payload, it sent Ping \
+{renderBytes traceAfter.pingBytes} and parsed Pong {renderBytes traceAfter.pongBytes}; {orderDetail}" }
+  if checkPong then
+    return [cancelRelation, beforeRelation, pongRelation, payloadRelation]
+  else
+    return [cancelRelation, beforeRelation, payloadRelation]
+
+/-- Run one cancelable-read scenario on a fresh executor, harness clock and
+blocking pool, serving the peer in the same virtual computation. -/
+private def lbcRun (tag : String) (peer : ChannelPeers.CancelPeer)
+    (body : Runtime.HarnessClock → (Task.Item → BaseIO Unit) →
+      Task.EAsync IO.Error (List C2Relation)) : IO UInt32 := do
+  let harness ← Runtime.HarnessClock.new
+  let hooks ← Runtime.Hooks.new
+  let pool ← Runtime.BlockingPool.new 4
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← Runtime.runVirtual harness executor (do
+    let _ ← Task.MonadAsync.spawn (peer.serve hooks pool)
+    body harness (Runtime.sharedPush executor))
+  peer.shutdown
+  Runtime.BlockingPool.shutdown pool
+  stopRuntime tag
+  reportLbc tag outcome
+
+/-- Run a TLS scenario over one fixed-validity trusted certificate, removing the
+temporary directory however the scenario ends. -/
+private def withLbcCertificate (tag : String)
+    (action : System.FilePath → System.FilePath → IO UInt32) : IO UInt32 := do
+  unless ← checkC2OpenSsl tag do return 2
+  let dir ← IO.FS.createTempDir
+  let cleanup : IO Unit := removeScenarioDir tag dir
+  match ← generateC2Certificate tag dir "trusted" with
+  | none =>
+    cleanup
+    return 2
+  | some (cert, key) =>
+    try
+      let code ← action cert key
+      cleanup
+      pure code
+    catch error =>
+      IO.eprintln s!"{tag}|setup|{error}"
+      (← IO.getStdout).flush
+      cleanup
+      pure 2
+
+/-- `LBC1TCP`: a stop-cancelled plain TCP read returns `none` and leaves the
+peer's payload for the next bounded public reads. -/
+private def runLbc1Tcp : IO UInt32 := do
+  let peer ← ChannelPeers.CancelPeer.start .tcp none lbcBytePayload none
+  lbcRun "LBC1TCP" peer fun harness push =>
+    lbcScenario "LBC1TCP" harness push peer
+      (Nats.Transport.LeanIn.Channel.connect
+        (.tcp "127.0.0.1" peer.port lbcByteReadSize))
+      false (some lbcCancelOffset) none
+      (fun result => match result with
+        | .ok none => true
+        | _ => false)
+      "outer none (the caller's stop)" false (some lbcByteReadSize.toNat) false
+
+/-- `LBC1TLS`: a stop-cancelled direct-TLS read, after the plaintext preface is
+drained, leaves the application payload for the next bounded public reads. -/
+private def runLbc1Tls : IO UInt32 := do
+  withLbcCertificate "LBC1TLS" fun cert key => do
+    let peer ← ChannelPeers.CancelPeer.start .tls (some (cert, key)) lbcBytePayload none
+    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
+    lbcRun "LBC1TLS" peer fun harness push =>
+      lbcScenario "LBC1TLS" harness push peer
+        (Nats.Transport.LeanIn.Channel.connect
+          (.tls "127.0.0.1" peer.port config lbcByteReadSize))
+        true (some lbcCancelOffset) none
+        (fun result => match result with
+          | .ok none => true
+          | _ => false)
+        "outer none (the caller's stop)" false (some lbcByteReadSize.toNat) false
+
+/-- `LBC1WS`: a stop-cancelled plain WebSocket read leaves the whole message for
+the next public read. -/
+private def runLbc1Ws : IO UInt32 := do
+  let peer ← ChannelPeers.CancelPeer.start .ws none lbcLargeMessage none
+  lbcRun "LBC1WS" peer fun harness push =>
+    lbcScenario "LBC1WS" harness push peer
+      (Nats.Transport.LeanIn.Channel.connect (.ws "127.0.0.1" peer.port "/" 512))
+      false (some lbcCancelOffset) none
+      (fun result => match result with
+        | .ok none => true
+        | _ => false)
+      "outer none (the caller's stop)" false none true
+
+/-- `LBC1WSS`: a stop-cancelled verified-WebSocket read leaves the whole message
+for the next public read. -/
+private def runLbc1Wss : IO UInt32 := do
+  withLbcCertificate "LBC1WSS" fun cert key => do
+    let peer ← ChannelPeers.CancelPeer.start .wss (some (cert, key)) lbcLargeMessage none
+    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
+    lbcRun "LBC1WSS" peer fun harness push =>
+      lbcScenario "LBC1WSS" harness push peer
+        (Nats.Transport.LeanIn.Channel.connect (.wss "127.0.0.1" peer.port config "/" 512))
+        false (some lbcCancelOffset) none
+        (fun result => match result with
+          | .ok none => true
+          | _ => false)
+        "outer none (the caller's stop)" false none true
+
+/-- `LBC2TCP`: a plain-TCP deadline read reports `.transport .deadline` and
+leaves the peer's payload for the next bounded public reads. -/
+private def runLbc2Tcp : IO UInt32 := do
+  let peer ← ChannelPeers.CancelPeer.start .tcp none lbcBytePayload none
+  lbcRun "LBC2TCP" peer fun harness push =>
+    lbcScenario "LBC2TCP" harness push peer
+      (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+        (.tcp "127.0.0.1" peer.port lbcByteReadSize))
+      false none (some (Std.Time.Millisecond.Offset.ofNat lbcCancelOffset))
+      (fun result => match result with
+        | .error (.transport .deadline) => true
+        | _ => false)
+      "OperationError.transport .deadline" false (some lbcByteReadSize.toNat) false
+
+/-- `LBC2TLS`: a direct-TLS deadline read, after the preface is drained, reports
+`.transport .deadline` and leaves the application payload for the next bounded
+public reads. -/
+private def runLbc2Tls : IO UInt32 := do
+  withLbcCertificate "LBC2TLS" fun cert key => do
+    let peer ← ChannelPeers.CancelPeer.start .tls (some (cert, key)) lbcBytePayload none
+    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
+    lbcRun "LBC2TLS" peer fun harness push =>
+      lbcScenario "LBC2TLS" harness push peer
+        (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+          (.tls "127.0.0.1" peer.port config lbcByteReadSize))
+        true none (some (Std.Time.Millisecond.Offset.ofNat lbcCancelOffset))
+        (fun result => match result with
+          | .error (.transport .deadline) => true
+          | _ => false)
+        "OperationError.transport .deadline" false (some lbcByteReadSize.toNat) false
+
+/-- `LBC2WS`: a plain-WebSocket deadline read reports
+`.websocket (.transport .deadline)` and leaves the whole message for the next
+public read. -/
+private def runLbc2Ws : IO UInt32 := do
+  let peer ← ChannelPeers.CancelPeer.start .ws none lbcLargeMessage none
+  lbcRun "LBC2WS" peer fun harness push =>
+    lbcScenario "LBC2WS" harness push peer
+      (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+        (.ws "127.0.0.1" peer.port "/" 512))
+      false none (some (Std.Time.Millisecond.Offset.ofNat lbcCancelOffset))
+      (fun result => match result with
+        | .error (.websocket (.transport .deadline)) => true
+        | _ => false)
+      "OperationError.websocket (.transport .deadline)" false none true
+
+/-- `LBC2WSS`: a verified-WebSocket deadline read reports
+`.websocket (.transport .deadline)` and leaves the whole message for the next
+public read. -/
+private def runLbc2Wss : IO UInt32 := do
+  withLbcCertificate "LBC2WSS" fun cert key => do
+    let peer ← ChannelPeers.CancelPeer.start .wss (some (cert, key)) lbcLargeMessage none
+    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
+    lbcRun "LBC2WSS" peer fun harness push =>
+      lbcScenario "LBC2WSS" harness push peer
+        (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+          (.wss "127.0.0.1" peer.port config "/" 512))
+        false none (some (Std.Time.Millisecond.Offset.ofNat lbcCancelOffset))
+        (fun result => match result with
+          | .error (.websocket (.transport .deadline)) => true
+          | _ => false)
+        "OperationError.websocket (.transport .deadline)" false none true
+
+/-- `LBC4WS`: a caller deadline across a real Ping/Pong reports the typed
+WebSocket deadline, the peer parsed the matching Pong, and the next public read
+returns the whole message. -/
+private def runLbc4Ws : IO UInt32 := do
+  let peer ← ChannelPeers.CancelPeer.start .ws none lbcLargeMessage
+    (some "L1B PING".toUTF8)
+  lbcRun "LBC4WS" peer fun harness push =>
+    lbcScenario "LBC4WS" harness push peer
+      (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+        (.ws "127.0.0.1" peer.port "/" 512))
+      false none (some (Std.Time.Millisecond.Offset.ofNat lbcCancelOffset))
+      (fun result => match result with
+        | .error (.websocket (.transport .deadline)) => true
+        | _ => false)
+      "OperationError.websocket (.transport .deadline)" true none true
+
+/-- `LBC4WSS`: the same caller deadline across a Ping/Pong on a verified
+WebSocket. -/
+private def runLbc4Wss : IO UInt32 := do
+  withLbcCertificate "LBC4WSS" fun cert key => do
+    let peer ← ChannelPeers.CancelPeer.start .wss (some (cert, key)) lbcLargeMessage
+      (some "L1B PING".toUTF8)
+    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
+    lbcRun "LBC4WSS" peer fun harness push =>
+      lbcScenario "LBC4WSS" harness push peer
+        (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+          (.wss "127.0.0.1" peer.port config "/" 512))
+        false none (some (Std.Time.Millisecond.Offset.ofNat lbcCancelOffset))
+        (fun result => match result with
+          | .error (.websocket (.transport .deadline)) => true
+          | _ => false)
+        "OperationError.websocket (.transport .deadline)" true none true
+
 end NatsTransportLeanInTest.ContractChannel
 
 open NatsTransportLeanInTest.ContractChannel
@@ -2746,6 +3180,16 @@ def main (args : List String) : IO UInt32 :=
   | ["wss2"] => runWss2
   | ["wss3"] => runWss3
   | ["can5"] => runCan5
+  | ["lbc1tcp"] => runLbc1Tcp
+  | ["lbc1tls"] => runLbc1Tls
+  | ["lbc1ws"] => runLbc1Ws
+  | ["lbc1wss"] => runLbc1Wss
+  | ["lbc2tcp"] => runLbc2Tcp
+  | ["lbc2tls"] => runLbc2Tls
+  | ["lbc2ws"] => runLbc2Ws
+  | ["lbc2wss"] => runLbc2Wss
+  | ["lbc4ws"] => runLbc4Ws
+  | ["lbc4wss"] => runLbc4Wss
   | selector => do
     IO.eprintln s!"channel-contract|setup|unknown selector {selector}"
     return 2

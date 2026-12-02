@@ -59,12 +59,30 @@ has no encoding rule for text. A peer close ends the read as `none`.
 
 **One read size; the carrier owns admission.** `readSize` is the largest number
 of bytes a byte-stream read asks the carrier for, and it also bounds each chunk
-of the direct-TLS preface that `read?` returns; it is recorded on every endpoint
-for a uniform `Endpoint` shape, but a WebSocket route delivers one message
-payload per read and therefore does not split a message by it. Apart from the
-direct-TLS preface `connect` must keep so `read?` can return it, this module adds
-no read or write queue of its own: each operation is one carrier operation, so
-admission, buffering and ordering are the carrier's.
+of the direct-TLS preface that `read?` returns. On a WebSocket route it is the
+upgrade's internal transport-chunk bound — the size the WebSocket layer feeds
+to the carrier's sized read while it parses a frame — so a message payload is
+still delivered whole and never split by it. It is recorded on every endpoint
+for a uniform `Endpoint` shape. Apart from the direct-TLS preface `connect` must
+keep so `read?` can return it, this module adds no read or write queue of its
+own: each operation is one carrier operation, so admission, buffering and
+ordering are the carrier's.
+
+**Cancellation is the caller's stop or deadline, and a cancelled read consumes
+nothing.** `readCancelable?` is the public cancelable read. A stop winner is
+`none`, end of stream `some none`, data `some (some bytes)`, and an expired
+deadline is the route's own typed `.deadline` — `.transport` below a byte
+carrier and `.websocket` above the WebSocket layer. A byte route races only the
+carrier's non-consuming readiness wait through its size-aware cancelable read,
+so a stop or deadline winner leaves every byte for the next public read, and the
+returned chunk stays at most `readSize` bytes with the rest preserved in order.
+A direct-TLS preface `connect` already received is delivered before the
+upgraded stream is consulted. A WebSocket route passes the caller's stop and
+the deadline still owed to the whole read into the layer's cancelable receive,
+which is also where a pending pong write is retained: a stop or deadline that
+wins while a pong is pending leaves that write with the layer, and the one
+later public read that claims it resumes the same send before reading another
+frame.
 
 Trust, certificate verification and the host-name decision are LeanIn's: this
 module passes the endpoint's host and `LeanIn.Net.Tls.Config` through unchanged
@@ -110,11 +128,13 @@ inductive Endpoint where
   | tls (host : String) (port : UInt16) (config : LeanIn.Net.Tls.Config)
       (readSize : UInt64 := 65536)
   /-- A `ws://` server: connect TCP, then upgrade that client to a WebSocket
-  with `target` as the request path. -/
+  with `target` as the request path and `readSize` as the upgrade's internal
+  transport-chunk bound. -/
   | ws (host : String) (port : UInt16) (target : String := "/")
       (readSize : UInt64 := 65536)
   /-- A `wss://` server: connect TCP, complete verified TLS on that client, then
-  upgrade the verified stream to a WebSocket with `target` as the request path. -/
+  upgrade the verified stream to a WebSocket with `target` as the request path
+  and `readSize` as the upgrade's internal transport-chunk bound. -/
   | wss (host : String) (port : UInt16) (config : LeanIn.Net.Tls.Config)
       (target : String := "/") (readSize : UInt64 := 65536)
 
@@ -180,9 +200,16 @@ structure Channel where
   /-- The carrier the connected socket became. -/
   private connected : Connected
   /-- The largest number of bytes one byte-stream read asks for. A WebSocket
-  route delivers one message payload per read, so the value is carried but does
-  not split a message there. -/
+  route delivers one message payload per read, so the value is its upgrade's
+  internal transport-chunk bound and does not split a message there. -/
   private readSize : UInt64
+  /-- The runtime registration bookkeeping a cancelable read's readiness race
+  runs on. Created with the connection, so the public read does not take it
+  from its caller. -/
+  private hooks : LeanIn.Runtime.Hooks
+  /-- The live clock a cancelable read's deadline wait runs on. Created with
+  the connection, so the public read does not take one from its caller. -/
+  private clock : LeanIn.Runtime.Clock
 
 /-- Re-expose a computation's failure as its `Except` value on a wider error
 channel, so `connect` can name the stage that failed instead of letting either
@@ -273,6 +300,24 @@ private def fromWebSocket {α : Type}
     | .ok value => .ok value
     | .error error => .error (.websocket error)) ctx') ctx⟩
 
+/-- Read one chunk through a byte carrier's size-aware cancelable read.
+
+The carrier races only its non-consuming readiness wait against the caller's
+stop and deadline, so either winner leaves the buffered outcome and any
+unreturned suffix for the next read; the returned chunk is at most `readSize`
+bytes. A carrier that has no sized cancelable read is refused rather than read
+unsized, because that would silently ignore the channel's `readSize`. -/
+private def recvCancelable {carrier : Type}
+    (transport : LeanIn.Net.Transport carrier) (connection : carrier)
+    (readSize : UInt64) (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock)
+    (stop : LeanIn.Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
+    LeanIn.Task.EAsync OperationError (Option (Option ByteArray)) :=
+  match transport.recvSized? with
+  | none =>
+      throw (.transport (.io
+        "the byte carrier cannot honour the channel's readSize"))
+  | some recv => fromTransport (recv hooks clock connection readSize stop deadline)
+
 /-- Read one binary message's payload from a WebSocket client.
 
 A binary message is the byte stream. `none` is the end of the stream, which the
@@ -296,6 +341,49 @@ this channel carries binary payloads"))
   | .ok (some (.ping _)) => readWebSocket client
   | .ok (some (.pong _)) => readWebSocket client
   | .ok (some (.close _ _)) => return none
+
+/-- Read one binary message's payload from a WebSocket client cancelably.
+
+The layer's cancelable receive is given the caller's stop and the deadline
+still owed to this whole read, so a control event it answers does not reset the
+budget. `none` is the caller's stop, `some none` the end of the stream, and
+`some (some bytes)` one whole binary message, whatever `readSize` bounded the
+transport chunks that carried it. The layer already answers a `ping` or records
+a `pong`, so those are not data and the read continues with the remaining
+budget. A pong write the layer could not complete before the stop or deadline
+stays with the layer, and the next public read claims it and resumes the same
+send. A text message remains a protocol failure for this binary channel. -/
+private partial def readWebSocketCancelable {carrier : Type}
+    (client : LeanIn.Net.WebSocket.Client carrier) (clock : LeanIn.Runtime.Clock)
+    (started : Option Nat) (stop : LeanIn.Task.Task Unit)
+    (deadline : Option Std.Time.Millisecond.Offset) :
+    LeanIn.Task.EAsync OperationError (Option (Option ByteArray)) := do
+  let remaining ← match deadline, started with
+    | some offset, some begin =>
+        let now ← liftIO (clock.now : IO Nat)
+        let elapsedMs := (now - begin) / 1000000
+        let ms := offset.toInt - Int.ofNat elapsedMs
+        if ms <= 0 then
+          throw (.websocket (.transport .deadline))
+        else
+          pure (some (Std.Time.Millisecond.Offset.ofInt ms))
+    | _, _ => pure none
+  match (← captureAs (LeanIn.Net.WebSocket.recv? client stop remaining) :
+      Except LeanIn.Net.WebSocket.Error
+        (Option (Option LeanIn.Net.WebSocket.Message))) with
+  | .error error => throw (.websocket error)
+  | .ok none => return none
+  | .ok (some none) => return (some none)
+  | .ok (some (some (.binary bytes))) => return (some (some bytes))
+  | .ok (some (some (.text text))) =>
+      throw (.websocket (.protocol
+        s!"the WebSocket peer sent a text message of {text.utf8ByteSize} bytes; \
+this channel carries binary payloads"))
+  | .ok (some (some (.ping _))) =>
+      readWebSocketCancelable client clock started stop deadline
+  | .ok (some (some (.pong _))) =>
+      readWebSocketCancelable client clock started stop deadline
+  | .ok (some (some (.close _ _))) => return (some none)
 
 /-- Send a WebSocket close frame and release the layer's transport. The
 WebSocket client records the outcome of its first close; the byte channel's
@@ -329,40 +417,21 @@ private def takePreface (preface : Std.Mutex Preface) (size : UInt64) :
 
 namespace Channel
 
-/-- Connect a channel from its endpoint.
+/-- Establish a channel on a supplied runtime bookkeeping and clock pair.
 
-For `tcp://` this is one `Tcp.Client` connect. For `tls://` it is the direct-TLS
-sequence on one socket: connect the TCP client, read the plaintext `INFO`
-preface on it, then upgrade that same client with `Tls.start`.
-
-For `wss://` this is verification and then the WebSocket upgrade: connect the
-TCP client, upgrade that client with `Tls.start`, then hand
-`Tls.Stream.transport` of the verified stream to `WebSocket.connectOver` with
-the endpoint's target. The upgrade travels inside the verified session, so a
-peer the TLS stage refuses never receives an upgrade request. The WebSocket
-client takes the stream over; its own failed upgrade closes the stream.
-
-For `ws://` the same WebSocket upgrade runs over the plain TCP client, with no
-TLS stage in between.
-
-A caller may bound the direct-TLS plaintext preface read with an absolute
-monotonic-millisecond deadline. When it expires while the preface is still
-outstanding, the TCP client socket — still hidden inside this computation — is
-closed before the failure is reported, and the failure is the TLS layer's
-`.timeout` constructor. No deadline leaves the preface read unbounded, which is
-how every call without one behaves.
-
-The returned channel exists only after establishment succeeded; every failure
-returns the pinned typed cause and leaves no channel.
--/
-def connect (endpoint : Endpoint) (prefaceDeadlineMs : Option Nat := none) :
+Production `connect` supplies `LeanIn.Runtime.Hooks.new` and
+`Runtime.Clock.live`; the test-only seam in `Channel.Testing` supplies a harness
+clock, so a cancelable read's deadline is advanced rather than waited out on the
+wall clock. -/
+private def connectWith (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock)
+    (endpoint : Endpoint) (prefaceDeadlineMs : Option Nat) :
     LeanIn.Task.EAsync Error Channel := do
   match endpoint with
   | .tcp host port readSize =>
     match (← captureAs (LeanIn.Net.Tcp.connectHost host port) :
         Except LeanIn.Net.Error (LeanIn.Net.Tcp.Client)) with
     | .error error => throw (.connect error)
-    | .ok tcp => return ⟨.tcp tcp, readSize⟩
+    | .ok tcp => return ⟨.tcp tcp, readSize, hooks, clock⟩
   | .tls host port config readSize =>
     match (← captureAs (LeanIn.Net.Tcp.connectHost host port) :
         Except LeanIn.Net.Error (LeanIn.Net.Tcp.Client)) with
@@ -387,21 +456,19 @@ def connect (endpoint : Endpoint) (prefaceDeadlineMs : Option Nat := none) :
         | .ok stream =>
           let preface ← (liftIO (Std.Mutex.new { bytes := info, delivered := 0 }) :
             LeanIn.Task.EAsync Error (Std.Mutex Preface))
-          return ⟨.tls stream preface, readSize⟩
+          return ⟨.tls stream preface, readSize, hooks, clock⟩
   | .ws host port target readSize =>
     match (← captureAs (LeanIn.Net.Tcp.connectHost host port) :
         Except LeanIn.Net.Error (LeanIn.Net.Tcp.Client)) with
     | .error error => throw (.connect error)
     | .ok tcp =>
-      let hooks ← (liftIO LeanIn.Runtime.Hooks.new :
-        LeanIn.Task.EAsync Error LeanIn.Runtime.Hooks)
-      let clock := LeanIn.Runtime.Clock.live hooks
       match (← captureAs (LeanIn.Net.WebSocket.connectOver
-          LeanIn.Net.Tcp.transport hooks clock tcp s!"{host}:{port}" target) :
+          LeanIn.Net.Tcp.transport hooks clock tcp s!"{host}:{port}" target
+          (readSize := some readSize)) :
           Except LeanIn.Net.WebSocket.Error
             (LeanIn.Net.WebSocket.Client LeanIn.Net.Tcp.Client)) with
       | .error error => throw (.websocket error)
-      | .ok client => return ⟨.ws client, readSize⟩
+      | .ok client => return ⟨.ws client, readSize, hooks, clock⟩
   | .wss host port config target readSize =>
     match (← captureAs (LeanIn.Net.Tcp.connectHost host port) :
         Except LeanIn.Net.Error (LeanIn.Net.Tcp.Client)) with
@@ -411,16 +478,48 @@ def connect (endpoint : Endpoint) (prefaceDeadlineMs : Option Nat := none) :
           Except LeanIn.Net.Tls.Error LeanIn.Net.Tls.Stream) with
       | .error error => throw (.tls error)
       | .ok stream =>
-        let hooks ← (liftIO LeanIn.Runtime.Hooks.new :
-          LeanIn.Task.EAsync Error LeanIn.Runtime.Hooks)
-        let clock := LeanIn.Runtime.Clock.live hooks
         match (← captureAs (LeanIn.Net.WebSocket.connectOver
             (LeanIn.Net.Tls.Stream.transport stream) hooks clock stream
-            s!"{host}:{port}" target) :
+            s!"{host}:{port}" target (readSize := some readSize)) :
             Except LeanIn.Net.WebSocket.Error
               (LeanIn.Net.WebSocket.Client LeanIn.Net.Tls.Stream)) with
         | .error error => throw (.websocket error)
-        | .ok client => return ⟨.wss client, readSize⟩
+        | .ok client => return ⟨.wss client, readSize, hooks, clock⟩
+
+/-- Connect a channel from its endpoint.
+
+For `tcp://` this is one `Tcp.Client` connect. For `tls://` it is the direct-TLS
+sequence on one socket: connect the TCP client, read the plaintext `INFO`
+preface on it, then upgrade that same client with `Tls.start`.
+
+For `wss://` this is verification and then the WebSocket upgrade: connect the
+TCP client, upgrade that client with `Tls.start`, then hand
+`Tls.Stream.transport` of the verified stream to `WebSocket.connectOver` with
+the endpoint's target. The upgrade travels inside the verified session, so a
+peer the TLS stage refuses never receives an upgrade request. The WebSocket
+client takes the stream over; its own failed upgrade closes the stream.
+
+For `ws://` the same WebSocket upgrade runs over the plain TCP client, with no
+TLS stage in between.
+
+A caller may bound the direct-TLS plaintext preface read with an absolute
+monotonic-millisecond deadline. When it expires while the preface is still
+outstanding, the TCP client socket — still hidden inside this computation — is
+closed before the failure is reported, and the failure is the TLS layer's
+`.timeout` constructor. No deadline leaves the preface read unbounded, which is
+how every call without one behaves.
+
+The returned channel exists only after establishment succeeded; every failure
+returns the pinned typed cause and leaves no channel. It also keeps the
+runtime's registration bookkeeping and live clock, on which its cancelable read
+races readiness and waits out a deadline without asking its caller for either.
+-/
+def connect (endpoint : Endpoint) (prefaceDeadlineMs : Option Nat := none) :
+    LeanIn.Task.EAsync Error Channel := do
+  let hooks ← (liftIO LeanIn.Runtime.Hooks.new :
+    LeanIn.Task.EAsync Error LeanIn.Runtime.Hooks)
+  let clock := LeanIn.Runtime.Clock.live hooks
+  connectWith hooks clock endpoint prefaceDeadlineMs
 
 /-- Read the next chunk of the byte stream.
 
@@ -445,6 +544,55 @@ def read? (channel : Channel) :
       | none => fromTransport (LeanIn.Net.Tls.recv stream channel.readSize)
   | .ws client => readWebSocket client
   | .wss client => readWebSocket client
+
+/-- Read the next chunk as a stop- or deadline-cancelable operation.
+
+The result shape is LeanIn's: outer `none` is the caller's stop, `some none` is
+the end of the stream, and `some (some bytes)` is data. An expired deadline is
+the route's typed `.deadline` on `OperationError`; a closed carrier or a
+concurrent read is that carrier's `.closed` or `.busy`, unchanged.
+
+For a byte route the carrier's size-aware cancelable read races only its
+non-consuming readiness wait, so a stop or deadline winner consumes no byte and
+the next read receives the same bytes in the same order; the returned chunk is
+at most `readSize` bytes with any suffix preserved. A direct-TLS preface
+`connect` already received is delivered first, in `readSize`-bounded chunks,
+because those bytes are the channel's own and arrived before the upgraded
+stream. A WebSocket route receives through the layer's cancelable path with the
+same stop and the deadline still owed to the whole read, so a message is
+returned whole and a pong write left pending by a cancellation stays with the
+layer, which owns that send and resumes it on the next read. The channel
+neither races nor cancels that retained sender, and a `none` deadline leaves
+the wait indefinite: no default timeout is added. The deadline is a duration
+measured from this call. The connection keeps the runtime's registration
+bookkeeping and live clock, so neither is a parameter here and no executor is
+owned.
+-/
+def readCancelable? (channel : Channel) (stop : LeanIn.Task.Task Unit)
+    (deadline : Option Std.Time.Millisecond.Offset) :
+    LeanIn.Task.EAsync OperationError (Option (Option ByteArray)) :=
+  match channel.connected with
+  | .tcp client =>
+      recvCancelable LeanIn.Net.Tcp.transport client channel.readSize
+        channel.hooks channel.clock stop deadline
+  | .tls stream preface => do
+      match ← liftIO (takePreface preface channel.readSize) with
+      | some bytes => return (some (some bytes))
+      | none =>
+          recvCancelable (LeanIn.Net.Tls.Stream.transport stream) stream
+            channel.readSize channel.hooks channel.clock stop deadline
+  | .ws client =>
+      match deadline with
+      | none => readWebSocketCancelable client channel.clock none stop none
+      | some _ => do
+          let started ← liftIO (channel.clock.now : IO Nat)
+          readWebSocketCancelable client channel.clock (some started) stop deadline
+  | .wss client =>
+      match deadline with
+      | none => readWebSocketCancelable client channel.clock none stop none
+      | some _ => do
+          let started ← liftIO (channel.clock.now : IO Nat)
+          readWebSocketCancelable client channel.clock (some started) stop deadline
 
 /-- Write one whole buffer.
 
@@ -494,6 +642,37 @@ def close (channel : Channel) : LeanIn.Task.EAsync OperationError Unit :=
       fromTransport (LeanIn.Net.Tls.close stream)
   | .ws client => closeWebSocket client
   | .wss client => closeWebSocket client
+
+/-! **Test-only seams.** Nothing here is part of the production channel surface:
+`connect` always supplies `Runtime.Clock.live`, and a caller of the production
+API never observes this namespace. -/
+namespace Testing
+
+/-- **Test-only:** connect a channel on a harness clock.
+
+The connection is built by the same `connectWith` sequence as `connect`, so
+every route — including the WebSocket client's retained clock from
+`connectOver` — uses the harness clock for timer operations. The harness stores
+its virtual instant in milliseconds, while `Clock.now` is measured in
+nanoseconds; this seam scales only the `now` reading so deadline accounting
+matches the production clock contract. A scenario run with
+`Runtime.runVirtual harness executor …` then advances an armed deadline on an
+idle round instead of waiting on the wall clock, and may also call
+`Runtime.HarnessClock.advance` explicitly. The connect-time preface read is left
+unbounded, so no wall-clock deadline enters such a scenario. -/
+def connectWithHarnessClock (harness : LeanIn.Runtime.HarnessClock)
+    (endpoint : Endpoint) :
+    LeanIn.Task.EAsync Error Channel := do
+  let hooks ← (liftIO LeanIn.Runtime.Hooks.new :
+    LeanIn.Task.EAsync Error LeanIn.Runtime.Hooks)
+  let harnessClock := LeanIn.Runtime.HarnessClock.clock harness
+  let clock := { harnessClock with
+    now := do
+      return (← harnessClock.now) * 1_000_000
+  }
+  connectWith hooks clock endpoint none
+
+end Testing
 
 end Channel
 

@@ -3775,6 +3775,407 @@ partial def WssClosePeer.serve (p : WssClosePeer) (hooks : Runtime.Hooks)
                                 Task.EAsync.ofAsync (Task.Async.ofIO (p.recordSummary id summary))
                                 c2SettleNow p.settle
 
+/-! ## Controlled peers for the cancelable channel reads
+
+Each `LBC1`/`LBC2`/`LBC4` scenario needs a peer that withholds its application
+bytes until the scenario itself resolves a release handle at a stated virtual
+instant. The peer establishes its carrier, records the exact payload it will
+send, and sends nothing before that resolution, so a read that ends earlier
+ended on the caller's own stop or deadline and left the payload for the next
+public read.
+
+The release is a `Task.Join` cell the scenario resolves through
+`Runtime.HarnessClock.schedule`; the peer never waits on a clock of its own. The
+one connection the scenario opens is served, and the peer's route body settles
+once its payload is recorded so the scenario can read the trace, then keeps the
+connection alive until the caller closes it. -/
+
+/-- The carrier a cancelable-read peer serves. -/
+inductive CancelRoute where
+  /-- A plain TCP connection. -/
+  | tcp
+  /-- A direct-TLS connection with a plaintext `INFO` preface. -/
+  | tls
+  /-- A plain WebSocket connection. -/
+  | ws
+  /-- A verified TLS WebSocket connection. -/
+  | wss
+  deriving Repr, BEq
+
+/-- What the peer observed, each event bound to the front connection and to the
+order the peer learned it. `payloadBytes` is the exact array the peer sent, so a
+caller's read is compared with what went on the wire rather than with a retyped
+literal. -/
+structure CancelTrace where
+  /-- The accepted connection. -/
+  accepted : Option ConnectionEvent := none
+  /-- The plaintext `INFO` line sent on a direct-TLS connection. -/
+  infoSent : Option ConnectionEvent := none
+  /-- The exact plaintext `INFO` bytes the peer sent. -/
+  infoBytes : ByteArray := ByteArray.empty
+  /-- A child completed the pinned TLS handshake. -/
+  handshake : Option ConnectionEvent := none
+  /-- The peer parsed the WebSocket Upgrade request. -/
+  upgrade : Option ConnectionEvent := none
+  /-- The peer sent the `101` response. -/
+  upgradeResponse : Option ConnectionEvent := none
+  /-- The peer sent its Ping frame. -/
+  pingSent : Option ConnectionEvent := none
+  /-- The peer parsed the caller's Pong frame. -/
+  pongReceived : Option ConnectionEvent := none
+  /-- The exact Ping payload the peer sent. -/
+  pingBytes : ByteArray := ByteArray.empty
+  /-- The exact Pong payload the peer parsed. -/
+  pongBytes : ByteArray := ByteArray.empty
+  /-- The peer sent its application payload after the release. -/
+  payloadSent : Option ConnectionEvent := none
+  /-- The exact application payload the peer sent. -/
+  payloadBytes : ByteArray := ByteArray.empty
+  deriving BEq
+
+/-- The peer's mutable record: the event ordinal, the trace and the first setup
+failure. -/
+private structure CancelState where
+  events : Nat := 0
+  trace : CancelTrace := {}
+  failure : Option Failure := none
+
+/-- A bound peer whose single accepted connection withholds its payload until
+`releaseCell` is resolved. -/
+structure CancelPeer where
+  private listener : Runtime.Listener
+  /-- The loopback port the listener accepted on. -/
+  port : UInt16
+  private route : CancelRoute
+  private cert : Option (System.FilePath × System.FilePath)
+  private payload : ByteArray
+  /-- The Ping payload the peer sends before withholding its message, when the
+  scenario asks for a Ping/Pong exchange. -/
+  pingPayload : Option ByteArray
+  /-- The release the scenario resolves at its stated virtual instant. -/
+  releaseCell : Task.Join Unit
+  private releaseToken : Task.Cancel
+  private state : Std.Mutex CancelState
+  private settle : Task.Join Unit
+  private settleToken : Task.Cancel
+  private children : Std.Mutex (Array (IO Unit))
+
+/-- Bind a loopback listener for one accepted connection on `route`. A `tls` or
+`wss` route needs the certificate and key its child presents. -/
+def CancelPeer.start (route : CancelRoute) (cert : Option (System.FilePath × System.FilePath))
+    (payload : ByteArray) (ping : Option ByteArray) : IO CancelPeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ChannelPeers: the cancelable-read listener was bound to an IPv6 address")
+  let state ← Std.Mutex.new ({} : CancelState)
+  let settle ← (Task.Join.new : IO (Task.Join Unit))
+  let settleToken ← (Task.Cancel.new : IO Task.Cancel)
+  let releaseCell ← (Task.Join.new : IO (Task.Join Unit))
+  let releaseToken ← (Task.Cancel.new : IO Task.Cancel)
+  let children ← Std.Mutex.new (#[] : Array (IO Unit))
+  return { listener, port, route, cert, payload, pingPayload := ping,
+           releaseCell, releaseToken, state, settle, settleToken, children }
+
+/-- The peer's trace so far. -/
+def CancelPeer.trace (p : CancelPeer) : IO CancelTrace :=
+  p.state.atomically do return (← get).trace
+
+/-- The peer's first setup failure, if any. -/
+def CancelPeer.failure (p : CancelPeer) : IO (Option Failure) :=
+  p.state.atomically do return (← get).failure
+
+/-- The peer's settle cell, resolved once its payload is recorded or a setup
+failure is noticed. -/
+def CancelPeer.settled (p : CancelPeer) : IO (Task.Task Unit) :=
+  pure ⟨p.settle, p.settleToken⟩
+
+/-- Kill every child this peer started. -/
+def CancelPeer.shutdown (p : CancelPeer) : IO Unit := do
+  let kills ← p.children.atomically do
+    let ks ← get
+    set (#[] : Array (IO Unit))
+    return ks
+  let mut failures : Array String := #[]
+  for kill in kills do
+    try kill catch error => failures := failures.push (toString error)
+  unless failures.isEmpty do
+    throw (IO.userError
+      s!"ChannelPeers: {failures.size} of the cancelable-read peer's children could not be killed: \
+{failures.toList.foldl (fun acc failure => acc ++ "; " ++ failure) ""}")
+
+private def CancelPeer.recordEvent (p : CancelPeer)
+    (setter : CancelTrace → ConnectionEvent → CancelTrace) (id : Nat) : IO Unit :=
+  p.state.atomically do
+    let s ← get
+    set { s with events := s.events + 1,
+                 trace := setter s.trace { id, order := s.events } }
+
+private def CancelPeer.noteFailure (p : CancelPeer) (message : String) : IO Bool :=
+  p.state.atomically do
+    let s ← get
+    if s.failure.isNone then
+      set { s with failure := some { cause := .other, message } }
+      return true
+    else
+      return false
+
+/-- Await the scenario's release of this peer's payload. -/
+private def CancelPeer.awaitRelease (p : CancelPeer) : Task.EAsync IO.Error Unit :=
+  Task.EAsync.ofAsync (Task.Async.await ⟨p.releaseCell, p.releaseToken⟩)
+
+/-- Run a blocking child-handle operation without a clock: the peer has no bound
+of its own to arm, and the scenario's virtual clock must not advance a real
+subprocess read to a timeout. -/
+private def cancelChildRead {α : Type} (pool : Runtime.BlockingPool) (hooks : Runtime.Hooks)
+    (operation : String) (act : IO α) : Task.EAsync IO.Error α := do
+  match (← (capture (Runtime.spawnBlockingE pool hooks act) :
+      Task.EAsync IO.Error (Except IO.Error α))) with
+  | .ok value => pure value
+  | .error error => throw (IO.userError s!"{operation}: {error}")
+
+/-- Drain the caller's connection to its end, so the accepted handle outlives
+the payload send and the caller's close is read rather than refused. -/
+private partial def cancelDrainConn (front : Runtime.Conn) (hooks : Runtime.Hooks)
+    (fuel : Nat) : Task.EAsync IO.Error Unit := do
+  if fuel == 0 then pure ()
+  else
+    match (← (capture (Runtime.Conn.recv front hooks 65536) :
+        Task.EAsync IO.Error (Except IO.Error (Option ByteArray)))) with
+    | .ok none => pure ()
+    | .ok (some _) => cancelDrainConn front hooks (fuel - 1)
+    | .error _ => pure ()
+
+/-- Start one child for `p` and keep it alive for the peer's lifetime. -/
+private def cancelStartChild (p : CancelPeer) : Task.EAsync IO.Error (IO.Process.Child serverStdio) := do
+  let some (cert, key) := p.cert
+    | throw (IO.userError "the cancelable-read peer needs a certificate for a TLS route")
+  let child ← Task.EAsync.ofAsync (Task.Async.ofIO (spawnChildWith cert key))
+  Task.EAsync.ofAsync (Task.Async.ofIO
+    (p.children.atomically do set ((← get).push child.kill)))
+  pure child
+
+/-- Unwrap a child operation's own `Except String` result on the peer's error
+channel, naming the operation when the child reported a failure. -/
+private def cancelChildStep {α : Type} (pool : Runtime.BlockingPool) (hooks : Runtime.Hooks)
+    (operation : String) (act : IO (Except String α)) : Task.EAsync IO.Error α := do
+  match (← cancelChildRead pool hooks operation act) with
+  | .ok value => pure value
+  | .error message => throw (IO.userError s!"{operation}: {message}")
+
+/-- Write one frame to a TLS child's stdin, reporting its failure. -/
+private def cancelChildSend (pool : Runtime.BlockingPool) (hooks : Runtime.Hooks)
+    (child : IO.Process.Child serverStdio) (bytes : ByteArray) :
+    Task.EAsync IO.Error Unit := do
+  match (← cancelChildRead pool hooks "the TLS child's frame write"
+      (c2WriteChild child bytes)) with
+  | .ok () => pure ()
+  | .error message => throw (IO.userError message)
+
+/-- Learn the child's address, dial it, and claim the backend connection. -/
+private def cancelDialChild (pool : Runtime.BlockingPool) (hooks : Runtime.Hooks)
+    (child : IO.Process.Child serverStdio) :
+    Task.EAsync IO.Error (Runtime.Conn × ByteArray) := do
+  let (port, rest) ← cancelChildStep pool hooks "the TLS child's announcement read"
+    (c2ChildPort child.stdout ByteArray.empty)
+  let client ← liftTransport (LeanIn.Net.Tcp.connectHost "127.0.0.1" port)
+  let backend ← liftTransport (LeanIn.Net.Tcp.claim client)
+  pure (backend, rest)
+
+/-- Relay the caller's socket to the child and back. A relay failure is the
+peer's setup failure, reported once, never an observation. -/
+private def cancelRelays (p : CancelPeer) (hooks : Runtime.Hooks)
+    (front backend : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  let ended ← Task.EAsync.ofAsync (Task.Async.ofIO (IO.mkRef (none : Option CallerEnd)))
+  let report (error : IO.Error) : Task.EAsync IO.Error Unit := do
+    let recorded ← Task.EAsync.ofAsync (Task.Async.ofIO (p.noteFailure (toString error)))
+    if recorded then c2SettleNow p.settle
+  let _ ← Task.MonadAsync.spawn
+    (reportBodyFailure report (relayFront hooks front backend ended))
+  let _ ← Task.MonadAsync.spawn
+    (reportBodyFailure report (relay hooks backend front))
+  pure ()
+
+/-- Read the child's handshake marker and banner, then record the handshake on
+`id`. Returns the child-output bytes after the banner. -/
+private def cancelHandshake (p : CancelPeer) (pool : Runtime.BlockingPool)
+    (hooks : Runtime.Hooks) (child : IO.Process.Child serverStdio) (rest : ByteArray)
+    (id : Nat) : Task.EAsync IO.Error ByteArray := do
+  let (_, rest1) ← cancelChildStep pool hooks "the TLS child's cipher-marker read"
+    (c2ReadUntil child.stdout c2MarkerNeedle 262144 rest)
+  let (_, rest2) ← cancelChildStep pool hooks "the TLS child's banner read"
+    (c2ReadUntil child.stdout c2BannerNeedle 262144 rest1)
+  Task.EAsync.ofAsync (Task.Async.ofIO
+    (p.recordEvent (fun trace event => { trace with handshake := some event }) id))
+  pure rest2
+
+/-- Send the final application payload: record it, settle, and leave the
+connection open for the caller's close. -/
+private def cancelSendPayload (p : CancelPeer) (send : Task.EAsync IO.Error Unit)
+    (id : Nat) : Task.EAsync IO.Error Unit := do
+  send
+  Task.EAsync.ofAsync (Task.Async.ofIO
+    (p.recordEvent (fun trace event =>
+      { trace with payloadSent := some event, payloadBytes := p.payload }) id))
+  c2SettleNow p.settle
+
+/-- Serve one plain TCP connection: accept, withhold, release, send, settle. -/
+private def CancelPeer.serveTcp (p : CancelPeer) (hooks : Runtime.Hooks) (id : Nat)
+    (front : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  p.awaitRelease
+  cancelSendPayload p (Runtime.Conn.send front hooks p.payload) id
+  cancelDrainConn front hooks 64
+
+/-- Serve one direct-TLS connection: send the plaintext `INFO`, complete the
+handshake on the child, withhold, release, send, settle. -/
+private def CancelPeer.serveTls (p : CancelPeer) (hooks : Runtime.Hooks)
+    (pool : Runtime.BlockingPool) (id : Nat) (front : Runtime.Conn) :
+    Task.EAsync IO.Error Unit := do
+  match (← (capture (Runtime.Conn.send front hooks c2InfoLine) :
+      Task.EAsync IO.Error (Except IO.Error Unit))) with
+  | .error error => throw (IO.userError s!"the peer could not send its INFO line: {error}")
+  | .ok () =>
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (p.recordEvent (fun trace event =>
+        { trace with infoSent := some event, infoBytes := c2InfoLine }) id))
+  let child ← cancelStartChild p
+  let (backend, rest0) ← cancelDialChild pool hooks child
+  cancelRelays p hooks front backend
+  let _ ← cancelHandshake p pool hooks child rest0 id
+  p.awaitRelease
+  cancelChildSend pool hooks child p.payload
+  cancelSendPayload p (pure ()) id
+
+/-- The one valid `101` for the observed key, sent to the caller's socket. -/
+private def cancelSend101 (key : String) (send : ByteArray → Task.EAsync IO.Error Unit) :
+    Task.EAsync IO.Error Unit :=
+  send (wss101 key).toUTF8
+
+/-- Send a Ping frame to `id` and read the caller's Pong. `none` is the
+connection ending before a complete Pong. -/
+private def CancelPeer.pingPong (p : CancelPeer) (id : Nat)
+    (send : ByteArray → Task.EAsync IO.Error Unit)
+    (readPong : Task.EAsync IO.Error (Except String (Option (ByteArray × ByteArray)))) :
+    Task.EAsync IO.Error ByteArray := do
+  let some ping := p.pingPayload
+    | throw (IO.userError "the peer has no Ping payload to send")
+  send (c2EncodeServerFrame 0x9 ping)
+  Task.EAsync.ofAsync (Task.Async.ofIO
+    (p.recordEvent (fun trace event =>
+      { trace with pingSent := some event, pingBytes := ping }) id))
+  match ← readPong with
+  | .error message => throw (IO.userError message)
+  | .ok none => throw (IO.userError "the connection ended before the client's Pong")
+  | .ok (some (payload, rest)) =>
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (p.recordEvent (fun trace event =>
+        { trace with pongReceived := some event, pongBytes := payload }) id))
+    pure rest
+
+/-- Serve one plain WebSocket connection. -/
+private def CancelPeer.serveWs (p : CancelPeer) (hooks : Runtime.Hooks) (id : Nat)
+    (front : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  match ← readFrontUpgrade hooks front ByteArray.empty 16 with
+  | .error message => throw (IO.userError message)
+  | .ok head =>
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (p.recordEvent (fun trace event => { trace with upgrade := some event }) id))
+    match head.headerValue? "sec-websocket-key".toUTF8 with
+    | none => throw (IO.userError "the Upgrade request carried no Sec-WebSocket-Key")
+    | some key =>
+      cancelSend101 key (fun bytes => Runtime.Conn.send front hooks bytes)
+      Task.EAsync.ofAsync (Task.Async.ofIO
+        (p.recordEvent (fun trace event =>
+          { trace with upgradeResponse := some event }) id))
+      match p.pingPayload with
+      | some _ =>
+        let _ ← p.pingPong id (fun bytes => Runtime.Conn.send front hooks bytes)
+          (can5NextFrame 0xA front hooks ByteArray.empty 256)
+      | none => pure ()
+      p.awaitRelease
+      cancelSendPayload p (Runtime.Conn.send front hooks
+        (c2EncodeServerFrame 0x2 p.payload)) id
+      match ← can5NextFrame 0x8 front hooks ByteArray.empty 256 with
+      | .ok (some (payload, _)) =>
+        match (← (capture (Runtime.Conn.send front hooks
+            (c2EncodeServerFrame 0x8 payload)) :
+          Task.EAsync IO.Error (Except IO.Error Unit))) with
+        | .error _ => pure ()
+        | .ok () => pure ()
+      | _ => pure ()
+
+/-- Serve one verified WebSocket connection over a TLS child. -/
+private def CancelPeer.serveWss (p : CancelPeer) (hooks : Runtime.Hooks)
+    (pool : Runtime.BlockingPool) (id : Nat) (front : Runtime.Conn) :
+    Task.EAsync IO.Error Unit := do
+  let child ← cancelStartChild p
+  let (backend, rest0) ← cancelDialChild pool hooks child
+  cancelRelays p hooks front backend
+  let rest2 ← cancelHandshake p pool hooks child rest0 id
+  let (headBytes, rest3) ← cancelChildStep pool hooks "the decrypted Upgrade head read"
+    (c2ReadHeadHandle child.stdout rest2 256)
+  match LeanIn.Http.H1.parseHead headBytes 0 {} with
+  | .incomplete => throw (IO.userError "the decrypted Upgrade head was incomplete")
+  | .failed error =>
+    throw (IO.userError s!"the decrypted Upgrade head did not parse: {repr error}")
+  | .ok head _ =>
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (p.recordEvent (fun trace event => { trace with upgrade := some event }) id))
+    match head.headerValue? "sec-websocket-key".toUTF8 with
+    | none => throw (IO.userError "the Upgrade request carried no Sec-WebSocket-Key")
+    | some key =>
+      cancelChildSend pool hooks child (wss101 key).toUTF8
+      Task.EAsync.ofAsync (Task.Async.ofIO
+        (p.recordEvent (fun trace event =>
+          { trace with upgradeResponse := some event }) id))
+      let restAfterPong ←
+        match p.pingPayload with
+        | some _ =>
+          let readPong : Task.EAsync IO.Error
+              (Except String (Option (ByteArray × ByteArray))) := do
+            match (← cancelChildRead pool hooks "the client's Pong frame"
+                (can5ReadFrameHandle 0xA child.stdout rest3 256)) with
+            | .ok frame => pure (.ok (some frame))
+            | .error message => pure (.error message)
+          p.pingPong id (fun bytes => cancelChildSend pool hooks child bytes) readPong
+        | none => pure rest3
+      p.awaitRelease
+      cancelChildSend pool hooks child (c2EncodeServerFrame 0x2 p.payload)
+      cancelSendPayload p (pure ()) id
+      match (← cancelChildRead pool hooks "the client's close frame"
+          (can5ReadFrameHandle 0x8 child.stdout restAfterPong 256)) with
+      | .ok (payload, _) =>
+        match (← cancelChildRead pool hooks "the close reply"
+            (c2WriteChild child (c2EncodeServerFrame 0x8 payload))) with
+        | _ => pure ()
+      | .error _ => pure ()
+
+/-- Serve the one accepted connection according to the peer's route. -/
+private def CancelPeer.serveRoute (p : CancelPeer) (hooks : Runtime.Hooks)
+    (pool : Runtime.BlockingPool) (id : Nat) (front : Runtime.Conn) :
+    Task.EAsync IO.Error Unit :=
+  match p.route with
+  | .tcp => p.serveTcp hooks id front
+  | .tls => p.serveTls hooks pool id front
+  | .ws => p.serveWs hooks id front
+  | .wss => p.serveWss hooks pool id front
+
+/-- Accept one connection and serve it. A setup failure makes the trace final
+with that failure, which the scenario reports rather than reading as data. -/
+partial def CancelPeer.serve (p : CancelPeer) (hooks : Runtime.Hooks)
+    (pool : Runtime.BlockingPool) : Task.EAsync IO.Error Unit := do
+  let front ← Runtime.Listener.accept p.listener hooks
+  let id := 1
+  Task.EAsync.ofAsync (Task.Async.ofIO
+    (p.recordEvent (fun trace event => { trace with accepted := some event }) id))
+  match (← (capture (p.serveRoute hooks pool id front) :
+      Task.EAsync IO.Error (Except IO.Error Unit))) with
+  | .ok () => pure ()
+  | .error error =>
+    let recorded ← Task.EAsync.ofAsync (Task.Async.ofIO (p.noteFailure (toString error)))
+    if recorded then c2SettleNow p.settle
+
 end NatsTransportLeanInTest.ChannelPeers
 
 end
