@@ -11,6 +11,8 @@
 #   KV6                history returns a key's put revisions and delete marker: JetStreamKvKV6Contract.lean
 #   KV7                purge removes old revisions and history keeps the marker: JetStreamKvKV7Contract.lean
 #   KV8                bucket/key watches report writer events in order through a sentinel: JetStreamKvKV8Contract.lean
+#   KV9                keys omit delete/purge markers and restore after a put: JetStreamKvKV9Contract.lean
+#   KV10               bucket info/counts, history/age update, storage refusal, delete: JetStreamKvKV10Contract.lean
 #
 # The broker is `nats-server -js` with a store directory under this run's
 # temporary directory, listening on a kernel-chosen loopback port.  The store
@@ -25,7 +27,7 @@
 #
 # Run from the flake's shell:
 #
-#   nix develop -c bash examples/jetstream-kv/scripts/test.sh [KV2|KV3|KV4|KV5|KV6|KV7|KV8]
+#   nix develop -c bash examples/jetstream-kv/scripts/test.sh [KV2|KV3|KV4|KV5|KV6|KV7|KV8|KV9|KV10]
 set -euo pipefail
 
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -41,8 +43,10 @@ case "$selector" in
   KV6) driver="JetStreamKvKV6Contract.lean" ;;
   KV7) driver="JetStreamKvKV7Contract.lean" ;;
   KV8) driver="JetStreamKvKV8Contract.lean" ;;
+  KV9) driver="JetStreamKvKV9Contract.lean" ;;
+  KV10) driver="JetStreamKvKV10Contract.lean" ;;
   *)
-    echo "unknown scenario selector '$selector': expected KV1, KV2, KV3, KV4, KV5, KV6, KV7 or KV8" >&2
+    echo "unknown scenario selector '$selector': expected KV1, KV2, KV3, KV4, KV5, KV6, KV7, KV8, KV9 or KV10" >&2
     exit 2
     ;;
 esac

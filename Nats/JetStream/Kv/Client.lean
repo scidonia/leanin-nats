@@ -11,6 +11,12 @@
 
   * a bucket is created with `$JS.API.STREAM.CREATE.KV_<bucket>` and a minimal
     stream configuration;
+  * a bucket's stream is read with subject-filtered, offset-paged
+    `$JS.API.STREAM.INFO.KV_<bucket>` requests, updated with
+    `$JS.API.STREAM.UPDATE.KV_<bucket>` carrying the stream's whole current
+    configuration with only the requested settings replaced, and deleted with
+    `$JS.API.STREAM.DELETE.KV_<bucket>`, which removes the stream's consumers
+    with it;
   * a write is a publish to the key's `$KV.<bucket>.<key>` subject with a
     reply, and the publish acknowledgement on that reply decides whether the
     store accepted it.  A create and an update carry the expected
@@ -24,6 +30,12 @@
   * history reads a key's retained revisions through a caller-named ephemeral
     pull consumer, bounded by the consumer's `num_pending` at its info
     response, one no-wait single-message pull per revision;
+  * a keys enumeration reads the bucket's retained messages through a
+    caller-named ephemeral pull consumer filtered to `$KV.<bucket>.>`, bounded
+    by the consumer's `num_pending` at its info response, one no-wait
+    single-message pull per message, and reports each subject's latest retained
+    operation: a delete or purge marker leaves the key out, and a later put
+    makes it live again;
   * a watch reads one key or the whole bucket from a caller-chosen stream
     sequence through a caller-named ephemeral pull consumer, one bounded pull
     per entry.  The stream sequence is the delivered message's acknowledgement
@@ -43,20 +55,23 @@
   pull.  The client owns the sequencing and the classification; a transport
   adapter owns the socket and the connection lifecycle.
 
-  Every write, read, bucket create and consumer administration request is
-  exactly one host exchange: there is no retry, no implicit read before a
-  write, and no fallback route.  A history is a bounded sequence of consumer
-  administration requests plus single-message no-wait pulls, one per retained
-  revision; a watch is a bounded sequence of single-message pulls, one per
-  `watchNext`, after its consumer is created.  Neither is ever an unbounded
-  pull or a background subscription, and each pull is one host callback whose
-  batch decides one entry, no entry, or its typed failure.  A transport
-  timeout, a no-responders answer and a closed client stay the request error
-  the core reported rather than being turned into a broker outcome, and every
-  malformed response is its own outcome rather than being guessed into a
-  missing key or a conflict.
+  Every write, read, bucket create, bucket delete and consumer administration
+  request is exactly one host exchange; a bucket info is a bounded sequence of
+  filtered, offset-paged info requests, and a bucket update is one info read
+  followed by one update request.  There is no retry, no other implicit read
+  before a write, and no fallback route.  A history is a bounded sequence of
+  consumer administration requests plus single-message no-wait pulls, one per
+  retained revision; a watch is a bounded sequence of single-message pulls,
+  one per `watchNext`, after its consumer is created.
+  Neither is ever an unbounded pull or a background subscription, and each
+  pull is one host callback whose batch decides one entry, no entry, or its
+  typed failure.  A transport timeout, a no-responders answer and a closed
+  client stay the request error the core reported rather than being turned
+  into a broker outcome, and every malformed response is its own outcome
+  rather than being guessed into a missing key or a conflict.
 -/
 import Lean.Data.Json
+import Std.Data.HashMap
 import Nats.Headers
 import Nats.Request
 import Nats.JetStream.Api.Consumer
@@ -135,7 +150,8 @@ namespace Client
 
 /-- Why a bucket-create operation produced no stream description. -/
 inductive CreateError (transportError : Type) where
-  /-- The bucket name could not be made into a stream-create subject. -/
+  /-- The bucket name could not be made into a stream-create subject, or
+  `history` was 0. -/
   | invalidRequest (message : String)
   /-- The core's request settled without an answer. -/
   | request (error : Nats.RequestError)
@@ -235,7 +251,8 @@ inductive NextError (transportError : Type) where
   /-- The transport failed the exchange. -/
   | transport (error : transportError)
   /-- The delivery was not a well-formed acknowledgement-subject delivery for
-  this consumer, or its stored header block carried no recognizable operation. -/
+  this consumer, its stored header block carried no recognizable operation, or
+  a keys enumeration's delivery did not name a valid key of the bucket. -/
   | malformed (message : String)
   /-- The server reported the consumer deleted: `409`. -/
   | consumerDeleted
@@ -264,6 +281,113 @@ inductive HistoryError (transportError : Type) where
   | incomplete (expected received : Nat)
   /-- The consumer could not be deleted after the read. -/
   | cleanup (error : ConsumerError transportError)
+
+/-- Why a keys enumeration produced no live key list, or why it left its
+consumer behind.
+
+`create`, `info` and `cleanup` carry the consumer-administration failure they
+came from; `read` carries one pull that failed, was malformed, or delivered a
+subject that did not name a key of this bucket; `incomplete` is a pull that
+delivered no message before the `num_pending` bound was reached.  When the read
+failed and the cleanup delete also failed, the cleanup failure is what is
+returned: the consumer left at the broker is the operation's remaining
+observable effect, and a second delete is not attempted. -/
+inductive KeysError (transportError : Type) where
+  /-- The keys consumer could not be created. -/
+  | create (error : ConsumerError transportError)
+  /-- The created consumer's info response could not be read. -/
+  | info (error : ConsumerError transportError)
+  /-- A bounded pull failed or delivered something this enumeration cannot
+  read as a key. -/
+  | read (error : NextError transportError)
+  /-- The read delivered fewer entries than the consumer reported pending. -/
+  | incomplete (expected received : Nat)
+  /-- The consumer could not be deleted after the read. -/
+  | cleanup (error : ConsumerError transportError)
+
+/-- Why a bucket-info operation produced no bucket description.
+
+The outcome is the bucket's `BucketInfo` — the first filtered page's shared
+`StreamInfoResponse` and the per-subject message counts accumulated across the
+filtered pages — so a failure keeps the stage it came from: the
+name-to-subject refusal, the request or transport failure, the reply that was
+not a decodable stream-info response or whose `state.subjects` breakdown was
+malformed, or the server's refusal as its whole `ApiError`. -/
+inductive BucketInfoError (transportError : Type) where
+  /-- The bucket name could not be made into a stream-info subject. -/
+  | invalidRequest (message : String)
+  /-- The core's request settled without an answer. -/
+  | request (error : Nats.RequestError)
+  /-- The transport failed the exchange. -/
+  | transport (error : transportError)
+  /-- The reply was not a decodable stream-info response. -/
+  | malformed (message : String)
+  /-- The server refused the stream info request. -/
+  | apiError (error : ApiError)
+
+/-- The three stream settings an update requests and the server reports.
+
+An update changes `max_msgs_per_subject`, `max_age` and `storage`, so these are
+the members a confirmed update compares: `max_msgs_per_subject` is the bucket's
+`history`, `max_age` is its maximum age in nanoseconds, and `storage` is its
+backing.  Every other stream member is the server's own and is preserved rather
+than compared. -/
+structure UpdateSettings where
+  /-- The revisions kept per key's subject. -/
+  max_msgs_per_subject : Int
+  /-- The maximum message age in nanoseconds; `0` is unlimited. -/
+  max_age : Nat
+  /-- Whether the stream is file- or memory-backed. -/
+  storage : StoragePolicy
+  deriving Repr, DecidableEq, BEq
+
+/-- Why a bucket update produced no confirmed stream update.
+
+The update reads the stream's current configuration before it writes, so this
+outcome keeps the read stage and the write stage distinct: a server refusal of
+the read or of the update is the server's own `ApiError`, unchanged, including
+the server's refusal of a storage-type change.  A malformed read reply, a
+malformed update reply and a reply that is not this operation's success shape
+are `malformed`; neither the request nor the transport failure is turned into
+one of them.  A reply that is this operation's success shape but reports other
+settings than the ones requested is `settingsMismatch` carrying both the
+expected and the observed settings, so a silently unapplied update is never
+reported as a success.  A `history` of 0 is refused as `.invalidRequest`
+before any exchange. -/
+inductive UpdateBucketError (transportError : Type) where
+  /-- The bucket name could not be made into a stream subject, or `history`
+  was 0. -/
+  | invalidRequest (message : String)
+  /-- The core's request settled without an answer. -/
+  | request (error : Nats.RequestError)
+  /-- The transport failed an exchange. -/
+  | transport (error : transportError)
+  /-- A reply was not decodable, or was not the update's success shape. -/
+  | malformed (message : String)
+  /-- The server refused the stream info or the stream update request. -/
+  | apiError (error : ApiError)
+  /-- The server confirmed the update but reported settings other than the
+  requested ones. -/
+  | settingsMismatch (expected observed : UpdateSettings)
+
+/-- Why a bucket deletion produced no confirmed stream delete.
+
+A delete reply saying `success: false` is not a deletion, so it is its own
+case rather than a successful `Unit`; a server refusal keeps its whole
+`ApiError`, and a malformed reply is not read as either. -/
+inductive DeleteBucketError (transportError : Type) where
+  /-- The bucket name could not be made into a stream-delete subject. -/
+  | invalidRequest (message : String)
+  /-- The core's request settled without an answer. -/
+  | request (error : Nats.RequestError)
+  /-- The transport failed the exchange. -/
+  | transport (error : transportError)
+  /-- The reply was not a decodable stream-delete response. -/
+  | malformed (message : String)
+  /-- The server refused the stream delete. -/
+  | apiError (error : ApiError)
+  /-- The server answered the delete with `success: false`. -/
+  | notDeleted (message : String)
 
 /-- The settled exchange results before an operation classifies them.
 
@@ -294,6 +418,21 @@ private def toGet : ExchangeError transportError → GetError transportError
 
 /-- The exchange outcome as a consumer-administration outcome. -/
 private def toConsumer : ExchangeError transportError → ConsumerError transportError
+  | .transport error => .transport error
+  | .request error => .request error
+
+/-- The exchange outcome as a bucket-info outcome. -/
+private def toBucketInfo : ExchangeError transportError → BucketInfoError transportError
+  | .transport error => .transport error
+  | .request error => .request error
+
+/-- The exchange outcome as a bucket-update outcome. -/
+private def toUpdateBucket : ExchangeError transportError → UpdateBucketError transportError
+  | .transport error => .transport error
+  | .request error => .request error
+
+/-- The exchange outcome as a bucket-delete outcome. -/
+private def toDeleteBucket : ExchangeError transportError → DeleteBucketError transportError
   | .transport error => .transport error
   | .request error => .request error
 
@@ -357,9 +496,13 @@ the bucket's minimal stream configuration.  A successful reply is the decoded
 `StreamCreateResponse`; a server refusal is `CreateError.apiError`, and a
 reply this layer cannot decode is `CreateError.malformed`.  A transport
 failure and a request timeout/no-responders/closed outcome stay their own
-`CreateError` cases. -/
+`CreateError` cases.  A `history` of 0 is `CreateError.invalidRequest` before
+any exchange: a bucket asks for at least one revision per key. -/
 def createBucket (client : Client transportError) (config : BucketConfig) :
     IO (Except (CreateError transportError) Api.Stream.StreamCreateResponse) := do
+  if config.history == 0 then
+    return .error (.invalidRequest
+      "a bucket asks for at least one revision per key: history is 0")
   match Api.Stream.StreamSubject.create? config.streamName with
   | .error message => return .error (.invalidRequest message)
   | .ok subject =>
@@ -549,6 +692,363 @@ def get (client : Client transportError) (bucket key : String) :
         | .ok (.badRequest error) => return .error (.badRequest error)
         | .ok (.apiError error) => return .error (.apiError error)
         | .ok (.success stored) => return classifyStored stored
+
+/-! ## Bucket administration -/
+
+/-- The `$JS.API.STREAM.UPDATE.{stream}` subject.
+
+The shared stream administration module exposes the create, info and delete
+subjects, not the update one, so this layer builds the single update subject it
+needs.  A name that is not a single subject token is refused for the same
+reason the shared constructors refuse it: a period, a space or a wildcard
+would address another subject rather than the stream. -/
+private def updateSubject? (stream : String) : Except String String :=
+  if isToken stream then
+    pure ("$JS.API.STREAM.UPDATE." ++ stream)
+  else
+    throw s!"{stream} is not a stream name: a stream name is a single nonempty subject token"
+
+/-- The raw `STREAM.INFO` configuration with the bucket's settings replaced.
+
+`STREAM.UPDATE` applies the whole configuration it is sent, so the update body
+starts from the object the server reported and replaces only
+`max_msgs_per_subject`, `max_age` and `storage`.  Every other member stays
+exactly as the server sent it, including `allow_rollup_hdrs` (which a purge
+needs) and members the shared `StreamConfig` model does not name.  The
+decoded model is therefore never re-encoded into the update body. -/
+private def updateConfigJson (configJson : Json) (config : BucketConfig) :
+    Except String Json := do
+  match configJson.getObj? with
+  | .ok _ => pure ()
+  | .error _ =>
+    throw s!"the stream config must be a JSON object; got {configJson.compress}"
+  let withHistory :=
+    configJson.setObjVal! "max_msgs_per_subject" (Lean.toJson (Int.ofNat config.history))
+  let withAge := withHistory.setObjVal! "max_age" (Lean.toJson config.maxAge)
+  pure (withAge.setObjVal! "storage" (Lean.toJson config.storage))
+
+/-- The success `type` value a stream update response carries. -/
+private def updateResponseType : String :=
+  "io.nats.jetstream.api.v1.stream_update_response"
+
+/-- Validate a stream update response, carrying the server's refusal or its
+reported settings when they differ from the request.
+
+A present `error` member decides the outcome whatever the `type` says, and the
+whole `ApiError` is returned unchanged, so the caller reports the broker's exact
+fields.  Otherwise the `type` must be this operation's success literal and the
+reply must carry a configuration naming the updated stream, a `created`
+string, a decodable state and a `ts` string: a success `type` alone is not
+evidence that the server applied the update.  The configuration's
+`max_msgs_per_subject`, `max_age` and `storage` must then equal the requested
+ones; a reply reporting other settings is `.settingsMismatch` carrying both,
+which is a failed update rather than a malformed reply. -/
+private def updateResponse? (config : BucketConfig) (stream : String) (text : String) :
+    Except String (Except (UpdateBucketError transportError) Unit) := do
+  let json ← Json.parse text
+  match json.getObj? with
+  | .ok _ => pure ()
+  | .error _ =>
+    throw s!"the stream update response must be a JSON object; got {json.compress}"
+  let typeJson ←
+    match json.getObjVal? "type" with
+    | .ok value => pure value
+    | .error _ => throw "the stream update response has no member type"
+  let type ←
+    match typeJson.getStr? with
+    | .ok value => pure value
+    | .error _ =>
+      throw s!"the stream update response member type must be a string, got {typeJson.compress}"
+  let error? ←
+    match json.getObjVal? "error" with
+    | .ok errorJson =>
+      match (fromJson? errorJson : Except String ApiError) with
+      | .ok apiError => pure (some apiError)
+      | .error message => throw s!"the stream update response error: {message}"
+    | .error _ => pure none
+  match error? with
+  | some apiError => pure (.error (.apiError apiError))
+  | none =>
+    if type != updateResponseType then
+      throw s!"the stream update response has type {repr type}, \
+        expected {repr updateResponseType}"
+    let configJson ←
+      match json.getObjVal? "config" with
+      | .ok value => pure value
+      | .error _ => throw "the stream update response has no member config"
+    let updated ←
+      match StreamConfig.ofJson? configJson with
+      | .error message =>
+        throw s!"the stream update response member config: {message}"
+      | .ok updated => pure updated
+    if updated.name != stream then
+      throw s!"the stream update response describes stream {repr updated.name}, \
+        expected {repr stream}"
+    let createdJson ←
+      match json.getObjVal? "created" with
+      | .ok value => pure value
+      | .error _ => throw "the stream update response has no member created"
+    match createdJson.getStr? with
+    | .ok _ => pure ()
+    | .error _ =>
+      throw s!"the stream update response member created must be a string, \
+        got {createdJson.compress}"
+    let stateJson ←
+      match json.getObjVal? "state" with
+      | .ok value => pure value
+      | .error _ => throw "the stream update response has no member state"
+    match Api.Stream.StreamState.ofJson? stateJson with
+    | .error message =>
+      throw s!"the stream update response member state: {message}"
+    | .ok _ => pure ()
+    let tsJson ←
+      match json.getObjVal? "ts" with
+      | .ok value => pure value
+      | .error _ => throw "the stream update response has no member ts"
+    match tsJson.getStr? with
+    | .ok _ => pure ()
+    | .error _ =>
+      throw s!"the stream update response member ts must be a string, got {tsJson.compress}"
+    let expected : UpdateSettings :=
+      { max_msgs_per_subject := Int.ofNat config.history
+        max_age := config.maxAge
+        storage := config.storage }
+    let observed : UpdateSettings :=
+      { max_msgs_per_subject := updated.max_msgs_per_subject
+        max_age := updated.max_age
+        storage := updated.storage }
+    if expected != observed then
+      pure (.error (.settingsMismatch expected observed))
+    else
+      pure (.ok ())
+
+/-- The per-subject message counts a stream-info response reports.
+
+`state.subjects` is the server's breakdown of the stream's stored messages by
+subject; for a bucket each entry is a key's `$KV.<bucket>.<key>` subject and the
+messages held for it.  The entries keep the order the parsed object exposes —
+this parser adds no sort.  An absent, `null` or empty breakdown is no entries.
+A breakdown that is not an object, or an entry whose value is not a
+nonnegative integer, is a malformed response rather than an empty or partial
+list.  The shared `InfoResult` decoder runs over the same document first and
+requires a `state`, so a reply that reaches this parser carries one. -/
+private def subjectCounts? (json : Json) : Except String (Array (String × Nat)) := do
+  let state := json.getObjValD "state"
+  match state.getObjVal? "subjects" with
+  | .error _ => pure #[]
+  | .ok subjects =>
+    if subjects.isNull then
+      pure #[]
+    else
+      match subjects.getObj? with
+      | .error _ =>
+        throw s!"the stream info response member state.subjects must be an \
+          object of counts; got {subjects.compress}"
+      | .ok object =>
+        object.toArray.mapM (fun entry => do
+          let count ←
+            match entry.2.getNat? with
+            | .ok count => pure count
+            | .error _ =>
+              throw s!"the stream info response member state.subjects \
+                {entry.1} must be a nonnegative integer, got {entry.2.compress}"
+          pure (entry.1, count))
+
+/-- One filtered `STREAM.INFO` page: the typed response and its subject counts.
+
+The request carries the bucket's subject filter and the page's offset.  The
+server reports `state.subjects` only for a filtered request, so the filter is
+part of every page request.  The reply is decoded by the shared `InfoResult`
+first, then the raw `state.subjects` pairs are read from the same document. -/
+private def readInfoPage (client : Client transportError) (stream filter : String)
+    (offset : Int) :
+    IO (Except (BucketInfoError transportError)
+      (Api.Stream.StreamInfoResponse × Array (String × Nat))) := do
+  match Api.Stream.InfoRequest.make? stream
+      (some ({ subjects_filter := some filter, offset := some offset } :
+        Api.Stream.StreamInfoRequest)) with
+  | .error message => return .error (.invalidRequest message)
+  | .ok infoRequest =>
+    match ← request client infoRequest.subject
+        (Api.Stream.InfoRequest.body infoRequest).compress.toUTF8 none with
+    | .error error => return .error (ExchangeError.toBucketInfo error)
+    | .ok message =>
+      match responseText "the stream info response" message with
+      | .error text => return .error (.malformed text)
+      | .ok text =>
+        match Json.parse text with
+        | .error message =>
+          return .error (.malformed s!"the stream info response: {message}")
+        | .ok json =>
+          match Api.Stream.InfoResult.ofJson? json with
+          | .error message => return .error (.malformed message)
+          | .ok (.error apiError) => return .error (.apiError apiError)
+          | .ok (.ok response) =>
+            if response.offset != offset then
+              return .error (.malformed
+                s!"the stream info page expected offset {offset}, \
+                  observed offset {response.offset}")
+            match subjectCounts? json with
+            | .error message => return .error (.malformed message)
+            | .ok subjects => return .ok (response, subjects)
+
+/-- Append the remaining filtered `STREAM.INFO` pages until `total` is covered.
+
+The next offset is the page's reported offset plus the number of subjects that
+page reported, so a nonempty page advances the walk by its contributions.  A
+page whose subjects are empty while `total` still requires more is `malformed`
+rather than a request for the same offset again.  Every page's transport,
+request, API and malformed failures keep their own case. -/
+private partial def collectSubjectPages (client : Client transportError)
+    (stream filter : String) (accumulated : Array (String × Nat))
+    (page : Api.Stream.StreamInfoResponse) (pageSubjects : Array (String × Nat)) :
+    IO (Except (BucketInfoError transportError) (Array (String × Nat))) := do
+  let next := page.offset + Int.ofNat pageSubjects.size
+  if next >= page.total then
+    return .ok accumulated
+  else if pageSubjects.isEmpty then
+    return .error (.malformed
+      s!"the stream info page at offset {page.offset} held no subjects, \
+        but {page.total} matching subjects are reported")
+  else
+    match ← readInfoPage client stream filter next with
+    | .error error => return .error error
+    | .ok (nextPage, nextSubjects) =>
+      collectSubjectPages client stream filter (accumulated ++ nextSubjects)
+        nextPage nextSubjects
+
+/-- Read a bucket's stream description and its per-subject message counts.
+
+The reads are `$JS.API.STREAM.INFO.KV_<bucket>` requests filtered to the
+bucket's `$KV.<bucket>.>` subjects, paged by offset: the server reports the
+`state.subjects` breakdown only for a filtered request, and reports at most
+100000 subjects per page.  The first page's typed response is the result's
+`stream` — the stream's configuration (the bucket's history as
+`max_msgs_per_subject`, its maximum age and storage among the server's other
+settings) and its state, including the message totals.  `subjects` accumulates
+each page's raw `state.subjects` pairs, one entry per stored subject (for a
+bucket, one per key's `$KV.<bucket>.<key>` subject) with the messages held for
+it, appended in page order and within each page in the order the parsed object
+exposes.
+
+The next offset is the page's reported offset plus the number of entries that
+page contributed, and paging stops once that reaches the reported `total`.  A
+page that contributes no entries while `total` still requires more is a
+malformed reply rather than a request for the same offset again.  A stream with
+no matching subjects reports `total` 0 and an empty `subjects`.
+
+The result is not an atomic snapshot: the pages are separate exchanges, so a
+concurrent write, delete or per-subject retention eviction can change the
+subjects and counts between pages, including making a later page disagree with
+the first page's totals.  A server refusal on any page keeps the whole
+`ApiError` under `.apiError`; a malformed reply, a request
+timeout/no-responders/closed outcome and a transport failure each keep their
+own case. -/
+def bucketInfo (client : Client transportError) (bucket : String) :
+    IO (Except (BucketInfoError transportError) BucketInfo) := do
+  let stream := streamName bucket
+  let filter := Key.subjectFilter bucket
+  match ← readInfoPage client stream filter 0 with
+  | .error error => return .error error
+  | .ok (first, subjects) =>
+    match ← collectSubjectPages client stream filter subjects first subjects with
+    | .error error => return .error error
+    | .ok all => return .ok { stream := first, subjects := all }
+
+/-- Update a bucket's stream settings and confirm the server applied them.
+
+`config` is the bucket's complete requested settings: `history`, `maxAge` and
+`storage` replace those three stream-configuration members, and every other
+member of the current configuration is preserved as the server reported it.
+The sequence is one `$JS.API.STREAM.INFO.KV_<bucket>` read followed by one
+`$JS.API.STREAM.UPDATE.KV_<bucket>` request carrying the whole configuration.
+
+The raw configuration object is carried forward rather than the decoded
+`StreamConfig`, because the decoded model does not name every member the
+server reports and would drop them on re-encoding, resetting the stream's
+unmodeled settings.  `Unit` is returned only after the update reply is
+validated as this operation's success shape and its reported
+`max_msgs_per_subject`, `max_age` and `storage` are the requested ones; a reply
+reporting other settings is `.settingsMismatch` with the expected and the
+observed settings.  A server refusal — including a refusal of a storage-type
+change — is returned as the server's own whole `ApiError` under `.apiError`,
+and no delete-and-recreate route is attempted.  A `history` of 0 is
+`.invalidRequest` before either exchange: a bucket asks for at least one
+revision per key. -/
+def updateBucket (client : Client transportError) (config : BucketConfig) :
+    IO (Except (UpdateBucketError transportError) Unit) := do
+  if config.history == 0 then
+    return .error (.invalidRequest
+      "a bucket asks for at least one revision per key: history is 0")
+  let stream := BucketConfig.streamName config
+  match updateSubject? stream with
+  | .error message => return .error (.invalidRequest message)
+  | .ok updateSubject =>
+    match Api.Stream.InfoRequest.make? stream none with
+    | .error message => return .error (.invalidRequest message)
+    | .ok infoRequest =>
+      match ← request client infoRequest.subject
+          (Api.Stream.InfoRequest.body infoRequest).compress.toUTF8 none with
+      | .error error => return .error (ExchangeError.toUpdateBucket error)
+      | .ok message =>
+        match responseText "the stream info response" message with
+        | .error text => return .error (.malformed text)
+        | .ok text =>
+          match Json.parse text with
+          | .error message =>
+            return .error (.malformed s!"the stream info response: {message}")
+          | .ok json =>
+            match Api.Stream.InfoResult.ofJson? json with
+            | .error message => return .error (.malformed message)
+            | .ok (.error apiError) => return .error (.apiError apiError)
+            | .ok (.ok _) =>
+              match json.getObjVal? "config" with
+              | .error _ =>
+                return .error (.malformed
+                  "the stream info response has no member config")
+              | .ok configJson =>
+                match updateConfigJson configJson config with
+                | .error message => return .error (.malformed message)
+                | .ok body =>
+                  match ← request client updateSubject body.compress.toUTF8 none with
+                  | .error error => return .error (ExchangeError.toUpdateBucket error)
+                  | .ok message =>
+                    match responseText "the stream update response" message with
+                    | .error text => return .error (.malformed text)
+                    | .ok text =>
+                      match updateResponse? config stream text with
+                      | .error message => return .error (.malformed message)
+                      | .ok (.error error) => return .error error
+                      | .ok (.ok ()) => return .ok ()
+
+/-- Delete a bucket's stream and, with it, the stream's consumers.
+
+The exchange is one `$JS.API.STREAM.DELETE.KV_<bucket>` request with an empty
+body.  JetStream removes a stream's consumers together with the stream, so a
+successful delete leaves neither the bucket's stream nor any consumer it held.
+A reply with `success: false` is `.notDeleted` rather than a deletion, and a
+server refusal keeps the whole `ApiError`. -/
+def deleteBucket (client : Client transportError) (bucket : String) :
+    IO (Except (DeleteBucketError transportError) Unit) := do
+  match Api.Stream.DeleteRequest.make? (streamName bucket) with
+  | .error message => return .error (.invalidRequest message)
+  | .ok deleteRequest =>
+    match ← request client deleteRequest.subject
+        (Api.Stream.DeleteRequest.body deleteRequest).compress.toUTF8 none with
+    | .error error => return .error (ExchangeError.toDeleteBucket error)
+    | .ok message =>
+      match responseText "the stream delete response" message with
+      | .error text => return .error (.malformed text)
+      | .ok text =>
+        match Api.Stream.DeleteResult.ofJsonString? text with
+        | .error message => return .error (.malformed message)
+        | .ok (.error apiError) => return .error (.apiError apiError)
+        | .ok (.ok response) =>
+          if response.success then
+            return .ok ()
+          else
+            return .error (.notDeleted
+              "the server answered the stream delete with success false")
 
 /-! ## Consumer administration -/
 
@@ -833,6 +1333,123 @@ def history (client : Client transportError) (bucket key consumer : String) :
           match ← deleteConsumer client stream consumer with
           | .error error => return .error (.cleanup error)
           | .ok () => return .ok entries
+
+/-! ## Keys -/
+
+/-- The key a delivered bucket subject names.
+
+The bucket's `$KV.<bucket>.` prefix is removed and the remainder must be a KV
+key, so a dotted key keeps its suffix unchanged.  A subject outside the
+bucket's filter and a suffix the key grammar refuses are malformed deliveries
+rather than key names. -/
+private def keyName? (bucket subject : String) : Except String String := do
+  let bucketPrefix := Key.subjectPrefix bucket
+  if !subject.startsWith bucketPrefix then
+    throw s!"a delivered subject {repr subject} is outside the bucket's \
+      {repr (Key.subjectFilter bucket)} filter"
+  let key := (subject.drop bucketPrefix.length).toString
+  if !Key.valid key then
+    throw s!"a delivered subject {repr subject} carries {repr key} after \
+      {repr bucketPrefix}, which is not a valid KV key: a key is nonempty, uses only \
+      ASCII letters, digits, '-', '_', '=', '.' and '/', does not begin or end \
+      with '.', and does not contain two adjacent periods"
+  pure key
+
+/-- The live key names among the latest operations a keys read recorded.
+
+The map holds each key's latest retained operation: the consumer delivers in
+stream sequence order, so a later delivery for the same key overwrites the
+earlier kind, and the map holds one entry per key rather than every retained
+revision.  Only a key whose latest kind is a put is live. -/
+private def liveKeys (kinds : Std.HashMap String Watch.Kind) : List String :=
+  kinds.toList.filterMap (fun entry =>
+    if entry.2 == .put then some entry.1 else none)
+
+/-- Read `remaining` more entries, folding each delivery's kind into `kinds`.
+
+The consumer's `num_pending` from the info response is the bound: at most that
+many single-message no-wait pulls are made, and `received` counts the deliveries
+so far.  A pull that delivered no message before the bound was reached ends the
+read as `incomplete`, so an enumeration is never silently short.  Each
+delivery's subject is reduced to its key before its operation is inserted, so
+the map holds one entry per key rather than every retained revision, and a
+subject outside the bucket's filter or a suffix the key grammar refuses ends
+the read as `read` rather than being dropped.  The consumer delivers in stream
+sequence order, so inserting each delivery's operation under its key leaves
+that key's latest retained operation in the map. -/
+private partial def readKeys (client : Client transportError)
+    (bucket stream consumer : String) (expected : Nat) :
+    Nat → Nat → Std.HashMap String Watch.Kind →
+    IO (Except (KeysError transportError) (Std.HashMap String Watch.Kind))
+  | 0, _, kinds => pure (.ok kinds)
+  | remaining + 1, received, kinds => do
+    match ← pull client stream consumer { batch := 1, no_wait := true } with
+    | .error error => pure (.error (.read error))
+    | .ok none => pure (.error (.incomplete expected received))
+    | .ok (some entry) =>
+      match keyName? bucket entry.subject with
+      | .error message => pure (.error (.read (.malformed message)))
+      | .ok key =>
+        readKeys client bucket stream consumer expected remaining (received + 1)
+          (kinds.insert key entry.kind)
+
+/-- Delete the keys consumer after a failure and report what happened.
+
+The delete is attempted after every successful creation, so a failed info read,
+a failed pull or an unreadable delivery does not leave the ephemeral consumer
+behind.  When the delete itself fails, that failure is returned instead of
+`failure`: a consumer left at the broker is the operation's remaining
+observable effect. -/
+private def finishKeys (client : Client transportError) (stream consumer : String)
+    (failure : KeysError transportError) :
+    IO (Except (KeysError transportError) α) := do
+  match ← deleteConsumer client stream consumer with
+  | .error error => return .error (.cleanup error)
+  | .ok () => return .error failure
+
+/-- List a bucket's live key names.
+
+The exchange sequence is one `CONSUMER.CREATE` for the caller's named ephemeral
+pull consumer filtered to the bucket's `$KV.<bucket>.>`, one `CONSUMER.INFO`,
+up to `num_pending` no-wait single-message pulls, and one `CONSUMER.DELETE`.
+The info response's `num_pending` bounds the read count: at most that many
+single-message pulls are made.  It is not an atomic snapshot.  A concurrent
+write can change what the consumer's pending set holds, including a per-subject
+retention eviction that drops a revision before it is delivered, so concurrent
+writes are outside this operation's guarantee.
+
+Each subject's latest retained operation decides whether the key is live: a
+`KV-Operation: DEL` tombstone and a `PURGE` marker both leave the key out, and a
+put under the same subject after either marker is a later sequence and makes
+the key live again.  The names are unique and their order is not promised.  The
+bucket prefix is removed and the rest is the key, so a dotted key keeps its
+suffix unchanged; a delivered subject outside the bucket's filter or carrying a
+suffix the key grammar refuses is `KeysError.read`.
+
+A client-supplied consumer name is required: the administration API addresses
+named consumers and this client has no name generator or mutable identity
+source, so the caller owns the name and must not reuse a live one.  An invalid
+bucket stream name is the create's `ConsumerError.invalidRequest`.  The
+consumer is deleted after every successful creation, so a failed info read, a
+failed pull or an unreadable delivery does not leave it behind; a cleanup
+delete failure is `KeysError.cleanup` and is reported instead of the failure
+that preceded it. -/
+def keys (client : Client transportError) (bucket consumer : String) :
+    IO (Except (KeysError transportError) (List String)) := do
+  let stream := streamName bucket
+  match ← createConsumer client stream consumer
+      (consumerConfig consumer (Key.subjectFilter bucket) .all none) with
+  | .error error => return .error (.create error)
+  | .ok _ =>
+    match ← consumerInfo client stream consumer with
+    | .error error => finishKeys client stream consumer (.info error)
+    | .ok info =>
+      match ← readKeys client bucket stream consumer info.num_pending info.num_pending 0 ∅ with
+      | .error error => finishKeys client stream consumer error
+      | .ok kinds =>
+        match ← deleteConsumer client stream consumer with
+        | .error error => return .error (.cleanup error)
+        | .ok () => return .ok (liveKeys kinds)
 
 /-! ## Watches -/
 
