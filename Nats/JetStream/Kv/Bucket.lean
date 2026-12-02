@@ -23,6 +23,7 @@
   bucket token in `$KV.<bucket>.>`.  This model maps the name and leaves that
   naming decision to the caller.
 -/
+import Nats.JetStream.Api.Stream
 import Nats.JetStream.Types
 import Nats.JetStream.Kv.Key
 
@@ -71,6 +72,26 @@ structure BucketStreamConfig where
   discard : DiscardPolicy
   /-- Whether a purge may roll the stream up to the subject's latest message. -/
   allow_rollup : Bool
+  deriving Repr, DecidableEq, BEq
+
+/-- A bucket's stream description and the messages the stream holds per subject.
+
+`stream` is the shared typed `STREAM.INFO` response from the first filtered
+page: the stream's configuration and state at that exchange.  `subjects`
+accumulates the `state.subjects` breakdown across the filtered pages: one entry
+per stored subject — for a bucket, one per key's `$KV.<bucket>.<key>` subject —
+carrying the number of messages the stream holds for it, in page order and
+within each page in the order the parsed object exposes.  A stream with no
+matching subjects has an empty array.
+
+The two members are not an atomic snapshot: `stream` describes the first page's
+exchange while `subjects` spans later exchanges, so a concurrent write, delete
+or retention eviction can change the counts between them. -/
+structure BucketInfo where
+  /-- The first filtered page's shared typed stream-info response. -/
+  stream : Api.Stream.StreamInfoResponse
+  /-- The messages held per subject across the filtered pages; empty when none. -/
+  subjects : Array (String × Nat)
   deriving Repr, DecidableEq, BEq
 
 namespace BucketConfig
