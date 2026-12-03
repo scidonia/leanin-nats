@@ -19,10 +19,14 @@
 
   A message the server delivers is first matched against the pending request
   inboxes: a reply on a waiting inbox settles that request directly through
-  `Request.respond`, with no subscription queue involved.  Every other delivery
-  is received into its subscription's bounded queue; the queue's policy decides
-  whether it is kept, whether an older message leaves, or whether the `block`
-  policy holds it outside the queue.  Messages reach the caller as `deliver`
+  `Request.respond`, with no subscription queue involved.  A delivery whose
+  subject names no pending inbox is received into the subscription its sid
+  names; the queue's policy decides whether it is kept, whether an older message
+  leaves, or whether the `block` policy holds it outside the queue.  A delivery
+  that names no live subscription either settles a pending instance by its
+  subscription id through `Request.respondBySid`, so a broker that redelivers an
+  answer on a stored subject still completes the request that named that inbox.
+  Messages reach the caller as `deliver`
   effects at the points the protocol gives a client to hand them over: an
   open-phase caller `dequeue`, which hands over the queue head and lets one
   blocked message enter the freed slot, and a clean close.  A clean close —
@@ -288,9 +292,10 @@ def State.findInterestView (state : State) (sid : View) : Option Interest :=
 
 /-- Receive a message into the subscription a sid names, or discard it.
 
-A sid with no client subscription is discarded without an effect: the only sids
-that reach this path without one are request inboxes whose answer arrived after
-the instance settled, which the tracker has already fenced off. -/
+A sid with no client subscription is discarded without an effect.  The session
+reaches this path with such a sid only when no pending request instance names
+it: an answer whose instance already settled, or a delivery for a subscription
+the client never made. -/
 def receiveInto (state : State) (sid : View) (msg : Msg) : State × List Effect :=
   match state.findInterestView sid with
   | none => (state, [])
@@ -345,8 +350,13 @@ def translateRequestEffects (effects : List Request.Effect) : List Effect :=
 
 A delivery whose subject names a pending request instance settles that instance:
 the exact inbox bytes are the identity the tracker bound at request time.  A
-delivery to a client subscription is received into its queue, whose policy
-decides whether it is kept, evicts an older message, or waits. -/
+delivery whose sid names a live client interest is received into that
+subscription's queue, whose policy decides whether it is kept, evicts an older
+message, or waits.  A delivery that names neither settles a pending request by
+its subscription id, which still names the instance when a broker redelivers the
+answer on a stored subject; only a sid with no live interest takes that route,
+and the settlement keeps the message the connection delivered.  A delivery that
+names no pending instance and no interest is discarded. -/
 def deliverTo (state : State) (headers : Option Headers.HeaderBlock)
     (delivery : Connection.Delivery) : State × List Effect :=
   let msg : Msg :=
@@ -358,7 +368,14 @@ def deliverTo (state : State) (headers : Option Headers.HeaderBlock)
   | some _ =>
     let answered := Request.respond state.requests msg
     ({ state with requests := answered.1 }, translateRequestEffects answered.2)
-  | none => receiveInto state delivery.sid msg
+  | none =>
+    match state.findInterestView delivery.sid with
+    | some _ => receiveInto state delivery.sid msg
+    | none =>
+      match Request.respondBySid state.requests delivery.sid msg with
+      | some answered =>
+        ({ state with requests := answered.1 }, translateRequestEffects answered.2)
+      | none => receiveInto state delivery.sid msg
 
 /-! ## Closing -/
 
@@ -757,7 +774,8 @@ phase, so a malformed request is refused the same way in every phase.  The
 handle is allocated by the tracker, so a settled instance's handle is never
 handed out again.  A header block travels with the request's own publish; the
 answer is still correlated by the generated inbox, which is the publish's reply
-subject whether the request is `PUB` or `HPUB`. -/
+subject whether the request is `PUB` or `HPUB`, and a delivery on that inbox's
+subscription settles the instance. -/
 def request (state : State) (inboxId : String) (subject : String)
     (payload : Bytes) (headers : Option Headers.HeaderBlock := none) :
     Except CommandError (Nat × Outcome) := do
@@ -1031,9 +1049,11 @@ private theorem deliverTo_accounted (state : State)
     (h : InterestsAccounted state.interests) :
     InterestsAccounted (deliverTo state headers delivery).1.interests := by
   unfold deliverTo
-  split
-  · exact h
-  · exact receiveInto_accounted state delivery.sid _ h
+  unfold Request.respondBySid
+  repeat' split
+  all_goals first
+    | exact h
+    | exact receiveInto_accounted state delivery.sid _ h
 
 /-- Absorbing a connection effect list keeps every accounting equation. -/
 private theorem absorbEffects_accounted (state : State)

@@ -1037,10 +1037,13 @@ private theorem deliverTo_phases (state : State) (headers : Option Headers.Heade
     (deliverTo state headers delivery).1.phase = state.phase ∧
     (deliverTo state headers delivery).1.connection = state.connection := by
   unfold deliverTo
-  split
-  · exact ⟨rfl, rfl⟩
-  · unfold receiveInto
-    split <;> exact ⟨rfl, rfl⟩
+  unfold receiveInto
+  unfold Request.respondBySid
+  constructor
+  · repeat' split
+    all_goals rfl
+  · repeat' split
+    all_goals rfl
 
 private theorem absorbEffects_no_close (state : State)
     (headers : Option Headers.HeaderBlock) (effects : List Connection.Effect)
@@ -1247,12 +1250,13 @@ private theorem deliverTo_closes (state : State) (headers : Option Headers.Heade
     (delivery : Connection.Delivery) :
     closesOf (deliverTo state headers delivery).2 = [] := by
   unfold deliverTo
-  split
-  · exact closesOf_translate _
-  · unfold receiveInto
-    split
-    · rfl
-    · exact closesOf_eventMap _ _
+  unfold receiveInto
+  unfold Request.respondBySid
+  repeat' split
+  all_goals first
+    | exact closesOf_translate _
+    | exact closesOf_eventMap _ _
+    | rfl
 
 /-- A close absorbed before the session is terminal is the only close in the
 session effect list, and it is last. -/

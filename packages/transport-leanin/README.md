@@ -203,10 +203,16 @@ as the recommended route. Admission, completion, drain counting and publication
 would go through the core's `Nats.Service.Session` and `Nats.Service.Runtime`
 unchanged.
 
-The roadmap likewise tracks the JetStream adapter, runtime and service
-composition for this package; none of that is present here. The current package
-carries ordinary publish, subscribe, request, flush, drain and close, plus the
-four channel carriers — no JetStream and no service responder.
+The roadmap likewise tracks runtime and service composition for this package;
+neither is present here. A JetStream transport adapter is present at
+`NatsTransport/LeanIn/JetStream.lean`: `publishWithAck` publishes one message
+with a `Nats-Msg-Id` header and returns the stream's classified
+acknowledgement, and `submit` subscribes the caller's application inbox,
+publishes the submission's work request, and joins the acknowledgement with the
+application's result under one absolute deadline. The adapter is not an
+advertised route, and it does not establish key-value, object or object-chunk
+support end to end. The current package carries ordinary publish, subscribe,
+request, flush, drain and close, plus the four channel carriers.
 
 ## Contract commands
 
@@ -305,8 +311,11 @@ setting that skips verification.
   the client with its typed cause.
 - Headers are supported on `Client.request`; `Client.publish` in this package
   has no header-block argument.
-- There is no service responder, machine-handler surface or JetStream adapter
-  in this tree; those are roadmap items.
+- There is no service responder or machine-handler surface in this tree; those
+  are roadmap items. The JetStream transport adapter
+  (`NatsTransport/LeanIn/JetStream.lean`) provides `publishWithAck` and
+  `submit`, and does not establish key-value, object or object-chunk support
+  end to end.
 - `scripts/check.sh` does not build or run this package at this base. That
   workspace-gate integration is the final roadmap item, so the commands above
   are package-local until it lands.

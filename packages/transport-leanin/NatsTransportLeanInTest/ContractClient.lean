@@ -1,5 +1,6 @@
 import NatsTransport.LeanIn.Client
 import NatsTransportLeanInTest.ClientPeers
+import Nats.JetStream.Api
 
 /-!
 # The `transport-leanin` client contract driver
@@ -155,14 +156,21 @@ private partial def waitForPort {cfg : IO.Process.StdioConfig} (directory : Syst
 /-- Run `action` against a freshly started broker of `scheme`, and stop the
 broker afterwards however the action ends. -/
 private def withBroker {α : Type} (scheme : String) (certFile keyFile : System.FilePath)
-    (action : Broker → IO α) : IO α :=
+    (action : Broker → IO α) (jetStream : Bool := false) : IO α :=
   IO.FS.withTempDir fun directory => do
     let logFile := directory / "nats.log"
     let configPath := directory / "nats.conf"
-    IO.FS.writeFile configPath (brokerConfiguration scheme certFile keyFile logFile)
+    let storeDir := directory / "store"
+    let configuration := brokerConfiguration scheme certFile keyFile logFile ++
+      (if jetStream then
+        "jetstream {\n  store_dir: \"" ++ storeDir.toString ++ "\"\n}\n"
+      else "")
+    IO.FS.writeFile configPath configuration
     let child ← IO.Process.spawn
       { cmd := "nats-server"
-        args := #["-c", toString configPath, "--ports_file_dir", toString directory]
+        args := #["-c", toString configPath] ++
+          (if jetStream then #["-js", "-DV"] else #[]) ++
+          #["--ports_file_dir", toString directory]
         stdout := .null
         stderr := .null }
     let stopped ← IO.mkRef false
@@ -212,6 +220,12 @@ cleanup exited {signal.exitCode}: {signal.stderr.trimAscii}"
       action { port, log, stop }
     finally
       stop
+
+/-- Run `action` against a freshly started broker with JetStream enabled and a
+store under the run's temporary directory. -/
+private def withJetStreamBroker {α : Type} (scheme : String) (certFile keyFile : System.FilePath)
+    (action : Broker → IO α) : IO α :=
+  withBroker scheme certFile keyFile action true
 
 /-- Whether the broker binary is the pinned 2.15.3 build. A different or missing
 binary is a setup/prerequisite failure, never a behavior red. -/
@@ -1501,6 +1515,181 @@ private def scenarioC7Tls : IO (List Relation) := do
         match ← runClient "C7/TLS" (c7Body
             (.tls "127.0.0.1" broker.port { caFile := some cert } 65536) broker) with
         | .error error => throw (IO.userError s!"C7/TLS: {error}")
+        | .ok relations => pure relations
+
+/-! ## `C21` — a real JetStream pull delivery settles under its stored subject -/
+
+/-- The stream the small-message `C21` scenario seeds. -/
+private def c21Stream : String := "L2_C21"
+
+/-- The pull consumer the `C21` scenario asks. -/
+private def c21Consumer : String := "C21PULL"
+
+/-- The stored subject the `C21` message is published on; the request inbox the
+session allocates is a different subject. -/
+private def c21StoredSubject : String := "l2.c21.stored"
+
+/-- The short deterministic message `C21` stores, so the default read bound is
+out of the observation and a failed result isolates request correlation. -/
+private def c21Seed : ByteArray := "c21-alias-seed".toUTF8
+
+/-- Create one fresh in-memory stream capturing `subject`, through public
+`Client.request` and the server's stream administration subject. -/
+private def createJetStreamStream (tag : String) (client : Nats.Transport.LeanIn.Client)
+    (stream subject : String) : Task.EAsync IO.Error Unit := do
+  let config : Nats.JetStream.StreamConfig :=
+    { name := stream
+      subjects := #[subject]
+      retention := .limits
+      storage := .memory
+      max_consumers := -1
+      max_msgs := -1
+      max_msgs_per_subject := -1
+      max_bytes := -1
+      max_age := 0
+      max_msg_size := -1
+      discard := .old
+      num_replicas := 1
+      no_ack := false
+      duplicate_window := 0 }
+  let request ←
+    match Nats.JetStream.Api.Stream.CreateRequest.make? stream config with
+    | .ok request => pure request
+    | .error message => throw (IO.userError s!"{tag}: the stream request is invalid: {message}")
+  let body := (Nats.JetStream.Api.Stream.CreateRequest.body request).compress
+  match ← captureClient
+      (Nats.Transport.LeanIn.Client.request client request.subject body.toUTF8 5000 none) with
+  | .error error =>
+    throw (IO.userError s!"{tag}: the stream create request raised {error}")
+  | .ok (.error error) =>
+    throw (IO.userError s!"{tag}: the stream create request failed: {repr error}")
+  | .ok (.ok message) =>
+    let text := (String.fromUTF8? message.payload.toByteArray).getD ""
+    match Nats.JetStream.Api.Stream.CreateResult.ofJsonString? text with
+    | .ok (.ok _) => pure ()
+    | .ok (.error apiError) =>
+      throw (IO.userError s!"{tag}: the server refused stream {stream}: {repr apiError}")
+    | .error message =>
+      throw (IO.userError s!"{tag}: the stream create response is not a create result: {message}")
+
+/-- Create one pull consumer over `stream`'s whole subject set and report how
+many messages it has yet to deliver. -/
+private def createPullConsumer (tag : String) (client : Nats.Transport.LeanIn.Client)
+    (stream consumer : String) : Task.EAsync IO.Error Nat := do
+  let config : Nats.JetStream.ConsumerConfig :=
+    { name := some consumer
+      durable_name := some consumer
+      ack_policy := .explicit
+      deliver_policy := .all
+      opt_start_seq := none
+      opt_start_time := none
+      ack_wait := none
+      max_deliver := none
+      replay_policy := .instant
+      filter_subject := none
+      deliver_subject := none
+      deliver_group := none
+      max_ack_pending := none
+      max_waiting := none }
+  let request ←
+    match Nats.JetStream.Api.Consumer.CreateRequest.make? stream consumer stream config with
+    | .ok request => pure request
+    | .error message => throw (IO.userError s!"{tag}: the consumer request is invalid: {message}")
+  let body := (Nats.JetStream.Api.Consumer.CreateRequest.body request).compress
+  match ← captureClient
+      (Nats.Transport.LeanIn.Client.request client request.subject body.toUTF8 5000 none) with
+  | .error error =>
+    throw (IO.userError s!"{tag}: the consumer create request raised {error}")
+  | .ok (.error error) =>
+    throw (IO.userError s!"{tag}: the consumer create request failed: {repr error}")
+  | .ok (.ok message) =>
+    let text := (String.fromUTF8? message.payload.toByteArray).getD ""
+    match Nats.JetStream.Api.Consumer.CreateResult.ofJsonString? text with
+    | .ok (.ok info) => pure info.num_pending
+    | .ok (.error apiError) =>
+      throw (IO.userError s!"{tag}: the server refused consumer {consumer}: {repr apiError}")
+    | .error message =>
+      throw (IO.userError s!"{tag}: the consumer create response is not a create result: {message}")
+
+/-- Whether one request returned exactly the named subject and byte array. -/
+private def returnedAs (subject : String) (bytes : ByteArray) :
+    Option RequestOutcome → Bool
+  | some (.ok (.ok (.ok msg))) =>
+    messageSubject msg == subject && msg.payload.toByteArray == bytes
+  | _ => false
+
+/-- Render one request's subject and payload size for a relation's detail. -/
+private def renderReturned (subject : String) (size : Nat) :
+    Option RequestOutcome → String
+  | none => "the bounded request wait expired"
+  | some (.error error) => s!"the request computation raised {error}"
+  | some (.ok (.error error)) => s!"the request failed: {error.message}"
+  | some (.ok (.ok (.ok msg))) =>
+    s!"subject {repr (messageSubject msg)} with a {msg.payload.size}-byte payload; the \
+expected subject is {repr subject} with {size} byte(s)"
+  | some (.ok (.ok (.error error))) => s!"request result {repr error}"
+
+/-- Close a client as cleanup without turning a terminal client into a setup
+failure. Only the client layer's already-terminal `Phase.closed` refusal of a
+client whose one release succeeded is expected; a close that never completed,
+raised, or failed at the transport or protocol layer is a setup failure. -/
+private def closeQuietly (clock : Runtime.Clock)
+    (client : Nats.Transport.LeanIn.Client) : Task.EAsync IO.Error Unit := do
+  match ← closeWithin clock 2000 client with
+  | some (.ok (.ok ())) => pure ()
+  | some (.ok (.error (.command (.phase (.closed _))))) => pure ()
+  | outcome =>
+    throw (IO.userError s!"the cleanup close did not complete: {renderUnit outcome}")
+
+/-- The `C21` body: create a stream and a pull consumer, seed exactly one
+message under a stored subject, and issue one public batch-one request for that
+consumer's next message, binding the returned subject and bytes to the seed. -/
+private def jetStreamBody (tag stream consumer storedSubject relationName : String)
+    (seed : ByteArray) (endpoint : Nats.Transport.LeanIn.Endpoint) :
+    Task.EAsync IO.Error (List Relation) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let client ← startClient { endpoint := endpoint, connectTimeoutMs := 5000 }
+  createJetStreamStream tag client stream storedSubject
+  publishClient client storedSubject seed
+  let flushed ← flushWithin clock 5000 client 5000
+  unless unitOk flushed do
+    throw (IO.userError s!"{tag}: the seeded publish was not confirmed by a flush")
+  let pending ← createPullConsumer tag client stream consumer
+  unless pending == 1 do
+    throw (IO.userError s!"{tag}: the pull consumer reports {pending} pending message(s)")
+  let subject := s!"$JS.API.CONSUMER.MSG.NEXT.{stream}.{consumer}"
+  let result? ← requestWithin clock 4000 client subject "{\"batch\":1}".toUTF8 2000
+  closeQuietly clock client
+  pure
+    [ { name := relationName,
+        holds := returnedAs storedSubject seed result?,
+        detail := renderReturned storedSubject seed.size result? } ]
+
+/-- The short-message `C21` body, under the default 65,536-byte endpoint read
+size so a failed result isolates request correlation. -/
+private def c21Body (endpoint : Nats.Transport.LeanIn.Endpoint) :
+    Task.EAsync IO.Error (List Relation) :=
+  jetStreamBody "C21" c21Stream c21Consumer c21StoredSubject
+    "c21-msg-next-aliased-message" c21Seed endpoint
+
+/-- Run `C21` against one real plaintext JetStream broker. -/
+private def scenarioC21Tcp : IO (List Relation) := do
+  withJetStreamBroker "tcp" "" "" fun broker => do
+    match ← runClient "C21/TCP" (c21Body (.tcp "127.0.0.1" broker.port 65536)) with
+    | .error error => throw (IO.userError s!"C21/TCP: {error}")
+    | .ok relations => pure relations
+
+/-- Run `C21` against one real direct-TLS JetStream broker. -/
+private def scenarioC21Tls : IO (List Relation) := do
+  IO.FS.withTempDir fun directory => do
+    match ← generateCertificate directory with
+    | none => throw (IO.userError "openssl could not create the C21 TLS test certificate")
+    | some (cert, key) =>
+      withJetStreamBroker "tls" cert key fun broker => do
+        match ← runClient "C21/TLS" (c21Body
+            (.tls "127.0.0.1" broker.port { caFile := some cert } 65536)) with
+        | .error error => throw (IO.userError s!"C21/TLS: {error}")
         | .ok relations => pure relations
 
 /-! ## `C8` — a request deadline settles only its own call -/
@@ -4563,6 +4752,7 @@ private def runTcp : IO UInt32 := do
     step failedRef scenarioC4
     step failedRef scenarioC5Tcp
     step failedRef scenarioC7Tcp
+    step failedRef scenarioC21Tcp
     finishAccumulated "tcp" failedRef
   catch error =>
     setupFailure s!"tcp: {error}"
@@ -4614,6 +4804,7 @@ private def runTls : IO UInt32 := do
     step failedRef scenarioC3Tls
     step failedRef scenarioC5Tls
     step failedRef scenarioC7Tls
+    step failedRef scenarioC21Tls
     finishAccumulated "tls" failedRef
   catch error =>
     setupFailure s!"tls: {error}"

@@ -1,6 +1,6 @@
 # The public LeanIn client over direct TLS
 
-Five contracts drive `Nats.Transport.LeanIn.Client.start` over `Endpoint.tls`
+Six contracts drive `Nats.Transport.LeanIn.Client.start` over `Endpoint.tls`
 from the application caller's side. One starts and closes the accepted
 direct-TLS route against a real loopback `nats-server` 2.15.3; one holds the
 handshake `PONG` behind a controlled direct-TLS peer and binds the peer's
@@ -8,9 +8,12 @@ parsed `CONNECT` to the public return; one gives a listener that accepts and
 never sends its plaintext `INFO` preface so the configured connect deadline has
 to return the TLS layer's timeout and close the hidden socket; one confirms
 that a real broker's deliveries over direct TLS reach the subscription whose
-`next` the caller holds; and one drives two public requests over direct TLS
+`next` the caller holds; one drives two public requests over direct TLS
 through a real broker with a second public client as responder, binding each
-caller result to the reply inbox the broker delivered for that request.
+caller result to the reply inbox the broker delivered for that request; and one
+asks a real JetStream pull consumer for its short stored message through public
+`Client.request`, binding the returned subject and bytes to the seeded message
+under the default 65,536-byte endpoint read size.
 
 A direct-TLS NATS listener sends its `INFO` greeting in plaintext on the
 accepted connection and only then begins the TLS handshake on that same
@@ -200,3 +203,36 @@ payload to the inbox the responder parsed and then to the returned message's
 subject and body catches a settlement routed to a sibling request even when
 both calls succeed over TLS and the responder answers in the opposite order.
 
+## C21 — a real pull consumer's short stored message settles under its stored subject
+
+- **Actor:** an application consumer caller invoking public
+  `Nats.Transport.LeanIn.Client.request` once.
+- **Boundary:** public `Client.start` and `Client.request` with
+  `endpoint = .tls "127.0.0.1" <port> { caFile := … } 65536` — the default
+  65,536-byte endpoint read size — and `connectTimeoutMs = 5000` against one
+  real loopback TLS-enabled `nats-server` 2.15.3 with JetStream enabled and a
+  temporary store; the stream, the seeded message and the pull consumer are
+  created through the public client's request operations on the server's
+  JetStream administration subjects.
+- **Given:** a broker whose TLS listener presents a leaf signed by a temporary
+  test authority the caller's configuration trusts; a fresh stream capturing
+  one stored subject distinct from the reply inbox the caller's session
+  allocates for the request, one short deterministic ASCII message stored under
+  that subject, and a fresh pull consumer over the stream that still has the
+  message to deliver.
+- **When:** the caller issues one public request to
+  `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` with body `{"batch":1}`.
+- **Then:** the request result is `.ok`; its returned `Msg.subject` equals the
+  seeded message's exact stored subject, and its returned payload equals the
+  seeded ASCII bytes byte for byte (`c21-msg-next-aliased-message`). The
+  relation binds both returned fields to the seeded message rather than to the
+  reply inbox or to a token in the answer.
+
+**Why:** the broker delivers the stored message on the request inbox's
+subscription while preserving the message's stored subject. A caller that
+identifies the answer by the delivered subject leaves its own pending request
+unanswered, so binding the returned subject and bytes to the seeded message is
+what distinguishes settling from the delivered message from settling under the
+request's inbox. The short payload is far inside the default 65,536-byte
+endpoint read size, so a failed result cannot be attributed to the read bound:
+this contract isolates request correlation.

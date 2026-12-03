@@ -732,6 +732,45 @@ pending {repr outcome.state.requests.pending}, sends {repr (sendsOf outcome.effe
         | _ => check name false
             s!"expected one settlement, saw {repr (settlementsOf outcome.effects)}"
 
+/-- A response whose subject is a stored subject rather than the request's inbox
+settles that request by its subscription id, keeps the delivered subject and
+payload, and leaves the other pending request untouched. -/
+def aliasedResponseSettlesItsOwnRequest : IO Result :=
+  let name :=
+    "an aliased-subject response settles only the request whose sid it names"
+  match request liveHeaders "session42" "jobs.run" "work".toUTF8 with
+  | .error _ => check name false "the first request was refused"
+  | .ok (firstHandle, firstOutcome) =>
+    match request firstOutcome.state "session42" "jobs.run" "work".toUTF8 with
+    | .error _ => check name false "the second request was refused"
+    | .ok (secondHandle, secondOutcome) =>
+      let response : Bytes := "MSG stored.orders 2 4\r\ndone\r\n".toUTF8
+      match feed secondOutcome.state response with
+      | .error _ => check name false "the aliased response did not decode"
+      | .ok outcome =>
+        match settlementsOf outcome.effects with
+        | [settlement] =>
+          let delivered : Bool :=
+            match settlement.result with
+            | .ok msg =>
+              msg.subject == viewOfString "stored.orders"
+                && msg.reply == none
+                && msg.headers == none
+                && msg.payload == viewOfString "done"
+            | .error _ => false
+          check name
+            (firstHandle == 0 && secondHandle == 1
+              && settlement.handle == secondHandle && settlement.sid == "2"
+              && delivered
+              && outcome.state.requests.pending.map
+                    (fun pending => (pending.handle, pending.inbox, pending.sid))
+                  == [(firstHandle, "INBOX.session42.0", "1")]
+              && sendsOf outcome.effects == ["UNSUB 2\r\n".toUTF8])
+            s!"settlement {repr settlement}, pending {repr outcome.state.requests.pending}, \
+sends {repr (sendsOf outcome.effects)}"
+        | _ => check name false
+            s!"expected one settlement, saw {repr (settlementsOf outcome.effects)}"
+
 /-- A message that reached the subscription queue or settled a request keeps the
 frame bytes the decoder copied: its fields and a parsed header block's status and
 fields are ranges of that frame, and the incomplete suffix stays in the receive
@@ -828,6 +867,7 @@ def run : IO (List Result) :=
   , requestWithHeadersPublishesHpub
   , requestWithoutHeadersPublishesPub
   , headerResponseOnRequestInboxSettles
+  , aliasedResponseSettlesItsOwnRequest
   , queuedAndSettledMessagesKeepTheirFrames
   ].mapM id
 
