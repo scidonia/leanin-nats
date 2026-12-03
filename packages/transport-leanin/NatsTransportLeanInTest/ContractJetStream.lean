@@ -3,6 +3,7 @@ import NatsTransportLeanInTest.JetStreamPeers
 import Nats.JetStream.Api.Stream
 import Nats.JetStream.Ack
 import Nats.JetStream.Kv.Client
+import Nats.JetStream.Object.Client
 
 /-!
 # The `transport-leanin` JetStream contract driver
@@ -2007,6 +2008,113 @@ private def emitScenario (name : String) (relations : List Relation) : IO UInt32
   IO.println s!"JETSTREAM|result|{if holds then "PASS" else "FAIL"}|{name}"
   return if holds then 0 else 1
 
+/-- The `object` bucket the object-store scenario creates. -/
+private def objectBucket : String := "l6c4"
+
+/-- The object the scenario stores and reads back. -/
+private def objectName : String := "large"
+
+/-- The 300,000-byte object body: three 128 KiB chunks, each larger than the
+65,536-byte endpoint read bound. -/
+private def objectPayload : ByteArray :=
+  ByteArray.mk (List.replicate 300000 (0x62 : UInt8)).toArray
+
+/-- The object-store broker seam over the public LeanIn client: each request and
+acknowledged publish runs one public client exchange on the driver's runtime,
+and the pull maps to the public `fetch`. The object's metadata publish carries
+its rollup header through the same acknowledged request path. -/
+private def objectHost (bridge : KvBridge) (client : Nats.Transport.LeanIn.Client) :
+    Nats.JetStream.Object.Broker :=
+  { request := fun subject payload timeoutMs => do
+      match ← runOnRuntime bridge
+          (Nats.Transport.LeanIn.Client.request client subject payload timeoutMs none) with
+      | .ok result =>
+        match result with
+        | .ok msg => pure (.ok msg)
+        | .error error => pure (.error s!"{repr error}")
+      | .error error => pure (.error (toString error))
+    publish := fun subject payload headers => do
+      match ← runOnRuntime bridge
+          (Nats.Transport.LeanIn.Client.publish client subject payload headers) with
+      | .ok () => pure (.ok ())
+      | .error error => pure (.error (toString error))
+    publishAck := fun subject payload headers timeoutMs => do
+      match ← runOnRuntime bridge
+          (Nats.Transport.LeanIn.Client.request client subject payload timeoutMs headers) with
+      | .ok result =>
+        match result with
+        | .ok msg => pure (.ok msg)
+        | .error error => pure (.error s!"{repr error}")
+      | .error error => pure (.error (toString error))
+    pullBatch := fun stream consumer request timeoutMs => do
+      match ← runOnRuntime bridge
+          (Nats.Transport.LeanIn.Client.fetch client stream consumer request timeoutMs) with
+      | .ok batch => pure (.ok batch)
+      | .error error => pure (.error (toString error)) }
+
+/-- The object-store outcomes of one caller's exercise. -/
+private structure ObjectExercise where
+  created : Except Nats.JetStream.Object.Client.Error Unit
+  written : Except Nats.JetStream.Object.Client.Error Nats.JetStream.Object.Meta
+  read : Except Nats.JetStream.Object.Client.Error
+    Nats.JetStream.Object.Client.StoredObject
+
+/-- Create the bucket, put the large object and read it back through the core
+object client in one order. -/
+private def objectRun (client : Nats.JetStream.Object.Client) : IO ObjectExercise := do
+  let created ← Nats.JetStream.Object.Client.createBucket client .memory
+  let written ← Nats.JetStream.Object.Client.put client objectName objectPayload
+  let read ← Nats.JetStream.Object.Client.get client objectName
+  pure { created, written, read }
+
+/-- The object-store body: create the bucket over a public client, run the put
+and the get off the carrier, and bind the stored metadata and the assembled
+content to the payload the scenario supplied. -/
+private def objectBody (broker : Broker) (bridge : KvBridge) :
+    LeanIn.Task.EAsync IO.Error (List Relation) := do
+  let hooks ← liftIOAsync LeanIn.Runtime.Hooks.new
+  let client ← startClient (brokerConfig broker "c4-object")
+  match ← liftIOAsync (Nats.JetStream.Object.Client.create
+      (objectHost bridge client) objectBucket 5000) with
+  | .error error =>
+    throw (IO.userError s!"the object scenario's bucket is invalid: {repr error}")
+  | .ok objectClient =>
+    let stock ← liftIOAsync
+      (IO.asTask (objectRun objectClient) _root_.Task.Priority.dedicated)
+    let exercise ← LeanIn.Runtime.awaitTaskE hooks stock
+    closeClient client
+    let expectedChunks := Nats.JetStream.Object.chunkCount objectPayload
+    let readData : Option ByteArray :=
+      match exercise.read with
+      | .ok stored => some stored.data
+      | .error _ => none
+    let writeHolds : Bool :=
+      match exercise.written with
+      | .ok objectMeta =>
+        objectMeta.size == objectPayload.size && objectMeta.chunks == expectedChunks &&
+          expectedChunks > 1
+      | .error _ => false
+    let reportedChunks : Option Nat :=
+      match exercise.written with
+      | .ok objectMeta => some objectMeta.chunks
+      | .error _ => none
+    pure
+      [ { name := "object-put-binds",
+          holds := writeHolds,
+          detail := s!"the object put of {objectPayload.size} bytes reports \
+{reportedChunks} chunk(s); the expected count is {expectedChunks}" },
+        { name := "object-get-binds",
+          holds := readData == some objectPayload,
+          detail := s!"the object get returned {readData.map (fun data => data.size)} bytes; \
+the expected payload is {objectPayload.size} bytes" } ]
+
+/-- Run the object-store selector against one real loopback broker. -/
+private def scenarioObject : IO (List Relation) :=
+  withBroker fun broker => do
+    match ← runClientWithHandle "C4/object" (objectBody broker) with
+    | .error error => throw (IO.userError s!"C4/object: {error}")
+    | .ok relations => pure relations
+
 /-- Run one selector, reporting any setup failure as exit 2. -/
 private def runSelector (name : String) (action : IO (List Relation)) : IO UInt32 := do
   try
@@ -2030,6 +2138,7 @@ def NatsTransportLeanInTest.ContractJetStream.main (args : List String) : IO UIn
   | ["c8"] => runSelector "c8" scenarioC8
   | ["c9"] => runSelector "c9" scenarioC9
   | ["kv"] => runSelector "kv" scenarioKv
+  | ["object"] => runSelector "object" scenarioObject
   | selector => do
     IO.eprintln s!"JETSTREAM|setup|unknown selector {selector}"
     return 2

@@ -210,17 +210,19 @@ with a `Nats-Msg-Id` header and returns the stream's classified
 acknowledgement, and `submit` subscribes the caller's application inbox,
 publishes the submission's work request, and joins the acknowledgement with the
 application's result under one absolute deadline. The adapter is not an
-advertised route. It establishes neither an object route nor an object-chunk
-route, and this package exposes no reusable key-value host or builder.
+advertised route. It establishes no object route of its own, and this package
+exposes no reusable key-value or object host or builder.
 
-This package exercises the core key-value client only through a test-local
-integration: `NatsTransportLeanInTest/ContractJetStream.lean` installs a `Host`
-whose request callback is the public `Client.request`, and its `kv` contract
-drives the core `Nats.JetStream.Kv.Client.createBucket`, `put` and `get` with
-that host against a real loopback `nats-server` 2.15.3 with JetStream. That host
-lives in the test tree and is not a package API. Object and object-chunk support
-remains held and unverified. The current package carries ordinary publish,
-subscribe, request, flush, drain and close, plus the four channel carriers.
+This package exercises the core key-value and object clients only through
+test-local integrations: `NatsTransportLeanInTest/ContractJetStream.lean`
+installs a host and broker whose request, publish and acknowledged publish are
+the public client operations, and its `kv` and `object` contracts drive the core
+`Nats.JetStream.Kv.Client` and `Nats.JetStream.Object.Client` against a real
+loopback `nats-server` 2.15.3 with JetStream. The `object` contract stores a
+300,000-byte object as three 128 KiB chunks and reads it back intact. Those
+hosts and brokers live in the test tree and are not package APIs. The current
+package carries ordinary publish, subscribe, request, flush, drain and close,
+plus the four channel carriers.
 
 ## Contract commands
 
@@ -277,6 +279,17 @@ callback through public `Client.fetch`; the contract does not exercise pulls.
 ```bash
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-jetstream'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env "$PWD/.lake/build/bin/nats-transport-leanin-contract-jetstream" kv'
+```
+
+The JetStream driver's `object` selector runs the object-store contract: the
+core `Nats.JetStream.Object.Client.createBucket`, `put` and `get` over a
+test-local broker using public `Client.request` for create, put and get; the
+object is 300,000 bytes, so the put stores three 128 KiB chunks and the get
+reassembles them. `Focused runs` commands:
+
+```bash
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-jetstream'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env "$PWD/.lake/build/bin/nats-transport-leanin-contract-jetstream" object'
 ```
 
 The absolute executable path is required: Lake's environment wrapper does not
@@ -340,9 +353,10 @@ setting that skips verification.
 - There is no service responder or machine-handler surface in this tree; those
   are roadmap items. The JetStream transport adapter
   (`NatsTransport/LeanIn/JetStream.lean`) provides `publishWithAck` and
-  `submit`. Key-value is reached only through the test-local host in
-  `NatsTransportLeanInTest/ContractJetStream.lean`, not through a package host
-  or builder, and object and object-chunk support remains held and unverified.
+  `submit`. Key-value and object/object-chunk are reached only through the
+  test-local hosts and brokers in
+  `NatsTransportLeanInTest/ContractJetStream.lean`, not through a package host,
+  broker or route.
 - `scripts/check.sh` does not build or run this package at this base. That
   workspace-gate integration is the final roadmap item, so the commands above
   are package-local until it lands.
