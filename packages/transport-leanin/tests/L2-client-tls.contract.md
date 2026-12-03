@@ -257,9 +257,11 @@ this contract isolates request correlation.
   reply inbox.
 - **Then:** the caller's request settles `.ok` with the answer's subject equal to
   the reply inbox and its payload byte-for-byte the 174,947-byte answer
-  (`c2-large-reply-settles`), at both read sizes. The answer crosses three
-  reads at 65,536 and six at 32,768, so a carrier that cannot hand back the
-  chunk past its own read bound fails here rather than in a later read.
+  (`c2-large-reply-settles`), at both read sizes. The answer is at least three
+  reads wide at 65,536 and six at 32,768: `readSize` is a maximum and a read
+  may return fewer bytes, so the actual read count is not asserted. A carrier
+  that hands back a zero-length follow-on chunk fails here rather than in a
+  later read.
 
 **Why:** the transport's cancelable read is size-owned by the carrier, so a
 carrier that returns a zero-length follow-on buffer closes the connection on

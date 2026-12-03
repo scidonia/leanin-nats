@@ -53,10 +53,11 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
     payload, and the metadata's size equals the payload's size.
   - `object-get-binds`: the get returns the stored object whose data equals the
     300,000-byte payload byte for byte.
-  The first two chunk messages are 131,072 bytes each, so each crosses two
-  65,536-byte reads; the third is 37,856 bytes and crosses one. A carrier that
-  hands back a zero-length follow-on chunk fails at these relations rather than
-  in a later read.
+  The first two chunk messages are 131,072 bytes each, at least two 65,536-byte
+  reads wide; the third is 37,856 bytes. `readSize` is a maximum and a read may
+  return fewer bytes, so the actual read counts are not asserted. A carrier
+  that hands back a zero-length follow-on chunk fails at these relations rather
+  than in a later read.
 
 **Why:** the chunked object-store read is the multi-chunk path a large reply
 takes, and the object's own chunk metadata is what the get reassembles. Binding
