@@ -15,7 +15,7 @@
     # (no flake), as `leanws` is; Lake fetches the pin from git into that
     # package's own `.lake/packages` directory.
     leanin = {
-      url = "github:scidonia/leanin/a8e1252cf297a254e2ef1d2d36e361c163ecb7d6";
+      url = "github:scidonia/leanin/c1f95f08bf330d2a6515091e4905954e76d9a94c";
       flake = false;
     };
   };

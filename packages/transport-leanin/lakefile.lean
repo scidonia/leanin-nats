@@ -29,7 +29,7 @@ pin, fetched once into this package's own `.lake/packages` directory outside
 Nix. -/
 require nats from "../.."
 
-require leanin from git "https://github.com/scidonia/leanin" @ "a8e1252cf297a254e2ef1d2d36e361c163ecb7d6"
+require leanin from git "https://github.com/scidonia/leanin" @ "c1f95f08bf330d2a6515091e4905954e76d9a94c"
 
 /-! ## The transport library
 

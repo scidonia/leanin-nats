@@ -138,13 +138,14 @@ inductive Endpoint where
   | tls (host : String) (port : UInt16) (config : LeanIn.Net.Tls.Config)
       (readSize : UInt64 := 65536)
   /-- A `ws://` server: connect TCP, then upgrade that client to a WebSocket
-  with `target` as the request path and `readSize` as the upgrade's internal
-  transport-chunk bound. -/
+  with `target` as the request path and `readSize` for the uniform endpoint
+  shape; a WebSocket route delivers whole messages. -/
   | ws (host : String) (port : UInt16) (target : String := "/")
       (readSize : UInt64 := 65536)
   /-- A `wss://` server: connect TCP, complete verified TLS on that client, then
   upgrade the verified stream to a WebSocket with `target` as the request path
-  and `readSize` as the upgrade's internal transport-chunk bound. -/
+  and `readSize` for the uniform endpoint shape; a WebSocket route delivers
+  whole messages. -/
   | wss (host : String) (port : UInt16) (config : LeanIn.Net.Tls.Config)
       (target : String := "/") (readSize : UInt64 := 65536)
 
@@ -193,6 +194,15 @@ private structure Preface where
   /-- How many leading bytes of `bytes` a caller has already received. -/
   delivered : Nat
 
+/-- Bytes a cancelable read received past the channel's `readSize`. The next
+read hands them out before the carrier is asked again, so the chunk bound holds
+and a stop or deadline winner consumes nothing. -/
+private structure Suffix where
+  /-- The buffered bytes, from their first byte. -/
+  bytes : ByteArray
+  /-- How many leading bytes of `bytes` a caller has already received. -/
+  delivered : Nat
+
 /-- The carrier behind a connected channel: a plain TCP client, a direct-TLS
 stream, or a WebSocket client over one of the two. -/
 private inductive Connected where
@@ -209,9 +219,9 @@ structure Channel where
   private mk ::
   /-- The carrier the connected socket became. -/
   private connected : Connected
-  /-- The largest number of bytes one byte-stream read asks for. A WebSocket
-  route delivers one message payload per read, so the value is its upgrade's
-  internal transport-chunk bound and does not split a message there. -/
+  /-- The largest number of bytes one byte-stream read hands back. A WebSocket
+  route delivers one message payload per read, so the value does not split a
+  message there. -/
   private readSize : UInt64
   /-- The runtime registration bookkeeping a cancelable read's readiness race
   runs on. Created with the connection, so the public read does not take it
@@ -226,6 +236,9 @@ structure Channel where
   message-level receive lease; releasing the cell when the guarded read
   settles is what lets a later read proceed after any terminal result. -/
   private readAdmission : Std.Mutex Bool
+  /-- Bytes a cancelable read received past `readSize`, handed to the next read
+  before the carrier is asked again. -/
+  private suffix : Std.Mutex Suffix
 
 /-- Re-expose a computation's failure as its `Except` value on a wider error
 channel, so `connect` can name the stage that failed instead of letting either
@@ -356,23 +369,18 @@ private def admittedRead {α : Type} (channel : Channel)
     else
       k (.error (readRefusal channel)) ctx⟩
 
-/-- Read one chunk through a byte carrier's size-aware cancelable read.
+/-- Read one chunk through a byte carrier's cancelable read.
 
 The carrier races only its non-consuming readiness wait against the caller's
 stop and deadline, so either winner leaves the buffered outcome and any
-unreturned suffix for the next read; the returned chunk is at most `readSize`
-bytes. A carrier that has no sized cancelable read is refused rather than read
-unsized, because that would silently ignore the channel's `readSize`. -/
+unreturned suffix for the next read. The carrier owns its read size; the
+channel trims the chunk to its own `readSize`. -/
 private def recvCancelable {carrier : Type}
     (transport : LeanIn.Net.Transport carrier) (connection : carrier)
-    (readSize : UInt64) (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock)
+    (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock)
     (stop : LeanIn.Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
     LeanIn.Task.EAsync OperationError (Option (Option ByteArray)) :=
-  match transport.recvSized? with
-  | none =>
-      throw (.transport (.io
-        "the byte carrier cannot honour the channel's readSize"))
-  | some recv => fromTransport (recv hooks clock connection readSize stop deadline)
+  fromTransport (transport.recv? hooks clock connection stop deadline)
 
 /-- Read one binary message's payload from a WebSocket client.
 
@@ -471,6 +479,19 @@ private def takePreface (preface : Std.Mutex Preface) (size : UInt64) :
       set { state with delivered := state.delivered + count }
       return some (state.bytes.extract state.delivered (state.delivered + count))
 
+/-- Take the next `size`-bounded chunk of carrier bytes stashed past
+`readSize`. -/
+private def takeSuffix (suffix : Std.Mutex Suffix) (size : UInt64) : IO (Option ByteArray) :=
+  suffix.atomically do
+    let state ← get
+    let remaining := state.bytes.size - state.delivered
+    if remaining == 0 then
+      return none
+    else
+      let count := if size == 0 then remaining else min size.toNat remaining
+      set { state with delivered := state.delivered + count }
+      return some (state.bytes.extract state.delivered (state.delivered + count))
+
 namespace Channel
 
 /-- Build a connected channel, creating the one read admission it owns. -/
@@ -479,7 +500,9 @@ private def mkConnected (connected : Connected) (readSize : UInt64)
     LeanIn.Task.EAsync Error Channel := do
   let readAdmission ← (liftIO (Std.Mutex.new false) :
     LeanIn.Task.EAsync Error (Std.Mutex Bool))
-  return ⟨connected, readSize, hooks, clock, readAdmission⟩
+  let suffix ← (liftIO (Std.Mutex.new ({ bytes := .empty, delivered := 0 } : Suffix)) :
+    LeanIn.Task.EAsync Error (Std.Mutex Suffix))
+  return ⟨connected, readSize, hooks, clock, readAdmission, suffix⟩
 
 /-- Establish a channel on a supplied runtime bookkeeping and clock pair.
 
@@ -527,8 +550,7 @@ private def connectWith (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.C
     | .error error => throw (.connect error)
     | .ok tcp =>
       match (← captureAs (LeanIn.Net.WebSocket.connectOver
-          LeanIn.Net.Tcp.transport hooks clock tcp s!"{host}:{port}" target
-          (readSize := some readSize)) :
+          LeanIn.Net.Tcp.transport hooks clock tcp s!"{host}:{port}" target) :
           Except LeanIn.Net.WebSocket.Error
             (LeanIn.Net.WebSocket.Client LeanIn.Net.Tcp.Client)) with
       | .error error => throw (.websocket error)
@@ -544,7 +566,7 @@ private def connectWith (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.C
       | .ok stream =>
         match (← captureAs (LeanIn.Net.WebSocket.connectOver
             (LeanIn.Net.Tls.Stream.transport stream) hooks clock stream
-            s!"{host}:{port}" target (readSize := some readSize)) :
+            s!"{host}:{port}" target) :
             Except LeanIn.Net.WebSocket.Error
               (LeanIn.Net.WebSocket.Client LeanIn.Net.Tls.Stream)) with
         | .error error => throw (.websocket error)
@@ -602,14 +624,44 @@ settles. A failure is the carrier's or the WebSocket layer's typed cause on
 def read? (channel : Channel) :
     LeanIn.Task.EAsync OperationError (Option ByteArray) :=
   admittedRead channel (match channel.connected with
-    | .tcp client =>
-        fromTransport ((LeanIn.Net.Tcp.transport).recv client channel.readSize)
+    | .tcp client => do
+        match ← liftIO (takeSuffix channel.suffix channel.readSize) with
+        | some bytes => return some bytes
+        | none => fromTransport ((LeanIn.Net.Tcp.transport).recv client channel.readSize)
     | .tls stream preface => do
         match ← liftIO (takePreface preface channel.readSize) with
         | some bytes => return some bytes
-        | none => fromTransport (LeanIn.Net.Tls.recv stream channel.readSize)
+        | none =>
+          match ← liftIO (takeSuffix channel.suffix channel.readSize) with
+          | some bytes => return some bytes
+          | none => fromTransport (LeanIn.Net.Tls.recv stream channel.readSize)
     | .ws client => readWebSocket client
     | .wss client => readWebSocket client)
+
+/-- Stash the carrier bytes past `readSize` for the next read. -/
+private def stashSuffix (channel : Channel) (bytes : ByteArray) : IO Unit :=
+  channel.suffix.atomically do
+    let state ← get
+    let pending := state.bytes.extract state.delivered state.bytes.size
+    set ({ bytes := pending ++ bytes, delivered := 0 } : Suffix)
+
+/-- Read a byte route's next chunk: the stashed suffix first, then the
+carrier's cancelable read, trimmed to `readSize` with the rest stashed. -/
+private def readCancelableSuffix (channel : Channel)
+    (read : Unit → LeanIn.Task.EAsync OperationError (Option (Option ByteArray))) :
+    LeanIn.Task.EAsync OperationError (Option (Option ByteArray)) := do
+  match ← liftIO (takeSuffix channel.suffix channel.readSize) with
+  | some bytes => return some (some bytes)
+  | none =>
+    match ← read () with
+    | some (some bytes) =>
+        if bytes.size > channel.readSize.toNat then
+          let count := channel.readSize.toNat
+          liftIO (stashSuffix channel (bytes.extract count bytes.size))
+          return some (some (bytes.extract 0 count))
+        else
+          return some (some bytes)
+    | other => return other
 
 /-- Read the next chunk as a stop- or deadline-cancelable operation.
 
@@ -622,10 +674,11 @@ either method reaches the carrier. The admission is released when this read
 settles, a stop or deadline winner included, so a later read can proceed and
 reconstruct the bytes neither consumed.
 
-For a byte route the carrier's size-aware cancelable read races only its
+For a byte route the carrier's cancelable read races only its
 non-consuming readiness wait, so a stop or deadline winner consumes no byte and
 the next read receives the same bytes in the same order; the returned chunk is
-at most `readSize` bytes with any suffix preserved. A direct-TLS preface
+trimmed to at most `readSize` bytes with the rest held on the channel for the
+next read. A direct-TLS preface
 `connect` already received is delivered first, in `readSize`-bounded chunks,
 because those bytes are the channel's own and arrived before the upgraded
 stream. A WebSocket route receives through the layer's cancelable path with the
@@ -643,14 +696,16 @@ def readCancelable? (channel : Channel) (stop : LeanIn.Task.Task Unit)
     LeanIn.Task.EAsync OperationError (Option (Option ByteArray)) :=
   admittedRead channel (match channel.connected with
     | .tcp client =>
-        recvCancelable LeanIn.Net.Tcp.transport client channel.readSize
-          channel.hooks channel.clock stop deadline
+        readCancelableSuffix channel (fun () =>
+          recvCancelable LeanIn.Net.Tcp.transport client channel.hooks
+            channel.clock stop deadline)
     | .tls stream preface => do
         match ← liftIO (takePreface preface channel.readSize) with
         | some bytes => return (some (some bytes))
         | none =>
-            recvCancelable (LeanIn.Net.Tls.Stream.transport stream) stream
-              channel.readSize channel.hooks channel.clock stop deadline
+            readCancelableSuffix channel (fun () =>
+              recvCancelable (LeanIn.Net.Tls.Stream.transport stream) stream
+                channel.hooks channel.clock stop deadline)
     | .ws client =>
         match deadline with
         | none => readWebSocketCancelable client channel.clock none stop none
