@@ -2,6 +2,7 @@ import NatsTransport.LeanIn.JetStream
 import NatsTransportLeanInTest.JetStreamPeers
 import Nats.JetStream.Api.Stream
 import Nats.JetStream.Ack
+import Nats.JetStream.Kv.Client
 
 /-!
 # The `transport-leanin` JetStream contract driver
@@ -9,11 +10,11 @@ import Nats.JetStream.Ack
 Each selector is one behavior contract at the public JetStream adapter
 boundary. The caller builds a `Nats.Transport.LeanIn.Config`, starts one public
 `Client`, and invokes `Nats.Transport.LeanIn.JetStream.publishWithAck` or
-`submit`. The broker-backed contracts (`c1`, `c2`, `c4`, `c6`, `c8`) drive a
-real loopback `nats-server` 2.15.3 with JetStream and a temporary store; the
-controlled-peer contracts (`c3`, `c5`, `c7a`, `c7b`, `c9`) drive the loopback
-peer in `NatsTransportLeanInTest.JetStreamPeers`, which withholds, delays or
-orders the answers the caller receives.
+`submit`. The broker-backed contracts (`c1`, `c2`, `c4`, `c6`, `c8`, `kv`)
+drive a real loopback `nats-server` 2.15.3 with JetStream and a temporary
+store; the controlled-peer contracts (`c3`, `c5`, `c7a`, `c7b`, `c9`) drive the
+loopback peer in `NatsTransportLeanInTest.JetStreamPeers`, which withholds,
+delays or orders the answers the caller receives.
 
 A broker contract binds parsed trace fields rather than text: the inbound
 `HPUB`'s reply subject is compared with the generated reply inbox's `SUB`, the
@@ -71,6 +72,19 @@ private def runClient {α : Type} (tag : String) (body : Task.EAsync IO.Error α
     IO (Except IO.Error α) := do
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
   let outcome ← try Runtime.run executor body finally stopRuntime tag
+  pure outcome
+
+/-- Run one scenario on a fresh executor, handing the body the runtime's
+off-carrier spawn capability. A non-carrier thread uses that capability to
+start a public client operation on this executor, which is how the key-value
+host bridges the core client's plain `IO` callbacks into the one runtime. -/
+private def runClientWithHandle {α : Type} (tag : String)
+    (body : LeanIn.Runtime.Handle LeanIn.Task.Item 1024 → Task.EAsync IO.Error α) :
+    IO (Except IO.Error α) := do
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let bridge : LeanIn.Runtime.Handle LeanIn.Task.Item 1024 :=
+    LeanIn.Runtime.handle executor
+  let outcome ← try Runtime.run executor (body bridge) finally stopRuntime tag
   pure outcome
 
 /-- Await a handle with a bound. `none` is the bound winning, never a value. -/
@@ -1612,6 +1626,373 @@ private def scenarioC9 : IO (List Relation) := do
   | .error error => throw (IO.userError s!"C9: {error}")
   | .ok relations => pure relations
 
+/-! ## `kv` — the core key-value client over the public LeanIn client
+
+The scenario drives the core `Nats.JetStream.Kv.Client` through a `Host` whose
+request callback performs the exchange with the public
+`Nats.Transport.LeanIn.Client.request` and whose pull callback maps one
+exchange to the public `Nats.Transport.LeanIn.Client.fetch`. The core exercise
+runs on a dedicated operating-system thread, so the driver's single carrier
+keeps running the public client and the broker's answer; each host callback
+starts its exchange on that runtime through the off-carrier spawn capability
+and waits on a condition variable for the answer. The exercise is the bucket
+create, the put and the get, and it pulls no consumer batch. -/
+
+/-- The transport error the key-value host reports: the public client's own. -/
+private abbrev KvTransportError := Nats.Transport.LeanIn.ClientError
+
+/-- A core key-value client over the public LeanIn client's error type. -/
+private abbrev KvClient := Nats.JetStream.Kv.Client KvTransportError
+
+/-- The off-carrier spawn capability a host callback uses to start a public
+client operation on the driver's runtime. -/
+private abbrev KvBridge := LeanIn.Runtime.Handle LeanIn.Task.Item 1024
+
+/-- Reveal a public client computation's typed failure as a value, so the
+off-carrier spawn carries no second error channel. -/
+private def revealKvClient {α : Type}
+    (computation : LeanIn.Task.EAsync Nats.Transport.LeanIn.ClientError α) :
+    LeanIn.Task.Async (Except Nats.Transport.LeanIn.ClientError α) :=
+  ⟨fun k ctx => computation.step (fun result ctx' => k result ctx') ctx⟩
+
+/-- Run one public client exchange on the driver's runtime and wait for its
+settled result from a non-carrier thread.
+
+`Handle.spawn` is the runtime's off-carrier spawn: the exchange's first step
+goes to the shared list. `npUvWheelWake` ends an I/O-loop poll the
+single-carrier driver may be parked in, exactly as the runtime's own
+off-carrier delivery path does. The condition variable is only the blocking
+thread's wait; the continuation that fills it runs on a carrier, so no carrier
+blocks. -/
+private def runOnRuntime (bridge : KvBridge) {α : Type}
+    (computation : LeanIn.Task.EAsync KvTransportError α) :
+    IO (Except KvTransportError α) := do
+  let handle ← LeanIn.Runtime.Handle.spawn bridge .normal
+    (revealKvClient computation)
+  LeanIn.Runtime.npUvWheelWake
+  let cell ← Std.Mutex.new (none : Option (Except KvTransportError α))
+  let ready ← Std.Condvar.new
+  let waiter ← LeanIn.Task.Cancel.new
+  let ctx : LeanIn.Task.Ctx :=
+    LeanIn.Task.Ctx.at waiter (fun _ _ => pure ()) (fun _ => pure ()) {} 0
+  LeanIn.Task.Join.onReady handle.cell ctx fun result _ => do
+    cell.atomically do set (some result)
+    ready.notifyAll
+  cell.atomicallyOnce ready
+    (pred := do
+      let pending : Option (Except KvTransportError α) ← get
+      return pending.isSome)
+    (k := do
+      let pending : Option (Except KvTransportError α) ← get
+      match pending with
+      | some result => pure result
+      | none =>
+        throw (IO.userError "the key-value runtime bridge woke with no result"))
+
+/-- The key-value host: `request` runs one public request and `pullBatch` one
+public fetch, each on the driver's runtime. -/
+private def kvHost (bridge : KvBridge) (client : Nats.Transport.LeanIn.Client) :
+    Nats.JetStream.Kv.Client.Host KvTransportError :=
+  { request := fun exchange =>
+      runOnRuntime bridge
+        (Nats.Transport.LeanIn.Client.request client exchange.subject
+          exchange.payload exchange.timeoutMs exchange.headers)
+    pullBatch := fun stream consumer request timeoutMs =>
+      runOnRuntime bridge
+        (Nats.Transport.LeanIn.Client.fetch client stream consumer request
+          timeoutMs) }
+
+/-- The three core key-value outcomes of one caller's exercise. -/
+private structure KvExercise where
+  created : Except (Nats.JetStream.Kv.Client.CreateError KvTransportError)
+    Nats.JetStream.Api.Stream.StreamCreateResponse
+  written : Except (Nats.JetStream.Kv.Client.MutationError KvTransportError)
+    Nats.JetStream.Ack.PubAck
+  read : Except (Nats.JetStream.Kv.Client.GetError KvTransportError)
+    Nats.JetStream.Get.StoredMessage
+
+/-- Run the bucket create, the put and the get through the core client in one
+order. -/
+private def kvRun (client : KvClient) (config : Nats.JetStream.Kv.BucketConfig)
+    (bucket key : String) (payload : ByteArray) : IO KvExercise := do
+  let created ← Nats.JetStream.Kv.Client.createBucket client config
+  let written ← Nats.JetStream.Kv.Client.put client bucket key payload
+  let read ← Nats.JetStream.Kv.Client.get client bucket key
+  pure { created, written, read }
+
+/-! ### Outcome renderers -/
+
+private def renderKvCreateError :
+    Nats.JetStream.Kv.Client.CreateError KvTransportError → String
+  | .invalidRequest message => s!"invalid request: {message}"
+  | .request error => s!"request failed: {repr error}"
+  | .transport error => s!"transport failed: {error.message}"
+  | .malformed message => s!"malformed response: {message}"
+  | .apiError error => s!"API error: {repr error}"
+
+private def renderKvMutationError :
+    Nats.JetStream.Kv.Client.MutationError KvTransportError → String
+  | .invalidRequest message => s!"invalid request: {message}"
+  | .request error => s!"request failed: {repr error}"
+  | .transport error => s!"transport failed: {error.message}"
+  | .malformed message => s!"malformed response: {message}"
+  | .apiError error => s!"API error: {repr error}"
+  | .conflict error => s!"sequence conflict: {repr error}"
+
+private def renderKvGetError :
+    Nats.JetStream.Kv.Client.GetError KvTransportError → String
+  | .invalidRequest message => s!"invalid request: {message}"
+  | .request error => s!"request failed: {repr error}"
+  | .transport error => s!"transport failed: {error.message}"
+  | .malformed message => s!"malformed response: {message}"
+  | .streamNotFound error => s!"stream not found: {repr error}"
+  | .badRequest error => s!"bad request: {repr error}"
+  | .apiError error => s!"API error: {repr error}"
+  | .missing (.noMessage error) => s!"missing with no message: {repr error}"
+  | .missing (.deleted message) =>
+    s!"missing with a tombstone at sequence {message.seq}"
+
+private def renderKvCreateResult :
+    Except (Nats.JetStream.Kv.Client.CreateError KvTransportError)
+      Nats.JetStream.Api.Stream.StreamCreateResponse → String
+  | .ok response =>
+    s!"ok with stream {repr response.config.name}, subjects {repr response.config.subjects}, \
+storage {repr (Nats.JetStream.StoragePolicy.toWire response.config.storage)}"
+  | .error error => renderKvCreateError error
+
+private def renderKvMutationResult :
+    Except (Nats.JetStream.Kv.Client.MutationError KvTransportError)
+      Nats.JetStream.Ack.PubAck → String
+  | .ok ack => s!"ok with stream {repr ack.stream}, sequence {ack.seq}"
+  | .error error => renderKvMutationError error
+
+private def renderKvGetResult :
+    Except (Nats.JetStream.Kv.Client.GetError KvTransportError)
+      Nats.JetStream.Get.StoredMessage → String
+  | .ok stored =>
+    s!"ok with subject {repr stored.subject}, sequence {stored.seq.toNat}, \
+data {stored.data.size} bytes {repr (String.fromUTF8? stored.data)}"
+  | .error error => renderKvGetError error
+
+private def renderKvGetAnswer :
+    Option Nats.JetStream.Get.GetResponse → String
+  | none => "no parsed answer"
+  | some (.success stored) =>
+    s!"success with subject {repr stored.subject}, sequence {stored.seq.toNat}, \
+data {stored.data.size} bytes, headers present {stored.hdrs.isSome}"
+  | some (.noMessageFound error) => s!"no message found: {repr error}"
+  | some (.streamNotFound error) => s!"stream not found: {repr error}"
+  | some (.badRequest error) => s!"bad request: {repr error}"
+  | some (.apiError error) => s!"API error: {repr error}"
+
+/-! ### The server's parsed frames -/
+
+/-- One key-value request's parsed frame and the answer on its reply inbox. -/
+private structure KvFrame where
+  /-- How many inbound publications on the request subject were parsed. -/
+  count : Nat
+  /-- The request's connection, when exactly one request was parsed. -/
+  cid : Option Nat
+  /-- The request's reply inbox, when exactly one request was parsed. -/
+  reply : Option String
+  /-- The request's payload text. -/
+  body : Option String
+  /-- The answer on that reply inbox on the same connection. -/
+  answer : Option OutboundEntry
+
+/-- The one inbound publication on `subject`, its declared reply inbox, and the
+outbound message on that inbox on the same connection. -/
+private def kvFrame (rows : List TraceRow) (subject : String) : KvFrame :=
+  let requests :=
+    (inboundEntries rows).filter fun entry =>
+      entry.publication.subject == subject
+  match requests with
+  | [request] =>
+    let reply := request.publication.reply
+    let answer := reply.bind fun inbox =>
+      (outboundEntries rows).find? fun output =>
+        output.cid == request.cid && output.message.subject == inbox
+    { count := 1, cid := some request.cid, reply, body := request.body, answer }
+  | other =>
+    { count := other.length, cid := none, reply := none, body := none, answer := none }
+
+/-- The answer frame's payload text. -/
+private def KvFrame.answerBody (frame : KvFrame) : Option String :=
+  frame.answer.bind fun output => output.body
+
+private def parsedJson? (text : String) : Option Lean.Json :=
+  (Lean.Json.parse text).toOption
+
+private def jsonStringField? (json : Lean.Json) (name : String) : Option String :=
+  match json.getObjVal? name with
+  | .ok value => value.getStr?.toOption
+  | .error _ => none
+
+private def jsonNatField? (json : Lean.Json) (name : String) : Option Nat :=
+  match json.getObjVal? name with
+  | .ok value => value.getNat?.toOption
+  | .error _ => none
+
+private def jsonStringsField? (json : Lean.Json) (name : String) :
+    Option (List String) := do
+  let value ←
+    match json.getObjVal? name with
+    | .ok value => some value
+    | .error _ => none
+  let array ← value.getArr?.toOption
+  array.toList.mapM fun item => item.getStr?.toOption
+
+private def hasJsonField (json : Lean.Json) (name : String) : Bool :=
+  match json.getObjVal? name with
+  | .ok _ => true
+  | .error _ => false
+
+/-! ### The scenario -/
+
+private def kvBucket : String := "l6c3kv"
+private def kvKey : String := "alpha"
+private def kvPayloadText : String := "c3-kv-small-value"
+private def kvPayload : ByteArray := kvPayloadText.toUTF8
+
+private def kvConfig : Nats.JetStream.Kv.BucketConfig :=
+  { name := kvBucket, history := 1, storage := .memory }
+
+private def kvStreamName : String :=
+  Nats.JetStream.Kv.BucketConfig.streamName kvConfig
+
+private def kvSubjectFilter : String :=
+  Nats.JetStream.Kv.Key.subjectFilter kvBucket
+
+private def kvSubjectFilterArray : Array String := #[kvSubjectFilter]
+
+private def kvBody (broker : Broker) (bridge : KvBridge) :
+    Task.EAsync IO.Error (List Relation) := do
+  let hooks ← liftIOAsync LeanIn.Runtime.Hooks.new
+  let client ← startClient (brokerConfig broker "c3-kv")
+  let kvClient : KvClient := { host := kvHost bridge client, timeoutMs := 5000 }
+  let keySubject ←
+    match Nats.JetStream.Kv.Key.subject? kvBucket kvKey with
+    | .ok subject => pure subject
+    | .error message =>
+      throw (IO.userError s!"the key-value scenario's key is invalid: {message}")
+  let createSubject ←
+    match Nats.JetStream.Api.Stream.StreamSubject.create? kvStreamName with
+    | .ok subject => pure subject
+    | .error message =>
+      throw (IO.userError s!"the key-value scenario's stream is invalid: {message}")
+  let getSubject ←
+    match Nats.JetStream.Get.GetSubject.get? kvStreamName with
+    | .ok subject => pure subject
+    | .error message =>
+      throw (IO.userError s!"the key-value scenario's stream is invalid: {message}")
+  let stock ← liftIOAsync
+    (IO.asTask (kvRun kvClient kvConfig kvBucket kvKey kvPayload)
+      _root_.Task.Priority.dedicated)
+  let exercise ← LeanIn.Runtime.awaitTaskE hooks stock
+  closeClient client
+  let rows ← liftIOAsync (pollTrace broker
+    (fun rows =>
+      (kvFrame rows createSubject).answer.isSome &&
+      (kvFrame rows keySubject).answer.isSome &&
+      (kvFrame rows getSubject).answer.isSome)
+    10000)
+  let createFrame := kvFrame rows createSubject
+  let putFrame := kvFrame rows keySubject
+  let getFrame := kvFrame rows getSubject
+  let createRequest := createFrame.body.bind parsedJson?
+  let createAnswer := createFrame.answerBody.bind fun text =>
+    (Nats.JetStream.Api.Stream.CreateResult.ofJsonString? text).toOption
+  let putAnswer := putFrame.answerBody.bind fun text =>
+    (Nats.JetStream.Ack.PubAckResult.ofJsonString? text).toOption
+  let getRequest := getFrame.body.bind parsedJson?
+  let getAnswer := getFrame.answerBody.bind fun text =>
+    (Nats.JetStream.Get.GetResponse.ofJsonString? text).toOption
+  let requestName := createRequest.bind fun json => jsonStringField? json "name"
+  let requestSubjects := createRequest.bind fun json => jsonStringsField? json "subjects"
+  let requestStorage := createRequest.bind fun json => jsonStringField? json "storage"
+  let requestHistory := createRequest.bind fun json => jsonNatField? json "max_msgs_per_subject"
+  let getLastBySubj := getRequest.bind fun json => jsonStringField? json "last_by_subj"
+  let getSeqPresent := getRequest.map fun json => hasJsonField json "seq"
+  let getNextPresent := getRequest.map fun json => hasJsonField json "next_by_subj"
+  let callerOk :=
+    match exercise.created, exercise.written, exercise.read with
+    | .ok _, .ok _, .ok _ => true
+    | _, _, _ => false
+  let createBinds :=
+    createFrame.count == 1 && createFrame.reply.isSome &&
+    requestName == some kvStreamName &&
+    requestSubjects == some [kvSubjectFilter] &&
+    requestStorage == some (Nats.JetStream.StoragePolicy.toWire kvConfig.storage) &&
+    requestHistory == some kvConfig.history &&
+    match createAnswer, exercise.created with
+    | some (.ok server), .ok caller =>
+      server.config.name == kvStreamName &&
+      server.config.subjects == kvSubjectFilterArray &&
+      caller.config.name == server.config.name &&
+      caller.config.subjects == server.config.subjects &&
+      caller.config.storage == server.config.storage &&
+      caller.config.max_msgs_per_subject == server.config.max_msgs_per_subject &&
+      caller.config.max_age == server.config.max_age &&
+      caller.config.discard == server.config.discard
+    | _, _ => false
+  let putBinds :=
+    putFrame.count == 1 && putFrame.reply.isSome &&
+    match putFrame.body, putAnswer, exercise.written with
+    | some body, some (.ok serverAck), .ok callerAck =>
+      body.toUTF8 == kvPayload &&
+      serverAck.stream == kvStreamName &&
+      serverAck.seq == callerAck.seq &&
+      callerAck.stream == kvStreamName
+    | _, _, _ => false
+  let getBinds :=
+    getFrame.count == 1 && getFrame.reply.isSome &&
+    getLastBySubj == some keySubject &&
+    getSeqPresent == some false &&
+    getNextPresent == some false &&
+    match getAnswer, exercise.read, exercise.written with
+    | some (.success serverStored), .ok callerStored, .ok putAck =>
+      serverStored.subject == keySubject &&
+      serverStored.data == kvPayload &&
+      callerStored.subject == serverStored.subject &&
+      callerStored.seq == serverStored.seq &&
+      callerStored.data == serverStored.data &&
+      serverStored.seq.toNat == putAck.seq
+    | _, _, _ => false
+  pure
+    [ { name := "kv-caller-outcomes",
+        holds := callerOk,
+        detail := s!"the caller's create was {renderKvCreateResult exercise.created}; its put \
+was {renderKvMutationResult exercise.written}; its get was \
+{renderKvGetResult exercise.read}" },
+      { name := "kv-bucket-create-binds",
+        holds := createBinds,
+        detail := s!"parsed {createFrame.count} inbound publication(s) on \
+{repr createSubject} with reply {repr createFrame.reply} (cid {repr createFrame.cid}); the \
+request's parsed name was {repr requestName}, subjects {repr requestSubjects}, storage \
+{repr requestStorage}, max_msgs_per_subject {repr requestHistory}; the answer on that reply \
+parsed as {repr createAnswer}; the caller's create was \
+{renderKvCreateResult exercise.created}" },
+      { name := "kv-put-binds",
+        holds := putBinds,
+        detail := s!"parsed {putFrame.count} inbound publication(s) on {repr keySubject} with \
+reply {repr putFrame.reply} (cid {repr putFrame.cid}); the request payload was \
+{repr putFrame.body}; the answer on that reply parsed as {repr putAnswer}; the caller's put \
+was {renderKvMutationResult exercise.written}" },
+      { name := "kv-get-binds",
+        holds := getBinds,
+        detail := s!"parsed {getFrame.count} inbound publication(s) on {repr getSubject} with \
+reply {repr getFrame.reply} (cid {repr getFrame.cid}); its parsed last_by_subj was \
+{repr getLastBySubj}, seq present {repr getSeqPresent}, next_by_subj present \
+{repr getNextPresent}; the answer on that reply parsed as {renderKvGetAnswer getAnswer}; the \
+caller's get was {renderKvGetResult exercise.read}; the prior put acknowledgement was \
+{renderKvMutationResult exercise.written}" } ]
+
+private def scenarioKv : IO (List Relation) :=
+  withBroker fun broker => do
+    match ← runClientWithHandle "C3/kv" (kvBody broker) with
+    | .error error => throw (IO.userError s!"C3/kv: {error}")
+    | .ok relations => pure relations
+
 end NatsTransportLeanInTest.ContractJetStream
 
 open NatsTransportLeanInTest.ContractJetStream
@@ -1648,6 +2029,7 @@ def NatsTransportLeanInTest.ContractJetStream.main (args : List String) : IO UIn
   | ["c7b"] => runSelector "c7b" scenarioC7b
   | ["c8"] => runSelector "c8" scenarioC8
   | ["c9"] => runSelector "c9" scenarioC9
+  | ["kv"] => runSelector "kv" scenarioKv
   | selector => do
     IO.eprintln s!"JETSTREAM|setup|unknown selector {selector}"
     return 2

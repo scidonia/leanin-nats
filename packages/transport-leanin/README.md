@@ -210,15 +210,23 @@ with a `Nats-Msg-Id` header and returns the stream's classified
 acknowledgement, and `submit` subscribes the caller's application inbox,
 publishes the submission's work request, and joins the acknowledgement with the
 application's result under one absolute deadline. The adapter is not an
-advertised route, and it does not establish key-value, object or object-chunk
-support end to end. The current package carries ordinary publish, subscribe,
-request, flush, drain and close, plus the four channel carriers.
+advertised route. It establishes neither an object route nor an object-chunk
+route, and this package exposes no reusable key-value host or builder.
+
+This package exercises the core key-value client only through a test-local
+integration: `NatsTransportLeanInTest/ContractJetStream.lean` installs a `Host`
+whose request callback is the public `Client.request`, and its `kv` contract
+drives the core `Nats.JetStream.Kv.Client.createBucket`, `put` and `get` with
+that host against a real loopback `nats-server` 2.15.3 with JetStream. That host
+lives in the test tree and is not a package API. Object and object-chunk support
+remains held and unverified. The current package carries ordinary publish,
+subscribe, request, flush, drain and close, plus the four channel carriers.
 
 ## Contract commands
 
-The channel and client drivers are non-default targets. Build a driver by target
-name, then run one selector. These are the commands from the contracts' own
-`Focused runs` blocks, run from the repository root:
+The channel, client and JetStream drivers are non-default targets. Build a
+driver by target name, then run one selector. These are the commands from the
+contracts' own `Focused runs` blocks, run from the repository root:
 
 ```bash
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-channel'
@@ -259,6 +267,24 @@ With no selector the client driver runs only `tcp`, `tls`, `lifecycle` and
 `errors`; `ws` and `wss` are named selectors of their own. The `tcp` contract's
 `Focused runs` block also unsets the test-only `NATS_LEANIN_C4_TEST_MODE` seam
 before building and running.
+
+The JetStream driver's `kv` selector runs the key-value contract: the core
+`Nats.JetStream.Kv.Client.createBucket`, `put` and `get` over a test-local host
+using public `Client.request` for create/put/get and mapping the host's pull
+callback through public `Client.fetch`; the contract does not exercise pulls.
+`Focused runs` commands, from the repository root:
+
+```bash
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-jetstream'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env "$PWD/.lake/build/bin/nats-transport-leanin-contract-jetstream" kv'
+```
+
+The absolute executable path is required: Lake's environment wrapper does not
+resolve the relative `./.lake/build/bin/…` form in this checkout. The selector
+prints one `JETSTREAM|<relation>|PASS|…` or `JETSTREAM|<relation>|FAIL|…` line
+per relation and ends with `JETSTREAM|result|PASS|kv` or
+`JETSTREAM|result|FAIL|kv`. Exit `2` means the run could not reach its
+observations, such as a missing or unpinned `nats-server` 2.15.3.
 
 Every driver exits `0` when every relation holds, `1` when a relation fails,
 and `2` when it could not reach its observations — a missing broker,
@@ -314,8 +340,9 @@ setting that skips verification.
 - There is no service responder or machine-handler surface in this tree; those
   are roadmap items. The JetStream transport adapter
   (`NatsTransport/LeanIn/JetStream.lean`) provides `publishWithAck` and
-  `submit`, and does not establish key-value, object or object-chunk support
-  end to end.
+  `submit`. Key-value is reached only through the test-local host in
+  `NatsTransportLeanInTest/ContractJetStream.lean`, not through a package host
+  or builder, and object and object-chunk support remains held and unverified.
 - `scripts/check.sh` does not build or run this package at this base. That
   workspace-gate integration is the final roadmap item, so the commands above
   are package-local until it lands.
