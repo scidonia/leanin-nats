@@ -23,7 +23,9 @@ inbox and returns the ordered bounded batch, one binds a second fetch's
 terminal status to its own inbox, one observes the local deadline's partial
 prefix and inbox withdrawal on a caller-supplied harness clock, and one ends
 the connection after a single reply so the ended branch has to re-read the
-local deadline and return the partial batch instead of the client-end error.
+local deadline and return the partial batch instead of the client-end error; and
+one drives a 174,947-byte reply through the 65,536- and 32,768-byte read
+bounds, binding the settled result to the request's exact inbox.
 
 Every action is a public `Client` operation. The real server is one process per
 success contract, with a temporary configuration, OS-chosen loopback ports and
@@ -431,4 +433,31 @@ return the prefix it holds rather than the terminal error. The fixture fixes the
 poll and the deadline instant so the ended branch and the deadline meet on the
 same read; the exact inbox relation fails a batch that preserved messages from
 another request while reporting the wrong end.
+
+## C22 — a large reply is read in chunks and settles under its exact inbox
+
+- **Actor:** an application caller invoking public `Client.request` once, and an
+  application responder on a distinct public client.
+- **Boundary:** two public clients against one real loopback `nats-server`
+  2.15.3; the caller's endpoint read size is 65,536 in one run and 32,768 in
+  the other; the responder answers on the reply inbox the caller's request
+  names.
+- **Given:** the responder's `SUB` on `l2.c2.service` has been parsed by the
+  broker before the request starts, and the responder holds a 174,947-byte
+  deterministic answer.
+- **When:** the caller issues one public request to `l2.c2.service`; the
+  responder reads the request and publishes the answer on that request's exact
+  reply inbox.
+- **Then:** the caller's request settles `.ok` with the answer's subject equal to
+  the reply inbox and its payload byte-for-byte the 174,947-byte answer
+  (`c2-large-reply-settles`), at both read sizes. The answer crosses three
+  reads at 65,536 and six at 32,768, so a carrier that cannot hand back the
+  chunk past its own read bound fails here rather than in a later read.
+
+**Why:** the transport's cancelable read is size-owned by the carrier, so a
+carrier that returns a zero-length follow-on buffer closes the connection on
+the first multi-chunk frame. This contract binds the settled result to the
+answer the responder published and to the request's own inbox, and runs it at
+two read bounds, so the chunk reassembly and the settlement are observable
+together.
 

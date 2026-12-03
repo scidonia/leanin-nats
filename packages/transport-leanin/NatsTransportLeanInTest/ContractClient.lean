@@ -1621,6 +1621,88 @@ private def scenarioC7Tls : IO (List Relation) := do
         | .error error => throw (IO.userError s!"C7/TLS: {error}")
         | .ok relations => pure relations
 
+/-! ## `C2` — a large reply is read in chunks and settles under its exact inbox -/
+
+/-- The 174,947-byte answer `C2`'s responder publishes (three reads at the
+65,536-byte bound: 65,536 + 65,536 + 43,875). -/
+private def c2LargePayload : ByteArray :=
+  ByteArray.mk (List.replicate 174947 (0x61 : UInt8)).toArray
+
+/-- The `C2` body: subscribe a responder on one public client, start one public
+request from a second client, answer it on its parsed reply inbox with the
+174,947-byte payload, and bind the settled result to that inbox and payload. -/
+private def c2LargeBody (endpoint : Nats.Transport.LeanIn.Endpoint) (broker : Broker) :
+    Task.EAsync IO.Error (List Relation) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let responder ← startClient { endpoint := endpoint, connectTimeoutMs := 5000 }
+  let service ← subscribeClient responder "l2.c2.service"
+  let subRows ← liftIOAsync (pollTrace broker
+    (fun rows => subscriptionBound rows service) 3000)
+  unless subscriptionBound subRows service do
+    throw (IO.userError "C2: the broker did not record the responder's subscription")
+  let caller ← startClient { endpoint := endpoint, connectTimeoutMs := 5000 }
+  let handle ← Task.MonadAsync.spawn
+    (captureClient
+      (Nats.Transport.LeanIn.Client.request caller "l2.c2.service" "c2-request".toUTF8 10000))
+  let request? ← nextWithin clock 5000 service
+  match nextMsg request? with
+  | some requestMsg =>
+    match messageReply requestMsg with
+    | some inbox =>
+      publishClient responder inbox c2LargePayload
+      let res? ← awaitHandle clock 10000 handle
+      closeClient responder
+      closeClient caller
+      let expected := (String.fromUTF8? c2LargePayload).getD ""
+      pure
+        [ { name := "c2-large-reply-settles",
+            holds := answeredAs inbox expected res?,
+            detail := s!"the caller's request to \"l2.c2.service\" settled as \
+{renderRequest res?}; the responder answered inbox {repr inbox} with {c2LargePayload.size} bytes; \
+the expected inbox is {repr inbox} with the same {c2LargePayload.size}-byte payload" } ]
+    | none => throw (IO.userError "C2: the delivered request carried no reply inbox")
+  | none => throw (IO.userError "C2: the responder did not receive the request")
+
+/-- Run `C2` against one real plaintext broker. -/
+private def scenarioC2LargeReply : IO (List Relation) := do
+  withBroker "tcp" "" "" fun broker => do
+    match ← runClient "C2/TCP" (c2LargeBody (.tcp "127.0.0.1" broker.port 65536) broker) with
+    | .error error => throw (IO.userError s!"C2/TCP: {error}")
+    | .ok relations => pure relations
+
+/-- Run `C2` against one real plaintext broker with a 32,768-byte read bound. -/
+private def scenarioC2LargeReplyTcp32 : IO (List Relation) := do
+  withBroker "tcp" "" "" fun broker => do
+    match ← runClient "C2/TCP-32768"
+        (c2LargeBody (.tcp "127.0.0.1" broker.port 32768) broker) with
+    | .error error => throw (IO.userError s!"C2/TCP-32768: {error}")
+    | .ok relations => pure relations
+
+/-- Run `C2` against one real direct-TLS broker with a 65,536-byte read bound. -/
+private def scenarioC2LargeReplyTls : IO (List Relation) := do
+  IO.FS.withTempDir fun directory => do
+    match ← generateCertificate directory with
+    | none => throw (IO.userError "openssl could not create the C2 TLS test certificate")
+    | some (cert, key) =>
+      withBroker "tls" cert key fun broker => do
+        match ← runClient "C2/TLS" (c2LargeBody
+            (.tls "127.0.0.1" broker.port { caFile := some cert } 65536) broker) with
+        | .error error => throw (IO.userError s!"C2/TLS: {error}")
+        | .ok relations => pure relations
+
+/-- Run `C2` against one real direct-TLS broker with a 32,768-byte read bound. -/
+private def scenarioC2LargeReplyTls32 : IO (List Relation) := do
+  IO.FS.withTempDir fun directory => do
+    match ← generateCertificate directory with
+    | none => throw (IO.userError "openssl could not create the C2 TLS-32768 test certificate")
+    | some (cert, key) =>
+      withBroker "tls" cert key fun broker => do
+        match ← runClient "C2/TLS-32768" (c2LargeBody
+            (.tls "127.0.0.1" broker.port { caFile := some cert } 32768) broker) with
+        | .error error => throw (IO.userError s!"C2/TLS-32768: {error}")
+        | .ok relations => pure relations
+
 /-! ## `C21` — a real JetStream pull delivery settles under its stored subject -/
 
 /-- The stream the small-message `C21` scenario seeds. -/
@@ -5962,6 +6044,8 @@ private def runTcp : IO UInt32 := do
     step failedRef scenarioC4
     step failedRef scenarioC5Tcp
     step failedRef scenarioC7Tcp
+    step failedRef scenarioC2LargeReply
+    step failedRef scenarioC2LargeReplyTcp32
     step failedRef scenarioC21Tcp
     step failedRef scenarioC16
     finishAccumulated "tcp" failedRef
@@ -6015,6 +6099,8 @@ private def runTls : IO UInt32 := do
     step failedRef scenarioC3Tls
     step failedRef scenarioC5Tls
     step failedRef scenarioC7Tls
+    step failedRef scenarioC2LargeReplyTls
+    step failedRef scenarioC2LargeReplyTls32
     step failedRef scenarioC21Tls
     finishAccumulated "tls" failedRef
   catch error =>

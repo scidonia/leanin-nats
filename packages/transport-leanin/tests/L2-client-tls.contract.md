@@ -1,6 +1,6 @@
 # The public LeanIn client over direct TLS
 
-Six contracts drive `Nats.Transport.LeanIn.Client.start` over `Endpoint.tls`
+Seven contracts drive `Nats.Transport.LeanIn.Client.start` over `Endpoint.tls`
 from the application caller's side. One starts and closes the accepted
 direct-TLS route against a real loopback `nats-server` 2.15.3; one holds the
 handshake `PONG` behind a controlled direct-TLS peer and binds the peer's
@@ -13,7 +13,9 @@ through a real broker with a second public client as responder, binding each
 caller result to the reply inbox the broker delivered for that request; and one
 asks a real JetStream pull consumer for its short stored message through public
 `Client.request`, binding the returned subject and bytes to the seeded message
-under the default 65,536-byte endpoint read size.
+under the default 65,536-byte endpoint read size. One drives a 174,947-byte
+reply through direct TLS at the 65,536- and 32,768-byte read bounds, binding
+the settled result to the request's exact inbox.
 
 A direct-TLS NATS listener sends its `INFO` greeting in plaintext on the
 accepted connection and only then begins the TLS handshake on that same
@@ -236,3 +238,31 @@ what distinguishes settling from the delivered message from settling under the
 request's inbox. The short payload is far inside the default 65,536-byte
 endpoint read size, so a failed result cannot be attributed to the read bound:
 this contract isolates request correlation.
+
+## C22 — a large reply is read in chunks and settles under its exact inbox
+
+- **Actor:** an application caller invoking public `Client.request` once, and an
+  application responder on a distinct public client.
+- **Boundary:** two public clients against one real direct-TLS loopback
+  `nats-server` 2.15.3 whose leaf is signed by a temporary test authority the
+  caller trusts; the caller's endpoint read size is 65,536 in one run and
+  32,768 in the other; the responder answers on the reply inbox the caller's
+  request names.
+- **Given:** the responder's `SUB` on `l2.c2.service` has been parsed by the
+  broker before the request starts, and the responder holds a 174,947-byte
+  deterministic answer.
+- **When:** the caller issues one public request to `l2.c2.service`; the
+  responder reads the request and publishes the answer on that request's exact
+  reply inbox.
+- **Then:** the caller's request settles `.ok` with the answer's subject equal to
+  the reply inbox and its payload byte-for-byte the 174,947-byte answer
+  (`c2-large-reply-settles`), at both read sizes. The answer crosses three
+  reads at 65,536 and six at 32,768, so a carrier that cannot hand back the
+  chunk past its own read bound fails here rather than in a later read.
+
+**Why:** the transport's cancelable read is size-owned by the carrier, so a
+carrier that returns a zero-length follow-on buffer closes the connection on
+the first multi-chunk frame. This contract binds the settled result to the
+answer the responder published and to the request's own inbox, and runs it at
+two read bounds over direct TLS, so the chunk reassembly and the settlement are
+observable together.
