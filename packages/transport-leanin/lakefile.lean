@@ -66,6 +66,8 @@ lean_lib NatsTransportLeanInTest where
   globs := #[.one `NatsTransportLeanInTest.ChannelPeers,
              .one `NatsTransportLeanInTest.ClientPeers,
              .one `NatsTransportLeanInTest.JetStreamPeers,
+             .one `NatsTransportLeanInTest.MachineHandler,
+             .one `NatsTransportLeanInTest.ServicePeers,
              .one `NatsTransportLeanInTest.Smoke,
              .one `NatsTransportLeanInTest.SmokePeer]
 
@@ -103,4 +105,14 @@ the same system libraries. -/
 
 lean_exe «nats-transport-leanin-contract-jetstream» where
   root := `NatsTransportLeanInTest.ContractJetStream
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-! ## The service contract driver
+
+The service driver is non-default like the other contract drivers: it is built
+and run by target name once its root module is present, and it carries the same
+system libraries. -/
+
+lean_exe «nats-transport-leanin-contract-service» where
+  root := `NatsTransportLeanInTest.ContractService
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

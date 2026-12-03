@@ -1,20 +1,23 @@
 # The public LeanIn client over plaintext TCP
 
-Seven contracts drive `Nats.Transport.LeanIn.Client.start` over `Endpoint.tcp`
+Eight contracts drive `Nats.Transport.LeanIn.Client.start` over `Endpoint.tcp`
 from the application caller's side. One starts and closes the accepted
 plaintext route against a real loopback `nats-server` 2.15.3 and records the
-independent plaintext control the transport suite is read against; one holds
-the handshake `PONG` and binds the peer's parsed `CONNECT` to the public
-return; one gives a listener that accepts and never greets so the configured
-connect deadline has to close it; one holds a two-input session transition open
-and starts a public publish from that pause; one confirms that a real broker's
-deliveries reach the subscription whose `next` the caller holds; one drives
-two public requests through a real broker with a second public client as
-responder, binding each caller result to the reply inbox the broker delivered
-for that request; and one asks a real JetStream pull consumer for its short
-stored message through public `Client.request`, binding the returned subject
-and bytes to the seeded message under the default 65,536-byte endpoint read
-size.
+independent plaintext control the transport suite is read against; one asks the
+public caller for the two WebSocket routes and requires each to be refused
+before a socket exists; one holds the handshake `PONG` and binds the peer's
+parsed `CONNECT` to the public return; one gives a listener that accepts and
+never greets so the configured connect deadline has to close it; one holds a
+two-input session transition open and starts a public publish from that pause;
+one confirms that a real broker's deliveries reach the subscription whose
+`next` the caller holds; one drives two public requests through a real broker
+with a second public client as responder, binding each caller result to the
+reply inbox the broker delivered for that request; one publishes with a
+caller header block and binds both the broker's parsed `HPUB` and the
+subscriber's delivered headers to that block; and one asks a real JetStream
+pull consumer for its short stored message through public `Client.request`,
+binding the returned subject and bytes to the seeded message under the default
+65,536-byte endpoint read size.
 
 Every action is a public `Client` operation. The real server is one process per
 success contract, with a temporary configuration, OS-chosen loopback ports and
@@ -256,3 +259,45 @@ what distinguishes settling from the delivered message from settling under the
 request's inbox. The short payload is far inside the default 65,536-byte
 endpoint read size, so a failed result cannot be attributed to the read bound:
 this contract isolates request correlation.
+
+## C16 — a publish's header block reaches the broker and the subscriber
+
+- **Actor:** an application subscriber using public `Client.subscribe` and the
+  returned handle's public `Subscription.next` on one client, and an
+  application publisher using a distinct public `Client` and its public
+  `Client.publish`.
+- **Boundary:** two public clients against one real loopback `nats-server`
+  2.15.3, audited through the server's own debug/trace log; the publisher's
+  `Client.publish` carries `some Nats.Headers.HeaderBlock` beside the payload,
+  and the server's parsed frame is the observation of what crossed the wire.
+- **Given:** the subscriber's `SUB` on `l2.s2.c16.headers` has been parsed by
+  the broker — its accepted connection and allocated sid appear in the trace
+  before the publish starts — and the publisher is a second accepted
+  connection. The caller's subject is `l2.s2.c16.headers`, its payload is
+  `c16-header-payload`, and its block is
+  `{ status := none, fields := [("X-Leanin-C16", "header-value")] }`, so the
+  expected declared header size is that block's own `encodedSize` and the
+  expected declared total is that size plus the payload's byte count.
+- **When:** the publisher calls `Client.publish "l2.s2.c16.headers"
+  "c16-header-payload" (some c16Headers)` once; the subscriber reads the
+  delivered message with one public `Subscription.next` bounded by the run's
+  own clock; both clients are then closed.
+- **Then:** the broker's trace contains an inbound `HPUB` on a connection
+  distinct from the subscriber's, for exactly the published subject, whose
+  declared header-block size equals the caller block's `encodedSize` and whose
+  declared total equals that size plus the payload's byte count
+  (`c16-header-publish-wire`); and the subscriber's `next` returns a message
+  whose subject is exactly the published subject, whose payload is
+  byte-for-byte the published payload, and whose parsed headers equal
+  `some c16Headers` (`c16-header-publish-received`). The wire relation binds
+  both operands to the caller's own block and body, and the delivery relation
+  binds both operands to the caller's inputs and the returned message.
+
+**Why:** a header block is optional and travels beside the payload, so a
+client that silently publishes the body as a plain `PUB` still delivers the
+same subject and payload. A delivery-only assertion would stay green while the
+block was dropped, and a wire-only assertion would not show what the
+subscriber actually parsed. Binding the broker's declared block and total
+sizes to the caller's block's own encoding and payload, on a connection
+distinct from the subscriber's, together with the subscriber's exact subject,
+payload and headers, makes both halves of the promise observable at once.

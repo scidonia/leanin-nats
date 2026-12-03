@@ -1,0 +1,2935 @@
+import Std.Sync.Mutex
+import NatsTransport.LeanIn.Client
+import NatsTransport.LeanIn.Service
+import NatsTransportLeanInTest.MachineHandler
+import NatsTransportLeanInTest.ServicePeers
+
+/-!
+# The `transport-leanin` service contract driver
+
+The `service` selector drives one request/reply exchange at the public service
+boundary against a real loopback `nats-server` 2.15.3.
+
+The actor is a NATS application that starts two LeanIn clients — a responder
+connection and a caller connection — starts the public
+`Nats.Transport.LeanIn.Service.start` route for one exact subject key on the
+responder, and then issues a public request on that key over the caller. Both
+clients start before the service, and the request follows `Service.start`
+immediately with no wait; because LeanIn connections disable echo, a request on
+the responder connection would never reach its own subscription. The service's
+handler is the core handler's existing `IO` callback; the driver counts its
+invocations and it answers with the request payload plus a fixed suffix. The
+relation is therefore bound to this request's own bytes rather than to a constant
+some other responder could also send.
+
+The `machine` selector drives the same public boundary with the compiled
+machine fixture: the service is started through public `Service.startMachine`
+over the fixture's bound bundle, the caller's request is spawned so the driver
+can observe it while it is unanswered, and the machine crosses two
+driver-controlled suspensions — a timer on a harness clock the driver advances
+and a pending operation whose cell the driver resolves. The machine signals when
+its wait on that still-unresolved cell is registered, and the driver samples the
+request only after that acknowledgement; it requires the request to remain
+unanswered at each held point and to receive the typed answer only after the
+release, then binds that answer's block and bytes to the broker's parsed reply
+field. The fixture's machine is an external `async def`; the `IO` callback is
+never its answer source.
+
+The `drain` selector drives the graceful and abrupt ends over the public
+`Responder.drain` and `Client.close` routes. The `failure` selector drives a
+handler that raises and a response the client refuses: each scenario first
+publishes a same-service control response through the broker's parsed trace,
+then observes that the failing request's own parsed reply field carries no
+publication. The handler-failure scenario first requires a bounded fault read
+with no failure to expire empty, then starts a second real read and executes one
+of its steps to observe that its waiter is registered, issues two failing
+requests concurrently on distinct subjects with distinct controlled errors, and
+receives one exact fault through that reader's wake. It waits both callbacks
+through the public drain, closes the responder, reads the other exact fault
+retained in the queue, observes the queue's end, and drains. The
+publication-failure scenario reads its fault with the client open and then
+drains. Each drain is bounded.
+
+The broker is the observation surface for the subject relation: its debug/trace
+log names the parsed request `PUB` with its reply field on the caller's accepted
+connection, and the parsed response `HPUB` with its subject, declared block size
+and declared body size on the responder's accepted connection. The driver
+requires the response subject to be the reply field parsed from that request,
+with the block and body sizes the handler's `Answer.response` declares. The
+caller's own request result is the payload and header observation: it must carry
+exactly that answer's block and bytes.
+
+Every relation is printed as one `SERVICE|<relation>|PASS|…` or
+`SERVICE|<relation>|FAIL|…` line, followed by `SERVICE|result|…`. The process
+exits `0` when every relation holds, `1` when a relation fails, and `2` when the
+run could not reach its observations (a missing or unpinned broker, a temporary
+directory or child-process failure).
+
+No scenario reaches a network outside loopback, and no broker outlives the
+invocation that created it.
+-/
+
+namespace NatsTransportLeanInTest.ContractService
+
+open LeanIn
+
+/-! ## Observation lines -/
+
+/-- One relation of the scenario's `Then`, as the driver observed it. -/
+private structure Relation where
+  /-- The relation's name. -/
+  name : String
+  /-- Whether it holds. -/
+  holds : Bool
+  /-- What the driver observed. -/
+  detail : String
+
+/-- Render one relation as an observation line. -/
+private def Relation.render (relation : Relation) : String :=
+  s!"SERVICE|{relation.name}|{if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
+
+/-- Report a setup failure: the run never reached its observations. -/
+private def setupFailure (message : String) : IO UInt32 := do
+  IO.eprintln s!"SERVICE|setup|{message}"
+  (← IO.getStdout).flush
+  return 2
+
+/-! ## The broker fixture
+
+One process per scenario, a temporary configuration with an OS-chosen loopback
+port, and the server's debug/trace log as the parsed-command record. The
+configuration pins the host to `127.0.0.1`, so nothing outside loopback is
+reachable. -/
+
+/-- The broker version every broker observation is pinned to. -/
+private def pinnedBrokerVersion : String := "nats-server: v2.15.3"
+
+/-- A running broker, its log and the way to stop it. -/
+private structure Broker where
+  /-- The loopback port the listener bound. -/
+  port : UInt16
+  /-- The server's debug/trace log. -/
+  log : IO String
+  /-- Stop the server and reap the child. Idempotent. -/
+  stop : IO Unit
+
+/-- Whether a character is an ASCII digit. -/
+private def isAsciiDigit (char : Char) : Bool :=
+  decide ('0' ≤ char ∧ char ≤ '9')
+
+/-- The port in the first URL that begins with `marker`, from a ports file. -/
+private def portAfter (ports : String) (marker : String) : Option UInt16 :=
+  match ports.splitOn marker with
+  | _ :: after :: _ =>
+    let digits := after.toList.takeWhile isAsciiDigit
+    match (String.ofList digits).toNat? with
+    | some port => if port < 65536 then some port.toUInt16 else none
+    | none => none
+  | _ => none
+
+/-- The server configuration: a loopback wildcard port, the trace log, and the
+payload limit the greeting advertises when one is supplied. A limited broker is
+how the publication-failure scenario obtains a refusal the client session
+applies to the responder's response write. -/
+private def brokerConfiguration (logFile : System.FilePath) (maxPayload : Option Nat := none) :
+    String :=
+  "host: \"127.0.0.1\"\nport: -1\n" ++
+    (match maxPayload with
+     | some limit => s!"max_payload: {limit}\n"
+     | none => "") ++
+    "debug: true\ntrace: true\nlog_file: \"" ++ logFile.toString ++ "\"\n"
+
+/-- Wait for the server's ports file, then read its loopback port from it. -/
+private partial def waitForPort {cfg : IO.Process.StdioConfig} (directory : System.FilePath)
+    (child : IO.Process.Child cfg) : Nat → IO UInt16
+  | 0 => throw (IO.userError "nats-server did not write a ports file within the deadline")
+  | fuel + 1 => do
+    let entries ← directory.readDir
+    match entries.find? (fun entry => entry.fileName.endsWith ".ports") with
+    | some entry =>
+      let ports ← IO.FS.readFile (IO.FS.DirEntry.path entry)
+      match portAfter ports "nats://127.0.0.1:" with
+      | some port => return port
+      | none =>
+        throw (IO.userError s!"nats-server wrote a ports file with no nats URL: {ports}")
+    | none =>
+      match ← child.tryWait with
+      | some code =>
+        throw (IO.userError s!"nats-server exited with status {code} before writing its ports file")
+      | none =>
+        IO.sleep 20
+        waitForPort directory child fuel
+
+/-- Run `action` against a freshly started broker and stop the broker afterwards
+however the action ends. `maxPayload` is the limit the greeting advertises;
+`none` leaves the server's own default. -/
+private def withBrokerConfig {α : Type} (maxPayload : Option Nat) (action : Broker → IO α) :
+    IO α :=
+  IO.FS.withTempDir fun directory => do
+    let logFile := directory / "nats.log"
+    let configPath := directory / "nats.conf"
+    IO.FS.writeFile configPath (brokerConfiguration logFile maxPayload)
+    let child ← IO.Process.spawn
+      { cmd := "nats-server"
+        args := #["-c", toString configPath, "--ports_file_dir", toString directory]
+        stdout := .null
+        stderr := .null }
+    let stopped ← IO.mkRef false
+    let stop : IO Unit := do
+      if ← stopped.get then return ()
+      stopped.set true
+      match ← child.tryWait with
+      | some _ => pure ()
+      | none => do
+        child.kill
+        IO.sleep 100
+        match ← child.tryWait with
+        | some _ => pure ()
+        | none => do
+          let _ ← IO.Process.output { cmd := "kill", args := #["-9", toString child.pid] }
+          let _ ← child.wait
+          pure ()
+    let log : IO String := do
+      try
+        IO.FS.readFile logFile
+      catch error =>
+        match error with
+        | .noFileOrDirectory .. => pure ""
+        | _ => throw <| IO.userError s!"cannot read the broker log {logFile}: {error}"
+    try
+      let port ← waitForPort directory child 500
+      action { port, log, stop }
+    finally
+      stop
+
+/-- Run `action` against a freshly started broker whose greeting carries the
+server's own payload limit. -/
+private def withBroker {α : Type} (action : Broker → IO α) : IO α :=
+  withBrokerConfig none action
+
+/-- Whether the broker binary is the pinned 2.15.3 build. A different or missing
+binary is a setup/prerequisite failure, never a behavior red. -/
+private def checkBrokerVersion : IO Bool := do
+  let outcome ← IO.Process.output
+    { cmd := "nats-server", args := #["--version"], stdin := .null }
+  if outcome.exitCode != 0 then
+    IO.eprintln s!"SERVICE|setup|nats-server --version exited {outcome.exitCode}: \
+{outcome.stderr.trimAscii.toString}"
+    return false
+  let version := outcome.stdout.trimAscii.toString
+  if version == pinnedBrokerVersion then return true
+  IO.eprintln s!"SERVICE|setup|nats-server reports {version}; the scenario is pinned to \
+{pinnedBrokerVersion}"
+  return false
+
+/-! ## The broker trace
+
+One log line, bound to the accepted-connection id the server named it by. The
+`cid` marker is the client-connection id; a row on another connection is not the
+caller's connection and is never used as an observation of this scenario. -/
+
+/-- One traced command, with the connection id the server named it by. -/
+private structure TraceRow where
+  /-- The accepted connection id. -/
+  cid : Nat
+  /-- The command text after the connection id, client tag removed. -/
+  text : String
+
+/-- Drop the quoted client tag a line carries after the connection id. -/
+private def dropClientTag (text : String) : String :=
+  if text.startsWith "\"" then
+    match text.splitOn "\" - " with
+    | _ :: after :: _ => after
+    | _ => text
+  else
+    text
+
+/-- One trace line's accepted-connection id and command text, from the `cid`
+marker the server uses for client connections. -/
+private def parseTraceRow (line : String) : Option TraceRow :=
+  match line.splitOn " - cid:" with
+  | _ :: rest :: _ =>
+    match rest.splitOn " - " with
+    | idText :: tail =>
+      match idText.toNat? with
+      | some cid => some { cid, text := dropClientTag (String.intercalate " - " tail) }
+      | none => none
+    | [] => none
+  | _ => none
+
+/-- The server's log lines, each bound to the connection id it names. -/
+private def traceRows (log : String) : List TraceRow :=
+  (log.splitOn "\n").filterMap parseTraceRow
+
+/-- One parsed `PUB` or `HPUB`: where the server saw it published, its reply
+field when it had one, the declared header-block size, and the declared body
+size. A `PUB` declares no header block and its whole size is the body. -/
+private structure Publication where
+  /-- The accepted connection the server parsed the publish on. -/
+  cid : Nat
+  /-- The subject field. -/
+  subject : String
+  /-- The reply field, when the frame carried one. -/
+  reply : Option String
+  /-- The declared header-block size in bytes; `0` for a `PUB`. -/
+  headerSize : Nat
+  /-- The declared body size in bytes, excluding any header block. -/
+  size : Nat
+
+/-- The subject, optional reply, header size and body size fields of one
+publish line. A `PUB` carries no header block; an `HPUB` declares its block and
+a total that includes it, so its body is the declared total less the block. -/
+private def publicationFields (headerBlock : Bool) (cid : Nat) (inner : String) :
+    Option Publication :=
+  match headerBlock, inner.splitOn " " with
+  | false, [subject, sizeText] =>
+    match sizeText.toNat? with
+    | some size => some { cid, subject, reply := none, headerSize := 0, size }
+    | none => none
+  | false, [subject, reply, sizeText] =>
+    match sizeText.toNat? with
+    | some size => some { cid, subject, reply := some reply, headerSize := 0, size }
+    | none => none
+  | true, [subject, headerText, totalText] =>
+    match headerText.toNat?, totalText.toNat? with
+    | some headerSize, some total =>
+      if total < headerSize then none
+      else some { cid, subject, reply := none, headerSize, size := total - headerSize }
+    | _, _ => none
+  | true, [subject, reply, headerText, totalText] =>
+    match headerText.toNat?, totalText.toNat? with
+    | some headerSize, some total =>
+      if total < headerSize then none
+      else some { cid, subject, reply := some reply, headerSize, size := total - headerSize }
+    | _, _ => none
+  | _, _ => none
+
+/-- The publish a trace line records, when the line is an inbound publish. -/
+private def TraceRow.publication (row : TraceRow) : Option Publication :=
+  match row.text.dropPrefix? "<<- [PUB " with
+  | some inner =>
+    match inner.dropSuffix? "]" with
+    | some fields => publicationFields false row.cid fields.toString
+    | none => none
+  | none =>
+    match row.text.dropPrefix? "<<- [HPUB " with
+    | some inner =>
+      match inner.dropSuffix? "]" with
+      | some fields => publicationFields true row.cid fields.toString
+      | none => none
+    | none => none
+
+/-- Poll the broker's log until `ready` holds, or return the last read when the
+deadline passes. The bound is the subprocess bound and never becomes an
+observation. -/
+private partial def pollTraceUntil (broker : Broker) (deadline : Nat)
+    (ready : List TraceRow → Bool) : IO (List TraceRow) := do
+  let rows := traceRows (← broker.log)
+  if ready rows then return rows
+  if (← IO.monoMsNow) ≥ deadline then return rows
+  IO.sleep 10
+  pollTraceUntil broker deadline ready
+
+/-- Poll until the trace holds both the request `PUB` and the response `HPUB`. -/
+private def pollTrace (broker : Broker) (subject : String) (milliseconds : Nat) :
+    IO (List TraceRow) := do
+  let ready : List TraceRow → Bool := fun rows =>
+    let publications : List Publication := rows.filterMap TraceRow.publication
+    match publications.find? (fun (publication : Publication) =>
+        publication.subject == subject && publication.reply.isSome) with
+    | some request =>
+      publications.any (fun (publication : Publication) =>
+        publication.reply.isNone && publication.subject == request.reply.getD "")
+    | none => false
+  pollTraceUntil broker ((← IO.monoMsNow) + milliseconds) ready
+
+/-! ## The service under test -/
+
+/-- The exact subject key the responder serves. -/
+private def serviceSubject : String := "transport.leanin.service.c1"
+
+/-- The caller's request payload. -/
+private def requestPayload : ByteArray := "transport-leanin service request".toUTF8
+
+/-- The suffix the handler appends, so the answer is this request's own bytes
+plus a marker rather than a constant. -/
+private def answerSuffix : ByteArray := " | answered".toUTF8
+
+/-- The answer this request must receive. -/
+private def expectedAnswer : ByteArray := requestPayload ++ answerSuffix
+
+/-- The caller's request deadline. Finite and well below the driver's own
+observation bound, so a missing service reports a failed relation rather than
+hanging the run. -/
+private def requestTimeoutMs : Nat := 5000
+
+/-- The response header block the handler's answer carries. Distinctive, so a
+caller that received no block or another block could not match it. -/
+private def answerHeaders : Nats.Headers.HeaderBlock :=
+  { status := none,
+    fields := [(Nats.Wire.viewOfString "X-Leanin-Service",
+                Nats.Wire.viewOfString "answered")] }
+
+/-- The handler's contract: it takes every payload, and its response is exactly
+the answer's block with the payload plus `answerSuffix`. -/
+private def answerContract : Nats.Service.Contract where
+  accepts := fun _ => true
+  relates := fun request headers response =>
+    headers = some answerHeaders ∧ response = request ++ answerSuffix
+
+/-- The core handler whose `IO` callback the adapter runs. Each invocation is
+counted, so the driver can show the compatibility callback itself answered; the
+answer carries the block the contract names, so the service route must publish
+the full `Response`. -/
+private def handler (calls : Std.Mutex Nat) : Nats.Service.Handler where
+  subject := serviceSubject
+  contract := answerContract
+  respond := fun payload _ _ => do
+    calls.atomically do modify fun count => count + 1
+    pure ⟨{ headers := some answerHeaders, bytes := payload ++ answerSuffix }, ⟨rfl, rfl⟩⟩
+
+/-- The core service routing the exact key to that one handler. -/
+private def service (calls : Std.Mutex Nat) : Nats.Service.Service where
+  handlerFor := fun key => if key = serviceSubject then some (handler calls) else none
+  handlerFor_is_keyed := by
+    intro key found h
+    by_cases hs : key = serviceSubject
+    · simp [hs] at h
+      cases h
+      rw [hs]
+      rfl
+    · simp [hs] at h
+
+/-! ## The scenario body -/
+
+/-- Reveal a client computation's typed failure as its `Except` value on the
+driver's `IO.Error` channel. -/
+private def captureClient {α : Type}
+    (a : Task.EAsync Nats.Transport.LeanIn.ClientError α) :
+    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.ClientError α) :=
+  ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+
+/-- Stop the runtime loop for cleanup. A stopped loop that reports a failure is
+a setup failure with the scenario tag, never a cleanup detail to drop. -/
+private def stopRuntime (tag : String) : IO Unit := do
+  try Runtime.Io.stop
+  catch error =>
+    throw (IO.userError s!"{tag}: the runtime loop could not be stopped: {error}")
+
+/-- What the scenario observed through the public routes. -/
+private structure Observation where
+  /-- The public service `start` result. -/
+  start : Except Nats.Transport.LeanIn.ClientError Unit
+  /-- The public request's settlement, when the service started. -/
+  request : Option Nats.RequestResult
+
+/-- The scenario on the executor: start the responder and caller clients, start
+the public service route for the exact key on the responder, issue one public
+request on the caller immediately after `Service.start` with no wait, and close
+both clients. The handler callback and the service run on the responder
+connection; the request travels on the caller's own connection because echo is
+disabled. -/
+private def scenarioBody (port : UInt16) (calls : Std.Mutex Nat) :
+    Task.EAsync IO.Error Observation := do
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000 }
+  let responder ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error =>
+      throw (IO.userError s!"the responder client did not start: {error.message}")
+    | .ok client => pure client
+  let caller ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error => do
+      let _ ← captureClient (Nats.Transport.LeanIn.Client.close responder)
+      throw (IO.userError s!"the caller client did not start: {error.message}")
+    | .ok client => pure client
+  let start ← match ← captureClient
+      (Nats.Transport.LeanIn.Service.start responder (service calls) [serviceSubject]) with
+    | .ok _responder => pure (.ok ())
+    | .error error => pure (.error error)
+  let request ←
+    if start.isOk then
+      match ← captureClient
+          (Nats.Transport.LeanIn.Client.request caller serviceSubject requestPayload
+            requestTimeoutMs) with
+      | .ok result => pure (some result)
+      | .error error =>
+        throw (IO.userError s!"the request did not settle: {error.message}")
+    else pure none
+  match ← captureClient (Nats.Transport.LeanIn.Client.close caller) with
+  | .error error => throw (IO.userError s!"the caller client did not close: {error.message}")
+  | .ok () => pure ()
+  match ← captureClient (Nats.Transport.LeanIn.Client.close responder) with
+  | .error error =>
+    throw (IO.userError s!"the responder client did not close: {error.message}")
+  | .ok () => pure ()
+  return { start, request }
+
+/-- Run the scenario on a fresh executor and read the callback count afterwards.
+The runtime loop is stopped on every path. -/
+private def runScenario (port : UInt16) : IO (Except IO.Error Observation × Nat) := do
+  let calls ← Std.Mutex.new (0 : Nat)
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← try Runtime.run executor (scenarioBody port calls)
+    finally stopRuntime "SERVICE"
+  let count ← calls.atomically do return (← get)
+  return (outcome, count)
+
+/-! ## Relations -/
+
+/-- Render a request result for a detail line. -/
+private def renderRequest : Option Nats.RequestResult → String
+  | none => "no request was issued"
+  | some (.ok msg) =>
+    match String.fromUTF8? msg.payload.toByteArray with
+    | some text => s!"the request answered {repr text} ({msg.payload.toByteArray.size} bytes)"
+    | none => s!"the request answered {msg.payload.toByteArray.size} non-text bytes"
+  | some (.error .timeout) => "the request timed out"
+  | some (.error .noResponders) => "the request found no responders"
+  | some (.error (.closed cause)) =>
+    s!"the request was closed before an answer ({repr cause})"
+
+/-- Render a service start result for a detail line. -/
+private def renderStart : Except Nats.Transport.LeanIn.ClientError Unit → String
+  | .ok () => "the public service start returned a responder"
+  | .error error => s!"the public service start was refused: {error.message}"
+
+/-- The relations the scenario states.
+
+`request-answered` binds the caller's result payload to the answer this request's
+own bytes must produce; `answer-headers` binds the caller's parsed block to the
+`Answer`'s block; `io-bridge-answered` shows the core `IO` callback ran exactly
+once; `reply-subject` binds the reply field the server parsed from the caller's
+request `PUB` to the subject it parsed from the responder's response `HPUB` on
+the responder's distinct accepted connection, with the answer's declared block
+and body sizes. -/
+private def relations (observation : Observation) (calls : Nat)
+    (rows : List TraceRow) : List Relation :=
+  let publications : List Publication := rows.filterMap TraceRow.publication
+  let requestRow : Option Publication := publications.find? (fun (publication : Publication) =>
+    publication.subject == serviceSubject && publication.reply.isSome)
+  let bound : Option Publication := match requestRow with
+    | some request =>
+      publications.find? (fun (publication : Publication) =>
+        publication.reply.isNone && publication.cid != request.cid &&
+          some publication.subject == request.reply &&
+            publication.headerSize == answerHeaders.encodedSize &&
+              publication.size == expectedAnswer.size)
+    | none => none
+  let answered := match observation.request with
+    | some (.ok msg) => msg.payload.toByteArray == expectedAnswer
+    | _ => false
+  let answeredHeaders := match observation.request with
+    | some (.ok msg) => msg.headers == some answerHeaders
+    | _ => false
+  let receivedHeaders := match observation.request with
+    | some (.ok msg) => repr msg.headers
+    | _ => "no answer"
+  let requestDetail := match requestRow with
+    | some request =>
+      match request.reply with
+      | some reply =>
+        s!"the server parsed the request PUB on {repr serviceSubject} with reply {repr reply} \
+({request.size} bytes) on connection {request.cid}"
+      | none => "the server parsed no reply field on the request PUB"
+    | none => "the server's trace carries no request PUB on the service subject"
+  let boundDetail := match bound with
+    | some response =>
+      s!"the server parsed the response HPUB subject {repr response.subject} on connection \
+{response.cid} with a {response.headerSize}-byte block and {response.size}-byte body"
+    | none => "the server's trace carries no response HPUB on the request's parsed reply field \
+with the answer's declared block and body sizes on another connection"
+  [ { name := "service-start", holds := observation.start.isOk,
+      detail := renderStart observation.start },
+    { name := "request-answered", holds := answered,
+      detail := s!"{renderRequest observation.request}; the handler's answer for this request \
+is {expectedAnswer.size} bytes" },
+    { name := "answer-headers", holds := answeredHeaders,
+      detail := s!"the caller parsed the answer's header block as {receivedHeaders}; \
+the handler's block encodes to {answerHeaders.encodedSize} bytes" },
+    { name := "io-bridge-answered", holds := calls == 1,
+      detail := s!"the core IO callback ran {calls} time(s)" },
+    { name := "reply-subject", holds := bound.isSome,
+      detail := s!"{requestDetail}; {boundDetail}" } ]
+
+/-! ## The `service` selector
+
+The `service` selector runs one real-broker request/reply scenario for C1 and
+then the concurrency, duplicate-key, refusal and rollback scenarios for C3–C6.
+Each scenario returns its relations; the selector prints them in order and
+reports one result line. -/
+
+/-- Run the C1 request/reply scenario against one real broker and read its
+trace while the broker is still running. -/
+private def runC1 (broker : Broker) : IO (List Relation) := do
+  let (outcome, calls) ← runScenario broker.port
+  match outcome with
+  | .error error => throw (IO.userError s!"the scenario did not complete: {error}")
+  | .ok observation =>
+    let rows ← pollTrace broker serviceSubject 3000
+    pure (relations observation calls rows)
+
+
+/-! ## The compiled-machine selector
+
+The machine actor is the same application shape as the service scenario: two
+public clients, one responder serving the machine bundle for the exact subject,
+and one caller request spawned so the driver can observe it while it is
+unanswered. The machine's first suspension is a timer on a harness clock the
+driver advances; its second is a pending operation whose cell the driver
+resolves. The driver observes no answer at each held point, releases the
+suspension, and then observes the typed answer.
+
+The harness clock is the only source of the machine's timer; the driver's own
+bounded waits use the live clock, which the single-carrier runtime pumps. The
+request's payload and header block are the driver's observation of the answer,
+and the broker's trace is the reply-subject observation. -/
+
+/-- Lift a computation into the driver's `IO.Error` channel. -/
+private def liftA {α : Type} (a : LeanIn.Task.Async α) : Task.EAsync IO.Error α :=
+  LeanIn.Task.EAsync.ofAsync a
+
+/-- Lift an `IO` action into the driver's `IO.Error` channel. -/
+private def liftIO {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)
+
+/-- A handle whose cell one side awaits and the other resolves. -/
+private def newTask (α : Type) : IO (LeanIn.Task.Task α) := do
+  let cell ← LeanIn.Task.Join.new (α := α)
+  let token ← LeanIn.Task.Cancel.new
+  pure ⟨cell, token⟩
+
+/-- The caller's request deadline for the machine scenario. -/
+private def machineRequestTimeoutMs : Nat := 15000
+
+/-- The driver's bound on each observation. -/
+private def machineBound : Std.Time.Millisecond.Offset := 15000
+
+/-- Wait on the live clock until the harness clock holds a pending timer.
+
+The machine's timer is the only harness timer the scenario creates, so a
+nonempty pending set means the machine is held at its first suspension. `rounds`
+bounds the wait, and `false` is the unmet bound reported by the relation. -/
+private partial def waitForArmed (live : Runtime.Clock) (hc : Runtime.HarnessClock) :
+    Nat → Task.EAsync IO.Error Bool
+  | 0 => pure false
+  | rounds + 1 => do
+    if (← liftIO (Runtime.HarnessClock.pending hc)) > 0 then pure true
+    else
+      let _ ← liftA (live.sleep 5)
+      waitForArmed live hc rounds
+
+/-- Await `a` bounded by the live clock; `none` is the expired bound. -/
+private def waitBounded {α : Type} (live : Runtime.Clock)
+    (deadline : Std.Time.Millisecond.Offset) (a : LeanIn.Task.Async α) :
+    Task.EAsync IO.Error (Option α) :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Runtime.withTimeout live deadline a)
+
+/-- What the machine scenario observed through the public routes. -/
+private structure MachineObservation where
+  /-- The public `Service.startMachine` result. -/
+  start : Except Nats.Transport.LeanIn.ClientError Unit
+  /-- The spawned request's settlement; `none` is the expired observation bound. -/
+  request : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+  /-- Whether the machine's timer suspension was observed as held. -/
+  timerArmed : Bool
+  /-- Whether advancing the harness clock fired the machine's timer. -/
+  timerFired : Bool
+  /-- Whether the machine acknowledged its registered gate wait. -/
+  gateAcknowledged : Bool
+  /-- Whether the request was unanswered while the timer was held. -/
+  unansweredTimer : Bool
+  /-- Whether the request was unanswered while the pending operation was held. -/
+  unansweredGate : Bool
+
+/-- The machine scenario on the executor: start both clients and the machine
+service, spawn the request, observe it unanswered at both controlled
+suspensions, release them, and read the typed answer. -/
+private def machineScenarioBody (executor : Runtime.Executor 1024) (live : Runtime.Clock)
+    (hc : Runtime.HarnessClock) (controls : MachineHandler.Controls) (port : UInt16) :
+    Task.EAsync IO.Error MachineObservation := do
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000 }
+  let responder ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error =>
+      throw (IO.userError s!"the responder client did not start: {error.message}")
+    | .ok client => pure client
+  let caller ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error => do
+      let _ ← captureClient (Nats.Transport.LeanIn.Client.close responder)
+      throw (IO.userError s!"the caller client did not start: {error.message}")
+    | .ok client => pure client
+  let start ← match ← captureClient
+      (Nats.Transport.LeanIn.Service.startMachine responder controls
+        [MachineHandler.bundle] [MachineHandler.subject]) with
+    | .ok _responder => pure (.ok ())
+    | .error error => pure (.error error)
+  let requestTask ←
+    if start.isOk then
+      let task ← liftA (LeanIn.Task.Async.spawn
+          (captureClient (Nats.Transport.LeanIn.Client.request caller MachineHandler.subject
+            MachineHandler.requestPayload machineRequestTimeoutMs)))
+      pure (some task)
+    else pure none
+  let (timerArmed, unansweredTimer) ← match requestTask with
+    | none => pure (false, false)
+    | some task =>
+      if ← waitForArmed live hc 400 then
+        let value ← liftIO (LeanIn.Task.Join.value? task.cell)
+        pure (true, value.isNone)
+      else pure (false, false)
+  let timerFired ←
+    if timerArmed then liftIO (Runtime.HarnessClock.advance hc) else pure false
+  let gateAcknowledged ←
+    if timerFired then
+      match ← waitBounded live machineBound
+          (LeanIn.Task.Async.await controls.gateReached) with
+      | some () => pure true
+      | none => pure false
+    else pure false
+  let unansweredGate ← match requestTask with
+    | none => pure false
+    | some task =>
+      if gateAcknowledged then do
+        -- The machine's continuation is registered on the still-unresolved
+        -- gate, so it cannot answer; the request is sampled only after that
+        -- registration is confirmed.
+        let value ← liftIO (LeanIn.Task.Join.value? task.cell)
+        pure value.isNone
+      else pure false
+  let _ ← liftIO (LeanIn.Task.Join.resolve controls.gate.cell (Runtime.sharedPush executor) ())
+  let requestResult ← match requestTask with
+    | none => pure none
+    | some task =>
+      match ← waitBounded live machineBound (LeanIn.Task.Async.await task) with
+      | some (.ok result) => pure (some result)
+      | some (.error error) => throw (IO.userError s!"the machine request failed: {error}")
+      | none => pure none
+  match ← captureClient (Nats.Transport.LeanIn.Client.close caller) with
+  | .error error => throw (IO.userError s!"the caller client did not close: {error.message}")
+  | .ok () => pure ()
+  match ← captureClient (Nats.Transport.LeanIn.Client.close responder) with
+  | .error error =>
+    throw (IO.userError s!"the responder client did not close: {error.message}")
+  | .ok () => pure ()
+  return { start
+           request := requestResult
+           timerArmed
+           timerFired
+           gateAcknowledged
+           unansweredTimer
+           unansweredGate }
+
+/-- Run the machine scenario on a fresh executor and harness clock. -/
+private def runMachineScenario (port : UInt16) : IO (Except IO.Error MachineObservation) := do
+  let hc ← Runtime.HarnessClock.new
+  let gate ← newTask Unit
+  let gateReached ← newTask Unit
+  let hooks ← Runtime.Hooks.new
+  let live := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let controls : MachineHandler.Controls :=
+    { clock := Runtime.HarnessClock.clockWithWake hc (Runtime.sharedPush executor)
+      gate := gate
+      gateReached := gateReached }
+  let outcome ← try Runtime.run executor (machineScenarioBody executor live hc controls port)
+    finally stopRuntime "SERVICE"
+  return outcome
+
+/-- Render the machine scenario's request result for a detail line. -/
+private def renderMachineRequest :
+    Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult) → String
+  | none => "no request settled within the observation bound"
+  | some (.ok result) => renderRequest (some result)
+  | some (.error error) => s!"the request failed: {error.message}"
+
+/-- The relations the machine scenario states. -/
+private def machineRelations (observation : MachineObservation) (rows : List TraceRow) :
+    List Relation :=
+  let publications : List Publication := rows.filterMap TraceRow.publication
+  let requestRow : Option Publication := publications.find? (fun (publication : Publication) =>
+    publication.subject == MachineHandler.subject && publication.reply.isSome)
+  let bound : Option Publication := match requestRow with
+    | some request =>
+      publications.find? (fun (publication : Publication) =>
+        publication.reply.isNone && publication.cid != request.cid &&
+          some publication.subject == request.reply &&
+            publication.headerSize == MachineHandler.answerHeaders.encodedSize &&
+              publication.size == MachineHandler.expectedAnswer.size)
+    | none => none
+  let answered := match observation.request with
+    | some (.ok (.ok msg)) => msg.payload.toByteArray == MachineHandler.expectedAnswer
+    | _ => false
+  let answeredHeaders := match observation.request with
+    | some (.ok (.ok msg)) => msg.headers == some MachineHandler.answerHeaders
+    | _ => false
+  let receivedHeaders := match observation.request with
+    | some (.ok (.ok msg)) => repr msg.headers
+    | _ => "no answer"
+  [ { name := "machine-start", holds := observation.start.isOk,
+      detail := renderStart observation.start },
+    { name := "timer-held", holds := observation.timerArmed && observation.unansweredTimer,
+      detail := s!"the machine's timer suspension was armed = {observation.timerArmed}; \
+the public request was unanswered while it was held = {observation.unansweredTimer}" },
+    { name := "gate-held",
+      holds := observation.timerFired && observation.gateAcknowledged &&
+        observation.unansweredGate,
+      detail := s!"advancing the harness clock fired the machine's timer = \
+{observation.timerFired}; the machine acknowledged its registered gate wait = \
+{observation.gateAcknowledged}; the public request was unanswered while the pending \
+operation was held = {observation.unansweredGate}" },
+    { name := "machine-answered", holds := answered,
+      detail := s!"{renderMachineRequest observation.request}; the machine's answer for this \
+request is {MachineHandler.expectedAnswer.size} bytes" },
+    { name := "answer-headers", holds := answeredHeaders,
+      detail := s!"the caller parsed the answer's header block as {receivedHeaders}; \
+the machine's block encodes to {MachineHandler.answerHeaders.encodedSize} bytes" },
+    { name := "reply-subject", holds := bound.isSome,
+      detail := match requestRow, bound with
+        | some request, some response =>
+          s!"the server parsed the request PUB on {repr MachineHandler.subject} on connection \
+{request.cid} and the response HPUB subject {repr response.subject} on connection \
+{response.cid} with a {response.headerSize}-byte block and {response.size}-byte body"
+        | _, _ =>
+          "the server's trace does not hold the request PUB and the response HPUB on that \
+request's parsed reply field with the answer's declared sizes" } ]
+
+/-- Run the machine scenario against one real broker and report every relation. -/
+private def runMachine : IO UInt32 := do
+  unless ← checkBrokerVersion do return 2
+  try
+    withBroker fun broker => do
+      let outcome ← runMachineScenario broker.port
+      match outcome with
+      | .error error => throw (IO.userError s!"the machine scenario did not complete: {error}")
+      | .ok observation =>
+        let rows ← pollTrace broker MachineHandler.subject 3000
+        let relations := machineRelations observation rows
+        for relation in relations do IO.println relation.render
+        let ok := relations.all (fun relation => relation.holds)
+        IO.println s!"SERVICE|result|{if ok then "PASS" else "FAIL"}|machine"
+        (← IO.getStdout).flush
+        return if ok then 0 else 1
+  catch error =>
+    setupFailure s!"machine: {error}"
+
+/-! ## The concurrency scenario (C3)
+
+The actor starts the machine service with a slow and a fast bundle, spawns the
+slow request, waits until the slow machine has entered its suspension, then
+issues the fast request while the slow request is still unanswered. Only after
+the fast request settles does the driver release the slow machine's gate. The
+fast relation binds the fast answer's bytes to the fast request's payload and
+requires the slow request to be unresolved at that moment; the slow relation
+then binds the slow answer to the slow request's payload after the release. The
+broker's trace binds each request's parsed reply field to its response subject
+on the responder's distinct connection. -/
+
+/-- The slow caller deadline stays beyond the fast request's observation bound. -/
+private def concurrencySlowRequestTimeoutMs : Nat := 30000
+
+/-- The fast caller has its own shorter deadline if its route is not served. -/
+private def concurrencyFastRequestTimeoutMs : Nat := 5000
+
+/-- The driver's bound on each concurrency observation. -/
+private def concurrencyBound : Std.Time.Millisecond.Offset := 20000
+
+/-- What the concurrency scenario observed through the public routes. -/
+private structure ConcurrencyObservation where
+  /-- The public `Service.startMachine` result. -/
+  start : Except Nats.Transport.LeanIn.ClientError Unit
+  /-- Whether the slow machine entered its suspension. -/
+  entered : Bool
+  /-- The fast request's settlement within the observation bound. -/
+  fast : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+  /-- Whether the slow request was still unanswered when the fast one settled. -/
+  slowUnansweredAtFast : Bool
+  /-- The slow request's settlement after the gate release. -/
+  slow : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+
+/-- Render one settled request for a detail line. -/
+private def renderSettled :
+    Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult) → String
+  | none => "no settlement within the observation bound"
+  | some (.ok result) => renderRequest (some result)
+  | some (.error error) => s!"the request failed: {error.message}"
+
+/-- The concurrency scenario on the executor: start both clients and the machine
+service, spawn the slow request, wait for the slow machine's entry, issue the
+fast request while the slow one is held, then release the slow gate. -/
+private def concurrencyBody (executor : Runtime.Executor 1024) (live : Runtime.Clock)
+    (controls : NatsTransportLeanInTest.ServicePeers.ConcurrencyControls) (port : UInt16) :
+    Task.EAsync IO.Error ConcurrencyObservation := do
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000, inboxId := "c3" }
+  let responder ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error =>
+      throw (IO.userError s!"the responder client did not start: {error.message}")
+    | .ok client => pure client
+  let caller ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error => do
+      let _ ← captureClient (Nats.Transport.LeanIn.Client.close responder)
+      throw (IO.userError s!"the caller client did not start: {error.message}")
+    | .ok client => pure client
+  let start ← match ← captureClient
+      (Nats.Transport.LeanIn.Service.startMachine responder controls
+        [NatsTransportLeanInTest.ServicePeers.slowBundle,
+         NatsTransportLeanInTest.ServicePeers.fastBundle]
+        [NatsTransportLeanInTest.ServicePeers.slowSubject,
+         NatsTransportLeanInTest.ServicePeers.fastSubject]) with
+    | .ok _responder => pure (.ok ())
+    | .error error => pure (.error error)
+  let (entered, fast, slowUnanswered, slow) ←
+    if start.isOk then do
+      let slowTask ← liftA (LeanIn.Task.Async.spawn
+        (Nats.Transport.LeanIn.Client.request caller
+          NatsTransportLeanInTest.ServicePeers.slowSubject
+          NatsTransportLeanInTest.ServicePeers.slowRequestPayload
+      concurrencySlowRequestTimeoutMs))
+      let entered ← match ← waitBounded live concurrencyBound
+          (LeanIn.Task.Async.await controls.entered) with
+        | some () => pure true
+        | none => pure false
+      let fast ← waitBounded live concurrencyBound
+        (Nats.Transport.LeanIn.Client.request caller
+          NatsTransportLeanInTest.ServicePeers.fastSubject
+          NatsTransportLeanInTest.ServicePeers.fastRequestPayload
+          concurrencyFastRequestTimeoutMs)
+      let slowUnanswered ← liftIO (LeanIn.Task.Join.value? slowTask.cell) >>= fun cell =>
+        pure cell.isNone
+      let _ ← liftIO (LeanIn.Task.Join.resolve controls.gate.cell
+        (Runtime.sharedPush executor) ())
+      let slow ← waitBounded live concurrencyBound (LeanIn.Task.Async.await slowTask)
+      pure (entered, fast, slowUnanswered, slow)
+    else pure (false, none, false, none)
+  match ← captureClient (Nats.Transport.LeanIn.Client.close caller) with
+  | .error error => throw (IO.userError s!"the caller client did not close: {error.message}")
+  | .ok () => pure ()
+  match ← captureClient (Nats.Transport.LeanIn.Client.close responder) with
+  | .error error =>
+    throw (IO.userError s!"the responder client did not close: {error.message}")
+  | .ok () => pure ()
+  return { start, entered, fast, slowUnansweredAtFast := slowUnanswered, slow }
+
+/-- The concurrency relations: the fast request answered while the slow machine
+was held, the slow request answered after release, and each answer on its own
+request's parsed reply field. -/
+private def concurrencyRelations (observation : ConcurrencyObservation)
+    (rows : List TraceRow) : List Relation :=
+  let publications : List Publication := rows.filterMap TraceRow.publication
+  let requestFor (subject : String) : Option Publication :=
+    publications.find? (fun (publication : Publication) =>
+      publication.subject == subject && publication.reply.isSome)
+  let responseBound (subject : String) (expected : ByteArray) : Bool :=
+    match requestFor subject with
+    | some request =>
+      publications.any (fun (publication : Publication) =>
+        publication.reply.isNone && publication.cid != request.cid &&
+          some publication.subject == request.reply &&
+            publication.headerSize == 0 && publication.size == expected.size)
+    | none => false
+  let fastOk := match observation.fast with
+    | some (.ok (.ok message)) =>
+      message.payload.toByteArray ==
+        NatsTransportLeanInTest.ServicePeers.fastExpectedAnswer
+    | _ => false
+  let slowOk := match observation.slow with
+    | some (.ok (.ok message)) =>
+      message.payload.toByteArray ==
+        NatsTransportLeanInTest.ServicePeers.slowExpectedAnswer
+    | _ => false
+  [ { name := "concurrency-start", holds := observation.start.isOk,
+      detail := renderStart observation.start },
+    { name := "fast-answered-while-slow-held",
+      holds := observation.entered && fastOk && observation.slowUnansweredAtFast,
+      detail := s!"the slow machine entered its suspension = {observation.entered}; \
+the fast request settled as {renderSettled observation.fast}; the slow request was unanswered \
+when the fast one settled = {observation.slowUnansweredAtFast}" },
+    { name := "slow-answered-after-release", holds := slowOk,
+      detail := s!"{renderSettled observation.slow}; the slow answer is that request's payload \
+plus the slow suffix" },
+    { name := "concurrency-reply-subjects",
+      holds := responseBound NatsTransportLeanInTest.ServicePeers.slowSubject
+          NatsTransportLeanInTest.ServicePeers.slowExpectedAnswer &&
+        responseBound NatsTransportLeanInTest.ServicePeers.fastSubject
+          NatsTransportLeanInTest.ServicePeers.fastExpectedAnswer,
+      detail := "each response must be on the reply field parsed from its own request, on a \
+connection other than the request's, with the answer's declared size" } ]
+
+/-- Run the concurrency scenario against one real broker and read its trace. -/
+private def runConcurrency (broker : Broker) : IO (List Relation) := do
+  let gate ← newTask Unit
+  let entered ← newTask Unit
+  let hooks ← Runtime.Hooks.new
+  let live := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let controls : NatsTransportLeanInTest.ServicePeers.ConcurrencyControls :=
+    { gate := gate, entered := entered }
+  let outcome ← try Runtime.run executor (concurrencyBody executor live controls broker.port)
+    finally stopRuntime "SERVICE"
+  match outcome with
+  | .error error =>
+    throw (IO.userError s!"the concurrency scenario did not complete: {error}")
+  | .ok observation =>
+    let deadline := (← IO.monoMsNow) + 3000
+    let rows ← pollTraceUntil broker deadline (fun rows =>
+      let publications : List Publication := rows.filterMap TraceRow.publication
+      let hasResponse (subject : String) : Bool :=
+        match publications.find? (fun (publication : Publication) =>
+            publication.subject == subject && publication.reply.isSome) with
+        | some request =>
+          publications.any (fun (publication : Publication) =>
+            publication.reply.isNone && publication.cid != request.cid &&
+              some publication.subject == request.reply)
+        | none => false
+      hasResponse NatsTransportLeanInTest.ServicePeers.slowSubject &&
+        hasResponse NatsTransportLeanInTest.ServicePeers.fastSubject)
+    pure (concurrencyRelations observation rows)
+
+/-! ## The duplicate-key scenario (C4)
+
+The actor starts the public `Service.start` route with the same exact subject
+key supplied twice and issues one public request on that key. The scenario binds
+the request's answer bytes to that request's own payload, requires the core
+handler to have run exactly once, and requires the broker's trace to carry
+exactly one response on that request's parsed reply field. Two subscriptions of
+one key would deliver the request twice and produce a second answer. -/
+
+private def duplicateSubject : String := "transport.leanin.service.c4"
+
+private def duplicatePayload : ByteArray :=
+  "transport-leanin duplicate request".toUTF8
+
+private def duplicateSuffix : ByteArray := " | duplicate".toUTF8
+
+private def duplicateExpectedAnswer : ByteArray := duplicatePayload ++ duplicateSuffix
+
+private def duplicateRequestTimeoutMs : Nat := 5000
+
+private def duplicateContract : Nats.Service.Contract where
+  accepts := fun _ => true
+  relates := fun request _ response => response = request ++ duplicateSuffix
+
+private def duplicateHandler (calls : Std.Mutex Nat) : Nats.Service.Handler where
+  subject := duplicateSubject
+  contract := duplicateContract
+  respond := fun payload _ _ => do
+    calls.atomically do modify fun count => count + 1
+    pure ⟨{ headers := none, bytes := payload ++ duplicateSuffix }, rfl⟩
+
+private def duplicateService (calls : Std.Mutex Nat) : Nats.Service.Service where
+  handlerFor := fun key => if key = duplicateSubject then some (duplicateHandler calls) else none
+  handlerFor_is_keyed := by
+    intro key found h
+    by_cases hs : key = duplicateSubject
+    · simp [hs] at h
+      cases h
+      rw [hs]
+      rfl
+    · simp [hs] at h
+
+/-- What the duplicate-key scenario observed through the public routes. -/
+private structure DuplicateObservation where
+  /-- The public service `start` result. -/
+  start : Except Nats.Transport.LeanIn.ClientError Unit
+  /-- The public request's settlement, when the service started. -/
+  request : Option Nats.RequestResult
+
+/-- The duplicate-key scenario on the executor. -/
+private def duplicateBody (port : UInt16) (calls : Std.Mutex Nat) :
+    Task.EAsync IO.Error DuplicateObservation := do
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000, inboxId := "c4" }
+  let responder ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error =>
+      throw (IO.userError s!"the responder client did not start: {error.message}")
+    | .ok client => pure client
+  let caller ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error => do
+      let _ ← captureClient (Nats.Transport.LeanIn.Client.close responder)
+      throw (IO.userError s!"the caller client did not start: {error.message}")
+    | .ok client => pure client
+  let start ← match ← captureClient
+      (Nats.Transport.LeanIn.Service.start responder (duplicateService calls)
+        [duplicateSubject, duplicateSubject]) with
+    | .ok _responder => pure (.ok ())
+    | .error error => pure (.error error)
+  let request ←
+    if start.isOk then
+      match ← captureClient
+          (Nats.Transport.LeanIn.Client.request caller duplicateSubject duplicatePayload
+            duplicateRequestTimeoutMs) with
+      | .ok result => pure (some result)
+      | .error error =>
+        throw (IO.userError s!"the request did not settle: {error.message}")
+    else pure none
+  match ← captureClient (Nats.Transport.LeanIn.Client.close caller) with
+  | .error error => throw (IO.userError s!"the caller client did not close: {error.message}")
+  | .ok () => pure ()
+  match ← captureClient (Nats.Transport.LeanIn.Client.close responder) with
+  | .error error =>
+    throw (IO.userError s!"the responder client did not close: {error.message}")
+  | .ok () => pure ()
+  return { start, request }
+
+/-- The duplicate-key relations: one answer, produced by one handler run, on the
+request's own parsed reply field. -/
+private def duplicateRelations (observation : DuplicateObservation) (calls : Nat)
+    (rows : List TraceRow) : List Relation :=
+  let publications : List Publication := rows.filterMap TraceRow.publication
+  let requestRow : Option Publication :=
+    publications.find? (fun (publication : Publication) =>
+      publication.subject == duplicateSubject && publication.reply.isSome)
+  let responses : List Publication := match requestRow with
+    | some request =>
+      publications.filter (fun (publication : Publication) =>
+        publication.reply.isNone && some publication.subject == request.reply &&
+          publication.cid != request.cid)
+    | none => []
+  let answered := match observation.request with
+    | some (.ok message) => message.payload.toByteArray == duplicateExpectedAnswer
+    | _ => false
+  [ { name := "duplicate-start", holds := observation.start.isOk,
+      detail := renderStart observation.start },
+    { name := "duplicate-answered", holds := answered,
+      detail := s!"{renderRequest observation.request}; the handler's answer for this request \
+is {duplicateExpectedAnswer.size} bytes" },
+    { name := "duplicate-one-answer", holds := calls == 1 && responses.length == 1,
+      detail := s!"the core handler ran {calls} time(s); the broker parsed \
+{responses.length} response(s) on the request's parsed reply field" } ]
+
+/-- Run the duplicate-key scenario against one real broker. -/
+private def runDuplicate (broker : Broker) : IO (List Relation) := do
+  let calls ← Std.Mutex.new (0 : Nat)
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← try Runtime.run executor (duplicateBody broker.port calls)
+    finally stopRuntime "SERVICE"
+  let count ← calls.atomically do return (← get)
+  match outcome with
+  | .error error =>
+    throw (IO.userError s!"the duplicate scenario did not complete: {error}")
+  | .ok observation =>
+    let rows ← pollTrace broker duplicateSubject 3000
+    pure (duplicateRelations observation count rows)
+
+/-! ## The refusal and rollback scenarios (C5–C6)
+
+These scenarios use one controlled loopback peer, never a broker. The peer
+records every `SUB` and `UNSUB` with the accepted-connection id it arrived on,
+and can withhold or fatally reject later flush `PING`s.
+
+C5 supplies a wildcard and malformed subject to public `Service.start`: each
+must be refused before its `SUB`, while the same peer run's exact-subject
+control must produce its `SUB`. C6 first establishes an exact-subject control,
+then checks rollback after a valid key followed by a wildcard and after a
+withheld flush; each rollback start is held at the service's private withdrawal
+gate after its `UNSUB` write, so the peer's matching `UNSUB` is observed before
+the start returns and before the driver's return marker. A final fatal-flush
+case checks that the closed-client cleanup error takes precedence over the
+initiating protocol error. -/
+
+private def wildcardSubject : String := "transport.leanin.service.c5.*"
+private def malformedSubject : String := "transport..leanin.service.c5.malformed"
+
+private def exactControlSubject : String := "transport.leanin.service.c5.control"
+
+private def rollbackSubject : String := "transport.leanin.service.c6"
+
+private def peerStartBound : Std.Time.Millisecond.Offset := 10000
+
+private def peerEventBound : Nat := 5000
+
+/-- Forget the responder a start returned, keeping its typed refusal or success
+for the scenario's relations. -/
+private def unitStart (result : Except Nats.Transport.LeanIn.ClientError
+    Nats.Transport.LeanIn.Service.Responder) :
+    Except Nats.Transport.LeanIn.ClientError Unit :=
+  match result with
+  | .ok _ => .ok ()
+  | .error error => .error error
+
+/-- A service with no handlers: the setup scenarios issue no requests, so only
+the start route's subscription behaviour is exercised. -/
+private def emptyService : Nats.Service.Service where
+  handlerFor := fun _ => none
+  handlerFor_is_keyed := by
+    intro subject handler h
+    simp at h
+
+/-- Poll the peer's event log until `ready` holds or the deadline passes.
+
+The wait yields on the run's own clock rather than blocking a carrier in `IO`:
+the peer's in-process reader runs on this executor, so a blocking poll can keep
+the very event it is waiting for from being scheduled. -/
+private partial def awaitPeerEvents (live : Runtime.Clock) (events : IO (List String))
+    (ready : List String → Bool) (deadline : Nat) :
+    Task.EAsync IO.Error (List String) := do
+  let snapshot ← liftIO events
+  if ready snapshot then return snapshot
+  let now ← liftIO IO.monoMsNow
+  if now ≥ deadline then return snapshot
+  let _ ← liftA (live.sleep 10)
+  awaitPeerEvents live events ready deadline
+
+/-- The index of the first event with `prefix`, when one exists. -/
+private def firstIndexWithPrefix (events : List String) (wanted : String) : Option Nat :=
+  match events with
+  | [] => none
+  | event :: rest =>
+    if event.startsWith wanted then some 0
+    else (firstIndexWithPrefix rest wanted).map (fun index => index + 1)
+
+/- Prefix identifying a `SUB` and its exact subject on one peer connection. -/
+private def subPrefix (cid : Nat) (subject : String) : String :=
+  s!"SUB|{cid}|{subject}|"
+
+private def hasSubscription (events : List String) (subject : String) : Bool :=
+  events.any (fun event =>
+    match event.splitOn "|" with
+    | ["SUB", _, actual, _sid] => actual == subject
+    | _ => false)
+
+private def hasSubscriptionOn (events : List String) (cid : Nat) (subject : String) : Bool :=
+  events.any (fun event => event.startsWith (subPrefix cid subject))
+
+private def subscriptionIdOf (event : String) : Option String :=
+  match event.splitOn "|" with
+  | ["SUB", _, _, sid] => some sid
+  | _ => none
+
+private def firstIndexEqual (events : List String) (wanted : String) : Option Nat :=
+  go events 0
+where
+  go : List String → Nat → Option Nat
+  | [], _ => none
+  | event :: rest, index =>
+    if event == wanted then some index else go rest (index + 1)
+
+private def matchingUnsubscribe (events : List String) (cid : Nat)
+    (subject : String) : Option (Nat × Nat) := do
+  let subIndex ← firstIndexWithPrefix events (subPrefix cid subject)
+  let subLine ← (events.drop subIndex).head?
+  let sid ← subscriptionIdOf subLine
+  let unsubIndex ← firstIndexEqual events s!"UNSUB|{cid}|{sid}"
+  pure (subIndex, unsubIndex)
+
+/-- Append the driver-observed start-return marker to the same ordered log the
+peer appends its parsed commands to. A start that did not settle within its
+bound leaves no marker, so a timeout is never read as a return. -/
+private def noteStartReturned {α : Type}
+    (peer : NatsTransportLeanInTest.ServicePeers.RecordingPeer) (cid : Nat)
+    (result : Option α) : IO Unit :=
+  match result with
+  | some _ => peer.note s!"START_RETURNED|{cid}"
+  | none => pure ()
+
+/-- The index of one connection's driver-observed start-return marker. -/
+private def startReturnedIndex (events : List String) (cid : Nat) : Option Nat :=
+  firstIndexEqual events s!"START_RETURNED|{cid}"
+
+/-- Whether one connection's exact-key `SUB` precedes its start-return marker. -/
+private def subscribedBeforeStartReturn (events : List String) (cid : Nat)
+    (subject : String) : Bool :=
+  match firstIndexWithPrefix events (subPrefix cid subject), startReturnedIndex events cid with
+  | some sub, some returned => sub < returned
+  | _, _ => false
+
+/-- Whether one connection's matching `SUB`, its matching `UNSUB`, and its
+start-return marker occur in exactly that order. -/
+private def rollbackBeforeStartReturn (events : List String) (cid : Nat)
+    (subject : String) : Bool :=
+  match matchingUnsubscribe events cid subject, startReturnedIndex events cid with
+  | some (sub, unsub), some returned => sub < unsub && unsub < returned
+  | _, _ => false
+
+/-- The withdrawal-hold seam's mode, entry, and release environment names. -/
+private def withdrawSeamMode : String := "NATS_LEANIN_SERVICE_WITHDRAW_TEST_MODE"
+private def withdrawSeamEntered : String := "NATS_LEANIN_SERVICE_WITHDRAW_TEST_ENTERED"
+private def withdrawSeamReleased : String := "NATS_LEANIN_SERVICE_WITHDRAW_TEST_RELEASED"
+
+/-- The gate-entry bound in milliseconds, equal to the existing `peerStartBound`.
+The flush-failure start must first wait out its own 5,000 ms setup flush before
+its withdrawal can reach the gate, so the gate wait starts before the start is
+spawned and must outlast that flush deadline. -/
+private def withdrawGateBound : Nat := 10000
+
+/-- Set one withdrawal seam environment variable. -/
+private def setWithdrawSeam (name value : String) : IO Unit :=
+  Std.Async.System.setEnvVar name value
+
+/-- Clear the withdrawal seam so no later scenario inherits a gate value. -/
+private def clearWithdrawSeam : IO Unit := do
+  setWithdrawSeam withdrawSeamMode ""
+  setWithdrawSeam withdrawSeamEntered ""
+  setWithdrawSeam withdrawSeamReleased ""
+
+/-- Write the terminal release. The driver owns this key and sets it on every
+path, including a cut that never reaches the gate, so a delayed entry observes
+it and proceeds instead of waiting. -/
+private def releaseWithdrawSeam : IO Unit :=
+  setWithdrawSeam withdrawSeamReleased "released"
+
+/-- The held start's spawned value: the bounded start's error channel layered
+over its own optional settlement. -/
+private abbrev HeldStartValue :=
+  Except IO.Error (Option (Except Nats.Transport.LeanIn.ClientError
+    Nats.Transport.LeanIn.Service.Responder))
+
+/-- What the gate probe observed while the start was held. -/
+private inductive HoldProbe where
+  /-- The withdrawal gate signalled that the start is held there. -/
+  | held
+  /-- The start settled before the gate signalled. -/
+  | settled (value : HeldStartValue)
+  /-- The bound expired before either. -/
+  | expired
+
+/-- Probe the armed withdrawal gate and the spawned start until the gate names
+`entered`, the start settles, or the bound expires. Gate entry wins over a
+simultaneous settlement, because only the held state supports the ordered
+observation; a start that settles first is reported so the driver does not wait
+out the bound. -/
+private partial def awaitWithdrawHold (live : Runtime.Clock)
+    (startTask : LeanIn.Task.Task HeldStartValue) (deadline : Nat) :
+    Task.EAsync IO.Error HoldProbe := do
+  if (← liftIO (IO.getEnv withdrawSeamEntered)) == some "entered" then return .held
+  match ← liftIO (LeanIn.Task.Join.value? startTask.cell) with
+  | some value => return .settled value
+  | none =>
+    let now ← liftIO IO.monoMsNow
+    if now ≥ deadline then return .expired
+    let _ ← liftA (live.sleep 5)
+    awaitWithdrawHold live startTask deadline
+
+/-- Interpret one spawned bounded start's value for the relation. -/
+private def heldStartResult (value : HeldStartValue) :
+    Task.EAsync IO.Error (Option (Except Nats.Transport.LeanIn.ClientError Unit)) := do
+  match value with
+  | .ok (some result) =>
+    match result with
+    | .ok _ => pure (some (.ok ()))
+    | .error error => pure (some (.error error))
+  | .ok none => pure none
+  | .error error => throw (IO.userError s!"the held start failed: {error}")
+
+/-- Run one setup start whose successful subscription withdrawal is armed at a
+private gate inside the public start, and observe the gate-controlled order.
+
+The gate is armed before the start is spawned, with both one-way keys cleared.
+The driver waits for the one-shot entry or an early start settlement; after
+entry it waits, within one peer-event bound, for the peer's ordered log to carry
+the matching parsed `UNSUB`, then writes the terminal release and keeps it set
+until the bounded start is observed settled. Only a start observed at the gate
+can support the ordered `SUB < UNSUB < START_RETURNED` claim; the returned
+boolean records that observation. The start-return marker is appended
+immediately after the held start settles, and omitted when a bound expires.
+Every path, including an early settlement with no entry, writes the release
+before cleanup, then clears both keys so a cut settles at its named relation
+rather than hanging. -/
+private def heldRollbackStart
+    (peer : NatsTransportLeanInTest.ServicePeers.RecordingPeer) (live : Runtime.Clock)
+    (client : Nats.Transport.LeanIn.Client) (subjects : List String) (cid : Nat) :
+    Task.EAsync IO.Error
+      (Option (Except Nats.Transport.LeanIn.ClientError Unit) × Bool) := do
+  liftIO (setWithdrawSeam withdrawSeamMode "hold")
+  liftIO (setWithdrawSeam withdrawSeamEntered "")
+  liftIO (setWithdrawSeam withdrawSeamReleased "")
+  let now ← liftIO IO.monoMsNow
+  let startTask ← liftA (LeanIn.Task.Async.spawn
+    (waitBounded live peerStartBound
+      (Nats.Transport.LeanIn.Service.start client emptyService subjects)))
+  match ← awaitWithdrawHold live startTask (now + withdrawGateBound) with
+  | .settled value => do
+    liftIO releaseWithdrawSeam
+    let start ← heldStartResult value
+    liftIO (noteStartReturned peer cid start)
+    liftIO clearWithdrawSeam
+    pure (start, false)
+  | .held => do
+    let now ← liftIO IO.monoMsNow
+    let _ ← awaitPeerEvents live peer.events
+      (fun events => (matchingUnsubscribe events cid rollbackSubject).isSome)
+      (now + peerEventBound)
+    liftIO releaseWithdrawSeam
+    let observed ← waitBounded live (Std.Time.Millisecond.Offset.ofNat peerEventBound)
+        (LeanIn.Task.Async.await startTask)
+    let start ← match observed with
+      | some value => heldStartResult value
+      | none => pure none
+    liftIO (noteStartReturned peer cid start)
+    liftIO clearWithdrawSeam
+    pure (start, true)
+  | .expired => do
+    liftIO releaseWithdrawSeam
+    let observed ← waitBounded live (Std.Time.Millisecond.Offset.ofNat peerEventBound)
+        (LeanIn.Task.Async.await startTask)
+    let start ← match observed with
+      | some value => heldStartResult value
+      | none => pure none
+    liftIO (noteStartReturned peer cid start)
+    liftIO clearWithdrawSeam
+    pure (start, false)
+
+/-- What the refusal scenario observed. -/
+private structure RefusalObservation where
+  /-- The wildcard start's settlement. -/
+  wildcardStart : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  /-- The malformed-subject start's settlement. -/
+  malformedStart : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  /-- The exact-subject control start's settlement. -/
+  controlStart : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  /-- The peer's ordered events. -/
+  events : List String
+
+/-- The C5 scenario: refuse wildcard and malformed keys before their `SUB`,
+then run the exact-subject control on the same peer. -/
+private def refusalBody (peer : NatsTransportLeanInTest.ServicePeers.RecordingPeer)
+    (live : Runtime.Clock) : Task.EAsync IO.Error RefusalObservation := do
+  let hooks ← liftIO Runtime.Hooks.new
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+  let startFor (subject : String) :
+      Task.EAsync IO.Error
+        (Option (Except Nats.Transport.LeanIn.ClientError Unit)) := do
+    let client ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+      | .error error =>
+        throw (IO.userError s!"the {subject} client did not start: {error.message}")
+      | .ok client => pure client
+    let result ← waitBounded live peerStartBound
+      (Nats.Transport.LeanIn.Service.start client emptyService [subject])
+    match ← captureClient (Nats.Transport.LeanIn.Client.close client) with
+    | .error error =>
+      throw (IO.userError s!"the {subject} client did not close: {error.message}")
+    | .ok () => pure ()
+    pure (result.map unitStart)
+  let wildcardStart ← startFor wildcardSubject
+  let malformedStart ← startFor malformedSubject
+  let controlStart ← startFor exactControlSubject
+  let now ← liftIO IO.monoMsNow
+  let deadline := now + peerEventBound
+  let events ← awaitPeerEvents live peer.events
+    (fun events => hasSubscriptionOn events 2 exactControlSubject) deadline
+  return { wildcardStart, malformedStart, controlStart, events }
+
+/-- Whether a public start refused this exact invalid subject before subscribing. -/
+private def refusedSubject
+    (result : Option (Except Nats.Transport.LeanIn.ClientError Unit))
+    (subject : String) : Bool :=
+  match result with
+  | some (.error (.command (.subscribeSubject refused))) => refused == subject
+  | _ => false
+
+/-- The C5 relations: both invalid keys are refused on accepted connections
+without a `SUB`, and the same run's exact control subscribes. -/
+private def refusalRelations (observation : RefusalObservation) : List Relation :=
+  let wildcardRefused := refusedSubject observation.wildcardStart wildcardSubject
+  let malformedRefused := refusedSubject observation.malformedStart malformedSubject
+  let wildcardSubscribed := hasSubscription observation.events wildcardSubject
+  let malformedSubscribed := hasSubscription observation.events malformedSubject
+  let connectionCount := (observation.events.filter
+    (fun event => event.startsWith "CONNECT|")).length
+  let controlSubscribed := hasSubscriptionOn observation.events 2 exactControlSubject
+  let controlOk := match observation.controlStart with
+    | some (.ok ()) => true
+    | _ => false
+  let renderStartOption :
+      Option (Except Nats.Transport.LeanIn.ClientError Unit) → String
+    | none => "the start did not settle within the observation bound"
+    | some result => renderStart result
+  [ { name := "wildcard-refused",
+      holds := wildcardRefused && !wildcardSubscribed && connectionCount == 3,
+      detail := s!"{renderStartOption observation.wildcardStart}; peer connections = \
+{connectionCount}; a SUB for {repr wildcardSubject} = {wildcardSubscribed}" },
+    { name := "malformed-refused",
+      holds := malformedRefused && !malformedSubscribed && connectionCount == 3,
+      detail := s!"{renderStartOption observation.malformedStart}; peer connections = \
+{connectionCount}; a SUB for {repr malformedSubject} = {malformedSubscribed}" },
+    { name := "refusal-control-subscribed",
+      holds := controlOk && controlSubscribed,
+      detail := s!"{renderStartOption observation.controlStart}; the peer parsed \
+the exact control SUB = {controlSubscribed}" } ]
+
+/-- Run the C5 scenario against one controlled peer. -/
+private def runRefusal : IO (List Relation) := do
+  let peer ← NatsTransportLeanInTest.ServicePeers.RecordingPeer.start
+  let hooks ← Runtime.Hooks.new
+  let live := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← try Runtime.run executor (refusalBody peer live)
+    finally stopRuntime "SERVICE"
+  match outcome with
+  | .error error => throw (IO.userError s!"the refusal scenario did not complete: {error}")
+  | .ok observation => pure (refusalRelations observation)
+
+/-- What the rollback scenario observed. -/
+private structure RollbackObservation where
+  /-- The control start whose flush is acknowledged. -/
+  controlStart : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  /-- The setup rollback start: a valid key followed by a wildcard. -/
+  setupStart : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  /-- Whether the setup start's withdrawal hold was observed. -/
+  setupHeld : Bool
+  /-- The withheld-flush rollback start. -/
+  flushStart : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  /-- Whether the flush start's withdrawal hold was observed. -/
+  flushHeld : Bool
+  /-- A fatal flush whose cleanup error should supersede the protocol error. -/
+  precedenceStart : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  /-- The peer's ordered events. -/
+  events : List String
+
+/-- The C6 scenario exercises a successful control, setup refusal and rollback,
+a withheld flush and matching withdrawal, then a fatal flush whose closed-client
+cleanup error must take precedence over the initiating protocol error. -/
+private def rollbackBody (peer : NatsTransportLeanInTest.ServicePeers.RecordingPeer)
+    (live : Runtime.Clock) : Task.EAsync IO.Error RollbackObservation := do
+  let hooks ← liftIO Runtime.Hooks.new
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+  -- Control: the peer answers the setup flush, so the start succeeds.
+  liftIO (peer.setWithhold false)
+  let controlClient ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error =>
+      throw (IO.userError s!"the control client did not start: {error.message}")
+    | .ok client => pure client
+  let controlResult ← waitBounded live peerStartBound
+    (Nats.Transport.LeanIn.Service.start controlClient emptyService [rollbackSubject])
+  liftIO (noteStartReturned peer 0 controlResult)
+  let controlStart := controlResult.map unitStart
+  match ← captureClient (Nats.Transport.LeanIn.Client.close controlClient) with
+  | .error error =>
+    throw (IO.userError s!"the control client did not close: {error.message}")
+  | .ok () => pure ()
+  -- Setup rollback: the exact key is subscribed, then the wildcard is refused.
+  let setupClient ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error =>
+      throw (IO.userError s!"the setup client did not start: {error.message}")
+    | .ok client => pure client
+  let (setupStart, setupHeld) ← heldRollbackStart peer live setupClient
+    [rollbackSubject, wildcardSubject] 1
+  match ← captureClient (Nats.Transport.LeanIn.Client.close setupClient) with
+  | .error error =>
+    throw (IO.userError s!"the setup client did not close: {error.message}")
+  | .ok () => pure ()
+  -- Withheld flush: the start times out and withdraws its exact subscription.
+  liftIO (peer.setWithhold true)
+  let flushClient ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error =>
+      throw (IO.userError s!"the flush client did not start: {error.message}")
+    | .ok client => pure client
+  let (flushStart, flushHeld) ← heldRollbackStart peer live flushClient
+    [rollbackSubject] 2
+  match ← captureClient (Nats.Transport.LeanIn.Client.close flushClient) with
+  | .error error =>
+    throw (IO.userError s!"the flush client did not close: {error.message}")
+  | .ok () => pure ()
+  -- Fatal flush: once the server ends the session, cleanup's closed-phase
+  -- refusal takes precedence over the fatal protocol error.
+  liftIO (peer.setWithhold false)
+  liftIO (peer.setFatalFlush true)
+  let precedenceClient ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error =>
+      throw (IO.userError s!"the precedence client did not start: {error.message}")
+    | .ok client => pure client
+  let precedenceResult ← waitBounded live peerStartBound
+    (Nats.Transport.LeanIn.Service.start precedenceClient emptyService [rollbackSubject])
+  liftIO (noteStartReturned peer 3 precedenceResult)
+  let precedenceStart := precedenceResult.map unitStart
+  let now ← liftIO IO.monoMsNow
+  let deadline := now + peerEventBound * 2
+  let events ← awaitPeerEvents live peer.events (fun events =>
+    (matchingUnsubscribe events 1 rollbackSubject).isSome &&
+      (matchingUnsubscribe events 2 rollbackSubject).isSome &&
+      hasSubscriptionOn events 3 rollbackSubject && events.contains "FATAL|3") deadline
+  return { controlStart, setupStart, setupHeld, flushStart, flushHeld, precedenceStart, events }
+
+/-- The C6 relations: successful control, typed setup/flush failures with each
+withdrawal ordered before its observed start return, and cleanup-error
+precedence after the fatal flush. -/
+private def rollbackRelations (observation : RollbackObservation) : List Relation :=
+  let controlOk := match observation.controlStart with
+    | some (.ok ()) => true
+    | _ => false
+  let setupRefused := match observation.setupStart with
+    | some (.error (.command (.subscribeSubject subject))) => subject == wildcardSubject
+    | _ => false
+  let flushRefused := match observation.flushStart with
+    | some (.error (.flushTimeout timeout)) => timeout == 5000
+    | _ => false
+  let cleanupErrorWon := match observation.precedenceStart with
+    | some (.error (.command (.phase (.closed _)))) => true
+    | _ => false
+  let wildcardSubscribed := hasSubscription observation.events wildcardSubject
+  let controlSubscribed := hasSubscriptionOn observation.events 0 rollbackSubject
+  let controlBeforeReturn := subscribedBeforeStartReturn observation.events 0 rollbackSubject
+  let setupOrdered := rollbackBeforeStartReturn observation.events 1 rollbackSubject
+  let flushOrdered := rollbackBeforeStartReturn observation.events 2 rollbackSubject
+  let precedenceSubscribed := hasSubscriptionOn observation.events 3 rollbackSubject
+  let fatalSent := observation.events.contains "FATAL|3"
+  let precedenceUnsubscribed := observation.events.any
+    (fun event => event.startsWith "UNSUB|3|")
+  let renderStartOption :
+      Option (Except Nats.Transport.LeanIn.ClientError Unit) → String
+    | none => "the start did not settle within the observation bound"
+    | some result => renderStart result
+  [ { name := "rollback-control-subscribed",
+      holds := controlOk && controlSubscribed && controlBeforeReturn,
+      detail := s!"{renderStartOption observation.controlStart}; the peer parsed \
+the control SUB = {controlSubscribed}; the control SUB precedes its START_RETURNED \
+marker = {controlBeforeReturn}" },
+    { name := "setup-refusal-rollback",
+      holds := setupRefused && observation.setupHeld && setupOrdered && !wildcardSubscribed,
+      detail := s!"{renderStartOption observation.setupStart}; the withdrawal hold was \
+observed = {observation.setupHeld}; valid-key SUB < matching UNSUB < START_RETURNED \
+order = {setupOrdered}; wildcard SUB = {wildcardSubscribed}" },
+    { name := "flush-failure-rollback",
+      holds := flushRefused && observation.flushHeld && flushOrdered,
+      detail := s!"{renderStartOption observation.flushStart}; the withdrawal hold was \
+observed = {observation.flushHeld}; exact-key SUB < matching UNSUB < START_RETURNED \
+order = {flushOrdered}" },
+    { name := "cleanup-error-precedence",
+      holds := cleanupErrorWon && precedenceSubscribed && fatalSent && !precedenceUnsubscribed,
+      detail := s!"{renderStartOption observation.precedenceStart}; fatal peer error sent = \
+{fatalSent}; precedence subscription seen = {precedenceSubscribed}; cleanup returned the \
+closed-phase error before an UNSUB reached the peer = {!precedenceUnsubscribed}" } ]
+
+/-- Run the C6 scenario against one controlled peer. -/
+private def runRollback : IO (List Relation) := do
+  let peer ← NatsTransportLeanInTest.ServicePeers.RecordingPeer.start
+  let hooks ← Runtime.Hooks.new
+  let live := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← try Runtime.run executor (rollbackBody peer live)
+    finally stopRuntime "SERVICE"
+  match outcome with
+  | .error error => throw (IO.userError s!"the rollback scenario did not complete: {error}")
+  | .ok observation => pure (rollbackRelations observation)
+
+/-! ## The drain and cancellation scenarios (C7–C10, C15)
+
+The first scenario uses a real loopback broker and the public request, service
+and drain actions; it holds the counted publication callback at the service's
+own test seam after the handler gate is released. The second and third use one
+controlled loopback peer: the peer delivers requests to the recorded
+subscription with a driver-chosen reply subject and records every publication
+the responder sends, so a response for a particular request is identified by
+that request's own reply field.
+
+The three scenarios separate the observations: the first holds the handler and
+then the publication callback; the second issues a request while the drain is
+pending; the third closes the client while a handler is held and checks that a
+later drain returns and that the cancelled request never publishes. -/
+
+/-- The bound on a fixture gate or entry signal. -/
+private def drainHandlerBound : Std.Time.Millisecond.Offset := 10000
+
+/-- The bound on each drain, flush or close observation. -/
+private def drainIoBound : Std.Time.Millisecond.Offset := 5000
+
+/-- The bound on the final drain wait after an abrupt close. -/
+private def drainAbruptBound : Std.Time.Millisecond.Offset := 5000
+
+/-- The settled-probe window: drain still unresolved after this long. -/
+private def drainPendingProbe : Std.Time.Millisecond.Offset := 200
+
+/-- The peer-event bound. -/
+private def drainEventBound : Nat := 5000
+
+/-- The drain request's distinct late reply subject. -/
+private def drainLateReply : String := "transport.leanin.service.drain.late.reply"
+
+/-- The late request's payload. -/
+private def drainLatePayload : ByteArray := "transport-leanin late request".toUTF8
+
+/-- The fast control request's reply subject in the close scenario. -/
+private def drainControlReply : String := "transport.leanin.service.drain.control.reply"
+
+/-- The slow request's reply subject in the close scenario. -/
+private def drainSlowReply : String := "transport.leanin.service.drain.slow.reply"
+
+/-- Spawn a client computation on the driver's error channel, keeping its
+handle so the driver can observe whether it has settled. -/
+private def spawnClient {α : Type} (a : Task.EAsync Nats.Transport.LeanIn.ClientError α) :
+    Task.EAsync IO.Error (LeanIn.Task.Task (Except Nats.Transport.LeanIn.ClientError α)) :=
+  liftA (LeanIn.Task.Async.spawn a)
+
+/-- Whether a computation's handle is still unsettled. -/
+private def taskPending {α : Type} (task : LeanIn.Task.Task α) :
+    Task.EAsync IO.Error Bool := do
+  let value ← liftIO (LeanIn.Task.Join.value? task.cell)
+  return value.isNone
+
+/-- Whether the peer recorded a publication on one exact reply subject. This is
+the same detector for an accepted answer and for the absence of a refused
+request's answer. -/
+private def hasPublicationOnReply (events : List String) (reply : String) : Bool :=
+  events.any fun event =>
+    match event.splitOn "|" with
+    | ["PUB", _, subject, _] => subject == reply
+    | ["PUB", _, subject, actual, _] => subject == reply || actual == reply
+    | ["HPUB", _, subject, _, _] => subject == reply
+    | ["HPUB", _, subject, actual, _, _] => subject == reply || actual == reply
+    | _ => false
+
+/-- The service's publication-hold seam names. -/
+private def publicationSeamMode : String := "NATS_LEANIN_SERVICE_PUBLISH_TEST_MODE"
+
+/-- The publication seam's gate value. -/
+private def publicationSeamGate : String := "NATS_LEANIN_SERVICE_PUBLISH_TEST_GATE"
+
+/-- The service's admitted-to-shell handoff gate names. -/
+private def handoffSeamMode : String := "NATS_LEANIN_SERVICE_HANDOFF_TEST_MODE"
+
+/-- The handoff gate's value. -/
+private def handoffSeamGate : String := "NATS_LEANIN_SERVICE_HANDOFF_TEST_GATE"
+
+/-- Whether one seam currently holds the computation it guards. -/
+private partial def awaitSeam (live : Runtime.Clock) (name : String) (value : String)
+    (deadline : Nat) : Task.EAsync IO.Error Bool := do
+  let current ← liftIO (IO.getEnv name)
+  if current == some value then return true
+  let now ← liftIO IO.monoMsNow
+  if now ≥ deadline then return false
+  let _ ← liftA (live.sleep 5)
+  awaitSeam live name value deadline
+
+/-- Clear the publication seam so no later scenario inherits the hold. -/
+private def clearPublicationSeam : IO Unit := do
+  Std.Async.System.setEnvVar publicationSeamMode ""
+  Std.Async.System.setEnvVar publicationSeamGate ""
+
+/-- Clear the handoff seam so no later scenario inherits the hold. -/
+private def clearHandoffSeam : IO Unit := do
+  Std.Async.System.setEnvVar handoffSeamMode ""
+  Std.Async.System.setEnvVar handoffSeamGate ""
+
+/-- What the handler-and-publication drain scenario observed. -/
+private structure DrainGateObservation where
+  /-- The public machine service's start result. -/
+  start : Except Nats.Transport.LeanIn.ClientError Unit
+  /-- Whether the public request was issued. -/
+  requestIssued : Bool
+  /-- Whether the drain machine entered. -/
+  entered : Bool
+  /-- Whether drain was still pending while the handler was held. -/
+  pendingWhileHandler : Bool
+  /-- Whether the publication seam reported its held callback. -/
+  publicationHeld : Bool
+  /-- Whether drain was still pending while the publication callback was held. -/
+  pendingWhilePublication : Bool
+  /-- Whether the request received this drain machine's answer. -/
+  requestAnswered : Bool
+  /-- The drain's settlement, `none` if it never returned. -/
+  drainResult : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  /-- The public flush after drain. -/
+  flush : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  /-- The public close after flush. -/
+  close : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+
+/-- The handler-and-publication drain scenario on the executor. The request and
+the drain are public actions against the loopback broker; the publication
+callback is held by the service's own test seam, not by network backpressure. -/
+private def drainGateBody (executor : Runtime.Executor 1024) (live : Runtime.Clock)
+    (controls : NatsTransportLeanInTest.ServicePeers.DrainControls) (port : UInt16) :
+    Task.EAsync IO.Error DrainGateObservation := do
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000, inboxId := "drain" }
+  let responder ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error =>
+      throw (IO.userError s!"the drain responder client did not start: {error.message}")
+    | .ok client => pure client
+  let caller ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error => do
+      let _ ← captureClient (Nats.Transport.LeanIn.Client.close responder)
+      throw (IO.userError s!"the drain caller client did not start: {error.message}")
+    | .ok client => pure client
+  liftIO (Std.Async.System.setEnvVar publicationSeamMode "hold")
+  liftIO (Std.Async.System.setEnvVar publicationSeamGate "")
+  let startResult ← captureClient
+    (Nats.Transport.LeanIn.Service.startMachine responder controls
+      [NatsTransportLeanInTest.ServicePeers.drainBundle]
+      [NatsTransportLeanInTest.ServicePeers.drainSubject])
+  match startResult with
+  | .error error =>
+    liftIO clearPublicationSeam
+    let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close caller)
+    let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close responder)
+    return { start := .error error, requestIssued := false, entered := false,
+             pendingWhileHandler := false, publicationHeld := false,
+             pendingWhilePublication := false, requestAnswered := false,
+             drainResult := none, flush := none, close := none }
+  | .ok running =>
+    let requestTask ← spawnClient
+      (Nats.Transport.LeanIn.Client.request caller
+        NatsTransportLeanInTest.ServicePeers.drainSubject
+        NatsTransportLeanInTest.ServicePeers.drainPayload
+        concurrencySlowRequestTimeoutMs)
+    let entered ← match ← waitBounded live drainHandlerBound
+        (LeanIn.Task.Async.await controls.entered) with
+      | some () => pure true
+      | none => pure false
+    let drainTask ← spawnClient (Nats.Transport.LeanIn.Service.Responder.drain running)
+    let _ ← liftA (live.sleep 50)
+    let pendingWhileHandler ← taskPending drainTask
+    liftIO (LeanIn.Task.Join.resolve controls.gate.cell (Runtime.sharedPush executor) ())
+    let publicationHeld ← awaitSeam live publicationSeamGate "entered"
+      ((← liftIO IO.monoMsNow) + drainEventBound * 2)
+    let pendingWhilePublication ← taskPending drainTask
+    liftIO (Std.Async.System.setEnvVar publicationSeamGate "released")
+    let requestResult ← waitBounded live drainAbruptBound (LeanIn.Task.Async.await requestTask)
+    let drainResult ← waitBounded live drainAbruptBound (LeanIn.Task.Async.await drainTask)
+    let requestAnswered := match requestResult with
+      | some (.ok (.ok message)) =>
+        message.payload.toByteArray ==
+          NatsTransportLeanInTest.ServicePeers.drainPayload ++
+            NatsTransportLeanInTest.ServicePeers.drainAnswerSuffix
+      | _ => false
+    let flush ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.flush responder)
+    liftIO clearPublicationSeam
+    let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close caller)
+    let close ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close responder)
+    return { start := .ok (), requestIssued := true, entered, pendingWhileHandler,
+             publicationHeld, pendingWhilePublication, requestAnswered, drainResult,
+             flush, close }
+
+/-- The handler-and-publication relations. -/
+private def drainGateRelations (observation : DrainGateObservation) : List Relation :=
+  let drainOk := match observation.drainResult with
+    | some (.ok ()) => true
+    | _ => false
+  let flushOk := match observation.flush with
+    | some (.ok ()) => true
+    | _ => false
+  let closeOk := match observation.close with
+    | some (.ok ()) => true
+    | _ => false
+  [ { name := "drain-start",
+      holds := observation.start.isOk && observation.requestIssued,
+      detail := s!"{renderStart observation.start}; the public request was issued = \
+{observation.requestIssued}" },
+    { name := "drain-pending-handler",
+      holds := observation.entered && observation.pendingWhileHandler,
+      detail := s!"the drain machine entered = {observation.entered}; the drain was still \
+pending while the handler was held = {observation.pendingWhileHandler}" },
+    { name := "drain-pending-publication",
+      holds := observation.publicationHeld && observation.pendingWhilePublication,
+      detail := s!"the counted publication callback signalled its hold = \
+{observation.publicationHeld}; the drain was still pending with that callback held = \
+{observation.pendingWhilePublication}" },
+    { name := "drain-returns-after-release", holds := drainOk && observation.requestAnswered,
+      detail := s!"the drain returned without error = {drainOk}; the request received this \
+machine's answer = {observation.requestAnswered}" },
+    { name := "drain-post-flush", holds := flushOk,
+      detail := s!"the public flush after drain succeeded = {flushOk}" },
+    { name := "drain-post-close", holds := closeOk,
+      detail := s!"the caller closed that same client after the flush = {closeOk}" } ]
+
+/-- Run the handler-and-publication drain scenario against one real broker. -/
+private def runDrainGate : IO (List Relation) := do
+  let gate ← newTask Unit
+  let entered ← newTask Unit
+  let entries ← IO.mkRef 0
+  let controls : NatsTransportLeanInTest.ServicePeers.DrainControls :=
+    { gate := gate, entered := entered, entries := entries }
+  let outcome ← try
+    withBroker fun broker => do
+      let hooks ← Runtime.Hooks.new
+      let live := Runtime.Clock.live hooks
+      let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+      try Runtime.run executor (drainGateBody executor live controls broker.port)
+      finally stopRuntime "SERVICE"
+  finally
+    clearPublicationSeam
+  match outcome with
+  | .error error => throw (IO.userError s!"the drain gate scenario did not complete: {error}")
+  | .ok observation => pure (drainGateRelations observation)
+
+/-- What the admitted-to-shell handoff scenario observed. -/
+private structure DrainHandoffObservation where
+  /-- The public machine service's start result. -/
+  start : Except Nats.Transport.LeanIn.ClientError Unit
+  /-- Whether the public request was issued. -/
+  requestIssued : Bool
+  /-- Whether the handoff gate signalled its hold. -/
+  gateEntered : Bool
+  /-- Whether drain was still pending while the admitted request waited before
+  the shell accepted it. -/
+  pendingWhileHandoff : Bool
+  /-- Whether the request received the drain machine's answer. -/
+  requestAnswered : Bool
+  /-- The drain's settlement, `none` if it never returned. -/
+  drainResult : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+
+/-- The admitted-to-shell handoff scenario on the executor. The service starts
+with the handoff seam set to `hold`, so the serving loop holds the entry the
+core session scheduled before the shell accepts it. The driver calls the public
+drain in that window, releases the gate, and observes the answer and the drain's
+return. The machine's own gate is resolved before the request, so the handler
+and its publication proceed normally once the handoff opens. -/
+private def drainHandoffBody (executor : Runtime.Executor 1024) (live : Runtime.Clock)
+    (controls : NatsTransportLeanInTest.ServicePeers.DrainControls) (port : UInt16) :
+    Task.EAsync IO.Error DrainHandoffObservation := do
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000, inboxId := "drain-handoff" }
+  let responder ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error =>
+      throw (IO.userError s!"the handoff responder client did not start: {error.message}")
+    | .ok client => pure client
+  let caller ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error => do
+      let _ ← captureClient (Nats.Transport.LeanIn.Client.close responder)
+      throw (IO.userError s!"the handoff caller client did not start: {error.message}")
+    | .ok client => pure client
+  liftIO (Std.Async.System.setEnvVar handoffSeamMode "hold")
+  liftIO (Std.Async.System.setEnvVar handoffSeamGate "")
+  let startResult ← captureClient
+    (Nats.Transport.LeanIn.Service.startMachine responder controls
+      [NatsTransportLeanInTest.ServicePeers.drainBundle]
+      [NatsTransportLeanInTest.ServicePeers.drainSubject])
+  match startResult with
+  | .error error =>
+    liftIO clearHandoffSeam
+    let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close caller)
+    let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close responder)
+    return { start := .error error, requestIssued := false, gateEntered := false,
+             pendingWhileHandoff := false, requestAnswered := false, drainResult := none }
+  | .ok running =>
+    liftIO (LeanIn.Task.Join.resolve controls.gate.cell (Runtime.sharedPush executor) ())
+    let requestTask ← spawnClient
+      (Nats.Transport.LeanIn.Client.request caller
+        NatsTransportLeanInTest.ServicePeers.drainSubject
+        NatsTransportLeanInTest.ServicePeers.drainPayload
+        concurrencySlowRequestTimeoutMs)
+    let gateEntered ← awaitSeam live handoffSeamGate "entered"
+      ((← liftIO IO.monoMsNow) + drainEventBound * 2)
+    let drainTask ← spawnClient (Nats.Transport.LeanIn.Service.Responder.drain running)
+    let _ ← liftA (live.sleep drainPendingProbe)
+    let pendingWhileHandoff ← taskPending drainTask
+    liftIO (Std.Async.System.setEnvVar handoffSeamGate "released")
+    let requestResult ← waitBounded live drainAbruptBound (LeanIn.Task.Async.await requestTask)
+    let drainResult ← waitBounded live drainAbruptBound (LeanIn.Task.Async.await drainTask)
+    let requestAnswered := match requestResult with
+      | some (.ok (.ok message)) =>
+        message.payload.toByteArray ==
+          NatsTransportLeanInTest.ServicePeers.drainPayload ++
+            NatsTransportLeanInTest.ServicePeers.drainAnswerSuffix
+      | _ => false
+    liftIO clearHandoffSeam
+    let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close caller)
+    let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close responder)
+    return { start := .ok (), requestIssued := true, gateEntered, pendingWhileHandoff,
+             requestAnswered, drainResult }
+
+/-- The admitted-to-shell handoff relations: the drain was pending while the
+scheduled entry waited for the shell, and after the gate released the request
+was answered and the drain returned. -/
+private def drainHandoffRelations (observation : DrainHandoffObservation) : List Relation :=
+  let drainOk := match observation.drainResult with
+    | some (.ok ()) => true
+    | _ => false
+  [ { name := "handoff-start",
+      holds := observation.start.isOk && observation.requestIssued,
+      detail := s!"{renderStart observation.start}; the public request was issued = \
+{observation.requestIssued}" },
+    { name := "handoff-gate-entered", holds := observation.gateEntered,
+      detail := s!"the admitted-to-shell handoff gate reported its hold = \
+{observation.gateEntered}" },
+    { name := "drain-pending-handoff",
+      holds := observation.gateEntered && observation.pendingWhileHandoff,
+      detail := s!"the handoff gate held = {observation.gateEntered}; the drain was still \
+pending before the shell accepted the entry = {observation.pendingWhileHandoff}" },
+    { name := "handoff-request-answered", holds := observation.requestAnswered,
+      detail := s!"the request received this machine's answer after the handoff opened = \
+{observation.requestAnswered}" },
+    { name := "handoff-drain-returns", holds := drainOk,
+      detail := s!"the responder drain returned without error = \
+{drainOk}" } ]
+/-- Run the admitted-to-shell handoff scenario against one real broker. -/
+private def runDrainHandoff : IO (List Relation) := do
+  let gate ← newTask Unit
+  let entered ← newTask Unit
+  let entries ← IO.mkRef 0
+  let controls : NatsTransportLeanInTest.ServicePeers.DrainControls :=
+    { gate := gate, entered := entered, entries := entries }
+  let outcome ← try
+    withBroker fun broker => do
+      let hooks ← Runtime.Hooks.new
+      let live := Runtime.Clock.live hooks
+      let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+      try Runtime.run executor (drainHandoffBody executor live controls broker.port)
+      finally stopRuntime "SERVICE"
+  finally
+    clearHandoffSeam
+  match outcome with
+  | .error error => throw (IO.userError s!"the drain handoff scenario did not complete: {error}")
+  | .ok observation => pure (drainHandoffRelations observation)
+
+/-- What the late-request drain scenario observed. -/
+private structure DrainLateObservation where
+  start : Except Nats.Transport.LeanIn.ClientError Unit
+  firstDelivered : Bool
+  entered : Bool
+  pendingBeforeLate : Bool
+  lateDelivered : Bool
+  /-- The handler entries the drain machine took after the late request arrived. -/
+  entriesAfterLate : Nat
+  /-- The late request's own reply received no publication. -/
+  lateAnswered : Bool
+  /-- The accepted request's publication, the same detector's control. -/
+  controlAnswered : Bool
+  drainResult : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+
+/-- The late-request scenario on the executor. -/
+private def drainLateBody (executor : Runtime.Executor 1024) (live : Runtime.Clock)
+    (peer : NatsTransportLeanInTest.ServicePeers.RecordingPeer) (hooks : Runtime.Hooks)
+    (controls : NatsTransportLeanInTest.ServicePeers.DrainControls) (port : UInt16) :
+    Task.EAsync IO.Error DrainLateObservation := do
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000, inboxId := "drain-late" }
+  let responder ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error =>
+      throw (IO.userError s!"the late-request responder client did not start: {error.message}")
+    | .ok client => pure client
+  let startResult ← captureClient
+    (Nats.Transport.LeanIn.Service.startMachine responder controls
+      [NatsTransportLeanInTest.ServicePeers.drainBundle]
+      [NatsTransportLeanInTest.ServicePeers.drainSubject])
+  match startResult with
+  | .error error =>
+    let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close responder)
+    return { start := .error error, firstDelivered := false, entered := false,
+             pendingBeforeLate := false, lateDelivered := false,
+             entriesAfterLate := 0, lateAnswered := false,
+             controlAnswered := false, drainResult := none }
+  | .ok running =>
+    let _ ← awaitPeerEvents live peer.events
+      (fun events => hasSubscription events
+        NatsTransportLeanInTest.ServicePeers.drainSubject)
+      ((← liftIO IO.monoMsNow) + drainEventBound)
+    let firstDelivered ← NatsTransportLeanInTest.ServicePeers.RecordingPeer.deliver peer hooks
+      NatsTransportLeanInTest.ServicePeers.drainSubject
+      NatsTransportLeanInTest.ServicePeers.drainReply
+      NatsTransportLeanInTest.ServicePeers.drainPayload
+    let entered ← match ← waitBounded live drainHandlerBound
+        (LeanIn.Task.Async.await controls.entered) with
+      | some () => pure true
+      | none => pure false
+    let drainTask ← spawnClient (Nats.Transport.LeanIn.Service.Responder.drain running)
+    let _ ← liftA (live.sleep 50)
+    let pendingBeforeLate ← taskPending drainTask
+    let lateDelivered ← NatsTransportLeanInTest.ServicePeers.RecordingPeer.deliver peer hooks
+      NatsTransportLeanInTest.ServicePeers.drainSubject drainLateReply drainLatePayload
+    let _ ← liftA (live.sleep drainPendingProbe)
+    let entriesAfterLate ← liftIO (controls.entries.get)
+    liftIO (LeanIn.Task.Join.resolve controls.gate.cell (Runtime.sharedPush executor) ())
+    let drainResult ← waitBounded live drainAbruptBound (LeanIn.Task.Async.await drainTask)
+    let events ← awaitPeerEvents live peer.events
+      (fun events => hasPublicationOnReply events
+          NatsTransportLeanInTest.ServicePeers.drainReply &&
+        hasPublicationOnReply events drainLateReply)
+      ((← liftIO IO.monoMsNow) + drainEventBound * 2)
+    let lateAnswered := hasPublicationOnReply events drainLateReply
+    let controlAnswered := hasPublicationOnReply events
+      NatsTransportLeanInTest.ServicePeers.drainReply
+    match ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close responder) with
+    | _ => pure ()
+    return { start := .ok (), firstDelivered, entered, pendingBeforeLate,
+             lateDelivered, entriesAfterLate, lateAnswered, controlAnswered, drainResult }
+
+/-- The late-request relations: the drain was pending, the late request did not
+enter the handler or publish, and the same-run publication detector fired for
+the accepted request. -/
+private def drainLateRelations (observation : DrainLateObservation) : List Relation :=
+  [ { name := "late-start", holds := observation.start.isOk && observation.firstDelivered,
+      detail := s!"{renderStart observation.start}; the accepted request was delivered = \
+{observation.firstDelivered}" },
+    { name := "late-drain-pending",
+      holds := observation.entered && observation.pendingBeforeLate,
+      detail := s!"the accepted request entered its handler = {observation.entered}; the drain \
+was still pending before the late request = {observation.pendingBeforeLate}" },
+    { name := "late-request-not-handled",
+      holds := observation.lateDelivered && observation.entriesAfterLate == 1,
+      detail := s!"the late request was delivered = {observation.lateDelivered}; the drain \
+machine took {observation.entriesAfterLate} handler entr(y/ies), so only the accepted \
+request entered a handler" },
+    { name := "late-request-no-response",
+      holds := observation.lateDelivered && !observation.lateAnswered,
+      detail := s!"the late request's own reply field received a publication = \
+{observation.lateAnswered}" },
+    { name := "late-request-control-published",
+      holds := observation.controlAnswered,
+      detail := s!"the same publication detector fired for the accepted request's reply = \
+{observation.controlAnswered}" },
+    { name := "late-drain-returns",
+      holds := match observation.drainResult with
+        | some (.ok ()) => true
+        | _ => false,
+      detail := "the drain returns after the accepted work releases" } ]
+
+/-- Run the late-request drain scenario against one controlled peer. -/
+private def runDrainLate : IO (List Relation) := do
+  let peer ← NatsTransportLeanInTest.ServicePeers.RecordingPeer.start
+  let hooks ← Runtime.Hooks.new
+  let live := Runtime.Clock.live hooks
+  let gate ← newTask Unit
+  let entered ← newTask Unit
+  let entries ← IO.mkRef 0
+  let controls : NatsTransportLeanInTest.ServicePeers.DrainControls :=
+    { gate := gate, entered := entered, entries := entries }
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← try Runtime.run executor (drainLateBody executor live peer hooks controls peer.port)
+    finally stopRuntime "SERVICE"
+  match outcome with
+  | .error error => throw (IO.userError s!"the late-request drain scenario did not complete: {error}")
+  | .ok observation => pure (drainLateRelations observation)
+
+/-- What the abrupt-close cancellation scenario observed. -/
+private structure DrainCancelObservation where
+  start : Except Nats.Transport.LeanIn.ClientError Unit
+  controlDelivered : Bool
+  controlPublished : Bool
+  slowDelivered : Bool
+  entered : Bool
+  /-- The public close while the slow handler is still held. -/
+  closeResult : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  /-- The drain after the close. -/
+  drainResult : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  /-- Whether the drain was still pending when the driver's bound expired. -/
+  drainPending : Bool
+  /-- The cancelled request's reply received no publication. -/
+  slowPublished : Bool
+
+/-- The abrupt-close scenario on the executor. -/
+private def drainCancelBody (executor : Runtime.Executor 1024) (live : Runtime.Clock)
+    (peer : NatsTransportLeanInTest.ServicePeers.RecordingPeer) (hooks : Runtime.Hooks)
+    (controls : NatsTransportLeanInTest.ServicePeers.ConcurrencyControls) (port : UInt16) :
+    Task.EAsync IO.Error DrainCancelObservation := do
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000, inboxId := "drain-cancel" }
+  let responder ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error =>
+      throw (IO.userError s!"the cancellation responder client did not start: {error.message}")
+    | .ok client => pure client
+  let startResult ← captureClient
+    (Nats.Transport.LeanIn.Service.startMachine responder controls
+      [NatsTransportLeanInTest.ServicePeers.fastBundle,
+       NatsTransportLeanInTest.ServicePeers.slowBundle]
+      [NatsTransportLeanInTest.ServicePeers.fastSubject,
+       NatsTransportLeanInTest.ServicePeers.slowSubject])
+  match startResult with
+  | .error error =>
+    let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close responder)
+    return { start := .error error, controlDelivered := false, controlPublished := false,
+             slowDelivered := false, entered := false, closeResult := none,
+             drainResult := none, drainPending := false, slowPublished := false }
+  | .ok running =>
+    let _ ← awaitPeerEvents live peer.events
+      (fun events =>
+        hasSubscription events NatsTransportLeanInTest.ServicePeers.fastSubject &&
+        hasSubscription events NatsTransportLeanInTest.ServicePeers.slowSubject)
+      ((← liftIO IO.monoMsNow) + drainEventBound)
+    let controlDelivered ← NatsTransportLeanInTest.ServicePeers.RecordingPeer.deliver peer hooks
+      NatsTransportLeanInTest.ServicePeers.fastSubject drainControlReply
+      NatsTransportLeanInTest.ServicePeers.fastRequestPayload
+    let controlEvents ← awaitPeerEvents live peer.events
+      (fun events => hasPublicationOnReply events drainControlReply)
+      ((← liftIO IO.monoMsNow) + drainEventBound)
+    let controlPublished := hasPublicationOnReply controlEvents drainControlReply
+    let slowDelivered ← NatsTransportLeanInTest.ServicePeers.RecordingPeer.deliver peer hooks
+      NatsTransportLeanInTest.ServicePeers.slowSubject drainSlowReply
+      NatsTransportLeanInTest.ServicePeers.slowRequestPayload
+    let entered ← match ← waitBounded live drainHandlerBound
+        (LeanIn.Task.Async.await controls.entered) with
+      | some () => pure true
+      | none => pure false
+    let closeResult ← waitBounded live drainIoBound
+      (Nats.Transport.LeanIn.Client.close responder)
+    let drainTask ← spawnClient (Nats.Transport.LeanIn.Service.Responder.drain running)
+    let drainResult ← waitBounded live drainAbruptBound (LeanIn.Task.Async.await drainTask)
+    let drainPending := drainResult.isNone
+    -- Only release the held handler after the drain bound expires, so a drain
+    -- that returned did so because cancellation settled the accepted unit.
+    liftIO (LeanIn.Task.Join.resolve controls.gate.cell (Runtime.sharedPush executor) ())
+    -- Observe the cancelled request's own reply field for the whole post-release
+    -- bound: the control publication is already logged, so waiting on it would
+    -- sample the log before a late slow reply could arrive.
+    let events ← awaitPeerEvents live peer.events
+      (fun events => hasPublicationOnReply events drainSlowReply)
+      ((← liftIO IO.monoMsNow) + drainEventBound)
+    let slowPublished := hasPublicationOnReply events drainSlowReply
+    return { start := .ok (), controlDelivered, controlPublished,
+             slowDelivered, entered, closeResult, drainResult, drainPending, slowPublished }
+
+/-- The abrupt-close relations: the control published, close returned while the
+slow handler was held, the later drain returned with the handler still held,
+and the cancelled request never published. -/
+private def drainCancelRelations (observation : DrainCancelObservation) : List Relation :=
+  let closeOk := match observation.closeResult with
+    | some (.ok ()) => true
+    | _ => false
+  let drainOk := match observation.drainResult with
+    | some (.ok ()) => true
+    | _ => false
+  [ { name := "cancel-start",
+      holds := observation.start.isOk && observation.controlDelivered &&
+        observation.slowDelivered,
+      detail := s!"{renderStart observation.start}; the control and slow requests were \
+delivered = {observation.controlDelivered}/{observation.slowDelivered}" },
+    { name := "cancel-control-published",
+      holds := observation.controlPublished,
+      detail := s!"the non-cancelled control request was published = \
+{observation.controlPublished}" },
+    { name := "close-returns-while-handler-held",
+      holds := observation.entered && closeOk,
+      detail := s!"the slow handler entered = {observation.entered}; the public close \
+returned before the handler's gate was released = {closeOk}" },
+    { name := "cancel-drain-returns-while-held",
+      holds := drainOk && !observation.drainPending,
+      detail := s!"the drain after close returned while the handler was still held = {drainOk}" },
+    { name := "cancel-no-answer",
+      holds := !observation.slowPublished,
+      detail := s!"the cancelled request's own reply field received a publication = \
+{observation.slowPublished}" } ]
+
+/-- Run the abrupt-close cancellation scenario against one controlled peer. -/
+private def runDrainCancel : IO (List Relation) := do
+  let peer ← NatsTransportLeanInTest.ServicePeers.RecordingPeer.start
+  let hooks ← Runtime.Hooks.new
+  let live := Runtime.Clock.live hooks
+  let gate ← newTask Unit
+  let entered ← newTask Unit
+  let controls : NatsTransportLeanInTest.ServicePeers.ConcurrencyControls :=
+    { gate := gate, entered := entered }
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← try Runtime.run executor (drainCancelBody executor live peer hooks controls peer.port)
+    finally stopRuntime "SERVICE"
+  match outcome with
+  | .error error => throw (IO.userError s!"the cancellation scenario did not complete: {error}")
+  | .ok observation => pure (drainCancelRelations observation)
+
+/-- Run the drain, late-request and cancellation scenarios and report every
+relation. -/
+private def runDrain : IO UInt32 := do
+  try
+    let allRelations :=
+      (← runDrainGate) ++ (← runDrainHandoff) ++ (← runDrainLate) ++ (← runDrainCancel)
+    for relation in allRelations do IO.println relation.render
+    let ok := allRelations.all (fun relation => relation.holds)
+    IO.println s!"SERVICE|result|{if ok then "PASS" else "FAIL"}|drain"
+    (← IO.getStdout).flush
+    return if ok then 0 else 1
+  catch error =>
+    setupFailure s!"drain: {error}"
+
+/-! ## The failure scenarios (C11–C12)
+
+Both scenarios share one service that answers one exact subject with this
+request's own bytes plus a suffix, and fails on a second exact subject. The
+`failure` handler raises a controlled `IO` error; the publication handler
+returns an answer larger than the payload limit a limited broker advertises, so
+the client session refuses the response before any byte. The control request in
+each scenario runs through the same trace detector first, so an absent response
+on the failing request is evidence rather than silence.
+
+The broker's trace is the publication surface: the request `PUB` on the caller's
+accepted connection carries the reply field, and a response is a `PUB` whose
+subject is that parsed reply field. The fault is read through the public
+`Responder.nextFault`; a bounded reader keeps a missing fault an observed
+failure instead of a hung run. The handler-failure scenario first observes a
+bounded read expire while the queue is empty and then verifies, by executing one
+step of a second real read, that its waiter is registered before the two
+concurrent failures are issued. One exact fault reaches that reader through its
+wake; after the public drain and the responder close, the other exact fault is
+still queued, and the final bounded read observes the queue's end. The
+publication-failure scenario reads with the client open. The drain after each
+failure is bounded the same way. -/
+
+/-- The control subject of the handler-failure scenario. -/
+private def failureControlSubject : String := "transport.leanin.service.failure.control"
+
+/-- The exact subject whose handler raises. -/
+private def failureHandlerSubject : String := "transport.leanin.service.failure.handler"
+
+/-- The second exact subject whose handler raises, so two concurrent failures
+have distinct subscriptions and distinct faults. -/
+private def failureHandlerSubjectB : String := "transport.leanin.service.failure.handler.b"
+
+/-- The control subject of the publication-failure scenario. -/
+private def publicationControlSubject : String := "transport.leanin.service.failure.publication.control"
+
+/-- The exact subject whose answer exceeds the broker's advertised limit. -/
+private def publicationFailureSubject : String := "transport.leanin.service.failure.publication"
+
+/-- The control request's payload. -/
+private def failureControlPayload : ByteArray := "control".toUTF8
+
+/-- The handler-failure control answer's suffix. -/
+private def failureControlSuffix : ByteArray := " | control".toUTF8
+
+/-- The handler-failure control answer this request must receive. -/
+private def failureControlAnswer : ByteArray := failureControlPayload ++ failureControlSuffix
+
+/-- The publication control request's payload. -/
+private def publicationControlPayload : ByteArray := "small".toUTF8
+
+/-- The publication control answer's suffix. -/
+private def publicationControlSuffix : ByteArray := " | small".toUTF8
+
+/-- The publication control answer this request must receive. -/
+private def publicationControlAnswer : ByteArray :=
+  publicationControlPayload ++ publicationControlSuffix
+
+/-- The handler-failure request's payload. -/
+private def failureRequestPayload : ByteArray := "failure".toUTF8
+
+/-- The second handler-failure request's payload, distinct from the first so the
+two request publications are distinguishable on their own subjects. -/
+private def failureRequestPayloadB : ByteArray := "failure-b".toUTF8
+
+/-- The publication-failure request's payload, kept within the advertised limit. -/
+private def publicationRequestPayload : ByteArray := "oversize".toUTF8
+
+/-- The payload limit the publication-failure broker advertises. -/
+private def publicationLimit : Nat := 128
+
+/-- The answer the publication handler returns: larger than the advertised
+limit, so the client session refuses it before any byte reaches the wire. -/
+private def oversizedAnswer : ByteArray := (String.ofList (List.replicate 512 'x')).toUTF8
+
+/-- The controlled error the first failing handler raises. -/
+private def controlledHandlerFailure : String := "transport-leanin controlled handler failure"
+
+/-- The second controlled handler error, distinct from the first so each exact
+fault text names the handler that produced it. -/
+private def controlledHandlerFailureB : String :=
+  "transport-leanin controlled handler failure b"
+
+/-- The caller's deadline on both failure scenarios. -/
+private def failureRequestTimeoutMs : Nat := 5000
+
+/-- The driver's bound on each fault read, including the terminal read after
+the responder close. -/
+private def faultObservationBound : Std.Time.Millisecond.Offset := 3000
+
+/-- The driver's bound on a drain after a failure. -/
+private def failureObservationBound : Std.Time.Millisecond.Offset := 15000
+
+/-- How long the driver waits for the request publications to appear in the
+broker trace. -/
+private def failureTraceBoundMs : Nat := 3000
+
+/-- The quiet window in which a response on the failing reply field would be
+observed. -/
+private def failureQuietWindowMs : Nat := 500
+
+/-- The control handler: it accepts every payload and answers with this request's
+bytes plus the scenario's control suffix. -/
+private def failureControlHandler (subject : String) (suffix : ByteArray) :
+    Nats.Service.Handler where
+  subject
+  contract :=
+    { accepts := fun _ => true
+      relates := fun request _ response => response = request ++ suffix }
+  respond := fun payload _ _ =>
+    pure ⟨{ headers := none, bytes := payload ++ suffix }, rfl⟩
+
+/-- One failing handler: it owns one exact subject, records that it was entered,
+then raises its own controlled error instead of returning an answer. Two of
+these, with distinct subjects and error texts, make the two concurrent failures
+bear distinct faults. -/
+private def handlerFailureHandler (subject errorText : String)
+    (entered : IO.Ref Nat) : Nats.Service.Handler where
+  subject
+  contract := { accepts := fun _ => true, relates := fun _ _ _ => True }
+  respond := fun _ _ _ => do
+    entered.modify fun count => count + 1
+    throw (IO.userError errorText)
+
+/-- The publication handler: it accepts every payload and returns an answer the
+limited broker's greeting makes the client refuse to publish. -/
+private def publicationFailureHandler : Nats.Service.Handler where
+  subject := publicationFailureSubject
+  contract := { accepts := fun _ => true, relates := fun _ _ _ => True }
+  respond := fun _ _ _ =>
+    pure ⟨{ headers := none, bytes := oversizedAnswer }, trivial⟩
+
+/-- The three handlers the handler-failure service routes: the control subject
+and the two distinct failing subjects, each failing handler with its own entry
+counter and error text. -/
+private def handlerFailureService (enteredA enteredB : IO.Ref Nat) :
+    Nats.Service.Service where
+  handlerFor := fun key =>
+    if key = failureControlSubject then some (failureControlHandler failureControlSubject
+      failureControlSuffix)
+    else if key = failureHandlerSubject then
+      some (handlerFailureHandler failureHandlerSubject controlledHandlerFailure enteredA)
+    else if key = failureHandlerSubjectB then
+      some (handlerFailureHandler failureHandlerSubjectB controlledHandlerFailureB enteredB)
+    else none
+  handlerFor_is_keyed := by
+    intro key found h
+    by_cases hc : key = failureControlSubject
+    · simp [hc] at h
+      cases h
+      rw [hc]
+      rfl
+    · by_cases ha : key = failureHandlerSubject
+      · simp [ha] at h
+        cases h
+        rw [ha]
+        rfl
+      · by_cases hb : key = failureHandlerSubjectB
+        · simp [hb] at h
+          cases h
+          rw [hb]
+          rfl
+        · simp [hc, ha, hb] at h
+
+/-- The two handlers the publication-failure service routes. -/
+private def publicationFailureService : Nats.Service.Service where
+  handlerFor := fun key =>
+    if key = publicationControlSubject then some (failureControlHandler
+      publicationControlSubject publicationControlSuffix)
+    else if key = publicationFailureSubject then some publicationFailureHandler
+    else none
+  handlerFor_is_keyed := by
+    intro key found h
+    by_cases hc : key = publicationControlSubject
+    · simp [hc] at h
+      cases h
+      rw [hc]
+      rfl
+    · by_cases hh : key = publicationFailureSubject
+      · simp [hh] at h
+        cases h
+        rw [hh]
+        rfl
+      · simp [hc, hh] at h
+
+/-- Read the responder's next fault within the driver's bound. The second
+component records whether a report arrived; the first is its text. -/
+private def nextFaultWithin (live : Runtime.Clock)
+    (responder : Nats.Transport.LeanIn.Service.Responder) :
+    Task.EAsync IO.Error (Option String × Bool) := do
+  let read ← waitBounded live faultObservationBound
+    (Nats.Transport.LeanIn.Service.Responder.nextFault responder)
+  match read with
+  | some fault => pure (fault, true)
+  | none => pure (none, false)
+
+/-- Start a real `Responder.nextFault` read and execute exactly one of its steps
+on the driver's own context, returning the handle its continuation resolves and
+whether that step parked.
+
+`nextFault` calls its continuation only when it has a fault or the queue's end,
+so a step that returns without delivering inspected the queue, found it open and
+empty, and registered the reader as a waiter. No producer exists at this point
+(the failing requests are issued only afterwards), so the registration is
+observed by the step's return alone, with no sleep and no scheduler assumption.
+
+The reader registers under the driver's own cancellation token and the returned
+handle carries that same token, so the parked reader stays live until the
+driver's run ends while the earlier bounded read's waiter, dead once its
+deadline fired, is pruned by the queue before any later fault is scheduled. -/
+private def parkFaultRead
+    (responder : Nats.Transport.LeanIn.Service.Responder) :
+    LeanIn.Task.Async (LeanIn.Task.Task (Option String) × Bool) :=
+  ⟨fun k ctx => do
+    let cell ← LeanIn.Task.Join.new
+    let delivered ← IO.mkRef false
+    (Nats.Transport.LeanIn.Service.Responder.nextFault responder).step
+      (fun result ctx' => do
+        delivered.set true
+        LeanIn.Task.Join.resolve cell ctx'.resume result)
+      ctx
+    let ran ← delivered.get
+    k (⟨cell, ctx.cancel⟩, !ran) ctx⟩
+
+/-- What the publication-failure scenario observed through the public routes. -/
+private structure PublicationFailureObservation where
+  /-- The public service start result. -/
+  start : Except Nats.Transport.LeanIn.ClientError Unit
+  /-- The control request's settlement. -/
+  control : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+  /-- The failing request's settlement. -/
+  failing : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+  /-- The fault text `Responder.nextFault` reported, when one arrived. -/
+  fault : Option String
+  /-- Whether a fault arrived within the driver's bound. -/
+  faultObserved : Bool
+  /-- The drain's settlement after the failed work. -/
+  drain : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+
+/-- The publication-failure scenario on the executor: start both clients and the
+service, issue the control request, issue the failing request, read the fault
+with the client open, and drain the responder. -/
+private def publicationFailureBody (live : Runtime.Clock)
+    (service : Nats.Service.Service) (controlSubject failingSubject : String)
+    (controlPayload failingPayload : ByteArray) (port : UInt16) :
+    Task.EAsync IO.Error PublicationFailureObservation := do
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000, inboxId := "failure" }
+  let responder ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error =>
+      throw (IO.userError s!"the failure responder client did not start: {error.message}")
+    | .ok client => pure client
+  let caller ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error => do
+      let _ ← captureClient (Nats.Transport.LeanIn.Client.close responder)
+      throw (IO.userError s!"the failure caller client did not start: {error.message}")
+    | .ok client => pure client
+  let startResult ← captureClient
+    (Nats.Transport.LeanIn.Service.start responder service [controlSubject, failingSubject])
+  match startResult with
+  | .error error =>
+    let _ ← waitBounded live failureObservationBound
+      (Nats.Transport.LeanIn.Client.close caller)
+    let _ ← waitBounded live failureObservationBound
+      (Nats.Transport.LeanIn.Client.close responder)
+    pure { start := .error error, control := none, failing := none,
+           fault := none, faultObserved := false, drain := none }
+  | .ok running =>
+    let control ← captureClient
+      (Nats.Transport.LeanIn.Client.request caller controlSubject controlPayload
+        failureRequestTimeoutMs)
+    let failing ← captureClient
+      (Nats.Transport.LeanIn.Client.request caller failingSubject failingPayload
+        failureRequestTimeoutMs)
+    let (fault, faultObserved) ← nextFaultWithin live running
+    let drain ← waitBounded live failureObservationBound
+      (Nats.Transport.LeanIn.Service.Responder.drain running)
+    match ← captureClient (Nats.Transport.LeanIn.Client.close caller) with
+    | .error error =>
+      throw (IO.userError s!"the failure caller client did not close: {error.message}")
+    | .ok () => pure ()
+    let _ ← waitBounded live failureObservationBound
+      (Nats.Transport.LeanIn.Client.close responder)
+    pure { start := .ok (), control := some control, failing := some failing,
+           fault, faultObserved, drain }
+
+/-- What the handler-failure scenario observed through the public routes. -/
+private structure HandlerFailureObservation where
+  /-- The public service start result. -/
+  start : Except Nats.Transport.LeanIn.ClientError Unit
+  /-- The control request's settlement. -/
+  control : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+  /-- The first failing request's settlement. -/
+  failingA : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+  /-- The second failing request's settlement. -/
+  failingB : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+  /-- The first failing handler's entry count. -/
+  enteredA : Nat
+  /-- The second failing handler's entry count. -/
+  enteredB : Nat
+  /-- The value the pre-request bounded read returned, if it returned at all. -/
+  firstRead : Option String
+  /-- Whether the pre-request bounded read returned inside its bound. -/
+  firstReadObserved : Bool
+  /-- Whether the parked read's one executed step registered a waiter. -/
+  parked : Bool
+  /-- The fault the parked reader received through its wake. -/
+  activeFault : Option String
+  /-- Whether the parked reader settled inside the driver's bound. -/
+  activeFaultObserved : Bool
+  /-- The fault the post-close read received from the queue. -/
+  queuedFault : Option String
+  /-- Whether the post-close read returned inside its bound. -/
+  queuedFaultObserved : Bool
+  /-- The final read's value. -/
+  finalFault : Option String
+  /-- Whether the final read returned inside its bound. -/
+  finalFaultObserved : Bool
+  /-- The drain's settlement after both failures. -/
+  drain : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+
+/-- The handler-failure scenario on the executor.
+
+Before any failing request exists the driver performs one bounded fault read and
+requires it to expire, then starts a second real read and executes exactly one
+of its steps to observe that its waiter is registered. Only then are the two
+failing requests issued, concurrently, on distinct subjects with distinct
+controlled errors. The parked reader supplies one exact fault through its wake;
+the driver waits both callbacks through the public drain, closes the responder,
+and reads the other exact fault retained in the FIFO before the final bounded
+read observes the queue's end. -/
+private def handlerFailureBody (live : Runtime.Clock)
+    (service : Nats.Service.Service) (enteredA enteredB : IO.Ref Nat) (port : UInt16) :
+    Task.EAsync IO.Error HandlerFailureObservation := do
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000, inboxId := "failure" }
+  let responder ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error =>
+      throw (IO.userError s!"the failure responder client did not start: {error.message}")
+    | .ok client => pure client
+  let caller ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error => do
+      let _ ← captureClient (Nats.Transport.LeanIn.Client.close responder)
+      throw (IO.userError s!"the failure caller client did not start: {error.message}")
+    | .ok client => pure client
+  let startResult ← captureClient
+    (Nats.Transport.LeanIn.Service.start responder service
+      [failureControlSubject, failureHandlerSubject, failureHandlerSubjectB])
+  match startResult with
+  | .error error =>
+    let _ ← waitBounded live failureObservationBound
+      (Nats.Transport.LeanIn.Client.close caller)
+    let _ ← waitBounded live failureObservationBound
+      (Nats.Transport.LeanIn.Client.close responder)
+    pure { start := .error error, control := none, failingA := none, failingB := none,
+           enteredA := 0, enteredB := 0, firstRead := none, firstReadObserved := false,
+           parked := false, activeFault := none, activeFaultObserved := false,
+           queuedFault := none, queuedFaultObserved := false, finalFault := none,
+           finalFaultObserved := false, drain := none }
+  | .ok running =>
+    let control ← captureClient
+      (Nats.Transport.LeanIn.Client.request caller failureControlSubject
+        failureControlPayload failureRequestTimeoutMs)
+    let (firstRead, firstReadObserved) ← nextFaultWithin live running
+    let (activeTask, parked) ← liftA (parkFaultRead running)
+    let requestA ← spawnClient
+      (Nats.Transport.LeanIn.Client.request caller failureHandlerSubject
+        failureRequestPayload failureRequestTimeoutMs)
+    let requestB ← spawnClient
+      (Nats.Transport.LeanIn.Client.request caller failureHandlerSubjectB
+        failureRequestPayloadB failureRequestTimeoutMs)
+    let failingA ← waitBounded live failureObservationBound
+      (LeanIn.Task.Async.await requestA)
+    let failingB ← waitBounded live failureObservationBound
+      (LeanIn.Task.Async.await requestB)
+    let enteredCountA ← liftIO enteredA.get
+    let enteredCountB ← liftIO enteredB.get
+    let active ← waitBounded live failureObservationBound
+      (LeanIn.Task.Async.await activeTask)
+    let (activeFault, activeFaultObserved) :=
+      match active with
+      | some fault => (fault, true)
+      | none => (none, false)
+    let drain ← waitBounded live failureObservationBound
+      (Nats.Transport.LeanIn.Service.Responder.drain running)
+    let _ ← waitBounded live failureObservationBound
+      (Nats.Transport.LeanIn.Client.close responder)
+    let (queuedFault, queuedFaultObserved) ← nextFaultWithin live running
+    let (finalFault, finalFaultObserved) ← nextFaultWithin live running
+    match ← captureClient (Nats.Transport.LeanIn.Client.close caller) with
+    | .error error =>
+      throw (IO.userError s!"the failure caller client did not close: {error.message}")
+    | .ok () => pure ()
+    pure { start := .ok (), control := some control, failingA, failingB,
+           enteredA := enteredCountA, enteredB := enteredCountB,
+           firstRead, firstReadObserved, parked, activeFault, activeFaultObserved,
+           queuedFault, queuedFaultObserved, finalFault, finalFaultObserved, drain }
+
+/-- The publications the broker trace parsed. -/
+private def publicationsOf (rows : List TraceRow) : List Publication :=
+  rows.filterMap TraceRow.publication
+
+/-- The request publication on an exact subject, with its parsed reply field. -/
+private def requestRowOn (rows : List TraceRow) (subject : String) : Option Publication :=
+  (publicationsOf rows).find? (fun publication =>
+    publication.subject == subject && publication.reply.isSome)
+
+/-- The response publication whose subject is a request's parsed reply field, on
+the responder's distinct connection, with the declared block and body sizes. -/
+private def responseRowFor (rows : List TraceRow) (request : Publication)
+    (answerSize : Nat) : Option Publication :=
+  (publicationsOf rows).find? (fun publication =>
+    publication.reply.isNone && publication.cid != request.cid &&
+      some publication.subject == request.reply &&
+        publication.headerSize == 0 && publication.size == answerSize)
+
+/-- Whether any publication appeared on a request's parsed reply field. -/
+private def publishedOnReply (rows : List TraceRow) (request : Publication) : Bool :=
+  (publicationsOf rows).any (fun publication =>
+    some publication.subject == request.reply)
+
+/-- Render a failure scenario's request settlement. -/
+private def renderFailureRequest :
+    Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult) → String
+  | none => "no request was issued"
+  | some (.ok result) => renderRequest (some result)
+  | some (.error error) => s!"the request was refused: {error.message}"
+
+/-- The exact fault a handler failure with `errorText` reports. -/
+private def handlerFaultText (errorText : String) : String :=
+  s!"the service handler failed: {errorText}"
+
+/-- Whether the two observed faults are exactly the two expected fault texts,
+once each and in either order. The comparison is a set, not a first/second
+mapping: which handler's failure the parked reader is woken by is a scheduling
+outcome, and neither request owns the first fault. -/
+private def faultsObservedOnce (first second : Option String)
+    (expectedA expectedB : String) : Bool :=
+  match first, second with
+  | some a, some b =>
+    a != b && (a == expectedA || a == expectedB) &&
+      (b == expectedA || b == expectedB) &&
+      (a == expectedA || b == expectedA) &&
+      (a == expectedB || b == expectedB)
+  | _, _ => false
+
+/-- The handler-failure relations. The control request must publish through the
+same trace detector both failing requests are observed against; the bounded read
+before either failure must expire empty; the second read's one step must
+register a waiter; both failing handlers must be entered; both requests must
+settle unanswered and carry no publication; the wake and the retained queue
+must supply the two exact faults once each; and the final read must observe the
+queue's end before the drain. -/
+private def handlerFailureRelations (observation : HandlerFailureObservation)
+    (rows : List TraceRow) : List Relation :=
+  let controlRequest := requestRowOn rows failureControlSubject
+  let requestA := requestRowOn rows failureHandlerSubject
+  let requestB := requestRowOn rows failureHandlerSubjectB
+  let controlResponse := match controlRequest with
+    | some request => responseRowFor rows request failureControlAnswer.size
+    | none => none
+  let publishedA := match requestA with
+    | some request => publishedOnReply rows request
+    | none => false
+  let publishedB := match requestB with
+    | some request => publishedOnReply rows request
+    | none => false
+  let controlAnswered := match observation.control with
+    | some (.ok (.ok message)) => message.payload.toByteArray == failureControlAnswer
+    | _ => false
+  let timedOutA := match observation.failingA with
+    | some (.ok (.error .timeout)) => true
+    | _ => false
+  let timedOutB := match observation.failingB with
+    | some (.ok (.error .timeout)) => true
+    | _ => false
+  let exactA := handlerFaultText controlledHandlerFailure
+  let exactB := handlerFaultText controlledHandlerFailureB
+  let pairHolds := faultsObservedOnce observation.activeFault observation.queuedFault
+    exactA exactB
+  let drainFinished := match observation.drain with
+    | some (.ok ()) => true
+    | _ => false
+  [ { name := "failure-start", holds := observation.start.isOk,
+      detail := renderStart observation.start },
+    { name := "control-answered", holds := controlAnswered,
+      detail := s!"{renderFailureRequest observation.control}; the control answer is \
+{failureControlAnswer.size} bytes" },
+    { name := "control-published", holds := controlResponse.isSome,
+      detail := match controlRequest, controlResponse with
+        | some request, some response =>
+          s!"the server parsed the control response PUB subject {repr response.subject} on \
+connection {response.cid} for the request reply {repr (request.reply.getD "")} with a \
+{response.size}-byte body"
+        | _, _ => "the server's trace carries no control response on the control request's \
+parsed reply field" },
+    { name := "fault-queue-empty", holds := !observation.firstReadObserved,
+      detail := s!"the bounded read before any failing request returned \
+{repr observation.firstRead} inside its bound = {observation.firstReadObserved}; it must \
+expire without a value" },
+    { name := "fault-reader-parked", holds := observation.parked,
+      detail := s!"the second read's single executed step delivered no value and so \
+registered a waiter = {observation.parked}" },
+    { name := "failing-handlers-entered",
+      holds := observation.enteredA == 1 && observation.enteredB == 1,
+      detail := s!"the failing handlers under {repr failureHandlerSubject} and \
+{repr failureHandlerSubjectB} were entered {observation.enteredA} and \
+{observation.enteredB} time(s)" },
+    { name := "failing-requests-unanswered", holds := timedOutA && timedOutB,
+      detail := s!"{renderFailureRequest observation.failingA}; \
+{renderFailureRequest observation.failingB}" },
+    { name := "failing-no-publication",
+      holds := requestA.isSome && requestB.isSome && !publishedA && !publishedB,
+      detail := match requestA, requestB with
+        | some first, some second =>
+          s!"the server parsed the failing request PUBs with replies \
+{repr (first.reply.getD "")} and {repr (second.reply.getD "")}; a publication appeared on \
+the first reply field = {publishedA} and on the second = {publishedB}"
+        | _, _ => "the server's trace does not carry both failing request PUBs" },
+    { name := "faults-observed-once",
+      holds := observation.activeFaultObserved && observation.queuedFaultObserved &&
+        pairHolds,
+      detail := s!"the parked reader received {repr observation.activeFault} through its \
+wake and the post-close read returned {repr observation.queuedFault}; the pair must be \
+{repr exactA} and {repr exactB}, once each, in either order" },
+    { name := "fault-channel-closed",
+      holds := observation.finalFaultObserved && observation.finalFault.isNone,
+      detail := s!"after the retained queued fault, the final bounded read returned \
+{repr observation.finalFault} inside its bound = {observation.finalFaultObserved}; the \
+queue's end must be observed as none" },
+    { name := "drain-returns", holds := drainFinished,
+      detail := s!"the drain after both handler failures returned without error = \
+{drainFinished}" } ]
+
+/-- The publication-failure relations. The in-limit control publication proves
+the same trace detector; the fault string is anchored to the publication
+refusal and its exact payload/limit; and drain must finish after the failed attempt. -/
+private def publicationFailureRelations (observation : PublicationFailureObservation)
+    (rows : List TraceRow) : List Relation :=
+  let controlRequest := requestRowOn rows publicationControlSubject
+  let failingRequest := requestRowOn rows publicationFailureSubject
+  let controlResponse := match controlRequest with
+    | some request => responseRowFor rows request publicationControlAnswer.size
+    | none => none
+  let failingPublished := match failingRequest with
+    | some request => publishedOnReply rows request
+    | none => false
+  let controlAnswered := match observation.control with
+    | some (.ok (.ok message)) => message.payload.toByteArray == publicationControlAnswer
+    | _ => false
+  let failingTimedOut := match observation.failing with
+    | some (.ok (.error .timeout)) => true
+    | _ => false
+  let limitText := s!"the payload is {oversizedAnswer.size} bytes and the server accepts at most {publicationLimit}\""
+  let faultNamesPublication := match observation.fault with
+    | some text =>
+      text.startsWith "the service publication failed: " && text.endsWith limitText
+    | none => false
+  let drainFinished := match observation.drain with
+    | some (.ok ()) => true
+    | _ => false
+  [ { name := "failure-start", holds := observation.start.isOk,
+      detail := renderStart observation.start },
+    { name := "control-answered", holds := controlAnswered,
+      detail := s!"{renderFailureRequest observation.control}; the in-limit control answer is \
+{publicationControlAnswer.size} bytes" },
+    { name := "control-published", holds := controlResponse.isSome,
+      detail := match controlRequest, controlResponse with
+        | some request, some response =>
+          s!"the server parsed the control response PUB subject {repr response.subject} on \
+connection {response.cid} for the request reply {repr (request.reply.getD "")} with a \
+{response.size}-byte body"
+        | _, _ => "the server's trace carries no control response on the control request's \
+parsed reply field" },
+    { name := "failing-request-unanswered", holds := failingTimedOut,
+      detail := renderFailureRequest observation.failing },
+    { name := "publication-fault",
+      holds := observation.faultObserved && faultNamesPublication,
+      detail := match observation.fault with
+        | some fault => s!"the fault arrived within the bound = {observation.faultObserved}; \
+text {repr fault}"
+        | none => "no fault arrived within the 3,000-ms bound" },
+    { name := "failing-no-publication",
+      holds := failingRequest.isSome && !failingPublished,
+      detail := match failingRequest with
+        | some request =>
+          s!"the server parsed the failing request PUB with reply \
+{repr (request.reply.getD "")}; a publication on that reply field appeared = {failingPublished}"
+        | none => "the server's trace carries no failing request PUB" },
+    { name := "drain-returns", holds := drainFinished,
+      detail := s!"the drain after the refused publication returned without error = \
+{drainFinished}" } ]
+
+/-- Poll the broker's trace until the control request publication and every
+failing subject's request publication are present, then hold a quiet window in
+which a response on a failing reply field would appear. -/
+private def pollFailureTrace (broker : Broker) (control : String) (failing : List String) :
+    IO (List TraceRow) := do
+  let ready : List TraceRow → Bool := fun rows =>
+    let publications := publicationsOf rows
+    (publications.any (fun publication =>
+      publication.subject == control && publication.reply.isSome)) &&
+      failing.all (fun subject =>
+        publications.any (fun publication =>
+          publication.subject == subject && publication.reply.isSome))
+  let rows ← pollTraceUntil broker ((← IO.monoMsNow) + failureTraceBoundMs) ready
+  if ready rows then
+    pollTraceUntil broker ((← IO.monoMsNow) + failureQuietWindowMs) (fun _ => false)
+  else
+    pure rows
+
+/-- Run the publication-failure scenario on a fresh executor and read its trace
+while the broker is still running. -/
+private def runPublicationFailureScenario (broker : Broker) (service : Nats.Service.Service)
+    (control failing : String) (controlPayload failingPayload : ByteArray)
+    (relations : PublicationFailureObservation → List TraceRow → List Relation) :
+    IO (List Relation) := do
+  let hooks ← Runtime.Hooks.new
+  let live := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← try Runtime.run executor (publicationFailureBody live service control failing
+      controlPayload failingPayload broker.port)
+    finally stopRuntime "SERVICE"
+  match outcome with
+  | .error error => throw (IO.userError s!"the failure scenario did not complete: {error}")
+  | .ok observation =>
+    let rows ← pollFailureTrace broker control [failing]
+    pure (relations observation rows)
+
+/-- Run the handler-failure scenario on a fresh executor and read its trace
+while the broker is still running. -/
+private def runHandlerFailureScenario (broker : Broker) (service : Nats.Service.Service)
+    (enteredA enteredB : IO.Ref Nat) : IO (List Relation) := do
+  let hooks ← Runtime.Hooks.new
+  let live := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← try Runtime.run executor (handlerFailureBody live service enteredA enteredB
+      broker.port)
+    finally stopRuntime "SERVICE"
+  match outcome with
+  | .error error =>
+    throw (IO.userError s!"the handler-failure scenario did not complete: {error}")
+  | .ok observation =>
+    let rows ← pollFailureTrace broker failureControlSubject
+      [failureHandlerSubject, failureHandlerSubjectB]
+    pure (handlerFailureRelations observation rows)
+
+/-- Run the handler-failure scenario against one real broker. -/
+private def runHandlerFailure : IO (List Relation) := do
+  let enteredA ← IO.mkRef 0
+  let enteredB ← IO.mkRef 0
+  withBroker fun broker =>
+    runHandlerFailureScenario broker (handlerFailureService enteredA enteredB) enteredA enteredB
+
+/-- Run the publication-failure scenario against one broker whose greeting
+advertises the payload limit the failing answer exceeds. -/
+private def runPublicationFailure : IO (List Relation) := do
+  withBrokerConfig (some publicationLimit) fun broker =>
+    runPublicationFailureScenario broker publicationFailureService
+      publicationControlSubject publicationFailureSubject publicationControlPayload
+      publicationRequestPayload publicationFailureRelations
+
+/-- Run the handler-failure and publication-failure scenarios and report every
+relation. -/
+private def runFailure : IO UInt32 := do
+  unless ← checkBrokerVersion do return 2
+  try
+    let allRelations := (← runHandlerFailure) ++ (← runPublicationFailure)
+    for relation in allRelations do IO.println relation.render
+    let ok := allRelations.all (fun relation => relation.holds)
+    IO.println s!"SERVICE|result|{if ok then "PASS" else "FAIL"}|failure"
+    (← IO.getStdout).flush
+    return if ok then 0 else 1
+  catch error =>
+    setupFailure s!"failure: {error}"
+
+/-- Run the C1 and C3–C6 scenarios and report every relation. -/
+private def runService : IO UInt32 := do
+  unless ← checkBrokerVersion do return 2
+  try
+    withBroker fun broker => do
+      let allRelations := (← runC1 broker) ++ (← runConcurrency broker) ++
+        (← runDuplicate broker) ++ (← runRefusal) ++ (← runRollback)
+      for relation in allRelations do IO.println relation.render
+      let ok := allRelations.all (fun relation => relation.holds)
+      IO.println s!"SERVICE|result|{if ok then "PASS" else "FAIL"}|service"
+      (← IO.getStdout).flush
+      return if ok then 0 else 1
+  catch error =>
+    setupFailure s!"service: {error}"
+
+end NatsTransportLeanInTest.ContractService
+
+open NatsTransportLeanInTest.ContractService
+
+/-- The driver's entry point: `service` is the `IO` route, `machine` is the
+compiled-machine route, `drain` covers the graceful and abrupt ends, and
+`failure` covers handler and publication fault reporting; no argument runs the
+`service` scenario. -/
+def main (args : List String) : IO UInt32 :=
+  match args with
+  | [] => runService
+  | ["service"] => runService
+  | ["machine"] => runMachine
+  | ["drain"] => runDrain
+  | ["failure"] => runFailure
+  | selector => do
+    IO.eprintln s!"service-contract|setup|unknown selector {selector}"
+    return 2

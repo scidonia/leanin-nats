@@ -1807,17 +1807,20 @@ def drain (client : Client) (timeoutMs : Nat := 5000) :
   | .ok () => pure ()
   | .error error => throw error
 
-/-- Publish one message on a subject.
+/-- Publish one message on a subject, optionally carrying a header block.
 
-The payload is carried whole in the `PUB` frame the session builds, and the
-session's typed refusal — a malformed subject, or a phase that no longer accepts
-publishes — is returned before any effect exists. The write happens inside the
-transition's gate, so the command reaches the wire in the session's effect order
-with no other transition's bytes between them. -/
-def publish (client : Client) (subject : String) (payload : ByteArray) :
+The payload is carried whole in the `PUB` frame the session builds; when
+`headers` is `some`, the block travels with it in an `HPUB` and the server parses
+both as one message. The session's typed refusal — a malformed subject, a phase
+that no longer accepts publishes, a server that did not announce header support,
+or a complete body over its limit — is returned before any effect exists. The
+write happens inside the transition's gate, so the command reaches the wire in
+the session's effect order with no other transition's bytes between them. -/
+def publish (client : Client) (subject : String) (payload : ByteArray)
+    (headers : Option Nats.Headers.HeaderBlock := none) :
     LeanIn.Task.EAsync ClientError Unit :=
   applyTransition client fun engine =>
-    match Nats.Client.Session.publish engine.session subject none payload with
+    match Nats.Client.Session.publish engine.session subject none payload headers with
     | .error error => .error error
     | .ok outcome =>
       .ok ((), { engine with session := outcome.state }, outcome.effects)

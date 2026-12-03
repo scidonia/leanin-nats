@@ -799,11 +799,12 @@ private def subscribeClient (client : Nats.Transport.LeanIn.Client)
   | .error error =>
     throw (IO.userError s!"the public Client.subscribe failed: {error.message}")
 
-/-- Publish through the public boundary. -/
+/-- Publish through the public boundary, optionally carrying a header block. -/
 private def publishClient (client : Nats.Transport.LeanIn.Client)
-    (subject : String) (payload : ByteArray) :
+    (subject : String) (payload : ByteArray)
+    (headers : Option Nats.Headers.HeaderBlock := none) :
     Task.EAsync IO.Error Unit := do
-  match ← captureClient (Nats.Transport.LeanIn.Client.publish client subject payload) with
+  match ← captureClient (Nats.Transport.LeanIn.Client.publish client subject payload headers) with
   | .ok () => pure ()
   | .error error =>
     throw (IO.userError s!"the public Client.publish failed: {error.message}")
@@ -1126,6 +1127,103 @@ private def scenarioC5Tls : IO (List Relation) := do
             (.tls "127.0.0.1" broker.port { caFile := some cert } 65536) broker) with
         | .error error => throw (IO.userError s!"C5/TLS: {error}")
         | .ok relations => pure relations
+
+/-! ## `C16` — a public publish carries its header block -/
+
+/-- The exact subject the header-carrying publish is sent on. -/
+private def c16Subject : String := "l2.s2.c16.headers"
+
+/-- The publish body. -/
+private def c16Payload : ByteArray := "c16-header-payload".toUTF8
+
+/-- The caller's header block: distinctive, and its wire encoding is the core's
+`HeaderBlock.encodedSize`, so the trace's declared sizes are the block's own. -/
+private def c16Headers : Nats.Headers.HeaderBlock :=
+  { status := none,
+    fields := [(Nats.Wire.viewOfString "X-Leanin-C16",
+                Nats.Wire.viewOfString "header-value")] }
+
+/-- One inbound `HPUB` line's subject, declared header size and declared total
+size. Both the no-reply and the reply-bearing field lists are accepted. -/
+private def TraceRow.headerPublish (row : TraceRow) : Option (String × Nat × Nat) := do
+  let inner ← row.text.dropPrefix? "<<- [HPUB "
+  let inner ← inner.dropSuffix? "]"
+  match inner.toString.splitOn " " with
+  | [subject, headerText, totalText] =>
+    let headerSize ← headerText.toNat?
+    let total ← totalText.toNat?
+    some (subject, headerSize, total)
+  | [subject, _, headerText, totalText] =>
+    let headerSize ← headerText.toNat?
+    let total ← totalText.toNat?
+    some (subject, headerSize, total)
+  | _ => none
+
+/-- The `C16` body: subscribe on one public client, wait for the broker to
+record the interest, publish once from a second public client with the caller's
+header block, and read the delivered message and the broker's parsed `HPUB`. -/
+private def c16Body (endpoint : Nats.Transport.LeanIn.Endpoint) (broker : Broker) :
+    Task.EAsync IO.Error (List Relation) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let subscriber ← startClient { endpoint := endpoint, connectTimeoutMs := 5000 }
+  let subscription ← subscribeClient subscriber c16Subject
+  let subRows ← liftIOAsync (pollTrace broker
+    (fun rows => subscriptionBound rows subscription) 3000)
+  unless subscriptionBound subRows subscription do
+    throw (IO.userError "C16: the broker's trace did not record the subscription")
+  let publisher ← startClient { endpoint := endpoint, connectTimeoutMs := 5000 }
+  publishClient publisher c16Subject c16Payload (some c16Headers)
+  let delivered ← nextWithin clock 5000 subscription
+  let readyTrace : List TraceRow → Bool := fun rows =>
+    rows.any (fun row =>
+      match row.headerPublish with
+      | some (subject, _, _) => subject == c16Subject
+      | none => false)
+  let publishRows ← liftIOAsync (pollTrace broker readyTrace 3000)
+  let subscriberCid := (subscriptionRow subRows subscription).map (fun row => row.cid)
+  let traced := match subscriberCid with
+    | some subCid =>
+      publishRows.any (fun row =>
+        row.cid != subCid &&
+          (match row.headerPublish with
+           | some (subject, headerSize, total) =>
+             subject == c16Subject && headerSize == c16Headers.encodedSize &&
+               total == c16Headers.encodedSize + c16Payload.size
+           | none => false))
+    | none => false
+  let parsedRows := publishRows.filterMap (fun row =>
+    match row.headerPublish with
+    | some (subject, headerSize, total) =>
+      if subject == c16Subject then some (row.cid, headerSize, total) else none
+    | none => none)
+  closeClient subscriber
+  closeClient publisher
+  let received := match delivered with
+    | some (.ok (.ok (some msg))) =>
+      messageSubject msg == c16Subject && msg.payload.toByteArray == c16Payload &&
+        msg.headers == some c16Headers
+    | _ => false
+  let receivedHeaders := match delivered with
+    | some (.ok (.ok (some msg))) => repr msg.headers
+    | _ => "no delivered message"
+  pure
+    [ { name := "c16-header-publish-wire", holds := traced,
+        detail := s!"the broker parsed inbound HPUB rows {repr parsedRows} for subject \
+{repr c16Subject}; the caller's block encodes to {c16Headers.encodedSize} bytes and the body is \
+{c16Payload.size} bytes, so the expected total is \
+{c16Headers.encodedSize + c16Payload.size}" },
+      { name := "c16-header-publish-received", holds := received,
+        detail := s!"the subscriber's next returned {renderNext delivered} with headers \
+{receivedHeaders}; the caller published block {repr c16Headers} with payload \
+{repr (payloadText c16Payload)}" } ]
+
+/-- Run the header-carrying publish contract against one real broker. -/
+private def scenarioC16 : IO (List Relation) := do
+  withBroker "tcp" "" "" fun broker => do
+    match ← runClient "C16/TCP" (c16Body (.tcp "127.0.0.1" broker.port 65536) broker) with
+    | .error error => throw (IO.userError s!"C16/TCP: {error}")
+    | .ok relations => pure relations
 
 /-! ## `C6` — unsubscribe ends its own mailbox -/
 
@@ -4738,9 +4836,10 @@ private def finishAccumulated (name : String) (failedRef : IO.Ref Bool) :
 private def step (failedRef : IO.Ref Bool) (action : IO (List Relation)) : IO Unit := do
   emitScenario failedRef (← action)
 
-/-- The `tcp` selector: the accepted route, the plaintext control, the gated
-handshake, the no-greeting deadline, the held transition's wire order, and the
-real broker's per-subscription deliveries. -/
+/-- The `tcp` selector: the accepted route, the plaintext control, the WebSocket
+refusals, the gated handshake, the no-greeting deadline, the held transition's
+wire order, the real broker's per-subscription deliveries, the header-carrying
+publish, and the real pull consumer's short stored message. -/
 private def runTcp : IO UInt32 := do
   unless ← checkBrokerVersion do return 2
   let failedRef ← IO.mkRef false
@@ -4753,6 +4852,7 @@ private def runTcp : IO UInt32 := do
     step failedRef scenarioC5Tcp
     step failedRef scenarioC7Tcp
     step failedRef scenarioC21Tcp
+    step failedRef scenarioC16
     finishAccumulated "tcp" failedRef
   catch error =>
     setupFailure s!"tcp: {error}"
