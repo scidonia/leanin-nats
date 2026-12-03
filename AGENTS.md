@@ -48,8 +48,10 @@ OpenSSL bridge.
 into. When a package adds a dependency, that dependency belongs in the flake's
 check inputs and in that package's manifest, never in the core.
 
-`packages/transport-leanin` is not part of that gate at this base. Build and
-drive it from its own directory:
+`packages/transport-leanin` runs in that gate: `scripts/check.sh` builds its
+four contract drivers and runs the plain TCP/WebSocket selectors, and its TLS
+and `wss://` selectors are in the slow set. These commands remain the
+package-local way to run one selector:
 
 ```bash
 nix develop -c bash -c 'cd packages/transport-leanin && lake build'
@@ -63,10 +65,9 @@ Its contracts live in its own `tests/`; the channel driver's other selectors
 (`tcp2`, `tls1`–`tls8`, `ws1`–`ws2`, `wss1`–`wss3`, `can5`, the `lbc*` set)
 and the client's `tcp`, `tls`, `lifecycle`, `ws`, `wss` and `errors` selectors
 are listed in
-`packages/transport-leanin/README.md`. There is no service driver in the tree:
-the service runtime and machine handlers are roadmap items. Wiring this package
-into `scripts/check.sh` is the final roadmap item, so until it lands these
-commands are package-local and the workspace gate does not build or run them.
+`packages/transport-leanin/README.md`. The package has a service driver: the
+service runtime and machine handlers are present, with the `service`, `machine`,
+`drain` and `failure` selectors.
 
 `lean-toolchain` and the flake's `leanPackages.lean4` are one unit: moving one
 without the other gives a `lake` that tries to fetch a toolchain of its own, and
@@ -101,9 +102,9 @@ says which instrument produced it.
   `packages/transport-tcp/tests/`, WebSocket from `packages/transport-ws/tests/` —
   are run by `scripts/check.sh`; the four `wss://` and nine direct-TLS contract
   executables are the slow set under `scripts/check-slow.sh`; `nix flake check`
-  runs that gate in a sandbox. The `transport-leanin` contracts are not in that
-  list: they run from the package's own directory until the final roadmap item
-  wires them into the gate.
+  runs that gate in a sandbox. The `transport-leanin` package runs in the gate:
+  its plain TCP/WebSocket selectors are in the default set and its TLS/`wss://`
+  selectors in the slow set.
 - Server behavior is observed against a real broker once a transport lands, and
   a claim about it says what was observed and against which broker. Until then
   it is not claimed: a scripted byte sequence establishes what the client emits

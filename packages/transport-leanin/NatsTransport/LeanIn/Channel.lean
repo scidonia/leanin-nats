@@ -608,6 +608,26 @@ def connect (endpoint : Endpoint) (prefaceDeadlineMs : Option Nat := none) :
   let clock := LeanIn.Runtime.Clock.live hooks
   connectWith hooks clock endpoint prefaceDeadlineMs
 
+/-- Stash the carrier bytes past `readSize` for the next read. -/
+private def stashSuffix (channel : Channel) (bytes : ByteArray) : IO Unit :=
+  channel.suffix.atomically do
+    let state ← get
+    let pending := state.bytes.extract state.delivered state.bytes.size
+    set ({ bytes := pending ++ bytes, delivered := 0 } : Suffix)
+
+/-- Trim a byte-route read to the channel's `readSize`, holding the suffix for
+the next read. The carrier's ordinary read may return more than the channel
+asked for when its slot already held a longer buffered outcome, so the channel
+enforces its own bound here as it does for the cancelable read. -/
+private def trimRead (channel : Channel) (bytes : ByteArray) :
+    LeanIn.Task.EAsync OperationError (Option ByteArray) := do
+  if channel.readSize == 0 || bytes.size <= channel.readSize.toNat then
+    return (some bytes)
+  else
+    let count := channel.readSize.toNat
+    liftIO (stashSuffix channel (bytes.extract count bytes.size))
+    return (some (bytes.extract 0 count))
+
 /-- Read the next chunk of the byte stream.
 
 A direct-TLS route first returns the plaintext `INFO` preface `connect` read,
@@ -628,23 +648,22 @@ def read? (channel : Channel) :
     | .tcp client => do
         match ← liftIO (takeSuffix channel.suffix channel.readSize) with
         | some bytes => return some bytes
-        | none => fromTransport ((LeanIn.Net.Tcp.transport).recv client channel.readSize)
+        | none =>
+          match ← fromTransport ((LeanIn.Net.Tcp.transport).recv client channel.readSize) with
+          | some bytes => trimRead channel bytes
+          | none => return none
     | .tls stream preface => do
         match ← liftIO (takePreface preface channel.readSize) with
         | some bytes => return some bytes
         | none =>
           match ← liftIO (takeSuffix channel.suffix channel.readSize) with
           | some bytes => return some bytes
-          | none => fromTransport (LeanIn.Net.Tls.recv stream channel.readSize)
+          | none =>
+            match ← fromTransport (LeanIn.Net.Tls.recv stream channel.readSize) with
+            | some bytes => trimRead channel bytes
+            | none => return none
     | .ws client => readWebSocket client
     | .wss client => readWebSocket client)
-
-/-- Stash the carrier bytes past `readSize` for the next read. -/
-private def stashSuffix (channel : Channel) (bytes : ByteArray) : IO Unit :=
-  channel.suffix.atomically do
-    let state ← get
-    let pending := state.bytes.extract state.delivered state.bytes.size
-    set ({ bytes := pending ++ bytes, delivered := 0 } : Suffix)
 
 /-- Read a byte route's next chunk: the stashed suffix first, then the
 carrier's cancelable read, trimmed to `readSize` with the rest stashed. -/

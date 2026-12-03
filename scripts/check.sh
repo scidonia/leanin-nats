@@ -31,6 +31,13 @@
 # rather than repeating them, so a new scenario enters the gate by adding its
 # driver there.
 #
+# The transport-leanin package runs in the same gate: its plain TCP and
+# WebSocket selectors (channel, client, service and the broker-backed
+# JetStream contracts) are in the default set, and its direct-TLS and `wss://`
+# selectors — which generate certificates — are in the slow set. The LeanIn
+# source is the flake's pinned input, and the package's own `.lake` fetches the
+# same revision.
+#
 # The four `wss://` contract executables and the nine direct-TLS contract
 # executables are the slow set: each generates temporary certificates and
 # starts a real broker or a test-controlled loopback peer, so they are not part
@@ -60,6 +67,47 @@ step "packages/transport-tcp: build and checks"
 
 step "packages/transport-ws: build and checks"
 (cd packages/transport-ws && lake build && ./.lake/build/bin/nats-transport-ws-test)
+
+step "packages/transport-leanin: build and contract drivers"
+(cd packages/transport-leanin \
+  && lake build \
+  && lake build nats-transport-leanin-contract-channel \
+       nats-transport-leanin-contract-client \
+       nats-transport-leanin-contract-service \
+       nats-transport-leanin-contract-jetstream)
+
+step "packages/transport-leanin: channel checks (plain TCP and WebSocket)"
+for selector in tcp1 tcp2 ws1 ws2 lbc1tcp lbc1ws lbc2tcp lbc2ws lbc4ws l1c1 l1c2 l1c3 l1c4 can5; do
+  step "packages/transport-leanin: channel $selector"
+  (cd packages/transport-leanin \
+    && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-channel "$selector")
+done
+
+step "packages/transport-leanin: client checks (plain TCP and WebSocket)"
+for selector in tcp ws lifecycle errors; do
+  step "packages/transport-leanin: client $selector"
+  (cd packages/transport-leanin \
+    && unset NATS_LEANIN_C4_TEST_MODE \
+    && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-client "$selector")
+done
+
+step "packages/transport-leanin: client fetch"
+(cd packages/transport-leanin \
+  && timeout 180 lake exe nats-transport-leanin-contract-client fetch)
+
+step "packages/transport-leanin: service checks"
+for selector in service machine drain failure; do
+  step "packages/transport-leanin: service $selector"
+  (cd packages/transport-leanin \
+    && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-service "$selector")
+done
+
+step "packages/transport-leanin: JetStream checks (broker-backed)"
+for selector in c1 c2 c3 c4 c5 c6 c7a c7b c8 c9 kv object flow try-next pull push broker; do
+  step "packages/transport-leanin: JetStream $selector"
+  (cd packages/transport-leanin \
+    && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-jetstream "$selector")
+done
 
 step "packages/auth: build and checks, pure and live (its own brokers)"
 bash packages/auth/scripts/test.sh
@@ -284,6 +332,21 @@ for driver in "${drivers[@]}"; do
 done
 
 if [[ "${NATS_LEAN_SLOW:-0}" == "1" ]]; then
+  step "packages/transport-leanin: channel TLS and WebSocket checks"
+  for selector in tls1 lbc1tls lbc2tls lbc1wss lbc2wss lbc4wss wss1 wss2 wss3; do
+    step "packages/transport-leanin: channel $selector"
+    (cd packages/transport-leanin \
+      && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-channel "$selector")
+  done
+
+  step "packages/transport-leanin: client TLS and WebSocket checks"
+  for selector in tls wss; do
+    step "packages/transport-leanin: client $selector"
+    (cd packages/transport-leanin \
+      && unset NATS_LEANIN_C4_TEST_MODE \
+      && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-client "$selector")
+  done
+
   # The `wss://` and direct-TLS contracts are non-default executables, so the
   # package builds above do not produce them.  Each runs the public client
   # against a real broker or a test-controlled loopback peer: the run needs the

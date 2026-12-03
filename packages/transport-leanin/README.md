@@ -187,26 +187,19 @@ A caller runs the client program with `LeanIn.Runtime.run` on an executor it
 created; this package owns no executor, and every public computation is
 `LeanIn.Task.EAsync` on a typed error channel.
 
-## Planned: service runtime and machine handlers
+## Service runtime and machine handlers
 
-The service surface is designed in `docs/leanin-transport-roadmap.md` and is
-**not in this tree** at this revision. No service module, contract or driver
-exists here, so no service command is documented and none is advertised as
-supported.
+The service surface is present: `Nats.Transport.LeanIn.Service.start` serves
+the core responder model over this client, with `Responder.drain`,
+`Responder.nextFault` and `Entry.cancel`. A service handler is the external
+compiled `async def` machine over the accepted payload and its acceptance
+proof; its completion carries a `Nats.Service.Answer contract payload`, so the
+answer's proof travels in the value. Admission, completion, drain counting and
+publication go through the core's `Nats.Service.Session` and
+`Nats.Service.Runtime` unchanged. The service driver carries the `service`,
+`machine`, `drain` and `failure` contracts.
 
-The planned surface is `Nats.Transport.LeanIn.Service.start` serving the core
-responder model over this client, with `Responder.drain`, `Responder.nextFault`
-and `Entry.cancel`. A service handler is planned as an external compiled
-`async def` machine over the accepted payload and its acceptance proof; its
-completion carries a `Nats.Service.Answer contract payload`, so the answer's
-proof travels in the value. An `IO` handler would remain usable only through an
-explicitly documented compatibility bridge that runs as one carrier step, not
-as the recommended route. Admission, completion, drain counting and publication
-would go through the core's `Nats.Service.Session` and `Nats.Service.Runtime`
-unchanged.
-
-The roadmap likewise tracks runtime and service composition for this package;
-neither is present here. A JetStream transport adapter is present at
+A JetStream transport adapter is present at
 `NatsTransport/LeanIn/JetStream.lean`: `publishWithAck` publishes one message
 with a `Nats-Msg-Id` header and returns the stream's classified
 acknowledgement, and `submit` subscribes the caller's application inbox,
@@ -353,15 +346,17 @@ setting that skips verification.
   the client with its typed cause.
 - Headers are supported on `Client.request`; `Client.publish` in this package
   has no header-block argument.
-- There is no service responder or machine-handler surface in this tree; those
-  are roadmap items. The JetStream transport adapter
+- The service responder and machine-handler surface is present: the service
+  driver carries the `service`, `machine`, `drain` and `failure` contracts. The
+  JetStream transport adapter
   (`NatsTransport/LeanIn/JetStream.lean`) provides `publishWithAck` and
   `submit`. Key-value and object/object-chunk are reached only through the
   test-local hosts and brokers in
   `NatsTransportLeanInTest/ContractJetStream.lean`, not through a package host,
   broker or route.
-- `scripts/check.sh` does not build or run this package at this base. That
-  workspace-gate integration is the final roadmap item, so the commands above
-  are package-local until it lands.
+- `scripts/check.sh` builds the four contract drivers and runs the plain TCP
+  and WebSocket selectors; its TLS and `wss://` selectors are in the slow set
+  (`scripts/check-slow.sh` or `NATS_LEAN_SLOW=1`). The commands above remain the
+  package-local way to run one selector.
 - The `Client.start` clock parameter exists for the greeting-deadline
   contracts; it is not a second production configuration.
