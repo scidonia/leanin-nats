@@ -2734,8 +2734,9 @@ the controlled peer releases its payload. -/
 private def lbcReleaseOffset : Nat := 1500
 
 /-- The deterministic binary message the WebSocket peers withhold: 513 bytes,
-one more than the endpoints' 512-byte internal chunk bound, so a whole-message
-read proves the message crossed the bound unsplit. -/
+one more than the endpoints' `readSize` of 512. The `readSize` does not bound
+the WebSocket layer's internal reads, so the whole-message read proves the
+message is delivered unsplit rather than split at 512. -/
 private def lbcLargeMessage : ByteArray := Id.run do
   let mut out := ByteArray.empty
   for i in [0:513] do
