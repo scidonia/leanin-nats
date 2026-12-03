@@ -2014,8 +2014,9 @@ private def objectBucket : String := "l6c4"
 /-- The object the scenario stores and reads back. -/
 private def objectName : String := "large"
 
-/-- The 300,000-byte object body: three 128 KiB chunks, each larger than the
-65,536-byte endpoint read bound. -/
+/-- The 300,000-byte object body: three chunks of 131,072, 131,072 and 37,856
+bytes; the first two exceed the 65,536-byte endpoint read bound, and the last
+is partial. -/
 private def objectPayload : ByteArray :=
   ByteArray.mk (List.replicate 300000 (0x62 : UInt8)).toArray
 
@@ -2083,7 +2084,7 @@ private def objectBody (broker : Broker) (bridge : KvBridge) :
       (IO.asTask (objectRun objectClient) _root_.Task.Priority.dedicated)
     let exercise ← LeanIn.Runtime.awaitTaskE hooks stock
     closeClient client
-    let expectedChunks := Nats.JetStream.Object.chunkCount objectPayload
+    let expectedChunks : Nat := 3
     let readData : Option ByteArray :=
       match exercise.read with
       | .ok stored => some stored.data
@@ -2091,8 +2092,7 @@ private def objectBody (broker : Broker) (bridge : KvBridge) :
     let writeHolds : Bool :=
       match exercise.written with
       | .ok objectMeta =>
-        objectMeta.size == objectPayload.size && objectMeta.chunks == expectedChunks &&
-          expectedChunks > 1
+        objectMeta.size == objectPayload.size && objectMeta.chunks == expectedChunks
       | .error _ => false
     let reportedChunks : Option Nat :=
       match exercise.written with

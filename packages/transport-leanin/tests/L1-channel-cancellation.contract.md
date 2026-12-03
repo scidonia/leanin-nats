@@ -65,14 +65,12 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel lbc4wss'
 ```
 
-The WebSocket routes use an explicit `readSize` of 512, whose internal
-transport-chunk bound is smaller than the message the peer sends: each peer
-withholds a deterministic 513-byte binary message, so the response to the next
-public `read?` must be one whole message larger than 512 bytes and byte-equal to
-the peer's recorded payload. A read that split the message at the internal bound
-would return 512 bytes (or a fragment), not the whole payload. The
-chunk-bound claim itself remains a source-audit matter; the >512 whole-message
-result is the asserted behavior.
+The WebSocket routes use an explicit `readSize` of 512 for the uniform endpoint
+shape; it does not bound the layer's internal reads. Each peer withholds a
+deterministic 513-byte binary message, so the response to the next public
+`read?` must be one whole message larger than 512 bytes and byte-equal to the
+peer's recorded payload; the >512 whole-message result is the asserted
+behavior, not an internal chunk bound.
 
 The TCP and TLS endpoints use an explicit `readSize` of 3, and their peers
 withhold the four-byte ASCII payload `L1B!` (bytes `0x4C 0x31 0x42 0x21`). After

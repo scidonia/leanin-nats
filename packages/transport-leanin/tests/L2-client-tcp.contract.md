@@ -441,7 +441,8 @@ another request while reporting the wrong end.
 - **Boundary:** two public clients against one real loopback `nats-server`
   2.15.3; the caller's endpoint read size is 65,536 in one run and 32,768 in
   the other; the responder answers on the reply inbox the caller's request
-  names.
+  names; the request's bounded wait uses the driver's live clock, and the
+  assertion compares the settled reply and its bytes, not elapsed time.
 - **Given:** the responder's `SUB` on `l2.c2.service` has been parsed by the
   broker before the request starts, and the responder holds a 174,947-byte
   deterministic answer.

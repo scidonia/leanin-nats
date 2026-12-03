@@ -61,9 +61,11 @@ carries bytes.
 | `.ws host port target readSize` | `ws://` | connect TCP, then upgrade that client with `LeanIn.Net.WebSocket.connectOver` to `target` |
 | `.wss host port config target readSize` | `wss://` | connect TCP, complete verified TLS with `Tls.start`, then upgrade the verified stream with `WebSocket.connectOver` |
 
-`readSize` defaults to `65536` on every endpoint. On a byte route it bounds the
-carrier read; on a WebSocket route it is the upgrade's internal transport-chunk
-bound, so a message payload is delivered whole. `target` defaults to `/`.
+`readSize` defaults to `65536` on every endpoint. On a byte route it bounds one
+public read — the carrier's cancelable read owns its own size and the channel
+trims the result, holding the suffix for the next read; on a WebSocket route a
+message payload is delivered whole and `readSize` does not bound the layer's
+internal reads. `target` defaults to `/`.
 
 The direct-TLS route follows the server's protocol order: the greeting is read
 in plaintext on the accepted connection before the handshake, `Tls.start`
@@ -219,7 +221,8 @@ installs a host and broker whose request, publish and acknowledged publish are
 the public client operations, and its `kv` and `object` contracts drive the core
 `Nats.JetStream.Kv.Client` and `Nats.JetStream.Object.Client` against a real
 loopback `nats-server` 2.15.3 with JetStream. The `object` contract stores a
-300,000-byte object as three 128 KiB chunks and reads it back intact. Those
+300,000-byte object as chunks of 131,072, 131,072 and 37,856 bytes and reads it
+back intact. Those
 hosts and brokers live in the test tree and are not package APIs. The current
 package carries ordinary publish, subscribe, request, flush, drain and close,
 plus the four channel carriers.
@@ -284,8 +287,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env "$PWD/.lake/bui
 The JetStream driver's `object` selector runs the object-store contract: the
 core `Nats.JetStream.Object.Client.createBucket`, `put` and `get` over a
 test-local broker using public `Client.request` for create, put and get; the
-object is 300,000 bytes, so the put stores three 128 KiB chunks and the get
-reassembles them. `Focused runs` commands:
+object is 300,000 bytes, so the put stores chunks of 131,072, 131,072 and
+37,856 bytes and the get reassembles them. `Focused runs` commands:
 
 ```bash
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-jetstream'
@@ -295,8 +298,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env "$PWD/.lake/bui
 The absolute executable path is required: Lake's environment wrapper does not
 resolve the relative `./.lake/build/bin/…` form in this checkout. The selector
 prints one `JETSTREAM|<relation>|PASS|…` or `JETSTREAM|<relation>|FAIL|…` line
-per relation and ends with `JETSTREAM|result|PASS|kv` or
-`JETSTREAM|result|FAIL|kv`. Exit `2` means the run could not reach its
+per relation and ends with `JETSTREAM|result|PASS|<selector>` or
+`JETSTREAM|result|FAIL|<selector>`. Exit `2` means the run could not reach its
 observations, such as a missing or unpinned `nats-server` 2.15.3.
 
 Every driver exits `0` when every relation holds, `1` when a relation fails,

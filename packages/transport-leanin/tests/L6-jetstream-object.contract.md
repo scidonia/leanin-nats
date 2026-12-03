@@ -8,7 +8,8 @@ acknowledged publish, and a pull for the watch. The broker used here is
 test-local and maps those to the public
 `Nats.Transport.LeanIn.Client.request`, `publish` and `fetch` operations. The
 scenario's exercise is the bucket create, the put of a 300,000-byte object
-(three 128 KiB chunks) and the get that reassembles them.
+(chunks of 131,072, 131,072 and 37,856 bytes) and the get that reassembles
+them.
 
 The core exercise runs on a dedicated operating-system thread. Each broker
 callback starts one public exchange on the scenario's runtime through the
@@ -20,8 +21,11 @@ introduced.
 
 The broker starts with an OS-chosen loopback port and a temporary JetStream
 store. Every assertion compares the core client's own results and the payload
-bytes; none searches trace text. The server is stopped on every path, and no
-scenario reaches a network outside loopback.
+bytes; none searches trace text. The fixture's public client runs on the
+driver's live clock and its timed exchanges are bounded by that clock; the
+asserted relations compare parsed results and payload bytes, not elapsed time.
+The server is stopped on every path, and no scenario reaches a network outside
+loopback.
 
 ## Running
 
@@ -40,8 +44,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   process with JetStream.
 - **Given:** no bucket exists; bucket `l6c4` is requested with memory storage;
   object `large` is unwritten; the offered content is 300,000 bytes of `b`,
-  which is three 128 KiB chunks, each larger than the 65,536-byte endpoint read
-  bound.
+  which is three chunks of 131,072, 131,072 and 37,856 bytes; the first two
+  are larger than the 65,536-byte endpoint read bound and the last is partial.
 - **When:** the caller creates the bucket once, puts the object once, then gets
   the object once.
 - **Then:** two relations hold.
@@ -49,9 +53,10 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
     payload, and the metadata's size equals the payload's size.
   - `object-get-binds`: the get returns the stored object whose data equals the
     300,000-byte payload byte for byte.
-  The three chunk messages are 128 KiB each, so each chunk's read crosses two
-  65,536-byte reads: a carrier that hands back a zero-length follow-on chunk
-  fails at these relations rather than in a later read.
+  The first two chunk messages are 131,072 bytes each, so each crosses two
+  65,536-byte reads; the third is 37,856 bytes and crosses one. A carrier that
+  hands back a zero-length follow-on chunk fails at these relations rather than
+  in a later read.
 
 **Why:** the chunked object-store read is the multi-chunk path a large reply
 takes, and the object's own chunk metadata is what the get reassembles. Binding

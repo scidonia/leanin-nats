@@ -57,16 +57,17 @@ answers are not data, and a text message is reported as a WebSocket protocol
 failure rather than converted, because this channel carries a byte stream and
 has no encoding rule for text. A peer close ends the read as `none`.
 
-**One read size; the channel owns read admission.** `readSize` is the largest
-number of bytes a byte-stream read asks the carrier for, and it also bounds each
-chunk of the direct-TLS preface that `read?` returns. On a WebSocket route it is
-the upgrade's internal transport-chunk bound — the size the WebSocket layer
-feeds to the carrier's sized read while it parses a frame — so a message
-payload is still delivered whole and never split by it. It is recorded on every
+**One read size; the channel trims the cancelable read.** `readSize` is the
+largest number of bytes one public byte-stream read returns, and it also bounds
+each chunk of the direct-TLS preface that `read?` returns. The ordinary carrier
+read asks for it; the carrier's cancelable read owns its own read size, so the
+channel trims its result to `readSize` and keeps the suffix for the next read.
+On a WebSocket route a message is returned whole; `readSize` does not bound the
+layer's internal reads and never splits a message. It is recorded on every
 endpoint for a uniform `Endpoint` shape. Apart from the direct-TLS preface
-`connect` must keep so `read?` can return it, this module adds no read or write
-queue of its own: each operation is one carrier operation, and the carrier
-keeps its own buffering and ordering.
+`connect` must keep and the one suffix the byte-route trim preserves, this
+module adds no read or write queue of its own: each operation is one carrier
+operation, and the carrier keeps its own buffering and ordering.
 
 The one state this module does own is the single read admission. `read?` and
 `readCancelable?` share one per-channel cell, so a second public read started
@@ -83,10 +84,10 @@ nothing.** `readCancelable?` is the public cancelable read. A stop winner is
 `none`, end of stream `some none`, data `some (some bytes)`, and an expired
 deadline is the route's own typed `.deadline` — `.transport` below a byte
 carrier and `.websocket` above the WebSocket layer. A byte route races only the
-carrier's non-consuming readiness wait through its size-aware cancelable read,
-so a stop or deadline winner leaves every byte for the next public read, and the
-returned chunk stays at most `readSize` bytes with the rest preserved in order.
-A direct-TLS preface `connect` already received is delivered before the
+carrier's non-consuming readiness wait; a stop or deadline winner leaves every
+byte for the next public read, the channel trims the returned chunk to at most
+`readSize` bytes, and the rest is preserved in the channel's suffix for the next
+read. A direct-TLS preface `connect` already received is delivered before the
 upgraded stream is consulted. A WebSocket route passes the caller's stop and
 the deadline still owed to the whole read into the layer's cancelable receive,
 which is also where a pending pong write is retained: a stop or deadline that
