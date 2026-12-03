@@ -1,6 +1,8 @@
 import NatsTransport.LeanIn.Client
 import NatsTransportLeanInTest.ClientPeers
 import Nats.JetStream.Api
+import Nats.JetStream.Fetch
+import Nats.JetStream.Fetch.Json
 
 /-!
 # The `transport-leanin` client contract driver
@@ -18,7 +20,11 @@ binary delivery, text refusal, fragmentation, ping/pong, the bounded close, the
 refused Upgrade and the greeting deadline. The `wss` selector drives the
 verified route over a run-generated authority and peer certificates, including
 the same broker publication plus the chain, name, handshake, Upgrade-refusal,
-truncation and greeting-deadline faults.
+truncation and greeting-deadline faults. The `fetch` selector drives the pull
+consumer's reply inbox against a controlled loopback peer: one bounded batch
+with an idle heartbeat and a terminal status, and one local deadline on a
+harness clock that preserves the partial prefix and withdraws the inbox. It
+reaches no broker.
 
 Every relation is printed as one `CLIENT|<relation>|PASS|…` or
 `CLIENT|<relation>|FAIL|…` line and the selector ends with
@@ -4812,6 +4818,1098 @@ private def scenarioWss7 : IO (List Relation) :=
     finally
       peer.shutdown
 
+/-! ## `fetch` — a pull consumer's reply inbox and batch
+
+The `fetch` selector drives public `Client.fetch` against a controlled loopback
+peer and needs no broker. The peer parses the caller's `SUB` and `PUB`, answers
+the consumer-next request on the inbox the request names, and records the
+subjects and sids it parsed and the sids the caller withdrew. A reply's message
+subject is the request's inbox, so the same scripted peer answers both the
+public fetch and a request-style scaffold, and the relation binds the message
+to that exact inbox rather than to an incidental stream subject. -/
+
+/-- The inbox id the fetch scenarios configure, so the inboxes the peer must
+parse are derived from the same value the client was started with. -/
+private def fetchInboxId : String := "fetchcontracts"
+
+/-- The stream a fetch request names. -/
+private def fetchStreamName : String := "ORDERS"
+
+/-- The consumer a fetch request names. -/
+private def fetchConsumerName : String := "WORKERS"
+
+/-- The consumer-next subject the production rule publishes for a stream and
+consumer. -/
+private def fetchRequestSubject (stream consumer : String) : String :=
+  s!"$JS.API.CONSUMER.MSG.NEXT.{stream}.{consumer}"
+
+/-- The reply inbox the production rule allocates for the `counter`-th fetch on
+a client configured with `inboxId`. -/
+private def fetchInbox (inboxId : String) (counter : Nat) : String :=
+  s!"FETCH.{inboxId}.{counter}"
+
+/-- One frame the controlled peer sends on a fetch's reply inbox. -/
+private inductive FetchReply where
+  /-- A status header with the code and description the server sent. -/
+  | status (code : Nat) (description : String)
+  /-- A delivery with its acknowledgement reply and body. -/
+  | delivery (reply : Option String) (payload : ByteArray)
+
+/-- One status frame on `subject`, routed to `sid`. -/
+private def fetchStatusFrame (subject sid : String) (code : Nat)
+    (description : String) : ByteArray :=
+  let header := (s!"NATS/1.0 {code} {description}\r\n\r\n").toUTF8
+  (s!"HMSG {subject} {sid} {header.size} {header.size}\r\n").toUTF8 ++ header ++
+    "\r\n".toUTF8
+
+/-- One delivery frame on `subject`, routed to `sid`. -/
+private def fetchDeliveryFrame (subject sid : String) (reply : Option String)
+    (payload : ByteArray) : ByteArray :=
+  (s!"MSG {subject} {sid}" ++
+    (match reply with
+     | some reply => " " ++ reply
+     | none => "") ++
+    s!" {payload.size}\r\n").toUTF8 ++ payload ++ "\r\n".toUTF8
+
+/-- The frame one scripted reply becomes on a fetch's reply inbox: the message
+subject is the inbox the server publishes the reply on. -/
+private def fetchFrameOf (reply : FetchReply) (inbox sid : String) : ByteArray :=
+  match reply with
+  | .status code description => fetchStatusFrame inbox sid code description
+  | .delivery replyTo payload => fetchDeliveryFrame inbox sid replyTo payload
+
+/-- The replies one request index is answered with. Index 0 is the bounded
+batch (delivery, idle heartbeat, delivery); index 1 is the terminal status; any
+later index is the local-deadline script, whose one delivery is followed by no
+further reply until the caller withdraws the inbox. -/
+private def fetchReplyScript (index : Nat) : List FetchReply :=
+  match index with
+  | 0 =>
+    [ .delivery (some "ack.first") "first delivery".toUTF8,
+      .status 100 "Idle",
+      .delivery (some "ack.second") "second delivery".toUTF8 ]
+  | 1 =>
+    [ .delivery (some "ack.terminal") "terminal delivery".toUTF8,
+      .status 404 "No Messages" ]
+  | _ => []
+
+/-- What the controlled peer has learned from the caller's commands. -/
+private structure FetchPeerState where
+  /-- Every parsed `SUB`, in wire order: subject and sid. -/
+  subscriptions : List (String × String) := []
+  /-- Every parsed `PUB` that named a reply, in wire order. -/
+  publications : List (String × Option String) := []
+  /-- Every parsed `UNSUB` sid, in wire order. -/
+  unsubscribed : List String := []
+  /-- How many consumer-next requests the peer has answered. -/
+  requests : Nat := 0
+  /-- The sid of the deadline script's one delivery, while it withholds the rest. -/
+  deadlineSid : Option String := none
+  /-- Whether the one deadline delivery has been sent after its probe. -/
+  deliverySent : Bool := false
+  /-- The C11 script's reply inbox, parsed from the `SUB`. -/
+  c11Inbox : Option String := none
+  /-- The C11 script's subscription sid, parsed from the `SUB`. -/
+  c11Sid : Option String := none
+  /-- Whether the C11 fixture has released its one reply. -/
+  c11ReplySent : Bool := false
+  /-- Whether the C11 peer has ended the connection after its PONG. -/
+  c11Ended : Bool := false
+  deriving Repr, Inhabited
+
+/-- A controlled loopback peer for the fetch contracts. -/
+private structure FetchPeer where
+  listener : Runtime.Listener
+  /-- The loopback port the listener accepted on. -/
+  port : UInt16
+  /-- The ordered events the peer learned, as text. -/
+  log : Std.Mutex (List String)
+  /-- The parsed subscriptions, publications and withdrawals. -/
+  state : Std.Mutex FetchPeerState
+  /-- Whether the peer sends the one deadline delivery on the fetch inbox's
+  `SUB`, after a probe `PING`/`PONG` has shown the connection is being read. -/
+  deliverOnSubscribe : Bool := false
+  /-- Whether the first request is the C10 Given's one-message script. -/
+  oneMessageGiven : Bool := false
+  /-- Whether the scripted replies are sent on the subscription, before the
+  request publish, so the fetch's reply is already queued when it receives. -/
+  scriptOnSubscribe : Bool := false
+  /-- Whether this peer sends one reply after the caller is parked and then
+  ends the connection after the matching `PONG`. -/
+  endAfterOneReply : Bool := false
+  /-- The accepted connection, so the fixture can release its one reply late. -/
+  conn : Std.Mutex (Option Runtime.Conn)
+  /-- Resolved when the peer parses the consumer-next request, which the
+  fetch's publish has put on the wire before its receive loop starts. -/
+  requestCell : Task.Join Unit
+  /-- The cancellation token paired with `requestCell`. -/
+  requestToken : Task.Cancel
+  /-- Resolved when the peer sends the one deadline delivery, before the
+  client's acknowledgement that the delivery was routed. -/
+  deliverySentCell : Task.Join Unit
+  /-- The cancellation token paired with `deliverySentCell`. -/
+  deliverySentToken : Task.Cancel
+  /-- Resolved when the peer parses the `PONG` that follows its one deadline
+  delivery, so the frame has been routed before the caller's deadline advances. -/
+  deliveryCell : Task.Join Unit
+  /-- The cancellation token paired with `deliveryCell`. -/
+  deliveryToken : Task.Cancel
+  /-- Resolved when the peer's read reaches the end of the connection, so the
+  caller's final command log is complete before it is read. -/
+  closedCell : Task.Join Unit
+  /-- The cancellation token paired with `closedCell`. -/
+  closedToken : Task.Cancel
+  /-- Resolved when the peer parses the first `UNSUB`. -/
+  withdrawnCell : Task.Join Unit
+  /-- The cancellation token paired with `withdrawnCell`. -/
+  withdrawnToken : Task.Cancel
+  /-- Resolved when the peer parses the second `UNSUB`. -/
+  withdrawnSecondCell : Task.Join Unit
+  /-- The cancellation token paired with `withdrawnSecondCell`. -/
+  withdrawnSecondToken : Task.Cancel
+
+/-- Bind a loopback listener; nothing is served until `serve` runs. -/
+private def FetchPeer.start : IO FetchPeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "the fetch peer was bound to an IPv6 address")
+  let requestCell ← (Task.Join.new : IO (Task.Join Unit))
+  let requestToken ← (Task.Cancel.new : IO Task.Cancel)
+  let deliverySentCell ← (Task.Join.new : IO (Task.Join Unit))
+  let deliverySentToken ← (Task.Cancel.new : IO Task.Cancel)
+  let deliveryCell ← (Task.Join.new : IO (Task.Join Unit))
+  let deliveryToken ← (Task.Cancel.new : IO Task.Cancel)
+  let closedCell ← (Task.Join.new : IO (Task.Join Unit))
+  let closedToken ← (Task.Cancel.new : IO Task.Cancel)
+  let withdrawnCell ← (Task.Join.new : IO (Task.Join Unit))
+  let withdrawnToken ← (Task.Cancel.new : IO Task.Cancel)
+  let withdrawnSecondCell ← (Task.Join.new : IO (Task.Join Unit))
+  let withdrawnSecondToken ← (Task.Cancel.new : IO Task.Cancel)
+  let conn ← (Std.Mutex.new (none : Option Runtime.Conn) :
+    IO (Std.Mutex (Option Runtime.Conn)))
+  return { listener, port,
+           log := ← Std.Mutex.new ([] : List String),
+           state := ← Std.Mutex.new {},
+           conn,
+           requestCell, requestToken,
+           deliverySentCell, deliverySentToken,
+           deliveryCell, deliveryToken,
+           closedCell, closedToken,
+           withdrawnCell, withdrawnToken,
+           withdrawnSecondCell, withdrawnSecondToken }
+
+/-- Append one event to the peer's ordered log. -/
+private def FetchPeer.note (p : FetchPeer) (entry : String) : IO Unit :=
+  p.log.atomically do set ((← get) ++ [entry])
+
+/-- The peer's ordered log so far. -/
+private def FetchPeer.events (p : FetchPeer) : IO (List String) :=
+  p.log.atomically do return (← get)
+
+/-- The peer's parsed commands so far. -/
+private def FetchPeer.snapshot (p : FetchPeer) : IO FetchPeerState :=
+  p.state.atomically do return (← get)
+
+/-- Reveal a computation's failure as its `Except` value on the driver's
+channel, as `captureClient` does for the client's channel. -/
+private def capturePeer {α : Type} (a : Task.EAsync IO.Error α) :
+    Task.EAsync IO.Error (Except IO.Error α) :=
+  ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+
+/-- Send the C11 script's one reply, with its probe `PING`, after the caller's
+fetch is parked.  The peer's own read loop ends the connection when it parses
+the `PONG` that shows the reply was routed. -/
+private def FetchPeer.releaseOneReply (p : FetchPeer) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Bool := do
+  let conn? ← liftIOAsync (p.conn.atomically do return (← get))
+  let target ← liftIOAsync (p.state.atomically do
+    let state ← get
+    return (state.c11Inbox, state.c11Sid))
+  match conn?, target with
+  | some conn, (some inbox, some sid) => do
+    let frame :=
+      fetchDeliveryFrame inbox sid (some "ack.prefix") "prefix delivery".toUTF8 ++
+        "PING\r\n".toUTF8
+    match ← capturePeer (Runtime.Conn.send conn hooks frame) with
+    | .error _ => do
+      liftIOAsync (p.note "c11 reply send failed")
+      pure false
+    | .ok () => do
+      liftIOAsync (p.state.atomically do
+        let state ← get
+        set { state with c11ReplySent := true })
+      liftIOAsync (p.note "c11 reply sent")
+      let push ← Task.EAsync.ofAsync Task.Async.push
+      Task.EAsync.ofAsync (Task.Async.ofIO
+        (Task.Join.resolveFirst p.deliverySentCell push ()))
+      pure true
+  | _, _ => pure false
+
+/-- The `PUB` line's subject, reply field and declared size. -/
+private def fetchPubFields (fields : List String) :
+    Option (String × Option String × String) :=
+  match fields with
+  | ["PUB", subject, sizeField] => some (subject, none, sizeField)
+  | ["PUB", subject, reply, sizeField] => some (subject, some reply, sizeField)
+  | _ => none
+
+/-- The sid the peer parsed for a subject. -/
+private def fetchSidOf (subscriptions : List (String × String))
+    (subject : String) : Option String :=
+  (subscriptions.find? (fun pair => pair.1 == subject)).map (fun pair => pair.2)
+
+/-- Answer one consumer-next request: send the scripted replies on the reply
+inbox the request named. The index selects the script: the bounded batch or the
+terminal status. The deadline peer sends its one delivery from the subscription
+instead and withholds every PUB-triggered reply. -/
+private def FetchPeer.answer (p : FetchPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) (inbox sid : String) : Task.EAsync IO.Error Unit := do
+  let index ← liftIOAsync (p.state.atomically do
+    let state ← get
+    set { state with requests := state.requests + 1 }
+    return state.requests)
+  if p.endAfterOneReply then do
+    liftIOAsync (p.note "c11 request held for the fixture release")
+    let push ← Task.EAsync.ofAsync Task.Async.push
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (Task.Join.resolveFirst p.requestCell push ()))
+  else if p.deliverOnSubscribe then do
+    liftIOAsync (p.note "request reply withheld")
+    let push ← Task.EAsync.ofAsync Task.Async.push
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (Task.Join.resolveFirst p.requestCell push ()))
+  else if p.scriptOnSubscribe then
+    liftIOAsync (p.note "request reply already sent on subscribe")
+  else do
+    let script :=
+      if p.oneMessageGiven && index == 0 then
+        [ .delivery (some "ack.first") "first delivery".toUTF8 ]
+      else fetchReplyScript index
+    let frames := script.map
+      (fun reply => fetchFrameOf reply inbox sid)
+    let bytes := frames.foldl (fun acc frame => acc ++ frame) ByteArray.empty
+    match ← capturePeer (Runtime.Conn.send conn hooks bytes) with
+    | .ok () =>
+      if index == 0 then do
+        liftIOAsync (p.note "bounded script sent")
+        liftIOAsync (p.note "idle heartbeat sent")
+      else if index == 1 then
+        liftIOAsync (p.note "terminal status sent")
+      else
+        liftIOAsync (p.note "unscripted request")
+    | .error _ => liftIOAsync (p.note "reply send failed")
+
+/-- Handle the caller's complete commands. A `PUB` body is taken by its declared
+size; an incomplete body is left in the buffer for the next read. -/
+private partial def FetchPeer.drive (p : FetchPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) (buf : ByteArray) : Task.EAsync IO.Error ByteArray := do
+  match Nats.Wire.lineEnd? buf with
+  | none => pure buf
+  | some eol =>
+    let rest := buf.extract (eol + 2) buf.size
+    match Nats.Wire.toLine (buf.extract 0 eol) with
+    | .error _ => pure ByteArray.empty
+    | .ok line =>
+      let fields := line.splitOn " "
+      if line.startsWith "CONNECT " then
+        p.drive hooks conn rest
+      else if line == "PING" then do
+        match ← capturePeer (Runtime.Conn.send conn hooks "PONG\r\n".toUTF8) with
+        | _ => pure ()
+        p.drive hooks conn rest
+      else if line == "PONG" then do
+        let state ← liftIOAsync (p.state.atomically do return (← get))
+        match state.deadlineSid with
+        | some sid =>
+          if !state.deliverySent then do
+            let inbox :=
+              ((state.subscriptions.find? (fun pair => pair.2 == sid)).map
+                (fun pair => pair.1)).getD sid
+            let frame := fetchDeliveryFrame inbox sid (some "ack.paced")
+              "paced delivery".toUTF8
+            match ← capturePeer (Runtime.Conn.send conn hooks
+                (frame ++ "PING\r\n".toUTF8)) with
+            | .ok () => do
+              liftIOAsync (p.note "deadline delivery sent")
+              liftIOAsync (p.state.atomically do
+                let state ← get
+                set { state with deliverySent := true })
+              let push ← Task.EAsync.ofAsync Task.Async.push
+              Task.EAsync.ofAsync (Task.Async.ofIO
+                (Task.Join.resolveFirst p.deliverySentCell push ()))
+            | .error _ => liftIOAsync (p.note "deadline delivery failed")
+          else do
+            let push ← Task.EAsync.ofAsync Task.Async.push
+            Task.EAsync.ofAsync (Task.Async.ofIO
+              (Task.Join.resolveFirst p.deliveryCell push ()))
+            liftIOAsync (p.note "delivery acked")
+        | none => pure ()
+        if p.endAfterOneReply then do
+          let current ← liftIOAsync (p.state.atomically do return (← get))
+          if current.c11ReplySent && !current.c11Ended then do
+            liftIOAsync (p.state.atomically do
+              let state ← get
+              set { state with c11Ended := true })
+            match ← capturePeer (Runtime.Conn.shutdown conn hooks) with
+            | _ => pure ()
+            liftIOAsync (p.note "c11 peer ended after PONG")
+            let push ← Task.EAsync.ofAsync Task.Async.push
+            Task.EAsync.ofAsync (Task.Async.ofIO
+              (Task.Join.resolveFirst p.deliveryCell push ()))
+        p.drive hooks conn rest
+      else
+        match fields with
+        | ["SUB", subject, sid] => do
+          liftIOAsync (p.state.atomically do
+            let state ← get
+            set { state with
+                    subscriptions := state.subscriptions ++ [(subject, sid)] })
+          liftIOAsync (p.note s!"SUB {subject}")
+          if p.endAfterOneReply then do
+            liftIOAsync (p.state.atomically do
+              let state ← get
+              set { state with c11Inbox := some subject, c11Sid := some sid })
+            liftIOAsync (p.note "c11 subscription parsed")
+          if p.scriptOnSubscribe then do
+            let count ← liftIOAsync (p.state.atomically do
+              return (← get).subscriptions.length)
+            let index := count - 1
+            let script :=
+              if p.oneMessageGiven && index == 0 then
+                [ .delivery (some "ack.first") "first delivery".toUTF8 ]
+              else fetchReplyScript index
+            let frames := script.map
+              (fun reply => fetchFrameOf reply subject sid)
+            let bytes := frames.foldl (fun acc frame => acc ++ frame) ByteArray.empty
+            match ← capturePeer (Runtime.Conn.send conn hooks bytes) with
+            | .ok () => do
+              liftIOAsync (p.note "script sent on subscribe")
+              if index == 0 && !p.oneMessageGiven then
+                liftIOAsync (p.note "idle heartbeat sent")
+            | .error _ => liftIOAsync (p.note "script send on subscribe failed")
+          if p.deliverOnSubscribe then do
+            liftIOAsync (p.state.atomically do
+              let state ← get
+              set { state with deadlineSid := some sid })
+            match ← capturePeer (Runtime.Conn.send conn hooks "PING\r\n".toUTF8) with
+            | .ok () => liftIOAsync (p.note "probe PING sent")
+            | .error _ => liftIOAsync (p.note "probe PING failed")
+          p.drive hooks conn rest
+        | ["UNSUB", sid] => do
+          let (count, deadlineSid) ← liftIOAsync (p.state.atomically do
+            let state ← get
+            set { state with unsubscribed := state.unsubscribed ++ [sid] }
+            return (state.unsubscribed.length, state.deadlineSid))
+          liftIOAsync (p.note s!"UNSUB {sid}")
+          if deadlineSid == some sid then
+            liftIOAsync (p.note "deadline withheld until UNSUB")
+          let push ← Task.EAsync.ofAsync Task.Async.push
+          if count == 0 then
+            Task.EAsync.ofAsync (Task.Async.ofIO
+              (Task.Join.resolveFirst p.withdrawnCell push ()))
+          else if count == 1 then
+            Task.EAsync.ofAsync (Task.Async.ofIO
+              (Task.Join.resolveFirst p.withdrawnSecondCell push ()))
+          else pure ()
+          p.drive hooks conn rest
+        | _ =>
+          match fetchPubFields fields with
+          | none => p.drive hooks conn rest
+          | some (subject, reply, sizeField) =>
+            match Nats.Wire.parseNat sizeField with
+            | .error _ => pure ByteArray.empty
+            | .ok size =>
+              match Nats.Wire.takeBody rest size with
+              | .error _ => pure ByteArray.empty
+              | .ok none => pure buf
+              | .ok (some (_payload, after)) => do
+                liftIOAsync (p.state.atomically do
+                  let state ← get
+                  set { state with
+                          publications := state.publications ++ [(subject, reply)] })
+                liftIOAsync (p.note s!"PUB {subject}")
+                match reply with
+                | some inbox =>
+                  let subscriptions ← liftIOAsync (p.state.atomically do
+                    return (← get).subscriptions)
+                  match fetchSidOf subscriptions inbox with
+                  | some sid => p.answer hooks conn inbox sid
+                  | none => liftIOAsync (p.note "request named no parsed subscription")
+                | none => pure ()
+                p.drive hooks conn after
+
+/-- Read the caller's bytes until the connection ends, keeping the bytes of an
+incomplete command for the next read. -/
+private partial def FetchPeer.readLoop (p : FetchPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) (buf : ByteArray) : Task.EAsync IO.Error Unit := do
+  match ← capturePeer (Runtime.Conn.recv conn hooks 65536) with
+  | .error _ => do
+    let push ← Task.EAsync.ofAsync Task.Async.push
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (Task.Join.resolveFirst p.closedCell push ()))
+  | .ok none => do
+    let push ← Task.EAsync.ofAsync Task.Async.push
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (Task.Join.resolveFirst p.closedCell push ()))
+  | .ok (some bytes) => do
+    let rest ← p.drive hooks conn (buf ++ bytes)
+    p.readLoop hooks conn rest
+
+/-- Speak the peer's side: the greeting, then the connection's commands. -/
+private def FetchPeer.serveConnection (p : FetchPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  liftIOAsync (p.conn.atomically do set (some conn))
+  match ← capturePeer (Runtime.Conn.send conn hooks
+      "INFO {\"server_id\":\"transport-leanin-fetch-peer\",\"headers\":true}\r\n".toUTF8) with
+  | .error _ => pure ()
+  | .ok () => p.readLoop hooks conn ByteArray.empty
+
+/-- **Serve until the runtime stops.** One accept at a time; each connection's
+body is spawned so the next accept can run while it is open. -/
+private partial def FetchPeer.serve (p : FetchPeer) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Unit := do
+  let conn ← Runtime.Listener.accept p.listener hooks
+  let _ ← Task.MonadAsync.spawn (p.serveConnection hooks conn)
+  p.serve hooks
+
+/-- Poll the peer's parsed state until `accept` holds, at most until the
+absolute instant `deadlineNs`. The observation is the parsed state, not a clock
+value. -/
+private partial def awaitFetchPeer (clock : Runtime.Clock) (peer : FetchPeer)
+    (accept : FetchPeerState → Bool) (deadlineNs : Nat) :
+    Task.EAsync IO.Error (Option FetchPeerState) := do
+  let snapshot ← liftIOAsync peer.snapshot
+  if accept snapshot then return some snapshot
+  let now ← liftIOAsync clock.now
+  if now ≥ deadlineNs then return none
+  sleepMs clock 10
+  awaitFetchPeer clock peer accept deadlineNs
+
+/-- Invoke public `Client.fetch` and capture its typed failure as an `Except`
+value for the relation, rather than throwing it as a setup failure. -/
+private def fetchOutcome (client : Nats.Transport.LeanIn.Client) (batch : Nat)
+    (timeoutMs : Nat) :
+    Task.EAsync IO.Error
+      (Except Nats.Transport.LeanIn.ClientError Nats.JetStream.Fetch.Batch) :=
+  captureClient (Nats.Transport.LeanIn.Client.fetch client fetchStreamName
+    fetchConsumerName { batch := batch } timeoutMs)
+
+/-- Start one public client on the controlled peer. -/
+private def startFetchClient (peer : FetchPeer) :
+    Task.EAsync IO.Error Nats.Transport.LeanIn.Client :=
+  startClient { endpoint := .tcp "127.0.0.1" peer.port 65536,
+                connectTimeoutMs := 5000, inboxId := fetchInboxId }
+
+/-- A message's subject, acknowledgement reply and payload, in text. -/
+private def fetchMessageView (msg : Nats.Msg) : String × Option String × String :=
+  (messageSubject msg,
+   msg.reply.map (fun reply => (String.fromUTF8? reply.toByteArray).getD ""),
+   messagePayload msg)
+
+/-- A status description, as the server sent it. -/
+private def fetchDescriptionText (description : Nats.Wire.View) : String :=
+  (Nats.Wire.viewText? description).getD ""
+
+/-- A status's description, as the server sent it. -/
+private def fetchStatusText : Nats.JetStream.Fetch.Status → String
+  | .noMessages description => fetchDescriptionText description
+  | .requestTimeout description => fetchDescriptionText description
+  | .consumerDeleted description => fetchDescriptionText description
+  | .idleHeartbeat description => fetchDescriptionText description
+  | .unknown _ description => fetchDescriptionText description
+
+/-- A batch outcome in words, for a failure's explanation. -/
+private def renderFetchOutcome :
+    Except Nats.Transport.LeanIn.ClientError Nats.JetStream.Fetch.Batch → String
+  | .error error => s!"Client.fetch failed: {error.message}"
+  | .ok batch =>
+    let messages := batch.messages.map fetchMessageView
+    let status := match batch.status with
+      | none => "none"
+      | some status => s!"{repr (fetchStatusText status)}"
+    s!"a batch of {batch.messages.length} message(s) {repr messages} with status {status}"
+
+/-- A fetch outcome that may still be pending, in words. -/
+private def renderFetchOutcomeOption :
+    Option (Except Nats.Transport.LeanIn.ClientError
+      Nats.JetStream.Fetch.Batch) → String
+  | none => "still pending"
+  | some outcome => renderFetchOutcome outcome
+
+/-- The signals a fetch's wrapped clock and its result cell provide to the
+manual driver: `armedOrReturned` resolves on the first deadline poll or the
+fetch's return, and `returned` resolves only when the fetch has returned. -/
+private structure FetchWait where
+  armedOrReturned : Task.Join Unit
+  armedOrReturnedToken : Task.Cancel
+  returned : Task.Join Unit
+  returnedToken : Task.Cancel
+  /-- The fresh per-sleep event the driver installs before an advance. -/
+  nextArm : Std.Mutex (Option (Task.Join Unit))
+
+/-- An unresolved pair of fetch signals. -/
+private def FetchWait.new : IO FetchWait := do
+  return { armedOrReturned := ← (Task.Join.new : IO (Task.Join Unit)),
+           armedOrReturnedToken := ← (Task.Cancel.new : IO Task.Cancel),
+           returned := ← (Task.Join.new : IO (Task.Join Unit)),
+           returnedToken := ← (Task.Cancel.new : IO Task.Cancel),
+           nextArm := ← Std.Mutex.new none }
+
+/-- The nanoseconds one harness millisecond is scaled to for the fetch clock.
+`fetch` reads its deadline in nanoseconds, while the harness clock's virtual
+instant and its `sleep` argument are milliseconds. -/
+private def fetchNanosecondsPerMillisecond : Nat := 1000000
+
+/-- Wrap a wake-capable harness clock so every deadline poll registers its
+harness timer first and only then resolves the `armedOrReturned` signal. The
+reading is scaled to the nanoseconds `fetch` measures its deadline in; the
+sleep stays in milliseconds, exactly as the harness clock schedules it. -/
+private def fetchWaitClock (base : Runtime.Clock) (wait : FetchWait) : Runtime.Clock :=
+  { base with
+    now := do return (← base.now) * fetchNanosecondsPerMillisecond
+    sleep := fun d => ⟨fun k ctx => do
+      (base.sleep d).step k ctx
+      let next ← wait.nextArm.atomically do
+        let armed : Option (Task.Join Unit) ← get
+        set (none : Option (Task.Join Unit))
+        return armed
+      match next with
+      | some cell => Task.Join.resolveFirst cell ctx.resumeShared ()
+      | none => pure ()
+      Task.Join.resolveFirst wait.armedOrReturned ctx.resumeShared ()⟩ }
+
+/-- The fetch computation's result, and the signals the manual driver waits on.
+The cell is written and `returned` resolved only by the fetch computation. -/
+private structure FetchRunCell where
+  result : Std.Mutex (Option
+    (Except Nats.Transport.LeanIn.ClientError Nats.JetStream.Fetch.Batch))
+  wait : FetchWait
+
+/-- The cell's current result, `none` while the fetch is still pending. -/
+private def FetchRunCell.read (cell : FetchRunCell) : IO (Option
+    (Except Nats.Transport.LeanIn.ClientError Nats.JetStream.Fetch.Batch)) :=
+  cell.result.atomically do return (← get)
+
+/-- Record the fetch's result and resolve both signals, first-wins. -/
+private def FetchRunCell.write (cell : FetchRunCell)
+    (value : Except Nats.Transport.LeanIn.ClientError
+      Nats.JetStream.Fetch.Batch) : Task.EAsync IO.Error Unit := do
+  liftIOAsync (cell.result.atomically do set (some value))
+  let push ← Task.EAsync.ofAsync Task.Async.push
+  Task.EAsync.ofAsync (Task.Async.ofIO do
+    Task.Join.resolveFirst cell.wait.armedOrReturned push ()
+    Task.Join.resolveFirst cell.wait.returned push ())
+
+/-- Run a computation on the live I/O driver while its fetch clock stays a
+manual harness clock: the driver never advances that clock, so the body makes
+the pending observation before its own explicit `HarnessClock.advance`. -/
+private def runClientManual {α : Type} {cap : Nat} (tag : String)
+    (executor : Sched.Executor LeanIn.Task.Item cap)
+    (body : Task.EAsync IO.Error α) : IO (Except IO.Error α) := do
+  let outcome ← try Runtime.run executor body finally stopRuntime tag
+  pure outcome
+
+/-- One shared finite fuel for the live-event polls. A result-poll miss may
+advance one actually registered 5 ms fetch poll tick, so 16 fuel is at most
+80 ms of fake time against the 2,000 ms fetch timeout. Each turn is the
+single-carrier driver's own `driveOnce true`, which caps its park at 100 ms, so
+the pump path is at most 16 x 100 ms = 1.6 s. There is no elapsed-time
+assertion; exhaustion leaves the clock fixed. -/
+private def fetchPollFuel : Nat := 16
+
+/-- One deterministic no-clock turn: enqueue a marker on the executor's shared
+inject and await its Join, which the marker itself resolves through the same
+inject. FIFO delivery lets the peer continuations the pump queued run before
+the marker and the poll continuation. The fetch clock is untouched. -/
+private def pushMarker (push : Task.Item → BaseIO Unit) :
+    Task.EAsync IO.Error Unit := do
+  let cell ← (liftIOAsync (Task.Join.new : IO (Task.Join Unit)) :
+    Task.EAsync IO.Error (Task.Join Unit))
+  let token ← (liftIOAsync (Task.Cancel.new : IO Task.Cancel) :
+    Task.EAsync IO.Error Task.Cancel)
+  liftIOAsync (push (Task.Item.ofAction (Task.Join.resolveFirst cell push ())))
+  Task.EAsync.ofAsync (Task.Async.await ⟨cell, token⟩)
+
+/-- Poll a Join with the shared fuel. Each miss runs the single-carrier
+driver's own `driveOnce true` (park capped at 100 ms), enqueues a marker on the
+executor's shared inject, awaits the Join the marker resolves through the same
+inject, then re-inspects the event. FIFO delivery runs the peer continuations
+before the poll continuation. The fetch clock is never touched; `none` means
+the 16-turn fuel expired with the event absent. -/
+private partial def pollJoin {α : Type} (fuel : IO.Ref Nat)
+    (push : Task.Item → BaseIO Unit) (join : Task.Join α) :
+    Task.EAsync IO.Error (Option α) := do
+  match ← liftIOAsync (Task.Join.value? join) with
+  | some value => pure (some value)
+  | none =>
+    let remaining ← liftIOAsync fuel.get
+    if remaining == 0 then pure none
+    else do
+      liftIOAsync (fuel.set (remaining - 1))
+      let _ ← liftIOAsync (Runtime.Io.driveOnce true)
+      pushMarker push
+      pollJoin fuel push join
+
+/-- Poll a fetch's result cell with the shared fuel. On a miss it may advance
+only an actually registered 5 ms fetch poll tick; it never advances an
+unregistered clock. The 16-turn fuel is at most 80 ms of fake time and bounds
+the single-carrier pump path at 1.6 s; there is no elapsed-time assertion.
+Exhaustion leaves the clock fixed and returns `none`. -/
+private partial def pollJoinWake {α : Type} (fuel : IO.Ref Nat)
+    (push : Task.Item → BaseIO Unit) (harness : Runtime.HarnessClock)
+    (join : Task.Join α) : Task.EAsync IO.Error (Option α) := do
+  match ← liftIOAsync (Task.Join.value? join) with
+  | some value => pure (some value)
+  | none =>
+    let remaining ← liftIOAsync fuel.get
+    if remaining == 0 then pure none
+    else do
+      liftIOAsync (fuel.set (remaining - 1))
+      let _ ← liftIOAsync (Runtime.Io.driveOnce true)
+      pushMarker push
+      let timers ← liftIOAsync (Runtime.HarnessClock.pending harness)
+      if timers > 0 then
+        let _ ← liftIOAsync (Runtime.HarnessClock.advance harness)
+        pure ()
+      else pure ()
+      pollJoinWake fuel push harness join
+
+/-- C8: one public fetch asks for two messages; the peer sends a delivery, a
+status-100 idle heartbeat and a second delivery on the same reply inbox. The
+fetch clock is the fixture's harness clock; `pollJoinWake` may advance only an
+actually registered 5 ms fetch poll tick on a miss (at most 16 ticks, 80 ms),
+and the peer's UNSUB is observed with the shared marker poll. -/
+private def fetchBody {cap : Nat} (peer : FetchPeer)
+    (harness : Runtime.HarnessClock)
+    (executor : Sched.Executor LeanIn.Task.Item cap) :
+    Task.EAsync IO.Error (List Relation) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  let client ←
+    match ← captureClient
+        (Nats.Transport.LeanIn.Client.Testing.startWithFetchClock
+          { endpoint := .tcp "127.0.0.1" peer.port 65536,
+            connectTimeoutMs := 5000, inboxId := fetchInboxId }
+          (Runtime.HarnessClock.clock harness)) with
+    | .ok client => pure client
+    | .error error =>
+      throw (IO.userError s!"the fetch client did not start: {error.message}")
+  let fuel ← liftIOAsync (IO.mkRef fetchPollFuel)
+  let push := Runtime.sharedPush executor
+  let resultCell ← (liftIOAsync (Task.Join.new : IO
+      (Task.Join (Except Nats.Transport.LeanIn.ClientError
+        Nats.JetStream.Fetch.Batch))) :
+    Task.EAsync IO.Error (Task.Join (Except Nats.Transport.LeanIn.ClientError
+      Nats.JetStream.Fetch.Batch)))
+  let _ ← Task.MonadAsync.spawn do
+    let outcome ← fetchOutcome client 2 2000
+    let cellPush ← Task.EAsync.ofAsync Task.Async.push
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (Task.Join.resolveFirst resultCell cellPush outcome))
+  let result? ← pollJoinWake fuel push harness resultCell
+  let withdrawn ← pollJoin fuel push peer.withdrawnCell
+  let snapshot ← liftIOAsync peer.snapshot
+  let events ← liftIOAsync peer.events
+  closeClient client
+  let inbox0 := fetchInbox fetchInboxId 0
+  let requestSubject := fetchRequestSubject fetchStreamName fetchConsumerName
+  let expected : List (String × Option String × String) :=
+    [(inbox0, some "ack.first", "first delivery"),
+     (inbox0, some "ack.second", "second delivery")]
+  let batch :=
+    match result? with
+    | some (.ok value) => some value
+    | _ => none
+  let bindingHolds :=
+    snapshot.subscriptions.map (fun pair => pair.1) == [inbox0] &&
+    snapshot.publications == [(requestSubject, some inbox0)]
+  let orderedHolds :=
+    match batch with
+    | some value =>
+      value.messages.map fetchMessageView == expected &&
+      value.messages.length == 2 && value.status == none
+    | none => false
+  let heartbeatHolds :=
+    events.contains "idle heartbeat sent" &&
+    (match batch with
+     | some value =>
+       value.messages.length == 2 &&
+       value.messages.all (fun msg => msg.headers == none)
+     | none => false)
+  let withdrawnHolds :=
+    withdrawn.isSome &&
+    (match snapshot.subscriptions with
+     | [(subject, sid)] =>
+       subject == inbox0 && snapshot.unsubscribed == [sid]
+     | _ => false)
+  pure
+    [ { name := "c5-fetch-inbox-binding", holds := bindingHolds,
+        detail := s!"the peer parsed SUB subject {repr (snapshot.subscriptions.map (fun pair => pair.1))} and PUB {repr snapshot.publications}; the expected reply inbox is {repr inbox0} on {repr requestSubject}" },
+      { name := "c5-fetch-ordered-bounded", holds := orderedHolds,
+        detail := s!"the two-message fetch returned {renderFetchOutcomeOption result?}; the expected ordered messages are {repr expected} within the requested bound of 2" },
+      { name := "c5-fetch-idle-heartbeat-ignored", holds := heartbeatHolds,
+        detail := s!"the peer sent a status-100 idle heartbeat between the two deliveries; the two-message fetch returned {renderFetchOutcomeOption result?}" },
+      { name := "c5-fetch-inbox-withdrawn", holds := withdrawnHolds,
+        detail := s!"the peer parsed UNSUB sids {repr snapshot.unsubscribed} for the SUB {repr (snapshot.subscriptions.map (fun pair => pair.2))}; the withdrawal event was observed: {withdrawn.isSome}" } ]
+
+/-- C10: Given a completed one-message fetch on the same client, one
+terminal-status fetch asks for three messages; the peer sends one delivery and
+a terminal 404 on the second inbox. The fetch clock is the fixture's harness
+clock; `pollJoinWake` may advance only an actually registered 5 ms fetch poll
+tick on a miss (at most 16 ticks, 80 ms), and the second UNSUB is observed with
+the shared marker poll. -/
+private def fetchBodyTerminal {cap : Nat} (peer : FetchPeer)
+    (harness : Runtime.HarnessClock)
+    (executor : Sched.Executor LeanIn.Task.Item cap) :
+    Task.EAsync IO.Error (List Relation) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  let client ←
+    match ← captureClient
+        (Nats.Transport.LeanIn.Client.Testing.startWithFetchClock
+          { endpoint := .tcp "127.0.0.1" peer.port 65536,
+            connectTimeoutMs := 5000, inboxId := fetchInboxId }
+          (Runtime.HarnessClock.clock harness)) with
+    | .ok client => pure client
+    | .error error =>
+      throw (IO.userError s!"the fetch client did not start: {error.message}")
+  let fuel ← liftIOAsync (IO.mkRef fetchPollFuel)
+  let push := Runtime.sharedPush executor
+  let priorCell ← (liftIOAsync (Task.Join.new : IO
+      (Task.Join (Except Nats.Transport.LeanIn.ClientError
+        Nats.JetStream.Fetch.Batch))) :
+    Task.EAsync IO.Error (Task.Join (Except Nats.Transport.LeanIn.ClientError
+      Nats.JetStream.Fetch.Batch)))
+  let _ ← Task.MonadAsync.spawn do
+    let outcome ← fetchOutcome client 1 2000
+    let cellPush ← Task.EAsync.ofAsync Task.Async.push
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (Task.Join.resolveFirst priorCell cellPush outcome))
+  let prior? ← pollJoinWake fuel push harness priorCell
+  let priorWithdrawn ← pollJoin fuel push peer.withdrawnCell
+  let priorHolds :=
+    match prior? with
+    | some (.ok _) => true
+    | _ => false
+  if !priorHolds || priorWithdrawn.isNone then
+    throw (IO.userError
+      "C10 Given: the one-message fetch did not complete and withdraw inbox0")
+  let terminalCell ← (liftIOAsync (Task.Join.new : IO
+      (Task.Join (Except Nats.Transport.LeanIn.ClientError
+        Nats.JetStream.Fetch.Batch))) :
+    Task.EAsync IO.Error (Task.Join (Except Nats.Transport.LeanIn.ClientError
+      Nats.JetStream.Fetch.Batch)))
+  let _ ← Task.MonadAsync.spawn do
+    let outcome ← fetchOutcome client 3 2000
+    let cellPush ← Task.EAsync.ofAsync Task.Async.push
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (Task.Join.resolveFirst terminalCell cellPush outcome))
+  let terminal? ← pollJoinWake fuel push harness terminalCell
+  let withdrawn ← pollJoin fuel push peer.withdrawnSecondCell
+  let snapshot ← liftIOAsync peer.snapshot
+  let events ← liftIOAsync peer.events
+  closeClient client
+  let inbox0 := fetchInbox fetchInboxId 0
+  let inbox1 := fetchInbox fetchInboxId 1
+  let requestSubject := fetchRequestSubject fetchStreamName fetchConsumerName
+  let expectedTerminal : List (String × Option String × String) :=
+    [(inbox1, some "ack.terminal", "terminal delivery")]
+  let terminalBatch :=
+    match terminal? with
+    | some (.ok value) => some value
+    | _ => none
+  let bindingHolds :=
+    snapshot.subscriptions.map (fun pair => pair.1) == [inbox0, inbox1] &&
+    snapshot.publications ==
+      [(requestSubject, some inbox0), (requestSubject, some inbox1)]
+  let terminalHolds :=
+    match terminalBatch with
+    | some value =>
+      value.messages.map fetchMessageView == expectedTerminal &&
+      (match value.status with
+       | some (.noMessages description) =>
+         fetchDescriptionText description == "No Messages"
+       | _ => false)
+    | none => false
+  let withdrawnHolds :=
+    withdrawn.isSome &&
+    (match snapshot.subscriptions with
+     | [(subject0, sid0), (subject1, sid1)] =>
+       subject0 == inbox0 && subject1 == inbox1 &&
+         snapshot.unsubscribed == [sid0, sid1]
+     | _ => false)
+  pure
+    [ { name := "c10-fetch-terminal-binding", holds := bindingHolds,
+        detail := s!"the peer parsed SUB subjects {repr (snapshot.subscriptions.map (fun pair => pair.1))} and PUBs {repr snapshot.publications}; the expected second reply inbox is {repr inbox1} on {repr requestSubject}" },
+      { name := "c10-fetch-terminal-status", holds := terminalHolds,
+        detail := s!"the terminal fetch returned {renderFetchOutcomeOption terminal?}; the expected terminal status is a 404 with description {repr "No Messages"} on {repr inbox1}" },
+      { name := "c10-fetch-terminal-withdrawn", holds := withdrawnHolds,
+        detail := s!"the peer parsed UNSUB sids {repr snapshot.unsubscribed}; the second SUB sid belongs to {repr inbox1}; the withdrawal event was observed: {withdrawn.isSome}; the peer log was {repr events}" } ]
+
+/-- The local deadline the harness scenario configures, in milliseconds: one
+idle poll's quantum, so the single manual advance reaches it exactly. -/
+private def fetchDeadlineMs : Nat := 5
+
+/-- The deadline body: one public `Client.fetch` asks for three messages with the
+configured local deadline on the caller-supplied clock. The peer sends one
+delivery after a probe `PING`/`PONG`, and the driver polls the live events with
+one shared fuel; when the fetch poll timer is registered and the fetch is still
+pending, it advances the clock once to the deadline and observes the return and
+the inbox withdrawal. -/
+private def fetchDeadlineBody {cap : Nat} (peer : FetchPeer)
+    (harness : Runtime.HarnessClock)
+    (executor : Sched.Executor LeanIn.Task.Item cap)
+    (fetchClock : Runtime.Clock) (wait : FetchWait) :
+    Task.EAsync IO.Error (List Relation) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  let result ← liftIOAsync (Std.Mutex.new
+    (none : Option (Except Nats.Transport.LeanIn.ClientError
+      Nats.JetStream.Fetch.Batch)))
+  let cell : FetchRunCell := { result, wait }
+  let fuel ← liftIOAsync (IO.mkRef fetchPollFuel)
+  let push := Runtime.sharedPush executor
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .tcp "127.0.0.1" peer.port 65536,
+      connectTimeoutMs := 5000, inboxId := fetchInboxId }
+  let client ←
+    match ← captureClient
+        (Nats.Transport.LeanIn.Client.Testing.startWithFetchClock config fetchClock) with
+    | .ok client => pure client
+    | .error error =>
+      throw (IO.userError s!"the harness client did not start: {error.message}")
+  let _ ← Task.MonadAsync.spawn do
+    let outcome ← fetchOutcome client 3 fetchDeadlineMs
+    cell.write outcome
+  let sent ← pollJoin fuel push peer.deliverySentCell
+  let sentHolds := sent.isSome
+  let acked ← pollJoin fuel push peer.deliveryCell
+  let ackHolds := sentHolds && acked.isSome
+  let requestSeen ← pollJoin fuel push peer.requestCell
+  let requestHolds := requestSeen.isSome
+  let armed ← pollJoin fuel push wait.armedOrReturned
+  let armHolds := ackHolds && requestHolds && armed.isSome
+  let pending ← liftIOAsync cell.read
+  let pendingHolds := armHolds && pending.isNone
+  let nowBeforeMs ← liftIOAsync (Runtime.HarnessClock.now harness)
+  let timers ← liftIOAsync (Runtime.HarnessClock.pending harness)
+  let deadlineReady := pendingHolds && timers > 0
+  let (returned, rearmed, horizon) ←
+    if deadlineReady then do
+      let armCell ← (liftIOAsync (Task.Join.new : IO (Task.Join Unit)) :
+        Task.EAsync IO.Error (Task.Join Unit))
+      liftIOAsync (wait.nextArm.atomically do
+        set (some armCell : Option (Task.Join Unit)))
+      if ← (liftIOAsync (Runtime.HarnessClock.advance harness) :
+          Task.EAsync IO.Error Bool) then do
+        let returned? ← pollJoin fuel push wait.returned
+        let rearmed? ←
+          if returned?.isNone then pollJoin fuel push armCell else pure none
+        match returned?, rearmed? with
+        | some _, _ => pure (true, false, false)
+        | none, some _ => pure (false, true, false)
+        | none, none => pure (false, false, true)
+      else pure (false, false, false)
+    else pure (false, false, false)
+  let outcome? ← liftIOAsync cell.read
+  let returnedNow ← liftIOAsync (Runtime.HarnessClock.now harness)
+  closeClient client
+  let closed? ← pollJoin fuel push peer.closedCell
+  let closedHolds := closed?.isSome
+  let unsubNow ← liftIOAsync (Runtime.HarnessClock.now harness)
+  let snapshot ← liftIOAsync peer.snapshot
+  let events ← liftIOAsync peer.events
+  let inbox := fetchInbox fetchInboxId 0
+  let requestSubject := fetchRequestSubject fetchStreamName fetchConsumerName
+  let bindingHolds :=
+    snapshot.subscriptions.map (fun pair => pair.1) == [inbox] &&
+    snapshot.publications == [(requestSubject, some inbox)]
+  let partialHolds :=
+    armHolds && returned && !rearmed && !horizon &&
+    match outcome? with
+    | some (.ok batch) =>
+      batch.messages.map fetchMessageView ==
+        [(inbox, some "ack.paced", "paced delivery")] &&
+      batch.messages.length == 1 && batch.status == none &&
+      returnedNow >= fetchDeadlineMs
+    | _ => false
+  let withdrawnHolds :=
+    closedHolds &&
+    (match snapshot.subscriptions with
+     | [(_, sid)] => snapshot.unsubscribed == [sid]
+     | _ => false) &&
+    events.contains "deadline delivery sent" &&
+    events.contains "deadline withheld until UNSUB" &&
+    unsubNow >= fetchDeadlineMs
+  pure
+    [ { name := "c5-fetch-deadline-pending-before-advance", holds := pendingHolds,
+        detail := s!"after the peer acknowledged the one delivery and before any HarnessClock advance, the fetch result was {renderFetchOutcomeOption pending} at HarnessClock {nowBeforeMs} ms; fetch poll timers pending: {timers}" },
+      { name := "c5-fetch-deadline-binding", holds := bindingHolds,
+        detail := s!"the peer parsed SUB subject {repr (snapshot.subscriptions.map (fun pair => pair.1))} and PUB {repr snapshot.publications}; the expected reply inbox is {repr inbox} on {repr requestSubject}" },
+      { name := "c5-fetch-deadline-partial", holds := partialHolds,
+        detail := s!"the three-message fetch with a {fetchDeadlineMs} ms local deadline returned {renderFetchOutcomeOption outcome?} at HarnessClock {returnedNow} ms; one delivery was sent and the remainder withheld; re-armed instead of returning: {rearmed}; fuel expired without a return: {horizon}" },
+      { name := "c5-fetch-deadline-withdraws-inbox", holds := withdrawnHolds,
+        detail := s!"the peer withheld the remaining replies until it parsed UNSUB {repr snapshot.unsubscribed} for the SUB sid at HarnessClock {unsubNow} ms; connection-end fuel expired: {!closedHolds}; its log was {repr events}" } ]
+
+/-- C11's local deadline, in milliseconds: the fetch clock jumps from the
+pre-deadline instant to exactly this reading. -/
+private def fetchEndedDeadlineMs : Nat := 20
+
+/-- The pre-deadline reading the one-shot jump returns while it advances the
+harness clock to the deadline. -/
+private def fetchEndedPreDeadlineMs : Nat := 10
+
+/-- The batch C11 asks for; the peer supplies only its one-message prefix. -/
+private def fetchEndedBatch : Nat := 2
+
+/-- C11's one reply and its acknowledgement subject. -/
+private def fetchEndedReplyAck : String := "ack.prefix"
+private def fetchEndedReplyPayload : String := "prefix delivery"
+
+/-- C11: one public fetch of two messages with a 20 ms local deadline against
+a peer that supplies one reply and then ends the connection.  The fixture
+releases that reply only after the receive poll is armed, waits for the client
+to end under the peer's EOF, then fires the armed poll so the next iteration
+takes the queued prefix and reaches the ended mailbox.  The one-shot clock
+jump makes the ended branch's deadline re-read see 20 ms. -/
+private def fetchEndedBody {cap : Nat} (peer : FetchPeer)
+    (harness : Runtime.HarnessClock)
+    (executor : Sched.Executor LeanIn.Task.Item cap) :
+    Task.EAsync IO.Error (List Relation) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  let pollArmed ← (liftIOAsync (Task.Join.new : IO (Task.Join Unit)) :
+    Task.EAsync IO.Error (Task.Join Unit))
+  let phase ← liftIOAsync (IO.mkRef 0)
+  let base := Runtime.HarnessClock.clock harness
+  let clock : Runtime.Clock :=
+    { now := do
+        let current ← phase.get
+        if current == 1 then do
+          phase.set 2
+          let millis ← Runtime.HarnessClock.now harness
+          pure (millis * fetchNanosecondsPerMillisecond)
+        else if current == 2 then do
+          phase.set 3
+          Runtime.HarnessClock.schedule harness fetchEndedDeadlineMs (pure ())
+          let _ ← Runtime.HarnessClock.advance harness
+          pure (fetchEndedPreDeadlineMs * fetchNanosecondsPerMillisecond)
+        else do
+          let millis ← Runtime.HarnessClock.now harness
+          pure (millis * fetchNanosecondsPerMillisecond)
+      sleep := fun d => ⟨fun k ctx => do
+          (base.sleep d).step k ctx
+          Task.Join.resolveFirst pollArmed ctx.resumeShared ()⟩
+      schedule := fun _ _ _ => pure ()
+      scheduleCancel := fun _ _ _ _ => pure (pure ())
+      swept := false }
+  let fuel ← liftIOAsync (IO.mkRef fetchPollFuel)
+  let push := Runtime.sharedPush executor
+  let resultCell ← (liftIOAsync (Task.Join.new : IO
+      (Task.Join (Except Nats.Transport.LeanIn.ClientError
+        Nats.JetStream.Fetch.Batch))) :
+    Task.EAsync IO.Error (Task.Join (Except Nats.Transport.LeanIn.ClientError
+      Nats.JetStream.Fetch.Batch)))
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .tcp "127.0.0.1" peer.port 65536,
+      connectTimeoutMs := 5000, inboxId := fetchInboxId }
+  let client ←
+    match ← captureClient
+        (Nats.Transport.LeanIn.Client.Testing.startWithFetchClock config clock) with
+    | .ok client => pure client
+    | .error error =>
+      throw (IO.userError s!"the C11 client did not start: {error.message}")
+  let _ ← Task.MonadAsync.spawn do
+    let outcome ← fetchOutcome client fetchEndedBatch fetchEndedDeadlineMs
+    let cellPush ← Task.EAsync.ofAsync Task.Async.push
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (Task.Join.resolveFirst resultCell cellPush outcome))
+  let requestSeen ← pollJoin fuel push peer.requestCell
+  let armedSeen ← pollJoin fuel push pollArmed
+  let released ← peer.releaseOneReply hooks
+  let watcher ← Task.MonadAsync.spawn
+    (captureClient (Nats.Transport.LeanIn.Client.waitClosedDetailed client))
+  let ended ← pollJoin fuel push watcher.cell
+  let pendingBefore ← liftIOAsync (Runtime.HarnessClock.pending harness)
+  liftIOAsync (phase.set 1)
+  let advanced ← liftIOAsync (Runtime.HarnessClock.advance harness)
+  let result? ← pollJoin fuel push resultCell
+  let snapshot ← liftIOAsync peer.snapshot
+  let events ← liftIOAsync peer.events
+  let _ ← captureClient (Nats.Transport.LeanIn.Client.close client)
+  let inbox := fetchInbox fetchInboxId 0
+  let requestSubject := fetchRequestSubject fetchStreamName fetchConsumerName
+  let bindingHolds :=
+    (match snapshot.subscriptions with
+     | [(subject, _)] => subject == inbox
+     | _ => false) &&
+    snapshot.publications == [(requestSubject, some inbox)] &&
+    events.contains "c11 reply sent"
+  let partialHolds :=
+    requestSeen.isSome && armedSeen.isSome && released && ended.isSome &&
+    (match result? with
+     | some (.ok batch) =>
+       batch.messages.map fetchMessageView ==
+         [(inbox, some fetchEndedReplyAck, fetchEndedReplyPayload)] &&
+       batch.messages.length == 1 && batch.status == none
+     | _ => false)
+  pure
+    [ { name := "c11-fetch-partial-batch", holds := partialHolds,
+        detail := s!"the {fetchEndedBatch}-message fetch with a {fetchEndedDeadlineMs} ms local deadline returned {renderFetchOutcomeOption result?} after the peer ended the connection; the ended watcher fired: {ended.isSome}; the armed poll timer count before the advance was {pendingBefore}; the advance fired: {advanced}" },
+      { name := "c11-fetch-exact-inbox", holds := bindingHolds,
+        detail := s!"the peer parsed SUB subjects {repr (snapshot.subscriptions.map (fun pair => pair.1))} and PUB {repr snapshot.publications}; the expected reply inbox is {repr inbox} on {repr requestSubject}; the reply was released: {released}" } ]
+
+/-- Run the ended-inbox deadline tie on the fixture harness clock. -/
+private def scenarioFetchEnded : IO (List Relation) := do
+  let peer ← FetchPeer.start
+  let peer : FetchPeer := { peer with endAfterOneReply := true }
+  let harness ← Runtime.HarnessClock.new
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  match ← runClientManual "C5/fetch-ended" executor
+      (fetchEndedBody peer harness executor) with
+  | .error error => throw (IO.userError s!"C5/fetch-ended: {error}")
+  | .ok relations => pure relations
+
+/-- Run the bounded-batch contract with registered 5 ms poll-tick advancement. -/
+private def scenarioFetch : IO (List Relation) := do
+  let peer ← FetchPeer.start
+  let peer : FetchPeer := { peer with scriptOnSubscribe := true }
+  let harness ← Runtime.HarnessClock.new
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  match ← runClientManual "C5/fetch" executor
+      (fetchBody peer harness executor) with
+  | .error error => throw (IO.userError s!"C5/fetch: {error}")
+  | .ok relations => pure relations
+
+/-- Run the terminal-status contract with registered 5 ms poll-tick advancement. -/
+private def scenarioFetchTerminal : IO (List Relation) := do
+  let peer ← FetchPeer.start
+  let peer : FetchPeer := { peer with scriptOnSubscribe := true,
+                                      oneMessageGiven := true }
+  let harness ← Runtime.HarnessClock.new
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  match ← runClientManual "C5/fetch-terminal" executor
+      (fetchBodyTerminal peer harness executor) with
+  | .error error => throw (IO.userError s!"C5/fetch-terminal: {error}")
+  | .ok relations => pure relations
+
+/-- Run the local-deadline contract on the manually advanced harness clock. -/
+private def scenarioFetchDeadline : IO (List Relation) := do
+  let peer ← FetchPeer.start
+  let peer : FetchPeer := { peer with deliverOnSubscribe := true }
+  let harness ← Runtime.HarnessClock.new
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let wait ← FetchWait.new
+  let base := Runtime.HarnessClock.clockWithWake harness
+    (Runtime.sharedPush executor)
+  let fetchClock := fetchWaitClock base wait
+  match ← runClientManual "C5/fetch-deadline" executor
+      (fetchDeadlineBody peer harness executor fetchClock wait) with
+  | .error error => throw (IO.userError s!"C5/fetch-deadline: {error}")
+  | .ok relations => pure relations
+
 /-! ## Selector entry points -/
 
 /-- Emit one scenario's relations, remembering whether any failed. -/
@@ -4835,6 +5933,19 @@ private def finishAccumulated (name : String) (failedRef : IO.Ref Bool) :
 /-- Run one scenario, emit its relations as they complete, and keep going. -/
 private def step (failedRef : IO.Ref Bool) (action : IO (List Relation)) : IO Unit := do
   emitScenario failedRef (← action)
+
+/-- The `fetch` selector: the bounded batch and the local deadline against
+controlled peers, with no broker. -/
+private def runFetch : IO UInt32 := do
+  let failedRef ← IO.mkRef false
+  try
+    step failedRef scenarioFetch
+    step failedRef scenarioFetchTerminal
+    step failedRef scenarioFetchDeadline
+    step failedRef scenarioFetchEnded
+    finishAccumulated "fetch" failedRef
+  catch error =>
+    setupFailure s!"fetch: {error}"
 
 /-- The `tcp` selector: the accepted route, the plaintext control, the WebSocket
 refusals, the gated handshake, the no-greeting deadline, the held transition's
@@ -4987,6 +6098,7 @@ def main (args : List String) : IO UInt32 :=
   | [] => runAll [("tcp", runTcp), ("tls", runTls), ("lifecycle", runLifecycle),
                   ("errors", runErrors)] 0
   | ["tcp"] => runTcp
+  | ["fetch"] => runFetch
   | ["ws"] => runWs
   | ["wss"] => runWss
   | ["tls"] => runTls

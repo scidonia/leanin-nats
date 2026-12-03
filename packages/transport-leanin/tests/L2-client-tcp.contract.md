@@ -1,6 +1,6 @@
 # The public LeanIn client over plaintext TCP
 
-Eight contracts drive `Nats.Transport.LeanIn.Client.start` over `Endpoint.tcp`
+The contracts drive `Nats.Transport.LeanIn.Client.start` over `Endpoint.tcp`
 from the application caller's side. One starts and closes the accepted
 plaintext route against a real loopback `nats-server` 2.15.3 and records the
 independent plaintext control the transport suite is read against; one asks the
@@ -14,10 +14,16 @@ one confirms that a real broker's deliveries reach the subscription whose
 with a second public client as responder, binding each caller result to the
 reply inbox the broker delivered for that request; one publishes with a
 caller header block and binds both the broker's parsed `HPUB` and the
-subscriber's delivered headers to that block; and one asks a real JetStream
-pull consumer for its short stored message through public `Client.request`,
-binding the returned subject and bytes to the seeded message under the default
-65,536-byte endpoint read size.
+subscriber's delivered headers to that block; one asks a real JetStream pull
+consumer for its short stored message through public `Client.request`, binding
+the returned subject and bytes to the seeded message under the default
+65,536-byte endpoint read size; and four drive public `Client.fetch` against a
+controlled loopback peer: one binds the consumer-next request to its `FETCH`
+inbox and returns the ordered bounded batch, one binds a second fetch's
+terminal status to its own inbox, one observes the local deadline's partial
+prefix and inbox withdrawal on a caller-supplied harness clock, and one ends
+the connection after a single reply so the ended branch has to re-read the
+local deadline and return the partial batch instead of the client-end error.
 
 Every action is a public `Client` operation. The real server is one process per
 success contract, with a temporary configuration, OS-chosen loopback ports and
@@ -26,7 +32,9 @@ a debug/trace log; the controlled peers are loopback listeners in
 an ordered event log at the site each event was learned.
 
 The driver is `NatsTransportLeanInTest.ContractClient`, built as the
-non-default `nats-transport-leanin-contract-client` target. The `tcp` selector
+non-default `nats-transport-leanin-contract-client` target. The `fetch` selector
+uses one controlled loopback peer per scenario and reaches no broker, so it
+names no server version. The `tcp` selector
 prints one `CLIENT|<relation>|PASS|…` or `CLIENT|<relation>|FAIL|…` line per
 relation and ends with `CLIENT|result|PASS|tcp` or
 `CLIENT|result|FAIL|tcp`. It exits `0` when every relation holds, `1` when a
@@ -39,6 +47,7 @@ Focused runs, from the repository root:
 ```sh
 nix develop -c bash -c 'unset NATS_LEANIN_C4_TEST_MODE; cd packages/transport-leanin && lake build nats-transport-leanin-contract-client'
 nix develop -c bash -c 'unset NATS_LEANIN_C4_TEST_MODE; cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-client tcp'
+nix develop -c bash -c 'cd packages/transport-leanin && lake exe nats-transport-leanin-contract-client fetch'
 ```
 
 The C4 scenario uses the test-only seam `NATS_LEANIN_C4_TEST_MODE`, which is
@@ -301,3 +310,125 @@ subscriber actually parsed. Binding the broker's declared block and total
 sizes to the caller's block's own encoding and payload, on a connection
 distinct from the subscriber's, together with the subscriber's exact subject,
 payload and headers, makes both halves of the promise observable at once.
+
+## C8 — a fetch's reply inbox binds one bounded batch
+
+- **Actor:** an application caller invoking public `Client.fetch` once for two
+  messages.
+- **Boundary:** that one public call against a controlled loopback peer; the
+  peer parses the `SUB` and the consumer-next `PUB` and answers on the reply
+  inbox the request names.
+- **Given:** the peer has answered the handshake; the caller's configured
+  `inboxId` is `fetchcontracts`; the peer scripts the request with a delivery
+  `first delivery`, a status-100 idle heartbeat and a second delivery.
+- **When:** the caller asks for a batch of two.
+- **Then:** the peer's parsed `SUB` subject is exactly
+  `FETCH.fetchcontracts.0`, and the consumer-next `PUB` names that exact inbox
+  as its reply on `$JS.API.CONSUMER.MSG.NEXT.ORDERS.WORKERS`
+  (`c5-fetch-inbox-binding`); the fetch returns exactly the two deliveries in
+  arrival order, each with its acknowledged reply and body, at the requested
+  bound of two and with no status (`c5-fetch-ordered-bounded`); the status-100
+  idle heartbeat between the two deliveries of that one bounded fetch
+  contributes no message and no terminal status
+  (`c5-fetch-idle-heartbeat-ignored`); and the peer parses `UNSUB` for that
+  `SUB` sid (`c5-fetch-inbox-withdrawn`). A message is compared as its parsed
+  subject, reply and body, not as concatenated text.
+
+**Why:** a fetch that published to a shared inbox, or one that counted the
+idle heartbeat as a delivery, would still return messages while binding the
+wrong stream of replies. Deriving the inbox from the configured `inboxId` and
+the client's own fetch counter, then binding the consumer-next `PUB` reply to
+the `SUB` that received it, fails if the request and the batch are not one
+inbox. The heartbeat sits between the two deliveries of the one bounded fetch;
+counting it would change the retained messages or end the batch early.
+
+## C10 — a second fetch's terminal status is bound to its own inbox
+
+- **Actor:** an application caller invoking public `Client.fetch` once for three
+  messages on a client whose Given fetch of one message has already completed.
+- **Boundary:** that terminal public call against a controlled loopback peer;
+  the peer parses the second `SUB` and consumer-next `PUB` and answers on that
+  reply inbox.
+- **Given:** the peer has answered the handshake; the caller's client has
+  completed a one-message fetch whose `FETCH.fetchcontracts.0` inbox was
+  withdrawn; the peer scripts the second request with one delivery and a
+  terminal 404 `No Messages`.
+- **When:** the caller asks for a batch of three.
+- **Then:** the peer's parsed `SUB` subjects are `FETCH.fetchcontracts.0` and
+  `FETCH.fetchcontracts.1`, and the second consumer-next `PUB` names
+  `FETCH.fetchcontracts.1` as its reply (`c10-fetch-terminal-binding`); the
+  terminal fetch returns its one delivery and the 404 `No Messages` on that
+  second inbox (`c10-fetch-terminal-status`); and the peer parses `UNSUB` for
+  the second `SUB` sid (`c10-fetch-terminal-withdrawn`).
+
+**Why:** the second fetch must advance the client's fetch counter and bind its
+terminal status to the inbox it allocated, not to the first fetch's inbox or to
+the delivery's arrival order. Establishing the one-message completed fetch in
+the Given makes the second inbox and its withdrawn state observable against a
+real completed use of the same client.
+
+## C9 — a fetch's local deadline keeps the partial prefix and withdraws the inbox
+
+- **Actor:** an application caller invoking public `Client.fetch` once for three
+  messages on a client whose fetch deadline is measured on the caller's harness
+  clock.
+- **Boundary:** that one public call against a controlled loopback peer that
+  sends one delivery after a probe `PING`/`PONG` and withholds the remainder
+  until it parses the caller's `UNSUB`.
+- **Given:** the peer has answered the handshake and records the exact `SUB`
+  and `PUB`; its one delivery is sent on the fetch inbox and is followed by a
+  second `PING`, whose `PONG` shows the delivery was routed. The caller's client
+  measures its fetch deadline on a harness clock the fixture controls and
+  advances manually at the deadline.
+- **When:** the caller asks for a batch of three with a 5 ms local deadline.
+- **Then:** before the deadline the fetch result is still pending
+  (`c5-fetch-deadline-pending-before-advance`); after the deadline the call
+  returns one `paced delivery` in the `FETCH.fetchcontracts.0` inbox with
+  `none` status, so the partial prefix is preserved, and the return is observed
+  at or after the 5 ms deadline (`c5-fetch-deadline-partial`); the peer's parsed
+  `SUB` and `PUB` bind that inbox to the request
+  (`c5-fetch-deadline-binding`); and the peer parses `UNSUB` for that exact
+  `SUB` sid at or after the deadline and records that it withheld the remainder
+  until that withdrawal (`c5-fetch-deadline-withdraws-inbox`).
+
+**Why:** the deadline is the client's own budget, distinct from the server's
+408, and a batch that discarded its partial prefix on expiry would look the
+same as a poll that arrived too late. The caller's 5 ms deadline fixes the
+instant; the controlled harness clock makes that instant reachable without a
+wall-clock sleep, so the pending observation is made before any advance and the
+return and withdrawal are compared with the same deadline. Comparing the
+retained delivery's inbox, reply and body with the caller's inputs binds the
+partial batch to the call that asked for it and to the cleanup that ended it.
+
+## C11 — an ended fetch inbox at the deadline returns its partial batch
+
+- **Actor:** an application caller invoking public `Client.fetch` once for two
+  messages on a client whose fetch deadline is measured on the caller's harness
+  clock.
+- **Boundary:** that one public call and its one controlled loopback
+  connection. The peer sends one reply on the fetch inbox, observes the
+  matching `PONG` that shows the reply was routed, and ends its write side; its
+  `UNSUB` is not part of the observation because the connection ends first.
+- **Given:** the peer has answered the handshake and records the exact `SUB`
+  and consumer-next `PUB`; the caller asks for two messages with a 20 ms local
+  deadline. The fixture releases the one reply (with its probe `PING`) only
+  after the receive poll is armed, so the reply is queued while the fetch
+  sleeps. It waits for the client's own end under the peer's EOF, then fires the
+  armed poll. A one-shot clock reading returns the pre-deadline instant while it
+  advances the harness clock to 20 ms, so the ended branch's re-read sees the
+  deadline. No wall clock is consulted.
+- **When:** the caller performs the single fetch.
+- **Then:** `c11-fetch-partial-batch` returns the one-message partial batch
+  with `none` status rather than the client-end error, and its message carries
+  the expected payload with the acknowledgement reply; `c11-fetch-exact-inbox`
+  binds the peer's parsed `SUB` and the consumer-next `PUB` reply to
+  `FETCH.fetchcontracts.0`, so the partial batch belongs to the inbox that
+  received it.
+
+**Why:** a mailbox that ends with values still queued reports the queued prefix
+before the end, and a fetch whose deadline is already due at that end must
+return the prefix it holds rather than the terminal error. The fixture fixes the
+poll and the deadline instant so the ended branch and the deadline meet on the
+same read; the exact inbox relation fails a batch that preserved messages from
+another request while reporting the wrong end.
+

@@ -412,6 +412,17 @@ The core library does not provide these, and no theorem is about them:
   service's local `nats-server` v2.15.3 scenarios — service-composition coverage, not
   a dedicated adapter-package broker contract — while the WebSocket adapter has no broker
   contract, and Flow has no broker contract for its external control signal. The
+  LeanIn package also carries a runtime adapter
+  (`NatsTransport/LeanIn/JetStreamRuntime.lean`): its public `Push`, `Flow` and
+  `Pull` entrypoints run the core loops unchanged over a caller-owned runtime
+  handle, blocking pool and client, and its boundary is covered by
+  `packages/transport-leanin/tests/L6-jetstream-runtime.contract.md` —
+  controlled loopback peers for Flow, Pull, Push and a nonblocking subscription
+  read, plus one broker-backed Flow/Pull/Push run against a loopback
+  `nats-server` 2.15.3 with JetStream that asserts its scripted
+  result-before-settlement, fetch-binding, redelivery and acknowledgement-floor
+  relations. It asserts no FlowControl reply and claims nothing for another
+  version, a cluster, accounts or TLS. The
   JetStream
   exchanges observed in the
   tree are the example contracts: the echo example's three real-broker scenarios

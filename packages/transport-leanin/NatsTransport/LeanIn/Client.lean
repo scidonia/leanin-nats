@@ -1,5 +1,7 @@
 import Nats.Client
 import Nats.Connection
+import Nats.JetStream.Fetch.Json
+import Nats.JetStream.Fetch.Receive
 import NatsTransport.LeanIn.Channel
 import LeanIn.Runtime.Time
 import LeanIn.Task.Sync
@@ -58,17 +60,21 @@ instead of interleaving with it.
 mailbox.** A `deliver` effect names its subscription by sid, and the client
 hands the message to exactly that subscription's mailbox, where
 `Subscription.next` takes the oldest message — or `none` once the client has
-ended. An `event` effect is queued on the client's event mailbox, read the same
-way by `nextEvent`. Both mailboxes are unbounded FIFO queues whose waiters are
-LeanIn-task cells, so a producer is never paused by a slow reader and the client
-drops no message: the session's own per-subscription queue bounds and their
-`slowConsumer`/`suspended` events stay the only pressure the model applies.
-Unsubscribing ends that subscription's mailbox the same way — the sid leaves the
-delivery routing, a reader parked in `next` wakes, and the messages already
-handed over stay takeable before the end — while the client and its other
-subscriptions stay live. Closing the client ends both mailboxes after the
-session's queued prefix has been handed over, so a reader drains what is there
-and then sees the end.
+ended. `Subscription.tryNext` reads the same mailbox without waiting: it
+reports `.message` for the oldest queued delivery, `.empty` for an open
+subscription with nothing queued now, or `.ended`, which stays observable
+across repeated reads once the subscription has ended. An `event` effect is
+queued on the client's event mailbox, read the same way by `nextEvent`. Both
+mailboxes are unbounded FIFO queues whose waiters are LeanIn-task cells, so a
+producer is never paused by a slow reader and the client drops no message: the
+session's own per-subscription queue bounds and their `slowConsumer`/`suspended`
+events stay the only pressure the model applies. Unsubscribing ends that
+subscription's mailbox the same way — the sid leaves the delivery routing, a
+reader parked in `next` wakes, and the messages already handed over stay
+takeable before the end, after which every `tryNext` reports `.ended` — while
+the client and its other subscriptions stay live. Closing the client ends both
+mailboxes after the session's queued prefix has been handed over, so a reader
+drains what is there and then sees the end.
 
 **A request settles on its own handle, once.** `Client.request` asks the session
 to begin one instance, which allocates its reply inbox and its handle and emits
@@ -172,6 +178,10 @@ inductive ClientError where
   | peerClosed
   /-- A flush's own deadline expired before its acknowledgement arrived. -/
   | flushTimeout (timeoutMs : Nat)
+  /-- A pull request was refused before anything was sent: a stream or consumer
+  name that is not a single subject token, or a request the encoder will not
+  write. -/
+  | fetchRequest (message : String)
 
 /-- A `ClientError` in words, naming the layer and the repair where there is one. -/
 def ClientError.message : ClientError → String
@@ -214,6 +224,7 @@ def ClientError.message : ClientError → String
   | .peerClosed => "the peer closed the connection"
   | .flushTimeout timeoutMs =>
     s!"the flush was not acknowledged within {timeoutMs} ms"
+  | .fetchRequest message => message
 
 instance : ToString ClientError where
   toString := ClientError.message
@@ -319,6 +330,36 @@ private partial def Mailbox.take {α : Type} (mailbox : Mailbox α) :
           k none ctx'
         else
           (Mailbox.take mailbox).step k ctx') ctx⟩
+
+/-- What a non-blocking take found. -/
+private inductive MailboxTake (α : Type) where
+  /-- The oldest value. -/
+  | value (value : α)
+  /-- The mailbox has ended and holds no further value. -/
+  | ended
+  /-- The mailbox is open but holds no value now. -/
+  | empty
+
+/-- Take one value without parking, reporting the end separately from an empty
+open mailbox. A permit is the right to take one value, so a successful
+acquisition yields either the oldest value or the close signal; an open mailbox
+whose queue is empty is therefore reported without parking. This is the
+read the deadline drain uses, and one caller consumes a mailbox, so it does not
+compete with a parked `take`. A caller that must observe the end again —
+`Subscription.tryNext` — re-releases the close signal it consumes. -/
+private def Mailbox.tryTake {α : Type} (mailbox : Mailbox α) :
+    IO (MailboxTake α) := do
+  if !(← LeanIn.Task.Sync.Semaphore.tryAcquire mailbox.available) then
+    return .empty
+  else
+    let (taken, closed) ← mailbox.queue.atomically do
+      let state ← get
+      let (value?, state') := QueueState.nextItem state
+      set state'
+      return (value?, state'.closed)
+    match taken with
+    | some value => return .value value
+    | none => return (if closed then .ended else .empty)
 
 /-- One subscription's mailbox, found by the sid a delivery names. -/
 private structure MailboxEntry where
@@ -468,6 +509,10 @@ private structure Engine where
   requests : List RequestWaiter := []
   /-- The public flush calls still waiting for their numbered `PONG`. -/
   flushes : List FlushWaiter := []
+  /-- The counter a fetch takes its `FETCH.<inboxId>.<counter>` reply inbox
+  from. It is separate from the request tracker's own counter, so a fetch's
+  inbox never collides with a request's. -/
+  fetchCounter : Nat := 0
   /-- The public drain call waiting for a clean session end, when one is live. -/
   drain : Option (ResultCell (Except ClientError Unit)) := none
   /-- Whether the client has ended; no transition runs once it has. -/
@@ -505,6 +550,42 @@ def Subscription.next (subscription : Subscription) :
     LeanIn.Task.EAsync ClientError (Option Nats.Msg) :=
   LeanIn.Task.EAsync.ofAsync (Mailbox.take subscription.mailbox)
 
+/-- What a nonblocking subscription read found.
+
+`message` is the oldest queued delivery and preserves the mailbox's FIFO order;
+`empty` is an open subscription with no delivery queued now; `ended` is a
+subscription that has been withdrawn by `unsubscribe` or ended with its client,
+with no further delivery queued. -/
+inductive Subscription.TryNextResult where
+  /-- The oldest queued delivery. -/
+  | message (message : Nats.Msg)
+  /-- The subscription has ended and holds no further delivery. -/
+  | ended
+  /-- The subscription is open but holds no delivery now. -/
+  | empty
+
+/-- The next delivery this subscription has already been handed, if any,
+without waiting.
+
+The read never parks: `message` takes the oldest queued delivery, `empty`
+reports an open subscription whose queue is empty now, and `ended` reports a
+withdrawn or client-ended subscription. `ended` is stable: once the mailbox's
+queued prefix is drained, every later read reports `ended` again rather than
+`empty`, so a polling caller does not retry a dead subscription. As with
+`Subscription.next`, one caller consumes a subscription. -/
+def Subscription.tryNext (subscription : Subscription) :
+    LeanIn.Task.EAsync ClientError Subscription.TryNextResult :=
+  ⟨fun k ctx => do
+    match ← Mailbox.tryTake subscription.mailbox with
+    | .value message => k (.ok (.message message)) ctx
+    | .empty => k (.ok .empty) ctx
+    | .ended =>
+      -- Mirror `Mailbox.take`: the close signal the read consumed is released
+      -- on this step's own route, so the ended state stays observable and every
+      -- later read reports it again.
+      LeanIn.Task.Sync.Semaphore.release subscription.mailbox.available ctx.resume
+      k (.ok .ended) ctx⟩
+
 /-- A connected client: the established byte channel, the session and mailboxes
 it drives, the gate every transition and its effects run under, and the event
 mailbox its reports land in. The constructor and the channel are private, so a
@@ -521,6 +602,12 @@ structure Client where
   private events : Mailbox Nats.Event
   /-- The clock the configured deadlines run on. -/
   private clock : LeanIn.Runtime.Clock
+  /-- The clock a fetch's local deadline is measured on and its idle polls
+  sleep on. `start` installs the same live clock as `clock`, so a production
+  fetch reads the ordinary monotone source; only the test seam in
+  `Client.Testing` replaces it, which is why no request, flush or drain
+  deadline observes a test clock. -/
+  private fetchClock : LeanIn.Runtime.Clock
   /-- The token the core builds request inboxes from. -/
   private inboxId : String
   /-- The client's latched detailed terminal result: the first typed terminal
@@ -622,6 +709,9 @@ private def endCauseText (error : ClientError) : String :=
   | .protocol reason => reason
   | _ => "the client ended"
 
+private def terminalRefusal (engine : Engine) : ClientError :=
+  .command (.phase (.closed (engine.terminal.map endCauseText)))
+
 /-- Refuse a public command on a client the terminal finalizer has already
 ended. The core session may still look open — a peer end or a failed effect ends
 the client without a session transition — so this is the client layer's own
@@ -630,7 +720,7 @@ for a clean end) through the session's existing `Phase.closed` shape. It runs
 before any transition or effect, so a refused command cannot write. -/
 private def refuseAfterTerminal {α : Type} (engine : Engine) :
     LeanIn.Task.EAsync ClientError α :=
-  throw (.command (.phase (.closed (engine.terminal.map endCauseText))))
+  throw (terminalRefusal engine)
 
 /-- Settle every request still waiting for its handle with this close cause. A
 request the session already settled through its own effect keeps that result:
@@ -1541,7 +1631,7 @@ private def completeStart (config : Config) (endpoint : Endpoint)
           (liftIO (ReplayCell.new (Option ClientError)) :
             LeanIn.Task.EAsync ClientError (ReplayCell (Option ClientError)))
         let client : Client :=
-          ⟨channel, engine, gate, events, clock, config.inboxId, terminal⟩
+          ⟨channel, engine, gate, events, clock, clock, config.inboxId, terminal⟩
         LeanIn.Task.background (pump client ByteArray.empty)
         pure client
 
@@ -1896,6 +1986,258 @@ a `slowConsumer` drop at a subscription's bound, or a `suspended` arrival under
 the `block` policy. The value is handed over unchanged. -/
 def nextEvent (client : Client) : LeanIn.Task.EAsync ClientError (Option Nats.Event) :=
   LeanIn.Task.EAsync.ofAsync (Mailbox.take client.events)
+
+/-! ## Pulling a batch -/
+
+/-- The typed failure a fetch reports when the client ended under it: the same
+terminal refusal every other public command reads after the client has ended,
+carrying the first terminal cause's text (or `none` for a clean end). -/
+private def fetchEndedError (client : Client) :
+    LeanIn.Task.EAsync ClientError ClientError := do
+  let engine ← (liftIO (client.engine.atomically do return (← get)) :
+    LeanIn.Task.EAsync ClientError Engine)
+  pure (terminalRefusal engine)
+
+/-- Withdraw a fetch's reply inbox, treating the client's own end as benign.
+
+The fetch owns this inbox, so every path withdraws it. When the client has
+ended, the terminal finalizer already ended the inbox and a refusal is that
+end's consequence rather than a second failure; any other refusal is returned
+so the caller reads it beside the batch it was already returning. -/
+private def withdrawFetchInbox (client : Client) (subscription : Subscription) :
+    LeanIn.Task.EAsync ClientError Unit := do
+  match ← captureAs (Client.unsubscribe client subscription) with
+  | .ok () => pure ()
+  | .error error =>
+    match error with
+    | .command (.phase (.closed _)) => pure ()
+    | .transport _ => pure ()
+    | .tls _ => pure ()
+    | .peerClosed => pure ()
+    | .protocol _ => pure ()
+    | _ => throw error
+
+/-- The longest a receive loop parks before it re-reads its absolute deadline.
+A value already handed over is taken without waiting; only an idle mailbox
+sleeps, and the sleep never outlives the remaining budget. -/
+private def fetchPollQuantumMs : Nat := 5
+
+/-- The number of nanoseconds in one millisecond, the unit a clock's `now` reads
+in and a `Runtime.sleep` offset is stated in. -/
+private def nanosecondsPerMillisecond : Nat := 1_000_000
+
+/-- Finish a fetch at its local deadline: take every reply the mailbox has
+already handed over, then report the batch accumulated so far.
+
+The read does not wait, so a message already available is never discarded by
+the deadline, and a mailbox that ended at the same moment yields the batch
+rather than the end's failure: the deadline wins a tie, as the TCP fetch's
+return does. -/
+private partial def fetchDrain (subscription : Subscription)
+    (state : Nats.JetStream.Fetch.Receive.State) :
+    LeanIn.Task.EAsync ClientError Nats.JetStream.Fetch.Batch := do
+  if state.finished || !state.hasRoom then
+    pure state.toBatch
+  else
+    match ← (liftIO (Mailbox.tryTake subscription.mailbox) :
+        LeanIn.Task.EAsync ClientError (MailboxTake Nats.Msg)) with
+    | .value message =>
+      fetchDrain subscription (Nats.JetStream.Fetch.Receive.stepMessage state message)
+    | .ended => pure state.toBatch
+    | .empty => pure state.toBatch
+
+/-- Receive on a fetch's reply inbox until the batch is complete or its local
+deadline passes.
+
+The state machine's own decisions end the loop: a terminal status or the
+requested count returns the batch it holds. Otherwise one reply is taken
+without waiting and fed to `Fetch.Receive.stepMessage`; an idle heartbeat
+changes nothing, so the loop keeps reading. An empty open mailbox sleeps for at
+most the remaining budget, in whole milliseconds and at least one, and then
+re-reads the absolute deadline, which is why the deadline can never discard a
+value that was already handed over. The deadline and the sleep are both read
+from the client's fetch clock, so a production fetch uses one monotone source.
+A mailbox that ended before the deadline is the client's end, reported with its
+first typed cause. The ended observation re-reads that clock before it decides:
+an end observed at or past the deadline is a tie the deadline wins, so the
+already handed-over prefix is drained and returned rather than replaced by the
+end's failure. -/
+private partial def fetchReceive (client : Client) (subscription : Subscription)
+    (deadline : Nat) (state : Nats.JetStream.Fetch.Receive.State) :
+    LeanIn.Task.EAsync ClientError Nats.JetStream.Fetch.Batch := do
+  if state.finished || !state.hasRoom then
+    pure state.toBatch
+  else
+    let now ← (liftIO client.fetchClock.now : LeanIn.Task.EAsync ClientError Nat)
+    if now ≥ deadline then
+      fetchDrain subscription state
+    else
+      match ← (liftIO (Mailbox.tryTake subscription.mailbox) :
+          LeanIn.Task.EAsync ClientError (MailboxTake Nats.Msg)) with
+      | .value message =>
+        fetchReceive client subscription deadline
+          (Nats.JetStream.Fetch.Receive.stepMessage state message)
+      | .ended =>
+        -- The end and the local deadline can be reached by the same poll. Re-read
+        -- the fetch clock after observing the end: at or past the deadline the
+        -- deadline wins and drains the prefix already handed over, exactly as the
+        -- deadline branch above; only an earlier end is the client's failure.
+        let endedAt ← (liftIO client.fetchClock.now : LeanIn.Task.EAsync ClientError Nat)
+        if endedAt ≥ deadline then
+          fetchDrain subscription state
+        else
+          throw (← fetchEndedError client)
+      | .empty =>
+        -- The remaining budget is nanoseconds; `Runtime.sleep` takes whole
+        -- milliseconds. Rounding up sleeps at most one millisecond past the
+        -- deadline and never zero, so an idle receive does not busy-spin.
+        let remaining := deadline - now
+        let whole := remaining / nanosecondsPerMillisecond
+        let roundedUp :=
+          if remaining % nanosecondsPerMillisecond == 0 then whole else whole + 1
+        let quantum :=
+          if roundedUp < fetchPollQuantumMs then roundedUp else fetchPollQuantumMs
+        (LeanIn.Task.EAsync.ofAsync
+          (LeanIn.Runtime.sleep client.fetchClock
+            (Std.Time.Millisecond.Offset.ofNat quantum)) :
+          LeanIn.Task.EAsync ClientError Unit)
+        fetchReceive client subscription deadline state
+
+/-- Fetch one batch of messages from one pull consumer.
+
+The request is published on
+`$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` with a reply inbox from this
+client's fetch namespace: `FETCH.<inboxId>.<counter>`, where the counter is
+handed out under the client's engine lock. It is a namespace of its own, so a
+fetch's inbox never collides with the request tracker's
+`INBOX.<inboxId>.<counter>`, and concurrent fetches on one client answer on
+distinct inboxes. The inbox is subscribed before the request is published, so
+no reply can arrive before the subscription exists.
+
+Only a request this client can honestly send is sent. A stream or consumer
+name that is not a single subject token is refused with
+`ClientError.fetchRequest`, and so is a request that
+`Nats.JetStream.Fetch.FetchRequest.toJson?` will not write — a batch below one,
+for instance. Neither refusal publishes anything.
+
+Replies are classified by `Nats.JetStream.Fetch.classify` and counted by
+`Nats.JetStream.Fetch.Receive.stepMessage`: an ordinary delivery fills the
+batch in arrival order, an idle heartbeat changes nothing, and a terminal
+status (404 no messages, 408 request timeout, 409 consumer deleted, or an
+unrecognized one) ends the batch and is reported as the batch's own `status`.
+The call stops at the requested count, at a terminal status, when the client
+ends, or when `timeoutMs` elapses.
+
+`timeoutMs` is this client's local deadline, not the server's `expires`. It is
+measured in monotone nanoseconds on the client's fetch clock from the moment
+the request was published, and the idle receive's sleeps are taken on the same
+clock, so one source decides both the deadline and each wait. For a client from
+`start` that clock is the live monotone clock; the test seam in
+`Client.Testing` is the only way it is replaced.
+When the deadline elapses with part of the batch in hand, the call returns the
+deliveries already received and no status, so the deadline never discards them,
+and `Batch.messages.length` against `FetchRequest.batch` tells the caller how
+far the batch got. A server's 408 is that status, reported separately when it
+arrives before the deadline.
+
+The call fails in two cases: a client that ends under the fetch, with the
+client's first terminal cause (or a clean end's completion refusal), and a
+fetch inbox this open client refuses to withdraw, which is that refusal itself
+rather than the batch it would have reported. A deadline that is due at the
+same moment as the end wins and returns the batch instead, and an earlier
+publish or receive failure stays the failure the call returns even when its
+cleanup also fails.
+
+The inbox is withdrawn on every completion, refusal and deadline path. This is
+a one-shot batch primitive, and a caller that wants another batch calls `fetch`
+again once the current batch has been processed. -/
+def fetch (client : Client) (stream consumer : String)
+    (request : Nats.JetStream.Fetch.FetchRequest) (timeoutMs : Nat := 30000) :
+    LeanIn.Task.EAsync ClientError Nats.JetStream.Fetch.Batch := do
+  if !Nats.isToken stream then
+    throw (.fetchRequest
+      s!"{stream} is not a stream name: a stream name is a single nonempty subject token")
+  if !Nats.isToken consumer then
+    throw (.fetchRequest
+      s!"{consumer} is not a consumer name: a consumer name is a single \
+        nonempty subject token")
+  let payload ←
+    match Nats.JetStream.Fetch.FetchRequest.toJson? request with
+    | .ok json => pure json.compress.toUTF8
+    | .error message => throw (.fetchRequest message)
+  let allocated ← (liftIO (client.engine.atomically do
+      let engine ← get
+      if engine.closed then
+        return (Except.error
+          (.command (.phase (.closed (engine.terminal.map endCauseText)))) :
+          Except ClientError String)
+      else
+        let counter := engine.fetchCounter
+        set { engine with fetchCounter := counter + 1 }
+        return (Except.ok s!"FETCH.{client.inboxId}.{counter}")) :
+    LeanIn.Task.EAsync ClientError (Except ClientError String))
+  let inbox ←
+    match allocated with
+    | .ok inbox => pure inbox
+    | .error error => throw error
+  let subscription ← subscribe client inbox
+  let published ← captureAs
+    (applyTransition client fun engine =>
+      match Nats.Client.Session.publish engine.session
+          s!"$JS.API.CONSUMER.MSG.NEXT.{stream}.{consumer}" (some inbox) payload with
+      | .error error => .error error
+      | .ok outcome =>
+        .ok ((), { engine with session := outcome.state }, outcome.effects))
+  match published with
+  | .error error => do
+    let _ ← captureAs (withdrawFetchInbox client subscription)
+    throw error
+  | .ok () =>
+    -- One monotone source: the starting instant and every later poll read the
+    -- client's fetch clock, which is the live clock for a production client.
+    let started ← (liftIO client.fetchClock.now : LeanIn.Task.EAsync ClientError Nat)
+    let received ← captureAs
+      (fetchReceive client subscription
+        (started + timeoutMs * nanosecondsPerMillisecond)
+        (Nats.JetStream.Fetch.Receive.State.initial request))
+    let cleanup ← captureAs (withdrawFetchInbox client subscription)
+    match received with
+    | .error error => throw error
+    | .ok batch =>
+      match cleanup with
+      | .error error => throw error
+      | .ok () => pure batch
+
+/-! **Test-only seam.** Nothing here is part of the production client surface:
+`start` installs the live clock as the fetch clock, and a caller of the
+production API never observes this namespace. -/
+namespace Testing
+
+/-- **Test-only:** start a client whose fetch deadline runs on the supplied
+clock.
+
+The client is established by the same `start` as production, so the greeting,
+the handshake acknowledgement and every request, flush and drain deadline keep
+the live clock. Only the fetch clock — the one `fetch` reads its starting
+instant from and sleeps its idle polls on — is replaced by `fetchClock`. Its
+`now` is the monotone-nanosecond reading `Runtime.Clock.now` promises, and its
+`sleep`/`schedule` are the supplied clock's own, so a run that wraps a harness
+clock's scheduling to signal a timer and advances it manually can drive a
+fetch's deadline and polling sleeps without waiting on the wall clock, while the
+client's other deadlines are unaffected.
+
+A caller must control and advance the supplied clock explicitly: it decides
+when an armed poll or the deadline is reached. It must not run a
+pending-before-deadline check under an auto-advancing driver such as
+`Runtime.runVirtual`, because that driver advances the clock on every idle round
+and would reach the deadline before the check could observe the fetch still
+pending. -/
+def startWithFetchClock (config : Config) (fetchClock : LeanIn.Runtime.Clock) :
+    LeanIn.Task.EAsync ClientError Client := do
+  let client ← start config
+  pure { client with fetchClock }
+
+end Testing
 
 end Client
 

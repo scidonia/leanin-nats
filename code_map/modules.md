@@ -1065,6 +1065,32 @@ transport; `examples/jetstream-service/` supplies the TCP operations. Their chec
 drive scripted operations, fakes and check-supplied clocks, not a broker, and no
 theorem establishes IO completion or settlement.
 
+**The LeanIn carrier.**
+`packages/transport-leanin/NatsTransport/LeanIn/JetStreamRuntime.lean` exposes
+`Nats.Transport.LeanIn.JetStreamRuntime.{Push,Flow,Pull}.run`, and each
+entrypoint runs its loop's own `run` unchanged while supplying only that loop's
+`Ops`, so which delivery is read, which control request is answered and which
+settlement a handler's outcome publishes stay the core runtime's decisions
+rather than a second model. A run takes the caller's `Runtime.Handle` and
+`Runtime.BlockingPool` and the caller-owned `Client`: the entrypoint submits the
+loop with `Runtime.spawnBlockingE`, starts a callback's `IO` operation on the
+executor with `LeanIn.Async.awaitOp` on the shared route, and waits on an
+`IO.Promise` from the core-side thread alone, so no callback drives the
+executor or stops the handle, the pool or the client. `Push.run` and `Flow.run`
+forward the core `Config`, handler and typed failure unchanged; `Pull.run` names
+the stream and consumer its one-shot `Client.fetch` requests on a
+`FETCH.<inboxId>.<counter>` inbox and starts `Client.waitClosedDetailed` once
+for the run, reading that task's cell without parking to observe the client's
+end. A settlement publishes the core `Settlement`'s body through
+`Nats.JetStream.Ack.AckKind.body`, and Flow's bounded read races the
+subscription against the run's clock and rechecks `Subscription.tryNext` before
+reporting silence, so a delivery already handed to the mailbox is not lost.
+`packages/transport-leanin/tests/L6-jetstream-runtime.contract.md` covers the
+public boundary: controlled loopback peers for the `flow`, `pull`, `push` and
+`try-next` selectors, and one `broker` selector that runs Flow, Pull and Push
+sequentially against a loopback `nats-server` 2.15.3 with JetStream and reads
+that server's parsed trace and `CONSUMER.INFO` responses.
+
 ### `Nats.JetStream.Invariants` — the JetStream axiom gate
 
 The module imports the connection gate for the audit command, the consumer model, its

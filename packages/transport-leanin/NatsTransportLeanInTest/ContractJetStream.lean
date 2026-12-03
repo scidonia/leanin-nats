@@ -1636,7 +1636,7 @@ private def runSelector (name : String) (action : IO (List Relation)) : IO UInt3
     return 2
 
 /-- The driver's entry point: a named selector runs that one contract. -/
-def main (args : List String) : IO UInt32 :=
+def NatsTransportLeanInTest.ContractJetStream.main (args : List String) : IO UInt32 :=
   match args with
   | ["c1"] => runSelector "c1" scenarioC1
   | ["c2"] => runSelector "c2" scenarioC2

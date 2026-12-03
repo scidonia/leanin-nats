@@ -50,11 +50,14 @@ The smoke's root module imports its loopback peer, and an executable's root
 module is compiled on its own: the modules it imports must be provided by a
 library.  Both smoke modules are therefore one library target, which is what
 compiles `NatsTransportLeanInTest.SmokePeer` and puts its olean on the search
-path the executable is elaborated against.  The globs name the library's three
-modules one by one — the controlled channel peers, the smoke and its loopback
-peer — so the default build compiles those and not the non-default contract
-driver root, which its own executable declares.  The library has no native
-target or link setting of its own.
+path the executable is elaborated against.  The globs name the library's six
+modules one by one — `ChannelPeers`, `ClientPeers`, `JetStreamPeers`,
+`ContractJetStream`, `Smoke` and `SmokePeer` — so the default build compiles
+those, `ContractJetStream` included, and not the non-default driver roots
+`ContractChannel`, `ContractClient` and `ContractJetStreamRuntime`, each of
+which its own executable declares.  `ContractJetStream` is a library module
+rather than a root because the `ContractJetStreamRuntime` driver root imports
+it.  The library has no native target or link setting of its own.
 
 `-luv` is the libuv that `netuv` wraps, and `-lssl -lcrypto` is the OpenSSL that
 `leanintls` wraps; their headers and libraries come from the flake's development
@@ -68,6 +71,7 @@ lean_lib NatsTransportLeanInTest where
              .one `NatsTransportLeanInTest.JetStreamPeers,
              .one `NatsTransportLeanInTest.MachineHandler,
              .one `NatsTransportLeanInTest.ServicePeers,
+             .one `NatsTransportLeanInTest.ContractJetStream,
              .one `NatsTransportLeanInTest.Smoke,
              .one `NatsTransportLeanInTest.SmokePeer]
 
@@ -104,7 +108,7 @@ built and run by target name once its root module is present, and it carries
 the same system libraries. -/
 
 lean_exe «nats-transport-leanin-contract-jetstream» where
-  root := `NatsTransportLeanInTest.ContractJetStream
+  root := `NatsTransportLeanInTest.ContractJetStreamRuntime
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
 /-! ## The service contract driver
