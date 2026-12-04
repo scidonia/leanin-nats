@@ -42,12 +42,17 @@
   and the carrier has one handle, with no second way to release the parked read.
   An idle shutdown therefore sends the closing frame and runs the close handshake
   under the configured close bound.  A close whose carrier refuses for any other
-  reason — an expired close deadline, a failed release, a peer that ends without
-  its closing frame, or a `.busy` refusal outlasting the bound — is reported as
-  a typed `ChannelFailure` by `Channel.closeDetailed` rather than as a shutdown
-  that did not happen, and so is a carrier I/O exception.  `Channel.close` keeps
-  the previous `IO Unit` shape for direct callers and raises that failure.  Only
-  the cancellation this close itself signalled for a parked read completes it.
+  reason — an expired close deadline, a failed release other than the peer having
+  already disconnected, a peer that ends without its closing frame, or a `.busy`
+  refusal outlasting the bound — is reported as a typed `ChannelFailure` by
+  `Channel.closeDetailed` rather than as a shutdown that did not happen, and so
+  is a carrier I/O exception.  `Channel.close` keeps the previous `IO Unit` shape
+  for direct callers and raises that failure.  Exactly two outcomes complete a
+  shutdown that reported a failure: the cancellation this close itself signalled
+  for a parked read, and the carrier's final write-half shutdown finding the
+  socket already disconnected by the peer once the close exchange is over.  The
+  latter is a teardown race, not a close that did not happen, so it is
+  recognised and documented at `disconnectedShutdown` rather than reported.
 -/
 import WebSocketStd
 import TransportStd
@@ -224,12 +229,45 @@ private def transportTls? : WebSocketStd.Error → Option _root_.Tls.Error
   | _ => none
 
 /-- Whether a close's reported failure is the cancellation this close itself
-signalled to release a parked read.  Nothing else completes a close: an expired
-close deadline, a failed carrier release, and a peer that ends without its
-closing frame are failures the caller must see.  A compound failure is never
-this cancellation, because its carrier release failed as well. -/
+signalled to release a parked read.  Only the disconnected-socket release
+(`disconnectedShutdown`) completes a close as well: an expired close deadline, a
+failed carrier release other than that one, and a peer that ends without its
+closing frame are failures the caller must see.  A compound failure is never this
+cancellation, because its carrier release failed as well. -/
 private def cancelledByThisClose (abrupt : Bool) : WebSocketStd.Error → Bool
   | .transport .cancelled => abrupt
+  | _ => false
+
+/-- Whether a close's reported failure is the carrier's final write-half shutdown
+finding the socket already disconnected by the peer.
+
+`TransportStd` releases a close's carrier by queueing its `close_notify`, freeing
+the TLS session, and then shutting down the socket's write side.  A peer that
+ends the TCP connection immediately after its Close reply leaves no write side to
+shut down, so the kernel reports `ENOTCONN`.  The pinned carrier catches that
+raised `IO.Error` and records it as a `sendFailed` detail, which Lean renders as
+`"shutting down the socket write side: invalid argument (error code: 107, socket
+is not connected)"`: 107 is Linux's `ENOTCONN` and the text is libuv's fixed
+description, not a locale-dependent `strerror`.
+
+This is a teardown race, not a close that did not happen.  The failure is only
+reachable after the close exchange is over — the peer's Close was observed (or
+the frame layer had already ended) and the carrier is being released — and every
+frame the close offered was already exchanged, so the channel reports the close
+as complete instead of failing a caller for a race it cannot control.
+
+The carrier flattens its raised `IO.Error` into the `sendFailed` detail, so that
+detail is the one place the disconnected-socket cause can be recognised; the
+`WebSocketStd.Error`/`TransportStd.Error` variant around it stays typed.  The
+match is exact and names both the release step and the cause: another release
+failure, another shutdown failure, a deadline, and a protocol refusal stay
+failures the caller sees. -/
+private def disconnectedShutdown : WebSocketStd.Error → Bool
+  | .transport (.sendFailed detail) =>
+      match detail.dropPrefix? "shutting down the socket write side: " with
+      | some cause =>
+          cause == "invalid argument (error code: 107, socket is not connected)"
+      | none => false
   | _ => false
 
 /-- The text of one WebSocket failure, keeping a failed carrier release visible
@@ -528,12 +566,15 @@ the shared client's close refuses, and the signal releases it.  With no read
 parked nothing is cancelled, so the carrier's closing frame is written and the
 close handshake runs under the configured close bound.
 
-Success is `.ok ()`, and the only failure that completes the shutdown is the
-cancellation the shutdown itself signalled for a parked read.  A `.busy` refusal
-that outlasts the bound, an expired close deadline, a peer that ends without its
-closing frame, and a failed carrier release are returned as `ChannelFailure`
-(TLS causes kept typed, everything else transport text).  A carrier I/O
-exception is caught at this boundary and returned the same way. -/
+Success is `.ok ()`.  A shutdown that reported a failure still completes when
+that failure is the cancellation the shutdown itself signalled for a parked read,
+or the carrier's final write-half shutdown finding the socket the peer already
+disconnected (`disconnectedShutdown`: the close exchange is over, so only the
+socket release raced the peer's end).  A `.busy` refusal that outlasts the bound,
+an expired close deadline, a peer that ends without its closing frame, and every
+other failed carrier release are returned as `ChannelFailure` (TLS causes kept
+typed, everything else transport text).  A carrier I/O exception is caught at
+this boundary and returned the same way. -/
 def Channel.closeDetailed (channel : Channel) : IO (Except ChannelFailure Unit) := do
   let (first, readParked) ← channel.gate.atomically do
     let gate ← get
@@ -569,6 +610,10 @@ def Channel.closeDetailed (channel : Channel) : IO (Except ChannelFailure Unit) 
                      {channel.closeTimeoutMs} ms")
           | .ok (.error error) =>
               if cancelledByThisClose readParked error then
+                return .ok ()
+              else if disconnectedShutdown error then
+                -- The close exchange is over and only the final socket release
+                -- raced the peer's own end; the close itself completed.
                 return .ok ()
               else
                 return .error (closeFailure error)
