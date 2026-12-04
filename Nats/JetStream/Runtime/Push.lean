@@ -11,10 +11,11 @@
   The loop is transport-neutral.  `Ops` is the transport surface the runtime is
   parameterized over, by the client, subscription, and error types each
   transport supplies, so this module depends only on the message and
-  acknowledgement types and on the toolchain's standard library.  `subscribe`,
-  `next`, `settle` and `nowMs` are what this loop calls, with
-  `flush` ordering the first read after the server has processed the interest
-  and `unsubscribe` withdrawing it when that ordering fails.
+  acknowledgement types and on the toolchain's standard library.  `subscribe`
+  — or the queue-aware `subscribeWithQueue` a grouped transport overrides —
+  `next`, `settle` and `nowMs` are what this loop calls, with `flush` ordering
+  the first read after the server has processed the interest and `unsubscribe`
+  withdrawing it when that ordering fails.
 
   The handler receives the delivery and its parsed acknowledgement address:
   `some` when the message's reply subject parses as an acknowledgement subject,
@@ -117,17 +118,38 @@ open Nats.JetStream.Ack
 Each transport supplies its own client, subscription, and error type and its
 own implementation of these operations; the runtime never invents an error.
 
-`subscribe` claims the consumer's delivery subject, `next` reads the next
-message that subscription received — `none` once it ended — and `unsubscribe`
-withdraws the claim.  `settle` publishes one settlement command on a delivery's
-exact raw acknowledgement subject.  `nowMs` is the monotonic clock, in
-milliseconds, that a take deadline and a negative or working acknowledgement's
-observation time come from.  `flush` waits for the transport's acknowledgement
-up to the given milliseconds, and `errorMessage` renders a transport error for
-a reported fault. -/
+`subscribe` claims the consumer's delivery subject as the only member of its
+interest, and `subscribeWithQueue` claims it as one member of a queue group
+when the consumer names one; `next` reads the next message that subscription
+received — `none` once it ended — and `unsubscribe` withdraws the claim.
+`settle` publishes one settlement command on a delivery's exact raw
+acknowledgement subject.  `nowMs` is the monotonic clock, in milliseconds, that
+a take deadline and a negative or working acknowledgement's observation time
+come from.  `flush` waits for the transport's acknowledgement up to the given
+milliseconds, and `errorMessage` renders a transport error for a reported
+fault.
+
+A transport whose subscription route can join a queue group overrides
+`subscribeWithQueue`; its default ignores the group and delegates to
+`subscribe`, so a transport without that route, and a consumer that names no
+group, keep the subject-only subscription. -/
 structure Ops (Client Subscription Error : Type) where
   /-- Subscribe to the consumer's delivery subject. -/
   subscribe : Client → String → IO (Except Error Subscription)
+  /-- Subscribe to the consumer's delivery subject as one member of a queue
+  group; `none` names no group.
+
+  A transport that can join the group overrides this.  The default ignores the
+  group and delegates to `subscribe`, so a transport without a queue-group
+  route keeps its subject-only behavior rather than inventing a refusal.
+
+  The default is fixed where the record is constructed, so it delegates to the
+  `subscribe` of that construction.  A record update that replaces `subscribe`
+  on an existing value therefore keeps the earlier default: a transport that
+  changes `subscribe` also sets this field, or constructs a fresh literal. -/
+  subscribeWithQueue : Client → String → Option String →
+    IO (Except Error Subscription) :=
+    fun client subject _group => subscribe client subject
   /-- Withdraw a subscription. -/
   unsubscribe : Client → Subscription → IO (Except Error Unit)
   /-- The next message a subscription received, or `none` once it ended. -/
@@ -164,6 +186,10 @@ structure Config where
   delivery : Delivery.Config
   /-- The subject the consumer's server delivers messages to. -/
   subject : String
+  /-- The queue group the consumer names, when it names one.  `none` is the
+  subject-only subscription: a consumer without a group keeps a single
+  worker's interest. -/
+  deliverGroup : Option String := none
   deriving Repr, DecidableEq, BEq
 
 /-- A runtime failure.
@@ -977,6 +1003,11 @@ Handlers run concurrently, one per accepted stream sequence, while the delivery
 engine, the completion frontier, and the published settlements are serialized
 under one coordinator mutex.
 
+The configured `deliverGroup`, when present, is passed to the transport's
+queue-aware subscription, so a consumer that names a group joins it; the
+default operation ignores the group, and a consumer without one passes `none`,
+so both keep the subject-only subscription.
+
 The subscription is flushed before the first read, so the server has processed
 the interest and a read cannot race it.  A flush the transport refuses withdraws
 the subscription and is returned as a transport failure, with the withdrawal's
@@ -1001,7 +1032,7 @@ def run {Client Subscription Error : Type} (ops : Ops Client Subscription Error)
     (client : Client) (config : Config)
     (handler : Nats.Msg → Option AckAddress → IO Outcome) :
     IO (Except (Failure Error) Unit) := do
-  match ← ops.subscribe client config.subject with
+  match ← ops.subscribeWithQueue client config.subject config.deliverGroup with
   | .error error => return .error (.transport error)
   | .ok subscription =>
     match ← ops.flush client 5000 with
