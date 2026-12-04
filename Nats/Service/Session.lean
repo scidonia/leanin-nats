@@ -4,8 +4,10 @@
   A `Service` routes an exact subject key to its handler.  `handlerFor` is the
   lookup, and `handlerFor_is_keyed` says a handler returned for a key owns that
   key, so routing cannot answer a subject with a handler that carries a
-  different one.  Exact key lookup is the whole of the service's discovery
-  story here: there is no wildcard matching and no server-side subscription.
+  different one.  Within this pure model, exact key lookup is the whole of the
+  routing story: there is no wildcard matching and no server-side
+  subscription.  A discovery protocol exposed over the wire is a separate layer
+  built on those exact keys.
 
   A `Request` is one inbound request: its caller-chosen id, the subject it
   arrived on, the reply subject when the caller asked for an answer, its
