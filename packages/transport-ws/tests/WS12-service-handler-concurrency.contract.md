@@ -56,7 +56,7 @@ caller, and it could not support either relation here.
 ## Fixture
 
 `NatsTransportWsTest/ContractServiceFailurePeer.lean` — a loopback WebSocket/NATS
-peer that completes the upgrade through `leanws`'s server side, writes one
+peer that completes the RFC 6455 handshake, writes one
 binary `INFO` greeting, records `SUB`/`UNSUB` with the connection that made
 them, answers `PING` with `PONG`, and reads `PUB` by its declared body length.
 It routes a publication as a `MSG` to each live subscription on its subject, on

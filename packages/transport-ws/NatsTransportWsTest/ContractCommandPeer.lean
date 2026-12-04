@@ -2,7 +2,7 @@
   A deterministic WebSocket/NATS peer for the command contracts.
 
   The peer is a WebSocket listener on `127.0.0.1` and a port the OS chooses.  It
-  completes the RFC 6455 upgrade through `leanws`'s server side, writes one
+  completes the RFC 6455 upgrade through the package's loopback WebSocket peer, writes one
   binary `INFO` greeting, reads the client's binary NATS commands, and answers
   them in the order it read them: `SUB`/`UNSUB` maintain the live subscription
   table, `PUB` is taken by the body length its command declares, and `PING` is
@@ -23,7 +23,7 @@
   reported to its caller.  Nothing outside loopback is reached: no broker
   process and no other host.
 -/
-import LeanWs
+import NatsTransportWsTest.Peer
 import Nats.Wire
 import Std.Async
 
@@ -31,7 +31,6 @@ namespace Nats.Transport.WS.Test.Contract
 
 open Std
 open Std.Async
-open Std.Http
 
 /-- The command family a publication used, as the peer read it.  `pub` carries
 no header block; `hpub` carries one, whose declared byte count the peer read
@@ -127,7 +126,7 @@ structure PeerState where
 structure CommandPeer where
   private mk ::
   /-- The listener, which also names the port the OS chose. -/
-  server : LeanWs.Server
+  server : Peer.Server
   /-- The mode and the record of the dialogue. -/
   state : PeerState
 
@@ -299,7 +298,7 @@ def parsePublicationFrame? (index : Nat) (buf : ByteArray) :
 
 /-- What the peer does with one publication, in its mode.  `true` means the
 session may continue; `false` means the peer could not write. -/
-private def answer (state : PeerState) (session : LeanWs.Session) (subject : String)
+private def answer (state : PeerState) (session : Peer.Session) (subject : String)
     (reply : Option String) (payload : ByteArray) : Async Bool := do
   match state.mode with
   | .echo =>
@@ -372,7 +371,7 @@ they are.  Until the declared body has arrived, the whole buffer is kept and
 re-read with the next message rather than dropped.  A `PING` is answered after
 the commands before it have been carried out, which is what makes a flush the
 client's proof that those commands reached the peer. -/
-private partial def drive (state : PeerState) (session : LeanWs.Session)
+private partial def drive (state : PeerState) (session : Peer.Session)
     (buf : ByteArray) : Async (ByteArray × Bool) := do
   match Nats.Wire.lineEnd? buf with
   | none => return (buf, false)
@@ -425,7 +424,7 @@ private partial def drive (state : PeerState) (session : LeanWs.Session)
 
 /-- Read the client's binary messages until the session ends, keeping what a
 message boundary split off a command for the next one. -/
-private partial def loop (state : PeerState) (session : LeanWs.Session)
+private partial def loop (state : PeerState) (session : Peer.Session)
     (buf : ByteArray) : Async Unit := do
   match ← session.recv with
   | none => pure ()
@@ -435,7 +434,7 @@ private partial def loop (state : PeerState) (session : LeanWs.Session)
     if stop then pure () else loop state session rest
 
 /-- Speak the peer's side: the greeting, then the client's commands. -/
-private def converse (state : PeerState) (session : LeanWs.Session) : Async Unit := do
+private def converse (state : PeerState) (session : Peer.Session) : Async Unit := do
   match ← session.send (.binary commandGreeting.toUTF8) with
   | .ok () => loop state session ByteArray.empty
   | .error _ => pure ()
@@ -462,12 +461,8 @@ def CommandPeer.start (mode : Mode) : IO CommandPeer := do
   let state : PeerState :=
     { mode, connectLine, unsubs, requestReply, requestSubject, subscriptions,
       subSteps, publications, watched, answers, nextIndex }
-  let onUpgrade (request : Request.Head) (_ : LeanWs.RemoteAddr) :
-      Async (Except LeanWs.Handshake.Reject LeanWs.Handshake.Accept) :=
-    pure (LeanWs.Handshake.server request {})
   let server ← Async.block <|
-    LeanWs.Server.serve commandLoopback { idleTimeoutMs := 0 } onUpgrade
-      (fun session _ => converse state session)
+    Peer.Server.serve commandLoopback (fun session => converse state session)
   return { server, state }
 
 /-- Stop the listener and every session it holds. -/

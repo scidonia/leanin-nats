@@ -1,0 +1,398 @@
+import LeanIn.Async.Service
+import LeanIn.Net.Tcp
+import LeanIn.Runtime.Blocking
+import LeanIn.Runtime.Net
+import LeanIn.Runtime.Time
+import NatsTransport.LeanIn.Handler
+import NatsTransport.LeanIn.Service
+
+/-!
+# Service fixtures: the controlled protocol peer and the concurrency machines
+
+This module holds the test-owned pieces the service contracts need beside a
+real broker: a controlled loopback NATS peer that records the commands the
+responder sends, and a pair of compiled machines — one that suspends on a gate
+the driver releases and one that answers immediately.
+
+**The controlled peer.** It speaks just enough NATS for one LeanIn connection:
+it greets the caller with one `INFO`, answers the handshake `PING`, and records
+each `SUB`/`UNSUB` with the accepted-connection id. Later flush `PING`s can be
+acknowledged, withheld or answered with a fatal `-ERR` under driver control,
+which makes setup and cleanup failure paths observable without a real broker.
+Every event is appended to one ordered log at the site the peer learned it, so
+the caller reads presence and order rather than timestamps.
+
+**The concurrency machines.** Both machines are bound to core handlers at their
+own contracts. The slow machine first resolves the driver's entered cell and
+then awaits the driver's gate, so the public request stays unanswered while
+that gate is closed; the fast machine returns its answer immediately. The core
+handlers' `respond` callbacks answer immediately too, so the held state is the
+machine's own suspension rather than a blocked `IO` callback.
+-/
+
+namespace NatsTransportLeanInTest.ServicePeers
+
+open LeanIn
+
+/-! ## The recording peer -/
+
+private def peerInfoLine : ByteArray :=
+  ("INFO {\"server_id\":\"transport-leanin-service-peer\"," ++
+    "\"max_payload\":67108864}\r\n").toUTF8
+
+private def peerPongLine : ByteArray := "PONG\r\n".toUTF8
+private def peerFatalLine : ByteArray :=
+  "-ERR 'transport-leanin service peer fatal'\r\n".toUTF8
+
+/-- Reveal a computation's failure as its `Except` value. -/
+private def captureAs {ε α : Type} (a : Task.EAsync ε α) :
+    Task.EAsync ε (Except ε α) :=
+  ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+
+/-- Lift an `IO` action into the peer's failure channel. -/
+private def peerLiftIO {ε : Type} {α : Type} (act : IO α) : Task.EAsync ε α :=
+  Task.EAsync.ofAsync (Task.Async.ofIO act)
+
+/-- Whether the handshake `PING` was answered; a later `PING` is a flush and
+uses the peer's configured acknowledgement, withholding or fatal response. -/
+private structure ConnectionState where
+  /-- Whether the handshake `PING` was already answered on this connection. -/
+  startupAnswered : Bool := false
+
+/-- One subscription the peer recorded, with the connection that owns it, so a
+driver can deliver a request to that exact `sid`. -/
+private structure PeerSubscription where
+  /-- The accepted connection the `SUB` arrived on. -/
+  cid : Nat
+  /-- The exact subscribed subject. -/
+  subject : String
+  /-- The sid the client allocated. -/
+  sid : String
+  /-- The connection itself, for delivering a request later. -/
+  conn : Runtime.Conn
+
+/-- A loopback peer that greets, records `CONNECT`/`PING`/`SUB`/`UNSUB` and the
+client's own publications, answers the handshake, and controls later flush
+`PING`s. It can also deliver a request to a recorded subscription, which is how
+a driver issues a late or cancelled request at a known reply subject. -/
+structure RecordingPeer where
+  listener : Runtime.Listener
+  /-- The loopback port the listener accepted on. -/
+  port : UInt16
+  /-- The ordered command log, one `KIND|cid|detail` entry per event. -/
+  log : Std.Mutex (List String)
+  /-- The next accepted-connection id. -/
+  nextCid : IO.Ref Nat
+  /-- Whether later `PING`s (flushes) are left unanswered. -/
+  withholdFlush : Std.Mutex Bool
+  /-- Whether later flush `PING`s receive a fatal server error. -/
+  fatalFlush : Std.Mutex Bool
+  /-- The subscriptions recorded so far, by connection and sid. -/
+  subscriptions : Std.Mutex (List PeerSubscription)
+
+/-- Bind a loopback listener on an ephemeral port. Nothing is served until
+`serve` runs. -/
+def RecordingPeer.start : IO RecordingPeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ServicePeers: the loopback listener was bound to an IPv6 address")
+  let log ← Std.Mutex.new ([] : List String)
+  let nextCid ← IO.mkRef 0
+  let withholdFlush ← Std.Mutex.new false
+  let fatalFlush ← Std.Mutex.new false
+  let subscriptions ← Std.Mutex.new ([] : List PeerSubscription)
+  return { listener, port, log, nextCid, withholdFlush, fatalFlush, subscriptions }
+
+/-- The peer's ordered command log so far. -/
+def RecordingPeer.events (p : RecordingPeer) : IO (List String) :=
+  p.log.atomically do return (← get)
+
+/-- Append one event to the peer's log. -/
+def RecordingPeer.note (p : RecordingPeer) (text : String) : IO Unit :=
+  p.log.atomically do set ((← get) ++ [text])
+
+/-- Switch the withhold behaviour for later flush `PING`s. -/
+def RecordingPeer.setWithhold (p : RecordingPeer) (value : Bool) : IO Unit :=
+  p.withholdFlush.atomically do set value
+
+/-- Switch fatal server errors on later flush `PING`s. -/
+def RecordingPeer.setFatalFlush (p : RecordingPeer) (value : Bool) : IO Unit :=
+  p.fatalFlush.atomically do set value
+
+/-- Deliver one request to a subscription the peer recorded, returning whether
+that subject had a subscription. The `MSG` names the driver-chosen reply
+subject, so the response for this request is identifiable by that exact field. -/
+def RecordingPeer.deliver (p : RecordingPeer) (hooks : Runtime.Hooks) (subject : String)
+    (reply : String) (payload : ByteArray) : Task.EAsync IO.Error Bool := do
+  let found ← peerLiftIO (p.subscriptions.atomically do
+    let current ← get
+    pure (current.find? fun subscription => subscription.subject == subject))
+  match found with
+  | none => pure false
+  | some subscription =>
+    let head := s!"MSG {subject} {subscription.sid} {reply} {payload.size}\r\n".toUTF8
+    match ← captureAs (Runtime.Conn.send subscription.conn hooks
+        (head ++ payload ++ "\r\n".toUTF8)) with
+    | .ok () => pure true
+    | .error _ => pure false
+
+/-- Handle every complete command line one connection sent. -/
+private partial def RecordingPeer.handleLines (p : RecordingPeer) (cid : Nat)
+    (hooks : Runtime.Hooks) (conn : Runtime.Conn) (state : ConnectionState)
+    (lines : List String) : Task.EAsync IO.Error ConnectionState := do
+  match lines with
+  | [] => pure state
+  | line :: rest =>
+    if line.startsWith "CONNECT " then do
+      peerLiftIO (p.note s!"CONNECT|{cid}")
+      RecordingPeer.handleLines p cid hooks conn state rest
+    else if line == "PING" then do
+      let startup := !state.startupAnswered
+      peerLiftIO (p.note s!"PING|{cid}|{if startup then "startup" else "flush"}")
+      let withhold ← peerLiftIO (p.withholdFlush.atomically do return (← get))
+      let fatal ← peerLiftIO (p.fatalFlush.atomically do return (← get))
+      if startup || (!withhold && !fatal) then
+        match ← captureAs (Runtime.Conn.send conn hooks peerPongLine) with
+        | .ok () => peerLiftIO (p.note s!"PONG|{cid}")
+        | .error _ => peerLiftIO (p.note s!"PONG|{cid}|failed")
+      else if fatal then
+        match ← captureAs (Runtime.Conn.send conn hooks peerFatalLine) with
+        | .ok () => peerLiftIO (p.note s!"FATAL|{cid}")
+        | .error _ => peerLiftIO (p.note s!"FATAL|{cid}|failed")
+      else
+        peerLiftIO (p.note s!"PONG|{cid}|withheld")
+      RecordingPeer.handleLines p cid hooks conn
+        { state with startupAnswered := true } rest
+    else if line.startsWith "SUB " then do
+      match line.splitOn " " with
+      | ["SUB", subject, sid] =>
+        peerLiftIO (p.note s!"SUB|{cid}|{subject}|{sid}")
+        peerLiftIO (p.subscriptions.atomically do
+          let current ← get
+          set (({ cid, subject, sid, conn } : PeerSubscription) :: current))
+      | ["SUB", subject, _queue, sid] =>
+        peerLiftIO (p.note s!"SUB|{cid}|{subject}|{sid}")
+        peerLiftIO (p.subscriptions.atomically do
+          let current ← get
+          set (({ cid, subject, sid, conn } : PeerSubscription) :: current))
+      | _ => peerLiftIO (p.note s!"SUB|{cid}|?")
+      RecordingPeer.handleLines p cid hooks conn state rest
+    else if line.startsWith "UNSUB " then do
+      match line.splitOn " " with
+      | ["UNSUB", sid] => peerLiftIO (p.note s!"UNSUB|{cid}|{sid}")
+      | _ => peerLiftIO (p.note s!"UNSUB|{cid}|?")
+      RecordingPeer.handleLines p cid hooks conn state rest
+    else if line.startsWith "PUB " then do
+      match line.splitOn " " with
+      | ["PUB", subject, size] =>
+        peerLiftIO (p.note s!"PUB|{cid}|{subject}|{size}")
+      | ["PUB", subject, reply, size] =>
+        peerLiftIO (p.note s!"PUB|{cid}|{subject}|{reply}|{size}")
+      | _ => peerLiftIO (p.note s!"PUB|{cid}|?")
+      RecordingPeer.handleLines p cid hooks conn state rest
+    else if line.startsWith "HPUB " then do
+      match line.splitOn " " with
+      | ["HPUB", subject, headerSize, total] =>
+        peerLiftIO (p.note s!"HPUB|{cid}|{subject}|{headerSize}|{total}")
+      | ["HPUB", subject, reply, headerSize, total] =>
+        peerLiftIO (p.note s!"HPUB|{cid}|{subject}|{reply}|{headerSize}|{total}")
+      | _ => peerLiftIO (p.note s!"HPUB|{cid}|?")
+      RecordingPeer.handleLines p cid hooks conn state rest
+    else
+      RecordingPeer.handleLines p cid hooks conn state rest
+
+/-- Read the caller's bytes, splitting them into command lines. -/
+private partial def RecordingPeer.readCommands (p : RecordingPeer) (cid : Nat)
+    (hooks : Runtime.Hooks) (conn : Runtime.Conn) (state : ConnectionState)
+    (buffer : String) : Task.EAsync IO.Error Unit := do
+  match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
+  | .error _ => pure ()
+  | .ok none => pure ()
+  | .ok (some bytes) => do
+    let text := buffer ++ (String.fromUTF8? bytes).getD ""
+    let parts := text.splitOn "\r\n"
+    let rest := parts.getLast!
+    let state ← RecordingPeer.handleLines p cid hooks conn state parts.dropLast
+    RecordingPeer.readCommands p cid hooks conn state rest
+
+/-- **Serve until the runtime stops.** Every accepted connection gets its own
+greeting and command reader, so the peer can serve control, withheld-flush and
+fatal-flush starts in the same run on separate connections. -/
+partial def RecordingPeer.serve (p : RecordingPeer) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Unit := do
+  let conn ← Runtime.Listener.accept p.listener hooks
+  let cid ← peerLiftIO (p.nextCid.modifyGet fun id => (id, id + 1))
+  let _ ← Task.MonadAsync.spawn (do
+    match ← captureAs (Runtime.Conn.send conn hooks peerInfoLine) with
+    | .error _ => pure ()
+    | .ok () => RecordingPeer.readCommands p cid hooks conn {} "")
+  p.serve hooks
+
+/-! ## The concurrency machines -/
+
+/-- The slow machine's exact subject. -/
+def slowSubject : String := "transport.leanin.service.c3.slow"
+
+/-- The fast machine's exact subject. -/
+def fastSubject : String := "transport.leanin.service.c3.fast"
+
+/-- The slow request's payload. -/
+def slowRequestPayload : ByteArray := "transport-leanin slow request".toUTF8
+
+/-- The fast request's payload. -/
+def fastRequestPayload : ByteArray := "transport-leanin fast request".toUTF8
+
+/-- The suffix the slow machine appends. -/
+def slowAnswerSuffix : ByteArray := " | slow".toUTF8
+
+/-- The suffix the fast machine appends. -/
+def fastAnswerSuffix : ByteArray := " | fast".toUTF8
+
+/-- The slow answer this request must receive. -/
+def slowExpectedAnswer : ByteArray := slowRequestPayload ++ slowAnswerSuffix
+
+/-- The fast answer this request must receive. -/
+def fastExpectedAnswer : ByteArray := fastRequestPayload ++ fastAnswerSuffix
+
+/-- The slow machine's contract: every payload is taken, and the response is
+that request's bytes plus the slow suffix. -/
+def slowContract : Nats.Service.Contract where
+  accepts := fun _ => true
+  relates := fun request _ response => response = request ++ slowAnswerSuffix
+
+/-- The fast machine's contract: every payload is taken, and the response is
+that request's bytes plus the fast suffix. -/
+def fastContract : Nats.Service.Contract where
+  accepts := fun _ => true
+  relates := fun request _ response => response = request ++ fastAnswerSuffix
+
+/-- The core handler the slow machine is bound to. Its `respond` answers
+immediately, so a route that used the `IO` callback instead of the machine
+could not hold the request. -/
+def slowCoreHandler : Nats.Service.Handler where
+  subject := slowSubject
+  contract := slowContract
+  respond := fun payload _ _ =>
+    pure ⟨{ headers := none, bytes := payload ++ slowAnswerSuffix }, rfl⟩
+
+/-- The core handler the fast machine is bound to. -/
+def fastCoreHandler : Nats.Service.Handler where
+  subject := fastSubject
+  contract := fastContract
+  respond := fun payload _ _ =>
+    pure ⟨{ headers := none, bytes := payload ++ fastAnswerSuffix }, rfl⟩
+
+/-- The driver-controlled suspensions the slow machine crosses. `entered` is
+resolved when the machine has been reached; `gate` stays pending until the
+driver releases it. -/
+structure ConcurrencyControls where
+  /-- The gate the slow machine awaits; the driver resolves its cell. -/
+  gate : LeanIn.Task.Task Unit
+  /-- Resolved by the slow machine when it enters its suspension. -/
+  entered : LeanIn.Task.Task Unit
+
+/-- The slow machine: signal entry, await the driver's gate, then answer the
+accepted payload with its own bytes plus the slow suffix. -/
+async def slowMachine (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (controls : ConcurrencyControls) (payload : Nats.Wire.Bytes)
+    (_headers : Option Nats.Headers.HeaderBlock)
+    (_accepted : slowContract.accepts payload = true) :
+    Nats.Service.Answer slowContract payload := do
+  let _entered : Unit := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO
+      (LeanIn.Task.Join.resolve controls.entered.cell push ())))
+  let _gate : Unit := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.await controls.gate))
+  return ⟨{ headers := none, bytes := payload ++ slowAnswerSuffix }, rfl⟩
+
+/-- The fast machine: answer immediately with the accepted payload's bytes plus
+the fast suffix. -/
+async def fastMachine (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (_controls : ConcurrencyControls) (payload : Nats.Wire.Bytes)
+    (_headers : Option Nats.Headers.HeaderBlock)
+    (_accepted : fastContract.accepts payload = true) :
+    Nats.Service.Answer fastContract payload := do
+  return ⟨{ headers := none, bytes := payload ++ fastAnswerSuffix }, rfl⟩
+
+/-- The slow bundle: the slow machine bound to the core handler whose contract
+types its answer. -/
+def slowBundle : Nats.Transport.LeanIn.Service.MachineHandler ConcurrencyControls :=
+  { handler := slowCoreHandler, run := slowMachine.run }
+
+/-- The fast bundle: the fast machine bound to its core handler. -/
+def fastBundle : Nats.Transport.LeanIn.Service.MachineHandler ConcurrencyControls :=
+  { handler := fastCoreHandler, run := fastMachine.run }
+
+/-! ## The drain fixtures
+
+The drain machine counts its own entries, resolves `entered` once it has been
+reached, and then awaits the driver's gate. The scenario holds the counted
+publication attempt at the service's test seam after this gate is released, so
+the drain can be observed pending in its two separate waits: the handler before
+the gate, and the publication callback after it. -/
+
+/-- The exact subject the drain machine serves. -/
+def drainSubject : String := "transport.leanin.service.drain"
+
+/-- The driver-chosen reply subject for a delivered drain request. -/
+def drainReply : String := "transport.leanin.service.drain.reply"
+
+/-- The drain request's payload. -/
+def drainPayload : ByteArray := "transport-leanin drain request".toUTF8
+
+/-- The drain answer's added bytes. -/
+def drainAnswerSuffix : ByteArray := " | drain".toUTF8
+
+/-- The drain machine's contract: every payload is taken. -/
+def drainContract : Nats.Service.Contract where
+  accepts := fun _ => true
+  relates := fun _ _ _ => True
+
+/-- The driver-controlled pieces of the drain machine: the gate it awaits, the
+entry signal, and the count of handler entries it took. -/
+structure DrainControls where
+  /-- The gate the machine awaits after recording its entry. -/
+  gate : LeanIn.Task.Task Unit
+  /-- Resolved when the machine has entered. -/
+  entered : LeanIn.Task.Task Unit
+  /-- The number of entries the machine took. -/
+  entries : IO.Ref Nat
+
+/-- The drain machine: count the entry, signal it, await the driver's gate, and
+answer with this request's bytes plus the drain suffix. -/
+async def drainMachine (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (controls : DrainControls) (payload : Nats.Wire.Bytes)
+    (_headers : Option Nats.Headers.HeaderBlock)
+    (_accepted : drainContract.accepts payload = true) :
+    Nats.Service.Answer drainContract payload := do
+  let count : Nat := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO
+      (controls.entries.modifyGet fun count => (count + 1, count + 1))))
+  if count == 1 then
+    let _entered : Unit := await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.ofIO
+        (LeanIn.Task.Join.resolve controls.entered.cell push ())))
+    pure ()
+  else pure ()
+  let _gate : Unit := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.await controls.gate))
+  let response := payload ++ drainAnswerSuffix
+  return ⟨{ headers := none, bytes := response }, by
+    simp [drainContract]⟩
+
+/-- The core handler the drain machine is bound to. Its `respond` is not used on
+the machine route. -/
+def drainCoreHandler : Nats.Service.Handler where
+  subject := drainSubject
+  contract := drainContract
+  respond := fun payload _ _ =>
+    pure ⟨{ headers := none, bytes := payload ++ drainAnswerSuffix }, by
+      simp [drainContract]⟩
+
+/-- The drain machine bound to its core handler. -/
+def drainBundle : Nats.Transport.LeanIn.Service.MachineHandler DrainControls :=
+  { handler := drainCoreHandler, run := drainMachine.run }
+
+end NatsTransportLeanInTest.ServicePeers

@@ -434,27 +434,32 @@ episode and binds the final latch to the queue's space.
 ## `Nats.Client.Request` — the request tracker
 
 `Nats/Client/Request.lean` holds the instances still waiting. `Settlement`
-(`:52`) is a handle, its inbox sid and its `RequestResult`; `Effect` (`:67`) is
+(`:54`) is a handle, its inbox sid and its `RequestResult`; `Effect` (`:69`) is
 `subscribe`, `publish`, `unsubscribe` or `settle`, and its `publish` carries the
 request's optional `Headers.HeaderBlock` as well as its subject, reply and
-payload; `Pending` (`:87`) is a handle, inbox and sid; `State` (`:102`) keeps
+payload; `Pending` (`:89`) is a handle, inbox and sid; `State` (`:104`) keeps
 `pending` in request order and the monotone `nextHandle`, `nextInbox` and
 `nextSid` counters.
 
-`request` (`:149`) allocates from `Started` (`:134`), building
+`request` (`:159`) allocates from `Started` (`:144`), building
 `INBOX.<inboxId>.<counter>` and the sid, and emits `SUB` then the request's own
 publish — `PUB` for `none` headers, `HPUB` for `some block`. The generated inbox
 is the publish's reply subject either way, and the block is not stored, because
 an outgoing request block is not how the answer is correlated.
-`respond` (`:178`) settles only the instance whose exact inbox the message
-names, `timeout` (`:192`) only the named handle, and `close` (`:207`) every
-pending instance with the close's cause. Removal of the pending entry is the
-fence, so a later answer or deadline does nothing. A settlement carries one
-unsubscribe of its inbox, and `settledResult` (`:167`) carries the answer
-itself: `.ok msg`, or `.error .noResponders` for a status-503 block. The message
-is the one the delivery path built, not a copy of its fields, which is
-`RequestOwnership.deliverTo_request_settlement_preserves_msg`
-(`Nats/Client/Invariants/RequestOwnership.lean:29`).
+`respond` (`:188`) settles only the instance whose exact inbox the message
+names — the ordinary reply route — and `respondBySid` (`:208`) only the
+instance the delivery's subscription id names, which the session's routing uses
+when a broker redelivers an answer on a stored subject; a sid with no pending
+instance leaves the tracker untouched. `timeout` (`:224`) settles only the
+named handle, and `close` (`:239`) every pending instance with the close's
+cause. Removal of the pending entry is the fence, so a later answer or deadline
+does nothing. A settlement carries one unsubscribe of its inbox, and
+`settledResult` (`:177`) carries the answer itself: `.ok msg`, or
+`.error .noResponders` for a status-503 block. The message is the one the
+delivery path built, not a copy of its fields: the exact-inbox route's theorem
+is `RequestOwnership.deliverTo_request_settlement_preserves_msg`
+(`Nats/Client/Invariants/RequestOwnership.lean:29`), and the sid route settles
+with that same message.
 
 The gated results are `request_settles_at_most_once` (`:373`),
 `late_response_is_discarded` (`:383`), `late_timeout_is_noop` (`:390`),
@@ -466,56 +471,59 @@ tracker with distinct pending handles, each below `nextHandle`.
 ## `Nats.Client.Session` — the pure client session
 
 `Nats/Client/Session.lean` composes the connection, the client interests and the
-request tracker; it has no transport, clock, randomness or `IO` (`:1-80`).
+request tracker; it has no transport, clock, randomness or `IO` (`:1-84`).
 
-**Values and effects.** `Event` (`:97`) is `report`, `slowConsumer` or
-`suspended`; `Effect` (`:121`) is `send`, `deliver sid msg`, `event`, `settle`
-or `closed cause`. `Phase` (`:143`) is `open`, `draining` or `closed cause`;
-`Interest` (`:163`) pairs a `Subscription` with its `Options`; `State` (`:176`)
+**Values and effects.** `Event` (`:101`) is `report`, `slowConsumer` or
+`suspended`; `Effect` (`:125`) is `send`, `deliver sid msg`, `event`, `settle`
+or `closed cause`. `Phase` (`:147`) is `open`, `draining` or `closed cause`;
+`Interest` (`:167`) pairs a `Subscription` with its `Options`; `State` (`:180`)
 holds the connection, interests, request state, phase and `nextSid`;
-`Outcome` (`:189`) is a state and an ordered effect list. `CommandError` (`:203`)
-names each invalid command input, `ConnectError` (`:232`) the TLS-required,
+`Outcome` (`:193`) is a state and an ordered effect list. `CommandError` (`:207`)
+names each invalid command input, `ConnectError` (`:236`) the TLS-required,
 auth-required and credential refusals; `tlsRequired` is refused only under
 `Connection.tlsDemandUnmet`, so a carrier that established verified TLS answers
 the same greeting. Effect projections are
-`deliveriesOf`/`eventsOf`/`settlementsOf`/`closesOf`/`sendsOf` (`:245-277`).
+`deliveriesOf`/`eventsOf`/`settlementsOf`/`closesOf`/`sendsOf` (`:249-281`).
 
-**Inputs.** `connect` (`:539`) applies a greeting and refuses a TLS demand the
-carrier did not meet, or missing credentials, before any effect; `feed` (`:635`)
+**Inputs.** `connect` (`:556`) applies a greeting and refuses a TLS demand the
+carrier did not meet, or missing credentials, before any effect; `feed` (`:652`)
 applies server bytes, buffering an
-unfinished frame in the connection's grown buffer; `publish` (`:651`), `subscribe`
-(`:673`), `unsubscribe` (`:702`), `request` (`:761`), `drain` (`:1134`) and `close`
-(`:1151`) are the commands; `onTimeout` (`:1165`) and `onDrainDeadline` (`:1179`) are
+unfinished frame in the connection's grown buffer; `publish` (`:668`), `subscribe`
+(`:690`), `unsubscribe` (`:719`), `request` (`:779`), `drain` (`:1154`) and `close`
+(`:1171`) are the commands; `onTimeout` (`:1185`) and `onDrainDeadline` (`:1199`) are
 the caller's deadlines. `publish` and `request` take an optional
 `Headers.HeaderBlock`: `none` is the payload-only `PUB`, `some` is `HPUB`, and the
 connection's capability, combined-size and encoder refusals surface as
 `CommandError.connection` with no outcome. `request`'s generated inbox remains
-the reply subject either way. `Input` (`:1187`) and `stepInput` (`:1218`) expose
+the reply subject either way. `Input` (`:1207`) and `stepInput` (`:1238`) expose
 the trace surface, where a refused command contributes no effect, and carry the
 header-bearing constructors `publishWithHeaders` and `requestWithHeaders`; `run`
-(`:1268`) applies a trace.
+(`:1288`) applies a trace.
 
-**Routing and close.** `deliverTo` (`:350`) settles a pending request by exact
-inbox, otherwise `receiveInto` (`:294`) queues into the sid's subscription. It
-builds the `Msg` once from the connection delivery's views, so the route it takes
-copies no message field. `dequeueInto` (`:314`) hands over a queue head only while
-open. `retire` (`:395`) implements clean versus fatal close queue reconciliation,
-`settleForClose` (`:373`) the request settlements, `closeConnection` (`:434`) the
-connection state, and `closeReconcile` (`:450`) the ordered settlements, deliveries
-and one close. `finishDrain` (`:520`) closes a draining session once its flush and
-requests are done.
+**Routing and close.** `deliverTo` (`:360`) settles a pending request by exact
+inbox; otherwise a delivery to a live client interest is received into
+`receiveInto` (`:299`), and a delivery that names no interest settles a pending
+instance by its subscription id through `Request.respondBySid`, so a broker that
+redelivers an answer on a stored subject still completes the request it named.
+It builds the `Msg` once from the connection delivery's views, so the route it
+takes copies no message field. `dequeueInto` (`:319`) hands over a queue head
+only while open. `retire` (`:412`) implements clean versus fatal close queue
+reconciliation, `settleForClose` (`:390`) the request settlements,
+`closeConnection` (`:451`) the connection state, and `closeReconcile` (`:467`)
+the ordered settlements, deliveries and one close. `finishDrain` (`:537`) closes
+a draining session once its flush and requests are done.
 
 **Its theorems.** The gate registers eleven session results
-(`Nats/Client/Invariants/Session.lean`): `failure_channel_exclusive` (`:2913`),
-`transition_failure_complete` (`:4153`), `invalid_command_has_no_effect`
-(`:2711`), `connect_refusal_is_typed` (`:2741`),
-`connect_accepts_verified_carrier` (`:2765`),
-`report_and_drop_preserve_phase` (`:4176`), `request_failure_is_local`
-(`:2785`), `drain_rejects_new_interest` (`:2801`),
-`drain_emits_queued_messages_and_closes_once` (`:2613`),
-`caller_close_is_clean` (`:2652`) and
-`terminal_no_delivery_or_send_after_close` (`:2842`), plus the five dequeue
-results at `:4268-4454`. `Accounted` (`:46`), `QueuesEmpty` (`:49`),
+(`Nats/Client/Invariants/Session.lean`): `failure_channel_exclusive` (`:2917`),
+`transition_failure_complete` (`:4157`), `invalid_command_has_no_effect`
+(`:2715`), `connect_refusal_is_typed` (`:2745`),
+`connect_accepts_verified_carrier` (`:2769`),
+`report_and_drop_preserve_phase` (`:4180`), `request_failure_is_local`
+(`:2789`), `drain_rejects_new_interest` (`:2805`),
+`drain_emits_queued_messages_and_closes_once` (`:2617`),
+`caller_close_is_clean` (`:2656`) and
+`terminal_no_delivery_or_send_after_close` (`:2846`), plus the five dequeue
+results at `:4272-4458`. `Accounted` (`:46`), `QueuesEmpty` (`:49`),
 `queuedMessages` (`:53`) and the delivered/dropped projections are stated here
 rather than in the model.
 
@@ -1004,13 +1012,20 @@ folds acknowledgements into the store count a caller can inspect.
 **Left to other layers.** This model has no theorem: its classification,
 correlation and retry rules are established by `NatsTest/JetStream/Submit.lean`'s
 scripted checks. It names no `IO` and no transport; a transport supplies the
-answer, the deadline event and its own close. The TCP and WebSocket adapters
+answer, the deadline event and its own close. Three adapters build on this
+model and all three are unadvertised: the TCP and WebSocket adapters
 (`packages/transport-tcp/NatsTransport/JetStream.lean`,
-`packages/transport-ws/NatsTransport/WS/JetStream.lean`) build on this model and
-both are unadvertised. The TCP adapter's `submit` path is exercised by JS1–JS3
+`packages/transport-ws/NatsTransport/WS/JetStream.lean`) and the LeanIn
+adapter (`packages/transport-leanin/NatsTransport/LeanIn/JetStream.lean`),
+whose own header calls it a transport adapter, not an advertised route. The TCP
+adapter's `submit` path is exercised by JS1–JS3
 through `JetStreamServiceCaller` under the service's local `nats-server` v2.15.3
 scenarios — service-composition coverage, not a dedicated adapter-package broker
-contract — while the WebSocket adapter has no broker contract.
+contract — while the WebSocket adapter has no broker contract. The LeanIn
+adapter's public boundary is covered by
+`packages/transport-leanin/tests/L6-jetstream-submit.contract.md`, whose nine
+contracts drive `publishWithAck` and `submit` through loopback `nats-server`
+2.15.3 and controlled peers.
 
 ### `Nats.JetStream.Runtime` — push, flow and pull loops
 
@@ -1049,6 +1064,32 @@ transport; `examples/jetstream-service/` supplies the TCP operations. Their chec
 (`NatsTest/JetStream/RuntimePush.lean`, `RuntimeFlow.lean`, `RuntimePull.lean`)
 drive scripted operations, fakes and check-supplied clocks, not a broker, and no
 theorem establishes IO completion or settlement.
+
+**The LeanIn carrier.**
+`packages/transport-leanin/NatsTransport/LeanIn/JetStreamRuntime.lean` exposes
+`Nats.Transport.LeanIn.JetStreamRuntime.{Push,Flow,Pull}.run`, and each
+entrypoint runs its loop's own `run` unchanged while supplying only that loop's
+`Ops`, so which delivery is read, which control request is answered and which
+settlement a handler's outcome publishes stay the core runtime's decisions
+rather than a second model. A run takes the caller's `Runtime.Handle` and
+`Runtime.BlockingPool` and the caller-owned `Client`: the entrypoint submits the
+loop with `Runtime.spawnBlockingE`, starts a callback's `IO` operation on the
+executor with `LeanIn.Async.awaitOp` on the shared route, and waits on an
+`IO.Promise` from the core-side thread alone, so no callback drives the
+executor or stops the handle, the pool or the client. `Push.run` and `Flow.run`
+forward the core `Config`, handler and typed failure unchanged; `Pull.run` names
+the stream and consumer its one-shot `Client.fetch` requests on a
+`FETCH.<inboxId>.<counter>` inbox and starts `Client.waitClosedDetailed` once
+for the run, reading that task's cell without parking to observe the client's
+end. A settlement publishes the core `Settlement`'s body through
+`Nats.JetStream.Ack.AckKind.body`, and Flow's bounded read races the
+subscription against the run's clock and rechecks `Subscription.tryNext` before
+reporting silence, so a delivery already handed to the mailbox is not lost.
+`packages/transport-leanin/tests/L6-jetstream-runtime.contract.md` covers the
+public boundary: controlled loopback peers for the `flow`, `pull`, `push` and
+`try-next` selectors, and one `broker` selector that runs Flow, Pull and Push
+sequentially against a loopback `nats-server` 2.15.3 with JetStream and reads
+that server's parsed trace and `CONSUMER.INFO` responses.
 
 ### `Nats.JetStream.Invariants` — the JetStream axiom gate
 
@@ -1459,7 +1500,7 @@ the service model — and returns 0 only when every check passed.
 | `NatsTest/Client/Subject.lean` | 5 | `:85` | wildcard publish refusal, subscription wildcard positions, token refusals, exact inbox bytes |
 | `NatsTest/Client/Queue.lean` | 6 | `:353` | defaults and capacity, the three policies, the byte-cap boundary, block suspension and resumption, the slow-consumer edge, FIFO and closed state |
 | `NatsTest/Client/Request.lean` | 8 | `:233` | the opening `SUB`/`PUB`, the header-bearing opening's `SUB`-then-`HPUB` order, matching answer and timeout, late response and timeout, 503, close settlements |
-| `NatsTest/Client/Session.lean` | 20 | `:811` | invalid commands, typed handshake refusals, malformed and fatal frames, reports and drops, drain and deadline, caller close, dequeue, blocked-arrival drops, header-bearing publish and request, a header answer settling on the request inbox, queued and settled messages keeping their frames |
+| `NatsTest/Client/Session.lean` | 21 | `:850` | invalid commands, typed handshake refusals, malformed and fatal frames, reports and drops, drain and deadline, caller close, dequeue, blocked-arrival drops, header-bearing publish and request, a header answer settling on the request inbox, an aliased answer settling its own request, queued and settled messages keeping their frames |
 | `NatsTest/JetStream/StreamConfig.lean` | 14 | `:307` | literal server-shaped stream JSON, omission and zero-sentinel defaults, the duplicate-window clamp and refusal, policy spellings and refusals, canonical re-encoding |
 | `NatsTest/JetStream/ConsumerConfig.lean` | 9 | `:299` | literal consumer JSON, canonical re-encoding, policy defaults and spellings, zero sentinels, push versus pull names, the name relation, refusals |
 | `NatsTest/JetStream/Ack.lean` | 14 | `:240` | v1/v2 acknowledgement subjects and their refusals, exact body bytes, `PubAck` field binding and the `UInt16` boundary |
@@ -1501,5 +1542,5 @@ side: `decodeSliceOwnsMessages` (`NatsTest/Wire.lean:243`) decodes a literal
 three-frame read and asserts each field's frame and range,
 `aDeliveryKeepsTheDecodedFramesBytes` (`NatsTest/Connection.lean:1043`) checks the
 connection delivery, and `queuedAndSettledMessagesKeepTheirFrames`
-(`NatsTest/Client/Session.lean:739`) follows a message into a queue and into a
+(`NatsTest/Client/Session.lean:778`) follows a message into a queue and into a
 request settlement.

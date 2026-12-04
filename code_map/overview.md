@@ -13,7 +13,7 @@ protocol, the client model nor the
 JetStream value and model modules name `IO`, read a clock, spawn a thread,
 open a socket or touch a file (`Nats/Wire.lean:1-22`, `Nats/Auth.lean:1-35`,
 `Nats/Connection.lean:1-48`, `Nats/Headers.lean:1-29`,
-`Nats/Client/Session.lean:1-74`, `Nats/Service/Session.lean:1-43`,
+`Nats/Client/Session.lean:1-78`, `Nats/Service/Session.lean:1-43`,
 `Nats/JetStream/Consumer.lean:1-19`, `Nats/JetStream/Delivery.lean:1-60`,
 `Nats/JetStream/Submit.lean:1-45`). In the core,
 `IO` appears in a handler's `respond` field, in the transport-neutral responder
@@ -52,8 +52,8 @@ are outside this map's scope.
 | [Nats/Request.lean](../Nats/Request.lean) | a request's outcome | `RequestError` (`:23`), `RequestResult` (`:34`) |
 | [Nats/Client/Inbound.lean](../Nats/Client/Inbound.lean) | the inbound payload limit and the frame walk | `step` (`:78`), `takeFrames` (`:130`), `feed` (`:178`) |
 | [Nats/Client/Queue.lean](../Nats/Client/Queue.lean) | queue transitions and accounting | `receive` (`:131`), `deliver` (`:223`), `run` (`:325`) |
-| [Nats/Client/Request.lean](../Nats/Client/Request.lean) | the request tracker | `request` (`:149`), `settledResult` (`:167`), `respond` (`:178`), `timeout` (`:192`) |
-| [Nats/Client/Session.lean](../Nats/Client/Session.lean) | the pure client session | `connect` (`:539`), `feed` (`:635`), `publish` (`:651`), `request` (`:761`), `close` (`:1151`), `stepInput` (`:1218`) |
+| [Nats/Client/Request.lean](../Nats/Client/Request.lean) | the request tracker | `request` (`:159`), `settledResult` (`:177`), `respond` (`:188`), `timeout` (`:224`) |
+| [Nats/Client/Session.lean](../Nats/Client/Session.lean) | the pure client session | `connect` (`:556`), `feed` (`:652`), `publish` (`:668`), `request` (`:779`), `close` (`:1171`), `stepInput` (`:1238`) |
 | [Nats/Client.lean](../Nats/Client.lean) | the model's public names | `Nats.Event` (`:51`) |
 | [Nats/JetStream/](../Nats/JetStream/) | the JetStream layer, its clients and its runtime: policy values, stream and consumer configuration JSON, stream and consumer administration subjects and typed responses, acknowledgement subjects and bodies, the publish acknowledgement, the consumer's ack-pending and redelivery bookkeeping, the pure `Delivery` engine, the pure `Submit` classification and retry model, a pull request with its JSON body and typed statuses, the receive machine that counts a batch, the `STREAM.MSG.GET` exchange, the KV key, bucket and mutation values with the pure watch model and the transport-neutral KV client (enumeration, bucket lifecycle, history and watches), the object metadata, chunk and digest values with the transport-neutral object client (bucket lifecycle, content, links, seal, metadata update and watch), and the transport-neutral administration client over the closed eleven-operation stream/consumer set | `Nats.JetStream.Config` (`Nats/JetStream/Config.lean`), `Nats.JetStream.Api` (`Nats/JetStream/Api.lean`), `Nats.JetStream.Consumer.step` (`Nats/JetStream/Consumer.lean:67`), `Nats.JetStream.Delivery.step` (`Nats/JetStream/Delivery.lean:310`), `Nats.JetStream.Submit.Route.step` (`Nats/JetStream/Submit.lean:333`), `Nats.JetStream.Fetch.FetchRequest.toJson?` (`Nats/JetStream/Fetch/Json.lean:111`), `Nats.JetStream.Fetch.Receive.step` (`Nats/JetStream/Fetch/Receive.lean:97`), `Nats.JetStream.Get.GetRequest.make?` (`Nats/JetStream/Get.lean:119`), `Nats.JetStream.Kv.Client.put` (`Nats/JetStream/Kv/Client.lean:566`), `Nats.JetStream.Kv.Watch.Entry` (`Nats/JetStream/Kv/Watch.lean:105`), `Nats.JetStream.Object.Client.put` (`Nats/JetStream/Object/Client.lean:608`), `Nats.JetStream.Object.Meta.metaSubjectFor` (`Nats/JetStream/Object/Meta.lean:158`), `Nats.JetStream.Admin.Client.createStream` (`Nats/JetStream/Admin/Client.lean:172`), the gate `Nats.JetStream.Invariants` (`Nats/JetStream/Invariants.lean:21-27`) |
 | [Nats/JetStream/Runtime/](../Nats/JetStream/Runtime/) | the transport-neutral `IO` loops over caller-supplied operations: `Push` (handler tasks with serialized delivery-engine decisions and settlements), `Flow` (flow-control and idle-heartbeat replies, drain, liveness bound and ordered mode over Push) and `Pull` (a bounded completion-paced window, free-capacity fetches and settlement after handler completion) | `Push.Ops` (`Push.lean:128`), `Push.run` (`:1000`), `Flow.Ops` (`Flow.lean:153`), `Flow.run` (`:975`), `Pull.Ops` (`Pull.lean:143`), `Pull.run` (`:704`) |
@@ -80,7 +80,7 @@ The import graph runs one way from bytes to the session. `Nats.Info` imports
 `Nats.Wire`, `Nats.Auth` imports `Nats.Info`, `Nats.Connection` imports
 `Nats.Auth`; `Nats.Headers` imports `Nats.Wire`, `Nats.Msg` imports
 `Nats.Headers`, `Nats.Subscription` imports `Nats.Msg`; and the client modules
-stack in order through `Nats/Client/Session.lean:75-80`, with `Nats/Client` as
+stack in order through `Nats/Client/Session.lean:79-84`, with `Nats/Client` as
 the facade. The service model's modules take only the wire, subject and header types:
 `Nats/Service/Handler` imports `Nats/Wire`, `Nats/Subject` and `Nats/Headers`,
 and `Nats/Service/Session` imports the handler and `Nats/Headers`, so the
@@ -112,7 +112,7 @@ no serving loop; a handler's `respond` field is the only `IO` in its import grap
 Three library modules reach into a proof bundle. `Nats/Connection.lean:51`
 imports the wire invariants so the frame splitter's termination is discharged
 by `decode_success_strictly_consumes`; `Nats/Client/Inbound.lean:28` imports the
-same theorem for its own frame walk; and `Nats/Client/Session.lean:80` imports
+same theorem for its own frame walk; and `Nats/Client/Session.lean:84` imports
 the machine bundle for the phase facts its accounting lemmas use. That is what
 lets a production definition's termination be discharged by a proved bound
 rather than an assumption. The library root's imports of `Nats.lean:14`,
@@ -165,25 +165,29 @@ result and the delivery engine's result module
    `Nats/Connection.lean:268-278`).
 7. **The session's read.** `Nats.Client.Session.feed` appends the bytes to the
    connection's buffer, splits the window with `Nats.Client.Inbound.takeFrames`
-   and applies each frame through `stepFrame` (`Nats/Client/Session.lean:635-645`).
+   and applies each frame through `stepFrame` (`Nats/Client/Session.lean:652-662`).
    An `HMSG`'s header view is parsed by `Nats.Headers.parseHeaders` into a
    `HeaderBlock` before delivery; the block's status description and pairs are
    ranges of that header view, which is a range of the message's own frame. A
    malformed block, an over-limit payload or a fatal frame ends the session with
    one `closed` effect and nothing after it.
-8. **Two delivery routes.** `deliverTo` builds the `Msg` from the delivery's views
-   without copying. A pending request whose exact inbox the delivery names is
-   settled through `Nats.Client.Request.respond`, and the settlement carries that
-   same `Msg` in its result; every other delivery is received into the subscription
-   queue its sid names through `Nats.Client.Queue.receive`, which retains the same
-   `Msg` in the queue or in its one `block` slot (`Nats/Client/Session.lean:294-365`;
+8. **Two delivery routes and a SID fallback.** `deliverTo` builds the `Msg` from
+   the delivery's views without copying. A pending request whose exact inbox the
+   delivery names is settled through `Nats.Client.Request.respond`, and the
+   settlement carries that same `Msg` in its result. Otherwise a delivery whose
+   sid names a live client interest is received into that subscription's queue
+   through `Nats.Client.Queue.receive`, which retains the same `Msg` in the queue
+   or in its one `block` slot; only a sid with no live interest reaches
+   `Request.respondBySid`, which settles the pending request that sid was
+   subscribed under and keeps the delivered `Msg`, and a delivery naming neither
+   is discarded (`Nats/Client/Session.lean:299-382`;
    `Nats/Client/Invariants/QueueOwnership.lean:37`,
    `Nats/Client/Invariants/RequestOwnership.lean:29`).
 9. **The caller's inputs.** Commands return `Except CommandError Outcome`;
    `dequeue` is an `Input` applied by `stepInput`; `onTimeout` and
-   `onDrainDeadline` are the caller's deadlines (`Nats/Client/Session.lean:1165-1270`).
+   `onDrainDeadline` are the caller's deadlines (`Nats/Client/Session.lean:1185-1290`).
    The outcome's `Effect` list is `send`, `deliver`, `event`, `settle` or
-   `closed`, in order (`Nats/Client/Session.lean:121-134`).
+   `closed`, in order (`Nats/Client/Session.lean:125-138`).
 10. **The responder's answer.** On the service side,
     `Nats.Service.Session.step` takes a request, a completion naming one id and the
     typed `Response` it publishes (or `none`), a drain or a close and returns the next
@@ -279,11 +283,19 @@ caller-supplied fake), the administration example's build and three contracts
 (AD1–AD3), and the service example's build and four live scenarios (JS1 push
 completion and acknowledgement, JS2 pull bounded window, JS3 failed-handler
 redelivery, JS4 pull failure exit) as separate steps
-(`scripts/check.sh:93-172`), and each
-package's scenario drivers, whose lists it derives from the
-`Running` section of the contract files under `packages/transport-tcp/tests/` and
-`packages/transport-ws/tests/`.
-`nix flake check` runs that gate in a sandbox.
+(`scripts/check.sh:135-229`), the
+`transport-tcp` and `transport-ws` scenario drivers, whose lists it derives from
+the `Running` section of their contract files under
+`packages/transport-tcp/tests/` and `packages/transport-ws/tests/`, and the
+`transport-leanin` contract drivers, which the script lists explicitly: a
+partial selector list (full list: `scripts/check.sh:71-119`) — the plain TCP
+and WebSocket channel and client selectors, the fetch run, the
+service, machine, drain and failure selectors, and the broker-backed JetStream
+driver's selectors (`c1`–`c6`, `c7a`, `c7b`, `c8`, `c9`, `kv`, `object`, `flow`,
+`try-next`, `pull`, `push`, `broker`) run by default, while its channel
+and client TLS and `wss://` selectors join the four `wss://` and nine
+direct-TLS contract executables in the slow set under `scripts/check-slow.sh`.
+`nix flake check` runs the default gate in a sandbox.
 
 ## Conventions
 

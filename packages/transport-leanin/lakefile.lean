@@ -1,0 +1,129 @@
+import Lake
+open System Lake DSL
+
+/-!
+  The `transport-leanin` package.
+
+  The package builds against the LeanIn concurrency runtime, pinned to the
+  revision this Lake dependency and the flake's source-only input both name.
+  The `NatsTransportLeanIn` library carries bytes over `nats://`, `tls://`,
+  `ws://` and `wss://`; the package's default executable is a loopback TCP
+  smoke whose subject is `LeanIn.Net.Tcp` driven from a LeanIn executor and
+  scheduler, and the channel contract driver is a non-default target.
+
+  LeanIn builds its transitive `netuv` and `leanintls` extern libraries itself.
+  Lake 4.35 links a dependency's transitive extern archives into a downstream
+  executable, so the only link arguments named here are the system libraries
+  those archives wrap.  LeanIn's own package-relative `-L .lake/build/lib`
+  arguments are deliberately not copied: they name a directory under LeanIn's
+  build, not this package's.
+-/
+
+package «transport-leanin» where
+  version := v!"0.1.0"
+  license := "Apache-2.0"
+  licenseFiles := #["../../LICENSE"]
+
+/-! The core is a path dependency, elaborated from this checkout; LeanIn is a git
+pin, fetched once into this package's own `.lake/packages` directory outside
+Nix. -/
+require nats from "../.."
+
+require leanin from git "https://github.com/scidonia/leanin" @ "c1f95f08bf330d2a6515091e4905954e76d9a94c"
+
+/-! `http` is the shared `sc-http-lean` package. The WebSocket routes render and
+validate their Upgrade with `Http.WebSocket.Handshake`, parse the response head
+with `Http.Wire`, and carry frames and messages with `Http.WebSocket.Frame` and
+`Http.WebSocket.Message`. It is a pure library: this package still supplies the
+LeanIn TCP and TLS carriers. -/
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.4.0"
+
+/-! ## The transport library
+
+`NatsTransportLeanIn` is a default library.  Its modules live under
+`NatsTransport/`, and the globs name that whole tree rather than a single root
+module: this package has no `NatsTransportLeanIn.lean` beside the directory,
+and a root module is built from its source whether or not that file exists.
+A module added under the tree is compiled by the library without a further
+manifest edit.  The library has no native target or link setting of its own. -/
+
+@[default_target]
+lean_lib NatsTransportLeanIn where
+  globs := #[.submodules `NatsTransport]
+
+/-! ## The loopback smoke
+
+The smoke's root module imports its loopback peer, and an executable's root
+module is compiled on its own: the modules it imports must be provided by a
+library.  Both smoke modules are therefore one library target, which is what
+compiles `NatsTransportLeanInTest.SmokePeer` and puts its olean on the search
+path the executable is elaborated against.  The globs name the library's six
+modules one by one — `ChannelPeers`, `ClientPeers`, `JetStreamPeers`,
+`ContractJetStream`, `Smoke` and `SmokePeer` — so the default build compiles
+those, `ContractJetStream` included, and not the non-default driver roots
+`ContractChannel`, `ContractClient` and `ContractJetStreamRuntime`, each of
+which its own executable declares.  `ContractJetStream` is a library module
+rather than a root because the `ContractJetStreamRuntime` driver root imports
+it.  The library has no native target or link setting of its own.
+
+`-luv` is the libuv that `netuv` wraps, and `-lssl -lcrypto` is the OpenSSL that
+`leanintls` wraps; their headers and libraries come from the flake's development
+and check environments, and are named by the executable that links the LeanIn
+archives. -/
+
+@[default_target]
+lean_lib NatsTransportLeanInTest where
+  globs := #[.one `NatsTransportLeanInTest.ChannelPeers,
+             .one `NatsTransportLeanInTest.ClientPeers,
+             .one `NatsTransportLeanInTest.JetStreamPeers,
+             .one `NatsTransportLeanInTest.MachineHandler,
+             .one `NatsTransportLeanInTest.ServicePeers,
+             .one `NatsTransportLeanInTest.ContractJetStream,
+             .one `NatsTransportLeanInTest.Smoke,
+             .one `NatsTransportLeanInTest.SmokePeer]
+
+@[default_target]
+lean_exe «nats-transport-leanin-smoke» where
+  root := `NatsTransportLeanInTest.Smoke
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-! ## The channel contract driver
+
+The channel driver is non-default: a plain `lake build` builds the libraries
+and the smoke and does not require this driver's root module to exist.  It is
+built and run by target name once its root module is present, and it carries
+the same system libraries the smoke names. -/
+
+lean_exe «nats-transport-leanin-contract-channel» where
+  root := `NatsTransportLeanInTest.ContractChannel
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-! ## The client contract driver
+
+Like the channel driver, the client driver is non-default: it is built and run
+by target name once its root module is present, and it carries the same system
+libraries. -/
+
+lean_exe «nats-transport-leanin-contract-client» where
+  root := `NatsTransportLeanInTest.ContractClient
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-! ## The JetStream contract driver
+
+Like the other contract drivers, the JetStream driver is non-default: it is
+built and run by target name once its root module is present, and it carries
+the same system libraries. -/
+
+lean_exe «nats-transport-leanin-contract-jetstream» where
+  root := `NatsTransportLeanInTest.ContractJetStreamRuntime
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-! ## The service contract driver
+
+The service driver is non-default like the other contract drivers: it is built
+and run by target name once its root module is present, and it carries the same
+system libraries. -/
+
+lean_exe «nats-transport-leanin-contract-service» where
+  root := `NatsTransportLeanInTest.ContractService
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

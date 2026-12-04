@@ -158,7 +158,7 @@ same walk sends or delivers.
 
 C43's theorem covers accepted subscription tokens; the queue-group and inbox-id rule is
 the `isToken` definition enforced by `subscribe` and `request`
-(`Nats/Client/Session.lean:673-701,761-774`), and the public checks assert the refusals.
+(`Nats/Client/Session.lean:690-718,779-792`), and the public checks assert the refusals.
 The generic `inbox` formatter assumes valid prefix and id tokens; the session validates
 the caller's inbox id and always uses the `INBOX` prefix.
 
@@ -206,16 +206,16 @@ All declarations are in `Nats/Client/Invariants/Session.lean`.
 
 | id | declaration | witness |
 | --- | --- | --- |
-| C57 | `failure_channel_exclusive` (`:2913`) | example `:4754`: a recoverable complaint reports and closes nowhere |
-| C58 | `transition_failure_complete` (`:4153`) | example `:4719`: a clean close is the trace's one close and leaves nothing queued |
-| C59 | `invalid_command_has_no_effect` (`:2711`) | examples `:4615`, `:4619`, `:4624` |
-| C60 | `connect_refusal_is_typed` (`:2741`) | example `:4630` |
-| C61 | `report_and_drop_preserve_phase` (`:4176`) | example `:4635` |
-| C62 | `request_failure_is_local` (`:2785`) | example `:4661` |
-| C63 | `drain_rejects_new_interest` (`:2801`) | example `:4670` |
-| C64 | `drain_emits_queued_messages_and_closes_once` (`:2613`) | example `:4680` |
-| C65 | `caller_close_is_clean` (`:2652`) | examples `:4693`, `:4706` |
-| C66 | `terminal_no_delivery_or_send_after_close` (`:2842`) | example `:4743` |
+| C57 | `failure_channel_exclusive` (`:2917`) | example `:4758`: a recoverable complaint reports and closes nowhere |
+| C58 | `transition_failure_complete` (`:4157`) | example `:4723`: a clean close is the trace's one close and leaves nothing queued |
+| C59 | `invalid_command_has_no_effect` (`:2715`) | examples `:4619`, `:4623`, `:4628` |
+| C60 | `connect_refusal_is_typed` (`:2745`) | example `:4634` |
+| C61 | `report_and_drop_preserve_phase` (`:4180`) | example `:4639` |
+| C62 | `request_failure_is_local` (`:2789`) | example `:4665` |
+| C63 | `drain_rejects_new_interest` (`:2805`) | example `:4674` |
+| C64 | `drain_emits_queued_messages_and_closes_once` (`:2617`) | example `:4684` |
+| C65 | `caller_close_is_clean` (`:2656`) | examples `:4697`, `:4710` |
+| C66 | `terminal_no_delivery_or_send_after_close` (`:2846`) | example `:4747` |
 
 C58 is keyed by the close effect, not by a pre-existing terminal phase: a fatal
 `closed (some cause)` requires empty queues, no pending request and each subscription's
@@ -226,7 +226,7 @@ outcome. `Accounted` and `QueuesEmpty` are the invariant-layer predicates
 (`:46`, `:49`).
 
 C60 is conditional on the carrier. `connect_refusal_is_typed` refuses `tlsRequired` only
-when `carrierTlsEstablished` is false, and `connect_accepts_verified_carrier` (`:2765`)
+when `carrierTlsEstablished` is false, and `connect_accepts_verified_carrier` (`:2769`)
 is the separate success result: over a carrier that established verified TLS the same
 greeting is accepted, and its witness is the exact `CONNECT` the session emits.
 
@@ -234,11 +234,11 @@ greeting is accepted, and its witness is the exact `CONNECT` the session emits.
 
 | id | declaration | witness |
 | --- | --- | --- |
-| C68 | `stepInput_dequeue_delivers_head` (`:4268`) | example theorem `:4782` |
-| C69 | `stepInput_dequeue_preserves_accounting` (`:4306`) | example theorem `:4803` |
-| C70 | `stepInput_dequeue_is_inert_when_unavailable` (`:4316`) | example theorem `:4814` |
-| C71 | `stepInput_dequeue_preserves_frame` (`:4395`) | example theorem `:4851` |
-| C72 | `run_dequeue_then_clean_close_preserves_fifo` (`:4454`) | example theorem `:4872` |
+| C68 | `stepInput_dequeue_delivers_head` (`:4272`) | example theorem `:4786` |
+| C69 | `stepInput_dequeue_preserves_accounting` (`:4310`) | example theorem `:4807` |
+| C70 | `stepInput_dequeue_is_inert_when_unavailable` (`:4320`) | example theorem `:4818` |
+| C71 | `stepInput_dequeue_preserves_frame` (`:4399`) | example theorem `:4855` |
+| C72 | `run_dequeue_then_clean_close_preserves_fifo` (`:4458`) | example theorem `:4876` |
 
 C68 states the effect is exactly `[Effect.deliver sid head]`, the phase stays open and
 the subscription is advanced by `Queue.deliver`. C70 covers a non-open phase, an absent

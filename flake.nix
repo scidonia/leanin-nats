@@ -3,17 +3,34 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    # The WebSocket package's protocol library, pinned to the release commit.
-    # It is a plain source tree (no flake) so the sandbox check can place it at
-    # the path Lake is told to use, without a network fetch.
-    leanws = {
-      url = "github:theoriclabs/leanws/f7619d85534f33309e328ee0da40d90089efcfcd";
+    # The `sc-http-lean` v0.4.0 release commit supplies the WebSocket client
+    # `transport-ws` builds on (`websocket-std`) and, through that client's
+    # dependency graph, the `http`, `transport-std` and `sc_tls` packages.
+    # `transport-leanin` uses its `http` package for the WebSocket codecs.  It
+    # is a plain source tree (no flake) so the sandbox check can place each
+    # package at the path Lake is told to use, without a network fetch.
+    sc-http-lean = {
+      url = "github:scidonia/sc-http-lean/2124189bc88689db7ae9b40f71579b0c6db29cd8";
+      flake = false;
+    };
+    # The verified TLS session `websocket-std` establishes for `wss://`, at the
+    # `sc-tls-lean` v0.1.0 release commit.  A plain source tree (no flake).
+    sc-tls-lean = {
+      url = "github:scidonia/sc-tls-lean/744136320667e42c7c56a9bcede3f82c7f756555";
+      flake = false;
+    };
+    # The LeanIn runtime and its socket/TLS bridge, pinned to the revision the
+    # `transport-leanin` package's Lake dependency names.  A plain source tree
+    # (no flake), as the sc-http-lean and sc-tls-lean inputs are; Lake fetches the pin
+    # from git into that package's own `.lake/packages` directory.
+    leanin = {
+      url = "github:scidonia/leanin/c1f95f08bf330d2a6515091e4905954e76d9a94c";
       flake = false;
     };
   };
 
   outputs =
-    { self, nixpkgs, leanws }:
+    { self, nixpkgs, sc-http-lean, sc-tls-lean, leanin }:
     let
       lib = nixpkgs.lib;
       # aarch64-linux is deliberately absent: nixpkgs builds Lean from source
@@ -26,11 +43,17 @@
       # The toolchain is the one nixpkgs' `leanPackages` carries, and
       # `lean-toolchain` names the same version, so a `lake` invocation inside
       # the shell never has to fetch a toolchain of its own.  The core has no
-      # Lake dependencies; the transports share `packages/transport-tls`, whose
-      # OpenSSL bridge this shell's compiler and OpenSSL build, and
-      # `packages/transport-ws` declares `leanws`, whose source the shell
-      # fetches once into that package's own `.lake/packages` directory.
-      # Nothing is served from a build cache.
+      # Lake dependencies; `packages/transport-tcp` uses
+      # `packages/transport-tls`, whose OpenSSL bridge this shell's compiler and
+      # OpenSSL build, and `packages/transport-ws` and
+      # `packages/transport-leanin` declare `websocket-std` (with its `http`,
+      # `transport-std` and `sc_tls` graph) and `http`/`leanin` as git
+      # dependencies: outside Nix, a `lake` invocation resolves each pin and
+      # fetches it into that package's own `.lake/packages` directory.  The dev
+      # shell fetches none itself — Nix fetches the flake's own pinned copies
+      # when it evaluates the flake — and the offline check stages those copies
+      # at the same paths and writes each package's override file, because it
+      # runs without network.  Nothing is served from a build cache.
       shellPackages =
         pkgs: with pkgs; [
           leanPackages.lean4
@@ -41,11 +64,17 @@
           # start a server and publish to it without reaching outside the shell.
           nats-server
           natscli
-          # The auth-nkey package's Ed25519 bridge and the shared
-          # `packages/transport-tls` bridge compile and link against OpenSSL;
-          # their C targets and `-lssl -lcrypto` links need the library and
-          # headers in the shell.
+          # The auth-nkey package's Ed25519 bridge, the shared
+          # `packages/transport-tls` bridge, and the `sc_tls` session the
+          # WebSocket client links compile and link against OpenSSL; their C
+          # targets and `-lssl -lcrypto` links need the library and headers in
+          # the shell.
           openssl
+          # LeanIn's `netuv` socket shim compiles against libuv's headers
+          # (`uv.h`, in the `dev` output) and links `-luv`; the smoke
+          # executable links the same library, so both outputs are here.
+          libuv
+          libuv.dev
           git
           coreutils
           gnugrep
@@ -54,11 +83,14 @@
         ];
 
       # `nix flake check` runs the workspace gate in a sandbox: it builds the
-      # core and every optional package, then runs the core suite, the transport
+      # core and the packages under test, then runs the core suite, the transport
       # and auth package suites, the auth-nkey pure checks, flow contract and
-      # live checks, and each package's scenario drivers, whose lists are derived
-      # from the contract files under `packages/transport-tcp/tests/` and
-      # `packages/transport-ws/tests/`.  It builds the echo example and both
+      # live checks, and each package's scenario drivers.  The transport-tcp and
+      # transport-ws driver lists are derived from the `Running` sections of the
+      # contract files under `packages/transport-tcp/tests/` and
+      # `packages/transport-ws/tests/`; transport-leanin's four contract drivers
+      # (channel, client, service and JetStream) and their selectors are named
+      # explicitly in the gate script.  It builds the echo example and both
       # JetStream echo server entry points, and runs the JetStream examples'
       # scenarios as separate steps: the echo round trip and its two contracts,
       # the KV example's ten contracts (KV1–KV10), the object example's eight
@@ -67,7 +99,10 @@
       # and the service example's build and four live scenarios (JS1 push
       # completion and acknowledgement, JS2 pull bounded window, JS3
       # failed-handler redelivery, JS4 pull failure exit).
-      # The slow set — four `wss://` and nine direct-TLS contract executables —
+      # The slow set — LeanIn's direct-TLS and `wss://` channel selectors
+      # (`tls1`, `lbc1tls`, `lbc2tls`, `lbc1wss`, `lbc2wss`, `lbc4wss`, `wss1`,
+      # `wss2`, `wss3`) and client selectors (`tls`, `wss`), the four `wss://`
+      # transport-ws contracts and the nine direct-TLS transport-tcp contracts —
       # is not part of this check.  The live checks generate their credentials
       # with `nats auth` and start their own brokers.  A change that breaks
       # elaboration or a check fails a check rather than waiting for someone to
@@ -80,6 +115,11 @@
               leanPackages.lean4
               llvmPackages.clang
               openssl
+              # LeanIn's `netuv` shim compiles against `uv.h` and links `-luv`;
+              # libuv is that package's other native dependency, alongside the
+              # OpenSSL `leanintls` uses.
+              libuv
+              libuv.dev
               git
               coreutils
               # The transport and auth package suites drive a real broker; they
@@ -94,25 +134,86 @@
             cp -r ${self} src
             chmod -R u+w src
             # The check runs without network.  `packages/transport-ws` pins
-            # `leanws` as a git dependency, so the same source is committed as
-            # the flake input and placed where the sandbox-only override file
-            # points Lake at it.  The package's own manifest stays a normal git
-            # pin for builds outside Nix; the override lives only here and is
-            # never committed.
-            mkdir -p src/packages/transport-ws/.lake/packages
-            rm -rf src/packages/transport-ws/.lake/packages/leanws
-            cp -r ${leanws} src/packages/transport-ws/.lake/packages/leanws
-            chmod -R u+w src/packages/transport-ws/.lake/packages/leanws
+            # `websocket-std` — and, through it, the `http`, `transport-std`
+            # and `sc_tls` packages — and `packages/transport-leanin` pins
+            # `http` and `leanin`, each as a git dependency, so the same
+            # sources are committed as flake inputs and placed where the
+            # sandbox-only override files point Lake at them.  Every
+            # destination is cleared first so no build can read a stale seed.
+            # The packages' own manifests stay normal git pins for builds
+            # outside Nix; the overrides live only here and are never
+            # committed.
+            ws_packages=src/packages/transport-ws/.lake/packages
+            mkdir -p "$ws_packages"
+            rm -rf "$ws_packages/http" "$ws_packages/websocket-std" \
+                   "$ws_packages/transport-std" "$ws_packages/sc_tls" \
+                   "$ws_packages/leanws"
+            cp -r ${sc-http-lean} "$ws_packages/http"
+            cp -r ${sc-http-lean}/packages/websocket-std "$ws_packages/websocket-std"
+            cp -r ${sc-http-lean}/packages/transport-std "$ws_packages/transport-std"
+            cp -r ${sc-tls-lean} "$ws_packages/sc_tls"
+            chmod -R u+w "$ws_packages/http" "$ws_packages/websocket-std" \
+                         "$ws_packages/transport-std" "$ws_packages/sc_tls"
             cat > src/packages/transport-ws/.lake/package-overrides.json <<'EOF'
             {"version": "1.3.0",
              "packages": [
-               {"name": "leanws",
+               {"name": "http",
                 "scope": "",
                 "configFile": "lakefile.lean",
                 "manifestFile": null,
                 "inherited": false,
                 "type": "path",
-                "dir": ".lake/packages/leanws",
+                "dir": ".lake/packages/http",
+                "copy": false},
+               {"name": "«websocket-std»",
+                "scope": "",
+                "configFile": "lakefile.lean",
+                "manifestFile": null,
+                "inherited": false,
+                "type": "path",
+                "dir": ".lake/packages/websocket-std",
+                "copy": false},
+               {"name": "«transport-std»",
+                "scope": "",
+                "configFile": "lakefile.lean",
+                "manifestFile": null,
+                "inherited": false,
+                "type": "path",
+                "dir": ".lake/packages/transport-std",
+                "copy": false},
+               {"name": "sc_tls",
+                "scope": "",
+                "configFile": "lakefile.lean",
+                "manifestFile": null,
+                "inherited": false,
+                "type": "path",
+                "dir": ".lake/packages/sc_tls",
+                "copy": false}]}
+            EOF
+            leanin_packages=src/packages/transport-leanin/.lake/packages
+            mkdir -p "$leanin_packages"
+            rm -rf "$leanin_packages/http" "$leanin_packages/leanin"
+            cp -r ${sc-http-lean} "$leanin_packages/http"
+            cp -r ${leanin} "$leanin_packages/leanin"
+            chmod -R u+w "$leanin_packages/http" "$leanin_packages/leanin"
+            cat > src/packages/transport-leanin/.lake/package-overrides.json <<'EOF'
+            {"version": "1.3.0",
+             "packages": [
+               {"name": "http",
+                "scope": "",
+                "configFile": "lakefile.lean",
+                "manifestFile": null,
+                "inherited": false,
+                "type": "path",
+                "dir": ".lake/packages/http",
+                "copy": false},
+               {"name": "leanin",
+                "scope": "",
+                "configFile": "lakefile.lean",
+                "manifestFile": null,
+                "inherited": false,
+                "type": "path",
+                "dir": ".lake/packages/leanin",
                 "copy": false}]}
             EOF
             cd src

@@ -4,11 +4,13 @@ open System Lake DSL
 /-!
   The `transport-tls` package.
 
-  This package owns the repository's one verified TLS stream.  It has no
-  dependency on the NATS core and none on `leanws`: a transport hands it an
+  This package owns the repository's OpenSSL TLS stream for direct TCP
+  `tls://`.  It has no dependency on the NATS core: a transport hands it an
   already-connected socket and receives a plaintext stream over a peer whose
-  certificate chain and host name were verified.  The WebSocket carrier uses it
-  for `wss://`; the stream itself is transport-neutral.
+  certificate chain and host name were verified.  `transport-tcp` uses it for
+  direct `tls://` after the server's plaintext `INFO`; `wss://` uses the
+  `sc_tls` session from `sc-tls-lean` through the pinned `sc-http-lean` client,
+  and the stream itself is transport-neutral.
 
   The package needs one native target: an object file compiled from
   `NatsTransportTls/OpenSSL.c`, a static archive built from it, and the library

@@ -9,7 +9,9 @@
   subscribes to it, publishes the caller's message with that inbox as its reply
   subject, and returns the instance handle it allocated.  An instance's handle
   names it for `timeout`; an answer names it by the exact inbox bytes, which the
-  tracker binds to that handle when the instance is begun.
+  tracker binds to that handle when the instance is begun, or by the
+  subscription id the inbox was subscribed under, which still names the
+  instance when a broker redelivers the answer on a stored subject.
 
   A request instance settles once.  Settlement is the effect `.settle` carrying
   the instance's `Except RequestError Msg` outcome, and removing the pending
@@ -123,6 +125,14 @@ tracker built at request time, and the answer must carry exactly those bytes. -/
 def State.findByInboxView (state : State) (inbox : View) : Option Pending :=
   state.pending.find? (fun pending => viewEqString inbox pending.inbox)
 
+/-- The pending instance a delivery on `sid` names, when there is one.
+
+The sid is the subscription the instance's inbox was made under, so a delivery
+carrying a stored subject rather than the inbox text still names the instance
+that bound that subscription. -/
+def State.findBySidView (state : State) (sid : View) : Option Pending :=
+  state.pending.find? (fun pending => viewEqString sid pending.sid)
+
 /-- The pending instance whose handle is `handle`, when there is one. -/
 def State.findByHandle (state : State) (handle : Nat) : Option Pending :=
   state.pending.find? (fun pending => pending.handle == handle)
@@ -182,6 +192,28 @@ def respond (state : State) (msg : Msg) : State × List Effect :=
     ({ state with pending := state.pending.filter (fun other => other.handle != pending.handle) },
      [.settle { handle := pending.handle, sid := pending.sid, result := settledResult msg },
       .unsubscribe pending.sid])
+
+/-- Settle the instance a delivery on this subscription id names, when one is
+pending.
+
+A delivery normally names its inbox as the subject, which `respond` matches
+exactly.  A broker that stores a request's answer and redelivers it, as JetStream
+`MSG.NEXT` does, keeps the stored subject instead, so the subscription id is what
+still names the instance: it is the one the inbox was subscribed under.  The
+instance is removed here, which is the fence, and the settlement and its
+unsubscribe are the pair `respond` emits.  The outcome carries `msg` unchanged,
+so the settlement keeps the subject and payload the delivery actually had.  A
+subscription id with no pending instance leaves the tracker and the effects
+untouched. -/
+def respondBySid (state : State) (sid : View) (msg : Msg) :
+    Option (State × List Effect) :=
+  match state.findBySidView sid with
+  | none => none
+  | some pending =>
+    some
+      ({ state with pending := state.pending.filter (fun other => other.handle != pending.handle) },
+       [.settle { handle := pending.handle, sid := pending.sid, result := settledResult msg },
+        .unsubscribe pending.sid])
 
 /-- Settle the instance named by this handle as timed out, if it is still
 pending.

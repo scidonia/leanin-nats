@@ -1,12 +1,13 @@
 /-
-  The verified TLS stream shared by the transports.
+  The verified TLS stream for direct TCP transports.
 
   This package owns the repository's one OpenSSL TLS implementation.  A
   transport supplies an already-connected socket and the host name its
   peer's certificate must carry; this module performs the handshake, verifies
   the peer's certificate chain, and returns a stream that carries plaintext
-  over that verified session.  The WebSocket carrier upgrades a `wss://`
-  connection through it; the stream itself is transport-neutral.
+  over that verified session.  `transport-tcp` uses it for direct `tls://`;
+  `wss://` uses the `sc_tls` session from `sc-tls-lean` through the pinned
+  `sc-http-lean` client, and the stream itself is transport-neutral.
 
   Trust is the system's roots plus, when a caller names one, an additional
   certificate-authority file.  If the system roots cannot be loaded, a supplied
