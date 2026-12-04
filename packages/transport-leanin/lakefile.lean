@@ -31,6 +31,13 @@ require nats from "../.."
 
 require leanin from git "https://github.com/scidonia/leanin" @ "c1f95f08bf330d2a6515091e4905954e76d9a94c"
 
+/-! `http` is the shared `sc-http-lean` package. The WebSocket routes render and
+validate their Upgrade with `Http.WebSocket.Handshake`, parse the response head
+with `Http.Wire`, and carry frames and messages with `Http.WebSocket.Frame` and
+`Http.WebSocket.Message`. It is a pure library: this package still supplies the
+LeanIn TCP and TLS carriers. -/
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.4.0"
+
 /-! ## The transport library
 
 `NatsTransportLeanIn` is a default library.  Its modules live under

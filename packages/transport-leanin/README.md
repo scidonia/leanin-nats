@@ -6,14 +6,16 @@ the place where the client's effects land. The core never imports anything from
 here, and this package changes no core module.
 
 One package carries all four NATS carriers — `nats://`, `tls://`, `ws://` and
-`wss://` — over LeanIn's own TCP, TLS and WebSocket clients. There is one
-channel value and one client engine, not four implementations.
+`wss://`. LeanIn supplies the TCP and TLS carriers; the WebSocket upgrade and
+message layer come from the shared `sc-http-lean` package. There is one channel
+value and one client engine, not four implementations.
 
 ## Files
 
 | file | what it is |
 |---|---|
-| `NatsTransport/LeanIn/Channel.lean` | the one socket value: `Endpoint`, `connect`, `read?`, the cancelable `readCancelable?`, `write` and `close` over LeanIn's TCP, TLS and WebSocket clients |
+| `NatsTransport/LeanIn/Channel.lean` | the one socket value: `Endpoint`, `connect`, `read?`, the cancelable `readCancelable?`, `write` and `close` over LeanIn's TCP and TLS carriers and the shared WebSocket layer |
+| `NatsTransport/LeanIn/WebSocket.lean` | the WebSocket session over a LeanIn transport: the shared handshake, response-head parsing, frames, message reassembly and bounds |
 | `NatsTransport/LeanIn/Client.lean` | the public client: `Config`, `start`, the greeting and `CONNECT` handshake, the serialized effect executor, the subscription and event mailboxes, and the caller's commands |
 | `NatsTransportLeanInTest/` | the loopback TCP smoke, the controlled channel and client peers, and the two non-default contract drivers |
 | `tests/` | the channel and client contracts, one file per carrier or lifecycle family |
@@ -31,7 +33,7 @@ those two archives itself.
 
 LeanIn is a git pin, not a vendored tree:
 
-`a8e1252cf297a254e2ef1d2d36e361c163ecb7d6`
+`c1f95f08bf330d2a6515091e4905954e76d9a94c`
 (`https://github.com/scidonia/leanin`)
 
 The same revision is named in four places: the package's Lake `require`
@@ -42,10 +44,19 @@ flake places the same source there. A change to the revision moves the Lake
 `require`, the manifest and the flake input together.
 
 LeanIn supplies the native runtime below this package: `LeanIn.Net.Tcp` for
-sockets, `LeanIn.Net.Tls` for verified TLS, `LeanIn.Net.WebSocket` for the
-RFC 6455 upgrade and binary carrier, and `LeanIn.Task`/`LeanIn.Runtime` for the
-async surface. The package adds no executor, no `IO` client facade and no
-`Std.Async` socket reactor.
+sockets, `LeanIn.Net.Tls` for verified TLS, and `LeanIn.Task`/`LeanIn.Runtime`
+for the async surface. This package adds no executor, no `IO` client facade and
+no `Std.Async` socket reactor.
+
+## The pinned sc-http source
+
+The runtime-free WebSocket and HTTP values are the `sc-http-lean` package's,
+pinned by this package's Lake `require` at the `v0.4.0` tag and resolved to a
+revision in `lake-manifest.json`. `Http.WebSocket.Handshake` renders and
+validates the Upgrade, `Http.Wire.parseResponseHead` reads the response head,
+and `Http.WebSocket.Frame` and `Http.WebSocket.Message` own frame coding and
+message reassembly. The package is a pure library: it owns no socket and this
+package still carries its bytes on LeanIn.
 
 ## The channel and its four carriers
 
@@ -58,8 +69,8 @@ carries bytes.
 |---|---|---|
 | `.tcp host port readSize` | `nats://` | one `LeanIn.Net.Tcp.Client`; no framing is added, every read is the carrier's chunk and every write is one whole buffer |
 | `.tls host port config readSize` | `tls://` | connect TCP, read the server's plaintext `INFO` greeting with `LeanIn.Net.Tls.readPreface`, then upgrade that same client with `Tls.start` |
-| `.ws host port target readSize` | `ws://` | connect TCP, then upgrade that client with `LeanIn.Net.WebSocket.connectOver` to `target` |
-| `.wss host port config target readSize` | `wss://` | connect TCP, complete verified TLS with `Tls.start`, then upgrade the verified stream with `WebSocket.connectOver` |
+| `.ws host port target readSize` | `ws://` | connect TCP, render the Upgrade with `Http.WebSocket.Handshake.renderRequest`, parse and validate the `101` response, and carry masked frames over that client to `target` |
+| `.wss host port config target readSize` | `wss://` | connect TCP, complete verified TLS with `Tls.start`, then run the same Upgrade and frame session inside the verified stream |
 
 `readSize` defaults to `65536` on every endpoint. On a byte route it bounds one
 public read — the carrier's cancelable read owns its own size and the channel
@@ -99,11 +110,21 @@ The public operations are:
 
 `Channel.Error` keeps establishment stages apart: `.connect` carries
 `LeanIn.Net.Error`, `.tls` carries `LeanIn.Net.Tls.Error`, and `.websocket`
-carries `LeanIn.Net.WebSocket.Error`. A read, write or close after
-establishment reports `OperationError`, whose `.transport` carries the byte
-carrier's typed cause and whose `.websocket` carries the WebSocket layer's,
-with its lower cause still nested inside `.transport`. No frozen message is
-parsed to recover a category.
+carries `WebSocketError`. A read, write or close after establishment reports
+`OperationError`, whose `.transport` carries the byte carrier's typed cause and
+whose `.websocket` carries the WebSocket layer's `WebSocketError`, with its
+lower cause still nested inside `.transport`. No frozen message is parsed to
+recover a category.
+
+Both `Channel.Error.websocket` and `OperationError.websocket` now carry this
+package's `WebSocketError`, replacing the former `LeanIn.Net.WebSocket.Error`
+payload. Callers matching that former type should match `WebSocketError`
+instead; the outer `.websocket` category and typed protocol, transport, bounds,
+busy and release-failure causes remain.
+
+`Channel` also no longer re-exports `LeanIn.Net.Tcp`, `LeanIn.Net.Tls`,
+`LeanIn.Net.WebSocket`, or `LeanIn.Runtime.Time`; downstream importers must
+import the modules they use directly.
 
 ## The client
 
@@ -330,9 +351,10 @@ The core's proofs are the core's evidence. This package adds no theorem.
 It trusts LeanIn's native layer: libuv and LeanIn's `netuv` shim for socket
 connect, send, receive and shutdown; LeanIn's `LeanIn.Net.Tls` and its
 `leanintls` OpenSSL bridge for the verified `tls://` and `wss://` routes; and
-LeanIn's WebSocket implementation for framing. OpenSSL makes the trust, chain
-and host-name decisions, and the contracts observe the refusals and the
-accepted connections rather than proving that a peer was verified.
+`Http.WebSocket.Frame` and `Http.WebSocket.Message` for framing, reassembly and
+the message bounds. OpenSSL makes the trust, chain and host-name decisions, and
+the contracts observe the refusals and the accepted connections rather than
+proving that a peer was verified.
 
 This package does not use the repository's `packages/transport-tls` stream, and
 no LeanIn TLS decision is attributed to `transport-tls` or to the core. The

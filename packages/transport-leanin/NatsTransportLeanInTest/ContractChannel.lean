@@ -1,4 +1,6 @@
+import LeanIn.Http.H1
 import LeanIn.Net.Tls
+import Http.Wire
 import Nats.Info
 import Nats.Wire
 import Std.Async.Timer
@@ -58,7 +60,7 @@ private def renderTlsError : LeanIn.Net.Tls.Error → String
 private def renderChannelError : Nats.Transport.LeanIn.Error → String
   | .connect error => s!"transport {renderNetError error}"
   | .tls error => renderTlsError error
-  | .websocket error => s!"websocket {LeanIn.Net.WebSocket.Error.describe error}"
+  | .websocket error => s!"websocket {Nats.Transport.LeanIn.WebSocketError.describe error}"
 
 /-- Run the channel's computation on the driver's `IO.Error` channel, keeping
 the typed failure's text. -/
@@ -75,7 +77,7 @@ private def capture {ε α : Type} (a : Task.EAsync ε α) : Task.EAsync ε (Exc
 /-- Render an operation failure. -/
 private def renderOperationError : Nats.Transport.LeanIn.OperationError → String
   | .transport error => renderNetError error
-  | .websocket error => s!"websocket {LeanIn.Net.WebSocket.Error.describe error}"
+  | .websocket error => s!"websocket {Nats.Transport.LeanIn.WebSocketError.describe error}"
 
 /-- Run a channel operation on the driver's `IO.Error` channel. -/
 private def liftOperation {α : Type}
@@ -138,6 +140,49 @@ private def captureChannel {α : Type}
     (a : Task.EAsync Nats.Transport.LeanIn.Error α) :
     Task.EAsync IO.Error (Except Nats.Transport.LeanIn.Error α) :=
   ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+
+/-- Reveal the WebSocket adapter's typed failure as its `Except` value. -/
+private def captureWebSocket {α : Type}
+    (a : Task.EAsync Nats.Transport.LeanIn.WebSocketError α) :
+    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.WebSocketError α) :=
+  ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+
+/-- The limits the response-head parser uses for a controlled Upgrade response. -/
+private def wsHeadLimits : Http.Wire.Limits :=
+  { maxHeadBytes := 65536, maxHeaderFields := 128 }
+
+/-- Parse a complete Upgrade request head with the pinned HTTP parser. -/
+private def parseUpgradeRequest (bytes : ByteArray) :
+    Except String LeanIn.Http.H1.Head :=
+  match LeanIn.Http.H1.parseHead bytes 0 {} with
+  | .ok head _ => .ok head
+  | .incomplete => .error "the Upgrade request head was incomplete"
+  | .failed error => .error s!"the Upgrade request head did not parse: {repr error}"
+
+/-- Parse a complete Upgrade response head with the pinned HTTP parser. -/
+private def parseUpgradeResponse (bytes : ByteArray) :
+    Except String Http.Wire.ResponseHead :=
+  match Http.Wire.parseResponseHead wsHeadLimits bytes with
+  | .ok (head, _) => .ok head
+  | .error error => .error s!"the Upgrade response head did not parse: {repr error}"
+
+/-- Copy a parsed request head's field lines into the shared header values, so
+the one field extractor reads the request and the response the same way. -/
+private def requestHeaderValues (head : LeanIn.Http.H1.Head) : Array Http.Header := Id.run do
+  let mut headers := #[]
+  for (name, value) in head.headers do
+    match LeanIn.Http.H1.Slice.toString? head.buf name,
+        LeanIn.Http.H1.Slice.toString? head.buf value with
+    | some name, some value =>
+      match Http.Header.of? name value with
+      | .ok header => headers := headers.push header
+      | .error _ => pure ()
+    | _, _ => pure ()
+  return headers
+
+/-- Render `Array String` field values for a relation's detail line. -/
+private def renderFieldValues (values : Array String) : String :=
+  "[" ++ String.intercalate ", " (values.toList.map (fun value => s!"\"{value}\"")) ++ "]"
 
 /-! ## `TLS2` — the preface, the handshake and the application exchange belong to one accepted connection -/
 
@@ -1728,6 +1773,1606 @@ sent its status-400 response on {renderEvent trace.rejectStatusSent}" },
     (← IO.getStdout).flush
     return 2
   | .ok observation => reportC5 "WS2" observation
+
+/-- `WS3`: a malformed origin-form target is refused before any Upgrade byte,
+while the same run's `/` control records its raw request bytes and completes a
+parsed `GET` Upgrade and binary exchange. The invalid attempt's acceptance and
+read-completion markers distinguish zero peer bytes from an absent connection;
+a missing marker is setup, never the refusal relation. -/
+private def runWs3 : IO UInt32 := do
+  let controlTarget := "/"
+  let invalidTarget := "/bad%"
+  let expectedMessage := "the websocket target has a malformed percent escape"
+  let request := "C8/WS3/request".toUTF8
+  let reply := "C8/WS3/reply".toUTF8
+  let peer ← ChannelPeers.Ws3Peer.start reply
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let pool ← Runtime.BlockingPool.new 4
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let body : Task.EAsync IO.Error C5Outcome := do
+    let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+    let control ←
+      match ← captureChannel
+          (Nats.Transport.LeanIn.Channel.connect (.ws "127.0.0.1" peer.port controlTarget 3)) with
+      | .ok channel => pure channel
+      | .error error =>
+        throw (IO.userError s!"the control Channel.connect did not establish a channel \
+({renderChannelError error})")
+    match ← captureOperation (Nats.Transport.LeanIn.Channel.write control request) with
+    | .error error =>
+      throw (IO.userError s!"the control Channel.write did not complete \
+({renderOperationError error})")
+    | .ok () =>
+      let controlMessage ←
+        match ← readOneMessage control with
+        | .ok message => pure message
+        | .error message => throw (IO.userError message)
+      closeQuietly "WS3 control" control
+      let invalid ← captureChannel
+        (Nats.Transport.LeanIn.Channel.connect (.ws "127.0.0.1" peer.port invalidTarget 3))
+      let cell ← Task.EAsync.ofAsync (Task.Async.ofIO peer.settled)
+      awaitC2Peer "WS3" clock cell
+      match ← Task.EAsync.ofAsync (Task.Async.ofIO peer.failure) with
+      | some failure =>
+        throw (IO.userError s!"the controlled peer reported: {failure.message}")
+      | none =>
+        let trace ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+        let controlUpgradeOk := trace.controlUpgrade.isSome && trace.controlResponse.isSome
+        let controlIdOk :=
+          match trace.controlUpgrade, trace.controlResponse,
+              trace.controlRequestReceived, trace.controlReplySent with
+          | some upgrade, some response, some requestEvent, some replyEvent =>
+            upgrade.id == trace.controlAcceptedId && response.id == trace.controlAcceptedId
+              && requestEvent.id == trace.controlAcceptedId
+              && replyEvent.id == trace.controlAcceptedId
+          | _, _, _, _ => false
+        let controlRawOk := !trace.controlRawBytes.isEmpty
+        let controlTargetOk := trace.controlTarget == controlTarget
+        let controlMethodOk := trace.controlMethod == "GET"
+        let controlRequestOk := trace.controlRequestBytes == request
+        let controlReplyOk := controlMessage == some reply
+        let invalidAcceptedOk := trace.invalidAccepted
+        let invalidReadCompletedOk := trace.invalidReadCompleted
+        let typedOk :=
+          match invalid with
+          | .error (.websocket (.protocol message)) => message == expectedMessage
+          | _ => false
+        let noBytesOk := trace.invalidRawBytes.isEmpty
+        let setup : Option String :=
+          if !(controlRawOk && controlUpgradeOk && controlIdOk && controlTargetOk
+              && controlMethodOk && controlRequestOk && controlReplyOk) then
+            some "the control exchange did not hold its raw bytes, parsed Upgrade and reply"
+          else if !(invalidAcceptedOk && invalidReadCompletedOk) then
+            some "the peer did not record both the invalid acceptance and read completion"
+          else none
+        return {
+          relations := [
+            { name := "control-raw-bytes", holds := controlRawOk,
+              detail := s!"the peer collected {trace.controlRawBytes.size} raw bytes on the \
+control connection; expected nonzero" },
+            { name := "control-upgrade", holds := controlUpgradeOk,
+              detail := s!"the peer parsed the control Upgrade on \
+{renderEvent trace.controlUpgrade} and sent its 101 on {renderEvent trace.controlResponse}" },
+            { name := "control-target", holds := controlTargetOk,
+              detail := s!"the peer parsed target \"{trace.controlTarget}\"; the caller \
+requested \"{controlTarget}\"" },
+            { name := "control-method", holds := controlMethodOk,
+              detail := s!"the peer parsed method \"{trace.controlMethod}\"; the Upgrade \
+request is a GET" },
+            { name := "control-exchange", holds := controlRequestOk && controlReplyOk,
+              detail := s!"the peer parsed {renderBytes trace.controlRequestBytes}; the caller \
+wrote {renderBytes request}; the caller read \
+{controlMessage.map renderBytes |>.getD "no message"}; the peer sent {renderBytes reply}" },
+            { name := "invalid-accepted", holds := invalidAcceptedOk,
+              detail := s!"the peer recorded the invalid-target connection as accepted \
+({trace.invalidAccepted})" },
+            { name := "invalid-read-completed", holds := invalidReadCompletedOk,
+              detail := s!"the peer recorded the invalid-target read as completed \
+({trace.invalidReadCompleted})" },
+            { name := "target-connect", holds := typedOk,
+              detail := s!"the invalid target reported {renderChannelResult invalid}; expected \
+Error.websocket (.protocol \"{expectedMessage}\")" },
+            { name := "target-no-bytes", holds := noBytesOk,
+              detail := s!"the peer recorded {trace.invalidRawBytes.size} raw bytes on the \
+invalid-target connection ({renderBytes trace.invalidRawBytes}); expected zero" } ],
+          setup := setup }
+  let outcome ← Runtime.run executor body
+  peer.shutdown
+  Runtime.BlockingPool.shutdown pool
+  stopRuntime "WS3"
+  match outcome with
+  | .error error =>
+    IO.eprintln s!"WS3|setup|the scenario computation failed: {error}"
+    (← IO.getStdout).flush
+    return 2
+  | .ok observation => reportC5 "WS3" observation
+
+/-- `WS4`: a session whose peer injects a malformed frame. The public read
+reports the protocol refusal, and the public write that follows reports the
+closed transport instead of being admitted. -/
+private def runWs4 : IO UInt32 := do
+  let target := "/"
+  let writeBytes := "C9/WS4/write".toUTF8
+  let peer ← ChannelPeers.Ws4Peer.start
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let pool ← Runtime.BlockingPool.new 4
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let body : Task.EAsync IO.Error C5Outcome := do
+    let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+    let channel ←
+      match ← captureChannel
+          (Nats.Transport.LeanIn.Channel.connect (.ws "127.0.0.1" peer.port target 3)) with
+      | .ok channel => pure channel
+      | .error error =>
+        throw (IO.userError s!"the Channel.connect did not establish a channel \
+({renderChannelError error})")
+    let readResult ← captureOperation (Nats.Transport.LeanIn.Channel.read? channel)
+    let writeResult ← captureOperation
+      (Nats.Transport.LeanIn.Channel.write channel writeBytes)
+    let _ ← capture (liftOperation (Nats.Transport.LeanIn.Channel.close channel))
+    let cell ← Task.EAsync.ofAsync (Task.Async.ofIO peer.settled)
+    awaitC2Peer "WS4" clock cell
+    match ← Task.EAsync.ofAsync (Task.Async.ofIO peer.failure) with
+    | some failure =>
+      throw (IO.userError s!"the controlled peer reported: {failure.message}")
+    | none =>
+      let trace ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+      let established := trace.acceptedId != 0 && trace.upgrade.isSome
+        && trace.responseSent.isSome && !trace.responseKey.isEmpty
+      let readOk :=
+        match readResult with
+        | .error (.websocket (.protocol _)) => true
+        | _ => false
+      let writeClosed :=
+        match writeResult with
+        | .error (.websocket (.transport .closed)) => true
+        | _ => false
+      let setup : Option String :=
+        if !established then
+          some "the peer did not parse the Upgrade and send its 101 on one accepted connection"
+        else if !trace.faultSent then
+          some "the peer could not inject the malformed server frame"
+        else none
+      return {
+        relations := [
+          { name := "peer-establishment", holds := established,
+            detail := s!"accepted connection {trace.acceptedId}; Upgrade \
+{renderEvent trace.upgrade}; 101 {renderEvent trace.responseSent}" },
+          { name := "fatal-read", holds := readOk,
+            detail := s!"the public read reported {renderOperationResult readResult}; expected \
+OperationError.websocket (.protocol _)" },
+          { name := "fatal-write", holds := writeClosed,
+            detail := s!"the public write after the refusal reported \
+{renderOperationResult writeResult}; the peer recorded {trace.postFaultBytes.size} post-fault \
+bytes (read ended: {trace.postFaultEnded}); expected OperationError.websocket (.transport .closed)" } ],
+        setup := setup }
+  let outcome ← Runtime.run executor body
+  peer.shutdown
+  Runtime.BlockingPool.shutdown pool
+  stopRuntime "WS4"
+  match outcome with
+  | .error error =>
+    IO.eprintln s!"WS4|setup|the scenario computation failed: {error}"
+    (← IO.getStdout).flush
+    return 2
+  | .ok observation => reportC5 "WS4" observation
+
+/-- `WS5`: a valid `101` selects an extension the request did not offer. The
+public connect reports the protocol refusal instead of a channel, and the same
+run binds the parsed request offers against the parsed response selection. -/
+private def runWs5 : IO UInt32 := do
+  let target := "/"
+  let extensionField := "sec-websocket-extensions"
+  let peer ← ChannelPeers.Ws5Peer.start
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let pool ← Runtime.BlockingPool.new 4
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let body : Task.EAsync IO.Error C5Outcome := do
+    let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+    let connect ← captureChannel
+      (Nats.Transport.LeanIn.Channel.connect (.ws "127.0.0.1" peer.port target 3))
+    match connect with
+    | .ok channel =>
+      let _ ← capture (liftOperation (Nats.Transport.LeanIn.Channel.close channel))
+      pure ()
+    | .error _ => pure ()
+    let cell ← Task.EAsync.ofAsync (Task.Async.ofIO peer.settled)
+    awaitC2Peer "WS5" clock cell
+    match ← Task.EAsync.ofAsync (Task.Async.ofIO peer.failure) with
+    | some failure =>
+      throw (IO.userError s!"the controlled peer reported: {failure.message}")
+    | none =>
+      let trace ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
+      match parseUpgradeRequest trace.requestRaw, parseUpgradeResponse trace.responseRaw with
+      | .error message, _ => throw (IO.userError message)
+      | _, .error message => throw (IO.userError message)
+      | .ok requestHead, .ok responseHead =>
+        let offers := Http.Wire.headerValues (requestHeaderValues requestHead) extensionField
+        let selected := Http.Wire.headerValues responseHead.headers extensionField
+        let established := trace.acceptedId != 0 && trace.requestUpgrade.isSome
+          && trace.responseSent.isSome && !trace.requestKey.isEmpty
+        let offersOk := offers.isEmpty
+        let selectedOk := selected.toList == ["permessage-deflate"]
+        let disjointOk := selected.all (fun value => !offers.contains value)
+        let refusedOk :=
+          match connect with
+          | .error (.websocket (.protocol _)) => true
+          | _ => false
+        let setup : Option String :=
+          if !established then
+            some "the peer did not parse the Upgrade and send its 101 on one accepted connection"
+          else none
+        return {
+          relations := [
+            { name := "peer-establishment", holds := established,
+              detail := s!"accepted connection {trace.acceptedId}; Upgrade \
+{renderEvent trace.requestUpgrade}; 101 {renderEvent trace.responseSent}; request key \
+{trace.requestKey}" },
+            { name := "request-offers", holds := offersOk,
+              detail := s!"the parsed request offered {renderFieldValues offers}; expected none" },
+            { name := "response-selection", holds := selectedOk,
+              detail := s!"the parsed response selected {renderFieldValues selected}; expected \
+[\"permessage-deflate\"]" },
+            { name := "selection-not-offered", holds := disjointOk,
+              detail := s!"selected {renderFieldValues selected} against offered \
+{renderFieldValues offers}; every selected extension must be absent from the offers" },
+            { name := "extension-refused", holds := refusedOk,
+              detail := s!"the connect reported {renderChannelResult connect}; expected \
+Error.websocket (.protocol _), not a channel" } ],
+          setup := setup }
+  let outcome ← Runtime.run executor body
+  peer.shutdown
+  Runtime.BlockingPool.shutdown pool
+  stopRuntime "WS5"
+  match outcome with
+  | .error error =>
+    IO.eprintln s!"WS5|setup|the scenario computation failed: {error}"
+    (← IO.getStdout).flush
+    return 2
+  | .ok observation => reportC5 "WS5" observation
+
+/-! ### `WS6` — the exported adapter accepts a head under the cap with a frame suffix
+whose combined size exceeds it
+
+The scripted transport below is the test's fake `LeanIn.Net.Transport`, the
+existing carrier interface the exported `WebSocket.connect` and `recv` are
+written against. It captures the rendered request, derives the `101` accept
+from that request's own key, and splits the response head across two reads so
+that the second read carries the head's last byte plus one binary frame. -/
+
+/-- The scripted adapter transport's state: the captured request, the response
+head and frame derived from it, and the two reads. -/
+private structure Ws6State where
+  request : ByteArray := ByteArray.empty
+  key : String := ""
+  head : ByteArray := ByteArray.empty
+  frame : ByteArray := ByteArray.empty
+  payload : ByteArray := ByteArray.empty
+  chunks : Array ByteArray := #[]
+  delivered : Nat := 0
+  closed : Bool := false
+  failure : Option String := none
+
+/-- A deterministic payload of `size` bytes. -/
+private def ws6Payload (size : Nat) : ByteArray :=
+  ByteArray.mk ((Array.range size).map (fun i => UInt8.ofNat (i % 251)))
+
+/-- Encode one unmasked binary frame with a 16-bit extended payload length. -/
+private def ws6Frame (payload : ByteArray) : ByteArray := Id.run do
+  let n := payload.size
+  let mut out := ByteArray.empty
+  out := out.push 0x82
+  out := out.push 0x7E
+  out := out.push (n / 256).toUInt8
+  out := out.push n.toUInt8
+  return out.append payload
+
+/-- Build the response head the scripted transport sends, accepting the key
+the caller rendered into its request. -/
+private def ws6ResponseHead (key : String) : ByteArray :=
+  let accept := LeanIn.Net.WebSocket.Crypto.acceptKey key
+  ("HTTP/1.1 101 Switching Protocols\r\n" ++
+   "Upgrade: websocket\r\n" ++
+   "Connection: Upgrade\r\n" ++
+   s!"Sec-WebSocket-Accept: {accept}\r\n\r\n").toUTF8
+
+/-- The scripted `sendAll`: capture the request and script the two reads. -/
+private def ws6SendAll (state : IO.Ref Ws6State) (_ : Unit) (buffers : Array ByteArray) :
+    Task.EAsync LeanIn.Net.Error Unit := do
+  Task.EAsync.ofAsync (Task.Async.ofIO do
+    let request := buffers.foldl (fun acc buffer => acc ++ buffer) ByteArray.empty
+    state.modify fun s => { s with request := request }
+    match LeanIn.Http.H1.parseHead request 0 {} with
+    | .failed error => state.modify fun s => { s with failure := some s!"the rendered Upgrade \
+request did not parse: {repr error}" }
+    | .incomplete => state.modify fun s => { s with failure := some "the scripted transport saw \
+an incomplete Upgrade request" }
+    | .ok head _ =>
+      match head.headerValue? "sec-websocket-key".toUTF8 with
+      | none => state.modify fun s => { s with failure := some "the rendered Upgrade request \
+carried no Sec-WebSocket-Key" }
+      | some key =>
+        let headBytes := ws6ResponseHead key
+        let h := headBytes.size
+        let total := 65604
+        if h + 4 < total then
+          let payload := ws6Payload (total - h - 4)
+          if payload.size >= 126 && payload.size <= 65535 then
+            let frame := ws6Frame payload
+            state.modify fun s => { s with
+              key := key,
+              head := headBytes,
+              frame := frame,
+              payload := payload,
+              chunks := #[headBytes.extract 0 (h - 1),
+                          headBytes.extract (h - 1) h ++ frame] }
+          else
+            state.modify fun s => { s with failure := some "the scripted payload is outside the \
+16-bit length form" }
+        else
+          state.modify fun s => { s with failure := some "the response head leaves no room for \
+the scripted frame" })
+  return ()
+
+/-- One plain scripted read. -/
+private def ws6Recv (state : IO.Ref Ws6State) (_ : Unit) (_ : UInt64) :
+    Task.EAsync LeanIn.Net.Error (Option ByteArray) := do
+  let snapshot ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+  if snapshot.delivered >= snapshot.chunks.size then return none
+  else
+    let chunk := snapshot.chunks[snapshot.delivered]!
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (state.modify fun s => { s with delivered := s.delivered + 1 }))
+    return some chunk
+
+/-- The scripted cancelable read: it never races a stop or a deadline, which
+this scenario does not use. -/
+private def ws6RecvCancelable (state : IO.Ref Ws6State)
+    (_ : Runtime.Hooks) (_ : Runtime.Clock) (_ : Unit) (_ : Task.Task Unit)
+    (_ : Option Std.Time.Millisecond.Offset) :
+    Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) := do
+  match ← ws6Recv state () 0 with
+  | some chunk => return some (some chunk)
+  | none => return some none
+
+/-- The test-defined transport over the exported adapter's own interface. -/
+private def ws6Transport (state : IO.Ref Ws6State) : LeanIn.Net.Transport Unit :=
+  { recv := ws6Recv state
+    sendAll := ws6SendAll state
+    recv? := ws6RecvCancelable state
+    close := fun _ => Task.EAsync.ofAsync (Task.Async.ofIO
+      (state.modify fun s => { s with closed := true })) }
+
+/-- `WS6`: the exported adapter accepts a complete head whose extent is under
+the cap when the second read also carries a binary frame suffix, and the
+public `recv` returns that frame's payload. This is adapter-boundary evidence;
+the existing WS and WSS contracts cover the public `Channel` integration. -/
+private def runWs6 : IO UInt32 := do
+  let host := "127.0.0.1"
+  let port : UInt16 := 80
+  let target := "/"
+  let total := 65604
+  let state ← IO.mkRef ({} : Ws6State)
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let pool ← Runtime.BlockingPool.new 4
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let body : Task.EAsync IO.Error C5Outcome := do
+    let transport := ws6Transport state
+    let connect ← captureWebSocket
+      (Nats.Transport.LeanIn.WebSocket.connect transport hooks clock () host port target)
+    let (received, receiveDetail) ←
+      match connect with
+      | .error error =>
+        pure (none, s!"no client was returned: \
+{Nats.Transport.LeanIn.WebSocketError.describe error}")
+      | .ok client =>
+        match ← captureWebSocket (Nats.Transport.LeanIn.WebSocket.recv client) with
+        | .error error => pure (none, s!"the public recv failed \
+({Nats.Transport.LeanIn.WebSocketError.describe error})")
+        | .ok bytes => pure (bytes, match bytes with
+            | some payload => s!"the public recv returned {renderBytes payload}"
+            | none => "the public recv reported the end of the stream")
+    let snapshot ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+    let h := snapshot.head.size
+    let frameSize := snapshot.frame.size
+    let shapeOk := h < 65536 && h + frameSize == total
+      && 1 + frameSize <= 65536 && snapshot.payload.size >= 126
+    let requestKey :=
+      match parseUpgradeRequest snapshot.request with
+      | .ok head => head.headerValue? "sec-websocket-key".toUTF8
+      | .error _ => none
+    let acceptOk :=
+      match parseUpgradeResponse snapshot.head with
+      | .ok head => Http.Wire.headerValue? head.headers "sec-websocket-accept"
+          == some (LeanIn.Net.WebSocket.Crypto.acceptKey snapshot.key)
+      | .error _ => false
+    let handshakeOk := !snapshot.request.isEmpty && !snapshot.key.isEmpty
+      && requestKey == some snapshot.key && acceptOk
+    let connectOk :=
+      match connect with
+      | .ok _ => true
+      | .error _ => false
+    let payloadOk := received == some snapshot.payload
+    let setup : Option String :=
+      match snapshot.failure with
+      | some message => some message
+      | none =>
+        if !shapeOk then
+          some s!"the scripted head extent {h} and frame size {frameSize} do not satisfy the \
+adapter input shape"
+        else if !handshakeOk then
+          some "the scripted transport did not accept the caller's own request key"
+        else if snapshot.chunks.size != 2 then
+          some "the scripted transport did not produce two reads"
+        else none
+    return {
+      relations := [
+        { name := "adapter-handshake", holds := handshakeOk,
+          detail := s!"the scripted 101 accepted request key {snapshot.key} (request key \
+{requestKey.getD "absent"}); the response head has {h} bytes" },
+        { name := "adapter-input-shape", holds := shapeOk,
+          detail := s!"head extent {h} < 65536; head {h} + frame {frameSize} = {total}; second \
+read 1 + {frameSize} = {1 + frameSize} <= 65536; payload {snapshot.payload.size} bytes" },
+        { name := "ws6-connect", holds := connectOk,
+          detail := s!"the exported WebSocket.connect reported \
+{match connect with | .ok _ => "a client" | .error error => Nats.Transport.LeanIn.WebSocketError.describe error}" },
+        { name := "ws6-payload", holds := payloadOk,
+          detail := s!"{receiveDetail}; the scripted frame carried \
+{renderBytes snapshot.payload}" } ],
+      setup := setup }
+  let outcome ← Runtime.run executor body
+  Runtime.BlockingPool.shutdown pool
+  stopRuntime "WS6"
+  match outcome with
+  | .error error =>
+    IO.eprintln s!"WS6|setup|the scenario computation failed: {error}"
+    (← IO.getStdout).flush
+    return 2
+  | .ok observation => reportC5 "WS6" observation
+
+/-! ### `WS7`/`WS8` — the adapter reports a failure beside its release failure
+
+The scripted transports below are the test's fakes over the exported adapter's
+own `LeanIn.Net.Transport` interface. Each captures the rendered request, and
+its `close` records that it was invoked and fails with the scripted `.io`
+cause. `WS7` supplies an HTTP 400 response to the Upgrade; `WS8` supplies a
+valid `101` followed by a malformed server frame. -/
+
+/-- The scripted transport state for the two release-failure contracts. -/
+private structure AdapterFaultState where
+  request : ByteArray := ByteArray.empty
+  key : String := ""
+  chunks : Array ByteArray := #[]
+  delivered : Nat := 0
+  closeInvoked : Bool := false
+  failure : Option String := none
+
+/-- The Upgrade response of `WS7`: a complete HTTP 400 head. -/
+private def adapterFault400 : ByteArray :=
+  "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toUTF8
+
+/-- The malformed server frame of `WS8`: FIN with the reserved opcode `0x3`. -/
+private def adapterFaultFrame : ByteArray :=
+  ByteArray.mk #[0x83, 0x00]
+
+/-- `WS7`'s `sendAll`: capture the rendered request and script the 400 response. -/
+private def adapterFault400SendAll (state : IO.Ref AdapterFaultState) :
+    Unit → Array ByteArray → Task.EAsync LeanIn.Net.Error Unit := fun _ buffers => do
+  Task.EAsync.ofAsync (Task.Async.ofIO do
+    let request := buffers.foldl (fun acc buffer => acc ++ buffer) ByteArray.empty
+    state.modify fun s => { s with request := request, chunks := #[adapterFault400] })
+  return ()
+
+/-- `WS8`'s `sendAll`: capture the request, derive the `101` accept from its
+own key, and script the malformed frame after the head. -/
+private def adapterFaultFatalSendAll (state : IO.Ref AdapterFaultState) :
+    Unit → Array ByteArray → Task.EAsync LeanIn.Net.Error Unit := fun _ buffers => do
+  Task.EAsync.ofAsync (Task.Async.ofIO do
+    let request := buffers.foldl (fun acc buffer => acc ++ buffer) ByteArray.empty
+    state.modify fun s => { s with request := request }
+    match LeanIn.Http.H1.parseHead request 0 {} with
+    | .failed error => state.modify fun s => { s with failure := some s!"the rendered request \
+did not parse: {repr error}" }
+    | .incomplete => state.modify fun s => { s with failure := some "the rendered request was \
+incomplete" }
+    | .ok head _ =>
+      match head.headerValue? "sec-websocket-key".toUTF8 with
+      | none => state.modify fun s => { s with failure := some "the rendered request carried no \
+Sec-WebSocket-Key" }
+      | some key =>
+        let headBytes := ws6ResponseHead key
+        state.modify fun s => { s with
+          key := key, chunks := #[headBytes, adapterFaultFrame] })
+  return ()
+
+/-- One plain read of the scripted chunks. -/
+private def adapterFaultRecv (state : IO.Ref AdapterFaultState) (_ : Unit) (_ : UInt64) :
+    Task.EAsync LeanIn.Net.Error (Option ByteArray) := do
+  let snapshot ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+  if snapshot.delivered >= snapshot.chunks.size then return none
+  else
+    let chunk := snapshot.chunks[snapshot.delivered]!
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (state.modify fun s => { s with delivered := s.delivered + 1 }))
+    return some chunk
+
+/-- One cancelable read of the scripted chunks; it races no stop or deadline. -/
+private def adapterFaultRecvCancelable (state : IO.Ref AdapterFaultState)
+    (_ : Runtime.Hooks) (_ : Runtime.Clock) (_ : Unit) (_ : Task.Task Unit)
+    (_ : Option Std.Time.Millisecond.Offset) :
+    Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) := do
+  let snapshot ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+  if snapshot.delivered >= snapshot.chunks.size then return some none
+  else
+    let chunk := snapshot.chunks[snapshot.delivered]!
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (state.modify fun s => { s with delivered := s.delivered + 1 }))
+    return some (some chunk)
+
+/-- The scripted release: record the invocation, then fail with the scripted
+`.io` cause. -/
+private def adapterFaultClose (state : IO.Ref AdapterFaultState) (_ : Unit) :
+    Task.EAsync LeanIn.Net.Error Unit := do
+  Task.EAsync.ofAsync (Task.Async.ofIO
+    (state.modify fun s => { s with closeInvoked := true }))
+  Task.EAsync.fail (.io "scripted close failure")
+
+/-- The test-defined transport over the exported adapter's own interface. -/
+private def adapterFaultTransport (state : IO.Ref AdapterFaultState)
+    (sendAll : Unit → Array ByteArray → Task.EAsync LeanIn.Net.Error Unit) :
+    LeanIn.Net.Transport Unit :=
+  { recv := adapterFaultRecv state
+    sendAll := sendAll
+    recv? := adapterFaultRecvCancelable state
+    close := adapterFaultClose state }
+
+/-- Render an adapter call's typed result for a relation's detail. -/
+private def renderWebSocketResult {α : Type} :
+    Except Nats.Transport.LeanIn.WebSocketError α → String
+  | .ok _ => "the call returned a client"
+  | .error error => Nats.Transport.LeanIn.WebSocketError.describe error
+
+/-- `WS7`: a failed Upgrade whose transport release also fails reports both
+causes as one composite, and the release was attempted. -/
+private def runWs7 : IO UInt32 := do
+  let host := "127.0.0.1"
+  let port : UInt16 := 80
+  let target := "/"
+  let expectedPrimary := "the WebSocket upgrade returned HTTP 400"
+  let expectedCleanup := "scripted close failure"
+  let state ← IO.mkRef ({} : AdapterFaultState)
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let pool ← Runtime.BlockingPool.new 4
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let body : Task.EAsync IO.Error C5Outcome := do
+    let connect ← captureWebSocket
+      (Nats.Transport.LeanIn.WebSocket.connect
+        (adapterFaultTransport state (adapterFault400SendAll state)) hooks clock () host port target)
+    let snapshot ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+    let compositeOk :=
+      match connect with
+      | .error (.releaseFailure (.protocol message) (.io cleanup)) =>
+        message == expectedPrimary && cleanup == expectedCleanup
+      | _ => false
+    let holds := snapshot.closeInvoked && compositeOk
+    let setup : Option String :=
+      match snapshot.failure with
+      | some message => some message
+      | none =>
+        if snapshot.request.isEmpty then
+          some "the scripted transport captured no Upgrade request"
+        else none
+    return {
+      relations := [
+        { name := "upgrade-release-failure", holds := holds,
+          detail := s!"the connect reported {renderWebSocketResult connect}; close invoked: \
+{snapshot.closeInvoked}; expected .releaseFailure (.protocol \"{expectedPrimary}\") (.io \
+\"{expectedCleanup}\")" } ],
+      setup := setup }
+  let outcome ← Runtime.run executor body
+  Runtime.BlockingPool.shutdown pool
+  stopRuntime "WS7"
+  match outcome with
+  | .error error =>
+    IO.eprintln s!"WS7|setup|the scenario computation failed: {error}"
+    (← IO.getStdout).flush
+    return 2
+  | .ok observation => reportC5 "WS7" observation
+
+/-- `WS8`: a fatal malformed frame whose transport release also fails reports
+the protocol refusal together with the release failure, and the release was
+attempted. -/
+private def runWs8 : IO UInt32 := do
+  let host := "127.0.0.1"
+  let port : UInt16 := 80
+  let target := "/"
+  let expectedCleanup := "scripted close failure"
+  let expectedPrimary := reprStr (Http.WebSocket.FrameError.reservedOpcode 3)
+  let state ← IO.mkRef ({} : AdapterFaultState)
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let pool ← Runtime.BlockingPool.new 4
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let body : Task.EAsync IO.Error C5Outcome := do
+    let transport := adapterFaultTransport state (adapterFaultFatalSendAll state)
+    let connect ← captureWebSocket
+      (Nats.Transport.LeanIn.WebSocket.connect transport hooks clock () host port target)
+    match connect with
+    | .error error =>
+      throw (IO.userError s!"the scripted 101 did not establish a session \
+({Nats.Transport.LeanIn.WebSocketError.describe error})")
+    | .ok client =>
+      let received ← captureWebSocket (Nats.Transport.LeanIn.WebSocket.recv client)
+      let snapshot ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+      let primaryText :=
+        match received with
+        | .error (.releaseFailure (.protocol primary) _) => primary
+        | .error (.protocol primary) => primary
+        | _ => ""
+      let compositeOk :=
+        match received with
+        | .error (.releaseFailure (.protocol primary) (.io cleanup)) =>
+          primary == expectedPrimary && cleanup == expectedCleanup
+        | _ => false
+      let holds := snapshot.closeInvoked && compositeOk
+      let setup : Option String :=
+        match snapshot.failure with
+        | some message => some message
+        | none =>
+          if snapshot.request.isEmpty then
+            some "the scripted transport captured no Upgrade request"
+          else none
+      return {
+        relations := [
+          { name := "fatal-release-failure", holds := holds,
+            detail := s!"the receive reported {renderWebSocketResult received}; primary \
+\"{primaryText}\"; close invoked: {snapshot.closeInvoked}; expected .releaseFailure \
+(.protocol \"{expectedPrimary}\") (.io \"{expectedCleanup}\")" } ],
+        setup := setup }
+  let outcome ← Runtime.run executor body
+  Runtime.BlockingPool.shutdown pool
+  stopRuntime "WS8"
+  match outcome with
+  | .error error =>
+    IO.eprintln s!"WS8|setup|the scenario computation failed: {error}"
+    (← IO.getStdout).flush
+    return 2
+  | .ok observation => reportC5 "WS8" observation
+
+/-! ### `WS9`–`WS11` — a closing session fences overlapping closes, receives and writes
+
+The scripted transports below are fakes over the exported adapter's own
+`LeanIn.Net.Transport` interface. Each captures the rendered Upgrade request,
+derives the `101` accept from that request's own `Sec-WebSocket-Key`, records
+the client frames the adapter writes after the Upgrade, and exposes a gate at
+the first close wait so the caller's second operation overlaps it
+deterministically. -/
+
+/-- The scripted adapter transport's state for `WS9`–`WS12`. -/
+private structure WsAdapterState where
+  /-- The rendered Upgrade request bytes. -/
+  request : ByteArray := ByteArray.empty
+  /-- The `Sec-WebSocket-Key` the caller rendered. -/
+  key : String := ""
+  /-- The Upgrade request was captured; later writes are frames. -/
+  upgraded : Bool := false
+  /-- The bytes the transport answers the Upgrade head read with. -/
+  response : ByteArray := ByteArray.empty
+  /-- Scripted application frames the cancelable read delivers. -/
+  chunks : Array ByteArray := #[]
+  /-- How many scripted chunks the cancelable read delivered. -/
+  delivered : Nat := 0
+  /-- Parsed client frames written after the Upgrade. -/
+  frames : Array (UInt8 × ByteArray) := #[]
+  /-- How many client Close frames the adapter wrote. -/
+  closeFrames : Nat := 0
+  /-- The first close wait has begun. -/
+  closeWaitStarted : Bool := false
+  /-- Pong writes the adapter attempted. -/
+  pongAttempts : Nat := 0
+  /-- Pong payloads the scripted transport accepted. -/
+  acceptedPongs : Array ByteArray := #[]
+  /-- The scripted transport refuses a Pong write while the cancelled receive is in flight. -/
+  pongFailureArmed : Bool := false
+  /-- The transport release was invoked. -/
+  closeInvoked : Nat := 0
+  /-- The scripted transport's own failure, if it produced one. -/
+  failure : Option String := none
+
+/-- The gates a close scenario exposes: the first close wait has begun, the
+scenario releases the peer's answer, and the second close was observed. -/
+private structure WsAdapterGates where
+  firstWait : Task.Join Unit
+  peerAnswer : Task.Join Unit
+  secondClose : Task.Join Unit
+
+/-- One unmasked server frame, FIN set. -/
+private def wsServerFrame (opcode : UInt8) (payload : ByteArray) : ByteArray := Id.run do
+  let n := payload.size
+  let mut out := ByteArray.empty
+  out := out.push (0x80 ||| opcode)
+  if n <= 125 then
+    out := out.push n.toUInt8
+  else if n <= 65535 then
+    out := out.push 126
+    out := out.push ((n >>> 8).toUInt8)
+    out := out.push n.toUInt8
+  else
+    out := out.push 127
+    for i in [0:8] do
+      out := out.push ((n >>> (56 - i * 8)).toUInt8)
+  return out.append payload
+
+/-- Remove the client-to-server mask from a frame payload. -/
+private def wsUnmask (data mask : ByteArray) : ByteArray := Id.run do
+  let mut out := ByteArray.empty
+  for i in [0:data.size] do
+    out := out.push (data.get! i ^^^ mask.get! (i % 4))
+  return out
+
+/-- Decode one complete masked client frame, or `none` while more bytes are
+needed. The adapter writes one final frame per `sendAll`, so an incomplete or
+unmasked frame is a scripted-transport finding rather than data. -/
+private def wsClientFrame (buf : ByteArray) :
+    Except String (Option ((UInt8 × ByteArray) × ByteArray)) := do
+  if buf.size < 2 then return none
+  let b0 := buf.get! 0
+  let b1 := buf.get! 1
+  if b0 &&& 0x80 == 0 then throw "the client sent a fragmented frame"
+  let opcode := b0 &&& 0x0F
+  if b1 &&& 0x80 == 0 then throw "the client frame was not masked"
+  let len7 := b1 &&& 0x7F
+  let mut off := 2
+  let len : Nat ←
+    if len7 < 126 then pure len7.toNat
+    else if len7 == 126 then
+      if buf.size < 4 then return none
+      off := 4
+      pure (((buf.get! 2).toNat <<< 8) ||| (buf.get! 3).toNat)
+    else
+      if buf.size < 10 then return none
+      off := 10
+      let mut n : Nat := 0
+      for i in [0:8] do
+        n := (n <<< 8) ||| (buf.get! (2 + i)).toNat
+      pure n
+  if buf.size < off + 4 + len then return none
+  let mask := buf.extract off (off + 4)
+  let payload := wsUnmask (buf.extract (off + 4) (off + 4 + len)) mask
+  let rest := buf.extract (off + 4 + len) buf.size
+  return some ((opcode, payload), rest)
+
+/-- Decode every complete client frame in one `sendAll` payload. -/
+private partial def wsParseClientFrames (buf : ByteArray) (acc : Array (UInt8 × ByteArray))
+    (fuel : Nat) : Except String (Array (UInt8 × ByteArray)) := do
+  if buf.isEmpty then return acc
+  if fuel == 0 then throw "the scripted transport received more frames than its read bound"
+  match ← wsClientFrame buf with
+  | none => throw "the client sent an incomplete frame"
+  | some (frame, rest) => wsParseClientFrames rest (acc.push frame) (fuel - 1)
+
+/-- Resolve a gate from inside a computation, through the step's own route. -/
+private def wsSignal {ε : Type} (gate : Task.Join Unit) : Task.EAsync ε Unit :=
+  ⟨fun k ctx => do
+    Task.Join.resolveFirst gate ctx.resume ()
+    k (.ok ()) ctx⟩
+
+/-- Wait until a gate is resolved, running the continuation in this step when it
+already is. -/
+private def wsAwaitCell {ε : Type} (gate : Task.Join Unit) : Task.EAsync ε Unit :=
+  Task.EAsync.ofAsync ⟨fun k ctx =>
+    Task.Join.onReady gate ctx (fun () ctx' => k () ctx')⟩
+
+/-- A caller stop that never resolves. -/
+private def wsUnresolvedStop : IO (Task.Task Unit) := do
+  let cell ← Task.Join.new
+  let token ← Task.Cancel.new
+  return ⟨cell, token⟩
+
+/-- Resolve a caller stop, setting both its cancellation flag and its cell the
+way `Task.cancel` does. -/
+private def wsResolveStop {ε : Type} (stop : Task.Task Unit) : Task.EAsync ε Unit :=
+  ⟨fun k ctx => do
+    stop.token.set
+    Task.Join.resolveFirst stop.cell ctx.resume ()
+    k (.ok ()) ctx⟩
+
+/-- The peer's answering Close frame: an unmasked close with an empty payload. -/
+private def wsPeerCloseFrame : ByteArray := wsServerFrame 0x8 ByteArray.empty
+
+/-- Read the scripted Upgrade response once. -/
+private def wsAdapterRecv (state : IO.Ref WsAdapterState) (_ : Unit) (_ : UInt64) :
+    Task.EAsync LeanIn.Net.Error (Option ByteArray) := do
+  let snapshot ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+  if snapshot.response.isEmpty then return none
+  else
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (state.modify fun s => { s with response := ByteArray.empty }))
+    return some snapshot.response
+
+/-- Deliver the next scripted application chunk, or end the stream. -/
+private def wsDeliverChunk (state : IO.Ref WsAdapterState) :
+    Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) := do
+  let snapshot ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+  if snapshot.delivered >= snapshot.chunks.size then return some none
+  else
+    let chunk := snapshot.chunks[snapshot.delivered]!
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (state.modify fun s => { s with delivered := s.delivered + 1 }))
+    return some (some chunk)
+
+/-- The scripted `sendAll` for `WS9`–`WS11`: capture the Upgrade request and
+derive the `101` from its own key; afterwards record the parsed client frames
+and let the scenario's hook observe them. -/
+private def wsAdapterSendAll (state : IO.Ref WsAdapterState)
+    (suffix : String → ByteArray) (afterFrames : Task.Ctx → IO Unit) :
+    Unit → Array ByteArray → Task.EAsync LeanIn.Net.Error Unit := fun _ buffers =>
+  ⟨fun k ctx => do
+    let bytes := buffers.foldl (fun acc buffer => acc ++ buffer) ByteArray.empty
+    let snapshot ← state.get
+    if !snapshot.upgraded then do
+      state.modify fun s => { s with upgraded := true, request := bytes }
+      match LeanIn.Http.H1.parseHead bytes 0 {} with
+      | .failed error =>
+          state.modify fun s => { s with failure := some s!"the rendered Upgrade request did \
+not parse: {repr error}" }
+      | .incomplete =>
+          state.modify fun s => { s with failure := some "the scripted transport saw an \
+incomplete Upgrade request" }
+      | .ok head _ =>
+          match head.headerValue? "sec-websocket-key".toUTF8 with
+          | none =>
+              state.modify fun s => { s with failure := some "the rendered Upgrade request \
+carried no Sec-WebSocket-Key" }
+          | some key =>
+              let headBytes := ws6ResponseHead key
+              state.modify fun s => { s with key := key, response := headBytes ++ suffix key }
+    else
+      match wsParseClientFrames bytes #[] 16 with
+      | .error message => state.modify fun s => { s with failure := some message }
+      | .ok frames =>
+          let closeCount := (frames.filter (fun frame => frame.1 == 0x8)).size
+          state.modify fun s => { s with
+            frames := s.frames ++ frames,
+            closeFrames := s.closeFrames + closeCount }
+          afterFrames ctx
+    k (.ok ()) ctx⟩
+
+/-- The scripted `sendAll` for `WS12`: capture the Upgrade request, then record
+the resumed Pong and refuse the Pong write attempted while the cancelled read is
+in flight. -/
+private def ws12SendAll (state : IO.Ref WsAdapterState) (suffix : String → ByteArray) :
+    Unit → Array ByteArray → Task.EAsync LeanIn.Net.Error Unit := fun _ buffers =>
+  ⟨fun k ctx => do
+    let bytes := buffers.foldl (fun acc buffer => acc ++ buffer) ByteArray.empty
+    let snapshot ← state.get
+    if !snapshot.upgraded then do
+      state.modify fun s => { s with upgraded := true, request := bytes }
+      match LeanIn.Http.H1.parseHead bytes 0 {} with
+      | .failed error =>
+          state.modify fun s => { s with failure := some s!"the rendered Upgrade request did \
+not parse: {repr error}" }
+      | .incomplete =>
+          state.modify fun s => { s with failure := some "the scripted transport saw an \
+incomplete Upgrade request" }
+      | .ok head _ =>
+          match head.headerValue? "sec-websocket-key".toUTF8 with
+          | none =>
+              state.modify fun s => { s with failure := some "the rendered Upgrade request \
+carried no Sec-WebSocket-Key" }
+          | some key =>
+              let headBytes := ws6ResponseHead key
+              state.modify fun s => { s with key := key, response := headBytes ++ suffix key }
+      k (.ok ()) ctx
+    else
+      match wsParseClientFrames bytes #[] 16 with
+      | .error message =>
+          state.modify fun s => { s with failure := some message }
+          k (.ok ()) ctx
+      | .ok frames =>
+          state.modify fun s => { s with frames := s.frames ++ frames }
+          let pongs := frames.filter (fun frame => frame.1 == 0xA)
+          let snapshot ← state.get
+          if !pongs.isEmpty && snapshot.pongFailureArmed then
+            state.modify fun s => { s with pongAttempts := s.pongAttempts + 1 }
+            k (.error (.io "the scripted transport refused the cancelled read's retained Pong")) ctx
+          else
+            state.modify fun s => { s with
+              pongAttempts := s.pongAttempts + pongs.size,
+              acceptedPongs := s.acceptedPongs ++ pongs.map (fun frame => frame.2) }
+            k (.ok ()) ctx⟩
+
+/-- The scripted transport over the exported adapter's own interface. -/
+private def wsAdapterTransport (state : IO.Ref WsAdapterState)
+    (sendAll : Unit → Array ByteArray → Task.EAsync LeanIn.Net.Error Unit)
+    (recvCancelable : Runtime.Hooks → Runtime.Clock → Unit → Task.Task Unit →
+      Option Std.Time.Millisecond.Offset →
+      Task.EAsync LeanIn.Net.Error (Option (Option ByteArray))) :
+    LeanIn.Net.Transport Unit :=
+  { recv := wsAdapterRecv state
+    sendAll := sendAll
+    recv? := recvCancelable
+    close := fun _ => Task.EAsync.ofAsync (Task.Async.ofIO
+      (state.modify fun s => { s with closeInvoked := s.closeInvoked + 1 })) }
+
+/-- Every cancelable read of `WS9` is the close wait: announce it once, wait for
+the scenario's peer answer, then deliver the peer Close frame. -/
+private def wsCloseWaitRecv? (gates : WsAdapterGates)
+    (_ : Runtime.Hooks) (_ : Runtime.Clock) (_ : Unit) (_ : Task.Task Unit)
+    (_ : Option Std.Time.Millisecond.Offset) :
+    Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) := do
+  wsSignal gates.firstWait
+  wsAwaitCell gates.peerAnswer
+  return some (some wsPeerCloseFrame)
+
+/-- The gates `WS9` exposes: the first close wait has begun, the scenario
+releases the peer's answer, and the second close has executed its first step. -/
+private structure Ws9Gates where
+  firstWait : Task.Join Unit
+  peerAnswer : Task.Join Unit
+  secondStarted : Task.Join Unit
+
+/-- `WS9`'s cancelable read: every read is the close wait, so each announces it
+and waits for the scenario's peer answer, and the scenario's read count records
+how many peer waits the adapter issued. The peer answers exactly once: the first
+read to leave the gate claims the peer Close frame, and any further read reaches
+the end of the stream. -/
+private def ws9Recv? (gates : Ws9Gates) (peerCloseClaim : Std.Mutex Bool)
+    (reads : IO.Ref Nat)
+    (_ : Runtime.Hooks) (_ : Runtime.Clock) (_ : Unit) (_ : Task.Task Unit)
+    (_ : Option Std.Time.Millisecond.Offset) :
+    Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) := do
+  Task.EAsync.ofAsync (Task.Async.ofIO (reads.modify fun count => count + 1))
+  wsSignal gates.firstWait
+  wsAwaitCell gates.peerAnswer
+  let first ← Task.EAsync.ofAsync (Task.Async.ofIO (peerCloseClaim.atomically do
+    let delivered ← get
+    if delivered then
+      return false
+    else do
+      set true
+      return true))
+  if first then return some (some wsPeerCloseFrame)
+  else return some none
+
+/-- `WS10`'s cancelable read: the first call after the close frame is the close
+wait; every other call delivers the next scripted application chunk. -/
+private def ws10Recv? (state : IO.Ref WsAdapterState) (gates : WsAdapterGates)
+    (_ : Runtime.Hooks) (_ : Runtime.Clock) (_ : Unit) (_ : Task.Task Unit)
+    (_ : Option Std.Time.Millisecond.Offset) :
+    Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) := do
+  let snapshot ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+  if snapshot.closeFrames > 0 && !snapshot.closeWaitStarted then do
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (state.modify fun s => { s with closeWaitStarted := true }))
+    wsSignal gates.firstWait
+    wsAwaitCell gates.peerAnswer
+    return some (some wsPeerCloseFrame)
+  else
+    wsDeliverChunk state
+
+/-- Render a WebSocket adapter read for a relation's detail. -/
+private def renderWebSocketRead :
+    Except Nats.Transport.LeanIn.WebSocketError (Option (Option ByteArray)) → String
+  | .ok none => "the caller's stop (outer none)"
+  | .ok (some none) => "the end of the stream"
+  | .ok (some (some bytes)) => s!"the scripted message {renderBytes bytes}"
+  | .error error => Nats.Transport.LeanIn.WebSocketError.describe error
+
+/-- Render an operation that returns unit. -/
+private def renderSendResult :
+    Except Nats.Transport.LeanIn.WebSocketError Unit → String
+  | .ok _ => "completed"
+  | .error error => Nats.Transport.LeanIn.WebSocketError.describe error
+
+/-- Whether a unit-returning WebSocket operation settled successfully. -/
+private def websocketSettled :
+    Except Nats.Transport.LeanIn.WebSocketError Unit → Bool
+  | .ok _ => true
+  | .error _ => false
+
+/-- Whether a spawned computation's result cell already holds its result. -/
+private def wsJoinSettled {α : Type} (handle : Task.Task α) : IO Bool :=
+  return (← Task.Join.value? handle.cell).isSome
+
+/-- `WS9`: two overlapping closes settle from one close exchange. The second
+close's result stays pending while the first close's peer answer is withheld,
+both then settle successfully with the same result, and the scripted transport
+recorded one client Close frame and served one peer wait. -/
+private def runWs9 : IO UInt32 := do
+  let host := "127.0.0.1"
+  let port : UInt16 := 80
+  let target := "/"
+  let state ← IO.mkRef ({} : WsAdapterState)
+  let reads ← IO.mkRef 0
+  let firstWait ← Task.Join.new
+  let peerAnswer ← Task.Join.new
+  let secondStarted ← Task.Join.new
+  let peerCloseClaim ← Std.Mutex.new false
+  let gates : Ws9Gates := ⟨firstWait, peerAnswer, secondStarted⟩
+  let hooks ← Runtime.Hooks.new
+  -- The harness clock never advances under `Runtime.run`, so the client's own
+  -- bounds cannot expire while the fixture withholds the peer's answer: the
+  -- scenario's progress is its gates, never a timer.
+  let harnessClock ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock harnessClock
+  let pool ← Runtime.BlockingPool.new 4
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 1
+  let body : Task.EAsync IO.Error C5Outcome := do
+    let transport := wsAdapterTransport state
+      (wsAdapterSendAll state (fun _ => ByteArray.empty) (fun _ => pure ()))
+      (ws9Recv? gates peerCloseClaim reads)
+    let connect ← captureWebSocket
+      (Nats.Transport.LeanIn.WebSocket.connect transport hooks clock () host port target)
+    match connect with
+    | .error error =>
+        throw (IO.userError s!"the scripted 101 did not establish a session \
+({Nats.Transport.LeanIn.WebSocketError.describe error})")
+    | .ok client =>
+        let firstHandle ← Task.MonadAsync.spawn
+          (captureWebSocket (Nats.Transport.LeanIn.WebSocket.close client))
+        wsAwaitCell gates.firstWait
+        -- The positive control: a spawned computation that has certainly
+        -- settled, read by the same detector that reads the second close.
+        let controlHandle ← Task.MonadAsync.spawn (pure ())
+        let _ ← Task.MonadAwait.await controlHandle
+        let controlSettled ← Task.EAsync.ofAsync
+          (Task.Async.ofIO (wsJoinSettled controlHandle))
+        -- One executor worker, and a completion probe spawned before the second
+        -- close: the local spawn lane is the LIFO slot, so the second close is
+        -- served first and the displaced probe only afterwards. The probe's
+        -- signal therefore reaches this caller after the second close has run
+        -- its first step and suspended, which is the ordering the pending read
+        -- depends on; nothing here is ordered by elapsed time.
+        let _ ← Task.MonadAsync.spawn (wsSignal gates.secondStarted)
+        let secondHandle ← Task.MonadAsync.spawn
+          (captureWebSocket (Nats.Transport.LeanIn.WebSocket.close client))
+        wsAwaitCell gates.secondStarted
+        let secondSettled ← Task.EAsync.ofAsync
+          (Task.Async.ofIO (wsJoinSettled secondHandle))
+        wsSignal gates.peerAnswer
+        let firstResult ← Task.MonadAwait.await firstHandle
+        let secondResult ← Task.MonadAwait.await secondHandle
+        let readCount ← Task.EAsync.ofAsync (Task.Async.ofIO reads.get)
+        let snapshot ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+        let firstOk := websocketSettled firstResult
+        let secondOk := websocketSettled secondResult
+        let sharedOutcome :=
+          renderSendResult firstResult == renderSendResult secondResult
+        return {
+          relations := [
+            { name := "second-close-pending", holds := controlSettled && !secondSettled,
+              detail := s!"the completion detector reported the settled control handle as \
+{if controlSettled then "complete" else "pending"} and the second close's handle as \
+{if secondSettled then "complete" else "pending"} while the first close's peer answer was \
+withheld" },
+            { name := "overlapping-closes", holds := firstOk && secondOk && sharedOutcome,
+              detail := s!"the first close {renderSendResult firstResult}; the second close \
+{renderSendResult secondResult}" },
+            { name := "single-close-frame", holds := snapshot.closeFrames == 1,
+              detail := s!"the scripted transport recorded {snapshot.closeFrames} client Close \
+frames; expected exactly 1" },
+            { name := "single-peer-wait", holds := readCount == 1,
+              detail := s!"the scripted transport served {readCount} peer waits; expected \
+exactly 1 for the shared close exchange" } ],
+          setup := snapshot.failure }
+  let outcome ← Runtime.run executor body
+  Runtime.BlockingPool.shutdown pool
+  stopRuntime "WS9"
+  match outcome with
+  | .error error =>
+    IO.eprintln s!"WS9|setup|the scenario computation failed: {error}"
+    (← IO.getStdout).flush
+    return 2
+  | .ok observation => reportC5 "WS9" observation
+
+/-- `WS10`: an ordinary control receive returns its scripted payload, the receive
+during close reports the closed transport, and the distinct scripted message is
+not consumed. -/
+private def runWs10 : IO UInt32 := do
+  let host := "127.0.0.1"
+  let port : UInt16 := 80
+  let target := "/"
+  let controlPayload := "L1/WS10/control".toUTF8
+  let duringPayload := "L1/WS10/during".toUTF8
+  let state ← IO.mkRef ({ chunks := #[wsServerFrame 0x2 controlPayload,
+    wsServerFrame 0x2 duringPayload] } : WsAdapterState)
+  let firstWait ← Task.Join.new
+  let peerAnswer ← Task.Join.new
+  let secondClose ← Task.Join.new
+  let gates : WsAdapterGates := ⟨firstWait, peerAnswer, secondClose⟩
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let pool ← Runtime.BlockingPool.new 4
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let body : Task.EAsync IO.Error C5Outcome := do
+    let transport := wsAdapterTransport state
+      (wsAdapterSendAll state (fun _ => ByteArray.empty) (fun _ => pure ()))
+      (ws10Recv? state gates)
+    let connect ← captureWebSocket
+      (Nats.Transport.LeanIn.WebSocket.connect transport hooks clock () host port target)
+    match connect with
+    | .error error =>
+        throw (IO.userError s!"the scripted 101 did not establish a session \
+({Nats.Transport.LeanIn.WebSocketError.describe error})")
+    | .ok client =>
+        let controlStop ← Task.EAsync.ofAsync (Task.Async.ofIO wsUnresolvedStop)
+        let control ← captureWebSocket
+          (Nats.Transport.LeanIn.WebSocket.recv? client controlStop none)
+        let closeHandle ← Task.MonadAsync.spawn
+          (captureWebSocket (Nats.Transport.LeanIn.WebSocket.close client))
+        wsAwaitCell gates.firstWait
+        let duringStop ← Task.EAsync.ofAsync (Task.Async.ofIO wsUnresolvedStop)
+        let during ← captureWebSocket
+          (Nats.Transport.LeanIn.WebSocket.recv? client duringStop none)
+        wsSignal gates.peerAnswer
+        let closeResult ← Task.MonadAwait.await closeHandle
+        let snapshot ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+        let controlOk :=
+          match control with
+          | .ok (some (some bytes)) => bytes == controlPayload
+          | _ => false
+        let duringOk :=
+          match during with
+          | .error (.transport .closed) => true
+          | _ => false
+        let closeOk := websocketSettled closeResult
+        return {
+          relations := [
+            { name := "control-receive", holds := controlOk,
+              detail := s!"the pre-close control receive reported {renderWebSocketRead control}; \
+the scripted control carried {renderBytes controlPayload}" },
+            { name := "during-close-receive", holds := duringOk,
+              detail := s!"the receive during close reported {renderWebSocketRead during}; \
+expected .transport .closed" },
+            { name := "scripted-message-unconsumed", holds := snapshot.delivered == 1,
+              detail := s!"the scripted transport delivered {snapshot.delivered} application \
+chunks; the control receive accounts for 1 and the distinct during-close message \
+{renderBytes duringPayload} must remain unconsumed" },
+            { name := "close-completes", holds := closeOk,
+              detail := s!"the held close {renderSendResult closeResult}" } ],
+          setup := snapshot.failure }
+  let outcome ← Runtime.run executor body
+  Runtime.BlockingPool.shutdown pool
+  stopRuntime "WS10"
+  match outcome with
+  | .error error =>
+    IO.eprintln s!"WS10|setup|the scenario computation failed: {error}"
+    (← IO.getStdout).flush
+    return 2
+  | .ok observation => reportC5 "WS10" observation
+
+/-- `WS11`: a pre-close control write's parsed frame is bound to its input, the
+write during close reports the closed transport, and no second binary frame is
+recorded. -/
+private def runWs11 : IO UInt32 := do
+  let host := "127.0.0.1"
+  let port : UInt16 := 80
+  let target := "/"
+  let controlPayload := "L1/WS11/control".toUTF8
+  let duringPayload := "L1/WS11/during".toUTF8
+  let state ← IO.mkRef ({} : WsAdapterState)
+  let firstWait ← Task.Join.new
+  let peerAnswer ← Task.Join.new
+  let secondClose ← Task.Join.new
+  let gates : WsAdapterGates := ⟨firstWait, peerAnswer, secondClose⟩
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let pool ← Runtime.BlockingPool.new 4
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let body : Task.EAsync IO.Error C5Outcome := do
+    let transport := wsAdapterTransport state
+      (wsAdapterSendAll state (fun _ => ByteArray.empty) (fun _ => pure ()))
+      (wsCloseWaitRecv? gates)
+    let connect ← captureWebSocket
+      (Nats.Transport.LeanIn.WebSocket.connect transport hooks clock () host port target)
+    match connect with
+    | .error error =>
+        throw (IO.userError s!"the scripted 101 did not establish a session \
+({Nats.Transport.LeanIn.WebSocketError.describe error})")
+    | .ok client =>
+        let control ← captureWebSocket
+          (Nats.Transport.LeanIn.WebSocket.sendBinary client controlPayload)
+        let afterControl ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+        let controlFrames := afterControl.frames.filter (fun frame => frame.1 == 0x2)
+        let controlBound :=
+          match controlFrames.toList with
+          | [frame] => frame.2 == controlPayload
+          | _ => false
+        let renderedControlFrames := String.intercalate ", "
+          (afterControl.frames.toList.map (fun frame => s!"opcode {frame.1}: {renderBytes frame.2}"))
+        let closeHandle ← Task.MonadAsync.spawn
+          (captureWebSocket (Nats.Transport.LeanIn.WebSocket.close client))
+        wsAwaitCell gates.firstWait
+        let during ← captureWebSocket
+          (Nats.Transport.LeanIn.WebSocket.sendBinary client duringPayload)
+        wsSignal gates.peerAnswer
+        let closeResult ← Task.MonadAwait.await closeHandle
+        let snapshot ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+        let binaryFrames := snapshot.frames.filter (fun frame => frame.1 == 0x2)
+        let controlOk := websocketSettled control && controlBound
+        let duringOk :=
+          match during with
+          | .error (.transport .closed) => true
+          | _ => false
+        let singleBinary := binaryFrames.size == 1 && controlBound
+        let closeOk := websocketSettled closeResult
+        let renderedFrames := String.intercalate ", "
+          (snapshot.frames.toList.map (fun frame => s!"opcode {frame.1}: {renderBytes frame.2}"))
+        return {
+          relations := [
+            { name := "control-write", holds := controlOk,
+              detail := s!"the pre-close control write {renderSendResult control}; the parsed \
+binary frames were [{renderedControlFrames}], expected one binary frame carrying \
+{renderBytes controlPayload}" },
+            { name := "during-close-write", holds := duringOk,
+              detail := s!"the write during close reported {renderSendResult during}; expected \
+.transport .closed" },
+            { name := "single-binary-frame", holds := singleBinary,
+              detail := s!"the scripted transport parsed {binaryFrames.size} binary frames \
+[{renderedFrames}]; expected exactly one, the control frame, with no frame carrying \
+{renderBytes duringPayload}" },
+            { name := "close-completes", holds := closeOk,
+              detail := s!"the held close {renderSendResult closeResult}" } ],
+          setup := snapshot.failure }
+  let outcome ← Runtime.run executor body
+  Runtime.BlockingPool.shutdown pool
+  stopRuntime "WS11"
+  match outcome with
+  | .error error =>
+    IO.eprintln s!"WS11|setup|the scenario computation failed: {error}"
+    (← IO.getStdout).flush
+    return 2
+  | .ok observation => reportC5 "WS11" observation
+
+/-! ### `WS12` — a cancelled receive retains its pending Pong for the next read
+
+The scripted transport answers the Upgrade head with one Ping frame and one
+binary message, refuses the Pong write the adapter attempts while the cancelled
+receive is in flight, and accepts and parses the Pong the next read resumes. -/
+
+/-- `WS12`: a receive whose caller stop is already resolved returns outer `none`
+without writing its retained Pong; the next receive writes that Pong with the
+Ping's exact payload and returns the scripted binary message. -/
+private def runWs12 : IO UInt32 := do
+  let host := "127.0.0.1"
+  let port : UInt16 := 80
+  let target := "/"
+  let pingPayload := "L1/WS12/ping".toUTF8
+  let messagePayload := "L1/WS12/message".toUTF8
+  let state ← IO.mkRef ({} : WsAdapterState)
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let pool ← Runtime.BlockingPool.new 4
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let suffix : String → ByteArray := fun _ =>
+    wsServerFrame 0x9 pingPayload ++ wsServerFrame 0x2 messagePayload
+  let body : Task.EAsync IO.Error C5Outcome := do
+    let transport := wsAdapterTransport state (ws12SendAll state suffix)
+      (fun _ _ _ _ _ => pure (some none))
+    let connect ← captureWebSocket
+      (Nats.Transport.LeanIn.WebSocket.connect transport hooks clock () host port target)
+    match connect with
+    | .error error =>
+        throw (IO.userError s!"the scripted 101 did not establish a session \
+({Nats.Transport.LeanIn.WebSocketError.describe error})")
+    | .ok client =>
+        Task.EAsync.ofAsync (Task.Async.ofIO
+          (state.modify fun s => { s with pongFailureArmed := true }))
+        let cancelledStop ← Task.EAsync.ofAsync (Task.Async.ofIO wsUnresolvedStop)
+        wsResolveStop cancelledStop
+        let cancelled ← captureWebSocket
+          (Nats.Transport.LeanIn.WebSocket.recv? client cancelledStop none)
+        Task.EAsync.ofAsync (Task.Async.ofIO
+          (state.modify fun s => { s with pongFailureArmed := false }))
+        let laterStop ← Task.EAsync.ofAsync (Task.Async.ofIO wsUnresolvedStop)
+        let later ← captureWebSocket
+          (Nats.Transport.LeanIn.WebSocket.recv? client laterStop none)
+        let snapshot ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+        let cancelledOk :=
+          match cancelled with
+          | .ok none => true
+          | _ => false
+        let pongOk :=
+          match snapshot.acceptedPongs.toList with
+          | [payload] => payload == pingPayload
+          | _ => false
+        let laterOk :=
+          match later with
+          | .ok (some (some bytes)) => bytes == messagePayload
+          | _ => false
+        let renderedPongs := String.intercalate ", "
+          (snapshot.acceptedPongs.toList.map renderBytes)
+        return {
+          relations := [
+            { name := "cancelled-receive", holds := cancelledOk,
+              detail := s!"the receive with the already-resolved stop reported \
+{renderWebSocketRead cancelled}; expected the caller's stop (outer none)" },
+            { name := "resumed-pong", holds := pongOk,
+              detail := s!"the scripted transport accepted [{renderedPongs}] and refused \
+{snapshot.pongAttempts - snapshot.acceptedPongs.size} Pong writes; the scripted Ping carried \
+{renderBytes pingPayload}" },
+            { name := "scripted-message", holds := laterOk,
+              detail := s!"the later receive reported {renderWebSocketRead later}; expected \
+{renderBytes messagePayload}" } ],
+          setup := snapshot.failure }
+  let outcome ← Runtime.run executor body
+  Runtime.BlockingPool.shutdown pool
+  stopRuntime "WS12"
+  match outcome with
+  | .error error =>
+    IO.eprintln s!"WS12|setup|the scenario computation failed: {error}"
+    (← IO.getStdout).flush
+    return 2
+  | .ok observation => reportC5 "WS12" observation
+
+/-! ### `WS13` — an in-flight Pong send outlives the caller's stop
+
+The scripted transport answers the Upgrade head with a control binary message,
+then a fixed Ping and a distinct binary message. Its Pong `sendAll` signals
+entry and waits on a scenario gate before accepting the Pong's bytes, so the
+caller's stop is resolved while that one send is in flight. `Runtime.runWith`'s
+queue-empty idle callback inspects the public read handle before it releases
+that gate, which is the observation this contract asserts. -/
+
+/-- The scripted transport state for `WS13`. Only the Pong send enters the
+scenario gates; every other step completes synchronously. -/
+private structure Ws13State where
+  /-- The rendered Upgrade request bytes. -/
+  request : ByteArray := ByteArray.empty
+  /-- The caller's `Sec-WebSocket-Key`. -/
+  key : String := ""
+  /-- The Upgrade request was captured; later writes are frames. -/
+  upgraded : Bool := false
+  /-- The bytes the transport answers the Upgrade head read with. -/
+  response : ByteArray := ByteArray.empty
+  /-- How many scripted cancelable reads the transport served. -/
+  delivered : Nat := 0
+  /-- Pong sends the adapter began. -/
+  pongAttempts : Nat := 0
+  /-- Pong payloads the transport accepted. -/
+  acceptedPongs : Array ByteArray := #[]
+  /-- The transport release was invoked. -/
+  closeInvoked : Nat := 0
+  /-- The scripted transport's own failure, if it produced one. -/
+  failure : Option String := none
+
+/-- The gates `WS13` exposes: the Pong send has begun, and the scenario
+releases it after the idle observation. -/
+private structure Ws13Gates where
+  sendEntry : Task.Join Unit
+  sendRelease : Task.Join Unit
+
+/-- One `WS13` read result, the public receive's value. -/
+private abbrev Ws13Read :=
+  Except Nats.Transport.LeanIn.WebSocketError (Option (Option ByteArray))
+
+/-- The handle a spawned `WS13` read returns, before the awaited value is
+unwrapped from its `IO.Error` layer. -/
+private abbrev Ws13Handle := Task.Task (Except IO.Error Ws13Read)
+
+/-- The scripted `WS13` `sendAll`: capture the Upgrade request and derive the
+`101` from its key; afterwards hold the first Pong send at `sendRelease` before
+accepting its bytes, so the scenario can resolve the caller's stop while that
+send is in flight. The gate is already resolved for any later retry. -/
+private def ws13SendAll (state : IO.Ref Ws13State) (gates : Ws13Gates)
+    (suffix : String → ByteArray) : Unit → Array ByteArray →
+    Task.EAsync LeanIn.Net.Error Unit := fun _ buffers => do
+  let bytes := buffers.foldl (fun acc buffer => acc ++ buffer) ByteArray.empty
+  let snapshot ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+  if !snapshot.upgraded then
+    Task.EAsync.ofAsync (Task.Async.ofIO do
+      state.modify fun s => { s with upgraded := true, request := bytes }
+      match LeanIn.Http.H1.parseHead bytes 0 {} with
+      | .failed error =>
+          state.modify fun s => { s with failure := some s!"the rendered Upgrade request did \
+not parse: {repr error}" }
+      | .incomplete =>
+          state.modify fun s => { s with failure := some "the scripted transport saw an \
+incomplete Upgrade request" }
+      | .ok head _ =>
+          match head.headerValue? "sec-websocket-key".toUTF8 with
+          | none =>
+              state.modify fun s => { s with failure := some "the rendered Upgrade request \
+carried no Sec-WebSocket-Key" }
+          | some key =>
+              let headBytes := ws6ResponseHead key
+              state.modify fun s => { s with key := key, response := headBytes ++ suffix key })
+  else
+    match wsParseClientFrames bytes #[] 16 with
+    | .error message =>
+        Task.EAsync.ofAsync (Task.Async.ofIO
+          (state.modify fun s => { s with failure := some message }))
+    | .ok frames =>
+        let pongs := frames.filter (fun frame => frame.1 == 0xA)
+        if pongs.isEmpty then pure ()
+        else do
+          Task.EAsync.ofAsync (Task.Async.ofIO
+            (state.modify fun s => { s with pongAttempts := s.pongAttempts + 1 }))
+          wsSignal gates.sendEntry
+          wsAwaitCell gates.sendRelease
+          Task.EAsync.ofAsync (Task.Async.ofIO
+            (state.modify fun s => { s with
+              acceptedPongs := s.acceptedPongs ++ pongs.map (fun frame => frame.2) }))
+
+/-- Read the scripted Upgrade response once. -/
+private def ws13Recv (state : IO.Ref Ws13State) (_ : Unit) (_ : UInt64) :
+    Task.EAsync LeanIn.Net.Error (Option ByteArray) := do
+  let snapshot ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+  if snapshot.response.isEmpty then return none
+  else
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (state.modify fun s => { s with response := ByteArray.empty }))
+    return some snapshot.response
+
+/-- The scripted cancelable read: one control message, then the Ping, then the
+distinct binary message, then the end of the stream. The stop is the adapter's
+to consult; the transport only supplies bytes. -/
+private def ws13Recv? (state : IO.Ref Ws13State) (chunks : Array ByteArray)
+    (_ : Runtime.Hooks) (_ : Runtime.Clock) (_ : Unit) (_ : Task.Task Unit)
+    (_ : Option Std.Time.Millisecond.Offset) :
+    Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) := do
+  let snapshot ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+  if snapshot.delivered >= chunks.size then return some none
+  else
+    let chunk := chunks[snapshot.delivered]!
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (state.modify fun s => { s with delivered := s.delivered + 1 }))
+    return some (some chunk)
+
+/-- The scripted transport over the exported adapter's own interface. -/
+private def ws13Transport (state : IO.Ref Ws13State) (gates : Ws13Gates)
+    (suffix : String → ByteArray) (chunks : Array ByteArray) : LeanIn.Net.Transport Unit :=
+  { recv := ws13Recv state
+    sendAll := ws13SendAll state gates suffix
+    recv? := ws13Recv? state chunks
+    close := fun _ => Task.EAsync.ofAsync (Task.Async.ofIO
+      (state.modify fun s => { s with closeInvoked := s.closeInvoked + 1 })) }
+
+/-- Render the queue-empty idle observation for a relation's detail. -/
+private def renderWs13Idle : Option (Except IO.Error Ws13Read) → String
+  | none => "still pending"
+  | some (.error error) => s!"a failed computation ({error})"
+  | some (.ok result) => renderWebSocketRead result
+
+/-- `WS13`: a receive whose caller stop is resolved after its Pong send has
+begun returns that stop while the one send remains in flight; the transport
+then accepts exactly that Pong, and a later ordinary read returns the distinct
+scripted message. -/
+private def runWs13 : IO UInt32 := do
+  let host := "127.0.0.1"
+  let port : UInt16 := 80
+  let target := "/"
+  let controlPayload := "L1/WS13/control".toUTF8
+  let pingPayload := "L1/WS13/ping".toUTF8
+  let messagePayload := "L1/WS13/message".toUTF8
+  let chunks := #[wsServerFrame 0x9 pingPayload,
+    wsServerFrame 0x2 messagePayload]
+  let suffix : String → ByteArray := fun _ => wsServerFrame 0x2 controlPayload
+  let state ← IO.mkRef ({} : Ws13State)
+  let sendEntry ← Task.Join.new
+  let sendRelease ← Task.Join.new
+  let idleObserved ← Task.Join.new
+  let targetRef ← IO.mkRef (none : Option Ws13Handle)
+  let idleObservation ← IO.mkRef (none : Option (Except IO.Error Ws13Read))
+  let idleRan ← IO.mkRef false
+  let gates : Ws13Gates := ⟨sendEntry, sendRelease⟩
+  let hooks ← Runtime.Hooks.new
+  let harnessClock ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock harnessClock
+  let pool ← Runtime.BlockingPool.new 4
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 1
+  -- The queue-empty idle observation: it runs only when no step can, records
+  -- the public read handle while the Pong send gate is still held, and then
+  -- releases that gate and the root's `idleObserved` gate for teardown.
+  let idle : IO Bool := do
+    if ← idleRan.get then return false
+    match ← targetRef.get with
+    | none => return false
+    | some handle =>
+        let observed ← Task.Join.value? handle.cell
+        idleObservation.set observed
+        idleRan.set true
+        Task.Join.resolveFirst sendRelease (Runtime.sharedPush executor) ()
+        Task.Join.resolveFirst idleObserved (Runtime.sharedPush executor) ()
+        return true
+  let body : Task.EAsync IO.Error C5Outcome := do
+    let transport := ws13Transport state gates suffix chunks
+    let connect ← captureWebSocket
+      (Nats.Transport.LeanIn.WebSocket.connect transport hooks clock () host port target)
+    match connect with
+    | .error error =>
+        throw (IO.userError s!"the scripted 101 did not establish a session \
+({Nats.Transport.LeanIn.WebSocketError.describe error})")
+    | .ok client =>
+        let controlStop ← Task.EAsync.ofAsync (Task.Async.ofIO wsUnresolvedStop)
+        let controlHandle ← Task.MonadAsync.spawn
+          (captureWebSocket (Nats.Transport.LeanIn.WebSocket.recv? client controlStop none))
+        let controlResult ← Task.MonadAwait.await controlHandle
+        let controlSettled ← Task.EAsync.ofAsync (Task.Async.ofIO (wsJoinSettled controlHandle))
+        let targetStop ← Task.EAsync.ofAsync (Task.Async.ofIO wsUnresolvedStop)
+        let targetHandle ← Task.MonadAsync.spawn
+          (captureWebSocket (Nats.Transport.LeanIn.WebSocket.recv? client targetStop none))
+        Task.EAsync.ofAsync (Task.Async.ofIO (targetRef.set (some targetHandle)))
+        wsAwaitCell gates.sendEntry
+        wsResolveStop targetStop
+        let targetResult ← Task.MonadAwait.await targetHandle
+        wsAwaitCell idleObserved
+        let laterStop ← Task.EAsync.ofAsync (Task.Async.ofIO wsUnresolvedStop)
+        let later ← captureWebSocket
+          (Nats.Transport.LeanIn.WebSocket.recv? client laterStop none)
+        let snapshot ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+        let observed ← Task.EAsync.ofAsync (Task.Async.ofIO idleObservation.get)
+        let observedRan ← Task.EAsync.ofAsync (Task.Async.ofIO idleRan.get)
+        let controlOk :=
+          match controlResult with
+          | .ok (some (some bytes)) => bytes == controlPayload
+          | _ => false
+        let idleOk :=
+          observedRan && (match observed with
+            | some (.ok (.ok none)) => true
+            | _ => false)
+        let targetOk :=
+          match targetResult with
+          | .ok none => true
+          | _ => false
+        let laterOk :=
+          match later with
+          | .ok (some (some bytes)) => bytes == messagePayload
+          | _ => false
+        let pongOk :=
+          match snapshot.acceptedPongs.toList with
+          | [accepted] => snapshot.pongAttempts == 1 && accepted == pingPayload
+          | _ => false
+        let renderedPongs :=
+          String.intercalate ", " (snapshot.acceptedPongs.toList.map renderBytes)
+        let observedText :=
+          if observedRan then renderWs13Idle observed
+          else "the queue-empty idle observation never ran"
+        return {
+          relations := [
+            { name := "control-read-settled",
+              holds := controlSettled && controlOk,
+              detail := s!"the completed control read handle was reported \
+{if controlSettled then "settled" else "pending"} and its receive reported \
+{renderWebSocketRead controlResult}; expected the scripted control \
+{renderBytes controlPayload}" },
+            { name := "stop-read-settled-at-idle", holds := idleOk,
+              detail := s!"while the Pong send gate was still held, the queue-empty idle \
+observation reported the public read handle {observedText} with the caller's stop resolved; \
+expected a settled outer none" },
+            { name := "stop-read-result", holds := targetOk,
+              detail := s!"the stopped public read reported {renderWebSocketRead targetResult}; \
+expected the caller's stop (outer none)" },
+            { name := "later-read-message", holds := laterOk,
+              detail := s!"the later ordinary read reported {renderWebSocketRead later}; \
+expected {renderBytes messagePayload}" },
+            { name := "single-pong", holds := pongOk,
+              detail := s!"the scripted transport entered {snapshot.pongAttempts} Pong sends \
+and accepted [{renderedPongs}]; the scripted Ping carried {renderBytes pingPayload}; \
+expected exactly one accepted Pong with that payload" } ],
+          setup := snapshot.failure }
+  -- The driver's metering reading is never consulted: this executor is
+  -- unmetered and the scenario arms no timer, so the queue-empty hook above is
+  -- the whole driver seam. A constant keeps the run off the real clock.
+  let schedulerNow : IO Nat := pure 0
+  let outcome ← Runtime.runWith executor schedulerNow idle body
+  -- The idle observation releases the send in every reached case; resolving it
+  -- again leaves no unresolved gate behind when a run never reached the hook.
+  Task.Join.resolveFirst sendRelease (Runtime.sharedPush executor) ()
+  Runtime.BlockingPool.shutdown pool
+  stopRuntime "WS13"
+  match outcome with
+  | .error error =>
+    IO.eprintln s!"WS13|setup|the scenario computation failed: {error}"
+    (← IO.getStdout).flush
+    return 2
+  | .ok observation => reportC5 "WS13" observation
 
 /-- `WSS3`: the trusted control's exact binary reply, then an abrupt transport
 truncation on an established fault connection, reported as
@@ -4243,6 +5888,17 @@ def main (args : List String) : IO UInt32 :=
   | ["tls8"] => runTls8
   | ["ws1"] => runWs1
   | ["ws2"] => runWs2
+  | ["ws3"] => runWs3
+  | ["ws4"] => runWs4
+  | ["ws5"] => runWs5
+  | ["ws6"] => runWs6
+  | ["ws7"] => runWs7
+  | ["ws8"] => runWs8
+  | ["ws9"] => runWs9
+  | ["ws10"] => runWs10
+  | ["ws11"] => runWs11
+  | ["ws12"] => runWs12
+  | ["ws13"] => runWs13
   | ["wss1"] => runWss1
   | ["wss2"] => runWss2
   | ["wss3"] => runWss3

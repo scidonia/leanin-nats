@@ -219,7 +219,7 @@ def ClientError.message : ClientError → String
       | .busy => "the channel was already busy with another operation"
       | .closed => "the channel was already closed"
       | .io message => s!"the channel failed: {message}"
-    | .websocket cause => s!"the WebSocket layer failed: {LeanIn.Net.WebSocket.Error.describe cause}"
+    | .websocket cause => s!"the WebSocket layer failed: {WebSocketError.describe cause}"
   | .protocol reason => s!"the session ended on the server's input: {reason}"
   | .peerClosed => "the peer closed the connection"
   | .flushTimeout timeoutMs =>
@@ -1227,17 +1227,17 @@ private def openChannel (endpoint : Endpoint) (prefaceDeadlineMs : Option Nat) :
   | .error (.websocket error) =>
     match endpoint with
     | .ws _ _ _ _ =>
-      throw (.connect (.connect (LeanIn.Net.WebSocket.Error.describe error)))
+      throw (.connect (.connect (WebSocketError.describe error)))
     | .wss _ _ _ _ _ =>
-      throw (.tls (.connect (LeanIn.Net.WebSocket.Error.describe error)))
+      throw (.tls (.connect (WebSocketError.describe error)))
     | .tcp _ _ _ =>
       throw (.protocol
         s!"the channel reported a WebSocket establishment failure for a tcp endpoint: \
-{LeanIn.Net.WebSocket.Error.describe error}")
+{WebSocketError.describe error}")
     | .tls _ _ _ _ =>
       throw (.protocol
         s!"the channel reported a WebSocket establishment failure for a direct-TLS \
-endpoint: {LeanIn.Net.WebSocket.Error.describe error}")
+endpoint: {WebSocketError.describe error}")
 
 /-- Release the channel after a failure, reporting the release's own failure when
 it has one.

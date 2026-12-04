@@ -15,9 +15,7 @@ success contract with a temporary configuration, an OS-chosen loopback port and
 a debug/trace log. The controlled peers are loopback listeners in
 `NatsTransportLeanInTest.ClientPeers`: they speak the RFC 6455 server side of
 the fixture themselves, record each event in an ordered log at the site it was
-learned, and keep the frame and command values their contract compares. The
-production client still delegates framing to LeanIn; no RFC 6455 code is added
-to nats-lean.
+learned, and keep the frame and command values their contract compares.
 
 The driver is `NatsTransportLeanInTest.ContractClient`, built as the
 non-default `nats-transport-leanin-contract-client` target. The `ws` selector
