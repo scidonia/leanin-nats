@@ -27,3 +27,8 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
       - run: nix flake check --print-build-logs
+      # The sandboxed check runs builds and pure checks; the live example
+      # scenarios start brokers and client processes, so they run here in the
+      # workspace gate, unsandboxed, exactly as a local run does.
+      - name: workspace gate (live example scenarios)
+        run: nix develop -c bash scripts/check.sh

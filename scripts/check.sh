@@ -56,14 +56,32 @@
 # them up.
 #
 # This is the full gate; `scripts/packages-build.sh` is the separate build-only
-# helper, and `nix flake check` runs this script in a sandbox.  A step that
-# fails stops the run.
+# helper.  `nix flake check` sets `NATS_LEAN_SANDBOX=1`, so its sandboxed run
+# builds the packages and runs the pure checks and skips the live example
+# scenarios, which start brokers and client processes; the check workflow runs
+# this gate unsandboxed as a separate step, and that step runs them.  A step
+# that fails stops the run.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
 step() { printf '== %s\n' "$*"; }
+
+# The flake's sandboxed check sets this: it builds the packages and runs the
+# pure checks, while the live example scenarios start brokers and client
+# processes and run in this gate, unsandboxed.  A skipped step names itself, so
+# the sandboxed run's coverage is visible rather than silently smaller.
+sandbox="${NATS_LEAN_SANDBOX:-}"
+live() {
+  step "$1"
+  shift
+  if [[ -n "$sandbox" ]]; then
+    printf '   skipped: the sandboxed check runs builds and pure checks; the workspace gate runs this live scenario\n'
+  else
+    "$@"
+  fi
+}
 
 step "core: lake build"
 lake build
@@ -129,8 +147,7 @@ step "examples/auth-nkey: build and run the flow contract"
   && lake build nats-auth-nkey-flow-contract \
   && ./.lake/build/bin/nats-auth-nkey-flow-contract)
 
-step "examples/auth-nkey: live checks (its own brokers)"
-bash examples/auth-nkey/scripts/test.sh
+live "examples/auth-nkey: live checks (its own brokers)" bash examples/auth-nkey/scripts/test.sh
 
 step "examples/echo: build"
 (cd examples/echo && lake build)
@@ -138,95 +155,67 @@ step "examples/echo: build"
 step "examples/jetstream-echo: build"
 (cd examples/jetstream-echo && lake build && lake build jetstream-echo-fault-server)
 
-step "examples/jetstream-echo: live round trip"
-bash examples/jetstream-echo/scripts/test.sh
+live "examples/jetstream-echo: live round trip" bash examples/jetstream-echo/scripts/test.sh
 
-step "examples/jetstream-echo: terminal malformed work (JE2)"
-bash examples/jetstream-echo/scripts/test.sh JE2
+live "examples/jetstream-echo: terminal malformed work (JE2)" bash examples/jetstream-echo/scripts/test.sh JE2
 
-step "examples/jetstream-echo: failed echo publication and redelivery (JE3)"
-bash examples/jetstream-echo/scripts/test.sh JE3
+live "examples/jetstream-echo: failed echo publication and redelivery (JE3)" bash examples/jetstream-echo/scripts/test.sh JE3
 
-step "examples/jetstream-kv: put, get and delete, absent and deleted keys (KV1)"
-bash examples/jetstream-kv/scripts/test.sh KV1
+live "examples/jetstream-kv: put, get and delete, absent and deleted keys (KV1)" bash examples/jetstream-kv/scripts/test.sh KV1
 
-step "examples/jetstream-kv: create-if-absent refuses an existing key (KV2)"
-bash examples/jetstream-kv/scripts/test.sh KV2
+live "examples/jetstream-kv: create-if-absent refuses an existing key (KV2)" bash examples/jetstream-kv/scripts/test.sh KV2
 
-step "examples/jetstream-kv: compare-and-update refuses a stale revision (KV3)"
-bash examples/jetstream-kv/scripts/test.sh KV3
+live "examples/jetstream-kv: compare-and-update refuses a stale revision (KV3)" bash examples/jetstream-kv/scripts/test.sh KV3
 
-step "examples/jetstream-kv: bucket watch returns put, delete and purge in order (KV4)"
-bash examples/jetstream-kv/scripts/test.sh KV4
+live "examples/jetstream-kv: bucket watch returns put, delete and purge in order (KV4)" bash examples/jetstream-kv/scripts/test.sh KV4
 
-step "examples/jetstream-kv: key watch filters another key's publish (KV5)"
-bash examples/jetstream-kv/scripts/test.sh KV5
+live "examples/jetstream-kv: key watch filters another key's publish (KV5)" bash examples/jetstream-kv/scripts/test.sh KV5
 
-step "examples/jetstream-kv: history returns a key's revisions and delete marker (KV6)"
-bash examples/jetstream-kv/scripts/test.sh KV6
+live "examples/jetstream-kv: history returns a key's revisions and delete marker (KV6)" bash examples/jetstream-kv/scripts/test.sh KV6
 
-step "examples/jetstream-kv: purge removes old revisions and history keeps the marker (KV7)"
-bash examples/jetstream-kv/scripts/test.sh KV7
+live "examples/jetstream-kv: purge removes old revisions and history keeps the marker (KV7)" bash examples/jetstream-kv/scripts/test.sh KV7
 
-step "examples/jetstream-kv: bucket and key watches report writer events in order (KV8)"
-bash examples/jetstream-kv/scripts/test.sh KV8
+live "examples/jetstream-kv: bucket and key watches report writer events in order (KV8)" bash examples/jetstream-kv/scripts/test.sh KV8
 
-step "examples/jetstream-kv: live bucket keys omit markers and return after a put (KV9)"
-bash examples/jetstream-kv/scripts/test.sh KV9
+live "examples/jetstream-kv: live bucket keys omit markers and return after a put (KV9)" bash examples/jetstream-kv/scripts/test.sh KV9
 
-step "examples/jetstream-kv: bucket info, counts, update, storage refusal and delete (KV10)"
-bash examples/jetstream-kv/scripts/test.sh KV10
+live "examples/jetstream-kv: bucket info, counts, update, storage refusal and delete (KV10)" bash examples/jetstream-kv/scripts/test.sh KV10
 
-step "examples/jetstream-object: multi-chunk object round trip, list and delete (JO1)"
-bash examples/jetstream-object/scripts/test.sh JO1
+live "examples/jetstream-object: multi-chunk object round trip, list and delete (JO1)" bash examples/jetstream-object/scripts/test.sh JO1
 
-step "examples/jetstream-object: failed chunk purge after the tombstone is reported (JO2)"
-bash examples/jetstream-object/scripts/test.sh JO2
+live "examples/jetstream-object: failed chunk purge after the tombstone is reported (JO2)" bash examples/jetstream-object/scripts/test.sh JO2
 
-step "examples/jetstream-object: metadata watch delivers puts and delete as typed entries (JO3)"
-bash examples/jetstream-object/scripts/test.sh JO3
+live "examples/jetstream-object: metadata watch delivers puts and delete as typed entries (JO3)" bash examples/jetstream-object/scripts/test.sh JO3
 
-step "examples/jetstream-object: bucket lifecycle applies settings and deletes the stream (JO4)"
-bash examples/jetstream-object/scripts/test.sh JO4
+live "examples/jetstream-object: bucket lifecycle applies settings and deletes the stream (JO4)" bash examples/jetstream-object/scripts/test.sh JO4
 
-step "examples/jetstream-object: object and bucket links name the target bucket (JO5)"
-bash examples/jetstream-object/scripts/test.sh JO5
+live "examples/jetstream-object: object and bucket links name the target bucket (JO5)" bash examples/jetstream-object/scripts/test.sh JO5
 
-step "examples/jetstream-object: seal succeeds and a later put is refused as sealed (JO6)"
-bash examples/jetstream-object/scripts/test.sh JO6
+live "examples/jetstream-object: seal succeeds and a later put is refused as sealed (JO6)" bash examples/jetstream-object/scripts/test.sh JO6
 
-step "examples/jetstream-object: metadata update replaces description and user metadata (JO7)"
-bash examples/jetstream-object/scripts/test.sh JO7
+live "examples/jetstream-object: metadata update replaces description and user metadata (JO7)" bash examples/jetstream-object/scripts/test.sh JO7
 
-step "examples/jetstream-object: link get follows a chain and refuses bucket and cyclic links (JO8)"
-bash examples/jetstream-object/scripts/test.sh JO8
+live "examples/jetstream-object: link get follows a chain and refuses bucket and cyclic links (JO8)" bash examples/jetstream-object/scripts/test.sh JO8
 
 step "examples/jetstream-admin: build"
 (cd examples/jetstream-admin && lake build)
 
-step "examples/jetstream-admin: stream create, info, update and delete (AD1)"
-bash examples/jetstream-admin/scripts/test.sh AD1
+live "examples/jetstream-admin: stream create, info, update and delete (AD1)" bash examples/jetstream-admin/scripts/test.sh AD1
 
-step "examples/jetstream-admin: consumer create, info and delete (AD2)"
-bash examples/jetstream-admin/scripts/test.sh AD2
+live "examples/jetstream-admin: consumer create, info and delete (AD2)" bash examples/jetstream-admin/scripts/test.sh AD2
 
-step "examples/jetstream-admin: stream and consumer lists and names report created objects (AD3)"
-bash examples/jetstream-admin/scripts/test.sh AD3
+live "examples/jetstream-admin: stream and consumer lists and names report created objects (AD3)" bash examples/jetstream-admin/scripts/test.sh AD3
 
 step "examples/jetstream-service: build"
 (cd examples/jetstream-service && lake build)
 
-step "examples/jetstream-service: publish, deliver and settle over the service (JS1)"
-bash examples/jetstream-service/scripts/test.sh JS1
+live "examples/jetstream-service: publish, deliver and settle over the service (JS1)" bash examples/jetstream-service/scripts/test.sh JS1
 
-step "examples/jetstream-service: pull bounded window (JS2)"
-bash examples/jetstream-service/scripts/test.sh JS2
+live "examples/jetstream-service: pull bounded window (JS2)" bash examples/jetstream-service/scripts/test.sh JS2
 
-step "examples/jetstream-service: failed-handler redelivery (JS3)"
-bash examples/jetstream-service/scripts/test.sh JS3
+live "examples/jetstream-service: failed-handler redelivery (JS3)" bash examples/jetstream-service/scripts/test.sh JS3
 
-step "examples/jetstream-service: pull failure exit (JS4)"
-bash examples/jetstream-service/scripts/test.sh JS4
+live "examples/jetstream-service: pull failure exit (JS4)" bash examples/jetstream-service/scripts/test.sh JS4
 
 # The scenario drivers are modules with their own `main`, and they are run
 # directly against the built package.  The modules each driver's `Running`
