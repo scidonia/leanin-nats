@@ -873,6 +873,41 @@ def Client.subscribe (client : Client) (subject : String)
   finishEnded client ended
   return result
 
+/-- Subscribe to a subject as one member of a queue group, returning the
+subscription whose `next` hands over its messages.
+
+The client passes the group through the core subscription path, which emits it
+between the subject and the sid in the `SUB`; that is what separates this route
+from the subject-only one.  How a real server distributes a
+subject's messages among a group's members is not observed here: what this
+route establishes is the command it emits.  The core checks the group beside
+the subject: it must be a single nonempty token, and a group it refuses is the
+session's typed refusal, raised before a sid is allocated.  The sid, the
+mailbox and the returned handle are the subject-only route's: the session
+allocates the sid (`s<n>`), the queue bounds in `options` apply to each read's
+arrivals, and `Client.unsubscribe` withdraws the interest by the same handle. -/
+def Client.subscribeWithQueue (client : Client) (subject : String)
+    (queueGroup : String) (options : Nats.Options := {}) :
+    IO (Except ClientError Subscription) := do
+  let mailbox ← Std.CloseableChannel.new (capacity := none)
+  let (result, ended) ← client.engine.atomically do
+    let engine ← get
+    match Nats.Client.Session.subscribe engine.session subject (some queueGroup) options with
+    | .error error => return (Except.error (commandError engine error), false)
+    | .ok (sid, outcome) =>
+      let engine :=
+        { engine with
+            session := outcome.state
+            mailboxes := engine.mailboxes ++ [{ sid, channel := mailbox }] }
+      let engine ← settleEffects client engine outcome.effects
+      set engine
+      if engine.closed then
+        return (Except.error (endedError engine), true)
+      else
+        return (Except.ok { subject, sid, mailbox }, false)
+  finishEnded client ended
+  return result
+
 /-- Withdraw a subscription's interest.
 
 The session refuses a sid it does not know.  A delivery the server had already
