@@ -4,48 +4,49 @@ open System Lake DSL
 /-!
   The `transport-ws` package.
 
-  The verified TLS stream the `wss://` carrier runs over is the shared
-  `transport-tls` package.  This package declares that local dependency and
-  removes its own OpenSSL target: a `wss://` connection's trust, handshake,
-  pump and close are the shared stream's, and this package keeps only the
-  WebSocket-specific URI, upgrade and session adapter.
+  The `ws://` and `wss://` carriers run over the shared `websocket-std` package
+  from `sc-http-lean` v0.4.0.  That client owns resolution, TCP, the verified
+  TLS session, the upgrade, and the RFC 6455 frame and message layer, so this
+  package keeps only the NATS-specific adapter: one binary message per NATS
+  buffer, the channel's error classification, and the read loop's stop path.
 
   The one native target left here is test-only: the TLS terminator built from
   `NatsTransportWsTest/ContractWssTerminator.c` and linked only into the WSS3
   contract executable.  The C compiler is the one the dev shell and the flake
   check put on `PATH` (`cc`), and OpenSSL's headers and libraries come from the
-  same environment through the shared package's link settings.
+  same environment through the pinned TLS bridge's link settings.
 -/
 
 package «transport-ws» where
   version := v!"0.1.0"
   license := "Apache-2.0"
   licenseFiles := #["../../LICENSE"]
-  -- The package is built and checked against the repository's Lean 4.35.0 even
-  -- though the pinned `leanws` release declares 4.36.0.  That is a tested local
-  -- exception: the pin was built under 4.35.0 and shown to exchange WebSocket
-  -- traffic with `nats-server` 2.15.3.  Without this, `lake update` would raise
-  -- the package's toolchain to the dependency's declared version.
+  -- The package is built and checked against the repository's Lean 4.35.0, and
+  -- so is every dependency in this workspace.  Pinning the toolchain keeps a
+  -- future dependency's declared version from raising it silently.
   fixedToolchain := true
 
 /-! The core is a path dependency, so a package build elaborates it from this
-checkout rather than from a registry copy.  The WebSocket protocol library is a
-git pin: outside Nix the source is fetched once into this package's own
-`.lake/packages` directory. -/
+checkout rather than from a registry copy.  The WebSocket client is a git pin:
+outside Nix the source is fetched once into this package's own `.lake/packages`
+directory, and the subdirectory names the package inside that repository. -/
 require nats from "../.."
 
-require «transport-tls» from "../transport-tls"
-
-require leanws from git "https://github.com/theoriclabs/leanws" @ "f7619d85534f33309e328ee0da40d90089efcfcd"
+require «websocket-std» from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.4.0" / "packages/websocket-std"
 
 /-! ## The Lean libraries and the check executable
 
 The library's root module sits beside the library directory, and the transport
 modules live under `NatsTransport/WS`.  The package's checks drive a broker, so
 they are a separate library and executable rather than default `lake build`
-steps of the library itself.  The `wss://` contracts link the shared TLS
-package's archive and `-lssl -lcrypto` through that dependency, so this
-library carries no native target or link setting of its own. -/
+steps of the library itself.  Every executable below links the pinned TLS
+bridge that the WebSocket carrier's `wss://` route uses, so each one carries the
+OpenSSL libraries that bridge's symbols need. -/
+
+/-- The OpenSSL libraries the pinned TLS bridge wraps.  The dependency declares
+the bridge archive as an external library, which Lake links into a dependent's
+executables; these are the native libraries its symbols need. -/
+def opensslLinkArgs : Array String := #["-lssl", "-lcrypto"]
 
 @[default_target]
 lean_lib NatsTransportWs where
@@ -57,6 +58,7 @@ lean_lib NatsTransportWsTest
 @[default_target]
 lean_exe «nats-transport-ws-test» where
   root := `NatsTransportWsTest.Main
+  moreLinkArgs := opensslLinkArgs
 
 /-! The `wss://` Channel contract is a compiled driver, built and run by target
 name.  It is not a default target: a plain `lake build` builds the libraries and
@@ -64,6 +66,7 @@ the check executable above, and this driver is built only when it is requested
 and its root module is present. -/
 lean_exe «nats-transport-ws-contract-wss-channel» where
   root := `NatsTransportWsTest.ContractWssChannel
+  moreLinkArgs := opensslLinkArgs
 
 /-! ## The `wss://` client contracts
 
@@ -103,10 +106,12 @@ target libnats_transport_ws_contract_terminator pkg : FilePath := do
 
 lean_exe «nats-transport-ws-contract-wss-direct» where
   root := `NatsTransportWsTest.ContractWssClient
+  moreLinkArgs := opensslLinkArgs
 
 lean_exe «nats-transport-ws-contract-wss-terminated» where
   root := `NatsTransportWsTest.ContractWssTerminatedClient
   moreLinkObjs := #[libnats_transport_ws_contract_terminator]
+  moreLinkArgs := opensslLinkArgs
 
 /-! The typed-TLS-error contract compiles its driver into its own executable,
 so it runs as a binary against real loopback peers and stays out of the fast
@@ -115,3 +120,4 @@ scenario drivers.  It is non-default like the three contracts above: a plain
 exist, and it is built by name once they do. -/
 lean_exe «nats-transport-ws-contract-wss-tls-errors» where
   root := `NatsTransportWsTest.ContractWssTlsErrors
+  moreLinkArgs := opensslLinkArgs

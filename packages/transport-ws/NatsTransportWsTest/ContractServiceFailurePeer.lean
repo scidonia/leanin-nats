@@ -3,7 +3,7 @@
   service and its answer back to the caller.
 
   The peer is a WebSocket listener on `127.0.0.1` and a port the OS chooses.
-  It completes the RFC 6455 upgrade through `leanws`'s server side, writes one
+  It completes the RFC 6455 upgrade through the package's loopback WebSocket peer, writes one
   binary `INFO` greeting to each connection, and reads that connection's binary
   NATS commands.  `SUB`/`UNSUB` maintain a subscription table that names the
   connection that made each subscription, `PING` is answered with `PONG` after
@@ -22,7 +22,7 @@
   check binds what actually crossed the wire rather than what a client reported.
   Nothing outside loopback is reached: no broker process and no other host.
 -/
-import LeanWs
+import NatsTransportWsTest.Peer
 import Nats.Wire
 import Std.Async
 
@@ -30,7 +30,6 @@ namespace Nats.Transport.WS.Test.Contract
 
 open Std
 open Std.Async
-open Std.Http
 
 /-- One live subscription: the subject, the sid it was made with, the
 connection that made it, and the session a publication on that subject is
@@ -44,7 +43,7 @@ structure Subscription where
   a withdrawal removes only that connection's sid. -/
   sessionId : Nat
   /-- The session a publication is delivered to. -/
-  session : LeanWs.Session
+  session : Peer.Session
 
 /-- What the peer observes and records. -/
 structure PeerState where
@@ -63,7 +62,7 @@ structure PeerState where
 structure ServiceFailurePeer where
   private mk ::
   /-- The listener, which also names the port the OS chose. -/
-  server : LeanWs.Server
+  server : Peer.Server
   /-- What the peer observed and recorded. -/
   state : PeerState
 
@@ -157,7 +156,7 @@ not UTF-8 or that contains `\r\n` is read as the bytes it is.  Until the
 declared body has arrived, the whole buffer is kept and re-read with the next
 message rather than dropped. -/
 private partial def drive (state : PeerState) (sessionId : Nat)
-    (session : LeanWs.Session) (buf : ByteArray) : Async (ByteArray × Bool) := do
+    (session : Peer.Session) (buf : ByteArray) : Async (ByteArray × Bool) := do
   match Nats.Wire.lineEnd? buf with
   | none => return (buf, false)
   | some eol =>
@@ -227,7 +226,7 @@ private partial def drive (state : PeerState) (sessionId : Nat)
 /-- Read the connection's binary messages until the session ends, keeping what
 a message boundary split off a command for the next one. -/
 private partial def loop (state : PeerState) (sessionId : Nat)
-    (session : LeanWs.Session) (buf : ByteArray) : Async Unit := do
+    (session : Peer.Session) (buf : ByteArray) : Async Unit := do
   match ← session.recv with
   | none => pure ()
   | some (.text _) => pure ()
@@ -237,7 +236,7 @@ private partial def loop (state : PeerState) (sessionId : Nat)
 
 /-- Speak the peer's side: the greeting, then the connection's commands. -/
 private def converse (state : PeerState) (nextId : IO.Ref Nat)
-    (session : LeanWs.Session) : Async Unit := do
+    (session : Peer.Session) : Async Unit := do
   let sessionId ← nextId.modifyGet fun next => (next, next + 1)
   match ← session.send (.binary serviceGreeting.toUTF8) with
   | .ok () => loop state sessionId session ByteArray.empty
@@ -253,12 +252,8 @@ def ServiceFailurePeer.start : IO ServiceFailurePeer := do
   let nextId ← IO.mkRef 0
   let state : PeerState :=
     { lines, subscriptions, requests, publications }
-  let onUpgrade (request : Request.Head) (_ : LeanWs.RemoteAddr) :
-      Async (Except LeanWs.Handshake.Reject LeanWs.Handshake.Accept) :=
-    pure (LeanWs.Handshake.server request {})
   let server ← Async.block <|
-    LeanWs.Server.serve serviceLoopback { idleTimeoutMs := 0 } onUpgrade
-      (fun session _ => converse state nextId session)
+    Peer.Server.serve serviceLoopback (fun session => converse state nextId session)
   return { server, state }
 
 /-- Stop the listener and every session it holds. -/

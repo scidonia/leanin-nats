@@ -46,7 +46,6 @@
   receivable.
 -/
 import NatsTransport.WS.Channel
-import NatsTransportTls.TLS
 import Nats.Client
 import Nats.JetStream.Fetch.Json
 import Nats.JetStream.Fetch.Receive
@@ -80,9 +79,9 @@ inductive Scheme where
 The credential and the signer are the core's own values: this package chooses
 the session, not the authentication.  `inboxId` is the caller-supplied token the
 core builds each request's reply inbox from (`INBOX.<inboxId>.<counter>`), and
-`connectTimeoutMs` bounds both the WebSocket upgrade and the wait for the
-server's `INFO`, so a listener that accepts a connection and never speaks does
-not hang the start.
+`connectTimeoutMs` bounds name resolution, the TCP connection, the TLS
+handshake, the WebSocket upgrade, and the wait for the server's `INFO`, so a
+listener that accepts a connection and never speaks does not hang the start.
 
 The scheme names the carrier, and the port is the listener's own: `ws` keeps
 the historical default of `80`, while a `wss` caller names the port its TLS
@@ -110,7 +109,7 @@ structure Config where
   signer : Nats.Auth.Signer := Nats.Connection.noSigner
   /-- The token the core builds request inboxes from. -/
   inboxId : String := "transport"
-  /-- How long to wait for the upgrade and for the server's `INFO`. -/
+  /-- The bound on resolution, TCP connect, the TLS handshake, the upgrade and the `INFO` wait. -/
   connectTimeoutMs : Nat := 5000
 
 /-- Why a client operation produced no result.
@@ -120,10 +119,10 @@ server's greeting — a TLS demand this connection's carrier cannot meet, or a
 credential it was not given.  `command` is the session's refusal of a caller
 command, a subject or a phase.  `subject` is the service's refusal of a subject
 it cannot route — not an exact key — raised before it is subscribed.  `connect`
-is the WebSocket upgrade never completing — a listener that is not up yet is
-worth retrying.  `tls` is the verified TLS layer's own failure: a refused
+is a TCP connection or WebSocket upgrade that never completed — a listener that
+is not up yet is worth retrying.  `tls` is the verified TLS layer's own failure: a refused
 certificate chain or host name, a handshake that ran out its deadline, or the
-stream over an established session failing; it keeps the shared TLS error's
+stream over an established session failing; it keeps the TLS layer's typed
 category, so a caller distinguishes a refused peer from a truncated stream.
 `transport` is a client that ended under the operation: a failed read or write,
 a malformed frame, a peer's close, or a wait that ran out; it carries the
@@ -141,7 +140,7 @@ inductive ClientError where
   /-- The WebSocket upgrade could not be completed. -/
   | connect (message : String)
   /-- The verified TLS connection or stream failed. -/
-  | tls (error : Nats.Transport.TLS.Error)
+  | tls (error : TLS.Error)
   /-- The client ended under the operation, with this cause. -/
   | transport (message : String)
   /-- The pull request was refused before anything was sent. -/
@@ -174,7 +173,7 @@ private inductive End where
   /-- The end's cause, in words. -/
   | text (message : String)
   /-- The verified TLS stream failed. -/
-  | tls (error : Nats.Transport.TLS.Error)
+  | tls (error : TLS.Error)
 
 /-- The end's cause in words. -/
 private def End.message : End → String
@@ -336,6 +335,13 @@ structure Client where
   done : IO.Promise (Option ClientError)
   /-- The read loop, once it has been started. -/
   reader : IO.Ref (Option (Task (Except IO.Error Unit)))
+  /-- The first close failure the channel reported, once shutdown ran.  It is
+  a typed client error so a background shutdown's failure is not lost. -/
+  closeFailure : IO.Ref (Option ClientError)
+  /-- Resolves once the channel's single shutdown attempt has completed. -/
+  closeSettled : IO.Promise Unit
+  /-- Serializes the one channel shutdown, so its failure is recorded once. -/
+  closeLock : Std.Mutex Unit
 
 /-! ## Turning an exception into a value at the transport boundary -/
 
@@ -398,9 +404,38 @@ private partial def endEngine (client : Client) (engine : Engine) (cause : Optio
     IO.Promise.resolve (.error (End.toClientError reason)) client.ready
   return { engine with closed := true, cause, requests := [], flushes := [] }
 
-/-- Close the WebSocket session after the engine ended. -/
-private def shutdownChannel (client : Client) : IO Unit :=
-  Channel.close client.channel
+/-- A typed channel close failure as the client's own error.  Close failures
+use the existing `.transport` category, carrying the channel's own text (which
+names the carrier cause); a primary end cause stays the caller's main error. -/
+private def closeClientError (failure : ChannelFailure) : ClientError :=
+  .transport (ChannelFailure.message failure)
+
+/-- Append a background close failure to an existing primary failure, without
+replacing it.  Only a primary `.transport` carries free text to append to; a
+typed primary (a greeting refusal, a command refusal, a TLS failure) is left
+as it is. -/
+private def addCloseNote (primary close : ClientError) : ClientError :=
+  match primary with
+  | .transport message =>
+      .transport
+        s!"{message}; the WebSocket carrier's close also failed: {ClientError.message close}"
+  | other => other
+
+/-- Close the WebSocket session after the engine ended, recording the channel's
+typed failure instead of losing it in a background task.
+
+The shutdown runs once.  Every end path calls this, so `waitClosedDetailed` can
+wait for `closeSettled` and report a close failure that happened after the
+engine's own end cause was decided. -/
+private def shutdownChannel (client : Client) : IO Unit := do
+  client.closeLock.atomically fun _ => do
+    if ← client.closeSettled.isResolved then
+      return ()
+    let outcome ← Channel.closeDetailed client.channel
+    match outcome with
+    | .ok () => pure ()
+    | .error failure => client.closeFailure.set (some (closeClientError failure))
+    IO.Promise.resolve () client.closeSettled
 
 /-! ## Resolving what a transition completed -/
 
@@ -577,6 +612,7 @@ partial def readLoop (client : Client) : IO Unit := do
         let engine ← endEngine client engine (some (.text "the server closed the connection"))
         set engine
         return true
+    shutdownChannel client
     return
   | .ok (.ok (some bytes)) =>
     let ended ← client.engine.atomically do
@@ -617,6 +653,7 @@ private def readerBody (client : Client) : IO Unit := do
           (some (.text s!"the read loop failed: {error}"))
         set engine
         return true
+    shutdownChannel client
 
 /-! ## Ending from a caller's side -/
 
@@ -646,7 +683,7 @@ private def startInternal (config : Config) (fetchClock : FetchClock) :
   let target := s!"{scheme}://{config.host}:{config.port}{config.path}"
   let some uri := Std.Http.URI.parse? target
     | return .error (.connect s!"{repr target} is not a parseable {scheme}:// URI")
-  let options : LeanWs.ClientOptions :=
+  let options : Options :=
     { connectTimeoutMs := config.connectTimeoutMs
       handshakeTimeoutMs := config.connectTimeoutMs }
   let connected ← attempt (Channel.connectDetailed uri options { caFile := config.caFile })
@@ -674,7 +711,12 @@ private def startInternal (config : Config) (fetchClock : FetchClock) :
   let ready ← IO.Promise.new
   let done ← IO.Promise.new
   let reader ← IO.mkRef (none : Option (Task (Except IO.Error Unit)))
-  let client : Client := { channel, engine, events, stop, ready, done, reader }
+  let closeFailure ← IO.mkRef (none : Option ClientError)
+  let closeSettled ← IO.Promise.new
+  let closeLock ← Std.Mutex.new ()
+  let client : Client :=
+    { channel, engine, events, stop, ready, done, reader,
+      closeFailure, closeSettled, closeLock }
   let task ← IO.asTask (readerBody client)
   reader.set (some task)
   -- A server that accepts the upgrade and then says nothing is ended here
@@ -1230,7 +1272,13 @@ def Client.drain (client : Client) (timeoutMs : Nat := 5000) :
 end without waiting for anything.
 
 The core's close is immediate; values already handed to a mailbox stay
-receivable after it. -/
+receivable after it.  The WebSocket carrier's close runs before this returns:
+its typed failure is this call's error when the session close succeeded, and is
+appended to a primary `.transport` session error rather than replacing it.  A
+primary cause the session ended with — a read loop's failure racing this close,
+for example — is this call's error as well, with the close failure appended to
+its text rather than replacing it; `.ok` is reported only when the session
+ended cleanly and the carrier close succeeded. -/
 def Client.close (client : Client) : IO (Except ClientError Unit) := do
   let (result, ended) ← client.engine.atomically do
     let engine ← get
@@ -1244,7 +1292,42 @@ def Client.close (client : Client) : IO (Except ClientError Unit) := do
       else
         return (Except.ok (), false)
   finishEnded client ended
-  return result
+  -- A client that had already ended was shut down by whatever ended it; await
+  -- that shutdown so this call cannot miss its recorded failure.
+  if ended || (← client.engine.atomically do return (← get).closed) then
+    let _ ← IO.wait client.closeSettled.result?
+  let close ← client.closeFailure.get
+  -- The close transition itself can succeed while the session was already
+  -- ended by another path (a racing read-loop failure, say).  That end cause is
+  -- the primary failure, and the carrier's close failure is appended to it, not
+  -- allowed to replace it.
+  let primary ← client.engine.atomically do
+    let engine ← get
+    return engine.cause.map End.toClientError
+  match result with
+  | .error error =>
+      -- The core refuses to close a session another path already ended; that
+      -- end's cause is the primary failure, so report it (with the carrier's
+      -- close failure appended) instead of the phase refusal that names it.
+      match primary with
+      | some cause =>
+          match close with
+          | some failure => return .error (addCloseNote cause failure)
+          | none => return .error cause
+      | none =>
+          match close with
+          | some failure => return .error (addCloseNote error failure)
+          | none => return .error error
+  | .ok () =>
+      match primary with
+      | some cause =>
+          match close with
+          | some failure => return .error (addCloseNote cause failure)
+          | none => return .error cause
+      | none =>
+          match close with
+          | some failure => return .error failure
+          | none => return .ok ()
 
 /-- The next recoverable event the session reported: a server `-ERR` it could
 continue past, a drop at a subscription's bound, or a message held outside a
@@ -1257,10 +1340,25 @@ def Client.nextEvent (client : Client) : IO (Option Nats.Event) :=
 /-- The typed cause the client ended with, once it has ended; `none` for a
 clean end.  A verified TLS stream's failure is `ClientError.tls` with its own
 category, so a caller can tell a refused peer, a handshake deadline and a
-truncated stream apart from a WebSocket-layer close. -/
+truncated stream apart from a WebSocket-layer close.
+
+The channel's shutdown is awaited here, so a close that failed in the background
+after the engine ended is reported: as the answer when the end was clean, and
+appended to a primary `.transport` cause (never replacing it) when there was
+one. -/
 def Client.waitClosedDetailed (client : Client) : IO (Option ClientError) := do
   let cause ← IO.wait client.done.result?
-  return cause.getD none
+  -- The channel's shutdown is part of how the client ends, so its typed result
+  -- is awaited here rather than being lost to a background task.  An existing
+  -- primary cause stays the answer; a clean end is superseded by a failed close.
+  let _ ← IO.wait client.closeSettled.result?
+  let close ← client.closeFailure.get
+  match cause.getD none with
+  | some primary =>
+      match close with
+      | some failure => return (some (addCloseNote primary failure))
+      | none => return (some primary)
+  | none => return close
 
 /-- The cause the client ended with, once it has ended; `none` for a clean end.
 Blocks until the client ends. -/

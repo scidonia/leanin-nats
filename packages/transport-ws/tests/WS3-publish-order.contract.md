@@ -21,8 +21,8 @@ two messages — is what makes the order and the bytes observable.
 ## Fixture
 
 `NatsTransportWsTest/ContractCommandPeer.lean` — a WebSocket listener bound to
-`127.0.0.1` on a port the OS chooses. It accepts the upgrade through `leanws`'s
-server side, writes one binary `INFO` greeting, reads the client's `CONNECT`,
+`127.0.0.1` on a port the OS chooses. It accepts the upgrade with the RFC 6455
+handshake, writes one binary `INFO` greeting, reads the client's `CONNECT`,
 and answers `SUB`/`UNSUB`/`PUB`/`PING` in the order it reads them. A `PUB` body
 is taken by the length its command declares, so a body that is not UTF-8 or that
 contains `\r\n` is carried unchanged, and the peer delivers it back only to the

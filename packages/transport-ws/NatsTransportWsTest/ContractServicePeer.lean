@@ -2,7 +2,7 @@
   A deterministic WebSocket/NATS peer for the service checks.
 
   The peer is a WebSocket listener on `127.0.0.1` and a port the OS chooses.  It
-  completes the RFC 6455 upgrade through `leanws`'s server side, writes one
+  completes the RFC 6455 upgrade through the package's loopback WebSocket peer, writes one
   binary `INFO` greeting, and reads the responder's binary NATS commands.  Once
   it reads a `SUB` for the configured subject it sends one request as an inbound
   `MSG` carrying the configured reply subject and payload, against the sid the
@@ -17,7 +17,7 @@
   withheld acknowledgement into a failed setup.  Nothing outside loopback is
   reached: no broker process and no other host.
 -/
-import LeanWs
+import NatsTransportWsTest.Peer
 import Nats.Wire
 import Std.Async
 
@@ -25,7 +25,6 @@ namespace Nats.Transport.WS.Test.Contract
 
 open Std
 open Std.Async
-open Std.Http
 
 /-- How the peer's dialogue behaves.
 
@@ -84,7 +83,7 @@ structure PeerState where
 structure ServicePeer where
   private mk ::
   /-- The listener, which also names the port the OS chose. -/
-  server : LeanWs.Server
+  server : Peer.Server
   /-- What the peer observed and recorded. -/
   state : PeerState
 
@@ -186,7 +185,7 @@ The request is sent once per subscription the peer reads, so a repeated subject
 that produced two subscriptions produces two requests.  A configured header
 block is sent as an `HMSG`; without one the request stays a plain `MSG`. -/
 private def onSubscribe (state : PeerState) (config : ServiceConfig)
-    (session : LeanWs.Session) (subject sid : String) : Async Bool := do
+    (session : Peer.Session) (subject sid : String) : Async Bool := do
   state.lines.modify (· ++ [s!"SUB {subject} {sid}"])
   state.subscriptions.modify (· ++ [(subject, sid)])
   state.subCount.modify (· + 1)
@@ -214,7 +213,7 @@ acknowledges flushes, and after the commands before it have been carried out,
 which is what makes a flush the responder's proof that its subscriptions are in
 effect. -/
 private partial def drive (state : PeerState) (config : ServiceConfig)
-    (session : LeanWs.Session) (buf : ByteArray) : Async (ByteArray × Bool) := do
+    (session : Peer.Session) (buf : ByteArray) : Async (ByteArray × Bool) := do
   match Nats.Wire.lineEnd? buf with
   | none => return (buf, false)
   | some eol =>
@@ -300,7 +299,7 @@ private partial def drive (state : PeerState) (config : ServiceConfig)
 /-- Read the responder's binary messages until the session ends, keeping what a
 message boundary split off a command for the next one. -/
 private partial def loop (state : PeerState) (config : ServiceConfig)
-    (session : LeanWs.Session) (buf : ByteArray) : Async Unit := do
+    (session : Peer.Session) (buf : ByteArray) : Async Unit := do
   match ← session.recv with
   | none => pure ()
   | some (.text _) => pure ()
@@ -310,7 +309,7 @@ private partial def loop (state : PeerState) (config : ServiceConfig)
 
 /-- Speak the peer's side: the greeting, then the responder's commands. -/
 private def converse (state : PeerState) (config : ServiceConfig)
-    (session : LeanWs.Session) : Async Unit := do
+    (session : Peer.Session) : Async Unit := do
   match ← session.send (.binary serviceGreeting.toUTF8) with
   | .ok () => loop state config session ByteArray.empty
   | .error _ => pure ()
@@ -329,12 +328,8 @@ def ServicePeer.start (config : ServiceConfig) : IO ServicePeer := do
   let state : PeerState :=
     { lines, subscriptions, subCount, requestReply, requestHeaderSent, responses,
       headerResponses, responded }
-  let onUpgrade (request : Request.Head) (_ : LeanWs.RemoteAddr) :
-      Async (Except LeanWs.Handshake.Reject LeanWs.Handshake.Accept) :=
-    pure (LeanWs.Handshake.server request {})
   let server ← Async.block <|
-    LeanWs.Server.serve serviceLoopback { idleTimeoutMs := 0 } onUpgrade
-      (fun session _ => converse state config session)
+    Peer.Server.serve serviceLoopback (fun session => converse state config session)
   return { server, state }
 
 /-- Stop the listener and every session it holds. -/

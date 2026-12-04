@@ -55,8 +55,8 @@ its deadline returns inside it and a drain that ignores it does not.
 ## Fixture
 
 `NatsTransportWsTest/ContractLifecyclePeer.lean` — a WebSocket listener bound
-to `127.0.0.1` on a port the OS chooses. It accepts the upgrade through
-`leanws`'s server side, writes one binary `INFO` greeting, reads the client's
+to `127.0.0.1` on a port the OS chooses. It accepts the upgrade with the RFC
+6455 handshake, writes one binary `INFO` greeting, reads the client's
 binary NATS commands line by line, skips a `PUB` body by its declared length,
 answers the first `PING` at once, and holds every later `PONG` behind a release
 the check controls. It counts the `PONG` frames it actually wrote, so the

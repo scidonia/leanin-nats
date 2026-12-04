@@ -16,7 +16,7 @@
 
   Nothing outside loopback is reached: no broker process and no other host.
 -/
-import LeanWs
+import NatsTransportWsTest.Peer
 import NatsTransport.WS.Client
 import NatsTransportWsTest.Checks
 import Nats.JetStream.Fetch
@@ -27,7 +27,6 @@ namespace Nats.Transport.WS.Test.FetchStatusContract
 
 open Std
 open Std.Async
-open Std.Http
 open Nats.JetStream.Fetch
 
 /-! ## The deterministic loopback peer -/
@@ -43,7 +42,7 @@ private structure Subscription where
   /-- The peer's own counter for the connection that made the subscription. -/
   sessionId : Nat
   /-- The session the request's inbox answers on. -/
-  session : LeanWs.Session
+  session : Peer.Session
 
 /-- One frame the peer answers a fetch request with. -/
 private inductive Reply where
@@ -70,7 +69,7 @@ private structure PeerState where
 /-- A running scripted peer. -/
 private structure FetchPeer where
   /-- The listener, which also names the port the OS chose. -/
-  server : LeanWs.Server
+  server : Peer.Server
   /-- What the peer observed and recorded. -/
   state : PeerState
 
@@ -137,7 +136,7 @@ private def frameOf (reply : Reply) (inbox sid : String) : ByteArray :=
     deliveryFrame subject sid deliveryReply payload
 
 /-- Write one whole frame.  A write that fails ends that dialogue. -/
-private def sendFrame (session : LeanWs.Session) (bytes : ByteArray) :
+private def sendFrame (session : Peer.Session) (bytes : ByteArray) :
     Async Bool := do
   match ← session.send (.binary bytes) with
   | .ok () => return true
@@ -158,7 +157,7 @@ private def nextReplies (state : PeerState) : IO (List Reply) :=
     | replies :: rest => (replies, rest)
 
 /-- Answer one request `PUB` on the inbox it named. -/
-private def answer (state : PeerState) (session : LeanWs.Session)
+private def answer (state : PeerState) (session : Peer.Session)
     (inbox : String) : Async Unit := do
   let replies ← nextReplies state
   let subscriptions ← state.subscriptions.get
@@ -176,7 +175,7 @@ A `PUB` body is taken by the length its command declares, so a request body is
 read as the bytes it is.  Until the declared body has arrived, the whole buffer
 is kept and re-read with the next message rather than dropped. -/
 private partial def drive (state : PeerState) (sessionId : Nat)
-    (session : LeanWs.Session) (buf : ByteArray) : Async (ByteArray × Bool) := do
+    (session : Peer.Session) (buf : ByteArray) : Async (ByteArray × Bool) := do
   match Nats.Wire.lineEnd? buf with
   | none => return (buf, false)
   | some eol =>
@@ -234,7 +233,7 @@ private partial def drive (state : PeerState) (sessionId : Nat)
 /-- Read the connection's binary messages until the session ends, keeping what
 a message boundary split off a command for the next one. -/
 private partial def loop (state : PeerState) (sessionId : Nat)
-    (session : LeanWs.Session) (buf : ByteArray) : Async Unit := do
+    (session : Peer.Session) (buf : ByteArray) : Async Unit := do
   match ← session.recv with
   | none => pure ()
   | some (.text _) => pure ()
@@ -244,7 +243,7 @@ private partial def loop (state : PeerState) (sessionId : Nat)
 
 /-- Speak the peer's side: the greeting, then the connection's commands. -/
 private def converse (state : PeerState) (nextId : IO.Ref Nat)
-    (session : LeanWs.Session) : Async Unit := do
+    (session : Peer.Session) : Async Unit := do
   let sessionId ← nextId.modifyGet fun next => (next, next + 1)
   match ← session.send (.binary greeting.toUTF8) with
   | .ok () => loop state sessionId session ByteArray.empty
@@ -259,12 +258,8 @@ private def FetchPeer.start : IO FetchPeer := do
   let script ← IO.mkRef ([] : List (List Reply))
   let nextId ← IO.mkRef 0
   let state : PeerState := { subscriptions, subscriptionCount, publicationCount, script }
-  let onUpgrade (request : Request.Head) (_ : LeanWs.RemoteAddr) :
-      Async (Except LeanWs.Handshake.Reject LeanWs.Handshake.Accept) :=
-    pure (LeanWs.Handshake.server request {})
   let server ← Async.block <|
-    LeanWs.Server.serve loopback { idleTimeoutMs := 0 } onUpgrade
-      (fun session _ => converse state nextId session)
+    Peer.Server.serve loopback (fun session => converse state nextId session)
   pure { server, state }
 
 /-- Stop the listener and every session it holds. -/

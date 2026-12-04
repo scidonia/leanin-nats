@@ -9,7 +9,7 @@
 -/
 import NatsTransport.WS.Client
 import NatsTransportWsTest.Broker
-import LeanWs
+import NatsTransportWsTest.Peer
 import Std.Async.Timer
 
 namespace Nats.Transport.WS.Test
@@ -248,7 +248,7 @@ The real broker's report text depends on server configuration this suite does
 not install, so this peer is what makes the exact-text relation deterministic
 and local. -/
 structure EventPeer where
-  private server : LeanWs.Server
+  private server : Peer.Server
   /-- The exact text the peer's `-ERR` carries. -/
   text : String
 
@@ -265,15 +265,11 @@ private def eventGreeting : String :=
 
 /-- Serve one WebSocket/NATS peer on loopback, on a port the OS chooses, with
 the given dialogue. -/
-private def serveLoopback (dialogue : LeanWs.Session → Async Unit) : IO LeanWs.Server := do
+private def serveLoopback (dialogue : Peer.Session → Async Unit) : IO Peer.Server := do
   let address : Std.Net.SocketAddress :=
     .v4 { addr := Std.Net.IPv4Addr.ofParts 127 0 0 1, port := 0 }
-  let onUpgrade (request : Std.Http.Request.Head) (_ : LeanWs.RemoteAddr) :
-      Async (Except LeanWs.Handshake.Reject LeanWs.Handshake.Accept) :=
-    pure (LeanWs.Handshake.server request {})
   Async.block <|
-    LeanWs.Server.serve address { idleTimeoutMs := 0 } onUpgrade
-      (fun session _ => dialogue session)
+    Peer.Server.serve address (fun session => dialogue session)
 
 /-- The loopback port the peer listens on. -/
 def EventPeer.port (peer : EventPeer) : UInt16 := peer.server.localAddr.port
@@ -284,7 +280,7 @@ def EventPeer.host (_ : EventPeer) : String := "127.0.0.1"
 /-- Speak the peer's side: the greeting, then the client's `CONNECT`, then the
 one recoverable error line; hold the session open afterwards so the client does
 not end before the check reads the event. -/
-private def eventDialogue (text : String) (session : LeanWs.Session) : Async Unit := do
+private def eventDialogue (text : String) (session : Peer.Session) : Async Unit := do
   match ← session.send (.binary eventGreeting.toUTF8) with
   | .ok () => pure ()
   | .error _ => return
@@ -363,7 +359,7 @@ private partial def pumpLines (onLine : String → Async Unit) (state : LineStat
 /-- Record a peer's dialogue: send the greeting, then parse and record every
 NATS command line the client sends, counting the payload bytes it receives. -/
 private def recordingDialogue (lines : IO.Ref (List String))
-    (bytesReceived : IO.Ref Nat) (session : LeanWs.Session) : Async Unit := do
+    (bytesReceived : IO.Ref Nat) (session : Peer.Session) : Async Unit := do
   match ← session.send (.binary eventGreeting.toUTF8) with
   | .ok () => pure ()
   | .error _ => return
@@ -391,7 +387,7 @@ The post-close check needs the peer's own observation: the client's refusal is
 the local half, and the recorded command stream and byte count are the wire
 half.  The byte count covers a partial write that never became a whole line. -/
 structure RecordingPeer where
-  private server : LeanWs.Server
+  private server : Peer.Server
   /-- Every complete NATS command line the peer received, in order. -/
   lines : IO.Ref (List String)
   /-- The number of command payload bytes the peer received. -/
@@ -421,7 +417,7 @@ The drain check uses the hold to separate the two gates a drain waits on: the
 request it is still waiting for settles on its own deadline while the `PONG` is
 held, so a drain that ends before the release ended without the acknowledgement. -/
 structure DrainPeer where
-  private server : LeanWs.Server
+  private server : Peer.Server
   /-- How many `PING`s the peer has read. -/
   pings : IO.Ref Nat
   /-- Resolves when the peer has read the second `PING`. -/
@@ -435,7 +431,7 @@ structure DrainPeer where
 the second. -/
 private def drainDialogue (pings : IO.Ref Nat)
     (secondPingSeen releasePong pongSent : IO.Promise Unit)
-    (session : LeanWs.Session) : Async Unit := do
+    (session : Peer.Session) : Async Unit := do
   match ← session.send (.binary eventGreeting.toUTF8) with
   | .ok () => pure ()
   | .error _ => return

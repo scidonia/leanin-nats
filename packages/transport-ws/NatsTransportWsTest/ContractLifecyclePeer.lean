@@ -2,7 +2,7 @@
   Deterministic loopback WebSocket/NATS peers for the lifecycle contracts.
 
   Both peers are WebSocket listeners on `127.0.0.1` and a port the OS chooses.
-  They complete the RFC 6455 upgrade through `leanws`'s server side, write one
+  They complete the RFC 6455 upgrade through the package's loopback WebSocket peer, write one
   binary `INFO` greeting, and then read the client's binary NATS commands.  A
   command line is taken from the byte stream by its `\r\n`, and a `PUB` body is
   skipped by the length its line declares, so a payload is never mistaken for a
@@ -14,7 +14,7 @@
   complete command lines and the raw command byte count it received.  Neither
   reaches a broker process, another host, or a wait a check does not bound.
 -/
-import LeanWs
+import NatsTransportWsTest.Peer
 import Std.Async
 
 namespace Nats.Transport.WS.Test.Contract
@@ -83,15 +83,11 @@ private partial def pumpLines (onLine : String → Async Unit) (state : LineStat
             skip := (payloadSize.map (· + 2)).getD 0 }
 
 /-- Serve one WebSocket/NATS peer on loopback, on a port the OS chooses. -/
-private def serveLoopback (dialogue : LeanWs.Session → Async Unit) : IO LeanWs.Server := do
+private def serveLoopback (dialogue : Peer.Session → Async Unit) : IO Peer.Server := do
   let address : Std.Net.SocketAddress :=
     .v4 { addr := Std.Net.IPv4Addr.ofParts 127 0 0 1, port := 0 }
-  let onUpgrade (request : Std.Http.Request.Head) (_ : LeanWs.RemoteAddr) :
-      Async (Except LeanWs.Handshake.Reject LeanWs.Handshake.Accept) :=
-    pure (LeanWs.Handshake.server request {})
   Async.block <|
-    LeanWs.Server.serve address { idleTimeoutMs := 0 } onUpgrade
-      (fun session _ => dialogue session)
+    Peer.Server.serve address (fun session => dialogue session)
 
 /-! ## The drain peer -/
 
@@ -103,7 +99,7 @@ distinguish the establishing flush's PONG from the held drain PONG on one
 counter.  `firstPongSent` and `pongSent` resolve when those writes completed,
 and `secondPingSeen` when the peer read the drain's own `PING`. -/
 structure DrainPeer where
-  private server : LeanWs.Server
+  private server : Peer.Server
   /-- How many `PING`s the peer has read. -/
   pings : IO.Ref Nat
   /-- How many `PONG` frames the peer has written. -/
@@ -121,7 +117,7 @@ structure DrainPeer where
 every later one until the release. -/
 private def drainDialogue (pings pongsWritten : IO.Ref Nat)
     (firstPongSent secondPingSeen releasePong pongSent : IO.Promise Unit)
-    (session : LeanWs.Session) : Async Unit := do
+    (session : Peer.Session) : Async Unit := do
   match ← session.send (.binary lifecycleGreeting.toUTF8) with
   | .ok () => pure ()
   | .error _ => return
@@ -185,7 +181,7 @@ The command-byte count covers a partial write that never became a whole line,
 so a check can state that a command produced no wire output at all rather than
 only that no complete line appeared. -/
 structure RecordingPeer where
-  private server : LeanWs.Server
+  private server : Peer.Server
   /-- Every complete NATS command line the peer received, in order. -/
   lines : IO.Ref (List String)
   /-- The number of binary command bytes the peer received. -/
@@ -194,7 +190,7 @@ structure RecordingPeer where
 /-- The recording peer's dialogue: greeting, then record and answer the client's
 commands until the session ends. -/
 private def recordingDialogue (lines : IO.Ref (List String))
-    (bytesReceived : IO.Ref Nat) (session : LeanWs.Session) : Async Unit := do
+    (bytesReceived : IO.Ref Nat) (session : Peer.Session) : Async Unit := do
   match ← session.send (.binary lifecycleGreeting.toUTF8) with
   | .ok () => pure ()
   | .error _ => return

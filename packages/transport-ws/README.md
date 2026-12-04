@@ -6,82 +6,102 @@ thread that reads the session, the runtime choice, the place where the client's
 effects land, and the service facade over the shared responder runtime. The core
 never imports anything from here.
 
-Two carriers are supported. `ws://` is the plaintext upgrade, where any TLS belongs
-to an ingress in front of the server; the nineteen-check suite runs the server's
-WebSocket listener with `no_tls: true` for it
-(`NatsTransportWsTest/Broker.lean:87-93`). `wss://` is the same upgrade over a TLS
-connection the shared `packages/transport-tls` stream establishes and verifies:
-the system roots plus an optional PEM `Config.caFile`, the URI's host as the name
-the certificate must carry, TLS 1.2 or later, and no configuration that skips
-verification. This package keeps only the WebSocket-specific URI, upgrade and
-session adapter over that stream. Four contracts observe `wss://` against real
-listeners and loopback peers; see [Evidence](#evidence). Direct `tls://` is not a
-carrier of this package; it belongs to `packages/transport-tcp`, over the same
-shared stream.
+Both carriers run over the shared `websocket-std` client from `sc-http-lean`
+v0.4.0, which owns name resolution, TCP, the upgrade, the RFC 6455 frame and
+message layer, and — for `wss://` — the verified TLS session. `ws://` is the
+plaintext upgrade, where any TLS belongs to an ingress in front of the server;
+the nineteen-check suite runs the server's WebSocket listener with
+`no_tls: true` for it (`NatsTransportWsTest/Broker.lean:87-93`). `wss://` adds
+the shared client's TLS session: the platform roots plus an optional PEM
+`Config.caFile`, the URI's host as the name the certificate must carry, TLS 1.2
+or later, and no configuration that skips verification. This package keeps only
+the NATS adapter: one binary message per buffer, the TLS-versus-transport error
+split, and the read loop's stop path. Four contracts observe `wss://` against
+real listeners and loopback peers; see [Evidence](#evidence). Direct `tls://` is
+not a carrier of this package; it belongs to `packages/transport-tcp`.
 
 ## Files
 
 | file | what it is |
 |---|---|
 | `NatsTransport/WS/Channel.lean` | the WebSocket session: scheme routing, upgrade, binary read, binary write, close |
-| `NatsTransport/WS/TLS.lean` | the `wss://` connect over the shared verified TLS stream: URI authority, socket connect, the upgrade request and response, and the typed TLS-versus-upgrade distinction |
+| `NatsTransport/WS/TLS.lean` | the `wss://` trust configuration and the package's typed TLS failure, with the pinned bridge's refusals mapped onto the `connect` / `timeout` / `io` categories |
 | `NatsTransport/WS/Client.lean` | the read loop, the handshake, the effect executor, and the caller's commands |
 | `NatsTransport/WS/Service.lean` | the WebSocket operations over the shared responder runtime |
 | `NatsTransport/WS/JetStream.lean` | the submit adapter: publish-with-acknowledgement and submit-and-wait over the client, driving the core's pure `Nats.JetStream.Submit` model; not an advertised route and with no broker contract |
-| `lakefile.lean` | the package: the `leanws` pin, the test-only WSS3 terminator target, the libraries, and the contract executables |
-| `NatsTransportWsTest/` | the broker checks, the loopback scenario peers, the scenario drivers, and the `wss://` contract fixtures |
+| `lakefile.lean` | the package: the `websocket-std` pin, the test-only WSS3 terminator target, the libraries, and the contract executables |
+| `NatsTransportWsTest/` | the broker checks, the package-owned loopback WebSocket peer (`Peer.lean`), the scenario drivers, and the `wss://` contract fixtures |
 | `tests/` | one scenario description per file, each naming its driver and command |
 
 ## The carrier
 
-`NatsTransport.WS.Channel.connect` takes the URI, `leanws`'s client options and an
-optional `TLSConfig` (`Channel.lean:123`); `Channel.connectDetailed` exposes the
-same connect with the verified TLS layer's failure kept apart from the WebSocket
-upgrade's (`:89`). A `wss` scheme goes through
-`NatsTransport.WS.TLS.connectDetailed` and returns only once the shared
-`packages/transport-tls` stream has verified the peer; every other scheme is the
-plaintext upgrade `leanws`'s client performs on the socket (`:100-111`). Either
-way every frame this side sends is masked, and `Channel.read?` hands each binary
-message's payload to the caller unchanged. A text frame is reported as a
-transport failure rather than re-encoded: NATS has no UTF-8 payload rule, and
-converting the peer's bytes would hide the mismatch. A write sends one buffer as
-one binary message, and the first close sends the closing frame and shuts the
-session down; later closes are no-ops. The inner layer — the greeting, `CONNECT`,
-`PING`/`PONG`, the subscription table — is not this package's: the channel never
-looks at the bytes it carries.
+`NatsTransport.WS.Channel.connect` takes the URI, the package's `Options`
+and an optional `TLSConfig`; `Channel.connectDetailed` exposes the same connect
+with the TLS carrier's failure kept apart from the connection and upgrade's.
+Both schemes complete the shared client's upgrade; a `wss` connect additionally
+verifies the peer before a single upgrade byte is sent. Every frame this side
+sends is masked, and `Channel.read?` hands each binary message's payload to the
+caller unchanged. A text frame is reported as a transport failure rather than
+re-encoded: NATS has no UTF-8 payload rule, and converting the peer's bytes would
+hide the mismatch. A write sends one buffer as one binary message, and the first
+close stops new operations, releases a parked read through the carrier's
+cancellation handle when one exists, and shuts the session down. Every close
+call shares that shutdown's result: a concurrent close waits for it and a later
+close reports the settled outcome, so a pending close is never reported as
+success and a failed close reaches every caller with the same typed failure.
+The inner layer — the greeting, `CONNECT`, `PING`/`PONG`, the
+subscription table — is not this package's: the channel never looks at the bytes
+it carries.
+
+`Options` offers only what the shared client performs: the connect bound,
+the bound on the TLS handshake and upgrade, one optional subprotocol, the parked
+read size, the close bound, and the whole-message byte and fragment limits. The
+previous library also exposed its own request headers, several offered
+subprotocols, a send queue with a timeout, and an idle ping; the shared client
+has none of those, so none of them is a knob here. Writes are serialized rather
+than queued, because the shared client refuses a concurrent application send
+instead of queueing it. A shutdown signals the carrier's cancellation handle
+only when a receive is parked, which is what releases it; with no read in flight
+nothing is cancelled, so the closing frame and the peer's answering close run
+under the configured close bound. A `wss://` carrier whose cancellation was
+signalled refuses its closing frame at the next TLS write boundary, so a
+shutdown that had to wake a read may close without delivering that frame.
 
 ## The verified TLS layer
 
-The verified stream is `packages/transport-tls` (`Nats.Transport.TLS`); this
-package does not own a second implementation. `NatsTransport/WS/TLS.lean` keeps
-only what is WebSocket-specific: reading the URI's authority, resolving and
-connecting its socket, sending the RFC 6455 upgrade over the verified stream,
-reading and parsing the upgrade response before handing the stream to `leanws`,
-and recording a stream failure so the client can report its TLS cause. The RFC
-6455 framing and the NATS byte stream stay `leanws`'s and the core's.
+The verified session is the shared client's: `websocket-std` drives the pinned
+`sc-tls-lean` OpenSSL bridge over the socket it already connected, verifies the
+peer's chain and host name before the upgrade, and reports a refusal with the
+bridge's constructor. This package keeps only what its own callers name: the
+`TLSConfig.caFile` anchor and the three failure categories.
 
-- **Trust.** `TLSConfig.caFile` is a PEM bundle added to OpenSSL's default verify
-  locations. The environment's `SSL_CERT_FILE` and `SSL_CERT_DIR` are loaded as
-  well, best effort. If the default paths cannot be loaded, a readable `caFile`
-  is the anchor on its own; with neither, the connection fails before the
-  handshake rather than proceeding unverified. There is no flag that disables
-  verification. `packages/transport-tls/README.md` states the same boundary for
-  direct `tls://` as well.
-- **What is checked.** `SSL_VERIFY_PEER` with TLS 1.2 as the minimum protocol, the
-  URI's host as the required host name (an address is checked as an IP subject
-  alternative name), and SNI sent for a name. Renegotiation is disabled. No client
-  certificate is presented.
-- **How it moves.** One OpenSSL session per connection, fed from memory BIOs under
-  the connection's state lock; a pump task decrypts into a bounded channel, and
-  every produce-and-send sequence runs under one write lock so ciphertext leaves in
-  the order the session generated it. The stream ends only on the peer's
-  `close_notify`; a transport that stops without one is reported as a truncated
-  stream rather than an orderly close.
+- **Trust.** `TLSConfig.caFile` is a PEM bundle added to the platform trust store.
+  With no file the platform roots alone are trusted. There is no flag that
+  disables verification.
+- **What is checked.** The URI's host is the name the certificate must carry (an
+  address is checked as an IP subject alternative name), the chain must verify to
+  a trusted anchor, and the protocol is TLS 1.2 or later. No client certificate is
+  presented.
+- **How it moves.** One TLS session per connection, fed from memory BIOs; a
+  transport that stops without the peer's `close_notify` is reported as a
+  truncated stream rather than an orderly close.
+- **Categories.** A chain that did not verify, a certificate that does not name
+  the configured host, an unusable trust file, and a handshake refusal are
+  `TLS.Error.connect`; an expired connect deadline on a `wss://` connect is
+  `TLS.Error.timeout`, including a deadline that elapses while the HTTP upgrade
+  response is awaited, because the previous carrier carried that response stream
+  inside its TLS failure category; a truncated stream or record-layer failure
+  after verification is `TLS.Error.io`. A `wss://` setup that expires before
+  TLS begins (the overall deadline during name resolution or the TCP connect)
+  cannot be told apart from the TLS handshake's at this layer and takes the same
+  category; that residual ambiguity is documented. The bridge reports tags
+  rather than prose, so the
+  diagnostic wording lives in `NatsTransport/WS/TLS.lean`; the chain and name
+  refusals keep the wording the WSS contracts assert.
 - **What the core learns.** Nothing cryptographic. `Client.start` records one
   Boolean on the session's connection state after the channel connected — true for
-  a `.wss` carrier, false for `.ws` (`Client.lean:664`) — and the core derives
-  both the greeting's TLS refusal and `CONNECT`'s `tls_required` from it
-  (`Nats/Connection.lean:361`).
+  a `.wss` carrier, false for `.ws` — and the core derives both the greeting's TLS
+  refusal and `CONNECT`'s `tls_required` from it (`Nats/Connection.lean:361`).
 
 ## The client
 
@@ -97,9 +117,9 @@ other: the core parses `INFO` and emits `CONNECT`, and `start` writes that
 `CONNECT` before it reports the client ready. `start` builds the URI from
 `Config.scheme` and the caller's port — neither scheme infers the other's — and
 records the carrier's verified-TLS fact on the state it hands the core
-(`Client.lean:643-671`). A greeting the core refuses — a TLS demand this carrier
+(`Client.lean:642-670`). A greeting the core refuses — a TLS demand this carrier
 cannot meet, missing credentials — ends the start with the core's typed reason
-(`Client.lean:153-158`). After each transition the loop drains every
+(`Client.lean:152-157`). After each transition the loop drains every
 subscription's queue into that subscription's mailbox, because the core hands a
 queued message to the caller only on a dequeue.
 
@@ -107,7 +127,7 @@ The core's `closed` effect ends the client, with the core's cause or the failed
 read or write's own text. The mailboxes and the event channel are closed but not
 emptied, so values already queued stay receivable; every pending request settles
 as `closed`, every waiting flush is answered, and the WebSocket session is
-closed (`Client.lean:380-399`).
+closed (`Client.lean:379-398`).
 
 ## Using it
 
@@ -144,37 +164,45 @@ certificate is not trusted through the system roots, the anchor supplied:
 ```
 
 A refused certificate chain or host name arrives as `ClientError.tls`, carrying
-the shared `Nats.Transport.TLS.Error` that names the check that refused it; a
-stalled handshake is `.tls .timeout`, and a stream that fails after verification
-is `.tls (.io message)`. A WebSocket upgrade the listener refuses, or a socket
-that never answers, stays `ClientError.connect`. There is no argument that turns
-verification off. The port is always the caller's: a `.wss` config left at the
-default `80` is a caller's mistake rather than a silent rewrite.
+the package's `TLS.Error` that names the check that refused it; a stalled
+handshake is `.tls .timeout`, and a stream that fails after verification is
+`.tls (.io message)`. A WebSocket upgrade the listener refuses, a refused TCP
+connection, or a socket that never answers, stays `ClientError.connect`. An
+expired `wss://` connect deadline is reported as `.tls .timeout`, including a
+deadline that elapses while the HTTP upgrade response is awaited: the previous
+carrier classified the upgrade response stream as part of its TLS failure, so
+this mapping keeps that classification. A pre-TLS `wss://` setup deadline (the
+overall deadline during a blackholed lookup or TCP connect) is indistinguishable
+here and takes the same category; that residual ambiguity is documented rather
+than papered over. There is no argument that turns verification off. The port
+is always the caller's: a `.wss` config left at the default `80` is a caller's
+mistake rather than a silent rewrite.
 
 The public surface, all in `Nats.Transport.WS`:
 
-- `Scheme` (`NatsTransport/WS/Client.lean:71`) and `Config` (`:92`): the carrier
+- `Scheme` (`NatsTransport/WS/Client.lean:70`) and `Config` (`:91`): the carrier
   (`ws` by default, or `wss`), the host, the listener's port, the upgrade target,
   the optional `caFile` PEM anchor used only by `wss`, the core's `Credential` and
   `Signer` unchanged, the inbox token, and one timeout bounding both the upgrade
   and the wait for `INFO`.
-- `TLSConfig` (`NatsTransport/WS/TLS.lean:36`) and
-  `Channel.connect : URI → LeanWs.ClientOptions → TLSConfig → IO (Except
-  LeanWs.ConnectError Channel)` (`Channel.lean:123`), with
-  `Channel.connectDetailed` (`:89`), `Channel.read?` (`:180`),
-  `Channel.write` (`:214`) and `Channel.close` (`:224`) for a caller that wants
-  the bytes without the client.
-- `start : Config → IO (Except ClientError Client)` (`Client.lean:727`).
-- `Client.publish` (`:779`; an optional `Nats.Headers.HeaderBlock` — `some`
-  sends `HPUB`, `none` sends `PUB`), `Client.subscribe` (`:826`),
-  `Client.unsubscribe` (`:853`)
-- `Client.publishWithReply` (`:804`) — the same publish with the caller's reply
+- `TLSConfig` (`NatsTransport/WS/TLS.lean`) and
+  `Channel.connect : URI → Options → TLSConfig → IO (Except ConnectError
+  Channel)`, with `Channel.connectDetailed` (keeping `ConnectFailure.tls` apart
+  from `ConnectFailure.upgrade`), `Channel.read?`, `Channel.write`,
+  `Channel.closeDetailed` (typed `ChannelFailure`) and `Channel.close` (raising
+  wrapper) for a caller that wants the bytes without the client. `Options`
+  is the supported subset of the old client options; see [The carrier](#the-carrier).
+- `start : Config → IO (Except ClientError Client)` (`Client.lean:726`).
+- `Client.publish` (`:778`; an optional `Nats.Headers.HeaderBlock` — `some`
+  sends `HPUB`, `none` sends `PUB`), `Client.subscribe` (`:825`),
+  `Client.unsubscribe` (`:852`)
+- `Client.publishWithReply` (`:803`) — the same publish with the caller's reply
   subject in the `PUB` frame; an ordinary `Client.publish` still sends none
-- `Client.request` (`:1100`) — the deadline is this transport's timer, reported to
+- `Client.request` (`:1099`) — the deadline is this transport's timer, reported to
   the core as its timeout input; an optional `Nats.Headers.HeaderBlock` travels
   on the request's own `HPUB`, while the generated inbox remains the reply
   subject
-- `Client.fetch` (`:1031`) — one batch from one pull consumer: the request goes
+- `Client.fetch` (`:1030`) — one batch from one pull consumer: the request goes
   out on `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` with a reply inbox from
   the client's own `FETCH.<inboxId>.<counter>` namespace, and the call returns
   the `Nats.JetStream.Fetch.Batch` the receive machine retained. A local
@@ -188,21 +216,21 @@ The public surface, all in `Nats.Transport.WS`:
   would have reported; an earlier publish or receive failure stays the error the
   call returns even when its cleanup also fails, and a refusal after the client
   ended is benign because that end already released the subscription
-- `Client.Testing.startWithFetchClock` (`:739`) — **test-only**: build a client
+- `Client.Testing.startWithFetchClock` (`:738`) — **test-only**: build a client
   whose fetch deadline is read from the supplied `FetchClock` instead of the
   system clock. It is not part of the supported end-user API, and `Client.fetch`
   takes no clock argument
-- `Client.Testing.startWithFetchClockAndUnsubscribeFailure` (`:754`) — **test-only**:
+- `Client.Testing.startWithFetchClockAndUnsubscribeFailure` (`:753`) — **test-only**:
   the same constructor with one armed refusal, so the client's next fetch-inbox
   withdrawal reports `ClientError.command (.subscription "injected-fetch-sid")`
   instead of sending its `UNSUB`. The refusal is injected once, for that
   withdrawal only: the withdrawal that reports it sends no `UNSUB`, and a later
   fetch on the same client withdraws its inbox normally. It is not part of the
   supported end-user API
-- `Client.flush` (`:1149`, default 5000 ms; resolves on the `PONG`),
-  `Client.drain` (`:1192`, default 5000 ms), `Client.close` (`:1234`)
-- `Subscription.next` (`:208`), `Client.nextEvent` (`:1254`),
-  `Client.waitClosed` (`:1267`) and `Client.waitClosedDetailed` (`:1261`, the typed
+- `Client.flush` (`:1148`, default 5000 ms; resolves on the `PONG`),
+  `Client.drain` (`:1191`, default 5000 ms), `Client.close` (`:1233`)
+- `Subscription.next` (`:207`), `Client.nextEvent` (`:1253`),
+  `Client.waitClosed` (`:1266`) and `Client.waitClosedDetailed` (`:1260`, the typed
   TLS-versus-text end cause)
 - `Nats.Transport.WS.Service.start : Client → Service → List String →
   IO (Except ClientError Responder)` (`NatsTransport/WS/Service.lean:111`),
@@ -212,11 +240,11 @@ The public surface, all in `Nats.Transport.WS`:
   exact key is refused at start
 - `ClientError` — `handshake`, `command`, `subject`, `connect`, `tls`,
   `fetchRequest` or
-  `transport` (`Client.lean:134-166`), kept apart because the repairs differ;
-  `connect` is the WebSocket upgrade never completing, `tls` keeps the shared
-  TLS error's category for a refused chain or name, a handshake deadline and a
-  TLS stream failure, and `fetchRequest` is a pull request refused before
-  anything was sent
+  `transport` (`Client.lean:133-165`), kept apart because the repairs differ;
+  `connect` is the WebSocket upgrade or TCP connection never completing, `tls`
+  keeps the package TLS error's category for a refused chain or name, a
+  handshake deadline and a TLS stream failure, and `fetchRequest` is a pull
+  request refused before anything was sent
 
 ## Headers
 
@@ -326,10 +354,11 @@ The nineteen checks are:
 | service flush rollback | a withheld flush acknowledgement withdraws the subscriptions and fails the setup |
 | service withdrawal failure | a setup whose withdrawal is refused reports the withdrawal's error, not the setup error |
 
-Twenty-one scenario drivers under `NatsTransportWsTest/` drive the public paths
-through a loopback WebSocket peer, and `scripts/check.sh` derives them from the
-`Running` sections of `tests/*.md` rather than from a list: a default-gate run
-reports `scenario drivers, transport-ws (21)`. The three JetStream drivers are:
+Twenty-four scenario drivers under `NatsTransportWsTest/` drive the public
+paths through a loopback WebSocket peer, and `scripts/check.sh` derives them
+from the `Running` sections of `tests/*.md` rather than from a list: a
+default-gate run reports `scenario drivers, transport-ws (24)`. The three
+JetStream drivers are:
 
 | driver | contract | what it asserts |
 | --- | --- | --- |
@@ -344,6 +373,10 @@ withdrawal refusal through
 `Client.Testing.startWithFetchClockAndUnsubscribeFailure`, after a 404 control on
 a separate client.
 
+The channel close paths are `ContractChannelCloseHandshake` (WS21),
+`ContractChannelCloseDeadline` (WS22), and
+`ContractChannelCloseDetailedDeadline` (WS22a).
+
 ### The `wss://` contracts
 
 Four non-default executables, built and run by `scripts/check-slow.sh`, drive
@@ -352,12 +385,12 @@ default `scripts/check.sh` gate skips them. Each has a contract under `tests/`:
 
 | contract | fixture | what it asserts |
 | --- | --- | --- |
-| WSS1 `Channel` (`tests/WSS1-channel-verifies-peer.contract.md`) | a loopback `nats-server` 2.15.3 TLS WebSocket listener, two fixture authorities, and a listener certificate carrying only `IP:127.0.0.1` | six connect outcomes: trust through the default path; a distinct anchor supplied by `caFile`; chain refusal with both default paths unusable; the same case accepted with a valid file; an unknown issuer refused; a certificate that does not name the connected address refused. Each refusal is a `LeanWs.ConnectError` naming the check that refused it at the `Channel.connect` boundary. |
+| WSS1 `Channel` (`tests/WSS1-channel-verifies-peer.contract.md`) | a loopback `nats-server` 2.15.3 TLS WebSocket listener, two fixture authorities, and a listener certificate carrying only `IP:127.0.0.1` | six connect outcomes: trust through the default path; a distinct anchor supplied by `caFile`; chain refusal with both default paths unusable; the same case accepted with a valid file; an unknown issuer refused; a certificate that does not name the connected address refused. Each refusal is a `Channel.ConnectError` naming the check that refused it at the `Channel.connect` boundary. |
 | WSS2 direct client (`tests/WSS2-client-uses-wss.contract.md`) | the same TLS listener, started with `-DV` so its protocol trace is kept | the preflight `Channel` reads an `INFO` with `tlsRequired = true`; the client's server trace shows that connection's `CONNECT` with `tls_required:true`, its exact `PUB` subject and payload, and the flush's `<<- [PING]` followed by `->> [PONG]` |
 | WSS3 pre-terminated client (`tests/WSS3-client-uses-preterminated-wss.contract.md`) | a plaintext `websocket { no_tls: true }` listener plus a test-only C TLS terminator (`NatsTransportWsTest/ContractWssTerminator.c`) | the preflight `INFO` reports `tlsRequired = false` while the client's carrier is verified TLS; the `CONNECT` still declares `tls_required:true`, the exact payload reaches the broker, and no flush is asserted |
 | WSS4 typed TLS errors (`tests/WSS4-client-reports-typed-tls-errors.contract.md`) | a loopback TLS listener with two fixture authorities and an `IP:127.0.0.1` certificate, plus a TCP peer that observes ClientHello and withholds its TLS response, plus the broker's abrupt-stop handle | four independently reported cases: an untrusted chain is `.tls (.connect message)` naming the chain refusal; a trusted certificate that does not name the configured host is `.tls (.connect message)` naming the name refusal; a stalled handshake is `.tls .timeout`; an abrupt `SIGKILL` without `close_notify` is reported by `waitClosedDetailed` as `.tls (.io message)`. Each case rejects a plain `ClientError.connect` or `.transport` in its place. |
 
-The terminator is linked only into the WSS3 executable (`lakefile.lean:107-109`),
+The terminator is linked only into the WSS3 executable (`lakefile.lean:111-113`),
 never into `NatsTransportWs`, so neither the library nor the nineteen-check
 executable carries test-only native code. Each fixture generates its certificates
 with the shell's `openssl` and reaches nothing outside loopback. A contract is an
@@ -371,43 +404,42 @@ Each check has a finite deadline and a named failure. The checks are listed at
 
 Each file under `tests/` states one scenario — its actor, the public boundary it
 drives, the observable outcome and the exact command — with the driver under
-`NatsTransportWsTest/` that runs it. The `tests/` files name twenty-five
-executables: twenty-one scenario drivers from twenty files, one file naming two,
-and four `wss://` contracts. The header routes are `WS15`–`WS17`
+`NatsTransportWsTest/` that runs it. The `tests/` files name twenty-eight
+executables: twenty-four scenario drivers from twenty-three files, one file
+naming two, and four `wss://` contracts. The header routes are `WS15`–`WS17`
 (`ContractPublishHeaders`, `ContractRequestHeaders`, `ContractServiceHeaders`),
 beside the existing drivers. The peer-based drivers use a loopback WebSocket
 peer (no broker, no external network) so the scenario's own assertion is the
 thing observed; the four `wss://` contracts drive a real local broker or a
-test-controlled peer. `nix flake check` builds and runs the check executable and
-the fast scenario drivers in its sandbox, with `leanws` injected as a path
-override (`flake.nix:89-109`); the four `wss://` contracts are the slow set, so
-the default gate skips them.
+test-controlled peer. `nix flake check` is the sandbox gate that builds and runs
+the check executable and the fast scenario drivers; the four `wss://` contracts
+are the slow set, so the default gate skips them.
 
 ## The dependency
 
-`leanws` is pinned to release v0.4.0 at commit
-`f7619d85534f33309e328ee0da40d90089efcfcd` (`lakefile.lean:39`), and the same
-source is the flake's `leanws` input with `flake = false`
-(`flake.nix:9-13`). The release declares Lean 4.36.0 while this repository stays
-on 4.35.0; `fixedToolchain = true` keeps the package's toolchain at the
-repository's version (`lakefile.lean:24-29`), and that pairing is a tested local
-exception rather than an upstream guarantee. Outside Nix, Lake fetches the pin
-once into this package's own `.lake/packages`; the sandbox-only override file is
-never committed.
+`websocket-std` is pinned to `scidonia/sc-http-lean` tag `v0.4.0` at commit
+`2124189bc88689db7ae9b40f71579b0c6db29cd8`, package subdirectory
+`packages/websocket-std` (`lakefile.lean`). Its own manifest pins
+`sc-tls-lean` v0.1.0 for the TLS bridge and carries the shared `http` and
+`transport-std` packages from the same repository. The pin's declared toolchain
+is the repository's Lean 4.35.0, and `fixedToolchain = true` keeps this package
+on it (`lakefile.lean`). Outside Nix, Lake fetches the pin and its transitive
+dependencies once into this package's own `.lake/packages`.
 
-The verified TLS stream is the other dependency, and it is a local package:
-`transport-tls` owns the OpenSSL bridge, its static archive and its
-`-lssl -lcrypto` link settings, and both this package and `transport-tcp`
-declare it (`lakefile.lean:37`). This package's only native target is the
-test-only terminator archive linked into the WSS3 executable. The dev shell and
-the flake check both provide the compiler, the OpenSSL headers and the libraries.
+This package's only native target is the test-only terminator archive linked into
+the WSS3 executable. Every other executable links the pinned bridge archive and
+declares `-lssl -lcrypto` in this package's lakefile; the dev shell and the flake
+check provide the compiler, the OpenSSL headers and the libraries.
+`transport-tls` is no longer a dependency of this package; it remains the carrier
+for `packages/transport-tcp` and the direct `tls://` contract set.
 
 ## Trusted, not proven
 
-The core's proofs are the core's evidence. What this package trusts is `leanws`
-for the RFC 6455 upgrade, masking and framing, Lean's standard-library
+The core's proofs are the core's evidence. What this package trusts is the
+shared `websocket-std` client from `sc-http-lean` v0.4.0 for the RFC 6455
+upgrade, masking, framing and the message bounds, Lean's standard-library
 asynchronous IO and the libuv underneath it for the socket, timers and shutdown,
-and the shared `transport-tls` package's OpenSSL bridge for a `wss://` peer's
+and the pinned `sc-tls-lean` OpenSSL bridge it drives for a `wss://` peer's
 trust, chain and host-name decisions. This package adds no theorem. The checks
 observe behavior against one broker build, one loopback peer and the fixture
 certificates; they do not establish it for every server version, every
@@ -426,7 +458,34 @@ proves that a verify call is correct.
   with its cause, and no publish is buffered across a drop.
 - No control-PING generation and no address discovery: the only `PING` this side
   originates is a flush's, and `INFO`'s `connect_urls` and `ws_connect_urls` are
-  never followed.
+  never followed. The previous library's idle liveness ping is gone with it.
+- `Options.maxMessageBytes = 4 MiB` (4194304 bytes) and
+  `Options.maxMessageFragments = 1024` preserve the previous whole-message and
+  fragment bounds. The shared client has no per-frame size cap, so the old
+  separate 1 MiB per-frame refusal is gone: one frame may now carry up to the
+  whole-message bound. That widens the accepted set; the total message bound is
+  unchanged. No contract asserts the old per-frame refusal.
+- The close bound defaults to 2000 ms, matching the previous session's default,
+  though the shared client's own default is 5000 ms.
+- A `wss://` close that had to cancel a parked read may not deliver its closing
+  frame: the carrier has one cancellation handle, and its TLS writes stop at the
+  next boundary once that handle is signalled. The session still releases the
+  carrier. `Channel.closeDetailed` returns a typed `ChannelFailure` and
+  `Channel.close` raises an `IO.Error` for a close that did not complete: an
+  expired close deadline (on both the idle and the parked-read paths), a failed
+  carrier release, a peer that ends without its closing frame, or a `.busy`
+  refusal outlasting the close bound. Only the cancellation this close itself
+  signalled for a parked read completes it. Every close call shares the one
+  shutdown's result, so a concurrent close waits for it and a later close
+  reports the same failure instead of success. The client records that failure
+  in the background shutdown and surfaces it from `Client.close` and
+  `Client.waitClosedDetailed` as the existing `ClientError.transport` when there
+  is no primary end cause; with a primary cause — a `.transport` session end, or
+  any end cause a racing read loop set — the close failure is appended to its
+  text, never replacing it, and `Client.close` reports that primary cause rather
+  than `.ok`.
+- No request headers and no multi-subprotocol negotiation: the shared client
+  offers at most one subprotocol and renders the upgrade itself.
 - The JetStream support in this package is the two one-shot primitives — a
   reply-capable publish and a batch fetch that classifies and counts its replies
   through the core's model — and the submit adapter in

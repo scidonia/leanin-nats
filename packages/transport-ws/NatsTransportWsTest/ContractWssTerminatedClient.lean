@@ -54,7 +54,7 @@ private def payloadText : String := "wss3-payload-2d8e51"
 private def payload : ByteArray := payloadText.toUTF8
 
 /-- The timeouts every connection attempt here is bounded by. -/
-private def options : LeanWs.ClientOptions :=
+private def options : Options :=
   { connectTimeoutMs := 5000, handshakeTimeoutMs := 5000 }
 
 /-! ## The native TLS terminator

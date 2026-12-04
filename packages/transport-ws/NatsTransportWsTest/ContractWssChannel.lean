@@ -41,7 +41,7 @@ private def checkName : String :=
    and refuses an unknown issuer or a mismatched certificate name"
 
 /-- The timeouts every connection attempt here is bounded by. -/
-private def options : LeanWs.ClientOptions :=
+private def options : Options :=
   { connectTimeoutMs := 5000, handshakeTimeoutMs := 5000 }
 
 /-- The address a mismatch case connects to.
@@ -59,7 +59,7 @@ private inductive Observed where
   /-- The connection API returned a channel. -/
   | connected (channel : Channel)
   /-- The connection API returned its typed connect error. -/
-  | refused (error : LeanWs.ConnectError)
+  | refused (error : ConnectError)
   /-- The attempt raised instead of returning. -/
   | crashed (message : String)
   /-- The check's own URI was not parseable. -/

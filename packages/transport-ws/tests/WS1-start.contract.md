@@ -18,8 +18,8 @@ peer actually read has no handshake regardless of the local state.
 ## Fixture
 
 `NatsTransportWsTest/ContractPeer.lean` — a WebSocket listener bound to
-`127.0.0.1` on a port the OS chooses. It accepts the upgrade through `leanws`'s
-server side, writes one binary `INFO` greeting, and reads the client's binary
+`127.0.0.1` on a port the OS chooses. It accepts the upgrade with the RFC 6455
+handshake, writes one binary `INFO` greeting, and reads the client's binary
 NATS commands line by line. It reaches no broker process, no other host, and no
 filesystem beyond the temporary socket.
 

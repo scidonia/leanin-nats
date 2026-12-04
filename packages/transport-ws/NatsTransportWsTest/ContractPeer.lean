@@ -2,20 +2,19 @@
   A deterministic WebSocket/NATS peer for the transport checks.
 
   The peer is a WebSocket listener on `127.0.0.1` and a port the OS chooses.  It
-  completes the RFC 6455 upgrade through `leanws`'s server side, writes one
+  completes the RFC 6455 upgrade through the package's loopback WebSocket peer, writes one
   binary `INFO` greeting, reads the client's binary NATS commands line by line,
   records the `CONNECT` it receives, and answers a flush `PING` with `PONG` only
   when the check releases it.  Nothing outside loopback is reached: no broker
   process, no other host, and no wait a check does not bound itself.
 -/
-import LeanWs
+import NatsTransportWsTest.Peer
 import Std.Async
 
 namespace Nats.Transport.WS.Test.Contract
 
 open Std
 open Std.Async
-open Std.Http
 
 /-- The greeting the peer speaks first: the `INFO` line a NATS server sends,
 carried as one binary WebSocket message.  The fields are the ones a client acts
@@ -39,7 +38,7 @@ private def loopback : Std.Net.SocketAddress :=
 /-- A running loopback peer and what a check observes of it. -/
 structure Peer where
   /-- The listener, which also names the port the OS chose. -/
-  private server : LeanWs.Server
+  private server : Peer.Server
   /-- The `CONNECT` line the client sent, once the peer read one. -/
   connectLine : IO.Ref (Option String)
   /-- Resolves when the peer has read the client's flush `PING`. -/
@@ -62,7 +61,7 @@ waits for the release, so the flush's wait can be observed while the
 acknowledgement does not yet exist; only then is `PONG` written. -/
 private def onLine (connectLine : IO.Ref (Option String))
     (pingSeen releasePong pongSent : IO.Promise Unit)
-    (session : LeanWs.Session) (line : String) : Async Unit := do
+    (session : Peer.Session) (line : String) : Async Unit := do
   if line.startsWith "CONNECT " then
     connectLine.set (some line)
   else if line == "PING" then
@@ -79,7 +78,7 @@ A binary message is a piece of the NATS byte stream: its complete
 rest.  A text message is not a NATS byte stream, so the peer stops. -/
 private def converse (connectLine : IO.Ref (Option String))
     (pingSeen releasePong pongSent : IO.Promise Unit)
-    (session : LeanWs.Session) : Async Unit := do
+    (session : Peer.Session) : Async Unit := do
   match ← session.send (.binary greeting.toUTF8) with
   | .ok () => pure ()
   | .error _ => return
@@ -104,12 +103,9 @@ def Peer.start : IO Peer := do
   let pingSeen ← IO.Promise.new
   let releasePong ← IO.Promise.new
   let pongSent ← IO.Promise.new
-  let onUpgrade (request : Request.Head) (_ : LeanWs.RemoteAddr) :
-      Async (Except LeanWs.Handshake.Reject LeanWs.Handshake.Accept) :=
-    pure (LeanWs.Handshake.server request {})
   let server ← Async.block <|
-    LeanWs.Server.serve loopback { idleTimeoutMs := 0 } onUpgrade
-      (fun session _ => converse connectLine pingSeen releasePong pongSent session)
+    Peer.Server.serve loopback
+      (fun session => converse connectLine pingSeen releasePong pongSent session)
   return { server, connectLine, pingSeen, releasePong, pongSent }
 
 /-- Stop the listener and release anything it is still holding.

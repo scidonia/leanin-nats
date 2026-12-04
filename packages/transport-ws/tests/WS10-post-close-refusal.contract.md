@@ -25,7 +25,7 @@ a partial write that never became a complete line.
 
 `NatsTransportWsTest/ContractLifecyclePeer.lean` — its `RecordingPeer` is a
 WebSocket listener bound to `127.0.0.1` on a port the OS chooses. It accepts the
-upgrade through `leanws`'s server side, writes one binary `INFO` greeting, reads
+upgrade with the RFC 6455 handshake, writes one binary `INFO` greeting, reads
 the client's binary NATS commands, records every complete command line in
 order, counts every binary command byte it received, skips a `PUB` body by its
 declared length, and answers each `PING` with `PONG`. It reaches no broker

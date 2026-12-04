@@ -52,7 +52,7 @@ private def payloadText : String := "wss2-payload-7c41a9"
 private def payload : ByteArray := payloadText.toUTF8
 
 /-- The timeouts every connection attempt here is bounded by. -/
-private def options : LeanWs.ClientOptions :=
+private def options : Options :=
   { connectTimeoutMs := 5000, handshakeTimeoutMs := 5000 }
 
 /-- The flush's finite timeout. -/
