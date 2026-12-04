@@ -134,6 +134,39 @@ registration and docs follow the surfaces.
           "to": "A push subscription with a consumer that names deliver_group and ack_policy=explicit joins that queue group, so two workers receive each delivery exactly once and settle it once, while a consumer without a group keeps the single-worker behaviour; grouped ack_policy=all and ack_policy=none stay unsupported and unpromised."
         }
       ]
+    },
+    {
+      "revision": 4,
+      "source": "#proposal",
+      "reason": "D1's documentation outcome carries the new public surfaces and their reader-facing pages, including the transport package README and the suite-count claims; S0 stays within its code/test paths",
+      "changes": [
+        {
+          "item": "D1",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "AGENTS.md",
+            "README.md",
+            "packages/README.md",
+            "code_map/boundaries.md",
+            "code_map/overview.md",
+            "code_map/modules.md",
+            "code_map/proofs.md",
+            "docs/architecture.md"
+          ],
+          "to": [
+            "AGENTS.md",
+            "README.md",
+            "packages/README.md",
+            "code_map/boundaries.md",
+            "code_map/overview.md",
+            "code_map/modules.md",
+            "code_map/proofs.md",
+            "docs/architecture.md",
+            "packages/transport-tcp/README.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/service-stack",
@@ -348,7 +381,8 @@ registration and docs follow the surfaces.
         "code_map/overview.md",
         "code_map/modules.md",
         "code_map/proofs.md",
-        "docs/architecture.md"
+        "docs/architecture.md",
+        "packages/transport-tcp/README.md"
       ],
       "overlap": "exclusive",
       "profile": "Standard",
