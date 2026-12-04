@@ -145,6 +145,39 @@ and `nix flake check` green.
           ]
         }
       ]
+    },
+    {
+      "revision": 4,
+      "source": "#proposal",
+      "reason": "the root README still describes transport-leanin as using LeanIn's WebSocket client; the records item must correct it",
+      "changes": [
+        {
+          "item": "WS4",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "flake.nix",
+            "AGENTS.md",
+            "packages/README.md",
+            "docs/leanin-transport-roadmap.md",
+            "docs/architecture.md",
+            "code_map/boundaries.md",
+            "code_map/modules.md",
+            "code_map/overview.md"
+          ],
+          "to": [
+            "flake.nix",
+            "AGENTS.md",
+            "packages/README.md",
+            "docs/leanin-transport-roadmap.md",
+            "docs/architecture.md",
+            "code_map/boundaries.md",
+            "code_map/modules.md",
+            "code_map/overview.md",
+            "README.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "leanin-transports",
@@ -204,7 +237,8 @@ and `nix flake check` green.
         "docs/architecture.md",
         "code_map/boundaries.md",
         "code_map/modules.md",
-        "code_map/overview.md"
+        "code_map/overview.md",
+        "README.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
