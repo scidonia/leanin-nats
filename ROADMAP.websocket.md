@@ -94,6 +94,31 @@ and `nix flake check` green.
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "the LeanIn transport design note still describes LeanIn.Net.WebSocket; the records item must correct it",
+      "changes": [
+        {
+          "item": "WS4",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "flake.nix",
+            "AGENTS.md",
+            "packages/README.md"
+          ],
+          "to": [
+            "flake.nix",
+            "AGENTS.md",
+            "packages/README.md",
+            "docs/leanin-transport-roadmap.md"
+          ]
+        }
+      ]
+    }
+  ],
   "collector": "leanin-transports",
   "base": "37dc3ca98711b373e4426c213c7ab27619f95ec9",
   "merge": "merge",
@@ -105,7 +130,9 @@ and `nix flake check` green.
       "title": "Std.Async carrier",
       "outcome": "transport-ws carries ws:// and wss:// over WebSocketStd from sc-http-lean v0.4.0 with leanws removed, keeping the Channel and Client API and the TLS error taxonomy.",
       "dependsOn": [],
-      "ownedPaths": ["packages/transport-ws/"],
+      "ownedPaths": [
+        "packages/transport-ws/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
@@ -120,7 +147,9 @@ and `nix flake check` green.
       "title": "LeanIn carrier",
       "outcome": "transport-leanin's ws and wss routes run over Http.WebSocket.Message from sc-http-lean v0.4.0, keeping the Endpoint and Channel API, the read cancellation and deadline contracts, and the LeanIn TLS layer.",
       "dependsOn": [],
-      "ownedPaths": ["packages/transport-leanin/"],
+      "ownedPaths": [
+        "packages/transport-leanin/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
@@ -135,8 +164,16 @@ and `nix flake check` green.
       "id": "WS4",
       "title": "Gate and records",
       "outcome": "The flake pins sc-http-lean v0.4.0 for both carriers, seeds the sandbox lake directories, drops the leanws input, and the repository records and full gate describe the new carriers.",
-      "dependsOn": ["WS2", "WS3"],
-      "ownedPaths": ["flake.nix", "AGENTS.md", "packages/README.md"],
+      "dependsOn": [
+        "WS2",
+        "WS3"
+      ],
+      "ownedPaths": [
+        "flake.nix",
+        "AGENTS.md",
+        "packages/README.md",
+        "docs/leanin-transport-roadmap.md"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
