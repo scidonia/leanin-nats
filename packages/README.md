@@ -224,7 +224,9 @@ contract executables (TLS1–TLS9), not the default gate.
 transport, and LeanIn plus `http` as dependencies of the LeanIn transport.
 `scripts/packages-build.sh` is the separate build-only
 helper: the core build, `nats-test`, and every package and example build.
-`nix flake check` runs the gate in a sandbox. When a package
+`nix flake check` builds the packages and runs the pure checks in a sandbox;
+the live example scenarios run in the workspace gate (the check workflow runs
+it too). When a package
 pulls in a dependency, that dependency belongs in the flake's check inputs and
 in the package's own manifest — never in the core.
 

@@ -329,7 +329,7 @@ nix develop -c lake build                          # library, test library and t
 nix develop -c .lake/build/bin/nats-test           # run the checks
 nix develop -c bash scripts/check.sh               # the workspace gate; steps in its header
 nix develop -c bash scripts/check-slow.sh          # the gate plus the slow TLS/WSS contracts
-nix flake check                                    # the default gate in a sandbox
+nix flake check                                    # builds + pure checks in a sandbox; live examples: workspace gate
 ```
 
 `scripts/check.sh` runs the core suite, the transport and auth package suites
@@ -355,6 +355,10 @@ drain and failure selectors, and the broker-backed JetStream driver's selectors
 `scripts/check-slow.sh` (`NATS_LEAN_SLOW=1`) is LeanIn's channel and client TLS
 and `wss://` selectors together with the four `wss://` and nine direct-TLS
 contract executables, so the default gate and `nix flake check` skip them.
+
+The sandboxed `nix flake check` runs the builds and the pure checks; the live
+example scenarios above run in `scripts/check.sh`, and the check workflow runs
+that gate in a separate step.
 
 `lake build` compiles the tests too: `NatsTest` and `nats-test` are default
 targets, so `lake build` compiles the test library and the executable. It does

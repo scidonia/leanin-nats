@@ -117,8 +117,9 @@ says which instrument produced it.
   `c8`, `c9`, `kv`, `object`, `flow`, `try-next`, `pull`, `push`, `broker`) are
   in the default set. The slow set under `scripts/check-slow.sh`
   is the four `wss://` and nine direct-TLS contract executables plus LeanIn's
-  channel and client TLS/`wss://` selectors; `nix flake check` runs the default
-  gate in a sandbox.
+  channel and client TLS/`wss://` selectors; `nix flake check` builds the
+  packages and runs the pure checks in a sandbox, while the live example
+  scenarios run in the workspace gate (the check workflow runs it too).
 - Server behavior is observed against a real broker once a transport lands, and
   a claim about it says what was observed and against which broker. Until then
   it is not claimed: a scripted byte sequence establishes what the client emits
@@ -150,8 +151,9 @@ says which instrument produced it.
   the TCP and WebSocket packages' scenario drivers and the LeanIn package's
   explicit contract drivers and default selectors; the four `wss://` and nine
   direct-TLS contracts with LeanIn's TLS/`wss://` selectors are the slow set
-  under `scripts/check-slow.sh`; `nix flake check` runs the default gate in a
-  sandbox.
+  under `scripts/check-slow.sh`; `nix flake check` builds the packages and runs
+  the pure checks in a sandbox, while the live example scenarios run in the
+  workspace gate (the check workflow runs it too).
 - A check names the property it establishes, not the function it calls:
   "HPUB reports the header size and the header-plus-payload total" rather than
   "encodeHpub works".
