@@ -76,6 +76,37 @@ registration and docs follow the surfaces.
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "D1's code-map and architecture outcome must carry the module inventory and the anchor sweep; S4's Session docstring adds two lines and shifts every Session citation",
+      "changes": [
+        {
+          "item": "D1",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "AGENTS.md",
+            "README.md",
+            "packages/README.md",
+            "code_map/boundaries.md",
+            "code_map/overview.md"
+          ],
+          "to": [
+            "AGENTS.md",
+            "README.md",
+            "packages/README.md",
+            "code_map/boundaries.md",
+            "code_map/overview.md",
+            "code_map/modules.md",
+            "code_map/proofs.md",
+            "docs/architecture.md"
+          ]
+        }
+      ]
+    }
+  ],
   "collector": "dag/service-stack",
   "base": "origin/main",
   "merge": "merge",
@@ -87,7 +118,9 @@ registration and docs follow the surfaces.
       "id": "JSSERVICE",
       "name": "JetStream service binding",
       "owner": "S1",
-      "surface": ["Nats/JetStream/Service.lean"]
+      "surface": [
+        "Nats/JetStream/Service.lean"
+      ]
     }
   ],
   "settlements": [],
@@ -96,8 +129,14 @@ registration and docs follow the surfaces.
       "id": "S1",
       "title": "JetStream service binding",
       "outcome": "A caller binds a handler to a JetStream consumer through one service value — the consumer spec, push or pull mode, the outcome mapped to the settlement, and an optional result published to the caller.s inbox — the push mode using the consumer.s queue group and the bounded in-flight window, and the JetStream service example runs on it with its four live scenarios unchanged.",
-      "dependsOn": ["S2", "S3"],
-      "ownedPaths": ["Nats/JetStream/Service.lean", "examples/jetstream-service/"],
+      "dependsOn": [
+        "S2",
+        "S3"
+      ],
+      "ownedPaths": [
+        "Nats/JetStream/Service.lean",
+        "examples/jetstream-service/"
+      ],
       "overlap": "exclusive",
       "profile": "Assurance",
       "workflow": "build-first",
@@ -163,7 +202,10 @@ registration and docs follow the surfaces.
       "title": "Service micro protocol",
       "outcome": "A service definition — name, version, description, metadata and endpoints — answers $SRV.PING, $SRV.INFO and $SRV.STATS with the protocol's exact JSON, and the counters report requests, errors, processing time and in-flight work, observed by a second connection acting as the discovering client.",
       "dependsOn": [],
-      "ownedPaths": ["Nats/Service/", "examples/service-micro/"],
+      "ownedPaths": [
+        "Nats/Service/",
+        "examples/service-micro/"
+      ],
       "overlap": "exclusive",
       "profile": "Standard",
       "workflow": "build-first",
@@ -180,8 +222,12 @@ registration and docs follow the surfaces.
       "id": "S5",
       "title": "Idempotency, retry and dead letter",
       "outcome": "A service delivery with a dedupe key that was already handled is settled without invoking the handler again; a failed delivery is retried a bounded number of times with a delay and then published as a dead letter carrying the failure and attempt count.",
-      "dependsOn": ["S1"],
-      "consumes": ["JSSERVICE"],
+      "dependsOn": [
+        "S1"
+      ],
+      "consumes": [
+        "JSSERVICE"
+      ],
       "ownedPaths": [
         "Nats/JetStream/Service.lean",
         "Nats/JetStream/Service/",
@@ -203,8 +249,16 @@ registration and docs follow the surfaces.
       "id": "R1",
       "title": "Gate registration",
       "outcome": "The workspace gate builds and runs the new queue-group, push-window, micro-discovery and dead-letter scenarios, and the sandboxed flake check still passes with the live scenarios skipped there.",
-      "dependsOn": ["S1", "S2", "S3", "S4", "S5"],
-      "ownedPaths": ["scripts/check.sh"],
+      "dependsOn": [
+        "S1",
+        "S2",
+        "S3",
+        "S4",
+        "S5"
+      ],
+      "ownedPaths": [
+        "scripts/check.sh"
+      ],
       "overlap": "exclusive",
       "profile": "Standard",
       "workflow": "build-first",
@@ -221,13 +275,18 @@ registration and docs follow the surfaces.
       "id": "D1",
       "title": "Documentation",
       "outcome": "The docs and code map name the service binding, the queue-group workers, the bounded push window, the micro discovery and the delivery policy, and their example boundaries and gate steps.",
-      "dependsOn": ["R1"],
+      "dependsOn": [
+        "R1"
+      ],
       "ownedPaths": [
         "AGENTS.md",
         "README.md",
         "packages/README.md",
         "code_map/boundaries.md",
-        "code_map/overview.md"
+        "code_map/overview.md",
+        "code_map/modules.md",
+        "code_map/proofs.md",
+        "docs/architecture.md"
       ],
       "overlap": "exclusive",
       "profile": "Standard",
