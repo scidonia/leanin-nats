@@ -15,10 +15,11 @@ The core is the repository root, the Lake package `nats`, and has no Lake
 dependencies: every module elaborates from Lean's own library, so the core
 builds without a network beyond the flake's own inputs. Optional packages under
 `packages/` declare their own dependencies — a runtime, a crypto library, an
-HTTP library, a shared TLS stream — and the core never imports them;
+HTTP library, a TLS stream — and the core never imports them;
 `scripts/check.sh` is the gate: it runs the core suite, the `transport-tcp` and
-`transport-ws` suites (each of which builds the shared `packages/transport-tls`
-dependency), `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure
+`transport-ws` suites (the first builds the repository's
+`packages/transport-tls` dependency, the second the pinned `sc-http-lean` and
+`sc-tls-lean` dependencies), `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure
 checks, the auth-nkey flow contract, the auth-nkey live script, the echo and
 JetStream echo builds, the JetStream echo's three live scenarios, the JetStream
 KV example's ten contracts (KV1–KV10), the object example's eight (JO1 and
@@ -26,22 +27,31 @@ JO3–JO8 against an isolated broker, JO2 over a caller-supplied fake), the
 administration example's build and three contracts (AD1–AD3), the service
 example's build and four live scenarios (JS1 push completion and acknowledgement,
 JS2 pull bounded window, JS3 failed-handler redelivery, JS4 pull failure exit),
-and the TCP and WebSocket packages' scenario drivers. Each of those driver
+and the TCP and WebSocket packages' scenario drivers. Each of those two driver
 lists is derived from the `Running` section of its contract files under
 `packages/transport-tcp/tests/` and `packages/transport-ws/tests/`, not listed
 in the script, and the gate prebuilds the modules those drivers need
 before running them. The `transport-tcp` suite is 15 checks and the
-`transport-ws` suite 19. The four `wss://` contract executables (WSS1–WSS4) and
-the nine direct-TLS contract executables (TLS1–TLS9) are the slow set: they
-generate certificates and start real brokers or test-controlled loopback peers,
-so `scripts/check-slow.sh` (or `NATS_LEAN_SLOW=1` with `scripts/check.sh`) runs
-them and the default gate skips them. Their `Running` sections name those
-non-default executables rather than the `lake env lean --run` form, so the
-derived fast driver list does not pick them up. The verified TLS stream itself
-lives in `packages/transport-tls`, which depends on neither the core nor
-`leanws`; the TCP and WebSocket transports use it for `wss://` and direct
-`tls://`, while `packages/transport-leanin` uses LeanIn's own `leanintls`
-OpenSSL bridge.
+`transport-ws` suite 19. The `transport-leanin` package is listed explicitly
+instead: the script builds its four contract drivers (channel, client, service
+and JetStream) and names their selectors, so its plain TCP and WebSocket
+channel and client selectors, the fetch run, the service, machine, drain and
+failure selectors, and the broker-backed JetStream driver's selectors (`c1`–`c6`,
+`c7a`, `c7b`, `c8`, `c9`, `kv`, `object`, `flow`, `try-next`, `pull`, `push`,
+`broker`) run by default. The slow set holds its channel and
+client TLS and `wss://` selectors alongside the four `wss://` contract
+executables (WSS1–WSS4) and the nine direct-TLS contract executables
+(TLS1–TLS9): they generate certificates and start real brokers or
+test-controlled loopback peers, so `scripts/check-slow.sh` (or
+`NATS_LEAN_SLOW=1` with `scripts/check.sh`) runs them and the default gate
+skips them. The TCP and WebSocket `Running` sections name those non-default
+executables rather than the `lake env lean --run` form, so the derived fast
+driver lists do not pick them up. The TCP package's verified
+direct `tls://` uses the repository's own stream in `packages/transport-tls`,
+which depends on neither the core nor a WebSocket library; the WebSocket package
+uses `WebSocketStd` from `sc-http-lean` v0.4.0, whose verified `wss://` session
+comes from `sc-tls-lean` v0.1.0, while `packages/transport-leanin` uses the
+`Http.WebSocket` codecs over LeanIn's own TCP and TLS (`leanintls`) carriers.
 `scripts/packages-build.sh` is the separate build-only helper (the core build,
 `nats-test`, and every package and example build).
 `packages/README.md` states the boundary and the interfaces a package plugs
@@ -49,8 +59,8 @@ into. When a package adds a dependency, that dependency belongs in the flake's
 check inputs and in that package's manifest, never in the core.
 
 `packages/transport-leanin` runs in that gate: `scripts/check.sh` builds its
-four contract drivers and runs the plain TCP/WebSocket selectors, and its TLS
-and `wss://` selectors are in the slow set. These commands remain the
+four contract drivers and runs a partial selector list (full list: `scripts/check.sh:71-119`);
+its TLS and `wss://` selectors are in the slow set. These commands remain the
 package-local way to run one selector:
 
 ```bash
@@ -100,11 +110,15 @@ says which instrument produced it.
   service example's JS1–JS4) and the TCP and WebSocket packages' scenario
   drivers — TCP from
   `packages/transport-tcp/tests/`, WebSocket from `packages/transport-ws/tests/` —
-  are run by `scripts/check.sh`; the four `wss://` and nine direct-TLS contract
-  executables are the slow set under `scripts/check-slow.sh`; `nix flake check`
-  runs that gate in a sandbox. The `transport-leanin` package runs in the gate:
-  its plain TCP/WebSocket selectors are in the default set and its TLS/`wss://`
-  selectors in the slow set.
+  are run by `scripts/check.sh`, as is the `transport-leanin` package: its four
+  contract drivers are explicit in the script rather than derived, and its
+  plain TCP/WebSocket channel and client selectors, fetch run, service selectors
+  and the broker-backed JetStream driver's selectors (`c1`–`c6`, `c7a`, `c7b`,
+  `c8`, `c9`, `kv`, `object`, `flow`, `try-next`, `pull`, `push`, `broker`) are
+  in the default set. The slow set under `scripts/check-slow.sh`
+  is the four `wss://` and nine direct-TLS contract executables plus LeanIn's
+  channel and client TLS/`wss://` selectors; `nix flake check` runs the default
+  gate in a sandbox.
 - Server behavior is observed against a real broker once a transport lands, and
   a claim about it says what was observed and against which broker. Until then
   it is not claimed: a scripted byte sequence establishes what the client emits
@@ -113,10 +127,12 @@ says which instrument produced it.
   `wss://` observations are a loopback WebSocket listener, a test-controlled
   TCP peer that withholds its TLS response, and, for the pre-terminated case, a
   test-only terminator. None is a general server, proxy or trust-store guarantee.
-- The shared `transport-tls` OpenSSL bridge is trusted native code: OpenSSL
-  makes the trust, chain and host-name decisions for `wss://` and direct
-  `tls://`, and the contracts observe the refusals and the accepted connections
-  rather than proving that a peer was verified.
+- The `transport-tls` OpenSSL bridge is trusted native code: OpenSSL
+  makes the trust, chain and host-name decisions for direct `tls://`, and the
+  contracts observe the refusals and the accepted connections
+  rather than proving that a peer was verified. The WebSocket package's
+  `wss://` session is `sc-tls-lean`'s, reached through its pinned `sc-http-lean`
+  dependency, and trusted on the same terms.
 - A focused observation is used only for a property that can be neither proven
   nor checked, and it is recorded with what was observed, because it does not
   repeat itself.
@@ -131,9 +147,11 @@ says which instrument produced it.
   package suites, the auth-nkey pure checks, flow contract and live script, the
   echo and JetStream echo builds and the JetStream examples' contract steps
   (including the service example's build and JS1–JS4), and
-  the TCP and WebSocket packages' scenario drivers; the four `wss://` and nine
-  direct-TLS contracts are the slow set under `scripts/check-slow.sh`;
-  `nix flake check` runs that gate in a sandbox.
+  the TCP and WebSocket packages' scenario drivers and the LeanIn package's
+  explicit contract drivers and default selectors; the four `wss://` and nine
+  direct-TLS contracts with LeanIn's TLS/`wss://` selectors are the slow set
+  under `scripts/check-slow.sh`; `nix flake check` runs the default gate in a
+  sandbox.
 - A check names the property it establishes, not the function it calls:
   "HPUB reports the header size and the header-plus-payload total" rather than
   "encodeHpub works".

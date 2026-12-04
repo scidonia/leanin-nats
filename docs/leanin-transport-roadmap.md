@@ -2,7 +2,7 @@
 
 ## Purpose
 
-`packages/transport-leanin` adds a fifth optional package to this repository: a
+`packages/transport-leanin` adds the optional LeanIn-backed transport package to this repository: a
 LeanIn-backed implementation of all four NATS carriers (`nats://`, `tls://`,
 `ws://`, `wss://`) and of the service responder over LeanIn's runtime. The
 package owns no NATS protocol semantics. It drives `Nats.Client.Session`,
@@ -10,7 +10,8 @@ package owns no NATS protocol semantics. It drives `Nats.Client.Session`,
 unchanged, and supplies only the socket, the runtime, the effect executor and
 the service scheduling that the core deliberately leaves to a package.
 
-LeanIn already provides the primitives:
+LeanIn already provides the carriers and runtime; `sc-http-lean` supplies the
+WebSocket codecs:
 
 - `LeanIn.Net.Transport` with the cancelable `recv?` whose stop or deadline
   consumes no byte;
@@ -19,8 +20,8 @@ LeanIn already provides the primitives:
 - `LeanIn.Net.Tls` with verified TLS over an already-connected TCP client,
   `readPreface` for NATS direct TLS's plaintext `INFO`, `close_notify` and
   truncation detection;
-- `LeanIn.Net.WebSocket`, generic over `Net.Transport`, with `ws://` and
-  `wss://` composition;
+- `Http.WebSocket`'s handshake, frame and message codecs from `sc-http-lean`,
+  layered over those TCP and TLS clients for `ws://` and `wss://`;
 - `LeanIn.Task.Sync`'s closeable channel, wait group, mutex and semaphore;
 - `LeanIn.Async.Service` and `LeanIn.Async` compiled `async def` machines.
 
@@ -54,9 +55,9 @@ item branch is pushed, and no pull request is opened.
 2. **One channel over four carriers.** `Nats.Transport.LeanIn.Channel` is the
    package's only socket value. Its `Endpoint` selects the scheme; `nats://`
    and `ws://` connect TCP, `tls://` reads the plaintext `INFO` and upgrades
-   that same socket with `Tls.start`, and `wss://` upgrades and then upgrades
-   again with `WebSocket.connectOver`. No carrier has a second channel
-   implementation.
+   that same socket with `Tls.start`, and `wss://` runs the shared
+   `Http.WebSocket` upgrade over that verified stream. No carrier has a second
+   channel implementation.
 3. **No second protocol or service semantics.** The client engine feeds bytes
    to `Nats.Client.Session.feed` and carries out the session's ordered effects.
    The service runtime admits requests through `Nats.Service.Session.step`,
@@ -204,10 +205,15 @@ L0a and L1a are independent after L0. L1b depends on L1a and L0a; L1c depends on
   unresolved import or compile error is not accepted as a red.
 - Carrier evidence uses loopback `nats-server` 2.15.3, test-controlled peers and
   generated certificates only. No scenario reaches a non-loopback address.
-- The fast set is the package's channel, client and service contracts, run by
-  `scripts/check.sh`. The `ws://`, `wss://`, direct-TLS and service-over-WebSocket
-  contracts are the slow set under `NATS_LEAN_SLOW=1`, because they generate
-  certificates or drive a real WebSocket listener.
+- The default set is the package's channel, client, service and JetStream
+  contracts: the plain TCP and WebSocket channel and client selectors, the fetch
+  run, the service, machine, drain and failure selectors, and the broker-backed
+  JetStream driver's selectors (`c1`–`c6`, `c7a`, `c7b`, `c8`, `c9`, `kv`,
+  `object`, `flow`, `try-next`, `pull`, `push`, `broker`), run by
+  `scripts/check.sh`. The
+  channel and client TLS and `wss://` selectors are the slow set under
+  `NATS_LEAN_SLOW=1`, because they generate certificates or drive a real
+  WebSocket listener.
 - The final gate is `nix develop -c bash scripts/check.sh`, the slow set with
   `NATS_LEAN_SLOW=1`, `nix flake check`, and the example's own run against a
   local broker.
@@ -492,7 +498,7 @@ LeanIn's OpenSSL bridge remains trusted native code.
     {
       "id": "L1a",
       "title": "Four-carrier byte channel",
-      "outcome": "`Nats.Transport.LeanIn.Channel` connects over `nats://`, `tls://`, `ws://` and `wss://` from LeanIn's TCP, verified TLS and generic WebSocket clients; it carries bytes one reader and one writer at a time, and connect, TLS, WebSocket and transport failures stay typed and distinct. Cancelable reads, overlapping-read admission and repeated-close idempotence are separate items.",
+      "outcome": "`Nats.Transport.LeanIn.Channel` connects over `nats://`, `tls://`, `ws://` and `wss://` from LeanIn's TCP and verified TLS carriers with the shared `Http.WebSocket` codecs; it carries bytes one reader and one writer at a time, and connect, TLS, WebSocket and transport failures stay typed and distinct. Cancelable reads, overlapping-read admission and repeated-close idempotence are separate items.",
       "dependsOn": [
         "L0"
       ],

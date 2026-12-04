@@ -283,11 +283,19 @@ caller-supplied fake), the administration example's build and three contracts
 (AD1–AD3), and the service example's build and four live scenarios (JS1 push
 completion and acknowledgement, JS2 pull bounded window, JS3 failed-handler
 redelivery, JS4 pull failure exit) as separate steps
-(`scripts/check.sh:93-172`), and each
-package's scenario drivers, whose lists it derives from the
-`Running` section of the contract files under `packages/transport-tcp/tests/` and
-`packages/transport-ws/tests/`.
-`nix flake check` runs that gate in a sandbox.
+(`scripts/check.sh:135-229`), the
+`transport-tcp` and `transport-ws` scenario drivers, whose lists it derives from
+the `Running` section of their contract files under
+`packages/transport-tcp/tests/` and `packages/transport-ws/tests/`, and the
+`transport-leanin` contract drivers, which the script lists explicitly: a
+partial selector list (full list: `scripts/check.sh:71-119`) — the plain TCP
+and WebSocket channel and client selectors, the fetch run, the
+service, machine, drain and failure selectors, and the broker-backed JetStream
+driver's selectors (`c1`–`c6`, `c7a`, `c7b`, `c8`, `c9`, `kv`, `object`, `flow`,
+`try-next`, `pull`, `push`, `broker`) run by default, while its channel
+and client TLS and `wss://` selectors join the four `wss://` and nine
+direct-TLS contract executables in the slow set under `scripts/check-slow.sh`.
+`nix flake check` runs the default gate in a sandbox.
 
 ## Conventions
 

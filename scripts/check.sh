@@ -9,10 +9,13 @@
 # example's build and its four separate live steps (JS1–JS4: push completion
 # and acknowledgement; a pull bounded window; a failed-handler redelivery; and
 # a pull failure exit), the TCP and WebSocket scenario
-# drivers (service scenarios included), and — in the slow set — the four `wss://`
-# contract executables (`nats-transport-ws-contract-wss-channel`, `-wss-direct`, `-wss-terminated`
-# and `-wss-tls-errors`) and the nine direct-TLS contract executables
-# (`nats-transport-tcp-contract-tls-{direct,untrusted-ca,name-mismatch,timeout,plaintext-tail,subscribe,service,io,passive-close}`).
+# drivers (service scenarios included), and — in the slow set — the TCP/WS
+# contract subset: the four transport-ws `wss://` contract executables
+# (`nats-transport-ws-contract-wss-channel`, `-wss-direct`, `-wss-terminated`
+# and `-wss-tls-errors`) and the nine transport-tcp direct-TLS contract
+# executables
+# (`nats-transport-tcp-contract-tls-{direct,untrusted-ca,name-mismatch,timeout,plaintext-tail,subscribe,service,io,passive-close}`),
+# alongside the transport-leanin channel and client TLS and `wss://` selectors.
 #
 # The auth-nkey live script generates its own operator and account credentials
 # with `nats auth` and starts its own brokers, so the gate needs `natscli` but
@@ -32,19 +35,25 @@
 # driver there.
 #
 # The transport-leanin package runs in the same gate: its plain TCP and
-# WebSocket selectors (channel, client, service and the broker-backed
-# JetStream contracts) are in the default set, and its direct-TLS and `wss://`
-# selectors — which generate certificates — are in the slow set. The LeanIn
-# source is the flake's pinned input, and the package's own `.lake` fetches the
-# same revision.
+# WebSocket channel and client selectors, its service selectors and the
+# broker-backed JetStream selectors are in the default set, and its channel and
+# client TLS and `wss://` selectors — which generate certificates — are in the
+# slow set alongside the TCP/WS contract subset above. LeanIn's drivers and
+# selectors are listed explicitly rather than derived; this summary is
+# abbreviated and partial, and `scripts/check.sh:71-119` is the full explicit
+# selector list. The LeanIn source is the flake's pinned input, and the
+# package's own `.lake` fetches the same revision.
 #
-# The four `wss://` contract executables and the nine direct-TLS contract
-# executables are the slow set: each generates temporary certificates and
-# starts a real broker or a test-controlled loopback peer, so they are not part
-# of the default gate.  Set `NATS_LEAN_SLOW=1` (or run `scripts/check-slow.sh`)
-# to include them.  Their `Running` sections name those non-default executables
-# rather than the `lake env lean --run` form, so the derived driver lists above
-# do not pick them up.
+# The four `wss://` contract executables and the nine transport-tcp direct-TLS
+# contract executables are the TCP/WS contract subset of the slow set: each
+# generates temporary certificates and starts a real broker or a
+# test-controlled loopback peer, so they are not part of the default gate.  The
+# slow set also includes the LeanIn channel and client TLS and `wss://`
+# selectors named above.  Set `NATS_LEAN_SLOW=1` (or run
+# `scripts/check-slow.sh`) to include the slow set.  The TCP/WS executables'
+# `Running` sections name those non-default executables rather than the
+# `lake env lean --run` form, so the derived driver lists above do not pick
+# them up.
 #
 # This is the full gate; `scripts/packages-build.sh` is the separate build-only
 # helper, and `nix flake check` runs this script in a sandbox.  A step that
@@ -350,9 +359,11 @@ if [[ "${NATS_LEAN_SLOW:-0}" == "1" ]]; then
   # The `wss://` and direct-TLS contracts are non-default executables, so the
   # package builds above do not produce them.  Each runs the public client
   # against a real broker or a test-controlled loopback peer: the run needs the
-  # shell's `openssl` and `nats-server` on `PATH`, and every executable links
-  # the shared `transport-tls` OpenSSL archive (the WSS3 contract adds its own
-  # test-only terminator).  A step that blocks turns into a failed step rather
+  # shell's `openssl` and `nats-server` on `PATH`; the nine transport-tcp
+  # direct-TLS executables link the shared `transport-tls` archive, while the
+  # four transport-ws `wss://` executables use `websocket-std`'s pinned `sc_tls`
+  # from `sc-tls-lean` (the WSS3 contract adds its own test-only terminator).
+  # A step that blocks turns into a failed step rather
   # than a hung gate.  This is the slow set; the default gate skips it.
   step "packages/transport-ws: wss contracts (slow set)"
   (cd packages/transport-ws \
@@ -401,5 +412,5 @@ if [[ "${NATS_LEAN_SLOW:-0}" == "1" ]]; then
     && echo 'tls contract: passive-close' \
     && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-tls-passive-close)
 else
-  printf '== slow contracts (NATS_LEAN_SLOW=1 to run): four wss:// and nine direct-TLS executables\n'
+  printf '== slow contracts (NATS_LEAN_SLOW=1 to run): LeanIn channel/client TLS/WSS selectors, four transport-ws WSS and nine transport-tcp direct-TLS executables\n'
 fi

@@ -1,16 +1,18 @@
 # transport-tls
 
-The verified TLS stream shared by the transports. This package owns the
-repository's one OpenSSL TLS implementation: a transport supplies an
+The verified TLS stream for the TCP transport. This package is the
+repository's own OpenSSL TLS implementation: a transport supplies an
 already-connected socket and the host name its peer's certificate must carry,
 and this package performs the handshake, verifies the peer, and returns a
-plaintext stream over the session. `transport-ws` uses it for `wss://`, and
-`transport-tcp` uses it for direct `tls://` after the server's plaintext `INFO`;
-both carriers therefore run the same verification and stream code.
+plaintext stream over the session. `transport-tcp` uses it for direct `tls://`
+after the server's plaintext `INFO`.
 
-The package has no dependency on the NATS core and none on `leanws`. It never
-imports a transport, a client model, or a WebSocket library, and its library
-target is `NatsTransportTls` so it stays distinct from a consumer's own
+The WebSocket package does not depend on it: `wss://` uses the `sc_tls` session
+from `sc-tls-lean` at commit `744136320667e42c7c56a9bcede3f82c7f756555`,
+reached through the pinned `sc-http-lean` client, and the WSS contracts belong
+to `packages/transport-ws`. This package has no dependency on the NATS core. It
+never imports a transport, a client model, or a WebSocket library, and its
+library target is `NatsTransportTls` so it stays distinct from a consumer's own
 `NatsTransport` library.
 
 ## Files
@@ -59,9 +61,9 @@ package.
 This package adds no theorem and no proof of the OpenSSL decisions. What it
 trusts is OpenSSL for the peer's trust, chain and host-name decisions, and Lean's
 standard-library asynchronous IO and the libuv underneath it for the socket,
-timers and shutdown. The `wss://` and direct-`tls://` contracts observe the
+timers and shutdown. The direct-`tls://` contracts observe the
 accepted connections and the chain, name, deadline and stream failures through
-the WebSocket and TCP client boundaries; they do not prove that a verify call is
+the TCP client boundary; they do not prove that a verify call is
 correct, and they say nothing about a server version, trust store or interleaving
 the run did not reach. The direct-`tls://` observations are nine contracts
 against a loopback `nats-server` 2.15.3 TLS listener and two test-controlled

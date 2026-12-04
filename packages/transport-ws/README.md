@@ -451,9 +451,10 @@ proves that a verify call is correct.
 
 - Both carriers ship: plaintext `ws://` and verified `wss://`. This package
   carries no direct `tls://`; that carrier belongs to `packages/transport-tcp`
-  over the same shared TLS stream. Here there is no client certificate (mTLS)
-  and no way to skip verification — an untrusted chain or a name mismatch fails
-  the connection before any WebSocket byte moves.
+  over `transport-tls`, while this package's `wss://` session is `sc_tls`'s
+  through the pinned `sc-http-lean` client. Here there is no client certificate
+  (mTLS) and no way to skip verification — an untrusted chain or a name
+  mismatch fails the connection before any WebSocket byte moves.
 - No reconnect and no subscription replay: a dropped connection ends the client
   with its cause, and no publish is buffered across a drop.
 - No control-PING generation and no address discovery: the only `PING` this side

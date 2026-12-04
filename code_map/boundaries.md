@@ -338,14 +338,19 @@ The core library does not provide these, and no theorem is about them:
   `Nats/Client/Session.lean:1-78`). A `deliver` effect is the model's hand-over to its
   caller, not a broker-delivery guarantee. The drivers are the optional packages —
   `packages/transport-tcp` over `Std.Async.TCP`, which `examples/echo/` uses and the
-  auth live checks run through, `packages/transport-ws` over the pinned `leanws`, and
-  `packages/transport-leanin` over LeanIn's TCP, TLS and WebSocket clients — and none
-  adds reconnect or subscription replay. The TCP and WebSocket carriers' verified TLS
-  is the single `packages/transport-tls` stream, which depends on neither the core nor
-  `leanws`; direct `tls://` and `wss://` are its two adopters. LeanIn's `tls://` and
+  auth live checks run through, `packages/transport-ws` over `WebSocketStd` from
+  `sc-http-lean`, and `packages/transport-leanin` over the shared `Http.WebSocket`
+  codecs and LeanIn's TCP and TLS carriers — and none
+  adds reconnect or subscription replay. The TCP carrier's verified direct `tls://`
+  is the `packages/transport-tls` stream, which depends on neither the core nor
+  a WebSocket library; the WebSocket package's `wss://` session is `sc-tls-lean`'s,
+  reached through its pinned sc-http dependency. LeanIn's `tls://` and
   `wss://` routes are verified by `LeanIn.Net.Tls` and its `leanintls` OpenSSL bridge,
-  not by `transport-tls`; the package supplies the carrier and no protocol or service
-  semantics, and its planned service runtime and machine handlers are not in the tree.
+  not by `transport-tls`; the package supplies the carrier and adds no second
+  protocol or service model: its service runtime
+  (`Nats.Transport.LeanIn.Service.start`), compiled machine handlers
+  (`startMachine`) and JetStream adapter/runtime are in the tree over the core
+  session models.
 - **Reconnect and replay.** The subscription table and the outbound policy are retained
   as state so a later reconnect can be a transition over them, but no such transition
   exists, and no publish is buffered across a drop (`Nats/Connection.lean:12-17,80-84`).
@@ -363,9 +368,11 @@ The core library does not provide these, and no theorem is about them:
   `Nats/Connection.lean:361`); a verified `wss://` or direct `tls://` carrier answers
   the same greeting, and `CONNECT` then declares `tls_required:true`. A plaintext
   carrier declares `tls_required:false`, and the core itself holds no certificate, key
-  or cipher. The verified stream is `packages/transport-tls`, the one OpenSSL
-  implementation the TCP and WebSocket carriers use; its trust, chain and host-name
-  decisions are OpenSSL's, so no theorem here covers them. LeanIn's `tls://` and
+  or cipher. The TCP carrier's verified direct `tls://` stream is
+  `packages/transport-tls`, the repository's OpenSSL implementation; its trust, chain
+  and host-name decisions are OpenSSL's, so no theorem here covers them. The WebSocket
+  package's `wss://` session is `sc-tls-lean`'s, reached through its pinned sc-http
+  dependency and trusted on the same terms. LeanIn's `tls://` and
   `wss://` routes use LeanIn's own `leanintls` OpenSSL bridge instead, trusted on the
   same terms, and no theorem here covers those decisions either. The direct
   route's startup boundary is the
@@ -460,8 +467,9 @@ The core library does not provide these, and no theorem is about them:
   operations record and carries those effects to whatever client it is given
   (`Nats/Service/Runtime.lean:87-103,433-459`); the socket itself belongs to the transport
   package. No theorem here says a request arrived or a response left the process. The
-  LeanIn package's planned service runtime and machine handlers are not in the tree, so
-  nothing here covers a service route over that carrier either.
+  LeanIn package's service runtime and machine handlers are in the tree and its
+  service and machine selectors run in `scripts/check.sh`, but this map's limit
+  still applies to that carrier: no theorem here covers a service route over it.
 - **A completion from a clock or a server.** A `complete` is an input naming a request
   id, so the service session has no timer and no scheduler; the request id in an effect
   is local correlation metadata rather than a wire field, and routing is exact-key only,
@@ -472,11 +480,12 @@ The phases that own these are phase 2b (plaintext TCP and real-server scenarios,
 driver and TCP carrier are in `packages/transport-tcp`, without reconnect or replay),
 phase 3 (the auth packages with the real signer and the observed server modes) and
 phase 4 (other transports: `packages/transport-ws` carries `ws://` and verified
-`wss://`, and `packages/transport-tcp` carries direct `tls://`, both over the shared
-`packages/transport-tls`; `packages/transport-leanin` carries all four schemes over
-LeanIn's TCP, TLS and WebSocket clients, with LeanIn's own `leanintls` OpenSSL bridge
-for its verified routes; reconnect, replay and client-certificate authentication are
-not in the tree) (`docs/architecture.md`, "Phases").
+`wss://` over `WebSocketStd` and `sc-tls-lean` from sc-http, while
+`packages/transport-tcp` carries direct `tls://` over
+`packages/transport-tls`; `packages/transport-leanin` carries all four schemes with
+the shared `Http.WebSocket` codecs over LeanIn's TCP and TLS, with LeanIn's own
+`leanintls` OpenSSL bridge for its verified routes; reconnect, replay and
+client-certificate authentication are not in the tree) (`docs/architecture.md`, "Phases").
 
 ## 5. What no theorem here says
 
