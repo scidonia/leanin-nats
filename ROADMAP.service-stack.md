@@ -105,6 +105,35 @@ registration and docs follow the surfaces.
           ]
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#steering",
+      "reason": "Steering #steering:2026-12-04T21:14:52Z: user chose the transport prerequisite item and limited grouped settle-once to ack_policy=explicit; grouped all/none are unsupported for this slice",
+      "changes": [
+        {
+          "item": "S2",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "two workers in one queue group receive each delivery exactly once and settle it once, observed by a live contract",
+            "a consumer without a named group keeps the existing single-worker deliveries",
+            "the ordered and flow-control modes state how the group interacts with them"
+          ],
+          "to": [
+            "two workers in one queue group with ack_policy=explicit receive each delivery exactly once and settle it once, observed by a live contract",
+            "a consumer without a named group keeps the existing single-worker deliveries",
+            "grouped ack_policy=all and ack_policy=none are stated as unsupported for now, and the ordered/flow-control interaction is stated in the plan"
+          ]
+        },
+        {
+          "item": "S2",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "A push subscription with a consumer that names deliver_group joins that queue group, so two workers receive each delivery exactly once and settle it once, while a consumer without a group keeps the single-worker behaviour.",
+          "to": "A push subscription with a consumer that names deliver_group and ack_policy=explicit joins that queue group, so two workers receive each delivery exactly once and settle it once, while a consumer without a group keeps the single-worker behaviour; grouped ack_policy=all and ack_policy=none stay unsupported and unpromised."
+        }
+      ]
     }
   ],
   "collector": "dag/service-stack",
@@ -121,10 +150,38 @@ registration and docs follow the surfaces.
       "surface": [
         "Nats/JetStream/Service.lean"
       ]
+    },
+    {
+      "id": "TRANSPORT_QUEUE",
+      "name": "TCP queue-group subscription",
+      "owner": "S0",
+      "surface": [
+        "packages/transport-tcp/NatsTransport/Client.lean"
+      ]
     }
   ],
   "settlements": [],
   "items": [
+    {
+      "id": "S0",
+      "title": "TCP queue-group subscription",
+      "outcome": "The TCP transport client subscribes to a subject together with a queue group, so the wire SUB carries the group and the core session's queue-aware delivery is reachable over the network transport; the existing subject-only subscription is unchanged.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "packages/transport-tcp/NatsTransport/Client.lean",
+        "packages/transport-tcp/NatsTransportTest/"
+      ],
+      "overlap": "exclusive",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/tcp-queue",
+      "evidence": [
+        "a live contract observes the SUB command carrying the queue group on the test peer, and the queued delivery round-trips",
+        "the subject-only subscribe keeps its existing wire form"
+      ],
+      "commit": "transport-tcp: subscribe with a queue group"
+    },
     {
       "id": "S1",
       "title": "JetStream service binding",
@@ -153,8 +210,13 @@ registration and docs follow the surfaces.
     {
       "id": "S2",
       "title": "Push queue-group workers",
-      "outcome": "A push subscription with a consumer that names deliver_group joins that queue group, so two workers receive each delivery exactly once and settle it once, while a consumer without a group keeps the single-worker behaviour.",
-      "dependsOn": [],
+      "outcome": "A push subscription with a consumer that names deliver_group and ack_policy=explicit joins that queue group, so two workers receive each delivery exactly once and settle it once, while a consumer without a group keeps the single-worker behaviour; grouped ack_policy=all and ack_policy=none stay unsupported and unpromised.",
+      "dependsOn": [
+        "S0"
+      ],
+      "consumes": [
+        "TRANSPORT_QUEUE"
+      ],
       "ownedPaths": [
         "Nats/JetStream/Runtime/Push.lean",
         "Nats/JetStream/Config/Consumer.lean",
@@ -168,9 +230,9 @@ registration and docs follow the surfaces.
       "delivery": "pr",
       "branch": "wi/push-queue",
       "evidence": [
-        "two workers in one queue group receive each delivery exactly once and settle it once, observed by a live contract",
+        "two workers in one queue group with ack_policy=explicit receive each delivery exactly once and settle it once, observed by a live contract",
         "a consumer without a named group keeps the existing single-worker deliveries",
-        "the ordered and flow-control modes state how the group interacts with them"
+        "grouped ack_policy=all and ack_policy=none are stated as unsupported for now, and the ordered/flow-control interaction is stated in the plan"
       ],
       "commit": "jetstream: deliver push work through a queue group"
     },
