@@ -117,6 +117,34 @@ and `nix flake check` green.
           ]
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "the code map and architecture pages still describe the leanws and LeanIn.WebSocket carriers; the records item must correct them",
+      "changes": [
+        {
+          "item": "WS4",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "flake.nix",
+            "AGENTS.md",
+            "packages/README.md",
+            "docs/leanin-transport-roadmap.md"
+          ],
+          "to": [
+            "flake.nix",
+            "AGENTS.md",
+            "packages/README.md",
+            "docs/leanin-transport-roadmap.md",
+            "docs/architecture.md",
+            "code_map/boundaries.md",
+            "code_map/modules.md",
+            "code_map/overview.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "leanin-transports",
@@ -172,7 +200,11 @@ and `nix flake check` green.
         "flake.nix",
         "AGENTS.md",
         "packages/README.md",
-        "docs/leanin-transport-roadmap.md"
+        "docs/leanin-transport-roadmap.md",
+        "docs/architecture.md",
+        "code_map/boundaries.md",
+        "code_map/modules.md",
+        "code_map/overview.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
