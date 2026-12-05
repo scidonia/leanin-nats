@@ -353,7 +353,7 @@ because a cumulative acknowledgement at or above that position would settle the
 sequence on the server.  It is kept across a retry, so a negative or working
 decision keeps withholding a later acknowledgement even when the redelivery
 carries a different consumer sequence.  `deferred` holds a redelivery of the
-  sequence that arrived while its handler was still running. -/
+sequence that arrived while its handler was still running. -/
 private structure Tracked where
   /-- The delivery's stream sequence, the engine's identity for it. -/
   streamSeq : Nat
@@ -1509,7 +1509,8 @@ configured, reporting whether the delivery may be dispatched.
 
 The slot is taken after the delivery is accepted, so the wait never holds the
 coordinator mutex.  A failure observed while the loop waits releases the slot
-again and reports `false`, so no handler starts after the loop has stopped.
+again and reports `false`; the loop then stops dispatching new deliveries, while
+a handler that was already running still finishes and records its settlement.
 With no window the loop dispatches without a slot and the answer is `true`. -/
 private def takeDispatchSlot {Error : Type}
     (coordination : Std.Mutex (Coordination Error))
