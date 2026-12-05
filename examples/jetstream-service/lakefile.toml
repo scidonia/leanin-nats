@@ -22,7 +22,7 @@ path = "../../packages/transport-tcp"
 [[lean_lib]]
 name = "JetStreamServiceSupport"
 
-# The TCP operations the runtime loops are parameterized over: the push, flow
+# The TCP operations the runtime loops are parameterized over: the push
 # and pull surfaces, and the settlement commands they publish.
 [[lean_lib]]
 name = "JetStreamServiceTransport"

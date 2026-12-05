@@ -86,10 +86,11 @@
       # packages under test, and runs the pure checks in a sandbox: the core
       # suite, the transport and auth package suites and checks, the auth-nkey
       # pure checks, flow contract and each package's scenario drivers.  The
-      # live example scenarios (echo, JetStream echo, KV, object, admin and
-      # service) start brokers and client processes, so the sandboxed check
-      # skips them; the workspace gate runs them, and the check workflow runs
-      # that gate in a separate step.  The transport-tcp and
+      # live example scenarios (echo, JetStream echo, KV, object, admin,
+      # service, jetstream-queue, jetstream-push-window, service-micro and
+      # jetstream-dlq) start brokers and client processes, so the sandboxed
+      # check skips them; the workspace gate runs them, and the check workflow
+      # runs that gate in a separate step.  The transport-tcp and
       # transport-ws driver lists are derived from the `Running` sections of the
       # contract files under `packages/transport-tcp/tests/` and
       # `packages/transport-ws/tests/`; transport-leanin's four contract drivers

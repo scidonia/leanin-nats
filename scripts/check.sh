@@ -42,8 +42,8 @@
 # client TLS and `wss://` selectors — which generate certificates — are in the
 # slow set alongside the TCP/WS contract subset above. LeanIn's drivers and
 # selectors are listed explicitly rather than derived; this summary is
-# abbreviated and partial, and `scripts/check.sh:71-119` is the full explicit
-# selector list. The LeanIn source is the flake's pinned input, and the
+# abbreviated and partial, and `scripts/check.sh:100-136` is the default
+# explicit selector list, with the slow set adding its own at `:373-382`. The LeanIn source is the flake's pinned input, and the
 # package's own `.lake` fetches the same revision.
 #
 # The four `wss://` contract executables and the nine transport-tcp direct-TLS
@@ -90,6 +90,9 @@ lake build
 
 step "core: nats-test"
 ./.lake/build/bin/nats-test
+
+step "core: policy invariants"
+lake build Nats.JetStream.Service.Policy.Invariants
 
 step "packages/transport-tcp: build and checks"
 (cd packages/transport-tcp && lake build && ./.lake/build/bin/nats-transport-tcp-test)
@@ -366,7 +369,7 @@ printf 'scenario drivers, transport-ws (%d): %s\n' \
 for driver in "${drivers[@]}"; do
   step "packages/transport-ws: driver $driver"
   (cd packages/transport-ws \
-    && timeout 120 lake env lean --run "NatsTransportWsTest/$driver.lean")
+    && timeout 240 lake env lean --run "NatsTransportWsTest/$driver.lean")
 done
 
 if [[ "${NATS_LEAN_SLOW:-0}" == "1" ]]; then

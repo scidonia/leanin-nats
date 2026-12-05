@@ -341,9 +341,9 @@ check prints `FAIL` with the observed values and exits `1`. A failure before
 the checks — a failed build, a broker that never reports its port, or a missing
 driver — exits nonzero without a `PASS` line.
 
-The three selectors are not registered in the workspace gate yet —
-`scripts/check.sh` does not run them — so a focused run is how they are
-exercised.
+The three selectors are registered in the workspace gate: `scripts/check.sh`
+builds this package and runs JDP1–JDP3 as live steps (the sandboxed check
+skips them). A focused run is still available:
 
 | scenario | what a passing run shows |
 | --- | --- |

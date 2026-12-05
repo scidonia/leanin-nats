@@ -16,10 +16,10 @@ path = "../.."
 name = "transport-tcp"
 path = "../../packages/transport-tcp"
 
-# The live contract driver: it runs one isolated real broker, drives the push
-# runtime with a bounded in-flight window, and asserts the handler concurrency
-# and the settlement order the broker observed.  It is the package's only
-# target, so `lake build` builds the driver the contract runs.
+# The live contract driver: it runs one isolated real broker and drives the
+# push runtime's order, default and zero cases.  The fake-transport cap driver
+# asserts the bounded in-flight window and its settlement order without a
+# broker.  They are the package's targets, so `lake build` builds both drivers.
 [[lean_exe]]
 name = "jetstream-push-window-contract"
 root = "JetStreamPushWindowContract"

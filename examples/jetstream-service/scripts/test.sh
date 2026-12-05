@@ -34,9 +34,9 @@
 # broker's process id in `NATS_JETSTREAM_SERVICE_BROKER_PID`; no other selector
 # receives it.
 #
-# JSB1's driver is a non-default `lean_exe` target, because it imports the
-# service binding module that none of the default targets build.  Its selector
-# builds that target and runs `.lake/build/bin/jetstream-service-binding-contract`
+# JSB1's and JSB2's drivers are non-default `lean_exe` targets, because they
+# import the service binding module that none of the default targets build.
+# Each selector builds its target and runs it
 # with the broker's port as its first argument and the same environment
 # variables; the driver parses the trace, so the broker runs with `-DV`.
 #
