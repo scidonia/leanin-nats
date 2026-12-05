@@ -1,0 +1,76 @@
+name = "examples-jetstream-dlq"
+version = "0.1.0"
+license = "Apache-2.0"
+licenseFiles = ["../../LICENSE"]
+defaultTargets = ["jetstream-dlq-caller", "jetstream-dlq-server"]
+
+# The example uses the packages from outside: the core for the JetStream model,
+# the service policy, the runtime loop and the administration/acknowledgement
+# values, and the TCP transport for the socket and the submit route.  It
+# imports only published modules.
+[[require]]
+name = "nats"
+path = "../.."
+
+[[require]]
+name = "transport-tcp"
+path = "../../packages/transport-tcp"
+
+# The work payload, the stream and consumer configurations, the dedupe-key
+# reader, the dead-letter subject and the administration exchanges the entry
+# points use.
+[[lean_lib]]
+name = "JetStreamDlqSupport"
+
+# The TCP operations the push runtime is parameterized over, and the settlement
+# commands they publish.
+[[lean_lib]]
+name = "JetStreamDlqTransport"
+
+# The push worker lives in a library module so the production entry point and a
+# test-only worker can run one implementation of the receive, policy and
+# settlement path.
+[[lean_lib]]
+name = "JetStreamDlqWorker"
+
+# The broker-trace reader the live contract drivers share: line and frame
+# parsing, the publication/payload pairing, acknowledgement-subject decoding and
+# a bounded poll.  It carries mechanism only; every expectation is a driver's.
+[[lean_lib]]
+name = "JetStreamDlqTrace"
+
+[[lean_exe]]
+name = "jetstream-dlq-caller"
+root = "JetStreamDlqCaller"
+
+[[lean_exe]]
+name = "jetstream-dlq-server"
+root = "JetStreamDlqServer"
+
+# A test-only executable: the live duplicate-delivery contract.  It is an
+# in-process library caller that runs the policy over the example's own binding
+# and observes the broker's protocol trace and its own handler counter.  It is
+# not a default target; `scripts/test.sh` builds it by name before it runs the
+# duplicate scenario.
+[[lean_exe]]
+name = "jetstream-dlq-duplicate-contract"
+root = "JetStreamDlqDuplicateContract"
+
+# A test-only executable: the live dead-letter contract.  It is an in-process
+# library caller that runs the policy over the example's own binding with a
+# handler that raises, and observes the broker's protocol trace, its own
+# invocation counter and its handler's clock readings.  It is not a default
+# target; `scripts/test.sh` builds it by name before it runs the dead-letter
+# scenario.
+[[lean_exe]]
+name = "jetstream-dlq-dead-letter-contract"
+root = "JetStreamDlqDeadLetterContract"
+
+# A test-only executable: the live dedupe-bound contract.  It is an in-process
+# library caller that runs one policy with a small capacity over a burst, and
+# observes the broker's protocol trace, its own handler counter and the store's
+# size after the run.  It is not a default target; `scripts/test.sh` builds it
+# by name before it runs the eviction scenario.
+[[lean_exe]]
+name = "jetstream-dlq-eviction-contract"
+root = "JetStreamDlqEvictionContract"

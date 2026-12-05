@@ -132,7 +132,9 @@ structure Binding (Client Subscription Error : Type) where
   mode : Mode Client Subscription Error
   /-- The handler every delivery reaches. -/
   handler : Handler
-  /-- Publish the handler's optional result on the payload's inbox. -/
+  /-- Publish the handler's optional result on the payload's inbox.  A policy
+  built on the binding publishes its dead letter through this same surface by
+  naming the dead-letter subject. -/
   publish : Client → String → Nats.Wire.Bytes → IO (Except Error Unit)
   /-- Report a refused result publication before its delivery is negatively
   acknowledged. -/
