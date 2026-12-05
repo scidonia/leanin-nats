@@ -548,7 +548,13 @@ client, as values and functions.
 The value and model modules open no socket, start no task and run no exchange; the
 three clients sequence an operation into caller-supplied callbacks and name no
 transport; the three runtime loops are IO over caller-supplied operations and name
-no concrete transport. `Nats.lean:26-27` imports the two administration leaves, and
+no concrete transport. Beside the base layer sit `Nats.JetStream.Service` — the
+binding of one handler to one consumer's push or pull mode, with its
+result-before-settlement order — and `Nats.JetStream.Service.Policy`, which adds
+bounded dedupe, retry and dead letter over a binding through the pure `Model` and
+the by-name `Invariants`; the service namespace also holds `Nats.Service.Micro`,
+the ADR-32 discovery surface. All three are outside `Nats.lean`'s import graph.
+`Nats.lean:26-27` imports the two administration leaves, and
 `Nats.lean:28-33` imports the group's axiom gate and the top-level `Delivery`,
 `Submit`, `Get`, `Kv` and `Object` modules, so `Get`'s and the administration
 leaves' JSON is in the root's closure along with the stream/consumer configuration
@@ -1030,9 +1036,19 @@ contracts drive `publishWithAck` and `submit` through loopback `nats-server`
 ### `Nats.JetStream.Runtime` — push, flow and pull loops
 
 `Nats/JetStream/Runtime/Push.lean` is the transport-neutral push-consumer loop.
-`Ops` (`:128`) supplies `subscribe`, `next`, `settle`, `flush`, `unsubscribe`,
-`nowMs` and an `errorMessage` projection; `run` (`:1000`) subscribes, orders the
-interest flush, reads one delivery at a time and hands it to a task of its own,
+`Ops` (`:150`) supplies `subscribe`, `subscribeWithQueue` (`:164`), `next`,
+`settle`, `flush`, `unsubscribe`, `nowMs` and an `errorMessage` projection;
+`subscribeWithQueue`'s default ignores the group and delegates to `subscribe`, so
+a transport without a queue-group route keeps the subject-only subscription.
+`Config` (`:197`) carries the delivery configuration, the subject,
+`deliverGroup` (`:206`) and `maxInFlight` (`:219`): `none` is unbounded dispatch
+with each settlement published when its handler completes, `some n` takes a slot
+before dispatch and holds the next delivery until a slot frees, publishing the
+explicit acknowledgement and failure negative acknowledgement in
+consumer-delivery order, and `some 0` is refused before subscribing with
+`invalid Push config: maxInFlight must be positive`. `run` (`:1633`) subscribes
+through `subscribeWithQueue`, orders the interest flush, reads one delivery at a
+time and hands it to a task of its own,
 while every delivery-engine decision and settlement is made under one coordinator
 mutex. A handler's outcome is published as a settlement on the delivery's own
 reply subject, a redelivery of a sequence whose handler is still running is
@@ -1117,6 +1133,107 @@ runtime loops' operations. The runtime loops themselves are mapped above. No che
 contacts a broker, so nothing here establishes a server's response to any JetStream
 exchange, and the runtime checks establish scripted operation effects rather than IO
 completion or settlement.
+
+## `Nats.JetStream.Service` — the push/pull service binding
+
+`Nats/JetStream/Service.lean` binds one handler to one JetStream consumer.
+`Spec` (`:77`) holds the delivery engine's configuration and the push route the
+consumer names; `Mode` (`:92`) selects push — `Push.Ops` and an optional
+`maxInFlight` — or pull — `Pull.Ops`, a window and an absolute deadline;
+`Outcome` (`:102`) is `.ack`, `.nak`, `.working` or `.term`; `Reply` (`:114`) is
+a bare settlement or an answer on a caller inbox; and `Binding` (`:128`) carries
+the spec, mode, handler, publication surface and refusal reporter. `run` (`:211`)
+validates the mode's own settings before any transport call, forwards the
+configuration unchanged to `Push.run` or `Pull.run`, maps each outcome
+one-to-one, and ends as `End` (`:144`) or `Failure` (`:154`).
+
+The promise boundary is explicit-acknowledgement only. `.ack` publishes `+ACK`,
+a raised handler is the runtime's `-NAK`, a refused result publication settles
+`-NAK`, and `.term` publishes `+TERM`; `.working` is passed through as `+WPI`
+and is not promised. An `.all` or `.none` consumer is passed to the runtime as a
+whole and is likewise unpromised. A `Reply.answer`'s publication is awaited
+inside the handler wrapper, so a delivery's result precedes its settlement; the
+order is per delivery, not across deliveries. A push binding without a deliver
+subject, a push window of zero and a pull window of zero are
+`invalidConfiguration` failures before any transport call. The push mode joins
+the consumer's queue group through `Ops.subscribeWithQueue`; the pull mode reads
+neither the group nor the deliver subject, whose fetch route belongs to the
+transport. This module is imported by nothing in `Nats.lean`.
+
+## `Nats.JetStream.Service.Policy` — dedupe, retry and dead letter
+
+`Nats/JetStream/Service/Policy.lean` wraps one binding's handler. `Config`
+(`:97`) holds a positive `capacity`, a positive `maxAttempts`, `delayMs`, the
+caller's `key` projection and the dead-letter subject; `Store` (`:117`) is the
+bounded dedupe log behind one mutex, with `new` (`:124`), `decided?` (`:129`),
+`record` (`:136`) and `size` (`:142`); and `Policy` (`:149`) carries the
+configuration and store, built by `new` (`:156`) and run by `run` (`:277`).
+
+A delivery whose key is recorded settles from the store without a second handler
+invocation. A raised handler is `-NAK`ed after `delayMs` while its attempt count
+is below `maxAttempts`; at the bound the policy publishes a `DeadLetter` on the
+dead-letter subject through the binding's own publish surface and then settles
+`+TERM`. Only terminal `.ack` and `.term` decisions are recorded — `.nak` and
+`.working` are expected again — and a delivery with no parsed acknowledgement
+address is never recorded. The store holds at most `capacity` decisions, newest
+first; eviction forgets the oldest and never rewrites a surviving decision.
+Concurrent deliveries with the same key may both reach the handler, because the
+lookup and the handler run are separate critical sections. A zero `capacity` or
+`maxAttempts` is refused as `invalidConfiguration` before any transport call, and
+`run` then calls `Service.run`, whose own mode validation also precedes
+transport. The module imports `Model`, `Service` and `Std.Sync.Mutex` and
+deliberately not `Invariants`, so the shipped path carries no proof dependency; it is
+outside `Nats.lean` too.
+
+### The pure log model
+
+`Nats/JetStream/Service/Policy/Model.lean` holds the values the policy records:
+`Entry` (`:41`), `Log` (`:49`), `Log.lookup?` (`:59`), `Log.record` (`:65`) and
+`DeadLetter` (`:74`). The module is pure — no `IO`, no clock — and is the model
+the policy's theorems quantify over.
+
+### The three log results
+
+`Nats/JetStream/Service/Policy/Invariants.lean` states three results about that
+model: `Log.record_bounded` (`:96`) — a recorded log never holds more entries
+than its capacity; `Log.record_lookup_self` (`:103`) — with positive capacity, a
+log answers for the key it just recorded with the recorded outcome; and
+`Log.record_lookup_other` (`:114`) — recording one key never changes another
+key's surviving settlement. Two `decide` witnesses after the statements exercise
+the eviction branch, and the three names are registered with
+`#assert_core_axioms` at `:165-168`. The module is imported by nothing and the
+policy deliberately does not import it, so it is not in the default library
+build's 164; it is built by name with
+`nix develop -c lake build Nats.JetStream.Service.Policy.Invariants`, which
+prints the three pass lines. The results are about the pure log, not about a
+broker or a run.
+
+## `Nats.Service.Micro` — the micro discovery surface
+
+`Nats/Service/Micro.lean` holds the ADR-32 discovery surface. `Endpoint` (`:60`)
+carries a name, metadata and the exact-key handler whose subject it reports;
+`Definition` (`:75`) is the service's name, version, description, metadata and
+ordered endpoints; `Clock` (`:94`) is the injectable wall clock for `started` and
+monotonic clock for handler durations; `EndpointStats` (`:123`) holds the
+counters and timings; `BuildError` (`:146`) names a reserved or duplicated
+endpoint subject; and `Micro` (`:163`) is the built routing, subject list,
+generated id and start time. `encodePing` (`:218`), `encodeInfo` (`:239`) and
+`encodeStats` (`:269`) render the three ADR-32 responses; `build` (`:458`)
+generates the id from the monotonic clock and eight random bytes, refuses a
+discovery subject first and a duplicate subject second, then reads the start time
+once.
+
+The three verbs are answered at `$SRV.PING`, `$SRV.INFO` and `$SRV.STATS`, with
+exact-key subscriptions only. All three report `type`, `name`, `id`, `version`
+and `metadata`; `INFO` adds `description` and an endpoint array; `STATS` adds
+`started` and an endpoint array with `num_requests`, `num_errors`, `last_error`,
+`processing_time`, `average_processing_time` and `data.in_flight`. The counters
+are fed in the endpoint handler the responder calls, around the runtime's handler
+invocation, under each endpoint's own lock. An endpoint reports `queue_group` as
+`""` because the exact-key responder exposes no queue-group argument, and the
+in-flight count lives in `data` because ADR-32 defines no standard member. The
+module imports `Nats.Service.Session`, `Std.Sync.Mutex` and `Std.Time`, is not
+imported by `Nats.lean`, and states no gated result.
 
 ## `Nats.Service.Handler` — the handler and its typed answer
 
@@ -1519,7 +1636,7 @@ the service model — and returns 0 only when every check passed.
 | `NatsTest/JetStream/RuntimePull.lean` | 19 | `:1287` | the bounded window's fill and free-capacity fetch, the window slot held through the settlement, deadline and transport-end draining, a raising handler's negative acknowledgement, a redelivery after a negative acknowledgement starting a fresh handler, and an in-flight redelivery republished on its refreshed subject |
 | `NatsTest/Service.lean` | 8 | `:332` | exact and wildcard requests copying inbound headers into their pending entries, the handler callback receiving them, `completeWith` projecting the answer's response, no-answer completion, a response relation's positive and negative controls, wildcard fulfillment and completion preserving every typed response |
 
-431 checks are registered in total, 173 of them in the JetStream group's sixteen
+432 checks are registered in total, 173 of them in the JetStream group's sixteen
 check modules (seventeen imports including the compile-only `Umbrellas`) — 14
 stream config, 9 consumer config, 14 acknowledgement, 14
 stream administration, 12 consumer administration, 11 consumer transitions, 13

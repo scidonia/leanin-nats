@@ -9,7 +9,13 @@ that response, which the runtime carries to the network — the JetStream layer
 with its exchange values, pure delivery engine and submit model, message-get,
 key-value, object-store and administration models and transport-neutral clients,
 its pull request model and batch receive machine, its transport-neutral `Runtime/Push`,
-`Runtime/Flow` and `Runtime/Pull` IO loops, and their invariants and checks. It has
+`Runtime/Flow` and `Runtime/Pull` IO loops, and their invariants and checks.
+Beside them the core carries the push/pull service binding
+`Nats.JetStream.Service`, its delivery policy `Nats.JetStream.Service.Policy`
+with the pure `Model` and the by-name `Invariants` (three log results registered
+at `Service/Policy/Invariants.lean:165-168`, outside the default build), and the
+ADR-32 discovery surface `Nats.Service.Micro`; none of the three is imported by
+`Nats.lean`, and `Micro` states no gated result. It has
 **no Lake dependencies** — it elaborates from Lean's own library — and it never
 imports anything from this directory.
 
@@ -34,7 +40,13 @@ liveness bound and ordered mode over Push, and Pull keeps a bounded
 completion-paced window and settles after each handler completes. They name no
 concrete transport; `examples/jetstream-service/` supplies the TCP operations.
 `Push` uses the pure `Delivery` engine, `Flow` builds on `Delivery` and `Push`,
-and `Pull` uses `Delivery` and `Fetch`; none imports `Submit`. Their checks drive
+and `Pull` uses `Delivery` and `Fetch`; none imports `Submit`.
+`Push.Config.deliverGroup` hands the consumer's queue group to
+`Push.Ops.subscribeWithQueue`, whose default ignores the group and delegates to
+`subscribe`; `Push.Config.maxInFlight` is `none` for unbounded dispatch with
+settlements in handler-completion order, `some n` for a slot held before dispatch
+with the explicit acknowledgement and failure negative acknowledgement published
+in consumer-delivery order, and `some 0` is refused before subscribing. Their checks drive
 scripted `Ops` and fakes with a check-supplied clock, so they exercise selected
 loop paths but do not prove generic runtime IO completion or settlement.
 `Nats.JetStream.Submit` is a separate pure classification, correlation and retry
@@ -62,7 +74,7 @@ All six exist. A package is added when its work starts, not before.
 `packages/transport-leanin` builds and runs its contracts from its directory
 (`nix develop -c bash -c 'cd packages/transport-leanin && lake build'`);
 `scripts/check.sh` builds its four contract drivers and runs a partial
-selector list (full list: `scripts/check.sh:71-119`), leaving its TLS and `wss://`
+selector list (full list: `scripts/check.sh:108-139`), leaving its TLS and `wss://`
 selectors in the slow set. The service runtime, machine handlers and JetStream
 adapter are in this tree: `NatsTransport/LeanIn/Service.lean` serves the core
 responder model through `start` and `startMachine`, and
@@ -92,12 +104,23 @@ client and three contracts (AD1–AD3) over a stream lifecycle, a consumer
 lifecycle and the list/names pages, each against an isolated `nats-server`
 v2.15.3 with JetStream enabled (`examples/jetstream-admin/README.md`);
 `examples/jetstream-service/` supplies the caller and the two workers that run
-the core's `Flow`-over-`Push` and `Pull` loops over TCP, with four
+the service binding's push and pull modes over TCP, with four
 real-broker scenarios (JS1 push completion and acknowledgement, JS2 pull bounded
 window, JS3 failed-handler redelivery, JS4 pull failure exit), each against an
 isolated `nats-server` v2.15.3 with JetStream enabled, and JS4 kills its broker
 with `SIGKILL`;
-`examples/auth-nkey/` holds the fake-peer client-route
+`examples/jetstream-queue/` supplies a worker over a grouped explicit-ack push
+consumer and the JQ1 driver, which runs the direct `Push.run` route as a gate
+step and verifies the group in the `SUB` frame and one `+ACK` per delivery, while
+grouped `ack_policy=all`/`.none` and the flow runtime stay unpromised;
+`examples/jetstream-push-window/` runs PW1 (gate step) over a broker for capped
+settlement order, the omitted default and a zero window refused, and PW1-CAP
+(gate step) over a fake transport for the finite cap; `examples/service-micro/`
+serves an ADR-32 definition through `Micro.build` and runs SM1–SM7 as gate steps,
+with SM5 and SM6 configuration-only and SM1–SM4 and SM7 against a broker;
+`examples/jetstream-dlq/` runs a worker under `Nats.JetStream.Service.Policy` and
+its JDP1–JDP3 as gate steps under the selectors `duplicate`, `dead-letter` and
+`eviction`; `examples/auth-nkey/` holds the fake-peer client-route
 scenarios and the live NKey/seeded/bearer broker checks.
 
 The three JetStream clients and the three runtime loops are core modules, and
@@ -200,11 +223,13 @@ JetStream echo's three live scenarios (the round trip, terminal malformed work,
 and a failed echo publication recovered by redelivery), the JetStream KV
 example's ten contracts (KV1–KV10), the object example's eight (JO1 and JO3–JO8
 against an isolated broker, JO2 over a caller-supplied fake), the administration
-example's build and three contracts (AD1–AD3), and the service example's build
+example's build and three contracts (AD1–AD3), the service example's build
 and four live scenarios (JS1 push completion and acknowledgement, JS2 pull
-bounded window, JS3 failed-handler redelivery, JS4 pull failure exit) as separate
-steps, the TCP and WebSocket packages' scenario drivers, and the
-`transport-leanin` contract drivers. The TCP and WebSocket lists are derived
+bounded window, JS3 failed-handler redelivery, JS4 pull failure exit), the queue,
+push-window, service-micro and dead-letter examples' builds and their thirteen
+live steps (JQ1; PW1 and PW1-CAP; SM1–SM7; and JDP1–JDP3, selectors `duplicate`,
+`dead-letter` and `eviction`) as separate steps, the TCP and WebSocket packages'
+scenario drivers, and the `transport-leanin` contract drivers. The TCP and WebSocket lists are derived
 from their contract files under `packages/transport-tcp/tests/` and
 `packages/transport-ws/tests/`, not listed by hand; only the
 `lake env lean --run` drivers enter those lists, so the slow-set executables
@@ -224,9 +249,10 @@ contract executables (TLS1–TLS9), not the default gate.
 transport, and LeanIn plus `http` as dependencies of the LeanIn transport.
 `scripts/packages-build.sh` is the separate build-only
 helper: the core build, `nats-test`, and every package and example build.
-`nix flake check` builds the packages and runs the pure checks in a sandbox;
-the live example scenarios run in the workspace gate (the check workflow runs
-it too). When a package
+`nix flake check` builds the packages, the gate's explicit example builds and
+runs the pure checks in a sandbox, printing `skipped` for each live step; the
+live example scenarios run in the workspace gate (the check workflow runs it
+too). When a package
 pulls in a dependency, that dependency belongs in the flake's check inputs and
 in the package's own manifest — never in the core.
 

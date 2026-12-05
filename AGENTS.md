@@ -27,7 +27,14 @@ JO3–JO8 against an isolated broker, JO2 over a caller-supplied fake), the
 administration example's build and three contracts (AD1–AD3), the service
 example's build and four live scenarios (JS1 push completion and acknowledgement,
 JS2 pull bounded window, JS3 failed-handler redelivery, JS4 pull failure exit),
-and the TCP and WebSocket packages' scenario drivers. Each of those two driver
+the queue, push-window, service-micro and dead-letter examples' builds, and their
+thirteen live steps — JQ1; PW1 and PW1-CAP; SM1–SM7; and JDP1–JDP3, whose
+selectors are `duplicate`, `dead-letter` and `eviction` — and the TCP and
+WebSocket packages' scenario drivers. `nix flake check` sets
+`NATS_LEAN_SANDBOX=1`, so its sandboxed run performs the gate's explicit build
+steps and the pure checks, and prints `skipped` for each live step; a live step
+whose script builds its example (the KV and object examples) is skipped whole,
+and the workspace gate runs those steps. Each of those two driver
 lists is derived from the `Running` section of its contract files under
 `packages/transport-tcp/tests/` and `packages/transport-ws/tests/`, not listed
 in the script, and the gate prebuilds the modules those drivers need
@@ -59,7 +66,7 @@ into. When a package adds a dependency, that dependency belongs in the flake's
 check inputs and in that package's manifest, never in the core.
 
 `packages/transport-leanin` runs in that gate: `scripts/check.sh` builds its
-four contract drivers and runs a partial selector list (full list: `scripts/check.sh:71-119`);
+four contract drivers and runs a partial selector list (full list: `scripts/check.sh:108-139`);
 its TLS and `wss://` selectors are in the slow set. These commands remain the
 package-local way to run one selector:
 
@@ -106,8 +113,10 @@ says which instrument produced it.
   and a transport would carry out.
 - The `transport-tcp` and `transport-ws` suites, `packages/auth/scripts/test.sh`
   (pure and live), the auth-nkey pure checks, flow contract and live script, the
-  echo and JetStream example builds and their contract steps (including the
-  service example's JS1–JS4) and the TCP and WebSocket packages' scenario
+  echo and JetStream example builds and their contract steps — including the
+  service example's JS1–JS4 and the queue, push-window, service-micro and
+  dead-letter examples' JQ1, PW1/PW1-CAP, SM1–SM7 and JDP1–JDP3 — and the TCP
+  and WebSocket packages' scenario
   drivers — TCP from
   `packages/transport-tcp/tests/`, WebSocket from `packages/transport-ws/tests/` —
   are run by `scripts/check.sh`, as is the `transport-leanin` package: its four
@@ -118,8 +127,9 @@ says which instrument produced it.
   in the default set. The slow set under `scripts/check-slow.sh`
   is the four `wss://` and nine direct-TLS contract executables plus LeanIn's
   channel and client TLS/`wss://` selectors; `nix flake check` builds the
-  packages and runs the pure checks in a sandbox, while the live example
-  scenarios run in the workspace gate (the check workflow runs it too).
+  packages, the gate's explicit example builds and the pure checks in a sandbox
+  and prints `skipped` for each live step, while the live example scenarios run
+  in the workspace gate (the check workflow runs it too).
 - Server behavior is observed against a real broker once a transport lands, and
   a claim about it says what was observed and against which broker. Until then
   it is not claimed: a scripted byte sequence establishes what the client emits
@@ -147,13 +157,16 @@ says which instrument produced it.
   `nats-test`. `scripts/check.sh` runs the core suite, the transport and auth
   package suites, the auth-nkey pure checks, flow contract and live script, the
   echo and JetStream echo builds and the JetStream examples' contract steps
-  (including the service example's build and JS1–JS4), and
+  (the service example's build and JS1–JS4, and the queue, push-window,
+  service-micro and dead-letter examples' builds and JQ1, PW1/PW1-CAP, SM1–SM7
+  and JDP1–JDP3), and
   the TCP and WebSocket packages' scenario drivers and the LeanIn package's
   explicit contract drivers and default selectors; the four `wss://` and nine
   direct-TLS contracts with LeanIn's TLS/`wss://` selectors are the slow set
-  under `scripts/check-slow.sh`; `nix flake check` builds the packages and runs
-  the pure checks in a sandbox, while the live example scenarios run in the
-  workspace gate (the check workflow runs it too).
+  under `scripts/check-slow.sh`; `nix flake check` builds the packages, example
+  builds and the pure checks in a sandbox and prints `skipped` for each live
+  step, while the live example scenarios run in the workspace gate (the check
+  workflow runs it too).
 - A check names the property it establishes, not the function it calls:
   "HPUB reports the header size and the header-plus-payload total" rather than
   "encodeHpub works".
