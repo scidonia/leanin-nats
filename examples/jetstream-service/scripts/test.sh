@@ -7,6 +7,8 @@
 #   JS2                JetStreamServiceJS2Contract.lean
 #   JS3                JetStreamServiceJS3Contract.lean
 #   JS4                JetStreamServiceJS4Contract.lean
+#   JSB1               JetStreamServiceBindingContract.lean (built executable)
+#   JSB2               JetStreamServicePushWindowContract.lean (built executable)
 #
 # The broker is `nats-server -js` with a store directory under this run's
 # temporary directory, listening on a kernel-chosen loopback port.  The store
@@ -32,9 +34,15 @@
 # broker's process id in `NATS_JETSTREAM_SERVICE_BROKER_PID`; no other selector
 # receives it.
 #
+# JSB1's driver is a non-default `lean_exe` target, because it imports the
+# service binding module that none of the default targets build.  Its selector
+# builds that target and runs `.lake/build/bin/jetstream-service-binding-contract`
+# with the broker's port as its first argument and the same environment
+# variables; the driver parses the trace, so the broker runs with `-DV`.
+#
 # Run from the flake's shell:
 #
-#   nix develop -c bash examples/jetstream-service/scripts/test.sh [JS2|JS3|JS4]
+#   nix develop -c bash examples/jetstream-service/scripts/test.sh [JS2|JS3|JS4|JSB1|JSB2]
 set -euo pipefail
 
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -42,6 +50,8 @@ cd "$package"
 
 selector="${1:-JS1}"
 extra_target=""
+exe_target=""
+exe_name=""
 broker_pid_env=0
 case "$selector" in
   JS1)
@@ -62,8 +72,20 @@ case "$selector" in
     trace=0
     broker_pid_env=1
     ;;
+  JSB1)
+    driver="JetStreamServiceBindingContract.lean"
+    trace=1
+    exe_target="jetstream-service-binding-contract"
+    exe_name="jetstream-service-binding-contract"
+    ;;
+  JSB2)
+    driver="JetStreamServicePushWindowContract.lean"
+    trace=1
+    exe_target="jetstream-service-push-window-contract"
+    exe_name="jetstream-service-push-window-contract"
+    ;;
   *)
-    echo "unknown scenario selector '$selector': expected JS2, JS3, JS4, or no argument for JS1" >&2
+    echo "unknown scenario selector '$selector': expected JS2, JS3, JS4, JSB1, JSB2, or no argument for JS1" >&2
     exit 2
     ;;
 esac
@@ -95,6 +117,12 @@ lake build
 # default target, so the harness builds it by name before the driver runs.
 if [[ -n "$extra_target" ]]; then
   lake build "$extra_target"
+fi
+
+# The binding scenario's driver is an executable target that the default
+# targets do not build, so the harness builds it by name as well.
+if [[ -n "$exe_target" ]]; then
+  lake build "$exe_target"
 fi
 
 # `-p -1` lets the kernel choose a free port; the server reports it on its
@@ -148,5 +176,10 @@ fi
 if (( trace )); then
   driver_env+=("NATS_JETSTREAM_SERVICE_BROKER_LOG=$tmp/broker.log")
 fi
-env "${driver_env[@]}" \
-  timeout 120 lake env lean --run "$driver" "$port"
+if [[ -n "$exe_name" ]]; then
+  env "${driver_env[@]}" \
+    timeout 120 ".lake/build/bin/$exe_name" "$port"
+else
+  env "${driver_env[@]}" \
+    timeout 120 lake env lean --run "$driver" "$port"
+fi

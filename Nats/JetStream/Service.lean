@@ -1,0 +1,254 @@
+/-
+  The transport-neutral service binding.
+
+  A service binds one caller's handler to one JetStream consumer: the
+  consumer's delivered spec, the mode that reads it, the handler's outcome
+  mapped to that delivery's settlement, and an optional result published on a
+  caller inbox before the settlement.
+
+  `Spec` is the consumer the service reads: the delivery engine's effective
+  configuration and the push route the consumer names.  A push-mode service
+  requires the consumer's deliver subject, subscribes as the consumer's queue
+  group when it names one, and holds the configured in-flight window; a
+  pull-mode service drives the pull loop with its window and absolute deadline.
+  The binding composes `Nats.JetStream.Runtime.Push` and
+  `Nats.JetStream.Runtime.Pull` and adds no delivery engine: it forwards the
+  delivery configuration and the mode's own settings unchanged, maps each
+  handler outcome one-to-one to that runtime's outcome, and publishes the
+  optional result before the settlement.
+
+  Promise boundary.  The binding promises a settlement only under an
+  explicit-acknowledgement consumer (`ack_policy := .explicit`): `.ack`
+  publishes `+ACK`, a handler that raises is settled `-NAK` by the runtime's
+  existing rule, a refused result publication settles `-NAK`, and `.term`
+  publishes `+TERM`.  `.working` is passed through as `+WPI` and is not
+  promised.  An acknowledgement policy other than `.explicit` (`.all` or
+  `.none`) is passed to the runtime as a whole and is not promised by this
+  module.
+
+  Result before settlement.  A `Reply.answer`'s publication is awaited inside
+  the handler wrapper, so a delivery's settlement is never published before its
+  own result.  The promise is per delivery: across deliveries an unbounded push
+  run may publish answers in handler-completion order, while a finite push
+  window orders the explicit acknowledgement and the failure negative
+  acknowledgement by delivery order and answers still follow handler order.
+
+  A refused result publication settles `.nak` whatever outcome the handler
+  supplied.  `Binding.onRefused` is called with the inbox and the transport's
+  error before that `.nak` is returned to the runtime, so the refusal is
+  reported before the delivery is rejected; it is not a `Failure` and never
+  ends a push run.  A `Binding.publish` closure that raises is a raised handler,
+  not a reported refusal, and the runtime's documented handler-failure rule
+  settles it as one: under explicit acknowledgement that delivery is settled
+  `-NAK` in either mode — an unbounded push run included — and the handler
+  failure is then reported.  A raising publisher is therefore documented rather
+  than defended against; the example's publication returns `Except` instead.
+
+  The push mode requires `Spec.deliverSubject`; the pull mode does not read
+  `deliverSubject` or `deliverGroup`, and a pull consumer's queue group, when it
+  has one, belongs to the fetch route the transport owns.  A pull binding whose
+  spec names a delivery subject is not refused; the field is unread.  Each mode
+  refuses its own invalid setting before any transport call: a push binding
+  without a deliver subject, a push window of zero, or a pull window of zero is
+  an `invalidConfiguration` failure.
+
+  This module is not imported by `Nats.lean` and is outside the core's import
+  graph: a caller imports `Nats.JetStream.Service` explicitly and supplies its
+  own client, consumer and transport.
+
+  <https://docs.nats.io/nats-concepts/jetstream/consumers#pushconsumers>
+  <https://docs.nats.io/nats-concepts/jetstream/consumers#pullconsumers>
+-/
+import Nats.JetStream.Delivery
+import Nats.JetStream.Runtime.Pull
+import Nats.JetStream.Runtime.Push
+import Nats.Msg
+import Nats.Wire
+
+namespace Nats
+namespace JetStream
+namespace Service
+
+open Nats.JetStream.Ack
+open Nats.JetStream.Runtime
+
+/-- The consumer a service reads: the delivery engine's configuration and the
+push route the consumer names. -/
+structure Spec where
+  /-- The consumer's effective delivery configuration, in the same monotonic
+  millisecond unit as the runtime's clock. -/
+  delivery : Delivery.Config
+  /-- The subject the consumer's server delivers to; required by the push mode
+  and unread by the pull mode. -/
+  deliverSubject : Option String := none
+  /-- The queue group the consumer names, when it names one; read by the push
+  mode and unread by the pull mode. -/
+  deliverGroup : Option String := none
+  deriving Repr, DecidableEq, BEq
+
+/-- How the service reads its consumer, with the settings of that mode.  The
+mode's transport surface is carried here, so a push caller supplies only the
+push operations and a pull caller only the pull operations. -/
+inductive Mode (Client Subscription Error : Type) where
+  /-- Read the consumer's delivery subject with the push runtime, joining the
+  consumer's queue group and holding at most the given number of handlers when
+  `maxInFlight` is `some n`. -/
+  | push (ops : Push.Ops Client Subscription Error) (maxInFlight : Option Nat)
+  /-- Fetch the consumer in batches with the pull runtime, holding at most
+  `window` deliveries and stopping at the absolute monotonic `deadlineMs`. -/
+  | pull (ops : Pull.Ops Client Error) (window : Nat) (deadlineMs : Nat)
+
+/-- What a completed handler decides about its delivery. -/
+inductive Outcome where
+  /-- Accept the delivery. -/
+  | ack
+  /-- Reject the delivery and request its redelivery now. -/
+  | nak
+  /-- Keep the delivery pending and restart its acknowledgement wait. -/
+  | working
+  /-- Stop delivering the message; it is neither acknowledged nor redelivered. -/
+  | term
+  deriving Repr, DecidableEq, BEq
+
+/-- What a handler asks the service to do besides settling. -/
+inductive Reply where
+  /-- Settle the delivery with this outcome and publish no result. -/
+  | settle (outcome : Outcome)
+  /-- Publish `body` on `inbox`, then settle the delivery with this outcome.
+  A refused publication settles `.nak` instead. -/
+  | answer (inbox : String) (body : Nats.Wire.Bytes) (outcome : Outcome)
+  deriving Repr, BEq
+
+/-- A handler bound to a consumer: the delivery, its acknowledgement address
+when the message's reply names one, and what to do with it. -/
+abbrev Handler := Nats.Msg → Option AckAddress → IO Reply
+
+/-- One bound service value: the consumer, the mode, the handler the caller
+binds, and how an optional result is published. -/
+structure Binding (Client Subscription Error : Type) where
+  /-- The consumer the service reads. -/
+  spec : Spec
+  /-- How the service reads it. -/
+  mode : Mode Client Subscription Error
+  /-- The handler every delivery reaches. -/
+  handler : Handler
+  /-- Publish the handler's optional result on the payload's inbox. -/
+  publish : Client → String → Nats.Wire.Bytes → IO (Except Error Unit)
+  /-- Report a refused result publication before its delivery is negatively
+  acknowledged. -/
+  onRefused : String → Error → IO Unit := fun _ _ => pure ()
+
+/-- Why a service stopped cleanly. -/
+inductive End where
+  /-- The transport ended without a cause. -/
+  | closed
+  /-- The pull mode's deadline was reached. -/
+  | deadline
+  /-- The transport ended with the cause it reported. -/
+  | closedWith (cause : String)
+  deriving Repr, DecidableEq, BEq
+
+/-- A service failure. -/
+inductive Failure (Error : Type) where
+  /-- The binding's own configuration is invalid and no transport call was
+  made. -/
+  | invalidConfiguration (message : String)
+  /-- The push runtime failed. -/
+  | push (failure : Push.Failure Error)
+  /-- The pull runtime failed. -/
+  | pull (failure : Pull.Failure Error)
+  deriving Repr, BEq
+
+/-- Map the binding's outcome one-to-one to the push runtime's. -/
+private def toPush : Outcome → Push.Outcome
+  | .ack => .ack
+  | .nak => .nak
+  | .working => .working
+  | .term => .term
+
+/-- Map the binding's outcome one-to-one to the pull runtime's. -/
+private def toPull : Outcome → Pull.Outcome
+  | .ack => .ack
+  | .nak => .nak
+  | .working => .working
+  | .term => .term
+
+/-- Publish a reply's optional result and return the outcome the runtime
+settles with.
+
+A `.settle` reply returns its outcome with no publication.  An `.answer` reply
+awaits its publication on the payload's inbox: a successful publication returns
+the handler's outcome, and a refused one reports through `onRefused` and returns
+`.nak`, so the runtime rejects the delivery. -/
+private def answer {Client Subscription Error : Type}
+    (binding : Binding Client Subscription Error) (client : Client) :
+    Reply → IO Outcome
+  | .settle outcome => pure outcome
+  | .answer inbox body outcome => do
+    let published ← binding.publish client inbox body
+    match published with
+    | .ok () => pure outcome
+    | .error error =>
+      binding.onRefused inbox error
+      pure .nak
+
+/-- Run the binding's consumer on one client until the transport ends or the
+pull deadline is reached, and report the typed end.
+
+The handler is part of the value, so a caller constructs one `Binding` and runs
+it with the client alone.  The mode decides which runtime runs: the push mode
+refuses a spec without a deliver subject and a zero in-flight window before it
+calls any push operation, and the pull mode refuses a zero window before it
+calls any pull operation.  A clean push end is `.closed`; the pull mode's
+deadline is `.deadline`, its clean transport end is `.closed`, and a transport
+end with a cause becomes `.closedWith` that cause.  Every runtime failure is
+reported as the matching `Failure`.
+
+A `Reply.answer`'s result is published before that delivery's settlement is
+handed to the runtime, so the runtime cannot publish the settlement first. -/
+def run {Client Subscription Error : Type} (binding : Binding Client Subscription Error)
+    (client : Client) : IO (Except (Failure Error) End) := do
+  match binding.mode with
+  | .push ops maxInFlight =>
+    match binding.spec.deliverSubject with
+    | none =>
+      return .error (.invalidConfiguration
+        "a push service needs the consumer's deliver subject")
+    | some subject =>
+      if maxInFlight = some 0 then
+        return .error (.invalidConfiguration "maxInFlight must be positive")
+      else
+        let config : Push.Config :=
+          { delivery := binding.spec.delivery
+            subject := subject
+            deliverGroup := binding.spec.deliverGroup
+            maxInFlight := maxInFlight }
+        let handler : Nats.Msg → Option AckAddress → IO Push.Outcome :=
+          fun message address => do
+            let reply ← binding.handler message address
+            pure (toPush (← answer binding client reply))
+        match ← Push.run ops client config handler with
+        | .ok () => return .ok .closed
+        | .error failure => return .error (.push failure)
+  | .pull ops window deadlineMs =>
+    if window = 0 then
+      return .error (.invalidConfiguration
+        "the pull window must be at least one")
+    else
+      let config : Pull.Config :=
+        { delivery := binding.spec.delivery
+          window := window
+          deadlineMs := deadlineMs }
+      let handler : AckAddress → Nats.Msg → IO Pull.Outcome :=
+        fun address message => do
+          let reply ← binding.handler message (some address)
+          pure (toPull (← answer binding client reply))
+      match ← Pull.run ops client config handler with
+      | .ok .deadline => return .ok .deadline
+      | .ok (.closed none) => return .ok .closed
+      | .ok (.closed (some cause)) => return .ok (.closedWith cause)
+      | .error failure => return .error (.pull failure)
+
+end Service
+end JetStream
+end Nats

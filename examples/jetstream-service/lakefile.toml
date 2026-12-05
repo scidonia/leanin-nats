@@ -56,3 +56,21 @@ root = "JetStreamServicePullServer"
 [[lean_exe]]
 name = "jetstream-service-push-fault-server"
 root = "JetStreamServicePushFaultServer"
+
+# A test-only executable: the live binding contract.  It is an in-process
+# library caller that binds push and pull services through
+# `Nats.JetStream.Service` and observes the broker's protocol trace, so it
+# imports the new module the default targets do not.  It is not a default
+# target; the gate builds it by name before it runs the binding scenario.
+[[lean_exe]]
+name = "jetstream-service-binding-contract"
+root = "JetStreamServiceBindingContract"
+
+# A test-only executable: the live push-window contract.  It is an in-process
+# library caller that runs the service binding in push mode over the example's
+# own push operations, for a consumer the driver creates with a queue group and
+# a finite handler window.  It is not a default target; the gate builds it by
+# name before it runs the push-window scenario.
+[[lean_exe]]
+name = "jetstream-service-push-window-contract"
+root = "JetStreamServicePushWindowContract"

@@ -5,11 +5,12 @@
   substituted publisher: the first result it is asked to publish returns a
   local `ClientError` without sending anything, and every later result
   delegates to the client's own `clientResult` over the real connection.
-  Everything else — the stream and `push-worker` consumer it ensures, the work
-  payload it decodes, the `-NAK` the flow loop sends for a refused publication,
-  and the `+ACK` it sends after a successful retry — is the path
-  `jetstream-service-push-server` runs, so the redelivery observed against a
-  broker belongs to that path rather than to a second implementation of it.
+  Everything else — the stream and `push-worker` consumer it ensures, the
+  work payload it decodes, the `-NAK` the push runtime publishes when the
+  binding reports a refused result, and the `+ACK` it sends after a
+  successful retry — is the path `jetstream-service-push-server` runs, so
+  the redelivery observed against a broker belongs to that path rather than
+  to a second implementation of it.
 
   The refusal is made here, by this module's entry point.  The ordinary push
   server has no fault switch, and this executable is not a default target: the
