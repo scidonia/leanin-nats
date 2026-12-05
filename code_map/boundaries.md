@@ -7,7 +7,7 @@ none of them establishes anything about a server.
 
 ## 1. What is proven
 
-164 theorems are audited by the gate: 82 in `Nats/Connection/Invariants.lean:85-219`,
+164 theorems are audited by the gate in the default build: 82 in `Nats/Connection/Invariants.lean:85-219`,
 38 in `Nats/Client/Invariants.lean:24-94`, 38 in
 `Nats/Service/Invariants.lean:17-281` and 6 in
 `Nats/JetStream/Invariants.lean:21-27`. The delivery theorem is also audited beside
@@ -209,6 +209,20 @@ server redelivered a message, accepted an acknowledgement, agreed with the pendi
 count, or sent no more than the batch the caller asked for. `Submit` has no theorem:
 its classification, route correlation and retry identity are model-checked only.
 
+**The policy log.** Three further results, outside the default build, state the
+service delivery policy's pure dedupe log
+(`Nats/JetStream/Service/Policy/Invariants.lean`): `Log.record_bounded` (`:96`)
+keeps a recorded log's entry list at most `capacity` long; `Log.record_lookup_self`
+(`:103`) has a positive-capacity log answer for the key it just recorded with the
+recorded outcome; and `Log.record_lookup_other` (`:114`) says recording one key
+never changes another key's surviving settlement. Their witnesses are two
+eviction-branch examples after the statements. The module is imported by nothing,
+and the policy module deliberately does not import it, so these three are
+registered with `#assert_core_axioms` at `:165-168` but audited only when it is
+built by name; the default build's 164 stays the four-file count. The limits are
+the model's: a recorded decision is a value, and no result says a delivery was
+deduped, a handler ran, or a broker redelivered.
+
 **Message ownership.** Eight further gated results state the byte boundary of the
 receive and hand-over path, and they are not C-numbered. The one frame copy
 (`OwnFrame.ownFrame_copies_exact_prefix`, `Nats/Connection/Invariants/OwnFrame.lean:10`)
@@ -236,12 +250,12 @@ the theorem state the property a reader had in mind.
 
 ## 2. What is checked
 
-431 checks are registered across eight groups and run by `nats-test`
+432 checks are registered across eight groups and run by `nats-test`
 (`NatsTest/Main.lean:20-30`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
 (`NatsTest/Info.lean:113`), 66 credentials (`NatsTest/Auth.lean:694`), 81 machine
-(`NatsTest/Connection.lean:1090`), 56 client-model checks
+(`NatsTest/Connection.lean:1090`), 57 client-model checks
 (`NatsTest/Client.lean:17-24`) — 14 headers, 3 inbound, 5 subject, 6 queue, 8 request
-and 20 session — 173 JetStream checks (`NatsTest/JetStream.lean:7-47`) — 14 stream
+and 21 session — 173 JetStream checks (`NatsTest/JetStream.lean:7-47`) — 14 stream
 config, 9 consumer config, 14 acknowledgement, 14 stream administration, 12 consumer
 administration, 11 consumer transitions, 13 pull request and status, 7 fetch
 receive, 6 message get, 7 KV, 9 object, 13 delivery, 6 submit, 9 runtime push, 10
@@ -437,10 +451,21 @@ The core library does not provide these, and no theorem is about them:
   recovered by redelivery), the KV example's ten bucket contracts (KV1–KV10),
   the object example's eight contracts (JO1 and JO3–JO8 against a broker; JO2
   over a caller-supplied fake), the administration example's three contracts
-  (AD1–AD3), and the service example's four scenarios (JS1 push completion and
+  (AD1–AD3), the service example's four scenarios (JS1 push completion and
   acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4
-  pull failure exit), against a local `nats-server` v2.15.3; JO2 is not a broker
-  observation, and JS4 kills its broker with `SIGKILL`. The `INFO` reader
+  pull failure exit), the queue example's JQ1 (a grouped
+  explicit-acknowledgement consumer on the direct `Push.run` route; grouped
+  `.all`/`.none` and the flow runtime are unpromised), the push-window example's
+  PW1 (live order, omitted default and zero window) and PW1-CAP (the finite cap
+  over a caller-supplied fake), the service-micro example's SM1–SM7 (SM1–SM4 and
+  SM7 against a broker; SM5 and SM6 refuse a definition before any broker call),
+  and the dead-letter example's JDP1–JDP3 (selectors `duplicate`,
+  `dead-letter` and `eviction`; JDP1 is sequential dedupe, so concurrent
+  same-key deliveries are a documented boundary), against a local
+  `nats-server` v2.15.3; JO2 is not a broker observation, and JS4 kills its
+  broker with `SIGKILL`. JSB1 and JSB2 are focused library-caller scenarios of
+  the binding and the grouped and bounded push window; they are not gate steps.
+  The `INFO` reader
   does parse the `jetstream` flag (`Nats/Info.lean:320,402`), but neither
   `Nats.Connection`, the client model nor the JetStream value and model modules
   read it. The core supplies the JetStream models and the transport-neutral
@@ -533,7 +558,7 @@ none of them says anything about another server version, a proxy or a trust stor
   (`Nats/JetStream/Invariants/Delivery.lean:947-948`), so the four-file count names
   it once while a build reports it twice. The
   check counts come from `nix develop -c lake build nats-test` followed by
-  `nix develop -c .lake/build/bin/nats-test`, whose tally is `431 checks passed`; the
+  `nix develop -c .lake/build/bin/nats-test`, whose tally is `432 checks passed`; the
   JetStream subtotal of 173 is the number the sixteen run modules under
   `NatsTest/JetStream/` register (seventeen imports including the compile-only
   `Umbrellas`) — the original eleven contribute 14, 9, 14, 14, 12, 11, 13, 7, 6, 7
@@ -552,6 +577,10 @@ none of them says anything about another server version, a proxy or a trust stor
     Nats/Service/Invariants.lean Nats/JetStream/Invariants.lean | wc -l
   ```
 
-  which prints `164` (82 + 38 + 38 + 6).
+  which prints `164` (82 + 38 + 38 + 6). The policy log's three results are
+  registered in a fifth file,
+  `Nats/JetStream/Service/Policy/Invariants.lean:165-168`, which the default
+  build does not import; the four-file command above therefore still prints
+  `164`, and the three are audited only when that module is built by name.
 - The gate runs on `nix develop -c lake build`; the checks run on
   `nix develop -c .lake/build/bin/nats-test` (`AGENTS.md:5-11`).

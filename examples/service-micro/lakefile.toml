@@ -1,0 +1,29 @@
+name = "examples-service-micro"
+version = "0.1.0"
+license = "Apache-2.0"
+licenseFiles = ["../../LICENSE"]
+defaultTargets = ["micro-server", "micro-client"]
+
+# The example uses the packages from outside: the core for the micro protocol
+# and the service model, the TCP transport for the socket.  It imports only
+# published modules.
+[[require]]
+name = "nats"
+path = "../.."
+
+[[require]]
+name = "transport-tcp"
+path = "../../packages/transport-tcp"
+
+# The definition is a library so the server entry point and a contract driver
+# build the same service value.
+[[lean_lib]]
+name = "MicroService"
+
+[[lean_exe]]
+name = "micro-server"
+root = "MicroServer"
+
+[[lean_exe]]
+name = "micro-client"
+root = "MicroClient"

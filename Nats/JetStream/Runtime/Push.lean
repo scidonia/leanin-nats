@@ -11,10 +11,11 @@
   The loop is transport-neutral.  `Ops` is the transport surface the runtime is
   parameterized over, by the client, subscription, and error types each
   transport supplies, so this module depends only on the message and
-  acknowledgement types and on the toolchain's standard library.  `subscribe`,
-  `next`, `settle` and `nowMs` are what this loop calls, with
-  `flush` ordering the first read after the server has processed the interest
-  and `unsubscribe` withdrawing it when that ordering fails.
+  acknowledgement types and on the toolchain's standard library.  `subscribe`
+  — or the queue-aware `subscribeWithQueue` a grouped transport overrides —
+  `next`, `settle` and `nowMs` are what this loop calls, with `flush` ordering
+  the first read after the server has processed the interest and `unsubscribe`
+  withdrawing it when that ordering fails.
 
   The handler receives the delivery and its parsed acknowledgement address:
   `some` when the message's reply subject parses as an acknowledgement subject,
@@ -27,12 +28,26 @@
   Reading and handling are separate.  The reading loop takes one delivery at a
   time from the subscription and hands it to a task of its own, so a slow
   handler delays only its own delivery: later deliveries are read, examined and
-  dispatched while it runs.  Every decision about a delivery — whether the
-  engine accepts it, which settlement is published for it, and what an `.all`
-  acknowledgement may settle — is made under one coordinator mutex, so
-  concurrent completions are serialized even though the handler work is not.
-  The loop waits for every handler task it started before it returns, and its
-  result carries the first failure it observed.
+  dispatched while it runs.  A finite `Config.maxInFlight` bounds that
+  concurrency: the loop takes one handler slot before it dispatches a delivery
+  and waits for a freed slot when the window is full, so a burst against slow
+  handlers never runs more handler invocations than the configured cap.  The
+  default `none` is unbounded and keeps the earlier behavior.  Every decision
+  about a delivery — whether the engine accepts it, which settlement is
+  published for it, and what an `.all` acknowledgement may settle — is made
+  under one coordinator mutex, so concurrent completions are serialized even
+  though the handler work is not.  The loop waits for every handler task it
+  started before it returns, and its result carries the first failure it
+  observed.
+
+  With an unbounded window a settlement is published when its handler
+  completes, so settlements may follow handler-completion order.  With a finite
+  window the runtime records each delivery it reads in consumer-delivery order
+  and publishes the explicit acknowledgement and the failure negative
+  acknowledgement from that record in order, so a slow earlier handler does not
+  let a later delivery's explicit acknowledgement or failure NAK settle first.
+  `.all` acknowledgements, `working` decisions and deferred retries remain
+  supported, but they are outside the ordering this contract states.
 
   Under `.explicit` and `.all` the loop keeps the delivery engine's model: an
   addressed delivery is taken before it is dispatched, so a sequence the engine
@@ -117,17 +132,38 @@ open Nats.JetStream.Ack
 Each transport supplies its own client, subscription, and error type and its
 own implementation of these operations; the runtime never invents an error.
 
-`subscribe` claims the consumer's delivery subject, `next` reads the next
-message that subscription received — `none` once it ended — and `unsubscribe`
-withdraws the claim.  `settle` publishes one settlement command on a delivery's
-exact raw acknowledgement subject.  `nowMs` is the monotonic clock, in
-milliseconds, that a take deadline and a negative or working acknowledgement's
-observation time come from.  `flush` waits for the transport's acknowledgement
-up to the given milliseconds, and `errorMessage` renders a transport error for
-a reported fault. -/
+`subscribe` claims the consumer's delivery subject as the only member of its
+interest, and `subscribeWithQueue` claims it as one member of a queue group
+when the consumer names one; `next` reads the next message that subscription
+received — `none` once it ended — and `unsubscribe` withdraws the claim.
+`settle` publishes one settlement command on a delivery's exact raw
+acknowledgement subject.  `nowMs` is the monotonic clock, in milliseconds, that
+a take deadline and a negative or working acknowledgement's observation time
+come from.  `flush` waits for the transport's acknowledgement up to the given
+milliseconds, and `errorMessage` renders a transport error for a reported
+fault.
+
+A transport whose subscription route can join a queue group overrides
+`subscribeWithQueue`; its default ignores the group and delegates to
+`subscribe`, so a transport without that route, and a consumer that names no
+group, keep the subject-only subscription. -/
 structure Ops (Client Subscription Error : Type) where
   /-- Subscribe to the consumer's delivery subject. -/
   subscribe : Client → String → IO (Except Error Subscription)
+  /-- Subscribe to the consumer's delivery subject as one member of a queue
+  group; `none` names no group.
+
+  A transport that can join the group overrides this.  The default ignores the
+  group and delegates to `subscribe`, so a transport without a queue-group
+  route keeps its subject-only behavior rather than inventing a refusal.
+
+  The default is fixed where the record is constructed, so it delegates to the
+  `subscribe` of that construction.  A record update that replaces `subscribe`
+  on an existing value therefore keeps the earlier default: a transport that
+  changes `subscribe` also sets this field, or constructs a fresh literal. -/
+  subscribeWithQueue : Client → String → Option String →
+    IO (Except Error Subscription) :=
+    fun client subject _group => subscribe client subject
   /-- Withdraw a subscription. -/
   unsubscribe : Client → Subscription → IO (Except Error Unit)
   /-- The next message a subscription received, or `none` once it ended. -/
@@ -164,6 +200,23 @@ structure Config where
   delivery : Delivery.Config
   /-- The subject the consumer's server delivers messages to. -/
   subject : String
+  /-- The queue group the consumer names, when it names one.  `none` is the
+  subject-only subscription: a consumer without a group keeps a single
+  worker's interest. -/
+  deliverGroup : Option String := none
+  /-- The most handler invocations that may run at once.
+
+  `none` is unbounded — the behavior a caller that leaves this unset keeps:
+  every accepted delivery is dispatched as soon as it is read, and each
+  delivery's settlement is published when its handler completes.  `some n`
+  keeps at most `n` handler invocations running, holding a delivery until a
+  slot frees, and publishes the explicit acknowledgement and the failure
+  negative acknowledgement in consumer-delivery order. `.all` acknowledgements,
+  `working` decisions and deferred retries remain supported but are outside that
+  ordering contract. A caller that sets a finite window must pass
+  `n > 0`: a window of zero is rejected before subscribing with a handler
+  failure identifying the invalid configuration. -/
+  maxInFlight : Option Nat := none
   deriving Repr, DecidableEq, BEq
 
 /-- A runtime failure.
@@ -173,11 +226,10 @@ clean return the subscription would otherwise produce. -/
 inductive Failure (Error : Type) where
   /-- A subscription the transport refused. -/
   | transport (error : Error)
-  /-- A handler that raised, with its exception's message.
-
-  The message is the handler's own.  When the withdrawal that ends the loop is
-  refused, the transport's rendering of that refusal follows it, so the
-  failure still names the handler first. -/
+  /-- A handler that raised, or an invalid push configuration rejected before
+  subscribing. Handler messages contain the exception text; invalid
+  configuration messages begin `invalid Push config:`. This existing variant
+  carries configuration errors because `Failure` has no dedicated case. -/
   | handler (message : String)
   /-- A settlement-requiring outcome for a delivery with no parsed
   acknowledgement address, so no settlement can be published for it. -/
@@ -255,6 +307,26 @@ private structure Planned where
   address : Option AckAddress
   /-- The raw reply subject and parsed address a settlement publishes on. -/
   acknowledgement : Option Acknowledgement
+  /-- The delivery's position in the ordered publication queue when a finite
+  window orders the settlements; `none` when settlements publish on handler
+  completion. -/
+  ordinal : Option Nat := none
+
+/-- A redelivery the runtime remembered while the sequence's handler ran.
+
+It becomes the next attempt when the handler rejects the delivery, and is
+discarded without settling when the handler restarts the wait or accepts the
+delivery.  `ordinal` is its position in the ordered publication queue when a
+finite window orders settlements: the position is taken when the redelivery is
+read, so a retry attempt settles where the consumer delivered it, not where it
+was dispatched. -/
+private structure Deferred where
+  /-- The redelivered message, exactly as received. -/
+  message : Nats.Msg
+  /-- The raw reply subject and parsed address it carries. -/
+  acknowledgement : Acknowledgement
+  /-- Its ordered publication position, when a finite window is configured. -/
+  ordinal : Option Nat
 
 /-- Where a stream sequence stands in the runtime's completion frontier. -/
 private inductive Stage where
@@ -281,7 +353,7 @@ because a cumulative acknowledgement at or above that position would settle the
 sequence on the server.  It is kept across a retry, so a negative or working
 decision keeps withholding a later acknowledgement even when the redelivery
 carries a different consumer sequence.  `deferred` holds a redelivery of the
-sequence that arrived while its handler was still running. -/
+  sequence that arrived while its handler was still running. -/
 private structure Tracked where
   /-- The delivery's stream sequence, the engine's identity for it. -/
   streamSeq : Nat
@@ -289,8 +361,9 @@ private structure Tracked where
   consumerSeq : Nat
   /-- Where the sequence stands in the runtime's frontier. -/
   stage : Stage
-  /-- A redelivery that arrived while the handler was running. -/
-  deferred : Option (Nats.Msg × Acknowledgement)
+  /-- A redelivery that arrived while the handler was running, with the
+  publication position it was read at. -/
+  deferred : Option Deferred
 
 /-- An `.all` acknowledgement the frontier withholds until the deliveries ahead
 of it have terminal handler decisions. -/
@@ -300,8 +373,32 @@ private structure Held where
   /-- The delivery whose reply subject publishes it. -/
   acknowledgement : Acknowledgement
 
+/-- Where one delivery read while a finite window orders settlements stands in
+the ordered publication queue. -/
+private inductive PublicationState where
+  /-- The delivery was read and dispatched; its handler has not decided yet. -/
+  | pending
+  /-- A redelivery read while its sequence's handler ran.  It becomes the next
+  attempt when that handler rejects the delivery, and is discarded without
+  settling otherwise. -/
+  | deferred
+  /-- The handler decided; the settlement publishes when the entries ahead of
+  it have published.  `withheld` marks an `.all` acknowledgement whose
+  completion frontier has not opened yet. -/
+  | decided (acknowledgement : Acknowledgement)
+      (settlement : Delivery.Settlement) (withheld : Bool)
+
+/-- One position in the ordered publication queue: the deliveries are published
+in the order they were read, which is the order the consumer delivered them. -/
+private structure Publication where
+  /-- The position, unique per delivery read. -/
+  ordinal : Nat
+  /-- Where the delivery stands in the queue. -/
+  state : PublicationState
+
 /-- The coordinator's state: the delivery engine's model, the runtime's own
-completion frontier, the withheld acknowledgements, and the first failure.
+completion frontier, the withheld acknowledgements, the ordered publication
+queue, and the first failure.
 
 Every field is read and written under the coordinator mutex, so a handler
 completion and the reading loop never act on a partly updated model. -/
@@ -310,8 +407,16 @@ private structure Coordination (Error : Type) where
   engine : Delivery.State
   /-- The stream sequences the runtime accepted and has not yet finished with. -/
   tracked : List Tracked
-  /-- `.all` acknowledgements waiting for the frontier to open. -/
+  /-- `.all` acknowledgements waiting for the frontier to open.  An unbounded
+  run keeps them here; a run with a finite window records the same decision in
+  `publications` instead. -/
   held : List Held
+  /-- The deliveries read since the loop started, in consumer-delivery order,
+  with their settlement decisions.  Empty unless a finite `maxInFlight` orders
+  settlements, because an unbounded run publishes on handler completion. -/
+  publications : List Publication
+  /-- The position the next delivery read is given. -/
+  nextOrdinal : Nat
   /-- The first failure the loop observed; `none` until one occurs. -/
   failure : Option (Failure Error)
   /-- Whether a handler failure has stopped the loop: no further dispatch or
@@ -320,15 +425,122 @@ private structure Coordination (Error : Type) where
   /-- Whether a handler failure has already claimed the loop's withdrawal, so
   only one task withdraws the subscription. -/
   withdrawn : Bool
+  /-- Whether a transport failure has ended settlement: no further decision or
+  publication is attempted once it is set.  An unbounded run also sets it on a
+  handler failure, because it publishes nothing after the loop's first
+  failure; a bounded run keeps draining in delivery order instead. -/
+  halted : Bool
+  /-- The position of a handler exception's negative acknowledgement that has
+  not been attempted yet, so a bounded run whose handlers have all returned can
+  still make that mandatory attempt in its delivery order. -/
+  pendingException : Option Nat
 
 /-- The coordinator's state before any delivery is read. -/
 private def Coordination.initial {Error : Type} : Coordination Error :=
   { engine := { pending := [], ackFloor := 0, deliveredSeqs := [] }
     tracked := []
     held := []
+    publications := []
+    nextOrdinal := 0
     failure := none
     stopped := false
-    withdrawn := false }
+    withdrawn := false
+    halted := false
+    pendingException := none }
+
+/-- Discard one position from the ordered publication queue.
+
+A position is discarded when the delivery it belongs to publishes no
+settlement: a redelivery the handler did not retry, or one the engine no
+longer holds. -/
+private def dropPublication {Error : Type} (coordination : Coordination Error)
+    (ordinal : Nat) : Coordination Error :=
+  { coordination with
+      publications :=
+        coordination.publications.filter fun entry => entry.ordinal != ordinal }
+
+/-- Take the next position in the ordered publication queue. -/
+private def registerPublication {Error : Type}
+    (coordination : Coordination Error) (state : PublicationState) :
+    Nat × Coordination Error :=
+  (coordination.nextOrdinal,
+   { coordination with
+       publications :=
+         coordination.publications ++
+           [{ ordinal := coordination.nextOrdinal, state := state }]
+       nextOrdinal := coordination.nextOrdinal + 1 })
+
+/-- Take a position for an accepted delivery when a finite window orders
+settlements; `none` otherwise, because an unbounded run publishes on
+completion. -/
+private def registerAccepted {Error : Type} (config : Config)
+    (coordination : Coordination Error) :
+    Option Nat × Coordination Error :=
+  if config.maxInFlight.isSome then
+    let (ordinal, coordination) := registerPublication coordination .pending
+    (some ordinal, coordination)
+  else
+    (none, coordination)
+
+/-- Take a position for a redelivery read while its sequence's handler runs,
+when a finite window orders settlements. -/
+private def registerRedelivery {Error : Type} (config : Config)
+    (coordination : Coordination Error) :
+    Option Nat × Coordination Error :=
+  if config.maxInFlight.isSome then
+    let (ordinal, coordination) := registerPublication coordination .deferred
+    (some ordinal, coordination)
+  else
+    (none, coordination)
+
+/-- Record a delivery's decided settlement at its position in the ordered
+publication queue. -/
+private def decidePublication {Error : Type}
+    (coordination : Coordination Error) (ordinal : Nat)
+    (addressed : Acknowledgement) (settlement : Delivery.Settlement)
+    (withheld : Bool) : Coordination Error :=
+  { coordination with
+      publications := coordination.publications.map fun entry =>
+        if entry.ordinal == ordinal then
+          { entry with state := .decided addressed settlement withheld }
+        else entry }
+
+/-- Turn a remembered redelivery's position into a waiting attempt. -/
+private def promotePublication {Error : Type}
+    (coordination : Coordination Error) (ordinal : Nat) : Coordination Error :=
+  { coordination with
+      publications := coordination.publications.map fun entry =>
+        if entry.ordinal == ordinal then { entry with state := .pending }
+        else entry }
+
+/-- The active-handler window a finite `Config.maxInFlight` bounds: its cap, the
+count of handler invocations holding a slot, and the condition a dispatcher
+waits on when every slot is taken.
+
+The window is constructed only for a finite cap, so an unbounded run allocates
+neither the count nor its condition variable. -/
+private structure Window where
+  /-- The most handler invocations that may hold a slot at once. -/
+  limit : Nat
+  /-- The handler invocations currently holding a slot. -/
+  active : Std.Mutex Nat
+  /-- Signalled whenever a handler invocation releases its slot. -/
+  slotFree : Std.Condvar
+
+/-- Wait until fewer than `window.limit` handler invocations run, then take one
+slot.
+
+The wait is on the window's condition variable, not on the coordinator mutex,
+so completions and settlements proceed while a delivery waits for its slot. -/
+private def acquireSlot (window : Window) : IO Unit :=
+  window.active.atomicallyOnce window.slotFree
+    (fun count => do return (← count.get) < window.limit)
+    (fun count => count.modify fun running => running + 1)
+
+/-- Release a handler slot and wake a waiting dispatcher. -/
+private def releaseSlot (window : Window) : IO Unit := do
+  window.active.atomically (modify fun running => running - 1)
+  window.slotFree.notifyAll
 
 /-- Move one stream sequence to a stage, leaving the other entries as they
 are. -/
@@ -339,13 +551,25 @@ private def stageOf (tracked : List Tracked) (streamSeq : Nat)
     else entry
 
 /-- Mark one stream sequence terminal and discard any redelivery held for it:
-a settled sequence is never retried. -/
-private def terminate (tracked : List Tracked) (streamSeq : Nat) :
-    List Tracked :=
-  tracked.map fun entry =>
-    if entry.streamSeq == streamSeq then
-      { entry with stage := .terminal, deferred := none }
-    else entry
+a settled sequence is never retried, so the redelivery publishes nothing and
+its position in the ordered publication queue is released. -/
+private def terminate {Error : Type} (coordination : Coordination Error)
+    (streamSeq : Nat) : Coordination Error :=
+  let dropped :=
+    (coordination.tracked.find? (fun entry => entry.streamSeq == streamSeq)).bind
+      fun entry => entry.deferred
+  let coordination :=
+    { coordination with
+        tracked := coordination.tracked.map fun entry =>
+          if entry.streamSeq == streamSeq then
+            { entry with stage := .terminal, deferred := none }
+          else entry }
+  match dropped with
+  | some deferred =>
+    match deferred.ordinal with
+    | some ordinal => dropPublication coordination ordinal
+    | none => coordination
+  | none => coordination
 
 /-- Discard the terminal entries the engine's floor has crossed: a redelivery
 of such a sequence is stale to the engine too, so the runtime no longer needs
@@ -395,7 +619,9 @@ private partial def publishAll {Client Subscription Error : Type}
     match ← ops.settle client addressed.subject settlement with
     | .error error =>
       pure { coordination with
-              failure := some (.transport error), stopped := true }
+              failure := some (.transport error)
+              stopped := true
+              halted := true }
     | .ok () => do
       let engine :=
         Delivery.step config.delivery coordination.engine
@@ -416,6 +642,61 @@ private def drainHeld {Client Subscription Error : Type}
   else
     pure (prune { published with held := remaining })
 
+/-- Publish the settlements at the front of the ordered queue, in
+consumer-delivery order, until the first delivery without a publishable
+decision.
+
+An `.all` acknowledgement the frontier withheld is re-checked here, because a
+terminal decision can open the frontier for it.  A settlement the transport
+refuses ends settlement, and the refusal is the run's result unless the run
+already carries the handler failure it is draining.  The walk stops once it has
+published the handler failure's negative acknowledgement, because the loop
+publishes nothing after its first failure. -/
+private partial def publishOrdered {Client Subscription Error : Type}
+    (ops : Ops Client Subscription Error) (client : Client) (config : Config)
+    (coordination : Coordination Error) : IO (Coordination Error) := do
+  match coordination.publications with
+  | [] => pure coordination
+  | entry :: rest =>
+    match entry.state with
+    | .pending | .deferred => pure coordination
+    | .decided addressed settlement withheld =>
+      if withheld then
+        if blockedAt coordination addressed.address.consumerSeq then
+          pure coordination
+        else
+          publishOrdered ops client config
+            { coordination with
+                publications :=
+                  { entry with state := .decided addressed settlement false }
+                    :: rest }
+      else
+        let target := coordination.pendingException == some entry.ordinal
+        match ← ops.settle client addressed.subject settlement with
+        | .error error =>
+          pure { coordination with
+                  failure :=
+                    if coordination.failure.isNone || target then
+                      some (.transport error)
+                    else coordination.failure
+                  stopped := true
+                  halted := true
+                  pendingException := none
+                  publications := rest }
+        | .ok () =>
+          let engine :=
+            Delivery.step config.delivery coordination.engine
+              (.settle addressed.address settlement)
+          if target then
+            pure { coordination with
+                    engine := engine
+                    halted := true
+                    pendingException := none
+                    publications := rest }
+          else
+            publishOrdered ops client config
+              { coordination with engine := engine, publications := rest }
+
 /-- Examine one delivery under the coordinator mutex and decide whether to
 dispatch it.
 
@@ -429,7 +710,7 @@ so a negative decision can retry it.
 The take reads the clock here, before the handler is started, because a
 delivery's acknowledgement wait begins when it arrives. -/
 private def plan {Client Subscription Error : Type}
-    (ops : Ops Client Subscription Error) (config : Config)
+    (ops : Ops Client Subscription Error) (client : Client) (config : Config)
     (coordination : Std.Mutex (Coordination Error))
     (message : Nats.Msg) (acknowledgement : Option Acknowledgement) :
     IO (Option Planned) :=
@@ -461,12 +742,32 @@ private def plan {Client Subscription Error : Type}
             -- The same stream sequence, redelivered while its handler runs.
             -- It is not a second message: settle it once, through the
             -- running attempt, and keep it for a retry if that attempt
-            -- rejects its delivery.
+            -- rejects its delivery.  An older remembered redelivery is
+            -- replaced, and its publication position is released because it
+            -- will never settle.
+            let replaced :=
+              (entry.deferred.bind fun previous => previous.ordinal).isSome
+            let current :=
+              match entry.deferred with
+              | some previous =>
+                match previous.ordinal with
+                | some ordinal => dropPublication current ordinal
+                | none => current
+              | none => current
+            let (ordinal, current) := registerRedelivery config current
             let tracked := current.tracked.map fun other =>
               if other.streamSeq == entry.streamSeq then
-                { other with deferred := some (message, delivery) }
+                { other with
+                    deferred := some
+                      { message := message
+                        acknowledgement := delivery
+                        ordinal := ordinal } }
               else other
-            set ({ current with tracked := tracked } : Coordination Error)
+            let current := ({ current with tracked := tracked } : Coordination Error)
+            let current ←
+              if replaced then publishOrdered ops client config current
+              else pure current
+            set current
             return none
           | .awaiting => do
             let now ← ops.nowMs
@@ -478,11 +779,16 @@ private def plan {Client Subscription Error : Type}
               return none
             else
               let tracked := stageOf current.tracked delivery.address.streamSeq .active
-              set ({ current with engine := engine, tracked := tracked } : Coordination Error)
+              let (ordinal, current) :=
+                registerAccepted config
+                  ({ current with engine := engine, tracked := tracked }
+                    : Coordination Error)
+              set current
               return some
                 { message := message
                   address := some delivery.address
-                  acknowledgement := some delivery }
+                  acknowledgement := some delivery
+                  ordinal := ordinal }
         | none => do
           let now ← ops.nowMs
           let (engine, held) :=
@@ -498,17 +804,22 @@ private def plan {Client Subscription Error : Type}
                    consumerSeq := delivery.address.consumerSeq
                    stage := .active
                    deferred := none }]
-            set ({ current with engine := engine, tracked := tracked } : Coordination Error)
+            let (ordinal, current) :=
+              registerAccepted config
+                ({ current with engine := engine, tracked := tracked }
+                  : Coordination Error)
+            set current
             return some
               { message := message
                 address := some delivery.address
-                acknowledgement := some delivery }
+                acknowledgement := some delivery
+                ordinal := ordinal }
 
 /-- Record a failure unless the loop has already stopped.
 
 The first failure is the one the caller reads: a later failure, from a handler
 that was already running when the loop stopped, does not replace it. -/
-private def recordFailure {Error : Type}
+private def recordFailure {Error : Type} (config : Config)
     (coordination : Std.Mutex (Coordination Error)) (failure : Failure Error) :
     IO Unit :=
   coordination.atomically do
@@ -516,7 +827,10 @@ private def recordFailure {Error : Type}
     if current.failure.isSome then
       return ()
     else
-      set ({ current with failure := some failure, stopped := true }
+      set ({ current with
+              failure := some failure
+              stopped := true
+              halted := current.halted || config.maxInFlight.isNone }
         : Coordination Error)
 
 /-- Record a handler failure unless the loop has already stopped.
@@ -525,7 +839,7 @@ The first failure is the one the caller reads: a later failure, from a handler
 that was already running when the loop stopped, does not replace it.  The
 handler still withdraws the subscription through `claimWithdrawal`, because the
 reading loop must stop for any handler that raised. -/
-private def recordHandlerFailure {Error : Type}
+private def recordHandlerFailure {Error : Type} (config : Config)
     (coordination : Std.Mutex (Coordination Error)) (message : String) :
     IO Unit :=
   coordination.atomically do
@@ -534,8 +848,24 @@ private def recordHandlerFailure {Error : Type}
       return ()
     else
       set ({ current with
-              failure := some (.handler message), stopped := true }
+              failure := some (.handler message)
+              stopped := true
+              halted := current.halted || config.maxInFlight.isNone }
         : Coordination Error)
+
+/-- Stop new reads and dispatch under the coordinator, without recording a
+failure.
+
+A bounded run calls this when a handler raised, before the handler slot is
+released: a dispatcher waiting for capacity must not acquire the freed slot
+while the loop still looks runnable.  The failure and its ordered negative
+acknowledgement are recorded by the settlement that runs after the release, so
+the first failure remains the run's result. -/
+private def markStopped {Error : Type}
+    (coordination : Std.Mutex (Coordination Error)) : IO Unit :=
+  coordination.atomically do
+    let current ← get
+    set ({ current with stopped := true } : Coordination Error)
 
 /-- Claim the loop's withdrawal after a handler failure, reporting whether this
 task must perform it.
@@ -632,55 +962,73 @@ private def withdrawAfterRefusedSettlement {Client Subscription Error : Type}
 
 /-- Settle a decided accept.
 
-Under `.explicit` the acknowledgement settles its own delivery and is published
-at once.  Under `.all` it is cumulative, so it is published only when the
-frontier finds no delivery at or below its consumer sequence without a terminal
-decision; otherwise it is withheld.  Either way the decisions already waiting
-on this one are reconsidered, because this delivery's terminal decision is what
-may open the frontier for them.
+Under `.explicit` the acknowledgement settles its own delivery.  Under `.all`
+it is cumulative, so it is published only when the frontier finds no delivery at
+or below its consumer sequence without a terminal decision; otherwise it is
+withheld.  Either way the decisions already waiting on this one are
+reconsidered, because this delivery's terminal decision is what may open the
+frontier for them.
 
-The settlement publishes on the delivery's exact received reply subject. -/
+An unbounded run publishes at once, in the order the handlers decide, keeping
+withheld acknowledgements in the list they were withheld in.  A bounded run
+records the decision at the delivery's position in the ordered queue and
+publishes only the settlements whose position is due.  The settlement publishes
+on the delivery's exact received reply subject. -/
 private def settleAck {Client Subscription Error : Type}
     (ops : Ops Client Subscription Error) (client : Client) (config : Config)
     (coordination : Std.Mutex (Coordination Error))
-    (addressed : Acknowledgement) : IO (Option Planned) :=
+    (addressed : Acknowledgement) (ordinal : Option Nat) :
+    IO (Option Planned) :=
   coordination.atomically do
     let current ← get
-    if current.stopped then
+    if current.halted then
       return none
-    let current :=
-      ({ current with
-          tracked := terminate current.tracked addressed.address.streamSeq }
-        : Coordination Error)
+    let current := terminate current addressed.address.streamSeq
     match config.delivery.ackPolicy with
     | .all =>
       let blocked := blockedAt current addressed.address.consumerSeq
-      let current :=
-        if blocked then
-          ({ current with
-              held := current.held ++
-                [{ consumerSeq := addressed.address.consumerSeq
-                   acknowledgement := addressed }] } : Coordination Error)
-        else current
-      if blocked then
-        let drained ← drainHeld ops client config current
-        set drained
+      match ordinal with
+      | some ordinal => do
+        let current :=
+          decidePublication current ordinal addressed .ack blocked
+        set (prune (← publishOrdered ops client config current))
         return none
-      else
-        let published ←
-          publishAll ops client config current [(addressed, Delivery.Settlement.ack)]
-        if published.stopped then
-          set published
-          return none
-        else
-          let drained ← drainHeld ops client config published
+      | none =>
+        let current :=
+          if blocked then
+            ({ current with
+                held := current.held ++
+                  [{ consumerSeq := addressed.address.consumerSeq
+                     acknowledgement := addressed }] } : Coordination Error)
+          else current
+        if blocked then
+          let drained ← drainHeld ops client config current
           set drained
           return none
+        else do
+          let published ←
+            publishAll ops client config current
+              [(addressed, Delivery.Settlement.ack)]
+          if published.stopped then
+            set published
+            return none
+          else
+            let drained ← drainHeld ops client config published
+            set drained
+            return none
     | _ =>
-      let published ←
-        publishAll ops client config current [(addressed, Delivery.Settlement.ack)]
-      set (prune published)
-      return none
+      match ordinal with
+      | some ordinal => do
+        let current :=
+          decidePublication current ordinal addressed .ack false
+        set (prune (← publishOrdered ops client config current))
+        return none
+      | none =>
+        let published ←
+          publishAll ops client config current
+            [(addressed, Delivery.Settlement.ack)]
+        set (prune published)
+        return none
 
 /-- Settle a decided term.
 
@@ -691,56 +1039,109 @@ reconsidered. -/
 private def settleTerm {Client Subscription Error : Type}
     (ops : Ops Client Subscription Error) (client : Client) (config : Config)
     (coordination : Std.Mutex (Coordination Error))
-    (addressed : Acknowledgement) : IO (Option Planned) :=
+    (addressed : Acknowledgement) (ordinal : Option Nat) :
+    IO (Option Planned) :=
   coordination.atomically do
     let current ← get
-    if current.stopped then
+    if current.halted then
       return none
-    let current :=
-      ({ current with
-          tracked := terminate current.tracked addressed.address.streamSeq }
-        : Coordination Error)
-    let published ← publishAll ops client config current [(addressed, .term)]
-    if published.stopped then
-      set published
+    let current := terminate current addressed.address.streamSeq
+    match ordinal with
+    | some ordinal => do
+      let current := decidePublication current ordinal addressed .term false
+      set (prune (← publishOrdered ops client config current))
       return none
-    else
-      match config.delivery.ackPolicy with
-      | .all =>
-        let drained ← drainHeld ops client config published
-        set drained
+    | none =>
+      let published ← publishAll ops client config current [(addressed, .term)]
+      if published.stopped then
+        set published
         return none
-      | _ =>
-        set (prune published)
-        return none
+      else
+        match config.delivery.ackPolicy with
+        | .all =>
+          let drained ← drainHeld ops client config published
+          set drained
+          return none
+        | _ =>
+          set (prune published)
+          return none
+
+/-- Dispatch the redelivery remembered for a sequence, or discard it when the
+decision does not retry it.
+
+A negative acknowledgement retries the remembered redelivery when the engine
+still holds the sequence.  A working acknowledgement, an acceptance, a term, or
+a sequence the engine has released publishes nothing for the redelivery: its
+position in the ordered publication queue is released.  A retried redelivery
+keeps the position it was read at, so its own settlement publishes where the
+consumer delivered it. -/
+private def retryHeld {Client Subscription Error : Type}
+    (ops : Ops Client Subscription Error) (config : Config)
+    (coordination : Coordination Error) (streamSeq : Nat)
+    (retryDeferred : Bool) : IO (Coordination Error × Option Planned) := do
+  match coordination.tracked.find? (fun entry => entry.streamSeq == streamSeq) with
+  | none => pure (coordination, none)
+  | some entry =>
+    match entry.deferred with
+    | none => pure (coordination, none)
+    | some deferred => do
+      let now ← ops.nowMs
+      let (engine, held) :=
+        takeDelivery config.delivery coordination.engine
+          deferred.acknowledgement.address now
+      let retry := retryDeferred && held
+      let tracked := coordination.tracked.map fun other =>
+        if other.streamSeq == streamSeq then
+          { other with
+              deferred := none
+              stage := if retry then .active else other.stage }
+        else other
+      let coordination :=
+        ({ coordination with engine := engine, tracked := tracked }
+          : Coordination Error)
+      let (coordination, retained) :=
+        match deferred.ordinal with
+        | some ordinal =>
+          if retry then
+            (promotePublication coordination ordinal, true)
+          else
+            (dropPublication coordination ordinal, false)
+        | none => (coordination, retry)
+      if retained then
+        pure (coordination,
+          some { message := deferred.message
+                 address := some deferred.acknowledgement.address
+                 acknowledgement := some deferred.acknowledgement
+                 ordinal := deferred.ordinal })
+      else
+        pure (coordination, none)
 
 /-- Settle a decided negative or working outcome.
 
-The settlement is published at once — it settles only its own delivery and
-leaves the sequence pending — and the sequence stays in the frontier as
-nonterminal, so a later `.all` acknowledgement cannot settle it until a retry
-decides terminally.
+An unbounded run publishes the settlement at once — it settles only its own
+delivery and leaves the sequence pending — in the order the handlers decide.
+A bounded run records the decision at the delivery's position in the ordered
+queue, and the engine records it at once because the redelivery the decision may
+retry is taken from that model.
 
-A redelivery held while the handler ran is this delivery's next attempt when
-the handler rejected the delivery, and is ignored when the handler asked for
-its wait to be restarted.  The retry is taken at the time it is dispatched,
-which is the time its own handler is about to run. -/
+Either way the sequence stays in the frontier as nonterminal, so a later `.all`
+acknowledgement cannot settle it until a retry decides terminally.  A redelivery
+held while the handler ran is this delivery's next attempt when the handler
+rejected the delivery, and is ignored when the handler asked for its wait to be
+restarted.  The retry is taken at the time it is dispatched, which is the time
+its own handler is about to run. -/
 private def settleNonterminal {Client Subscription Error : Type}
     (ops : Ops Client Subscription Error) (client : Client) (config : Config)
     (coordination : Std.Mutex (Coordination Error))
     (addressed : Acknowledgement) (settlement : Delivery.Settlement)
-    (retryDeferred : Bool) : IO (Option Planned) :=
+    (retryDeferred : Bool) (ordinal : Option Nat) :
+    IO (Option Planned) :=
   coordination.atomically do
     let current ← get
-    if current.stopped then
+    if current.halted then
       return none
-    match ← ops.settle client addressed.subject settlement with
-    | .error error =>
-      set ({ current with
-              failure := some (.transport error), stopped := true }
-        : Coordination Error)
-      return none
-    | .ok () =>
+    match ordinal with
+    | some ordinal => do
       let engine :=
         Delivery.step config.delivery current.engine
           (.settle addressed.address settlement)
@@ -750,34 +1151,47 @@ private def settleNonterminal {Client Subscription Error : Type}
             tracked :=
               stageOf current.tracked addressed.address.streamSeq .awaiting }
           : Coordination Error)
-      match current.tracked.find? (fun entry =>
-          entry.streamSeq == addressed.address.streamSeq) with
-      | some entry =>
-        match entry.deferred with
-        | some (message, delivery) =>
-          let now ← ops.nowMs
-          let (engine, held) :=
-            takeDelivery config.delivery current.engine delivery.address now
-          let tracked := current.tracked.map fun other =>
-            if other.streamSeq == entry.streamSeq then
-              { other with
-                  deferred := none
-                  stage := if retryDeferred && held then .active else other.stage }
-            else other
-          set ({ current with engine := engine, tracked := tracked } : Coordination Error)
-          if retryDeferred && held then
-            return some
-              { message := message
-                address := some delivery.address
-                acknowledgement := some delivery }
-          else
-            return none
-        | none =>
-          set current
-          return none
-      | none =>
-        set current
+      let current :=
+        decidePublication current ordinal addressed settlement false
+      let published ← publishOrdered ops client config current
+      if published.halted then
+        set published
         return none
+      else
+        let (published, retry) ←
+          retryHeld ops config published addressed.address.streamSeq retryDeferred
+        -- Discarding a remembered redelivery can open the queue for decisions
+        -- that were waiting behind its position; a promoted retry stops the
+        -- walk at its own position instead.
+        let published ← publishOrdered ops client config published
+        set published
+        if published.halted then
+          return none
+        else
+          return retry
+    | none => do
+      match ← ops.settle client addressed.subject settlement with
+      | .error error =>
+        set ({ current with
+                failure := some (.transport error)
+                stopped := true
+                halted := true }
+          : Coordination Error)
+        return none
+      | .ok () =>
+        let engine :=
+          Delivery.step config.delivery current.engine
+            (.settle addressed.address settlement)
+        let current :=
+          ({ current with
+              engine := engine
+              tracked :=
+                stageOf current.tracked addressed.address.streamSeq .awaiting }
+            : Coordination Error)
+        let (published, retry) ←
+          retryHeld ops config current addressed.address.streamSeq retryDeferred
+        set published
+        return retry
 
 /-- Settle a handler that raised on an addressed delivery.
 
@@ -786,49 +1200,95 @@ does not make its delivery's retry look earlier than it was.  The handler
 failure is the loop's result unless the transport refuses the NAK, in which
 case the transport failure takes precedence.
 
-The failure stops the loop: the delivery stays nonterminal, but no retry is
-dispatched and no further settlement is published.  The caller withdraws the
-subscription in every case, because the loop is ending after a handler raised;
-only the failure's constructor follows the settlement precedence. -/
+An unbounded run publishes the NAK at once and stops: the delivery stays
+nonterminal, but no retry is dispatched and no further settlement is published.
+A bounded run records the NAK at the delivery's position in the ordered queue
+and stops new reads and dispatch; settlements due on earlier deliveries still
+publish in order, and the NAK is attempted once the queue reaches its position.
+`pendingException` names that position for the drain at the end of a run whose
+handlers have all returned.
+
+The caller withdraws the subscription in every case, because the loop is ending
+after a handler raised; only the failure's constructor follows the settlement
+precedence. -/
 private def settleException {Client Subscription Error : Type}
     (ops : Ops Client Subscription Error) (client : Client) (config : Config)
     (coordination : Std.Mutex (Coordination Error))
-    (addressed : Acknowledgement) (message : String) : IO Unit := do
+    (addressed : Acknowledgement) (message : String) (ordinal : Option Nat) :
+    IO Unit := do
   let now ← ops.nowMs
   coordination.atomically do
     let current ← get
+    if current.halted then
+      return ()
     if current.failure.isSome then
       return ()
     let settlement := settlementOf .nak now
-    match ← ops.settle client addressed.subject settlement with
-    | .error error =>
-      set ({ current with
-              failure := some (.transport error), stopped := true }
-        : Coordination Error)
-    | .ok () =>
-      let engine :=
-        Delivery.step config.delivery current.engine
-          (.settle addressed.address settlement)
-      set ({ current with
-              engine := engine
-              tracked :=
-                stageOf current.tracked addressed.address.streamSeq .awaiting
-              failure := some (.handler message)
-              stopped := true }
-        : Coordination Error)
+    match ordinal with
+    | some ordinal => do
+      let dropped :=
+        (current.tracked.find? (fun entry =>
+          entry.streamSeq == addressed.address.streamSeq)).bind
+          fun entry => entry.deferred
+      let tracked :=
+        (stageOf current.tracked addressed.address.streamSeq .awaiting).map
+          fun entry =>
+            if entry.streamSeq == addressed.address.streamSeq then
+              { entry with deferred := none }
+            else entry
+      let current :=
+        ({ current with
+            tracked := tracked
+            failure := some (.handler message)
+            stopped := true
+            pendingException := some ordinal }
+          : Coordination Error)
+      let current :=
+        match dropped with
+        | some deferred =>
+          match deferred.ordinal with
+          | some other => dropPublication current other
+          | none => current
+        | none => current
+      let current :=
+        decidePublication current ordinal addressed settlement false
+      set (← publishOrdered ops client config current)
+    | none =>
+      match ← ops.settle client addressed.subject settlement with
+      | .error error =>
+        set ({ current with
+                failure := some (.transport error)
+                stopped := true
+                halted := true }
+          : Coordination Error)
+      | .ok () =>
+        let engine :=
+          Delivery.step config.delivery current.engine
+            (.settle addressed.address settlement)
+        set ({ current with
+                engine := engine
+                tracked :=
+                  stageOf current.tracked addressed.address.streamSeq .awaiting
+                failure := some (.handler message)
+                stopped := true
+                halted := true }
+          : Coordination Error)
 
 /-- Hand one planned delivery to the handler in this task, then settle what it
 decided.
 
 The handler runs without the coordinator mutex held, so its work does not stop
-the reading loop or another completion.  Deciding the outcome, applying it to
-the engine, and publishing it all happen under the mutex, so completions are
-serialized in the order they decide.
+the reading loop or another completion, and with a finite window it holds one
+handler slot while it runs.  The slot is released as soon as the handler
+returns, before its settlement is published or queued, so a buffered settlement
+does not occupy the window.  Deciding the outcome, applying it to the engine,
+and publishing it all happen under the mutex, so completions are serialized.
 
 A retry the decision produced — a redelivery held while this handler ran — is
 dispatched from here, before this task releases its outstanding count, so the
 run's wait for its handler tasks cannot finish while the retry is still
-unstarted.
+unstarted.  With a finite window the retry takes a handler slot before it is
+invoked.
 
 An exception the handler raises is a handler failure; a settlement-requiring
 outcome with no parsed address is `.missingAcknowledgementAddress`; neither
@@ -840,9 +1300,26 @@ private partial def serve {Client Subscription Error : Type}
     (handler : Nats.Msg → Option AckAddress → IO Outcome)
     (coordination : Std.Mutex (Coordination Error))
     (outstanding : Std.Mutex Nat) (idle : Std.Condvar)
+    (window : Option Window)
     (subscription : Subscription) (planned : Planned) : IO Unit := do
   try
-    let outcome ← invokeHandler handler planned.message planned.address
+    let outcome ←
+      try
+        let outcome ← invokeHandler handler planned.message planned.address
+        match outcome with
+        | .error _ =>
+          -- A bounded dispatcher must see the stop before this slot can be
+          -- taken, or it could acquire the freed capacity and start a handler
+          -- after the failure.  The NAK is published only after the release.
+          match window with
+          | none => pure ()
+          | some _ => markStopped coordination
+        | .ok _ => pure ()
+        pure outcome
+      finally
+        match window with
+        | none => pure ()
+        | some window => releaseSlot window
     let retry ←
       match planned.acknowledgement with
       | none =>
@@ -850,7 +1327,7 @@ private partial def serve {Client Subscription Error : Type}
         | .none =>
           match outcome with
           | .error message => do
-            recordHandlerFailure coordination message
+            recordHandlerFailure config coordination message
             if ← claimWithdrawal coordination then
               withdrawOnFailure ops client coordination subscription
             pure none
@@ -858,73 +1335,196 @@ private partial def serve {Client Subscription Error : Type}
         | .explicit | .all =>
           match outcome with
           | .error message => do
-            recordHandlerFailure coordination message
+            recordHandlerFailure config coordination message
             if ← claimWithdrawal coordination then
               withdrawOnFailure ops client coordination subscription
             pure none
           | .ok _ => do
-            recordFailure coordination .missingAcknowledgementAddress
+            recordFailure config coordination .missingAcknowledgementAddress
             pure none
       | some addressed =>
         match outcome with
         | .error message => do
           settleException ops client config coordination addressed message
+            planned.ordinal
           if ← claimWithdrawal coordination then
             withdrawOnFailure ops client coordination subscription
           pure none
         | .ok decided =>
           match decided with
           | .ack => do
-            let _ ← settleAck ops client config coordination addressed
+            let _ ←
+              settleAck ops client config coordination addressed planned.ordinal
             withdrawAfterRefusedSettlement ops client coordination subscription
             pure none
           | .term => do
-            let _ ← settleTerm ops client config coordination addressed
+            let _ ←
+              settleTerm ops client config coordination addressed planned.ordinal
             withdrawAfterRefusedSettlement ops client coordination subscription
             pure none
           | .nak => do
             let now ← ops.nowMs
             let retry ←
               settleNonterminal ops client config coordination addressed
-                (Delivery.Settlement.nak now) true
+                (Delivery.Settlement.nak now) true planned.ordinal
             withdrawAfterRefusedSettlement ops client coordination subscription
             pure retry
           | .working => do
             let now ← ops.nowMs
             let retry ←
               settleNonterminal ops client config coordination addressed
-                (Delivery.Settlement.working now) false
+                (Delivery.Settlement.working now) false planned.ordinal
             withdrawAfterRefusedSettlement ops client coordination subscription
             pure retry
     match retry with
     | none => pure ()
     | some next => do
-      outstanding.atomically (modify fun count => count + 1)
-      let _ ← IO.asTask
-        (serve ops client config handler coordination outstanding idle
-          subscription next)
+      let dispatched ←
+        match window with
+        | none => pure true
+        | some window => do
+          acquireSlot window
+          let stopped ← coordination.atomically do
+            return (← get).stopped
+          if stopped then
+            releaseSlot window
+            pure false
+          else
+            pure true
+      if dispatched then
+        outstanding.atomically (modify fun count => count + 1)
+        let _ ← IO.asTask
+          (serve ops client config handler coordination outstanding idle
+            window subscription next)
   finally
     outstanding.atomically (modify fun count => count - 1)
     idle.notifyAll
+
+/-- Attempt the handler failure's negative acknowledgement when it is still
+unpublished.
+
+A bounded run publishes in consumer-delivery order, so a handler that raises
+can leave its NAK behind deliveries whose handlers were still running.  Their
+completions drain the queue in order.  What remains once every handler has
+returned can never publish: an entry without a decision has no handler left to
+decide it, and an `.all` acknowledgement whose frontier is still withheld has no
+remaining terminal decision to open it.  Those positions publish nothing and are
+discarded in order until the mandatory NAK is reached, so the NAK is attempted
+exactly once and only behind the settlements that did publish.  The entries
+behind it stay unpublished, because the loop already failed.
+
+Only `pendingException` drives this: a transport failure or a clean end has no
+mandatory settlement left. -/
+private partial def flushToException {Client Subscription Error : Type}
+    (ops : Ops Client Subscription Error) (client : Client) (config : Config)
+    (coordination : Coordination Error) : IO (Coordination Error) := do
+  match coordination.pendingException with
+  | none => pure coordination
+  | some ordinal =>
+    match coordination.publications with
+    | [] => pure { coordination with pendingException := none }
+    | entry :: rest =>
+      if entry.ordinal == ordinal then
+        match entry.state with
+        | .decided addressed settlement _ =>
+          match ← ops.settle client addressed.subject settlement with
+          | .error error =>
+            pure { coordination with
+                    failure := some (.transport error)
+                    stopped := true
+                    halted := true
+                    pendingException := none
+                    publications := rest }
+          | .ok () =>
+            let engine :=
+              Delivery.step config.delivery coordination.engine
+                (.settle addressed.address settlement)
+            pure { coordination with
+                    engine := engine
+                    halted := true
+                    pendingException := none
+                    publications := rest }
+        | .pending | .deferred =>
+          pure { coordination with
+                  pendingException := none
+                  publications := rest }
+      else
+        match entry.state with
+        | .decided addressed settlement withheld =>
+          if withheld then
+            flushToException ops client config
+              { coordination with publications := rest }
+          else
+            match ← ops.settle client addressed.subject settlement with
+            | .error error =>
+              pure { coordination with
+                      failure :=
+                        if coordination.failure.isNone then
+                          some (.transport error)
+                        else coordination.failure
+                      stopped := true
+                      halted := true
+                      pendingException := none
+                      publications := rest }
+            | .ok () =>
+              let engine :=
+                Delivery.step config.delivery coordination.engine
+                  (.settle addressed.address settlement)
+              flushToException ops client config
+                { coordination with engine := engine, publications := rest }
+        | .pending | .deferred =>
+          flushToException ops client config
+            { coordination with publications := rest }
 
 /-- Stop reading and report what the loop produced.
 
 Every handler task the loop started is waited for, including any retry it
 dispatched, so a settlement is never published after the result is returned.
-The first failure, if any, is the result; a subscription that ended with none
-returns `ok ()`. -/
-private def finish {Error : Type}
+A bounded run then makes the handler failure's NAK attempt if the drain could
+not reach it, in its delivery order.  The first failure, if any, is the result;
+a subscription that ended with none returns `ok ()`. -/
+private def finish {Client Subscription Error : Type}
+    (ops : Ops Client Subscription Error) (client : Client) (config : Config)
     (coordination : Std.Mutex (Coordination Error))
     (outstanding : Std.Mutex Nat) (idle : Std.Condvar) :
     IO (Except (Failure Error) Unit) := do
   outstanding.atomicallyOnce idle
     (fun count => return (← count.get) == 0)
     (fun _ => pure ())
+  coordination.atomically do
+    let current ← get
+    if current.halted then
+      pure ()
+    else do
+      let flushed ← flushToException ops client config current
+      set flushed
   let failure ← coordination.atomically do
     return (← get).failure
   match failure with
   | some failure => return .error failure
   | none => return .ok ()
+
+/-- Take one handler slot for the next delivery when a finite window is
+configured, reporting whether the delivery may be dispatched.
+
+The slot is taken after the delivery is accepted, so the wait never holds the
+coordinator mutex.  A failure observed while the loop waits releases the slot
+again and reports `false`, so no handler starts after the loop has stopped.
+With no window the loop dispatches without a slot and the answer is `true`. -/
+private def takeDispatchSlot {Error : Type}
+    (coordination : Std.Mutex (Coordination Error))
+    (window : Option Window) : IO Bool := do
+  match window with
+  | none => pure true
+  | some window => do
+    acquireSlot window
+    let stopped ← coordination.atomically do
+      return (← get).stopped
+    if stopped then
+      releaseSlot window
+      pure false
+    else
+      pure true
 
 /-- Read the subscription to its end, dispatching each delivery the coordinator
 accepts and waiting for the handlers it started.
@@ -938,34 +1538,44 @@ The handler task is started after the take, so a delivery reaches the handler
 only once the engine has accepted it and the coordinator has recorded it in the
 completion frontier.  The task releases its outstanding count after its
 settlement has been published, so the run cannot return while a settlement it
-decided is still in flight. -/
+decided is still in flight.
+
+With a finite window the loop takes a handler slot before it starts the task,
+so a delivery beyond the cap is held here and the subscription is read no
+further until a handler returns.  A failure observed while the loop waits for a
+slot stops it without dispatching the held delivery. -/
 private partial def drive {Client Subscription Error : Type}
     (ops : Ops Client Subscription Error) (client : Client) (config : Config)
     (handler : Nats.Msg → Option AckAddress → IO Outcome)
     (coordination : Std.Mutex (Coordination Error))
     (outstanding : Std.Mutex Nat) (idle : Std.Condvar)
+    (window : Option Window)
     (subscription : Subscription) : IO (Except (Failure Error) Unit) := do
   let stopped ← coordination.atomically do
     return (← get).stopped
   if stopped then
-    finish coordination outstanding idle
+    finish ops client config coordination outstanding idle
   else
     match ← ops.next subscription with
-    | none => finish coordination outstanding idle
+    | none => finish ops client config coordination outstanding idle
     | some message => do
       let planned ←
-        plan ops config coordination message (acknowledgementOf message)
+        plan ops client config coordination message (acknowledgementOf message)
       match planned with
       | none =>
         drive ops client config handler coordination outstanding idle
-          subscription
+          window subscription
       | some planned => do
-        outstanding.atomically (modify fun count => count + 1)
-        let _ ← IO.asTask
-          (serve ops client config handler coordination outstanding idle
-            subscription planned)
-        drive ops client config handler coordination outstanding idle
-          subscription
+        let ready ← takeDispatchSlot coordination window
+        if ready then
+          outstanding.atomically (modify fun count => count + 1)
+          let _ ← IO.asTask
+            (serve ops client config handler coordination outstanding idle
+              window subscription planned)
+          drive ops client config handler coordination outstanding idle
+            window subscription
+        else
+          finish ops client config coordination outstanding idle
 
 /-- Subscribe to the consumer's delivery subject and dispatch every delivery the
 subscription receives to the caller's handler, until the subscription ends.
@@ -976,6 +1586,29 @@ reply subject; under `.none` the loop dispatches without taking or settling.
 Handlers run concurrently, one per accepted stream sequence, while the delivery
 engine, the completion frontier, and the published settlements are serialized
 under one coordinator mutex.
+
+`maxInFlight` bounds those concurrent handlers.  `none`, the default, dispatches
+every accepted delivery at once and publishes each settlement when its handler
+completes, which may be in handler-completion order.  `some n`, with `n > 0`,
+takes a handler slot before dispatching and holds the next delivery until a slot
+frees, so no more than `n` handler invocations run at once; a slot is released
+as soon as its handler returns, and a deferred retry takes its own slot before
+invoking.  A bounded run publishes the explicit acknowledgement and the failure
+negative acknowledgement in consumer-delivery order; `.all` acknowledgements,
+`working` decisions and deferred retries remain supported but are outside that
+ordering contract.  A handler that raises in a bounded run is settled at its
+position: settlements due on earlier deliveries publish first, and the mandatory
+negative acknowledgement is attempted once when the queue reaches it, including
+after every handler has returned.
+
+The zero window is rejected before subscription as `.handler` with the
+diagnostic `invalid Push config: maxInFlight must be positive`; this is the
+existing failure surface's only pre-subscription message-bearing case.
+
+The configured `deliverGroup`, when present, is passed to the transport's
+queue-aware subscription, so a consumer that names a group joins it; the
+default operation ignores the group, and a consumer without one passes `none`,
+so both keep the subject-only subscription.
 
 The subscription is flushed before the first read, so the server has processed
 the interest and a read cannot race it.  A flush the transport refuses withdraws
@@ -1001,7 +1634,10 @@ def run {Client Subscription Error : Type} (ops : Ops Client Subscription Error)
     (client : Client) (config : Config)
     (handler : Nats.Msg → Option AckAddress → IO Outcome) :
     IO (Except (Failure Error) Unit) := do
-  match ← ops.subscribe client config.subject with
+  if config.maxInFlight = some 0 then
+    return .error (.handler "invalid Push config: maxInFlight must be positive")
+
+  match ← ops.subscribeWithQueue client config.subject config.deliverGroup with
   | .error error => return .error (.transport error)
   | .ok subscription =>
     match ← ops.flush client 5000 with
@@ -1013,7 +1649,17 @@ def run {Client Subscription Error : Type} (ops : Ops Client Subscription Error)
       let coordination ← Std.Mutex.new (Coordination.initial (Error := Error))
       let outstanding ← Std.Mutex.new (0 : Nat)
       let idle ← Std.Condvar.new
-      drive ops client config handler coordination outstanding idle subscription
+      let window ←
+        match config.maxInFlight with
+        | none => pure none
+        | some limit => do
+          let active ← Std.Mutex.new (0 : Nat)
+          let slotFree ← Std.Condvar.new
+          pure
+            (some { limit := limit, active := active, slotFree := slotFree }
+              : Option Window)
+      drive ops client config handler coordination outstanding idle window
+        subscription
 
 end Push
 end Runtime

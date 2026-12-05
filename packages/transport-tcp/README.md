@@ -10,7 +10,7 @@ here, and this package changes no core module.
 | file | what it is |
 |---|---|
 | `NatsTransport/Channel.lean` | the socket: resolve, connect, read, write, flush, close, and the TLS upgrade over the connected socket |
-| `NatsTransport/Client.lean` | the read loop, the handshake, the effect executor, and the caller's commands |
+| `NatsTransport/Client.lean` | the read loop, the handshake, the effect executor, and the caller's commands, including `Client.subscribeWithQueue`, which puts a queue group in the `SUB` frame |
 | `NatsTransport/Service.lean` | the TCP operations over the core's shared responder runtime |
 | `NatsTransport/JetStream.lean` | the submit adapter: publish-with-acknowledgement and submit-and-wait over the client, driving the core's pure `Nats.JetStream.Submit` model; not an advertised route, and its `submit` path is exercised by JS1–JS3 through `JetStreamServiceCaller` under the service example's local `nats-server` v2.15.3 scenarios — service-composition coverage, not a dedicated adapter-package broker contract |
 | `NatsTransportTest/` | the checks, run against a real `nats-server` |
@@ -153,6 +153,18 @@ The public surface, all in `Nats.Transport.TCP`:
   carrier; `none` is plaintext)
 - `Client.publish` (an optional `Nats.Headers.HeaderBlock`; `some` sends
   `HPUB`, `none` sends `PUB`), `Client.subscribe`, `Client.unsubscribe`
+- `Client.subscribeWithQueue client subject group options`
+  (`NatsTransport/Client.lean:889`) — the subject-only subscribe with the
+  caller's queue group passed into the core session's subscribe, so the `SUB`
+  frame carries `subject group sid` instead of `subject sid`. The group must be
+  one nonempty token, and a group the core refuses is the session's typed
+  refusal before a sid is allocated. The sid, mailbox and returned handle are the
+  subject-only route's, the queue bounds in `options` apply to each read's
+  arrivals, and `Client.unsubscribe` withdraws the same handle. A transport
+  serving a grouped JetStream push consumer reaches this route through
+  `Push.Ops.subscribeWithQueue`. This states the frame the client emits, not how
+  a server distributes a group's messages; grouped `ack_policy=all`/`.none` are
+  not covered by JQ1.
 - `Client.publishWithReply client subject reply payload`
   (`NatsTransport/Client.lean:833`) — the same publish with the caller's reply
   subject in the `PUB` frame; an ordinary `Client.publish` still sends none

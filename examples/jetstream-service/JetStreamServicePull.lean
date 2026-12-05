@@ -1,18 +1,18 @@
 /-
   The JetStream service example's pull worker: a durable pull consumer holds
   work until a fetch asks for it, the worker answers each delivery on the
-  application inbox the work payload names, and the completion-paced pull loop
-  settles the delivery by publishing the handler's outcome on its
-  acknowledgement subject.
+  application inbox the work payload names, and the service binding settles the
+  delivery by publishing the handler's outcome on its acknowledgement subject.
 
-  ## Why the pull loop
+  ## The pull loop, through the binding
 
   The consumer carries no `deliver_subject`, so the server delivers nothing on
-  its own: a batch arrives only in answer to a fetch.  The runtime loop keeps an
-  in-flight window filled, issues one fetch at a time for the free capacity, and
-  handles the deliveries concurrently.  A slot is held until the handler has
-  returned and its settlement publication has completed, so the window is a
-  bound on unsettled work rather than on fetches alone.
+  its own: a batch arrives only in answer to a fetch.  The binding runs the pull
+  runtime over the consumer's delivered spec, so the runtime keeps an in-flight
+  window filled, issues one fetch at a time for the free capacity, and handles
+  the deliveries concurrently.  A slot is held until the handler has returned
+  and its settlement publication has completed, so the window is a bound on
+  unsettled work rather than on fetches alone.
 
   The consumer's `max_waiting` bounds the fetch requests the server may hold
   waiting for it.  The runtime issues one fetch at a time, so that bound is not
@@ -27,13 +27,12 @@
   The caller's inbox travels in the payload, `{"reply": "<inbox>", "body":
   "<text>"}`, and the worker answers there.
 
-  The handler publishes the answer and returns `.ack`; the loop then publishes
-  `+ACK` on the delivery's own raw acknowledgement subject after that publication
-  succeeds. A failed answer publication returns `.nak` instead of raising, and
-  the loop publishes `-NAK`; this pull refusal route is not covered by the
-  example's real-broker scenarios. A payload that is not work is terminated,
-  because there is nothing to answer and leaving it unacknowledged would
-  redeliver it forever.
+  The handler returns `Reply.answer`, so the binding publishes the answer
+  before the loop publishes `+ACK` on the delivery's own raw acknowledgement
+  subject.  A refused answer publication is reported and settles `-NAK`; this
+  pull refusal route is not covered by the example's real-broker scenarios.  A
+  payload that is not work is terminated, because there is nothing to answer
+  and leaving it unacknowledged would redeliver it forever.
 
   ## The loop's deadline
 
@@ -47,6 +46,7 @@
 -/
 import JetStreamServiceSupport
 import JetStreamServiceTransport
+import Nats.JetStream.Service
 
 namespace JetStreamService
 
@@ -68,6 +68,11 @@ def pullDeliveryConfig : Delivery.Config where
   maxDeliver := none
   maxAckPending := none
 
+/-- The consumer the pull service reads.  A pull consumer names no delivery
+subject, so the spec carries only the delivery configuration. -/
+def pullSpec : Service.Spec where
+  delivery := pullDeliveryConfig
+
 /-- The number of deliveries the pull loop holds unsettled at once.
 
 One delivery makes each fetch complete as soon as its message arrives.  The
@@ -88,27 +93,20 @@ def pullHorizonMs : Nat := 60_000
 
 /-- Answer one delivery on the inbox its payload names, then settle it.
 
-The answer publication completes before `.ack` is returned, so the loop's
-`+ACK` follows the answer rather than racing it.  A refused publication returns
-`.nak`, which the consumer answers with a fresh delivery. -/
-def handleDelivery (publishResult : ResultPublish) (_address : Ack.AckAddress)
-    (message : Nats.Msg) : IO Pull.Outcome := do
+The binding publishes the answer before it settles the delivery, so the `+ACK`
+follows the answer rather than racing it.  A payload that is not work is
+settled `.term`, because there is nothing to answer and leaving it
+unacknowledged would redeliver it forever. -/
+def handleDelivery (message : Nats.Msg) (_address : Option Ack.AckAddress) :
+    IO Service.Reply := do
   match decodeWork message with
   | .error problem =>
     IO.eprintln s!"jetstream service (pull): dropping a delivery that is not work: {problem}"
-    return .term
+    return .settle .term
   | .ok work =>
-    match ← publishResult work.reply (pullResult work.body).toUTF8 with
-    | .error error =>
-      IO.eprintln
-        s!"jetstream service (pull): publishing the result on {work.reply} failed: {error.message}"
-      return .nak
-    | .ok () =>
-      IO.println s!"answered {work.body.toUTF8.size} bytes of work on {work.reply}"
-      (← IO.getStdout).flush
-      return .ack
+    return .answer work.reply (pullResult work.body).toUTF8 .ack
 
-/-- A pull-loop failure in words. -/
+/-- A pull-runtime failure in words. -/
 def describeFailure : Pull.Failure ClientError → String
   | .transport error => s!"the transport refused an operation: {error.message}"
   | .handler message => s!"a handler raised: {message}"
@@ -116,28 +114,44 @@ def describeFailure : Pull.Failure ClientError → String
   | .raised operation message => s!"{operation} raised: {message}"
   | .unexpectedStatus status => s!"a batch ended on an unexpected status: {repr status}"
 
-/-- The loop configuration for one run, with a horizon starting at `nowMs`. -/
-def pullConfig (nowMs : Nat) : Pull.Config where
-  delivery := pullDeliveryConfig
-  window := pullWindow
-  deadlineMs := nowMs + pullHorizonMs
+/-- The pull binding for one run, with a horizon starting at `nowMs`: the
+consumer's spec, the pull runtime over the transport's operations, the handler,
+and the publication of its optional result. -/
+def pullBinding (nowMs : Nat) (publishResult : ResultPublish) :
+    Service.Binding Client Nats.Transport.TCP.Subscription ClientError where
+  spec := pullSpec
+  mode :=
+    .pull (pullOps serviceStreamName pullConsumerName) pullWindow
+      (nowMs + pullHorizonMs)
+  handler := handleDelivery
+  publish := fun _ inbox body => publishResult inbox body
+  onRefused := fun inbox error =>
+    IO.eprintln
+      s!"jetstream service (pull): publishing the result on {inbox} failed: {error.message}"
 
-/-- Serve pull deliveries until the transport ends or the loop fails.
+/-- Serve pull deliveries until the transport ends or the binding's run fails.
 
 A deadline end drains the accepted work and starts another loop with a fresh
 horizon.  A transport end carrying a cause is reported with that cause and
 exits nonzero, because an end that names a failure is not a clean stop; a
 transport end with no cause is the clean close the service reports as success. -/
 partial def servePull (client : Client) (publishResult : ResultPublish) : IO UInt32 := do
-  match ← Pull.run (pullOps serviceStreamName pullConsumerName) client
-      (pullConfig (← IO.monoMsNow)) (handleDelivery publishResult) with
-  | .ok (.closed none) => return 0
-  | .ok (.closed (some message)) =>
-    IO.eprintln s!"jetstream service (pull): the transport ended: {message}"
-    return 1
+  match ← Service.run (pullBinding (← IO.monoMsNow) publishResult) client with
   | .ok .deadline => servePull client publishResult
-  | .error failure =>
+  | .ok .closed => return 0
+  | .ok (.closedWith cause) =>
+    IO.eprintln s!"jetstream service (pull): the transport ended: {cause}"
+    return 1
+  | .error (.invalidConfiguration message) =>
+    IO.eprintln s!"jetstream service (pull): {message}"
+    return 1
+  | .error (.pull failure) =>
     IO.eprintln s!"jetstream service (pull): {describeFailure failure}"
+    return 1
+  | .error (.push failure) =>
+    -- `run` reads this binding's pull mode, so no push failure can reach here.
+    IO.eprintln
+      s!"jetstream service (pull): the push runtime reported a failure in a pull binding: {repr failure}"
     return 1
 
 /-- Connect, ensure the stream and the pull consumer, and serve deliveries.

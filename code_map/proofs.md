@@ -378,6 +378,45 @@ message, accepted an acknowledgement, or agreed with a pending count or floor.
 `Submit` has no theorem: its classification, route correlation and retry identity
 are model-checked only.
 
+## The policy log results
+
+Three results state the service policy's pure dedupe log. They are not C-numbered:
+they state one store's recording and lookup rather than a numbered behavioural
+invariant of the plain client, and they are not part of the JetStream gate's six.
+
+| result | declaration | what it states | witness |
+| --- | --- | --- | --- |
+| the capacity bound | `Log.record_bounded` (`Nats/JetStream/Service/Policy/Invariants.lean:96`) | recording a key in a log leaves its entry list at most `capacity` long, with no hypothesis on the log | the eviction examples below |
+| self lookup | `Log.record_lookup_self` (`:103`) | with positive capacity, a log answers for the key it just recorded with the outcome it recorded | eviction example (`:156`) |
+| another key's settlement | `Log.record_lookup_other` (`:114`) | recording one key never changes another key's surviving settlement: if the recorded log answers another key, the original log did too | eviction example (`:156`) |
+
+The statements quantify over `Log.record` and `Log.lookup?`
+(`Nats/JetStream/Service/Policy/Model.lean:65`, `:59`) and that module's `Entry`
+and `Log` (`:41`, `:49`), not over a second model. `Log.record` takes the first
+`capacity` entries of the new record followed by the old entries with the
+recorded key removed, so `record_bounded` follows from `List.length_take_le`;
+`record_lookup_self` needs `0 < capacity`, because an empty-capacity log records
+nothing; and `record_lookup_other` needs `other ≠ key`, because recording a key
+replaces that key's entry. Two `decide` examples after the statements reach the
+eviction branch: a capacity-two log holding `"b"` and `"a"`, after recording
+`"c"`, keeps `"c"` and `"b"`, answers `"b"`'s recorded `.term` and `"c"`'s
+`.ack`, and forgets `"a"` (`:148`, `:156`).
+
+The three names are registered with `#assert_core_axioms` at
+`Nats/JetStream/Service/Policy/Invariants.lean:165-168`; building the module
+prints `propext`, `propext`, and `propext, Quot.sound` for them. It is imported
+by nothing, and `Nats.JetStream.Service.Policy` deliberately does not import it,
+so the module is not in the default library build and its three names are not
+part of the 164 counted there. It is audited only when built by name:
+`nix develop -c lake build Nats.JetStream.Service.Policy.Invariants`.
+
+Their limit is the model's. They say the recorded log's length, the key just
+recorded and another key's surviving decision are what the statements name. They
+do not say a delivery is deduped, that a handler ran or did not run, that a
+broker redelivered, or that a policy run completed; the store's `IO` and the
+policy's scheduling are outside the model, and the [boundaries](boundaries.md)
+page draws the same line for every proof here.
+
 ## The message ownership results
 
 Eight gated results state the byte boundary of the receive and hand-over path. They are
@@ -417,7 +456,10 @@ client gate (`Nats/Client/Invariants.lean:54-60`).
 explicit lists; `Nats/Client/Invariants.lean` imports that module and invokes the same
 command over nine more, `Nats/Service/Invariants.lean` imports it and invokes the
 command over thirty-eight more, and `Nats/JetStream/Invariants.lean` imports it and
-invokes the command over the six JetStream results. The mechanism, in
+invokes the command over the six JetStream results. A fifth module,
+`Nats/JetStream/Service/Policy/Invariants.lean`, registers three more and imports
+the command directly, but the default build does not import it: its block
+(`:165-168`) runs only when that module is built by name. The mechanism, in
 `#assert_core_axioms` (`Nats/Connection/Invariants.lean:48-81`):
 
 1. The allowlist is `#[propext, Classical.choice, Quot.sound]` (`:49`); in the source
@@ -473,9 +515,12 @@ The registrations:
 | the subject results | 6 | among `Nats/Service/Invariants.lean:17-281` |
 | the wildcard-cover results | 4 | `Nats/Service/Invariants.lean:272,275,278,281` |
 | the JetStream results, not C-numbered | 6 | `Nats/JetStream/Invariants.lean:21-27` |
+| the policy log results, not C-numbered, outside the default build | 3 | `Nats/JetStream/Service/Policy/Invariants.lean:165-168`, audited only when built by name |
 
-That is 164 audited theorem names: 82 in the connection gate, 38 in the client gate,
-38 in the service gate and 6 in the JetStream gate. The service gate's 38 are the
+That is 164 audited theorem names in the default build: 82 in the connection gate,
+38 in the client gate, 38 in the service gate and 6 in the JetStream gate. The
+policy file's three are additional names, registered but outside the default
+build, so they do not change the 164. The service gate's 38 are the
 thirteen service results above plus its fifteen wildcard-routing, six subject and four
 wildcard-cover names. The JetStream gate's 6 are the four consumer results above, the
 fetch receive bound and the delivery-engine result; the delivery theorem is also

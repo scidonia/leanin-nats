@@ -8,7 +8,9 @@
 # example's build and its three scenarios (AD1–AD3), the JetStream service
 # example's build and its four separate live steps (JS1–JS4: push completion
 # and acknowledgement; a pull bounded window; a failed-handler redelivery; and
-# a pull failure exit), the TCP and WebSocket scenario
+# a pull failure exit), the queue, push-window, service-micro and dead-letter
+# examples' builds and live steps (JQ1; PW1 and PW1-CAP; SM1–SM7; and
+# JDP1–JDP3), the TCP and WebSocket scenario
 # drivers (service scenarios included), and — in the slow set — the TCP/WS
 # contract subset: the four transport-ws `wss://` contract executables
 # (`nats-transport-ws-contract-wss-channel`, `-wss-direct`, `-wss-terminated`
@@ -216,6 +218,44 @@ live "examples/jetstream-service: pull bounded window (JS2)" bash examples/jetst
 live "examples/jetstream-service: failed-handler redelivery (JS3)" bash examples/jetstream-service/scripts/test.sh JS3
 
 live "examples/jetstream-service: pull failure exit (JS4)" bash examples/jetstream-service/scripts/test.sh JS4
+
+step "examples/jetstream-queue: build"
+(cd examples/jetstream-queue && lake build)
+
+live "examples/jetstream-queue: a group routes each delivery to one worker and settles once (JQ1)" bash examples/jetstream-queue/scripts/test.sh JQ1
+
+step "examples/jetstream-push-window: build"
+(cd examples/jetstream-push-window && lake build)
+
+live "examples/jetstream-push-window: capped order, omitted default and zero window (PW1)" bash examples/jetstream-push-window/scripts/test.sh PW1
+
+live "examples/jetstream-push-window: finite window cap over a fake transport (PW1-CAP)" bash examples/jetstream-push-window/scripts/test.sh PW1-CAP
+
+step "examples/service-micro: build"
+(cd examples/service-micro && lake build)
+
+live "examples/service-micro: discovery answers PING for the instance (SM1)" bash examples/service-micro/scripts/test.sh SM1
+
+live "examples/service-micro: discovery answers INFO for the endpoints (SM2)" bash examples/service-micro/scripts/test.sh SM2
+
+live "examples/service-micro: STATS reports completed work and its start instant (SM3)" bash examples/service-micro/scripts/test.sh SM3
+
+live "examples/service-micro: STATS observes in-flight work (SM4)" bash examples/service-micro/scripts/test.sh SM4
+
+live "examples/service-micro: duplicate endpoint subjects are refused (SM5)" bash examples/service-micro/scripts/test.sh SM5
+
+live "examples/service-micro: reserved discovery subjects are refused (SM6)" bash examples/service-micro/scripts/test.sh SM6
+
+live "examples/service-micro: a control character in a field still parses as JSON (SM7)" bash examples/service-micro/scripts/test.sh SM7
+
+step "examples/jetstream-dlq: build"
+(cd examples/jetstream-dlq && lake build)
+
+live "examples/jetstream-dlq: a duplicate idempotency key settles without a second handler invocation (JDP1)" bash examples/jetstream-dlq/scripts/test.sh duplicate
+
+live "examples/jetstream-dlq: an exhausted delivery is retried, dead-lettered once and terminated (JDP2)" bash examples/jetstream-dlq/scripts/test.sh dead-letter
+
+live "examples/jetstream-dlq: the dedupe store evicts at its bound without disturbing a settlement (JDP3)" bash examples/jetstream-dlq/scripts/test.sh eviction
 
 # The scenario drivers are modules with their own `main`, and they are run
 # directly against the built package.  The modules each driver's `Running`

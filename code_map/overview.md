@@ -7,10 +7,13 @@ specification. `README.md` says what the client and the responder side do,
 the code that implements them.
 
 Everything described here is pure data and functions, except a service handler's
-`respond` work, the responder runtime that runs it, the JetStream runtime's three
-`IO` loops, and the three JetStream clients' caller-supplied callbacks. Neither the
-protocol, the client model nor the
-JetStream value and model modules name `IO`, read a clock, spawn a thread,
+`respond` work, the responder runtime that runs it, `Nats.JetStream.Service.run`
+(the binding over the push and pull loops), `Nats.JetStream.Service.Policy.run`
+(the dedupe store's `IO` behind a mutex), `Nats.Service.Micro.build` with its
+injectable `Clock`, the JetStream runtime's three `IO` loops, and the three
+JetStream clients' caller-supplied callbacks. Neither the protocol, the client
+model, the JetStream value and model modules, the policy `Model` and `Invariants`,
+nor the micro encoders name `IO`, read a clock, spawn a thread,
 open a socket or touch a file (`Nats/Wire.lean:1-22`, `Nats/Auth.lean:1-35`,
 `Nats/Connection.lean:1-48`, `Nats/Headers.lean:1-29`,
 `Nats/Client/Session.lean:1-78`, `Nats/Service/Session.lean:1-43`,
@@ -56,7 +59,10 @@ are outside this map's scope.
 | [Nats/Client/Session.lean](../Nats/Client/Session.lean) | the pure client session | `connect` (`:556`), `feed` (`:652`), `publish` (`:668`), `request` (`:779`), `close` (`:1171`), `stepInput` (`:1238`) |
 | [Nats/Client.lean](../Nats/Client.lean) | the model's public names | `Nats.Event` (`:51`) |
 | [Nats/JetStream/](../Nats/JetStream/) | the JetStream layer, its clients and its runtime: policy values, stream and consumer configuration JSON, stream and consumer administration subjects and typed responses, acknowledgement subjects and bodies, the publish acknowledgement, the consumer's ack-pending and redelivery bookkeeping, the pure `Delivery` engine, the pure `Submit` classification and retry model, a pull request with its JSON body and typed statuses, the receive machine that counts a batch, the `STREAM.MSG.GET` exchange, the KV key, bucket and mutation values with the pure watch model and the transport-neutral KV client (enumeration, bucket lifecycle, history and watches), the object metadata, chunk and digest values with the transport-neutral object client (bucket lifecycle, content, links, seal, metadata update and watch), and the transport-neutral administration client over the closed eleven-operation stream/consumer set | `Nats.JetStream.Config` (`Nats/JetStream/Config.lean`), `Nats.JetStream.Api` (`Nats/JetStream/Api.lean`), `Nats.JetStream.Consumer.step` (`Nats/JetStream/Consumer.lean:67`), `Nats.JetStream.Delivery.step` (`Nats/JetStream/Delivery.lean:310`), `Nats.JetStream.Submit.Route.step` (`Nats/JetStream/Submit.lean:333`), `Nats.JetStream.Fetch.FetchRequest.toJson?` (`Nats/JetStream/Fetch/Json.lean:111`), `Nats.JetStream.Fetch.Receive.step` (`Nats/JetStream/Fetch/Receive.lean:97`), `Nats.JetStream.Get.GetRequest.make?` (`Nats/JetStream/Get.lean:119`), `Nats.JetStream.Kv.Client.put` (`Nats/JetStream/Kv/Client.lean:566`), `Nats.JetStream.Kv.Watch.Entry` (`Nats/JetStream/Kv/Watch.lean:105`), `Nats.JetStream.Object.Client.put` (`Nats/JetStream/Object/Client.lean:608`), `Nats.JetStream.Object.Meta.metaSubjectFor` (`Nats/JetStream/Object/Meta.lean:158`), `Nats.JetStream.Admin.Client.createStream` (`Nats/JetStream/Admin/Client.lean:172`), the gate `Nats.JetStream.Invariants` (`Nats/JetStream/Invariants.lean:21-27`) |
-| [Nats/JetStream/Runtime/](../Nats/JetStream/Runtime/) | the transport-neutral `IO` loops over caller-supplied operations: `Push` (handler tasks with serialized delivery-engine decisions and settlements), `Flow` (flow-control and idle-heartbeat replies, drain, liveness bound and ordered mode over Push) and `Pull` (a bounded completion-paced window, free-capacity fetches and settlement after handler completion) | `Push.Ops` (`Push.lean:128`), `Push.run` (`:1000`), `Flow.Ops` (`Flow.lean:153`), `Flow.run` (`:975`), `Pull.Ops` (`Pull.lean:143`), `Pull.run` (`:704`) |
+| [Nats/JetStream/Runtime/](../Nats/JetStream/Runtime/) | the transport-neutral `IO` loops over caller-supplied operations: `Push` (handler tasks with serialized delivery-engine decisions and settlements, an optional joined queue group and an optional finite handler window), `Flow` (flow-control and idle-heartbeat replies, drain, liveness bound and ordered mode over Push) and `Pull` (a bounded completion-paced window, free-capacity fetches and settlement after handler completion) | `Push.Ops` (`Push.lean:150`) with `subscribeWithQueue` (`:164`), `Config.deliverGroup` (`:206`) and `maxInFlight` (`:219`), `Push.run` (`:1633`), `Flow.Ops` (`Flow.lean:153`), `Flow.run` (`:975`), `Pull.Ops` (`Pull.lean:143`), `Pull.run` (`:704`) |
+| [Nats/JetStream/Service.lean](../Nats/JetStream/Service.lean) | the push/pull service binding: one consumer spec, a mode, one handler and the optional result published before its settlement | `Spec` (`:77`), `Mode` (`:92`), `Binding` (`:128`), `run` (`:211`) |
+| [Nats/JetStream/Service/Policy.lean](../Nats/JetStream/Service/Policy.lean) | the delivery policy over a binding: bounded dedupe, bounded retry with a delay and dead-letter publication, with a pure log `Model` and a by-name `Invariants` | `Config` (`:97`), `Policy` (`:149`), `run` (`:277`); `Log.record_bounded` (`Nats/JetStream/Service/Policy/Invariants.lean:96`), `Log.record_lookup_self` (`:103`), `Log.record_lookup_other` (`:114`), registration (`:165-168`) |
+| [Nats/Service/Micro.lean](../Nats/Service/Micro.lean) | the ADR-32 micro discovery surface: a definition, an injectable clock, the three discovery encoders and `build` | `Definition` (`:75`), `Clock` (`:94`), `build` (`:458`) |
 | [Nats/JetStream/Invariants.lean](../Nats/JetStream/Invariants.lean) | the JetStream gate blocks | `#assert_core_axioms` (`:21-27`), six names in one block; the delivery theorem is also audited beside its model (`Nats/JetStream/Invariants/Delivery.lean:947-948`) |
 | [Nats/Service/Handler.lean](../Nats/Service/Handler.lean) | a subject-keyed handler, its contract, and the proof-carrying typed answer its `IO` work returns | `Response` (`:46`), `Contract` (`:59`), `Answer` (`:73`), `Handler` (`:86`), `answer_satisfies_contract` (`:99`) |
 | [Nats/Service/Session.lean](../Nats/Service/Session.lean) | the responder session: pending entries, the total transition and the lifecycle | `Request` (`:66`), `Pending` (`:86`), `State` (`:128`), `step` (`:237`), `Session.publishes` (`:436`) |
@@ -108,6 +114,11 @@ imports a transport.
 `Nats/Service/Runtime.lean` imports the model and `Std` only and is not imported by
 `Nats.lean`: the transport packages import it directly, so the root library carries
 no serving loop; a handler's `respond` field is the only `IO` in its import graph.
+`Nats/JetStream/Service.lean` composes the push and pull loops and is outside the
+root too; its `Policy` adds the dedupe store and deliberately does not import its
+`Invariants`, so the shipped path carries no proof dependency; and `Nats/Service/Micro`
+imports the responder session, `Std.Sync.Mutex` and `Std.Time` and is not in the
+root either. The root names none of the three.
 
 Three library modules reach into a proof bundle. `Nats/Connection.lean:51`
 imports the wire invariants so the frame splitter's termination is discharged
@@ -280,22 +291,28 @@ round trip, terminal malformed work, and a failed echo publication recovered by
 redelivery), the JetStream KV example's ten contracts (KV1–KV10), the object
 example's eight (JO1 and JO3–JO8 against an isolated broker, JO2 over a
 caller-supplied fake), the administration example's build and three contracts
-(AD1–AD3), and the service example's build and four live scenarios (JS1 push
+(AD1–AD3), the service example's build and four live scenarios (JS1 push
 completion and acknowledgement, JS2 pull bounded window, JS3 failed-handler
-redelivery, JS4 pull failure exit) as separate steps
-(`scripts/check.sh:135-229`), the
+redelivery, JS4 pull failure exit), and the queue, push-window, service-micro and
+dead-letter examples' builds and their thirteen live steps (JQ1; PW1 and
+PW1-CAP; SM1–SM7; and JDP1–JDP3, selectors `duplicate`, `dead-letter` and
+`eviction`) as separate steps
+(`scripts/check.sh:154-258`), the
 `transport-tcp` and `transport-ws` scenario drivers, whose lists it derives from
 the `Running` section of their contract files under
 `packages/transport-tcp/tests/` and `packages/transport-ws/tests/`, and the
 `transport-leanin` contract drivers, which the script lists explicitly: a
-partial selector list (full list: `scripts/check.sh:71-119`) — the plain TCP
+partial selector list (full list: `scripts/check.sh:108-139`) — the plain TCP
 and WebSocket channel and client selectors, the fetch run, the
 service, machine, drain and failure selectors, and the broker-backed JetStream
 driver's selectors (`c1`–`c6`, `c7a`, `c7b`, `c8`, `c9`, `kv`, `object`, `flow`,
 `try-next`, `pull`, `push`, `broker`) run by default, while its channel
 and client TLS and `wss://` selectors join the four `wss://` and nine
 direct-TLS contract executables in the slow set under `scripts/check-slow.sh`.
-`nix flake check` runs the default gate in a sandbox.
+`nix flake check` sets `NATS_LEAN_SANDBOX=1`, so its sandboxed run performs the
+gate's explicit build steps and the pure checks and prints `skipped` for each
+live step; the workspace gate runs those steps. A live step whose script builds
+its example (the KV and object examples) is skipped whole.
 
 ## Conventions
 

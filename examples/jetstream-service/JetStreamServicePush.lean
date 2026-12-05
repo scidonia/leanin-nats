@@ -1,23 +1,24 @@
 /-
   The JetStream service example's push worker: a durable push consumer's
   deliveries arrive on a delivery subject, the worker answers each on the
-  application inbox the work payload names, and the flow loop settles the
+  application inbox the work payload names, and the service binding settles the
   delivery by publishing the handler's outcome on its acknowledgement subject.
 
-  ## Why the flow loop
+  ## The binding, not a flow loop
 
   The consumer carries a `deliver_subject`, so the server pushes deliveries to
-  that subject rather than waiting for a fetch.  Flow supplies the push
-  runtime's ordered dispatch together with the control messages a push
-  consumer's delivery stream may carry: a flow-control request is answered on
-  the reply subject it names, and an idle heartbeat is recognized rather than
-  mistaken for work.
+  that subject rather than waiting for a fetch.  The binding runs the push
+  runtime over this worker's `pushSpec`: the delivery subject and the queue
+  group are derived from `pushConsumer`, so the worker and the administered
+  consumer cannot drift on those two route fields.  The delivery configuration
+  (`ackPolicy`, `ackWait`, `maxDeliver`, `maxAckPending`) is the worker's own
+  and has to be kept in step with the administered consumer by hand; nothing
+  derives it.  This consumer names no queue group and configures no in-flight
+  window, so the binding subscribes as a single worker without a bound.
 
-  Heartbeat monitoring is disabled (`heartbeatTimeoutMs := none`).  This
-  consumer has no heartbeat configured through raw administration, so no idle
-  heartbeat is expected; a configured timeout would report a stall on a quiet
-  stream.  Flow's bounded reads are therefore unused here, and each read waits
-  for the delivery the server sends.
+  The push runtime owns dispatch, settlement and failure reporting.  This
+  consumer configures neither flow control nor heartbeats, so the runtime's
+  ordered dispatch is the whole control-message story for this worker.
 
   ## Where the answer goes, and when the delivery is settled
 
@@ -27,20 +28,19 @@
   The caller's inbox travels in the payload, `{"reply": "<inbox>", "body":
   "<text>"}`, and the worker answers there.
 
-  The handler publishes the answer and returns `.ack`; the flow loop then
-  publishes `+ACK` on the delivery's own acknowledgement address.  So the
-  settlement happens only after the answer publication succeeded.  A failed
-  answer publication returns `.nak` instead of raising: a raised handler ends
-  the flow loop, while `.nak` asks the consumer for a fresh delivery so the
-  work can be retried.  A payload that is not work is terminated, because
-  there is nothing to answer and leaving it unacknowledged would redeliver it
-  forever.
+  The handler returns `Reply.answer`, so the binding publishes the answer and
+  then publishes `+ACK` on the delivery's own acknowledgement address: the
+  settlement happens only after the answer publication succeeded.  A refused
+  answer publication is reported and settles `-NAK`, so the consumer redelivers
+  the work.  A payload that is not work is terminated, because there is nothing
+  to answer and leaving it unacknowledged would redeliver it forever.
 
   Run a JetStream broker first (`nats-server -js`), then
   `jetstream-service-push-server [port]` (default 4222).  Stop it with Ctrl-C.
 -/
 import JetStreamServiceSupport
 import JetStreamServiceTransport
+import Nats.JetStream.Service
 
 namespace JetStreamService
 
@@ -53,61 +53,69 @@ open Nats.JetStream.Runtime
 body. -/
 def pushResult (body : String) : String := s!"push:{body}"
 
-/-- The flow loop's configuration for the push consumer.
+/-- The consumer the push service reads.
 
-`ackWait` is in the same monotonic millisecond unit as the transport's clock.
-The subject is the consumer's delivery subject.  Heartbeat monitoring and
-ordered mode are off: no heartbeat is configured on this consumer, and the
-flow loop forwards every delivery in arrival order. -/
-def pushFlowConfig : Flow.Config where
-  push :=
-    { delivery :=
-        { ackPolicy := .explicit
-          ackWait := 30_000
-          maxDeliver := none
-          maxAckPending := none }
-      subject := pushDeliverySubject }
-  heartbeatTimeoutMs := none
-  orderedFrom := none
+The delivery configuration is this worker's, and the two route fields are
+derived from `pushConsumer` so the administered consumer and the binding cannot
+disagree about the delivery subject or the queue group. -/
+def pushSpec : Service.Spec where
+  delivery :=
+    { ackPolicy := .explicit
+      ackWait := 30_000
+      maxDeliver := none
+      maxAckPending := none }
+  deliverSubject := pushConsumer.deliver_subject
+  deliverGroup := pushConsumer.deliver_group
 
 /-- Answer one delivery on the inbox its payload names, then settle it.
 
-The answer publication completes before `.ack` is returned, so the flow loop's
-`+ACK` follows the answer rather than racing it.  A refused publication returns
-`.nak`, which the consumer answers with a fresh delivery. -/
-def handleDelivery (publishResult : ResultPublish) (message : Nats.Msg)
-    (_address : Option Ack.AckAddress) : IO Push.Outcome := do
+The binding publishes the answer before it settles the delivery, so the `+ACK`
+follows the answer rather than racing it.  A payload that is not work is
+settled `.term`, because there is nothing to answer and leaving it
+unacknowledged would redeliver it forever. -/
+def handleDelivery (message : Nats.Msg) (_address : Option Ack.AckAddress) :
+    IO Service.Reply := do
   match decodeWork message with
   | .error problem =>
     IO.eprintln s!"jetstream service (push): dropping a delivery that is not work: {problem}"
-    return .term
+    return .settle .term
   | .ok work =>
-    match ← publishResult work.reply (pushResult work.body).toUTF8 with
-    | .error error =>
-      IO.eprintln
-        s!"jetstream service (push): publishing the result on {work.reply} failed: {error.message}"
-      return .nak
-    | .ok () =>
-      IO.println s!"answered {work.body.toUTF8.size} bytes of work on {work.reply}"
-      (← IO.getStdout).flush
-      return .ack
+    return .answer work.reply (pushResult work.body).toUTF8 .ack
 
-/-- A flow-loop failure in words. -/
-def describeFailure : Flow.Failure ClientError → String
+/-- A push-runtime failure in words. -/
+def describeFailure : Push.Failure ClientError → String
   | .transport error => s!"the transport refused an operation: {error.message}"
   | .handler message => s!"a handler raised: {message}"
   | .missingAcknowledgementAddress =>
     "a delivery carried no acknowledgement address, so no settlement could be published"
-  | .stalled timeoutMs => s!"no idle heartbeat arrived within {timeoutMs} ms"
-  | .protocol message => s!"a flow-control message was malformed: {message}"
-  | .raised operation message => s!"{operation} raised: {message}"
 
-/-- Serve push deliveries until the subscription ends or the loop fails. -/
+/-- The push binding: the consumer's spec, the push runtime over the
+transport's operations, the handler, and the publication of its optional
+result. -/
+def pushBinding (publishResult : ResultPublish) :
+    Service.Binding Client Nats.Transport.TCP.Subscription ClientError where
+  spec := pushSpec
+  mode := .push pushOps none
+  handler := handleDelivery
+  publish := fun _ inbox body => publishResult inbox body
+  onRefused := fun inbox error =>
+    IO.eprintln
+      s!"jetstream service (push): publishing the result on {inbox} failed: {error.message}"
+
+/-- Serve push deliveries until the binding's run ends or fails. -/
 def servePush (client : Client) (publishResult : ResultPublish) : IO UInt32 := do
-  match ← Flow.run flowOps client pushFlowConfig (handleDelivery publishResult) with
+  match ← Service.run (pushBinding publishResult) client with
   | .ok _ => return 0
-  | .error failure =>
+  | .error (.invalidConfiguration message) =>
+    IO.eprintln s!"jetstream service (push): {message}"
+    return 1
+  | .error (.push failure) =>
     IO.eprintln s!"jetstream service (push): {describeFailure failure}"
+    return 1
+  | .error (.pull failure) =>
+    -- `run` reads this binding's push mode, so no pull failure can reach here.
+    IO.eprintln
+      s!"jetstream service (push): the pull runtime reported a failure in a push binding: {repr failure}"
     return 1
 
 /-- Connect, ensure the stream and the push consumer, and serve deliveries.

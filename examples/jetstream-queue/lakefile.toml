@@ -1,0 +1,31 @@
+name = "examples-jetstream-queue"
+version = "0.1.0"
+license = "Apache-2.0"
+licenseFiles = ["../../LICENSE"]
+defaultTargets = ["jetstream-queue-worker"]
+
+# The example uses the packages from outside: the core for the JetStream model,
+# the push runtime and the administration exchanges, and the TCP transport for
+# the socket, the subscription and the settlement publication.  It imports only
+# published modules.
+[[require]]
+name = "nats"
+path = "../.."
+
+[[require]]
+name = "transport-tcp"
+path = "../../packages/transport-tcp"
+
+# The consumer settings, their translation onto the push runtime, and the TCP
+# operations the worker drives.
+[[lean_lib]]
+name = "JetStreamQueueTransport"
+
+# The stream and consumer the worker ensures, the handler it serves, and the
+# direct `Push.run` loop it drives.
+[[lean_lib]]
+name = "JetStreamQueueWorker"
+
+[[lean_exe]]
+name = "jetstream-queue-worker"
+root = "JetStreamQueueWorkerMain"

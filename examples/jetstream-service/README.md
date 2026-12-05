@@ -29,9 +29,9 @@ with it the work subject; the second is the payload (default `hello,
 jetstream`) and the third the port. An unknown mode or a missing mode exits `2`;
 the caller exits `0` only when both the storage acknowledgement and the result
 arrived, and `1` otherwise. A server reports a connection, administration or
-loop failure on stderr and exits `1`. A pull server whose broker connection ends
-abruptly reports that cause on stderr and exits nonzero, which the failure-only
-JS4 scenario observes.
+runtime failure on stderr and exits `1`. A pull server whose broker connection
+ends abruptly reports that cause on stderr and exits nonzero, which the
+failure-only JS4 scenario observes.
 
 ## One stream, two durable consumers
 
@@ -55,7 +55,10 @@ one stream carries two durable consumers:
 Both consumers use explicit acknowledgement, the `all` delivery policy and a
 30-second acknowledgement wait. Each mode's work subject is its consumer's
 filter, so a submission reaches exactly one of the two workers, and only while
-that mode's server is serving.
+that mode's server is serving. Each worker's binding carries its own copy of
+that delivery configuration — `ackPolicy`, `ackWait`, `maxDeliver` and
+`maxAckPending` — and nothing derives it from the administered consumer, so a
+change to one of those four values has to be made in both places.
 
 A server ensures the stream and its consumer before serving: `STREAM.INFO` and
 `CONSUMER.INFO` decide, and only the server's 404 creates. A restart therefore
@@ -78,49 +81,73 @@ therefore travels in the payload:
 The caller subscribes the inbox it names, with a tick so two runs do not share
 one, and every result is published on exactly that inbox. A payload member of
 the wrong type is a decode error rather than a default, and a delivery that is
-not this payload is terminated rather than acknowledged: there is nothing to
-answer, and leaving it unsettled would redeliver it forever.
+not this payload is terminated (`+TERM`) rather than acknowledged: there is
+nothing to answer, and leaving it unsettled would redeliver it forever.
 
 ## The push service
 
 The consumer's `deliver_subject` means the server sends deliveries; the worker
-does not fetch. The worker runs the flow loop over its subscription: it answers
-a flow-control request on the reply subject that request names, recognises an
-idle heartbeat rather than mistaking it for work, and dispatches deliveries in
-arrival order. Heartbeat monitoring is off, because this consumer configures no
-heartbeat: a quiet stream is not reported as a stall, and each read waits for
-the delivery the server sends.
+does not fetch. The worker builds a `Service.Binding` from `pushSpec` — the
+delivery configuration, plus the delivery subject and queue group read from
+`pushConsumer` — and runs it with `Service.run` in push mode with the in-flight
+window unset. This consumer names no queue group and configures no window, so
+the binding subscribes to the delivery subject with no queue group and no cap
+on concurrent handlers. A consumer that named a queue group would be
+subscribed as that group, and a mode that set a window would hold at most that
+many handler invocations and publish the explicit acknowledgements in delivery
+order; the example's own consumer and mode set neither.
 
-For each delivery the worker decodes the work payload and publishes
-`push:` followed by the body on the payload's inbox. Only after that
-publication succeeds does it return `.ack`, and the flow loop then publishes
-`+ACK` on the delivery's own acknowledgement address. The result therefore
-precedes the settlement: a delivery is never acknowledged before its answer
-exists.
+The binding adds no delivery engine of its own: it forwards the delivery
+configuration to the push runtime, which owns reading the subscription,
+dispatching each delivery to its own task, and publishing the handler's outcome
+as that delivery's settlement. This consumer configures neither flow control
+nor heartbeats, so deliveries are the whole of what the worker's subscription
+carries.
 
-A refused result publication returns `.nak` instead of raising. The flow loop
-publishes `-NAK` on the delivery's acknowledgement address, and the consumer
-delivers the same stored message again — the same stream sequence, a new
-delivery. The retry runs the same receive and settlement path, publishes the
-result on the same payload inbox, and only then is that delivery acknowledged.
-The retry is the consumer's redelivery of an unsettled message: the work
-payload has no retry field, and the push server takes only a port and exposes no
-failure or retry switch.
+For each delivery the handler decodes the work payload and returns
+`Reply.answer` carrying `push:` followed by the body on the payload's inbox.
+The binding awaits that publication inside the handler and only then hands the
+handler's `.ack` to the runtime, which publishes `+ACK` on the delivery's own
+acknowledgement address. The answer therefore precedes its own delivery's
+settlement. The order is per delivery: with the window unset, every accepted
+delivery is dispatched as soon as it is read, so a slow handler delays only its
+own delivery, and answers and settlements follow handler completion rather than
+delivery order.
+
+A refused result publication is reported through `onRefused` — the example
+prints the inbox and the transport's error on stderr — and settles that
+delivery `-NAK`. The consumer then delivers the same stored message again: the
+same stream sequence, a new delivery. The retry runs the same receive and
+settlement path, publishes the result on the same payload inbox, and only then
+is that delivery acknowledged. The retry is the consumer's redelivery of an
+unsettled message: the work payload has no retry field, and the push server
+takes only a port and exposes no failure or retry switch.
+
+The binding promises a settlement only under the explicit acknowledgement both
+consumers use: `.ack` publishes `+ACK`, a handler that raises is settled `-NAK`
+by the runtime, a refused result settles `-NAK`, `.term` publishes `+TERM` (a
+delivery that is not work is settled this way), and `.working` is passed
+through as `+WPI` without being promised. Another acknowledgement policy is
+forwarded to the runtime rather than rewritten.
 
 ## The pull service
 
 The pull consumer has no delivery subject, so work arrives only in answer to a
-fetch. The worker keeps a window of one item in flight (`pullWindow`), issues
-one fetch at a time for the window's free capacity, publishes `pull:` followed
-by the body on the payload's inbox, and acknowledges the delivery only after
-that publication succeeded. A window slot is held until the handler has
-returned and its settlement publication has completed, so the next fetch
-starts only after the previous item is settled. A refused result publication
-returns `.nak` from the handler rather than raising. What the consumer then
-does — the `-NAK` on the delivery's acknowledgement address, the redelivery of
-the same stored message and the retry's result — is documented for the push
-route, which is the one the refused-result scenario observes; this route is not
-covered by a scenario.
+fetch. The worker builds a `Service.Binding` from `pullSpec` — the delivery
+configuration alone, because the pull mode reads neither a delivery subject nor
+a queue group — and runs it with `Service.run` in pull mode with a window of one
+(`pullWindow`) and a deadline of the current time plus 60 seconds
+(`pullHorizonMs`). The pull runtime keeps that one item in flight, issues one
+fetch at a time for the window's free capacity, and the handler returns
+`Reply.answer` carrying `pull:` followed by the body on the payload's inbox. A
+window slot is held until the handler has returned and its settlement
+publication has completed, so the next fetch starts only after the previous
+item is settled; the answer publication likewise precedes that delivery's
+`+ACK`. A refused result publication is reported through `onRefused` and
+settles `-NAK`. What the consumer then does — the redelivery of the same stored
+message and the retry's result — is documented for the push route, which is the
+one the refused-result scenario observes; this route is not covered by a
+scenario.
 
 The fetch's `batch` is that free capacity, so a window of one asks the server
 for exactly one delivery and the request completes as soon as that delivery
@@ -133,10 +160,10 @@ window, not the consumer's `max_waiting`, is what bounds this worker: with one
 worker, one item is handled at a time.
 
 `max_waiting` is `4`, and it bounds something else: the number of pull requests
-the server may hold waiting for this consumer. The worker issues one fetch at a
-time, so the value does not pace it and does not increase handler concurrency;
-it caps a burst of waiting requests, such as one from another process sharing
-the durable consumer, at the server.
+the server may hold waiting for this consumer. The pull runtime issues one fetch
+at a time, so the value does not pace it and does not increase handler
+concurrency; it caps a burst of waiting requests, such as one from another
+process sharing the durable consumer, at the server.
 
 A pull loop runs against an absolute deadline of 60 seconds (`pullHorizonMs`)
 and then ends by draining the work it already accepted. The service starts a
@@ -219,12 +246,13 @@ named is no longer subscribed.
 `scripts/test.sh` runs one scenario without a broker of your own: it builds the
 package, starts `nats-server` on a kernel-chosen loopback port with JetStream
 enabled and a temporary store directory, runs the selected driver, and removes
-the broker, its log and the store on exit. JS1, JS2 and JS3 run the broker with
-its verbose protocol trace enabled and their drivers read publications,
-deliveries and settlements from it, so an acknowledgement is checked as a
-complete body. JS4 parses no trace: the harness passes its broker's process id
-to the driver, which waits for the pull server's ready line, sends the broker
-`SIGKILL`, and then checks only the child's exit status and stderr.
+the broker, its log and the store on exit. JS1, JS2, JS3, JSB1 and JSB2 run
+the broker with its verbose protocol trace enabled and their drivers read
+publications, deliveries and settlements from it, so an acknowledgement is
+checked as a complete body. JS4 parses no trace: the harness passes its
+broker's process id to the driver, which waits for the pull server's ready
+line, sends the broker `SIGKILL`, and then checks only the child's exit status
+and stderr.
 
 From the repository root:
 
@@ -235,12 +263,12 @@ nix develop -c bash examples/jetstream-service/scripts/test.sh JS3
 nix develop -c bash examples/jetstream-service/scripts/test.sh JS4
 ```
 
-No argument is `JS1`; a selector outside `JS1`–`JS4` exits `2`. A passing run
-prints the broker's version line and one `PASS` line naming the scenario, and
-exits `0`; a completed scenario whose contract assertion fails prints `FAIL`
-with the observed values and exits `1`. A failure before the checks — a failed
-build, a broker that never reports its port, or a missing driver — exits
-nonzero without that summary.
+No argument is `JS1`; the selector is one of `JS1`–`JS4`, `JSB1` or `JSB2`, and
+anything else exits `2`. A passing run prints the broker's version line and one
+`PASS` line naming the scenario, and exits `0`; a completed scenario whose
+contract assertion fails prints `FAIL` with the observed values and exits `1`. A
+failure before the checks — a failed build, a broker that never reports its
+port, or a missing driver — exits nonzero without that summary.
 
 | scenario | what a passing run shows |
 | --- | --- |
@@ -248,6 +276,34 @@ nonzero without that summary.
 | JS2, pull bounded window | every pull request on `$JS.API.CONSUMER.MSG.NEXT.SERVICE.pull-worker` asks for a batch of 1; two concurrent submissions each receive `pull:` followed by their own body on their own inbox; the worker never holds more than one delivery unsettled; and the broker describes `pull-worker` with `max_waiting` 4 and no delivery subject, while the same run's `push-worker` reports `service.deliver.push` |
 | JS3, failed-handler redelivery | the first delivery's acknowledgement reply receives the complete body `-NAK`, the same stream sequence is delivered again, exactly one result publication follows the retry on the payload's inbox, and it precedes the `+ACK` on the retried delivery |
 | JS4, pull failure exit | the pull server prints its ready line for the broker's port; after the driver sends the broker `SIGKILL`, the child exits nonzero and its stderr carries the transport-end diagnostic whose cause is exactly `the server closed the connection` |
+| JSB1, binding order | for each answered delivery, push and pull alike, exactly one result arrives on the inbox its payload named, before exactly one `+ACK` on that delivery's raw reply on the service connection; the `.settle .term` item receives exactly one `+TERM` and no result; and both runs end `.ok .closed` |
+| JSB2, grouped and bounded push | the grouped consumer's traced `SUB` carries its queue group and six deliveries settle once each; the ungrouped consumer's `SUB` carries no group and its slow-handler burst peaks at exactly the configured two concurrent handlers |
+
+### The binding scenarios
+
+JSB1 and JSB2 are library-caller scenarios rather than command-line server
+scenarios: each driver binds a `Nats.JetStream.Service` value itself and runs it
+against the harness broker. Both drivers import the binding module, which no
+default target builds, so each is a non-default `lean_exe` target in
+`lakefile.toml`; the harness builds `jetstream-service-binding-contract` or
+`jetstream-service-push-window-contract` by name and runs that built executable
+instead of the driver source. Both drivers parse the broker's trace, so their
+broker runs with `-DV`, which adds the trace and changes no broker behaviour:
+
+```bash
+nix develop -c bash examples/jetstream-service/scripts/test.sh JSB1
+nix develop -c bash examples/jetstream-service/scripts/test.sh JSB2
+```
+
+JSB1 checks the binding's result-before-`+ACK` order for a push delivery and a
+pull delivery, the push `.settle .term` item's `+TERM` with no result on its
+named inbox, and each run's `.ok .closed` end. JSB2 checks two push phases
+through the example's own `pushOps`: a grouped consumer's traced `SUB` carries
+its queue group with six deliveries settled once each, and an ungrouped
+consumer bound with a window of two peaks at exactly two concurrent handler
+invocations. Neither selector is registered in the workspace gate yet —
+`scripts/check.sh` runs only JS1–JS4 — so a focused run is how they are
+exercised.
 
 ## Scope of the broker evidence
 
@@ -255,14 +311,14 @@ The runtime loops' own evidence is separate: `NatsTest/JetStream/RuntimePush.lea
 `RuntimeFlow.lean` and `RuntimePull.lean` drive scripted fake operations and a
 check-supplied clock. They exercise selected loop paths but do not prove generic
 runtime IO completion or settlement, a broker acknowledgement or a delivery
-guarantee. JS1–JS4 remain separate `nats-server` v2.15.3 broker observations.
-`Nats.JetStream.Submit` is model-checked in `NatsTest/JetStream/Submit.lean`. The
-TCP submit adapter is not an advertised route; JS1–JS3 exercise its `submit` path
-through `JetStreamServiceCaller` under this service's local `nats-server` v2.15.3
-scenarios — service-composition coverage, not a dedicated adapter-package broker
-contract.
+guarantee. JS1–JS4 and JSB1–JSB2 remain separate `nats-server` v2.15.3 broker
+observations. `Nats.JetStream.Submit` is model-checked in
+`NatsTest/JetStream/Submit.lean`. The TCP submit adapter is not an advertised
+route; JS1–JS3 exercise its `submit` path through `JetStreamServiceCaller` under
+this service's local `nats-server` v2.15.3 scenarios — service-composition
+coverage, not a dedicated adapter-package broker contract.
 
-The four scenarios' broker evidence is limited to a local `nats-server` v2.15.3
+The six scenarios' broker evidence is limited to a local `nats-server` v2.15.3
 started with JetStream enabled, one replica, a loopback listener and a temporary
 store directory; JS4 additionally ends that broker with `SIGKILL` while the pull
 server is connected. They say what that build and that store did in those runs,
@@ -276,16 +332,22 @@ redelivery, breach, or hang rates are measured.
 - `JetStreamServiceSupport.lean` for the work payload, the stream and consumer
   configurations, and the administration exchanges that ensure them.
 - `JetStreamServicePush.lean` and `JetStreamServicePull.lean` for the two
-  receive-and-settle paths, their loop configurations, and the order in which
-  the answer and the acknowledgement are published.
-- `JetStreamServiceTransport.lean` for the TCP operations the loops are
-  parameterized over and the settlement bodies they publish.
+  bindings — the consumer spec, the mode and its settings, the handler and the
+  result publication — and the order in which the answer and the
+  acknowledgement are published.
+- `Nats/JetStream/Service.lean` for the binding itself: the delivery
+  configuration it forwards, each mode's settings, the settlement every handler
+  outcome publishes, the promise boundary, and the result-before-settlement
+  rule.
+- `JetStreamServiceTransport.lean` for the TCP operations the bindings are
+  parameterized over, the queue-group subscription a consumer's `deliver_group`
+  selects, and the settlement bodies they publish.
 - `JetStreamServiceCaller.lean` for the submit, the two answers it requires and
   the inbox it holds.
-- `tests/` for the four scenarios described above.
-- `Nats/JetStream/Runtime/Pull.lean` and `Nats/JetStream/Runtime/Flow.lean` for
-  the completion-paced pull loop and the flow loop, and
-  `Nats/JetStream/Submit.lean` with
+- `examples/jetstream-service/tests/` for the six scenarios described above.
+- `Nats/JetStream/Runtime/Push.lean` and `Nats/JetStream/Runtime/Pull.lean` for
+  the unbounded and bounded push dispatch and the completion-paced pull loop,
+  and `Nats/JetStream/Submit.lean` with
   `packages/transport-tcp/NatsTransport/JetStream.lean` for the submit that
   waits for both answers.
 - `examples/jetstream-echo/README.md` for the smaller worker-and-client pair

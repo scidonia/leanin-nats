@@ -1,0 +1,25 @@
+name = "examples-jetstream-push-window"
+version = "0.1.0"
+license = "Apache-2.0"
+licenseFiles = ["../../LICENSE"]
+defaultTargets = ["jetstream-push-window-contract"]
+
+# The example uses the packages from outside: the core for the JetStream
+# delivery engine, the push runtime and the acknowledgement values, and the TCP
+# transport for the socket, the subscription and the settlement publication.
+# It imports only published modules.
+[[require]]
+name = "nats"
+path = "../.."
+
+[[require]]
+name = "transport-tcp"
+path = "../../packages/transport-tcp"
+
+# The live contract driver: it runs one isolated real broker, drives the push
+# runtime with a bounded in-flight window, and asserts the handler concurrency
+# and the settlement order the broker observed.  It is the package's only
+# target, so `lake build` builds the driver the contract runs.
+[[lean_exe]]
+name = "jetstream-push-window-contract"
+root = "JetStreamPushWindowContract"
