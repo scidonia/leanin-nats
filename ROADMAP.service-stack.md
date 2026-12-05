@@ -286,8 +286,8 @@ registration and docs follow the surfaces.
       "delivery": "pr",
       "branch": "wi/push-window",
       "evidence": [
-        "a burst against a slow handler never exceeds the configured in-flight cap, observed by a live contract",
-        "every delivery is settled and acknowledged once, in order",
+        "a burst against a slow handler never exceeds the configured in-flight cap, observed by the focused fake-Ops harness `PW1-CAP`; the live `PW1` selector covers order/default/zero",
+        "every delivery is settled and acknowledged once, in order (explicit ACK and failure NAK under a finite cap)",
         "the default is stated as unbounded and a run without the cap behaves as before"
       ],
       "commit": "jetstream: bound the push handler concurrency"
