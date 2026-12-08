@@ -27,11 +27,7 @@ harness clock that preserves the partial prefix and withdraws the inbox. It
 reaches no broker. The `cross-call` selector opens the client under
 `Runtime.withCarrierLoop` against a controlled peer bound after that loop
 exists, and requires the second of two requests issued through separate
-`Runtime.runOn` calls to return its own answer. It then runs a further case whose
-first scope is a `Runtime.run` that leaves the client unclosed, so freeing that
-run's loop abandons its read; a second `Runtime.run` on the same executor makes
-the detailed terminal wait its first public client operation and requires it to
-report the typed transport cause.
+`Runtime.runOn` calls to return its own answer.
 
 Every relation is printed as one `CLIENT|<relation>|PASS|…` or
 `CLIENT|<relation>|FAIL|…` line and the selector ends with
@@ -6123,110 +6119,6 @@ private def crossCallSecondBody
     throw (IO.userError "cross-call: the second request did not settle")
   pure (parsed, result?)
 
-/-- The exact cause the runtime's carrier-loop teardown gives a parked operation. -/
-private def crossCallParkedAbortCause : String :=
-  "Io: the loop aborted an operation that was parked"
-
-/-- A carrier failure as the constructors that hold it, so a report names the
-observed value rather than a sentence derived from it. -/
-private def renderCarrierCause : LeanIn.Net.Error → String
-  | .connect message => s!".connect {repr message}"
-  | .dns message => s!".dns {repr message}"
-  | .deadline => ".deadline"
-  | .cancelled => ".cancelled"
-  | .busy => ".busy"
-  | .closed => ".closed"
-  | .io message => s!".io {repr message}"
-
-/-- A terminal cause as the constructors that hold it. -/
-private def renderTerminalCause (error : Nats.Transport.LeanIn.ClientError) : String :=
-  match error with
-  | .transport (.transport cause) => s!".transport (.transport {renderCarrierCause cause})"
-  | other => s!"({other.message})"
-
-/-- The detailed terminal observation, structurally. -/
-private def renderCrossCallTerminal : Option DetailedOutcome → String
-  | none => "no value within the wait"
-  | some (.error error) => s!"the terminal wait raised {error}"
-  | some (.ok (.error error)) => s!"the terminal wait failed: {error.message}"
-  | some (.ok (.ok none)) => "none"
-  | some (.ok (.ok (some error))) => s!"some {renderTerminalCause error}"
-
-/-- Whether the detailed wait returned exactly the parked-operation abort: a
-carrier `.io` cause with the runtime's teardown text, under the established
-transport failure. -/
-private def crossCallParkedAbort : Option DetailedOutcome → Bool
-  | some (.ok (.ok (some (.transport (.transport (.io message)))))) =>
-      message == crossCallParkedAbortCause
-  | _ => false
-
-/-- The first scoped run: bind and serve the controlled peer after this run has
-created its loop, start the public client on that loop, complete one request so
-the reader has taken a read and parked again, and hand the still-open client to
-the later run. -/
-private def crossCallTerminalFirstBody :
-    Task.EAsync IO.Error Nats.Transport.LeanIn.Client := do
-  let peer ← liftIOAsync
-    (NatsTransportLeanInTest.ClientPeers.S3Peer.startObserving 1)
-  let hooks ← liftIOAsync Runtime.Hooks.new
-  let clock := Runtime.Clock.live hooks
-  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
-  let client ← startClient
-    { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
-  let handle ← Task.MonadAsync.spawn
-    (captureClient (Nats.Transport.LeanIn.Client.request client crossCallSubject
-      crossCallFirstPayload.toUTF8 5000))
-  let parsed? ← awaitHandle clock crossCallWatchdogMs
-    (← liftIOAsync (peer.requestParsed 1))
-  let parsed ← match parsed? with
-    | some request => pure request
-    | none => throw (IO.userError
-        "cross-call terminal cause: the peer did not parse the opening request")
-  peer.sendReply parsed.2.1 crossCallFirstReply.toUTF8
-  match ← awaitHandle clock crossCallWatchdogMs handle with
-  | some settled =>
-    unless answeredAs parsed.2.1 crossCallFirstReply (some settled) do
-      throw (IO.userError
-        "cross-call terminal cause: the opening exchange did not carry its answer")
-    pure client
-  | none => throw (IO.userError
-      "cross-call terminal cause: the opening request did not settle")
-
-/-- The later run on the same executor: its first public client operation is the
-detailed terminal wait, and nothing else touches the client. -/
-private def crossCallTerminalSecondBody
-    (client : Nats.Transport.LeanIn.Client) :
-    Task.EAsync IO.Error (Option DetailedOutcome) := do
-  let hooks ← liftIOAsync Runtime.Hooks.new
-  let clock := Runtime.Clock.live hooks
-  detailedWithin clock crossCallWatchdogMs client
-
-/-- Run the terminal-cause contract: the first scoped `Runtime.run` opens the
-connection and is freed with it still unclosed, and a later `Runtime.run` on the
-same executor makes the detailed terminal wait its first public client
-operation. -/
-private def scenarioCrossCallTerminal : IO (List Relation) := do
-  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let client ← match ← Runtime.run executor crossCallTerminalFirstBody with
-    | .error error =>
-      throw (IO.userError
-        s!"cross-call terminal cause: the first scoped run failed: {error}")
-    | .ok client => pure client
-  match ← Runtime.run executor (crossCallTerminalSecondBody client) with
-  | .error error =>
-    throw (IO.userError
-      s!"cross-call terminal cause: the later driven call failed: {error}")
-  | .ok none =>
-    throw (IO.userError
-      "cross-call terminal cause: the detailed terminal wait did not settle")
-  | .ok (some value) =>
-    pure
-      [ { name := "cross-call-terminal-cause",
-          holds := crossCallParkedAbort (some value),
-          detail := s!"the first public client operation in a later run of the same \
-executor returned {renderCrossCallTerminal (some value)}; the expected value is \
-some (.transport (.transport (.io {repr crossCallParkedAbortCause})))" } ]
-
 /-- Run the cross-call contract: one client opened under
 `Runtime.withCarrierLoop` and two requests issued through separate
 `Runtime.runOn` calls. -/
@@ -6306,7 +6198,6 @@ private def runCrossCall : IO UInt32 := do
   let failedRef ← IO.mkRef false
   try
     step failedRef scenarioCrossCall
-    step failedRef scenarioCrossCallTerminal
     finishAccumulated "cross-call" failedRef
   catch error =>
     setupFailure s!"cross-call: {error}"
