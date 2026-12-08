@@ -3773,6 +3773,47 @@ private def c20TransportTerminal : IO (List Relation) := do
   | .error error => throw (IO.userError s!"C20/transport: {error}")
   | .ok relations => pure relations
 
+/-! ## `C28` — the cancellation renderings are their own messages
+
+The client's error renderers are total pure functions, so these contracts read
+them directly: each cancellation message is exactly the text its layer names and
+is distinct from the deadline and closed messages the same renderer produces. -/
+
+/-- One cancellation rendering: its exact text, and how it differs from the
+deadline and closed renderings of the same renderer. -/
+private def cancellationRelations (name expected cancelled deadline closed : String) :
+    List Relation :=
+  [ { name := s!"{name}-cancelled",
+      holds := cancelled == expected,
+      detail := s!"the cancellation rendering was {cancelled}; expected {expected}" },
+    { name := s!"{name}-distinct-from-deadline",
+      holds := cancelled != deadline,
+      detail := s!"the cancellation and deadline renderings were {cancelled} and {deadline}" },
+    { name := s!"{name}-distinct-from-closed",
+      holds := cancelled != closed,
+      detail := s!"the cancellation and closed renderings were {cancelled} and {closed}" } ]
+
+/-- `C28`: the TCP connect, the channel operation and the WebSocket layer each
+render a cancellation, and no cancellation renderer collapses into its deadline
+or closed message. -/
+private def c28CancellationRenderings : IO (List Relation) :=
+  pure <|
+    cancellationRelations "c28-client-connect"
+      "the TCP connect was cancelled"
+      (Nats.Transport.LeanIn.ClientError.message (.connect .cancelled))
+      (Nats.Transport.LeanIn.ClientError.message (.connect .deadline))
+      (Nats.Transport.LeanIn.ClientError.message (.connect .closed)) ++
+    cancellationRelations "c28-channel-transport"
+      "the channel operation was cancelled"
+      (Nats.Transport.LeanIn.ClientError.message (.transport (.transport .cancelled)))
+      (Nats.Transport.LeanIn.ClientError.message (.transport (.transport .deadline)))
+      (Nats.Transport.LeanIn.ClientError.message (.transport (.transport .closed))) ++
+    cancellationRelations "c28-websocket-transport"
+      "transport.cancelled"
+      (Nats.Transport.LeanIn.WebSocketError.describe (.transport .cancelled))
+      (Nats.Transport.LeanIn.WebSocketError.describe (.transport .deadline))
+      (Nats.Transport.LeanIn.WebSocketError.describe (.transport .closed))
+
 /-! ## The `ws://` and `wss://` client contracts
 
 Each scenario drives the public `Client` over an existing WebSocket route. The
@@ -6132,7 +6173,8 @@ private def runLifecycle : IO UInt32 := do
     setupFailure s!"lifecycle: {error}"
 
 /-- The `errors` selector: typed transport, TLS and protocol failures, a
-malformed-frame terminal, and a refused command with no wire effect. -/
+malformed-frame terminal, a refused command with no wire effect, and the client
+and WebSocket cancellation renderings. -/
 private def runErrors : IO UInt32 := do
   let failedRef ← IO.mkRef false
   try
@@ -6161,6 +6203,7 @@ private def runErrors : IO UInt32 := do
     if detectorControl.any (fun relation => !relation.holds) then
       throw (IO.userError "C20: the raw post-terminal-byte detector control failed")
     step failedRef c20TransportTerminal
+    step failedRef c28CancellationRenderings
     finishAccumulated "errors" failedRef
   catch error =>
     setupFailure s!"errors: {error}"
