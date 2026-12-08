@@ -27,13 +27,14 @@ machine fixture: the service is started through public `Service.startMachine`
 over the fixture's bound bundle, the caller's request is spawned so the driver
 can observe it while it is unanswered, and the machine crosses two
 driver-controlled suspensions — a timer on a harness clock the driver advances
-and a pending operation whose cell the driver resolves. The machine signals when
-its wait on that still-unresolved cell is registered, and the driver samples the
-request only after that acknowledgement; it requires the request to remain
-unanswered at each held point and to receive the typed answer only after the
-release, then binds that answer's block and bytes to the broker's parsed reply
-field. The fixture's machine is an external `async def`; the `IO` callback is
-never its answer source.
+and a pending operation whose cell the driver resolves. The clock signals once
+the timer's deadline is in the harness list, and the fixture signals when its
+wait on that still-unresolved cell is registered; the driver samples the request
+only after each acknowledgement, requires it to remain unanswered at each held
+point and to receive the typed answer only after the release, then binds that
+answer's block and bytes to the broker's parsed reply field, which it reads once
+after the request settles. The fixture's machine is an external `async def`; the
+`IO` callback is never its answer source.
 
 The `drain` selector drives the graceful and abrupt ends over the public
 `Responder.drain` and `Client.close` routes. The `failure` selector drives a
@@ -579,10 +580,19 @@ driver advances; its second is a pending operation whose cell the driver
 resolves. The driver observes no answer at each held point, releases the
 suspension, and then observes the typed answer.
 
-The harness clock is the only source of the machine's timer; the driver's own
-bounded waits use the live clock, which the single-carrier runtime pumps. The
+The harness clock is the only source of the machine's timer, and the clock given
+to the machine arms it on the harness clock's plain route — a deadline in the
+harness list, never a carrier loop's wheel — so the timer stays pending until the
+driver's `HarnessClock.advance` fires it. That clock also resolves the driver's
+arm handle once the deadline is inserted, so the driver learns that the timer is
+held from the machine's own event rather than by reading the harness clock's
+pending count after a delay. The driver's own bounded waits use the live clock on
+the carrier loop that serves the clients' loopback I/O, and that loop never holds
+a harness deadline, so the two clocks cannot refuse each other's arm. The
 request's payload and header block are the driver's observation of the answer,
-and the broker's trace is the reply-subject observation. -/
+and the broker's trace is the reply-subject observation, read once after the
+caller's request has settled: the server traces a command before it routes it,
+so the answer's arrival is the event that guarantees both traced lines. -/
 
 /-- Lift a computation into the driver's `IO.Error` channel. -/
 private def liftA {α : Type} (a : LeanIn.Task.Async α) : Task.EAsync IO.Error α :=
@@ -603,20 +613,6 @@ private def machineRequestTimeoutMs : Nat := 15000
 
 /-- The driver's bound on each observation. -/
 private def machineBound : Std.Time.Millisecond.Offset := 15000
-
-/-- Wait on the live clock until the harness clock holds a pending timer.
-
-The machine's timer is the only harness timer the scenario creates, so a
-nonempty pending set means the machine is held at its first suspension. `rounds`
-bounds the wait, and `false` is the unmet bound reported by the relation. -/
-private partial def waitForArmed (live : Runtime.Clock) (hc : Runtime.HarnessClock) :
-    Nat → Task.EAsync IO.Error Bool
-  | 0 => pure false
-  | rounds + 1 => do
-    if (← liftIO (Runtime.HarnessClock.pending hc)) > 0 then pure true
-    else
-      let _ ← liftA (live.sleep 5)
-      waitForArmed live hc rounds
 
 /-- Await `a` bounded by the live clock; `none` is the expired bound. -/
 private def waitBounded {α : Type} (live : Runtime.Clock)
@@ -645,7 +641,8 @@ private structure MachineObservation where
 service, spawn the request, observe it unanswered at both controlled
 suspensions, release them, and read the typed answer. -/
 private def machineScenarioBody (executor : Runtime.Executor 1024) (live : Runtime.Clock)
-    (hc : Runtime.HarnessClock) (controls : MachineHandler.Controls) (port : UInt16) :
+    (hc : Runtime.HarnessClock) (controls : MachineHandler.Controls)
+    (armed : LeanIn.Task.Task Unit) (port : UInt16) :
     Task.EAsync IO.Error MachineObservation := do
   let config : Nats.Transport.LeanIn.Config :=
     { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000 }
@@ -673,10 +670,14 @@ private def machineScenarioBody (executor : Runtime.Executor 1024) (live : Runti
   let (timerArmed, unansweredTimer) ← match requestTask with
     | none => pure (false, false)
     | some task =>
-      if ← waitForArmed live hc 400 then
+      -- The machine resolves the arm handle only after its deadline is in the
+      -- harness list, so the confirmation is the machine's own event and the
+      -- request is sampled after it rather than after a guessed delay.
+      match ← waitBounded live machineBound (LeanIn.Task.Async.await armed) with
+      | some () =>
         let value ← liftIO (LeanIn.Task.Join.value? task.cell)
         pure (true, value.isNone)
-      else pure (false, false)
+      | none => pure (false, false)
   let timerFired ←
     if timerArmed then liftIO (Runtime.HarnessClock.advance hc) else pure false
   let gateAcknowledged ←
@@ -719,19 +720,76 @@ private def machineScenarioBody (executor : Runtime.Executor 1024) (live : Runti
            unansweredTimer
            unansweredGate }
 
-/-- Run the machine scenario on a fresh executor and harness clock. -/
+/-- A millisecond offset as the harness clock's virtual instant: the harness
+clock's reading is nanoseconds, so a millisecond deadline is scaled before it is
+added to the current instant. -/
+private def harnessOffsetNanos (delay : Std.Time.Millisecond.Offset) : Nat :=
+  delay.toInt.toNat * 1000000
+
+/-- The harness clock's plain, non-carrier route.
+
+`HarnessClock.clock` arms a deadline on the calling thread's carrier loop when
+that thread owns one, and fixes that loop's time base to the harness instant for
+the rest of the run; the driver's live bounds would then have to share the same
+loop. This clock arms the same harness clock on its other documented route
+instead: the deadline stays in the harness list and only
+`HarnessClock.advance` fires it. The timer is still the fixture's harness timer,
+observed and released exactly as the held-timer relation states, while the
+driver keeps its live clock and the clients keep the carrier loop's loopback
+I/O.
+
+`armed` is the handle the driver awaits to learn that the timer exists. The
+machine's timer arms through `schedule`, and the handle is resolved on `push`
+after `scheduleId` has returned, so the deadline is already in the harness list
+when the signal reaches the driver; an advance can therefore never miss the arm.
+The resolution is `resolveFirst`, whose first writer wins, so a later arm of the
+same clock cannot rewrite the signal. -/
+private def localHarnessClock (hc : Runtime.HarnessClock)
+    (push : LeanIn.Task.Item → BaseIO Unit) (armed : LeanIn.Task.Task Unit) :
+    Runtime.Clock :=
+  { now := Runtime.HarnessClock.now hc
+    sleep := fun delay => ⟨fun k ctx => do
+      let fire : IO Unit := do ctx.resumeShared (LeanIn.Task.Item.ofDeferred ctx (k ()))
+      let now0 ← Runtime.HarnessClock.now hc
+      let _ ← Runtime.HarnessClock.scheduleId hc (now0 + harnessOffsetNanos delay) fire
+      pure ()⟩
+    schedule := fun delay cancel fire => do
+      let now0 ← Runtime.HarnessClock.now hc
+      let _ ← Runtime.HarnessClock.scheduleId hc (now0 + harnessOffsetNanos delay)
+        (do if ← LeanIn.Task.Cancel.isSet cancel then pure () else fire)
+      LeanIn.Task.Join.resolveFirst armed.cell push ()
+    scheduleCancel := fun delay cancel fire onCancel => do
+      let now0 ← Runtime.HarnessClock.now hc
+      let id ← Runtime.HarnessClock.scheduleId hc (now0 + harnessOffsetNanos delay)
+        (do if ← LeanIn.Task.Cancel.isSet cancel then onCancel else fire)
+      pure (Runtime.HarnessClock.cancelTimer hc id)
+    swept := false }
+
+/-- Run the machine scenario on a fresh executor and harness clock.
+
+The machine's timer runs on `localHarnessClock`, so it is a deadline in the
+harness list and the driver's own advance is the only thing that fires it: a
+queue-empty driver step never touches the harness clock. Its arm is reported
+through the same clock by `armed`, a handle resolved on the executor's shared
+route, so the driver awaits the machine's own event instead of reading the
+harness clock's state after a delay. The driver's bounded observations stay on
+the live clock, which the single-carrier runtime pumps on the same thread that
+serves the clients' loopback I/O, so no carrier loop ever holds a harness
+deadline and a live one at once. -/
 private def runMachineScenario (port : UInt16) : IO (Except IO.Error MachineObservation) := do
   let hc ← Runtime.HarnessClock.new
   let gate ← newTask Unit
   let gateReached ← newTask Unit
+  let armed ← newTask Unit
   let hooks ← Runtime.Hooks.new
   let live := Runtime.Clock.live hooks
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
   let controls : MachineHandler.Controls :=
-    { clock := Runtime.HarnessClock.clockWithWake hc (Runtime.sharedPush executor)
+    { clock := localHarnessClock hc (Runtime.sharedPush executor) armed
       gate := gate
       gateReached := gateReached }
-  let outcome ← try Runtime.run executor (machineScenarioBody executor live hc controls port)
+  let outcome ← try
+      Runtime.run executor (machineScenarioBody executor live hc controls armed port)
     finally stopRuntime "SERVICE"
   return outcome
 
@@ -793,6 +851,24 @@ the machine's block encodes to {MachineHandler.answerHeaders.encodedSize} bytes"
           "the server's trace does not hold the request PUB and the response HPUB on that \
 request's parsed reply field with the answer's declared sizes" } ]
 
+/-- The machine selector's trace observation: one read of the broker's log,
+taken after the caller's request has settled.
+
+The server traces a parsed command before it routes it, and its file logger
+writes the line straight through to the file, so the request `PUB` and the
+response `HPUB` are both in the log once the caller holds the answer: the answer
+could not have travelled to it otherwise. The peer's own settlement is
+therefore the readiness event, and this read waits on nothing — no sleep, no
+re-check, no deadline of its own. A scenario that never received the answer is
+still read once, so the relation reports the trace it actually has.
+
+This ordering covers the inbound traces the `reply-subject` relation parses.
+An outbound trace is written after its message is queued for the socket, so the
+caller's receipt does not imply its row, and a relation that needed one would
+need a different event. -/
+private def machineTrace (broker : Broker) : IO (List TraceRow) := do
+  return traceRows (← broker.log)
+
 /-- Run the machine scenario against one real broker and report every relation. -/
 private def runMachine : IO UInt32 := do
   unless ← checkBrokerVersion do return 2
@@ -802,7 +878,7 @@ private def runMachine : IO UInt32 := do
       match outcome with
       | .error error => throw (IO.userError s!"the machine scenario did not complete: {error}")
       | .ok observation =>
-        let rows ← pollTrace broker MachineHandler.subject 3000
+        let rows ← machineTrace broker
         let relations := machineRelations observation rows
         for relation in relations do IO.println relation.render
         let ok := relations.all (fun relation => relation.holds)
