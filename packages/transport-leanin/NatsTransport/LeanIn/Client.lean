@@ -47,14 +47,16 @@ expired connect deadline on the plaintext route is
 `ClientError.connectTimeout`. The lower layers' typed causes are carried, not
 flattened into one message.
 
-**A live client is one serialized engine.** Once the handshake is complete
-`start` spawns one reader over the channel. Every transition the client runs —
-a caller's command or a read the reader fed — executes under one LeanIn-task
-gate: the session's state changes, its effects then run in order, and only then
-does the gate release. A write is therefore written whole before that
-transition's next effect, and no second writer can appear between a
-transition's effects; a concurrent caller waits for the transition ahead of it
-instead of interleaving with it.
+**A live client is one owner carrier.** Once the handshake is complete `start`
+spawns one carrier task that owns the session and its mailboxes, and one reader.
+Every command a caller issues and every read the reader returned is queued to
+that owner, which runs one transition at a time: the session's state changes,
+its effects then run in order, and only then does the owner take the next
+event. A write is therefore written whole before that transition's next effect,
+and no second writer can appear between a transition's effects. The caller's
+result travels back on a `Task.Join` the owner resolves on its own route, so a
+concurrent caller waits for the transition ahead of it instead of interleaving
+with it.
 
 **Deliveries go to the mailbox that owns them; reports go to one event
 mailbox.** A `deliver` effect names its subscription by sid, and the client
@@ -79,13 +81,13 @@ drains what is there and then sees the end.
 **A request settles on its own handle, once.** `Client.request` asks the session
 to begin one instance, which allocates its reply inbox and its handle and emits
 that inbox's `SUB` followed by the request's publish. The call registers its
-waiter against that handle under the gate before the effects run, so the answer
-on that inbox, the call's own deadline or a close settles exactly that call —
-never a sibling request. The result is the core's `RequestResult`: an answer, or
-`.timeout`, `.noResponders` for the broker's status 503, or `.closed` with the
-close's cause. The deadline is the core's `Session.onTimeout` input for the
-handle, applied by a background timer under the same gate; the core fences a
-settled instance, so a late answer or a second deadline is a no-op.
+waiter against that handle before the effects run, so the answer on that inbox,
+the call's own deadline or a close settles exactly that call — never a sibling
+request. The result is the core's `RequestResult`: an answer, or `.timeout`,
+`.noResponders` for the broker's status 503, or `.closed` with the close's
+cause. The deadline is the core's `Session.onTimeout` input for the handle,
+applied by a background timer that hands its transition to the owner; the core
+fences a settled instance, so a late answer or a second deadline is a no-op.
 
 **Flush, drain and close are three different ends.** `Client.flush` absorbs a
 connection flush into the session, records its numbered id, and completes only
@@ -119,8 +121,9 @@ typed `Phase.closed` refusal before it can write.
 
 The runtime surface is LeanIn-native: the computations are `LeanIn.Task.EAsync`
 on typed error channels, the deadlines are `LeanIn.Runtime.withTimeout` and
-`LeanIn.Runtime.sleep` over the installed clock, the transitions' gate and the
-mailboxes' wakeups are `LeanIn.Task.Sync` values, and no executor is owned here.
+`LeanIn.Runtime.sleep` over the installed clock, the owner's queue, the command
+results and the mailboxes' wakeups are `LeanIn.Task.Sync` values, and no
+executor is owned here.
 -/
 
 namespace Nats.Transport.LeanIn
@@ -230,6 +233,17 @@ def ClientError.message : ClientError → String
 
 instance : ToString ClientError where
   toString := ClientError.message
+
+/-- The cause text a reader's own end reports to a request still waiting on it.
+The text is the cause the core's `closed` settlement carries, not a
+classification of the typed failure; the typed failure stays on the client's own
+error channel. -/
+private def endCauseText (error : ClientError) : String :=
+  match error with
+  | .peerClosed => "the peer closed the connection"
+  | .transport _ => "the connection failed"
+  | .protocol reason => reason
+  | _ => "the client ended"
 
 /-! ## Mailboxes
 
@@ -484,6 +498,11 @@ private partial def ReplayCell.await {α : Type} (cell : ReplayCell α) :
           LeanIn.Task.Sync.Semaphore.release cell.ready ctx'.resume
           (ReplayCell.await cell).step k ctx') ctx⟩
 
+/-- The latched value, read without parking. `none` means nothing is latched
+yet; the reader uses it to stop once the client has ended. -/
+private def ReplayCell.peek {α : Type} (cell : ReplayCell α) : IO (Option α) :=
+  cell.state.atomically do return (← get).latched
+
 /-- One public request call waiting for its own handle's settlement. -/
 private structure RequestWaiter where
   /-- The handle the session allocated for this request. -/
@@ -522,11 +541,46 @@ private structure Engine where
   /-- The typed cause the client ended with, or `none` for a clean end. The
   first terminal path records it; later cleanup never replaces it. -/
   terminal : Option ClientError := none
-  /-- The one channel release's typed outcome: `none` once it succeeded, and
-  `some error` when the carrier's close failed. The terminal finalizer writes it
-  once, after the detailed terminal result is latched, so a caller can report
-  the release failure without it replacing the recorded cause. -/
-  cleanupOutcome : ReplayCell (Option ClientError)
+
+namespace Subscription
+
+/-- One subscription's implementation: the subject it was made on, the sid the
+session allocated, and the unbounded FIFO mailbox its deliveries land in. -/
+private structure SubscriptionImpl where
+  /-- The subject this subscription was made on. -/
+  subject : String
+  /-- The subscription id the session allocated. -/
+  sid : String
+  /-- The messages the reader has handed to this subscription. -/
+  mailbox : Mailbox Nats.Msg
+
+/-- A subscription's representation and the read-only operations over it.
+
+The type is the spec's `ty`, so the public declaration below is an abstract
+type: its implementation and the mailbox behind it are not exposed, and the
+observations a caller can make are the accessors here. -/
+private structure Spec where
+  /-- The subscription value's own type. -/
+  ty : Type
+  /-- Wrap an implementation as the public value. -/
+  ofImpl : SubscriptionImpl → ty
+  /-- The subject this subscription was made on. -/
+  subject : ty → String
+  /-- The subscription id the session allocated. -/
+  sid : ty → String
+  /-- The mailbox its deliveries land in. -/
+  mailbox : ty → Mailbox Nats.Msg
+
+private def specImpl : Spec where
+  ty := SubscriptionImpl
+  ofImpl := id
+  subject := fun subscription => subscription.subject
+  sid := fun subscription => subscription.sid
+  mailbox := fun subscription => subscription.mailbox
+
+private opaque spec : Spec := specImpl
+
+end Subscription
 
 /-- One client subscription: the subject it was made on, the sid the session
 allocated, and the unbounded FIFO mailbox its deliveries land in.
@@ -534,15 +588,28 @@ allocated, and the unbounded FIFO mailbox its deliveries land in.
 One caller consumes a subscription's mailbox; two concurrent callers would split
 its messages. `next` reports the oldest message, or `none` once the subscription
 has been withdrawn by `unsubscribe` or the client has ended, after the messages
-already handed over have been taken in order. -/
-structure Subscription where
-  private mk ::
-  /-- The subject this subscription was made on. -/
-  subject : String
-  /-- The subscription id the session allocated. -/
-  sid : String
-  /-- The messages the reader has handed to this subscription. -/
-  private mailbox : Mailbox Nats.Msg
+already handed over have been taken in order.
+
+Construction is sealed: only `Client.subscribe` makes a value of this type, and
+its representation is the private spec above, so a caller can read the subject
+and the sid and take the next delivery, and nothing else. -/
+def Subscription : Type := (Subscription.spec).ty
+
+namespace Subscription
+
+/-- The subject this subscription was made on. -/
+def subject (subscription : Subscription) : String :=
+  (spec).subject subscription
+
+/-- The subscription id the session allocated. -/
+def sid (subscription : Subscription) : String :=
+  (spec).sid subscription
+
+/-- The mailbox the session's deliveries for this subscription land in. -/
+private def mailbox (subscription : Subscription) : Mailbox Nats.Msg :=
+  (spec).mailbox subscription
+
+end Subscription
 
 /-- The next message for this subscription, or `none` once the subscription has
 been withdrawn by `unsubscribe` or the client has ended. The messages already
@@ -588,34 +655,147 @@ def Subscription.tryNext (subscription : Subscription) :
       LeanIn.Task.Sync.Semaphore.release subscription.mailbox.available ctx.resume
       k (.ok .ended) ctx⟩
 
-/-- A connected client: the established byte channel, the session and mailboxes
-it drives, the gate every transition and its effects run under, and the event
-mailbox its reports land in. The constructor and the channel are private, so a
-caller holds a client only after `start` succeeded. -/
-structure Client where
-  private mk ::
+/-- One command a public operation hands to the owning carrier.
+
+`run` is the transition, and the engine it hands back is the state the owner
+keeps; it runs inside the owner's own step, so a result it delivers through a
+`Task.Join` is delivered on the owner's route. -/
+private structure OwnerCommand where
+  /-- Run the transition against the owned engine and return the engine to keep. -/
+  run : Engine → LeanIn.Task.Async Engine
+
+/-- What the owning carrier processes, in the order it arrived: a public
+operation's transition, or what the reader returned. -/
+private inductive OwnerEvent where
+  /-- A public operation's transition. -/
+  | command (command : OwnerCommand)
+  /-- Bytes a read returned, to feed to the session. -/
+  | bytes (bytes : ByteArray)
+  /-- The reader is over; this is the terminal cause it reports. -/
+  | endOfStream (cause : ClientError)
+
+namespace Client
+
+/-- Everything one connected client holds: the established byte channel, the
+queue its owning carrier takes work from, the session's event mailbox, the
+clocks, the request-inbox token, and the two latched terminal results. -/
+private structure ClientImpl where
   /-- The established byte channel. -/
-  private channel : Channel
-  /-- The session state and the subscriptions' mailboxes. -/
-  private engine : Std.Mutex Engine
-  /-- The gate one transition and its effects hold while they run. -/
-  private gate : LeanIn.Task.Sync.Mutex
+  channel : Channel
+  /-- The queue the owning carrier takes its work from: public commands and read
+  results, in arrival order. The owner is the only writer of the session state;
+  a command's result returns through the `Task.Join` it carries. -/
+  owner : LeanIn.Task.Sync.Channel OwnerEvent
   /-- The session's recoverable events, in report order. -/
-  private events : Mailbox Nats.Event
+  events : Mailbox Nats.Event
   /-- The clock the configured deadlines run on. -/
-  private clock : LeanIn.Runtime.Clock
+  clock : LeanIn.Runtime.Clock
   /-- The clock a fetch's local deadline is measured on and its idle polls
   sleep on. `start` installs the same live clock as `clock`, so a production
   fetch reads the ordinary monotone source; only the test seam in
   `Client.Testing` replaces it, which is why no request, flush or drain
   deadline observes a test clock. -/
-  private fetchClock : LeanIn.Runtime.Clock
+  fetchClock : LeanIn.Runtime.Clock
   /-- The token the core builds request inboxes from. -/
-  private inboxId : String
+  inboxId : String
   /-- The client's latched detailed terminal result: the first typed terminal
   cause, or `none` when it ended cleanly. The terminal finalizer latches it once;
   every concurrent or later `waitClosedDetailed` call reads the same value. -/
-  private terminal : ReplayCell (Option ClientError)
+  terminal : ReplayCell (Option ClientError)
+  /-- The one channel release's typed outcome: `none` once it succeeded, and
+  `some error` when the carrier's close failed. The terminal finalizer writes it
+  once, after the detailed terminal result is latched, so a caller can report
+  the release failure without it replacing the recorded cause. -/
+  cleanupOutcome : ReplayCell (Option ClientError)
+
+/-- A client's representation and the operations over it.
+
+The type is the spec's `ty`, so the public declaration below is an abstract
+type: no eliminator hands out the owner channel, the mailboxes or the latched
+terminal cells, and every operation a caller can perform is one of the named
+declarations below. -/
+private structure Spec where
+  /-- The client value's own type. -/
+  ty : Type
+  /-- Wrap an implementation as the public value. -/
+  ofImpl : ClientImpl → ty
+  /-- The established byte channel. -/
+  channel : ty → Channel
+  /-- The queue the owning carrier takes its work from. -/
+  owner : ty → LeanIn.Task.Sync.Channel OwnerEvent
+  /-- The session's recoverable event mailbox. -/
+  events : ty → Mailbox Nats.Event
+  /-- The clock the configured deadlines run on. -/
+  clock : ty → LeanIn.Runtime.Clock
+  /-- The clock a fetch's local deadline is measured on. -/
+  fetchClock : ty → LeanIn.Runtime.Clock
+  /-- The token the core builds request inboxes from. -/
+  inboxId : ty → String
+  /-- The latched detailed terminal result. -/
+  terminal : ty → ReplayCell (Option ClientError)
+  /-- The one channel release's typed outcome. -/
+  cleanupOutcome : ty → ReplayCell (Option ClientError)
+  /-- The same client with a different fetch clock. -/
+  withFetchClock : ty → LeanIn.Runtime.Clock → ty
+
+private def specImpl : Spec where
+  ty := ClientImpl
+  ofImpl := id
+  channel := fun client => client.channel
+  owner := fun client => client.owner
+  events := fun client => client.events
+  clock := fun client => client.clock
+  fetchClock := fun client => client.fetchClock
+  inboxId := fun client => client.inboxId
+  terminal := fun client => client.terminal
+  cleanupOutcome := fun client => client.cleanupOutcome
+  withFetchClock := fun client clock => { client with fetchClock := clock }
+
+private opaque spec : Spec := specImpl
+
+end Client
+
+/-- A connected client: the established byte channel, the one carrier that owns
+the session and its mailboxes, the event mailbox its reports land in, and the
+latched terminal result.
+
+Construction is sealed: only `Client.start` makes a value of this type, and its
+representation and operations are the private spec above, so a caller holds a
+client only after `start` succeeded and can do nothing with it but call the
+named operations. -/
+def Client : Type := (Client.spec).ty
+
+namespace Client
+
+/-- The established byte channel. -/
+private def channel (client : Client) : Channel := (spec).channel client
+
+/-- The queue the owning carrier takes its work from. -/
+private def owner (client : Client) : LeanIn.Task.Sync.Channel OwnerEvent :=
+  (spec).owner client
+
+/-- The session's recoverable event mailbox. -/
+private def events (client : Client) : Mailbox Nats.Event := (spec).events client
+
+/-- The clock the configured deadlines run on. -/
+private def clock (client : Client) : LeanIn.Runtime.Clock := (spec).clock client
+
+/-- The clock a fetch's local deadline is measured on. -/
+private def fetchClock (client : Client) : LeanIn.Runtime.Clock :=
+  (spec).fetchClock client
+
+/-- The token the core builds request inboxes from. -/
+private def inboxId (client : Client) : String := (spec).inboxId client
+
+/-- The latched detailed terminal result. -/
+private def terminal (client : Client) : ReplayCell (Option ClientError) :=
+  (spec).terminal client
+
+/-- The one channel release's typed outcome. -/
+private def cleanupOutcome (client : Client) : ReplayCell (Option ClientError) :=
+  (spec).cleanupOutcome client
+
+end Client
 
 /-! ## Small seams over the two error channels -/
 
@@ -629,6 +809,14 @@ private def captureAs {ε outer : Type} {α : Type}
     (computation : LeanIn.Task.EAsync ε α) :
     LeanIn.Task.EAsync outer (Except ε α) :=
   ⟨fun k ctx => computation.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+
+/-- A computation's outcome as its `Except` value on the plain task channel, so a
+transition running in the owner's `Async` step branches on it directly. Unlike
+`captureAs`, which re-exposes the failure on a wider error channel, this keeps the
+computation's own error type as the value. -/
+private def captureOutcome {ε : Type} {α : Type} (computation : LeanIn.Task.EAsync ε α) :
+    LeanIn.Task.Async (Except ε α) :=
+  ⟨fun k ctx => computation.step (fun result ctx' => k result ctx') ctx⟩
 
 /-- Race a computation against the installed clock, reporting `none` when the
 deadline won. -/
@@ -648,33 +836,112 @@ private def remainingMs (deadline : Nat) : LeanIn.Task.EAsync ClientError Nat :=
   let now ← (liftIO IO.monoMsNow : LeanIn.Task.EAsync ClientError Nat)
   return if now ≥ deadline then 0 else deadline - now
 
-/-- Run a computation holding the client's transition gate, releasing it whether
-the computation succeeded or failed. The gate is a `Task.Sync.Mutex`, so a
-second transition parks rather than running beside the first, and the release
-wakes it on the releasing step's own route. -/
-private def gated {α : Type} (gate : LeanIn.Task.Sync.Mutex)
-    (computation : LeanIn.Task.EAsync ClientError α) :
-    LeanIn.Task.EAsync ClientError α :=
-  ⟨fun k ctx =>
-    (LeanIn.Task.Sync.Mutex.lock gate).step (fun () ctx' =>
-      computation.step (fun result ctx'' => do
-        LeanIn.Task.Sync.Mutex.unlock gate ctx''.resume
-        k result ctx'') ctx') ctx⟩
+/-- Wait for a join cell to hold its value. Registration on a cell that already
+holds one runs this step's continuation at once; otherwise the value's
+resolution carries it. -/
+private def awaitJoin {α : Type} (cell : LeanIn.Task.Join α) : LeanIn.Task.Async α :=
+  ⟨fun k ctx => LeanIn.Task.Join.onReady cell ctx k⟩
+
+/-- Hand one event to the owning carrier, reporting whether it was accepted.
+
+The queue holds a burst of commands without parking its senders; a sender that
+does park is woken by the owner's next receive. A closed queue means the client
+has ended and its owner has stopped: a command sent then is answered from the
+latched terminal result, and a read result or timer transition sent then has
+nothing left to do, so each caller decides what `.closed` means for it. A
+blocking send never reports `.full`; reaching that arm means the primitive
+changed under this client, so it is reported loudly. -/
+private def sendOwnerEvent (client : Client) (event : OwnerEvent) :
+    LeanIn.Task.Async LeanIn.Task.Sync.SendResult := do
+  match ← LeanIn.Task.Sync.Channel.send client.owner event with
+  | .sent => pure .sent
+  | .closed => pure .closed
+  | .full =>
+    LeanIn.Task.Async.ofIO
+      (throw (IO.userError
+        "Client.sendOwnerEvent: a blocking send reported a full queue"))
+
+/-- Hand one transition to the owning carrier whose result nothing reads back:
+a deadline timer's expiry is a transition on the session, not a caller's answer.
+The transition still runs in the owner's step, so it is serialized with every
+command and read; a transition handed over after the client ended has nothing
+left to change, since the terminal finalizer already settled its waiter. -/
+private def submitTransition (client : Client)
+    (run : Engine → LeanIn.Task.Async Engine) :
+    LeanIn.Task.EAsync ClientError Unit := do
+  let _ ← LeanIn.Task.EAsync.ofAsync (sendOwnerEvent client (.command ⟨run⟩))
+  pure ()
+
+/-- The typed refusal a command sent after the owner stopped receives: the same
+`Phase.closed` refusal every other post-end command reads, built from the
+latched terminal result. The owner latches that result before it closes its
+queue, so a command the queue refused always finds one; a missing latch means the
+owner stopped without recording an end, which is a defect and is reported.
+-/
+private def refusalFromClient {α : Type} (client : Client) :
+    LeanIn.Task.EAsync ClientError α := do
+  match ← liftIO (ReplayCell.peek client.terminal) with
+  | some cause => throw (.command (.phase (.closed (cause.map endCauseText))))
+  | none =>
+    throw (.protocol
+      "the client's owning carrier stopped before it recorded an end")
+
+/-- Answer `close` for a client whose owner has stopped: the recorded release
+failure when the release failed, otherwise the post-end phase refusal. This is
+the same answer the close command gives when it runs on the owner after the end,
+built from the client's own latches. -/
+private def closeFromClient (client : Client) :
+    LeanIn.Task.EAsync ClientError Unit := do
+  match ← liftIO (ReplayCell.peek client.cleanupOutcome) with
+  | some (some error) => throw error
+  | some none => refusalFromClient client
+  | none =>
+    throw (.protocol
+      "the client's owning carrier stopped before it recorded its release")
+
+/-- Run one public command on the owning carrier and wait for its result.
+
+The caller allocates the `Task.Join` its result arrives on, queues the transition,
+and parks; the owner runs the transition and resolves the cell with the result on
+its own route. The `run` function returns the engine to keep in every case — an
+end the command caused has already been recorded in it — so the owner's view of
+the session is never left behind. A command the queue refused because the client
+had already ended is answered by `closedWith`, which reads the client's latched
+result instead of a transition. -/
+private def submitCommand {α : Type} (client : Client)
+    (run : Engine → LeanIn.Task.Async (Engine × Except ClientError α))
+    (closedWith : LeanIn.Task.EAsync ClientError α := refusalFromClient client) :
+    LeanIn.Task.EAsync ClientError α := do
+  let cell ← (liftIO (LeanIn.Task.Join.new (α := Except ClientError α)) :
+    LeanIn.Task.EAsync ClientError (LeanIn.Task.Join (Except ClientError α)))
+  let command : OwnerCommand :=
+    ⟨fun engine => do
+      let (keeper, result) ← run engine
+      let push ← LeanIn.Task.Async.push
+      LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve cell push result)
+      pure keeper⟩
+  match ← LeanIn.Task.EAsync.ofAsync (sendOwnerEvent client (.command command)) with
+  | .sent => awaitJoin cell
+  | .closed => closedWith
+  | .full =>
+    -- A blocking send never reports `.full`; reaching it means the primitive
+    -- changed under this client.
+    throw (.protocol "the client's command queue was reported full")
 
 /-- End each subscription mailbox in turn. -/
-private def closeEntries : List MailboxEntry → LeanIn.Task.EAsync ClientError Unit
+private def closeEntries : List MailboxEntry → LeanIn.Task.Async Unit
   | [] => pure ()
   | entry :: rest => do
-    LeanIn.Task.EAsync.ofAsync (Mailbox.close entry.mailbox)
+    Mailbox.close entry.mailbox
     closeEntries rest
 
 /-- End every mailbox the client holds: the subscriptions' and the event one. A
 reader already parked wakes, drains the values already handed over, and then
 sees the end. -/
 private def closeMailboxes (client : Client) (mailboxes : List MailboxEntry) :
-    LeanIn.Task.EAsync ClientError Unit := do
+    LeanIn.Task.Async Unit := do
   closeEntries mailboxes
-  LeanIn.Task.EAsync.ofAsync (Mailbox.close client.events)
+  Mailbox.close client.events
 
 /-! ## Reading the session's input -/
 
@@ -700,29 +967,12 @@ private def terminalFailure : Option String → ClientError
   | some reason => .protocol reason
   | none => .protocol "the session closed before the operation completed"
 
-/-- The cause text a reader's own end reports to a request still waiting on it.
-The text is the cause the core's `closed` settlement carries, not a
-classification of the typed failure; the typed failure stays on the client's own
-error channel. -/
-private def endCauseText (error : ClientError) : String :=
-  match error with
-  | .peerClosed => "the peer closed the connection"
-  | .transport _ => "the connection failed"
-  | .protocol reason => reason
-  | _ => "the client ended"
-
+/-- The client layer's own typed phase refusal, carrying the first terminal
+cause's text (or `none` for a clean end) through the session's existing
+`Phase.closed` shape. Every public command a client that has ended receives is
+answered with it, so a refused command writes nothing. -/
 private def terminalRefusal (engine : Engine) : ClientError :=
   .command (.phase (.closed (engine.terminal.map endCauseText)))
-
-/-- Refuse a public command on a client the terminal finalizer has already
-ended. The core session may still look open — a peer end or a failed effect ends
-the client without a session transition — so this is the client layer's own
-typed phase refusal, and it carries the first terminal cause's text (or `none`
-for a clean end) through the session's existing `Phase.closed` shape. It runs
-before any transition or effect, so a refused command cannot write. -/
-private def refuseAfterTerminal {α : Type} (engine : Engine) :
-    LeanIn.Task.EAsync ClientError α :=
-  throw (terminalRefusal engine)
 
 /-- Settle every request still waiting for its handle with this close cause. A
 request the session already settled through its own effect keeps that result:
@@ -786,14 +1036,11 @@ answered flush's id has left the session's pending set. A flush call whose own
 deadline expired is answered and removed by `applyFlushTimeout`, so it is not
 kept here; the core's number stays pending until its `PONG` or the end, and
 that pending number is protocol state rather than a caller to settle. -/
-private def pruneWaiters (client : Client) (pending : List Nat) :
-    LeanIn.Task.EAsync ClientError Unit :=
-  liftIO (client.engine.atomically do
-    let engine ← get
-    let requests ← unresolvedRequests engine.requests
-    set { engine with
-            requests := requests,
-            flushes := engine.flushes.filter (fun waiter => pending.contains waiter.id) })
+private def pruneWaiters (engine : Engine) (pending : List Nat) : IO Engine := do
+  let requests ← unresolvedRequests engine.requests
+  pure { engine with
+           requests := requests,
+           flushes := engine.flushes.filter (fun waiter => pending.contains waiter.id) }
 
 /-! ## The close-result seam (test-only)
 
@@ -871,10 +1118,11 @@ end CloseSeam
 
 /-- Read the client's one channel-release outcome. The terminal finalizer writes
 it after the release completes, so awaiting it here returns only once the
-client's single `Channel.close` has finished. -/
-private def cleanupOutcomeOf (engine : Engine) :
-    LeanIn.Task.EAsync ClientError (Option ClientError) :=
-  LeanIn.Task.EAsync.ofAsync (ReplayCell.await engine.cleanupOutcome)
+client's single `Channel.close` has finished. It never fails, and a client that
+has ended has already had it written, so a read inside the owner never parks. -/
+private def cleanupOutcomeOf (client : Client) :
+    LeanIn.Task.Async (Option ClientError) :=
+  ReplayCell.await client.cleanupOutcome
 
 /-- End the client exactly once: record the first typed terminal cause, settle
 every outstanding public waiter with it, end the mailboxes, latch the detailed
@@ -886,10 +1134,10 @@ effects failed before its state was committed. `mailboxes` names every
 subscription mailbox to end, including one a failing transition had already
 removed from the routing registry.
 
-A second terminal path sees `closed` set and returns `false` without latching
-another cause, releasing the channel again, or recording another terminal
-result. Thus every waiter and the detailed wait observe the first cause, and the
-channel is released at most once. The channel is
+A second terminal path sees `closed` set and returns `(state, false)` without
+latching another cause, releasing the channel again, or recording another
+terminal result. Thus every waiter and the detailed wait observe the first cause,
+and the channel is released at most once. The channel is
 released only after the terminal result is latched — the release is the peer's
 EOF, and a detailed waiter must not lose that race. The release's typed failure
 is kept apart from the first cause: it resolves the cleanup cell and the drain
@@ -897,47 +1145,42 @@ waiter, which is how an initiating close or drain reports it, while
 `waitClosedDetailed` keeps the cause recorded first. -/
 private def finishTerminal (client : Client) (state : Engine) (settle : Engine)
     (cause : Option ClientError) (mailboxes : List MailboxEntry) :
-    LeanIn.Task.EAsync ClientError Bool := do
-  let ended ← liftIO (client.engine.atomically do
-    let current ← get
-    if current.closed then pure false
-    else do
-      set { state with closed := true, terminal := cause }
-      pure true)
-  if !ended then pure false
+    LeanIn.Task.Async (Engine × Bool) := do
+  if state.closed then pure (state, false)
   else do
+    let keeper := { state with closed := true, terminal := cause }
     let causeText := cause.map endCauseText
     let failure := match cause with
       | some error => error
       | none => terminalFailure none
-    LeanIn.Task.EAsync.ofAsync (failRequestWaiters causeText settle.requests)
-    LeanIn.Task.EAsync.ofAsync (failFlushWaiters failure settle.flushes)
+    failRequestWaiters causeText settle.requests
+    failFlushWaiters failure settle.flushes
     closeMailboxes client mailboxes
-    LeanIn.Task.EAsync.ofAsync (ReplayCell.offer client.terminal cause)
-    let cleanup ← captureAs (CloseSeam.close client)
-    let outcome :=
+    ReplayCell.offer client.terminal cause
+    let cleanup ← captureOutcome (CloseSeam.close client)
+    let outcome : Option ClientError :=
       match cleanup with
       | .ok () => none
       | .error error => some error
-    LeanIn.Task.EAsync.ofAsync (ReplayCell.offer state.cleanupOutcome outcome)
-    LeanIn.Task.EAsync.ofAsync
-      (finishDrainWaiter settle.drain cause outcome)
-    pure true
+    ReplayCell.offer client.cleanupOutcome outcome
+    finishDrainWaiter settle.drain cause outcome
+    pure (keeper, true)
 
 /-- Resolve every waiter a state change answers. A live session answers a flush
 only from its exact numbered `PONG`. A session that reached its terminal phase
 without a terminal effect is handed to the shared finalizer, so its close cause
 still reaches every waiter and the detailed wait, and its channel is released. -/
 private def settleWaiters (client : Client) (engine : Engine) :
-    LeanIn.Task.EAsync ClientError Unit := do
+    LeanIn.Task.Async Engine := do
   match engine.session.phase with
   | .closed cause => do
-    let _ ← finishTerminal client engine engine (cause.map ClientError.protocol) engine.mailboxes
-    pure ()
-  | _ =>
-    LeanIn.Task.EAsync.ofAsync
-      (resolveFlushWaiters engine.session.connection.pendingFlushes engine.flushes)
-    pruneWaiters client engine.session.connection.pendingFlushes
+    let (keeper, _) ← finishTerminal client engine engine
+      (cause.map ClientError.protocol) engine.mailboxes
+    pure keeper
+  | _ => do
+    resolveFlushWaiters engine.session.connection.pendingFlushes engine.flushes
+    LeanIn.Task.Async.ofIO
+      (pruneWaiters engine engine.session.connection.pendingFlushes)
 
 /-! ## The C4 determinism seam (test-only)
 
@@ -960,18 +1203,17 @@ live.
 namespace C4Seam
 
 /-- The seam's current value, read afresh so a live driver can change it. -/
-private def mode : LeanIn.Task.EAsync ClientError (Option String) :=
-  (liftIO (IO.getEnv "NATS_LEANIN_C4_TEST_MODE") :
-    LeanIn.Task.EAsync ClientError (Option String))
+private def mode : LeanIn.Task.Async (Option String) :=
+  LeanIn.Task.Async.ofIO (IO.getEnv "NATS_LEANIN_C4_TEST_MODE")
 
 /-- Whether the reader must batch complete frames before feeding. -/
-private def batching : LeanIn.Task.EAsync ClientError Bool := do
+private def batching : LeanIn.Task.Async Bool := do
   match ← mode with
   | some "batch-and-hold" => pure true
   | _ => pure false
 
 /-- Whether the driver has released a paused effect walk. -/
-private def released : LeanIn.Task.EAsync ClientError Bool := do
+private def released : LeanIn.Task.Async Bool := do
   match ← mode with
   | some "release" => pure true
   | _ => pure false
@@ -990,8 +1232,9 @@ private def completePings (bytes : ByteArray) : Nat := countPingsFrom bytes 0 0
 
 /-- State the batch that entered one `pumpStep`, on standard error. -/
 private def announceBatch (bytes : ByteArray) (pings : Nat) :
-    LeanIn.Task.EAsync ClientError Unit :=
-  liftIO (IO.eprintln s!"NATS_LEANIN_C4_SEAM|feed|pings={pings}|bytes={bytes.size}")
+    LeanIn.Task.Async Unit :=
+  LeanIn.Task.Async.ofIO
+    (IO.eprintln s!"NATS_LEANIN_C4_SEAM|feed|pings={pings}|bytes={bytes.size}")
 
 /-- Whether a transition's remaining effect list still holds a `send`; only such
 a transition can be paused after its first send and before its second. -/
@@ -1002,26 +1245,24 @@ private def hasSend : List Nats.Client.Session.Effect → Bool
 
 /-- Whether the current transition must pause after its first send. -/
 private def holdAfterSend (rest : List Nats.Client.Session.Effect) :
-    LeanIn.Task.EAsync ClientError Bool := do
+    LeanIn.Task.Async Bool := do
   if hasSend rest then batching else pure false
 
 /-- Poll the seam's value until the driver's `release`, one live-clock millisecond
 at a time, with a bound so a missing release cannot hang the process. -/
 private partial def holdLoop (clock : LeanIn.Runtime.Clock) (remaining : Nat) :
-    LeanIn.Task.EAsync ClientError Unit := do
+    LeanIn.Task.Async Unit := do
   if remaining == 0 then pure ()
   else if ← released then pure ()
   else do
-    LeanIn.Task.EAsync.ofAsync
-      (LeanIn.Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat 1))
+    LeanIn.Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat 1)
     holdLoop clock (remaining - 1)
 
 /-- Pause until the driver's `release`. The wait sleeps on the live LeanIn clock
 rather than blocking a worker, so the concurrent caller this seam exists to
 observe can run. -/
-private def holdUntilReleased : LeanIn.Task.EAsync ClientError Unit := do
-  let hooks ←
-    (liftIO LeanIn.Runtime.Hooks.new : LeanIn.Task.EAsync ClientError LeanIn.Runtime.Hooks)
+private def holdUntilReleased : LeanIn.Task.Async Unit := do
+  let hooks ← LeanIn.Task.Async.ofIO LeanIn.Runtime.Hooks.new
   holdLoop (LeanIn.Runtime.Clock.live hooks) 10000
 
 end C4Seam
@@ -1045,13 +1286,12 @@ afresh on every read, so a driver can arm it after `start` returned.
 namespace C11Seam
 
 /-- The seam's current value, read afresh so a live driver can change it. -/
-private def mode : LeanIn.Task.EAsync ClientError (Option String) :=
-  (liftIO (IO.getEnv "NATS_LEANIN_C11_TEST_MODE") :
-    LeanIn.Task.EAsync ClientError (Option String))
+private def mode : LeanIn.Task.Async (Option String) :=
+  LeanIn.Task.Async.ofIO (IO.getEnv "NATS_LEANIN_C11_TEST_MODE")
 
 /-- Whether the reader must wait for the exact acknowledgement-plus-terminal
 batch before feeding. -/
-private def batching : LeanIn.Task.EAsync ClientError Bool := do
+private def batching : LeanIn.Task.Async Bool := do
   match ← mode with
   | some "batch-pong-terminal" => pure true
   | _ => pure false
@@ -1071,9 +1311,10 @@ private def isPartial (bytes : ByteArray) : Bool :=
     && (List.range bytes.size).all (fun index => bytes.get! index == frame.get! index)
 
 /-- State the exact batch that is about to enter one `Session.feed`. -/
-private def announceBatch : LeanIn.Task.EAsync ClientError Unit :=
-  liftIO (IO.eprintln
-    s!"NATS_LEANIN_C11_SEAM|feed|pongs=1|malformed=1|bytes={frame.size}")
+private def announceBatch : LeanIn.Task.Async Unit :=
+  LeanIn.Task.Async.ofIO
+    (IO.eprintln
+      s!"NATS_LEANIN_C11_SEAM|feed|pongs=1|malformed=1|bytes={frame.size}")
 
 end C11Seam
 
@@ -1125,7 +1366,9 @@ private partial def executeEffects (channel : Channel) (mailboxes : List Mailbox
   | [] => pure none
   | .send bytes :: rest => do
     writeChannel channel bytes
-    if ← C4Seam.holdAfterSend rest then C4Seam.holdUntilReleased else pure ()
+    if ← LeanIn.Task.EAsync.ofAsync (C4Seam.holdAfterSend rest) then
+      LeanIn.Task.EAsync.ofAsync C4Seam.holdUntilReleased
+    else pure ()
     executeEffects channel mailboxes events requests flushes rest
   | .deliver sid msg :: rest =>
     match mailboxes.find? (fun entry => entry.sid == sid) with
@@ -1256,11 +1499,12 @@ private def releaseAndFail {α : Type} (channel : Channel) (primary : ClientErro
 
 /-! ## The live engine
 
-The reader and the caller's commands are the two writers of one session, so both
-run their transition under the same gate. The reader never holds the gate across
-a read: it reads one chunk, acquires the gate, feeds that chunk, carries out its
-effects, releases, and reads again. So a caller's command and a server read
-serialize instead of interleaving, and a slow transition delays the reader's
+One carrier task owns the session. The reader returns bytes and the caller's
+commands arrive as events on one FIFO queue; the owner takes one at a time, so a
+caller's command and a server read serialize instead of interleaving, and no
+second writer of the session exists. The reader holds no session state: it reads
+one chunk and hands it over, then starts the next read, so it is parked in the
+carrier's read while the owner works and a slow transition delays the reader's
 next read rather than a caller's write. -/
 
 /-- Drain one subscription's session queue into its mailbox, repeatedly.
@@ -1269,287 +1513,347 @@ The session hands a queued message to the caller only on a dequeue, so this is
 the caller's dequeue performed as soon as a transition has queued a delivery:
 the subscription's queue bounds apply to what one read enqueued, while the
 mailbox holds what has left the queue. The drain stops at the first terminal
-effect, since nothing more may be delivered after one. -/
+effect, since nothing more may be delivered after one. The result is the engine
+to keep and, on the left, the failure that ended the client. -/
 private partial def drainSid (client : Client) (engine : Engine) (sid : String) :
-    LeanIn.Task.EAsync ClientError (Engine × Bool) := do
-  if engine.closed || engine.session.phase != .open then pure (engine, false)
+    LeanIn.Task.Async (Engine × Except ClientError Bool) := do
+  if engine.closed || engine.session.phase != .open then pure (engine, .ok false)
   else
     let (session, effects) := Nats.Client.Session.dequeueInto engine.session sid
-    if effects.isEmpty then pure (engine, false)
+    if effects.isEmpty then pure (engine, .ok false)
     else
       let advanced := { engine with session := session }
-      match ← captureAs (executeEffects client.channel advanced.mailboxes client.events
+      match ← captureOutcome (executeEffects client.channel advanced.mailboxes client.events
           advanced.requests advanced.flushes effects) with
       | .error error => do
-        let _ ← finishTerminal client advanced advanced (some error) advanced.mailboxes
-        throw error
+        let (keeper, _) ← finishTerminal client advanced advanced (some error)
+          advanced.mailboxes
+        pure (keeper, .error error)
       | .ok terminal =>
         match terminal with
         | some cause => do
-          let _ ← finishTerminal client advanced advanced (cause.map ClientError.protocol)
-            advanced.mailboxes
-          pure (advanced, true)
+          let (keeper, _) ← finishTerminal client advanced advanced
+            (cause.map ClientError.protocol) advanced.mailboxes
+          pure (keeper, .ok true)
         | none => drainSid client advanced sid
 
 /-- Drain every client subscription's queue, in subscription order. The walk is
 over the interests themselves, so no sid list is built for it. -/
 private partial def drainInterestsFrom (client : Client) (engine : Engine) :
     List Nats.Client.Session.Interest →
-      LeanIn.Task.EAsync ClientError (Engine × Bool)
-  | [] => pure (engine, false)
+      LeanIn.Task.Async (Engine × Except ClientError Bool)
+  | [] => pure (engine, .ok false)
   | interest :: rest => do
-    let (engine, ended) ← drainSid client engine interest.subscription.sid
-    if ended then pure (engine, true) else drainInterestsFrom client engine rest
+    match ← drainSid client engine interest.subscription.sid with
+    | (engine, .ok false) => drainInterestsFrom client engine rest
+    | (engine, .ok true) => pure (engine, .ok true)
+    | (engine, .error error) => pure (engine, .error error)
 
 /-- Drain every subscription's queue the engine's session currently holds. -/
 private def drainInterests (client : Client) (engine : Engine) :
-    LeanIn.Task.EAsync ClientError (Engine × Bool) :=
+    LeanIn.Task.Async (Engine × Except ClientError Bool) :=
   drainInterestsFrom client engine engine.session.interests
 
-/-- Feed one read to the live session and carry out what it produced, under the
-transition gate. The result is `true` when the client has ended and the reader
-must stop.
+/-- Feed one read to the owned session and carry out what it produced. The
+result is the engine to keep and whether the client has ended.
 
-The gate is acquired before the session is consulted, so a read that arrives
-after the caller closed the client changes nothing. A terminal effect, a
-protocol refusal or a failed effect ends the client here through the shared
-finalizer: the state is recorded, every waiter and mailbox is settled, the
-typed cause is latched for `waitClosedDetailed`, the channel is released, and
-the reader stops. -/
-private def pumpStep (client : Client) (bytes : ByteArray) :
-    LeanIn.Task.EAsync ClientError Bool :=
-  gated client.gate do
-    let engine ← liftIO (client.engine.atomically do return (← get))
-    if engine.closed then pure true
-    else
-      match Nats.Client.Session.feed engine.session bytes with
-      | .error _ => do
-        let _ ← finishTerminal client engine engine
-          (some (.protocol "the server's frame was refused")) engine.mailboxes
-        pure true
-      | .ok outcome =>
-        match ← captureAs (executeEffects client.channel engine.mailboxes client.events
-            engine.requests engine.flushes outcome.effects) with
-        | .error error => do
-          let _ ← finishTerminal client engine engine (some error) engine.mailboxes
-          pure true
-        | .ok terminal => do
-          let advanced := { engine with session := outcome.state }
-          match terminal with
-          | some cause => do
-            -- The terminal close clears the session's pending set, so the
-            -- acknowledgement carried by the same read is recovered from the
-            -- connection layer: its malformed-frame path keeps the
-            -- connection's own pending flushes and drops the acknowledged
-            -- number before the session reconciles the end.
-            let pending? :=
-              match Nats.Client.Inbound.feed engine.session.connection bytes with
-              | .ok connectionOutcome => some connectionOutcome.state.pendingFlushes
-              | .error _ => none
-            liftIO (client.engine.atomically do set advanced)
-            match pending? with
-            | some pending => do
-              LeanIn.Task.EAsync.ofAsync
-                (resolveFlushWaiters pending advanced.flushes)
-              pruneWaiters client pending
-            | none => pure ()
-            let refreshed ← liftIO (client.engine.atomically do return (← get))
-            let _ ← finishTerminal client refreshed refreshed
-              (cause.map ClientError.protocol) refreshed.mailboxes
-            pure true
+The owner is the only caller, so nothing can run between the session being
+consulted and its effects completing, and a read that arrives after the client
+ended changes nothing. A terminal effect, a protocol refusal or a failed effect
+ends the client here through the shared finalizer: the state is recorded, every
+waiter and mailbox is settled, the typed cause is latched for
+`waitClosedDetailed`, and the channel is released. -/
+private def pumpStep (client : Client) (engine : Engine) (bytes : ByteArray) :
+    LeanIn.Task.Async (Engine × Bool) := do
+  if engine.closed then pure (engine, true)
+  else
+    match Nats.Client.Session.feed engine.session bytes with
+    | .error _ => do
+      let (keeper, _) ← finishTerminal client engine engine
+        (some (.protocol "the server's frame was refused")) engine.mailboxes
+      pure (keeper, true)
+    | .ok outcome =>
+      match ← captureOutcome (executeEffects client.channel engine.mailboxes client.events
+          engine.requests engine.flushes outcome.effects) with
+      | .error error => do
+        let (keeper, _) ← finishTerminal client engine engine (some error) engine.mailboxes
+        pure (keeper, true)
+      | .ok terminal => do
+        let advanced := { engine with session := outcome.state }
+        match terminal with
+        | some cause => do
+          -- The terminal close clears the session's pending set, so the
+          -- acknowledgement carried by the same read is recovered from the
+          -- connection layer: its malformed-frame path keeps the connection's
+          -- own pending flushes and drops the acknowledged number before the
+          -- session reconciles the end.
+          let pending? :=
+            match Nats.Client.Inbound.feed engine.session.connection bytes with
+            | .ok connectionOutcome => some connectionOutcome.state.pendingFlushes
+            | .error _ => none
+          match pending? with
+          | some pending => do
+            resolveFlushWaiters pending advanced.flushes
+            let pruned ← LeanIn.Task.Async.ofIO (pruneWaiters advanced pending)
+            let (keeper, _) ← finishTerminal client pruned pruned
+              (cause.map ClientError.protocol) pruned.mailboxes
+            pure (keeper, true)
           | none => do
-            match ← captureAs (drainInterests client advanced) with
-            | .error error => do
-              let _ ← finishTerminal client advanced advanced (some error) advanced.mailboxes
-              throw error
-            | .ok (advanced, ended) =>
-              if ended then pure true
-              else do
-                liftIO (client.engine.atomically do set advanced)
-                settleWaiters client advanced
-                liftIO (client.engine.atomically do return (← get).closed)
+            let (keeper, _) ← finishTerminal client advanced advanced
+              (cause.map ClientError.protocol) advanced.mailboxes
+            pure (keeper, true)
+        | none => do
+          match ← drainInterests client advanced with
+          | (keeper, .error _) => pure (keeper, true)
+          | (drained, .ok ended) =>
+            if ended then pure (drained, true)
+            else do
+              let keeper ← settleWaiters client drained
+              pure (keeper, keeper.closed)
 
 /-- End the client because its reader can no longer continue: the peer closed or
 the carrier failed. The shared terminal finalizer records this typed cause, fails
 every public waiter still outstanding with it, ends the mailboxes, latches the
 cause for `waitClosedDetailed`, and releases the channel so the peer observes the
-connection's end. The record runs under the gate, so no transition runs after it
+connection's end. It runs in the owner's own step, so no transition runs after it
 and every parked mailbox reader observes the end. A request's cell keeps the
 request-local `closed` settlement it may already hold. -/
-private def pumpEnd (client : Client) (error : ClientError) :
-    LeanIn.Task.EAsync ClientError Unit :=
-  gated client.gate do
-    let engine ← liftIO (client.engine.atomically do return (← get))
-    if engine.closed then pure ()
-    else do
-      let _ ← finishTerminal client engine engine (some error) engine.mailboxes
+private def endWith (client : Client) (engine : Engine) (error : ClientError) :
+    LeanIn.Task.Async (Engine × Bool) := do
+  if engine.closed then pure (engine, false)
+  else finishTerminal client engine engine (some error) engine.mailboxes
+
+/-- End the owner after the client has ended: close the queue, answer the
+commands that were already accepted against the closed engine, and return.
+
+Closing before the drain is what makes the handover exact: a command the queue
+accepted before the close is buffered and is answered here, while one sent after
+it is refused to its sender, which answers from the client's latched result. The
+closed engine turns every transition into the terminal refusal (or, for `close`,
+into the recorded release outcome), so nothing writes to the wire and nothing
+outlives the end. The owner then stops, so an ended client keeps no carrier task
+and no session state alive behind its queue. -/
+private partial def finishOwner (client : Client) (engine : Engine) :
+    LeanIn.Task.Async Unit := do
+  LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.close client.owner)
+  match ← LeanIn.Task.Sync.Channel.recv client.owner with
+  | .closed => pure ()
+  | .empty =>
+    LeanIn.Task.Async.ofIO
+      (throw (IO.userError
+        "Client.finishOwner: a blocking receive reported an empty closed queue"))
+  | .value event =>
+    let keeper ←
+      match event with
+      | .command command => command.run engine
+      | .bytes _ => pure engine
+      | .endOfStream _ => pure engine
+    finishOwner client keeper
+
+/-- The owning carrier: the one computation that holds the session state.
+
+Every event that changes the engine runs here — a public command's transition, or
+a read the reader returned — in the order the events arrived. A command's result
+is delivered through its `Task.Join` on this step's own route, and the engine the
+command produced is carried into the next iteration instead of being stored
+behind a lock. Once the client has ended the owner hands over to `finishOwner`,
+so the ended client keeps no carrier task. -/
+private partial def ownerLoop (client : Client) (engine : Engine) :
+    LeanIn.Task.Async Unit := do
+  match ← LeanIn.Task.Sync.Channel.recv client.owner with
+  | .closed => pure ()
+  | .empty =>
+    LeanIn.Task.Async.ofIO
+      (throw (IO.userError
+        "Client.ownerLoop: a blocking receive reported an empty open queue"))
+  | .value event =>
+    let keeper ←
+      match event with
+      | .command command => command.run engine
+      | .bytes bytes => do
+        let (keeper, _) ← pumpStep client engine bytes
+        pure keeper
+      | .endOfStream cause => do
+        let (keeper, _) ← endWith client engine cause
+        pure keeper
+    if keeper.closed then finishOwner client keeper else ownerLoop client keeper
+
+/-- The reader: read one chunk, hand it to the owning carrier, and read again.
+
+It owns no session state. While the C4 seam is armed it waits for two complete
+`PING\r\n` frames and hands over exactly that buffer once, so the two server
+PINGs are one transition; while the C11 seam is armed it waits for the exact
+thirteen-byte acknowledgement-plus-terminal batch. When neither seam is armed
+every chunk is handed over unchanged.
+
+`carried` holds bytes a seam has accumulated but not yet handed over; it is empty
+in every ordinary run. The next read starts before the owner has processed the
+handover, so the reader is parked in the carrier's read while a transition runs —
+the state the client's terminal cause depends on — and a chunk the owner has not
+taken yet is still fed in arrival order behind the ones it has. A read failure
+after the caller closed the client is that close's own end, not a second failure;
+the reader stops once the terminal result is latched or the read reports its
+end. -/
+private partial def readLoop (client : Client) (carried : ByteArray) :
+    LeanIn.Task.Async Unit := do
+  if (← LeanIn.Task.Async.ofIO (ReplayCell.peek client.terminal)).isSome then pure ()
+  else
+    match ← captureOutcome (Channel.read? client.channel) with
+    | .error error => do
+      let _ ← sendOwnerEvent client (.endOfStream (.transport error))
       pure ()
-
-/-- The live reader: read one chunk, feed it, carry out its effects, and repeat
-until the channel ends or the client has ended. A read failure after the caller
-closed the client is that close's own end, not a second failure.
-
-`carried` holds bytes a seam has accumulated but not yet fed; it is empty in
-every ordinary run. While the C4 seam is armed the reader waits for two complete
-`PING\r\n` frames and then feeds exactly that buffer once, so the two server
-PINGs are one transition. While the C11 seam is armed the reader waits for the
-exact thirteen-byte acknowledgement-plus-terminal batch, states it, and feeds it
-once. When neither seam is armed every chunk is fed immediately. -/
-private partial def pump (client : Client) (carried : ByteArray) :
-    LeanIn.Task.EAsync ClientError Unit := do
-  match ← captureAs (Channel.read? client.channel) with
-  | .error error => pumpEnd client (.transport error)
-  | .ok none => pumpEnd client .peerClosed
-  | .ok (some bytes) => do
-    let pending := if carried.size == 0 then bytes else carried ++ bytes
-    if ← C11Seam.batching then
-      if C11Seam.isComplete pending then do
-        C11Seam.announceBatch
-        if ← pumpStep client pending then pure () else pump client ByteArray.empty
-      else if C11Seam.isPartial pending then
-        pump client pending
-      else
-        -- Unexpected input: feed every buffered byte rather than dropping it.
-        if ← pumpStep client pending then pure () else pump client ByteArray.empty
-    else if ← C4Seam.batching then
-      let pings := C4Seam.completePings pending
-      if pings < 2 then pump client pending
+    | .ok none => do
+      let _ ← sendOwnerEvent client (.endOfStream .peerClosed)
+      pure ()
+    | .ok (some bytes) => do
+      let pending := if carried.size == 0 then bytes else carried ++ bytes
+      if ← C11Seam.batching then
+        if C11Seam.isComplete pending then do
+          C11Seam.announceBatch
+          let _ ← sendOwnerEvent client (.bytes pending)
+          readLoop client ByteArray.empty
+        else if C11Seam.isPartial pending then
+          readLoop client pending
+        else do
+          -- Unexpected input: hand over every buffered byte rather than dropping it.
+          let _ ← sendOwnerEvent client (.bytes pending)
+          readLoop client ByteArray.empty
+      else if ← C4Seam.batching then
+        let pings := C4Seam.completePings pending
+        if pings < 2 then readLoop client pending
+        else do
+          C4Seam.announceBatch pending pings
+          let _ ← sendOwnerEvent client (.bytes pending)
+          readLoop client ByteArray.empty
       else do
-        C4Seam.announceBatch pending pings
-        if ← pumpStep client pending then pure () else pump client ByteArray.empty
-    else
-      if ← pumpStep client pending then pure () else pump client ByteArray.empty
+        let _ ← sendOwnerEvent client (.bytes pending)
+        readLoop client ByteArray.empty
 
-/-- Run one caller transition under the gate.
+/-- Run one caller transition against the owned engine.
 
-The session decides on the engine it holds; the transition's effects then run in
-order, and the advanced session state, any waiter the transition registered and
-any new mailbox are recorded only after the effects completed. Because the whole sequence holds the gate, no read
-can be applied between a transition's effects and no later command can overtake
-them; a refused command carries no effect and changes nothing. A failed effect
-or a terminal effect ends the client after the queue it already handed over.
+The session decides on the engine the owner holds; the transition's effects then
+run in order, and the advanced session state, any waiter the transition
+registered and any new mailbox are the engine the owner keeps. Because this runs
+in the owner's step, no read can be applied between a transition's effects and no
+later command can overtake them; a refused command carries no effect and changes
+nothing. A failed effect or a terminal effect ends the client after the queue it
+already handed over, and the result is the engine to keep together with, on the
+right, the caller's result or the failure that ended the client.
 
-`after` runs inside the gate once the advanced state is recorded and the queues
-are drained. It also runs when a later queued delivery ended the client: a
-command that owns a resource — a withdrawn subscription's mailbox — must still
-release it even though the terminal finalizer already ended the client. It only
-ends that resource; it never writes to the wire. -/
-private def applyTransition {α : Type} (client : Client)
+`after` runs once the advanced state is recorded and the queues are drained. It
+also runs when a later queued delivery ended the client: a command that owns a
+resource — a withdrawn subscription's mailbox — must still release it even
+though the terminal finalizer already ended the client. It only ends that
+resource; it never writes to the wire. -/
+private def applyTransition {α : Type} (client : Client) (engine : Engine)
     (act : Engine →
       Except Nats.Client.Session.CommandError
         (α × Engine × List Nats.Client.Session.Effect))
-    (after : Engine → LeanIn.Task.EAsync ClientError Unit := fun _ => pure ()) :
-    LeanIn.Task.EAsync ClientError α :=
-  gated client.gate do
-    let base ← liftIO (client.engine.atomically do return (← get))
-    if base.closed then refuseAfterTerminal base
-    else
-      match act base with
-      | .error error => throw (.command error)
-      | .ok (value, next, effects) =>
-        match ← captureAs (executeEffects client.channel next.mailboxes client.events
-            next.requests next.flushes effects) with
-        | .error error => do
-          -- The transition may have removed a mailbox from the routing registry
-          -- already (a withdrawal), so the failure path ends every mailbox that
-          -- existed before it as well; a repeated end is harmless. The session
-          -- advance is not committed because its effects did not complete.
-          let _ ← finishTerminal client base next (some error) (base.mailboxes ++ next.mailboxes)
-          throw error
-        | .ok terminal =>
-          match terminal with
-          | some cause => do
-            let _ ← finishTerminal client next next (cause.map ClientError.protocol) next.mailboxes
-            pure value
-          | none => do
-            match ← captureAs (drainInterests client next) with
-            | .error error => do
-              let _ ← finishTerminal client next next (some error) next.mailboxes
-              after next
-              throw error
-            | .ok (drained, ended) => do
-              if ended then
-                after drained
-              else do
-                liftIO (client.engine.atomically do set drained)
-                settleWaiters client drained
-                after drained
-              pure value
-
-/-- Apply one request's elapsed deadline inside the client's serialized
-transition. The session settles only the handle it is given, and a handle that
-already settled is a no-op, so the timer can never take another request's
-outcome. -/
-private def applyRequestTimeout (client : Client) (handle : Nat) :
-    LeanIn.Task.EAsync ClientError Unit :=
-  gated client.gate do
-    let engine ← liftIO (client.engine.atomically do return (← get))
-    if engine.closed then pure ()
-    else
-      let timed := Nats.Client.Session.onTimeout engine.session handle
-      let next := { engine with session := timed.state }
-      match ← captureAs (executeEffects client.channel next.mailboxes client.events
-          next.requests next.flushes timed.effects) with
+    (after : Engine → LeanIn.Task.Async Unit := fun _ => pure ()) :
+    LeanIn.Task.Async (Engine × Except ClientError α) := do
+  if engine.closed then pure (engine, .error (terminalRefusal engine))
+  else
+    match act engine with
+    | .error error => pure (engine, .error (.command error))
+    | .ok (value, next, effects) =>
+      match ← captureOutcome (executeEffects client.channel next.mailboxes client.events
+          next.requests next.flushes effects) with
       | .error error => do
-        let _ ← finishTerminal client engine next (some error) engine.mailboxes
-        pure ()
+        -- The transition may have removed a mailbox from the routing registry
+        -- already (a withdrawal), so the failure path ends every mailbox that
+        -- existed before it as well; a repeated end is harmless. The session
+        -- advance is not kept because its effects did not complete.
+        let (keeper, _) ← finishTerminal client engine next (some error)
+          (engine.mailboxes ++ next.mailboxes)
+        pure (keeper, .error error)
       | .ok terminal =>
         match terminal with
         | some cause => do
-          let _ ← finishTerminal client next next (cause.map ClientError.protocol) next.mailboxes
-          pure ()
+          let (keeper, _) ← finishTerminal client next next
+            (cause.map ClientError.protocol) next.mailboxes
+          pure (keeper, .ok value)
         | none => do
-          liftIO (client.engine.atomically do set next)
-          settleWaiters client next
+          match ← drainInterests client next with
+          | (keeper, .error error) => do
+            after keeper
+            pure (keeper, .error error)
+          | (drained, .ok ended) =>
+            if ended then do
+              after drained
+              pure (drained, .ok value)
+            else do
+              let keeper ← settleWaiters client drained
+              after keeper
+              pure (keeper, .ok value)
+
+/-- Apply one request's elapsed deadline inside the owner's serialized
+transition. The session settles only the handle it is given, and a handle that
+already settled is a no-op, so the timer can never take another request's
+outcome. -/
+private def applyRequestTimeout (client : Client) (engine : Engine) (handle : Nat) :
+    LeanIn.Task.Async Engine := do
+  if engine.closed then pure engine
+  else
+    let timed := Nats.Client.Session.onTimeout engine.session handle
+    let next := { engine with session := timed.state }
+    match ← captureOutcome (executeEffects client.channel next.mailboxes client.events
+        next.requests next.flushes timed.effects) with
+    | .error error => do
+      let (keeper, _) ← finishTerminal client engine next (some error) engine.mailboxes
+      pure keeper
+    | .ok terminal =>
+      match terminal with
+      | some cause => do
+        let (keeper, _) ← finishTerminal client next next
+          (cause.map ClientError.protocol) next.mailboxes
+        pure keeper
+      | none => settleWaiters client next
 
 /-- Apply the drain deadline inside the same serialized transition: the session
 closes cleanly once while draining, so a server that stopped answering cannot
 hold the close forever. -/
-private def applyDrainDeadline (client : Client) :
-    LeanIn.Task.EAsync ClientError Unit :=
-  gated client.gate do
-    let engine ← liftIO (client.engine.atomically do return (← get))
-    if engine.closed then pure ()
-    else
-      let ended := Nats.Client.Session.onDrainDeadline engine.session
-      let next := { engine with session := ended.state }
-      match ← captureAs (executeEffects client.channel next.mailboxes client.events
-          next.requests next.flushes ended.effects) with
-      | .error error => do
-        let _ ← finishTerminal client engine next (some error) engine.mailboxes
-        pure ()
-      | .ok terminal =>
-        match terminal with
-        | some cause => do
-          let _ ← finishTerminal client next next (cause.map ClientError.protocol) next.mailboxes
-          pure ()
-        | none => liftIO (client.engine.atomically do set next)
+private def applyDrainDeadline (client : Client) (engine : Engine) :
+    LeanIn.Task.Async Engine := do
+  if engine.closed then pure engine
+  else
+    let ended := Nats.Client.Session.onDrainDeadline engine.session
+    let next := { engine with session := ended.state }
+    match ← captureOutcome (executeEffects client.channel next.mailboxes client.events
+        next.requests next.flushes ended.effects) with
+    | .error error => do
+      let (keeper, _) ← finishTerminal client engine next (some error) engine.mailboxes
+      pure keeper
+    | .ok terminal =>
+      match terminal with
+      | some cause => do
+        let (keeper, _) ← finishTerminal client next next
+          (cause.map ClientError.protocol) next.mailboxes
+        pure keeper
+      | none => pure next
 
-/-- Apply one public flush call's elapsed deadline inside the client's
-serialized transition. Only that call's waiter is answered with `flushTimeout`
-and removed from the callers' list; the protocol's flush number stays in the
-session's pending set until its own `PONG` or the client's end. Holding the
-gate serialises this against the acknowledgement, close and end transitions,
-so whichever runs first answers the call and the other finds no waiter. A
-waiter already answered or removed is left alone. -/
-private def applyFlushTimeout (client : Client) (id timeoutMs : Nat) :
-    LeanIn.Task.EAsync ClientError Unit :=
-  gated client.gate do
-    let expired? ← liftIO (client.engine.atomically do
-      let engine ← get
-      match engine.flushes.find? (fun waiter => waiter.id == id) with
-      | none => pure none
-      | some waiter =>
-        if ← ResultCell.resolved waiter.cell then pure none
-        else do
-          set { engine with
-                  flushes := engine.flushes.filter (fun candidate => candidate.id != id) }
-          pure (some waiter))
-    match expired? with
-    | none => pure ()
-    | some waiter => do
-      LeanIn.Task.EAsync.ofAsync
-        (ResultCell.offer waiter.cell (.error (.flushTimeout timeoutMs)))
+/-- Apply one public flush call's elapsed deadline inside the owner's serialized
+transition. Only that call's waiter is answered with `flushTimeout` and removed
+from the callers' list; the protocol's flush number stays in the session's
+pending set until its own `PONG` or the client's end. Running in the owner
+serialises this against the acknowledgement, close and end transitions, so
+whichever runs first answers the call and the other finds no waiter. A waiter
+already answered or removed is left alone. -/
+private def applyFlushTimeout (engine : Engine) (id timeoutMs : Nat) :
+    LeanIn.Task.Async Engine := do
+  let expired? ← LeanIn.Task.Async.ofIO do
+    match engine.flushes.find? (fun waiter => waiter.id == id) with
+    | none => pure none
+    | some waiter =>
+      if ← ResultCell.resolved waiter.cell then pure none
+      else
+        pure (some (waiter,
+          { engine with
+              flushes := engine.flushes.filter (fun candidate => candidate.id != id) }))
+  match expired? with
+  | none => pure engine
+  | some (waiter, keeper) => do
+    ResultCell.offer waiter.cell (.error (.flushTimeout timeoutMs))
+    pure keeper
 
 /-! ## The public operations -/
 
@@ -1622,19 +1926,29 @@ private def completeStart (config : Config) (endpoint : Endpoint)
         let cleanup ←
           (liftIO (ReplayCell.new (Option ClientError)) :
             LeanIn.Task.EAsync ClientError (ReplayCell (Option ClientError)))
-        let engine ←
-          (liftIO (Std.Mutex.new
-              ({ session := state, cleanupOutcome := cleanup } : Engine)) :
-            LeanIn.Task.EAsync ClientError (Std.Mutex Engine))
-        let gate ←
-          (liftIO LeanIn.Task.Sync.Mutex.new :
-            LeanIn.Task.EAsync ClientError LeanIn.Task.Sync.Mutex)
         let terminal ←
           (liftIO (ReplayCell.new (Option ClientError)) :
             LeanIn.Task.EAsync ClientError (ReplayCell (Option ClientError)))
+        let owner ←
+          (liftIO (LeanIn.Task.Sync.Channel.new OwnerEvent 64) :
+            LeanIn.Task.EAsync ClientError (LeanIn.Task.Sync.Channel OwnerEvent))
         let client : Client :=
-          ⟨channel, engine, gate, events, clock, clock, config.inboxId, terminal⟩
-        LeanIn.Task.background (pump client ByteArray.empty)
+          (spec).ofImpl
+            { channel := channel
+              owner := owner
+              events := events
+              clock := clock
+              fetchClock := clock
+              inboxId := config.inboxId
+              terminal := terminal
+              cleanupOutcome := cleanup }
+        let engine : Engine := { session := state }
+        LeanIn.Task.background
+          (LeanIn.Task.EAsync.ofAsync (ownerLoop client engine) :
+            LeanIn.Task.EAsync ClientError Unit)
+        LeanIn.Task.background
+          (LeanIn.Task.EAsync.ofAsync (readLoop client ByteArray.empty) :
+            LeanIn.Task.EAsync ClientError Unit)
         pure client
 
 /-- Connect one channel and complete the NATS handshake.
@@ -1692,46 +2006,47 @@ The session's own close is the transition: it settles every pending request with
 command, so no drain `PING` is sent and nothing waits for further server
 activity; the one wire effect a close can carry is the core's `UNSUB` for each
 pending request's inbox, which withdraws interest this client is done with.
-The handover and the end are carried out under the gate, then the mailboxes are
+The handover and the end are carried out in the owning carrier's step, with no
+other transition between them, then the mailboxes are
 ended, so a subscription's reader takes the messages already handed to it and
 then observes the end. The terminal finalizer latches the clean detailed
 result, releases the channel, and records that release's typed outcome, which
-this call returns when it failed; a reader that was waiting for the gate sees
-the client already ended and stops without feeding anything. A client already
+this call returns when it failed; the reader stops at the latched result without
+feeding anything further. A client already
 ended by another path waits for that release's outcome: a stored release
 failure is replayed as this call's result, while a successful release keeps the
 client layer's typed `Phase.closed` refusal, and neither releases the channel
 again. A client still draining is refused by the session's own typed phase
 refusal. -/
-def close (client : Client) : LeanIn.Task.EAsync ClientError Unit := do
-  gated client.gate do
-    let engine ← liftIO (client.engine.atomically do return (← get))
+def close (client : Client) : LeanIn.Task.EAsync ClientError Unit :=
+  submitCommand client (fun engine => do
     if engine.closed then
       -- The finalizer that ended the client is the one that released the
-      -- channel, and it resolves this outcome after that release completes, so
-      -- a concurrent or later close never reports the phase refusal while the
+      -- channel, and it records this outcome before its own step returns, so a
+      -- concurrent or later close never reports the phase refusal while the
       -- release is still pending and never releases the channel a second time.
-      match ← cleanupOutcomeOf engine with
-      | some error => throw error
-      | none => refuseAfterTerminal engine
+      match ← cleanupOutcomeOf client with
+      | some error => pure (engine, .error error)
+      | none => pure (engine, .error (terminalRefusal engine))
     else
       match Nats.Client.Session.close engine.session with
-      | .error error => throw (.command error)
+      | .error error => pure (engine, .error (.command error))
       | .ok outcome =>
-        match ← captureAs (executeEffects client.channel engine.mailboxes client.events
+        match ← captureOutcome (executeEffects client.channel engine.mailboxes client.events
             engine.requests engine.flushes outcome.effects) with
         | .error error => do
-          let _ ← finishTerminal client engine engine (some error) engine.mailboxes
-          match ← cleanupOutcomeOf engine with
-          | some cleanupError => throw cleanupError
-          | none => throw error
+          let (keeper, _) ← finishTerminal client engine engine (some error) engine.mailboxes
+          match ← cleanupOutcomeOf client with
+          | some cleanupError => pure (keeper, .error cleanupError)
+          | none => pure (keeper, .error error)
         | .ok terminal => do
           let next := { engine with session := outcome.state }
-          let _ ← finishTerminal client next next
+          let (keeper, _) ← finishTerminal client next next
             ((terminal.getD none).map ClientError.protocol) next.mailboxes
-          match ← cleanupOutcomeOf next with
-          | some error => throw error
-          | none => pure ()
+          match ← cleanupOutcomeOf client with
+          | some error => pure (keeper, .error error)
+          | none => pure (keeper, .ok ()))
+    (closeFromClient client)
 
 /-- Request one answer on a subject.
 
@@ -1745,7 +2060,7 @@ on this request's inbox, `.error .noResponders` the broker's status 503,
 that ended the client while the request was pending.
 
 `timeoutMs` is the core's own deadline input: a background timer wakes it once
-and, under the transition gate, calls `Session.onTimeout` for this handle. The
+and hands `Session.onTimeout` for this handle to the owning carrier. The
 session fences the instance on settlement, so a deadline after an answer is a
 no-op and the call receives exactly one outcome. A supplied header block
 travels with the request's own publish; the generated inbox remains the reply
@@ -1756,34 +2071,32 @@ def request (client : Client) (subject : String) (payload : ByteArray)
     LeanIn.Task.EAsync ClientError Nats.RequestResult := do
   let cell ← (liftIO (ResultCell.new Nats.RequestResult) :
     LeanIn.Task.EAsync ClientError (ResultCell Nats.RequestResult))
-  let handle ← gated client.gate do
-    let engine ← liftIO (client.engine.atomically do return (← get))
-    if engine.closed then refuseAfterTerminal engine
+  let handle ← submitCommand client fun engine => do
+    if engine.closed then pure (engine, .error (terminalRefusal engine))
     else
       match Nats.Client.Session.request engine.session client.inboxId subject payload headers with
-      | .error error => throw (.command error)
+      | .error error => pure (engine, .error (.command error))
       | .ok (handle, outcome) =>
         let next :=
           { engine with
               session := outcome.state,
               requests := { handle := handle, cell := cell } :: engine.requests }
-        match ← captureAs (executeEffects client.channel next.mailboxes client.events
+        match ← captureOutcome (executeEffects client.channel next.mailboxes client.events
             next.requests next.flushes outcome.effects) with
         | .error error => do
-          let _ ← finishTerminal client engine next (some error) engine.mailboxes
-          throw error
+          let (keeper, _) ← finishTerminal client engine next (some error) engine.mailboxes
+          pure (keeper, .error error)
         | .ok terminal =>
           match terminal with
           | some cause => do
-            let _ ← finishTerminal client next next (cause.map ClientError.protocol) next.mailboxes
-            pure handle
-          | none => do
-            liftIO (client.engine.atomically do set next)
-            pure handle
+            let (keeper, _) ← finishTerminal client next next
+              (cause.map ClientError.protocol) next.mailboxes
+            pure (keeper, .ok handle)
+          | none => pure (next, .ok handle)
   LeanIn.Task.background do
     LeanIn.Task.EAsync.ofAsync
       (LeanIn.Runtime.sleep client.clock (Std.Time.Millisecond.Offset.ofNat timeoutMs))
-    applyRequestTimeout client handle
+    submitTransition client (applyRequestTimeout client · handle)
   LeanIn.Task.EAsync.ofAsync (ResultCell.await cell)
 
 /-- Ask the server to confirm everything sent so far and wait for the matching
@@ -1800,41 +2113,39 @@ def flush (client : Client) (timeoutMs : Nat := 5000) :
     LeanIn.Task.EAsync ClientError Unit := do
   let cell ← (liftIO (ResultCell.new (Except ClientError Unit)) :
     LeanIn.Task.EAsync ClientError (ResultCell (Except ClientError Unit)))
-  let id ← gated client.gate do
-    let engine ← liftIO (client.engine.atomically do return (← get))
-    if engine.closed then refuseAfterTerminal engine
+  let id ← submitCommand client fun engine => do
+    if engine.closed then pure (engine, .error (terminalRefusal engine))
     else
       let id := engine.session.connection.nextFlush
       match Nats.Connection.flush engine.session.connection with
-      | .error reason => throw (.command (.connection reason))
+      | .error reason => pure (engine, .error (.command (.connection reason)))
       | .ok flushed =>
         let absorbed := Nats.Client.Session.absorb engine.session flushed none
         let next :=
           { engine with
               session := absorbed.state,
               flushes := { id := id, cell := cell } :: engine.flushes }
-        match ← captureAs (executeEffects client.channel next.mailboxes client.events
+        match ← captureOutcome (executeEffects client.channel next.mailboxes client.events
             next.requests next.flushes absorbed.effects) with
         | .error error => do
-          let _ ← finishTerminal client engine next (some error) engine.mailboxes
-          throw error
+          let (keeper, _) ← finishTerminal client engine next (some error) engine.mailboxes
+          pure (keeper, .error error)
         | .ok terminal =>
           match terminal with
           | some cause => do
-            let _ ← finishTerminal client next next (cause.map ClientError.protocol) next.mailboxes
-            pure id
-          | none => do
-            liftIO (client.engine.atomically do set next)
-            pure id
+            let (keeper, _) ← finishTerminal client next next
+              (cause.map ClientError.protocol) next.mailboxes
+            pure (keeper, .ok id)
+          | none => pure (next, .ok id)
   LeanIn.Task.background do
     LeanIn.Task.EAsync.ofAsync
       (LeanIn.Runtime.sleep client.clock (Std.Time.Millisecond.Offset.ofNat timeoutMs))
-    applyFlushTimeout client id timeoutMs
+    submitTransition client (fun engine => applyFlushTimeout engine id timeoutMs)
   match ← LeanIn.Task.EAsync.ofAsync (ResultCell.await cell) with
   | .ok () => pure ()
   | .error error => throw error
 
-/-- Drain and close, ending cleanly after the session's two gates.
+/-- Drain and close, ending cleanly once the session's own conditions are met.
 
 The session stops accepting new interest and new publishes, issues its own
 numbered flush, and moves to `draining`; the call stays pending until every
@@ -1853,13 +2164,12 @@ def drain (client : Client) (timeoutMs : Nat := 5000) :
   let cell ← (liftIO (ResultCell.new (Except ClientError Unit)) :
     LeanIn.Task.EAsync ClientError (ResultCell (Except ClientError Unit)))
   let started ← (liftIO IO.monoMsNow : LeanIn.Task.EAsync ClientError Nat)
-  gated client.gate do
-    let engine ← liftIO (client.engine.atomically do return (← get))
-    if engine.closed then refuseAfterTerminal engine
+  let _ ← submitCommand client fun engine =>
+    if engine.closed then pure (engine, .error (terminalRefusal engine))
     else
       match Nats.Client.Session.drain engine.session with
-      | .error error => throw (.command error)
-      | .ok outcome =>
+      | .error error => pure (engine, .error (.command error))
+      | .ok outcome => do
         let next :=
           { engine with
               session := outcome.state,
@@ -1869,32 +2179,35 @@ def drain (client : Client) (timeoutMs : Nat := 5000) :
         reports the fixed typed failure in place of this drain's own `PING` send,
         so a contract can observe a drain whose effect failed before the
         finalizer released the channel. -/
+        let mode ← LeanIn.Task.Async.ofIO
+          (IO.getEnv "NATS_LEANIN_CLIENT_DRAIN_TEST_MODE")
         let effects ←
-          match ← (liftIO (IO.getEnv "NATS_LEANIN_CLIENT_DRAIN_TEST_MODE") :
-              LeanIn.Task.EAsync ClientError (Option String)) with
+          match mode with
           | some "fail-flush-send" =>
             pure (.error (.transport (.transport
               (.io "test-injected drain effect failure"))) :
               Except ClientError (Option (Option String)))
           | _ =>
-            captureAs (executeEffects client.channel next.mailboxes client.events
+            captureOutcome (executeEffects client.channel next.mailboxes client.events
               next.requests next.flushes outcome.effects)
         match effects with
         | .error error => do
-          let _ ← finishTerminal client engine next (some error) engine.mailboxes
-          pure ()
+          let (keeper, _) ← finishTerminal client engine next (some error) engine.mailboxes
+          pure (keeper, .ok ())
         | .ok terminal =>
           match terminal with
           | some cause => do
-            let _ ← finishTerminal client next next (cause.map ClientError.protocol) next.mailboxes
-          | none => liftIO (client.engine.atomically do set next)
+            let (keeper, _) ← finishTerminal client next next
+              (cause.map ClientError.protocol) next.mailboxes
+            pure (keeper, .ok ())
+          | none => pure (next, .ok ())
   let now ← (liftIO IO.monoMsNow : LeanIn.Task.EAsync ClientError Nat)
   let deadline := started + timeoutMs
   let remaining := if now ≥ deadline then 0 else deadline - now
   LeanIn.Task.background do
     LeanIn.Task.EAsync.ofAsync
       (LeanIn.Runtime.sleep client.clock (Std.Time.Millisecond.Offset.ofNat remaining))
-    applyDrainDeadline client
+    submitTransition client (applyDrainDeadline client)
   match ← LeanIn.Task.EAsync.ofAsync (ResultCell.await cell) with
   | .ok () => pure ()
   | .error error => throw error
@@ -1906,39 +2219,42 @@ The payload is carried whole in the `PUB` frame the session builds; when
 both as one message. The session's typed refusal — a malformed subject, a phase
 that no longer accepts publishes, a server that did not announce header support,
 or a complete body over its limit — is returned before any effect exists. The
-write happens inside the transition's gate, so the command reaches the wire in
-the session's effect order with no other transition's bytes between them. -/
+write happens in the owning carrier's transition, so the command reaches the wire
+in the session's effect order with no other transition's bytes between them. -/
 def publish (client : Client) (subject : String) (payload : ByteArray)
     (headers : Option Nats.Headers.HeaderBlock := none) :
     LeanIn.Task.EAsync ClientError Unit :=
-  applyTransition client fun engine =>
-    match Nats.Client.Session.publish engine.session subject none payload headers with
-    | .error error => .error error
-    | .ok outcome =>
-      .ok ((), { engine with session := outcome.state }, outcome.effects)
+  submitCommand client fun engine =>
+    applyTransition client engine fun base =>
+      match Nats.Client.Session.publish base.session subject none payload headers with
+      | .error error => .error error
+      | .ok outcome =>
+        .ok ((), { base with session := outcome.state }, outcome.effects)
 
 /-- Subscribe to a subject, returning the subscription whose `next` hands over
 its messages.
 
 The session allocates the sid, and the mailbox is created before the transition
 so it already exists when the `SUB` reaches the wire and the server can answer
-it. The transition that records it runs under the gate, so no read can route a
-delivery to a sid whose mailbox is not yet recorded. The queue bounds in
-`options` are the session's own per-subscription bounds; this client adds no
+it. The transition that records it runs in the owning carrier's step, so no read
+can route a delivery to a sid whose mailbox is not yet recorded. The queue bounds
+in `options` are the session's own per-subscription bounds; this client adds no
 second bound. -/
 def subscribe (client : Client) (subject : String) (options : Nats.Options := {}) :
     LeanIn.Task.EAsync ClientError Subscription := do
   let mailbox ← (liftIO (Mailbox.new Nats.Msg) :
     LeanIn.Task.EAsync ClientError (Mailbox Nats.Msg))
-  applyTransition client fun engine =>
-    match Nats.Client.Session.subscribe engine.session subject none options with
-    | .error error => .error error
-    | .ok (sid, outcome) =>
-      .ok (({ subject := subject, sid := sid, mailbox := mailbox } : Subscription),
-        { engine with
-            session := outcome.state,
-            mailboxes := { sid := sid, mailbox := mailbox } :: engine.mailboxes },
-        outcome.effects)
+  submitCommand client fun engine =>
+    applyTransition client engine fun base =>
+      match Nats.Client.Session.subscribe base.session subject none options with
+      | .error error => .error error
+      | .ok (sid, outcome) =>
+        .ok (((Subscription.spec).ofImpl
+                { subject := subject, sid := sid, mailbox := mailbox } : Subscription),
+          { base with
+              session := outcome.state,
+              mailboxes := { sid := sid, mailbox := mailbox } :: base.mailboxes },
+          outcome.effects)
 
 /-- Withdraw a subscription's interest.
 
@@ -1946,7 +2262,7 @@ The session refuses a sid it does not know with its typed subscription refusal,
 and a refused withdrawal ends nothing: that mailbox and its routing stay as they
 were. On a successful withdrawal the `UNSUB` is written in the session's effect
 order, the sid leaves the delivery-routing registry, and the subscription's
-mailbox is ended under the same gate. A reader already parked in
+mailbox is ended in the same owner step. A reader already parked in
 `Subscription.next` wakes and observes the end, and a message the mailbox had
 already handed over stays takeable before the end, so `next` returns the queued
 prefix in order and then `none`. A delivery the server still had in flight for
@@ -1954,17 +2270,18 @@ the withdrawn interest is the core's protocol rule to apply — this client
 neither invents a second filter nor re-orders the frames. -/
 def unsubscribe (client : Client) (subscription : Subscription) :
     LeanIn.Task.EAsync ClientError Unit :=
-  applyTransition client
-    (fun engine =>
-      match Nats.Client.Session.unsubscribe engine.session subscription.sid with
-      | .error error => .error error
-      | .ok outcome =>
-        .ok ((), { engine with
-                     session := outcome.state,
-                     mailboxes := engine.mailboxes.filter
-                       (fun entry => entry.sid != subscription.sid) },
-             outcome.effects))
-    (fun _ => LeanIn.Task.EAsync.ofAsync (Mailbox.close subscription.mailbox))
+  submitCommand client fun engine =>
+    applyTransition client engine
+      (fun base =>
+        match Nats.Client.Session.unsubscribe base.session subscription.sid with
+        | .error error => .error error
+        | .ok outcome =>
+          .ok ((), { base with
+                       session := outcome.state,
+                       mailboxes := base.mailboxes.filter
+                         (fun entry => entry.sid != subscription.sid) },
+               outcome.effects))
+      (fun _ => Mailbox.close subscription.mailbox)
 
 /-- Wait for the client's terminal end and report its typed cause.
 
@@ -1995,10 +2312,8 @@ def nextEvent (client : Client) : LeanIn.Task.EAsync ClientError (Option Nats.Ev
 terminal refusal every other public command reads after the client has ended,
 carrying the first terminal cause's text (or `none` for a clean end). -/
 private def fetchEndedError (client : Client) :
-    LeanIn.Task.EAsync ClientError ClientError := do
-  let engine ← (liftIO (client.engine.atomically do return (← get)) :
-    LeanIn.Task.EAsync ClientError Engine)
-  pure (terminalRefusal engine)
+    LeanIn.Task.EAsync ClientError ClientError :=
+  submitCommand client fun engine => pure (engine, .ok (terminalRefusal engine))
 
 /-- Withdraw a fetch's reply inbox, treating the client's own end as benign.
 
@@ -2110,7 +2425,7 @@ private partial def fetchReceive (client : Client) (subscription : Subscription)
 The request is published on
 `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` with a reply inbox from this
 client's fetch namespace: `FETCH.<inboxId>.<counter>`, where the counter is
-handed out under the client's engine lock. It is a namespace of its own, so a
+allocated by the client owner per command. It is a namespace of its own, so a
 fetch's inbox never collides with the request tracker's
 `INBOX.<inboxId>.<counter>`, and concurrent fetches on one client answer on
 distinct inboxes. The inbox is subscribed before the request is published, so
@@ -2167,29 +2482,20 @@ def fetch (client : Client) (stream consumer : String)
     match Nats.JetStream.Fetch.FetchRequest.toJson? request with
     | .ok json => pure json.compress.toUTF8
     | .error message => throw (.fetchRequest message)
-  let allocated ← (liftIO (client.engine.atomically do
-      let engine ← get
-      if engine.closed then
-        return (Except.error
-          (.command (.phase (.closed (engine.terminal.map endCauseText)))) :
-          Except ClientError String)
-      else
-        let counter := engine.fetchCounter
-        set { engine with fetchCounter := counter + 1 }
-        return (Except.ok s!"FETCH.{client.inboxId}.{counter}")) :
-    LeanIn.Task.EAsync ClientError (Except ClientError String))
-  let inbox ←
-    match allocated with
-    | .ok inbox => pure inbox
-    | .error error => throw error
+  let inbox ← submitCommand client fun engine =>
+    if engine.closed then pure (engine, .error (terminalRefusal engine))
+    else
+      pure ({ engine with fetchCounter := engine.fetchCounter + 1 },
+        .ok s!"FETCH.{client.inboxId}.{engine.fetchCounter}")
   let subscription ← subscribe client inbox
   let published ← captureAs
-    (applyTransition client fun engine =>
-      match Nats.Client.Session.publish engine.session
-          s!"$JS.API.CONSUMER.MSG.NEXT.{stream}.{consumer}" (some inbox) payload with
-      | .error error => .error error
-      | .ok outcome =>
-        .ok ((), { engine with session := outcome.state }, outcome.effects))
+    (submitCommand client fun engine =>
+      applyTransition client engine fun base =>
+        match Nats.Client.Session.publish base.session
+            s!"$JS.API.CONSUMER.MSG.NEXT.{stream}.{consumer}" (some inbox) payload with
+        | .error error => .error error
+        | .ok outcome =>
+          .ok ((), { base with session := outcome.state }, outcome.effects))
   match published with
   | .error error => do
     let _ ← captureAs (withdrawFetchInbox client subscription)
@@ -2237,7 +2543,7 @@ pending. -/
 def startWithFetchClock (config : Config) (fetchClock : LeanIn.Runtime.Clock) :
     LeanIn.Task.EAsync ClientError Client := do
   let client ← start config
-  pure { client with fetchClock }
+  pure ((spec).withFetchClock client fetchClock)
 
 end Testing
 
