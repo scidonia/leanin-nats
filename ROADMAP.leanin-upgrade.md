@@ -50,6 +50,12 @@ keeps the shared push for cross-thread acceptance, publication and cancellation.
 A test-defined `runOn` operation stands in for the under-construction LeanIn
 HTTP client, which plugs into the same capability later.
 
+L6 also corrects the package README's retired engine-gate claim, its
+`.unsupportedScheme` anchor, its selector table (`fetch` and `cross-call`) and
+the `AGENTS.md` pointer, and states the sealed `Client`/`Subscription` contract.
+The `cross-call` selector's gate registration remains the conductor's at L4
+landing.
+
 ## The runtime facts this plan rests on
 
 - v0.8.1 added `Runtime.withCarrierLoop` and `Runtime.runOn`: a carrier loop can
@@ -321,6 +327,37 @@ its paths re-runs its selectors on the settled tree.
           "to": "Independent accepted requests run handlers on more than one carrier, while a handler machine's own awaits stay on its carrier through a capability environment; drain still waits for accepted handlers and their replies. The LeanIn HTTP client is under construction and plugs into the generic runOn capability later."
         }
       ]
+    },
+    {
+      "revision": 8,
+      "source": "#user",
+      "reason": "L4's post-sign-off wiki findings are package README/AGENTS corrections owned by the final documentation sweep; the cross-call gate registration stays with the conductor at L4 landing",
+      "changes": [
+        {
+          "item": "L6",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "README.md, docs/architecture.md and packages/README.md no longer carry the LeanIn v0.6.1/c1f95f08 pin, the leanintls bridge claim, or the claim that the Lake and flake pins move together",
+            "README.md:438 names all four flake inputs, including the separate sc-tls-lean-v06 source used by transport-leanin",
+            "packages/transport-leanin/README.md names Responder.client and the sealed construction, and its Service.lean anchors match the tip",
+            "README.md:254 and docs/leanin-transport-roadmap.md:134 use the tip's Service.lean start/startMachine anchors and the opaque Responder interface",
+            "packages/transport-leanin/tests/L4-service.contract.md and L4-machine-handler.contract.md cite the tip's public Responder/spec and machineHandler/machineAdmit lines",
+            "a repository search no longer finds c1f95f08 or the stale leanintls claims in the named files",
+            "the prose lint report is clean for the changed pages"
+          ],
+          "to": [
+            "README.md, docs/architecture.md and packages/README.md no longer carry the LeanIn v0.6.1/c1f95f08 pin, the leanintls bridge claim, or the claim that the Lake and flake pins move together",
+            "README.md:438 names all four flake inputs, including the separate sc-tls-lean-v06 source used by transport-leanin",
+            "packages/transport-leanin/README.md names Responder.client and the sealed construction, and its Service.lean anchors match the tip",
+            "README.md:254 and docs/leanin-transport-roadmap.md:134 use the tip's Service.lean start/startMachine anchors and the opaque Responder interface",
+            "packages/transport-leanin/tests/L4-service.contract.md and L4-machine-handler.contract.md cite the tip's public Responder/spec and machineHandler/machineAdmit lines",
+            "packages/transport-leanin/README.md describes the owner-carrier client (no engine gate), the .unsupportedScheme lines 162/164, and the complete client selector list including fetch and cross-call; AGENTS.md points at the corrected table, and the sealed Client/Subscription contract is stated",
+            "a repository search no longer finds c1f95f08 or the stale leanintls claims in the named files",
+            "the prose lint report is clean for the changed pages"
+          ]
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -578,6 +615,7 @@ its paths re-runs its selectors on the settled tree.
         "packages/transport-leanin/README.md names Responder.client and the sealed construction, and its Service.lean anchors match the tip",
         "README.md:254 and docs/leanin-transport-roadmap.md:134 use the tip's Service.lean start/startMachine anchors and the opaque Responder interface",
         "packages/transport-leanin/tests/L4-service.contract.md and L4-machine-handler.contract.md cite the tip's public Responder/spec and machineHandler/machineAdmit lines",
+        "packages/transport-leanin/README.md describes the owner-carrier client (no engine gate), the .unsupportedScheme lines 162/164, and the complete client selector list including fetch and cross-call; AGENTS.md points at the corrected table, and the sealed Client/Subscription contract is stated",
         "a repository search no longer finds c1f95f08 or the stale leanintls claims in the named files",
         "the prose lint report is clean for the changed pages"
       ],
