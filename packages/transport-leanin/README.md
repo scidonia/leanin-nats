@@ -256,9 +256,9 @@ plus the four channel carriers.
 
 ## Contract commands
 
-The channel, client and JetStream drivers are non-default targets. Build a
-driver by target name, then run one selector. These are the commands from the
-contracts' own `Focused runs` blocks, run from the repository root:
+The channel, client, service and JetStream drivers are non-default targets.
+Build a driver by target name, then run one selector. These are the commands
+from the contracts' own `Focused runs` blocks, run from the repository root:
 
 ```bash
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-channel'
@@ -299,6 +299,18 @@ With no selector the client driver runs only `tcp`, `tls`, `lifecycle` and
 `errors`; `ws` and `wss` are named selectors of their own. The `tcp` contract's
 `Focused runs` block also unsets the test-only `NATS_LEANIN_C4_TEST_MODE` seam
 before building and running.
+
+The service driver's selectors are `service`, `machine`, `drain` and `failure`.
+With no selector it runs `service`. `Focused runs` commands, from the
+repository root:
+
+```bash
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-service'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-service service'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-service machine'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-service drain'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-service failure'
+```
 
 The JetStream driver's `kv` selector runs the key-value contract: the core
 `Nats.JetStream.Kv.Client.createBucket`, `put` and `get` over a test-local host
