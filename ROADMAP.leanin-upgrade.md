@@ -44,6 +44,12 @@ and `Service.lean` line citations, and the two L4 contract anchors. They land
 with L6 rather than in an L3 documentation loop; the code review accepted the
 API and the union gate is green.
 
+L5 also proves the handler-local await route: a machine handler's own awaits
+resume through the capability environment's local push, while the service shell
+keeps the shared push for cross-thread acceptance, publication and cancellation.
+A test-defined `runOn` operation stands in for the under-construction LeanIn
+HTTP client, which plugs into the same capability later.
+
 ## The runtime facts this plan rests on
 
 - v0.8.1 added `Runtime.withCarrierLoop` and `Runtime.runOn`: a carrier loop can
@@ -259,6 +265,62 @@ its paths re-runs its selectors on the settled tree.
           ]
         }
       ]
+    },
+    {
+      "revision": 7,
+      "source": "#user",
+      "reason": "L5 must prove the handler-local await route and capability environment; the HTTP client is under construction and plugs into a generic runOn capability later",
+      "changes": [
+        {
+          "item": "L5",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ServicePeers.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "packages/transport-leanin/tests/L4-service-drain.contract.md",
+            "packages/transport-leanin/tests/L4-service-failure.contract.md"
+          ],
+          "to": [
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Handler.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ServicePeers.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "packages/transport-leanin/tests/L4-service-drain.contract.md",
+            "packages/transport-leanin/tests/L4-service-failure.contract.md"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "L5",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "a placement contract observes handler thread ids on at least two carriers",
+            "service drain and failure selectors pass",
+            "the chosen placement route is recorded where the service runtime lives"
+          ],
+          "to": [
+            "a placement contract observes handler thread ids on at least two carriers",
+            "a handler machine's awaitOp resumes on its carrier through a handler-local push in the capability Env, not the service shell's shared push",
+            "a test-defined runOn operation (not the under-construction sc-http-lean client) is awaited from the handler and its continuation carrier is observed unchanged",
+            "the handler's own NATS sends use the L4 owner-local client; the service shell keeps the shared push for cross-thread acceptance/publication/cancel",
+            "per-carrier service shape: one NATS connection/queue group and one service shell per carrier; the one-connection/cross-carrier shape is documented",
+            "service drain and failure selectors pass",
+            "the chosen placement route is recorded in the package README"
+          ]
+        },
+        {
+          "item": "L5",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "Independent accepted requests run handlers on more than one carrier, observed by a placement contract, while drain still waits for accepted handlers and their replies.",
+          "to": "Independent accepted requests run handlers on more than one carrier, while a handler machine's own awaits stay on its carrier through a capability environment; drain still waits for accepted handlers and their replies. The LeanIn HTTP client is under construction and plugs into the generic runOn capability later."
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -452,7 +514,7 @@ its paths re-runs its selectors on the settled tree.
     {
       "id": "L5",
       "title": "Run service handlers on several carriers",
-      "outcome": "Independent accepted requests run handlers on more than one carrier, observed by a placement contract, while drain still waits for accepted handlers and their replies.",
+      "outcome": "Independent accepted requests run handlers on more than one carrier, while a handler machine's own awaits stay on its carrier through a capability environment; drain still waits for accepted handlers and their replies. The LeanIn HTTP client is under construction and plugs into the generic runOn capability later.",
       "dependsOn": [
         "L3",
         "L4"
@@ -463,6 +525,7 @@ its paths re-runs its selectors on the settled tree.
       ],
       "ownedPaths": [
         "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+        "packages/transport-leanin/NatsTransport/LeanIn/Handler.lean",
         "packages/transport-leanin/NatsTransportLeanInTest/ServicePeers.lean",
         "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
         "packages/transport-leanin/tests/L4-service.contract.md",
@@ -475,8 +538,12 @@ its paths re-runs its selectors on the settled tree.
       "branch": "wi/l5-multi-carrier-service",
       "evidence": [
         "a placement contract observes handler thread ids on at least two carriers",
+        "a handler machine's awaitOp resumes on its carrier through a handler-local push in the capability Env, not the service shell's shared push",
+        "a test-defined runOn operation (not the under-construction sc-http-lean client) is awaited from the handler and its continuation carrier is observed unchanged",
+        "the handler's own NATS sends use the L4 owner-local client; the service shell keeps the shared push for cross-thread acceptance/publication/cancel",
+        "per-carrier service shape: one NATS connection/queue group and one service shell per carrier; the one-connection/cross-carrier shape is documented",
         "service drain and failure selectors pass",
-        "the chosen placement route is recorded where the service runtime lives"
+        "the chosen placement route is recorded in the package README"
       ],
       "commit": "leanin: run service handlers on several carriers"
     },
