@@ -19,10 +19,10 @@
       url = "github:scidonia/sc-tls-lean/744136320667e42c7c56a9bcede3f82c7f756555";
       flake = false;
     };
-    # The LeanIn runtime and its socket/TLS bridge, pinned to the revision the
-    # `transport-leanin` package's Lake dependency names.  A plain source tree
-    # (no flake), as the sc-http-lean and sc-tls-lean inputs are; Lake fetches the pin
-    # from git into that package's own `.lake/packages` directory.
+    # The LeanIn runtime and its socket/TLS bridge. This root-flake input is a
+    # separate declaration from the package's Lake dependency, and its revision is
+    # maintained independently. It is a plain source tree (no flake); Lake resolves
+    # the package dependency into that package's own `.lake/packages` directory.
     leanin = {
       url = "github:scidonia/leanin/c1f95f08bf330d2a6515091e4905954e76d9a94c";
       flake = false;
