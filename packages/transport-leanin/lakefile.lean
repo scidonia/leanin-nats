@@ -56,16 +56,18 @@ lean_lib NatsTransportLeanIn where
 
 The smoke's root module imports its loopback peer, and an executable's root
 module is compiled on its own: the modules it imports must be provided by a
-library.  Both smoke modules are therefore one library target, which is what
-compiles `NatsTransportLeanInTest.SmokePeer` and puts its olean on the search
-path the executable is elaborated against.  The globs name the library's six
-modules one by one — `ChannelPeers`, `ClientPeers`, `JetStreamPeers`,
-`ContractJetStream`, `Smoke` and `SmokePeer` — so the default build compiles
-those, `ContractJetStream` included, and not the non-default driver roots
-`ContractChannel`, `ContractClient` and `ContractJetStreamRuntime`, each of
-which its own executable declares.  `ContractJetStream` is a library module
-rather than a root because the `ContractJetStreamRuntime` driver root imports
-it.  The library has no native target or link setting of its own.
+library.  The modules the executable roots import are therefore one library
+target, which is what compiles `NatsTransportLeanInTest.SmokePeer` and puts its
+olean on the search path the executable is elaborated against.  The globs name
+the library's eight modules one by one — `ChannelPeers`, `ClientPeers`,
+`JetStreamPeers`, `MachineHandler`, `ServicePeers`, `ContractJetStream`,
+`Smoke` and `SmokePeer` — so the default build compiles those,
+`ContractJetStream` included, and not the four non-default driver roots
+`ContractChannel`, `ContractClient`, `ContractService` and
+`ContractJetStreamRuntime`, each of which its own executable declares.
+`ContractJetStream` is a library module rather than a root because the
+`ContractJetStreamRuntime` driver root imports it.  The library has no native
+target or link setting of its own.
 
 `-luv` is the libuv that `netuv` wraps, and `-lssl -lcrypto` is the OpenSSL that
 the shared `sc_tls` session bridge wraps; their headers and libraries come from the flake's development
