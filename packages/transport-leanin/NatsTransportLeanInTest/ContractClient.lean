@@ -808,6 +808,17 @@ private def subscribeClient (client : Nats.Transport.LeanIn.Client)
   | .error error =>
     throw (IO.userError s!"the public Client.subscribe failed: {error.message}")
 
+/-- Subscribe through the public boundary with a queue group, so the `SUB` the
+broker parses names the caller's group beside its subject. -/
+private def subscribeGroupedClient (client : Nats.Transport.LeanIn.Client)
+    (subject group : String) (options : Nats.Options := {}) :
+    Task.EAsync IO.Error Nats.Transport.LeanIn.Subscription := do
+  match ← captureClient
+      (Nats.Transport.LeanIn.Client.subscribe client subject options (some group)) with
+  | .ok subscription => pure subscription
+  | .error error =>
+    throw (IO.userError s!"the public Client.subscribe failed: {error.message}")
+
 /-- Publish through the public boundary, optionally carrying a header block. -/
 private def publishClient (client : Nats.Transport.LeanIn.Client)
     (subject : String) (payload : ByteArray)
@@ -1136,6 +1147,474 @@ private def scenarioC5Tls : IO (List Relation) := do
             (.tls "127.0.0.1" broker.port { caFile := some cert } 65536) broker) with
         | .error error => throw (IO.userError s!"C5/TLS: {error}")
         | .ok relations => pure relations
+
+/-! ## `queue-group` — one grouped request reaches one carrier-owned subscriber
+
+Two public clients, each owning its carrier loop on its own OS thread,
+subscribe to one subject and one group. Each also holds a distinct no-queue
+control subscription, whose affirmative and later barrier deliveries show that
+the broker's parsed-`MSG` detector and each connection's ordered inbound
+stream were observed before the group subscriptions are read. One request then
+reaches exactly one of the two group subscriptions. -/
+
+/-- The subject both group subscriptions name. -/
+private def queueGroupSubject : String := "l4b.queue-group.requests"
+
+/-- The one queue group both carrier-owned subscriptions join. -/
+private def queueGroupName : String := "l4b-carriers"
+
+/-- The one request payload that must reach exactly one group subscription. -/
+private def queueGroupRequestPayload : ByteArray := "l4b-queue-group-request".toUTF8
+
+/-- The control subject client A holds. -/
+private def queueGroupControlSubjectA : String := "l4b.queue-group.control.a"
+
+/-- The control subject client B holds. -/
+private def queueGroupControlSubjectB : String := "l4b.queue-group.control.b"
+
+/-- The affirmative control payload delivered to A before the request. -/
+private def queueGroupAckA : ByteArray := "l4b-queue-group-ack-a".toUTF8
+
+/-- The affirmative control payload delivered to B before the request. -/
+private def queueGroupAckB : ByteArray := "l4b-queue-group-ack-b-longer".toUTF8
+
+/-- The later barrier payload delivered to A after the request. -/
+private def queueGroupBarrierA : ByteArray := "l4b-queue-group-barrier-a".toUTF8
+
+/-- The later barrier payload delivered to B after the request. -/
+private def queueGroupBarrierB : ByteArray := "l4b-queue-group-barrier-b-longer".toUTF8
+
+/-- The public identities one grouped client acquired. -/
+private structure QueueGroupIds where
+  /-- The shared subject both group subscriptions name. -/
+  groupSubject : String
+  /-- The sid the session allocated for this client's group subscription. -/
+  groupSid : String
+  /-- This client's own no-queue control subject. -/
+  controlSubject : String
+  /-- The sid of this client's control subscription. -/
+  controlSid : String
+
+/-- The typed result of one non-blocking `Subscription.tryNext`. A route
+failure is an `IO` exception on the carrier step, not this channel, so the only
+value this read produces is the client's own typed result. -/
+private abbrev TryNextOutcome :=
+  Except Nats.Transport.LeanIn.ClientError
+    Nats.Transport.LeanIn.Subscription.TryNextResult
+
+/-- What one carrier-owned client observed: its identities, its two bounded
+control reads and the one non-blocking read of its group subscription. -/
+private structure QueueGroupRun where
+  /-- The identities its subscriptions returned. -/
+  ids : QueueGroupIds
+  /-- The affirmative control delivery, awaited under a bound. -/
+  affirmative : Option NextOutcome
+  /-- The later barrier control delivery, awaited under a bound. -/
+  barrier : Option NextOutcome
+  /-- The non-blocking read of the group subscription. -/
+  grouped : TryNextOutcome
+
+/-- Whether a non-blocking read returned exactly the caller-bound subject and
+payload. -/
+private def tryNextExact (subjectText payloadText : String) :
+    TryNextOutcome → Bool
+  | .ok (.message msg) =>
+    messageSubject msg == subjectText && messagePayload msg == payloadText
+  | _ => false
+
+/-- Whether a non-blocking read found the open subscription with nothing
+queued. -/
+private def tryNextEmpty : TryNextOutcome → Bool
+  | .ok .empty => true
+  | _ => false
+
+/-- Render one non-blocking read for a relation's detail. -/
+private def renderTryNext : TryNextOutcome → String
+  | .error error => s!"the subscription failed: {error.message}"
+  | .ok .empty => "empty"
+  | .ok .ended => "ended"
+  | .ok (.message msg) =>
+    s!"subject {repr (messageSubject msg)} with payload {repr (messagePayload msg)}"
+
+/-- The subject, optional queue group and sid of a traced `SUB`, accepting both
+the ordinary and the queue form. The existing `subBinding` stays the ordinary
+form's parser. -/
+private def TraceRow.queueSubBinding (row : TraceRow) :
+    Option (String × Option String × String) := do
+  let inner ← row.text.dropPrefix? "<<- [SUB "
+  let inner ← inner.dropSuffix? "]"
+  match inner.toString.splitOn " " with
+  | [subject, sid] => some (subject, none, sid)
+  | [subject, group, sid] => some (subject, some group, sid)
+  | _ => none
+
+/-- The first `SUB` row naming this subject and sid. -/
+private def subTraceRow (rows : List TraceRow) (subject sid : String) :
+    Option TraceRow :=
+  rows.find? fun row =>
+    match row.queueSubBinding with
+    | some (rowSubject, _, rowSid) => rowSubject == subject && rowSid == sid
+    | none => false
+
+/-- The first `SUB` row on `cid` naming this subject and sid, so two sessions
+that allocate the same sid are still told apart by their connection. -/
+private def subTraceRowOn (rows : List TraceRow) (cid : Nat)
+    (subject sid : String) : Option TraceRow :=
+  rows.find? fun row =>
+    row.cid == cid &&
+      match row.queueSubBinding with
+      | some (rowSubject, _, rowSid) => rowSubject == subject && rowSid == sid
+      | none => false
+
+/-- Whether the broker delivered a message of this subject, sid and body size. -/
+private def deliverySeen (rows : List TraceRow) (subject sid : String)
+    (size : Nat) : Bool :=
+  rows.any fun row => row.delivery == some (subject, sid, size)
+
+/-- The connection the broker named for one client's control subscription. -/
+private def controlCid (rows : List TraceRow) (ids : QueueGroupIds) :
+    Option Nat :=
+  (subTraceRow rows ids.controlSubject ids.controlSid).map (fun row => row.cid)
+
+/-- Whether the broker parsed both clients' group and control subscriptions on
+two distinct connections, binding each group `SUB` by subject and sid only. The
+queue field is deliberately not consulted, so a missing group stays observable
+at the relation rather than becoming a setup failure. -/
+private def queueSubsRecorded (rows : List TraceRow)
+    (a b : QueueGroupIds) : Bool :=
+  match controlCid rows a, controlCid rows b with
+  | some cidA, some cidB =>
+    cidA != cidB &&
+      (subTraceRowOn rows cidA a.groupSubject a.groupSid).isSome &&
+      (subTraceRowOn rows cidB b.groupSubject b.groupSid).isSome
+  | _, _ => false
+
+/-- Whether both affirmative controls reached the same parsed-`MSG` detector. -/
+private def ackRecorded (rows : List TraceRow) (a b : QueueGroupIds) : Bool :=
+  deliverySeen rows a.controlSubject a.controlSid queueGroupAckA.size &&
+    deliverySeen rows b.controlSubject b.controlSid queueGroupAckB.size
+
+/-- Whether both later barrier controls reached the same parsed-`MSG`
+detector. -/
+private def barrierRecorded (rows : List TraceRow) (a b : QueueGroupIds) : Bool :=
+  deliverySeen rows a.controlSubject a.controlSid queueGroupBarrierA.size &&
+    deliverySeen rows b.controlSubject b.controlSid queueGroupBarrierB.size
+
+/-- The grouped-delivery relation: each group `SUB` carries the caller's
+subject and group on its own client's connection, exactly one request `MSG`
+addresses one of the two group sids with the published body size, and exactly
+one group subscription's non-blocking read returns the exact request while the
+other finds nothing. -/
+private def queueGroupRelation (rows : List TraceRow)
+    (a b : QueueGroupRun) : Relation :=
+  let controlRowA := subTraceRow rows a.ids.controlSubject a.ids.controlSid
+  let controlRowB := subTraceRow rows b.ids.controlSubject b.ids.controlSid
+  let groupRowA := controlRowA.bind fun row =>
+    subTraceRowOn rows row.cid a.ids.groupSubject a.ids.groupSid
+  let groupRowB := controlRowB.bind fun row =>
+    subTraceRowOn rows row.cid b.ids.groupSubject b.ids.groupSid
+  let groupBindingA :=
+    match groupRowA with
+    | some row =>
+      row.queueSubBinding ==
+        some (a.ids.groupSubject, some queueGroupName, a.ids.groupSid)
+    | none => false
+  let groupBindingB :=
+    match groupRowB with
+    | some row =>
+      row.queueSubBinding ==
+        some (b.ids.groupSubject, some queueGroupName, b.ids.groupSid)
+    | none => false
+  let cidsDistinct :=
+    match controlRowA, controlRowB with
+    | some rowA, some rowB => rowA.cid != rowB.cid
+    | _, _ => false
+  let deliveries := rows.filterMap fun row =>
+    match row.delivery with
+    | some (subject, sid, size) =>
+      if subject == a.ids.groupSubject &&
+          (sid == a.ids.groupSid || sid == b.ids.groupSid) then
+        some (subject, sid, size)
+      else
+        none
+    | none => none
+  let oneMessage := deliveries.length == 1
+  let messageBound := deliveries.all fun (subject, sid, size) =>
+    subject == a.ids.groupSubject && size == queueGroupRequestPayload.size &&
+      (sid == a.ids.groupSid || sid == b.ids.groupSid)
+  let mailboxAExact :=
+    tryNextExact queueGroupSubject (payloadText queueGroupRequestPayload) a.grouped
+  let mailboxBExact :=
+    tryNextExact queueGroupSubject (payloadText queueGroupRequestPayload) b.grouped
+  let mailboxHolds :=
+    (mailboxAExact && tryNextEmpty b.grouped) ||
+      (tryNextEmpty a.grouped && mailboxBExact)
+  let actualGroups :=
+    [groupRowA.map fun row => (row.queueSubBinding, row.cid),
+      groupRowB.map fun row => (row.queueSubBinding, row.cid)]
+  { name := "queue-group-delivery",
+    holds := groupBindingA && groupBindingB && cidsDistinct &&
+      oneMessage && messageBound && mailboxHolds,
+    detail := s!"the parsed group SUB rows were {repr actualGroups}; each expects its \
+subject and group {repr (queueGroupSubject, some queueGroupName)} on its own client's \
+control connection; the request-subject MSG rows addressing sids \
+{repr (a.ids.groupSid, b.ids.groupSid)} were {repr deliveries} and exactly one is \
+required with body size {queueGroupRequestPayload.size}; the two non-blocking reads \
+returned {renderTryNext a.grouped} and {renderTryNext b.grouped}" }
+
+/-- Start one grouped client and make both of its subscriptions. -/
+private def queueGroupStartStep (endpoint : Nats.Transport.LeanIn.Endpoint)
+    (controlSubject : String) :
+    Task.EAsync IO.Error (Nats.Transport.LeanIn.Client ×
+      Nats.Transport.LeanIn.Subscription × Nats.Transport.LeanIn.Subscription) := do
+  let client ← startClient { endpoint := endpoint, connectTimeoutMs := 5000 }
+  let group ← subscribeGroupedClient client queueGroupSubject queueGroupName
+  let control ← subscribeClient client controlSubject
+  pure (client, group, control)
+
+/-- Run one carrier computation, turning a route failure into a setup exception
+with this step's tag. -/
+private def runCarrierStep {α : Type} (tag : String)
+    (step : IO (Except IO.Error α)) : IO α := do
+  match ← step with
+  | .ok value => pure value
+  | .error error => throw (IO.userError s!"{tag}: {error}")
+
+/-- One ordered NATS `PUB` frame: the command line with the payload size, the
+payload, and its terminator. -/
+private def queueGroupPubFrame (subject : String) (payload : ByteArray) :
+    ByteArray :=
+  ("PUB " ++ subject ++ " " ++ toString payload.size ++ "\r\n").toUTF8 ++
+    payload ++ "\r\n".toUTF8
+
+/-- Send an ordered publication list on the raw publisher's connection. -/
+private partial def queueGroupPublisherSend (conn : Runtime.Conn) :
+    List (String × ByteArray) → Task.EAsync IO.Error Unit
+  | [] => pure ()
+  | (subject, payload) :: rest => do
+    Runtime.Io.send conn (queueGroupPubFrame subject payload)
+    queueGroupPublisherSend conn rest
+
+/-- One bounded read on the raw publisher's socket: `none` is the stall bound
+winning, `some none` is end of stream. -/
+private def queueGroupPublisherRecv (conn : Runtime.Conn) :
+    Task.EAsync IO.Error (Option (Option ByteArray)) :=
+  Runtime.Io.recvStall conn (Std.Time.Millisecond.Offset.ofNat 5000) 65536
+
+/-- Read the raw publisher's socket until it has seen `needle`; a bound or an
+end of stream before it is a setup failure. -/
+private partial def queueGroupPublisherReadUntil (conn : Runtime.Conn)
+    (needle : String) (seen : ByteArray) :
+    Nat → Task.EAsync IO.Error ByteArray
+  | 0 =>
+    throw (IO.userError
+      s!"the raw publisher did not read {repr needle} before its read bound")
+  | fuel + 1 => do
+    if ((String.fromUTF8? seen).map (fun text => text.contains needle)).getD false then
+      return seen
+    match ← queueGroupPublisherRecv conn with
+    | none =>
+      throw (IO.userError
+        s!"the raw publisher's socket sent nothing while waiting for {repr needle}")
+    | some none =>
+      throw (IO.userError
+        s!"the raw publisher's socket ended before it read {repr needle}")
+    | some (some bytes) =>
+      queueGroupPublisherReadUntil conn needle (seen ++ bytes) fuel
+
+/-- The raw publisher's program: connect, read `INFO`, send `CONNECT` and
+`PING`, await `PONG`, then send the caller's positive controls and, after the
+later phase, the request and barriers in the given order. It makes no
+subscription and is not a public transport client. -/
+private def queueGroupPublisherProgram (port : UInt16)
+    (ready : IO.Promise (Option Unit))
+    (positiveGo requestGo : IO.Promise Unit) : Task.EAsync IO.Error Unit := do
+  let conn ← Runtime.Io.connect (Runtime.loopback port) 5000
+  let _ ← queueGroupPublisherReadUntil conn "INFO " ByteArray.empty 64
+  Runtime.Io.send conn
+    ("CONNECT {\"verbose\":false,\"pedantic\":false,\"tls_required\":false,\
+\"lang\":\"Lean\",\"version\":\"0.1.0\",\"protocol\":1}\r\nPING\r\n").toUTF8
+  let _ ← queueGroupPublisherReadUntil conn "PONG" ByteArray.empty 64
+  liftIOAsync (IO.Promise.resolve (some ()) ready)
+  liftIOAsync (do
+    let _ ← IO.wait positiveGo.result?
+    pure ())
+  queueGroupPublisherSend conn
+    [(queueGroupControlSubjectA, queueGroupAckA),
+     (queueGroupControlSubjectB, queueGroupAckB)]
+  liftIOAsync (do
+    let _ ← IO.wait requestGo.result?
+    pure ())
+  queueGroupPublisherSend conn
+    [(queueGroupSubject, queueGroupRequestPayload),
+     (queueGroupControlSubjectA, queueGroupBarrierA),
+     (queueGroupControlSubjectB, queueGroupBarrierB)]
+  Runtime.Io.closeWait conn
+
+/-- Run the raw publisher on its own carrier loop and dedicated thread. -/
+private def queueGroupPublisherRun (port : UInt16)
+    (ready : IO.Promise (Option Unit))
+    (positiveGo requestGo : IO.Promise Unit) : IO (Except String Unit) := do
+  try
+    let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+    Runtime.withCarrierLoop fun lp => do
+      runCarrierStep "the raw publisher's handshake and publications"
+        (Runtime.runOn lp executor
+          (queueGroupPublisherProgram port ready positiveGo requestGo))
+    pure (.ok ())
+  catch error => do
+    IO.Promise.resolve (none : Option Unit) ready
+    pure (.error s!"the grouped-delivery raw publisher failed: {error}")
+
+/-- Run one carrier-owned subscriber: start it and make its group and control
+subscriptions on its own loop, consume the raw publisher's positive control and
+later barrier on its control subscription, and make the non-blocking group
+read. It never publishes. -/
+private def queueGroupSubscriberRun (tag : String)
+    (endpoint : Nats.Transport.LeanIn.Endpoint) (controlSubject : String)
+    (positivePayload barrierPayload : ByteArray)
+    (ready : IO.Promise (Option QueueGroupIds))
+    (positiveGo requestGo barriersSeen : IO.Promise Unit) :
+    IO (Except String QueueGroupRun) := do
+  try
+    let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+    let hooks ← Runtime.Hooks.new
+    let clock := Runtime.Clock.live hooks
+    Runtime.withCarrierLoop fun lp => do
+      let (client, group, control) ← runCarrierStep
+        s!"{tag} start and subscriptions"
+        (Runtime.runOn lp executor
+          (queueGroupStartStep endpoint controlSubject))
+      let ids : QueueGroupIds :=
+        { groupSubject := queueGroupSubject, groupSid := group.sid,
+          controlSubject := control.subject, controlSid := control.sid }
+      IO.Promise.resolve (some ids) ready
+      let _ ← IO.wait positiveGo.result?
+      let affirmative ← runCarrierStep s!"{tag} positive control"
+        (Runtime.runOn lp executor (nextWithin clock 5000 control))
+      unless matchesNext controlSubject (payloadText positivePayload)
+          affirmative do
+        throw (IO.userError s!"{tag}'s positive control read returned \
+{renderNext affirmative}")
+      let _ ← IO.wait requestGo.result?
+      let barrier ← runCarrierStep s!"{tag} barrier control"
+        (Runtime.runOn lp executor (nextWithin clock 5000 control))
+      unless matchesNext controlSubject (payloadText barrierPayload)
+          barrier do
+        throw (IO.userError s!"{tag}'s barrier control read returned \
+{renderNext barrier}")
+      let _ ← IO.wait barriersSeen.result?
+      let grouped ← Runtime.runOn lp executor
+        (Nats.Transport.LeanIn.Subscription.tryNext group)
+      runCarrierStep s!"{tag} close"
+        (Runtime.runOn lp executor (closeClient client))
+      pure (.ok { ids, affirmative, barrier, grouped })
+  catch error => do
+    IO.Promise.resolve (none : Option QueueGroupIds) ready
+    pure (.error s!"{tag}'s carrier failed: {error}")
+
+/-- Run the grouped-delivery contract against one real broker. Two dedicated OS
+threads each host one public client's carrier loop and a third hosts the raw
+publisher's connection; the caller coordinates them through promises: both
+subscriptions recorded, both positive controls parsed, the request and later
+barriers sent in order, both barriers parsed, then the two non-blocking group
+reads. -/
+private def queueGroupBody (broker : Broker) : IO (List Relation) := do
+  let readyA ← IO.Promise.new (α := Option QueueGroupIds)
+  let readyB ← IO.Promise.new (α := Option QueueGroupIds)
+  let publisherReady ← IO.Promise.new (α := Option Unit)
+  let positiveGo ← IO.Promise.new (α := Unit)
+  let requestGo ← IO.Promise.new (α := Unit)
+  let barriersSeen ← IO.Promise.new (α := Unit)
+  let endpoint : Nats.Transport.LeanIn.Endpoint :=
+    .tcp "127.0.0.1" broker.port 65536
+  let taskA ← IO.asTask
+    (queueGroupSubscriberRun "client A" endpoint queueGroupControlSubjectA
+      queueGroupAckA queueGroupBarrierA readyA positiveGo requestGo barriersSeen)
+    _root_.Task.Priority.dedicated
+  let taskB ← IO.asTask
+    (queueGroupSubscriberRun "client B" endpoint queueGroupControlSubjectB
+      queueGroupAckB queueGroupBarrierB readyB positiveGo requestGo barriersSeen)
+    _root_.Task.Priority.dedicated
+  let taskPublisher ← IO.asTask
+    (queueGroupPublisherRun broker.port publisherReady positiveGo requestGo)
+    _root_.Task.Priority.dedicated
+  let releaseAll : IO Unit := do
+    IO.Promise.resolve () positiveGo
+    IO.Promise.resolve () requestGo
+    IO.Promise.resolve () barriersSeen
+  try
+    let idsA ← match ← IO.wait readyA.result? with
+      | some (some ids) => pure ids
+      | _ =>
+        throw (IO.userError
+          "the grouped-delivery client A carrier never reached its subscriptions")
+    let idsB ← match ← IO.wait readyB.result? with
+      | some (some ids) => pure ids
+      | _ =>
+        throw (IO.userError
+          "the grouped-delivery client B carrier never reached its subscriptions")
+    match ← IO.wait publisherReady.result? with
+    | some (some ()) => pure ()
+    | _ =>
+      throw (IO.userError
+        "the grouped-delivery raw publisher did not complete its handshake")
+    let subRows ← pollTrace broker (fun rows => queueSubsRecorded rows idsA idsB) 5000
+    unless queueSubsRecorded subRows idsA idsB do
+      throw (IO.userError
+        "the broker's trace did not record both clients' group and control \
+subscriptions on distinct connections")
+    IO.Promise.resolve () positiveGo
+    let positiveRows ← pollTrace broker (fun rows => ackRecorded rows idsA idsB) 5000
+    unless ackRecorded positiveRows idsA idsB do
+      throw (IO.userError
+        s!"the broker's parsed-MSG detector did not see both positive control \
+deliveries: expected {repr [(idsA.controlSubject, idsA.controlSid, queueGroupAckA.size),
+          (idsB.controlSubject, idsB.controlSid, queueGroupAckB.size)]}; the parsed MSG \
+rows were {repr (positiveRows.filterMap TraceRow.delivery)}")
+    IO.Promise.resolve () requestGo
+    let barrierRows ← pollTrace broker (fun rows => barrierRecorded rows idsA idsB) 5000
+    unless barrierRecorded barrierRows idsA idsB do
+      throw (IO.userError
+        s!"the broker's parsed-MSG detector did not see both barrier control \
+deliveries: expected {repr [(idsA.controlSubject, idsA.controlSid, queueGroupBarrierA.size),
+          (idsB.controlSubject, idsB.controlSid, queueGroupBarrierB.size)]}; the parsed MSG \
+rows were {repr (barrierRows.filterMap TraceRow.delivery)}")
+    IO.Promise.resolve () barriersSeen
+    let outcomeA ← IO.wait taskA
+    let outcomeB ← IO.wait taskB
+    let outcomePublisher ← IO.wait taskPublisher
+    let runA ← match outcomeA with
+      | .ok (.ok run) => pure run
+      | .ok (.error message) => throw (IO.userError message)
+      | .error error =>
+        throw (IO.userError
+          s!"the grouped-delivery client A carrier task raised {error}")
+    let runB ← match outcomeB with
+      | .ok (.ok run) => pure run
+      | .ok (.error message) => throw (IO.userError message)
+      | .error error =>
+        throw (IO.userError
+          s!"the grouped-delivery client B carrier task raised {error}")
+    match outcomePublisher with
+    | .ok (.ok ()) => pure ()
+    | .ok (.error message) => throw (IO.userError message)
+    | .error error =>
+      throw (IO.userError
+        s!"the grouped-delivery raw publisher task raised {error}")
+    let rows := traceRows (← broker.log)
+    pure [queueGroupRelation rows runA runB]
+  catch error => do
+    releaseAll
+    let _ ← IO.wait taskA
+    let _ ← IO.wait taskB
+    let _ ← IO.wait taskPublisher
+    throw error
+
+/-- Run the grouped-delivery contract against one real broker. -/
+private def scenarioQueueGroup : IO (List Relation) := do
+  withBroker "tcp" "" "" fun broker => do
+    queueGroupBody broker
 
 /-! ## `C16` — a public publish carries its header block -/
 
@@ -6204,8 +6683,9 @@ private def runCrossCall : IO UInt32 := do
 
 /-- The `tcp` selector: the accepted route, the plaintext control, the WebSocket
 refusals, the gated handshake, the no-greeting deadline, the held transition's
-wire order, the real broker's per-subscription deliveries, the header-carrying
-publish, and the real pull consumer's short stored message. -/
+wire order, the real broker's per-subscription deliveries, the grouped request's
+single delivery, the header-carrying publish, and the real pull consumer's short
+stored message. -/
 private def runTcp : IO UInt32 := do
   unless ← checkBrokerVersion do return 2
   let failedRef ← IO.mkRef false
@@ -6216,6 +6696,7 @@ private def runTcp : IO UInt32 := do
     step failedRef scenarioC3Tcp
     step failedRef scenarioC4
     step failedRef scenarioC5Tcp
+    step failedRef scenarioQueueGroup
     step failedRef scenarioC7Tcp
     step failedRef scenarioC2LargeReply
     step failedRef scenarioC2LargeReplyTcp32

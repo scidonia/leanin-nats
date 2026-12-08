@@ -2239,14 +2239,24 @@ so it already exists when the `SUB` reaches the wire and the server can answer
 it. The transition that records it runs in the owning carrier's step, so no read
 can route a delivery to a sid whose mailbox is not yet recorded. The queue bounds
 in `options` are the session's own per-subscription bounds; this client adds no
-second bound. -/
-def subscribe (client : Client) (subject : String) (options : Nats.Options := {}) :
+second bound.
+
+`queueGroup` is the NATS queue group the `SUB` names, or `none` for an ordinary
+subscription that receives every message on the subject. The value is the
+session's to check and write: a group that is not one subject token is refused
+with the session's typed `queueGroup` cause before any effect exists, and a
+group that is accepted travels in the `SUB` beside the subject. Subscriptions
+that carry the same subject and group share that subject's deliveries, so a
+message published to it reaches one of them rather than each. -/
+def subscribe (client : Client) (subject : String) (options : Nats.Options := {})
+    (queueGroup : Option String := none) :
     LeanIn.Task.EAsync ClientError Subscription := do
   let mailbox ← (liftIO (Mailbox.new Nats.Msg) :
     LeanIn.Task.EAsync ClientError (Mailbox Nats.Msg))
   submitCommand client fun engine =>
     applyTransition client engine fun base =>
-      match Nats.Client.Session.subscribe base.session subject none options with
+      match
+        Nats.Client.Session.subscribe base.session subject queueGroup options with
       | .error error => .error error
       | .ok (sid, outcome) =>
         .ok (((Subscription.spec).ofImpl
