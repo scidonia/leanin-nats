@@ -30,10 +30,10 @@ documentation sweep. The four independent items at the second level are the
 concurrent work; the one-wide levels are joins rather than serialized slices.
 
 L1 also records the stale LeanIn pin and `leanintls` claims in `README.md`,
-`docs/architecture.md` and `packages/README.md` with a one-line inaccuracy note.
-Those pages are otherwise unchanged until the documentation item; L6 owns the
-full correction and removes the note. The shared surface exists only for that
-record.
+`docs/architecture.md`, `packages/README.md` and the guidance line in
+`AGENTS.md` with a one-line inaccuracy note or direct correction. Those pages
+are otherwise unchanged until the documentation item; L6 owns the full
+correction and removes the note. The shared surface exists only for that record.
 
 ## The runtime facts this plan rests on
 
@@ -128,6 +128,32 @@ its paths re-runs its selectors on the settled tree.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 4,
+      "source": "#user",
+      "reason": "The user's standing doc approval extends L1 to the stale AGENTS.md guidance line; L6 keeps the full correction",
+      "changes": [
+        {
+          "item": "L1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin",
+            "README.md",
+            "docs/architecture.md",
+            "packages/README.md"
+          ],
+          "to": [
+            "packages/transport-leanin",
+            "README.md",
+            "docs/architecture.md",
+            "packages/README.md",
+            "AGENTS.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -184,7 +210,8 @@ its paths re-runs its selectors on the settled tree.
         "packages/transport-leanin",
         "README.md",
         "docs/architecture.md",
-        "packages/README.md"
+        "packages/README.md",
+        "AGENTS.md"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
