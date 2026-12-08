@@ -19,7 +19,7 @@
       url = "github:scidonia/sc-tls-lean/744136320667e42c7c56a9bcede3f82c7f756555";
       flake = false;
     };
-    # The runtime-free TLS session LeanIn v0.9.1 requires (`sc_tls` v0.6.0), at
+    # The runtime-free TLS session LeanIn v0.9.2 requires (`sc_tls` v0.6.0), at
     # the revision `packages/transport-leanin` resolves.  It is a separate input
     # from `sc-tls-lean` above because `transport-ws` keeps its v0.1.0 session
     # through its own pinned `sc-http-lean` graph.  A plain source tree.
@@ -27,14 +27,14 @@
       url = "github:scidonia/sc-tls-lean/de0adf131e4ee262e2ec9777b2f5fe9084857970";
       flake = false;
     };
-    # The LeanIn runtime and its socket/TLS bridge, pinned to the v0.9.1 release
+    # The LeanIn runtime and its socket/TLS bridge, pinned to the v0.9.2 release
     # commit, whose `sc_tls` v0.6.0 dependency is `sc-tls-lean-v06` above. This
     # root-flake input is a separate declaration from the package's Lake
     # dependency, and its revision is maintained independently. It is a plain
     # source tree (no flake); Lake resolves the package dependency into that
     # package's own `.lake/packages` directory.
     leanin = {
-      url = "github:scidonia/leanin/b365502b68e58eeb3ca80ed039572a5102a390e1";
+      url = "github:scidonia/leanin/10f532be87525381cd681fff1012ebaab7b8757b";
       flake = false;
     };
   };
