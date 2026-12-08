@@ -1,5 +1,7 @@
 # nats-lean
 
+> **Update:** This page predates the LeanIn v0.9.1 / `sc_tls` v0.6.0 pin. Its LeanIn v0.6.1 / `leanintls` claims below are stale; the full documentation correction will replace this note.
+
 A NATS client written in Lean 4.
 
 ## Status

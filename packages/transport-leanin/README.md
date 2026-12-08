@@ -26,22 +26,33 @@ that compiles the smoke and the controlled peers. The default executable is the
 loopback TCP smoke `nats-transport-leanin-smoke`; the channel and client
 contract drivers are non-default executables built by target name, and each
 compiles its own root module. The executables name `-luv`, `-lssl` and
-`-lcrypto`, the system libraries `netuv` and `leanintls` wrap; LeanIn builds
-those two archives itself.
+`-lcrypto`: `-luv` is the libuv that LeanIn's `netuv` extern library wraps, and
+`-lssl -lcrypto` are the OpenSSL libraries the inherited `sc_tls` v0.6.0
+`openssl` bridge wraps. LeanIn builds the `netuv` archive; `sc_tls` builds the
+`openssl` archive.
 
 ## The pinned LeanIn source
 
-LeanIn is a git pin, not a vendored tree:
+LeanIn is a git pin, not a vendored tree, at the `v0.9.1` release:
 
-`c1f95f08bf330d2a6515091e4905954e76d9a94c`
+`b365502b68e58eeb3ca80ed039572a5102a390e1`
 (`https://github.com/scidonia/leanin`)
 
-The same revision is named in four places: the package's Lake `require`
-(`lakefile.lean:32`), its `lake-manifest.json`, the flake's `leanin` source
-input (`flake.nix:17-19`) and `flake.lock`. Outside Nix, Lake fetches that pin
-into this package's own `.lake/packages` directory; inside the sandbox the
-flake places the same source there. A change to the revision moves the Lake
-`require`, the manifest and the flake input together.
+The package's Lake `require` names that commit (`lakefile.lean:33`) and
+`lake-manifest.json` records the same resolution. Outside Nix, Lake fetches the
+pin into this package's own `.lake/packages` directory.
+
+The root flake's `leanin` source input (`flake.nix:26-29`) and `flake.lock` are
+a separate declaration: the flake pins and locks its own source tree, while the
+package's Lake `require` and manifest resolve the package's dependency. A
+change to one does not move the other, and the sandbox check stages the flake's
+declared source at the package's `.lake/packages/leanin` path.
+
+LeanIn v0.9.1 requires `sc_tls` v0.6.0. Lake resolves it as an inherited
+dependency, recorded in `lake-manifest.json` at revision
+`de0adf131e4ee262e2ec9777b2f5fe9084857970`; this package declares no direct
+`sc_tls` require. The verified TLS session is that package's `Tls` library,
+which LeanIn drives over the socket it keeps.
 
 LeanIn supplies the native runtime below this package: `LeanIn.Net.Tcp` for
 sockets, `LeanIn.Net.Tls` for verified TLS, and `LeanIn.Task`/`LeanIn.Runtime`
@@ -349,8 +360,9 @@ version, a proxy or a trust store this repository does not run.
 
 The core's proofs are the core's evidence. This package adds no theorem.
 It trusts LeanIn's native layer: libuv and LeanIn's `netuv` shim for socket
-connect, send, receive and shutdown; LeanIn's `LeanIn.Net.Tls` and its
-`leanintls` OpenSSL bridge for the verified `tls://` and `wss://` routes; and
+connect, send, receive and shutdown; LeanIn's `LeanIn.Net.Tls` driving the
+inherited `sc_tls` v0.6.0 session and its `openssl` bridge for the verified
+`tls://` and `wss://` routes; and
 `Http.WebSocket.Frame` and `Http.WebSocket.Message` for framing, reassembly and
 the message bounds. OpenSSL makes the trust, chain and host-name decisions, and
 the contracts observe the refusals and the accepted connections rather than
