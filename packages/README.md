@@ -1,7 +1,5 @@
 # Optional packages
 
-> **Update:** This page predates the LeanIn v0.9.1 / `sc_tls` v0.6.0 pin. Its LeanIn v0.6.1 / `leanintls` claims below are stale; the full documentation correction will replace this note.
-
 The core is the repository root: the Lake package `nats` holds the pure
 protocol, the client model, the service model — a contract, a handler whose
 `respond` is `IO` and returns its typed `Response` (an optional header block and
@@ -61,6 +59,8 @@ broker contract.
 
 Everything that chooses a runtime, a crypto implementation, or a wire transport
 lives under `packages/` as its own Lake package:
+
+> The LeanIn package description in this document is outdated: the package targets LeanIn v0.9.1 with inherited sc_tls v0.6.0; its Lake manifest and root flake inputs are separate declarations and resolutions.
 
 | directory | what it is | depends on |
 |---|---|---|

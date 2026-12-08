@@ -1,7 +1,5 @@
 # Architecture
 
-> **Update:** This page predates the LeanIn v0.9.1 / `sc_tls` v0.6.0 pin. Its LeanIn v0.6.1 / `leanintls` claims below are stale; the full documentation correction will replace this note.
-
 ## What this is for
 
 Lean processes speaking NATS, in two shapes:
@@ -665,6 +663,8 @@ RFC 6455 binary messages, keeps one client over one session, and carries `ws://`
 `packages/transport-tcp`'s `Config.tls`: the server's plaintext `INFO` arrives
 first, the same socket is upgraded through the `transport-tls` stream, and `CONNECT` then
 declares `tls_required:true`.
+
+> The LeanIn version and TLS-boundary details in this document are outdated: the package targets LeanIn v0.9.1 with inherited sc_tls v0.6.0, and TLS claims must reflect the current carrier implementation.
 
 The LeanIn transport is `packages/transport-leanin`, using the shared
 `Http.WebSocket` codecs over LeanIn's TCP and TLS (`leanintls`) carriers pinned
