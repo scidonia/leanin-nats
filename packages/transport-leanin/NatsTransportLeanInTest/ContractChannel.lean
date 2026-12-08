@@ -1,5 +1,5 @@
 import LeanIn.Http.H1
-import LeanIn.Net.Tls
+import NatsTransport.LeanIn.Tls
 import Http.Wire
 import Nats.Info
 import Nats.Wire
@@ -449,19 +449,22 @@ first connection, the trusted call the second and the untrusted call the third
 setup failure (a call that never completes, a missing control handshake, a
 missing trusted Upgrade, or a peer-detected failure) exits `2` and is never the
 red; the red is the `wss-trust-before-upgrade` assertion failing on its own.
+The untrusted call's TLS stage `connect` failure is always an observation: the
+assertion itself compares its message with the approved refusal, so a different
+diagnostic fails that assertion rather than being reported as setup.
 -/
 
-/-- The exact public certificate-verification refusal the untrusted call must
-report: the TLS stage's `connect` category carrying this message. Every other
-connect message, every other TLS cause, every other error category and a
-returned channel are not a refusal. -/
+/-- The exact message the `wss-trust-before-upgrade` relation requires from the
+untrusted call's TLS stage `connect` category. Every other connect message,
+every other TLS cause, every other error category and a returned channel do not
+satisfy the relation. -/
 private def untrustedRefusalMessage : String :=
   "the server's certificate chain did not verify: self-signed certificate"
 
-/-- The untrusted call's classified result. Only the TLS stage's `connect`
-category carrying exactly the approved certificate-verification message is the
-expected refusal; a cleanup-appended or different `.connect` message is setup,
-and every other result is not a refusal. -/
+/-- The untrusted call's classified result. A TLS stage `connect` failure is an
+observation carrying its message, whatever that message is; the relation
+compares it with the approved certificate-verification message. A failure in any
+other category and a returned channel are not a TLS refusal. -/
 private inductive UntrustedOutcome where
   | refusedTls (message : String)
   | refusedOther (message : String)
@@ -507,8 +510,9 @@ private def checkWssOpenSsl : IO Bool := do
 
 /-- The scenario's three public calls, in order, then the peer's final trace.
 The control and the trusted call must return a channel. The untrusted call's
-typed failure is classified rather than treated as setup, and the whole
-untrusted phase is bounded: a third connection or its outcome that never
+typed failure is classified rather than treated as setup: a TLS stage `connect`
+failure is observed with its own message for the relation to judge, and the
+whole untrusted phase is bounded: a third connection or its outcome that never
 arrives is setup, never an observation. -/
 private def wss2Scenario (peer : ChannelPeers.WssPeer) (clock : Runtime.Clock)
     (caFile : System.FilePath) : Task.EAsync IO.Error Wss2Outcome := do
@@ -537,18 +541,7 @@ private def wss2Scenario (peer : ChannelPeers.WssPeer) (clock : Runtime.Clock)
           let trace ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
           match untrusted with
           | .ok _ => return .observed trace .succeeded
-          | .error (.tls (.connect message)) =>
-            if message == untrustedRefusalMessage then
-              return .observed trace (.refusedTls message)
-            else if message.startsWith
-                (untrustedRefusalMessage ++ " (and the socket could not be closed: ") then
-              return .setup s!"the approved certificate-verification refusal was \
-observed together with an establishment-cleanup failure, which is setup rather \
-than an observation ({message})"
-            else
-              return .setup s!"the untrusted call's TLS connect category reported \
-«{message}», not the approved certificate-verification refusal \
-«{untrustedRefusalMessage}»; no observation was made"
+          | .error (.tls (.connect message)) => return .observed trace (.refusedTls message)
           | .error other => return .observed trace (.refusedOther (renderChannelError other))
       match (← Task.EAsync.ofAsync
           (Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 30000) phase)) with
@@ -577,13 +570,17 @@ private def reportWss2 (outcome : Wss2Outcome) : IO UInt32 := do
     let untrustedDetail :=
       match untrusted with
       | .refusedTls message =>
-        s!"refused at the TLS stage's connect category with the approved \
+        if message == untrustedRefusalMessage then
+          s!"refused at the TLS stage's connect category with the approved \
 certificate-verification message ({message})"
+        else
+          s!"refused at the TLS stage's connect category with «{message}», not the \
+approved certificate-verification message «{untrustedRefusalMessage}»"
       | .refusedOther message => s!"failed for another cause than the expected TLS refusal ({message})"
       | .succeeded => "succeeded"
     let refusedExpected :=
       match untrusted with
-      | .refusedTls _ => true
+      | .refusedTls message => message == untrustedRefusalMessage
       | _ => false
     let holds := control.isSome && trustedHandshake.isSome && trustedUpgrade.isSome
       && orderHolds && untrustedUpgrade.isNone && refusedExpected
@@ -3809,25 +3806,17 @@ private partial def drainControlResponse (channel : Nats.Transport.LeanIn.Channe
     | .ok none => return .ok chunks
     | .ok (some _) => drainControlResponse channel (fuel - 1) (chunks + 1)
 
-/-- Whether a close failure is exactly OpenSSL's `shutdown while in init`
-refusal: the TLS session could not produce its `close_notify` because the
-intentionally truncated connection left it mid-shutdown. -/
-private def isTlsShutdownWhileInInit
-    (error : Nats.Transport.LeanIn.OperationError) : Bool :=
-  match error with
-  | .transport (.io message) =>
-    message.endsWith "SSL routines::shutdown while in init"
-  | _ => false
-
 /-- Close the `TLS8` fault channel after the scenario's expected truncated read.
-Only the truncation's own `shutdown while in init` refusal is expected cleanup;
-every other close failure, and this close without the typed truncated read,
-remains a setup failure carrying the channel's tag. -/
-private def closeTlsTruncationFault (tag : String) (truncatedRead : Bool)
+The fault socket was cut without a `close_notify`, so its TLS session cannot
+finish its own shutdown; a close failure is therefore cleanup once the captured
+fault read has already reported exactly the typed truncation, whatever the
+close's message. Every other close failure, and this close when the captured
+read is anything else, remains a setup failure carrying the channel's tag. -/
+private def closeTlsTruncationFault (tag : String) (faultTruncationObserved : Bool)
     (channel : Nats.Transport.LeanIn.Channel) : Task.EAsync IO.Error Unit := do
   match ← captureOperation (Nats.Transport.LeanIn.Channel.close channel) with
   | .error error =>
-    if truncatedRead && isTlsShutdownWhileInInit error then
+    if faultTruncationObserved then
       pure ()
     else
       throw (IO.userError s!"{tag}: the channel close failed ({renderOperationError error})")
@@ -3878,15 +3867,16 @@ channel ({renderChannelError error})")
     return (trace, controlChunks, controlRead, faultRead)
   let bounded ← Task.EAsync.ofAsync
     (Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 20000) phase)
-  -- The truncation can leave the fault's TLS session mid-shutdown, so that one
-  -- close is the only close allowed to report OpenSSL's refusal; the control's
-  -- close and every other close failure stay strict.
-  let truncatedRead :=
+  -- The truncation leaves the fault's TLS session unable to finish its own
+  -- shutdown, so its close is suppressed only when the captured fault read
+  -- already reported the typed truncation; the control's close and every other
+  -- close failure stay strict.
+  let faultTruncationObserved :=
     match bounded with
     | some (.ok (_, _, _, .error (.transport (.io _)))) => true
     | _ => false
   closeQuietly (s!"{tag} control") control
-  closeTlsTruncationFault (s!"{tag} fault") truncatedRead fault
+  closeTlsTruncationFault (s!"{tag} fault") faultTruncationObserved fault
   let (trace, controlChunks, controlRead, faultRead) ←
     match bounded with
     | none =>

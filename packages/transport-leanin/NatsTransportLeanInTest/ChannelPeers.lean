@@ -2,7 +2,7 @@ module
 
 public import LeanIn.Http.H1
 public import LeanIn.Net.Tcp
-public import LeanIn.Net.Tls
+public import NatsTransport.LeanIn.Tls
 public import LeanIn.Net.WebSocket.Crypto
 public import LeanIn.Runtime.Net
 public import LeanIn.Runtime.Blocking
