@@ -18,7 +18,7 @@ value and one client engine, not four implementations.
 | `NatsTransport/LeanIn/WebSocket.lean` | the WebSocket session over a LeanIn transport: the shared handshake, response-head parsing, frames, message reassembly and bounds |
 | `NatsTransport/LeanIn/Client.lean` | the public client: `Config`, `start`, the greeting and `CONNECT` handshake, the serialized effect executor, the subscription and event mailboxes, and the caller's commands |
 | `NatsTransportLeanInTest/` | the loopback TCP smoke, the controlled channel and client peers, and the two non-default contract drivers |
-| `tests/` | the channel and client contracts, one file per carrier or lifecycle family |
+| `tests/` | the channel and client contracts, the service contracts and the JetStream contracts, one file per carrier or lifecycle family where it applies |
 
 The package declares the `NatsTransportLeanIn` library, whose globs compile
 everything under `NatsTransport/`, and the `NatsTransportLeanInTest` library
