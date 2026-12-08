@@ -5,13 +5,14 @@ open System Lake DSL
   The `transport-leanin` package.
 
   The package builds against the LeanIn concurrency runtime, pinned to the
-  revision this Lake dependency and the flake's source-only input both name.
+  revision this Lake dependency names.
   The `NatsTransportLeanIn` library carries bytes over `nats://`, `tls://`,
   `ws://` and `wss://`; the package's default executable is a loopback TCP
   smoke whose subject is `LeanIn.Net.Tcp` driven from a LeanIn executor and
   scheduler, and the channel contract driver is a non-default target.
 
-  LeanIn builds its transitive `netuv` and `leanintls` extern libraries itself.
+  LeanIn builds its transitive `netuv` extern library itself and takes its TLS
+  session from the `sc_tls` package.
   Lake 4.35 links a dependency's transitive extern archives into a downstream
   executable, so the only link arguments named here are the system libraries
   those archives wrap.  LeanIn's own package-relative `-L .lake/build/lib`
@@ -29,7 +30,7 @@ pin, fetched once into this package's own `.lake/packages` directory outside
 Nix. -/
 require nats from "../.."
 
-require leanin from git "https://github.com/scidonia/leanin" @ "c1f95f08bf330d2a6515091e4905954e76d9a94c"
+require leanin from git "https://github.com/scidonia/leanin" @ "b365502b68e58eeb3ca80ed039572a5102a390e1"
 
 /-! `http` is the shared `sc-http-lean` package. The WebSocket routes render and
 validate their Upgrade with `Http.WebSocket.Handshake`, parse the response head
@@ -67,7 +68,7 @@ rather than a root because the `ContractJetStreamRuntime` driver root imports
 it.  The library has no native target or link setting of its own.
 
 `-luv` is the libuv that `netuv` wraps, and `-lssl -lcrypto` is the OpenSSL that
-`leanintls` wraps; their headers and libraries come from the flake's development
+the shared `sc_tls` session bridge wraps; their headers and libraries come from the flake's development
 and check environments, and are named by the executable that links the LeanIn
 archives. -/
 

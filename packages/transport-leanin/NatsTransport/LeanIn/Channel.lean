@@ -712,10 +712,9 @@ namespace Testing
 
 The connection is built by the same `connectWith` sequence as `connect`, so
 every route — including the WebSocket session's retained clock — uses the
-harness clock for timer operations. The harness stores
-its virtual instant in milliseconds, while `Clock.now` is measured in
-nanoseconds; this seam scales only the `now` reading so deadline accounting
-matches the production clock contract. A scenario run with
+harness clock for timer operations. The harness's virtual instant is already
+the monotone nanosecond reading `Clock.now` contractually reports, so the clock
+is installed unchanged. A scenario run with
 `Runtime.runVirtual harness executor …` then advances an armed deadline on an
 idle round instead of waiting on the wall clock, and may also call
 `Runtime.HarnessClock.advance` explicitly. The connect-time preface read is left
@@ -725,11 +724,7 @@ def connectWithHarnessClock (harness : LeanIn.Runtime.HarnessClock)
     LeanIn.Task.EAsync Error Channel := do
   let hooks ← (liftIO LeanIn.Runtime.Hooks.new :
     LeanIn.Task.EAsync Error LeanIn.Runtime.Hooks)
-  let harnessClock := LeanIn.Runtime.HarnessClock.clock harness
-  let clock := { harnessClock with
-    now := do
-      return (← harnessClock.now) * 1_000_000
-  }
+  let clock := LeanIn.Runtime.HarnessClock.clock harness
   connectWith hooks clock endpoint none
 
 end Testing
