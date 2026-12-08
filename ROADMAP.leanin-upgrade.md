@@ -38,6 +38,12 @@ L2 also corrects the package README's flake-input line references and
 sandbox-staging sentence, because its new source input invalidates them. The
 root README's flake-input inventory stays with L6.
 
+L3's wiki findings are the service API's final documentation corrections: the
+package README's `Responder.client` and sealed construction, the root interface
+and `Service.lean` line citations, and the two L4 contract anchors. They land
+with L6 rather than in an L3 documentation loop; the code review accepted the
+API and the union gate is green.
+
 ## The runtime facts this plan rests on
 
 - v0.8.1 added `Runtime.withCarrierLoop` and `Runtime.runOn`: a carrier loop can
@@ -194,6 +200,60 @@ its paths re-runs its selectors on the settled tree.
           "to": [
             "README.md, docs/architecture.md and packages/README.md no longer carry the LeanIn v0.6.1/c1f95f08 pin, the leanintls bridge claim, or the claim that the Lake and flake pins move together",
             "README.md:438 names all four flake inputs, including the separate sc-tls-lean-v06 source used by transport-leanin",
+            "a repository search no longer finds c1f95f08 or the stale leanintls claims in the named files",
+            "the prose lint report is clean for the changed pages"
+          ]
+        }
+      ]
+    },
+    {
+      "revision": 6,
+      "source": "#user",
+      "reason": "The L3 wiki findings are the service API's final documentation corrections; L6 owns the final docs sweep, so they land there rather than in an L3 docs loop",
+      "changes": [
+        {
+          "item": "L6",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "README.md",
+            "AGENTS.md",
+            "docs/architecture.md",
+            "docs/leanin-transport-roadmap.md",
+            "packages/README.md",
+            "code_map/boundaries.md",
+            "ROADMAP.websocket.md"
+          ],
+          "to": [
+            "README.md",
+            "AGENTS.md",
+            "docs/architecture.md",
+            "docs/leanin-transport-roadmap.md",
+            "packages/README.md",
+            "packages/transport-leanin/README.md",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "packages/transport-leanin/tests/L4-machine-handler.contract.md",
+            "code_map/boundaries.md",
+            "ROADMAP.websocket.md"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "L6",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "README.md, docs/architecture.md and packages/README.md no longer carry the LeanIn v0.6.1/c1f95f08 pin, the leanintls bridge claim, or the claim that the Lake and flake pins move together",
+            "README.md:438 names all four flake inputs, including the separate sc-tls-lean-v06 source used by transport-leanin",
+            "a repository search no longer finds c1f95f08 or the stale leanintls claims in the named files",
+            "the prose lint report is clean for the changed pages"
+          ],
+          "to": [
+            "README.md, docs/architecture.md and packages/README.md no longer carry the LeanIn v0.6.1/c1f95f08 pin, the leanintls bridge claim, or the claim that the Lake and flake pins move together",
+            "README.md:438 names all four flake inputs, including the separate sc-tls-lean-v06 source used by transport-leanin",
+            "packages/transport-leanin/README.md names Responder.client and the sealed construction, and its Service.lean anchors match the tip",
+            "README.md:254 and docs/leanin-transport-roadmap.md:134 use the tip's Service.lean start/startMachine anchors and the opaque Responder interface",
+            "packages/transport-leanin/tests/L4-service.contract.md and L4-machine-handler.contract.md cite the tip's public Responder/spec and machineHandler/machineAdmit lines",
             "a repository search no longer finds c1f95f08 or the stale leanintls claims in the named files",
             "the prose lint report is clean for the changed pages"
           ]
@@ -431,6 +491,9 @@ its paths re-runs its selectors on the settled tree.
         "docs/architecture.md",
         "docs/leanin-transport-roadmap.md",
         "packages/README.md",
+        "packages/transport-leanin/README.md",
+        "packages/transport-leanin/tests/L4-service.contract.md",
+        "packages/transport-leanin/tests/L4-machine-handler.contract.md",
         "code_map/boundaries.md",
         "ROADMAP.websocket.md"
       ],
@@ -441,6 +504,9 @@ its paths re-runs its selectors on the settled tree.
       "evidence": [
         "README.md, docs/architecture.md and packages/README.md no longer carry the LeanIn v0.6.1/c1f95f08 pin, the leanintls bridge claim, or the claim that the Lake and flake pins move together",
         "README.md:438 names all four flake inputs, including the separate sc-tls-lean-v06 source used by transport-leanin",
+        "packages/transport-leanin/README.md names Responder.client and the sealed construction, and its Service.lean anchors match the tip",
+        "README.md:254 and docs/leanin-transport-roadmap.md:134 use the tip's Service.lean start/startMachine anchors and the opaque Responder interface",
+        "packages/transport-leanin/tests/L4-service.contract.md and L4-machine-handler.contract.md cite the tip's public Responder/spec and machineHandler/machineAdmit lines",
         "a repository search no longer finds c1f95f08 or the stale leanintls claims in the named files",
         "the prose lint report is clean for the changed pages"
       ],
