@@ -60,6 +60,8 @@ broker contract.
 Everything that chooses a runtime, a crypto implementation, or a wire transport
 lives under `packages/` as its own Lake package:
 
+> The LeanIn package description in this document is outdated: the package targets LeanIn v0.9.1 with inherited sc_tls v0.6.0; its Lake manifest and root flake inputs are separate declarations and resolutions.
+
 | directory | what it is | depends on |
 |---|---|---|
 | `auth/` | the user/password and token credentials; no crypto | the core |

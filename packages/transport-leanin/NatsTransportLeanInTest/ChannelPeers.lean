@@ -418,6 +418,7 @@ private def netErrorText : LeanIn.Net.Error → String
   | .connect message => s!"connect: {message}"
   | .dns message => s!"dns: {message}"
   | .deadline => "deadline"
+  | .cancelled => "cancelled"
   | .busy => "busy"
   | .closed => "closed"
   | .io message => s!"io: {message}"

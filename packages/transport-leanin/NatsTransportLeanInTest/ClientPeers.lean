@@ -338,6 +338,7 @@ private def netErrorText : LeanIn.Net.Error → String
   | .connect message => s!"connect: {message}"
   | .dns message => s!"dns: {message}"
   | .deadline => "deadline"
+  | .cancelled => "cancelled"
   | .busy => "busy"
   | .closed => "closed"
   | .io message => s!"io: {message}"
@@ -1381,15 +1382,16 @@ def s4Info (maxPayload : Nat) : ByteArray :=
     toString maxPayload ++ "}\r\n").toUTF8
 
 /-- Reserve an OS-selected loopback port and close the listener, leaving a
-refused port behind. The shim has one listener at a time and no listener close,
-so stopping the loop is what releases the socket the bind took. -/
+refused port behind. The listener is closed rather than the loop being stopped:
+the same runtime loop still serves the scenario's peers and resolves after the
+reservation. -/
 def reserveClosedLoopbackPort : IO UInt16 := do
   let listener ← Runtime.Listener.bind (Runtime.loopback 0)
   let port ← match ← Runtime.Listener.sockName listener with
     | .v4 addr => pure addr.port
     | .v6 _ =>
       throw (IO.userError "ClientPeers: the reserved listener was bound to an IPv6 address")
-  Runtime.Io.stop
+  Runtime.Listener.close listener
   return port
 
 /-- A peer that completes the handshake, reads a PUB header and a bounded prefix

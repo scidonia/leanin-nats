@@ -3773,6 +3773,47 @@ private def c20TransportTerminal : IO (List Relation) := do
   | .error error => throw (IO.userError s!"C20/transport: {error}")
   | .ok relations => pure relations
 
+/-! ## `C28` — the cancellation renderings are their own messages
+
+The client's error renderers are total pure functions, so these contracts read
+them directly: each cancellation message is exactly the text its layer names and
+is distinct from the deadline and closed messages the same renderer produces. -/
+
+/-- One cancellation rendering: its exact text, and how it differs from the
+deadline and closed renderings of the same renderer. -/
+private def cancellationRelations (name expected cancelled deadline closed : String) :
+    List Relation :=
+  [ { name := s!"{name}-cancelled",
+      holds := cancelled == expected,
+      detail := s!"the cancellation rendering was {cancelled}; expected {expected}" },
+    { name := s!"{name}-distinct-from-deadline",
+      holds := cancelled != deadline,
+      detail := s!"the cancellation and deadline renderings were {cancelled} and {deadline}" },
+    { name := s!"{name}-distinct-from-closed",
+      holds := cancelled != closed,
+      detail := s!"the cancellation and closed renderings were {cancelled} and {closed}" } ]
+
+/-- `C28`: the TCP connect, the channel operation and the WebSocket layer each
+render a cancellation, and no cancellation renderer collapses into its deadline
+or closed message. -/
+private def c28CancellationRenderings : IO (List Relation) :=
+  pure <|
+    cancellationRelations "c28-client-connect"
+      "the TCP connect was cancelled"
+      (Nats.Transport.LeanIn.ClientError.message (.connect .cancelled))
+      (Nats.Transport.LeanIn.ClientError.message (.connect .deadline))
+      (Nats.Transport.LeanIn.ClientError.message (.connect .closed)) ++
+    cancellationRelations "c28-channel-transport"
+      "the channel operation was cancelled"
+      (Nats.Transport.LeanIn.ClientError.message (.transport (.transport .cancelled)))
+      (Nats.Transport.LeanIn.ClientError.message (.transport (.transport .deadline)))
+      (Nats.Transport.LeanIn.ClientError.message (.transport (.transport .closed))) ++
+    cancellationRelations "c28-websocket-transport"
+      "transport.cancelled"
+      (Nats.Transport.LeanIn.WebSocketError.describe (.transport .cancelled))
+      (Nats.Transport.LeanIn.WebSocketError.describe (.transport .deadline))
+      (Nats.Transport.LeanIn.WebSocketError.describe (.transport .closed))
+
 /-! ## The `ws://` and `wss://` client contracts
 
 Each scenario drives the public `Client` over an existing WebSocket route. The
@@ -4204,14 +4245,18 @@ private def captureIO {α : Type} (a : Task.EAsync IO.Error α) :
     Task.EAsync IO.Error (Except IO.Error α) :=
   ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
+/-- A millisecond offset in the harness clock's nanosecond instants. -/
+private def harnessNanos (milliseconds : Nat) : Nat := milliseconds * 1000000
+
 /-- Schedule an inert marker one `offsetMs` past the harness clock's current
 instant and advance to the earliest pending timer. The marker is what lets a
 clock with no timer advance at all; the value is the instant reached, and `none`
-means nothing was pending. -/
+means nothing was pending. The offset is milliseconds, the harness instant is
+nanoseconds. -/
 private def advanceHarnessTo (harness : LeanIn.Runtime.HarnessClock) (offsetMs : Nat) :
     Task.EAsync IO.Error (Option Nat) := do
   let now ← liftIOAsync (LeanIn.Runtime.HarnessClock.now harness)
-  liftIOAsync (LeanIn.Runtime.HarnessClock.schedule harness (now + offsetMs) (pure ()))
+  liftIOAsync (LeanIn.Runtime.HarnessClock.schedule harness (now + harnessNanos offsetMs) (pure ()))
   let advanced ← liftIOAsync (LeanIn.Runtime.HarnessClock.advance harness)
   if advanced then
     pure (some (← liftIOAsync (LeanIn.Runtime.HarnessClock.now harness)))
@@ -4232,9 +4277,10 @@ private partial def awaitHarnessTimers (clock : Runtime.Clock)
       sleepMs clock 5
       awaitHarnessTimers clock harness deadlineNs
 
-/-- Render a harness instant, or the absence of one, for a relation detail. -/
-private def renderInstant : Option Nat → String
-  | some instant => toString instant
+/-- Render a harness instant in milliseconds, or the absence of one, for a
+relation detail. -/
+private def renderMillis : Option Nat → String
+  | some instant => toString (instant / 1000000)
   | none => "no instant"
 
 /-- Render a harness timer count, or the absence of one, for a relation detail. -/
@@ -4281,7 +4327,7 @@ driver's live bound")
     let heldInstant ← advanceHarnessTo harness 6000
     let heldCell ← liftIOAsync cell.read
     let heldPending ← liftIOAsync (LeanIn.Runtime.HarnessClock.pending harness)
-    let heldOk := heldInstant == some 6000 && heldCell.isNone && heldPending == 0
+    let heldOk := heldInstant == some (harnessNanos 6000) && heldCell.isNone && heldPending == 0
     release
     let armDeadline ← peerDeadline clock 5000
     let armed ← if heldOk then awaitHarnessTimers clock harness armDeadline else pure none
@@ -4289,9 +4335,10 @@ driver's live bound")
     let at4999 ← if armed == some 1 then advanceHarnessTo harness 4999 else pure none
     let pending4999 ← liftIOAsync (LeanIn.Runtime.HarnessClock.pending harness)
     let cell4999 ← liftIOAsync cell.read
-    let at4999Ok := armed == some 1 && at4999 == some 10999 &&
+    let at4999Ok := armed == some 1 && at4999 == some (harnessNanos 10999) &&
       pending4999 == 1 && cell4999.isNone
-    let finalInstant ← if at4999 == some 10999 then advanceHarnessTo harness 1 else pure none
+    let finalInstant ←
+      if at4999 == some (harnessNanos 10999) then advanceHarnessTo harness 1 else pure none
     let resultDeadline ← peerDeadline clock 5000
     let result? ← if finalInstant.isSome then awaitCell clock cell resultDeadline else pure none
     let timedOut := match result? with
@@ -4307,17 +4354,17 @@ driver's live bound")
     pure
       [ { name := s!"{scheme}-start-pending-while-upgrade-held", holds := heldOk,
           detail := s!"the peer parsed the Upgrade request and withheld its 101; the 6000 ms \
-advance reached {renderInstant heldInstant}, the start cell was empty: {heldCell.isNone}, and \
+advance reached {renderMillis heldInstant}, the start cell was empty: {heldCell.isNone}, and \
 {heldPending} harness timer(s) were pending" },
         { name := s!"{scheme}-start-pending-at-4999-ms", holds := at4999Ok,
           detail := s!"the released greeting wait was observed with {renderCount armed} pending \
-timer(s) at harness instant {renderInstant armedInstant}; the advance to 4999 ms of that fresh \
+timer(s) at harness instant {renderMillis armedInstant}; the advance to 4999 ms of that fresh \
 budget reached \
-{renderInstant at4999} with {pending4999} timer(s) pending and the start cell empty: \
+{renderMillis at4999} with {pending4999} timer(s) pending and the start cell empty: \
 {cell4999.isNone}" },
         { name := s!"{scheme}-greeting-timeout-after-upgrade",
-          holds := finalInstant == some 11000 && timedOut,
-          detail := s!"the final millisecond advance reached {renderInstant finalInstant} of the \
+          holds := finalInstant == some (harnessNanos 11000) && timedOut,
+          detail := s!"the final millisecond advance reached {renderMillis finalInstant} of the \
 fresh 5000 ms budget and the start {startOutcome}" },
         { name := s!"{scheme}-greeting-timeout-closes-socket",
           holds := endSeen && closeEvents?.isSome,
@@ -5439,18 +5486,18 @@ private def FetchWait.new : IO FetchWait := do
            returnedToken := ← (Task.Cancel.new : IO Task.Cancel),
            nextArm := ← Std.Mutex.new none }
 
-/-- The nanoseconds one harness millisecond is scaled to for the fetch clock.
-`fetch` reads its deadline in nanoseconds, while the harness clock's virtual
-instant and its `sleep` argument are milliseconds. -/
+/-- The nanoseconds in one millisecond: `fetch` measures its local deadline and
+the harness clock reports its virtual instant in this unit, while a `sleep`
+offset is stated in milliseconds. -/
 private def fetchNanosecondsPerMillisecond : Nat := 1000000
 
 /-- Wrap a wake-capable harness clock so every deadline poll registers its
 harness timer first and only then resolves the `armedOrReturned` signal. The
-reading is scaled to the nanoseconds `fetch` measures its deadline in; the
-sleep stays in milliseconds, exactly as the harness clock schedules it. -/
+harness reading already is the nanoseconds `fetch` measures its deadline in;
+the sleep stays in milliseconds, exactly as the harness clock schedules it. -/
 private def fetchWaitClock (base : Runtime.Clock) (wait : FetchWait) : Runtime.Clock :=
   { base with
-    now := do return (← base.now) * fetchNanosecondsPerMillisecond
+    now := base.now
     sleep := fun d => ⟨fun k ctx => do
       (base.sleep d).step k ctx
       let next ← wait.nextArm.atomically do
@@ -5775,7 +5822,7 @@ private def fetchDeadlineBody {cap : Nat} (peer : FetchPeer)
   let armHolds := ackHolds && requestHolds && armed.isSome
   let pending ← liftIOAsync cell.read
   let pendingHolds := armHolds && pending.isNone
-  let nowBeforeMs ← liftIOAsync (Runtime.HarnessClock.now harness)
+  let nowBeforeNs ← liftIOAsync (Runtime.HarnessClock.now harness)
   let timers ← liftIOAsync (Runtime.HarnessClock.pending harness)
   let deadlineReady := pendingHolds && timers > 0
   let (returned, rearmed, horizon) ←
@@ -5796,11 +5843,11 @@ private def fetchDeadlineBody {cap : Nat} (peer : FetchPeer)
       else pure (false, false, false)
     else pure (false, false, false)
   let outcome? ← liftIOAsync cell.read
-  let returnedNow ← liftIOAsync (Runtime.HarnessClock.now harness)
+  let returnedNs ← liftIOAsync (Runtime.HarnessClock.now harness)
   closeClient client
   let closed? ← pollJoin fuel push peer.closedCell
   let closedHolds := closed?.isSome
-  let unsubNow ← liftIOAsync (Runtime.HarnessClock.now harness)
+  let unsubNs ← liftIOAsync (Runtime.HarnessClock.now harness)
   let snapshot ← liftIOAsync peer.snapshot
   let events ← liftIOAsync peer.events
   let inbox := fetchInbox fetchInboxId 0
@@ -5815,7 +5862,7 @@ private def fetchDeadlineBody {cap : Nat} (peer : FetchPeer)
       batch.messages.map fetchMessageView ==
         [(inbox, some "ack.paced", "paced delivery")] &&
       batch.messages.length == 1 && batch.status == none &&
-      returnedNow >= fetchDeadlineMs
+      returnedNs >= fetchDeadlineMs * fetchNanosecondsPerMillisecond
     | _ => false
   let withdrawnHolds :=
     closedHolds &&
@@ -5824,16 +5871,16 @@ private def fetchDeadlineBody {cap : Nat} (peer : FetchPeer)
      | _ => false) &&
     events.contains "deadline delivery sent" &&
     events.contains "deadline withheld until UNSUB" &&
-    unsubNow >= fetchDeadlineMs
+    unsubNs >= fetchDeadlineMs * fetchNanosecondsPerMillisecond
   pure
     [ { name := "c5-fetch-deadline-pending-before-advance", holds := pendingHolds,
-        detail := s!"after the peer acknowledged the one delivery and before any HarnessClock advance, the fetch result was {renderFetchOutcomeOption pending} at HarnessClock {nowBeforeMs} ms; fetch poll timers pending: {timers}" },
+        detail := s!"after the peer acknowledged the one delivery and before any HarnessClock advance, the fetch result was {renderFetchOutcomeOption pending} at HarnessClock {nowBeforeNs / fetchNanosecondsPerMillisecond} ms; fetch poll timers pending: {timers}" },
       { name := "c5-fetch-deadline-binding", holds := bindingHolds,
         detail := s!"the peer parsed SUB subject {repr (snapshot.subscriptions.map (fun pair => pair.1))} and PUB {repr snapshot.publications}; the expected reply inbox is {repr inbox} on {repr requestSubject}" },
       { name := "c5-fetch-deadline-partial", holds := partialHolds,
-        detail := s!"the three-message fetch with a {fetchDeadlineMs} ms local deadline returned {renderFetchOutcomeOption outcome?} at HarnessClock {returnedNow} ms; one delivery was sent and the remainder withheld; re-armed instead of returning: {rearmed}; fuel expired without a return: {horizon}" },
+        detail := s!"the three-message fetch with a {fetchDeadlineMs} ms local deadline returned {renderFetchOutcomeOption outcome?} at HarnessClock {returnedNs / fetchNanosecondsPerMillisecond} ms; one delivery was sent and the remainder withheld; re-armed instead of returning: {rearmed}; fuel expired without a return: {horizon}" },
       { name := "c5-fetch-deadline-withdraws-inbox", holds := withdrawnHolds,
-        detail := s!"the peer withheld the remaining replies until it parsed UNSUB {repr snapshot.unsubscribed} for the SUB sid at HarnessClock {unsubNow} ms; connection-end fuel expired: {!closedHolds}; its log was {repr events}" } ]
+        detail := s!"the peer withheld the remaining replies until it parsed UNSUB {repr snapshot.unsubscribed} for the SUB sid at HarnessClock {unsubNs / fetchNanosecondsPerMillisecond} ms; connection-end fuel expired: {!closedHolds}; its log was {repr events}" } ]
 
 /-- C11's local deadline, in milliseconds: the fetch clock jumps from the
 pre-deadline instant to exactly this reading. -/
@@ -5871,16 +5918,15 @@ private def fetchEndedBody {cap : Nat} (peer : FetchPeer)
         let current ← phase.get
         if current == 1 then do
           phase.set 2
-          let millis ← Runtime.HarnessClock.now harness
-          pure (millis * fetchNanosecondsPerMillisecond)
+          Runtime.HarnessClock.now harness
         else if current == 2 then do
           phase.set 3
-          Runtime.HarnessClock.schedule harness fetchEndedDeadlineMs (pure ())
+          Runtime.HarnessClock.schedule harness
+            (fetchEndedDeadlineMs * fetchNanosecondsPerMillisecond) (pure ())
           let _ ← Runtime.HarnessClock.advance harness
           pure (fetchEndedPreDeadlineMs * fetchNanosecondsPerMillisecond)
-        else do
-          let millis ← Runtime.HarnessClock.now harness
-          pure (millis * fetchNanosecondsPerMillisecond)
+        else
+          Runtime.HarnessClock.now harness
       sleep := fun d => ⟨fun k ctx => do
           (base.sleep d).step k ctx
           Task.Join.resolveFirst pollArmed ctx.resumeShared ()⟩
@@ -6127,7 +6173,8 @@ private def runLifecycle : IO UInt32 := do
     setupFailure s!"lifecycle: {error}"
 
 /-- The `errors` selector: typed transport, TLS and protocol failures, a
-malformed-frame terminal, and a refused command with no wire effect. -/
+malformed-frame terminal, a refused command with no wire effect, and the client
+and WebSocket cancellation renderings. -/
 private def runErrors : IO UInt32 := do
   let failedRef ← IO.mkRef false
   try
@@ -6156,6 +6203,7 @@ private def runErrors : IO UInt32 := do
     if detectorControl.any (fun relation => !relation.holds) then
       throw (IO.userError "C20: the raw post-terminal-byte detector control failed")
     step failedRef c20TransportTerminal
+    step failedRef c28CancellationRenderings
     finishAccumulated "errors" failedRef
   catch error =>
     setupFailure s!"errors: {error}"

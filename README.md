@@ -726,6 +726,9 @@ the later ones build on the earlier ones.
    tail, subscription delivery, service request/reply and drain, a typed TLS
    stream failure, and an idle client's typed passive close against a loopback
    `nats-server` 2.15.3 TLS listener and two test-controlled peers.
+   >
+   > The LeanIn version and carrier details in this document are outdated: the package targets LeanIn v0.9.1 with inherited sc_tls v0.6.0, and its Lake manifest resolves separately from root flake build inputs.
+   >
    `packages/transport-leanin` carries the same four schemes with the shared
    `Http.WebSocket` codecs over LeanIn's own TCP and TLS (`leanintls`), pinned
    at LeanIn commit `c1f95f08bf330d2a6515091e4905954e76d9a94c`;

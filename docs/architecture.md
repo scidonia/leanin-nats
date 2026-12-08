@@ -664,6 +664,8 @@ RFC 6455 binary messages, keeps one client over one session, and carries `ws://`
 first, the same socket is upgraded through the `transport-tls` stream, and `CONNECT` then
 declares `tls_required:true`.
 
+> The LeanIn version and TLS-boundary details in this document are outdated: the package targets LeanIn v0.9.1 with inherited sc_tls v0.6.0, and TLS claims must reflect the current carrier implementation.
+
 The LeanIn transport is `packages/transport-leanin`, using the shared
 `Http.WebSocket` codecs over LeanIn's TCP and TLS (`leanintls`) carriers pinned
 at LeanIn commit `c1f95f08bf330d2a6515091e4905954e76d9a94c`. One `Channel` selects `nats://`,
