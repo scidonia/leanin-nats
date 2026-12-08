@@ -57,8 +57,8 @@ driver lists do not pick them up. The TCP package's verified
 direct `tls://` uses the repository's own stream in `packages/transport-tls`,
 which depends on neither the core nor a WebSocket library; the WebSocket package
 uses `WebSocketStd` from `sc-http-lean` v0.4.0, whose verified `wss://` session
-comes from `sc-tls-lean` v0.1.0, while `packages/transport-leanin` uses the
-`Http.WebSocket` codecs over LeanIn's own TCP and TLS (`leanintls`) carriers.
+uses the `Http.WebSocket` codecs over LeanIn's TCP carrier and `LeanIn.Net.Tls`,
+whose verified TLS session is supplied by inherited `sc_tls` v0.6.0.
 `scripts/packages-build.sh` is the separate build-only helper (the core build,
 `nats-test`, and every package and example build).
 `packages/README.md` states the boundary and the interfaces a package plugs
