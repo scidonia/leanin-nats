@@ -42,7 +42,7 @@ header block travels with its bytes in the client's `HPUB` form, so the caller
 parses exactly the block and payload the `Answer` proved for the entry's
 contract.
 
-**Two handler routes.** `start` runs an `IO` handler through the
+**No-group handler routes.** `start` runs an `IO` handler through the
 `Handler.ioHandler` compatibility bridge. `startMachine` builds the core service
 from the bound `Handler.machineHandler` bundles and serves it through the same
 executor, model mutex, shell and publication path: admission selects the bundle
@@ -52,17 +52,18 @@ is rewritten along that real equality before the shared `completeWith`. The core
 `respond` is not called on the machine route, and there is no second serving
 loop or transition.
 
-The supplied client is the responder connection: `start` subscribes on it and
-publishes every answer on it. A LeanIn client negotiates `echo:false` with a
-protocol-1 server, so the responder never receives the request it answers when
-that request is published on the same connection; the request caller must use
-another client. The no-group routes are `start` (the `IO` compatibility route)
-and `startMachine` (the compiled-machine route); `startQueueGroup` and
-`startMachineQueueGroup` are their explicit queue-group counterparts. Each route
-returns the running responder after every subscription is installed and
-one connection flush has been acknowledged, so a caller that already started
-its own client and requests immediately afterwards finds the subscriptions at
-the broker. The caller owns the responder client and closes it.
+The no-group routes, `start` and `startMachine`, use the supplied client as
+the responder connection: both subscribe on it and publish every answer on it.
+A LeanIn client negotiates `echo:false` with a protocol-1 server, so the
+responder does not receive a request published on the same connection; the
+caller must use another client.
+
+Route names: `start`, `startMachine`, `startQueueGroup`, and
+`startMachineQueueGroup`.
+
+The no-group routes return the running responder after their subscriptions are
+installed and one connection flush is acknowledged. The caller owns and closes
+the responder client.
 
 **Graceful and abrupt ends.** `Responder.drain` stops admission under the model
 mutex, waits until every request the session already scheduled has either
@@ -1254,22 +1255,14 @@ def startMachine {Env : Type} (client : Client) (env : Env)
   startWith client (machineService bundles) subjects (machineHandler env)
     (fun request => request.pending) (machineAdmit bundles) none
 
-/-- Start serving a core service over a client on an explicit NATS queue
-group.
-
-Every subscription this installs names `queueGroup`; this otherwise follows
-the `IO` compatibility route of `start`. -/
+/-- Takes a `queueGroup : String` parameter. -/
 def startQueueGroup (client : Client) (service : Nats.Service.Service)
     (subjects : List String) (queueGroup : String) :
     LeanIn.Task.EAsync ClientError Responder :=
   startWith client service subjects ioHandler (fun pending => pending)
     (ioAdmit service) (some queueGroup)
 
-/-- Start serving a machine entry over a client on an explicit NATS queue group.
-
-The compiled-machine route of `startMachine`, with `queueGroup` named on every
-subscription this installs; the environment and the bundles are forwarded
-unchanged. -/
+/-- Takes a `queueGroup : String` parameter. -/
 def startMachineQueueGroup {Env : Type} (client : Client) (env : Env)
     (bundles : List (MachineHandler Env)) (subjects : List String)
     (queueGroup : String) :
