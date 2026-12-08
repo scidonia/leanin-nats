@@ -334,8 +334,9 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 nix develop -c bash -c 'cd packages/transport-leanin && lake env "$PWD/.lake/build/bin/nats-transport-leanin-contract-jetstream" object'
 ```
 
-The absolute executable path is required: Lake's environment wrapper does not
-resolve the relative `./.lake/build/bin/…` form in this checkout. The selector
+The relative `./.lake/build/bin/…` path works with `lake env` from this
+package; the JetStream examples use `$PWD/.lake/build/bin/…` for the same
+executable. The selector
 prints one `JETSTREAM|<relation>|PASS|…` or `JETSTREAM|<relation>|FAIL|…` line
 per relation and ends with `JETSTREAM|result|PASS|<selector>` or
 `JETSTREAM|result|FAIL|<selector>`. Exit `2` means the run could not reach its
