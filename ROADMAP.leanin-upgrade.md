@@ -54,6 +54,54 @@ its paths re-runs its selectors on the settled tree.
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#steering",
+      "reason": "L1 corrects the package README it owns; L6 keeps the root documentation corrections and names the stale claims",
+      "changes": [
+        {
+          "item": "L6",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "README.md",
+            "AGENTS.md",
+            "docs/architecture.md",
+            "docs/leanin-transport-roadmap.md",
+            "packages/README.md",
+            "packages/transport-leanin/README.md",
+            "code_map/boundaries.md",
+            "ROADMAP.websocket.md"
+          ],
+          "to": [
+            "README.md",
+            "AGENTS.md",
+            "docs/architecture.md",
+            "docs/leanin-transport-roadmap.md",
+            "packages/README.md",
+            "code_map/boundaries.md",
+            "ROADMAP.websocket.md"
+          ],
+          "basis": "boundary"
+        },
+        {
+          "item": "L6",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "a repository search no longer finds c1f95f08 or the stale leanintls claims in the named files",
+            "the prose lint report is clean for the changed pages"
+          ],
+          "to": [
+            "README.md, docs/architecture.md and packages/README.md no longer carry the LeanIn v0.6.1/c1f95f08 pin, the leanintls bridge claim, or the claim that the Lake and flake pins move together",
+            "a repository search no longer finds c1f95f08 or the stale leanintls claims in the named files",
+            "the prose lint report is clean for the changed pages"
+          ]
+        }
+      ]
+    }
+  ],
   "collector": "leanin-upgrade",
   "base": "origin/main",
   "merge": "merge",
@@ -266,7 +314,6 @@ its paths re-runs its selectors on the settled tree.
         "docs/architecture.md",
         "docs/leanin-transport-roadmap.md",
         "packages/README.md",
-        "packages/transport-leanin/README.md",
         "code_map/boundaries.md",
         "ROADMAP.websocket.md"
       ],
@@ -275,6 +322,7 @@ its paths re-runs its selectors on the settled tree.
       "delivery": "branch",
       "branch": "wi/l6-docs-v091",
       "evidence": [
+        "README.md, docs/architecture.md and packages/README.md no longer carry the LeanIn v0.6.1/c1f95f08 pin, the leanintls bridge claim, or the claim that the Lake and flake pins move together",
         "a repository search no longer finds c1f95f08 or the stale leanintls claims in the named files",
         "the prose lint report is clean for the changed pages"
       ],
