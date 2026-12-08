@@ -34,6 +34,10 @@ L1 also records the stale LeanIn pin and `leanintls` claims in `README.md`,
 are otherwise unchanged until the documentation item; L6 owns the full
 correction and removes the note. The shared surface exists only for that record.
 
+L2 also corrects the package README's flake-input line references and
+sandbox-staging sentence, because its new source input invalidates them. The
+root README's flake-input inventory stays with L6.
+
 ## The runtime facts this plan rests on
 
 - v0.8.1 added `Runtime.withCarrierLoop` and `Runtime.runOn`: a carrier loop can
@@ -153,6 +157,48 @@ its paths re-runs its selectors on the settled tree.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 5,
+      "source": "#user",
+      "reason": "L2's flake input insertion invalidates the package README's flake line references and sandbox staging sentence; L2 corrects them, and L6's root-doc evidence covers the fourth input",
+      "changes": [
+        {
+          "item": "L2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "flake.nix",
+            "flake.lock",
+            "scripts/check.sh",
+            ".github/workflows/check.yml"
+          ],
+          "to": [
+            "flake.nix",
+            "flake.lock",
+            "scripts/check.sh",
+            ".github/workflows/check.yml",
+            "packages/transport-leanin/README.md"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "L6",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "README.md, docs/architecture.md and packages/README.md no longer carry the LeanIn v0.6.1/c1f95f08 pin, the leanintls bridge claim, or the claim that the Lake and flake pins move together",
+            "a repository search no longer finds c1f95f08 or the stale leanintls claims in the named files",
+            "the prose lint report is clean for the changed pages"
+          ],
+          "to": [
+            "README.md, docs/architecture.md and packages/README.md no longer carry the LeanIn v0.6.1/c1f95f08 pin, the leanintls bridge claim, or the claim that the Lake and flake pins move together",
+            "README.md:438 names all four flake inputs, including the separate sc-tls-lean-v06 source used by transport-leanin",
+            "a repository search no longer finds c1f95f08 or the stale leanintls claims in the named files",
+            "the prose lint report is clean for the changed pages"
+          ]
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -251,7 +297,8 @@ its paths re-runs its selectors on the settled tree.
         "flake.nix",
         "flake.lock",
         "scripts/check.sh",
-        ".github/workflows/check.yml"
+        ".github/workflows/check.yml",
+        "packages/transport-leanin/README.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
@@ -393,6 +440,7 @@ its paths re-runs its selectors on the settled tree.
       "branch": "wi/l6-docs-v091",
       "evidence": [
         "README.md, docs/architecture.md and packages/README.md no longer carry the LeanIn v0.6.1/c1f95f08 pin, the leanintls bridge claim, or the claim that the Lake and flake pins move together",
+        "README.md:438 names all four flake inputs, including the separate sc-tls-lean-v06 source used by transport-leanin",
         "a repository search no longer finds c1f95f08 or the stale leanintls claims in the named files",
         "the prose lint report is clean for the changed pages"
       ],
