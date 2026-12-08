@@ -36,6 +36,16 @@ answer's block and bytes to the broker's parsed reply field, which it reads once
 after the request settles. The fixture's machine is an external `async def`; the
 `IO` callback is never its answer source.
 
+The same `machine` selector first runs the capability-routing scenario: two
+dedicated carrier threads each host one public machine service on a
+single-worker `Sched.Executor` and a persistent `Runtime.withCarrierLoop`, and a
+third hosts the caller. Each machine's awaits use an application-supplied
+`Service.Capability.push` from its `Env`, built from that carrier's own pinned
+route for worker `0`; the relations require that capability to deliver the
+handler's awaited continuation and the caller to receive that request's own
+bytes. No OS thread id is read and no relation depends on scheduler-selected
+worker placement.
+
 The `drain` selector drives the graceful and abrupt ends over the public
 `Responder.drain` and `Client.close` routes. The `failure` selector drives a
 handler that raises and a response the client refuses: each scenario first
@@ -869,17 +879,439 @@ need a different event. -/
 private def machineTrace (broker : Broker) : IO (List TraceRow) := do
   return traceRows (← broker.log)
 
-/-- Run the machine scenario against one real broker and report every relation. -/
+/-! ## The capability-routing scenario
+
+A handler's own `awaitOp` continuation is delivered through an
+application-supplied `Service.Capability.push` carried in the machine's `Env`,
+not through the service shell's shared push. Each service/client pair runs on
+one dedicated OS thread with one single-worker `Sched.Executor` and one
+persistent `Runtime.withCarrierLoop`, so the carrier's own thread is the only
+thread that drives its executor. The capability is that executor's own pinned
+route for worker `0`, instrumented with a per-carrier delivery counter that the
+handler observes when its continuation resumes.
+
+The driver starts both carriers and the caller, has the caller issue one public
+request per carrier concurrently, releases each gate only after the handler
+registers its awaited continuation, and then requires the capability delivery,
+the observed count, and the service-visible answer. No OS thread id is read and
+no relation depends on which worker the scheduler selects. -/
+
+/-- The exact subject carrier A's machine answers. -/
+private def capabilitySubjectA : String := "transport.leanin.service.capability.a"
+
+/-- The exact subject carrier B's machine answers. -/
+private def capabilitySubjectB : String := "transport.leanin.service.capability.b"
+
+/-- Carrier A's request payload. -/
+private def capabilityRequestA : ByteArray := "transport-leanin capability request A".toUTF8
+
+/-- Carrier B's request payload. -/
+private def capabilityRequestB : ByteArray := "transport-leanin capability request B".toUTF8
+
+/-- The suffix each handler appends, so each answer is its request's own bytes. -/
+private def capabilityAnswerSuffix : ByteArray := " | capability".toUTF8
+
+/-- The answer carrier A's request must receive. -/
+private def capabilityExpectedA : ByteArray := capabilityRequestA ++ capabilityAnswerSuffix
+
+/-- The answer carrier B's request must receive. -/
+private def capabilityExpectedB : ByteArray := capabilityRequestB ++ capabilityAnswerSuffix
+
+/-- The caller's request deadline, below the driver's scenario bound. -/
+private def capabilityRequestTimeoutMs : Nat := 10000
+
+/-- The driver's one bound on the scenario, measured from its start. -/
+private def capabilityBoundMs : Nat := 15000
+
+/-- Each machine's contract: it takes every payload, and its response is that
+request's own bytes plus the shared suffix. -/
+private def capabilityContract : Nats.Service.Contract where
+  accepts := fun _ => true
+  relates := fun request _ response => response = request ++ capabilityAnswerSuffix
+
+/-- A core handler for this scenario. Its `respond` is not used on the machine
+route. -/
+private def capabilityCore (subject : String) : Nats.Service.Handler where
+  subject := subject
+  contract := capabilityContract
+  respond := fun payload _ _ =>
+    pure ⟨{ headers := none, bytes := payload ++ capabilityAnswerSuffix }, rfl⟩
+
+/-- What one carrier's machine may use and report. `capability` is the
+application-supplied push the handler's awaits use. `gate` is the pending
+operation the driver releases through that same capability, and `awaiting` is
+resolved after the handler registers its continuation on the still-unresolved
+gate cell. `deliveries` counts the capability's own pushes, and `resumedAt` is
+the count the handler's continuation observed when it resumed. `entries` counts
+the entries the machine took, and `stop` ends this carrier's serving drive. -/
+private structure CapabilityControls where
+  /-- The application-supplied push the handler's awaits use. -/
+  capability : Nats.Transport.LeanIn.Service.Capability
+  /-- The gate the driver releases through the capability. -/
+  gate : LeanIn.Task.Task Unit
+  /-- The driver's signal to stop driving this carrier's service. -/
+  stop : LeanIn.Task.Task Unit
+  /-- Resolved once the handler's continuation is registered on the gate. -/
+  awaiting : IO.Promise Unit
+  /-- Resolved once the handler's continuation resumed. -/
+  resumed : IO.Promise Unit
+  /-- The capability's own push count. -/
+  deliveries : Std.Mutex Nat
+  /-- The push count the handler observed when its continuation resumed. -/
+  resumedAt : Std.Mutex Nat
+  /-- The handler entries the machine took. -/
+  entries : Std.Mutex Nat
+
+/-- Add one to a `Nat` the scenario's threads share. -/
+private def capabilityIncrement (mutex : Std.Mutex Nat) : IO Unit :=
+  mutex.atomically do modify (fun count => count + 1)
+
+/-- Read a `Nat` the scenario's threads share. -/
+private def capabilityCountOf (mutex : Std.Mutex Nat) : IO Nat :=
+  mutex.atomically do return (← get)
+
+/-- Record a `Nat` the scenario's threads share. -/
+private def capabilitySet (mutex : Std.Mutex Nat) (value : Nat) : IO Unit :=
+  mutex.atomically do set value
+
+/-- The test-defined `runOn` operation: register the handler's continuation on
+the driver's gate cell, with the context the awaited operation was given. Every
+route on that context is the application capability, so the driver's release
+delivers this continuation through the capability rather than through the
+shell's shared push. The awaiting signal follows the registration in the same
+step, so the driver cannot release the gate before the registration exists. -/
+private def capabilityRunOn (controls : CapabilityControls) : LeanIn.Task.Async Unit :=
+  ⟨fun k ctx => do
+    LeanIn.Task.Join.onReady controls.gate.cell ctx k
+    IO.Promise.resolve () controls.awaiting⟩
+
+/-- The compiled machine both carriers run: take the entry, await the
+test-defined `runOn` operation through the application capability, record the
+capability's delivery count observed at the resume, and answer with this
+request's own bytes. The shell's `push` parameter is received and is not the
+route any of the handler's awaits uses. -/
+async def capabilityMachine (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (controls : CapabilityControls) (payload : Nats.Wire.Bytes)
+    (_headers : Option Nats.Headers.HeaderBlock)
+    (_accepted : capabilityContract.accepts payload = true) :
+    Nats.Service.Answer capabilityContract payload := do
+  let _entry : Unit := await (LeanIn.Async.awaitOp controls.capability.push
+    (LeanIn.Task.Async.ofIO (capabilityIncrement controls.entries)))
+  let _awaited : Unit := await (LeanIn.Async.awaitOp controls.capability.push
+    (capabilityRunOn controls))
+  let _resumed : Unit := await (LeanIn.Async.awaitOp controls.capability.push
+    (LeanIn.Task.Async.ofIO (do
+      let count ← capabilityCountOf controls.deliveries
+      capabilitySet controls.resumedAt count
+      IO.Promise.resolve () controls.resumed)))
+  return ⟨{ headers := none, bytes := payload ++ capabilityAnswerSuffix }, rfl⟩
+
+/-- One carrier's bundle: the capability machine bound to its own core handler. -/
+private def capabilityBundleFor (subject : String) :
+    Nats.Transport.LeanIn.Service.MachineHandler CapabilityControls :=
+  { handler := capabilityCore subject, run := capabilityMachine.run }
+
+/-- Poll a promise's result task to an absolute monotone deadline in
+milliseconds. `none` is the deadline winning; the run uses this only as a
+bound, never to decide that an event happened. -/
+private partial def pollPromise {α : Type} (waiting : _root_.Task (Option α))
+    (deadline : Nat) : IO (Option α) := do
+  if ← IO.hasFinished waiting then
+    IO.wait waiting
+  else if (← IO.monoMsNow) ≥ deadline then
+    pure none
+  else
+    IO.sleep 5
+    pollPromise waiting deadline
+
+/-- Wait for a promise's resolution bounded by an absolute monotone deadline in
+milliseconds. -/
+private def awaitPromiseBefore {α : Type} (deadline : Nat)
+    (promise : IO.Promise α) : IO (Option α) :=
+  pollPromise (IO.Promise.result? promise) deadline
+
+/-- Run one carrier computation, turning a route failure into a setup exception
+with this step's tag. -/
+private def capabilityRunStep {α : Type} (tag : String) (step : IO (Except IO.Error α)) :
+    IO α := do
+  match ← step with
+  | .ok value => pure value
+  | .error error => throw (IO.userError s!"{tag}: {error}")
+
+/-- One carrier's dedicated executor, controls, and instrumented capability. The
+capability is the foreign pinned verb for worker `0` of that executor: its item
+is placed on the worker's own pinned lane, sets that worker's readiness, and
+wakes a parked carrier. The executor has one worker, and only this carrier's
+thread drives it. -/
+private def capabilityControls (executor : Runtime.Executor 1024) :
+    IO CapabilityControls := do
+  let gate ← newTask Unit
+  let stop ← newTask Unit
+  let awaiting ← IO.Promise.new (α := Unit)
+  let resumed ← IO.Promise.new (α := Unit)
+  let deliveries ← Std.Mutex.new (0 : Nat)
+  let resumedAt ← Std.Mutex.new (0 : Nat)
+  let entries ← Std.Mutex.new (0 : Nat)
+  let push : LeanIn.Task.Item → BaseIO Unit := fun item => do
+    (deliveries.atomically do modify (fun count => count + 1))
+    Sched.Executor.pushPinnedRaw executor 0 (LeanIn.Task.Item.sendable item).val
+  pure { capability := { push := push }
+         gate := gate
+         stop := stop
+         awaiting := awaiting
+         resumed := resumed
+         deliveries := deliveries
+         resumedAt := resumedAt
+         entries := entries }
+
+/-- What one carrier's scenario observed. -/
+private structure CapabilityObservation where
+  /-- The carrier's name. -/
+  tag : String
+  /-- The answer this carrier's request must receive. -/
+  expected : ByteArray
+  /-- Whether the handler registered its awaited continuation within the bound. -/
+  awaiting : Bool
+  /-- Whether the handler's continuation resumed within the bound. -/
+  resumed : Bool
+  /-- The handler entries the machine took. -/
+  entries : Nat
+  /-- The capability's own pushes. -/
+  deliveries : Nat
+  /-- The delivery count the handler observed at its resume. -/
+  resumedAt : Nat
+  /-- The workers in this carrier's dedicated executor. -/
+  workerCount : Nat
+  /-- The carrier's request settlement. -/
+  answer : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+
+/-- Render a carrier's request settlement for a detail line. -/
+private def renderCapabilityAnswer :
+    Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult) → String
+  | none => "no request settled within the scenario bound"
+  | some (.ok result) => renderRequest (some result)
+  | some (.error error) => s!"the request failed: {error.message}"
+
+/-- The relations the capability scenario states. -/
+private def capabilityRelations (a b : CapabilityObservation)
+    (callerFailure : Option String) : List Relation :=
+  let answered (o : CapabilityObservation) : Bool :=
+    match o.answer with
+    | some (.ok (.ok message)) => message.payload.toByteArray == o.expected
+    | _ => false
+  let routed (o : CapabilityObservation) : Bool :=
+    o.awaiting && o.resumed && o.entries == 1 && o.workerCount == 1 &&
+      o.deliveries != 0 && o.resumedAt != 0
+  let routeDetail (o : CapabilityObservation) : String :=
+    s!"carrier {o.tag}: handler entries = {o.entries}, awaited continuation registered = \
+{o.awaiting}, resumed = {o.resumed}, capability pushes = {o.deliveries}, the continuation observed \
+{o.resumedAt} at resume, executor workers = {o.workerCount}"
+  let answerDetail :=
+    match callerFailure with
+    | some message => s!"the caller carrier failed: {message}"
+    | none => s!"carrier A: {renderCapabilityAnswer a.answer}; carrier B: \
+{renderCapabilityAnswer b.answer}"
+  [ { name := "capability-continuation", holds := routed a && routed b,
+      detail := s!"{routeDetail a}; {routeDetail b}. Each capability targets worker 0 of that \
+carrier's own executor, the executor's only worker, which only that carrier's dedicated loop drives" },
+    { name := "capability-answered", holds := answered a && answered b,
+      detail := answerDetail } ]
+
+/-- Issue every request concurrently on the caller and await them in the given
+order, so one held handler cannot keep the other request from being delivered. -/
+private def capabilityRequests (client : Nats.Transport.LeanIn.Client) :
+    Task.EAsync IO.Error
+      (List (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)) := do
+  let handles ← [(capabilitySubjectA, capabilityRequestA),
+                 (capabilitySubjectB, capabilityRequestB)].mapM fun request => do
+    let handle ← liftA (LeanIn.Task.Async.spawn
+      (Nats.Transport.LeanIn.Client.request client request.1 request.2
+        capabilityRequestTimeoutMs))
+    pure handle
+  handles.mapM fun handle => liftA (LeanIn.Task.Async.await handle)
+
+/-- Run the caller carrier: start one public client inside the caller's own
+persistent loop, issue every request concurrently, await all of them, close the
+client, and report the settlements. -/
+private def capabilityCallerRun (port : UInt16) (executor : Runtime.Executor 1024)
+    (started : IO.Promise Unit)
+    (done : IO.Promise
+      (Except String
+        (List (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)))) : IO Unit := do
+  let outcome ← try
+      let answers ← Runtime.withCarrierLoop fun lp => do
+        let config : Nats.Transport.LeanIn.Config :=
+          { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000
+            inboxId := "capability-caller" }
+        let client ← capabilityRunStep "the caller" (Runtime.runOn lp executor
+          (captureClient (Nats.Transport.LeanIn.Client.start config)))
+        let client ← match client with
+          | .ok client => pure client
+          | .error error =>
+            throw (IO.userError s!"the caller client did not start: {error.message}")
+        IO.Promise.resolve () started
+        let answers ← capabilityRunStep "the caller"
+          (Runtime.runOn lp executor (capabilityRequests client))
+        match ← capabilityRunStep "the caller" (Runtime.runOn lp executor
+            (captureClient (Nats.Transport.LeanIn.Client.close client))) with
+        | .ok () => pure answers
+        | .error error =>
+          throw (IO.userError s!"the caller client did not close: {error.message}")
+      -- The `try`'s result type is not known here, so the constructor is named
+      -- rather than a `.ok` whose expected type cannot be inferred yet.
+      pure (Except.ok answers)
+    catch error => pure (Except.error s!"the caller carrier failed: {error}")
+  match outcome with
+  | .ok answers => IO.Promise.resolve (.ok answers) done
+  | .error message => IO.Promise.resolve (.error message) done
+
+/-- Run one carrier: start its public client and machine service inside the
+carrier's own persistent loop, drive the service until the driver stops it, and
+close the client. -/
+private def capabilityCarrierRun (tag : String) (port : UInt16) (subject : String)
+    (bundle : Nats.Transport.LeanIn.Service.MachineHandler CapabilityControls)
+    (executor : Runtime.Executor 1024) (controls : CapabilityControls)
+    (ready : IO.Promise (Except String Unit)) : IO Unit := do
+  Runtime.withCarrierLoop fun lp => do
+    let config : Nats.Transport.LeanIn.Config :=
+      { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000
+        inboxId := s!"capability-{tag}" }
+    let started ← try
+        let client ← capabilityRunStep tag (Runtime.runOn lp executor
+          (captureClient (Nats.Transport.LeanIn.Client.start config)))
+        let client ← match client with
+          | .ok client => pure client
+          | .error error =>
+            throw (IO.userError s!"the responder client did not start: {error.message}")
+        let start ← capabilityRunStep tag (Runtime.runOn lp executor
+          (captureClient (Nats.Transport.LeanIn.Service.startMachine client controls
+            [bundle] [subject])))
+        -- The `try`'s result type is not known here, so the constructor is named
+        -- rather than a `.ok` whose expected type cannot be inferred yet.
+        pure (Except.ok (client, start))
+      catch error => pure (Except.error s!"{tag}: {error}")
+    match started with
+    | .error message => IO.Promise.resolve (.error message) ready
+    | .ok (client, start) =>
+      IO.Promise.resolve
+        (match start with
+         | .ok _ => .ok ()
+         | .error error => .error error.message) ready
+      if start.isOk then
+        -- Keep driving this carrier's loop until the driver stops it, so the
+        -- service's serving loop, its handler step and its publication all run
+        -- on this carrier.
+        Runtime.runOn lp executor (LeanIn.Task.Async.await controls.stop)
+      match ← capabilityRunStep tag (Runtime.runOn lp executor
+          (captureClient (Nats.Transport.LeanIn.Client.close client))) with
+      | .ok () => pure ()
+      | .error error =>
+        throw (IO.userError s!"the client did not close: {error.message}")
+
+/-- Run the capability scenario against one real broker: two dedicated carrier
+threads each host one public responder client, one machine service, one
+single-worker executor and one persistent loop; a third dedicated thread hosts
+the caller. The driver waits for both handlers to register their awaited
+continuation, releases each gate through that carrier's capability, and reads
+the results. -/
+private def capabilityScenario (port : UInt16) : IO (List Relation) := do
+  let executorA ← Sched.Executor.new LeanIn.Task.Item 1024 1
+  let executorB ← Sched.Executor.new LeanIn.Task.Item 1024 1
+  let callerExecutor ← Sched.Executor.new LeanIn.Task.Item 1024 1
+  let controlsA ← capabilityControls executorA
+  let controlsB ← capabilityControls executorB
+  let readyA ← IO.Promise.new (α := Except String Unit)
+  let readyB ← IO.Promise.new (α := Except String Unit)
+  let carrierA ← IO.asTask
+    (capabilityCarrierRun "A" port capabilitySubjectA
+      (capabilityBundleFor capabilitySubjectA) executorA controlsA readyA)
+    _root_.Task.Priority.dedicated
+  let carrierB ← IO.asTask
+    (capabilityCarrierRun "B" port capabilitySubjectB
+      (capabilityBundleFor capabilitySubjectB) executorB controlsB readyB)
+    _root_.Task.Priority.dedicated
+  let deadline := (← IO.monoMsNow) + capabilityBoundMs
+  let _startA ← awaitPromiseBefore deadline readyA
+  let _startB ← awaitPromiseBefore deadline readyB
+  let callerStarted ← IO.Promise.new (α := Unit)
+  let callerDone ← IO.Promise.new
+    (α := Except String
+      (List (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)))
+  let callerTask ← IO.asTask
+    (capabilityCallerRun port callerExecutor callerStarted callerDone)
+    _root_.Task.Priority.dedicated
+  let _callerStarted ← awaitPromiseBefore deadline callerStarted
+  let awaitingA ← awaitPromiseBefore deadline controlsA.awaiting
+  let awaitingB ← awaitPromiseBefore deadline controlsB.awaiting
+  -- Release each gate through that carrier's own capability. The capability
+  -- targets worker 0 of the carrier's single-worker executor, which only that
+  -- carrier's thread drives; a capability that misses it leaves the handler
+  -- suspended and the relation reports that rather than a thread-id guess.
+  LeanIn.Task.Join.resolve controlsA.gate.cell controlsA.capability.push ()
+  LeanIn.Task.Join.resolve controlsB.gate.cell controlsB.capability.push ()
+  let resumedA ← awaitPromiseBefore deadline controlsA.resumed
+  let resumedB ← awaitPromiseBefore deadline controlsB.resumed
+  let callerOutcome ← awaitPromiseBefore deadline callerDone
+  -- End each carrier's serving drive before joining its thread.
+  LeanIn.Task.Join.resolve controlsA.stop.cell (Runtime.sharedPush executorA) ()
+  LeanIn.Task.Join.resolve controlsB.stop.cell (Runtime.sharedPush executorB) ()
+  match ← IO.wait carrierA with
+  | .error error => throw (IO.userError s!"the A capability carrier failed: {error}")
+  | .ok () => pure ()
+  match ← IO.wait carrierB with
+  | .error error => throw (IO.userError s!"the B capability carrier failed: {error}")
+  | .ok () => pure ()
+  match ← IO.wait callerTask with
+  | .error error => throw (IO.userError s!"the capability caller carrier failed: {error}")
+  | .ok () => pure ()
+  let entriesA ← capabilityCountOf controlsA.entries
+  let entriesB ← capabilityCountOf controlsB.entries
+  let deliveriesA ← capabilityCountOf controlsA.deliveries
+  let deliveriesB ← capabilityCountOf controlsB.deliveries
+  let resumedAtA ← capabilityCountOf controlsA.resumedAt
+  let resumedAtB ← capabilityCountOf controlsB.resumedAt
+  let answers := match callerOutcome with
+    | some (.ok answers) => answers
+    | _ => []
+  let callerFailure : Option String :=
+    match callerOutcome with
+    | some (.error message) => some message
+    | _ => none
+  let observationA : CapabilityObservation :=
+    { tag := "A"
+      expected := capabilityExpectedA
+      awaiting := awaitingA.isSome
+      resumed := resumedA.isSome
+      entries := entriesA
+      deliveries := deliveriesA
+      resumedAt := resumedAtA
+      workerCount := executorA.workerCount
+      answer := answers.head? }
+  let observationB : CapabilityObservation :=
+    { tag := "B"
+      expected := capabilityExpectedB
+      awaiting := awaitingB.isSome
+      resumed := resumedB.isSome
+      entries := entriesB
+      deliveries := deliveriesB
+      resumedAt := resumedAtB
+      workerCount := executorB.workerCount
+      answer := (answers.drop 1).head? }
+  return capabilityRelations observationA observationB callerFailure
+
+/-- Run the capability scenario and the machine scenario against real brokers
+and report every relation. -/
 private def runMachine : IO UInt32 := do
   unless ← checkBrokerVersion do return 2
   try
+    let routingRelations ← withBroker fun broker => capabilityScenario broker.port
     withBroker fun broker => do
       let outcome ← runMachineScenario broker.port
       match outcome with
       | .error error => throw (IO.userError s!"the machine scenario did not complete: {error}")
       | .ok observation =>
         let rows ← machineTrace broker
-        let relations := machineRelations observation rows
+        let relations := routingRelations ++ machineRelations observation rows
         for relation in relations do IO.println relation.render
         let ok := relations.all (fun relation => relation.holds)
         IO.println s!"SERVICE|result|{if ok then "PASS" else "FAIL"}|machine"
