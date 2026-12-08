@@ -43,8 +43,11 @@ third hosts the caller. Each machine's awaits use an application-supplied
 `Service.Capability.push` from its `Env`, built from that carrier's own pinned
 route for worker `0`; the relations require that capability to deliver the
 handler's awaited continuation and the caller to receive that request's own
-bytes. No OS thread id is read and no relation depends on scheduler-selected
-worker placement.
+bytes. Both carriers start through `Service.startMachineQueueGroup` with one
+explicit group, and the relations also bind each service subject's traced `SUB`
+to that group and to that row's server connection id, requiring the two
+connections to differ. No OS thread id is read and no relation depends on
+scheduler-selected worker placement.
 
 The `drain` selector drives the graceful and abrupt ends over the public
 `Responder.drain` and `Client.close` routes. The `failure` selector drives a
@@ -329,6 +332,39 @@ private def TraceRow.publication (row : TraceRow) : Option Publication :=
       | some fields => publicationFields true row.cid fields.toString
       | none => none
     | none => none
+
+/-- One parsed `SUB`: the accepted connection it arrived on, the subject it
+names, and its queue group when the frame declares one. -/
+private structure SubscribeRow where
+  /-- The accepted connection the server parsed the subscribe on. -/
+  cid : Nat
+  /-- The subject field. -/
+  subject : String
+  /-- The queue-group field, when the frame declares one. -/
+  queueGroup : Option String
+
+/-- Split on spaces, dropping the empty fields a run of spaces would otherwise
+contribute. -/
+private def spaceTokens (text : String) : List String :=
+  (text.splitOn " ").filter fun token => !token.isEmpty
+
+/-- The subject, optional queue group, and sid fields of one subscribe line.
+The sid is required by the frame but is not part of the observation. -/
+private def subscribeFields (cid : Nat) (tokens : List String) : Option SubscribeRow :=
+  match tokens with
+  | [subject, _sid] => some { cid, subject, queueGroup := none }
+  | [subject, queueGroup, _sid] => some { cid, subject, queueGroup := some queueGroup }
+  | _ => none
+
+/-- The subscription a trace line records, when the line is an inbound
+subscribe. -/
+private def TraceRow.subscription (row : TraceRow) : Option SubscribeRow :=
+  match row.text.dropPrefix? "<<- [SUB " with
+  | some inner =>
+    match inner.dropSuffix? "]" with
+    | some fields => subscribeFields row.cid (spaceTokens fields.toString)
+    | none => none
+  | none => none
 
 /-- Poll the broker's log until `ready` holds, or return the last read when the
 deadline passes. The bound is the subprocess bound and never becomes an
@@ -893,7 +929,10 @@ handler observes when its continuation resumes.
 The driver starts both carriers and the caller, has the caller issue one public
 request per carrier concurrently, releases each gate only after the handler
 registers its awaited continuation, and then requires the capability delivery,
-the observed count, and the service-visible answer. No OS thread id is read and
+the observed count, and the service-visible answer. Each carrier starts through
+`startMachineQueueGroup` with the same explicit group, and the driver reads the
+broker's trace while both subscriptions are held to bind each service subject's
+`SUB` to that group and to that row's connection id. No OS thread id is read and
 no relation depends on which worker the scheduler selects. -/
 
 /-- The exact subject carrier A's machine answers. -/
@@ -901,6 +940,9 @@ private def capabilitySubjectA : String := "transport.leanin.service.capability.
 
 /-- The exact subject carrier B's machine answers. -/
 private def capabilitySubjectB : String := "transport.leanin.service.capability.b"
+
+/-- The one explicit queue group both carriers' service subscriptions name. -/
+private def capabilityQueueGroup : String := "transport-leanin-capability"
 
 /-- Carrier A's request payload. -/
 private def capabilityRequestA : ByteArray := "transport-leanin capability request A".toUTF8
@@ -1064,6 +1106,14 @@ private def capabilityControls (executor : Runtime.Executor 1024) :
          resumedAt := resumedAt
          entries := entries }
 
+/-- The two service subjects' recorded `SUB` rows, each bound to the connection
+the server parsed it on. -/
+private structure TopologyObservation where
+  /-- Every recorded subscription on carrier A's subject. -/
+  a : List SubscribeRow
+  /-- Every recorded subscription on carrier B's subject. -/
+  b : List SubscribeRow
+
 /-- What one carrier's scenario observed. -/
 private structure CapabilityObservation where
   /-- The carrier's name. -/
@@ -1092,9 +1142,34 @@ private def renderCapabilityAnswer :
   | some (.ok result) => renderRequest (some result)
   | some (.error error) => s!"the request failed: {error.message}"
 
+/-- Whether each service subject has exactly one recorded subscription naming
+the explicit group, and those two arrived on distinct connections. -/
+private def topologyHolds (topology : TopologyObservation) : Bool :=
+  match topology.a, topology.b with
+  | [rowA], [rowB] =>
+    rowA.subject == capabilitySubjectA &&
+      rowA.queueGroup == some capabilityQueueGroup &&
+        rowB.subject == capabilitySubjectB &&
+          rowB.queueGroup == some capabilityQueueGroup &&
+            rowA.cid != rowB.cid
+  | _, _ => false
+
+/-- Render one recorded subscription for a detail line. -/
+private def renderSubscribe (row : SubscribeRow) : String :=
+  let group := match row.queueGroup with
+    | some name => repr name
+    | none => "none"
+  s!"SUB {repr row.subject} with queue group {group} on connection {row.cid}"
+
+/-- Render a subject's recorded subscriptions for a detail line. -/
+private def renderSubscribes (rows : List SubscribeRow) : String :=
+  match rows with
+  | [] => "no recorded subscription"
+  | _ => String.intercalate "; " (rows.map renderSubscribe)
+
 /-- The relations the capability scenario states. -/
 private def capabilityRelations (a b : CapabilityObservation)
-    (callerFailure : Option String) : List Relation :=
+    (topology : TopologyObservation) (callerFailure : Option String) : List Relation :=
   let answered (o : CapabilityObservation) : Bool :=
     match o.answer with
     | some (.ok (.ok message)) => message.payload.toByteArray == o.expected
@@ -1115,7 +1190,11 @@ private def capabilityRelations (a b : CapabilityObservation)
       detail := s!"{routeDetail a}; {routeDetail b}. Each capability targets worker 0 of that \
 carrier's own executor, the executor's only worker, which only that carrier's dedicated loop drives" },
     { name := "capability-answered", holds := answered a && answered b,
-      detail := answerDetail } ]
+      detail := answerDetail },
+    { name := "capability-topology", holds := topologyHolds topology,
+      detail := s!"carrier A: {renderSubscribes topology.a}; carrier B: \
+{renderSubscribes topology.b}; each subject has one subscription naming the one explicit group \
+{repr capabilityQueueGroup}, and the two subscriptions arrived on distinct connections" } ]
 
 /-- Issue every request concurrently on the caller and await them in the given
 order, so one held handler cannot keep the other request from being delivered. -/
@@ -1184,8 +1263,8 @@ private def capabilityCarrierRun (tag : String) (port : UInt16) (subject : Strin
           | .error error =>
             throw (IO.userError s!"the responder client did not start: {error.message}")
         let start ← capabilityRunStep tag (Runtime.runOn lp executor
-          (captureClient (Nats.Transport.LeanIn.Service.startMachine client controls
-            [bundle] [subject])))
+          (captureClient (Nats.Transport.LeanIn.Service.startMachineQueueGroup client controls
+            [bundle] [subject] capabilityQueueGroup)))
         -- The `try`'s result type is not known here, so the constructor is named
         -- rather than a `.ok` whose expected type cannot be inferred yet.
         pure (Except.ok (client, start))
@@ -1209,12 +1288,13 @@ private def capabilityCarrierRun (tag : String) (port : UInt16) (subject : Strin
         throw (IO.userError s!"the client did not close: {error.message}")
 
 /-- Run the capability scenario against one real broker: two dedicated carrier
-threads each host one public responder client, one machine service, one
-single-worker executor and one persistent loop; a third dedicated thread hosts
-the caller. The driver waits for both handlers to register their awaited
-continuation, releases each gate through that carrier's capability, and reads
-the results. -/
-private def capabilityScenario (port : UInt16) : IO (List Relation) := do
+threads each host one public responder client started through the group-aware
+machine route with one explicit group, one machine service, one single-worker
+executor and one persistent loop; a third dedicated thread hosts the caller. The
+driver waits for both handlers to register their awaited continuation, releases
+each gate through that carrier's capability, reads the broker's subscription
+trace while both service subscriptions are held, and reports the results. -/
+private def capabilityScenario (broker : Broker) : IO (List Relation) := do
   let executorA ← Sched.Executor.new LeanIn.Task.Item 1024 1
   let executorB ← Sched.Executor.new LeanIn.Task.Item 1024 1
   let callerExecutor ← Sched.Executor.new LeanIn.Task.Item 1024 1
@@ -1223,11 +1303,11 @@ private def capabilityScenario (port : UInt16) : IO (List Relation) := do
   let readyA ← IO.Promise.new (α := Except String Unit)
   let readyB ← IO.Promise.new (α := Except String Unit)
   let carrierA ← IO.asTask
-    (capabilityCarrierRun "A" port capabilitySubjectA
+    (capabilityCarrierRun "A" broker.port capabilitySubjectA
       (capabilityBundleFor capabilitySubjectA) executorA controlsA readyA)
     _root_.Task.Priority.dedicated
   let carrierB ← IO.asTask
-    (capabilityCarrierRun "B" port capabilitySubjectB
+    (capabilityCarrierRun "B" broker.port capabilitySubjectB
       (capabilityBundleFor capabilitySubjectB) executorB controlsB readyB)
     _root_.Task.Priority.dedicated
   let deadline := (← IO.monoMsNow) + capabilityBoundMs
@@ -1238,7 +1318,7 @@ private def capabilityScenario (port : UInt16) : IO (List Relation) := do
     (α := Except String
       (List (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)))
   let callerTask ← IO.asTask
-    (capabilityCallerRun port callerExecutor callerStarted callerDone)
+    (capabilityCallerRun broker.port callerExecutor callerStarted callerDone)
     _root_.Task.Priority.dedicated
   let _callerStarted ← awaitPromiseBefore deadline callerStarted
   let awaitingA ← awaitPromiseBefore deadline controlsA.awaiting
@@ -1252,6 +1332,19 @@ private def capabilityScenario (port : UInt16) : IO (List Relation) := do
   let resumedA ← awaitPromiseBefore deadline controlsA.resumed
   let resumedB ← awaitPromiseBefore deadline controlsB.resumed
   let callerOutcome ← awaitPromiseBefore deadline callerDone
+  -- The group route's subscription shape, read from the server's own trace while
+  -- both carriers still hold their subscriptions. Readiness is only the bound;
+  -- the relation below is what asserts the rows.
+  let subscribed : List TraceRow → Bool := fun rows =>
+    let subscriptions := rows.filterMap TraceRow.subscription
+    let onSubject (subject : String) : Bool :=
+      subscriptions.any (fun row => row.subject == subject && row.queueGroup.isSome)
+    onSubject capabilitySubjectA && onSubject capabilitySubjectB
+  let rows ← pollTraceUntil broker ((← IO.monoMsNow) + 3000) subscribed
+  let subscriptions := rows.filterMap TraceRow.subscription
+  let topology : TopologyObservation :=
+    { a := subscriptions.filter (fun row => row.subject == capabilitySubjectA)
+      b := subscriptions.filter (fun row => row.subject == capabilitySubjectB) }
   -- End each carrier's serving drive before joining its thread.
   LeanIn.Task.Join.resolve controlsA.stop.cell (Runtime.sharedPush executorA) ()
   LeanIn.Task.Join.resolve controlsB.stop.cell (Runtime.sharedPush executorB) ()
@@ -1297,14 +1390,14 @@ private def capabilityScenario (port : UInt16) : IO (List Relation) := do
       resumedAt := resumedAtB
       workerCount := executorB.workerCount
       answer := (answers.drop 1).head? }
-  return capabilityRelations observationA observationB callerFailure
+  return capabilityRelations observationA observationB topology callerFailure
 
 /-- Run the capability scenario and the machine scenario against real brokers
 and report every relation. -/
 private def runMachine : IO UInt32 := do
   unless ← checkBrokerVersion do return 2
   try
-    let routingRelations ← withBroker fun broker => capabilityScenario broker.port
+    let routingRelations ← withBroker fun broker => capabilityScenario broker
     withBroker fun broker => do
       let outcome ← runMachineScenario broker.port
       match outcome with

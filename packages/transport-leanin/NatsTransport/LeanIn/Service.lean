@@ -56,12 +56,13 @@ The supplied client is the responder connection: `start` subscribes on it and
 publishes every answer on it. A LeanIn client negotiates `echo:false` with a
 protocol-1 server, so the responder never receives the request it answers when
 that request is published on the same connection; the request caller must use
-another client. The public routes are `start` (the `IO` compatibility route) and
-`startMachine` (the compiled-machine route), each of which returns the running
-responder after every subscription is installed and one connection flush has
-been acknowledged, so a caller that already started its own client and requests
-immediately afterwards finds the subscriptions at the broker. The caller owns
-the responder client and closes it.
+another client. The no-group routes are `start` (the `IO` compatibility route)
+and `startMachine` (the compiled-machine route); `startQueueGroup` and
+`startMachineQueueGroup` are their explicit queue-group counterparts. Each route
+returns the running responder after every subscription is installed and
+one connection flush has been acknowledged, so a caller that already started
+its own client and requests immediately afterwards finds the subscriptions at
+the broker. The caller owns the responder client and closes it.
 
 **Graceful and abrupt ends.** `Responder.drain` stops admission under the model
 mutex, waits until every request the session already scheduled has either
@@ -1096,14 +1097,15 @@ subscription error, and a withdrawal that itself fails is returned instead of
 the error that began the rollback, because a caller must not be told a
 subscription is gone when it may still be live. -/
 private partial def subscribeAll (client : Client) (subjects : List String)
-    (claimed : List Subscription) :
+    (queueGroup : Option String) (claimed : List Subscription) :
     LeanIn.Task.EAsync ClientError (List Subscription) := do
   match subjects with
   | [] => pure claimed.reverse
   | subject :: rest =>
     if Nats.isPublishSubject subject then
-      match ← capture (Nats.Transport.LeanIn.Client.subscribe client subject) with
-      | .ok subscription => subscribeAll client rest (subscription :: claimed)
+      match ← capture (Nats.Transport.LeanIn.Client.subscribe client subject
+          (queueGroup := queueGroup)) with
+      | .ok subscription => subscribeAll client rest queueGroup (subscription :: claimed)
       | .error error =>
         match ← withdrawAll client claimed none with
         | some cleanup => throw cleanup
@@ -1128,7 +1130,8 @@ private def startWith {Req : Type} (client : Client) (service : Nats.Service.Ser
     (subjects : List String) (handler : LeanIn.Async.Service.Handler Req Reply)
     (pendingOf : Req → Nats.Service.Pending)
     (admit : Std.Mutex Model → LeanIn.Task.Sync.WaitGroup → Nats.Msg →
-      LeanIn.Task.EAsync ClientError (Option (Admitted Req))) :
+      LeanIn.Task.EAsync ClientError (Option (Admitted Req)))
+    (queueGroup : Option String) :
     LeanIn.Task.EAsync ClientError Responder := do
   let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.resumeShared
   let faults ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
@@ -1168,7 +1171,7 @@ private def startWith {Req : Type} (client : Client) (service : Nats.Service.Ser
         | .publish _ => faultLeave fence
         | .handler _ => pure ())
       push dispatchCapacity))
-  let subscriptions ← subscribeAll client (uniqueSubjects subjects) []
+  let subscriptions ← subscribeAll client (uniqueSubjects subjects) queueGroup []
   match ← capture (Nats.Transport.LeanIn.Client.flush client) with
   | .error error =>
     match ← withdrawAll client subscriptions none with
@@ -1225,7 +1228,7 @@ through `Handler.ioHandler`, and its answer is the typed `Answer` for the exact
 route through the same executor and serving loop. -/
 def start (client : Client) (service : Nats.Service.Service) (subjects : List String) :
     LeanIn.Task.EAsync ClientError Responder :=
-  startWith client service subjects ioHandler (fun pending => pending) (ioAdmit service)
+  startWith client service subjects ioHandler (fun pending => pending) (ioAdmit service) none
 
 /-- Start serving a machine entry: the core service is built from the same
 bundles the machines are bound to, so each admitted entry's handler is the
@@ -1249,6 +1252,29 @@ def startMachine {Env : Type} (client : Client) (env : Env)
     (bundles : List (MachineHandler Env)) (subjects : List String) :
     LeanIn.Task.EAsync ClientError Responder :=
   startWith client (machineService bundles) subjects (machineHandler env)
-    (fun request => request.pending) (machineAdmit bundles)
+    (fun request => request.pending) (machineAdmit bundles) none
+
+/-- Start serving a core service over a client on an explicit NATS queue
+group.
+
+Every subscription this installs names `queueGroup`; this otherwise follows
+the `IO` compatibility route of `start`. -/
+def startQueueGroup (client : Client) (service : Nats.Service.Service)
+    (subjects : List String) (queueGroup : String) :
+    LeanIn.Task.EAsync ClientError Responder :=
+  startWith client service subjects ioHandler (fun pending => pending)
+    (ioAdmit service) (some queueGroup)
+
+/-- Start serving a machine entry over a client on an explicit NATS queue group.
+
+The compiled-machine route of `startMachine`, with `queueGroup` named on every
+subscription this installs; the environment and the bundles are forwarded
+unchanged. -/
+def startMachineQueueGroup {Env : Type} (client : Client) (env : Env)
+    (bundles : List (MachineHandler Env)) (subjects : List String)
+    (queueGroup : String) :
+    LeanIn.Task.EAsync ClientError Responder :=
+  startWith client (machineService bundles) subjects (machineHandler env)
+    (fun request => request.pending) (machineAdmit bundles) (some queueGroup)
 
 end Nats.Transport.LeanIn.Service
