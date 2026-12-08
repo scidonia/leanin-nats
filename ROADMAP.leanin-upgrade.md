@@ -199,7 +199,20 @@ its paths re-runs its selectors on the settled tree.
       ]
     }
   ],
-  "settlements": [],
+  "settlements": [
+    {
+      "interface": "PIN",
+      "commit": "04a4763"
+    },
+    {
+      "interface": "CHANNEL",
+      "commit": "04a4763"
+    },
+    {
+      "interface": "CLIENT",
+      "commit": "04a4763"
+    }
+  ],
   "items": [
     {
       "id": "L1",
