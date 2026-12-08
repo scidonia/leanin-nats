@@ -17,15 +17,16 @@ value and one client engine, not four implementations.
 | `NatsTransport/LeanIn/Channel.lean` | the one socket value: `Endpoint`, `connect`, `read?`, the cancelable `readCancelable?`, `write` and `close` over LeanIn's TCP and TLS carriers and the shared WebSocket layer |
 | `NatsTransport/LeanIn/WebSocket.lean` | the WebSocket session over a LeanIn transport: the shared handshake, response-head parsing, frames, message reassembly and bounds |
 | `NatsTransport/LeanIn/Client.lean` | the public client: `Config`, `start`, the greeting and `CONNECT` handshake, the serialized effect executor, the subscription and event mailboxes, and the caller's commands |
-| `NatsTransportLeanInTest/` | the loopback TCP smoke, the controlled channel and client peers, and the two non-default contract drivers |
+| `NatsTransportLeanInTest/` | the loopback TCP smoke, the controlled channel and client peers, and the four non-default contract drivers: channel, client, service and JetStream |
 | `tests/` | the channel and client contracts, the service contracts and the JetStream contracts, one file per carrier or lifecycle family where it applies |
 
 The package declares the `NatsTransportLeanIn` library, whose globs compile
 everything under `NatsTransport/`, and the `NatsTransportLeanInTest` library
 that compiles the smoke and the controlled peers. The default executable is the
-loopback TCP smoke `nats-transport-leanin-smoke`; the channel and client
-contract drivers are non-default executables built by target name, and each
-compiles its own root module. The executables name `-luv`, `-lssl` and
+loopback TCP smoke `nats-transport-leanin-smoke`; the channel, client,
+service and JetStream contract drivers are non-default executables built by
+target name, and each compiles its own root module. The executables name
+`-luv`, `-lssl` and
 `-lcrypto`: `-luv` is the libuv that LeanIn's `netuv` extern library wraps, and
 `-lssl -lcrypto` are the OpenSSL libraries the inherited `sc_tls` v0.6.0
 `openssl` bridge wraps. LeanIn builds the `netuv` archive; `sc_tls` builds the
