@@ -174,7 +174,7 @@ unbounded FIFOs.
 `ClientError` names the layer that failed: `.connect`, `.connectTimeout`,
 `.tls`, `.handshake`, `.command`, `.transport`, `.protocol`, `.peerClosed` and
 `.flushTimeout`, each carrying the lower typed value where one exists.
-`.unsupportedScheme` is declared (`Client.lean:153-155`) but never constructed at
+`.unsupportedScheme` is declared (`Client.lean:161`) but never constructed at
 this revision, and its message is stale — it still says the client connects only
 TCP and TLS. It promises no scheme-rejection route: the client accepts the four
 `Endpoint` constructors and parses no URL.
@@ -349,13 +349,10 @@ child (OpenSSL 3.5.9) and record the greeting, handshake and application
 exchange against the same connection id. The `wss://` fixtures generate a
 run-local authority and peer certificates the same way.
 
-The thirteen contract files are `L1-channel-cancellation`, `L1-channel-close`,
-`L1-channel-tcp`, `L1-channel-tls`, `L1-channel-ws`, `L1-channel-wss`,
-`L2-client-errors`, `L2-client-lifecycle`, `L2-client-tcp`,
-`L2-client-tls`, `L3-ws-client`, `L3-wss-client` and
-`L3-wss-tls-errors`. They are observations of that broker build, those peer
-behaviors and those fixture certificates — not a promise about another server
-version, a proxy or a trust store this repository does not run.
+The package's thirty contract files under `tests/` are observations of that
+broker build, those peer behaviors, the test-defined transports and those
+fixture certificates — not a promise about another server version, a proxy or a
+trust store this repository does not run.
 
 ## Trusted, not proven
 
