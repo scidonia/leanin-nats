@@ -27,7 +27,9 @@ harness clock that preserves the partial prefix and withdraws the inbox. It
 reaches no broker. The `cross-call` selector opens the client under
 `Runtime.withCarrierLoop` against a controlled peer bound after that loop
 exists, and requires the second of two requests issued through separate
-`Runtime.runOn` calls to return its own answer.
+`Runtime.runOn` calls to return its own answer. The `released-loop` selector
+starts the client on an owning loop, releases it, and requires a public publish
+and a public close on that client to report the typed closed cause.
 
 Every relation is printed as one `CLIENT|<relation>|PASS|…` or
 `CLIENT|<relation>|FAIL|…` line and the selector ends with
@@ -375,6 +377,18 @@ private def runClient {α : Type} (tag : String) (body : Task.EAsync IO.Error α
     IO (Except IO.Error α) := do
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
   let outcome ← try Runtime.run executor body finally stopRuntime tag
+  pure outcome
+
+/-- Run one client computation on the explicit fresh-loop route and stop the
+runtime afterwards on every path. Unlike `runClient`, this entry names the
+fresh-loop branch directly, so a listener already bound on the default context
+cannot select the listener-bound driver; the executor is the one the caller's
+owning loop was driven on, so the client's owner task resumes on the executor
+the post-release call drives. -/
+private def runClientFresh {α : Type} (tag : String)
+    (executor : Runtime.Executor 1024) (body : Task.EAsync IO.Error α) :
+    IO (Except IO.Error α) := do
+  let outcome ← try Runtime.runFresh executor body finally stopRuntime tag
   pure outcome
 
 /-- Await a handle with a bound. `none` is the bound winning, never a value. -/
@@ -6598,6 +6612,248 @@ private def crossCallSecondBody
     throw (IO.userError "cross-call: the second request did not settle")
   pure (parsed, result?)
 
+/-! ## `C23` — a publish on a client whose owning loop was released
+
+The client is started inside `Runtime.withCarrierLoop`, so its connection
+records that loop; the loop is released when the continuation returns. The
+controlled peer is served on a carrier loop of its own, so the handshake is
+completed by a peer that does not depend on the caller's loop. The post-release
+publish runs under `Runtime.runFresh`: the caller has a loop to run on and reads
+the public publish's own typed outcome. -/
+
+/-- The subject the released-loop publish names. -/
+private def c23Subject : String := "l4.released-loop.publish"
+
+/-- The payload the released-loop publish carries. -/
+private def c23Payload : String := "released-loop-marker"
+
+/-- Start the public client inside the caller's owning loop. -/
+private def c23OpenBody
+    (peer : NatsTransportLeanInTest.ClientPeers.ReleasedLoopPeer) :
+    Task.EAsync IO.Error Nats.Transport.LeanIn.Client := do
+  startClient
+    { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+
+/-- Issue the public publish on the released-loop client and await its result on
+a fresh loop. The bound only keeps a missing result from hanging the run; the
+`Then` is the typed result it reads. -/
+private def c23PublishBody (client : Nats.Transport.LeanIn.Client) :
+    Task.EAsync IO.Error (Option UnitOutcome) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let handle ← Task.MonadAsync.spawn
+    (captureClient (Nats.Transport.LeanIn.Client.publish client c23Subject
+      c23Payload.toUTF8))
+  let result? ← awaitHandle clock 8000 handle
+  if result?.isNone then
+    throw (IO.userError
+      "C23: the released-loop publish did not return within the observation bound")
+  pure result?
+
+/-- Whether the publish reported the transport's typed closed cause. -/
+private def releasedPublishClosed : Option UnitOutcome → Bool
+  | some (.ok (.error (.transport (.transport .closed)))) => true
+  | _ => false
+
+/-- The typed cause the publish reported, in the relation's words. -/
+private def releasedPublishDetail : Option UnitOutcome → String
+  | none => "the publish returned no result"
+  | some (.ok (.ok ())) => "the publish was accepted on a released loop"
+  | some (.ok (.error (.transport (.transport .closed)))) =>
+    "the publish reported the transport's typed closed cause"
+  | some (.ok (.error (.transport (.transport (.io message))))) =>
+    s!"the publish reported the transport's io cause {repr message}"
+  | some (.ok (.error (.transport (.transport _)))) =>
+    "the publish reported another transport cause"
+  | some (.ok (.error (.transport (.websocket _)))) =>
+    "the publish reported a WebSocket cause"
+  | some (.ok (.error other)) => s!"the publish reported {other.message}"
+  | some (.error error) => s!"the publish computation raised {error}"
+
+/-- Run the released-loop publish: start the client on an owning loop, let that
+loop return, then publish on the same client from a fresh loop. -/
+private def scenarioC23 : IO (List Relation) := do
+  let peer ← NatsTransportLeanInTest.ClientPeers.ReleasedLoopPeer.start
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  try
+    let opened ← Runtime.withCarrierLoop fun lp =>
+      Runtime.runOn lp executor (c23OpenBody peer)
+    match opened with
+    | .error error =>
+      throw (IO.userError s!"C23: the client did not start: {error}")
+    | .ok client =>
+      let published ← runClientFresh "C23" executor (c23PublishBody client)
+      match published with
+      | .error error =>
+        throw (IO.userError
+          s!"C23: the released-loop publish could not be observed: {error}")
+      | .ok result => do
+        let events ← NatsTransportLeanInTest.ClientPeers.ReleasedLoopPeer.events peer
+        pure
+          [ { name := "released-publish-closed",
+              holds := releasedPublishClosed result,
+              detail := s!"{releasedPublishDetail result}; the peer recorded \
+{repr events}" } ]
+  finally
+    NatsTransportLeanInTest.ClientPeers.ReleasedLoopPeer.stop peer
+
+/-- Issue the public close on the released-loop client and await its result on a
+fresh loop. The bound only keeps a missing result from hanging the run; the
+`Then` is the typed result it reads. -/
+private def c24CloseBody (client : Nats.Transport.LeanIn.Client) :
+    Task.EAsync IO.Error (Option UnitOutcome) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let handle ← Task.MonadAsync.spawn
+    (captureClient (Nats.Transport.LeanIn.Client.close client))
+  let result? ← awaitHandle clock 8000 handle
+  if result?.isNone then
+    throw (IO.userError
+      "C24: the released-loop close did not return within the observation bound")
+  pure result?
+
+/-- Whether the close reported the transport's typed closed cause. -/
+private def releasedCloseClosed : Option UnitOutcome → Bool
+  | some (.ok (.error (.transport (.transport .closed)))) => true
+  | _ => false
+
+/-- The typed cause the close reported, in the relation's words. -/
+private def releasedCloseDetail : Option UnitOutcome → String
+  | none => "the close returned no result"
+  | some (.ok (.ok ())) => "the close was accepted on a released loop"
+  | some (.ok (.error (.transport (.transport .closed)))) =>
+    "the close reported the transport's typed closed cause"
+  | some (.ok (.error (.transport (.transport (.io message))))) =>
+    s!"the close reported the transport's io cause {repr message}"
+  | some (.ok (.error (.transport (.transport _)))) =>
+    "the close reported another transport cause"
+  | some (.ok (.error (.transport (.websocket _)))) =>
+    "the close reported a WebSocket cause"
+  | some (.ok (.error other)) => s!"the close reported {other.message}"
+  | some (.error error) => s!"the close computation raised {error}"
+
+/-- Run the released-loop close: start the client on an owning loop, let that
+loop return, then close the same client from a fresh loop. -/
+private def scenarioC24 : IO (List Relation) := do
+  let peer ← NatsTransportLeanInTest.ClientPeers.ReleasedLoopPeer.start
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  try
+    let opened ← Runtime.withCarrierLoop fun lp =>
+      Runtime.runOn lp executor (c23OpenBody peer)
+    match opened with
+    | .error error =>
+      throw (IO.userError s!"C24: the client did not start: {error}")
+    | .ok client =>
+      let closed ← runClientFresh "C24" executor (c24CloseBody client)
+      match closed with
+      | .error error =>
+        throw (IO.userError
+          s!"C24: the released-loop close could not be observed: {error}")
+      | .ok result => do
+        let events ← NatsTransportLeanInTest.ClientPeers.ReleasedLoopPeer.events peer
+        pure
+          [ { name := "released-close-closed",
+              holds := releasedCloseClosed result,
+              detail := s!"{releasedCloseDetail result}; the peer recorded \
+{repr events}" } ]
+  finally
+    NatsTransportLeanInTest.ClientPeers.ReleasedLoopPeer.stop peer
+
+/-! ## A released-loop peer that fails before it publishes its port
+
+The released-loop peer normally publishes its bound port on the readiness
+promise; its serving program can also end first, carrying the bind or
+address-inspection cause. The shared `awaitStartup` wait decides between those
+two and, when the serving task wins while readiness is unresolved, stops the
+executor, awaits the task, and reports the cause it carried. This internal
+check drives that same wait with a real `Runtime.run` serving task that fails on
+a sentinel before it could publish a port, so the failure branch is reached
+without a listener failure in the run. When the wait itself does not return
+before the bound, the probe resolves readiness with that same sentinel failure
+so a readiness-only wait returns, stops the executor, and awaits the task; it
+never resolves a port or a success. The bound only keeps a regression to a
+parked readiness wait from hanging the selector; the relations are the failure
+the wait reported and the executor and task state it left. -/
+
+/-- The unique cause the startup failure probe's serving program carries. -/
+private def releasedStartupSentinel : String :=
+  "released-loop startup sentinel 3f7c1d92"
+
+/-- The serving task the startup failure probe hands the shared wait: a real
+`Runtime.run` computation that fails on the sentinel before publishing a port. -/
+private def releasedStartupFailureTask (executor : Runtime.Executor 1024) :
+    IO (_root_.Task (Except IO.Error (Except IO.Error Unit))) :=
+  IO.asTask
+    (Runtime.run executor
+      (throw (IO.userError releasedStartupSentinel) : Task.EAsync IO.Error Unit))
+    _root_.Task.Priority.dedicated
+
+/-- Wait for the shared startup wait, bounded so a parked readiness wait
+reports a failure instead of hanging the selector. `none` is the bound winning,
+never a value the wait produced. -/
+private def releasedStartupObservation (executor : Runtime.Executor 1024)
+    (ready : IO.Promise (Except IO.Error UInt16))
+    (serving : _root_.Task (Except IO.Error (Except IO.Error Unit))) :
+    IO (Option (Except IO.Error UInt16)) := do
+  let action : _root_.Task (Sum (Except IO.Error UInt16) Unit) :=
+    _root_.Task.map (fun result => Sum.inl result)
+      (← IO.asTask
+        (NatsTransportLeanInTest.ClientPeers.ReleasedLoopPeer.awaitStartup
+          executor ready serving)
+        _root_.Task.Priority.dedicated)
+  let watchdog : _root_.Task (Sum (Except IO.Error UInt16) Unit) :=
+    _root_.Task.map (fun _ => Sum.inr ())
+      (← IO.asTask (do IO.sleep 5000) _root_.Task.Priority.dedicated)
+  match ← IO.waitAny' [action, watchdog] with
+  | (Sum.inl result, _) => pure (some result)
+  | (Sum.inr (), _) =>
+    -- The bound won: settle the readiness wait with the same failure the
+    -- serving task carries, then stop the executor and await cleanup. The
+    -- resolved value is the sentinel failure, never a port or a success.
+    IO.Promise.resolve (.error (IO.userError releasedStartupSentinel)) ready
+    executor.stop
+    let _ ← IO.wait action
+    let _ ← IO.wait serving
+    pure none
+
+/-- Drive the shared startup wait with a serving task that fails before it
+publishes a port, and read the cause it reports and the state it leaves. -/
+private def scenarioReleasedStartupFailure : IO (List Relation) := do
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let ready ←
+    (IO.Promise.new : IO (IO.Promise (Except IO.Error UInt16)))
+  let serving ← releasedStartupFailureTask executor
+  let observation ← releasedStartupObservation executor ready serving
+  let stopped ← executor.isStopping
+  let settled ← IO.hasFinished serving
+  match observation with
+  | none =>
+    pure
+      [ { name := "released-startup-failure-bounded",
+          holds := false,
+          detail := s!"the startup wait did not return within the bound while \
+readiness stayed unresolved and the serving task carried {releasedStartupSentinel}" } ]
+  | some (.ok port) =>
+    pure
+      [ { name := "released-startup-failure-bounded",
+          holds := false,
+          detail := s!"the startup wait returned port {port} while readiness \
+stayed unresolved and the serving task carried {releasedStartupSentinel}" } ]
+  | some (.error error) =>
+    let message := s!"{error}"
+    pure
+      [ { name := "released-startup-failure-context",
+          holds := message.contains releasedStartupSentinel,
+          detail := s!"the startup wait reported {message}" },
+        { name := "released-startup-executor-stopped",
+          holds := stopped,
+          detail := s!"the startup executor was stopping after the failure: \
+{stopped}" },
+        { name := "released-startup-task-settled",
+          holds := settled,
+          detail := s!"the serving task had settled when the failure was \
+reported: {settled}" } ]
+
 /-- Run the cross-call contract: one client opened under
 `Runtime.withCarrierLoop` and two requests issued through separate
 `Runtime.runOn` calls. -/
@@ -6670,6 +6926,18 @@ private def runFetch : IO UInt32 := do
     finishAccumulated "fetch" failedRef
   catch error =>
     setupFailure s!"fetch: {error}"
+
+/-- The `released-loop` selector: a public publish and a public close on clients
+whose owning carrier loop was released, each started on its own loop. -/
+private def runReleasedLoop : IO UInt32 := do
+  let failedRef ← IO.mkRef false
+  try
+    step failedRef scenarioC23
+    step failedRef scenarioC24
+    step failedRef scenarioReleasedStartupFailure
+    finishAccumulated "released-loop" failedRef
+  catch error =>
+    setupFailure s!"released-loop: {error}"
 
 /-- The `cross-call` selector: one public client opened under a carrier loop and
 used by two separate driven calls. -/
@@ -6846,6 +7114,7 @@ def main (args : List String) : IO UInt32 :=
   | ["tls"] => runTls
   | ["lifecycle"] => runLifecycle
   | ["cross-call"] => runCrossCall
+  | ["released-loop"] => runReleasedLoop
   | ["errors"] => runErrors
   | selector => do
     IO.eprintln s!"client-contract|setup|unknown selector {selector}"
