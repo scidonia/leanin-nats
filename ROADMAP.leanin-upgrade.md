@@ -382,6 +382,42 @@ its paths re-runs its selectors on the settled tree.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 10,
+      "source": "#user",
+      "reason": "L8's released-loop C4 client scenario belongs in the client TCP contract, not the service contract",
+      "changes": [
+        {
+          "item": "L8",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "flake.nix",
+            "flake.lock",
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractClient.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ClientPeers.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ServicePeers.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md"
+          ],
+          "to": [
+            "flake.nix",
+            "flake.lock",
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractClient.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ClientPeers.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ServicePeers.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "packages/transport-leanin/tests/L2-client-tcp.contract.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -725,7 +761,8 @@ its paths re-runs its selectors on the settled tree.
         "packages/transport-leanin/NatsTransportLeanInTest/ClientPeers.lean",
         "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
         "packages/transport-leanin/NatsTransportLeanInTest/ServicePeers.lean",
-        "packages/transport-leanin/tests/L4-service.contract.md"
+        "packages/transport-leanin/tests/L4-service.contract.md",
+        "packages/transport-leanin/tests/L2-client-tcp.contract.md"
       ],
       "overlap": "serialize",
       "order": 8,
