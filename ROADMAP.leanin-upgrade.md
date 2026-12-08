@@ -1,0 +1,317 @@
+# LeanIn transport upgrade
+
+`packages/transport-leanin` carries the NATS client on the LeanIn runtime. Its
+LeanIn pin is `c1f95f08` (v0.6.1); the runtime has since released v0.7.0 through
+v0.9.1. The pure core is unchanged: this work moves the package's dependency,
+restores its contract evidence, and then adopts the runtime's owner-local
+execution and multi-carrier serving model.
+
+## Landing order
+
+The first landing is the pin and carrier conformance. Everything else consumes
+the package as it builds on v0.9.1, so this level is deliberately one item wide:
+a second item at this level would only rebase against the pin's API drift.
+
+After that:
+
+- the workspace gate and the service/JetStream conformance are independent of
+  each other;
+- the executor-local client and the TLS-boundary decision both edit
+  `Channel.lean`, so they land in that order;
+- multi-carrier service placement consumes the service runtime and the
+  owner-local client;
+- the documentation sweep consumes the gate, the service placement and the TLS
+  decision.
+
+Four levels follow. Three are one item wide, and that is deliberate: the first
+is the pin prerequisite every later item builds on, the third is the join of the
+service runtime and the owner-local client, and the fourth is the final
+documentation sweep. The four independent items at the second level are the
+concurrent work; the one-wide levels are joins rather than serialized slices.
+
+## The runtime facts this plan rests on
+
+- v0.8.1 added `Runtime.withCarrierLoop` and `Runtime.runOn`: a carrier loop can
+  outlive one driven call, so a connected `Tcp.Client` stays usable across
+  operations. A scoped `Runtime.run` releases its loop, and the next operation
+  on that handle reports `.closed`.
+- v0.9.0 published a connection's delivery route once behind a native atomic
+  (`RouteCell`). That is the accepted-connection path; the shared typed client
+  still keeps its state and admission locks.
+- v0.9.1 pins `sc_tls` v0.6.0 and adds its client-identity error mapping.
+- `sc-tls-lean` is a runtime-free session: no socket, no pump. `LeanIn.Net.Tls`
+  is LeanIn's pump over that session, not a second TLS implementation. The
+  transport currently uses `sc_tls` through it, not directly.
+
+## Evidence
+
+Each item names the package selectors or gate command it runs. The workspace
+gate is `nix develop -c bash scripts/check.sh`; the slow TLS set stays an
+explicit selector run where an item changes the TLS boundary. A result belongs
+to the revision it observed, so an item that lands after another item touching
+its paths re-runs its selectors on the settled tree.
+
+```json
+{
+  "version": 2,
+  "collector": "leanin-upgrade",
+  "base": "origin/main",
+  "merge": "merge",
+  "delivery": "branch",
+  "ci": "advisory",
+  "gate": "nix develop -c bash scripts/check.sh",
+  "interfaces": [
+    {
+      "id": "PIN",
+      "name": "the LeanIn v0.9.1 and sc_tls v0.6.0 revision pair",
+      "owner": "L1",
+      "surface": [
+        "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json",
+        "flake.nix",
+        "flake.lock"
+      ]
+    },
+    {
+      "id": "CHANNEL",
+      "name": "Nats.Transport.LeanIn.Channel and Endpoint",
+      "owner": "L1",
+      "surface": [
+        "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean"
+      ]
+    },
+    {
+      "id": "CLIENT",
+      "name": "Nats.Transport.LeanIn.Client",
+      "owner": "L1",
+      "surface": [
+        "packages/transport-leanin/NatsTransport/LeanIn/Client.lean"
+      ]
+    },
+    {
+      "id": "SERVICE",
+      "name": "Nats.Transport.LeanIn.Service",
+      "owner": "L3",
+      "surface": [
+        "packages/transport-leanin/NatsTransport/LeanIn/Service.lean"
+      ]
+    }
+  ],
+  "settlements": [],
+  "items": [
+    {
+      "id": "L1",
+      "title": "Pin LeanIn v0.9.1 and restore carrier conformance",
+      "outcome": "packages/transport-leanin builds against LeanIn v0.9.1 and sc_tls v0.6.0, and the channel and client contract assertions pass after only fixture-level corrections for the harness clock unit and loop lifetime.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "packages/transport-leanin/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/l1-pin-v091",
+      "evidence": [
+        "the package's lake build and the four contract driver builds",
+        "channel selectors: tcp1 tcp2 ws1 ws2 lbc1tcp lbc1ws lbc2tcp lbc2ws lbc4ws l1c1 l1c2 l1c3 l1c4 can5",
+        "client selectors: tcp ws lifecycle errors fetch",
+        "the resolved lake-manifest records LeanIn b365502 and sc_tls v0.6.0"
+      ],
+      "commit": "leanin: pin v0.9.1 and restore carrier conformance"
+    },
+    {
+      "id": "L2",
+      "title": "Pin the flake and workspace gate",
+      "outcome": "The flake places the LeanIn v0.9.1 and sc_tls v0.6.0 sources the package resolves, the sandbox builds transport-leanin without a network fetch, and the workspace gate runs its selectors.",
+      "dependsOn": [
+        "L1"
+      ],
+      "consumes": [
+        "PIN"
+      ],
+      "ownedPaths": [
+        "flake.nix",
+        "flake.lock",
+        "scripts/check.sh",
+        ".github/workflows/check.yml"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/l2-flake-v091",
+      "evidence": [
+        "nix flake check",
+        "scripts/check.sh builds and runs the transport-leanin selectors",
+        "the sandbox places sc_tls v0.6.0 at the revision the package's manifest names"
+      ],
+      "commit": "flake: pin LeanIn v0.9.1 and sc_tls v0.6.0"
+    },
+    {
+      "id": "L3",
+      "title": "Restore service and JetStream conformance",
+      "outcome": "The service and JetStream selectors pass on the v0.9.1 pin, with any drift fixed in the package rather than in the core.",
+      "dependsOn": [
+        "L1"
+      ],
+      "consumes": [
+        "CHANNEL",
+        "CLIENT"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+        "packages/transport-leanin/NatsTransport/LeanIn/Handler.lean",
+        "packages/transport-leanin/NatsTransport/LeanIn/JetStream.lean",
+        "packages/transport-leanin/NatsTransport/LeanIn/JetStreamRuntime.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ServicePeers.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/JetStreamPeers.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/MachineHandler.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractJetStream.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractJetStreamRuntime.lean",
+        "packages/transport-leanin/tests/L4-machine-handler.contract.md",
+        "packages/transport-leanin/tests/L4-service-drain.contract.md",
+        "packages/transport-leanin/tests/L4-service-failure.contract.md",
+        "packages/transport-leanin/tests/L4-service.contract.md",
+        "packages/transport-leanin/tests/L6-jetstream-kv.contract.md",
+        "packages/transport-leanin/tests/L6-jetstream-object.contract.md",
+        "packages/transport-leanin/tests/L6-jetstream-runtime.contract.md",
+        "packages/transport-leanin/tests/L6-jetstream-submit.contract.md"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/l3-service-jetstream",
+      "evidence": [
+        "service selectors: service machine drain failure",
+        "JetStream selectors: c1 c2 c3 c4 c5 c6 c7a c7b c8 c9 kv object flow try-next pull push broker",
+        "the package's default build"
+      ],
+      "commit": "leanin: restore service and JetStream conformance on v0.9.1"
+    },
+    {
+      "id": "L4",
+      "title": "Own the client session on its carrier",
+      "outcome": "A client's session is owned by one carrier and commands reach it without the engine mutex or the transition gate, while a client opened under one carrier loop stays usable across separate driven operations.",
+      "dependsOn": [
+        "L1"
+      ],
+      "consumes": [
+        "CHANNEL",
+        "CLIENT"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/NatsTransport/LeanIn/Client.lean",
+        "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ClientPeers.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractClient.lean"
+      ],
+      "overlap": "serialize",
+      "order": 4,
+      "overlapNote": "Channel.lean is shared with the TLS-boundary item; both land in order.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/l4-executor-local-client",
+      "evidence": [
+        "client selectors pass",
+        "a client opened under Runtime.withCarrierLoop and used by two Runtime.runOn calls returns the second exchange",
+        "Client.lean contains no Std.Mutex Engine or Task.Sync.Mutex gate",
+        "the remaining Tcp.Client internal lock is recorded as the P5 boundary"
+      ],
+      "commit": "leanin: own the client session on its carrier"
+    },
+    {
+      "id": "L5",
+      "title": "Run service handlers on several carriers",
+      "outcome": "Independent accepted requests run handlers on more than one carrier, observed by a placement contract, while drain still waits for accepted handlers and their replies.",
+      "dependsOn": [
+        "L3",
+        "L4"
+      ],
+      "consumes": [
+        "SERVICE",
+        "CLIENT"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ServicePeers.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+        "packages/transport-leanin/tests/L4-service.contract.md",
+        "packages/transport-leanin/tests/L4-service-drain.contract.md",
+        "packages/transport-leanin/tests/L4-service-failure.contract.md"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/l5-multi-carrier-service",
+      "evidence": [
+        "a placement contract observes handler thread ids on at least two carriers",
+        "service drain and failure selectors pass",
+        "the chosen placement route is recorded where the service runtime lives"
+      ],
+      "commit": "leanin: run service handlers on several carriers"
+    },
+    {
+      "id": "L6",
+      "title": "Record the pin and architecture",
+      "outcome": "The repository's documentation names LeanIn v0.9.1, sc_tls v0.6.0 and the current TLS boundary, and contains no stale v0.6.1 or leanintls claims in the named files.",
+      "dependsOn": [
+        "L2",
+        "L5",
+        "L7"
+      ],
+      "ownedPaths": [
+        "README.md",
+        "AGENTS.md",
+        "docs/architecture.md",
+        "docs/leanin-transport-roadmap.md",
+        "packages/README.md",
+        "packages/transport-leanin/README.md",
+        "code_map/boundaries.md",
+        "ROADMAP.websocket.md"
+      ],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/l6-docs-v091",
+      "evidence": [
+        "a repository search no longer finds c1f95f08 or the stale leanintls claims in the named files",
+        "the prose lint report is clean for the changed pages"
+      ],
+      "commit": "docs: record the LeanIn v0.9.1 transport pin"
+    },
+    {
+      "id": "L7",
+      "title": "Settle the verified TLS boundary",
+      "outcome": "The transport's verified TLS boundary is explicitly recorded: LeanIn.Net.Tls remains the pump over sc_tls v0.6.0 with that decision justified, or transport-leanin supplies the pump directly over sc_tls's session; the TLS and wss contracts pass on the chosen boundary.",
+      "dependsOn": [
+        "L1"
+      ],
+      "consumes": [
+        "CHANNEL"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/NatsTransport/LeanIn/Tls.lean",
+        "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean",
+        "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractChannel.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ChannelPeers.lean"
+      ],
+      "overlap": "serialize",
+      "order": 7,
+      "overlapNote": "Channel.lean is shared with the executor-local client item; both land in order.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/l7-tls-boundary",
+      "evidence": [
+        "the decision and its reason are recorded where the TLS boundary lives",
+        "TLS1 through TLS9 and WSS1 through WSS4 pass on the chosen boundary",
+        "the package does not gain a second OpenSSL bridge"
+      ],
+      "commit": "leanin: settle the verified TLS boundary"
+    }
+  ]
+}
+```
