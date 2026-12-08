@@ -24,7 +24,10 @@ truncation and greeting-deadline faults. The `fetch` selector drives the pull
 consumer's reply inbox against a controlled loopback peer: one bounded batch
 with an idle heartbeat and a terminal status, and one local deadline on a
 harness clock that preserves the partial prefix and withdraws the inbox. It
-reaches no broker.
+reaches no broker. The `cross-call` selector opens the client under
+`Runtime.withCarrierLoop` against a controlled peer bound after that loop
+exists, and requires the second of two requests issued through separate
+`Runtime.runOn` calls to return its own answer.
 
 Every relation is printed as one `CLIENT|<relation>|PASS|…` or
 `CLIENT|<relation>|FAIL|…` line and the selector ends with
@@ -6038,6 +6041,120 @@ private def scenarioFetchDeadline : IO (List Relation) := do
   | .error error => throw (IO.userError s!"C5/fetch-deadline: {error}")
   | .ok relations => pure relations
 
+/-! ## `cross-call` — the session outlives the call that drove it
+
+The client is opened on a carrier loop the caller keeps with
+`Runtime.withCarrierLoop`, and its controlled peer is bound only after that loop
+exists. The two exchanges run in two separate `Runtime.runOn` calls on the same
+executor and loop; the peer publishes each parsed request as an event cell, so
+the run waits on the parse and the typed result rather than sampling a clock. -/
+
+/-- The subject both requests name. -/
+private def crossCallSubject : String := "l4.cross-call.service"
+
+/-- The first request's payload. -/
+private def crossCallFirstPayload : String := "cross-call-one"
+
+/-- The distinct answer the peer sends to the first request's inbox. -/
+private def crossCallFirstReply : String := "answer-cross-call-one"
+
+/-- The second request's payload. -/
+private def crossCallSecondPayload : String := "cross-call-two"
+
+/-- The distinct answer the peer sends to the second request's inbox. -/
+private def crossCallSecondReply : String := "answer-cross-call-two"
+
+/-- How long one exchange is watched before its absence is reported as a setup
+failure; the request's own deadline is 5000 ms, so this only catches a run that
+never reaches its observations. -/
+private def crossCallWatchdogMs : Nat := 8000
+
+/-- The first driven call: serve the peer, start the public client on the carrier
+loop the caller keeps, issue the first request, answer it on the inbox the peer
+parsed, and hand the client to the later call. -/
+private def crossCallFirstBody
+    (peer : NatsTransportLeanInTest.ClientPeers.S3Peer) :
+    Task.EAsync IO.Error (Nats.Transport.LeanIn.Client ×
+      (String × String × String) × Option RequestOutcome) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  let client ← startClient
+    { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+  let handle ← Task.MonadAsync.spawn
+    (captureClient (Nats.Transport.LeanIn.Client.request client crossCallSubject
+      crossCallFirstPayload.toUTF8 5000))
+  let parsed? ← awaitHandle clock crossCallWatchdogMs
+    (← liftIOAsync (peer.requestParsed 1))
+  let parsed ← match parsed? with
+    | some request => pure request
+    | none => throw (IO.userError
+        "cross-call: the peer did not parse the first request")
+  peer.sendReply parsed.2.1 crossCallFirstReply.toUTF8
+  let result? ← awaitHandle clock crossCallWatchdogMs handle
+  if result?.isNone then
+    throw (IO.userError "cross-call: the first request did not settle")
+  pure (client, parsed, result?)
+
+/-- The second driven call on the same client and loop: issue the second request,
+answer it on its own parsed inbox, and return the typed result. -/
+private def crossCallSecondBody
+    (peer : NatsTransportLeanInTest.ClientPeers.S3Peer)
+    (client : Nats.Transport.LeanIn.Client) :
+    Task.EAsync IO.Error ((String × String × String) × Option RequestOutcome) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let handle ← Task.MonadAsync.spawn
+    (captureClient (Nats.Transport.LeanIn.Client.request client crossCallSubject
+      crossCallSecondPayload.toUTF8 5000))
+  let parsed? ← awaitHandle clock crossCallWatchdogMs
+    (← liftIOAsync (peer.requestParsed 2))
+  let parsed ← match parsed? with
+    | some request => pure request
+    | none => throw (IO.userError
+        "cross-call: the peer did not parse the second request")
+  peer.sendReply parsed.2.1 crossCallSecondReply.toUTF8
+  let result? ← awaitHandle clock crossCallWatchdogMs handle
+  if result?.isNone then
+    throw (IO.userError "cross-call: the second request did not settle")
+  pure (parsed, result?)
+
+/-- Run the cross-call contract: one client opened under
+`Runtime.withCarrierLoop` and two requests issued through separate
+`Runtime.runOn` calls. -/
+private def scenarioCrossCall : IO (List Relation) := do
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  Runtime.withCarrierLoop fun lp => do
+    -- The peer is bound only after this loop exists: a listener bound first
+    -- would give the peer the default-context loop instead.
+    let peer ← NatsTransportLeanInTest.ClientPeers.S3Peer.startObserving 2
+    match ← Runtime.runOn lp executor (crossCallFirstBody peer) with
+    | .error error =>
+      throw (IO.userError s!"cross-call: the first driven call failed: {error}")
+    | .ok (client, firstRequest, firstResult) =>
+      match ← Runtime.runOn lp executor (crossCallSecondBody peer client) with
+      | .error error =>
+        throw (IO.userError
+          s!"cross-call: the second driven call failed: {error}")
+      | .ok (secondRequest, secondResult) =>
+        let firstPayload := firstRequest.1
+        let firstInbox := firstRequest.2.1
+        let secondPayload := secondRequest.1
+        let secondInbox := secondRequest.2.1
+        pure
+          [ { name := "cross-call-first-exchange",
+              holds := firstPayload == crossCallFirstPayload &&
+                answeredAs firstInbox crossCallFirstReply firstResult,
+              detail := s!"the first request carried {repr firstPayload} on inbox \
+{repr firstInbox} and returned {renderRequest firstResult}" },
+            { name := "cross-call-second-exchange",
+              holds := secondPayload == crossCallSecondPayload &&
+                secondInbox != firstInbox &&
+                answeredAs secondInbox crossCallSecondReply secondResult,
+              detail := s!"a later Runtime.runOn call issued the second request on \
+{repr secondPayload} with inbox {repr secondInbox}, distinct from the first; it returned \
+{renderRequest secondResult} against its own answer {repr crossCallSecondReply}" } ]
+
 /-! ## Selector entry points -/
 
 /-- Emit one scenario's relations, remembering whether any failed. -/
@@ -6074,6 +6191,16 @@ private def runFetch : IO UInt32 := do
     finishAccumulated "fetch" failedRef
   catch error =>
     setupFailure s!"fetch: {error}"
+
+/-- The `cross-call` selector: one public client opened under a carrier loop and
+used by two separate driven calls. -/
+private def runCrossCall : IO UInt32 := do
+  let failedRef ← IO.mkRef false
+  try
+    step failedRef scenarioCrossCall
+    finishAccumulated "cross-call" failedRef
+  catch error =>
+    setupFailure s!"cross-call: {error}"
 
 /-- The `tcp` selector: the accepted route, the plaintext control, the WebSocket
 refusals, the gated handshake, the no-greeting deadline, the held transition's
@@ -6237,6 +6364,7 @@ def main (args : List String) : IO UInt32 :=
   | ["wss"] => runWss
   | ["tls"] => runTls
   | ["lifecycle"] => runLifecycle
+  | ["cross-call"] => runCrossCall
   | ["errors"] => runErrors
   | selector => do
     IO.eprintln s!"client-contract|setup|unknown selector {selector}"

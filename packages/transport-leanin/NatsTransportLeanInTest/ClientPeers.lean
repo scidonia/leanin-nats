@@ -1122,9 +1122,14 @@ structure S3Peer where
   control : Std.Mutex (List S3Control)
   wake : LeanIn.Task.Sync.Semaphore
   sendGate : LeanIn.Task.Sync.Mutex
+  /-- One cell per allocated request observation, in parse order, holding the
+  request's payload, reply inbox and sid. -/
+  requestCells : Std.Mutex (List
+    (Task.Join (String × String × String) × Task.Cancel))
 
-/-- Bind a loopback listener. Nothing is served until `serve` runs. -/
-def S3Peer.start : IO S3Peer := do
+/-- Bind a loopback listener and allocate `observedRequests` request cells.
+Nothing is served until `serve` runs. -/
+private def S3Peer.begin (observedRequests : Nat) : IO S3Peer := do
   let listener ← Runtime.Listener.bind (Runtime.loopback 0)
   let port ← match ← Runtime.Listener.sockName listener with
     | .v4 addr => pure addr.port
@@ -1132,12 +1137,38 @@ def S3Peer.start : IO S3Peer := do
       throw (IO.userError "ClientPeers: the S3 peer was bound to an IPv6 address")
   let wake ← LeanIn.Task.Sync.Semaphore.new 0
   let sendGate ← LeanIn.Task.Sync.Mutex.new
+  let cells ← (List.range observedRequests).mapM fun _ => do
+    let cell ← (Task.Join.new : IO (Task.Join (String × String × String)))
+    let token ← (Task.Cancel.new : IO Task.Cancel)
+    return (cell, token)
   return { listener, port, log := ← EventLog.new,
            state := ← Std.Mutex.new ({} : S3PeerState),
-           control := ← Std.Mutex.new ([] : List S3Control), wake, sendGate }
+           control := ← Std.Mutex.new ([] : List S3Control), wake, sendGate,
+           requestCells := ← Std.Mutex.new cells }
+
+/-- Bind a loopback listener. Nothing is served until `serve` runs. -/
+def S3Peer.start : IO S3Peer := S3Peer.begin 0
+
+/-- Bind a loopback listener that also publishes its first `observedRequests`
+parsed requests as event cells, so a contract binds a parsed request without
+sampling a clock. Nothing is served until `serve` runs. -/
+def S3Peer.startObserving (observedRequests : Nat) : IO S3Peer :=
+  S3Peer.begin observedRequests
 
 /-- The peer's ordered event log so far. -/
 def S3Peer.events (p : S3Peer) : IO (List String) := p.log.read
+
+/-- The event cell that settles when the peer parses the request at this
+1-based position, with its payload, reply inbox and sid. Awaiting it is an
+event wait: no clock value and no polling. -/
+def S3Peer.requestParsed (p : S3Peer) (index : Nat) :
+    IO (Task.Task (String × String × String)) := do
+  let cells ← p.requestCells.atomically do return (← get)
+  match cells.toArray[index - 1]? with
+  | some (cell, token) => pure ⟨cell, token⟩
+  | none =>
+    throw (IO.userError
+      s!"ClientPeers: request observation {index} was not allocated")
 
 /-- Wake the peer's control loop once. -/
 private def s3Wake (p : S3Peer) : Task.Async Unit :=
@@ -1315,6 +1346,15 @@ private def S3Peer.handlePub (p : S3Peer) (subject : String)
           [({ payload := payload, inbox := inbox, sid := sid } : S3Request)] }))
       Task.EAsync.ofAsync (Task.Async.ofIO (p.log.note
         s!"REQ {payload} {inbox} {sid}"))
+      let index ← Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+        return (← get).requests.length))
+      let cells ← Task.EAsync.ofAsync
+        (Task.Async.ofIO (p.requestCells.atomically do return (← get)))
+      match cells.toArray[index - 1]? with
+      | some (cell, _) => do
+        let push ← Task.EAsync.ofAsync Task.Async.push
+        Task.EAsync.ofAsync (Task.Join.resolveFirst cell push (payload, inbox, sid))
+      | none => pure ()
     | none =>
       Task.EAsync.ofAsync (Task.Async.ofIO (p.log.note
         s!"REQ missing-sub {payload} {inbox}"))
