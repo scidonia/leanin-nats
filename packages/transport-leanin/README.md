@@ -42,11 +42,13 @@ The package's Lake `require` names that commit (`lakefile.lean:33`) and
 `lake-manifest.json` records the same resolution. Outside Nix, Lake fetches the
 pin into this package's own `.lake/packages` directory.
 
-The root flake's `leanin` source input (`flake.nix:26-29`) and `flake.lock` are
-a separate declaration: the flake pins and locks its own source tree, while the
-package's Lake `require` and manifest resolve the package's dependency. A
-change to one does not move the other, and the sandbox check stages the flake's
-declared source at the package's `.lake/packages/leanin` path.
+The root flake's `leanin` source input and its `flake.lock` entry are distinct
+from the package's Lake dependency: the flake pins its own source tree, while
+the package's Lake `require` and manifest resolve the package's dependencies.
+A change to one does not move the other. The sandbox check stages the flake's
+`leanin` source at this package's `.lake/packages/leanin` path and its
+`sc-tls-lean-v06` source (`sc_tls` v0.6.0) at `.lake/packages/sc_tls`, which
+the Lake override uses to resolve the inherited dependency without a network fetch.
 
 LeanIn v0.9.1 requires `sc_tls` v0.6.0. Lake resolves it as an inherited
 dependency, recorded in `lake-manifest.json` at revision
