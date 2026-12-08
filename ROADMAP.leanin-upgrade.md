@@ -358,6 +358,30 @@ its paths re-runs its selectors on the settled tree.
           ]
         }
       ]
+    },
+    {
+      "revision": 9,
+      "source": "#user",
+      "reason": "L4 never changed Channel.lean; remove it from L4's owned paths so L7 owns the Channel slice",
+      "changes": [
+        {
+          "item": "L4",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin/NatsTransport/LeanIn/Client.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ClientPeers.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractClient.lean"
+          ],
+          "to": [
+            "packages/transport-leanin/NatsTransport/LeanIn/Client.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ClientPeers.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractClient.lean"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -529,7 +553,6 @@ its paths re-runs its selectors on the settled tree.
       ],
       "ownedPaths": [
         "packages/transport-leanin/NatsTransport/LeanIn/Client.lean",
-        "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean",
         "packages/transport-leanin/NatsTransportLeanInTest/ClientPeers.lean",
         "packages/transport-leanin/NatsTransportLeanInTest/ContractClient.lean"
       ],
@@ -549,12 +572,39 @@ its paths re-runs its selectors on the settled tree.
       "commit": "leanin: own the client session on its carrier"
     },
     {
+      "id": "L4b",
+      "title": "Queue-group subscription on the client",
+      "outcome": "The public transport client accepts an optional NATS queue group on subscribe and the service can place per-carrier subscriptions in one group; existing no-queue subscriptions are unchanged.",
+      "dependsOn": [
+        "L4"
+      ],
+      "consumes": [
+        "CLIENT"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/NatsTransport/LeanIn/Client.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ClientPeers.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractClient.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/l4b-queue-group",
+      "evidence": [
+        "Client.subscribe accepts an optional queue argument and passes it to Nats.Client.Session.subscribe",
+        "the existing no-queue client selectors, including cross-call, pass",
+        "a queue-group test observes two subscribers in one group receiving one request between them"
+      ],
+      "commit": "leanin: add the queue-group subscription edge"
+    },
+    {
       "id": "L5",
       "title": "Run service handlers on several carriers",
       "outcome": "Independent accepted requests run handlers on more than one carrier, while a handler machine's own awaits stay on its carrier through a capability environment; drain still waits for accepted handlers and their replies. The LeanIn HTTP client is under construction and plugs into the generic runOn capability later.",
       "dependsOn": [
         "L3",
-        "L4"
+        "L4",
+        "L4b"
       ],
       "consumes": [
         "SERVICE",
