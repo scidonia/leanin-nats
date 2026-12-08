@@ -1164,7 +1164,9 @@ event wait: no clock value and no polling. -/
 def S3Peer.requestParsed (p : S3Peer) (index : Nat) :
     IO (Task.Task (String × String × String)) := do
   let cells ← p.requestCells.atomically do return (← get)
-  match cells.toArray[index - 1]? with
+  -- `index` is 1-based, so zero names no observation: `Nat` subtraction
+  -- saturates, and `index - 1` alone would select the first cell for it.
+  match (if index == 0 then none else cells.toArray[index - 1]?) with
   | some (cell, token) => pure ⟨cell, token⟩
   | none =>
     throw (IO.userError
