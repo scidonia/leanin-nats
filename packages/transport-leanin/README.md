@@ -183,9 +183,9 @@ The public operations are:
 
 - `Client.start` (the configuration above, plus an optional clock parameter
   used by the greeting-deadline contracts)
-- `Client.publish client subject payload headers?` — emits one `PUB` when the
-  optional `headers?` argument is absent and one `HPUB` when it is present, in
-  the transition's effect order.
+- `Client.publish client subject payload (headers : Option Nats.Headers.HeaderBlock := none)`
+  emits a `PUB` when `headers` is `none` and an `HPUB` when the block is `some`,
+  preserving the transition's effect order.
 - `Client.subscribe client subject options` — returns a `Subscription` whose
   `Subscription.next` takes the oldest message, then `none` after
   `unsubscribe` or the client's end.
@@ -379,8 +379,8 @@ setting that skips verification.
 
 - There is no reconnect and no subscription replay; a dropped connection ends
   the client with its typed cause.
-- `Client.publish` accepts optional headers; a present `headers?` block is
-  carried in an `HPUB`.
+- `Client.publish client subject payload (headers : Option Nats.Headers.HeaderBlock := none)`
+  emits a `PUB` for `none` and an `HPUB` carrying the block for `some`.
 - The service responder and machine-handler surface is present: the service
   driver carries the `service`, `machine`, `drain` and `failure` contracts. The
   JetStream transport adapter
