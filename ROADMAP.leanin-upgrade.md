@@ -316,6 +316,10 @@ its paths re-runs its selectors on the settled tree.
     {
       "interface": "CLIENT",
       "commit": "04a4763"
+    },
+    {
+      "interface": "SERVICE",
+      "commit": "7180605"
     }
   ],
   "items": [
