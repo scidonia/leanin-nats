@@ -1,10 +1,9 @@
 # LeanIn transport upgrade
 
-`packages/transport-leanin` carries the NATS client on the LeanIn runtime. Its
-LeanIn pin is `c1f95f08` (v0.6.1); the runtime has since released v0.7.0 through
-v0.9.1. The pure core is unchanged: this work moves the package's dependency,
-restores its contract evidence, and then adopts the runtime's owner-local
-execution and multi-carrier serving model.
+`packages/transport-leanin` carries the NATS client on the LeanIn runtime. It
+was pinned at `c1f95f08` (v0.6.1); this work moves it to v0.9.1 (`b365502`). The
+pure core is unchanged: the work restores the package's contract evidence and
+then adopts the runtime's owner-local execution and multi-carrier serving model.
 
 ## Landing order
 
