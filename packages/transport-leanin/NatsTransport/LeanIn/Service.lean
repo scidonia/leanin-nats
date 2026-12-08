@@ -1235,7 +1235,16 @@ bundle's handler by `Session.request_adds_one_pending`.
 counters); every bundle in `bundles` shares that environment type. The machine
 route does not call the core `respond`: the machine produces its own typed
 `Answer` at its handler's contract, and the shell completes the entry with
-`Session.completeWith` exactly as the `IO` route does. -/
+`Session.completeWith` exactly as the `IO` route does.
+
+The environment is also where an application-supplied push value may travel.
+The `push` every machine's `run` receives is the shell's shared route — the
+shell uses the same value for acceptance, publication, and cancellation, whose
+completions may arrive on a thread that owns no carrier queue. A
+`Capability.push` value supplied in the environment has that same type; the
+service forwards the environment it is given without reading this field, and
+keeps its own cross-thread routes. Whether such a value keeps a handler's
+continuation on its own carrier is unverified. -/
 def startMachine {Env : Type} (client : Client) (env : Env)
     (bundles : List (MachineHandler Env)) (subjects : List String) :
     LeanIn.Task.EAsync ClientError Responder :=
