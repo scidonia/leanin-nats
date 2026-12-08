@@ -29,6 +29,12 @@ service runtime and the owner-local client, and the fourth is the final
 documentation sweep. The four independent items at the second level are the
 concurrent work; the one-wide levels are joins rather than serialized slices.
 
+L1 also records the stale LeanIn pin and `leanintls` claims in `README.md`,
+`docs/architecture.md` and `packages/README.md` with a one-line inaccuracy note.
+Those pages are otherwise unchanged until the documentation item; L6 owns the
+full correction and removes the note. The shared surface exists only for that
+record.
+
 ## The runtime facts this plan rests on
 
 - v0.8.1 added `Runtime.withCarrierLoop` and `Runtime.runOn`: a carrier loop can
@@ -100,6 +106,28 @@ its paths re-runs its selectors on the settled tree.
           ]
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#user",
+      "reason": "The user authorized L1 to record the stale root-doc claims in place; L6 keeps the full correction",
+      "changes": [
+        {
+          "item": "L1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin"
+          ],
+          "to": [
+            "packages/transport-leanin",
+            "README.md",
+            "docs/architecture.md",
+            "packages/README.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -153,7 +181,10 @@ its paths re-runs its selectors on the settled tree.
       "outcome": "packages/transport-leanin builds against LeanIn v0.9.1 and sc_tls v0.6.0, and the channel and client contract assertions pass after only fixture-level corrections for the harness clock unit and loop lifetime.",
       "dependsOn": [],
       "ownedPaths": [
-        "packages/transport-leanin/"
+        "packages/transport-leanin",
+        "README.md",
+        "docs/architecture.md",
+        "packages/README.md"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
