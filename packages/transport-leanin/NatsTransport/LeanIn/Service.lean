@@ -948,22 +948,70 @@ private def machineAdmit {Env : Type} (bundles : List (MachineHandler Env))
               else
                 return none)
 
+namespace Responder
+
+/-- The operations behind a responder, kept in a private spec so the public type
+has no public eliminator: no `casesOn` can hand out the client, the fault queue,
+or the drain computation behind an instance. -/
+private structure ResponderImpl where
+  /-- The client the responder serves on. -/
+  client : Client
+  /-- Faults the handler and publication paths reported, in order. -/
+  faults : FaultQueue
+  /-- The graceful stop: stop admitting, wait for every accepted handler and
+  publication, wait the fault fence, and leave the client open. -/
+  drainAction : LeanIn.Task.EAsync ClientError Unit
+
+/-- The responder's representation and the read-only operations over it.
+
+The type is the spec's `ty`, so the public declaration below is an abstract type:
+its implementation is not exposed, and every operation a caller can perform is
+one of the closures here. -/
+private structure Spec where
+  /-- The responder value's own type. -/
+  ty : Type
+  /-- Wrap an implementation as the public value. -/
+  ofImpl : ResponderImpl → ty
+  /-- The client the responder serves on. -/
+  client : ty → Client
+  /-- The graceful stop. -/
+  drain : ty → LeanIn.Task.EAsync ClientError Unit
+  /-- The next fault a handler or publication path reported. -/
+  nextFault : ty → LeanIn.Task.Async (Option String)
+
+private def specImpl : Spec where
+  ty := ResponderImpl
+  ofImpl := id
+  client := fun responder => responder.client
+  drain := fun responder => responder.drainAction
+  nextFault := fun responder => awaitFault responder.faults
+
+private opaque spec : Spec := specImpl
+
+end Responder
+
 /-- A running responder.
 
 The caller owns the responder client and closes it when the responder is no
 longer wanted; `start` leaves it open because later accepted work may still be
 publishing on it. `drain` is the graceful stop and leaves that same client open
-for the caller to close afterwards. -/
-structure Responder where
-  /-- The client the responder serves on. -/
-  client : Client
-  /-- Faults the handler and publication paths reported, in order. -/
-  private faults : FaultQueue
-  /-- The graceful stop: stop admitting, wait for every accepted handler and
-  publication, wait the fault fence, and leave the client open. -/
-  private drainAction : LeanIn.Task.EAsync ClientError Unit
+for the caller to close afterwards.
+
+Construction is sealed: only the routes in this module make a value of this
+type, and its representation and operations are the private spec above, so a
+caller can read the client, wait for the drain, or read the next fault, and
+nothing else. -/
+def Responder : Type := (Responder.spec).ty
 
 namespace Responder
+
+/-- The client the responder serves on.
+
+The caller owns this client and closes it when the responder is no longer
+wanted. `start` leaves it open because later accepted work may still publish on
+it, and `drain` leaves it open for the caller to close afterwards. -/
+def client (responder : Responder) : Client :=
+  (spec).client responder
 
 /-- Stop admitting requests and wait until every accepted handler and its
 response publication attempt have finished, then wait the fault fence.
@@ -988,7 +1036,7 @@ leaves the client open keeps the queue readable. An accepted entry an abrupt
 close cancelled is already settled, so this returns without waiting for its late
 completion. -/
 def drain (responder : Responder) : LeanIn.Task.EAsync ClientError Unit :=
-  responder.drainAction
+  (spec).drain responder
 
 /-- The next fault a handler or publication path reported, or `none` once the
 fault queue ends.
@@ -1011,7 +1059,7 @@ stale waiter entry that the next report or close prunes. A bounded read
 whose reader is gone, and a reader that wakes to find the fault taken by a
 concurrent reader parks again rather than reporting a fault it never saw. -/
 def nextFault (responder : Responder) : LeanIn.Task.Async (Option String) :=
-  awaitFault responder.faults
+  (spec).nextFault responder
 
 end Responder
 
@@ -1150,7 +1198,7 @@ private def startWith {Req : Type} (client : Client) (service : Nats.Service.Ser
       LeanIn.Task.background
         (serveGuarded service model handoffs shell entries (admit model handoffs) faults
           release handoffHold seamClock lifecycle finalizer subscription)
-    return { client, faults, drainAction }
+    return (Responder.spec).ofImpl { client, faults, drainAction }
 
 /-- Start serving a core service over a client: subscribe to each exact subject
 key once and answer every request with the core session's response.
