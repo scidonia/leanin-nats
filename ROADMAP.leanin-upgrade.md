@@ -679,7 +679,8 @@ its paths re-runs its selectors on the settled tree.
         "L2",
         "L5",
         "L7",
-        "L8"
+        "L8",
+        "L9"
       ],
       "ownedPaths": [
         "README.md",
@@ -779,6 +780,44 @@ its paths re-runs its selectors on the settled tree.
         "the client, service and full flake union gates pass"
       ],
       "commit": "leanin: pin v0.9.2 and close the deferred follow-ups"
+    },
+    {
+      "id": "L9",
+      "title": "Run the L5 service topology on the v0.9.2 collector",
+      "outcome": "Several carriers accept independent service requests without serialising through one executor; a handler's own same-carrier runOn continuation stays on its carrier; drain waits for accepted handlers and their replies; the per-carrier connection and queue-group shape is recorded.",
+      "dependsOn": [
+        "L4b",
+        "L5",
+        "L8"
+      ],
+      "consumes": [
+        "SERVICE",
+        "CLIENT"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+        "packages/transport-leanin/NatsTransport/LeanIn/Handler.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ServicePeers.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+        "packages/transport-leanin/tests/L4-service.contract.md",
+        "packages/transport-leanin/tests/L4-service-drain.contract.md",
+        "packages/transport-leanin/tests/L4-service-failure.contract.md"
+      ],
+      "overlap": "serialize",
+      "order": 9,
+      "overlapNote": "The L5 structural Handler/Service slice and tests are the starting point; the collector is cfc68e72 with the L4b queue and the L8 v0.9.2 pin.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/l9-l5-topology",
+      "evidence": [
+        "several carriers accept independent service requests and handlers run concurrently",
+        "a handler's own same-carrier runOn continuation is observed on its carrier; the capability is application-supplied, not a shell-supplied push",
+        "drain waits for accepted handlers and their replies",
+        "the per-carrier connection and queue-group shape is recorded",
+        "the service selectors and the topology test pass"
+      ],
+      "commit": "leanin: run the L5 service topology"
     }
   ]
 }
