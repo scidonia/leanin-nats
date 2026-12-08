@@ -604,7 +604,8 @@ its paths re-runs its selectors on the settled tree.
       "dependsOn": [
         "L3",
         "L4",
-        "L4b"
+        "L4b",
+        "L8"
       ],
       "consumes": [
         "SERVICE",
@@ -637,11 +638,12 @@ its paths re-runs its selectors on the settled tree.
     {
       "id": "L6",
       "title": "Record the pin and architecture",
-      "outcome": "The repository's documentation names LeanIn v0.9.1, sc_tls v0.6.0 and the current TLS boundary, and contains no stale v0.6.1 or leanintls claims in the named files.",
+      "outcome": "The repository's documentation names LeanIn v0.9.2, sc_tls v0.6.0 and the current TLS boundary, and contains no stale v0.6.1 or leanintls claims in the named files.",
       "dependsOn": [
         "L2",
         "L5",
-        "L7"
+        "L7",
+        "L8"
       ],
       "ownedPaths": [
         "README.md",
@@ -684,8 +686,6 @@ its paths re-runs its selectors on the settled tree.
       "ownedPaths": [
         "packages/transport-leanin/NatsTransport/LeanIn/Tls.lean",
         "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean",
-        "packages/transport-leanin/lakefile.lean",
-        "packages/transport-leanin/lake-manifest.json",
         "packages/transport-leanin/NatsTransportLeanInTest/ContractChannel.lean",
         "packages/transport-leanin/NatsTransportLeanInTest/ChannelPeers.lean"
       ],
@@ -698,10 +698,50 @@ its paths re-runs its selectors on the settled tree.
       "branch": "wi/l7-tls-boundary",
       "evidence": [
         "the decision and its reason are recorded where the TLS boundary lives",
-        "TLS1 through TLS9 and WSS1 through WSS4 pass on the chosen boundary",
+        "channel TLS1 through TLS8, channel WSS1/WSS3 and public-client WSS1 through WSS4 pass on the chosen boundary; channel WSS2's exact-message assertion is the L6/upstream C11 gap; TLS9 is transport-tcp, cross-package",
         "the package does not gain a second OpenSSL bridge"
       ],
       "commit": "leanin: settle the verified TLS boundary"
+    },
+    {
+      "id": "L8",
+      "title": "Pin LeanIn v0.9.2 and close the deferred follow-ups",
+      "outcome": "LeanIn is pinned to v0.9.2; the L4 client C4 reports the typed .closed on a released owning loop and is asserted; the L3 machine test no longer uses its local harness-clock adapter and exercises the #71 path; the tests use Runtime.runFresh where a pre-bound listener is involved; the union gate is green.",
+      "dependsOn": [
+        "L2",
+        "L3",
+        "L4",
+        "L4b"
+      ],
+      "consumes": [
+        "CLIENT"
+      ],
+      "ownedPaths": [
+        "flake.nix",
+        "flake.lock",
+        "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractClient.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ClientPeers.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ServicePeers.lean",
+        "packages/transport-leanin/tests/L4-service.contract.md"
+      ],
+      "overlap": "serialize",
+      "order": 8,
+      "overlapNote": "The flake/package pins and the L3/L4 test files are shared with landed items; L8 is the follow-up.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/l8-leanin-092",
+      "evidence": [
+        "the flake input, package require and manifest all name the v0.9.2 commit and the flake check builds",
+        "the L4 released-loop write/close C4 scenario is red on v0.9.1 and green as the typed .closed on v0.9.2",
+        "the L3 machine test no longer uses the test-local harness-clock adapter; the connected-connect-then-harness path passes",
+        "the test setup uses Runtime.runFresh where a pre-bound listener is involved",
+        "the client, service and full flake union gates pass"
+      ],
+      "commit": "leanin: pin v0.9.2 and close the deferred follow-ups"
     }
   ]
 }
