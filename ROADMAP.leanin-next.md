@@ -349,6 +349,76 @@ prepared now and dispatched once the external release lands.
         "the harness change is confined to examples/jetstream-service"
       ],
       "commit": "jetstream: stabilize the example group trace"
+    },
+    {
+      "id": "T1",
+      "title": "WebSocket codecs on sc-http-lean v0.9.0",
+      "outcome": "Both WebSocket carriers (`transport-ws` and `transport-leanin`) build and pass their contracts on sc-http-lean v0.9.0, with the API drift resolved.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "packages/transport-ws/",
+        "packages/transport-leanin/",
+        "flake.nix",
+        "flake.lock"
+      ],
+      "overlap": "advisory",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/t1-sc-http-090",
+      "evidence": [
+        "the transport-ws and transport-leanin lake manifests resolve sc-http-lean v0.9.0",
+        "both WS contract suites pass against the v0.9.0 codecs",
+        "the full flake check is green"
+      ],
+      "commit": "ws: move the codecs to sc-http-lean v0.9.0"
+    },
+    {
+      "id": "T2",
+      "title": "TLS on sc-tls-lean v0.6.0 for every carrier",
+      "outcome": "The std.async TCP, WebSocket and leanin carriers all use the shared sc-tls-lean v0.6.0 session, replacing the repo's own transport-tls and the transport-ws v0.1.0 pin.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "packages/transport-tls/",
+        "packages/transport-tcp/",
+        "packages/transport-ws/",
+        "packages/transport-leanin/",
+        "flake.nix",
+        "flake.lock"
+      ],
+      "overlap": "advisory",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/t2-sc-tls-060",
+      "evidence": [
+        "the transport-ws and transport-leanin manifests resolve sc-tls-lean v0.6.0",
+        "the transport-tcp TLS path uses sc-tls-lean rather than the repo-local stream",
+        "the TCP/WS/leanin TLS and wss contracts pass",
+        "the full flake check is green"
+      ],
+      "commit": "tls: use sc-tls-lean v0.6.0 on every carrier"
+    },
+    {
+      "id": "T3",
+      "title": "Shared reconnect lifecycle for the WebSocket and leanin carriers",
+      "outcome": "The WebSocket and leanin channels reconnect, retry and replay with the same lifecycle as the std.async TCP client, without duplicating the TCP logic.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "packages/transport-ws/",
+        "packages/transport-leanin/"
+      ],
+      "overlap": "advisory",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/t3-reconnect",
+      "evidence": [
+        "a dropped WebSocket and a dropped leanin connection re-establish with buffered replay like the TCP client",
+        "the existing carrier contracts remain green",
+        "the reconnect behaviour is shared, not copied per carrier"
+      ],
+      "commit": "client: share the reconnect lifecycle across carriers"
     }
   ]
 }
