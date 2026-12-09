@@ -320,6 +320,46 @@ prepared now and dispatched once the external release lands.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 11,
+      "source": "#steering",
+      "reason": "T2 owns the example manifests, not the whole examples tree (S3 owns its example)",
+      "changes": [
+        {
+          "item": "T2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-tls",
+            "packages/transport-tcp",
+            "packages/transport-ws",
+            "packages/transport-leanin",
+            "flake.nix",
+            "flake.lock",
+            "README.md",
+            "packages/README.md",
+            "AGENTS.md",
+            "docs/architecture.md"
+          ],
+          "to": [
+            "packages/transport-tls",
+            "packages/transport-tcp",
+            "packages/transport-ws",
+            "packages/transport-leanin",
+            "flake.nix",
+            "flake.lock",
+            "README.md",
+            "packages/README.md",
+            "AGENTS.md",
+            "docs/architecture.md",
+            "code_map/boundaries.md",
+            "scripts/check.sh",
+            "examples/*/lake-manifest.json"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -506,7 +546,10 @@ prepared now and dispatched once the external release lands.
         "README.md",
         "packages/README.md",
         "AGENTS.md",
-        "docs/architecture.md"
+        "docs/architecture.md",
+        "code_map/boundaries.md",
+        "scripts/check.sh",
+        "examples/*/lake-manifest.json"
       ],
       "overlap": "serialize",
       "profile": "Standard",
