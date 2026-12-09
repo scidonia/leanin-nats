@@ -11,6 +11,7 @@ import NatsTest.Wire
 import NatsTest.Auth
 import NatsTest.Connection
 import NatsTest.Client
+import NatsTest.Recovery
 import NatsTest.JetStream
 import NatsTest.JwtHandshake
 import NatsTest.Service
@@ -23,11 +24,12 @@ def main : IO UInt32 := do
   let auth ← NatsTest.Auth.run
   let connection ← NatsTest.Connection.run
   let client ← NatsTest.Client.run
+  let recovery ← NatsTest.Recovery.run
   let jetstream ← NatsTest.JetStream.run
   let jwtHandshake ← NatsTest.JwtHandshake.run
   let service ← NatsTest.Service.run
   let ok ← summarize
-    (wire ++ info ++ auth ++ connection ++ client ++ jetstream ++ jwtHandshake ++ service)
+    (wire ++ info ++ auth ++ connection ++ client ++ recovery ++ jetstream ++ jwtHandshake ++ service)
   if ok then
     return 0
   else
