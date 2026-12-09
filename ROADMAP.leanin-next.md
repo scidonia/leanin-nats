@@ -386,7 +386,7 @@ prepared now and dispatched once the external release lands.
         "flake.nix",
         "flake.lock"
       ],
-      "overlap": "advisory",
+      "overlap": "serialize",
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
@@ -408,7 +408,7 @@ prepared now and dispatched once the external release lands.
         "packages/transport-ws/",
         "packages/transport-leanin/"
       ],
-      "overlap": "advisory",
+      "overlap": "serialize",
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
