@@ -134,7 +134,7 @@
               openssl
               # LeanIn's `netuv` shim compiles against `uv.h` and links `-luv`;
               # libuv is that package's other native dependency, alongside the
-              # OpenSSL `leanintls` uses.
+              # OpenSSL `sc_tls` uses.
               libuv
               libuv.dev
               git
