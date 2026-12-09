@@ -137,11 +137,13 @@ The deadline is long enough that a settlement by timeout cannot pass. -/
 def checkRequestNoResponders (checks : Checks) (port : UInt16) : IO Unit :=
   checks.check "request: a request to an unsubscribed subject settles as noResponders" do
     let client ← startClient checks port
-    let result ← client.request "transport.checks.no-responders" "x".toUTF8 5000
+    let call ← IO.asTask (client.request "transport.checks.no-responders" "x".toUTF8 5000)
+    let result ← IO.wait call
     let _ ← client.close
     match result with
-    | .ok (.error .noResponders) => pure (.ok ())
-    | other => pure (.error s!"expected a noResponders settlement, got: {describeRequest other}")
+    | .error failure => pure (.error s!"the request task failed: {failure}")
+    | .ok (.ok (.error .noResponders)) => pure (.ok ())
+    | .ok other => pure (.error s!"expected a noResponders settlement, got: {describeRequest other}")
 
 /-- A request to a live subscriber that never answers settles as the caller's
 deadline, through the core's timeout input rather than a hang.
