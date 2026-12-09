@@ -27,6 +27,26 @@ prepared now and dispatched once the external release lands.
           ]
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#steering",
+      "reason": "S2 owns the service core and NatsTest; the transport ContractService driver is a boundary, not an editable row",
+      "changes": [
+        {
+          "item": "S2",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "the service contract driver selects the new rows",
+            "the existing service scenarios remain green"
+          ],
+          "to": [
+            "the NatsTest service checks exercise the new ADR-32 rows",
+            "the existing service scenarios remain green"
+          ]
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -69,7 +89,7 @@ prepared now and dispatched once the external release lands.
       "delivery": "pr",
       "branch": "wi/s2-service-adr32",
       "evidence": [
-        "the service contract driver selects the new rows",
+        "the NatsTest service checks exercise the new ADR-32 rows",
         "the existing service scenarios remain green"
       ],
       "commit": "service: implement the deferred ADR-32 semantics"
