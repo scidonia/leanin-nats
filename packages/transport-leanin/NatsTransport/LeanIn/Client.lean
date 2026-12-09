@@ -1548,7 +1548,8 @@ private inductive EffectStop where
   /-- The connection was lost. -/
   | lost (loss : Loss)
 
-/-- Carry out one transition's effects in order.
+/-- Carry out one transition's effects in order, settling a `flushClosed` with
+`flushClose`.
 
 Each `send` is written whole before the next effect runs, so the wire order is
 the session's effect order. A failed write stops the walk and reports the loss;
@@ -1563,8 +1564,14 @@ timeout or close reaches exactly the call that began that request. A delivery
 naming a sid with no mailbox, or a settlement for a handle nobody waits on, is
 an internal invariant failure and ends the client loudly instead of dropping a
 caller's outcome. A `buffer` effect belongs to the offline command paths and
-reaches this walk only if that boundary is broken, so it is reported loudly. -/
-private partial def executeEffects (connection : Option Channel)
+reaches this walk only if that boundary is broken, so it is reported loudly.
+
+The flush cause belongs to the caller because the same session effect reaches
+two decisions: a connection loss this client recovers from fails the flush with
+the connection's own close, while a session-level request for a replacement —
+which this client answers terminally — fails it with the end's cause. -/
+private partial def executeEffectsWith (flushClose : ClientError)
+    (connection : Option Channel)
     (mailboxes : List MailboxEntry) (events : Mailbox Nats.Event)
     (requests : List RequestWaiter) (flushes : List FlushWaiter) :
     List Nats.Client.Session.Effect → LeanIn.Task.EAsync ClientError EffectStop
@@ -1581,23 +1588,23 @@ private partial def executeEffects (connection : Option Channel)
         if ← LeanIn.Task.EAsync.ofAsync (C4Seam.holdAfterSend rest) then
           LeanIn.Task.EAsync.ofAsync C4Seam.holdUntilReleased
         else pure ()
-        executeEffects connection mailboxes events requests flushes rest
+        executeEffectsWith flushClose connection mailboxes events requests flushes rest
   | .deliver sid msg :: rest =>
     match mailboxes.find? (fun entry => entry.sid == sid) with
     | some entry => do
       LeanIn.Task.EAsync.ofAsync (Mailbox.push entry.mailbox msg)
-      executeEffects connection mailboxes events requests flushes rest
+      executeEffectsWith flushClose connection mailboxes events requests flushes rest
     | none =>
       throw (.protocol
         s!"the session delivered to subscription {sid}, which has no mailbox")
   | .event event :: rest => do
     LeanIn.Task.EAsync.ofAsync (Mailbox.push events event)
-    executeEffects connection mailboxes events requests flushes rest
+    executeEffectsWith flushClose connection mailboxes events requests flushes rest
   | .settle settlement :: rest =>
     match requests.find? (fun waiter => waiter.handle == settlement.handle) with
     | some waiter => do
       LeanIn.Task.EAsync.ofAsync (ResultCell.offer waiter.cell settlement.result)
-      executeEffects connection mailboxes events requests flushes rest
+      executeEffectsWith flushClose connection mailboxes events requests flushes rest
     | none =>
       throw (.protocol
         s!"the session settled request handle {settlement.handle}, which nobody waits on")
@@ -1606,14 +1613,22 @@ private partial def executeEffects (connection : Option Channel)
       "the session asked to buffer a publication while a connection was attached")
   | .flushClosed id :: rest =>
     match flushes.find? (fun waiter => waiter.id == id) with
-    | none => executeEffects connection mailboxes events requests flushes rest
+    | none => executeEffectsWith flushClose connection mailboxes events requests flushes rest
     | some waiter => do
       LeanIn.Task.EAsync.ofAsync
-        (ResultCell.offer waiter.cell (.error .flushConnectionClosed))
-      executeEffects connection mailboxes events requests
+        (ResultCell.offer waiter.cell (.error flushClose))
+      executeEffectsWith flushClose connection mailboxes events requests
         (flushes.filter (fun other => other.id != id)) rest
   | .reconnect cause :: _ => pure (.lost (.session cause))
   | .closed cause :: _ => pure (.ended cause)
+
+/-- Carry out one transition's effects, failing a flush the connection closed
+with that connection's own typed failure. -/
+private def executeEffects (connection : Option Channel)
+    (mailboxes : List MailboxEntry) (events : Mailbox Nats.Event)
+    (requests : List RequestWaiter) (flushes : List FlushWaiter) :
+    List Nats.Client.Session.Effect → LeanIn.Task.EAsync ClientError EffectStop :=
+  executeEffectsWith .flushConnectionClosed connection mailboxes events requests flushes
 
 /-- Apply an offline command's buffered effects in order.
 
@@ -2218,13 +2233,47 @@ private def pumpStep (client : Client) (engine : Engine) (bytes : ByteArray) :
         (some (.handshake error)) engine.mailboxes
       pure (keeper, true)
     | .ok outcome =>
-      match ← captureOutcome (executeEffects engine.channel engine.mailboxes client.events
-          engine.requests engine.flushes outcome.effects) with
+      -- A read whose effects end in `reconnect` is a session-level request for
+      -- a replacement — the parser's malformed remainder, a stale connection,
+      -- or a retried authorization failure — and this client answers it
+      -- terminally. The connection's own `flushClosed` effects report the
+      -- flushes still pending at that loss, so those callers end with the
+      -- client's cause; a flush the same read acknowledged left the pending set
+      -- before the loss and is resolved from the difference instead.
+      let refusal? :=
+        outcome.effects.findSome? fun effect =>
+          match effect with
+          | .reconnect reason => some reason
+          | _ => none
+      let refusedFlushes :=
+        outcome.effects.filterMap fun effect =>
+          match effect with
+          | .flushClosed id => some id
+          | _ => none
+      -- A refused connection reports every flush it still held; a refusal that
+      -- keeps its connection (an authorization failure) reports none and leaves
+      -- them in the advanced session, so the still-pending set is read from
+      -- whichever of the two holds it. Any other flush this read carried was
+      -- answered by its own `PONG`.
+      let unacknowledged :=
+        match outcome.state.connection.phase with
+        | .awaitingInfo => refusedFlushes
+        | _ => outcome.state.connection.pendingFlushes
+      let flushClose :=
+        match refusal? with
+        | some reason => .protocol reason
+        | none => .flushConnectionClosed
+      match ← captureOutcome (executeEffectsWith flushClose engine.channel
+          engine.mailboxes client.events engine.requests engine.flushes
+          outcome.effects) with
       | .error error => do
         let (keeper, _) ← finishTerminal client engine engine (some error) engine.mailboxes
         pure (keeper, true)
       | .ok (.lost loss) => do
         let advanced := { engine with session := outcome.state }
+        if refusal?.isSome then
+          resolveFlushWaiters unacknowledged advanced.flushes
+        else pure ()
         let keeper ← handleLost client advanced loss
         pure (keeper, keeper.closed)
       | .ok (.ended cause) => do
