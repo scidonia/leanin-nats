@@ -8,8 +8,9 @@
 > that session's OpenSSL bridge. The earlier pins (`v0.9.1`,
 > `b365502`, `be15e0f`, `a8e1252`) and the `leanintls` wording below are the
 > earlier record. Current interface,
-> selectors, service topology, TLS coverage and the open channel WSS2/C11 gap
-> are in `packages/transport-leanin/README.md`.
+> selectors, service topology, TLS coverage, and the passing channel WSS2/C11
+> refusal `the server's certificate chain did not verify` with no untrusted
+> Upgrade are in `packages/transport-leanin/README.md`.
 
 ## Purpose
 

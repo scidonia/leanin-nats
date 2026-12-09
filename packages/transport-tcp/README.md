@@ -10,6 +10,7 @@ here, and this package changes no core module.
 | file | what it is |
 |---|---|
 | `NatsTransport/Channel.lean` | the socket: resolve, connect, read, write, flush, close, and the TLS upgrade over the connected socket |
+| `NatsTransport/TLS.lean` | the direct `tls://` stream: `Nats.Transport.TLS.Config`, `Error` and `establish` over an already-connected socket, driving the shared `sc_tls` v0.6.0 session and its pump |
 | `NatsTransport/Client.lean` | the read loop, the handshake, the effect executor, and the caller's commands, including `Client.subscribeWithQueue`, which puts a queue group in the `SUB` frame |
 | `NatsTransport/Service.lean` | the TCP operations over the core's shared responder runtime |
 | `NatsTransport/JetStream.lean` | the submit adapter: publish-with-acknowledgement and submit-and-wait over the client, driving the core's pure `Nats.JetStream.Submit` model; not an advertised route, and its `submit` path is exercised by JS1–JS3 through `JetStreamServiceCaller` under the service example's local `nats-server` v2.15.3 scenarios — service-composition coverage, not a dedicated adapter-package broker contract |
@@ -64,8 +65,9 @@ used unchanged — the default port stays `4222`, and no URI is parsed.
 
 The server's protocol fixes the order. `start` opens the raw TCP socket, reads
 the first plaintext `INFO` frame, and only then upgrades that same connection
-through the shared `packages/transport-tls` stream
-(`NatsTransport/Client.lean:640-655`). The one `connectTimeoutMs` deadline covers
+through `Nats.Transport.TLS` over the shared `sc_tls` v0.6.0 session
+(`NatsTransport/TLS.lean`; `NatsTransport/Client.lean:777-811`). The one
+`connectTimeoutMs` deadline covers
 the greeting and the handshake. After the peer is verified the saved `INFO` is
 fed to a session whose carrier fact says TLS, so the client sends `CONNECT`
 with `tls_required:true` over the TLS stream. No `CONNECT` is sent and no byte
@@ -395,8 +397,8 @@ direct-TLS contracts are the slow set and are skipped there.
 The core's proofs are the core's evidence. What this package trusts is Lean's
 standard library asynchronous IO and the libuv underneath it: socket connect,
 send, receive, timer and shutdown are library code, not this repository's
-proof. For direct TLS it also trusts the shared `packages/transport-tls`
-OpenSSL bridge: OpenSSL makes the peer's trust, chain and host-name decisions,
+proof. For direct TLS it also trusts the shared `sc_tls` v0.6.0 OpenSSL
+session: OpenSSL makes the peer's trust, chain and host-name decisions,
 and the direct-TLS contracts observe the refusals and the accepted connections
 rather than proving that a peer was verified. This package adds no theorem. The
 checks observe behavior against a real server; they do not establish it for

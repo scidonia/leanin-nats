@@ -34,7 +34,7 @@ import Std.Async.TCP
 import Std.Sync.Channel
 import Std.Sync.Mutex
 import Std.Async.Timer
-import NatsTransportTls.TLS
+import NatsTransport.TLS
 
 namespace Nats
 namespace Transport

@@ -38,7 +38,6 @@
         "leanin": "leanin",
         "nixpkgs": "nixpkgs",
         "sc-http-lean": "sc-http-lean",
-        "sc-tls-lean": "sc-tls-lean",
         "sc-tls-lean-v06": "sc-tls-lean-v06"
       }
     },
@@ -59,6 +58,7 @@
         "type": "github"
       }
     },
+<<<<<<< HEAD
     "sc-tls-lean": {
       "flake": false,
       "locked": {
@@ -76,6 +76,8 @@
         "type": "github"
       }
     },
+=======
+>>>>>>> wi/t2-sc-tls-060
     "sc-tls-lean-v06": {
       "flake": false,
       "locked": {

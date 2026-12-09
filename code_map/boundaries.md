@@ -358,12 +358,12 @@ The core library does not provide these, and no theorem is about them:
   `sc-http-lean`, and `packages/transport-leanin` over the shared `Http.WebSocket`
   codecs and LeanIn's TCP and TLS carriers — and none
   adds reconnect or subscription replay. The TCP carrier's verified direct `tls://`
-  is the `packages/transport-tls` stream, which depends on neither the core nor
-  a WebSocket library; the WebSocket package's `wss://` session is `sc-tls-lean`'s,
-  reached through its pinned sc-http dependency. LeanIn's `tls://` and
-  `wss://` routes are verified by `LeanIn.Net.Tls` over the inherited `sc_tls`
-  v0.6.0 session's OpenSSL bridge, not by `transport-tls`; the package supplies
-  the carrier and adds no second protocol or service model. Its four service
+  is `Nats.Transport.TLS` over the shared `sc_tls` v0.6.0 session, and depends on
+  neither the core nor a WebSocket library; the WebSocket package's `wss://` session
+  is the same `sc_tls` v0.6.0 library, required directly by that package. LeanIn's
+  `tls://` and `wss://` routes are verified by `LeanIn.Net.Tls` over the inherited
+  `sc_tls` v0.6.0 session's OpenSSL bridge, on the same terms; the package supplies
+  the carrier and adds no second protocol or service model.
   entry points — `Nats.Transport.LeanIn.Service.start`, `startMachine`,
   `startQueueGroup` and `startMachineQueueGroup` — each build a responder shell
   over the supplied client, and its JetStream adapter/runtime are in the tree
@@ -388,18 +388,19 @@ The core library does not provide these, and no theorem is about them:
   the same greeting, and `CONNECT` then declares `tls_required:true`. A plaintext
   carrier declares `tls_required:false`, and the core itself holds no certificate, key
   or cipher. The TCP carrier's verified direct `tls://` stream is
-  `packages/transport-tls`, the repository's OpenSSL implementation; its trust, chain
-  and host-name decisions are OpenSSL's, so no theorem here covers them. The WebSocket
-  package's `wss://` session is `sc-tls-lean`'s, reached through its pinned sc-http
-  dependency and trusted on the same terms. LeanIn's `tls://` and
+  `Nats.Transport.TLS`, which drives the shared `sc_tls` v0.6.0 OpenSSL session;
+  its trust, chain
+  and host-name decisions are OpenSSL's, so no theorem here covers them. The
+  WebSocket package's `wss://` session is the same `sc_tls` v0.6.0 library,
+  required directly by that package and trusted on the same terms. LeanIn's
+  `tls://` and
   `wss://` routes use `LeanIn.Net.Tls` over the inherited `sc_tls` v0.6.0
-  session's OpenSSL bridge instead, trusted on the same terms, and no theorem
+  session's OpenSSL bridge, trusted on the same terms, and no theorem
   here covers those decisions either. The LeanIn channel contracts observed on
-  the current pin are `tls1`–`tls8` and `wss1`/`wss3`, with public-client
-  WSS1–WSS4; channel WSS2 (C11) remains open because its exact-message
-  assertion expects `: self-signed certificate`, which the observed upstream
-  TLS error does not carry. The direct
-  route's startup boundary is the
+  the current pin are `tls1`–`tls8` and `wss1`–`wss3`, with public-client
+  WSS1–WSS4. Channel WSS2 (C11) passes with the exact refusal
+  `the server's certificate chain did not verify`; the untrusted connection
+  receives no Upgrade. The direct route's startup boundary is the
   TCP package's: `TCP.Config.tls` selects it, the server's first plaintext `INFO` is
   read and bounded on the raw socket, that same socket is upgraded to TLS and verified,
   and only then is `CONNECT` sent over the stream. Nothing here proves a server sends
@@ -516,9 +517,8 @@ The phases that own these are phase 2b (plaintext TCP and real-server scenarios,
 driver and TCP carrier are in `packages/transport-tcp`, without reconnect or replay),
 phase 3 (the auth packages with the real signer and the observed server modes) and
 phase 4 (other transports: `packages/transport-ws` carries `ws://` and verified
-`wss://` over `WebSocketStd` and `sc-tls-lean` from sc-http, while
-`packages/transport-tcp` carries direct `tls://` over
-`packages/transport-tls`; `packages/transport-leanin` carries all four schemes with
+`wss://` over `WebSocketStd` and a direct `sc_tls` v0.6.0 requirement, while
+`packages/transport-tcp` carries direct `tls://` over the same shared session; `packages/transport-leanin` carries all four schemes with
 the shared `Http.WebSocket` codecs over LeanIn v0.9.2's TCP and TLS, with
 `LeanIn.Net.Tls` over the inherited `sc_tls` v0.6.0 session's OpenSSL bridge for
 its verified routes; reconnect, replay and client-certificate authentication

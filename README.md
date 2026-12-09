@@ -196,7 +196,8 @@ supplied (`NatsTransport/Client.lean:88`), and a WebSocket transport over
 `WebSocketStd` from `sc-http-lean` v0.9.0 (`packages/transport-ws`;
 `NatsTransport/WS/Channel.lean`, and `start` is
 `NatsTransport/WS/Client.lean:769-770`). That client owns resolution, TCP, the
-verified TLS session from `sc-tls-lean` v0.1.0, the upgrade, and the RFC 6455
+verified TLS session (the shared `sc_tls` v0.6.0 library this package requires
+directly), the upgrade, and the RFC 6455
 frame and message layer. A third driver,
 `packages/transport-leanin`, carries the same four schemes with the shared
 `Http.WebSocket` codecs over LeanIn's TCP and TLS: one `Channel` selects
@@ -204,12 +205,12 @@ frame and message layer. A third driver,
 or `wss://`, the direct-TLS route reads the server's plaintext `INFO` and
 upgrades that same socket, and `wss://` runs its Upgrade inside the verified
 session. Its TLS decisions are LeanIn's `LeanIn.Net.Tls` over the inherited
-`sc_tls` v0.6.0 session's OpenSSL bridge, not the `transport-tls` stream. The
-TCP package's verified direct `tls://` uses the verified TLS stream in
-`packages/transport-tls` (`Nats.Transport.TLS.establish`): it is the
-repository's own TLS implementation, it has no core or WebSocket dependency,
-and no other carrier duplicates it. The WebSocket package carries `ws://` by
-default and verified `wss://` through its pinned sc-http dependency; the TCP
+`sc_tls` v0.6.0 session's OpenSSL bridge. The
+TCP package's verified direct `tls://` uses `Nats.Transport.TLS` in
+`packages/transport-tcp`: it drives the same shared `sc_tls` v0.6.0 session
+over the socket the transport already owns, and no carrier keeps a second
+OpenSSL bridge. The WebSocket package carries `ws://` by
+default and verified `wss://` through the shared `sc_tls` v0.6.0 session; the TCP
 package carries `tls://` when configured. `Config.caFile` adds a PEM trust anchor to the system roots, the
 caller's host is the name the certificate must carry, and no configuration
 skips verification. The core itself speaks no TLS. It records the carrier's
@@ -427,11 +428,10 @@ broker-backed JetStream driver's selectors
 and `wss://` selectors together with the four `wss://` and nine direct-TLS
 contract executables — the direct-TLS set includes `transport-tcp`'s TLS9,
 which is cross-package and not a LeanIn route. The LeanIn boundary's observed
-coverage is the channel `tls1`–`tls8` and `wss1`/`wss3` selectors plus the
-public-client WSS1–WSS4 contracts; channel WSS2's exact-message assertion
-requires the generic chain refusal whose message is exactly
-`the server's certificate chain did not verify`, and the `wss2` selector
-passes. The default gate and `nix flake check` skip the slow set.
+coverage is the channel `tls1`–`tls8` and `wss1`–`wss3` selectors plus the
+public-client WSS1–WSS4 contracts; channel WSS2 passes with the exact TLS
+refusal `the server's certificate chain did not verify`, and the untrusted
+connection receives no Upgrade. The default gate and `nix flake check` skip the slow set.
 
 The sandboxed `nix flake check` runs the gate's explicit build steps and the
 pure checks and prints `skipped` for each live step; the live example scenarios
@@ -448,7 +448,7 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 
 | Path | Contents |
 | --- | --- |
-| `flake.nix`, `flake.lock` | Lean 4.35.0 from nixpkgs, a C compiler, OpenSSL for the auth-nkey signer bridge, the `transport-tls` TLS bridge and the inherited `sc_tls` v0.6.0 OpenSSL bridge, libuv for LeanIn's `netuv`, `nats-server` and `natscli` for the transport broker checks and the live auth checks, and the four pinned source inputs — `sc-http-lean` v0.9.0, `sc-tls-lean` v0.1.0, the separate `sc-tls-lean-v06` source (`sc_tls` v0.6.0 at `de0adf131e4ee262e2ec9777b2f5fe9084857970`) and `leanin` v0.9.2 at `10f532be87525381cd681fff1012ebaab7b8757b` |
+| `flake.nix`, `flake.lock` | Lean 4.35.0 from nixpkgs, a C compiler, OpenSSL for the auth-nkey signer bridge and the shared `sc_tls` v0.6.0 OpenSSL bridge, libuv for LeanIn's `netuv`, `nats-server` and `natscli` for the transport broker checks and the live auth checks, and the three pinned source inputs — `sc-http-lean` v0.9.0, the `sc-tls-lean-v06` source (`sc_tls` v0.6.0 at `de0adf131e4ee262e2ec9777b2f5fe9084857970`) and `leanin` v0.9.2 at `10f532be87525381cd681fff1012ebaab7b8757b` |
 | `lakefile.toml` | package `nats`: library `Nats`, test library `NatsTest`, executable `nats-test` |
 | `Nats/Wire.lean` | the protocol's byte format: `ClientCommand` encoding, the reference `ServerMessage` decoder, the view decoder and the grown receive buffer |
 | `Nats/Info.lean` | the `INFO` options object: nonce, payload limit, protocol generation, and the flags a client refuses to ignore |
@@ -464,7 +464,7 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 | `Nats/Service/` | the responder side: the contract, the handler whose `respond` work is `IO` and returns its answer with its proof, the pure responder session with its state invariants and total transition, the service gate blocks, and `Micro` — the ADR-32 discovery surface `$SRV.PING`/`INFO`/`STATS` with its endpoint counters, outside `Nats.lean` and with no gated result |
 | `Nats/Service/Runtime.lean` | the transport-neutral responder runtime: the explicit transport operations and the serving loops the TCP and WebSocket packages drive; not imported by `Nats.lean` |
 | `NatsTest/` | the checks and their harness; `NatsTest/Main.lean` is the executable's entry point |
-| `packages/` | one Lake package per dependency boundary: `auth` (token/user-password), `auth-nkey` (NKey, seeded JWT and bearer JWT via OpenSSL), `transport-tls` (the TCP package's verified direct-`tls://` stream, no core or WebSocket dependency), `transport-tcp` (plaintext TCP and verified `tls://`), `transport-ws` (`ws://` and verified `wss://` over `WebSocketStd` from `sc-http-lean` v0.9.0, with `sc-tls-lean` v0.1.0 as its TLS session) and `transport-leanin` (all four schemes with the `Http.WebSocket` codecs over LeanIn v0.9.2's TCP and TLS, with the inherited `sc_tls` v0.6.0 session's OpenSSL bridge as its TLS boundary); see `packages/README.md` |
+| `packages/` | one Lake package per dependency boundary: `auth` (token/user-password), `auth-nkey` (NKey, seeded JWT and bearer JWT via OpenSSL), `transport-tcp` (plaintext TCP and verified `tls://` through the shared `sc_tls` v0.6.0 session), `transport-ws` (`ws://` and verified `wss://` over `WebSocketStd` from `sc-http-lean` v0.9.0, with a direct `sc_tls` v0.6.0 requirement as its TLS session) and `transport-leanin` (all four schemes with the `Http.WebSocket` codecs over LeanIn v0.9.2's TCP and TLS, with the inherited `sc_tls` v0.6.0 session's OpenSSL bridge as its TLS boundary); see `packages/README.md` |
 | `code_map/` | the module, proof and boundary maps for the code in the tree |
 | `docs/architecture.md` | the layering: pure protocol core, protocol machine, pure client model, one package per dependency boundary |
 | `examples/echo/` | a runnable echo service and client: a complete service — its contract, handler and proof — served over the TCP transport |
@@ -687,7 +687,8 @@ the later ones build on the earlier ones.
    transports observe both outcomes against a real server. The same `Config`
    also selects verified direct TLS with `Config.tls`: the server's plaintext
    `INFO` is read first, the same socket is upgraded through the
-   `packages/transport-tls` stream, and only then is `CONNECT` sent with
+   `packages/transport-tcp`'s `Nats.Transport.TLS` stream over the shared
+   `sc_tls` v0.6.0 session, and only then is `CONNECT` sent with
    `tls_required:true`. Reconnect and
    subscription replay remain outstanding: the machine retains the subscription
    table and outbound policy for a later transition, but no reconnect transition
@@ -715,9 +716,9 @@ the later ones build on the earlier ones.
    supplying only a carrier, plus verified direct `tls://` in the TCP package.
    The WebSocket carriers are in `packages/transport-ws` over `WebSocketStd`
    from `sc-http-lean` v0.9.0 (commit
-   `ea6f98187aa5145f5f2c9dc92454691ed916fbb8`), with its verified `wss://` TLS
-   session from `sc-tls-lean` v0.1.0 (commit
-   `744136320667e42c7c56a9bcede3f82c7f756555`): `Config.scheme` selects the
+   `2124189bc88689db7ae9b40f71579b0c6db29cd8`), with its verified `wss://` TLS
+   session from the shared `sc_tls` v0.6.0 library (commit
+   `de0adf131e4ee262e2ec9777b2f5fe9084857970`): `Config.scheme` selects the
    plaintext upgrade or the same upgrade
    over a TLS connection whose peer chain and host name are verified first, with
    `Config.caFile` adding a PEM trust anchor to the system roots and no way to
@@ -733,7 +734,8 @@ the later ones build on the earlier ones.
    chain, a refused name, a handshake deadline and a truncated stream. Direct
    `tls://` is
    `TCP.Config.tls`: the client reads the server's plaintext `INFO`, upgrades the
-   same socket through the `packages/transport-tls` stream, and sends
+   same socket through `Nats.Transport.TLS` over the shared `sc_tls` v0.6.0
+   session, and sends
    `CONNECT` with `tls_required:true`; nine contracts observe the verified
    handshake, chain and name refusals, a bounded handshake, a refused plaintext
    tail, subscription delivery, service request/reply and drain, a typed TLS

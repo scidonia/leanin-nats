@@ -25,7 +25,7 @@ not a carrier of this package; it belongs to `packages/transport-tcp`.
 | file | what it is |
 |---|---|
 | `NatsTransport/WS/Channel.lean` | the WebSocket session: scheme routing, upgrade, binary read, binary write, close |
-| `NatsTransport/WS/TLS.lean` | the `wss://` trust configuration and the package's typed TLS failure, with the pinned bridge's refusals mapped onto the `connect` / `timeout` / `io` categories |
+| `NatsTransport/WS/TLS.lean` | the `wss://` trust configuration and the package's typed TLS failure, with the shared `sc_tls` session's refusals mapped onto the `connect` / `timeout` / `io` categories |
 | `NatsTransport/WS/Client.lean` | the read loop, the handshake, the effect executor, and the caller's commands |
 | `NatsTransport/WS/Service.lean` | the WebSocket operations over the shared responder runtime |
 | `NatsTransport/WS/JetStream.lean` | the submit adapter: publish-with-acknowledgement and submit-and-wait over the client, driving the core's pure `Nats.JetStream.Submit` model; not an advertised route and with no broker contract |
@@ -69,11 +69,13 @@ shutdown that had to wake a read may close without delivering that frame.
 
 ## The verified TLS layer
 
-The verified session is the shared client's: `websocket-std` drives the pinned
-`sc-tls-lean` OpenSSL bridge over the socket it already connected, verifies the
-peer's chain and host name before the upgrade, and reports a refusal with the
-bridge's constructor. This package keeps only what its own callers name: the
-`TLSConfig.caFile` anchor and the three failure categories.
+The verified session is the shared `sc_tls` v0.6.0 library, which this package
+requires directly (overriding the one the pinned client's graph carries): the
+`websocket-std` client drives its OpenSSL bridge over the socket it already
+connected, verifies the peer's chain and host name before the upgrade, and
+reports a refusal with the bridge's constructor. This package keeps only what
+its own callers name: the `TLSConfig.caFile` anchor and the three failure
+categories.
 
 - **Trust.** `TLSConfig.caFile` is a PEM bundle added to the platform trust store.
   With no file the platform roots alone are trusted. There is no flag that
@@ -390,7 +392,7 @@ default `scripts/check.sh` gate skips them. Each has a contract under `tests/`:
 | WSS3 pre-terminated client (`tests/WSS3-client-uses-preterminated-wss.contract.md`) | a plaintext `websocket { no_tls: true }` listener plus a test-only C TLS terminator (`NatsTransportWsTest/ContractWssTerminator.c`) | the preflight `INFO` reports `tlsRequired = false` while the client's carrier is verified TLS; the `CONNECT` still declares `tls_required:true`, the exact payload reaches the broker, and no flush is asserted |
 | WSS4 typed TLS errors (`tests/WSS4-client-reports-typed-tls-errors.contract.md`) | a loopback TLS listener with two fixture authorities and an `IP:127.0.0.1` certificate, plus a TCP peer that observes ClientHello and withholds its TLS response, plus the broker's abrupt-stop handle | four independently reported cases: an untrusted chain is `.tls (.connect message)` naming the chain refusal; a trusted certificate that does not name the configured host is `.tls (.connect message)` naming the name refusal; a stalled handshake is `.tls .timeout`; an abrupt `SIGKILL` without `close_notify` is reported by `waitClosedDetailed` as `.tls (.io message)`. Each case rejects a plain `ClientError.connect` or `.transport` in its place. |
 
-The terminator is linked only into the WSS3 executable (`lakefile.lean:111-113`),
+The terminator is linked only into the WSS3 executable (`lakefile.lean:122-125`),
 never into `NatsTransportWs`, so neither the library nor the nineteen-check
 executable carries test-only native code. Each fixture generates its certificates
 with the shell's `openssl` and reaches nothing outside loopback. A contract is an
@@ -417,22 +419,23 @@ are the slow set, so the default gate skips them.
 
 ## The dependency
 
-`websocket-std` is pinned to `scidonia/sc-http-lean` tag `v0.9.0` at commit
-`ea6f98187aa5145f5f2c9dc92454691ed916fbb8`, package subdirectory
-`packages/websocket-std` (`lakefile.lean`). Its own manifest pins
-`sc-tls-lean` v0.3.0 at commit
-`341d1edb3a5883d578e8b9a12e32e687738705c0` for the TLS bridge and carries the
-shared `http` and `transport-std` packages from the same repository. The pin's
-declared toolchain is the repository's Lean 4.35.0, and `fixedToolchain = true`
-keeps this package on it (`lakefile.lean`). Outside Nix, Lake fetches the pin
-and its transitive dependencies once into this package's own `.lake/packages`.
+`websocket-std` is pinned to `scidonia/sc-http-lean` tag `v0.4.0` at commit
+`2124189bc88689db7ae9b40f71579b0c6db29cd8`, package subdirectory
+`packages/websocket-std` (`lakefile.lean`). Its own manifest names
+`sc-tls-lean` v0.1.0 for the TLS session, which this package overrides with a
+direct `sc_tls` v0.6.0 requirement (`lakefile.lean`), and carries the shared
+`http` and
+`transport-std` packages from the same repository. The pin's declared toolchain
+is the repository's Lean 4.35.0, and `fixedToolchain = true` keeps this package
+on it (`lakefile.lean`). Outside Nix, Lake fetches the pin and its transitive
+dependencies once into this package's own `.lake/packages`.
 
 This package's only native target is the test-only terminator archive linked into
-the WSS3 executable. Every other executable links the pinned bridge archive and
-declares `-lssl -lcrypto` in this package's lakefile; the dev shell and the flake
-check provide the compiler, the OpenSSL headers and the libraries.
-`transport-tls` is no longer a dependency of this package; it remains the carrier
-for `packages/transport-tcp` and the direct `tls://` contract set.
+the WSS3 executable. Every other executable links the shared session's bridge
+archive and declares `-lssl -lcrypto` in this package's lakefile; the dev shell
+and the flake check provide the compiler, the OpenSSL headers and the libraries.
+The direct `tls://` route in `packages/transport-tcp` drives the same shared
+session.
 
 ## Trusted, not proven
 
@@ -440,7 +443,7 @@ The core's proofs are the core's evidence. What this package trusts is the
 shared `websocket-std` client from `sc-http-lean` v0.9.0 for the RFC 6455
 upgrade, masking, framing and the message bounds, Lean's standard-library
 asynchronous IO and the libuv underneath it for the socket, timers and shutdown,
-and the pinned `sc-tls-lean` OpenSSL bridge it drives for a `wss://` peer's
+and the shared `sc_tls` v0.6.0 OpenSSL bridge it drives for a `wss://` peer's
 trust, chain and host-name decisions. This package adds no theorem. The checks
 observe behavior against one broker build, one loopback peer and the fixture
 certificates; they do not establish it for every server version, every
@@ -452,8 +455,8 @@ proves that a verify call is correct.
 
 - Both carriers ship: plaintext `ws://` and verified `wss://`. This package
   carries no direct `tls://`; that carrier belongs to `packages/transport-tcp`
-  over `transport-tls`, while this package's `wss://` session is `sc_tls`'s
-  through the pinned `sc-http-lean` client. Here there is no client certificate
+  over the shared `sc_tls` v0.6.0 session, while this package's `wss://` session
+  is the same `sc_tls` library. Here there is no client certificate
   (mTLS) and no way to skip verification — an untrusted chain or a name
   mismatch fails the connection before any WebSocket byte moves.
 - No reconnect and no subscription replay: a dropped connection ends the client

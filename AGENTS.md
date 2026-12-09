@@ -17,9 +17,9 @@ builds without a network beyond the flake's own inputs. Optional packages under
 `packages/` declare their own dependencies — a runtime, a crypto library, an
 HTTP library, a TLS stream — and the core never imports them;
 `scripts/check.sh` is the gate: it runs the core suite, the `transport-tcp` and
-`transport-ws` suites (the first builds the repository's
-`packages/transport-tls` dependency, the second the pinned `sc-http-lean` and
-`sc-tls-lean` dependencies), `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure
+`transport-ws` suites (the first builds the shared `sc_tls` v0.6.0 session
+dependency, the second the pinned `sc-http-lean` and `sc_tls` v0.6.0
+dependencies), `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure
 checks, the auth-nkey flow contract, the auth-nkey live script, the echo and
 JetStream echo builds, the JetStream echo's three live scenarios, the JetStream
 KV example's ten contracts (KV1–KV10), the object example's eight (JO1 and
@@ -54,19 +54,21 @@ test-controlled loopback peers, so `scripts/check-slow.sh` (or
 `NATS_LEAN_SLOW=1` with `scripts/check.sh`) runs them and the default gate
 skips them. TLS9 is `packages/transport-tcp`'s cross-package contract, not a
 LeanIn route. The LeanIn boundary's observed coverage is the channel
-`tls1`–`tls8` and `wss1`/`wss3` selectors plus the public-client WSS1–WSS4
-contracts; channel WSS2 (`wss2`) requires the generic chain refusal
-`the server's certificate chain did not verify` in its exact-message
-assertion, and the selector passes. The TCP and
+`tls1`–`tls8` and `wss1`–`wss3` selectors plus the public-client WSS1–WSS4
+contracts; channel WSS2 passes with the exact TLS refusal
+`the server's certificate chain did not verify`, and the untrusted connection
+receives no Upgrade. The TCP and
 WebSocket `Running` sections name those non-default executables rather than the
 `lake env lean --run` form, so the derived fast driver lists do not pick them
 up. The TCP package's verified
-direct `tls://` uses the repository's own stream in `packages/transport-tls`,
-which depends on neither the core nor a WebSocket library; the WebSocket package uses `WebSocketStd` from `sc-http-lean` v0.9.0, whose verified `wss://` session
-comes from `sc-tls-lean` v0.1.0; separately, `packages/transport-leanin` uses
+direct `tls://` drives the shared `sc_tls` v0.6.0 session through
+`Nats.Transport.TLS`, and depends on neither the core nor a WebSocket library;
+the WebSocket package uses `WebSocketStd` from `sc-http-lean` v0.9.0, whose
+verified `wss://` session is the same `sc_tls` v0.6.0 library this package
+requires directly; separately, `packages/transport-leanin` uses
 the `Http.WebSocket` codecs over LeanIn v0.9.2's TCP carrier, and its own
-`Tls.lean` adapter over the inherited `sc_tls` v0.6.0 `Tls` library (not
-`LeanIn.Net.Tls`). LeanIn 0.10 removes HTTP, TLS and WebSocket from LeanIn; this
+`Tls.lean` module re-exports LeanIn's `LeanIn.Net.Tls` adapter over the
+inherited `sc_tls` v0.6.0 `Tls` library. LeanIn 0.10 removes HTTP, TLS and WebSocket from LeanIn; this
 package already owns TLS through that adapter, and the 0.10 pinned-client and
 mailbox migration is `nats-lean#99`, with the repository staying on the v0.9.2
 interim until the release and its `PinnedClient` land. The package's Lake manifest and the root flake's `leanin`
@@ -154,21 +156,21 @@ says which instrument produced it.
   `wss://` observations are a loopback WebSocket listener, a test-controlled
   TCP peer that withholds its TLS response, and, for the pre-terminated case, a
   test-only terminator. None is a general server, proxy or trust-store guarantee.
-- The `transport-tls` OpenSSL bridge is trusted native code: OpenSSL
-  makes the trust, chain and host-name decisions for direct `tls://`, and the
+- The shared `sc_tls` v0.6.0 OpenSSL session is trusted native code: OpenSSL
+  makes the trust, chain and host-name decisions for direct `tls://`, `wss://`
+  and LeanIn TLS, and the
   contracts observe the refusals and the accepted connections
-  rather than proving that a peer was verified. The WebSocket package's
-  `wss://` session is `sc-tls-lean`'s, reached through its pinned `sc-http-lean`
-  dependency, and trusted on the same terms.
+  rather than proving that a peer was verified. `packages/transport-tcp`
+  drives it through `Nats.Transport.TLS`, `packages/transport-ws` through its
+  pinned `WebSocketStd`, and `packages/transport-leanin` through
+  `LeanIn.Net.Tls`, all on the same terms.
 - `packages/transport-leanin`'s TLS boundary is LeanIn's `LeanIn.Net.Tls` over
   the inherited `sc_tls` v0.6.0 session and its OpenSSL bridge, trusted on the
-  same terms and not attributed to `transport-tls`. The observed LeanIn
-  boundary coverage is the channel `tls1`–`tls8` and `wss1`/`wss3` selectors
-  plus the public-client WSS1–WSS4 contracts. Channel WSS2 (C11) requires the
-  generic chain refusal whose message is exactly
-  `the server's certificate chain did not verify`, and the `wss2` selector
-  passes; a prior description of a `: self-signed certificate` suffix was
-  stale. TLS9 is
+  same terms. The observed LeanIn
+  boundary coverage is the channel `tls1`–`tls8` and `wss1`–`wss3` selectors
+  plus the public-client WSS1–WSS4 contracts. Channel WSS2 (C11) passes with
+  the exact TLS refusal `the server's certificate chain did not verify`; the
+  untrusted connection receives no Upgrade. TLS9 is
   `packages/transport-tcp`'s cross-package contract, not a LeanIn route.
 - A focused observation is used only for a property that can be neither proven
   nor checked, and it is recorded with what was observed, because it does not

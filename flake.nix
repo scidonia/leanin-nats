@@ -5,7 +5,7 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     # The `sc-http-lean` v0.9.0 release commit supplies the WebSocket client
     # `transport-ws` builds on (`websocket-std`) and, through that client's
-    # dependency graph, the `http`, `transport-std` and `sc_tls` packages.
+    # dependency graph, the `http` and `transport-std` packages.
     # `transport-leanin` uses its `http` package for the WebSocket codecs.  It
     # is a plain source tree (no flake) so the sandbox check can place each
     # package at the path Lake is told to use, without a network fetch.
@@ -13,16 +13,10 @@
       url = "github:scidonia/sc-http-lean/ea6f98187aa5145f5f2c9dc92454691ed916fbb8";
       flake = false;
     };
-    # The verified TLS session `websocket-std` establishes for `wss://`, at the
-    # `sc-tls-lean` v0.3.0 release commit.  A plain source tree (no flake).
-    sc-tls-lean = {
-      url = "github:scidonia/sc-tls-lean/341d1edb3a5883d578e8b9a12e32e687738705c0";
-      flake = false;
-    };
-    # The runtime-free TLS session LeanIn v0.9.2 requires (`sc_tls` v0.6.0), at
-    # the revision `packages/transport-leanin` resolves.  It is a separate input
-    # from `sc-tls-lean` above because `transport-ws` keeps its v0.3.0 session
-    # through its own pinned `sc-http-lean` graph.  A plain source tree.
+    # The verified TLS session every carrier uses: the shared `sc_tls` v0.6.0
+    # at the revision `packages/transport-leanin`, `packages/transport-tcp`
+    # and `packages/transport-ws` all resolve.  A plain source tree (no flake),
+    # so the offline check can place it at each root's override path.
     sc-tls-lean-v06 = {
       url = "github:scidonia/sc-tls-lean/de0adf131e4ee262e2ec9777b2f5fe9084857970";
       flake = false;
@@ -40,7 +34,7 @@
   };
 
   outputs =
-    { self, nixpkgs, sc-http-lean, sc-tls-lean, sc-tls-lean-v06, leanin }:
+    { self, nixpkgs, sc-http-lean, sc-tls-lean-v06, leanin }:
     let
       lib = nixpkgs.lib;
       # aarch64-linux is deliberately absent: nixpkgs builds Lean from source
@@ -53,17 +47,18 @@
       # The toolchain is the one nixpkgs' `leanPackages` carries, and
       # `lean-toolchain` names the same version, so a `lake` invocation inside
       # the shell never has to fetch a toolchain of its own.  The core has no
-      # Lake dependencies; `packages/transport-tcp` uses
-      # `packages/transport-tls`, whose OpenSSL bridge this shell's compiler and
-      # OpenSSL build, and `packages/transport-ws` and
-      # `packages/transport-leanin` declare `websocket-std` (with its `http`,
-      # `transport-std` and `sc_tls` graph) and `http`/`leanin` as git
-      # dependencies: outside Nix, a `lake` invocation resolves each pin and
-      # fetches it into that package's own `.lake/packages` directory.  The dev
-      # shell fetches none itself — Nix fetches the flake's own pinned copies
-      # when it evaluates the flake — and the offline check stages those copies
-      # at the same paths and writes each package's override file, because it
-      # runs without network.  Nothing is served from a build cache.
+      # Lake dependencies; `packages/transport-tcp`, `packages/transport-ws`
+      # and `packages/transport-leanin` declare the shared `sc_tls` v0.6.0
+      # session, whose OpenSSL bridge this shell's compiler and OpenSSL build,
+      # and `packages/transport-ws` and `packages/transport-leanin` also declare
+      # `websocket-std` (with its `http` and `transport-std` packages) and
+      # `http`/`leanin` as git dependencies: outside Nix, a `lake` invocation
+      # resolves each pin and fetches it into that package's own
+      # `.lake/packages` directory.  The dev shell fetches none itself — Nix
+      # fetches the flake's own pinned copies when it evaluates the flake — and
+      # the offline check stages those copies at the same paths and writes each
+      # package's override file, because it runs without network.  Nothing is
+      # served from a build cache.
       shellPackages =
         pkgs: with pkgs; [
           leanPackages.lean4
@@ -74,11 +69,10 @@
           # start a server and publish to it without reaching outside the shell.
           nats-server
           natscli
-          # The auth-nkey package's Ed25519 bridge, the shared
-          # `packages/transport-tls` bridge, and the `sc_tls` session the
-          # WebSocket client links compile and link against OpenSSL; their C
-          # targets and `-lssl -lcrypto` links need the library and headers in
-          # the shell.
+          # The auth-nkey package's Ed25519 bridge and the shared `sc_tls`
+          # session every TLS carrier links compile and link against OpenSSL;
+          # their C targets and `-lssl -lcrypto` links need the library and
+          # headers in the shell.
           openssl
           # The fake TLS terminator the TCP contract driver starts for the
           # advertised `tls://` route.  It comes from the locked nixpkgs input,
@@ -155,17 +149,16 @@
             cp -r ${self} src
             chmod -R u+w src
             # The check runs without network.  `packages/transport-ws` pins
-            # `websocket-std` — and, through it, the `http`, `transport-std`
-            # and `sc_tls` packages — and `packages/transport-leanin` pins
-            # `http` and `leanin`, whose own dependency graph carries `sc_tls`;
-            # each is a git dependency, so the same sources are committed as
-            # flake inputs and placed where the sandbox-only override files
-            # point Lake at them.  The two carriers resolve different `sc_tls`
-            # releases, so each gets its own input and its own staged copy.
-            # Every destination is cleared first so no build can read a stale
-            # seed.  The packages' own manifests stay normal git pins for builds
-            # outside Nix; the overrides live only here and are never
-            # committed.
+            # `websocket-std` — and, through it, the `http` and
+            # `transport-std` packages — and `packages/transport-leanin` pins
+            # `http` and `leanin`; each is a git dependency, so the same sources
+            # are committed as flake inputs and placed where the sandbox-only
+            # override files point Lake at them.  Every carrier and every
+            # example resolves the same shared `sc_tls` v0.6.0 session, so one
+            # staged source serves them all.  Every destination is cleared
+            # first so no build can read a stale seed.  The packages' own
+            # manifests stay normal git pins for builds outside Nix; the
+            # overrides live only here and are never committed.
             ws_packages=src/packages/transport-ws/.lake/packages
             mkdir -p "$ws_packages"
             rm -rf "$ws_packages/http" "$ws_packages/websocket-std" \
@@ -174,7 +167,7 @@
             cp -r ${sc-http-lean} "$ws_packages/http"
             cp -r ${sc-http-lean}/packages/websocket-std "$ws_packages/websocket-std"
             cp -r ${sc-http-lean}/packages/transport-std "$ws_packages/transport-std"
-            cp -r ${sc-tls-lean} "$ws_packages/sc_tls"
+            cp -r ${sc-tls-lean-v06} "$ws_packages/sc_tls"
             chmod -R u+w "$ws_packages/http" "$ws_packages/websocket-std" \
                          "$ws_packages/transport-std" "$ws_packages/sc_tls"
             cat > src/packages/transport-ws/.lake/package-overrides.json <<'EOF'
@@ -250,6 +243,37 @@
                 "dir": ".lake/packages/sc_tls",
                 "copy": false}]}
             EOF
+            # The direct `tls://` route lives in `packages/transport-tcp`, and
+            # every example reaches it through that package.  Each root is its
+            # own Lake workspace, so each gets the staged `sc_tls` source and an
+            # override entry; the TCP manifest and every regenerated example
+            # manifest name the same v0.6.0 revision.
+            stage_sc_tls() {
+              root="$1"
+              mkdir -p "$root/.lake/packages"
+              rm -rf "$root/.lake/packages/sc_tls"
+              cp -r ${sc-tls-lean-v06} "$root/.lake/packages/sc_tls"
+              chmod -R u+w "$root/.lake/packages/sc_tls"
+              cat > "$root/.lake/package-overrides.json" <<'EOF'
+              {"version": "1.3.0",
+               "packages": [
+                 {"name": "sc_tls",
+                  "scope": "",
+                  "configFile": "lakefile.lean",
+                  "manifestFile": null,
+                  "inherited": false,
+                  "type": "path",
+                  "dir": ".lake/packages/sc_tls",
+                  "copy": false}]}
+            EOF
+            }
+            stage_sc_tls src/packages/transport-tcp
+            for example in auth-nkey echo jetstream-admin jetstream-dlq \
+                           jetstream-echo jetstream-kv jetstream-object \
+                           jetstream-push-window jetstream-queue \
+                           jetstream-service service-micro; do
+              stage_sc_tls "src/examples/$example"
+            done
             cd src
             export HOME=$TMPDIR
             export LAKE_NO_CACHE=1
