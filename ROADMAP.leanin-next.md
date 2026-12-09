@@ -259,6 +259,67 @@ prepared now and dispatched once the external release lands.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 10,
+      "source": "#steering",
+      "reason": "The architecture page repeats the dependency map; the bump items own its dependency sentences",
+      "changes": [
+        {
+          "item": "T1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-ws",
+            "packages/transport-leanin",
+            "flake.nix",
+            "flake.lock",
+            "README.md",
+            "packages/README.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "packages/transport-ws",
+            "packages/transport-leanin",
+            "flake.nix",
+            "flake.lock",
+            "README.md",
+            "packages/README.md",
+            "AGENTS.md",
+            "docs/architecture.md"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "T2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-tls",
+            "packages/transport-tcp",
+            "packages/transport-ws",
+            "packages/transport-leanin",
+            "flake.nix",
+            "flake.lock",
+            "README.md",
+            "packages/README.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "packages/transport-tls",
+            "packages/transport-tcp",
+            "packages/transport-ws",
+            "packages/transport-leanin",
+            "flake.nix",
+            "flake.lock",
+            "README.md",
+            "packages/README.md",
+            "AGENTS.md",
+            "docs/architecture.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -415,7 +476,8 @@ prepared now and dispatched once the external release lands.
         "flake.lock",
         "README.md",
         "packages/README.md",
-        "AGENTS.md"
+        "AGENTS.md",
+        "docs/architecture.md"
       ],
       "overlap": "advisory",
       "profile": "Standard",
@@ -443,7 +505,8 @@ prepared now and dispatched once the external release lands.
         "flake.lock",
         "README.md",
         "packages/README.md",
-        "AGENTS.md"
+        "AGENTS.md",
+        "docs/architecture.md"
       ],
       "overlap": "serialize",
       "profile": "Standard",
