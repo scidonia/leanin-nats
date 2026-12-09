@@ -216,49 +216,6 @@ prepared now and dispatched once the external release lands.
   "gate": "nix flake check",
   "items": [
     {
-      "id": "S1",
-      "title": "Service policy: grouped ACK policies and working settlements",
-      "outcome": "The JetStream service applies the explicit-only group ACK policy and working settlements (settle-once; grouped all/none unsupported), observed by its service checks.",
-      "dependsOn": [],
-      "ownedPaths": [
-        "Nats/JetStream/Service.lean",
-        "NatsTest"
-      ],
-      "profile": "Standard",
-      "workflow": "build-first",
-      "delivery": "pr",
-      "branch": "wi/s1-service-policy",
-      "evidence": [
-        "the JetStream service checks exercise explicit-only group settle-once",
-        "grouped all/none remain unsupported and are reported",
-        "the existing JetStream service scenarios remain green"
-      ],
-      "commit": "service: apply grouped ACK policies and settlements"
-    },
-    {
-      "id": "S2",
-      "title": "Service: close the deferred ADR-32 semantics",
-      "outcome": "The service core provides the ADR-32 error-response convention: the Nats-Service-Error and decimal Nats-Service-Error-Code headers and the service-side formatter, observed by the NatsTest service checks.",
-      "dependsOn": [],
-      "ownedPaths": [
-        "Nats/Service",
-        "NatsTest",
-        "code_map",
-        "docs/architecture.md",
-        "README.md"
-      ],
-      "profile": "Standard",
-      "workflow": "build-first",
-      "delivery": "pr",
-      "branch": "wi/s2-service-adr32",
-      "evidence": [
-        "the NatsTest service checks exercise the formatter's exact headers and decimal code",
-        "the code_map and README citations and the 433-check tally are refreshed in the same commit",
-        "the runtime exception-to-error-response mapping is recorded as a deferred boundary, not implemented"
-      ],
-      "commit": "service: implement the deferred ADR-32 semantics"
-    },
-    {
       "id": "X1",
       "title": "LeanIn 0.10 release prerequisite",
       "outcome": "LeanIn 0.10 releases with the owner-loop `PinnedClient`, the cancellation/finalizer timer fix, and the service-supplied local await; the release tag and the three upstream issues are recorded.",
@@ -328,6 +285,27 @@ prepared now and dispatched once the external release lands.
         "the standing outcomes are recorded as verified or deferred"
       ],
       "commit": "service: take the capability from the shell"
+    },
+    {
+      "id": "S3",
+      "title": "JetStream example: stabilize the JSB2 group trace",
+      "outcome": "The JSB2 example-harness group trace is deterministic: the expected delivery body appears exactly once in each phase, observed across repeated runs.",
+      "dependsOn": [],
+      "consumes": [],
+      "ownedPaths": [
+        "examples/jetstream-service/"
+      ],
+      "overlap": "none",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "branch",
+      "branch": "wi/s3-jsb2-trace",
+      "evidence": [
+        "repeated JSB2 runs show the expected body exactly once per phase",
+        "JS1-JS4 and JSB1 remain green",
+        "the harness change is confined to examples/jetstream-service"
+      ],
+      "commit": "jetstream: stabilize the example group trace"
     }
   ]
 }
