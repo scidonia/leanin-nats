@@ -58,26 +58,6 @@
         "type": "github"
       }
     },
-<<<<<<< HEAD
-    "sc-tls-lean": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1796426984,
-        "narHash": "sha256-ii5XvtYpeMxI2yyPs2Th7tNA6KLf8NhkWauhlpUP1SQ=",
-        "owner": "scidonia",
-        "repo": "sc-tls-lean",
-        "rev": "341d1edb3a5883d578e8b9a12e32e687738705c0",
-        "type": "github"
-      },
-      "original": {
-        "owner": "scidonia",
-        "repo": "sc-tls-lean",
-        "rev": "341d1edb3a5883d578e8b9a12e32e687738705c0",
-        "type": "github"
-      }
-    },
-=======
->>>>>>> wi/t2-sc-tls-060
     "sc-tls-lean-v06": {
       "flake": false,
       "locked": {
