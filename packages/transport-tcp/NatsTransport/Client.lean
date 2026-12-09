@@ -954,12 +954,10 @@ private def completeHandshake (impl : Impl) (channel : Channel) (greeting : Byte
                   let engine := { engine with attempt := 0 }
                   let engine := { engine with tlsFailure := none }
                   let engine := { engine with lossPending := none }
-                  -- Recovery proved itself: the greeting and replay effects
-                  -- settled and the connection survived them, so a later
-                  -- authorization violation may be retried once again.
-                  let engine :=
-                    { engine with
-                        session := { engine.session with authRetried := false } }
+                  -- A sent CONNECT does not prove the replacement was
+                  -- authorized.  Keep the one-retry marker until a later
+                  -- positive server response can clear it; otherwise a
+                  -- repeatedly refused credential would retry forever.
                   set engine
                   return .ok ()
   match result with
@@ -1270,9 +1268,12 @@ private def endedError (engine : Engine) : ClientError :=
   match engine.causeDetailed with
   | some cause => cause
   | none =>
-    match engine.tlsFailure with
-    | some failure => .tls failure
-    | none => .transport "the connection ended before the command was carried out"
+    match engine.session.phase with
+    | .closed cause => .command (.phase (.closed cause))
+    | _ =>
+      match engine.tlsFailure with
+      | some failure => .tls failure
+      | none => .transport "the connection ended before the command was carried out"
 
 /-! ## Commands -/
 

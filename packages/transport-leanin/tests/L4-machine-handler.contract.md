@@ -118,23 +118,23 @@ constant.
   the machine fixture to the core service model; this part is read from the
   source and claims no runtime behaviour of its own.
 - **Given:** `MachineHandler` pairs a core `Nats.Service.Handler` with the
-  machine's `run` at that handler's contract (`Handler.lean:89-94`); the
+  machine's `run` at that handler's contract (`Handler.lean:103-111`); the
   machine's runner receives the accepted proof and its final parameter is
   `LeanIn.Async.Completion (Nats.Service.Answer handler.contract payload)`
-  (`Handler.lean:78-84`); admission pairs the exact scheduled `Pending` with the
+  (`Handler.lean:88-101`); admission pairs the exact scheduled `Pending` with the
   bundle whose handler the session used and a real equality
-  `pending.handler = bundle.handler` (`Handler.lean:102-108`;
-  `Service.lean:838-923`); `MachineHandler.lean:48-62`, `81-95` defines the concrete
+  `pending.handler = bundle.handler` (`Handler.lean:113-126`;
+  `Service.lean:866-951`); `MachineHandler.lean:51-65`, `97-112` defines the concrete
   contract, the external `async def` at that contract, and the bundle.
 - **Then:** `machineHandler` builds the machine's completion at
   `request.bundle.handler.contract`, and when the machine returns its typed
   answer the boundary returns a `Reply` carrying the same `Pending` with the
-  answer rewritten along `handler_eq` (`Handler.lean:118-131`); the responder
+  answer rewritten along `handler_eq` (`Handler.lean:128-149`); the responder
   publishes only through `Nats.Service.Session.completeWith service
-  current.state reply.pending reply.answer` (`Service.lean:600-615`);
+  current.state reply.pending reply.answer` (`Service.lean:617-658`);
   `startMachine` builds the core service from those same bundles
-  (`Service.lean:822-837`) and serves it with `machineHandler env` and
-  `machineAdmit bundles` (`Service.lean:1163-1167`); and the machine route calls
+  (`Service.lean:850-864`) and serves it with `machineHandler env` and
+  `machineAdmit bundles` (`Service.lean:1252-1256`); and the machine route calls
   no `respond` — `Handler.ioHandler` is the route that calls
   `pending.handler.respond` (`Handler.lean:64-68`), while the compiled machine's
   runner receives the accepted proof and the typed completion instead.

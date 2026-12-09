@@ -19,18 +19,28 @@
       url = "github:scidonia/sc-tls-lean/744136320667e42c7c56a9bcede3f82c7f756555";
       flake = false;
     };
-    # The LeanIn runtime and its socket/TLS bridge, pinned to the revision the
-    # `transport-leanin` package's Lake dependency names.  A plain source tree
-    # (no flake), as the sc-http-lean and sc-tls-lean inputs are; Lake fetches the pin
-    # from git into that package's own `.lake/packages` directory.
+    # The runtime-free TLS session LeanIn v0.9.2 requires (`sc_tls` v0.6.0), at
+    # the revision `packages/transport-leanin` resolves.  It is a separate input
+    # from `sc-tls-lean` above because `transport-ws` keeps its v0.1.0 session
+    # through its own pinned `sc-http-lean` graph.  A plain source tree.
+    sc-tls-lean-v06 = {
+      url = "github:scidonia/sc-tls-lean/de0adf131e4ee262e2ec9777b2f5fe9084857970";
+      flake = false;
+    };
+    # The LeanIn runtime and its socket/TLS bridge, pinned to the v0.9.2 release
+    # commit, whose `sc_tls` v0.6.0 dependency is `sc-tls-lean-v06` above. This
+    # root-flake input is a separate declaration from the package's Lake
+    # dependency, and its revision is maintained independently. It is a plain
+    # source tree (no flake); Lake resolves the package dependency into that
+    # package's own `.lake/packages` directory.
     leanin = {
-      url = "github:scidonia/leanin/c1f95f08bf330d2a6515091e4905954e76d9a94c";
+      url = "github:scidonia/leanin/10f532be87525381cd681fff1012ebaab7b8757b";
       flake = false;
     };
   };
 
   outputs =
-    { self, nixpkgs, sc-http-lean, sc-tls-lean, leanin }:
+    { self, nixpkgs, sc-http-lean, sc-tls-lean, sc-tls-lean-v06, leanin }:
     let
       lib = nixpkgs.lib;
       # aarch64-linux is deliberately absent: nixpkgs builds Lean from source
@@ -128,7 +138,7 @@
               openssl
               # LeanIn's `netuv` shim compiles against `uv.h` and links `-luv`;
               # libuv is that package's other native dependency, alongside the
-              # OpenSSL `leanintls` uses.
+              # OpenSSL `sc_tls` uses.
               libuv
               libuv.dev
               git
@@ -147,11 +157,13 @@
             # The check runs without network.  `packages/transport-ws` pins
             # `websocket-std` — and, through it, the `http`, `transport-std`
             # and `sc_tls` packages — and `packages/transport-leanin` pins
-            # `http` and `leanin`, each as a git dependency, so the same
-            # sources are committed as flake inputs and placed where the
-            # sandbox-only override files point Lake at them.  Every
-            # destination is cleared first so no build can read a stale seed.
-            # The packages' own manifests stay normal git pins for builds
+            # `http` and `leanin`, whose own dependency graph carries `sc_tls`;
+            # each is a git dependency, so the same sources are committed as
+            # flake inputs and placed where the sandbox-only override files
+            # point Lake at them.  The two carriers resolve different `sc_tls`
+            # releases, so each gets its own input and its own staged copy.
+            # Every destination is cleared first so no build can read a stale
+            # seed.  The packages' own manifests stay normal git pins for builds
             # outside Nix; the overrides live only here and are never
             # committed.
             ws_packages=src/packages/transport-ws/.lake/packages
@@ -203,10 +215,13 @@
             EOF
             leanin_packages=src/packages/transport-leanin/.lake/packages
             mkdir -p "$leanin_packages"
-            rm -rf "$leanin_packages/http" "$leanin_packages/leanin"
+            rm -rf "$leanin_packages/http" "$leanin_packages/leanin" \
+                   "$leanin_packages/sc_tls"
             cp -r ${sc-http-lean} "$leanin_packages/http"
             cp -r ${leanin} "$leanin_packages/leanin"
-            chmod -R u+w "$leanin_packages/http" "$leanin_packages/leanin"
+            cp -r ${sc-tls-lean-v06} "$leanin_packages/sc_tls"
+            chmod -R u+w "$leanin_packages/http" "$leanin_packages/leanin" \
+                         "$leanin_packages/sc_tls"
             cat > src/packages/transport-leanin/.lake/package-overrides.json <<'EOF'
             {"version": "1.3.0",
              "packages": [
@@ -225,6 +240,14 @@
                 "inherited": false,
                 "type": "path",
                 "dir": ".lake/packages/leanin",
+                "copy": false},
+               {"name": "sc_tls",
+                "scope": "",
+                "configFile": "lakefile.lean",
+                "manifestFile": null,
+                "inherited": true,
+                "type": "path",
+                "dir": ".lake/packages/sc_tls",
                 "copy": false}]}
             EOF
             cd src

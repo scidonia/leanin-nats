@@ -82,7 +82,7 @@ and the loop ends on the sentinel rather than a timer.
 
 Owned: `examples/jetstream-kv` (driver, support, contract KV8).
 Evidence: KV8 live, the seven existing KV contracts still green.
-No core change expected; if the loop needs an additive helper, the planner adds
+No core change expected; if the loop needs an additive helper, the change adds
 `Nats/JetStream/Kv/Client.lean` to this item and states why.
 
 ### K2 — KV keys and bucket lifecycle
@@ -96,7 +96,7 @@ client keeps its typed error per operation.
 Owned: `Nats/JetStream/Kv/Client.lean`, `Nats/JetStream/Kv/Bucket.lean`,
 `examples/jetstream-kv`.
 Contracts: KV9 keys enumeration; KV10 bucket status/update/delete.
-Decision for the planner: whether keys reports deleted keys and how a key with a
+Decision: whether keys reports deleted keys and how a key with a
 live delete marker is represented; the choice is stated and demonstrated.
 
 ### O1 — Object meta watch and bucket lifecycle
@@ -138,7 +138,7 @@ Owned: `Nats/JetStream/Admin/Client.lean` (new), `Nats/JetStream/Api/Stream.lean
 `Nats/JetStream/Api/Consumer.lean`, `examples/jetstream-admin` (new).
 Contracts: AD1 stream create/info/update/delete; AD2 consumer
 create/info/delete; AD3 stream and consumer list/names.
-Decision for the planner: a closed operation set (no request passthrough) and
+Decision: a closed operation set (no request passthrough) and
 typed errors per operation; the client does not grow a generic "call".
 
 ### T1 — Register the new surfaces and gate steps
@@ -393,7 +393,7 @@ it once more before the pull request opens.
         "scripts/check.sh"
       ],
       "overlap": "advisory",
-      "overlapNote": "Nats.lean, NatsTest/JetStream.lean and scripts/check.sh are shared registration files; the conductor merges at acceptance and re-gates",
+      "overlapNote": "Nats.lean, NatsTest/JetStream.lean and scripts/check.sh are shared registration files; the integration merges at acceptance and re-gates",
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "pr",

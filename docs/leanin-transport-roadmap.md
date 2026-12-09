@@ -1,5 +1,16 @@
 # LeanIn transport for nats-lean
 
+> **Historical record.** This page records the package's roadmap and decisions
+> as they were written; it is not a current-state description. The repository
+> now pins LeanIn v0.9.2 at `10f532be87525381cd681fff1012ebaab7b8757b` with
+> the inherited `sc_tls` v0.6.0 at
+> `de0adf131e4ee262e2ec9777b2f5fe9084857970`, and LeanIn's verified TLS is
+> that session's OpenSSL bridge. The earlier pins (`v0.9.1`,
+> `b365502`, `be15e0f`, `a8e1252`) and the `leanintls` wording below are the
+> earlier record. Current interface,
+> selectors, service topology, TLS coverage and the open channel WSS2/C11 gap
+> are in `packages/transport-leanin/README.md`.
+
 ## Purpose
 
 `packages/transport-leanin` adds the optional LeanIn-backed transport package to this repository: a
@@ -135,7 +146,7 @@ item branch is pushed, and no pull request is opened.
 | JetStream adapter, runtime and service | L6a–L6c | L5 | `publishWithAck`/`submit`, `Runtime/{Flow,Pull,Push}`, KV/object/admin, and the JS1–JS4 service composition over the LeanIn carriers |
 | workspace gate and docs | L5 | users | `scripts/check.sh`, package README, `packages/README.md`, the echo example |
 
-L0 owns the initial build surface. L1a declares the `NatsTransportLeanIn` library and the `nats-transport-leanin-contract-channel` target in the shared package lakefile, while the later carrier items add only their roots. L0a shares the lakefile only for the dependency pin; it does not add carrier targets. The lakefile is an advisory shared surface between L1a and L0a, and the conductor reconciles the later pin.
+L0 owns the initial build surface. L1a declares the `NatsTransportLeanIn` library and the `nats-transport-leanin-contract-channel` target in the shared package lakefile, while the later carrier items add only their roots. L0a shares the lakefile only for the dependency pin; it does not add carrier targets. The lakefile is an advisory shared surface between L1a and L0a.
 
 ```mermaid
 graph TD
@@ -198,11 +209,10 @@ L0a and L1a are independent after L0. L1b depends on L1a and L0a; L1c depends on
   observable outcome and the exact command, in the idiom of the existing
   packages.
 - The contract gate is the Assurance floor's: each scenario's own `Then`
-  assertion is observed failing before the implementation is accepted. Where a
-  behavior is greenfield, the planner names an authorized staged cut (the
-  public entry point wired to a refusing path that still has a caller on the
-  scenario's boundary) and records that observation; a missing module,
-  unresolved import or compile error is not accepted as a red.
+  assertion is observed failing before the implementation is accepted. A
+  greenfield behavior's red is observed through the public entry point wired to
+  a refusing path that still has a caller on the scenario's boundary; a missing
+  module, unresolved import or compile error is not a red.
 - Carrier evidence uses loopback `nats-server` 2.15.3, test-controlled peers and
   generated certificates only. No scenario reaches a non-loopback address.
 - The default set is the package's channel, client, service and JetStream

@@ -17,15 +17,17 @@ caller header block and binds both the broker's parsed `HPUB` and the
 subscriber's delivered headers to that block; one asks a real JetStream pull
 consumer for its short stored message through public `Client.request`, binding
 the returned subject and bytes to the seeded message under the default
-65,536-byte endpoint read size; and four drive public `Client.fetch` against a
+65,536-byte endpoint read size; four drive public `Client.fetch` against a
 controlled loopback peer: one binds the consumer-next request to its `FETCH`
 inbox and returns the ordered bounded batch, one binds a second fetch's
 terminal status to its own inbox, one observes the local deadline's partial
 prefix and inbox withdrawal on a caller-supplied harness clock, and one ends
 the connection after a single reply so the ended branch has to re-read the
-local deadline and return the partial batch instead of the client-end error; and
-one drives a 174,947-byte reply through the 65,536- and 32,768-byte read
-bounds, binding the settled result to the request's exact inbox.
+local deadline and return the partial batch instead of the client-end error; one
+drives a 174,947-byte reply through the 65,536- and 32,768-byte read bounds,
+binding the settled result to the request's exact inbox; and two drive a client
+whose owning carrier loop was released, binding the public publish's and the
+public close's typed closed causes to that release.
 
 Every action is a public `Client` operation. The real server is one process per
 success contract, with a temporary configuration, OS-chosen loopback ports and
@@ -36,7 +38,10 @@ an ordered event log at the site each event was learned.
 The driver is `NatsTransportLeanInTest.ContractClient`, built as the
 non-default `nats-transport-leanin-contract-client` target. The `fetch` selector
 uses one controlled loopback peer per scenario and reaches no broker, so it
-names no server version. The `tcp` selector
+names no server version. The `released-loop` selector starts each client on an
+owning `Runtime.withCarrierLoop` loop, releases that loop, and then runs the
+public publish or the public close on the same client from a fresh loop; its
+controlled loopback peers also reach no broker. The `tcp` selector
 prints one `CLIENT|<relation>|PASS|…` or `CLIENT|<relation>|FAIL|…` line per
 relation and ends with `CLIENT|result|PASS|tcp` or
 `CLIENT|result|FAIL|tcp`. It exits `0` when every relation holds, `1` when a
@@ -50,6 +55,7 @@ Focused runs, from the repository root:
 nix develop -c bash -c 'unset NATS_LEANIN_C4_TEST_MODE; cd packages/transport-leanin && lake build nats-transport-leanin-contract-client'
 nix develop -c bash -c 'unset NATS_LEANIN_C4_TEST_MODE; cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-client tcp'
 nix develop -c bash -c 'cd packages/transport-leanin && lake exe nats-transport-leanin-contract-client fetch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-client released-loop'
 ```
 
 The C4 scenario uses the test-only seam `NATS_LEANIN_C4_TEST_MODE`, which is
@@ -464,3 +470,66 @@ answer the responder published and to the request's own inbox, and runs it at
 two read bounds, so the chunk reassembly and the settlement are observable
 together.
 
+## C23 — a publish on a released owning loop reports the typed closed cause
+
+- **Actor:** an application caller that starts public `Client.start` with
+  `endpoint = .tcp "127.0.0.1" <port>` inside the owning
+  `Runtime.withCarrierLoop` loop, lets that loop return, and then calls public
+  `Client.publish` on the returned client.
+- **Boundary:** that one public `Client.publish` after the owning carrier loop
+  has been released. The controlled loopback peer runs its listener and its
+  connection body on a carrier loop of its own, and the post-release publish
+  runs under `Runtime.runFresh`, so the caller has a loop of its own while the
+  client's recorded owning loop has none.
+- **Given:** the peer greeted the caller, parsed the caller's `CONNECT` and
+  handshake `PING`, and answered the `PONG` before the public start returned;
+  the peer's serving loop is independent of the caller's, so the release of the
+  caller's loop is the only loop state the post-release call sees.
+- **When:** the caller invokes `Client.publish "l4.released-loop.publish"
+  "released-loop-marker"` once on that client.
+- **Then:** that call's own result is the typed transport closed cause,
+  `ClientError.transport (OperationError.transport LeanIn.Net.Error.closed)`
+  (`released-publish-closed`). The relation names the exact constructors, so a
+  session phase refusal after a peer close, or a transport io failure, does not
+  satisfy it.
+
+**Why:** a client records the carrier loop its connection was established on,
+and a `Runtime.withCarrierLoop` loop lives only as long as its continuation, so
+a public write issued after that loop returns has no loop to submit on. The
+typed `.closed` tells the caller the handle is gone rather than that the write
+failed at the socket; the legacy io failure names the runtime's internal
+message, and a scenario that accepted any failure would not distinguish the
+two. The peer completes the handshake before the release, so the client is an
+established one, and the released handle refuses the write before it reaches
+the socket; that is what makes the result the handle's state rather than the
+peer's absence.
+
+## C24 — a close on a released owning loop reports the typed closed cause
+
+- **Actor:** an application caller that starts public `Client.start` with
+  `endpoint = .tcp "127.0.0.1" <port>` inside the owning
+  `Runtime.withCarrierLoop` loop, lets that loop return, and then calls public
+  `Client.close` on the returned client.
+- **Boundary:** that one public `Client.close` after the owning carrier loop has
+  been released. The controlled loopback peer runs its listener and its
+  connection body on a carrier loop of its own, and the post-release close runs
+  under `Runtime.runFresh`, so the caller has a loop of its own while the
+  client's recorded owning loop has none.
+- **Given:** the peer greeted the caller, parsed the caller's `CONNECT` and
+  handshake `PING`, and answered the `PONG` before the public start returned;
+  the peer's serving loop is independent of the caller's, so the release of the
+  caller's loop is the only loop state the post-release call sees.
+- **When:** the caller invokes `Client.close` once on that client.
+- **Then:** that call's own result is the typed transport closed cause,
+  `ClientError.transport (OperationError.transport LeanIn.Net.Error.closed)`
+  (`released-close-closed`). The relation names the exact constructors, so a
+  session phase refusal after a peer close, or a transport io failure, does not
+  satisfy it.
+
+**Why:** close is the operation that releases the client's channel, so it is
+where a released owning loop must be reported as the handle's own state. The
+typed `.closed` says the handle is gone; the legacy io failure names the
+runtime's internal message, and a scenario that accepted any failure would not
+distinguish the two. The peer completes the handshake before the release, so
+the client is an established one, and the released handle refuses the release
+before it reaches the socket.

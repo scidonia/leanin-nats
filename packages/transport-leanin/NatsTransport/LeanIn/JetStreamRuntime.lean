@@ -4,6 +4,7 @@ import Nats.JetStream.Ack.Protocol
 import Nats.JetStream.Runtime.Push
 import Nats.JetStream.Runtime.Flow
 import Nats.JetStream.Runtime.Pull
+import LeanIn.Async
 import LeanIn.Async.Op
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Blocking

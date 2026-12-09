@@ -359,12 +359,15 @@ The core library does not provide these, and no theorem is about them:
   is the `packages/transport-tls` stream, which depends on neither the core nor
   a WebSocket library; the WebSocket package's `wss://` session is `sc-tls-lean`'s,
   reached through its pinned sc-http dependency. LeanIn's `tls://` and
-  `wss://` routes are verified by `LeanIn.Net.Tls` and its `leanintls` OpenSSL bridge,
-  not by `transport-tls`; the package supplies the carrier and adds no second
-  protocol or service model: its service runtime
-  (`Nats.Transport.LeanIn.Service.start`), compiled machine handlers
-  (`startMachine`) and JetStream adapter/runtime are in the tree over the core
-  session models.
+  `wss://` routes are verified by `LeanIn.Net.Tls` over the inherited `sc_tls`
+  v0.6.0 session's OpenSSL bridge, not by `transport-tls`; the package supplies
+  the carrier and adds no second protocol or service model. Its four service
+  entry points — `Nats.Transport.LeanIn.Service.start`, `startMachine`,
+  `startQueueGroup` and `startMachineQueueGroup` — each build a responder shell
+  over the supplied client, and its JetStream adapter/runtime are in the tree
+  over the core session models. The queue-group routes have no approved route
+  contract, and the service topology outcomes C1, C2, C3, C5, C6 and C9 remain
+  open.
 - **Reconnect and replay.** The subscription table and the outbound policy are retained
   as state so a later reconnect can be a transition over them, but no such transition
   exists, and no publish is buffered across a drop (`Nats/Connection.lean:12-17,80-84`).
@@ -387,15 +390,21 @@ The core library does not provide these, and no theorem is about them:
   and host-name decisions are OpenSSL's, so no theorem here covers them. The WebSocket
   package's `wss://` session is `sc-tls-lean`'s, reached through its pinned sc-http
   dependency and trusted on the same terms. LeanIn's `tls://` and
-  `wss://` routes use LeanIn's own `leanintls` OpenSSL bridge instead, trusted on the
-  same terms, and no theorem here covers those decisions either. The direct
+  `wss://` routes use `LeanIn.Net.Tls` over the inherited `sc_tls` v0.6.0
+  session's OpenSSL bridge instead, trusted on the same terms, and no theorem
+  here covers those decisions either. The LeanIn channel contracts observed on
+  the current pin are `tls1`–`tls8` and `wss1`/`wss3`, with public-client
+  WSS1–WSS4; channel WSS2 (C11) remains open because its exact-message
+  assertion expects `: self-signed certificate`, which the observed upstream
+  TLS error does not carry. The direct
   route's startup boundary is the
   TCP package's: `TCP.Config.tls` selects it, the server's first plaintext `INFO` is
   read and bounded on the raw socket, that same socket is upgraded to TLS and verified,
   and only then is `CONNECT` sent over the stream. Nothing here proves a server sends
-  `INFO` before its TLS handshake, or that a peer's certificate was valid; the TLS1–TLS9
-  contracts observe that sequence against a loopback `nats-server` 2.15.3 TLS listener
-  and two test-controlled peers.
+  `INFO` before its TLS handshake, or that a peer's certificate was valid; the
+  `packages/transport-tcp` TLS1–TLS9 contracts observe that sequence against a
+  loopback `nats-server` 2.15.3 TLS listener and two test-controlled peers.
+  TLS9 is that package's cross-package contract, not a LeanIn route.
 - **Cryptography and authentication happening.** `Nats.Auth` assembles the `CONNECT`
   fields and encodes a user public NKey; it does not verify a JWT signature, derive a
   key from a seed, or sign anything. `packages/auth-nkey` supplies the OpenSSL Ed25519
@@ -508,9 +517,10 @@ phase 4 (other transports: `packages/transport-ws` carries `ws://` and verified
 `wss://` over `WebSocketStd` and `sc-tls-lean` from sc-http, while
 `packages/transport-tcp` carries direct `tls://` over
 `packages/transport-tls`; `packages/transport-leanin` carries all four schemes with
-the shared `Http.WebSocket` codecs over LeanIn's TCP and TLS, with LeanIn's own
-`leanintls` OpenSSL bridge for its verified routes; reconnect, replay and
-client-certificate authentication are not in the tree) (`docs/architecture.md`, "Phases").
+the shared `Http.WebSocket` codecs over LeanIn v0.9.2's TCP and TLS, with
+`LeanIn.Net.Tls` over the inherited `sc_tls` v0.6.0 session's OpenSSL bridge for
+its verified routes; reconnect, replay and client-certificate authentication
+are not in the tree) (`docs/architecture.md`, "Phases").
 
 ## 5. What no theorem here says
 

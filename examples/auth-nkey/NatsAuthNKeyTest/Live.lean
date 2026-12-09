@@ -187,7 +187,7 @@ def refusal (name : String) (port : UInt16)
                   | .ok () => do
                     IO.println "-- refused client's marker publish was sent through the transport"
                     let _ ← IO.asTask do
-                      IO.sleep 2000
+                      IO.sleep 5000
                       let _ ← badClient.close
                       pure ()
                     let cause ← badClient.waitClosed

@@ -24,7 +24,12 @@ truncation and greeting-deadline faults. The `fetch` selector drives the pull
 consumer's reply inbox against a controlled loopback peer: one bounded batch
 with an idle heartbeat and a terminal status, and one local deadline on a
 harness clock that preserves the partial prefix and withdraws the inbox. It
-reaches no broker.
+reaches no broker. The `cross-call` selector opens the client under
+`Runtime.withCarrierLoop` against a controlled peer bound after that loop
+exists, and requires the second of two requests issued through separate
+`Runtime.runOn` calls to return its own answer. The `released-loop` selector
+starts the client on an owning loop, releases it, and requires a public publish
+and a public close on that client to report the typed closed cause.
 
 Every relation is printed as one `CLIENT|<relation>|PASS|…` or
 `CLIENT|<relation>|FAIL|…` line and the selector ends with
@@ -372,6 +377,18 @@ private def runClient {α : Type} (tag : String) (body : Task.EAsync IO.Error α
     IO (Except IO.Error α) := do
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
   let outcome ← try Runtime.run executor body finally stopRuntime tag
+  pure outcome
+
+/-- Run one client computation on the explicit fresh-loop route and stop the
+runtime afterwards on every path. Unlike `runClient`, this entry names the
+fresh-loop branch directly, so a listener already bound on the default context
+cannot select the listener-bound driver; the executor is the one the caller's
+owning loop was driven on, so the client's owner task resumes on the executor
+the post-release call drives. -/
+private def runClientFresh {α : Type} (tag : String)
+    (executor : Runtime.Executor 1024) (body : Task.EAsync IO.Error α) :
+    IO (Except IO.Error α) := do
+  let outcome ← try Runtime.runFresh executor body finally stopRuntime tag
   pure outcome
 
 /-- Await a handle with a bound. `none` is the bound winning, never a value. -/
@@ -805,6 +822,17 @@ private def subscribeClient (client : Nats.Transport.LeanIn.Client)
   | .error error =>
     throw (IO.userError s!"the public Client.subscribe failed: {error.message}")
 
+/-- Subscribe through the public boundary with a queue group, so the `SUB` the
+broker parses names the caller's group beside its subject. -/
+private def subscribeGroupedClient (client : Nats.Transport.LeanIn.Client)
+    (subject group : String) (options : Nats.Options := {}) :
+    Task.EAsync IO.Error Nats.Transport.LeanIn.Subscription := do
+  match ← captureClient
+      (Nats.Transport.LeanIn.Client.subscribe client subject options (some group)) with
+  | .ok subscription => pure subscription
+  | .error error =>
+    throw (IO.userError s!"the public Client.subscribe failed: {error.message}")
+
 /-- Publish through the public boundary, optionally carrying a header block. -/
 private def publishClient (client : Nats.Transport.LeanIn.Client)
     (subject : String) (payload : ByteArray)
@@ -1133,6 +1161,474 @@ private def scenarioC5Tls : IO (List Relation) := do
             (.tls "127.0.0.1" broker.port { caFile := some cert } 65536) broker) with
         | .error error => throw (IO.userError s!"C5/TLS: {error}")
         | .ok relations => pure relations
+
+/-! ## `queue-group` — one grouped request reaches one carrier-owned subscriber
+
+Two public clients, each owning its carrier loop on its own OS thread,
+subscribe to one subject and one group. Each also holds a distinct no-queue
+control subscription, whose affirmative and later barrier deliveries show that
+the broker's parsed-`MSG` detector and each connection's ordered inbound
+stream were observed before the group subscriptions are read. One request then
+reaches exactly one of the two group subscriptions. -/
+
+/-- The subject both group subscriptions name. -/
+private def queueGroupSubject : String := "l4b.queue-group.requests"
+
+/-- The one queue group both carrier-owned subscriptions join. -/
+private def queueGroupName : String := "l4b-carriers"
+
+/-- The one request payload that must reach exactly one group subscription. -/
+private def queueGroupRequestPayload : ByteArray := "l4b-queue-group-request".toUTF8
+
+/-- The control subject client A holds. -/
+private def queueGroupControlSubjectA : String := "l4b.queue-group.control.a"
+
+/-- The control subject client B holds. -/
+private def queueGroupControlSubjectB : String := "l4b.queue-group.control.b"
+
+/-- The affirmative control payload delivered to A before the request. -/
+private def queueGroupAckA : ByteArray := "l4b-queue-group-ack-a".toUTF8
+
+/-- The affirmative control payload delivered to B before the request. -/
+private def queueGroupAckB : ByteArray := "l4b-queue-group-ack-b-longer".toUTF8
+
+/-- The later barrier payload delivered to A after the request. -/
+private def queueGroupBarrierA : ByteArray := "l4b-queue-group-barrier-a".toUTF8
+
+/-- The later barrier payload delivered to B after the request. -/
+private def queueGroupBarrierB : ByteArray := "l4b-queue-group-barrier-b-longer".toUTF8
+
+/-- The public identities one grouped client acquired. -/
+private structure QueueGroupIds where
+  /-- The shared subject both group subscriptions name. -/
+  groupSubject : String
+  /-- The sid the session allocated for this client's group subscription. -/
+  groupSid : String
+  /-- This client's own no-queue control subject. -/
+  controlSubject : String
+  /-- The sid of this client's control subscription. -/
+  controlSid : String
+
+/-- The typed result of one non-blocking `Subscription.tryNext`. A route
+failure is an `IO` exception on the carrier step, not this channel, so the only
+value this read produces is the client's own typed result. -/
+private abbrev TryNextOutcome :=
+  Except Nats.Transport.LeanIn.ClientError
+    Nats.Transport.LeanIn.Subscription.TryNextResult
+
+/-- What one carrier-owned client observed: its identities, its two bounded
+control reads and the one non-blocking read of its group subscription. -/
+private structure QueueGroupRun where
+  /-- The identities its subscriptions returned. -/
+  ids : QueueGroupIds
+  /-- The affirmative control delivery, awaited under a bound. -/
+  affirmative : Option NextOutcome
+  /-- The later barrier control delivery, awaited under a bound. -/
+  barrier : Option NextOutcome
+  /-- The non-blocking read of the group subscription. -/
+  grouped : TryNextOutcome
+
+/-- Whether a non-blocking read returned exactly the caller-bound subject and
+payload. -/
+private def tryNextExact (subjectText payloadText : String) :
+    TryNextOutcome → Bool
+  | .ok (.message msg) =>
+    messageSubject msg == subjectText && messagePayload msg == payloadText
+  | _ => false
+
+/-- Whether a non-blocking read found the open subscription with nothing
+queued. -/
+private def tryNextEmpty : TryNextOutcome → Bool
+  | .ok .empty => true
+  | _ => false
+
+/-- Render one non-blocking read for a relation's detail. -/
+private def renderTryNext : TryNextOutcome → String
+  | .error error => s!"the subscription failed: {error.message}"
+  | .ok .empty => "empty"
+  | .ok .ended => "ended"
+  | .ok (.message msg) =>
+    s!"subject {repr (messageSubject msg)} with payload {repr (messagePayload msg)}"
+
+/-- The subject, optional queue group and sid of a traced `SUB`, accepting both
+the ordinary and the queue form. The existing `subBinding` stays the ordinary
+form's parser. -/
+private def TraceRow.queueSubBinding (row : TraceRow) :
+    Option (String × Option String × String) := do
+  let inner ← row.text.dropPrefix? "<<- [SUB "
+  let inner ← inner.dropSuffix? "]"
+  match inner.toString.splitOn " " with
+  | [subject, sid] => some (subject, none, sid)
+  | [subject, group, sid] => some (subject, some group, sid)
+  | _ => none
+
+/-- The first `SUB` row naming this subject and sid. -/
+private def subTraceRow (rows : List TraceRow) (subject sid : String) :
+    Option TraceRow :=
+  rows.find? fun row =>
+    match row.queueSubBinding with
+    | some (rowSubject, _, rowSid) => rowSubject == subject && rowSid == sid
+    | none => false
+
+/-- The first `SUB` row on `cid` naming this subject and sid, so two sessions
+that allocate the same sid are still told apart by their connection. -/
+private def subTraceRowOn (rows : List TraceRow) (cid : Nat)
+    (subject sid : String) : Option TraceRow :=
+  rows.find? fun row =>
+    row.cid == cid &&
+      match row.queueSubBinding with
+      | some (rowSubject, _, rowSid) => rowSubject == subject && rowSid == sid
+      | none => false
+
+/-- Whether the broker delivered a message of this subject, sid and body size. -/
+private def deliverySeen (rows : List TraceRow) (subject sid : String)
+    (size : Nat) : Bool :=
+  rows.any fun row => row.delivery == some (subject, sid, size)
+
+/-- The connection the broker named for one client's control subscription. -/
+private def controlCid (rows : List TraceRow) (ids : QueueGroupIds) :
+    Option Nat :=
+  (subTraceRow rows ids.controlSubject ids.controlSid).map (fun row => row.cid)
+
+/-- Whether the broker parsed both clients' group and control subscriptions on
+two distinct connections, binding each group `SUB` by subject and sid only. The
+queue field is deliberately not consulted, so a missing group stays observable
+at the relation rather than becoming a setup failure. -/
+private def queueSubsRecorded (rows : List TraceRow)
+    (a b : QueueGroupIds) : Bool :=
+  match controlCid rows a, controlCid rows b with
+  | some cidA, some cidB =>
+    cidA != cidB &&
+      (subTraceRowOn rows cidA a.groupSubject a.groupSid).isSome &&
+      (subTraceRowOn rows cidB b.groupSubject b.groupSid).isSome
+  | _, _ => false
+
+/-- Whether both affirmative controls reached the same parsed-`MSG` detector. -/
+private def ackRecorded (rows : List TraceRow) (a b : QueueGroupIds) : Bool :=
+  deliverySeen rows a.controlSubject a.controlSid queueGroupAckA.size &&
+    deliverySeen rows b.controlSubject b.controlSid queueGroupAckB.size
+
+/-- Whether both later barrier controls reached the same parsed-`MSG`
+detector. -/
+private def barrierRecorded (rows : List TraceRow) (a b : QueueGroupIds) : Bool :=
+  deliverySeen rows a.controlSubject a.controlSid queueGroupBarrierA.size &&
+    deliverySeen rows b.controlSubject b.controlSid queueGroupBarrierB.size
+
+/-- The grouped-delivery relation: each group `SUB` carries the caller's
+subject and group on its own client's connection, exactly one request `MSG`
+addresses one of the two group sids with the published body size, and exactly
+one group subscription's non-blocking read returns the exact request while the
+other finds nothing. -/
+private def queueGroupRelation (rows : List TraceRow)
+    (a b : QueueGroupRun) : Relation :=
+  let controlRowA := subTraceRow rows a.ids.controlSubject a.ids.controlSid
+  let controlRowB := subTraceRow rows b.ids.controlSubject b.ids.controlSid
+  let groupRowA := controlRowA.bind fun row =>
+    subTraceRowOn rows row.cid a.ids.groupSubject a.ids.groupSid
+  let groupRowB := controlRowB.bind fun row =>
+    subTraceRowOn rows row.cid b.ids.groupSubject b.ids.groupSid
+  let groupBindingA :=
+    match groupRowA with
+    | some row =>
+      row.queueSubBinding ==
+        some (a.ids.groupSubject, some queueGroupName, a.ids.groupSid)
+    | none => false
+  let groupBindingB :=
+    match groupRowB with
+    | some row =>
+      row.queueSubBinding ==
+        some (b.ids.groupSubject, some queueGroupName, b.ids.groupSid)
+    | none => false
+  let cidsDistinct :=
+    match controlRowA, controlRowB with
+    | some rowA, some rowB => rowA.cid != rowB.cid
+    | _, _ => false
+  let deliveries := rows.filterMap fun row =>
+    match row.delivery with
+    | some (subject, sid, size) =>
+      if subject == a.ids.groupSubject &&
+          (sid == a.ids.groupSid || sid == b.ids.groupSid) then
+        some (subject, sid, size)
+      else
+        none
+    | none => none
+  let oneMessage := deliveries.length == 1
+  let messageBound := deliveries.all fun (subject, sid, size) =>
+    subject == a.ids.groupSubject && size == queueGroupRequestPayload.size &&
+      (sid == a.ids.groupSid || sid == b.ids.groupSid)
+  let mailboxAExact :=
+    tryNextExact queueGroupSubject (payloadText queueGroupRequestPayload) a.grouped
+  let mailboxBExact :=
+    tryNextExact queueGroupSubject (payloadText queueGroupRequestPayload) b.grouped
+  let mailboxHolds :=
+    (mailboxAExact && tryNextEmpty b.grouped) ||
+      (tryNextEmpty a.grouped && mailboxBExact)
+  let actualGroups :=
+    [groupRowA.map fun row => (row.queueSubBinding, row.cid),
+      groupRowB.map fun row => (row.queueSubBinding, row.cid)]
+  { name := "queue-group-delivery",
+    holds := groupBindingA && groupBindingB && cidsDistinct &&
+      oneMessage && messageBound && mailboxHolds,
+    detail := s!"the parsed group SUB rows were {repr actualGroups}; each expects its \
+subject and group {repr (queueGroupSubject, some queueGroupName)} on its own client's \
+control connection; the request-subject MSG rows addressing sids \
+{repr (a.ids.groupSid, b.ids.groupSid)} were {repr deliveries} and exactly one is \
+required with body size {queueGroupRequestPayload.size}; the two non-blocking reads \
+returned {renderTryNext a.grouped} and {renderTryNext b.grouped}" }
+
+/-- Start one grouped client and make both of its subscriptions. -/
+private def queueGroupStartStep (endpoint : Nats.Transport.LeanIn.Endpoint)
+    (controlSubject : String) :
+    Task.EAsync IO.Error (Nats.Transport.LeanIn.Client ×
+      Nats.Transport.LeanIn.Subscription × Nats.Transport.LeanIn.Subscription) := do
+  let client ← startClient { endpoint := endpoint, connectTimeoutMs := 5000 }
+  let group ← subscribeGroupedClient client queueGroupSubject queueGroupName
+  let control ← subscribeClient client controlSubject
+  pure (client, group, control)
+
+/-- Run one carrier computation, turning a route failure into a setup exception
+with this step's tag. -/
+private def runCarrierStep {α : Type} (tag : String)
+    (step : IO (Except IO.Error α)) : IO α := do
+  match ← step with
+  | .ok value => pure value
+  | .error error => throw (IO.userError s!"{tag}: {error}")
+
+/-- One ordered NATS `PUB` frame: the command line with the payload size, the
+payload, and its terminator. -/
+private def queueGroupPubFrame (subject : String) (payload : ByteArray) :
+    ByteArray :=
+  ("PUB " ++ subject ++ " " ++ toString payload.size ++ "\r\n").toUTF8 ++
+    payload ++ "\r\n".toUTF8
+
+/-- Send an ordered publication list on the raw publisher's connection. -/
+private partial def queueGroupPublisherSend (conn : Runtime.Conn) :
+    List (String × ByteArray) → Task.EAsync IO.Error Unit
+  | [] => pure ()
+  | (subject, payload) :: rest => do
+    Runtime.Io.send conn (queueGroupPubFrame subject payload)
+    queueGroupPublisherSend conn rest
+
+/-- One bounded read on the raw publisher's socket: `none` is the stall bound
+winning, `some none` is end of stream. -/
+private def queueGroupPublisherRecv (conn : Runtime.Conn) :
+    Task.EAsync IO.Error (Option (Option ByteArray)) :=
+  Runtime.Io.recvStall conn (Std.Time.Millisecond.Offset.ofNat 5000) 65536
+
+/-- Read the raw publisher's socket until it has seen `needle`; a bound or an
+end of stream before it is a setup failure. -/
+private partial def queueGroupPublisherReadUntil (conn : Runtime.Conn)
+    (needle : String) (seen : ByteArray) :
+    Nat → Task.EAsync IO.Error ByteArray
+  | 0 =>
+    throw (IO.userError
+      s!"the raw publisher did not read {repr needle} before its read bound")
+  | fuel + 1 => do
+    if ((String.fromUTF8? seen).map (fun text => text.contains needle)).getD false then
+      return seen
+    match ← queueGroupPublisherRecv conn with
+    | none =>
+      throw (IO.userError
+        s!"the raw publisher's socket sent nothing while waiting for {repr needle}")
+    | some none =>
+      throw (IO.userError
+        s!"the raw publisher's socket ended before it read {repr needle}")
+    | some (some bytes) =>
+      queueGroupPublisherReadUntil conn needle (seen ++ bytes) fuel
+
+/-- The raw publisher's program: connect, read `INFO`, send `CONNECT` and
+`PING`, await `PONG`, then send the caller's positive controls and, after the
+later phase, the request and barriers in the given order. It makes no
+subscription and is not a public transport client. -/
+private def queueGroupPublisherProgram (port : UInt16)
+    (ready : IO.Promise (Option Unit))
+    (positiveGo requestGo : IO.Promise Unit) : Task.EAsync IO.Error Unit := do
+  let conn ← Runtime.Io.connect (Runtime.loopback port) 5000
+  let _ ← queueGroupPublisherReadUntil conn "INFO " ByteArray.empty 64
+  Runtime.Io.send conn
+    ("CONNECT {\"verbose\":false,\"pedantic\":false,\"tls_required\":false,\
+\"lang\":\"Lean\",\"version\":\"0.1.0\",\"protocol\":1}\r\nPING\r\n").toUTF8
+  let _ ← queueGroupPublisherReadUntil conn "PONG" ByteArray.empty 64
+  liftIOAsync (IO.Promise.resolve (some ()) ready)
+  liftIOAsync (do
+    let _ ← IO.wait positiveGo.result?
+    pure ())
+  queueGroupPublisherSend conn
+    [(queueGroupControlSubjectA, queueGroupAckA),
+     (queueGroupControlSubjectB, queueGroupAckB)]
+  liftIOAsync (do
+    let _ ← IO.wait requestGo.result?
+    pure ())
+  queueGroupPublisherSend conn
+    [(queueGroupSubject, queueGroupRequestPayload),
+     (queueGroupControlSubjectA, queueGroupBarrierA),
+     (queueGroupControlSubjectB, queueGroupBarrierB)]
+  Runtime.Io.closeWait conn
+
+/-- Run the raw publisher on its own carrier loop and dedicated thread. -/
+private def queueGroupPublisherRun (port : UInt16)
+    (ready : IO.Promise (Option Unit))
+    (positiveGo requestGo : IO.Promise Unit) : IO (Except String Unit) := do
+  try
+    let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+    Runtime.withCarrierLoop fun lp => do
+      runCarrierStep "the raw publisher's handshake and publications"
+        (Runtime.runOn lp executor
+          (queueGroupPublisherProgram port ready positiveGo requestGo))
+    pure (.ok ())
+  catch error => do
+    IO.Promise.resolve (none : Option Unit) ready
+    pure (.error s!"the grouped-delivery raw publisher failed: {error}")
+
+/-- Run one carrier-owned subscriber: start it and make its group and control
+subscriptions on its own loop, consume the raw publisher's positive control and
+later barrier on its control subscription, and make the non-blocking group
+read. It never publishes. -/
+private def queueGroupSubscriberRun (tag : String)
+    (endpoint : Nats.Transport.LeanIn.Endpoint) (controlSubject : String)
+    (positivePayload barrierPayload : ByteArray)
+    (ready : IO.Promise (Option QueueGroupIds))
+    (positiveGo requestGo barriersSeen : IO.Promise Unit) :
+    IO (Except String QueueGroupRun) := do
+  try
+    let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+    let hooks ← Runtime.Hooks.new
+    let clock := Runtime.Clock.live hooks
+    Runtime.withCarrierLoop fun lp => do
+      let (client, group, control) ← runCarrierStep
+        s!"{tag} start and subscriptions"
+        (Runtime.runOn lp executor
+          (queueGroupStartStep endpoint controlSubject))
+      let ids : QueueGroupIds :=
+        { groupSubject := queueGroupSubject, groupSid := group.sid,
+          controlSubject := control.subject, controlSid := control.sid }
+      IO.Promise.resolve (some ids) ready
+      let _ ← IO.wait positiveGo.result?
+      let affirmative ← runCarrierStep s!"{tag} positive control"
+        (Runtime.runOn lp executor (nextWithin clock 5000 control))
+      unless matchesNext controlSubject (payloadText positivePayload)
+          affirmative do
+        throw (IO.userError s!"{tag}'s positive control read returned \
+{renderNext affirmative}")
+      let _ ← IO.wait requestGo.result?
+      let barrier ← runCarrierStep s!"{tag} barrier control"
+        (Runtime.runOn lp executor (nextWithin clock 5000 control))
+      unless matchesNext controlSubject (payloadText barrierPayload)
+          barrier do
+        throw (IO.userError s!"{tag}'s barrier control read returned \
+{renderNext barrier}")
+      let _ ← IO.wait barriersSeen.result?
+      let grouped ← Runtime.runOn lp executor
+        (Nats.Transport.LeanIn.Subscription.tryNext group)
+      runCarrierStep s!"{tag} close"
+        (Runtime.runOn lp executor (closeClient client))
+      pure (.ok { ids, affirmative, barrier, grouped })
+  catch error => do
+    IO.Promise.resolve (none : Option QueueGroupIds) ready
+    pure (.error s!"{tag}'s carrier failed: {error}")
+
+/-- Run the grouped-delivery contract against one real broker. Two dedicated OS
+threads each host one public client's carrier loop and a third hosts the raw
+publisher's connection; the caller coordinates them through promises: both
+subscriptions recorded, both positive controls parsed, the request and later
+barriers sent in order, both barriers parsed, then the two non-blocking group
+reads. -/
+private def queueGroupBody (broker : Broker) : IO (List Relation) := do
+  let readyA ← IO.Promise.new (α := Option QueueGroupIds)
+  let readyB ← IO.Promise.new (α := Option QueueGroupIds)
+  let publisherReady ← IO.Promise.new (α := Option Unit)
+  let positiveGo ← IO.Promise.new (α := Unit)
+  let requestGo ← IO.Promise.new (α := Unit)
+  let barriersSeen ← IO.Promise.new (α := Unit)
+  let endpoint : Nats.Transport.LeanIn.Endpoint :=
+    .tcp "127.0.0.1" broker.port 65536
+  let taskA ← IO.asTask
+    (queueGroupSubscriberRun "client A" endpoint queueGroupControlSubjectA
+      queueGroupAckA queueGroupBarrierA readyA positiveGo requestGo barriersSeen)
+    _root_.Task.Priority.dedicated
+  let taskB ← IO.asTask
+    (queueGroupSubscriberRun "client B" endpoint queueGroupControlSubjectB
+      queueGroupAckB queueGroupBarrierB readyB positiveGo requestGo barriersSeen)
+    _root_.Task.Priority.dedicated
+  let taskPublisher ← IO.asTask
+    (queueGroupPublisherRun broker.port publisherReady positiveGo requestGo)
+    _root_.Task.Priority.dedicated
+  let releaseAll : IO Unit := do
+    IO.Promise.resolve () positiveGo
+    IO.Promise.resolve () requestGo
+    IO.Promise.resolve () barriersSeen
+  try
+    let idsA ← match ← IO.wait readyA.result? with
+      | some (some ids) => pure ids
+      | _ =>
+        throw (IO.userError
+          "the grouped-delivery client A carrier never reached its subscriptions")
+    let idsB ← match ← IO.wait readyB.result? with
+      | some (some ids) => pure ids
+      | _ =>
+        throw (IO.userError
+          "the grouped-delivery client B carrier never reached its subscriptions")
+    match ← IO.wait publisherReady.result? with
+    | some (some ()) => pure ()
+    | _ =>
+      throw (IO.userError
+        "the grouped-delivery raw publisher did not complete its handshake")
+    let subRows ← pollTrace broker (fun rows => queueSubsRecorded rows idsA idsB) 5000
+    unless queueSubsRecorded subRows idsA idsB do
+      throw (IO.userError
+        "the broker's trace did not record both clients' group and control \
+subscriptions on distinct connections")
+    IO.Promise.resolve () positiveGo
+    let positiveRows ← pollTrace broker (fun rows => ackRecorded rows idsA idsB) 5000
+    unless ackRecorded positiveRows idsA idsB do
+      throw (IO.userError
+        s!"the broker's parsed-MSG detector did not see both positive control \
+deliveries: expected {repr [(idsA.controlSubject, idsA.controlSid, queueGroupAckA.size),
+          (idsB.controlSubject, idsB.controlSid, queueGroupAckB.size)]}; the parsed MSG \
+rows were {repr (positiveRows.filterMap TraceRow.delivery)}")
+    IO.Promise.resolve () requestGo
+    let barrierRows ← pollTrace broker (fun rows => barrierRecorded rows idsA idsB) 5000
+    unless barrierRecorded barrierRows idsA idsB do
+      throw (IO.userError
+        s!"the broker's parsed-MSG detector did not see both barrier control \
+deliveries: expected {repr [(idsA.controlSubject, idsA.controlSid, queueGroupBarrierA.size),
+          (idsB.controlSubject, idsB.controlSid, queueGroupBarrierB.size)]}; the parsed MSG \
+rows were {repr (barrierRows.filterMap TraceRow.delivery)}")
+    IO.Promise.resolve () barriersSeen
+    let outcomeA ← IO.wait taskA
+    let outcomeB ← IO.wait taskB
+    let outcomePublisher ← IO.wait taskPublisher
+    let runA ← match outcomeA with
+      | .ok (.ok run) => pure run
+      | .ok (.error message) => throw (IO.userError message)
+      | .error error =>
+        throw (IO.userError
+          s!"the grouped-delivery client A carrier task raised {error}")
+    let runB ← match outcomeB with
+      | .ok (.ok run) => pure run
+      | .ok (.error message) => throw (IO.userError message)
+      | .error error =>
+        throw (IO.userError
+          s!"the grouped-delivery client B carrier task raised {error}")
+    match outcomePublisher with
+    | .ok (.ok ()) => pure ()
+    | .ok (.error message) => throw (IO.userError message)
+    | .error error =>
+      throw (IO.userError
+        s!"the grouped-delivery raw publisher task raised {error}")
+    let rows := traceRows (← broker.log)
+    pure [queueGroupRelation rows runA runB]
+  catch error => do
+    releaseAll
+    let _ ← IO.wait taskA
+    let _ ← IO.wait taskB
+    let _ ← IO.wait taskPublisher
+    throw error
+
+/-- Run the grouped-delivery contract against one real broker. -/
+private def scenarioQueueGroup : IO (List Relation) := do
+  withBroker "tcp" "" "" fun broker => do
+    queueGroupBody broker
 
 /-! ## `C16` — a public publish carries its header block -/
 
@@ -3773,6 +4269,47 @@ private def c20TransportTerminal : IO (List Relation) := do
   | .error error => throw (IO.userError s!"C20/transport: {error}")
   | .ok relations => pure relations
 
+/-! ## `C28` — the cancellation renderings are their own messages
+
+The client's error renderers are total pure functions, so these contracts read
+them directly: each cancellation message is exactly the text its layer names and
+is distinct from the deadline and closed messages the same renderer produces. -/
+
+/-- One cancellation rendering: its exact text, and how it differs from the
+deadline and closed renderings of the same renderer. -/
+private def cancellationRelations (name expected cancelled deadline closed : String) :
+    List Relation :=
+  [ { name := s!"{name}-cancelled",
+      holds := cancelled == expected,
+      detail := s!"the cancellation rendering was {cancelled}; expected {expected}" },
+    { name := s!"{name}-distinct-from-deadline",
+      holds := cancelled != deadline,
+      detail := s!"the cancellation and deadline renderings were {cancelled} and {deadline}" },
+    { name := s!"{name}-distinct-from-closed",
+      holds := cancelled != closed,
+      detail := s!"the cancellation and closed renderings were {cancelled} and {closed}" } ]
+
+/-- `C28`: the TCP connect, the channel operation and the WebSocket layer each
+render a cancellation, and no cancellation renderer collapses into its deadline
+or closed message. -/
+private def c28CancellationRenderings : IO (List Relation) :=
+  pure <|
+    cancellationRelations "c28-client-connect"
+      "the TCP connect was cancelled"
+      (Nats.Transport.LeanIn.ClientError.message (.connect .cancelled))
+      (Nats.Transport.LeanIn.ClientError.message (.connect .deadline))
+      (Nats.Transport.LeanIn.ClientError.message (.connect .closed)) ++
+    cancellationRelations "c28-channel-transport"
+      "the channel operation was cancelled"
+      (Nats.Transport.LeanIn.ClientError.message (.transport (.transport .cancelled)))
+      (Nats.Transport.LeanIn.ClientError.message (.transport (.transport .deadline)))
+      (Nats.Transport.LeanIn.ClientError.message (.transport (.transport .closed))) ++
+    cancellationRelations "c28-websocket-transport"
+      "transport.cancelled"
+      (Nats.Transport.LeanIn.WebSocketError.describe (.transport .cancelled))
+      (Nats.Transport.LeanIn.WebSocketError.describe (.transport .deadline))
+      (Nats.Transport.LeanIn.WebSocketError.describe (.transport .closed))
+
 /-! ## The `ws://` and `wss://` client contracts
 
 Each scenario drives the public `Client` over an existing WebSocket route. The
@@ -4204,14 +4741,18 @@ private def captureIO {α : Type} (a : Task.EAsync IO.Error α) :
     Task.EAsync IO.Error (Except IO.Error α) :=
   ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
+/-- A millisecond offset in the harness clock's nanosecond instants. -/
+private def harnessNanos (milliseconds : Nat) : Nat := milliseconds * 1000000
+
 /-- Schedule an inert marker one `offsetMs` past the harness clock's current
 instant and advance to the earliest pending timer. The marker is what lets a
 clock with no timer advance at all; the value is the instant reached, and `none`
-means nothing was pending. -/
+means nothing was pending. The offset is milliseconds, the harness instant is
+nanoseconds. -/
 private def advanceHarnessTo (harness : LeanIn.Runtime.HarnessClock) (offsetMs : Nat) :
     Task.EAsync IO.Error (Option Nat) := do
   let now ← liftIOAsync (LeanIn.Runtime.HarnessClock.now harness)
-  liftIOAsync (LeanIn.Runtime.HarnessClock.schedule harness (now + offsetMs) (pure ()))
+  liftIOAsync (LeanIn.Runtime.HarnessClock.schedule harness (now + harnessNanos offsetMs) (pure ()))
   let advanced ← liftIOAsync (LeanIn.Runtime.HarnessClock.advance harness)
   if advanced then
     pure (some (← liftIOAsync (LeanIn.Runtime.HarnessClock.now harness)))
@@ -4232,9 +4773,10 @@ private partial def awaitHarnessTimers (clock : Runtime.Clock)
       sleepMs clock 5
       awaitHarnessTimers clock harness deadlineNs
 
-/-- Render a harness instant, or the absence of one, for a relation detail. -/
-private def renderInstant : Option Nat → String
-  | some instant => toString instant
+/-- Render a harness instant in milliseconds, or the absence of one, for a
+relation detail. -/
+private def renderMillis : Option Nat → String
+  | some instant => toString (instant / 1000000)
   | none => "no instant"
 
 /-- Render a harness timer count, or the absence of one, for a relation detail. -/
@@ -4281,7 +4823,7 @@ driver's live bound")
     let heldInstant ← advanceHarnessTo harness 6000
     let heldCell ← liftIOAsync cell.read
     let heldPending ← liftIOAsync (LeanIn.Runtime.HarnessClock.pending harness)
-    let heldOk := heldInstant == some 6000 && heldCell.isNone && heldPending == 0
+    let heldOk := heldInstant == some (harnessNanos 6000) && heldCell.isNone && heldPending == 0
     release
     let armDeadline ← peerDeadline clock 5000
     let armed ← if heldOk then awaitHarnessTimers clock harness armDeadline else pure none
@@ -4289,9 +4831,10 @@ driver's live bound")
     let at4999 ← if armed == some 1 then advanceHarnessTo harness 4999 else pure none
     let pending4999 ← liftIOAsync (LeanIn.Runtime.HarnessClock.pending harness)
     let cell4999 ← liftIOAsync cell.read
-    let at4999Ok := armed == some 1 && at4999 == some 10999 &&
+    let at4999Ok := armed == some 1 && at4999 == some (harnessNanos 10999) &&
       pending4999 == 1 && cell4999.isNone
-    let finalInstant ← if at4999 == some 10999 then advanceHarnessTo harness 1 else pure none
+    let finalInstant ←
+      if at4999 == some (harnessNanos 10999) then advanceHarnessTo harness 1 else pure none
     let resultDeadline ← peerDeadline clock 5000
     let result? ← if finalInstant.isSome then awaitCell clock cell resultDeadline else pure none
     let timedOut := match result? with
@@ -4307,17 +4850,17 @@ driver's live bound")
     pure
       [ { name := s!"{scheme}-start-pending-while-upgrade-held", holds := heldOk,
           detail := s!"the peer parsed the Upgrade request and withheld its 101; the 6000 ms \
-advance reached {renderInstant heldInstant}, the start cell was empty: {heldCell.isNone}, and \
+advance reached {renderMillis heldInstant}, the start cell was empty: {heldCell.isNone}, and \
 {heldPending} harness timer(s) were pending" },
         { name := s!"{scheme}-start-pending-at-4999-ms", holds := at4999Ok,
           detail := s!"the released greeting wait was observed with {renderCount armed} pending \
-timer(s) at harness instant {renderInstant armedInstant}; the advance to 4999 ms of that fresh \
+timer(s) at harness instant {renderMillis armedInstant}; the advance to 4999 ms of that fresh \
 budget reached \
-{renderInstant at4999} with {pending4999} timer(s) pending and the start cell empty: \
+{renderMillis at4999} with {pending4999} timer(s) pending and the start cell empty: \
 {cell4999.isNone}" },
         { name := s!"{scheme}-greeting-timeout-after-upgrade",
-          holds := finalInstant == some 11000 && timedOut,
-          detail := s!"the final millisecond advance reached {renderInstant finalInstant} of the \
+          holds := finalInstant == some (harnessNanos 11000) && timedOut,
+          detail := s!"the final millisecond advance reached {renderMillis finalInstant} of the \
 fresh 5000 ms budget and the start {startOutcome}" },
         { name := s!"{scheme}-greeting-timeout-closes-socket",
           holds := endSeen && closeEvents?.isSome,
@@ -5439,18 +5982,18 @@ private def FetchWait.new : IO FetchWait := do
            returnedToken := ← (Task.Cancel.new : IO Task.Cancel),
            nextArm := ← Std.Mutex.new none }
 
-/-- The nanoseconds one harness millisecond is scaled to for the fetch clock.
-`fetch` reads its deadline in nanoseconds, while the harness clock's virtual
-instant and its `sleep` argument are milliseconds. -/
+/-- The nanoseconds in one millisecond: `fetch` measures its local deadline and
+the harness clock reports its virtual instant in this unit, while a `sleep`
+offset is stated in milliseconds. -/
 private def fetchNanosecondsPerMillisecond : Nat := 1000000
 
 /-- Wrap a wake-capable harness clock so every deadline poll registers its
 harness timer first and only then resolves the `armedOrReturned` signal. The
-reading is scaled to the nanoseconds `fetch` measures its deadline in; the
-sleep stays in milliseconds, exactly as the harness clock schedules it. -/
+harness reading already is the nanoseconds `fetch` measures its deadline in;
+the sleep stays in milliseconds, exactly as the harness clock schedules it. -/
 private def fetchWaitClock (base : Runtime.Clock) (wait : FetchWait) : Runtime.Clock :=
   { base with
-    now := do return (← base.now) * fetchNanosecondsPerMillisecond
+    now := base.now
     sleep := fun d => ⟨fun k ctx => do
       (base.sleep d).step k ctx
       let next ← wait.nextArm.atomically do
@@ -5775,7 +6318,7 @@ private def fetchDeadlineBody {cap : Nat} (peer : FetchPeer)
   let armHolds := ackHolds && requestHolds && armed.isSome
   let pending ← liftIOAsync cell.read
   let pendingHolds := armHolds && pending.isNone
-  let nowBeforeMs ← liftIOAsync (Runtime.HarnessClock.now harness)
+  let nowBeforeNs ← liftIOAsync (Runtime.HarnessClock.now harness)
   let timers ← liftIOAsync (Runtime.HarnessClock.pending harness)
   let deadlineReady := pendingHolds && timers > 0
   let (returned, rearmed, horizon) ←
@@ -5796,11 +6339,11 @@ private def fetchDeadlineBody {cap : Nat} (peer : FetchPeer)
       else pure (false, false, false)
     else pure (false, false, false)
   let outcome? ← liftIOAsync cell.read
-  let returnedNow ← liftIOAsync (Runtime.HarnessClock.now harness)
+  let returnedNs ← liftIOAsync (Runtime.HarnessClock.now harness)
   closeClient client
   let closed? ← pollJoin fuel push peer.closedCell
   let closedHolds := closed?.isSome
-  let unsubNow ← liftIOAsync (Runtime.HarnessClock.now harness)
+  let unsubNs ← liftIOAsync (Runtime.HarnessClock.now harness)
   let snapshot ← liftIOAsync peer.snapshot
   let events ← liftIOAsync peer.events
   let inbox := fetchInbox fetchInboxId 0
@@ -5815,7 +6358,7 @@ private def fetchDeadlineBody {cap : Nat} (peer : FetchPeer)
       batch.messages.map fetchMessageView ==
         [(inbox, some "ack.paced", "paced delivery")] &&
       batch.messages.length == 1 && batch.status == none &&
-      returnedNow >= fetchDeadlineMs
+      returnedNs >= fetchDeadlineMs * fetchNanosecondsPerMillisecond
     | _ => false
   let withdrawnHolds :=
     closedHolds &&
@@ -5824,16 +6367,16 @@ private def fetchDeadlineBody {cap : Nat} (peer : FetchPeer)
      | _ => false) &&
     events.contains "deadline delivery sent" &&
     events.contains "deadline withheld until UNSUB" &&
-    unsubNow >= fetchDeadlineMs
+    unsubNs >= fetchDeadlineMs * fetchNanosecondsPerMillisecond
   pure
     [ { name := "c5-fetch-deadline-pending-before-advance", holds := pendingHolds,
-        detail := s!"after the peer acknowledged the one delivery and before any HarnessClock advance, the fetch result was {renderFetchOutcomeOption pending} at HarnessClock {nowBeforeMs} ms; fetch poll timers pending: {timers}" },
+        detail := s!"after the peer acknowledged the one delivery and before any HarnessClock advance, the fetch result was {renderFetchOutcomeOption pending} at HarnessClock {nowBeforeNs / fetchNanosecondsPerMillisecond} ms; fetch poll timers pending: {timers}" },
       { name := "c5-fetch-deadline-binding", holds := bindingHolds,
         detail := s!"the peer parsed SUB subject {repr (snapshot.subscriptions.map (fun pair => pair.1))} and PUB {repr snapshot.publications}; the expected reply inbox is {repr inbox} on {repr requestSubject}" },
       { name := "c5-fetch-deadline-partial", holds := partialHolds,
-        detail := s!"the three-message fetch with a {fetchDeadlineMs} ms local deadline returned {renderFetchOutcomeOption outcome?} at HarnessClock {returnedNow} ms; one delivery was sent and the remainder withheld; re-armed instead of returning: {rearmed}; fuel expired without a return: {horizon}" },
+        detail := s!"the three-message fetch with a {fetchDeadlineMs} ms local deadline returned {renderFetchOutcomeOption outcome?} at HarnessClock {returnedNs / fetchNanosecondsPerMillisecond} ms; one delivery was sent and the remainder withheld; re-armed instead of returning: {rearmed}; fuel expired without a return: {horizon}" },
       { name := "c5-fetch-deadline-withdraws-inbox", holds := withdrawnHolds,
-        detail := s!"the peer withheld the remaining replies until it parsed UNSUB {repr snapshot.unsubscribed} for the SUB sid at HarnessClock {unsubNow} ms; connection-end fuel expired: {!closedHolds}; its log was {repr events}" } ]
+        detail := s!"the peer withheld the remaining replies until it parsed UNSUB {repr snapshot.unsubscribed} for the SUB sid at HarnessClock {unsubNs / fetchNanosecondsPerMillisecond} ms; connection-end fuel expired: {!closedHolds}; its log was {repr events}" } ]
 
 /-- C11's local deadline, in milliseconds: the fetch clock jumps from the
 pre-deadline instant to exactly this reading. -/
@@ -5871,16 +6414,15 @@ private def fetchEndedBody {cap : Nat} (peer : FetchPeer)
         let current ← phase.get
         if current == 1 then do
           phase.set 2
-          let millis ← Runtime.HarnessClock.now harness
-          pure (millis * fetchNanosecondsPerMillisecond)
+          Runtime.HarnessClock.now harness
         else if current == 2 then do
           phase.set 3
-          Runtime.HarnessClock.schedule harness fetchEndedDeadlineMs (pure ())
+          Runtime.HarnessClock.schedule harness
+            (fetchEndedDeadlineMs * fetchNanosecondsPerMillisecond) (pure ())
           let _ ← Runtime.HarnessClock.advance harness
           pure (fetchEndedPreDeadlineMs * fetchNanosecondsPerMillisecond)
-        else do
-          let millis ← Runtime.HarnessClock.now harness
-          pure (millis * fetchNanosecondsPerMillisecond)
+        else
+          Runtime.HarnessClock.now harness
       sleep := fun d => ⟨fun k ctx => do
           (base.sleep d).step k ctx
           Task.Join.resolveFirst pollArmed ctx.resumeShared ()⟩
@@ -5992,6 +6534,362 @@ private def scenarioFetchDeadline : IO (List Relation) := do
   | .error error => throw (IO.userError s!"C5/fetch-deadline: {error}")
   | .ok relations => pure relations
 
+/-! ## `cross-call` — the session outlives the call that drove it
+
+The client is opened on a carrier loop the caller keeps with
+`Runtime.withCarrierLoop`, and its controlled peer is bound only after that loop
+exists. The two exchanges run in two separate `Runtime.runOn` calls on the same
+executor and loop; the peer publishes each parsed request as an event cell, so
+the run waits on the parse and the typed result rather than sampling a clock. -/
+
+/-- The subject both requests name. -/
+private def crossCallSubject : String := "l4.cross-call.service"
+
+/-- The first request's payload. -/
+private def crossCallFirstPayload : String := "cross-call-one"
+
+/-- The distinct answer the peer sends to the first request's inbox. -/
+private def crossCallFirstReply : String := "answer-cross-call-one"
+
+/-- The second request's payload. -/
+private def crossCallSecondPayload : String := "cross-call-two"
+
+/-- The distinct answer the peer sends to the second request's inbox. -/
+private def crossCallSecondReply : String := "answer-cross-call-two"
+
+/-- How long one exchange is watched before its absence is reported as a setup
+failure; the request's own deadline is 5000 ms, so this only catches a run that
+never reaches its observations. -/
+private def crossCallWatchdogMs : Nat := 8000
+
+/-- The first driven call: serve the peer, start the public client on the carrier
+loop the caller keeps, issue the first request, answer it on the inbox the peer
+parsed, and hand the client to the later call. -/
+private def crossCallFirstBody
+    (peer : NatsTransportLeanInTest.ClientPeers.S3Peer) :
+    Task.EAsync IO.Error (Nats.Transport.LeanIn.Client ×
+      (String × String × String) × Option RequestOutcome) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  let client ← startClient
+    { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+  let handle ← Task.MonadAsync.spawn
+    (captureClient (Nats.Transport.LeanIn.Client.request client crossCallSubject
+      crossCallFirstPayload.toUTF8 5000))
+  let parsed? ← awaitHandle clock crossCallWatchdogMs
+    (← liftIOAsync (peer.requestParsed 1))
+  let parsed ← match parsed? with
+    | some request => pure request
+    | none => throw (IO.userError
+        "cross-call: the peer did not parse the first request")
+  peer.sendReply parsed.2.1 crossCallFirstReply.toUTF8
+  let result? ← awaitHandle clock crossCallWatchdogMs handle
+  if result?.isNone then
+    throw (IO.userError "cross-call: the first request did not settle")
+  pure (client, parsed, result?)
+
+/-- The second driven call on the same client and loop: issue the second request,
+answer it on its own parsed inbox, and return the typed result. -/
+private def crossCallSecondBody
+    (peer : NatsTransportLeanInTest.ClientPeers.S3Peer)
+    (client : Nats.Transport.LeanIn.Client) :
+    Task.EAsync IO.Error ((String × String × String) × Option RequestOutcome) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let handle ← Task.MonadAsync.spawn
+    (captureClient (Nats.Transport.LeanIn.Client.request client crossCallSubject
+      crossCallSecondPayload.toUTF8 5000))
+  let parsed? ← awaitHandle clock crossCallWatchdogMs
+    (← liftIOAsync (peer.requestParsed 2))
+  let parsed ← match parsed? with
+    | some request => pure request
+    | none => throw (IO.userError
+        "cross-call: the peer did not parse the second request")
+  peer.sendReply parsed.2.1 crossCallSecondReply.toUTF8
+  let result? ← awaitHandle clock crossCallWatchdogMs handle
+  if result?.isNone then
+    throw (IO.userError "cross-call: the second request did not settle")
+  pure (parsed, result?)
+
+/-! ## `C23` — a publish on a client whose owning loop was released
+
+The client is started inside `Runtime.withCarrierLoop`, so its connection
+records that loop; the loop is released when the continuation returns. The
+controlled peer is served on a carrier loop of its own, so the handshake is
+completed by a peer that does not depend on the caller's loop. The post-release
+publish runs under `Runtime.runFresh`: the caller has a loop to run on and reads
+the public publish's own typed outcome. -/
+
+/-- The subject the released-loop publish names. -/
+private def c23Subject : String := "l4.released-loop.publish"
+
+/-- The payload the released-loop publish carries. -/
+private def c23Payload : String := "released-loop-marker"
+
+/-- Start the public client inside the caller's owning loop. -/
+private def c23OpenBody
+    (peer : NatsTransportLeanInTest.ClientPeers.ReleasedLoopPeer) :
+    Task.EAsync IO.Error Nats.Transport.LeanIn.Client := do
+  startClient
+    { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+
+/-- Issue the public publish on the released-loop client and await its result on
+a fresh loop. The bound only keeps a missing result from hanging the run; the
+`Then` is the typed result it reads. -/
+private def c23PublishBody (client : Nats.Transport.LeanIn.Client) :
+    Task.EAsync IO.Error (Option UnitOutcome) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let handle ← Task.MonadAsync.spawn
+    (captureClient (Nats.Transport.LeanIn.Client.publish client c23Subject
+      c23Payload.toUTF8))
+  let result? ← awaitHandle clock 8000 handle
+  if result?.isNone then
+    throw (IO.userError
+      "C23: the released-loop publish did not return within the observation bound")
+  pure result?
+
+/-- Whether the publish reported the transport's typed closed cause. -/
+private def releasedPublishClosed : Option UnitOutcome → Bool
+  | some (.ok (.error (.transport (.transport .closed)))) => true
+  | _ => false
+
+/-- The typed cause the publish reported, in the relation's words. -/
+private def releasedPublishDetail : Option UnitOutcome → String
+  | none => "the publish returned no result"
+  | some (.ok (.ok ())) => "the publish was accepted on a released loop"
+  | some (.ok (.error (.transport (.transport .closed)))) =>
+    "the publish reported the transport's typed closed cause"
+  | some (.ok (.error (.transport (.transport (.io message))))) =>
+    s!"the publish reported the transport's io cause {repr message}"
+  | some (.ok (.error (.transport (.transport _)))) =>
+    "the publish reported another transport cause"
+  | some (.ok (.error (.transport (.websocket _)))) =>
+    "the publish reported a WebSocket cause"
+  | some (.ok (.error other)) => s!"the publish reported {other.message}"
+  | some (.error error) => s!"the publish computation raised {error}"
+
+/-- Run the released-loop publish: start the client on an owning loop, let that
+loop return, then publish on the same client from a fresh loop. -/
+private def scenarioC23 : IO (List Relation) := do
+  let peer ← NatsTransportLeanInTest.ClientPeers.ReleasedLoopPeer.start
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  try
+    let opened ← Runtime.withCarrierLoop fun lp =>
+      Runtime.runOn lp executor (c23OpenBody peer)
+    match opened with
+    | .error error =>
+      throw (IO.userError s!"C23: the client did not start: {error}")
+    | .ok client =>
+      let published ← runClientFresh "C23" executor (c23PublishBody client)
+      match published with
+      | .error error =>
+        throw (IO.userError
+          s!"C23: the released-loop publish could not be observed: {error}")
+      | .ok result => do
+        let events ← NatsTransportLeanInTest.ClientPeers.ReleasedLoopPeer.events peer
+        pure
+          [ { name := "released-publish-closed",
+              holds := releasedPublishClosed result,
+              detail := s!"{releasedPublishDetail result}; the peer recorded \
+{repr events}" } ]
+  finally
+    NatsTransportLeanInTest.ClientPeers.ReleasedLoopPeer.stop peer
+
+/-- Issue the public close on the released-loop client and await its result on a
+fresh loop. The bound only keeps a missing result from hanging the run; the
+`Then` is the typed result it reads. -/
+private def c24CloseBody (client : Nats.Transport.LeanIn.Client) :
+    Task.EAsync IO.Error (Option UnitOutcome) := do
+  let hooks ← liftIOAsync Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let handle ← Task.MonadAsync.spawn
+    (captureClient (Nats.Transport.LeanIn.Client.close client))
+  let result? ← awaitHandle clock 8000 handle
+  if result?.isNone then
+    throw (IO.userError
+      "C24: the released-loop close did not return within the observation bound")
+  pure result?
+
+/-- Whether the close reported the transport's typed closed cause. -/
+private def releasedCloseClosed : Option UnitOutcome → Bool
+  | some (.ok (.error (.transport (.transport .closed)))) => true
+  | _ => false
+
+/-- The typed cause the close reported, in the relation's words. -/
+private def releasedCloseDetail : Option UnitOutcome → String
+  | none => "the close returned no result"
+  | some (.ok (.ok ())) => "the close was accepted on a released loop"
+  | some (.ok (.error (.transport (.transport .closed)))) =>
+    "the close reported the transport's typed closed cause"
+  | some (.ok (.error (.transport (.transport (.io message))))) =>
+    s!"the close reported the transport's io cause {repr message}"
+  | some (.ok (.error (.transport (.transport _)))) =>
+    "the close reported another transport cause"
+  | some (.ok (.error (.transport (.websocket _)))) =>
+    "the close reported a WebSocket cause"
+  | some (.ok (.error other)) => s!"the close reported {other.message}"
+  | some (.error error) => s!"the close computation raised {error}"
+
+/-- Run the released-loop close: start the client on an owning loop, let that
+loop return, then close the same client from a fresh loop. -/
+private def scenarioC24 : IO (List Relation) := do
+  let peer ← NatsTransportLeanInTest.ClientPeers.ReleasedLoopPeer.start
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  try
+    let opened ← Runtime.withCarrierLoop fun lp =>
+      Runtime.runOn lp executor (c23OpenBody peer)
+    match opened with
+    | .error error =>
+      throw (IO.userError s!"C24: the client did not start: {error}")
+    | .ok client =>
+      let closed ← runClientFresh "C24" executor (c24CloseBody client)
+      match closed with
+      | .error error =>
+        throw (IO.userError
+          s!"C24: the released-loop close could not be observed: {error}")
+      | .ok result => do
+        let events ← NatsTransportLeanInTest.ClientPeers.ReleasedLoopPeer.events peer
+        pure
+          [ { name := "released-close-closed",
+              holds := releasedCloseClosed result,
+              detail := s!"{releasedCloseDetail result}; the peer recorded \
+{repr events}" } ]
+  finally
+    NatsTransportLeanInTest.ClientPeers.ReleasedLoopPeer.stop peer
+
+/-! ## A released-loop peer that fails before it publishes its port
+
+The released-loop peer normally publishes its bound port on the readiness
+promise; its serving program can also end first, carrying the bind or
+address-inspection cause. The shared `awaitStartup` wait decides between those
+two and, when the serving task wins while readiness is unresolved, stops the
+executor, awaits the task, and reports the cause it carried. This internal
+check drives that same wait with a real `Runtime.run` serving task that fails on
+a sentinel before it could publish a port, so the failure branch is reached
+without a listener failure in the run. When the wait itself does not return
+before the bound, the probe resolves readiness with that same sentinel failure
+so a readiness-only wait returns, stops the executor, and awaits the task; it
+never resolves a port or a success. The bound only keeps a regression to a
+parked readiness wait from hanging the selector; the relations are the failure
+the wait reported and the executor and task state it left. -/
+
+/-- The unique cause the startup failure probe's serving program carries. -/
+private def releasedStartupSentinel : String :=
+  "released-loop startup sentinel 3f7c1d92"
+
+/-- The serving task the startup failure probe hands the shared wait: a real
+`Runtime.run` computation that fails on the sentinel before publishing a port. -/
+private def releasedStartupFailureTask (executor : Runtime.Executor 1024) :
+    IO (_root_.Task (Except IO.Error (Except IO.Error Unit))) :=
+  IO.asTask
+    (Runtime.run executor
+      (throw (IO.userError releasedStartupSentinel) : Task.EAsync IO.Error Unit))
+    _root_.Task.Priority.dedicated
+
+/-- Wait for the shared startup wait, bounded so a parked readiness wait
+reports a failure instead of hanging the selector. `none` is the bound winning,
+never a value the wait produced. -/
+private def releasedStartupObservation (executor : Runtime.Executor 1024)
+    (ready : IO.Promise (Except IO.Error UInt16))
+    (serving : _root_.Task (Except IO.Error (Except IO.Error Unit))) :
+    IO (Option (Except IO.Error UInt16)) := do
+  let action : _root_.Task (Sum (Except IO.Error UInt16) Unit) :=
+    _root_.Task.map (fun result => Sum.inl result)
+      (← IO.asTask
+        (NatsTransportLeanInTest.ClientPeers.ReleasedLoopPeer.awaitStartup
+          executor ready serving)
+        _root_.Task.Priority.dedicated)
+  let watchdog : _root_.Task (Sum (Except IO.Error UInt16) Unit) :=
+    _root_.Task.map (fun _ => Sum.inr ())
+      (← IO.asTask (do IO.sleep 5000) _root_.Task.Priority.dedicated)
+  match ← IO.waitAny' [action, watchdog] with
+  | (Sum.inl result, _) => pure (some result)
+  | (Sum.inr (), _) =>
+    -- The bound won: settle the readiness wait with the same failure the
+    -- serving task carries, then stop the executor and await cleanup. The
+    -- resolved value is the sentinel failure, never a port or a success.
+    IO.Promise.resolve (.error (IO.userError releasedStartupSentinel)) ready
+    executor.stop
+    let _ ← IO.wait action
+    let _ ← IO.wait serving
+    pure none
+
+/-- Drive the shared startup wait with a serving task that fails before it
+publishes a port, and read the cause it reports and the state it leaves. -/
+private def scenarioReleasedStartupFailure : IO (List Relation) := do
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let ready ←
+    (IO.Promise.new : IO (IO.Promise (Except IO.Error UInt16)))
+  let serving ← releasedStartupFailureTask executor
+  let observation ← releasedStartupObservation executor ready serving
+  let stopped ← executor.isStopping
+  let settled ← IO.hasFinished serving
+  match observation with
+  | none =>
+    pure
+      [ { name := "released-startup-failure-bounded",
+          holds := false,
+          detail := s!"the startup wait did not return within the bound while \
+readiness stayed unresolved and the serving task carried {releasedStartupSentinel}" } ]
+  | some (.ok port) =>
+    pure
+      [ { name := "released-startup-failure-bounded",
+          holds := false,
+          detail := s!"the startup wait returned port {port} while readiness \
+stayed unresolved and the serving task carried {releasedStartupSentinel}" } ]
+  | some (.error error) =>
+    let message := s!"{error}"
+    pure
+      [ { name := "released-startup-failure-context",
+          holds := message.contains releasedStartupSentinel,
+          detail := s!"the startup wait reported {message}" },
+        { name := "released-startup-executor-stopped",
+          holds := stopped,
+          detail := s!"the startup executor was stopping after the failure: \
+{stopped}" },
+        { name := "released-startup-task-settled",
+          holds := settled,
+          detail := s!"the serving task had settled when the failure was \
+reported: {settled}" } ]
+
+/-- Run the cross-call contract: one client opened under
+`Runtime.withCarrierLoop` and two requests issued through separate
+`Runtime.runOn` calls. -/
+private def scenarioCrossCall : IO (List Relation) := do
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  Runtime.withCarrierLoop fun lp => do
+    -- The peer is bound only after this loop exists: a listener bound first
+    -- would give the peer the default-context loop instead.
+    let peer ← NatsTransportLeanInTest.ClientPeers.S3Peer.startObserving 2
+    match ← Runtime.runOn lp executor (crossCallFirstBody peer) with
+    | .error error =>
+      throw (IO.userError s!"cross-call: the first driven call failed: {error}")
+    | .ok (client, firstRequest, firstResult) =>
+      match ← Runtime.runOn lp executor (crossCallSecondBody peer client) with
+      | .error error =>
+        throw (IO.userError
+          s!"cross-call: the second driven call failed: {error}")
+      | .ok (secondRequest, secondResult) =>
+        let firstPayload := firstRequest.1
+        let firstInbox := firstRequest.2.1
+        let secondPayload := secondRequest.1
+        let secondInbox := secondRequest.2.1
+        pure
+          [ { name := "cross-call-first-exchange",
+              holds := firstPayload == crossCallFirstPayload &&
+                answeredAs firstInbox crossCallFirstReply firstResult,
+              detail := s!"the first request carried {repr firstPayload} on inbox \
+{repr firstInbox} and returned {renderRequest firstResult}" },
+            { name := "cross-call-second-exchange",
+              holds := secondPayload == crossCallSecondPayload &&
+                secondInbox != firstInbox &&
+                answeredAs secondInbox crossCallSecondReply secondResult,
+              detail := s!"a later Runtime.runOn call issued the second request on \
+{repr secondPayload} with inbox {repr secondInbox}, distinct from the first; it returned \
+{renderRequest secondResult} against its own answer {repr crossCallSecondReply}" } ]
+
 /-! ## Selector entry points -/
 
 /-- Emit one scenario's relations, remembering whether any failed. -/
@@ -6029,10 +6927,33 @@ private def runFetch : IO UInt32 := do
   catch error =>
     setupFailure s!"fetch: {error}"
 
+/-- The `released-loop` selector: a public publish and a public close on clients
+whose owning carrier loop was released, each started on its own loop. -/
+private def runReleasedLoop : IO UInt32 := do
+  let failedRef ← IO.mkRef false
+  try
+    step failedRef scenarioC23
+    step failedRef scenarioC24
+    step failedRef scenarioReleasedStartupFailure
+    finishAccumulated "released-loop" failedRef
+  catch error =>
+    setupFailure s!"released-loop: {error}"
+
+/-- The `cross-call` selector: one public client opened under a carrier loop and
+used by two separate driven calls. -/
+private def runCrossCall : IO UInt32 := do
+  let failedRef ← IO.mkRef false
+  try
+    step failedRef scenarioCrossCall
+    finishAccumulated "cross-call" failedRef
+  catch error =>
+    setupFailure s!"cross-call: {error}"
+
 /-- The `tcp` selector: the accepted route, the plaintext control, the WebSocket
 refusals, the gated handshake, the no-greeting deadline, the held transition's
-wire order, the real broker's per-subscription deliveries, the header-carrying
-publish, and the real pull consumer's short stored message. -/
+wire order, the real broker's per-subscription deliveries, the grouped request's
+single delivery, the header-carrying publish, and the real pull consumer's short
+stored message. -/
 private def runTcp : IO UInt32 := do
   unless ← checkBrokerVersion do return 2
   let failedRef ← IO.mkRef false
@@ -6043,6 +6964,7 @@ private def runTcp : IO UInt32 := do
     step failedRef scenarioC3Tcp
     step failedRef scenarioC4
     step failedRef scenarioC5Tcp
+    step failedRef scenarioQueueGroup
     step failedRef scenarioC7Tcp
     step failedRef scenarioC2LargeReply
     step failedRef scenarioC2LargeReplyTcp32
@@ -6127,7 +7049,8 @@ private def runLifecycle : IO UInt32 := do
     setupFailure s!"lifecycle: {error}"
 
 /-- The `errors` selector: typed transport, TLS and protocol failures, a
-malformed-frame terminal, and a refused command with no wire effect. -/
+malformed-frame terminal, a refused command with no wire effect, and the client
+and WebSocket cancellation renderings. -/
 private def runErrors : IO UInt32 := do
   let failedRef ← IO.mkRef false
   try
@@ -6156,6 +7079,7 @@ private def runErrors : IO UInt32 := do
     if detectorControl.any (fun relation => !relation.holds) then
       throw (IO.userError "C20: the raw post-terminal-byte detector control failed")
     step failedRef c20TransportTerminal
+    step failedRef c28CancellationRenderings
     finishAccumulated "errors" failedRef
   catch error =>
     setupFailure s!"errors: {error}"
@@ -6189,6 +7113,8 @@ def main (args : List String) : IO UInt32 :=
   | ["wss"] => runWss
   | ["tls"] => runTls
   | ["lifecycle"] => runLifecycle
+  | ["cross-call"] => runCrossCall
+  | ["released-loop"] => runReleasedLoop
   | ["errors"] => runErrors
   | selector => do
     IO.eprintln s!"client-contract|setup|unknown selector {selector}"
