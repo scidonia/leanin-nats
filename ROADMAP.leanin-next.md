@@ -442,6 +442,41 @@ prepared now and dispatched once the external release lands.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 15,
+      "source": "#steering",
+      "reason": "The new core check needs both NatsTest/ and the top-level NatsTest.lean aggregator",
+      "changes": [
+        {
+          "item": "T3",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "packages/transport-ws",
+            "packages/transport-leanin",
+            "Nats/Client/Recovery.lean",
+            "NatsTest",
+            "Nats.lean",
+            "README.md",
+            "docs/architecture.md",
+            "docs/leanin-transport-roadmap.md",
+            "code_map/boundaries.md"
+          ],
+          "to": [
+            "packages/transport-ws",
+            "packages/transport-leanin",
+            "Nats/Client/Recovery.lean",
+            "NatsTest",
+            "NatsTest.lean",
+            "Nats.lean",
+            "README.md",
+            "docs/architecture.md",
+            "docs/leanin-transport-roadmap.md",
+            "code_map/boundaries.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -656,6 +691,7 @@ prepared now and dispatched once the external release lands.
         "packages/transport-leanin",
         "Nats/Client/Recovery.lean",
         "NatsTest",
+        "NatsTest.lean",
         "Nats.lean",
         "README.md",
         "docs/architecture.md",
