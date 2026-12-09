@@ -104,6 +104,48 @@ prepared now and dispatched once the external release lands.
           "to": "The service core provides the ADR-32 error-response convention: the Nats-Service-Error and decimal Nats-Service-Error-Code headers and the service-side formatter, observed by the NatsTest service checks."
         }
       ]
+    },
+    {
+      "revision": 6,
+      "source": "#steering",
+      "reason": "S1's grouped ACK/working settlement lives on the JetStream service, not the request/reply service core; the project's service-stack S2 states the semantics",
+      "changes": [
+        {
+          "item": "S1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Nats/Service",
+            "NatsTest"
+          ],
+          "to": [
+            "Nats/JetStream/Service.lean",
+            "NatsTest"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "S1",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "the service policy selectors pass",
+            "the policy rows are named in the Nats/Service source docs and exercised by the NatsTest service checks"
+          ],
+          "to": [
+            "the JetStream service checks exercise explicit-only group settle-once",
+            "grouped all/none remain unsupported and are reported",
+            "the existing JetStream service scenarios remain green"
+          ]
+        },
+        {
+          "item": "S1",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The service package applies the grouped ACK policy and settlement rules, with the policy rows recorded and exercised by the existing service selectors.",
+          "to": "The JetStream service applies the explicit-only group ACK policy and working settlements (settle-once; grouped all/none unsupported), observed by its service checks."
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -116,19 +158,20 @@ prepared now and dispatched once the external release lands.
     {
       "id": "S1",
       "title": "Service policy: grouped ACK policies and working settlements",
-      "outcome": "The service package applies the grouped ACK policy and settlement rules, with the policy rows recorded and exercised by the existing service selectors.",
+      "outcome": "The JetStream service applies the explicit-only group ACK policy and working settlements (settle-once; grouped all/none unsupported), observed by its service checks.",
       "dependsOn": [],
       "ownedPaths": [
-        "Nats/Service/",
-        "NatsTest/"
+        "Nats/JetStream/Service.lean",
+        "NatsTest"
       ],
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "pr",
       "branch": "wi/s1-service-policy",
       "evidence": [
-        "the service policy selectors pass",
-        "the policy rows are named in the Nats/Service source docs and exercised by the NatsTest service checks"
+        "the JetStream service checks exercise explicit-only group settle-once",
+        "grouped all/none remain unsupported and are reported",
+        "the existing JetStream service scenarios remain green"
       ],
       "commit": "service: apply grouped ACK policies and settlements"
     },
