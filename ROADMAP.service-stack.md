@@ -43,8 +43,8 @@ server-version, reconnect or storage claim is widened.
   the server's backoff remains unmodeled.
 - The 2.11 server features (#70): consumer pause, priority groups, per-message
   TTL, subject transforms.
-- Reconnect and subscription replay (#59), the transport packages (the postponed
-  LeanIn 0.7 bump included), and any server version other than 2.15.3.
+- Reconnect and subscription replay (#59), the transport packages, and any
+  server version other than 2.15.3.
 - Direct get and the JetStream administration and configuration surfaces tracked
   by their own issues.
 
