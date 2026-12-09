@@ -1,31 +1,25 @@
 /-
-  The verified TLS stream for direct TCP transports.
+  The verified TLS stream for the direct `tls://` route.
 
-  This package owns the repository's one OpenSSL TLS implementation.  A
-  transport supplies an already-connected socket and the host name its
+  A transport supplies an already-connected socket and the host name its
   peer's certificate must carry; this module performs the handshake, verifies
   the peer's certificate chain, and returns a stream that carries plaintext
-  over that verified session.  `transport-tcp` uses it for direct `tls://`;
-  `wss://` uses the `sc_tls` session from `sc-tls-lean` through the pinned
-  `sc-http-lean` client, and the stream itself is transport-neutral.
+  over that verified session.  The OpenSSL session itself is the shared
+  `sc_tls` v0.6.0 `Tls.Session`, which owns no socket: it is driven over memory
+  buffers, and this module keeps the socket and its pump.
 
   Trust is the system's roots plus, when a caller names one, an additional
-  certificate-authority file.  If the system roots cannot be loaded, a supplied
-  file alone may anchor the peer; without such a file, or when it cannot be
-  read, the connection fails before the handshake.  The configured host is the
-  name the certificate must carry.  There is no switch that turns verification
-  off, so a connection either completes with a verified peer or fails with the
-  check that refused it.
+  certificate-authority file.  The configured host is the name the certificate
+  must carry.  There is no switch that turns verification off, so a connection
+  either completes with a verified peer or fails with the check that refused
+  it.
 
-  The OpenSSL session is driven over memory buffers, never over the socket, and
-  the handle is private to this module: callers see `Config`, `Error` and
-  `Stream`, not an OpenSSL handle.  One TLS session is used by exactly one
-  reader and one writer task at a time.  Every OpenSSL call is made under the
-  connection's state lock and none of them block, because the session is fed
-  from the socket rather than handed the socket.  The socket is read by one
-  pump task that decrypts into a bounded channel, so a selector that loses a
-  race can never swallow bytes: they wait in the channel until the session asks
-  for them again.
+  The shared session is not thread-safe, so it is private to this module and
+  every call on it is made under the connection's state lock.  One TLS session
+  is used by exactly one reader and one writer task at a time.  The socket is
+  read by one pump task that decrypts into a bounded channel, so a selector
+  that loses a race can never swallow bytes: they wait in the channel until
+  the session asks for them again.
 
   Ciphertext reaches the socket in the order the session generated it: every
   post-handshake produce-and-send sequence runs under one write lock, so the
@@ -44,6 +38,7 @@ import Std.Async.Select
 import Std.Async.TCP
 import Std.Http.Transport
 import Std.Sync.Channel
+import Tls
 
 namespace Nats
 namespace Transport
@@ -81,70 +76,39 @@ inductive Error where
   | io (message : String)
   deriving Repr, BEq, DecidableEq
 
-/-- The outcome of one non-blocking read of the TLS session.
+/-! ## The shared session
 
-`wantWrite` means the session queued ciphertext that must be sent before it can
-produce plaintext, which is why the caller drains the session's output after
-every step. -/
-private inductive ReadOutcome where
-  | data (bytes : ByteArray)
-  | eof
-  | wantRead
-  | wantWrite
+`sc_tls` v0.6.0 is the one OpenSSL session bridge on this path.  Its refusals
+are typed, so this module names them: the two certificate checks keep the
+wording the direct-TLS contracts assert, and the rest name the layer that
+refused so a caller can tell a refusal from a wait that ran out. -/
 
-/-! ## The C bridge
+/-- The shared TLS session this stream drives. -/
+private abbrev Session := _root_.Tls.Session
 
-Each entry point returns its failure as the `Except`'s error text, which is the
-diagnostic the caller reports.  They are declared `IO` rather than pure because
-every one of them changes the session's state. -/
+/-- A refusal the shared session reports. -/
+private abbrev SessionError := _root_.Tls.Error
 
-/-- Open a session and configure its verification: system roots plus `caFile`,
-TLS 1.2 or later, the peer certificate required, and `host` as the name to
-verify. -/
-@[extern "lean_nats_transport_tls_new"]
-private opaque openRaw (host : @& String) (caFile : @& Option String) :
-    IO (Except String USize)
-
-/-- Advance the handshake.  `true` when the peer was verified and the session
-is established, `false` when more ciphertext is needed. -/
-@[extern "lean_nats_transport_tls_handshake"]
-private opaque handshakeRaw (handle : USize) : IO (Except String Bool)
-
-/-- Hand received ciphertext to the session.  A buffer that refuses the bytes
-reports why, so the caller can stop instead of dropping ciphertext. -/
-@[extern "lean_nats_transport_tls_feed"]
-private opaque feedRaw (handle : USize) (bytes : @& ByteArray) :
-    IO (Except String Unit)
-
-/-- Report that the transport has ended.  The session's next read then either
-reports the peer's close_notify as a clean end or refuses a stream that ended
-without one as truncated. -/
-@[extern "lean_nats_transport_tls_input_eof"]
-private opaque inputEofRaw (handle : USize) : IO Unit
-
-/-- Take the ciphertext the session wants sent, in order. -/
-@[extern "lean_nats_transport_tls_take_output"]
-private opaque takeOutputRaw (handle : USize) : IO ByteArray
-
-/-- Read up to `size` plaintext bytes without blocking.  `data` carries at
-least one byte; an empty buffer is reported as `wantRead`, never as data. -/
-@[extern "lean_nats_transport_tls_read"]
-private opaque readRaw (handle : USize) (size : UInt32) :
-    IO (Except String ReadOutcome)
-
-/-- Encrypt `bytes` from `offset` on, returning the accepted count; `0` means
-the session needs inbound data before it can continue. -/
-@[extern "lean_nats_transport_tls_write"]
-private opaque writeRaw (handle : USize) (bytes : @& ByteArray) (offset : USize) :
-    IO (Except String USize)
-
-/-- Begin the session's shutdown and return the close_notify to send. -/
-@[extern "lean_nats_transport_tls_shutdown"]
-private opaque shutdownRaw (handle : USize) : IO ByteArray
-
-/-- Release the session and everything it owns. -/
-@[extern "lean_nats_transport_tls_free"]
-private opaque freeRaw (handle : USize) : IO Unit
+/-- The wording a typed session refusal gets in this carrier's public error. -/
+private def describe (host : String) (caFile : Option String) : SessionError → String
+  | .untrustedCa => "the server's certificate chain did not verify"
+  | .hostnameMismatch => s!"the server's certificate does not match {host}"
+  | .caFile =>
+      match caFile with
+      | some file => s!"cannot load the certificate authorities in {file}"
+      | none => "cannot load the system certificate authorities"
+  | .protocolVersion => "the server does not speak TLS 1.2 or later"
+  | .truncated => "the TLS stream ended without a close_notify (truncated)"
+  | .record => "the TLS record layer failed"
+  | .allocation => "cannot allocate the TLS connection's state"
+  | .setup => "the TLS session configuration was refused"
+  | .handshake => "the TLS handshake failed"
+  | .clientCertificate => "the configured client certificate could not be loaded"
+  | .clientKey => "the configured client private key could not be loaded"
+  | .clientKeyCheck =>
+      "the configured client private key does not match the client certificate"
+  | .clientIdentityRequired =>
+      "the server required a client identity the session did not present"
 
 /-! ## The connection -/
 
@@ -155,14 +119,14 @@ private def cipherChunkBytes : Nat := 65536
 reading.  The session's own receive queue bounds the rest. -/
 private def inboundCapacity : Nat := 4
 
-/-- The OpenSSL handle and the lifecycle flags the reader, the writer and the
+/-- The shared session and the lifecycle flags the reader, the writer and the
 close share under one lock.
 
 `closed` means the connection is being shut down, so the pump stops without
-reading further and a write is refused.  `freed` means the handle has been
+reading further and a write is refused.  `freed` means the session has been
 released, and no call may touch it afterwards. -/
 private structure State where
-  handle : USize
+  session : Session
   closed : Bool := false
   freed : Bool := false
 
@@ -193,6 +157,10 @@ the socket in the order the session generated them; a produce-and-send
 sequence takes `state` only inside `wire`, never the reverse. -/
 private structure Impl where
   socket : Std.Async.TCP.Socket.Client
+  /-- The peer identity the certificate must carry, for the refusal wording. -/
+  host : String
+  /-- The caller's additional trust anchor, for the refusal wording. -/
+  caFile : Option String
   state : Std.Mutex State
   /-- Held across a whole produce-and-send sequence of ciphertext. -/
   wire : Std.BaseMutex
@@ -207,11 +175,13 @@ private structure Impl where
 
 private def now : BaseIO Nat := IO.monoMsNow
 
-private def newImpl (socket : Std.Async.TCP.Socket.Client)
-    (handle : USize) (chunkBytes : Nat) : IO Impl := do
+private def newImpl (socket : Std.Async.TCP.Socket.Client) (session : Session)
+    (host : String) (caFile : Option String) (chunkBytes : Nat) : IO Impl := do
   return {
     socket
-    state := ← Std.Mutex.new { handle }
+    host
+    caFile
+    state := ← Std.Mutex.new { session }
     wire := ← Std.BaseMutex.new
     inbound := ← Std.CloseableChannel.new (capacity := some inboundCapacity)
     pending := ← Std.Mutex.new ByteArray.empty
@@ -221,13 +191,28 @@ private def newImpl (socket : Std.Async.TCP.Socket.Client)
     pumpDone := ← IO.Promise.new
     closing := ← IO.mkRef false }
 
+/-- Take every ciphertext the session has queued for the peer, in order.  The
+session may hold more than one record, and a caller must drain it until it
+reports nothing before it waits on the peer, so this loops rather than taking
+one array.  Called under the state lock. -/
+private def drainOutput (session : Session) : IO ByteArray := do
+  let mut gathered := ByteArray.empty
+  let mut chunk ← _root_.Tls.Session.takeOutput session
+  while !chunk.isEmpty do
+    gathered := gathered ++ chunk
+    chunk ← _root_.Tls.Session.takeOutput session
+  return gathered
+
 /-- Hand one ciphertext chunk to the session, unless it has already been torn
 down; a refused chunk is reported so the caller stops rather than losing it. -/
 private def feed (t : Impl) (chunk : ByteArray) : IO (Except String Unit) :=
   t.state.atomically do
     let state ← get
     if state.closed || state.freed then return .ok ()
-    else feedRaw state.handle chunk
+    else
+      match ← _root_.Tls.Session.feed state.session chunk with
+      | .error error => return .error (describe t.host t.caFile error)
+      | .ok () => return .ok ()
 
 /-- Tell the session the transport has ended, under the state lock.  A session
 that received the peer's close_notify then ends cleanly; one that did not
@@ -236,28 +221,30 @@ private def inputEof (t : Impl) : IO Unit :=
   t.state.atomically do
     let state ← get
     if state.closed || state.freed then return ()
-    inputEofRaw state.handle
+    _root_.Tls.Session.inputEof state.session
 
 /-- One non-blocking read of the session, under the state lock. -/
 private def readStep (t : Impl) (size : Nat) : IO ReadStep :=
   t.state.atomically do
     let state ← get
     if state.closed || state.freed then return .eof
-    match ← readRaw state.handle size.toUInt32 with
-    | .error message => return .failed message
-    | .ok (.data bytes) =>
-        if bytes.isEmpty then
-          return .failed "the TLS session reported an empty read"
-        else return .data bytes
-    | .ok .eof => return .eof
-    | .ok .wantRead => return .wantRead
-    | .ok .wantWrite => return .flush
+    match ← _root_.Tls.Session.read state.session size with
+    | .error error => return .failed (describe t.host t.caFile error)
+    | .ok outcome =>
+        match outcome with
+        | .data bytes =>
+            if bytes.isEmpty then
+              return .failed "the TLS session reported an empty read"
+            else return .data bytes
+        | .eof => return .eof
+        | .wantRead => return .wantRead
+        | .wantWrite => return .flush
 
 /-- Take whatever ciphertext the session has queued for the peer. -/
 private def flushOutput (t : Impl) : IO ByteArray :=
   t.state.atomically do
     let state ← get
-    if state.freed then return ByteArray.empty else takeOutputRaw state.handle
+    if state.freed then return ByteArray.empty else drainOutput state.session
 
 /-- Run `action` while holding the ciphertext write lock.
 
@@ -265,8 +252,8 @@ The session generates its records in a fixed order, so the ciphertext carrying
 them must reach the socket in that order as well: an application write, the
 output a read step needs flushed, and the close_notify all queue their bytes
 where the session put them, and interleaving those sends would put a later
-record on the wire before an earlier one.  Any OpenSSL call inside the action
-takes the state lock on top of this one and never the other way around. -/
+record on the wire before an earlier one.  Any call inside the action takes the
+state lock on top of this one and never the other way around. -/
 private def withWire (t : Impl) (action : Async α) : Async α := do
   t.wire.lock
   try
@@ -276,7 +263,7 @@ private def withWire (t : Impl) (action : Async α) : Async α := do
 
 /-- One read step together with the ciphertext it produced.
 
-`SSL_read` can queue records of its own — a post-handshake message or an
+The shared session's `read` can queue records of its own — a post-handshake message or an
 alert — and those bytes belong ahead of whatever an application write queues
 next.  Draining them after the write lock is released would let a concurrent
 `sendAll` take them under its own send, so a read-generated record would leave
@@ -359,39 +346,53 @@ private def sendPiecesWithin (t : Impl) (pieces : Array ByteArray) (deadline : N
 /-- Drive the handshake to completion or failure within `deadline`.
 
 Every step drains the session's outbound ciphertext first; when the session has
-nothing to send and is not established it is waiting for the peer, so the next
-ciphertext chunk is taken from the socket under the same deadline. -/
+nothing to send and is waiting for the peer, so the next ciphertext chunk is
+taken from the socket under the same deadline. -/
 private partial def handshakeLoop (t : Impl) (deadline : Nat) :
     Async (Except Error Unit) := do
   let (result, output) ← t.state.atomically do
     let state ← get
     if state.freed then
-      return ((.error "the TLS session is already closed" : Except String Bool),
-        ByteArray.empty)
-    let result ← handshakeRaw state.handle
-    let output ← takeOutputRaw state.handle
-    return (result, output)
+      return ((.error "the TLS session is already closed" : Except String
+        _root_.Tls.HandshakeStep), ByteArray.empty)
+    match ← _root_.Tls.Session.handshake state.session with
+    | .error error =>
+        return ((.error (describe t.host t.caFile error) : Except String
+          _root_.Tls.HandshakeStep), ByteArray.empty)
+    | .ok step =>
+        let output ← drainOutput state.session
+        return ((.ok step : Except String _root_.Tls.HandshakeStep), output)
   match result with
   | .error message => return .error (.connect message)
-  | .ok true =>
-      if output.isEmpty then return .ok ()
-      match ← sendPiecesWithin t #[output] deadline with
-      | .error error => return .error error
-      | .ok () => return .ok ()
-  | .ok false =>
-      if output.isEmpty then
-        match ← readCipher t deadline with
-        | .error error => return .error error
-        | .ok none =>
-            return .error (.io "the connection closed during the TLS handshake")
-        | .ok (some chunk) =>
-            match ← feed t chunk with
-            | .error message => return .error (.connect message)
+  | .ok step =>
+      match step with
+      | .complete =>
+          if output.isEmpty then return .ok ()
+          else
+            match ← sendPiecesWithin t #[output] deadline with
+            | .error error => return .error error
+            | .ok () => return .ok ()
+      | .wantInput =>
+          if output.isEmpty then
+            match ← readCipher t deadline with
+            | .error error => return .error error
+            | .ok none =>
+                return .error (.io "the connection closed during the TLS handshake")
+            | .ok (some chunk) =>
+                match ← feed t chunk with
+                | .error message => return .error (.connect message)
+                | .ok () => handshakeLoop t deadline
+          else
+            match ← sendPiecesWithin t #[output] deadline with
+            | .error error => return .error error
             | .ok () => handshakeLoop t deadline
-      else
-        match ← sendPiecesWithin t #[output] deadline with
-        | .error error => return .error error
-        | .ok () => handshakeLoop t deadline
+      | .wantOutput =>
+          if output.isEmpty then
+            return .error (.io "the TLS session asked to send but produced no bytes")
+          else
+            match ← sendPiecesWithin t #[output] deadline with
+            | .error error => return .error error
+            | .ok () => handshakeLoop t deadline
 
 /-- Read plaintext before the pump owns the read side, so a caller's own
 protocol step (a WebSocket upgrade response, for example) is taken directly.
@@ -410,13 +411,22 @@ private partial def directRead (t : Impl) (deadline : Nat) (size : UInt32) :
       | .error error => return .error error
       | .ok () => directRead t deadline size
   | .wantRead =>
-      match ← readCipher t deadline with
-      | .error error => return .error error
-      | .ok none => return .ok none
-      | .ok (some chunk) =>
-          match ← feed t chunk with
-          | .error message => return .error (.io message)
-          | .ok () => directRead t deadline size
+      -- the shared session's `read` may queue a record of its own (a TLS 1.3 `KeyUpdate`
+      -- answer, for example) even when it reports that it needs input, so the
+      -- session's output is drained and sent before this side waits.
+      let output ← flushOutput t
+      if !output.isEmpty then
+        match ← sendPiecesWithin t #[output] deadline with
+        | .error error => return .error error
+        | .ok () => directRead t deadline size
+      else
+        match ← readCipher t deadline with
+        | .error error => return .error error
+        | .ok none => return .ok none
+        | .ok (some chunk) =>
+            match ← feed t chunk with
+            | .error message => return .error (.io message)
+            | .ok () => directRead t deadline size
 
 /-! ## The pump
 
@@ -492,7 +502,7 @@ private def sendCloseNotify (t : Impl) (output : ByteArray) : IO Unit :=
 
 /-- Shut a socket's write side down, bounded so a libuv shutdown that never
 settles cannot hold a close forever.  A refused or timed-out shutdown is not
-reported: the caller is already tearing the connection down, and the handle is
+reported: the caller is already tearing the connection down, and the session is
 released with the socket. -/
 private def shutdownSocket (socket : Std.Async.TCP.Socket.Client) : IO Unit := do
   try
@@ -506,10 +516,10 @@ private def shutdownSocket (socket : Std.Async.TCP.Socket.Client) : IO Unit := d
 
 The inbound channel is closed first so a waiting session stops, then a pending
 socket read is cancelled and the pump is given a moment to finish, because only
-after it has stopped is this side the only user of the OpenSSL session.  Then
+after it has stopped is this side the only user of the shared session.  Then
 the close_notify (when the connection is being shut down normally) is produced
 and sent under the write lock, so it cannot overtake a record still queued by a
-writer; then the socket's write side is shut down, and the handle is freed. -/
+writer; then the socket's write side is shut down, and the session is freed. -/
 private def dispose (t : Impl) (closeNotify : Bool) : IO Unit := do
   let first ← t.closing.modifyGet fun closing => (closing, true)
   if first then return
@@ -532,11 +542,20 @@ private def dispose (t : Impl) (closeNotify : Bool) : IO Unit := do
     let output ← t.state.atomically do
       let state ← get
       if state.freed then return ByteArray.empty
-      let output ←
-        if closeNotify then shutdownRaw state.handle
-        else (pure ByteArray.empty : IO ByteArray)
-      set { state with closed := true }
-      return output
+      if closeNotify then
+        let outcome ← _root_.Tls.Session.shutdown state.session
+        let queued ←
+          match outcome with
+          | .queued => drainOutput state.session
+          | _ => pure ByteArray.empty
+        set { state with closed := true }
+        return queued
+      else
+        -- An abandoned session produces no close_notify, so the peer sees an
+        -- abrupt end rather than a clean close this side never intended.
+        _root_.Tls.Session.abandon state.session
+        set { state with closed := true }
+        return ByteArray.empty
     if !output.isEmpty then sendCloseNotify t output
   finally
     t.wire.unlock
@@ -545,7 +564,7 @@ private def dispose (t : Impl) (closeNotify : Bool) : IO Unit := do
     let state ← get
     if state.freed then pure ()
     else
-      freeRaw state.handle
+      _root_.Tls.Session.free state.session
       set { state with closed := true, freed := true }
 
 /-! ## The transport -/
@@ -643,15 +662,25 @@ private def encrypt (t : Impl) (bytes : ByteArray) :
     let mut offset : USize := 0
     let mut pieces : Array ByteArray := #[]
     while offset.toNat < bytes.size do
-      match ← writeRaw state.handle bytes offset with
-      | .error message => return .error message
-      | .ok 0 =>
-          return .error
-            "the TLS session needs inbound data before it can send this buffer"
-      | .ok accepted =>
-          pieces := pieces.push (← takeOutputRaw state.handle)
-          offset := offset + accepted
-    if pieces.isEmpty then pieces := pieces.push (← takeOutputRaw state.handle)
+      match ← _root_.Tls.Session.write state.session bytes offset with
+      | .error error => return .error (describe t.host t.caFile error)
+      | .ok outcome =>
+          match outcome with
+          | .written accepted =>
+              pieces := pieces.push (← drainOutput state.session)
+              if accepted == 0 then
+                return .error
+                  "the TLS session needs inbound data before it can send this buffer"
+              offset := offset + accepted
+          | .wantRead =>
+              return .error
+                "the TLS session needs inbound data before it can send this buffer"
+          | .wantWrite =>
+              let produced ← drainOutput state.session
+              if produced.isEmpty then
+                return .error "the TLS session asked to send but produced no bytes"
+              pieces := pieces.push produced
+    if pieces.isEmpty then pieces := pieces.push (← drainOutput state.session)
     return .ok pieces
 
 /-- Encrypt and send every buffer in order.
@@ -668,7 +697,7 @@ private def sendAll (t : Impl) (data : Array ByteArray) : Async Unit := do
 
 /-- Encrypt `data` and send it before the pump owns the read side, bounded by
 an absolute deadline.  Used for a protocol step the caller performs before
-handing the stream to the pump, such as a WebSocket upgrade request. -/
+handing the stream to the pump. -/
 private def sendWithin (t : Impl) (data : Array ByteArray) (deadline : Nat) :
     Async (Except Error Unit) := do
   let mut pieces : Array ByteArray := #[]
@@ -689,11 +718,11 @@ private def startPump (t : Impl) : IO Unit :=
 
 /-- A verified TLS stream over an already-connected socket.
 
-The value is an interface, not a set of fields to inspect: the OpenSSL handle
-and the pump's locks stay inside this module.  A caller reads plaintext,
-writes buffers, selects on input, and closes the stream; the `std` HTTP
-transport instance is the same operations under the names `leanws` and other
-HTTP clients use. -/
+The value is an interface, not a set of fields to inspect: the shared session
+and the pump's locks stay inside this module.  A caller reads plaintext, writes
+buffers, selects on input, and closes the stream; the `std` HTTP transport
+instance is the same operations under the names `leanws` and other HTTP clients
+use. -/
 structure Stream where
   private mk ::
   /-- Read plaintext without a deadline. -/
@@ -791,17 +820,17 @@ the stream over it.
 whole handshake; the caller's own connection budget is expected to have been
 accounted for before this call, so there is no second, hidden timeout.  Every
 failure path shuts the socket down: a returned `error` leaves no socket or
-OpenSSL session behind, and no caller protocol byte is sent. -/
+session behind, and no caller protocol byte is sent. -/
 def establish (socket : Std.Async.TCP.Socket.Client) (host : String)
     (timeoutMs : Nat) (config : Config := {}) (chunkBytes : Nat := 65536) :
     Async (Except Error Stream) := do
   let caFile := config.caFile.map toString
-  match ← openRaw host caFile with
-  | .error message =>
+  match ← _root_.Tls.Session.new { host, caFile } with
+  | .error error =>
       shutdownSocket socket
-      return .error (.connect message)
-  | .ok handle =>
-      let t ← newImpl socket handle chunkBytes
+      return .error (.connect (describe host caFile error))
+  | .ok session =>
+      let t ← newImpl socket session host caFile chunkBytes
       let deadline := (← now) + timeoutMs
       match ← handshakeLoop t deadline with
       | .error error =>

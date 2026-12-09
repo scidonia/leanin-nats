@@ -60,7 +60,7 @@
 -/
 import NatsTransport.Channel
 import NatsTransport.CoalescedEventCounter
-import NatsTransportTls.TLS
+import NatsTransport.TLS
 import Nats.Client
 import Nats.JetStream.Fetch.Json
 import Nats.JetStream.Fetch.Receive

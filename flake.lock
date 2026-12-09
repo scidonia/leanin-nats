@@ -38,7 +38,6 @@
         "leanin": "leanin",
         "nixpkgs": "nixpkgs",
         "sc-http-lean": "sc-http-lean",
-        "sc-tls-lean": "sc-tls-lean",
         "sc-tls-lean-v06": "sc-tls-lean-v06"
       }
     },
@@ -56,23 +55,6 @@
         "owner": "scidonia",
         "repo": "sc-http-lean",
         "rev": "2124189bc88689db7ae9b40f71579b0c6db29cd8",
-        "type": "github"
-      }
-    },
-    "sc-tls-lean": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1796129214,
-        "narHash": "sha256-p3Xu++EWMqieTX5ABqidcQ1+CI2pzkkBArZkGQRF8Us=",
-        "owner": "scidonia",
-        "repo": "sc-tls-lean",
-        "rev": "744136320667e42c7c56a9bcede3f82c7f756555",
-        "type": "github"
-      },
-      "original": {
-        "owner": "scidonia",
-        "repo": "sc-tls-lean",
-        "rev": "744136320667e42c7c56a9bcede3f82c7f756555",
         "type": "github"
       }
     },

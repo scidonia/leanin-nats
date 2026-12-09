@@ -40,8 +40,8 @@ graph TD
   session --> tcp["packages/transport-tcp · Std.Async TCP, plaintext or verified tls://"]
   session --> ws["packages/transport-ws · WebSocketStd ws:// or verified wss://"]
   session --> leanin["packages/transport-leanin · Http.WebSocket codecs over LeanIn TCP/TLS, all four carriers"]
-  tls["packages/transport-tls · Nats.Transport.TLS · OpenSSL handshake, verified peer"] -.-> tcp
-  sc_tls["sc-tls-lean · verified TLS session for wss://"] -.-> ws
+  sc_tls["sc_tls v0.6.0 · shared verified TLS session"] -.-> tcp
+  sc_tls -.-> ws
   leanin_tls["LeanIn.Net.Tls · inherited sc_tls v0.6.0, verified peer"] -.-> leanin
   runtime --> tcp
   runtime --> ws
@@ -95,15 +95,15 @@ TCP and TLS carriers — and
 the responder loop the TCP and WebSocket packages share,
 `Nats.Service.Runtime` (`Nats/Service/Runtime.lean:1-459`), is where that
 handler work and the transport's `IO` meet; `Nats.lean` does not import it. The
-TCP carrier's verified direct `tls://` uses one shared package,
-`packages/transport-tls`: the connection runs over its stream, which verifies
+TCP carrier's verified direct `tls://` drives the shared `sc_tls` v0.6.0
+session through `Nats.Transport.TLS`: the connection runs over its stream, which verifies
 the peer's chain and host name before the carrier protocol proceeds. The
-WebSocket package's `wss://` session is `sc_tls`'s, reached through its pinned
-`sc-http-lean` dependency and established before the upgrade.
-`packages/transport-leanin` does not use that stream: LeanIn's
-`LeanIn.Net.Tls` over the inherited `sc_tls` v0.6.0 session's OpenSSL bridge
-verifies its `tls://` and `wss://` peers, trusted on the same terms and not
-attributed to `transport-tls` or to the core. The carrier reports its
+WebSocket package's `wss://` session is the same `sc_tls` v0.6.0 library,
+required directly by the package, and established before the upgrade.
+`packages/transport-leanin` reaches the same session through LeanIn's
+`LeanIn.Net.Tls` over the inherited `sc_tls` v0.6.0 session's OpenSSL bridge,
+which verifies its `tls://` and `wss://` peers, trusted on the same terms as the
+other carriers. The carrier reports its
 verified-TLS fact to the core, which then knows whether a server's TLS demand
 can be answered and what `CONNECT` must declare. No certificate, key or cipher
 reaches the core.
@@ -118,16 +118,16 @@ the unit that decides what a consumer pulls in.
 | `nats` (root) | `Wire`, `Info`, `Auth` parsing and encoding, `Connection`, the pure client model — `Headers`, `Msg`, `Subject`, `Subscription`, `Request`, `Client` — the responder side, `Service`, the transport-neutral responder runtime `Nats/Service/Runtime.lean`, and the JetStream layer `Nats/JetStream/` with its pure delivery and submit models, message-get, key-value and object-store models, transport-neutral KV, object and administration clients, the transport-neutral `Runtime/Push`, `Runtime/Flow` and `Runtime/Pull` loops, the JetStream service binding `Service` and its delivery policy `Service.Policy`, and the micro discovery surface `Service.Micro` | none | the part every consumer wants, and it builds in a sandbox with nothing fetched |
 | `nats-auth` | the user/password and token credentials; no crypto | the core | these styles need no cryptography, so they stay independent of the crypto package |
 | `nats-auth-nkey` | seed-only NKey, seeded `.creds` JWT and bearer JWT; Ed25519 via OpenSSL | the core, OpenSSL | crypto is a native dependency the pure core must not carry |
-| `transport-tls` | the repository's own verified TLS stream: `Config`, `Error`, `establish` over a caller-owned socket, and the OpenSSL memory-BIO bridge; it serves the TCP package's direct `tls://` route | OpenSSL only — no core, no WebSocket library, no transport | TLS and OpenSSL are dependencies the pure core must not carry, and keeping the TCP route's TLS separate leaves the WebSocket dependency graph a self-contained pin |
-| `transport-tcp` | the socket, the read loop, plaintext `nats://` and verified direct `tls://` through `transport-tls`, and the TCP operations over the shared responder runtime | the core, Lean's `Std.Async`, `transport-tls` | the runtime and socket choice is a dependency the pure core must not carry |
-| `transport-ws` | the RFC 6455 upgrade and binary carrier over `WebSocketStd` from `sc-http-lean`, plaintext `ws://` or verified `wss://` through the pinned `sc-tls-lean` session that client establishes, the read loop, and the WebSocket operations over the same runtime | the core, `sc-http-lean` (`websocket-std`, `http`, `transport-std`) v0.4.0, `sc-tls-lean` v0.1.0 | WebSocket framing is a native dependency the pure core must not carry; the WebSocket client's TLS comes with that pinned dependency graph, not from `transport-tls` |
-| `transport-leanin` | the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, using the shared `Http.WebSocket` codecs over LeanIn's TCP and TLS, and the public client over the core session; its verified TLS is LeanIn's `LeanIn.Net.Tls` over the inherited `sc_tls` v0.6.0 session's OpenSSL bridge, not the `transport-tls` stream | the core, LeanIn v0.9.2 (`10f532be87525381cd681fff1012ebaab7b8757b`; inherited `sc_tls` v0.6.0 at `de0adf131e4ee262e2ec9777b2f5fe9084857970`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.4.0 (`http`) | LeanIn's socket, TLS and runtime stack and the shared WebSocket codecs are dependencies the pure core must not carry, and its four service entry points, machine handlers and JetStream runtime live in that package over the core session models |
+| `transport-tcp` | the socket, the read loop, plaintext `nats://` and verified direct `tls://` through the shared `sc_tls` v0.6.0 session, and the TCP operations over the shared responder runtime | the core, Lean's `Std.Async`, `sc_tls` v0.6.0 | the runtime and socket choice is a dependency the pure core must not carry |
+| `transport-ws` | the RFC 6455 upgrade and binary carrier over `WebSocketStd` from `sc-http-lean`, plaintext `ws://` or verified `wss://` through the shared `sc_tls` v0.6.0 session the package requires directly, the read loop, and the WebSocket operations over the same runtime | the core, `sc-http-lean` (`websocket-std`, `http`, `transport-std`) v0.4.0, `sc_tls` v0.6.0 (direct) | WebSocket framing is a native dependency the pure core must not carry; the TLS session is one shared OpenSSL implementation, not a second bridge |
+| `transport-leanin` | the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, using the shared `Http.WebSocket` codecs over LeanIn's TCP and TLS, and the public client over the core session; its verified TLS is LeanIn's `LeanIn.Net.Tls` over the inherited `sc_tls` v0.6.0 session's OpenSSL bridge | the core, LeanIn v0.9.2 (`10f532be87525381cd681fff1012ebaab7b8757b`; inherited `sc_tls` v0.6.0 at `de0adf131e4ee262e2ec9777b2f5fe9084857970`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.4.0 (`http`) | LeanIn's socket, TLS and runtime stack and the shared WebSocket codecs are dependencies the pure core must not carry, and its four service entry points, machine handlers and JetStream runtime live…
 
-The carriers' TLS is in the tree, and neither changes the boundary. Direct
+The carriers' TLS is in the tree, and none changes the boundary. Direct
 `tls://` is `TCP.Config.tls`: the server's plaintext `INFO` arrives first, the
-same socket is upgraded through the `packages/transport-tls` stream, and
-`CONNECT` then declares `tls_required:true`. `wss://` establishes its verified
-session through `sc-tls-lean` before the WebSocket upgrade. A direct TLS listener announces `tls_required:true`
+same socket is upgraded through `Nats.Transport.TLS` over the shared `sc_tls`
+v0.6.0 session, and
+`CONNECT` then declares `tls_required:true`. `wss://` establishes the same
+shared session before the WebSocket upgrade. A direct TLS listener announces `tls_required:true`
 in its `INFO`, and the client
 accepts that greeting because its carrier verified the peer. A TLS-terminating
 ingress in front of a plaintext listener (`no_tls: true`) passes an `INFO` that
@@ -150,9 +150,9 @@ which is pure on the same terms — a contract, a handler that returns its answe
 with the proof that it keeps that contract, and the pure session that emits the
 publish effect for that answer. Phase 2b's driver and TCP carrier are in
 `packages/transport-tcp`, without reconnect or replay; that package also carries
-verified direct `tls://` through the `packages/transport-tls` stream. The
+verified direct `tls://` through the shared `sc_tls` v0.6.0 session. The
 WebSocket transport in `packages/transport-ws` carries `ws://` and verified
-`wss://` over `WebSocketStd` and its pinned `sc-tls-lean` session.
+`wss://` over `WebSocketStd` and a direct `sc_tls` v0.6.0 requirement.
 Phase 3's `packages/auth` supplies token and user/password credentials, and
 `packages/auth-nkey` implements the signer seam with the NKey, seeded-JWT and
 bearer-JWT credentials. Phase 4's `wss://` and direct `tls://` carriers exist;
@@ -654,20 +654,21 @@ The run's trap removes the generated operator, account, system-account, user, cr
 configs.
 
 TLS client certificates are authentication but need a carrier that presents a
-certificate of its own, which `transport-tls` does not do, so they remain in
-phase 4.
+certificate of its own, which the TCP transport's `Nats.Transport.TLS.Config`
+does not expose, so they remain in phase 4.
 
 ### 4. Transports beyond plain TCP
 
 The WebSocket transport exists in `packages/transport-ws`, over
 `WebSocketStd` from `sc-http-lean` v0.4.0 (commit
 `2124189bc88689db7ae9b40f71579b0c6db29cd8`), with its verified `wss://` TLS
-session from `sc-tls-lean` v0.1.0 (commit
-`744136320667e42c7c56a9bcede3f82c7f756555`). It carries the NATS byte stream in
+session from the shared `sc_tls` v0.6.0 library (commit
+`de0adf131e4ee262e2ec9777b2f5fe9084857970`). It carries the NATS byte stream in
 RFC 6455 binary messages, keeps one client over one session, and carries `ws://` or
 `wss://` according to `Config.scheme`. Verified direct TLS is
 `packages/transport-tcp`'s `Config.tls`: the server's plaintext `INFO` arrives
-first, the same socket is upgraded through the `transport-tls` stream, and `CONNECT` then
+first, the same socket is upgraded through `Nats.Transport.TLS` over the shared
+`sc_tls` v0.6.0 session, and `CONNECT` then
 declares `tls_required:true`.
 
 The LeanIn transport is `packages/transport-leanin`, using the shared
@@ -676,14 +677,14 @@ release (`10f532be87525381cd681fff1012ebaab7b8757b`). One `Channel` selects `nat
 `tls://`, `ws://` or `wss://`; the direct-TLS route reads the server's plaintext
 `INFO` and upgrades that same socket, and `wss://` runs its Upgrade inside the
 verified session. Its TLS decisions are `LeanIn.Net.Tls`'s, over the inherited
-`sc_tls` v0.6.0 session and its OpenSSL bridge, not
-`packages/transport-tls`'s. The package's Lake manifest and the root flake's
+`sc_tls` v0.6.0 session and its OpenSSL bridge, on the same terms as the other
+carriers. The package's Lake manifest and the root flake's
 `leanin` input are separate declarations and resolutions, and the earlier
 release pin is history.
 
-The TCP carrier's direct `tls://` route runs over the repository's verified TLS
-layer,
-`packages/transport-tls` (`Nats.Transport.TLS.establish`): the socket completes
+The TCP carrier's direct `tls://` route runs over
+`packages/transport-tcp`'s `Nats.Transport.TLS`, driving the shared `sc_tls`
+v0.6.0 session: the socket completes
 an OpenSSL handshake that requires a peer chain the trust store verifies and a
 certificate naming the caller's host, at TLS 1.2 or later, and the NATS stream
 then runs over that verified stream. Trust is the
@@ -691,8 +692,8 @@ system roots plus an optional PEM `Config.caFile`; when the system roots cannot
 be loaded a readable file is the anchor on its own, and with neither the
 connection fails before the handshake. No switch turns verification off,
 renegotiation is disabled, and no client certificate is presented. The WebSocket
-package's `wss://` route verifies its peer in the session `WebSocketStd`
-establishes from `sc-tls-lean`, then runs the upgrade over that stream.
+package's `wss://` route verifies its peer in the shared `sc_tls` v0.6.0
+session `WebSocketStd` establishes, then runs the upgrade over that stream.
 
 The `wss://` evidence is four contracts: six `Channel` cases against a loopback
 TLS listener (a chain trusted through the default path, a distinct anchor
@@ -990,5 +991,5 @@ path or a seed file is the caller's, and the transport `Config` carries the resu
 `Credential` and `Signer`.
 
 The WebSocket transport's library choice is settled: `WebSocketStd` from
-`sc-http-lean` v0.4.0, with its verified `wss://` session from `sc-tls-lean`
-v0.1.0.
+`sc-http-lean` v0.4.0, with its verified `wss://` session from the shared
+`sc_tls` v0.6.0 library.

@@ -61,10 +61,11 @@ which LeanIn drives over the socket it keeps.
 
 LeanIn supplies the native runtime below this package: `LeanIn.Net.Tcp` for
 sockets and `LeanIn.Task`/`LeanIn.Runtime` for the async surface. Verified TLS
-is this package's own `NatsTransport/LeanIn/Tls.lean`, a thin adapter over the
-inherited `sc_tls` v0.6.0 `Tls` library; the package no longer routes TLS
-through `LeanIn.Net.Tls`. This package adds no executor, no `IO` client facade
-and no `Std.Async` socket reactor.
+is this package's own `NatsTransport/LeanIn/Tls.lean`, which re-exports
+LeanIn's `LeanIn.Net.Tls` adapter; that adapter keeps the `LeanIn.Net.Tcp`
+socket and drives the inherited `sc_tls` v0.6.0 `Tls` library over it. This
+package adds no executor, no `IO` client facade and no `Std.Async` socket
+reactor.
 
 LeanIn 0.10 will be a runtime/transport-only release: it removes HTTP, TLS and
 WebSocket. This package already owns TLS through the adapter above, and the
@@ -451,12 +452,11 @@ fixture certificates — not a promise about another server version, a proxy or 
 trust store this repository does not run.
 
 The LeanIn TLS boundary coverage observed on this pin is the channel `tls1`–`tls8`
-and `wss1`/`wss3` selectors plus the public-client WSS1–WSS4 contracts. Channel
-WSS2 (C11) remains open: its exact-message assertion expects the
-certificate-refusal diagnostic to carry `: self-signed certificate`, and the
-upstream TLS error does not carry that suffix. TLS9 belongs to
-`packages/transport-tcp` and is a separate cross-package contract, not a LeanIn
-route. Channel WSS2 is not counted as a pass, and no broader TLS or server
+and `wss1`–`wss3` selectors plus the public-client WSS1–WSS4 contracts. Channel
+WSS2 (C11) passes with the exact TLS refusal
+`the server's certificate chain did not verify`; the untrusted connection
+receives no Upgrade. TLS9 belongs to `packages/transport-tcp` and is a
+separate cross-package contract, not a LeanIn route. No broader TLS or server
 claim follows from these selectors.
 
 ## Trusted, not proven
@@ -471,9 +471,9 @@ the message bounds. OpenSSL makes the trust, chain and host-name decisions, and
 the contracts observe the refusals and the accepted connections rather than
 proving that a peer was verified.
 
-This package does not use the repository's `packages/transport-tls` stream, and
-no LeanIn TLS decision is attributed to `transport-tls` or to the core. The
-caller's host is the name the certificate must carry,
+No LeanIn TLS decision is attributed to the core; the one OpenSSL session on
+this path is the shared `sc_tls` v0.6.0 library's, reached through
+`LeanIn.Net.Tls`. The caller's host is the name the certificate must carry,
 `LeanIn.Net.Tls.Config.caFile` is an additional PEM trust anchor, and there is no
 setting that skips verification.
 
