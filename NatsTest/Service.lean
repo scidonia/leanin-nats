@@ -2,10 +2,11 @@
   Focused checks for the header-aware service model in `Nats.Service`.
 
   The checks are pure: they drive the exact and wildcard request transitions,
-  the handler callback, `completeWith`, a concrete response relation, and the
-  wildcard fulfillment/completion projection with literal header blocks and
-  payloads.  They need no broker and no transport; the on-the-wire header path
-  is exercised by the transport packages' service header scenarios.
+  the handler callback, `completeWith`, a concrete response relation, the
+  wildcard fulfillment/completion projection, and the service error header
+  formatter with literal header blocks and payloads.  They need no broker and no
+  transport; the on-the-wire header path is exercised by the transport packages'
+  service header scenarios.
 -/
 import Nats.Service.Session
 import NatsTest.Harness
@@ -160,6 +161,42 @@ def handlerReceivesStoredHeaders : IO Result :=
   | _, _ => check
       "service: the handler answers with the stored pending headers, present or absent" false
       "a request was not scheduled"
+
+/-! ## The service error formatter binds exactly its two fields -/
+
+/-- The values a block binds to `key`, in field order.  A missing key yields the
+empty list and a duplicate key yields more than one value, so a check can tell
+either apart from the single expected binding. -/
+def valuesOfKey (block : Nats.Headers.HeaderBlock) (key : String) : List Nats.Wire.View :=
+  (block.fields.filter (fun field => field.1 == viewOfString key)).map (fun field => field.2)
+
+/-- The keys a block carries that are neither `Nats-Service-Error` nor
+`Nats-Service-Error-Code`. -/
+def unexpectedErrorKeys (block : Nats.Headers.HeaderBlock) : List Nats.Wire.View :=
+  (block.fields.filter (fun field =>
+      field.1 != viewOfString "Nats-Service-Error" &&
+        field.1 != viewOfString "Nats-Service-Error-Code")).map (fun field => field.1)
+
+/-- The formatter binds exactly the supplied description and the canonical signed
+decimal text of the code: each key holds one value, a positive, negative and zero
+code each render as their expected literal, and the block carries no status line
+and no other field. -/
+def formatErrorHeadersBindsFields : IO Result :=
+  let positive := Nats.Service.formatErrorHeaders 400 "bad request"
+  let negative := Nats.Service.formatErrorHeaders (-7) "no such endpoint"
+  let zero := Nats.Service.formatErrorHeaders 0 "zero"
+  let binds (block : Nats.Headers.HeaderBlock) (description code : String) : Bool :=
+    block.status == (none : Option Nats.Headers.HeaderStatus) &&
+      block.fields.length == 2 &&
+      (unexpectedErrorKeys block).isEmpty &&
+      valuesOfKey block "Nats-Service-Error" == [viewOfString description] &&
+      valuesOfKey block "Nats-Service-Error-Code" == [viewOfString code]
+  check
+    "service: the error formatter binds the description and canonical signed decimal code with no other fields"
+    (binds positive "bad request" "400" &&
+      binds negative "no such endpoint" "-7" &&
+      binds zero "zero" "0")
+    s!"positive {repr positive.fields}, negative {repr negative.fields}, zero {repr zero.fields}"
 
 /-! ## `completeWith` projects the answer's exact response -/
 
@@ -338,7 +375,8 @@ def run : IO (List Result) := do
   let relation ← relationAcceptsAndRejects
   let wildcardFulfillment ← wildcardFulfillmentPreservesResponses
   let wildcardReplyless ← wildcardReplylessStaysHandled
+  let formatter ← formatErrorHeadersBindsFields
   return [copiesExact, copiesWildcard, handlerHeaders, completeWith, noAnswer, relation,
-    wildcardFulfillment, wildcardReplyless]
+    wildcardFulfillment, wildcardReplyless, formatter]
 
 end NatsTest.Service

@@ -343,7 +343,7 @@ contract and lifecycle results, fifteen the wildcard-routing model's, eight the
 message-ownership results of the receive and hand-over path, six the carrier-TLS
 handshake results, four the wildcard-cover results, four the JetStream consumer
 model's, one the fetch receiver's batch bound, and one the delivery engine's
-pending-set invariant and exact-settlement rule — and `nats-test` runs 432
+pending-set invariant and exact-settlement rule — and `nats-test` runs 433
 checks, 173 of them in the JetStream group. The six JetStream names are registered at
 `Nats/JetStream/Invariants.lean:21-27`; the delivery theorem also has an audit
 beside its own model (`Nats/JetStream/Invariants/Delivery.lean:947-948`), so a
@@ -353,7 +353,7 @@ the default `Nats` build, so a broken proof fails `lake build`.
 The test library and the test executable are default targets, so `lake build`
 also compiles the checks, but it does not run them: a check whose assertion
 fails is reported when `nats-test` runs, which `scripts/packages-build.sh` and
-`nix flake check` make it do. Those 432 checks cover the protocol, the machine,
+`nix flake check` make it do. Those 433 checks cover the protocol, the machine,
 the client model, the auth handshake and the service model, and the JetStream
 group's sixteen run modules (seventeen imports including the compile-only
 `Umbrellas`): the original eleven model checks plus `Delivery` (13), `Submit` (6)
@@ -364,9 +364,9 @@ blocks and payloads, and each audited service result also has a witness beside i
 The KV, object and administration clients are not among them: their TCP adapters
 are built and exercised by the example packages' contracts, which run against a
 broker or a caller-supplied fake.
-The 432 and 173 figures are the rebuilt runner's tally
+The 433 and 173 figures are the rebuilt runner's tally
 (`nix develop -c lake build nats-test`, then
-`nix develop -c .lake/build/bin/nats-test`: `432 checks passed`), and the
+`nix develop -c .lake/build/bin/nats-test`: `433 checks passed`), and the
 JetStream subtotal is the sum of that group's sixteen check modules; the 164
 names are counted from the four `#assert_core_axioms` registration files rather
 than read from a build summary, and `code_map/boundaries.md` prints the counting

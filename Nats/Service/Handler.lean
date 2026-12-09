@@ -49,6 +49,24 @@ structure Response where
   /-- The response's payload bytes. -/
   bytes : Wire.Bytes
 
+/-- Formats the ADR-32 error headers for a service response.
+
+ADR-32, [“Error Handling”](https://github.com/nats-io/nats-architecture-and-design/blob/main/adr/ADR-32.md#error-handling), says:
+“Service API libraries must provide an error formatting function that users
+can use to produce the properly formatted response headers.”
+
+The block binds `Nats-Service-Error` to the error description and
+`Nats-Service-Error-Code` to its signed decimal code, in that order. It contains
+only those fields and has no status line. Negative codes keep their sign.
+This helper formats headers only; it does not convert handler exceptions into
+service errors. -/
+def formatErrorHeaders (code : Int) (description : String) : Headers.HeaderBlock :=
+  { status := none
+    fields :=
+      [ (Nats.Wire.viewOfString "Nats-Service-Error", Nats.Wire.viewOfString description)
+      , (Nats.Wire.viewOfString "Nats-Service-Error-Code",
+          Nats.Wire.viewOfString (toString code)) ] }
+
 /-- The request-to-response relation a service subject upholds, together with
 the payloads it takes.
 
