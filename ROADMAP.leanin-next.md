@@ -477,6 +477,44 @@ prepared now and dispatched once the external release lands.
           ]
         }
       ]
+    },
+    {
+      "revision": 16,
+      "source": "#steering",
+      "reason": "The NatsTest tally on code_map/modules.md must move with the suite count; count-only",
+      "changes": [
+        {
+          "item": "T3",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-ws",
+            "packages/transport-leanin",
+            "Nats/Client/Recovery.lean",
+            "NatsTest",
+            "NatsTest.lean",
+            "Nats.lean",
+            "README.md",
+            "docs/architecture.md",
+            "docs/leanin-transport-roadmap.md",
+            "code_map/boundaries.md"
+          ],
+          "to": [
+            "packages/transport-ws",
+            "packages/transport-leanin",
+            "Nats/Client/Recovery.lean",
+            "NatsTest",
+            "NatsTest.lean",
+            "Nats.lean",
+            "README.md",
+            "docs/architecture.md",
+            "docs/leanin-transport-roadmap.md",
+            "code_map/boundaries.md",
+            "code_map/modules.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -696,7 +734,8 @@ prepared now and dispatched once the external release lands.
         "README.md",
         "docs/architecture.md",
         "docs/leanin-transport-roadmap.md",
-        "code_map/boundaries.md"
+        "code_map/boundaries.md",
+        "code_map/modules.md"
       ],
       "overlap": "serialize",
       "profile": "Standard",
