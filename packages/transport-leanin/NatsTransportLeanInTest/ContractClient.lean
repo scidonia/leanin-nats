@@ -1,5 +1,6 @@
 import NatsTransport.LeanIn.Client
 import NatsTransportLeanInTest.ClientPeers
+import NatsTransportLeanInTest.ContractReconnectReplay
 import Nats.JetStream.Api
 import Nats.JetStream.Fetch
 import Nats.JetStream.Fetch.Json
@@ -7121,6 +7122,7 @@ def main (args : List String) : IO UInt32 :=
   | ["cross-call"] => runCrossCall
   | ["released-loop"] => runReleasedLoop
   | ["errors"] => runErrors
+  | ["reconnect-replay"] => NatsTransportLeanInTest.ContractReconnectReplay.run
   | selector => do
     IO.eprintln s!"client-contract|setup|unknown selector {selector}"
     return 2
