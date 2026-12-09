@@ -15,6 +15,11 @@
   library asynchronous IO (`Std.Async`), whose socket operations are libuv
   requests exposed as promises.
 
+  The public value is an operation record, not a view of the socket: the
+  socket, read size, locks, close signal and TLS stream live in a private
+  implementation captured by the operations.  A caller can read, write, flush,
+  close and read a greeting; it cannot inspect or replace the carrier.
+
   A read returns `none` at end of stream, which is the peer's close, and throws
   on a socket error; the caller decides what either means for the session.  One
   reader at a time may call `read?`, which is the underlying socket's own
@@ -73,17 +78,18 @@ def resolve (host : String) (port : UInt16) : IO Std.Net.SocketAddress := do
         | [] => throw (unresolvedHost host)
         | addr :: _ => return asAddress addr
 
-/-- One connected TCP socket, with the read size a read asks for.
+/-- The private implementation behind a channel handle: the connected socket and
+the state its operations need.
 
 `readSize` is the largest buffer a single read may return; the caller hands the
 bytes to the core, which keeps a split frame in its own buffer, so the size is
 a throughput choice rather than a framing one.  `writeLock` serializes whole
 writes, `closed` makes the shutdown idempotent, and `stopped` is the signal a
 waiting read watches so that closing the channel wakes it instead of leaving it
-parked on a socket that is going away.
--/
-structure Channel where
-  private mk ::
+parked on a socket that is going away.  `tls` is the verified stream once the
+carrier upgrades; `tlsFailure` records its own failure so the client can report
+the shared category rather than a bare socket error. -/
+private structure Impl where
   /-- The underlying socket. -/
   socket : Async.TCP.Socket.Client
   /-- The maximum number of bytes one read returns. -/
@@ -94,29 +100,10 @@ structure Channel where
   closed : Std.Mutex Bool
   /-- Closed when the channel is, so a pending read can stop waiting. -/
   stopped : Std.CloseableChannel.Sync Unit
-  /-- The verified TLS stream when this channel was upgraded; `none` for the
-  plaintext carrier. -/
-  tls : Option Nats.Transport.TLS.Stream := none
-  /-- Where the verified stream records its own failure, when this channel runs
-  over TLS.  A plaintext channel has no such stream and leaves this `none`. -/
-  tlsFailure : Option (IO.Ref (Option Nats.Transport.TLS.Error)) := none
-
-/-- Connect to `host`:`port` and return the channel over the socket.
-
-The socket is connected before the channel exists, so a caller never holds a
-channel that is not connected.  `nodelay` is set because a NATS command is
-usually one small write whose answer the client waits for, and Nagle's
-algorithm would add a round trip's worth of delay to it. -/
-def Channel.connect (host : String) (port : UInt16) (readSize : Nat := 65536) :
-    IO Channel := do
-  let address ← resolve host port
-  let socket ← Async.TCP.Socket.Client.mk
-  Async.block (Async.TCP.Socket.Client.connect socket address)
-  Async.TCP.Socket.Client.noDelay socket
-  let writeLock ← Std.Mutex.new ()
-  let closed ← Std.Mutex.new false
-  let stopped ← Std.CloseableChannel.Sync.new (capacity := none)
-  return { socket, readSize := UInt64.ofNat readSize, writeLock, closed, stopped }
+  /-- The verified TLS stream once this channel was upgraded. -/
+  tls : Std.Mutex (Option Nats.Transport.TLS.Stream)
+  /-- Where the verified stream records its own failure. -/
+  tlsFailure : IO.Ref (Option Nats.Transport.TLS.Error)
 
 /-- The largest plaintext `INFO` greeting the client accepts, in bytes.
 
@@ -138,19 +125,22 @@ private partial def crlfEnd? (bytes : ByteArray) (index : Nat) : Option Nat :=
 
 `none` is the deadline elapsing and `some none` is the peer closing; the losing
 side of the race is cancelled by the multiplexer, so a timed-out wait leaves no
-receive behind to swallow the server's next bytes. -/
-private def receiveWithin (channel : Channel) (deadline : Nat) (size : Nat) :
+receive behind to swallow the server's next bytes.  `nowMs`/`waitUntil` are the
+clock the deadline is read and waited on, so the plaintext carrier can drive it
+from the client's clock while the TLS starter keeps the real monotonic one. -/
+private def receiveWithin (impl : Impl) (nowMs : IO Nat)
+    (waitUntil : Nat → IO (Selector Unit)) (deadline : Nat) (size : Nat) :
     IO (Option (Option ByteArray)) :=
   Async.block do
-    let current ← Nats.Transport.TLS.nowMs
+    let current ← nowMs
     if deadline ≤ current then
       return none
     else
       let arriving : Selectable (Option (Option ByteArray)) :=
-        { selector := Async.TCP.Socket.Client.recvSelector channel.socket size.toUInt64
+        { selector := Async.TCP.Socket.Client.recvSelector impl.socket size.toUInt64
           cont := fun bytes => pure (some bytes) }
       let expiring : Selectable (Option (Option ByteArray)) :=
-        { selector := ← Selector.sleep (Time.Millisecond.Offset.ofNat (deadline - current))
+        { selector := ← waitUntil deadline
           cont := fun () => pure (Option.none : Option (Option ByteArray)) }
       Selectable.one #[arriving, expiring]
 
@@ -164,65 +154,83 @@ A read may over-consume past the CRLF; those bytes are a plaintext tail the
 server must not send before TLS, so they are refused with their size instead of
 being discarded, handed to the TLS session as ciphertext, or left for a later
 read.  A greeting that never completes, exceeds the bound, or ends at the peer's
-close is refused with the reason. -/
-def Channel.readGreeting (channel : Channel) (deadline : Nat) (budget : Nat) :
-    IO (Except String ByteArray) := do
+close is refused with the reason.  The deadline is read and waited on through
+`nowMs`/`waitUntil`. -/
+private def readPrefaceImpl (impl : Impl) (nowMs : IO Nat)
+    (waitUntil : Nat → IO (Selector Unit)) (deadline : Nat) (budget : Nat) :
+    IO (Except String (ByteArray × ByteArray)) := do
   let mut buffer := ByteArray.empty
   repeat
     match crlfEnd? buffer 0 with
     | some stop =>
-        let tail := buffer.extract stop buffer.size
-        if tail.isEmpty then
-          return .ok (buffer.extract 0 stop)
-        else
-          return .error
-            s!"the server sent {tail.size} byte(s) after its INFO line and before the TLS handshake; \
-               those plaintext bytes are refused rather than treated as TLS"
+        return .ok (buffer.extract 0 stop, buffer.extract stop buffer.size)
     | none =>
         if buffer.size ≥ maxGreetingBytes then
           return .error
             s!"the server's INFO exceeded {maxGreetingBytes} bytes without a CRLF"
         else
-          match ← receiveWithin channel deadline (maxGreetingBytes - buffer.size) with
+          match ← receiveWithin impl nowMs waitUntil deadline
+              (maxGreetingBytes - buffer.size) with
           | none => return .error s!"the server did not send its INFO within {budget} ms"
           | some none => return .error "the server closed the connection before sending its INFO"
           | some (some bytes) => buffer := buffer ++ bytes
 
+/-- Wait until an absolute target on the real monotonic clock: the deadline
+branch the TLS greeting keeps while the plaintext carrier takes its client's
+clock. -/
+private def systemWaitUntil (target : Nat) : IO (Selector Unit) := do
+  let current ← Nats.Transport.TLS.nowMs
+  let remaining := if target ≤ current then 0 else target - current
+  Async.block (Selector.sleep (Time.Millisecond.Offset.ofNat remaining))
+
+/-- Read the plaintext `INFO` line and whatever followed it.
+
+A plaintext carrier keeps the tail and feeds it to the session after the
+greeting; the TLS starter refuses it instead, because before the handshake those
+bytes would be plaintext where the server must send TLS records.  Its deadline
+is read and waited on the real monotonic clock. -/
+private def readGreetingImpl (impl : Impl) (deadline : Nat) (budget : Nat) :
+    IO (Except String ByteArray) := do
+  match ← readPrefaceImpl impl Nats.Transport.TLS.nowMs systemWaitUntil deadline budget with
+  | .error message => return .error message
+  | .ok (greeting, tail) =>
+    if tail.isEmpty then
+      return .ok greeting
+    else
+      return .error
+        s!"the server sent {tail.size} byte(s) after its INFO line and before the TLS handshake; \
+           those plaintext bytes are refused rather than treated as TLS"
+
 /-- Upgrade this channel's already-connected socket to verified TLS and start
-the stream's pump, returning the channel the read loop and the effect executor
-use from then on.
+the stream's pump.
 
 `host` is the name the server's certificate must carry and `timeoutMs` is the
 remaining startup budget, so the handshake shares the greeting's deadline
 instead of starting a second one.  `establish` shuts the socket down on every
 failure, so a returned error leaves no TLS state behind and the caller must not
 have sent, and must not send, a protocol byte. -/
-def Channel.upgradeTls (channel : Channel) (host : String) (timeoutMs : Nat)
-    (config : Nats.Transport.TLS.Config) :
-    IO (Except Nats.Transport.TLS.Error Channel) := do
-  match ← Async.block (Nats.Transport.TLS.establish channel.socket host timeoutMs config) with
+private def upgradeTlsImpl (impl : Impl) (host : String) (timeoutMs : Nat)
+    (config : Nats.Transport.TLS.Config) : IO (Except Nats.Transport.TLS.Error Unit) := do
+  match ← Async.block (Nats.Transport.TLS.establish impl.socket host timeoutMs config) with
   | .error error => return .error error
   | .ok stream =>
-      let failure ← IO.mkRef (none : Option Nats.Transport.TLS.Error)
       stream.startPump
-      return .ok { channel with tls := some stream, tlsFailure := some failure }
+      impl.tls.atomically do
+        set (some stream)
+      return .ok ()
 
 /-- The verified stream's recorded failure, when this channel runs over TLS.
 
 A clean end of stream records nothing; a stream that failed records the shared
 error category the client reports instead of a plain close. -/
-def Channel.recordedTlsFailure (channel : Channel) :
-    IO (Option Nats.Transport.TLS.Error) := do
-  match channel.tlsFailure with
-  | some failure => failure.get
-  | none => return none
+private def recordedTlsFailureImpl (impl : Impl) :
+    IO (Option Nats.Transport.TLS.Error) :=
+  impl.tlsFailure.get
 
 /-- Record a stream failure as the shared TLS I/O category before it is
 re-raised, so the client can report the cause rather than a bare socket error. -/
-private def Channel.recordTlsFailure (channel : Channel) (error : IO.Error) : IO Unit := do
-  match channel.tlsFailure with
-  | some failure => failure.set (some (.io (toString error)))
-  | none => pure ()
+private def recordTlsFailure (impl : Impl) (error : IO.Error) : IO Unit :=
+  impl.tlsFailure.set (some (.io (toString error)))
 
 /-- Read once from the channel: the bytes that arrived, or `none` at end of
 stream or once the channel has been closed.
@@ -236,29 +244,29 @@ The wait is a race between the transport and the channel's own close, so closing
 the channel resolves the read rather than leaving it parked on a socket that is
 being shut down.  The losing branch's cleanup is what cancels the receive, so no
 byte is consumed after the close wins. -/
-def Channel.read? (channel : Channel) : IO (Option ByteArray) :=
-  match channel.tls with
+private def readImpl (impl : Impl) : IO (Option ByteArray) := do
+  match ← impl.tls.atomically (get) with
   | none =>
     Async.block do
       let arriving : Selectable (Option ByteArray) :=
-        { selector := Async.TCP.Socket.Client.recvSelector channel.socket channel.readSize
+        { selector := Async.TCP.Socket.Client.recvSelector impl.socket impl.readSize
           cont := fun bytes => pure bytes }
       let stopping : Selectable (Option ByteArray) :=
-        { selector := Std.CloseableChannel.recvSelector channel.stopped
+        { selector := Std.CloseableChannel.recvSelector impl.stopped
           cont := fun _ => pure none }
       Selectable.one #[arriving, stopping]
   | some stream =>
     try
       Async.block do
         let arriving : Selectable (Option ByteArray) :=
-          { selector := stream.recvSelector channel.readSize
+          { selector := stream.recvSelector impl.readSize
             cont := fun bytes => pure bytes }
         let stopping : Selectable (Option ByteArray) :=
-          { selector := Std.CloseableChannel.recvSelector channel.stopped
+          { selector := Std.CloseableChannel.recvSelector impl.stopped
             cont := fun _ => pure none }
         Selectable.one #[arriving, stopping]
     catch error =>
-      channel.recordTlsFailure error
+      recordTlsFailure impl error
       throw error
 
 /-- Write one buffer, whole, before returning.
@@ -268,15 +276,15 @@ of two writes is the caller's, which for this package is the effect list's.  Ove
 TLS the buffer is encrypted and sent as one stream write under that same lock, so
 records cannot interleave, and a stream failure is recorded as the shared TLS I/O
 category before it is raised. -/
-def Channel.write (channel : Channel) (bytes : ByteArray) : IO Unit :=
-  channel.writeLock.atomically do
-    match channel.tls with
-    | none => Async.block (Async.TCP.Socket.Client.send channel.socket bytes)
+private def writeImpl (impl : Impl) (bytes : ByteArray) : IO Unit :=
+  impl.writeLock.atomically do
+    match ← impl.tls.atomically (get) with
+    | none => Async.block (Async.TCP.Socket.Client.send impl.socket bytes)
     | some stream =>
       try
         Async.block (stream.sendAll #[bytes])
       catch error =>
-        channel.recordTlsFailure error
+        recordTlsFailure impl error
         throw error
 
 /-- Push the channel's buffered writes to the socket.
@@ -286,7 +294,7 @@ bytes, and the channel holds no userspace write buffer.  The function exists so
 that a caller's write path has the shape a buffered channel would need, and so
 that the protocol's own flush — a `PING` whose `PONG` the core records — is not
 confused with it. -/
-def Channel.flush (_channel : Channel) : IO Unit :=
+private def flushImpl (_impl : Impl) : IO Unit :=
   pure ()
 
 /-- Shut the connection down.  The first call shuts it down; later calls are
@@ -300,8 +308,8 @@ the peer's `close_notify` and shuts the socket down; over plaintext the socket's
 write side is shut down.  A socket the peer has already closed may refuse the
 shutdown; the caller's cause for the connection is the one to report then, so
 the error is that caller's to handle rather than this function's to hide. -/
-def Channel.close (channel : Channel) : IO Unit := do
-  let first ← channel.closed.atomically do
+private def closeImpl (impl : Impl) : IO Unit := do
+  let first ← impl.closed.atomically do
     let closed ← get
     if closed then
       return false
@@ -309,10 +317,143 @@ def Channel.close (channel : Channel) : IO Unit := do
       set true
       return true
   if first then
-    Std.CloseableChannel.Sync.close channel.stopped
-    match channel.tls with
+    Std.CloseableChannel.Sync.close impl.stopped
+    match ← impl.tls.atomically (get) with
     | some stream => stream.close
-    | none => Async.block (Async.TCP.Socket.Client.shutdown channel.socket)
+    | none => Async.block (Async.TCP.Socket.Client.shutdown impl.socket)
+
+/-- A connected byte channel, as the operations a transport uses.
+
+The socket, locks, close signal and TLS stream stay inside this module; the
+operations are the supported surface and nothing here is a field a caller may
+inspect or replace. -/
+structure Channel where
+  private mk ::
+  /-- Read once from the carrier. -/
+  readCore : IO (Option ByteArray)
+  /-- Read the plaintext `INFO` line and any bytes that followed it, on the
+  supplied deadline clock. -/
+  readPrefaceCore : (IO Nat) → (Nat → IO (Selector Unit)) → Nat → Nat →
+    IO (Except String (ByteArray × ByteArray))
+  /-- Write one buffer, whole. -/
+  writeCore : ByteArray → IO Unit
+  /-- Push any buffered writes to the socket. -/
+  flushCore : IO Unit
+  /-- Shut the carrier down. -/
+  closeCore : IO Unit
+  /-- Read the plaintext `INFO` greeting within a deadline and budget. -/
+  readGreetingCore : Nat → Nat → IO (Except String ByteArray)
+  /-- Upgrade the connected socket to verified TLS. -/
+  upgradeTlsCore : String → Nat → Nats.Transport.TLS.Config →
+    IO (Except Nats.Transport.TLS.Error Unit)
+  /-- The verified stream's recorded failure, if any. -/
+  recordedTlsFailureCore : IO (Option Nats.Transport.TLS.Error)
+
+/-- Build the public handle over a private implementation. -/
+private def toChannel (impl : Impl) : Channel :=
+  { readCore := readImpl impl
+    readPrefaceCore := readPrefaceImpl impl
+    writeCore := writeImpl impl
+    flushCore := flushImpl impl
+    closeCore := closeImpl impl
+    readGreetingCore := readGreetingImpl impl
+    upgradeTlsCore := upgradeTlsImpl impl
+    recordedTlsFailureCore := recordedTlsFailureImpl impl }
+
+/-- Connect to `host`:`port` and return the channel over the socket.
+
+The socket is connected before the channel exists, so a caller never holds a
+channel that is not connected.  `nodelay` is set because a NATS command is
+usually one small write whose answer the client waits for, and Nagle's
+algorithm would add a round trip's worth of delay to it. -/
+def Channel.connect (host : String) (port : UInt16) (readSize : Nat := 65536) :
+    IO Channel := do
+  let address ← resolve host port
+  let socket ← Async.TCP.Socket.Client.mk
+  Async.block (Async.TCP.Socket.Client.connect socket address)
+  Async.TCP.Socket.Client.noDelay socket
+  let writeLock ← Std.Mutex.new ()
+  let closed ← Std.Mutex.new false
+  let stopped ← Std.CloseableChannel.Sync.new (capacity := none)
+  let tls ← Std.Mutex.new (none : Option Nats.Transport.TLS.Stream)
+  let tlsFailure ← IO.mkRef (none : Option Nats.Transport.TLS.Error)
+  return toChannel
+    { socket, readSize := UInt64.ofNat readSize, writeLock, closed, stopped, tls, tlsFailure }
+
+/-- Connect with a bound on the TCP connection establishment itself.
+
+Each reconnect attempt and the initial attempt use this so a peer that accepts
+the route but never completes the handshake is bounded by the configured
+connection timeout.  The race cancels the losing branch; a connect that times
+out therefore cannot later deliver a socket to the caller. -/
+def Channel.connectWithin (host : String) (port : UInt16) (timeoutMs : Nat)
+    (readSize : Nat := 65536) : IO Channel := do
+  let address ← resolve host port
+  let socket ← Async.TCP.Socket.Client.mk
+  let outcome ← Async.block do
+    let connecting : Async (Except String Unit) := do
+      Async.TCP.Socket.Client.connect socket address
+      return .ok ()
+    let expiring : Async (Except String Unit) := do
+      Async.sleep (Time.Millisecond.Offset.ofNat timeoutMs)
+      return .error s!"connecting to {host}:{port} did not complete within {timeoutMs} ms"
+    Async.race connecting expiring
+  match outcome with
+  | .error message => throw (IO.userError message)
+  | .ok () =>
+    Async.TCP.Socket.Client.noDelay socket
+    let writeLock ← Std.Mutex.new ()
+    let closed ← Std.Mutex.new false
+    let stopped ← Std.CloseableChannel.Sync.new (capacity := none)
+    let tls ← Std.Mutex.new (none : Option Nats.Transport.TLS.Stream)
+    let tlsFailure ← IO.mkRef (none : Option Nats.Transport.TLS.Error)
+    return toChannel
+      { socket, readSize := UInt64.ofNat readSize, writeLock, closed, stopped, tls, tlsFailure }
+
+/-- Read the plaintext `INFO` line and any bytes that followed it, bounded by a
+monotonic deadline and the greeting size; the tail is for a plaintext carrier to
+feed after the greeting.
+
+`nowMs`/`waitUntil` are the clock the deadline is read and waited on, so the
+carrier can pass the client's clock and have the timeout register on it. -/
+def Channel.readPreface (channel : Channel) (nowMs : IO Nat)
+    (waitUntil : Nat → IO (Selector Unit)) (deadline : Nat) (budget : Nat) :
+    IO (Except String (ByteArray × ByteArray)) :=
+  channel.readPrefaceCore nowMs waitUntil deadline budget
+
+/-- Read the server's plaintext `INFO` greeting before any TLS handshake. -/
+def Channel.readGreeting (channel : Channel) (deadline : Nat) (budget : Nat) :
+    IO (Except String ByteArray) :=
+  channel.readGreetingCore deadline budget
+
+/-- Upgrade this channel's already-connected socket to verified TLS and start
+the stream's pump. -/
+def Channel.upgradeTls (channel : Channel) (host : String) (timeoutMs : Nat)
+    (config : Nats.Transport.TLS.Config) :
+    IO (Except Nats.Transport.TLS.Error Unit) :=
+  channel.upgradeTlsCore host timeoutMs config
+
+/-- The verified stream's recorded failure, when this channel runs over TLS. -/
+def Channel.recordedTlsFailure (channel : Channel) :
+    IO (Option Nats.Transport.TLS.Error) :=
+  channel.recordedTlsFailureCore
+
+/-- Read once from the channel. -/
+def Channel.read? (channel : Channel) : IO (Option ByteArray) :=
+  channel.readCore
+
+/-- Write one buffer, whole, before returning. -/
+def Channel.write (channel : Channel) (bytes : ByteArray) : IO Unit :=
+  channel.writeCore bytes
+
+/-- Push the channel's buffered writes to the socket. -/
+def Channel.flush (channel : Channel) : IO Unit :=
+  channel.flushCore
+
+/-- Shut the connection down.  The first call shuts it down; later calls are
+no-ops. -/
+def Channel.close (channel : Channel) : IO Unit :=
+  channel.closeCore
 
 end TCP
 end Transport

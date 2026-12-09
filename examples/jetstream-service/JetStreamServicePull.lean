@@ -159,7 +159,7 @@ partial def servePull (client : Client) (publishResult : ResultPublish) : IO UIn
 The first argument is the port; anything unparseable means the default. -/
 def runWith (publisher : Client → ResultPublish) (args : List String) : IO UInt32 := do
   let port := portOf args
-  match ← start { host := "127.0.0.1", port } with
+  match ← start { host := "127.0.0.1", port, allowReconnect := false } with
   | .error error =>
     IO.eprintln s!"could not connect to nats://127.0.0.1:{port}: {error.message}"
     return 1

@@ -152,7 +152,7 @@ def nextWithin (subscription : Subscription) (milliseconds : Nat) :
   Async.block do
     let timer ← Sleep.mk (Std.Time.Millisecond.Offset.ofNat milliseconds)
     let arriving : Selectable (Option Nats.Msg) :=
-      { selector := Std.CloseableChannel.recvSelector subscription.mailbox
+      { selector := subscription.nextSelector
         cont := fun message => pure message }
     let expiring : Selectable (Option Nats.Msg) :=
       { selector := Sleep.selector timer

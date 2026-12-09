@@ -1389,6 +1389,22 @@ private partial def executeEffects (channel : Channel) (mailboxes : List Mailbox
     | none =>
       throw (.protocol
         s!"the session settled request handle {settlement.handle}, which nobody waits on")
+  -- This client does not implement reconnect.  A publication the core wanted
+  -- buffered for a replacement connection ends the client through the ordinary
+  -- terminal path rather than being dropped, and a flush the lost connection
+  -- held is settled with its typed failure instead of being left for the
+  -- terminal sweep.
+  | .buffer _ :: _ =>
+    pure (some (some "the client does not reconnect, so a publication cannot be buffered"))
+  | .flushClosed id :: rest =>
+    match flushes.find? (fun waiter => waiter.id == id) with
+    | none => executeEffects channel mailboxes events requests flushes rest
+    | some waiter => do
+      LeanIn.Task.EAsync.ofAsync
+        (ResultCell.offer waiter.cell (.error (.protocol "nats: connection closed")))
+      executeEffects channel mailboxes events requests
+        (flushes.filter (fun other => other.id != id)) rest
+  | .reconnect cause :: _ => pure (some (some cause))
   | .closed cause :: _ => pure (some cause)
 
 /-- Feed one read to the session and carry out what it produced. -/

@@ -171,7 +171,7 @@ private def textOf (message : Nats.Msg) : String :=
 /-- Every message the subscription's mailbox already holds, in arrival order. -/
 private partial def drain (subscription : Nats.Transport.TCP.Subscription) : IO (List String) := do
   let rec go (acc : List String) : IO (List String) := do
-    match ← Std.CloseableChannel.tryRecv subscription.mailbox with
+    match ← subscription.tryNext with
     | some message => go (acc ++ [textOf message])
     | none => pure acc
   go []
@@ -182,7 +182,7 @@ assertion to the wait. -/
 private def awaitReceipts (subscription : Nats.Transport.TCP.Subscription) (inbox : String) (deadline : Nat) :
     IO (List String) := do
   let first ← Trace.waitFor s!"a receipt on the inbox {repr inbox}" deadline do
-    match ← Std.CloseableChannel.tryRecv subscription.mailbox with
+    match ← subscription.tryNext with
     | some message => pure (some (textOf message))
     | none => pure none
   let rest ← drain subscription

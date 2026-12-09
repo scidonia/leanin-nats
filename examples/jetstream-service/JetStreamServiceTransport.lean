@@ -59,20 +59,17 @@ def pushOps : Push.Ops Client Subscription ClientError where
 
 /-- Whether the client has ended, without waiting for it.
 
-The client's `done` promise resolves exactly once, when it ends, and its value
-is the typed cause; `Client.waitClosedDetailed` waits on that promise, which the
-pull loop cannot do at an admission point.  A resolved promise is therefore the
-end, and its cause is mapped to the runtime's words.  A client that is still
-open reports `none`, so the loop keeps fetching. -/
+`Client.pollClosedDetailed` reads the client's latched terminal snapshot under
+its own mutex and returns immediately: `none` while the client is active or
+reconnecting, and `some cause` once it has ended.  The pull loop cannot wait on
+`waitClosedDetailed` at an admission point, and an asynchronous watcher could
+lag the latch, so this synchronous poll is what keeps both `Ops.ended` checks
+classifying a close that has already happened as `.closed` rather than
+`.transport`. -/
 def pullEnded (client : Client) : IO (Option (Option String)) := do
-  if ← client.done.isResolved then
-    match ← IO.wait client.done.result? with
-    | some (some error) => return some (some error.message)
-    | some none => return some none
-    | none =>
-      return some (some "the client ended but its recorded cause could not be read")
-  else
-    return none
+  match ← client.pollClosedDetailed with
+  | none => return none
+  | some cause => return some (cause.map ClientError.message)
 
 /-- The transport operations the pull runtime drives: the client's one-shot
 fetch on the consumer, the settlement publication, the monotonic clock, and the

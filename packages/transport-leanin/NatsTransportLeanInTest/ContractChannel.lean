@@ -451,17 +451,17 @@ missing trusted Upgrade, or a peer-detected failure) exits `2` and is never the
 red; the red is the `wss-trust-before-upgrade` assertion failing on its own.
 -/
 
-/-- The exact public certificate-verification refusal the untrusted call must
-report: the TLS stage's `connect` category carrying this message. Every other
-connect message, every other TLS cause, every other error category and a
-returned channel are not a refusal. -/
+/-- The exact message the `wss-trust-before-upgrade` relation requires from the
+untrusted call's TLS stage `connect` category. Every other connect message,
+every other TLS cause, every other error category and a returned channel do not
+satisfy the relation. -/
 private def untrustedRefusalMessage : String :=
-  "the server's certificate chain did not verify: self-signed certificate"
+  "the server's certificate chain did not verify"
 
-/-- The untrusted call's classified result. Only the TLS stage's `connect`
-category carrying exactly the approved certificate-verification message is the
-expected refusal; a cleanup-appended or different `.connect` message is setup,
-and every other result is not a refusal. -/
+/-- The untrusted call's classified result. A TLS stage `connect` failure is an
+observation carrying its message, whatever that message is; the relation
+compares it with the approved certificate-verification message. A failure in any
+other category and a returned channel are not a TLS refusal. -/
 private inductive UntrustedOutcome where
   | refusedTls (message : String)
   | refusedOther (message : String)
@@ -507,8 +507,9 @@ private def checkWssOpenSsl : IO Bool := do
 
 /-- The scenario's three public calls, in order, then the peer's final trace.
 The control and the trusted call must return a channel. The untrusted call's
-typed failure is classified rather than treated as setup, and the whole
-untrusted phase is bounded: a third connection or its outcome that never
+typed failure is classified rather than treated as setup: a TLS stage `connect`
+failure is observed with its own message for the relation to judge, and the
+whole untrusted phase is bounded: a third connection or its outcome that never
 arrives is setup, never an observation. -/
 private def wss2Scenario (peer : ChannelPeers.WssPeer) (clock : Runtime.Clock)
     (caFile : System.FilePath) : Task.EAsync IO.Error Wss2Outcome := do
@@ -537,18 +538,7 @@ private def wss2Scenario (peer : ChannelPeers.WssPeer) (clock : Runtime.Clock)
           let trace ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
           match untrusted with
           | .ok _ => return .observed trace .succeeded
-          | .error (.tls (.connect message)) =>
-            if message == untrustedRefusalMessage then
-              return .observed trace (.refusedTls message)
-            else if message.startsWith
-                (untrustedRefusalMessage ++ " (and the socket could not be closed: ") then
-              return .setup s!"the approved certificate-verification refusal was \
-observed together with an establishment-cleanup failure, which is setup rather \
-than an observation ({message})"
-            else
-              return .setup s!"the untrusted call's TLS connect category reported \
-«{message}», not the approved certificate-verification refusal \
-«{untrustedRefusalMessage}»; no observation was made"
+          | .error (.tls (.connect message)) => return .observed trace (.refusedTls message)
           | .error other => return .observed trace (.refusedOther (renderChannelError other))
       match (← Task.EAsync.ofAsync
           (Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 30000) phase)) with
@@ -577,13 +567,17 @@ private def reportWss2 (outcome : Wss2Outcome) : IO UInt32 := do
     let untrustedDetail :=
       match untrusted with
       | .refusedTls message =>
-        s!"refused at the TLS stage's connect category with the approved \
+        if message == untrustedRefusalMessage then
+          s!"refused at the TLS stage's connect category with the approved \
 certificate-verification message ({message})"
+        else
+          s!"refused at the TLS stage's connect category with «{message}», not the \
+approved certificate-verification message «{untrustedRefusalMessage}»"
       | .refusedOther message => s!"failed for another cause than the expected TLS refusal ({message})"
       | .succeeded => "succeeded"
     let refusedExpected :=
       match untrusted with
-      | .refusedTls _ => true
+      | .refusedTls message => message == untrustedRefusalMessage
       | _ => false
     let holds := control.isSome && trustedHandshake.isSome && trustedUpgrade.isSome
       && orderHolds && untrustedUpgrade.isNone && refusedExpected

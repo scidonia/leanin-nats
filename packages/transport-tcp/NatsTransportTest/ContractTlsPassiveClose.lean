@@ -34,6 +34,7 @@ private def scenario : IO (Option String) := do
         { host := "127.0.0.1"
           port := broker.port
           connectTimeoutMs := 5000
+          allowReconnect := false
           tls := some { caFile := some broker.caFile } } with
     | .error error =>
       return some s!"start against the verified listener failed: {error} ({repr error})"

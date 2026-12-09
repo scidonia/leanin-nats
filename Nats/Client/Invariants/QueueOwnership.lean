@@ -38,7 +38,8 @@ theorem deliverTo_queue_retains_exact_msg (state : State)
     (headers : Option Headers.HeaderBlock) (delivery : Connection.Delivery)
     (interest : Interest)
     (hnotRequest : state.requests.findByInboxView delivery.subject = none)
-    (hinterest : state.findInterestView delivery.sid = some interest) :
+    (hinterest : state.findInterestView delivery.sid = some interest)
+    (hnotRetired : interest.retired = false) :
     let msg : Msg :=
       { subject := delivery.subject, reply := delivery.replyTo,
         headers := headers, payload := delivery.payload }
@@ -62,15 +63,20 @@ theorem deliverTo_queue_retains_exact_msg (state : State)
   unfold receiveInto
   rw [hinterest]
   dsimp only []
+  rw [hnotRetired]
   let received : Queue.StepResult :=
     Queue.receive interest.options interest.subscription
       { subject := delivery.subject, reply := delivery.replyTo,
         headers := headers, payload := delivery.payload }
-  let next : Interest := { interest with subscription := received.subscription }
+  let next : Interest :=
+    { interest with
+        subscription := received.subscription
+        retired := interest.retired ||
+          (Nats.Connection.findSub state.connection.subscriptions
+            interest.subscription.sid).isNone }
   refine ⟨next, ?_, ?_⟩
-  · dsimp only [next]
-    exact List.mem_map.mpr
-      ⟨interest, hmemInterest, by simp [hpred, received]⟩
+  · refine List.mem_map.mpr ⟨interest, hmemInterest, ?_⟩
+    simp only [next, received, hpred, hnotRetired, ite_true]
   · dsimp only [next, received]
     exact receive_accepted_mem interest.options interest.subscription _ haccept
 
@@ -118,9 +124,12 @@ private def roomSubscription : Subscription :=
 private def roomInterest : Interest :=
   { subscription := roomSubscription }
 
-/-- An open session holding exactly that interest and no pending request. -/
+/-- An open session holding exactly that interest and no pending request, with
+the interest's own subscription live at the connection level so receiving the
+delivery does not mark the interest retired. -/
 private def roomState : State :=
-  { connection := {}, interests := [roomInterest] }
+  { connection := { subscriptions := [{ subject := "orders", sid := "7" }] }
+    interests := [roomInterest] }
 
 /-- The viewed sid's text is the interest's sid. -/
 private theorem room_sid_text : Wire.viewEqString witnessSid "7" = true := by decide
@@ -158,7 +167,7 @@ private theorem room_after :
   rw [room_find]
   dsimp only []
   simp [roomState, roomNext, roomInterest, roomSubscription, room_sid_text,
-    witnessMsg, witnessDelivery]
+    witnessMsg, witnessDelivery] <;> decide
 
 /-- The updated interest's queue holds exactly the constructed message. -/
 private theorem room_queue_value : roomNext.subscription.queue = [witnessMsg] := rfl
@@ -177,9 +186,12 @@ private def fullInterest : Interest :=
   { subscription := fullSubscription
     options := { queueCapacity := 1, queuePolicy := .block } }
 
-/-- An open session holding exactly that interest and no pending request. -/
+/-- An open session holding exactly that interest and no pending request, with
+the interest's own subscription live at the connection level so receiving the
+delivery does not mark the interest retired. -/
 private def fullState : State :=
-  { connection := {}, interests := [fullInterest] }
+  { connection := { subscriptions := [{ subject := "orders", sid := "7" }] }
+    interests := [fullInterest] }
 
 /-- The viewed sid names the sole full interest. -/
 private theorem full_find :
@@ -214,7 +226,7 @@ private theorem full_after :
   rw [full_find]
   dsimp only []
   simp [fullState, fullNext, fullInterest, fullSubscription, room_sid_text,
-    witnessMsg, witnessDelivery]
+    witnessMsg, witnessDelivery] <;> decide
 
 /-- The exact message is the updated interest's blocked message. -/
 private theorem full_blocked : fullNext.subscription.blocked = some witnessMsg := by
@@ -227,7 +239,7 @@ example :
       witnessMsg ∈ next.subscription.queue := by
   obtain ⟨next, hmem, _⟩ :=
     deliverTo_queue_retains_exact_msg roomState none witnessDelivery roomInterest
-      room_no_request room_find room_accepted
+      room_no_request room_find (by rfl) room_accepted
   refine ⟨next, hmem, ?_⟩
   have hnext : next = roomNext := by
     rw [room_after] at hmem
@@ -242,7 +254,7 @@ example :
       next.subscription.blocked = some witnessMsg := by
   obtain ⟨next, hmem, _⟩ :=
     deliverTo_queue_retains_exact_msg fullState none witnessDelivery fullInterest
-      full_no_request full_find full_accepted
+      full_no_request full_find (by rfl) full_accepted
   refine ⟨next, hmem, ?_⟩
   have hnext : next = fullNext := by
     rw [full_after] at hmem

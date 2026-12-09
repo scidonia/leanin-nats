@@ -112,7 +112,7 @@ private def brokerPort (args : List String) : IO UInt16 := do
 /-- Drain every message the transport has already handed to `subscription`. -/
 private partial def drain (subscription : Subscription) (messages : Array Nats.Msg) :
     IO (Array Nats.Msg) := do
-  match ← Std.CloseableChannel.tryRecv subscription.mailbox with
+  match ← subscription.tryNext with
   | some message => drain subscription (messages.push message)
   | none => pure messages
 

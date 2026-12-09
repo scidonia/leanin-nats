@@ -512,6 +512,27 @@ private partial def runEffects (client : Client) (engine : Engine) :
           let remaining := engine.requests.filter
             (fun other => other.handle != settlement.handle)
           runEffects client { engine with requests := remaining } rest
+      -- This client does not implement reconnect.  A publication the core
+      -- wanted buffered for a replacement connection therefore ends the client
+      -- through the ordinary terminal path rather than being dropped, and a
+      -- flush the lost connection held is settled with its typed failure
+      -- instead of being left for the terminal sweep.
+      | .buffer _ => do
+        let engine ← endEngine client engine
+          (some (.text "the client does not reconnect, so a publication cannot be buffered"))
+        return (engine, true)
+      | .flushClosed id => do
+        match engine.flushes.find? (fun flush => flush.id == id) with
+        | none => runEffects client engine rest
+        | some flush => do
+          Std.CloseableChannel.Sync.send flush.channel (some (.text "nats: connection closed"))
+          Std.CloseableChannel.Sync.close flush.channel
+          runEffects client
+            { engine with flushes := engine.flushes.filter (fun other => other.id != id) }
+            rest
+      | .reconnect cause => do
+        let engine ← endEngine client engine (some (.text cause))
+        return (engine, true)
       | .closed cause => do
         let engine ← endEngine client engine (cause.map End.text)
         return (engine, true)

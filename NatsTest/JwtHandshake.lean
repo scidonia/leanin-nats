@@ -32,7 +32,7 @@ def sends (outcome : Outcome) : List Bytes :=
 Spelled out here rather than derived from the machine, so an expectation cannot
 agree with a wrong serialization by construction. -/
 def options (extra : String) : String :=
-  "{\"verbose\":false,\"pedantic\":false,\"tls_required\":false,\"lang\":\"Lean\",\"version\":\"0.1.0\",\"protocol\":1" ++ extra ++ "}"
+  "{\"verbose\":false,\"pedantic\":false,\"tls_required\":false,\"name\":\"\",\"lang\":\"Lean\",\"version\":\"0.1.0\",\"protocol\":1" ++ extra ++ "}"
 
 /-- The `CONNECT` command carrying `options`. -/
 def connectCommand (extra : String) : Bytes :=

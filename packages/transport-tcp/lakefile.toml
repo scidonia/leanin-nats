@@ -65,3 +65,87 @@ root = "NatsTransportTest.ContractTlsIo"
 [[lean_exe]]
 name = "nats-transport-tcp-contract-tls-passive-close"
 root = "NatsTransportTest.ContractTlsPassiveClose"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-reconnect-buffer-limits-tcp13c"
+root = "NatsTransportTest.ContractReconnectBufferLimitsTcp13c"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-reconnect-buffer-limits-tcp13h"
+root = "NatsTransportTest.ContractReconnectBufferLimitsTcp13h"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-reconnect-heartbeat-tcp16a"
+root = "NatsTransportTest.ContractReconnectHeartbeatTcp16a"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-reconnect-publish-flush"
+root = "NatsTransportTest.ContractReconnectPublishFlush"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-reconnect-lifecycle"
+root = "NatsTransportTest.ContractReconnectLifecycle"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-reconnect-client-tcp10a"
+root = "NatsTransportTest.ContractReconnectClientTcp10a"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-reconnect-client-tcp10b"
+root = "NatsTransportTest.ContractReconnectClientTcp10b"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-reconnect-stop"
+root = "NatsTransportTest.ContractReconnectStop"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-reconnect-identity"
+root = "NatsTransportTest.ContractReconnectIdentity"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-reconnect-client-tcp10f"
+root = "NatsTransportTest.ContractReconnectClientTcp10f"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-reconnect-interests-tcp10c"
+root = "NatsTransportTest.ContractReconnectInterestsTcp10c"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-reconnect-queue-tcp10g"
+root = "NatsTransportTest.ContractReconnectQueueTcp10g"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-reconnect-requests-tcp14a"
+root = "NatsTransportTest.ContractReconnectRequestsTcp14a"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-reconnect-requests-tcp14b"
+root = "NatsTransportTest.ContractReconnectRequestsTcp14b"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-reconnect-requests-tcp14c"
+root = "NatsTransportTest.ContractReconnectRequestsTcp14c"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-reconnect-client-tcp10d"
+root = "NatsTransportTest.ContractReconnectClientTcp10d"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-reconnect-heartbeat-tcp16e"
+root = "NatsTransportTest.ContractReconnectHeartbeatTcp16e"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-reconnect-info-tcp21a"
+root = "NatsTransportTest.ContractReconnectInfoPolicyTcp21a"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-reconnect-heartbeat-tcp16f"
+root = "NatsTransportTest.ContractReconnectHeartbeatTcp16f"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-reconnect-client"
+root = "NatsTransportTest.ContractReconnectClient"
+
+[[lean_exe]]
+name = "nats-transport-tcp-contract-reconnect-failures"
+root = "NatsTransportTest.ContractReconnectFailures"
