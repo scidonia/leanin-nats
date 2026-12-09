@@ -31,6 +31,7 @@ import NatsTransport.WS.Client
 import NatsTransportWsTest.Checks
 import NatsTransportWsTest.ContractPeer
 import NatsTransportWsTest.ContractWssPeer
+import NatsTransportWsTest.ContractWssReplay
 import Std.Async.System
 
 open Nats.Transport.WS
@@ -513,10 +514,38 @@ private def run : IO UInt32 := do
         Nats.Transport.WS.Test.Contract.report checkName
           (some (String.intercalate "\n" details ++ "\nobserved trace:\n" ++ trace))
 
-/-- The check's entry point. -/
-def main : IO UInt32 :=
-  try
-    run
-  catch error =>
-    Nats.Transport.WS.Test.Contract.report checkName
-      (some s!"the check could not run: {error}")
+/-- Run the named scenarios in order, keeping the worst exit status. -/
+private partial def runAll : List (String × IO UInt32) → UInt32 → IO UInt32
+  | [], worst => pure worst
+  | (name, action) :: rest, worst => do
+    let code ← action
+    IO.println s!"wss-client-contract|{name}|exit={code}"
+    let next : UInt32 :=
+      if code == 2 || worst == 2 then 2
+      else if code == 1 || worst == 1 then 1
+      else 0
+    runAll rest next
+
+/-- The check's entry point: no argument runs WSS2 and WSS5; a named selector
+runs that one scenario. -/
+def main (args : List String) : IO UInt32 :=
+  match args with
+  | [] =>
+    runAll
+      [("wss2", (try
+          run
+        catch error =>
+          Nats.Transport.WS.Test.Contract.report checkName
+            (some s!"the check could not run: {error}")))
+       , ("wss5", Nats.Transport.WS.Test.WssReplay.run5)]
+      0
+  | ["wss2"] =>
+    try
+      run
+    catch error =>
+      Nats.Transport.WS.Test.Contract.report checkName
+        (some s!"the check could not run: {error}")
+  | ["wss5"] => Nats.Transport.WS.Test.WssReplay.run5
+  | selector => do
+    IO.eprintln s!"wss-client-contract|setup|unknown selector {selector}"
+    return 2
