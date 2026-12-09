@@ -146,6 +146,28 @@ prepared now and dispatched once the external release lands.
           "to": "The JetStream service applies the explicit-only group ACK policy and working settlements (settle-once; grouped all/none unsupported), observed by its service checks."
         }
       ]
+    },
+    {
+      "revision": 7,
+      "source": "#steering",
+      "reason": "S2's formatter is additive with a focused check; the runtime exception-to-error mapping is a separate boundary",
+      "changes": [
+        {
+          "item": "S2",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "the NatsTest service checks exercise the error headers and formatter",
+            "the existing NatsTest service scenarios remain green",
+            "the example SM4 timing conflict and the wider ADR additions are reported, not edited"
+          ],
+          "to": [
+            "the NatsTest service checks exercise the formatter's exact headers and decimal code",
+            "the existing NatsTest service scenarios remain green",
+            "the runtime exception-to-error-response mapping is recorded as a deferred boundary, not implemented"
+          ]
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -189,9 +211,9 @@ prepared now and dispatched once the external release lands.
       "delivery": "pr",
       "branch": "wi/s2-service-adr32",
       "evidence": [
-        "the NatsTest service checks exercise the error headers and formatter",
+        "the NatsTest service checks exercise the formatter's exact headers and decimal code",
         "the existing NatsTest service scenarios remain green",
-        "the example SM4 timing conflict and the wider ADR additions are reported, not edited"
+        "the runtime exception-to-error-response mapping is recorded as a deferred boundary, not implemented"
       ],
       "commit": "service: implement the deferred ADR-32 semantics"
     },
