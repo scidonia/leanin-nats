@@ -36,3 +36,18 @@ root = "JetStreamEchoClient"
 [[lean_exe]]
 name = "jetstream-echo-fault-server"
 root = "JetStreamEchoFaultServer"
+
+# The scenario drivers are executables, not interpreter runs: the gate's live
+# step executes the built binary, so the runner does not pay the interpreter's
+# compile time inside the step's timeout.
+[[lean_exe]]
+name = "jetstream-echo-contract"
+root = "JetStreamEchoContract"
+
+[[lean_exe]]
+name = "jetstream-echo-term-contract"
+root = "JetStreamEchoTermContract"
+
+[[lean_exe]]
+name = "jetstream-echo-nak-contract"
+root = "JetStreamEchoNakContract"

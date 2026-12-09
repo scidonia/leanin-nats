@@ -36,15 +36,15 @@ cd "$package"
 selector="${1:-JE1}"
 case "$selector" in
   JE1)
-    driver="JetStreamEchoContract.lean"
+    driver="jetstream-echo-contract"
     trace=0
     ;;
   JE2)
-    driver="JetStreamEchoTermContract.lean"
+    driver="jetstream-echo-term-contract"
     trace=1
     ;;
   JE3)
-    driver="JetStreamEchoNakContract.lean"
+    driver="jetstream-echo-nak-contract"
     trace=1
     ;;
   *)
@@ -75,6 +75,7 @@ trap cleanup EXIT INT TERM
 echo "== $(nats-server --version)"
 
 lake build
+lake build "$driver"
 if [[ "$selector" == "JE3" ]]; then
   lake build jetstream-echo-fault-server
 fi
@@ -117,7 +118,7 @@ if [[ -z "$port" ]]; then
   exit 1
 fi
 
-if [[ ! -f "$driver" ]]; then
+if [[ ! -x "./.lake/build/bin/$driver" ]]; then
   echo "$driver is absent: the $selector driver is required," >&2
   echo "so the broker on 127.0.0.1:$port was started but nothing could run." >&2
   exit 1
@@ -126,8 +127,8 @@ fi
 if (( trace )); then
   NATS_JETSTREAM_ECHO_BROKER_LOG="$tmp/broker.log" \
   NATS_JETSTREAM_ECHO_PORT="$port" \
-    timeout 120 lake env lean --run "$driver" "$port"
+    timeout 180 ./.lake/build/bin/"$driver" "$port"
 else
   NATS_JETSTREAM_ECHO_PORT="$port" \
-    timeout 120 lake env lean --run "$driver" "$port"
+    timeout 180 ./.lake/build/bin/"$driver" "$port"
 fi
