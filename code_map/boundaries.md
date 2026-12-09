@@ -156,7 +156,7 @@ is outside the model — no result relates it to a clock, a socket, or another
 request's progress.
 
 **The rest of the service gate.** The same module audits the wildcard-routing model
-(`Nats.Service.Wildcard`, `Nats/Service/Handler.lean:161-569` and
+(`Nats.Service.Wildcard`, `Nats/Service/Handler.lean:179-587` and
 `Nats/Service/Session.lean:1437-2617`) with fifteen results, including the
 header-aware completion projection `Session.completionPublishes`
 (`Nats/Service/Session.lean:1938`), the six subject results in
@@ -250,7 +250,7 @@ the theorem state the property a reader had in mind.
 
 ## 2. What is checked
 
-432 checks are registered across eight groups and run by `nats-test`
+433 checks are registered across eight groups and run by `nats-test`
 (`NatsTest/Main.lean:20-30`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
 (`NatsTest/Info.lean:113`), 66 credentials (`NatsTest/Auth.lean:694`), 81 machine
 (`NatsTest/Connection.lean:1090`), 57 client-model checks
@@ -260,7 +260,7 @@ config, 9 consumer config, 14 acknowledgement, 14 stream administration, 12 cons
 administration, 11 consumer transitions, 13 pull request and status, 7 fetch
 receive, 6 message get, 7 KV, 9 object, 13 delivery, 6 submit, 9 runtime push, 10
 runtime flow and 19 runtime pull — 2 JWT handshake checks
-(`NatsTest/JwtHandshake.lean:98`) and 8 service checks (`NatsTest/Service.lean:332`).
+(`NatsTest/JwtHandshake.lean:98`) and 9 service checks (`NatsTest/Service.lean:369`).
 Each drives a public function with literal bytes, JSON or a scripted state and
 asserts on the exact value or the ordered effects; none opens a socket, reads a
 file or consults a wall clock, and the runtime checks use check-supplied operations,
@@ -271,9 +271,11 @@ The service model now has its own group. `NatsTest/Service.lean` drives the pure
 an accepted exact or wildcard request copies its block into the pending entry, the
 handler callback receives it, `completeWith` publishes the answer's typed response,
 a no-answer completion publishes nothing, a response relation accepts its required
-block and rejects every near miss beside it, and wildcard fulfillment and completion
-preserve each typed response. Those are model checks, not transport observations;
-the TCP and WebSocket packages' `service` checks drive the same model through
+block and rejects every near miss beside it, wildcard fulfillment and completion
+preserve each typed response, and the service error formatter binds exactly its
+two fields with no status line and no other field. Those are model checks, not
+transport observations; the TCP and WebSocket packages' `service` checks drive
+the same model through
 `Nats.Service.Runtime` against a broker or a loopback peer.
 
 Checking establishes a different thing from proving. A check covers the bytes it
@@ -568,7 +570,7 @@ none of them says anything about another server version, a proxy or a trust stor
   (`Nats/JetStream/Invariants/Delivery.lean:947-948`), so the four-file count names
   it once while a build reports it twice. The
   check counts come from `nix develop -c lake build nats-test` followed by
-  `nix develop -c .lake/build/bin/nats-test`, whose tally is `432 checks passed`; the
+  `nix develop -c .lake/build/bin/nats-test`, whose tally is `433 checks passed`; the
   JetStream subtotal of 173 is the number the sixteen run modules under
   `NatsTest/JetStream/` register (seventeen imports including the compile-only
   `Umbrellas`) — the original eleven contribute 14, 9, 14, 14, 12, 11, 13, 7, 6, 7

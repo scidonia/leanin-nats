@@ -1243,16 +1243,20 @@ imports `Nats.Wire`, `Nats.Subject` and `Nats.Headers`.
 
 **Values.** `Response` (`:46`) is an optional `Headers.HeaderBlock` and the
 payload bytes; `headers := none` is a response without a block, which is not the
-same as a present empty block, because the two follow `PUB` and `HPUB`. `Contract`
-(`:59`) is `accepts : Wire.Bytes → Bool` and
+same as a present empty block, because the two follow `PUB` and `HPUB`.
+`formatErrorHeaders` (`:63`) builds an error header block from the supplied
+description and signed decimal code: `Nats-Service-Error` bound to the
+description and `Nats-Service-Error-Code` to the code, in that order, with no
+status line and no other field. `Contract`
+(`:77`) is `accepts : Wire.Bytes → Bool` and
 `relates : Wire.Bytes → Option Headers.HeaderBlock → Wire.Bytes → Prop`: whether
 a request payload is taken at all, and which response block and bytes satisfy the
 contract for a request payload. The two are separate so a refusal and a wrong
 answer stay different failures, and the response's block is part of what the
-relation constrains. `Answer` (`:73`) is the `Response` to publish for one payload
+relation constrains. `Answer` (`:91`) is the `Response` to publish for one payload
 together with
 `satisfies : contract.relates payload response.headers response.bytes`, so the
-correctness proof travels in the value. `Handler` (`:86`) is an exact subject key,
+correctness proof travels in the value. `Handler` (`:104`) is an exact subject key,
 a `Contract`, and
 `respond : (payload : Wire.Bytes) → (requestHeaders : Option Headers.HeaderBlock) →
 contract.accepts payload = true → IO (Answer contract payload)`: concrete `IO`
@@ -1261,17 +1265,17 @@ not a contract operand — and returns its typed answer and proof, so a handler 
 do whatever work the answer needs while the session that emits the publish effect
 for it stays pure.
 
-**The contract surface.** `Handler.answer_satisfies_contract` (`:99`) surfaces an
+**The contract surface.** `Handler.answer_satisfies_contract` (`:117`) surfaces an
 answer's own proof for one payload: its response block and bytes stand in the
-handler's contract relation to that payload. `echoContract` (`:107`) takes every
+handler's contract relation to that payload. `echoContract` (`:125`) takes every
 payload and requires the response to equal the request, leaving the block
-unconstrained; `echoHandler` (`:114`) answers the key `"echo"` with the request's
+unconstrained; `echoHandler` (`:132`) answers the key `"echo"` with the request's
 own bytes in a headerless response from
 `pure ⟨{ headers := none, bytes := payload }, rfl⟩`, and the witnesses instantiate
-the theorem at a literal payload (`:122`, `:128`). The same file's wildcard model
+the theorem at a literal payload (`:140`, `:146`). The same file's wildcard model
 (`Nats.Service.Wildcard`) relates a request to a `List Response`;
-`Handler.fulfill` (`:213`) packages a handler's response list with its proof, and
-`Handler.responses_satisfy_contract` (`:227`) surfaces it.
+`Handler.fulfill` (`:231`) packages a handler's response list with its proof, and
+`Handler.responses_satisfy_contract` (`:245`) surfaces it.
 
 **Left to other layers.** Nothing here routes, accepts or emits: the subject key is
 held so a handler carries the key it answers, and matching a request to a handler
@@ -1433,7 +1437,7 @@ the handler's answer result, then the session's acceptance, completion projectio
 exactly-once completion, `completeWith` contract, no-answer completion, no-reply,
 interleaving, drain, drain-completion, close-refusal, close-completion and
 phase-fence results. Fifteen are the
-wildcard-routing model's (`Nats.Service.Wildcard`, `Nats/Service/Handler.lean:161-569` and
+wildcard-routing model's (`Nats.Service.Wildcard`, `Nats/Service/Handler.lean:179-587` and
 `Nats/Service/Session.lean:1437-2617`), including the header-aware
 `completionPublishes` (`Nats/Service/Session.lean:1938`); six are the subject results —
 `Nats.subjectPatternsOverlap_iff`, the three `moreSpecific` properties,
@@ -1634,9 +1638,9 @@ the service model — and returns 0 only when every check passed.
 | `NatsTest/JetStream/RuntimePush.lean` | 9 | `:1482` | the push loop's scripted subscribe, flush, delivery, handler dispatch and settlement: settlement only after the handler returns, the time carried by negative and working decisions, term and no-address deliveries, a refused settlement, a raising handler's withdrawal, a redelivery while its handler runs, `.none` dispatch without settlement, and the cumulative acknowledgement withheld behind an earlier unfinished delivery |
 | `NatsTest/JetStream/RuntimeFlow.lean` | 10 | `:1310` | flow-control and idle-heartbeat replies, the control reply withheld until accepted work finishes, the deferred retry's ticket, the liveness stall, ordered mode's gap refusal, and a reply batch not overlapped by a later one |
 | `NatsTest/JetStream/RuntimePull.lean` | 19 | `:1287` | the bounded window's fill and free-capacity fetch, the window slot held through the settlement, deadline and transport-end draining, a raising handler's negative acknowledgement, a redelivery after a negative acknowledgement starting a fresh handler, and an in-flight redelivery republished on its refreshed subject |
-| `NatsTest/Service.lean` | 8 | `:332` | exact and wildcard requests copying inbound headers into their pending entries, the handler callback receiving them, `completeWith` projecting the answer's response, no-answer completion, a response relation's positive and negative controls, wildcard fulfillment and completion preserving every typed response |
+| `NatsTest/Service.lean` | 9 | `:369` | exact and wildcard requests copying inbound headers into their pending entries, the handler callback receiving them, `completeWith` projecting the answer's response, no-answer completion, a response relation's positive and negative controls, wildcard fulfillment and completion preserving every typed response, and the service error formatter binding exactly its two fields with no status line and no other field |
 
-432 checks are registered in total, 173 of them in the JetStream group's sixteen
+433 checks are registered in total, 173 of them in the JetStream group's sixteen
 check modules (seventeen imports including the compile-only `Umbrellas`) — 14
 stream config, 9 consumer config, 14 acknowledgement, 14
 stream administration, 12 consumer administration, 11 consumer transitions, 13

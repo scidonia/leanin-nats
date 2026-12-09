@@ -337,7 +337,7 @@ work or trusting a value computed elsewhere.
 `handlerFor_is_keyed` says the handler returned for a key carries that key, so
 routing cannot answer a subject with a handler that names a different one, and the
 runtime subscribes once per distinct key it is handed. Beside that route sits a
-wildcard-routing model, `Nats.Service.Wildcard` (`Nats/Service/Handler.lean:161-569`,
+wildcard-routing model, `Nats.Service.Wildcard` (`Nats/Service/Handler.lean:179-587`,
 `Nats/Service/Session.lean:1437-2617`): `Service.handlersFor` returns every listed
 handler whose pattern matches an arriving subject, and a pending entry stores the
 subject the request arrived on together with the proof that its handler's pattern
@@ -960,8 +960,10 @@ The service side's pure model has its own check group, `NatsTest/Service.lean`: 
 drives the transition with literal header blocks and payloads — an accepted exact or
 wildcard request copying its block into the pending entry, the handler receiving it,
 completion projecting the answer's typed response, a response relation accepting its
-block and rejecting every near miss, and wildcard fulfillment and completion
-preserving each typed response. Every audited service result also has a witness
+block and rejecting every near miss, wildcard fulfillment and completion
+preserving each typed response, and the service error formatter binding the
+description and the signed decimal code with no status line and no other field.
+Every audited service result also has a witness
 beside it, and its theorems are audited by the default build. The responder
 runtime that carries those effects to a socket is exercised by the `service`
 checks in the TCP and WebSocket packages: response routing on
