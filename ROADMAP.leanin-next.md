@@ -206,6 +206,59 @@ prepared now and dispatched once the external release lands.
           ]
         }
       ]
+    },
+    {
+      "revision": 9,
+      "source": "#steering",
+      "reason": "The dependency replacement makes the repository-level dependency-map docs stale; the two bump items own those sentences",
+      "changes": [
+        {
+          "item": "T1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-ws",
+            "packages/transport-leanin",
+            "flake.nix",
+            "flake.lock"
+          ],
+          "to": [
+            "packages/transport-ws",
+            "packages/transport-leanin",
+            "flake.nix",
+            "flake.lock",
+            "README.md",
+            "packages/README.md",
+            "AGENTS.md"
+          ],
+          "basis": "shared-surface"
+        },
+        {
+          "item": "T2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-tls",
+            "packages/transport-tcp",
+            "packages/transport-ws",
+            "packages/transport-leanin",
+            "flake.nix",
+            "flake.lock"
+          ],
+          "to": [
+            "packages/transport-tls",
+            "packages/transport-tcp",
+            "packages/transport-ws",
+            "packages/transport-leanin",
+            "flake.nix",
+            "flake.lock",
+            "README.md",
+            "packages/README.md",
+            "AGENTS.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -356,10 +409,13 @@ prepared now and dispatched once the external release lands.
       "outcome": "Both WebSocket carriers (`transport-ws` and `transport-leanin`) build and pass their contracts on sc-http-lean v0.9.0, with the API drift resolved.",
       "dependsOn": [],
       "ownedPaths": [
-        "packages/transport-ws/",
-        "packages/transport-leanin/",
+        "packages/transport-ws",
+        "packages/transport-leanin",
         "flake.nix",
-        "flake.lock"
+        "flake.lock",
+        "README.md",
+        "packages/README.md",
+        "AGENTS.md"
       ],
       "overlap": "advisory",
       "profile": "Standard",
@@ -379,12 +435,15 @@ prepared now and dispatched once the external release lands.
       "outcome": "The std.async TCP, WebSocket and leanin carriers all use the shared sc-tls-lean v0.6.0 session, replacing the repo's own transport-tls and the transport-ws v0.1.0 pin.",
       "dependsOn": [],
       "ownedPaths": [
-        "packages/transport-tls/",
-        "packages/transport-tcp/",
-        "packages/transport-ws/",
-        "packages/transport-leanin/",
+        "packages/transport-tls",
+        "packages/transport-tcp",
+        "packages/transport-ws",
+        "packages/transport-leanin",
         "flake.nix",
-        "flake.lock"
+        "flake.lock",
+        "README.md",
+        "packages/README.md",
+        "AGENTS.md"
       ],
       "overlap": "serialize",
       "profile": "Standard",
