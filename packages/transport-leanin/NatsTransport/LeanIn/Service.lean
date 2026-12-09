@@ -42,7 +42,7 @@ header block travels with its bytes in the client's `HPUB` form, so the caller
 parses exactly the block and payload the `Answer` proved for the entry's
 contract.
 
-**Two handler routes.** `start` runs an `IO` handler through the
+**No-group handler routes.** `start` runs an `IO` handler through the
 `Handler.ioHandler` compatibility bridge. `startMachine` builds the core service
 from the bound `Handler.machineHandler` bundles and serves it through the same
 executor, model mutex, shell and publication path: admission selects the bundle
@@ -52,16 +52,18 @@ is rewritten along that real equality before the shared `completeWith`. The core
 `respond` is not called on the machine route, and there is no second serving
 loop or transition.
 
-The supplied client is the responder connection: `start` subscribes on it and
-publishes every answer on it. A LeanIn client negotiates `echo:false` with a
-protocol-1 server, so the responder never receives the request it answers when
-that request is published on the same connection; the request caller must use
-another client. The public routes are `start` (the `IO` compatibility route) and
-`startMachine` (the compiled-machine route), each of which returns the running
-responder after every subscription is installed and one connection flush has
-been acknowledged, so a caller that already started its own client and requests
-immediately afterwards finds the subscriptions at the broker. The caller owns
-the responder client and closes it.
+The no-group routes, `start` and `startMachine`, use the supplied client as
+the responder connection: both subscribe on it and publish every answer on it.
+A LeanIn client negotiates `echo:false` with a protocol-1 server, so the
+responder does not receive a request published on the same connection; the
+caller must use another client.
+
+Route names: `start`, `startMachine`, `startQueueGroup`, and
+`startMachineQueueGroup`.
+
+The no-group routes return the running responder after their subscriptions are
+installed and one connection flush is acknowledged. The caller owns and closes
+the responder client.
 
 **Graceful and abrupt ends.** `Responder.drain` stops admission under the model
 mutex, waits until every request the session already scheduled has either
@@ -1096,14 +1098,15 @@ subscription error, and a withdrawal that itself fails is returned instead of
 the error that began the rollback, because a caller must not be told a
 subscription is gone when it may still be live. -/
 private partial def subscribeAll (client : Client) (subjects : List String)
-    (claimed : List Subscription) :
+    (queueGroup : Option String) (claimed : List Subscription) :
     LeanIn.Task.EAsync ClientError (List Subscription) := do
   match subjects with
   | [] => pure claimed.reverse
   | subject :: rest =>
     if Nats.isPublishSubject subject then
-      match ← capture (Nats.Transport.LeanIn.Client.subscribe client subject) with
-      | .ok subscription => subscribeAll client rest (subscription :: claimed)
+      match ← capture (Nats.Transport.LeanIn.Client.subscribe client subject
+          (queueGroup := queueGroup)) with
+      | .ok subscription => subscribeAll client rest queueGroup (subscription :: claimed)
       | .error error =>
         match ← withdrawAll client claimed none with
         | some cleanup => throw cleanup
@@ -1128,7 +1131,8 @@ private def startWith {Req : Type} (client : Client) (service : Nats.Service.Ser
     (subjects : List String) (handler : LeanIn.Async.Service.Handler Req Reply)
     (pendingOf : Req → Nats.Service.Pending)
     (admit : Std.Mutex Model → LeanIn.Task.Sync.WaitGroup → Nats.Msg →
-      LeanIn.Task.EAsync ClientError (Option (Admitted Req))) :
+      LeanIn.Task.EAsync ClientError (Option (Admitted Req)))
+    (queueGroup : Option String) :
     LeanIn.Task.EAsync ClientError Responder := do
   let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.resumeShared
   let faults ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
@@ -1168,7 +1172,7 @@ private def startWith {Req : Type} (client : Client) (service : Nats.Service.Ser
         | .publish _ => faultLeave fence
         | .handler _ => pure ())
       push dispatchCapacity))
-  let subscriptions ← subscribeAll client (uniqueSubjects subjects) []
+  let subscriptions ← subscribeAll client (uniqueSubjects subjects) queueGroup []
   match ← capture (Nats.Transport.LeanIn.Client.flush client) with
   | .error error =>
     match ← withdrawAll client subscriptions none with
@@ -1225,7 +1229,7 @@ through `Handler.ioHandler`, and its answer is the typed `Answer` for the exact
 route through the same executor and serving loop. -/
 def start (client : Client) (service : Nats.Service.Service) (subjects : List String) :
     LeanIn.Task.EAsync ClientError Responder :=
-  startWith client service subjects ioHandler (fun pending => pending) (ioAdmit service)
+  startWith client service subjects ioHandler (fun pending => pending) (ioAdmit service) none
 
 /-- Start serving a machine entry: the core service is built from the same
 bundles the machines are bound to, so each admitted entry's handler is the
@@ -1235,11 +1239,35 @@ bundle's handler by `Session.request_adds_one_pending`.
 counters); every bundle in `bundles` shares that environment type. The machine
 route does not call the core `respond`: the machine produces its own typed
 `Answer` at its handler's contract, and the shell completes the entry with
-`Session.completeWith` exactly as the `IO` route does. -/
+`Session.completeWith` exactly as the `IO` route does.
+
+The environment is also where an application-supplied push value may travel.
+The `push` every machine's `run` receives is the shell's shared route — the
+shell uses the same value for acceptance, publication, and cancellation, whose
+completions may arrive on a thread that owns no carrier queue. A
+`Capability.push` value supplied in the environment has that same type; the
+service forwards the environment it is given without reading this field, and
+keeps its own cross-thread routes. Whether such a value keeps a handler's
+continuation on its own carrier is unverified. -/
 def startMachine {Env : Type} (client : Client) (env : Env)
     (bundles : List (MachineHandler Env)) (subjects : List String) :
     LeanIn.Task.EAsync ClientError Responder :=
   startWith client (machineService bundles) subjects (machineHandler env)
-    (fun request => request.pending) (machineAdmit bundles)
+    (fun request => request.pending) (machineAdmit bundles) none
+
+/-- Takes a `queueGroup : String` parameter. -/
+def startQueueGroup (client : Client) (service : Nats.Service.Service)
+    (subjects : List String) (queueGroup : String) :
+    LeanIn.Task.EAsync ClientError Responder :=
+  startWith client service subjects ioHandler (fun pending => pending)
+    (ioAdmit service) (some queueGroup)
+
+/-- Takes a `queueGroup : String` parameter. -/
+def startMachineQueueGroup {Env : Type} (client : Client) (env : Env)
+    (bundles : List (MachineHandler Env)) (subjects : List String)
+    (queueGroup : String) :
+    LeanIn.Task.EAsync ClientError Responder :=
+  startWith client (machineService bundles) subjects (machineHandler env)
+    (fun request => request.pending) (machineAdmit bundles) (some queueGroup)
 
 end Nats.Transport.LeanIn.Service

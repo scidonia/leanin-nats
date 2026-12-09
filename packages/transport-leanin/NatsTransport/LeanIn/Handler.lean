@@ -67,14 +67,32 @@ def ioHandler : LeanIn.Async.Service.Handler Request Reply :=
     let answer ← pending.handler.respond pending.payload pending.headers pending.accepted
     pure { pending := pending, answer := answer }
 
+/-- A structural push value an application may supply in a machine's `Env`.
+
+A machine's `push` parameter is the service shell's *shared* route: the shell
+uses that same value for acceptance, publication, and cancellation, whose
+completions may arrive on a thread that owns no carrier queue.
+
+`Capability.push` has that same type and travels in the machine's `Env` rather
+than beside the shell's `push`, so the public `Machine` and `MachineHandler`
+parameter shapes stay as they are and the shell's cross-thread routes keep
+their own value. The machine route forwards the environment unchanged and
+reads no field of it, so this is a place to put a push value and nothing more:
+whether a value placed here keeps a handler's continuation on its own carrier
+is unverified. -/
+structure Capability where
+  /-- A push value the application supplies in the machine's `Env`; the
+  machine route itself reads no field of it. -/
+  push : LeanIn.Task.Item → BaseIO Unit
+
 /-- A compiled machine's runner, bound to one core handler's contract.
 
-`Env` is the machine's own environment — a clock, a gate, counters — supplied by
-the application when the responder is started. The final `Completion` is typed
-at `handler.contract`, so the answer the machine returns carries that contract's
-`relates` proof. The acceptance proof is the one the session minted for the
-payload; it is forwarded so the machine can rely on the payload having been
-accepted. -/
+`Env` is the machine's own environment — a clock, a gate, counters, and any
+application-supplied `Capability` — supplied by the application when the
+responder is started. The final `Completion` is typed at `handler.contract`, so
+the answer the machine returns carries that contract's `relates` proof. The
+acceptance proof is the one the session minted for the payload; it is forwarded
+so the machine can rely on the payload having been accepted. -/
 abbrev Machine (Env : Type) (handler : Nats.Service.Handler) :=
   (Unit) → (push : LeanIn.Task.Item → BaseIO Unit) → Env →
   (payload : Nats.Wire.Bytes) →
