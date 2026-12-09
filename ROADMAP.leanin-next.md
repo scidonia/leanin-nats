@@ -360,6 +360,29 @@ prepared now and dispatched once the external release lands.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 12,
+      "source": "#steering",
+      "reason": "T3 changes the reconnect behaviour and the README/architecture claims are stale; those docs join T3",
+      "changes": [
+        {
+          "item": "T3",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-ws",
+            "packages/transport-leanin"
+          ],
+          "to": [
+            "packages/transport-ws",
+            "packages/transport-leanin",
+            "README.md",
+            "docs/architecture.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -570,8 +593,10 @@ prepared now and dispatched once the external release lands.
       "outcome": "The WebSocket and leanin channels reconnect, retry and replay with the same lifecycle as the std.async TCP client, without duplicating the TCP logic.",
       "dependsOn": [],
       "ownedPaths": [
-        "packages/transport-ws/",
-        "packages/transport-leanin/"
+        "packages/transport-ws",
+        "packages/transport-leanin",
+        "README.md",
+        "docs/architecture.md"
       ],
       "overlap": "serialize",
       "profile": "Standard",
