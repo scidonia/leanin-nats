@@ -41,9 +41,10 @@ in the script, and the gate prebuilds the modules those drivers need
 before running them. The `transport-tcp` suite is 15 checks and the
 `transport-ws` suite 19. The `transport-leanin` package is listed explicitly
 instead: the script builds its four contract drivers (channel, client, service
-and JetStream) and names their selectors, so its plain TCP and WebSocket
-channel and client selectors, the fetch run, the service, machine, drain and
-failure selectors, and the broker-backed JetStream driver's selectors (`c1`–`c6`,
+and JetStream) and names their selectors, so its
+tcp/ws/lifecycle/errors/fetch/cross-call/released-loop client selectors, the
+service, machine, drain and failure selectors, and the broker-backed JetStream
+driver's selectors (`c1`–`c6`,
 `c7a`, `c7b`, `c8`, `c9`, `kv`, `object`, `flow`, `try-next`, `pull`, `push`,
 `broker`) run by default. The slow set holds its channel and
 client TLS and `wss://` selectors alongside the four `wss://` contract
@@ -61,9 +62,12 @@ up. The TCP package's verified
 direct `tls://` uses the repository's own stream in `packages/transport-tls`,
 which depends on neither the core nor a WebSocket library; the WebSocket package uses `WebSocketStd` from `sc-http-lean` v0.4.0, whose verified `wss://` session
 comes from `sc-tls-lean` v0.1.0; separately, `packages/transport-leanin` uses
-the `Http.WebSocket` codecs over LeanIn v0.9.2's TCP carrier and
-`LeanIn.Net.Tls`, whose verified TLS session is supplied by the inherited
-`sc_tls` v0.6.0. The package's Lake manifest and the root flake's `leanin`
+the `Http.WebSocket` codecs over LeanIn v0.9.2's TCP carrier, and its own
+`Tls.lean` adapter over the inherited `sc_tls` v0.6.0 `Tls` library (not
+`LeanIn.Net.Tls`). LeanIn 0.10 removes HTTP, TLS and WebSocket from LeanIn; this
+package already owns TLS through that adapter, and the 0.10 pinned-client and
+mailbox migration is `nats-lean#99`, with the repository staying on the v0.9.2
+interim until the release and its `PinnedClient` land. The package's Lake manifest and the root flake's `leanin`
 input are separate declarations and resolutions.
 `scripts/packages-build.sh` is the separate build-only helper (the core build,
 `nats-test`, and every package and example build).

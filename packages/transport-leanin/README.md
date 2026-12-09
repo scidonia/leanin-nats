@@ -60,9 +60,18 @@ dependency, recorded in `lake-manifest.json` at revision
 which LeanIn drives over the socket it keeps.
 
 LeanIn supplies the native runtime below this package: `LeanIn.Net.Tcp` for
-sockets, `LeanIn.Net.Tls` for verified TLS, and `LeanIn.Task`/`LeanIn.Runtime`
-for the async surface. This package adds no executor, no `IO` client facade and
-no `Std.Async` socket reactor.
+sockets and `LeanIn.Task`/`LeanIn.Runtime` for the async surface. Verified TLS
+is this package's own `NatsTransport/LeanIn/Tls.lean`, a thin adapter over the
+inherited `sc_tls` v0.6.0 `Tls` library; the package no longer routes TLS
+through `LeanIn.Net.Tls`. This package adds no executor, no `IO` client facade
+and no `Std.Async` socket reactor.
+
+LeanIn 0.10 will be a runtime/transport-only release: it removes HTTP, TLS and
+WebSocket. This package already owns TLS through the adapter above, and the
+WebSocket route uses the downstream `sc-http-lean`/`leanws` packages rather than
+LeanIn. Adopting the 0.10 pinned client and mailbox for the NATS transport is
+tracked by `nats-lean#99`; the repository stays on the v0.9.2 interim until the
+0.10 release and its `PinnedClient` land.
 
 ## The pinned sc-http source
 
