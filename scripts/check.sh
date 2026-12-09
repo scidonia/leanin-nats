@@ -169,12 +169,20 @@ else
 fi
 
 step "packages/auth-nkey: build and pure checks"
-(cd packages/auth-nkey && lake build && ./.lake/build/bin/nats-auth-nkey-test)
+(cd packages/auth-nkey && lake build)
+if [[ -n "$sandbox" ]]; then
+  printf ' skipped: the sandboxed check builds the auth-nkey package; the workspace gate runs its pure executable\n'
+else
+  (cd packages/auth-nkey && timeout 120 ./.lake/build/bin/nats-auth-nkey-test)
+fi
 
 step "examples/auth-nkey: build and run the flow contract"
-(cd examples/auth-nkey \
-  && lake build nats-auth-nkey-flow-contract \
-  && ./.lake/build/bin/nats-auth-nkey-flow-contract)
+(cd examples/auth-nkey && lake build nats-auth-nkey-flow-contract)
+if [[ -n "$sandbox" ]]; then
+  printf ' skipped: the sandboxed check builds the auth-nkey flow contract; the workspace gate runs it\n'
+else
+  (cd examples/auth-nkey && timeout 120 ./.lake/build/bin/nats-auth-nkey-flow-contract)
+fi
 
 live "examples/auth-nkey: live checks (its own brokers)" bash examples/auth-nkey/scripts/test.sh
 
