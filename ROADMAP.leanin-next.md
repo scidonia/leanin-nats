@@ -338,7 +338,7 @@ prepared now and dispatched once the external release lands.
       "ownedPaths": [
         "examples/jetstream-service/"
       ],
-      "overlap": "none",
+      "overlap": "exclusive",
       "profile": "Standard",
       "workflow": "build-first",
       "delivery": "branch",
