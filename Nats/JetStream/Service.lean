@@ -39,7 +39,10 @@
   publishes `+TERM`.  `.working` is passed through as `+WPI` and is not
   promised.  An acknowledgement policy other than `.explicit` (`.all` or
   `.none`) is passed to the runtime as a whole and is not promised by this
-  module.
+  module.  A deliver group is supported by the binding only under `.explicit`:
+  grouped `.all` and grouped `.none` are unsupported, so the binding makes no
+  settlement or group-delivery promise for them, adds no refusal for either
+  combination, and does not inspect the policy itself.
 
   Result before settlement.  A `Reply.answer`'s publication is awaited inside
   the handler wrapper, so a delivery's settlement is never published before its
