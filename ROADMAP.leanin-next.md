@@ -410,6 +410,38 @@ prepared now and dispatched once the external release lands.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 14,
+      "source": "#steering",
+      "reason": "The pure recovery layer is core-adjacent and both carriers depend on nats; T3 owns that module and its check",
+      "changes": [
+        {
+          "item": "T3",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-ws",
+            "packages/transport-leanin",
+            "README.md",
+            "docs/architecture.md",
+            "docs/leanin-transport-roadmap.md",
+            "code_map/boundaries.md"
+          ],
+          "to": [
+            "packages/transport-ws",
+            "packages/transport-leanin",
+            "Nats/Client/Recovery.lean",
+            "NatsTest",
+            "Nats.lean",
+            "README.md",
+            "docs/architecture.md",
+            "docs/leanin-transport-roadmap.md",
+            "code_map/boundaries.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -622,6 +654,9 @@ prepared now and dispatched once the external release lands.
       "ownedPaths": [
         "packages/transport-ws",
         "packages/transport-leanin",
+        "Nats/Client/Recovery.lean",
+        "NatsTest",
+        "Nats.lean",
         "README.md",
         "docs/architecture.md",
         "docs/leanin-transport-roadmap.md",
