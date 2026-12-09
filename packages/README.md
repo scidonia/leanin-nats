@@ -252,7 +252,9 @@ contract executables (TLS1–TLS9), not the default gate. TLS9 is
 `transport-tcp`'s cross-package contract, not a LeanIn route. The LeanIn
 boundary's observed coverage is the channel `tls1`–`tls8` and `wss1`/`wss3`
 selectors plus the public-client WSS1–WSS4 contracts; channel WSS2's
-exact-message assertion remains open.
+exact-message assertion requires the generic chain refusal whose message is
+exactly `the server's certificate chain did not verify`, and the `wss2`
+selector passes.
 `transport-tls` is built as a dependency of the TCP transport,
 `websocket-std` and its `sc-tls-lean` session as dependencies of the WebSocket
 transport, and LeanIn plus `http` as dependencies of the LeanIn transport.

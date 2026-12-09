@@ -81,10 +81,11 @@ the upgrade request, and the upgrade response — as one deadline.  A `wss://`
 deadline is reported as a TLS timeout in each of those phases, including a
 deadline that elapses while the HTTP upgrade response is awaited: the previous
 carrier carried the upgrade response stream inside its TLS failure category, so
-this keeps that classification.  A `wss://` setup that expires before TLS begins
-— the overall deadline during name resolution or the TCP connect — is
-indistinguishable at this layer and takes the same category.  That pre-TLS
-ambiguity is a documented residual, not a second classification.
+this keeps that classification.  The shared client names the phase a failure
+came from, but this module assigns categories by scheme and cause alone, so a
+`wss://` setup that expires before TLS begins — the overall deadline during name
+resolution or the TCP connect — keeps the TLS timeout category.  That pre-TLS
+residual is a compatibility choice, not a second classification.
 `recvChunkBytes` is the size of one parked carrier
 read; a WebSocket read still returns one whole message, however many chunks it
 arrived in.  `closeTimeoutMs` bounds the close handshake and the wait for an
@@ -313,6 +314,11 @@ private def connectError (host : String) : WebSocketStd.Error → ConnectError
   | .transport .deadlineExpired => .timeout
   | .transport .cancelled => .io "the connection was cancelled"
   | .transport (.protocolFailed failure) => .malformedResponse (reprStr failure)
+  -- The shared transport refuses a one-shot HTTP/2 exchange with `h2`; the
+  -- WebSocket client speaks HTTP/1.1, so this case keeps the transport's error
+  -- exhaustive and is carried as a connection refusal.
+  | .transport (.h2 failure) =>
+      .connect (TransportStd.Error.toString (TransportStd.Error.h2 failure))
   | .protocol message =>
       match message.dropPrefix? "unsupported websocket scheme: " with
       | some scheme => .unsupportedScheme scheme.toString
@@ -337,10 +343,11 @@ while a name or TCP failure, an upgrade refusal and a protocol refusal are
 upgrade failures.  The expired deadline is a TLS failure whether it elapses
 during the TLS handshake or while waiting for the HTTP upgrade response,
 because the previous carrier carried the upgrade response stream inside its TLS
-failure category and this mapping keeps that classification.  A `wss://` setup
-that expires before TLS begins — during name resolution or the TCP connect — is
-indistinguishable at this layer and takes the same category; that pre-TLS
-ambiguity is documented rather than guessed at. -/
+failure category and this mapping keeps that classification.  The shared client
+reports the failing phase, but the phase does not change the category: a
+`wss://` setup that expires before TLS begins — during name resolution or the
+TCP connect — keeps the same TLS timeout category, decided by scheme and cause
+so the caller sees the documented classification. -/
 private def connectFailure (scheme : String) (host : String) :
     WebSocketStd.Error → ConnectFailure :=
   let rec go : WebSocketStd.Error → ConnectFailure
@@ -390,9 +397,9 @@ and a socket that closes during the upgrade are `upgrade`.  The deadline covers
 the TLS handshake, the upgrade request and the upgrade response, and a `wss://`
 deadline is a TLS timeout in each phase — including while the upgrade response
 is awaited, matching the previous carrier's classification of the upgrade
-response stream.  A `wss://` setup that expires before TLS begins cannot be told
-apart from the TLS handshake's here; it takes the same category, and that
-residual ambiguity is documented rather than inferred away.  The ordinary
+response stream.  A `wss://` setup that expires before TLS begins takes the same
+category even though the shared client reports the phase: this mapping decides
+by scheme and cause, so the caller's classification is unchanged.  The ordinary
 `Channel.connect` reports both through one connect error. -/
 def Channel.connectDetailed (uri : Std.Http.URI) (options : Options := {})
     (tls : TLSConfig := {}) : IO (Except ConnectFailure Channel) := do
@@ -400,7 +407,7 @@ def Channel.connectDetailed (uri : Std.Http.URI) (options : Options := {})
   let scheme := uri.scheme.val
   let host := hostOf uri
   match ← WebSocketStd.connect (carrierConfig options tls cancel) (toString uri) with
-  | .error error => return .error (connectFailure scheme host error)
+  | .error failure => return .error (connectFailure scheme host failure.cause)
   | .ok client =>
       let gate ← Std.Mutex.new ({} : Gate)
       let writeLock ← Std.Mutex.new ()

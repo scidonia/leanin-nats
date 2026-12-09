@@ -429,7 +429,9 @@ contract executables — the direct-TLS set includes `transport-tcp`'s TLS9,
 which is cross-package and not a LeanIn route. The LeanIn boundary's observed
 coverage is the channel `tls1`–`tls8` and `wss1`/`wss3` selectors plus the
 public-client WSS1–WSS4 contracts; channel WSS2's exact-message assertion
-remains open. The default gate and `nix flake check` skip the slow set.
+requires the generic chain refusal whose message is exactly
+`the server's certificate chain did not verify`, and the `wss2` selector
+passes. The default gate and `nix flake check` skip the slow set.
 
 The sandboxed `nix flake check` runs the gate's explicit build steps and the
 pure checks and prints `skipped` for each live step; the live example scenarios

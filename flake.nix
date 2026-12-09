@@ -3,25 +3,25 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    # The `sc-http-lean` v0.4.0 release commit supplies the WebSocket client
+    # The `sc-http-lean` v0.9.0 release commit supplies the WebSocket client
     # `transport-ws` builds on (`websocket-std`) and, through that client's
     # dependency graph, the `http`, `transport-std` and `sc_tls` packages.
     # `transport-leanin` uses its `http` package for the WebSocket codecs.  It
     # is a plain source tree (no flake) so the sandbox check can place each
     # package at the path Lake is told to use, without a network fetch.
     sc-http-lean = {
-      url = "github:scidonia/sc-http-lean/2124189bc88689db7ae9b40f71579b0c6db29cd8";
+      url = "github:scidonia/sc-http-lean/ea6f98187aa5145f5f2c9dc92454691ed916fbb8";
       flake = false;
     };
     # The verified TLS session `websocket-std` establishes for `wss://`, at the
-    # `sc-tls-lean` v0.1.0 release commit.  A plain source tree (no flake).
+    # `sc-tls-lean` v0.3.0 release commit.  A plain source tree (no flake).
     sc-tls-lean = {
-      url = "github:scidonia/sc-tls-lean/744136320667e42c7c56a9bcede3f82c7f756555";
+      url = "github:scidonia/sc-tls-lean/341d1edb3a5883d578e8b9a12e32e687738705c0";
       flake = false;
     };
     # The runtime-free TLS session LeanIn v0.9.2 requires (`sc_tls` v0.6.0), at
     # the revision `packages/transport-leanin` resolves.  It is a separate input
-    # from `sc-tls-lean` above because `transport-ws` keeps its v0.1.0 session
+    # from `sc-tls-lean` above because `transport-ws` keeps its v0.3.0 session
     # through its own pinned `sc-http-lean` graph.  A plain source tree.
     sc-tls-lean-v06 = {
       url = "github:scidonia/sc-tls-lean/de0adf131e4ee262e2ec9777b2f5fe9084857970";
