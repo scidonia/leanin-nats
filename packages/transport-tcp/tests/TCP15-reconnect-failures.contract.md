@@ -12,21 +12,29 @@
   `reconnectJitterMs := 0` and `pingIntervalMs := 0`; the initial greeting read
   publishes its `5,000` preface arm, and the zero heartbeat interval publishes
   no heartbeat arms. The peer scripts a valid replacement `INFO` on connection
-  1. The same selector also sets up the unknown-error control described below.
+  1, and after the replacement's `.reconnected` it sends a server `PING` and
+  waits for the client's `PONG`. The same selector also sets up the
+  unknown-error control described below.
 - **When:** the caller reads the initial error, observes
   `.reconnecting 1`, releases exactly the recorded retry arm, waits for the
-  replacement handshake's public `.reconnected`, and then the peer sends the
-  same `-ERR 'Authorization Violation'\r\n` on connection 1.
+  replacement handshake's public `.reconnected`, the peer sends a server
+  `PING` and observes the client's `PONG`, and then the peer sends the same
+  `-ERR 'Authorization Violation'\r\n` on connection 1.
 - **Then:** the next public lifecycle event is
-  `.reconnecting 1 (.transport "Authorization Violation")`. Recovery reset the
-  retry counter and the remembered authorization class, so this later
-  same-class error starts a fresh retry sequence instead of closing. The pre-fix
-  snapshot, which remembers the retry by raw text and does not clear it on
-  recovery, emits `.closed (some (.transport "Authorization Violation"))`
-  instead — the assertion-level red at this Then.
+  `.reconnecting 1 (.transport "Authorization Violation")`. The PING/PONG
+  exchange is positive server traffic proving the replacement is live; recovery
+  reset the retry counter and the remembered authorization class, so this later
+  same-class error starts a fresh retry sequence instead of closing. A merely
+  sent replacement `CONNECT` is not enough: the auth-nkey wrong-credential case
+  must still terminate. The pre-fix snapshot, which remembers the retry by raw
+  text and does not clear it on recovery, emits
+  `.closed (some (.transport "Authorization Violation"))` instead — the
+  assertion-level red at this Then.
 - **Why:** Go retries an authorization failure once per outage; a successful
-  replacement handshake proves the outage is over, so the next authorization
-  failure in that class is retried again rather than terminal.
+  replacement handshake plus a positive server frame proves the outage is over,
+  so the next authorization failure in that class is retried again rather than
+  terminal. The positive frame distinguishes a recovered connection from one
+  whose credential the broker is about to refuse.
 
 The same selector also runs the unknown-error control as an independent
 case: the peer's `waitAccepted 1` must affirmatively find the initial

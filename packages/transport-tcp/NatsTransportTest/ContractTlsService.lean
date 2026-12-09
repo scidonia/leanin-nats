@@ -92,22 +92,22 @@ The key is the request's own subject from the delivered message, so recording
 it is the handler's observation of the subject it answered. -/
 private def handlerAt (gates : Gates) (key : String) : Nats.Service.Handler where
   subject := key
-  contract := { accepts := fun _ => true, relates := fun _ _ => True }
-  respond := fun payload _ => do
+  contract := { accepts := fun _ => true, relates := fun _ _ _ => True }
+  respond := fun payload _ _ => do
     gates.observedSubject.set (some key)
     if payload == requestPayloadA then
       gates.observedPayloadA.set (some payload)
       IO.Promise.resolve () gates.enteredA
       waitRelease gates.releaseA ((← IO.monoMsNow) + releaseDeadlineMs)
-      pure ⟨responsePayloadA, trivial⟩
+      pure ⟨{ headers := none, bytes := responsePayloadA }, trivial⟩
     else if payload == requestPayloadB then
       gates.observedPayloadB.set (some payload)
       IO.Promise.resolve () gates.enteredB
       waitRelease gates.releaseB ((← IO.monoMsNow) + releaseDeadlineMs)
-      pure ⟨responsePayloadB, trivial⟩
+      pure ⟨{ headers := none, bytes := responsePayloadB }, trivial⟩
     else do
       gates.unexpected.modify (·.push payload)
-      pure ⟨"tls7-unexpected".toUTF8, trivial⟩
+      pure ⟨{ headers := none, bytes := "tls7-unexpected".toUTF8 }, trivial⟩
 
 private def serviceOf (gates : Gates) : Nats.Service.Service where
   handlerFor := fun key =>

@@ -4,7 +4,8 @@
   TCP15a sends an authorization `-ERR` on the initial connection, observes the
   public `.reconnecting 1` retry, releases exactly that retry arm, and sends the
   same authorization text again after the replacement handshake reports
-  `.reconnected`.  Recovery resets the retry counter and the remembered
+  `.reconnected` and the peer proves the recovery with a server PING answered by
+  the client's PONG.  Recovery resets the retry counter and the remembered
   authorization class, so the later same-class error is retryable again.  The
   same selector also runs the unknown-error control, which must stay terminal
   after exactly one accepted connection.
@@ -146,8 +147,8 @@ private def closeWithCleanup (client : Client) : IO (Option String) := do
 /-! ## TCP15a — the recovery-reset assertion and the unknown-error control -/
 
 /-- TCP15a's auth subcase body: after the replacement handshake reports
-`.reconnected`, a later authorization error of the same class begins a fresh
-retry sequence. -/
+`.reconnected` and a server PING/PONG proves the recovery, a later authorization
+error of the same class begins a fresh retry sequence. -/
 private def tcp15aAfterStart (peer : Peer) (fake : FakeClock) (client : Client) :
     IO Result := do
   if !(← peer.waitCommand (fun command =>
@@ -196,6 +197,11 @@ private def tcp15aAfterStart (peer : Peer) (fake : FakeClock) (client : Client) 
       if event.status != .reconnected then
         return .assertion
           s!"the recovery event was {repr event.status}, not .reconnected"
+    if !(← peer.sendPing 1) then
+      return .setup "setup: the peer could not send the recovery PING"
+    if !(← peer.waitCommand (fun command =>
+        command.connection == 1 && command.kind == .pong) 5000) then
+      return .setup "setup: the client did not answer the recovery PING with PONG"
     if !(← peer.sendErr 1 authText) then
       return .setup
         "setup: the peer could not write the same authorization error on the replacement connection"
