@@ -34,9 +34,9 @@ target name, and each compiles its own root module. The executables name
 
 ## The pinned LeanIn source
 
-LeanIn is a git pin, not a vendored tree, at the `v0.9.1` release:
+LeanIn is a git pin, not a vendored tree, at the `v0.9.2` release:
 
-`b365502b68e58eeb3ca80ed039572a5102a390e1`
+`10f532be87525381cd681fff1012ebaab7b8757b`
 (`https://github.com/scidonia/leanin`)
 
 The package's Lake `require` names that commit (`lakefile.lean:33`) and
@@ -50,8 +50,10 @@ A change to one does not move the other. The sandbox check stages the flake's
 `leanin` source at this package's `.lake/packages/leanin` path and its
 `sc-tls-lean-v06` source (`sc_tls` v0.6.0) at `.lake/packages/sc_tls`, which
 the Lake override uses to resolve the inherited dependency without a network fetch.
+The package's Lake pin and the flake input are separate declarations and
+resolutions; the roadmap pages record the earlier release pin as history.
 
-LeanIn v0.9.1 requires `sc_tls` v0.6.0. Lake resolves it as an inherited
+LeanIn v0.9.2 requires `sc_tls` v0.6.0. Lake resolves it as an inherited
 dependency, recorded in `lake-manifest.json` at revision
 `de0adf131e4ee262e2ec9777b2f5fe9084857970`; this package declares no direct
 `sc_tls` require. The verified TLS session is that package's `Tls` library,
@@ -172,14 +174,20 @@ transition — a caller command or a read — runs under one LeanIn-task gate wi
 its effects in order. A write is written whole before that transition's next
 effect, and no second writer can appear between them. Deliveries go to the
 mailbox of the sid they name; session reports go to one event mailbox; both are
-unbounded FIFOs.
+unbounded FIFOs. The client runs on the caller's carrier loop rather than an
+executor or a second engine gate: the caller runs that loop with
+`LeanIn.Runtime.run`, and the package's one reader and owner queue serialize
+the session's transitions on it.
 
 `ClientError` names the layer that failed: `.connect`, `.connectTimeout`,
 `.tls`, `.handshake`, `.command`, `.transport`, `.protocol`, `.peerClosed` and
 `.flushTimeout`, each carrying the lower typed value where one exists.
-`.unsupportedScheme` is declared (`Client.lean:161`) but never constructed at
-this revision, and its message is stale — it still says the client connects only
-TCP and TLS. It promises no scheme-rejection route: the client accepts the four
+`.fetchRequest` reports a pull refused before anything was sent — a stream or
+consumer name that is not a single subject token, or a request the encoder will
+not write. `.unsupportedScheme` is declared (`Client.lean:164`) and matched by
+`ClientError.message` (`Client.lean:191`) but never constructed at this
+revision, and its message is stale — it still says the client connects only TCP
+and TLS. It promises no scheme-rejection route: the client accepts the four
 `Endpoint` constructors and parses no URL.
 
 The public operations are:
@@ -189,9 +197,16 @@ The public operations are:
 - `Client.publish client subject payload (headers : Option Nats.Headers.HeaderBlock := none)`
   emits a `PUB` when `headers` is `none` and an `HPUB` when the block is `some`,
   preserving the transition's effect order.
-- `Client.subscribe client subject options` — returns a `Subscription` whose
+- `Client.subscribe client subject (options : Nats.Options := {})
+  (queueGroup : Option String := none)` — returns a `Subscription` whose
   `Subscription.next` takes the oldest message, then `none` after
-  `unsubscribe` or the client's end.
+  `unsubscribe` or the client's end. `options` bounds its queue; `queueGroup`
+  names the queue group the session writes beside the subject in `SUB`, and
+  `none` is an ordinary subscription that receives every message on the
+  subject. A group that is not one subject token is refused with the session's
+  typed `queueGroup` cause before any effect exists; subscriptions with the same
+  subject and group share that subject's deliveries, so a message reaches one
+  of them rather than each.
 - `Client.unsubscribe client subscription` — sends `UNSUB`, removes the sid
   from delivery routing and ends that subscription's mailbox after its queued
   prefix.
@@ -208,10 +223,27 @@ The public operations are:
   deadline.
 - `Client.close client` — abrupt: settles pending requests as `.closed`, hands
   over the queued prefix and releases the channel; no drain `PING` is sent.
+- `Client.fetch client stream consumer
+  (request : Nats.JetStream.Fetch.FetchRequest) (timeoutMs : Nat := 30000)` —
+  one-shot JetStream pull: publishes the consumer-next request on one
+  `FETCH.<inboxId>.<counter>` inbox, returns the bounded
+  `Nats.JetStream.Fetch.Batch` with the status that ended it, and withdraws the
+  inbox on every completion, refusal and deadline path. A deadline keeps the
+  partial prefix; an inbox this open client refuses to withdraw is returned as
+  that refusal rather than the batch.
 - `Client.nextEvent client` — the next recoverable session event, or `none`
   once the client ended and the queued events were taken.
 - `Client.waitClosedDetailed client` — the latched terminal cause, replayed to
   every later caller; `none` is a clean end.
+
+`Client` and `Subscription` are abstract types built from private specs: only
+`Client.start` constructs a `Client`, and only `Client.subscribe` constructs a
+`Subscription`. A caller cannot build either value, reach the carrier queue,
+the mailboxes or the terminal cells, or fabricate a sid; it can call the named
+operations, read `Subscription.subject` and `Subscription.sid`, and take
+deliveries. The responder type is sealed the same way: only the service entry
+points make one, and it exposes only `Responder.client`, `Responder.drain` and
+`Responder.nextFault`.
 
 A terminal end is latched once: the first typed cause is recorded, pending
 requests and flushes settle, the mailboxes end, and the channel is released.
@@ -225,15 +257,50 @@ created; this package owns no executor, and every public computation is
 
 ## Service runtime and machine handlers
 
-The service surface is present: `Nats.Transport.LeanIn.Service.start` serves
-the core responder model over this client, with `Responder.drain`,
-`Responder.nextFault` and `Entry.cancel`. A service handler is the external
-compiled `async def` machine over the accepted payload and its acceptance
-proof; its completion carries a `Nats.Service.Answer contract payload`, so the
-answer's proof travels in the value. Admission, completion, drain counting and
-publication go through the core's `Nats.Service.Session` and
-`Nats.Service.Runtime` unchanged. The service driver carries the `service`,
-`machine`, `drain` and `failure` contracts.
+A service invocation builds its own responder shell over the `Client` it is
+given: it creates the model mutex, the accepted-entry count, the LeanIn service
+shell and its subscriptions per call, and returns a sealed `Responder` whose
+public surface is `Responder.client`, `Responder.drain` and
+`Responder.nextFault`. The responder subscribes on the supplied client and
+publishes every answer on it; because a LeanIn client negotiates `echo:false`
+with a protocol-1 server, a caller must request on a different client. Several
+invocations may serve one process, each over its own client and shell.
+
+The four entry points, all in `Nats.Transport.LeanIn.Service`, are:
+
+```lean
+Service.start (client : Client) (service : Nats.Service.Service)
+  (subjects : List String) : LeanIn.Task.EAsync ClientError Responder
+Service.startMachine {Env : Type} (client : Client) (env : Env)
+  (bundles : List (MachineHandler Env)) (subjects : List String) :
+  LeanIn.Task.EAsync ClientError Responder
+Service.startQueueGroup (client : Client) (service : Nats.Service.Service)
+  (subjects : List String) (queueGroup : String) :
+  LeanIn.Task.EAsync ClientError Responder
+Service.startMachineQueueGroup {Env : Type} (client : Client) (env : Env)
+  (bundles : List (MachineHandler Env)) (subjects : List String)
+  (queueGroup : String) : LeanIn.Task.EAsync ClientError Responder
+```
+
+The ordinary pair (`start`, `startMachine`) has no queue-group parameter; the
+grouped pair (`startQueueGroup`, `startMachineQueueGroup`) adds
+`queueGroup : String` as its last parameter.
+
+`start` runs the core handler's `IO` callback through `Handler.ioHandler`;
+`startMachine` serves compiled `async def` machines whose `Completion` carries
+the core `Answer`. Both subscribe exact subject keys only and refuse a wildcard
+or malformed key before subscribing. The `machine` selector's topology scenario
+drives `startMachineQueueGroup` with one explicit group over two distinct
+subjects and reads each `SUB`'s group from the broker trace. Admission,
+completion, drain counting and publication use the core's
+`Nats.Service.Session` transitions unchanged.
+
+There is no approved path-specific service route contract: the queue-group
+entry points' subscription and delivery behavior is not a verified or
+advertised route, and no same-subject distribution is claimed. The service
+topology outcomes C1, C2, C3, C5, C6 and C9 remain open standing questions. The
+existing `service`, `machine`, `drain` and `failure` selectors remain the
+package's service evidence.
 
 A JetStream transport adapter is present at
 `NatsTransport/LeanIn/JetStream.lean`: `publishWithAck` publishes one message
@@ -290,15 +357,19 @@ The client driver's selectors:
 
 | selector | what it drives |
 |---|---|
-| `tcp` | the accepted plaintext route, the handshake `CONNECT`, the greeting deadline, effect ordering, subscriptions and request/reply |
+| `tcp` | the accepted plaintext route, the handshake `CONNECT`, the greeting deadline, effect ordering, subscriptions and request/reply, plus grouped delivery: two public clients subscribe to one subject with the same explicit queue group, and one request reaches exactly one of them |
 | `tls` | the accepted direct-TLS route and the same startup behavior over TLS |
 | `lifecycle` | unsubscribe, events, request deadlines, no-responders, close, numbered flush, drain and abrupt close |
 | `errors` | typed establishment, transport, protocol and terminal failures, including the latched terminal result |
 | `ws` | the plaintext WebSocket route through the public client |
 | `wss` | the verified WebSocket route and its typed establishment failures |
+| `fetch` | public `Client.fetch` against a controlled loopback peer: the `FETCH` inbox, the bounded batch and terminal status, the local deadline's partial prefix and inbox withdrawal; it reaches no broker |
+| `cross-call` | one client opened under a carrier loop, with two requests issued through separate `Runtime.runOn` calls each returning its own answer |
+| `released-loop` | a client whose owning carrier loop was released: a public publish and a public close report the typed closed cause |
 
 With no selector the client driver runs only `tcp`, `tls`, `lifecycle` and
-`errors`; `ws` and `wss` are named selectors of their own. The `tcp` contract's
+`errors`; `ws`, `wss`, `fetch`, `cross-call` and `released-loop` are named
+selectors of their own. The `tcp` contract's
 `Focused runs` block also unsets the test-only `NATS_LEANIN_C4_TEST_MODE` seam
 before building and running.
 
@@ -370,6 +441,15 @@ broker build, those peer behaviors, the test-defined transports and those
 fixture certificates — not a promise about another server version, a proxy or a
 trust store this repository does not run.
 
+The LeanIn TLS boundary coverage observed on this pin is the channel `tls1`–`tls8`
+and `wss1`/`wss3` selectors plus the public-client WSS1–WSS4 contracts. Channel
+WSS2 (C11) remains open: its exact-message assertion expects the
+certificate-refusal diagnostic to carry `: self-signed certificate`, and the
+upstream TLS error does not carry that suffix. TLS9 belongs to
+`packages/transport-tcp` and is a separate cross-package contract, not a LeanIn
+route. Channel WSS2 is not counted as a pass, and no broader TLS or server
+claim follows from these selectors.
+
 ## Trusted, not proven
 
 The core's proofs are the core's evidence. This package adds no theorem.
@@ -394,16 +474,22 @@ setting that skips verification.
   the client with its typed cause.
 - `Client.publish client subject payload (headers : Option Nats.Headers.HeaderBlock := none)`
   emits a `PUB` for `none` and an `HPUB` carrying the block for `some`.
-- The service responder and machine-handler surface is present: the service
-  driver carries the `service`, `machine`, `drain` and `failure` contracts. The
-  JetStream transport adapter
+- The four service entry points are present: `start` and `startMachine` for the
+  no-group routes, and `startQueueGroup` and `startMachineQueueGroup` for the
+  queue-group routes. There is no approved path-specific service route
+  contract: the queue-group routes' subscription and delivery behavior is not
+  claimed, and the service topology outcomes C1, C2, C3, C5, C6 and C9 remain
+  open. The service driver carries the `service`, `machine`, `drain` and
+  `failure` contracts. The JetStream transport adapter
   (`NatsTransport/LeanIn/JetStream.lean`) provides `publishWithAck` and
   `submit`. Key-value and object/object-chunk are reached only through the
   test-local hosts and brokers in
   `NatsTransportLeanInTest/ContractJetStream.lean`, not through a package host,
   broker or route.
 - `scripts/check.sh` builds the four contract drivers and runs the plain TCP
-  and WebSocket selectors; its TLS and `wss://` selectors are in the slow set
+  and WebSocket channel selectors and the client's `tcp`, `ws`, `lifecycle`,
+  `errors`, `cross-call` and `released-loop` selectors plus the `fetch` run;
+  its TLS and `wss://` selectors are in the slow set
   (`scripts/check-slow.sh` or `NATS_LEAN_SLOW=1`). The commands above remain the
   package-local way to run one selector.
 - The `Client.start` clock parameter exists for the greeting-deadline
