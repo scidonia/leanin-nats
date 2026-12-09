@@ -523,8 +523,12 @@ private def endEngine (impl : Impl) (engine : Engine) (cause : Option ClientErro
     Std.CloseableChannel.Sync.send waiter.channel
       (.error (.closed (cause.map ClientError.message)))
     Std.CloseableChannel.Sync.close waiter.channel
+  let flushFailure : ClientError :=
+    match engine.tlsFailure with
+    | some failure => .tls failure
+    | none => .flushConnectionClosed
   for flush in engine.flushes do
-    Std.CloseableChannel.Sync.send flush.channel (.error .flushConnectionClosed)
+    Std.CloseableChannel.Sync.send flush.channel (.error flushFailure)
     Std.CloseableChannel.Sync.close flush.channel
   for mailbox in engine.mailboxes do
     Std.CloseableChannel.Sync.close mailbox.channel
@@ -637,7 +641,11 @@ private partial def runEffects (impl : Impl) (engine : Engine) :
         match engine.flushes.find? (fun flush => flush.id == id) with
         | none => runEffects impl engine rest
         | some flush => do
-          Std.CloseableChannel.Sync.send flush.channel (.error .flushConnectionClosed)
+          let error :=
+            match engine.tlsFailure with
+            | some failure => ClientError.tls failure
+            | none => .flushConnectionClosed
+          Std.CloseableChannel.Sync.send flush.channel (.error error)
           Std.CloseableChannel.Sync.close flush.channel
           runEffects impl
             { engine with flushes := engine.flushes.filter (fun other => other.id != id) }
@@ -857,6 +865,10 @@ private def handleLoss (impl : Impl) (cause : ClientError) : IO Unit := do
       return none
     else
       let oldChannel := engine.channel
+      let engine :=
+        match cause with
+        | .tls failure => { engine with tlsFailure := some failure }
+        | _ => { engine with tlsFailure := none }
       if engine.session.phase == .draining then
         let engine ← endEngine impl engine (some .reconnecting)
         set engine
@@ -880,10 +892,10 @@ private def handleLoss (impl : Impl) (cause : ClientError) : IO Unit := do
         let engine := { engine with reconnecting := true }
         let engine := { engine with attempt := 1 }
         let engine := { engine with pending := ByteArray.empty }
-        let engine := { engine with tlsFailure := none }
         let engine := { engine with lossPending := none }
         let engine := pushEvent engine (.reconnecting 1 cause)
         let (engine, _) ← runEffects impl engine effects
+        let engine := { engine with tlsFailure := none }
         set engine
         return oldChannel
   shutdownChannel oldChannel
@@ -1215,8 +1227,16 @@ private partial def readLoop (impl : Impl)
               let engine ← endEngine impl engine (some cause)
               return (engine, true)
             | .ok outcome =>
+              let positive := outcome.effects.any fun effect =>
+                match effect with
+                | .send _ => true
+                | _ => false
               let engine ← settleEffects impl { engine with session := outcome.state }
                 outcome.effects
+              let engine :=
+                if engine.session.authRetried && positive then
+                  { engine with session := { engine.session with authRetried := false } }
+                else engine
               set engine
               return (engine, engine.closed)
         if engine.lossPending.isSome then
