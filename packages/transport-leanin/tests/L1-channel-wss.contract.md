@@ -80,10 +80,10 @@ handshake-then-Upgrade control and the untrusted refusal with no Upgrade.
 - **When:** the caller connects to the third connection with the trusted test
   authority as its only anchor.
 - **Then:** `Channel.connect` returns `Error.tls (.connect "the server's
-  certificate chain did not verify: self-signed certificate")` — the TLS stage's
-  chain refusal, not a WebSocket failure; the peer recorded no Upgrade request
-  for the third connection; the trusted second connection's handshake and
-  Upgrade carry one connection id, with the handshake learned first.
+  certificate chain did not verify")` — the TLS stage's chain refusal, not a
+  WebSocket failure; the peer recorded no Upgrade request for the third
+  connection; the trusted second connection's handshake and Upgrade carry one
+  connection id, with the handshake learned first.
 
 **Why:** the promise is that a peer the TLS stage refuses is never sent an
 Upgrade request. Observing the absence of an Upgrade on the untrusted connection

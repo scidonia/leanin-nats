@@ -459,7 +459,7 @@ untrusted call's TLS stage `connect` category. Every other connect message,
 every other TLS cause, every other error category and a returned channel do not
 satisfy the relation. -/
 private def untrustedRefusalMessage : String :=
-  "the server's certificate chain did not verify: self-signed certificate"
+  "the server's certificate chain did not verify"
 
 /-- The untrusted call's classified result. A TLS stage `connect` failure is an
 observation carrying its message, whatever that message is; the relation
