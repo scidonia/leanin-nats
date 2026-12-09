@@ -45,19 +45,22 @@
   effect exists for it to carry out.  A handshake the client cannot complete is
   refused with a typed `ConnectError`: a server that demands TLS over a carrier
   that established no verified TLS, and one that requires credentials with none
-  supplied, are distinct values because the caller's repair differs.  Everything
-  the protocol makes terminal — a
-  malformed frame, a frame out of phase, an oversized payload, a fatal server
-  `-ERR` — ends the session with one `closed (some cause)` carrying the cause,
-  and nothing follows it.  A recoverable server `-ERR` is reported with the
-  server's exact text and the session stays where it was.
+  supplied, are distinct values because the caller's repair differs.  A frame
+  out of phase, an oversized payload and a generic fatal server `-ERR` end the
+  session with one `closed (some cause)` carrying the cause, and nothing follows
+  it.  A malformed remainder after complete frames is a recoverable connection
+  loss: the frames before it keep their effects, the session retains its
+  interests and requests, and the effect list ends with `reconnect cause`.
+  A recoverable server `-ERR` is reported with the server's exact text and the
+  session stays where it was.
 
   Server errors are classified by `Nats.Connection.isRecoverable`, so
-  `Invalid Subject` and the permission violations report while every other text,
-  including one this client does not know, ends the session.  That is the same
-  table the connection machine uses, and it is the safe direction: continuing
-  past an error whose meaning is unknown acts on a connection the server has
-  already given up on.
+  `Invalid Subject` and the permission violations report while an authorization
+  violation requests one recovery and a later one terminates the session.
+  Every other text, including one this client does not know, ends the
+  session.  That is the sender's own table, and it is the safe direction:
+  continuing past an error whose meaning is unknown acts on a connection the
+  server has already given up on.
 
   ## Interest and identity
 
@@ -125,12 +128,22 @@ the caller acts on. -/
 inductive Effect where
   /-- Bytes to put on the wire. -/
   | send (bytes : Bytes)
+  /-- Bytes the transport holds in its bounded pending writer until a
+  replacement connection can carry them, in submission order. -/
+  | buffer (bytes : Bytes)
   /-- A message handed to the subscriber the sid names. -/
   | deliver (sid : String) (msg : Msg)
   /-- Something the caller should know that does not end the session. -/
   | event (event : Event)
   /-- One request instance's outcome. -/
   | settle (settlement : Request.Settlement)
+  /-- A flush that was in flight when the connection was lost; it failed with
+  `nats: connection closed` and is not re-armed. -/
+  | flushClosed (id : Nat)
+  /-- The connection was lost with this cause and a replacement should be
+  attempted.  It is not a close: the session retains its interests and live
+  requests. -/
+  | reconnect (cause : String)
   /-- The session ended; `none` means it completed cleanly. -/
   | closed (cause : Option String)
   deriving Repr, BEq, Inhabited
@@ -169,6 +182,9 @@ structure Interest where
   subscription : Subscription
   /-- The bounds its queue obeys. -/
   options : Options := {}
+  /-- Whether the protocol SID was retired at its finite limit while the
+  accepted queue prefix may still be draining. -/
+  retired : Bool := false
   deriving Repr, BEq, Inhabited
 
 /-- Everything the session knows, as data.
@@ -188,6 +204,10 @@ structure State where
   phase : Phase := .open
   /-- The counter for the next client subscription id. -/
   nextSid : Nat := 1
+  /-- Whether `Connection`'s authorization-violation class has already been
+  retried, so a later failure of that class terminates instead of reconnecting
+  again. -/
+  authRetried : Bool := false
 
 /-- What one input produced: the state to keep and the effects to carry out. -/
 structure Outcome where
@@ -220,6 +240,9 @@ inductive CommandError where
   | subscription (sid : String)
   /-- The session's phase does not allow the command. -/
   | phase (phase : Phase)
+  /-- The reconnect publish buffer is already at or above its configured
+  threshold, so an offline publish was refused before it was appended. -/
+  | reconnectBufferExceeded
   /-- The connection refused the command in its own words, because of its phase
   or a payload over the limit the server announced. -/
   | connection (reason : String)
@@ -300,13 +323,18 @@ def receiveInto (state : State) (sid : View) (msg : Msg) : State × List Effect 
   match state.findInterestView sid with
   | none => (state, [])
   | some interest =>
-    let received := Queue.receive interest.options interest.subscription msg
-    ({ state with
-        interests := state.interests.map (fun other =>
-          if viewEqString sid other.subscription.sid then
-            { interest with subscription := received.subscription }
-          else other) },
-     received.events.map (fun event => Effect.event (ofQueueEvent event)))
+    if interest.retired then
+      (state, [])
+    else
+      let received := Queue.receive interest.options interest.subscription msg
+      let retired :=
+        (Nats.Connection.findSub state.connection.subscriptions interest.subscription.sid).isNone
+      ({ state with
+          interests := state.interests.map (fun other =>
+            if viewEqString sid other.subscription.sid then
+              { interest with subscription := received.subscription, retired := interest.retired || retired }
+            else other) },
+       received.events.map (fun event => Effect.event (ofQueueEvent event)))
 
 /-- Take the head of the subscription a sid names for the caller.
 
@@ -455,7 +483,7 @@ def closeConnection (connection : Connection.State) (cause : Option String) :
     | some text => Connection.Phase.failed text
     | none => Connection.Phase.closed
   let connection := { connection with phase := phase }
-  { connection with pendingFlushes := [], buffer := Buffer.empty }
+  { connection with pendingPings := [], missedPings := 0, buffer := Buffer.empty }
 
 /-- End the session with this cause, reconciling every retained message.
 
@@ -507,6 +535,22 @@ def absorbEffects (state : State) (headers : Option Headers.HeaderBlock) :
         let absorbed := absorbEffects first.1 headers rest
         (absorbed.1, first.2 ++ absorbed.2)
       | .flushAcked _ => absorbEffects state headers rest
+      | .flushClosed id =>
+        let absorbed := absorbEffects state headers rest
+        (absorbed.1, .flushClosed id :: absorbed.2)
+      | .stale =>
+        let absorbed := absorbEffects state headers rest
+        (absorbed.1, absorbed.2 ++ [.reconnect Connection.staleCause])
+      | .authFailure text =>
+        if state.authRetried then
+          -- An authorization failure after its one retry: terminate.
+          let closing := closeReconcile state (some text)
+          let absorbed := absorbEffects closing.state headers rest
+          (absorbed.1, closing.effects ++ absorbed.2)
+        else
+          let state := { state with authRetried := true }
+          let absorbed := absorbEffects state headers rest
+          (absorbed.1, absorbed.2 ++ [.reconnect text])
       | .report text =>
         let absorbed := absorbEffects state headers rest
         (absorbed.1, .event (.report text) :: absorbed.2)
@@ -521,6 +565,49 @@ def absorb (state : State) (connectionOutcome : Connection.Outcome)
   let state := { state with connection := connectionOutcome.state }
   let absorbed := absorbEffects state headers connectionOutcome.effects
   { state := absorbed.1, effects := absorbed.2 }
+
+/-! ## Recovery -/
+
+/-- Record an established connection's loss and prepare the same client for a
+replacement at the configured endpoint.
+
+The session keeps its interests, request instances and their deadlines; only
+the connection-local state resets through `Connection.disconnect`.  Each flush
+that was in flight is reported as `flushClosed` so the transport fails its
+waiter with `nats: connection closed`; it is not re-armed.  The effect list ends
+with `reconnect cause`, which tells the transport to retry rather than to
+reconcile the session terminally.  A terminal session is left alone.
+
+A session that was draining is the caller's stop in progress: the transport
+turns this into the typed `nats: connection reconnecting` close instead of
+pretending the drain completed. -/
+def onLoss (state : State) (cause : String) : Outcome :=
+  match state.phase with
+  | .closed _ => { state, effects := [] }
+  | _ =>
+    let disconnected := Connection.disconnect state.connection
+    let absorbed := absorb state disconnected none
+    { state := absorbed.state, effects := absorbed.effects ++ [.reconnect cause] }
+
+/-- After a replacement greeting has been answered, send every retained
+subscription's current-state `SUB` and active finite-limit `UNSUB`.
+
+The effects are ordinary sends; the transport writes them before any buffered
+publish data, which is what makes replayed interest precede offline publishes on
+one replacement connection. -/
+def replayOnRecovery (state : State) : Except String Outcome :=
+  match Connection.replay state.connection with
+  | .error reason => .error reason
+  | .ok outcome => .ok (absorb state outcome none)
+
+/-- After replay, write the `PING` for each flush the caller submitted while
+reconnecting.
+
+Those flushes were recorded in the ordered purpose queue when they were asked
+for; this makes them observable on the replacement connection, and each then
+settles through the ordinary FIFO `PONG` path. -/
+def resendFlushesOnRecovery (state : State) : Outcome :=
+  absorb state (Connection.resendPings state.connection) none
 
 /-- Whether a payload is within the limit the connection carries now. -/
 def withinLimit (state : State) (payload : View) : Bool :=
@@ -594,12 +681,30 @@ def stepFrame (state : State) (frame : ServerMessage) : Except ConnectError Outc
         .ok (absorb state (Inbound.step state.connection frame) none)
     | _, _ => .ok (absorb state (Inbound.step state.connection frame) none)
 
+/-- Drop the recovery requests from a read's effects.
+
+A retry is only actionable while the connection can still be replaced.  Once a
+later frame of the same read has ended the session, the close supersedes the
+`reconnect` an earlier frame asked for: the transport would tear the connection
+down before it reached the close, so the read offers no such request.  Every
+other effect, including the deliveries and settlements before the close, stays
+in order. -/
+def dropReconnects : List Effect → List Effect
+  | [] => []
+  | effect :: rest =>
+    match effect with
+    | .reconnect _ => dropReconnects rest
+    | effect => effect :: dropReconnects rest
+
 /-- Apply the frames one read produced, in order.
 
 A greeting refusal stops the read with the typed error.  Otherwise the frames
 are applied in order, each followed by the drain-completion test: once the flush
 the session issued is acknowledged and no request is pending, the session closes
 before the next frame is read, so nothing in the same read follows the close.
+When a later frame ends the session, the retry an earlier frame of that read
+requested is not carried: the read's effect list has no `reconnect` before its
+terminal close.
 
 This is an internal implementation helper rather than caller-facing API: `feed`
 is the caller's read, and the frame walk is exposed so the invariants above the
@@ -615,15 +720,23 @@ def feedFrames (state : State) :
       match feedFrames first.state rest with
       | .error error => .error error
       | .ok later =>
-        .ok { state := later.state, effects := first.effects ++ later.effects }
+        .ok { state := later.state
+              effects :=
+                match later.state.phase with
+                | .closed _ => dropReconnects (first.effects ++ later.effects)
+                | _ => first.effects ++ later.effects }
 
 /-- Feed bytes from the server.
 
 The bytes join whatever the connection buffered across reads, so a frame split
-across two reads is applied once, when it completes.  A frame that can never
-become valid ends the session with the decoder's reason after the frames before
-it, and a terminal session carries out nothing at all.  A greeting refusal is
-the read's result and leaves no state to continue with. -/
+across two reads is applied once, when it completes.  Complete frames before a
+malformed remainder keep every effect they produced — a delivery reaches its
+subscription before the replacement handshake — and the remainder is then
+classified as a recoverable connection loss rather than a terminal close: the
+session retains its interests and live requests and ends the effect list with
+`reconnect cause`.  A prefix that already ended the session stays terminal.  A
+terminal session carries out nothing at all, and a greeting refusal is the
+read's result and leaves no state to continue with. -/
 def feedLive (state : State) (bytes : Bytes) : Except ConnectError Outcome :=
   match Inbound.takeFrames (state.connection.buffer.append bytes).view [] with
   | (frames, rest) =>
@@ -633,8 +746,12 @@ def feedLive (state : State) (bytes : Bytes) : Except ConnectError Outcome :=
     | .ok outcome =>
       match rest with
     | .error message =>
-      let ended := closeWith outcome.state s!"malformed server frame: {message}"
-      .ok { state := ended.state, effects := outcome.effects ++ ended.effects }
+      let cause := s!"malformed server frame: {message}"
+      match outcome.state.phase with
+      | .closed _ => .ok outcome
+      | _ =>
+        let loss := onLoss outcome.state cause
+        .ok { state := loss.state, effects := outcome.effects ++ loss.effects }
     | .ok leftover =>
       .ok { outcome with
               state :=
@@ -732,6 +849,71 @@ def unsubscribe (state : State) (sid : String) : Except CommandError Outcome := 
                  interests := absorbed.state.interests.filter
                    (fun other => other.subscription.sid != sid) },
            effects := absorbed.effects }
+
+/-- Set or retire a subscription's finite server-delivery limit.
+
+`maxMsgs` is the server's absolute delivered count, read from the connection's
+subscription table.  A positive limit above that count is recorded for replay
+and written as `UNSUB sid maxMsgs`; zero or a limit already met writes a plain
+`UNSUB sid`, retires the protocol SID, and keeps the accepted local queue for
+draining.  While a replacement connection is awaited, the same decision updates
+the retained table without writing to the old socket. -/
+def autoUnsubscribe (state : State) (sid : String) (maxMsgs : Nat) :
+    Except CommandError Outcome := do
+  let some interest := state.findInterest sid
+    | throw (.subscription sid)
+  if interest.retired then
+    throw (.subscription sid)
+  match state.phase with
+  | .closed cause => throw (.phase (.closed cause))
+  | _ => pure ()
+  let some connectionSubscription :=
+      Nats.Connection.findSub state.connection.subscriptions sid
+    | throw (.subscription sid)
+  let retire := maxMsgs == 0 || connectionSubscription.delivered >= maxMsgs
+  let markRetired (interests : List Interest) : List Interest :=
+    interests.map (fun other =>
+      if other.subscription.sid == sid then { other with retired := true } else other)
+  if state.connection.phase == .awaitingInfo then
+    let subscriptions :=
+      if retire then
+        state.connection.subscriptions.filter (fun other => other.sid != sid)
+      else
+        state.connection.subscriptions.map (fun other =>
+          if other.sid == sid then { other with maxMsgs := some maxMsgs } else other)
+    return { state :=
+               { state with
+                   connection := { state.connection with subscriptions }
+                   interests := if retire then markRetired state.interests else state.interests }
+             effects := [] }
+  else
+    let requested := if retire then none else some maxMsgs
+    match Nats.Connection.unsubscribe state.connection sid requested with
+    | .error reason => throw (.connection reason)
+    | .ok unsubscribed =>
+      let absorbed := absorb state unsubscribed none
+      pure { state :=
+               { absorbed.state with
+                   interests :=
+                     if retire then markRetired absorbed.state.interests
+                     else absorbed.state.interests }
+             effects := absorbed.effects }
+
+/-- Reclaim a retired interest once its accepted delivery queue is empty.
+
+The runtime calls this after it has closed and removed that subscription's
+mailbox at the drain boundary, so a long-lived client does not retain one
+completed interest per finite subscription.  A nonempty queue keeps the row
+drainable; an unknown sid is already reclaimed. -/
+def reclaimRetiredInterest (state : State) (sid : String) : State :=
+  match state.findInterest sid with
+  | some interest =>
+    if interest.retired && interest.subscription.queue.isEmpty then
+      { state with
+          interests := state.interests.filter
+            (fun other => other.subscription.sid != sid) }
+    else state
+  | none => state
 
 /-- Translate a request instance's opening commands into the connection's own.
 
@@ -959,7 +1141,8 @@ theorem request_interests (sess : State) (inboxId subject : String) (payload : B
         cases hstep : startEffects
           { connection := sess.connection, interests := sess.interests,
             requests := (Request.request sess.requests inboxId subject payload).state,
-            phase := Phase.open, nextSid := sess.nextSid }
+            phase := Phase.open, nextSid := sess.nextSid,
+            authRetried := sess.authRetried }
           (Request.request sess.requests inboxId subject payload).effects with
         | error reason => rw [hstep] at h; dsimp only at h; cases h
         | ok pair =>
@@ -967,7 +1150,8 @@ theorem request_interests (sess : State) (inboxId subject : String) (payload : B
           exact startEffects_interests
             { connection := sess.connection, interests := sess.interests,
               requests := (Request.request sess.requests inboxId subject payload).state,
-              phase := Phase.open, nextSid := sess.nextSid }
+              phase := Phase.open, nextSid := sess.nextSid,
+              authRetried := sess.authRetried }
             (Request.request sess.requests inboxId subject payload).effects pair.1 pair.2 hstep
 
 /-- The per-interest accounting equation: every message a subscription has
@@ -1028,20 +1212,22 @@ private theorem receiveInto_accounted (state : State) (sid : View) (msg : Msg)
   split
   · exact h
   · rename_i interest hfind
-    intro other hmem
-    simp only [List.mem_map] at hmem
-    obtain ⟨j, hj, rfl⟩ := hmem
-    cases hb : (viewEqString sid j.subscription.sid) with
-    | false => exact h j hj
-    | true =>
-      have hmemInterest : interest ∈ state.interests :=
-        List.mem_of_find?_eq_some hfind
-      have hcons := Nats.Client.Queue.queue_accounting_conserved interest.options
-        interest.subscription [Nats.Client.Queue.Step.receive msg]
-        (h interest hmemInterest)
-      simpa [Nats.Client.Queue.run, Nats.Client.Queue.runAux, Nats.Client.Queue.runAuxRev,
-        Nats.Client.Queue.step]
-        using hcons
+    split
+    · exact h
+    · intro other hmem
+      simp only [List.mem_map] at hmem
+      obtain ⟨j, hj, rfl⟩ := hmem
+      cases hb : (viewEqString sid j.subscription.sid) with
+      | false => exact h j hj
+      | true =>
+        have hmemInterest : interest ∈ state.interests :=
+          List.mem_of_find?_eq_some hfind
+        have hcons := Nats.Client.Queue.queue_accounting_conserved interest.options
+          interest.subscription [Nats.Client.Queue.Step.receive msg]
+          (h interest hmemInterest)
+        simpa [Nats.Client.Queue.run, Nats.Client.Queue.runAux, Nats.Client.Queue.runAuxRev,
+          Nats.Client.Queue.step]
+          using hcons
 
 /-- Routing a delivery keeps every accounting equation. -/
 private theorem deliverTo_accounted (state : State)
@@ -1091,6 +1277,27 @@ private theorem absorbEffects_accounted (state : State)
         · rename_i hclosed; rw [hphase] at hclosed; cases hclosed
         · try dsimp only
           exact ih state h
+      | flushClosed id =>
+        dsimp only [absorbEffects]
+        split
+        · rename_i hclosed; rw [hphase] at hclosed; cases hclosed
+        · try dsimp only
+          exact ih state h
+      | stale =>
+        dsimp only [absorbEffects]
+        split
+        · rename_i hclosed; rw [hphase] at hclosed; cases hclosed
+        · try dsimp only
+          exact ih state h
+      | authFailure text =>
+        dsimp only [absorbEffects]
+        split
+        · rename_i hclosed; rw [hphase] at hclosed; cases hclosed
+        · split
+          · try dsimp only
+            exact ih _ (closeReconcile_accounted state (some text) h)
+          · try dsimp only
+            exact ih { state with authRetried := true } h
       | report text =>
         dsimp only [absorbEffects]
         split
@@ -1123,6 +1330,27 @@ private theorem absorbEffects_accounted (state : State)
         · rename_i hclosed; rw [hphase] at hclosed; cases hclosed
         · try dsimp only
           exact ih state h
+      | flushClosed id =>
+        dsimp only [absorbEffects]
+        split
+        · rename_i hclosed; rw [hphase] at hclosed; cases hclosed
+        · try dsimp only
+          exact ih state h
+      | stale =>
+        dsimp only [absorbEffects]
+        split
+        · rename_i hclosed; rw [hphase] at hclosed; cases hclosed
+        · try dsimp only
+          exact ih state h
+      | authFailure text =>
+        dsimp only [absorbEffects]
+        split
+        · rename_i hclosed; rw [hphase] at hclosed; cases hclosed
+        · split
+          · try dsimp only
+            exact ih _ (closeReconcile_accounted state (some text) h)
+          · try dsimp only
+            exact ih { state with authRetried := true } h
       | report text =>
         dsimp only [absorbEffects]
         split
@@ -1140,8 +1368,9 @@ private theorem absorbEffects_accounted (state : State)
 theorem absorb_accounted (state : State) (outcome : Connection.Outcome)
     (headers : Option Headers.HeaderBlock) (h : InterestsAccounted state.interests) :
     InterestsAccounted (absorb state outcome headers).state.interests := by
-  exact absorbEffects_accounted { state with connection := outcome.state } headers
-    outcome.effects h
+  simpa [absorb] using
+    absorbEffects_accounted { state with connection := outcome.state } headers
+      outcome.effects h
 
 /-- Ask the session to drain and close.
 
@@ -1174,6 +1403,204 @@ def close (state : State) : Except CommandError Outcome := do
   | phase => throw (.phase phase)
   pure (closeReconcile state none)
 
+/-! ## Commands while a replacement connection is awaited -/
+
+/-- The bytes a publish carries, with the header block's encoding error kept as
+a connection refusal.
+
+This is the same wire command the connected path produces; the offline path
+needs its size before it can decide whether the bounded pending writer has room. -/
+def encodePublish (subject : String) (reply : Option String) (payload : Bytes)
+    (headers : Option Headers.HeaderBlock) : Except String Bytes :=
+  match headers with
+  | none => .ok (encode (.pub subject reply payload))
+  | some block =>
+    match Headers.HeaderBlock.encode block with
+    | .error error => .error s!"publish: invalid header block: {reprStr error}"
+    | .ok headerBytes => .ok (encode (.hpub subject reply headerBytes payload))
+
+/-- Publish while the client is reconnecting: validate the command, then hand
+its whole wire command to the transport's bounded pending writer.
+
+The threshold is Go's pre-append one: a command is refused when the pending byte
+count is already at or above it, and an admitted command is appended whole even
+when it crosses the threshold.  A zero threshold therefore refuses the first
+offline publish.  The call does not consult the lost connection's INFO-derived
+policy, which `Connection.disconnect` cleared; the replacement greeting supplies
+the policy before buffered bytes are written. -/
+def publishWhileReconnecting (state : State) (subject : String)
+    (reply : Option String) (payload : Bytes)
+    (headers : Option Headers.HeaderBlock) (pendingBytes threshold : Nat) :
+    Except CommandError Outcome := do
+  if !isPublishSubject subject then
+    throw (.publishSubject subject)
+  if let some target := reply then
+    if !isPublishSubject target then
+      throw (.publishSubject target)
+  match state.phase with
+  | .open => pure ()
+  | phase => throw (.phase phase)
+  match state.connection.phase with
+  | .awaitingInfo => pure ()
+  | _ => throw (.connection "publish: the connection is not reconnecting")
+  let bytes ←
+    match encodePublish subject reply payload headers with
+    | .ok bytes => pure bytes
+    | .error reason => throw (.connection reason)
+  if pendingBytes ≥ threshold then
+    throw .reconnectBufferExceeded
+  return { state, effects := [.buffer bytes] }
+
+/-- Subscribe while the client is reconnecting: record the interest in the
+session and the connection's replay table, and write nothing until a replacement
+greeting is answered.
+
+The sid is allocated exactly as the connected path allocates it, so the caller's
+handle and later deliveries name the same interest. -/
+def subscribeWhileReconnecting (state : State) (subject : String)
+    (queueGroup : Option String) (options : Options) :
+    Except CommandError (String × Outcome) := do
+  if !isSubscribeSubject subject then
+    throw (.subscribeSubject subject)
+  if let some queue := queueGroup then
+    if !isQueueGroup queue then
+      throw (.queueGroup queue)
+  if !options.valid then
+    throw (.capacity options.queueCapacity)
+  match state.phase with
+  | .open => pure ()
+  | phase => throw (.phase phase)
+  match state.connection.phase with
+  | .awaitingInfo => pure ()
+  | _ => throw (.connection "subscribe: the connection is not reconnecting")
+  let sid := s!"s{state.nextSid}"
+  let subscription : Connection.Subscription := { subject, queueGroup, sid }
+  let interest : Interest := { subscription := { subject, queueGroup, sid }, options }
+  return (sid,
+    { state :=
+        { state with
+            connection :=
+              { state.connection with
+                  subscriptions := state.connection.subscriptions ++ [subscription] }
+            interests := state.interests ++ [interest]
+            nextSid := state.nextSid + 1 }
+      effects := [] })
+
+/-- Unsubscribe while the client is reconnecting.
+
+The interest leaves both the session and the replay table, so the replacement
+handshake has nothing to re-establish for it.  Withdrawing interest is not new
+interest, so it is accepted in the same phases the connected path accepts it. -/
+def unsubscribeWhileReconnecting (state : State) (sid : String) :
+    Except CommandError Outcome := do
+  match state.findInterest sid with
+  | none => throw (.subscription sid)
+  | some _ => pure ()
+  match state.phase with
+  | .closed cause => throw (.phase (.closed cause))
+  | _ => pure ()
+  match state.connection.phase with
+  | .awaitingInfo => pure ()
+  | _ => throw (.connection "unsubscribe: the connection is not reconnecting")
+  return { state :=
+             { state with
+                 connection :=
+                   { state.connection with
+                       subscriptions :=
+                         state.connection.subscriptions.filter
+                           (fun other => other.sid != sid) }
+                 interests :=
+                   state.interests.filter (fun other => other.subscription.sid != sid) }
+           effects := [] }
+
+/-- Walk a request's opening commands into the replay table and the bounded
+writer, in order.
+
+A `SUB` adds its inbox to the connection's current-state table so replay
+subscribes it before any buffered publish; a `PUB` is encoded once and either
+admitted whole or refused at the pre-append threshold.  The recursion
+accumulates effects in order, so the inbox subscription is established before
+the request publish when the handshake replays. -/
+def collectRequestStart (connection : Connection.State) (effects : List Request.Effect)
+    (pendingBytes threshold : Nat) :
+    Except CommandError (Connection.State × List Effect) :=
+  match effects with
+  | [] => .ok (connection, [])
+  | effect :: rest =>
+    match effect with
+    | .subscribe inbox sid =>
+      collectRequestStart
+        { connection with
+            subscriptions := connection.subscriptions ++ [{ subject := inbox, sid }] }
+        rest pendingBytes threshold
+    | .publish subject reply payload headers =>
+      match encodePublish subject (some reply) payload headers with
+      | .error reason => .error (.connection reason)
+      | .ok bytes =>
+        if pendingBytes ≥ threshold then
+          .error .reconnectBufferExceeded
+        else
+          match collectRequestStart connection rest pendingBytes threshold with
+          | .error error => .error error
+          | .ok (connection, later) => .ok (connection, .buffer bytes :: later)
+    | .unsubscribe _ => collectRequestStart connection rest pendingBytes threshold
+    | .settle _ => collectRequestStart connection rest pendingBytes threshold
+
+/-- Begin a request while the client is reconnecting.
+
+The tracker records the request instance, its reply inbox and the caller's
+deadline unchanged; the inbox becomes a replay-table entry so the replacement
+handshake subscribes it before any buffered publish, and the request's `PUB`
+joins the same bounded pending writer as an ordinary offline publish.  A request
+that cannot be appended is refused before its instance is recorded. -/
+def requestWhileReconnecting (state : State) (inboxId : String) (subject : String)
+    (payload : Bytes) (headers : Option Headers.HeaderBlock)
+    (pendingBytes threshold : Nat) : Except CommandError (Nat × Outcome) := do
+  if !isPublishSubject subject then
+    throw (.publishSubject subject)
+  if !isToken inboxId then
+    throw (.inboxId inboxId)
+  match state.phase with
+  | .open => pure ()
+  | phase => throw (.phase phase)
+  match state.connection.phase with
+  | .awaitingInfo => pure ()
+  | _ => throw (.connection "request: the connection is not reconnecting")
+  let started := Request.request state.requests inboxId subject payload headers
+  match collectRequestStart state.connection started.effects pendingBytes threshold with
+  | .error error => throw error
+  | .ok (connection, effects) =>
+    return (started.handle,
+      { state :=
+          { state with
+              connection := connection
+              requests := started.state }
+        effects })
+
+/-- Record a flush the caller asked for while reconnecting.
+
+The flush takes its number now, so the caller's waiter and the later `PONG` name
+the same flush; its `PING` is written after the replacement handshake, which is
+`resendFlushesOnRecovery`.  Nothing is written on the lost connection, and no
+`PONG` from it can settle this flush because `Connection.disconnect` cleared the
+old queue. -/
+def flushWhileReconnecting (state : State) : Except CommandError (Nat × Outcome) := do
+  match state.phase with
+  | .open => pure ()
+  | phase => throw (.phase phase)
+  match state.connection.phase with
+  | .awaitingInfo => pure ()
+  | _ => throw (.connection "flush: the connection is not reconnecting")
+  let id := state.connection.nextFlush
+  return (id,
+    { state :=
+        { state with
+            connection :=
+              { state.connection with
+                  pendingPings := state.connection.pendingPings ++ [.flush id]
+                  nextFlush := id + 1 } }
+      effects := [] })
+
 /-! ## The caller's timers -/
 
 /-- The caller's deadline for one request instance elapsed.
@@ -1187,8 +1614,25 @@ def onTimeout (state : State) (handle : Nat) : Outcome :=
   | .closed _ => { state, effects := [] }
   | _ =>
     let timed := Request.timeout state.requests handle
-    let state := { state with requests := timed.1 }
-    finishDrain { state, effects := translateRequestEffects timed.2 }
+    match state.connection.phase with
+    | .awaitingInfo =>
+      -- During reconnect the inbox is only desired state: removing it from the
+      -- replay table withdraws it without a wire command on a dead connection.
+      let (connection, effects) :=
+        timed.2.foldl
+          (fun (acc : Connection.State × List Effect) effect =>
+            match effect with
+            | .settle settlement => (acc.1, acc.2 ++ [.settle settlement])
+            | .unsubscribe sid =>
+              ({ acc.1 with
+                   subscriptions := acc.1.subscriptions.filter (fun other => other.sid != sid) },
+               acc.2)
+            | _ => acc)
+          (state.connection, [])
+      finishDrain { state := { state with connection, requests := timed.1 }, effects }
+    | _ =>
+      let state := { state with requests := timed.1 }
+      finishDrain { state, effects := translateRequestEffects timed.2 }
 
 /-- The caller's drain deadline elapsed.
 

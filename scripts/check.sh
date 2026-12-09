@@ -97,6 +97,11 @@ lake build Nats.JetStream.Service.Policy.Invariants
 step "packages/transport-tcp: build and checks"
 (cd packages/transport-tcp && lake build && ./.lake/build/bin/nats-transport-tcp-test)
 
+step "packages/transport-tcp: coalesced event counter saturation"
+(cd packages/transport-tcp \
+  && lake build NatsTransport.Client \
+  && timeout 120 lake env lean --run NatsTransportTest/CoalescedEventCounter.lean)
+
 step "packages/transport-ws: build and checks"
 (cd packages/transport-ws && lake build && ./.lake/build/bin/nats-transport-ws-test)
 
@@ -271,51 +276,77 @@ step "packages/transport-tcp: build the scenario modules"
   && lake build \
     NatsTransportTest.ContractCommandPeer \
     NatsTransportTest.ContractServicePeer \
-    NatsTransportTest.ContractServiceFailure)
+    NatsTransportTest.ContractServiceFailure \
+    NatsTransportTest.ContractReconnectPeer)
 
 # The driver list is the one the scenario files name, not a second list here.
+# The selector a `Running` block passes is kept, so the gate runs the accepted
+# scenario rather than a driver's default list.  When one contract names both a
+# bare command and a selected one for the same driver, the selected form is the
+# only invocation, so the gate never falls back to a no-argument aggregate.
 # A scenario file that cannot be read is a failure, not a partial list: grep
 # exits 1 when nothing matches, which falls through to the empty-list error
 # below, and any higher status (an unreadable or missing file) stops the gate.
 step "packages/transport-tcp: derive the scenario drivers"
 grep_status=0
 driver_matches="$(
-  grep -hoE 'lake env lean --run NatsTransportTest/[A-Za-z0-9_]+\.lean' \
+  grep -hoE 'lake env lean --run NatsTransportTest/[A-Za-z0-9_]+\.lean[^'"'"'`]*' \
     packages/transport-tcp/tests/*.md
 )" || grep_status=$?
 if (( grep_status > 1 )); then
   echo "cannot read the scenario files under packages/transport-tcp/tests/*.md" >&2
   exit 1
 fi
-driver_names="$(
+driver_invocations="$(
   if [[ -n "$driver_matches" ]]; then
     printf '%s\n' "$driver_matches" \
-      | sed -E 's#.*NatsTransportTest/([A-Za-z0-9_]+)\.lean#\1#' \
+      | sed -E 's#.*NatsTransportTest/([A-Za-z0-9_]+)\.lean(.*)#\1\2#' \
+      | sed -E 's/[[:space:]]+$//' \
       | sort -u
   fi
 )"
-if [[ -z "$driver_names" ]]; then
+if [[ -z "$driver_invocations" ]]; then
   echo "no scenario drivers named under packages/transport-tcp/tests/*.md" >&2
   exit 1
 fi
 
+selected=" "
+while IFS= read -r invocation; do
+  driver="${invocation%% *}"
+  if [[ "$invocation" != "$driver" ]]; then
+    selected+="$driver "
+  fi
+done <<< "$driver_invocations"
+
 drivers=()
-while IFS= read -r driver; do
+driver_args=()
+while IFS= read -r invocation; do
+  driver="${invocation%% *}"
+  args="${invocation#"$driver"}"
+  if [[ -z "$args" && "$selected" == *" $driver "* ]]; then
+    continue
+  fi
   if [[ ! -f "packages/transport-tcp/NatsTransportTest/$driver.lean" ]]; then
     echo "scenario driver NatsTransportTest/$driver.lean is named under" \
       "packages/transport-tcp/tests but has no file" >&2
     exit 1
   fi
   drivers+=("$driver")
-done <<< "$driver_names"
+  driver_args+=("$args")
+done <<< "$driver_invocations"
 
 printf 'scenario drivers, transport-tcp (%d): %s\n' \
   "${#drivers[@]}" "${drivers[*]}"
 
-for driver in "${drivers[@]}"; do
-  step "packages/transport-tcp: driver $driver"
+for index in "${!drivers[@]}"; do
+  driver="${drivers[$index]}"
+  args=()
+  if [[ -n "${driver_args[$index]}" ]]; then
+    read -r -a args <<< "${driver_args[$index]}"
+  fi
+  step "packages/transport-tcp: driver $driver ${args[*]}"
   (cd packages/transport-tcp \
-    && timeout 120 lake env lean --run "NatsTransportTest/$driver.lean")
+    && timeout 120 lake env lean --run "NatsTransportTest/$driver.lean" "${args[@]}")
 done
 
 step "packages/transport-ws: build the scenario modules"
@@ -443,6 +474,123 @@ if [[ "${NATS_LEAN_SLOW:-0}" == "1" ]]; then
     && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-tls-io \
     && echo 'tls contract: passive-close' \
     && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-tls-passive-close)
+  step "packages/transport-tcp: fake reconnect contract (TCP16a)"
+  (cd packages/transport-tcp \
+    && lake build nats-transport-tcp-contract-reconnect-heartbeat-tcp16a \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-heartbeat-tcp16a TCP16a)
+  step "packages/transport-tcp: reconnect publish/flush selectors (TCP13a/b/d/f/i)"
+  (cd packages/transport-tcp \
+    && lake build nats-transport-tcp-contract-reconnect-publish-flush \
+    && echo 'reconnect publish/flush: TCP13a' \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-publish-flush TCP13a \
+    && echo 'reconnect publish/flush: TCP13b' \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-publish-flush TCP13b \
+    && echo 'reconnect publish/flush: TCP13d' \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-publish-flush TCP13d \
+    && echo 'reconnect publish/flush: TCP13f' \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-publish-flush TCP13f \
+    && echo 'reconnect publish/flush: TCP13i' \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-publish-flush TCP13i)
+  step "packages/transport-tcp: reconnect lifecycle contract (TCP12c)"
+  (cd packages/transport-tcp \
+    && lake build nats-transport-tcp-contract-reconnect-lifecycle \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-lifecycle TCP12c)
+
+  step "packages/transport-tcp: reconnect failures selectors (TCP15a/b/c)"
+  (cd packages/transport-tcp \
+    && lake build nats-transport-tcp-contract-reconnect-failures \
+    && echo 'reconnect failures: TCP15a' \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-failures TCP15a \
+    && echo 'reconnect failures: TCP15b' \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-failures TCP15b \
+    && echo 'reconnect failures: TCP15c' \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-failures TCP15c)
+
+  step "packages/transport-tcp: C1 reconnect routes (slow set)"
+  (cd packages/transport-tcp \
+    && lake build \
+      nats-transport-tcp-contract-reconnect-client-tcp10a \
+      nats-transport-tcp-contract-reconnect-client-tcp10b \
+    && echo 'C1 route: TCP10a plaintext' \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-client-tcp10a TCP10a \
+    && echo 'C1 route: TCP10b verified TLS' \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-client-tcp10b TCP10b)
+
+  step "packages/transport-tcp: TCP18a drain during reconnect (slow set)"
+  (cd packages/transport-tcp \
+    && lake build nats-transport-tcp-contract-reconnect-stop \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-stop)
+
+  step "packages/transport-tcp: TCP11a identity routes (slow set)"
+  (cd packages/transport-tcp \
+    && lake build nats-transport-tcp-contract-reconnect-identity \
+    && echo 'TCP11a-nats' \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-identity TCP11a-nats \
+    && echo 'TCP11a-tls' \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-identity TCP11a-tls)
+
+  step "packages/transport-tcp: TCP10f malformed-tail reconnect (slow set)"
+  (cd packages/transport-tcp \
+    && lake build nats-transport-tcp-contract-reconnect-client-tcp10f \
+    && timeout 120 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-client-tcp10f TCP10f)
+
+  step "packages/transport-tcp: TCP10e partial-frame reconnect (slow set)"
+  (cd packages/transport-tcp \
+    && lake build nats-transport-tcp-contract-reconnect-client \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-client TCP10e)
+
+  step "packages/transport-tcp: TCP10c offline-interest replay (slow set)"
+  (cd packages/transport-tcp \
+    && lake build nats-transport-tcp-contract-reconnect-interests-tcp10c \
+    && timeout 120 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-interests-tcp10c TCP10c)
+
+  step "packages/transport-tcp: TCP10g queue-subscription replay (slow set)"
+  (cd packages/transport-tcp \
+    && lake build nats-transport-tcp-contract-reconnect-queue-tcp10g \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-queue-tcp10g TCP10g)
+
+  step "packages/transport-tcp: TCP14a pending-request replay (slow set)"
+  (cd packages/transport-tcp \
+    && lake build nats-transport-tcp-contract-reconnect-requests-tcp14a \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-requests-tcp14a TCP14a)
+
+  step "packages/transport-tcp: TCP14b offline-request replay (slow set)"
+  (cd packages/transport-tcp \
+    && lake build nats-transport-tcp-contract-reconnect-requests-tcp14b \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-requests-tcp14b TCP14b)
+
+  step "packages/transport-tcp: TCP14c original-deadline replay (slow set)"
+  (cd packages/transport-tcp \
+    && lake build nats-transport-tcp-contract-reconnect-requests-tcp14c \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-requests-tcp14c TCP14c)
+
+  step "packages/transport-tcp: TCP10d finite-limit auto-unsubscribe (slow set)"
+  (cd packages/transport-tcp \
+    && lake build nats-transport-tcp-contract-reconnect-client-tcp10d \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-client-tcp10d TCP10d)
+
+  step "packages/transport-tcp: TCP16e heartbeat/flush routes (slow set)"
+  (cd packages/transport-tcp \
+    && lake build nats-transport-tcp-contract-reconnect-heartbeat-tcp16e \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-heartbeat-tcp16e TCP16e)
+
+  step "packages/transport-tcp: TCP21a fresh-INFO policy routes (slow set)"
+  (cd packages/transport-tcp \
+    && lake build nats-transport-tcp-contract-reconnect-info-tcp21a \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-info-tcp21a TCP21a)
+
+  step "packages/transport-tcp: TCP16f allowReconnect=false stale policy (slow set)"
+  (cd packages/transport-tcp \
+    && lake build nats-transport-tcp-contract-reconnect-heartbeat-tcp16f \
+    && timeout 180 ./.lake/build/bin/nats-transport-tcp-contract-reconnect-heartbeat-tcp16f TCP16f)
+step "packages/transport-tcp: TCP30a plaintext INFO-stage retry (slow set)"
+(cd packages/transport-tcp \
+  && lake build NatsTransportTest.ContractReconnectPeer \
+  && timeout 120 lake env lean --run NatsTransportTest/ContractReconnectTimeoutTcp30a.lean TCP30a)
+step "packages/transport-tcp: TCP16g initial-retry heartbeat cause (slow set)"
+(cd packages/transport-tcp \
+  && lake build NatsTransportTest.ContractReconnectPeer \
+  && timeout 120 lake env lean --run NatsTransportTest/ContractReconnectInitialRetryHeartbeatTcp16g.lean TCP16g)
 else
-  printf '== slow contracts (NATS_LEAN_SLOW=1 to run): LeanIn channel/client TLS/WSS selectors, four transport-ws WSS and nine transport-tcp direct-TLS executables\n'
+  printf '== slow contracts (NATS_LEAN_SLOW=1 to run): LeanIn channel/client TLS/WSS selectors, four transport-ws WSS, nine transport-tcp direct-TLS executables, the TCP16a and TCP12c reconnect selectors, two TCP10 reconnect route executables (TCP10a, TCP10b), one TCP18a drain-during-retry executable, and one TCP11a identity executable (TCP11a-nats, TCP11a-tls), and one TCP10f malformed-tail executable (TCP10f), and one TCP10c offline-interest replay executable (TCP10c), and one TCP10g queue-subscription replay executable (TCP10g), and one TCP14a pending-request replay executable (TCP14a), and one TCP14b offline-request replay executable (TCP14b), and one TCP14c original-deadline replay executable (TCP14c), and one TCP10d finite-limit auto-unsubscribe executable (TCP10d), and one TCP16e heartbeat/flush executable covering nats:// and verified tls://, and one TCP21a fresh-INFO policy executable covering nats:// and verified tls://, and one TCP16f allowReconnect=false stale-heartbeat policy executable (TCP16f), and one TCP30a plaintext INFO-stage retry selector (TCP30a), one TCP16g initial-retry heartbeat-cause selector (TCP16g), one TCP10e partial-frame reconnect executable (TCP10e), one TCP11e initial-start-timeout selector (TCP11e), and the TCP13a/TCP13b/TCP13d/TCP13f publish/flush selectors and TCP15a/TCP15b/TCP15c failure selectors.\n'
 fi

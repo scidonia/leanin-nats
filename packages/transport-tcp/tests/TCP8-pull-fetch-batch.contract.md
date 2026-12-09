@@ -198,6 +198,13 @@ From `packages/transport-tcp`:
 
     timeout 60 nix develop -c lake build NatsTransportTest.Checks NatsTransportTest.ContractFetchBatch && timeout 60 nix develop -c lake env lean --run NatsTransportTest/ContractFetchBatch.lean
 
+With no argument every scenario runs. Passing `TCP8g` runs only the
+cleanup-refusal scenario:
+
+    timeout 60 nix develop -c lake build NatsTransportTest.Checks NatsTransportTest.ContractFetchBatch && timeout 60 nix develop -c lake env lean --run NatsTransportTest/ContractFetchBatch.lean TCP8g
+
+Any other argument prints the accepted command shape and exits `2`.
+
 A passing run prints one `PASS` line per scenario and exits `0`. A valid request
 that does not return its deliveries, a retained message whose parsed fields
 differ, a refusal that is not `ClientError.fetchRequest`, a refusal that left a

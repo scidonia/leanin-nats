@@ -70,6 +70,10 @@
           # targets and `-lssl -lcrypto` links need the library and headers in
           # the shell.
           openssl
+          # The fake TLS terminator the TCP contract driver starts for the
+          # advertised `tls://` route.  It comes from the locked nixpkgs input,
+          # never from a host profile.
+          socat
           # LeanIn's `netuv` socket shim compiles against libuv's headers
           # (`uv.h`, in the `dev` output) and links `-luv`; the smoke
           # executable links the same library, so both outputs are here.

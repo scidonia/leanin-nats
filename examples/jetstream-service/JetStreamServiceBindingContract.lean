@@ -855,7 +855,7 @@ reported by the scenario's own assertion rather than by this wait. -/
 private partial def awaitPush (answered : Subscription) (term : Subscription) (cid : Nat)
     (deadline : Nat) (answeredReceipt termReceipt : IO.Ref (Option String)) :
     IO (List String) := do
-  match ← Std.CloseableChannel.tryRecv answered.mailbox with
+  match ← answered.tryNext with
   | some message =>
     let text :=
       match Nats.Wire.viewText? message.payload with
@@ -863,7 +863,7 @@ private partial def awaitPush (answered : Subscription) (term : Subscription) (c
       | none => s!"<a payload of {message.payload.size} bytes that is not UTF-8 text>"
     answeredReceipt.set (some text)
   | none => pure ()
-  match ← Std.CloseableChannel.tryRecv term.mailbox with
+  match ← term.tryNext with
   | some message =>
     let text :=
       match Nats.Wire.viewText? message.payload with
@@ -882,7 +882,7 @@ private partial def awaitPush (answered : Subscription) (term : Subscription) (c
 the deadline passes. -/
 private partial def awaitPull (subscription : Subscription) (cid : Nat)
     (deadline : Nat) (receipt : IO.Ref (Option String)) : IO (List String) := do
-  match ← Std.CloseableChannel.tryRecv subscription.mailbox with
+  match ← subscription.tryNext with
   | some message =>
     let text :=
       match Nats.Wire.viewText? message.payload with
