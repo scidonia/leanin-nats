@@ -1,5 +1,5 @@
 import LeanIn.Net.Tcp
-import LeanIn.Net.Tls
+import NatsTransport.LeanIn.Tls
 import NatsTransport.LeanIn.WebSocket
 import LeanIn.Runtime.Time
 
