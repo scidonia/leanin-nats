@@ -3033,7 +3033,8 @@ private def c15ReadReset : IO (List Relation) := do
     let clock := Runtime.Clock.live hooks
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
     let client ← startClient
-      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000,
+        allowReconnect := false }
     publishClient client "l2.s4.c15.read.control" "control".toUTF8
     let payload := ByteArray.mk (Array.replicate (1024 * 1024) (120 : UInt8))
     let handle ← Task.MonadAsync.spawn
@@ -3126,7 +3127,7 @@ private def c15TlsTruncation : IO (List Relation) := do
           let _ ← Task.MonadAsync.spawn (peer.watchTruncate)
           let client ← startClient
             { endpoint := .tls "127.0.0.1" peer.port { caFile := some cert } 65536,
-              connectTimeoutMs := 5000 }
+              connectTimeoutMs := 5000, allowReconnect := false }
           peer.truncateNow
           let deadline ← liftIOAsync (do return (← clock.now) + 5000000000)
           match ← awaitPeerLog clock peer.events
@@ -3660,7 +3661,8 @@ private def c19PeerClose : IO (List Relation) := do
     let clock := Runtime.Clock.live hooks
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
     let client ← startClient
-      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000,
+        allowReconnect := false }
     let waiter ← Task.MonadAsync.spawn do
       liftIOAsync (peer.note "waiter parked")
       let result ← captureClient (Nats.Transport.LeanIn.Client.waitClosedDetailed client)
@@ -3771,7 +3773,8 @@ private def c19TransportCause : IO (List Relation) := do
     let clock := Runtime.Clock.live hooks
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
     let client ← startClient
-      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000,
+        allowReconnect := false }
     let subscription ← subscribeClient client "l2.s4.c19.subject"
     let first? ← nextWithin clock 5000 subscription
     unless matchesNext "l2.s4.c19.subject" "control-c19" first? do
@@ -4002,7 +4005,8 @@ private def c19PeerCloseCleanupErrorRetrieved : IO (List Relation) := do
       let clock := Runtime.Clock.live hooks
       let _ ← Task.MonadAsync.spawn (peer.serve hooks)
       let client ← startClient
-        { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+        { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000,
+          allowReconnect := false }
       liftIOAsync clearCloseGate
       liftIOAsync (setCloseTestMode "hold-before-release-then-inject")
       let waiter ← Task.MonadAsync.spawn do
@@ -4208,7 +4212,8 @@ private def c20TransportTerminal : IO (List Relation) := do
     let clock := Runtime.Clock.live hooks
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
     let client ← startClient
-      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000,
+        allowReconnect := false }
     publishClient client "l2.s4.c20.transport.control" "c20-control".toUTF8
     let controlDeadline ← liftIOAsync (do return (← clock.now) + 5000000000)
     match ← awaitPeerLog clock peer.events

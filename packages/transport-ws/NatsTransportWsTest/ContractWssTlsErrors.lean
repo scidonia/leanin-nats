@@ -126,7 +126,8 @@ private def expectTlsIoEnd (broker : WssBroker) : IO (Option String) := do
         scheme := .wss
         port := broker.port
         caFile := some broker.caFile
-        connectTimeoutMs := 5000 } with
+        connectTimeoutMs := 5000
+        allowReconnect := false } with
   | .refused error =>
       pure (some s!"the client did not start against the valid listener: {describe error}")
   | .raised message =>
