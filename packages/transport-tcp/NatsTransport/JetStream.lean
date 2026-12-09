@@ -121,7 +121,7 @@ private partial def awaitApplicationResult (client : Client)
   let now ← IO.monoMsNow
   if deadline ≤ now then
     return .ok (Nats.JetStream.Submit.Route.step route .resultDeadline)
-  match ← Std.CloseableChannel.tryRecv subscription.mailbox with
+  match ← subscription.tryNext with
   | some message =>
     -- The message is already taken, so the deadline is read again: one
     -- observed at or after it is discarded rather than settling `.replied`.
@@ -133,7 +133,7 @@ private partial def awaitApplicationResult (client : Client)
   | none =>
     let wait ← Async.block do
       let arriving : Selectable ApplicationWait :=
-        { selector := Std.CloseableChannel.recvSelector subscription.mailbox
+        { selector := subscription.nextSelector
           cont := fun
             | some message => pure (.message message)
             | none => pure .ended }

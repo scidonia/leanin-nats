@@ -27,8 +27,6 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
       - run: nix flake check --print-build-logs
-      # The sandboxed check runs builds and pure checks; the live example
-      # scenarios start brokers and client processes, so they run here in the
-      # workspace gate, unsandboxed, exactly as a local run does.
-      - name: workspace gate (live example scenarios)
-        run: nix develop -c bash scripts/check.sh
+      # CI runs the sandboxed build/pure gate only. The live workspace gate
+      # starts brokers and client processes and is not stable on GitHub Actions;
+      # it remains the local live authority. See the CI-gaps issue.

@@ -133,9 +133,12 @@ private theorem deliveriesOf_none (effects : List Effect)
     have hrest := ih (fun e he => h e (List.mem_cons_of_mem _ he))
     cases effect with
     | send bytes => exact hrest
+    | buffer bytes => exact hrest
     | deliver sid msg => exact absurd rfl (hhead sid msg)
     | event event => exact hrest
     | settle settlement => exact hrest
+    | flushClosed id => exact hrest
+    | reconnect cause => exact hrest
     | closed cause => exact hrest
 
 /-- An effect list with no event projects to no event. -/
@@ -149,9 +152,12 @@ private theorem eventsOf_none (effects : List Effect)
     have hrest := ih (fun e he => h e (List.mem_cons_of_mem _ he))
     cases effect with
     | send bytes => exact hrest
+    | buffer bytes => exact hrest
     | deliver sid msg => exact hrest
     | event event => exact absurd rfl (hhead event)
     | settle settlement => exact hrest
+    | flushClosed id => exact hrest
+    | reconnect cause => exact hrest
     | closed cause => exact hrest
 
 /-- An effect list with no close projects to no close. -/
@@ -165,9 +171,12 @@ private theorem closesOf_none (effects : List Effect)
     have hrest := ih (fun e he => h e (List.mem_cons_of_mem _ he))
     cases effect with
     | send bytes => exact hrest
+    | buffer bytes => exact hrest
     | deliver sid msg => exact hrest
     | event event => exact hrest
     | settle settlement => exact hrest
+    | flushClosed id => exact hrest
+    | reconnect cause => exact hrest
     | closed cause => exact absurd rfl (hhead cause)
 
 /-- An event at the head of an effect list is one of the list's events. -/
@@ -181,9 +190,12 @@ private theorem mem_eventsOf_tail {effect : Effect} (rest : List Effect) (event 
     (h : event ∈ eventsOf rest) : event ∈ eventsOf (effect :: rest) := by
   cases effect with
   | send bytes => exact h
+  | buffer bytes => exact h
   | deliver sid msg => exact h
   | event other => exact List.mem_cons_of_mem _ h
   | settle settlement => exact h
+  | flushClosed id => exact h
+  | reconnect cause => exact h
   | closed cause => exact h
 
 /-- An event carried by an effect list is one of the list's events. -/
@@ -691,17 +703,22 @@ private theorem greet_shape (state : Connection.State) (json : String) :
     · cases hphase : state.phase <;> simp [hphase, Connection.failure]
     · exact Or.inr (Or.inl (handshake_ok_send state _ _ (by assumption)))
 
-/-- A complaint's effects are a report, a close, or none. -/
+/-- A complaint's effects are a report, an authorization-failure report, a
+close, or none. -/
 private theorem complaint_shape (state : Connection.State) (message : String) :
     (Connection.complaint state message).effects = [] ∨
     (∃ text, (Connection.complaint state message).effects =
       [Connection.Effect.report text]) ∨
+    (∃ text, (Connection.complaint state message).effects =
+      [Connection.Effect.authFailure text]) ∨
     (∃ cause, (Connection.complaint state message).effects =
       [Connection.Effect.closed (some cause)]) := by
   unfold Connection.complaint
   split
   · exact Or.inr (Or.inl ⟨_, rfl⟩)
-  · cases hphase : state.phase <;> simp [hphase, Connection.failure]
+  · split
+    · exact Or.inr (Or.inr (Or.inl ⟨_, rfl⟩))
+    · cases hphase : state.phase <;> simp [hphase, Connection.failure]
 
 /-- A later `INFO`'s effects are a close or none. -/
 private theorem update_shape (state : Connection.State) (json : String) :
@@ -714,25 +731,32 @@ private theorem update_shape (state : Connection.State) (json : String) :
   · exact Or.inl rfl
 
 /-- A flush acknowledgement's effects are the acknowledgement and, when the drain
-completes, one clean close. -/
+completes, one clean close; a heartbeat-purpose PONG in a draining connection
+with no flush purpose left is the clean close alone. -/
 private theorem acknowledged_shape (state : Connection.State) :
     (Connection.acknowledged state).effects = [] ∨
     (∃ id, (Connection.acknowledged state).effects =
       [Connection.Effect.flushAcked id]) ∨
     (∃ id, (Connection.acknowledged state).effects =
-      [Connection.Effect.flushAcked id, Connection.Effect.closed none]) := by
+      [Connection.Effect.flushAcked id, Connection.Effect.closed none]) ∨
+    (Connection.acknowledged state).effects = [Connection.Effect.closed none] := by
   unfold Connection.acknowledged
   split
   · exact Or.inl rfl
-  · rename_i id rest _
-    cases hphase : state.phase
-    · exact Or.inr (Or.inl ⟨id, by simp [hphase]⟩)
-    · exact Or.inr (Or.inl ⟨id, by simp [hphase]⟩)
-    · cases hrest : rest.isEmpty with
-      | true => exact Or.inr (Or.inr ⟨id, by simp [hphase, hrest]⟩)
-      | false => exact Or.inr (Or.inl ⟨id, by simp [hphase, hrest]⟩)
-    · exact Or.inr (Or.inl ⟨id, by simp [hphase]⟩)
-    · exact Or.inr (Or.inl ⟨id, by simp [hphase]⟩)
+  · rename_i purpose rest _
+    cases purpose with
+    | heartbeat =>
+      by_cases hd : state.phase = .draining
+      · by_cases he : Connection.flushIdsOf rest = []
+        · exact Or.inr (Or.inr (Or.inr (by simp [hd, he])))
+        · exact Or.inl (by simp [hd, he])
+      · exact Or.inl (by simp [hd])
+    | flush id =>
+      by_cases hd : state.phase = .draining
+      · by_cases he : Connection.flushIdsOf rest = []
+        · exact Or.inr (Or.inr (Or.inl ⟨id, by simp [hd, he]⟩))
+        · exact Or.inr (Or.inl ⟨id, by simp [hd, he]⟩)
+      · exact Or.inr (Or.inl ⟨id, by simp [hd]⟩)
 
 /-- A delivery's effects are the delivery, a close, or none. -/
 private theorem deliver_shape (state : Connection.State) (subject sid : View)
@@ -833,119 +857,136 @@ private theorem inbound_step_shape (state : Connection.State) (frame : ServerMes
       [Connection.Effect.deliver delivery]) ∨
     (∃ text, (Inbound.step state frame).effects =
       [Connection.Effect.report text]) ∨
+    (∃ text, (Inbound.step state frame).effects =
+      [Connection.Effect.authFailure text]) ∨
     (∃ cause, (Inbound.step state frame).effects =
       [Connection.Effect.closed (some cause)]) ∨
     (∃ id, (Inbound.step state frame).effects = [Connection.Effect.flushAcked id]) ∨
     (∃ id, (Inbound.step state frame).effects =
-      [Connection.Effect.flushAcked id, Connection.Effect.closed none]) := by
+      [Connection.Effect.flushAcked id, Connection.Effect.closed none]) ∨
+    (Inbound.step state frame).effects = [Connection.Effect.closed none] := by
   cases hphase : state.phase
   · cases frame with
     | info json =>
       rcases greet_shape state json with h | ⟨b, hb⟩ | ⟨c, hc⟩
       · exact Or.inl (by simp [Inbound.step, hphase, Connection.step, h])
       · exact Or.inr (Or.inl ⟨b, by simp [Inbound.step, hphase, Connection.step, hb]⟩)
-      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨c, by
-          simp [Inbound.step, hphase, Connection.step, hc]⟩))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨c, by
+          simp [Inbound.step, hphase, Connection.step, hc]⟩)))))
     | msg m =>
       simp only [Inbound.step, Inbound.guarded, hphase, Connection.step, Connection.failure]
       split <;> (try split) <;>
-        exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨_, rfl⟩))))
+        exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨_, rfl⟩)))))
     | hmsg m =>
       simp only [Inbound.step, Inbound.guarded, hphase, Connection.step, Connection.failure]
       split <;> (try split) <;>
-        exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨_, rfl⟩))))
+        exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨_, rfl⟩)))))
     | ok => exact Or.inl (by simp [Inbound.step, hphase, Connection.step])
     | err message =>
-      rcases complaint_shape state message with h | ⟨t, ht⟩ | ⟨c, hc⟩
+      rcases complaint_shape state message with h | ⟨t, ht⟩ | ⟨a, ha⟩ | ⟨c, hc⟩
       · exact Or.inl (by simp [Inbound.step, hphase, Connection.step, h])
       · exact Or.inr (Or.inr (Or.inr (Or.inl ⟨t, by
           simp [Inbound.step, hphase, Connection.step, ht]⟩)))
-      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨c, by
-          simp [Inbound.step, hphase, Connection.step, hc]⟩))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨a, by
+          simp [Inbound.step, hphase, Connection.step, ha]⟩))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨c, by
+          simp [Inbound.step, hphase, Connection.step, hc]⟩)))))
     | ping =>
-      exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl
+      exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl
         ⟨"the server sent PING before the handshake, when only INFO may arrive", by
-          simp [Inbound.step, hphase, Connection.step, Connection.failure]⟩))))
+          simp [Inbound.step, hphase, Connection.step, Connection.failure]⟩)))))
     | pong =>
-      exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl
+      exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl
         ⟨"the server sent PONG before the handshake, when only INFO may arrive", by
-          simp [Inbound.step, hphase, Connection.step, Connection.failure]⟩))))
+          simp [Inbound.step, hphase, Connection.step, Connection.failure]⟩)))))
   · -- connected
     cases frame with
     | info json =>
       rcases update_shape state json with h | ⟨c, hc⟩
       · exact Or.inl (by simp [Inbound.step, hphase, Connection.step,
           Connection.applyFrame, h])
-      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨c, by
-          simp [Inbound.step, hphase, Connection.step, Connection.applyFrame, hc]⟩))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨c, by
+          simp [Inbound.step, hphase, Connection.step, Connection.applyFrame, hc]⟩)))))
     | msg m =>
       rcases guarded_msg_shape state m with h | ⟨d, hd⟩ | ⟨c, hc⟩
       · exact Or.inl (by simpa [Inbound.step, hphase] using h)
       · exact Or.inr (Or.inr (Or.inl ⟨d, by simpa [Inbound.step, hphase] using hd⟩))
-      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨c, by simpa [Inbound.step, hphase] using hc⟩))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨c, by
+          simpa [Inbound.step, hphase] using hc⟩)))))
     | hmsg m =>
       rcases guarded_hmsg_shape state m with h | ⟨d, hd⟩ | ⟨c, hc⟩
       · exact Or.inl (by simpa [Inbound.step, hphase] using h)
       · exact Or.inr (Or.inr (Or.inl ⟨d, by simpa [Inbound.step, hphase] using hd⟩))
-      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨c, by simpa [Inbound.step, hphase] using hc⟩))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨c, by
+          simpa [Inbound.step, hphase] using hc⟩)))))
     | ok => exact Or.inl (by simp [Inbound.step, hphase, Connection.step, Connection.applyFrame])
     | err message =>
-      rcases complaint_shape state message with h | ⟨t, ht⟩ | ⟨c, hc⟩
+      rcases complaint_shape state message with h | ⟨t, ht⟩ | ⟨a, ha⟩ | ⟨c, hc⟩
       · exact Or.inl (by simp [Inbound.step, hphase, Connection.step,
           Connection.applyFrame, h])
       · exact Or.inr (Or.inr (Or.inr (Or.inl ⟨t, by
           simp [Inbound.step, hphase, Connection.step, Connection.applyFrame, ht]⟩)))
-      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨c, by
-          simp [Inbound.step, hphase, Connection.step, Connection.applyFrame, hc]⟩))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨a, by
+          simp [Inbound.step, hphase, Connection.step, Connection.applyFrame, ha]⟩))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨c, by
+          simp [Inbound.step, hphase, Connection.step, Connection.applyFrame, hc]⟩)))))
     | ping =>
       exact Or.inr (Or.inl ⟨encode .pong, by simp [Inbound.step, hphase, Connection.step,
         Connection.applyFrame]⟩)
     | pong =>
-      rcases acknowledged_shape state with h | ⟨id, hid⟩ | ⟨id, hid⟩
+      rcases acknowledged_shape state with h | ⟨id, hid⟩ | ⟨id, hid⟩ | hclean
       · exact Or.inl (by simp [Inbound.step, hphase, Connection.step,
           Connection.applyFrame, h])
-      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨id, by
-          simp [Inbound.step, hphase, Connection.step, Connection.applyFrame, hid]⟩)))))
-      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨id, by
-          simp [Inbound.step, hphase, Connection.step, Connection.applyFrame, hid]⟩)))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨id, by
+          simp [Inbound.step, hphase, Connection.step, Connection.applyFrame, hid]⟩))))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨id, by
+          simp [Inbound.step, hphase, Connection.step, Connection.applyFrame, hid]⟩)))))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (by
+          simpa [Inbound.step, hphase, Connection.step, Connection.applyFrame] using hclean))))))))
   · -- draining
     cases frame with
     | info json =>
       rcases update_shape state json with h | ⟨c, hc⟩
       · exact Or.inl (by simp [Inbound.step, hphase, Connection.step,
           Connection.applyFrame, h])
-      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨c, by
-          simp [Inbound.step, hphase, Connection.step, Connection.applyFrame, hc]⟩))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨c, by
+          simp [Inbound.step, hphase, Connection.step, Connection.applyFrame, hc]⟩)))))
     | msg m =>
       rcases guarded_msg_shape state m with h | ⟨d, hd⟩ | ⟨c, hc⟩
       · exact Or.inl (by simpa [Inbound.step, hphase] using h)
       · exact Or.inr (Or.inr (Or.inl ⟨d, by simpa [Inbound.step, hphase] using hd⟩))
-      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨c, by simpa [Inbound.step, hphase] using hc⟩))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨c, by
+          simpa [Inbound.step, hphase] using hc⟩)))))
     | hmsg m =>
       rcases guarded_hmsg_shape state m with h | ⟨d, hd⟩ | ⟨c, hc⟩
       · exact Or.inl (by simpa [Inbound.step, hphase] using h)
       · exact Or.inr (Or.inr (Or.inl ⟨d, by simpa [Inbound.step, hphase] using hd⟩))
-      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨c, by simpa [Inbound.step, hphase] using hc⟩))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨c, by
+          simpa [Inbound.step, hphase] using hc⟩)))))
     | ok => exact Or.inl (by simp [Inbound.step, hphase, Connection.step, Connection.applyFrame])
     | err message =>
-      rcases complaint_shape state message with h | ⟨t, ht⟩ | ⟨c, hc⟩
+      rcases complaint_shape state message with h | ⟨t, ht⟩ | ⟨a, ha⟩ | ⟨c, hc⟩
       · exact Or.inl (by simp [Inbound.step, hphase, Connection.step,
           Connection.applyFrame, h])
       · exact Or.inr (Or.inr (Or.inr (Or.inl ⟨t, by
           simp [Inbound.step, hphase, Connection.step, Connection.applyFrame, ht]⟩)))
-      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨c, by
-          simp [Inbound.step, hphase, Connection.step, Connection.applyFrame, hc]⟩))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨a, by
+          simp [Inbound.step, hphase, Connection.step, Connection.applyFrame, ha]⟩))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨c, by
+          simp [Inbound.step, hphase, Connection.step, Connection.applyFrame, hc]⟩)))))
     | ping =>
       exact Or.inr (Or.inl ⟨encode .pong, by simp [Inbound.step, hphase, Connection.step,
         Connection.applyFrame]⟩)
     | pong =>
-      rcases acknowledged_shape state with h | ⟨id, hid⟩ | ⟨id, hid⟩
+      rcases acknowledged_shape state with h | ⟨id, hid⟩ | ⟨id, hid⟩ | hclean
       · exact Or.inl (by simp [Inbound.step, hphase, Connection.step,
           Connection.applyFrame, h])
-      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨id, by
-          simp [Inbound.step, hphase, Connection.step, Connection.applyFrame, hid]⟩)))))
-      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨id, by
-          simp [Inbound.step, hphase, Connection.step, Connection.applyFrame, hid]⟩)))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨id, by
+          simp [Inbound.step, hphase, Connection.step, Connection.applyFrame, hid]⟩))))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨id, by
+          simp [Inbound.step, hphase, Connection.step, Connection.applyFrame, hid]⟩)))))))
+      · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (by
+          simpa [Inbound.step, hphase, Connection.step, Connection.applyFrame] using hclean))))))))
   · -- closed
     cases frame <;> exact Or.inl (by simp [Inbound.step, hphase])
   · -- failed
@@ -958,7 +999,8 @@ private theorem inbound_step_close_last (state : Connection.State) (frame : Serv
       ∃ pre, (Inbound.step state frame).effects =
         pre ++ [Connection.Effect.closed cause]) := by
   rcases inbound_step_shape state frame with
-    h | ⟨b, h⟩ | ⟨d, h⟩ | ⟨t, h⟩ | ⟨c, h⟩ | ⟨id, h⟩ | ⟨id, h⟩
+    h | ⟨b, h⟩ | ⟨d, h⟩ | ⟨t, h⟩ | ⟨a, h⟩ | ⟨c, h⟩ | ⟨id, h⟩ | ⟨id, h⟩ | hclean
+  · rw [h]; simp [connectionCloses]
   · rw [h]; simp [connectionCloses]
   · rw [h]; simp [connectionCloses]
   · rw [h]; simp [connectionCloses]
@@ -978,6 +1020,13 @@ private theorem inbound_step_close_last (state : Connection.State) (frame : Serv
       simp at hmem
       subst hmem
       exact ⟨[Connection.Effect.flushAcked id], by simp⟩
+  · rw [hclean]
+    constructor
+    · simp [connectionCloses]
+    · intro cause hmem
+      simp only [List.mem_singleton] at hmem
+      cases hmem
+      exact ⟨[], rfl⟩
 
 /-- A frame that closes delivers nothing. -/
 private theorem inbound_step_close_no_delivery (state : Connection.State)
@@ -985,7 +1034,8 @@ private theorem inbound_step_close_no_delivery (state : Connection.State)
     (h : Connection.Effect.closed cause ∈ (Inbound.step state frame).effects) :
     connectionDeliveries (Inbound.step state frame).effects = [] := by
   rcases inbound_step_shape state frame with
-    hshape | ⟨b, hshape⟩ | ⟨d, hshape⟩ | ⟨t, hshape⟩ | ⟨c, hshape⟩ | ⟨id, hshape⟩ | ⟨id, hshape⟩
+    hshape | ⟨b, hshape⟩ | ⟨d, hshape⟩ | ⟨t, hshape⟩ | ⟨a, hshape⟩ | ⟨c, hshape⟩ | ⟨id, hshape⟩ | ⟨id, hshape⟩ | hclean
+  · rw [hshape] at h; simp at h
   · rw [hshape] at h; simp at h
   · rw [hshape] at h; simp at h
   · rw [hshape] at h; simp at h
@@ -993,6 +1043,7 @@ private theorem inbound_step_close_no_delivery (state : Connection.State)
   · rw [hshape]; simp [connectionDeliveries]
   · rw [hshape] at h; simp at h
   · rw [hshape]; simp [connectionDeliveries]
+  · rw [hclean]; simp [connectionDeliveries]
 
 /-- A clean close reports nothing. -/
 private theorem inbound_step_clean_close_no_report (state : Connection.State)
@@ -1001,7 +1052,8 @@ private theorem inbound_step_clean_close_no_report (state : Connection.State)
       (Inbound.step state frame).effects) :
     connectionReports (Inbound.step state frame).effects = [] := by
   rcases inbound_step_shape state frame with
-    hshape | ⟨b, hshape⟩ | ⟨d, hshape⟩ | ⟨t, hshape⟩ | ⟨c, hshape⟩ | ⟨id, hshape⟩ | ⟨id, hshape⟩
+    hshape | ⟨b, hshape⟩ | ⟨d, hshape⟩ | ⟨t, hshape⟩ | ⟨a, hshape⟩ | ⟨c, hshape⟩ | ⟨id, hshape⟩ | ⟨id, hshape⟩ | hclean
+  · rw [hshape] at h; simp at h
   · rw [hshape] at h; simp at h
   · rw [hshape] at h; simp at h
   · rw [hshape] at h; simp at h
@@ -1009,6 +1061,7 @@ private theorem inbound_step_clean_close_no_report (state : Connection.State)
   · rw [hshape] at h; simp at h
   · rw [hshape] at h; simp at h
   · rw [hshape]; simp [connectionReports]
+  · rw [hclean]; simp [connectionReports]
 
 /-- A frame that reports does not close. -/
 private theorem inbound_step_report_no_close (state : Connection.State)
@@ -1016,7 +1069,7 @@ private theorem inbound_step_report_no_close (state : Connection.State)
     (h : Connection.Effect.report text ∈ (Inbound.step state frame).effects) :
     connectionCloses (Inbound.step state frame).effects = [] := by
   rcases inbound_step_shape state frame with
-    hshape | ⟨b, hshape⟩ | ⟨d, hshape⟩ | ⟨t, hshape⟩ | ⟨c, hshape⟩ | ⟨id, hshape⟩ | ⟨id, hshape⟩
+    hshape | ⟨b, hshape⟩ | ⟨d, hshape⟩ | ⟨t, hshape⟩ | ⟨a, hshape⟩ | ⟨c, hshape⟩ | ⟨id, hshape⟩ | ⟨id, hshape⟩ | hclean
   · rw [hshape] at h; simp at h
   · rw [hshape] at h; simp at h
   · rw [hshape] at h; simp at h
@@ -1024,6 +1077,8 @@ private theorem inbound_step_report_no_close (state : Connection.State)
   · rw [hshape] at h; simp at h
   · rw [hshape] at h; simp at h
   · rw [hshape] at h; simp at h
+  · rw [hshape] at h; simp at h
+  · rw [hclean] at h; simp at h
 
 /-! ## Absorbing a connection outcome
 
@@ -1045,101 +1100,6 @@ private theorem deliverTo_phases (state : State) (headers : Option Headers.Heade
   · repeat' split
     all_goals rfl
 
-private theorem absorbEffects_no_close (state : State)
-    (headers : Option Headers.HeaderBlock) (effects : List Connection.Effect)
-    (hno : ∀ cause, Connection.Effect.closed cause ∉ effects) :
-    (absorbEffects state headers effects).1.phase = state.phase ∧
-    (absorbEffects state headers effects).1.connection = state.connection := by
-  induction effects generalizing state with
-  | nil => exact ⟨rfl, rfl⟩
-  | cons effect rest ih =>
-    cases hphase : state.phase with
-    | closed cause => simp [absorbEffects, hphase]
-    | «open» =>
-      cases effect with
-      | closed c => exact absurd (List.mem_cons_self ..) (hno c)
-      | send bytes =>
-        dsimp only [absorbEffects]
-        split
-        · rename_i hclosed; rw [hphase] at hclosed; cases hclosed
-        · try dsimp only
-          have hr := ih state (fun c hc => hno c (List.mem_cons_of_mem _ hc))
-          rw [hphase] at hr
-          exact hr
-      | deliver delivery =>
-        dsimp only [absorbEffects]
-        split
-        · rename_i hclosed; rw [hphase] at hclosed; cases hclosed
-        · try dsimp only
-          have hd := deliverTo_phases state headers delivery
-          rw [hphase] at hd
-          have hr := ih (deliverTo state headers delivery).1
-            (fun c hc => hno c (List.mem_cons_of_mem _ hc))
-          exact ⟨hr.1.trans hd.1, hr.2.trans hd.2⟩
-      | flushAcked id =>
-        dsimp only [absorbEffects]
-        split
-        · rename_i hclosed; rw [hphase] at hclosed; cases hclosed
-        · try dsimp only
-          have hr := ih state (fun c hc => hno c (List.mem_cons_of_mem _ hc))
-          rw [hphase] at hr
-          exact hr
-      | report text =>
-        dsimp only [absorbEffects]
-        split
-        · rename_i hclosed; rw [hphase] at hclosed; cases hclosed
-        · try dsimp only
-          have hr := ih state (fun c hc => hno c (List.mem_cons_of_mem _ hc))
-          rw [hphase] at hr
-          exact hr
-    | draining =>
-      cases effect with
-      | closed c => exact absurd (List.mem_cons_self ..) (hno c)
-      | send bytes =>
-        dsimp only [absorbEffects]
-        split
-        · rename_i hclosed; rw [hphase] at hclosed; cases hclosed
-        · try dsimp only
-          have hr := ih state (fun c hc => hno c (List.mem_cons_of_mem _ hc))
-          rw [hphase] at hr
-          exact hr
-      | deliver delivery =>
-        dsimp only [absorbEffects]
-        split
-        · rename_i hclosed; rw [hphase] at hclosed; cases hclosed
-        · try dsimp only
-          have hd := deliverTo_phases state headers delivery
-          rw [hphase] at hd
-          have hr := ih (deliverTo state headers delivery).1
-            (fun c hc => hno c (List.mem_cons_of_mem _ hc))
-          exact ⟨hr.1.trans hd.1, hr.2.trans hd.2⟩
-      | flushAcked id =>
-        dsimp only [absorbEffects]
-        split
-        · rename_i hclosed; rw [hphase] at hclosed; cases hclosed
-        · try dsimp only
-          have hr := ih state (fun c hc => hno c (List.mem_cons_of_mem _ hc))
-          rw [hphase] at hr
-          exact hr
-      | report text =>
-        dsimp only [absorbEffects]
-        split
-        · rename_i hclosed; rw [hphase] at hclosed; cases hclosed
-        · try dsimp only
-          have hr := ih state (fun c hc => hno c (List.mem_cons_of_mem _ hc))
-          rw [hphase] at hr
-          exact hr
-
-private theorem absorb_no_close (state : State) (outcome : Connection.Outcome)
-    (headers : Option Headers.HeaderBlock)
-    (hno : ∀ cause, Connection.Effect.closed cause ∉ outcome.effects) :
-    (absorb state outcome headers).state.phase = state.phase ∧
-    (absorb state outcome headers).state.connection = outcome.state := by
-  have h := absorbEffects_no_close { state with connection := outcome.state } headers
-    outcome.effects hno
-  exact ⟨h.1, h.2⟩
-
-/-- A terminal session absorbs nothing and keeps its phase. -/
 private theorem absorbEffects_closed_state {state : State}
     {headers : Option Headers.HeaderBlock} {effects : List Connection.Effect}
     {cause : Option String} (h : state.phase = .closed cause) :
@@ -1150,59 +1110,6 @@ private theorem absorbEffects_closed_state {state : State}
 
 /-- A close absorbed before the session is terminal leaves it terminal with that
 cause, whatever follows the close in the connection's effect list. -/
-private theorem absorbEffects_close_phase (state : State)
-    (headers : Option Headers.HeaderBlock) (pre rest : List Connection.Effect)
-    (cause : Option String) (hlive : ∀ c, state.phase ≠ .closed c)
-    (hpre : ∀ effect ∈ pre, ∀ c, effect ≠ Connection.Effect.closed c) :
-    (absorbEffects state headers (pre ++ Connection.Effect.closed cause :: rest)).1.phase
-      = .closed cause := by
-  induction pre generalizing state with
-  | nil =>
-    dsimp only [List.nil_append, absorbEffects]
-    split
-    · rename_i hclosed
-      exact absurd hclosed (hlive _)
-    · rw [absorbEffects_closed_state (closeReconcile_phase state cause)]
-      exact closeReconcile_phase state cause
-  | cons effect pre' ih =>
-    have hhead : ∀ c, effect ≠ Connection.Effect.closed c :=
-      fun c => hpre effect (List.mem_cons_self ..) c
-    have htail : ∀ e ∈ pre', ∀ c, e ≠ Connection.Effect.closed c :=
-      fun e he c => hpre e (List.mem_cons_of_mem _ he) c
-    cases effect with
-    | closed c => exact absurd rfl (hhead c)
-    | send bytes =>
-      simp only [List.cons_append]
-      dsimp only [absorbEffects]
-      split
-      · rename_i hclosed
-        exact absurd hclosed (hlive _)
-      · exact ih state hlive htail
-    | deliver message =>
-      simp only [List.cons_append]
-      dsimp only [absorbEffects]
-      split
-      · rename_i hclosed
-        exact absurd hclosed (hlive _)
-      · have hdeliver := deliverTo_phases state headers message
-        exact ih (deliverTo state headers message).1
-          (fun c hc => hlive c (hdeliver.1 ▸ hc)) htail
-    | flushAcked id =>
-      simp only [List.cons_append]
-      dsimp only [absorbEffects]
-      split
-      · rename_i hclosed
-        exact absurd hclosed (hlive _)
-      · exact ih state hlive htail
-    | report message =>
-      simp only [List.cons_append]
-      dsimp only [absorbEffects]
-      split
-      · rename_i hclosed
-        exact absurd hclosed (hlive _)
-      · exact ih state hlive htail
-
-/-- An `UNSUB` effect names no close. -/
 private theorem closesOf_unsub_head (sid : String) (rest : List Effect) :
     closesOf (Effect.send (encode (ClientCommand.unsub sid none)) :: rest) = closesOf rest :=
   rfl
@@ -1258,91 +1165,6 @@ private theorem deliverTo_closes (state : State) (headers : Option Headers.Heade
     | exact closesOf_eventMap _ _
     | rfl
 
-/-- A close absorbed before the session is terminal is the only close in the
-session effect list, and it is last. -/
-private theorem absorbEffects_closed_closes_last (state : State)
-    (headers : Option Headers.HeaderBlock) (pre rest : List Connection.Effect)
-    (cause : Option String) (hlive : ∀ c, state.phase ≠ .closed c)
-    (hpre : ∀ effect ∈ pre, ∀ c, effect ≠ Connection.Effect.closed c) :
-    closesOf (absorbEffects state headers
-        (pre ++ Connection.Effect.closed cause :: rest)).2 = [cause] ∧
-      ∃ effects, (absorbEffects state headers
-        (pre ++ Connection.Effect.closed cause :: rest)).2
-          = effects ++ [Effect.closed cause] := by
-  induction pre generalizing state with
-  | nil =>
-    dsimp only [List.nil_append, absorbEffects]
-    split
-    · rename_i hclosed
-      exact absurd hclosed (hlive _)
-    · rw [absorbEffects_closed_state (closeReconcile_phase state cause)]
-      obtain ⟨q, hq⟩ := closeReconcile_last state cause
-      refine ⟨?_, q, ?_⟩
-      · rw [List.append_nil, closeReconcile_closes]
-      · rw [hq, List.append_nil]
-  | cons effect pre' ih =>
-    have hhead : ∀ c, effect ≠ Connection.Effect.closed c :=
-      fun c => hpre effect (List.mem_cons_self ..) c
-    have htail : ∀ e ∈ pre', ∀ c, e ≠ Connection.Effect.closed c :=
-      fun e he c => hpre e (List.mem_cons_of_mem _ he) c
-    cases effect with
-    | closed c => exact absurd rfl (hhead c)
-    | send bytes =>
-      simp only [List.cons_append]
-      dsimp only [absorbEffects]
-      split
-      · rename_i hclosed
-        exact absurd hclosed (hlive _)
-      · obtain ⟨hcloses, q, hq⟩ := ih state hlive htail
-        exact ⟨hcloses, Effect.send bytes :: q, by rw [hq]; rfl⟩
-    | deliver message =>
-      simp only [List.cons_append]
-      dsimp only [absorbEffects]
-      split
-      · rename_i hclosed
-        exact absurd hclosed (hlive _)
-      · have hdeliver := deliverTo_phases state headers message
-        obtain ⟨hcloses, q, hq⟩ := ih (deliverTo state headers message).1
-          (fun c hc => hlive c (hdeliver.1 ▸ hc)) htail
-        refine ⟨?_, (deliverTo state headers message).2 ++ q, ?_⟩
-        · rw [closesOf_append, deliverTo_closes, hcloses]
-          rfl
-        · rw [hq, List.append_assoc]
-    | flushAcked id =>
-      simp only [List.cons_append]
-      dsimp only [absorbEffects]
-      split
-      · rename_i hclosed
-        exact absurd hclosed (hlive _)
-      · exact ih state hlive htail
-    | report message =>
-      simp only [List.cons_append]
-      dsimp only [absorbEffects]
-      split
-      · rename_i hclosed
-        exact absurd hclosed (hlive _)
-      · obtain ⟨hcloses, q, hq⟩ := ih state hlive htail
-        exact ⟨hcloses, Effect.event (.report message) :: q, by rw [hq]; rfl⟩
-
-/-- A close absorbed before the session is terminal leaves the session terminal
-with that cause, and that close is the only close in the session effect list and
-the last one. -/
-private theorem absorbEffects_closed_shape (state : State)
-    (headers : Option Headers.HeaderBlock) (pre rest : List Connection.Effect)
-    (cause : Option String) (hlive : ∀ c, state.phase ≠ .closed c)
-    (hpre : ∀ effect ∈ pre, ∀ c, effect ≠ Connection.Effect.closed c) :
-    closesOf (absorbEffects state headers
-        (pre ++ Connection.Effect.closed cause :: rest)).2 = [cause] ∧
-      (absorbEffects state headers
-        (pre ++ Connection.Effect.closed cause :: rest)).1.phase = .closed cause ∧
-      ∃ effects, (absorbEffects state headers
-        (pre ++ Connection.Effect.closed cause :: rest)).2
-          = effects ++ [Effect.closed cause] := by
-  obtain ⟨hcloses, hlast⟩ :=
-    absorbEffects_closed_closes_last state headers pre rest cause hlive hpre
-  exact ⟨hcloses,
-    absorbEffects_close_phase state headers pre rest cause hlive hpre, hlast⟩
-
 /-- A close the session starts itself is its only close, last, and terminal. -/
 private theorem closeWith_closed_shape (state : State) (message : String)
     (hlive : ∀ c, state.phase ≠ .closed c) :
@@ -1362,58 +1184,84 @@ private theorem closeWith_closed_shape (state : State) (message : String)
       closeReconcile_phase state (some message),
       closeReconcile_last state (some message)⟩
 
-/-- Absorbing one frame closes the session exactly where the connection does. -/
-private theorem absorb_step_closes (state : State) (frame : ServerMessage)
+/-- Absorbing one frame yields at most one session close. -/
+private theorem absorb_step_close_count (state : State) (frame : ServerMessage)
     (headers : Option Headers.HeaderBlock)
     (hopen : ∀ cause, state.phase ≠ .closed cause) :
-    closesOf (absorb state (Inbound.step state.connection frame) headers).effects
-      = connectionCloses (Inbound.step state.connection frame).effects := by
+    (closesOf (absorb state (Inbound.step state.connection frame) headers).effects).length
+      ≤ 1 := by
   rcases inbound_step_shape state.connection frame with
-    h | ⟨bytes, h⟩ | ⟨delivery, h⟩ | ⟨text, h⟩ | ⟨cause, h⟩ | ⟨id, h⟩ | ⟨id, h⟩
-  · dsimp only [absorb]
-    rw [h]
-    rfl
-  · dsimp only [absorb]
-    rw [h]
-    cases hphase : state.phase <;>
-      simp [absorbEffects, closesOf, connectionCloses]
-  · dsimp only [absorb]
-    rw [h]
-    cases hphase : state.phase
-    · simp only [absorbEffects, closesOf_append, deliverTo_closes]
-      simp [closesOf, connectionCloses]
-    · simp only [absorbEffects, closesOf_append, deliverTo_closes]
-      simp [closesOf, connectionCloses]
-    · simp only [absorbEffects]
-      simp [closesOf, connectionCloses]
-  · dsimp only [absorb]
-    rw [h]
-    cases hphase : state.phase <;>
-      simp [absorbEffects, closesOf, connectionCloses]
-  · dsimp only [absorb]
-    rw [h]
-    cases hphase : state.phase
-    · simp only [absorbEffects,
-        closeReconcile_closes, List.append_nil]
-      simp [connectionCloses]
-    · simp only [absorbEffects,
-        closeReconcile_closes, List.append_nil]
-      simp [connectionCloses]
-    · exact absurd hphase (hopen _)
-  · dsimp only [absorb]
-    rw [h]
-    cases hphase : state.phase <;>
-      simp [absorbEffects, closesOf, connectionCloses]
-  · dsimp only [absorb]
-    rw [h]
-    cases hphase : state.phase
-    · simp only [absorbEffects,
-        closeReconcile_closes, List.append_nil]
-      simp [connectionCloses]
-    · simp only [absorbEffects,
-        closeReconcile_closes, List.append_nil]
-      simp [connectionCloses]
-    · exact absurd hphase (hopen _)
+    h | ⟨bytes, h⟩ | ⟨delivery, h⟩ | ⟨text, h⟩ | ⟨authText, h⟩ | ⟨cause, h⟩ | ⟨id, h⟩
+    | ⟨id, h⟩ | hclean
+  · cases hphase : state.phase <;>
+      simp [absorb, h, absorbEffects, hphase, closesOf]
+  · cases hphase : state.phase <;>
+      simp [absorb, h, absorbEffects, hphase, closesOf]
+  · cases hphase : state.phase with
+    | closed c => simp [absorb, h, absorbEffects, hphase, closesOf]
+    | «open» =>
+      simp only [absorb, h, absorbEffects, hphase, List.append_nil]
+      rw [deliverTo_closes]
+      simp
+    | draining =>
+      simp only [absorb, h, absorbEffects, hphase, List.append_nil]
+      rw [deliverTo_closes]
+      simp
+  · cases hphase : state.phase <;>
+      simp [absorb, h, absorbEffects, hphase, closesOf]
+  · by_cases hlast : state.authRetried = true
+    · cases hphase : state.phase with
+      | closed c => simp [absorb, h, absorbEffects, hphase, hlast, closesOf]
+      | «open» =>
+        simp only [absorb, h, absorbEffects, hphase, hlast, List.append_nil]
+        split
+        · dsimp only
+          rw [closeReconcile_closes]
+          simp
+        · simp [closesOf]
+      | draining =>
+        simp only [absorb, h, absorbEffects, hphase, hlast, List.append_nil]
+        split
+        · dsimp only
+          rw [closeReconcile_closes]
+          simp
+        · simp [closesOf]
+    · have hfalse : state.authRetried = false := by
+        cases hb : state.authRetried <;> simp_all
+      cases hphase : state.phase <;>
+        simp [absorb, h, absorbEffects, hphase, hfalse, closesOf]
+  · cases hphase : state.phase with
+    | closed c => simp [absorb, h, absorbEffects, hphase, closesOf]
+    | «open» =>
+      simp only [absorb, h, absorbEffects, hphase, List.append_nil]
+      rw [closeReconcile_closes]
+      simp
+    | draining =>
+      simp only [absorb, h, absorbEffects, hphase, List.append_nil]
+      rw [closeReconcile_closes]
+      simp
+  · cases hphase : state.phase <;>
+      simp [absorb, h, absorbEffects, hphase, closesOf]
+  · cases hphase : state.phase with
+    | closed c => simp [absorb, h, absorbEffects, hphase, closesOf]
+    | «open» =>
+      simp only [absorb, h, absorbEffects, hphase, List.append_nil]
+      rw [closeReconcile_closes]
+      simp
+    | draining =>
+      simp only [absorb, h, absorbEffects, hphase, List.append_nil]
+      rw [closeReconcile_closes]
+      simp
+  · cases hphase : state.phase with
+    | closed c => simp [absorb, hclean, absorbEffects, hphase, closesOf]
+    | «open» =>
+      simp only [absorb, hclean, absorbEffects, hphase, List.append_nil]
+      rw [closeReconcile_closes]
+      simp
+    | draining =>
+      simp only [absorb, hclean, absorbEffects, hphase, List.append_nil]
+      rw [closeReconcile_closes]
+      simp
 
 /-- A close carried by an effect list is one of the list's closes. -/
 private theorem mem_closesOf {effects : List Effect} {cause : Option String}
@@ -1426,6 +1274,10 @@ private theorem mem_closesOf {effects : List Effect} {cause : Option String}
       rcases List.mem_cons.mp h with heq | h
       · cases heq
       · exact ih h
+    | buffer bytes =>
+      rcases List.mem_cons.mp h with heq | h
+      · cases heq
+      · exact ih h
     | deliver sid msg =>
       rcases List.mem_cons.mp h with heq | h
       · cases heq
@@ -1435,6 +1287,14 @@ private theorem mem_closesOf {effects : List Effect} {cause : Option String}
       · cases heq
       · exact ih h
     | settle settlement =>
+      rcases List.mem_cons.mp h with heq | h
+      · cases heq
+      · exact ih h
+    | flushClosed id =>
+      rcases List.mem_cons.mp h with heq | h
+      · cases heq
+      · exact ih h
+    | reconnect cause =>
       rcases List.mem_cons.mp h with heq | h
       · cases heq
       · exact ih h
@@ -1490,7 +1350,7 @@ private theorem exclusive_closeReconcile (state : State) (cause : Option String)
     rw [closeReconcile_events] at hev
     simp at hev
 
-/-- The session effects of absorbing one frame are one of five shapes. -/
+/-- The session effects of absorbing one frame are one of six shapes. -/
 private theorem absorb_step_shape (state : State) (frame : ServerMessage)
     (headers : Option Headers.HeaderBlock)
     (hopen : ∀ cause, state.phase ≠ .closed cause) :
@@ -1503,12 +1363,15 @@ private theorem absorb_step_shape (state : State) (frame : ServerMessage)
         headers delivery).2) ∨
     (∃ text, (absorb state (Inbound.step state.connection frame) headers).effects
       = [Effect.event (.report text)]) ∨
+    (∃ cause, (absorb state (Inbound.step state.connection frame) headers).effects
+      = [Effect.reconnect cause]) ∨
     (∃ cause, (absorb state (Inbound.step state.connection frame) headers).effects =
       (closeReconcile
         { state with connection := (Inbound.step state.connection frame).state }
         cause).effects) := by
   rcases inbound_step_shape state.connection frame with
-    h | ⟨bytes, h⟩ | ⟨delivery, h⟩ | ⟨text, h⟩ | ⟨cause, h⟩ | ⟨id, h⟩ | ⟨id, h⟩
+    h | ⟨bytes, h⟩ | ⟨delivery, h⟩ | ⟨text, h⟩ | ⟨authText, h⟩ | ⟨cause, h⟩ | ⟨id, h⟩
+    | ⟨id, h⟩ | hclean
   · exact Or.inl (by
       dsimp only [absorb]
       rw [h]
@@ -1538,7 +1401,22 @@ private theorem absorb_step_shape (state : State) (frame : ServerMessage)
       | closed c => exact absurd hphase (hopen c)
       | «open» => simp only [absorbEffects]
       | draining => simp only [absorbEffects]⟩)))
-  · exact Or.inr (Or.inr (Or.inr (Or.inr ⟨cause, by
+  · by_cases hlast : state.authRetried = true
+    · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨some authText, by
+        dsimp only [absorb]
+        rw [h]
+        cases hphase : state.phase with
+        | closed c => exact absurd hphase (hopen c)
+        | «open» => simp [absorbEffects, hlast]
+        | draining => simp [absorbEffects, hlast]⟩))))
+    · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨authText, by
+        dsimp only [absorb]
+        rw [h]
+        cases hphase : state.phase with
+        | closed c => exact absurd hphase (hopen c)
+        | «open» => simp [absorbEffects, hlast]
+        | draining => simp [absorbEffects, hlast]⟩))))
+  · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨some cause, by
       dsimp only [absorb]
       rw [h]
       cases hphase : state.phase with
@@ -1548,7 +1426,7 @@ private theorem absorb_step_shape (state : State) (frame : ServerMessage)
         rw [List.append_nil]
       | draining =>
         simp only [absorbEffects]
-        rw [List.append_nil]⟩)))
+        rw [List.append_nil]⟩))))
   · exact Or.inl (by
       dsimp only [absorb]
       rw [h]
@@ -1556,7 +1434,7 @@ private theorem absorb_step_shape (state : State) (frame : ServerMessage)
       | closed c => exact absurd hphase (hopen c)
       | «open» => simp only [absorbEffects]
       | draining => simp only [absorbEffects])
-  · exact Or.inr (Or.inr (Or.inr (Or.inr ⟨none, by
+  · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨none, by
       dsimp only [absorb]
       rw [h]
       cases hphase : state.phase with
@@ -1566,7 +1444,18 @@ private theorem absorb_step_shape (state : State) (frame : ServerMessage)
         rw [List.append_nil]
       | draining =>
         simp only [absorbEffects]
-        rw [List.append_nil]⟩)))
+        rw [List.append_nil]⟩))))
+  · exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨none, by
+      dsimp only [absorb]
+      rw [hclean]
+      cases hphase : state.phase with
+      | closed c => exact absurd hphase (hopen c)
+      | «open» =>
+        simp only [absorbEffects]
+        rw [List.append_nil]
+      | draining =>
+        simp only [absorbEffects]
+        rw [List.append_nil]⟩))))
 
 /-- A frame's close, when it has one, is its last effect. -/
 private theorem absorb_step_close_last (state : State) (frame : ServerMessage)
@@ -1578,7 +1467,7 @@ private theorem absorb_step_close_last (state : State) (frame : ServerMessage)
         pre ++ [Effect.closed cause] := by
   intro cause hmem
   rcases absorb_step_shape state frame headers hopen with
-    h | ⟨bytes, h⟩ | ⟨delivery, h⟩ | ⟨text, h⟩ | ⟨closeCause, h⟩
+    h | ⟨bytes, h⟩ | ⟨delivery, h⟩ | ⟨text, h⟩ | ⟨reconnectCause, h⟩ | ⟨closeCause, h⟩
   · rw [h] at hmem
     simp at hmem
   · rw [h] at hmem
@@ -1589,14 +1478,14 @@ private theorem absorb_step_close_last (state : State) (frame : ServerMessage)
     simp at hcl
   · rw [h] at hmem
     simp at hmem
-  · have hc : cause ∈
-        closesOf (absorb state (Inbound.step state.connection frame) headers).effects :=
-      mem_closesOf hmem
-    rw [h, closeReconcile_closes] at hc
-    rw [List.mem_singleton] at hc
+  · rw [h] at hmem
+    simp at hmem
+  · rw [h] at hmem
+    have hc := mem_closesOf hmem
+    rw [closeReconcile_closes] at hc
+    simp only [List.mem_singleton] at hc
     rw [h, hc]
-    exact closeReconcile_last _ _
-
+    exact closeReconcile_last _ closeCause
 /-- A fatal close carries no delivery and no report. -/
 private theorem absorb_step_fatal (state : State) (frame : ServerMessage)
     (headers : Option Headers.HeaderBlock)
@@ -1607,7 +1496,7 @@ private theorem absorb_step_fatal (state : State) (frame : ServerMessage)
       eventsOf (absorb state (Inbound.step state.connection frame) headers).effects = [] := by
   intro cause hmem
   rcases absorb_step_shape state frame headers hopen with
-    h | ⟨bytes, h⟩ | ⟨delivery, h⟩ | ⟨text, h⟩ | ⟨closeCause, h⟩
+    h | ⟨bytes, h⟩ | ⟨delivery, h⟩ | ⟨text, h⟩ | ⟨reconnectCause, h⟩ | ⟨closeCause, h⟩
   · rw [h] at hmem
     simp at hmem
   · rw [h] at hmem
@@ -1618,14 +1507,14 @@ private theorem absorb_step_fatal (state : State) (frame : ServerMessage)
     simp at hcl
   · rw [h] at hmem
     simp at hmem
-  · have hc : some cause ∈
-        closesOf (absorb state (Inbound.step state.connection frame) headers).effects :=
-      mem_closesOf hmem
-    rw [h, closeReconcile_closes] at hc
-    rw [List.mem_singleton] at hc
+  · rw [h] at hmem
+    simp at hmem
+  · rw [h] at hmem
+    have hc := mem_closesOf hmem
+    rw [closeReconcile_closes] at hc
+    simp only [List.mem_singleton] at hc
     rw [h, ← hc]
-    exact ⟨by rw [closeReconcile_deliveries], closeReconcile_events _ _⟩
-
+    exact ⟨closeReconcile_deliveries _ (some cause), closeReconcile_events _ _⟩
 /-- A clean close carries no report. -/
 private theorem absorb_step_clean (state : State) (frame : ServerMessage)
     (headers : Option Headers.HeaderBlock)
@@ -1635,7 +1524,7 @@ private theorem absorb_step_clean (state : State) (frame : ServerMessage)
       eventsOf (absorb state (Inbound.step state.connection frame) headers).effects = [] := by
   intro hmem
   rcases absorb_step_shape state frame headers hopen with
-    h | ⟨bytes, h⟩ | ⟨delivery, h⟩ | ⟨text, h⟩ | ⟨closeCause, h⟩
+    h | ⟨bytes, h⟩ | ⟨delivery, h⟩ | ⟨text, h⟩ | ⟨reconnectCause, h⟩ | ⟨closeCause, h⟩
   · rw [h] at hmem
     simp at hmem
   · rw [h] at hmem
@@ -1646,9 +1535,10 @@ private theorem absorb_step_clean (state : State) (frame : ServerMessage)
     simp at hcl
   · rw [h] at hmem
     simp at hmem
+  · rw [h] at hmem
+    simp at hmem
   · rw [h]
     exact closeReconcile_events _ _
-
 /-- A report never travels with a close. -/
 private theorem absorb_step_report_no_close (state : State) (frame : ServerMessage)
     (headers : Option Headers.HeaderBlock)
@@ -1658,7 +1548,7 @@ private theorem absorb_step_report_no_close (state : State) (frame : ServerMessa
       closesOf (absorb state (Inbound.step state.connection frame) headers).effects = [] := by
   intro text hmem
   rcases absorb_step_shape state frame headers hopen with
-    h | ⟨bytes, h⟩ | ⟨delivery, h⟩ | ⟨reportText, h⟩ | ⟨closeCause, h⟩
+    h | ⟨bytes, h⟩ | ⟨delivery, h⟩ | ⟨reportText, h⟩ | ⟨reconnectCause, h⟩ | ⟨closeCause, h⟩
   · rw [h] at hmem
     simp at hmem
   · rw [h] at hmem
@@ -1668,19 +1558,19 @@ private theorem absorb_step_report_no_close (state : State) (frame : ServerMessa
   · rw [h]
     rfl
   · rw [h] at hmem
+    simp at hmem
+  · rw [h] at hmem
     have hev : Event.report text ∈ eventsOf (closeReconcile _ closeCause).effects :=
       mem_eventsOf hmem
     rw [closeReconcile_events] at hev
     simp at hev
-
 /-- A frame that does not end the session keeps every failure channel bound. -/
 private theorem absorb_step_exclusive (state : State) (frame : ServerMessage)
     (headers : Option Headers.HeaderBlock)
     (hopen : ∀ cause, state.phase ≠ .closed cause) :
     Exclusive (absorb state (Inbound.step state.connection frame) headers).effects := by
   refine ⟨?_, ?_, ?_, ?_, ?_⟩
-  · rw [absorb_step_closes state frame headers hopen]
-    exact (inbound_step_close_last state.connection frame).1
+  · exact absorb_step_close_count state frame headers hopen
   · exact absorb_step_close_last state frame headers hopen
   · exact absorb_step_fatal state frame headers hopen
   · exact absorb_step_clean state frame headers hopen
@@ -2191,12 +2081,28 @@ private theorem feed_accounted (state : State) (bytes : Bytes) (outcome : Outcom
         rw [hff] at hfeed; try dsimp only at hfeed
         cases rest with
         | error message =>
-          injection hfeed with hout
-          rw [← hout]
-          exact closeWith_accounted fo.state _
-            (feedFrames_accounted
+          have hacc :=
+            feedFrames_accounted
               { state with connection := { state.connection with buffer := Buffer.empty } }
-              frames h fo.1 fo.2 hff)
+              frames h fo.1 fo.2 hff
+          cases hfophase : fo.state.phase with
+          | closed cause =>
+            rw [hfophase] at hfeed
+            injection hfeed with hout
+            rw [← hout]
+            exact hacc
+          | «open» =>
+            rw [hfophase] at hfeed
+            injection hfeed with hout
+            rw [← hout]
+            simp only [onLoss, hfophase]
+            exact absorb_accounted fo.state (Connection.disconnect fo.state.connection) none hacc
+          | draining =>
+            rw [hfophase] at hfeed
+            injection hfeed with hout
+            rw [← hout]
+            simp only [onLoss, hfophase]
+            exact absorb_accounted fo.state (Connection.disconnect fo.state.connection) none hacc
         | ok leftover =>
           injection hfeed with hout
           rw [← hout]
@@ -2215,12 +2121,28 @@ private theorem feed_accounted (state : State) (bytes : Bytes) (outcome : Outcom
         rw [hff] at hfeed; try dsimp only at hfeed
         cases rest with
         | error message =>
-          injection hfeed with hout
-          rw [← hout]
-          exact closeWith_accounted fo.state _
-            (feedFrames_accounted
+          have hacc :=
+            feedFrames_accounted
               { state with connection := { state.connection with buffer := Buffer.empty } }
-              frames h fo.1 fo.2 hff)
+              frames h fo.1 fo.2 hff
+          cases hfophase : fo.state.phase with
+          | closed cause =>
+            rw [hfophase] at hfeed
+            injection hfeed with hout
+            rw [← hout]
+            exact hacc
+          | «open» =>
+            rw [hfophase] at hfeed
+            injection hfeed with hout
+            rw [← hout]
+            simp only [onLoss, hfophase]
+            exact absorb_accounted fo.state (Connection.disconnect fo.state.connection) none hacc
+          | draining =>
+            rw [hfophase] at hfeed
+            injection hfeed with hout
+            rw [← hout]
+            simp only [onLoss, hfophase]
+            exact absorb_accounted fo.state (Connection.disconnect fo.state.connection) none hacc
         | ok leftover =>
           injection hfeed with hout
           rw [← hout]
@@ -2250,19 +2172,21 @@ private theorem drain_accounted (state : State) (outcome : Outcome)
 private theorem onTimeout_accounted (state : State) (handle : Nat)
     (h : InterestsAccounted state.interests) :
     InterestsAccounted (onTimeout state handle).state.interests := by
-  unfold onTimeout finishDrain
+  unfold onTimeout
   cases hphase : state.phase with
-  | closed cause => dsimp only; exact h
+  | closed cause => exact h
   | «open» =>
     dsimp only
-    split
-    · exact closeReconcile_accounted _ none h
-    · exact h
+    cases hconn : state.connection.phase <;> simp only [hconn]
+    all_goals
+      apply finishDrain_accounted
+      simpa using h
   | draining =>
     dsimp only
-    split
-    · exact closeReconcile_accounted _ none h
-    · exact h
+    cases hconn : state.connection.phase <;> simp only [hconn]
+    all_goals
+      apply finishDrain_accounted
+      simpa using h
 
 /-- A publish keeps every subscription's accounting. -/
 private theorem publish_accounted (state : State) (subject : String) (reply : Option String)
@@ -2557,7 +2481,8 @@ private theorem stepInput_accounted (state : State) (input : Input)
                 requests :=
                   (Request.request state.requests inboxId subject payload
                     (some headers)).state,
-                phase := Phase.open, nextSid := state.nextSid }
+                phase := Phase.open, nextSid := state.nextSid,
+                  authRetried := state.authRetried }
               (Request.request state.requests inboxId subject payload
                 (some headers)).effects with
             | error reason => rw [hstep] at hok; dsimp only at hok; cases hok
@@ -2568,7 +2493,8 @@ private theorem stepInput_accounted (state : State) (input : Input)
                   requests :=
                     (Request.request state.requests inboxId subject payload
                       (some headers)).state,
-                  phase := Phase.open, nextSid := state.nextSid }
+                  phase := Phase.open, nextSid := state.nextSid,
+                  authRetried := state.authRetried }
                 _ h done.1 done.2 hstep
   | drain =>
     cases hok : drain state with
@@ -2798,8 +2724,9 @@ theorem request_failure_is_local (state : State) (handle : Nat)
       state.requests.pending.filter (fun other => other.handle != pending.handle) := by
   simp only [onTimeout, hopen]
   have hdrain : (Phase.open == Phase.draining) = false := by decide
-  simp [finishDrain, hdrain, Request.timeout, hfind, translateRequestEffects, settlementsOf,
-    Request.Settlement.handle]
+  cases hconn : state.connection.phase <;>
+    simp [hconn, finishDrain, hdrain, Request.timeout, hfind, translateRequestEffects,
+      settlementsOf, Request.Settlement.handle]
 
 /-- A drain accepts no new interest and promotes nothing. -/
 theorem drain_rejects_new_interest (state : State) (outcome : Outcome)
@@ -2974,7 +2901,8 @@ private theorem closeWith_terminated (state : State) (message : String)
 /-- An absorption of an effect list that closes nowhere closes nowhere. -/
 private theorem absorbEffects_closes_none (state : State) (headers : Option Headers.HeaderBlock)
     (effects : List Connection.Effect)
-    (hno : ∀ cause, Connection.Effect.closed cause ∉ effects) :
+    (hno : ∀ cause, Connection.Effect.closed cause ∉ effects)
+    (hnoAuth : ∀ text, Connection.Effect.authFailure text ∉ effects) :
     closesOf (absorbEffects state headers effects).2 = [] := by
   induction effects generalizing state with
   | nil => rfl
@@ -2985,6 +2913,12 @@ private theorem absorbEffects_closes_none (state : State) (headers : Option Head
       exact hno c (List.mem_cons_self ..)
     have htail : ∀ c, Connection.Effect.closed c ∉ rest :=
       fun c hc => hno c (List.mem_cons_of_mem effect hc)
+    have hheadAuth : ∀ t, effect ≠ Connection.Effect.authFailure t := by
+      intro t heq
+      subst heq
+      exact hnoAuth t (List.mem_cons_self ..)
+    have htailAuth : ∀ t, Connection.Effect.authFailure t ∉ rest :=
+      fun t ht => hnoAuth t (List.mem_cons_of_mem effect ht)
     cases hphase : state.phase with
     | closed c => simp [absorbEffects, hphase, closesOf]
     | «open» =>
@@ -2992,42 +2926,63 @@ private theorem absorbEffects_closes_none (state : State) (headers : Option Head
       | closed c => exact absurd rfl (hhead c)
       | send bytes =>
         simp only [absorbEffects, hphase]
-        exact ih state htail
+        exact ih state htail htailAuth
       | deliver message =>
         simp only [absorbEffects, hphase]
         rw [closesOf_append, deliverTo_closes]
-        exact ih (deliverTo state headers message).1 htail
+        exact ih (deliverTo state headers message).1 htail htailAuth
       | flushAcked id =>
         simp only [absorbEffects, hphase]
-        exact ih state htail
+        exact ih state htail htailAuth
+      | flushClosed id =>
+        simp only [absorbEffects, hphase]
+        exact ih state htail htailAuth
+      | stale =>
+        simp only [absorbEffects, hphase]
+        rw [closesOf_append]
+        have hrec : closesOf [Effect.reconnect Connection.staleCause] = [] := by simp [closesOf]
+        rw [hrec, List.append_nil]
+        exact ih state htail htailAuth
+      | authFailure text => exact absurd rfl (hheadAuth text)
       | report message =>
         simp only [absorbEffects, hphase]
-        exact ih state htail
+        exact ih state htail htailAuth
     | draining =>
       cases effect with
       | closed c => exact absurd rfl (hhead c)
       | send bytes =>
         simp only [absorbEffects, hphase]
-        exact ih state htail
+        exact ih state htail htailAuth
       | deliver message =>
         simp only [absorbEffects, hphase]
         rw [closesOf_append, deliverTo_closes]
-        exact ih (deliverTo state headers message).1 htail
+        exact ih (deliverTo state headers message).1 htail htailAuth
       | flushAcked id =>
         simp only [absorbEffects, hphase]
-        exact ih state htail
+        exact ih state htail htailAuth
+      | flushClosed id =>
+        simp only [absorbEffects, hphase]
+        exact ih state htail htailAuth
+      | stale =>
+        simp only [absorbEffects, hphase]
+        rw [closesOf_append]
+        have hrec : closesOf [Effect.reconnect Connection.staleCause] = [] := by simp [closesOf]
+        rw [hrec, List.append_nil]
+        exact ih state htail htailAuth
+      | authFailure text => exact absurd rfl (hheadAuth text)
       | report message =>
         simp only [absorbEffects, hphase]
-        exact ih state htail
+        exact ih state htail htailAuth
 
-/-- A connection outcome that closes nowhere absorbs as an effect list that
-closes nowhere. -/
+/-- A connection outcome that closes nowhere and carries no authorization
+failure absorbs as an effect list that closes nowhere. -/
 private theorem absorb_closes_none (state : State) (outcome : Connection.Outcome)
     (headers : Option Headers.HeaderBlock)
-    (hno : ∀ cause, Connection.Effect.closed cause ∉ outcome.effects) :
+    (hno : (∀ cause, Connection.Effect.closed cause ∉ outcome.effects) ∧
+      (∀ text, Connection.Effect.authFailure text ∉ outcome.effects)) :
     closesOf (absorb state outcome headers).effects = [] :=
   absorbEffects_closes_none { state with connection := outcome.state } headers
-    outcome.effects hno
+    outcome.effects hno.1 hno.2
 
 /-- A close at the head of a connection effect list absorbs as exactly that
 close's reconciliation, state and effects together. -/
@@ -3069,7 +3024,8 @@ private theorem absorb_step_terminated_live (state : State) (frame : ServerMessa
       ({ state with connection := (Inbound.step state.connection frame).state } : State).phase
         ≠ .closed c := fun c hc => hlive c hc
   rcases inbound_step_shape state.connection frame with
-    h | ⟨bytes, h⟩ | ⟨delivery, h⟩ | ⟨text, h⟩ | ⟨closeCause, h⟩ | ⟨id, h⟩ | ⟨id, h⟩
+    h | ⟨bytes, h⟩ | ⟨delivery, h⟩ | ⟨text, h⟩ | ⟨authText, h⟩ | ⟨closeCause, h⟩ | ⟨id, h⟩
+    | ⟨id, h⟩ | hclean
   · have hnil : (absorb state (Inbound.step state.connection frame) headers).effects = [] := by
       dsimp only [absorb]
       rw [h]
@@ -3104,6 +3060,43 @@ private theorem absorb_step_terminated_live (state : State) (frame : ServerMessa
       · rfl
     rw [heffects] at hmem
     simp at hmem
+  · by_cases hlast : state.authRetried = true
+    · have heffects : (absorb state (Inbound.step state.connection frame) headers).effects
+          = (closeReconcile
+              { state with connection := (Inbound.step state.connection frame).state }
+              (some authText)).effects := by
+        dsimp only [absorb]
+        rw [h]
+        cases hphase : state.phase with
+        | closed c => exact absurd hphase (hlive c)
+        | «open» => simp [absorbEffects, hlast]
+        | draining => simp [absorbEffects, hlast]
+      have hstate : (absorb state (Inbound.step state.connection frame) headers).state
+          = (closeReconcile
+              { state with connection := (Inbound.step state.connection frame).state }
+              (some authText)).state := by
+        dsimp only [absorb]
+        rw [h]
+        cases hphase : state.phase with
+        | closed c => exact absurd hphase (hlive c)
+        | «open» => simp [absorbEffects, hlast]
+        | draining => simp [absorbEffects, hlast]
+      have hcause : cause = some authText := by
+        have hc := mem_closesOf hmem
+        rw [heffects, closeReconcile_closes] at hc
+        simpa using hc
+      rw [hstate, hcause]
+      exact closeReconcile_terminated _ (some authText) hacc
+    · have heffects : (absorb state (Inbound.step state.connection frame) headers).effects
+          = [Effect.reconnect authText] := by
+        dsimp only [absorb]
+        rw [h]
+        cases hphase : state.phase with
+        | closed c => exact absurd hphase (hlive c)
+        | «open» => simp [absorbEffects, hlast]
+        | draining => simp [absorbEffects, hlast]
+      rw [heffects] at hmem
+      simp at hmem
   · have heffects : (absorb state (Inbound.step state.connection frame) headers).effects
         = (closeReconcile
             { state with connection := (Inbound.step state.connection frame).state }
@@ -3144,6 +3137,24 @@ private theorem absorb_step_terminated_live (state : State) (frame : ServerMessa
             none).state := by
       dsimp only [absorb]
       rw [h, absorbEffects_flush_close_head _ headers id [] hlive']
+    have hcause : cause = none := by
+      have hc := mem_closesOf hmem
+      rw [heffects, closeReconcile_closes] at hc
+      simpa using hc
+    rw [hstate, hcause]
+    exact closeReconcile_terminated _ none hacc
+  · have heffects : (absorb state (Inbound.step state.connection frame) headers).effects
+        = (closeReconcile
+            { state with connection := (Inbound.step state.connection frame).state }
+            none).effects := by
+      dsimp only [absorb]
+      rw [hclean, absorbEffects_close_head _ headers none [] hlive']
+    have hstate : (absorb state (Inbound.step state.connection frame) headers).state
+        = (closeReconcile
+            { state with connection := (Inbound.step state.connection frame).state }
+            none).state := by
+      dsimp only [absorb]
+      rw [hclean, absorbEffects_close_head _ headers none [] hlive']
     have hcause : cause = none := by
       have hc := mem_closesOf hmem
       rw [heffects, closeReconcile_closes] at hc
@@ -3357,6 +3368,53 @@ private theorem finishDrain_terminated (outcome : Outcome) (hacc : Accounted out
   · rw [ite_eq_right hcond] at hmem ⊢
     exact hpre cause hmem
 
+/-- Dropping recovery requests keeps every other effect, so a close an earlier
+frame of the read carried is still in the read's effect list. -/
+private theorem mem_dropReconnects {effect : Effect} {effects : List Effect}
+    (h : effect ∈ dropReconnects effects) : effect ∈ effects := by
+  induction effects with
+  | nil => simp [dropReconnects] at h
+  | cons head rest ih =>
+    cases head with
+    | reconnect cause =>
+      simp only [dropReconnects] at h
+      exact List.mem_cons_of_mem _ (ih h)
+    | send bytes =>
+      simp only [dropReconnects] at h
+      rcases List.mem_cons.mp h with rfl | h
+      · exact List.mem_cons_self ..
+      · exact List.mem_cons_of_mem _ (ih h)
+    | buffer bytes =>
+      simp only [dropReconnects] at h
+      rcases List.mem_cons.mp h with rfl | h
+      · exact List.mem_cons_self ..
+      · exact List.mem_cons_of_mem _ (ih h)
+    | deliver sid msg =>
+      simp only [dropReconnects] at h
+      rcases List.mem_cons.mp h with rfl | h
+      · exact List.mem_cons_self ..
+      · exact List.mem_cons_of_mem _ (ih h)
+    | event event =>
+      simp only [dropReconnects] at h
+      rcases List.mem_cons.mp h with rfl | h
+      · exact List.mem_cons_self ..
+      · exact List.mem_cons_of_mem _ (ih h)
+    | settle settlement =>
+      simp only [dropReconnects] at h
+      rcases List.mem_cons.mp h with rfl | h
+      · exact List.mem_cons_self ..
+      · exact List.mem_cons_of_mem _ (ih h)
+    | flushClosed id =>
+      simp only [dropReconnects] at h
+      rcases List.mem_cons.mp h with rfl | h
+      · exact List.mem_cons_self ..
+      · exact List.mem_cons_of_mem _ (ih h)
+    | closed closedCause =>
+      simp only [dropReconnects] at h
+      rcases List.mem_cons.mp h with rfl | h
+      · exact List.mem_cons_self ..
+      · exact List.mem_cons_of_mem _ (ih h)
+
 /-- A terminal session's frame walk carries out nothing. -/
 private theorem feedFrames_closed (state : State) (cause : Option String) :
     ∀ (frames : List ServerMessage), state.phase = .closed cause →
@@ -3379,6 +3437,8 @@ private theorem feedFrames_closed (state : State) (cause : Option String) :
       rw [ite_eq_right hnot]
     simp only [feedFrames, hstep, hfin]
     rw [feedFrames_closed state cause rest hclosed]
+    dsimp only
+    rw [hclosed]
     rfl
 
 /-- A frame walk that emits a close leaves the terminal session the close
@@ -3406,20 +3466,85 @@ private theorem feedFrames_terminated (state : State) :
         rw [hrec] at heq
         try dsimp only at heq
         injection heq with hout
-        intro cause hmem
-        rw [← hout] at hmem ⊢
-        rcases List.mem_append.mp hmem with hmem | hmem
-        · have ht := finishDrain_terminated first
+        have hfirst : ∀ {c : Option String},
+            Effect.closed c ∈ (finishDrain first).effects →
+              Terminated later.state c := by
+          intro c hmem
+          have ht := finishDrain_terminated first
             (stepFrame_accounted state frame first hacc hstep)
-            (stepFrame_terminated state frame first hacc hstep) cause hmem
-          have hclosedFF := feedFrames_closed (finishDrain first).state cause rest ht.1
-          rw [hclosedFF] at hrec
-          injection hrec with hlater
+            (stepFrame_terminated state frame first hacc hstep) c hmem
+          have hclosedFF := feedFrames_closed (finishDrain first).state c rest ht.1
+          have hrecClosed := hrec
+          rw [hclosedFF] at hrecClosed
+          injection hrecClosed with hlater
           rw [← hlater]
           exact ht
-        · exact feedFrames_terminated (finishDrain first).state rest
+        have hrest : ∀ {c : Option String}, Effect.closed c ∈ later.effects →
+            Terminated later.state c := by
+          intro c hmem
+          exact feedFrames_terminated (finishDrain first).state rest
             (finishDrain_accounted first (stepFrame_accounted state frame first hacc hstep))
-            later hrec cause hmem
+            later hrec c hmem
+        intro cause hmem
+        rw [← hout] at hmem ⊢
+        cases hph : later.state.phase with
+        | closed c =>
+          simp only [hph] at hmem
+          rcases List.mem_append.mp (mem_dropReconnects hmem) with hmem | hmem
+          · exact hfirst hmem
+          · exact hrest hmem
+        | «open» =>
+          simp only [hph] at hmem
+          rcases List.mem_append.mp hmem with hmem | hmem
+          · exact hfirst hmem
+          · exact hrest hmem
+        | draining =>
+          simp only [hph] at hmem
+          rcases List.mem_append.mp hmem with hmem | hmem
+          · exact hfirst hmem
+          · exact hrest hmem
+
+/-- A nonterminal session's loss effects contain no close. -/
+private theorem onLoss_closes (state : State) (cause : String)
+    (hlive : ∀ c, state.phase ≠ .closed c) :
+    closesOf (onLoss state cause).effects = [] := by
+  unfold onLoss
+  cases hphase : state.phase with
+  | closed c => exact absurd hphase (hlive c)
+  | «open» =>
+    simp only [onLoss, hphase]
+    have hno : ∀ c, Connection.Effect.closed c ∉ (Connection.disconnect state.connection).effects := by
+      intro c hc
+      unfold Connection.disconnect at hc
+      cases hconn : state.connection.phase <;> simp [hconn] at hc
+    have hnoAuth : ∀ t,
+        Connection.Effect.authFailure t ∉ (Connection.disconnect state.connection).effects := by
+      intro t ht
+      unfold Connection.disconnect at ht
+      cases hconn : state.connection.phase <;> simp [hconn] at ht
+    have hrec : closesOf [Effect.reconnect cause] = [] := by simp [closesOf]
+    rw [closesOf_append, hrec, List.append_nil]
+    dsimp only [absorb]
+    exact absorbEffects_closes_none
+      { state with connection := (Connection.disconnect state.connection).state }
+      none (Connection.disconnect state.connection).effects hno hnoAuth
+  | draining =>
+    simp only [onLoss, hphase]
+    have hno : ∀ c, Connection.Effect.closed c ∉ (Connection.disconnect state.connection).effects := by
+      intro c hc
+      unfold Connection.disconnect at hc
+      cases hconn : state.connection.phase <;> simp [hconn] at hc
+    have hnoAuth : ∀ t,
+        Connection.Effect.authFailure t ∉ (Connection.disconnect state.connection).effects := by
+      intro t ht
+      unfold Connection.disconnect at ht
+      cases hconn : state.connection.phase <;> simp [hconn] at ht
+    have hrec : closesOf [Effect.reconnect cause] = [] := by simp [closesOf]
+    rw [closesOf_append, hrec, List.append_nil]
+    dsimp only [absorb]
+    exact absorbEffects_closes_none
+      { state with connection := (Connection.disconnect state.connection).state }
+      none (Connection.disconnect state.connection).effects hno hnoAuth
 
 /-- A read that emits a close leaves the terminal session the close describes. -/
 private theorem feed_terminated (state : State) (bytes : Bytes) (outcome : Outcome)
@@ -3460,33 +3585,44 @@ private theorem feed_terminated (state : State) (bytes : Bytes) (outcome : Outco
             frames hacc fo hff
         cases rest with
         | error message =>
-          injection hfeed with hout
-          rw [← hout] at hmem ⊢
-          rcases List.mem_append.mp hmem with hmem | hmem
-          · have ht := hFo cause hmem
-            simp only [closeWith, ht.1]
-            exact ht
-          · cases hphase : fo.state.phase with
-            | closed c =>
-              exfalso
-              simp only [closeWith, hphase] at hmem
-              simp at hmem
-            | «open» =>
-              simp only [closeWith, hphase] at hmem ⊢
-              have hcause : cause = some (s!"malformed server frame: {message}") := by
-                have hc := mem_closesOf hmem
-                rw [closeReconcile_closes] at hc
-                simpa using hc
-              rw [hcause]
-              exact closeReconcile_terminated fo.state _ haccFo
-            | draining =>
-              simp only [closeWith, hphase] at hmem ⊢
-              have hcause : cause = some (s!"malformed server frame: {message}") := by
-                have hc := mem_closesOf hmem
-                rw [closeReconcile_closes] at hc
-                simpa using hc
-              rw [hcause]
-              exact closeReconcile_terminated fo.state _ haccFo
+          cases hfophase : fo.state.phase with
+          | closed closedCause =>
+            rw [hfophase] at hfeed
+            injection hfeed with hout
+            rw [← hout] at hmem ⊢
+            exact hFo cause hmem
+          | «open» =>
+            rw [hfophase] at hfeed
+            injection hfeed with hout
+            rw [← hout] at hmem ⊢
+            rcases List.mem_append.mp hmem with hmem | hmem
+            · have ht := hFo cause hmem
+              unfold Terminated at ht
+              have hph := ht.1
+              rw [hfophase] at hph
+              exact absurd hph (by simp)
+            · exfalso
+              have hno := onLoss_closes fo.state (s!"malformed server frame: {message}")
+                (by intro c hc; rw [hfophase] at hc; simp at hc)
+              have hc := mem_closesOf hmem
+              rw [hno] at hc
+              simp at hc
+          | draining =>
+            rw [hfophase] at hfeed
+            injection hfeed with hout
+            rw [← hout] at hmem ⊢
+            rcases List.mem_append.mp hmem with hmem | hmem
+            · have ht := hFo cause hmem
+              unfold Terminated at ht
+              have hph := ht.1
+              rw [hfophase] at hph
+              exact absurd hph (by simp)
+            · exfalso
+              have hno := onLoss_closes fo.state (s!"malformed server frame: {message}")
+                (by intro c hc; rw [hfophase] at hc; simp at hc)
+              have hc := mem_closesOf hmem
+              rw [hno] at hc
+              simp at hc
         | ok leftover =>
           injection hfeed with hout
           rw [← hout] at hmem ⊢
@@ -3498,7 +3634,8 @@ private theorem connection_publish_sends (s : Connection.State) (subject : Strin
     (replyTo : Option String) (payload : Bytes) (headers : Option Headers.HeaderBlock)
     (out : Connection.Outcome)
     (h : Connection.publish s subject replyTo payload headers = .ok out) :
-    ∀ c, Connection.Effect.closed c ∉ out.effects := by
+    (∀ c, Connection.Effect.closed c ∉ out.effects) ∧
+      (∀ text, Connection.Effect.authFailure text ∉ out.effects) := by
   cases headers with
   | none =>
     have hphase := Connection.Invariants.Machine.publish_ok_phase s subject replyTo payload
@@ -3561,7 +3698,8 @@ private theorem connection_publish_sends (s : Connection.State) (subject : Strin
 private theorem connection_subscribe_sends (s : Connection.State) (subject : String)
     (queueGroup : Option String) (sid : String) (out : Connection.Outcome)
     (h : Connection.subscribe s subject queueGroup sid = .ok out) :
-    ∀ c, Connection.Effect.closed c ∉ out.effects := by
+    (∀ c, Connection.Effect.closed c ∉ out.effects) ∧
+      (∀ text, Connection.Effect.authFailure text ∉ out.effects) := by
   have hphase := Connection.Invariants.Machine.subscribe_ok_phase s subject queueGroup sid out h
   cases hsid : sid.isEmpty with
   | true =>
@@ -3584,7 +3722,8 @@ private theorem connection_subscribe_sends (s : Connection.State) (subject : Str
 /-- A successful connection unsubscribe emits only its `UNSUB`. -/
 private theorem connection_unsubscribe_sends (s : Connection.State) (sid : String)
     (out : Connection.Outcome) (h : Connection.unsubscribe s sid none = .ok out) :
-    ∀ c, Connection.Effect.closed c ∉ out.effects := by
+    (∀ c, Connection.Effect.closed c ∉ out.effects) ∧
+      (∀ text, Connection.Effect.authFailure text ∉ out.effects) := by
   have hphase := Connection.Invariants.Machine.unsubscribe_ok_phase s sid none out h
   cases hfind : Connection.findSub s.subscriptions sid with
   | none =>
@@ -3599,7 +3738,8 @@ private theorem connection_unsubscribe_sends (s : Connection.State) (sid : Strin
 /-- A successful flush emits only its `PING`. -/
 private theorem connection_flush_sends (s : Connection.State) (out : Connection.Outcome)
     (h : Connection.flush s = .ok out) :
-    ∀ c, Connection.Effect.closed c ∉ out.effects := by
+    (∀ c, Connection.Effect.closed c ∉ out.effects) ∧
+      (∀ text, Connection.Effect.authFailure text ∉ out.effects) := by
   have hphase := Connection.Invariants.Machine.flush_ok_phase s out h
   rw [Connection.Invariants.Machine.flush_ok s hphase] at h
   injection h with hout
@@ -3842,7 +3982,8 @@ private theorem request_no_close (state : State) (inboxId subject : String)
         cases hstep : startEffects
           { connection := state.connection, interests := state.interests,
             requests := (Request.request state.requests inboxId subject payload headers).state,
-            phase := Phase.open, nextSid := state.nextSid }
+            phase := Phase.open, nextSid := state.nextSid,
+                  authRetried := state.authRetried }
           (Request.request state.requests inboxId subject payload headers).effects with
         | error reason => rw [hstep] at h; dsimp only at h; cases h
         | ok pair =>
@@ -3850,7 +3991,8 @@ private theorem request_no_close (state : State) (inboxId subject : String)
           exact startEffects_no_close
             { connection := state.connection, interests := state.interests,
               requests := (Request.request state.requests inboxId subject payload headers).state,
-              phase := Phase.open, nextSid := state.nextSid }
+              phase := Phase.open, nextSid := state.nextSid,
+                  authRetried := state.authRetried }
             (Request.request state.requests inboxId subject payload headers).effects
             pair.1 pair.2 hstep
 
@@ -3873,6 +4015,33 @@ private theorem drain_no_close (state : State) (outcome : Outcome)
       exact absorb_closes_none state flushed none
         (connection_flush_sends state.connection flushed hflush)
 
+/-- The timeout replay fold emits settlements only and never a close. -/
+private theorem timeoutFold_closes (acc : Connection.State × List Effect)
+    (effects : List Request.Effect) :
+    closesOf
+      (effects.foldl
+        (fun (acc : Connection.State × List Effect) effect =>
+          match effect with
+          | .settle settlement => (acc.1, acc.2 ++ [Effect.settle settlement])
+          | .unsubscribe sid =>
+            ({ acc.1 with
+                 subscriptions := acc.1.subscriptions.filter (fun other => other.sid != sid) },
+             acc.2)
+          | _ => acc)
+        acc).2 = closesOf acc.2 := by
+  induction effects generalizing acc with
+  | nil => rfl
+  | cons effect rest ih =>
+    simp only [List.foldl_cons]
+    cases effect with
+    | settle settlement =>
+      rw [ih (acc.1, acc.2 ++ [Effect.settle settlement]), closesOf_append]
+      have hsingle : closesOf [Effect.settle settlement] = [] := by simp [closesOf]
+      rw [hsingle, List.append_nil]
+    | unsubscribe sid => exact ih _
+    | publish subject reply payload headers => exact ih _
+    | subscribe subject sid => exact ih _
+
 /-- A deadline that closes leaves the terminal session the close describes. -/
 private theorem onTimeout_terminated (state : State) (handle : Nat)
     (hacc : Accounted state) (cause : Option String)
@@ -3884,20 +4053,120 @@ private theorem onTimeout_terminated (state : State) (handle : Nat)
     simp at hmem
   | «open» =>
     simp only [onTimeout, hphase] at hmem ⊢
-    refine finishDrain_terminated _
-      (by simpa only [Accounted, InterestsAccounted] using hacc) ?_ cause hmem
-    intro cause' hmem'
-    have hc := mem_closesOf hmem'
-    rw [closesOf_translate] at hc
-    simp at hc
+    cases hconn : state.connection.phase with
+    | awaitingInfo =>
+      simp only [hconn] at hmem ⊢
+      refine finishDrain_terminated _
+        (by simpa only [Accounted, InterestsAccounted] using hacc) ?_ cause hmem
+      intro cause' hmem'
+      let fold : Connection.State × List Effect :=
+        (Request.timeout state.requests handle).2.foldl
+          (fun (acc : Connection.State × List Effect) effect =>
+            match effect with
+            | .settle settlement => (acc.1, acc.2 ++ [Effect.settle settlement])
+            | .unsubscribe sid =>
+              ({ acc.1 with
+                   subscriptions := acc.1.subscriptions.filter (fun other => other.sid != sid) },
+               acc.2)
+            | _ => acc)
+          (state.connection, [])
+      have hfold : closesOf fold.2 = [] := by
+        simpa [fold, closesOf] using
+          timeoutFold_closes (state.connection, []) (Request.timeout state.requests handle).2
+      have hc := mem_closesOf hmem'
+      change cause' ∈ closesOf fold.2 at hc
+      rw [hfold] at hc
+      simp at hc
+    | connected =>
+      simp only [hconn] at hmem ⊢
+      refine finishDrain_terminated _
+        (by simpa only [Accounted, InterestsAccounted] using hacc) ?_ cause hmem
+      intro cause' hmem'
+      have hc := mem_closesOf hmem'
+      rw [closesOf_translate] at hc
+      simp at hc
+    | draining =>
+      simp only [hconn] at hmem ⊢
+      refine finishDrain_terminated _
+        (by simpa only [Accounted, InterestsAccounted] using hacc) ?_ cause hmem
+      intro cause' hmem'
+      have hc := mem_closesOf hmem'
+      rw [closesOf_translate] at hc
+      simp at hc
+    | closed =>
+      simp only [hconn] at hmem ⊢
+      refine finishDrain_terminated _
+        (by simpa only [Accounted, InterestsAccounted] using hacc) ?_ cause hmem
+      intro cause' hmem'
+      have hc := mem_closesOf hmem'
+      rw [closesOf_translate] at hc
+      simp at hc
+    | failed c =>
+      simp only [hconn] at hmem ⊢
+      refine finishDrain_terminated _
+        (by simpa only [Accounted, InterestsAccounted] using hacc) ?_ cause hmem
+      intro cause' hmem'
+      have hc := mem_closesOf hmem'
+      rw [closesOf_translate] at hc
+      simp at hc
   | draining =>
     simp only [onTimeout, hphase] at hmem ⊢
-    refine finishDrain_terminated _
-      (by simpa only [Accounted, InterestsAccounted] using hacc) ?_ cause hmem
-    intro cause' hmem'
-    have hc := mem_closesOf hmem'
-    rw [closesOf_translate] at hc
-    simp at hc
+    cases hconn : state.connection.phase with
+    | awaitingInfo =>
+      simp only [hconn] at hmem ⊢
+      refine finishDrain_terminated _
+        (by simpa only [Accounted, InterestsAccounted] using hacc) ?_ cause hmem
+      intro cause' hmem'
+      let fold : Connection.State × List Effect :=
+        (Request.timeout state.requests handle).2.foldl
+          (fun (acc : Connection.State × List Effect) effect =>
+            match effect with
+            | .settle settlement => (acc.1, acc.2 ++ [Effect.settle settlement])
+            | .unsubscribe sid =>
+              ({ acc.1 with
+                   subscriptions := acc.1.subscriptions.filter (fun other => other.sid != sid) },
+               acc.2)
+            | _ => acc)
+          (state.connection, [])
+      have hfold : closesOf fold.2 = [] := by
+        simpa [fold, closesOf] using
+          timeoutFold_closes (state.connection, []) (Request.timeout state.requests handle).2
+      have hc := mem_closesOf hmem'
+      change cause' ∈ closesOf fold.2 at hc
+      rw [hfold] at hc
+      simp at hc
+    | connected =>
+      simp only [hconn] at hmem ⊢
+      refine finishDrain_terminated _
+        (by simpa only [Accounted, InterestsAccounted] using hacc) ?_ cause hmem
+      intro cause' hmem'
+      have hc := mem_closesOf hmem'
+      rw [closesOf_translate] at hc
+      simp at hc
+    | draining =>
+      simp only [hconn] at hmem ⊢
+      refine finishDrain_terminated _
+        (by simpa only [Accounted, InterestsAccounted] using hacc) ?_ cause hmem
+      intro cause' hmem'
+      have hc := mem_closesOf hmem'
+      rw [closesOf_translate] at hc
+      simp at hc
+    | closed =>
+      simp only [hconn] at hmem ⊢
+      refine finishDrain_terminated _
+        (by simpa only [Accounted, InterestsAccounted] using hacc) ?_ cause hmem
+      intro cause' hmem'
+      have hc := mem_closesOf hmem'
+      rw [closesOf_translate] at hc
+      simp at hc
+    | failed c =>
+      simp only [hconn] at hmem ⊢
+      refine finishDrain_terminated _
+        (by simpa only [Accounted, InterestsAccounted] using hacc) ?_ cause hmem
+      intro cause' hmem'
+      have hc := mem_closesOf hmem'
+      rw [closesOf_translate] at hc
+      simp at hc
 
 /-- The drain deadline that closes leaves the terminal session the close
 describes. -/
@@ -4194,7 +4463,10 @@ theorem report_and_drop_preserve_phase (state : State) (text : String)
   · intro sid msg event hevent
     cases hfind : state.findInterestView sid with
     | none => simp [receiveInto, hfind] at hevent
-    | some interest => simp [receiveInto, hfind]
+    | some interest =>
+      by_cases hret : interest.retired
+      · simp [receiveInto, hfind, hret] at hevent
+      · simp [receiveInto, hfind, hret]
 
 /-- A dequeue keeps the subscription's sid. -/
 private theorem deliver_sid (options : Options) (subscription : Subscription) :
@@ -4645,7 +4917,7 @@ example :
             { connection := { carrierTlsEstablished := true, phase := .connected } }
           effects :=
             [.send (encode (.connect
-              "{\"verbose\":false,\"pedantic\":false,\"tls_required\":true,\"lang\":\"Lean\",\"version\":\"0.1.0\",\"protocol\":1}"))] } := by
+              "{\"verbose\":false,\"pedantic\":false,\"tls_required\":true,\"name\":\"\",\"lang\":\"Lean\",\"version\":\"0.1.0\",\"protocol\":1}"))] } := by
   rfl
 
 /-- A recoverable complaint is the report alone, and absorbing it reports that

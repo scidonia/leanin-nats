@@ -169,28 +169,73 @@ def handshakeRefusalsAreTyped : IO Result :=
     (auth == some .authRequired && tls == some .tlsRequired && auth != tls)
     "the refusals were not the two distinct typed values"
 
-/-- A frame the decoder cannot make sense of ends the session after the frames
-before it: the earlier `PING` is answered, the malformed frame closes with the
-decoder's cause, and the trailing `PING` is not answered.  The same read without
-the malformed frame answers both pings. -/
-def malformedFrameClosesBeforeLaterEffects : IO Result :=
-  let name := "a malformed frame closes the session and nothing after it runs"
+/-- A frame the decoder cannot make sense of is a recoverable connection loss:
+the earlier `PING` is answered, the malformed remainder starts recovery while
+the session stays open, and the bytes after it are not decoded from that read.
+The same read without the malformed frame answers both pings. -/
+def malformedFramePreservesPrefixAndReconnects : IO Result :=
+  let name := "a malformed frame preserves the earlier ping and starts recovery"
   let cause := "malformed server frame: unknown or malformed frame: \"BOGUS\""
   let bad := feed live "PING\r\nBOGUS\r\nPING\r\n".toUTF8
   let good := feed live "PING\r\nPING\r\n".toUTF8
   check name
     ((match stateOf bad with
-        | some state => state.phase == .closed (some cause)
+        | some state =>
+          state.phase == .open && state.connection.phase == .awaitingInfo
         | none => false)
       && (match bad with
           | .ok outcome =>
-            outcome.effects == [.send "PONG\r\n".toUTF8, .closed (some cause)]
+            outcome.effects == [.send "PONG\r\n".toUTF8, .reconnect cause]
           | .error _ => false)
       && (match good with
           | .ok outcome =>
             outcome.effects == [.send "PONG\r\n".toUTF8, .send "PONG\r\n".toUTF8]
           | .error _ => false))
-    "the malformed read did not close after the ping or the control did not answer twice"
+    "the malformed read did not preserve its prefix and start recovery, or the control did not answer twice"
+
+/-- The identical authorization violation starts one recovery and terminates on
+its repetition, which is Go's retry-once policy. -/
+def authorizationViolationRetriesOnceThenCloses : IO Result :=
+  let name := "an authorization violation is retried once and the repeat closes"
+  let text := "Authorization Violation"
+  let first := feed live s!"-ERR '{text}'\r\n".toUTF8
+  match stateOf first with
+  | none => check name false "the first authorization read was refused"
+  | some afterFirst =>
+    let second := feed afterFirst s!"-ERR '{text}'\r\n".toUTF8
+    check name
+      ((match first with
+          | .ok outcome => outcome.effects == [.reconnect text]
+          | .error _ => false)
+        && afterFirst.phase == .open
+        && (match second with
+            | .ok outcome => outcome.effects == [.closed (some text)]
+            | .error _ => false)
+        && (match stateOf second with
+            | some ended => ended.phase == .closed (some text)
+            | none => false))
+      "the first authorization violation did not request one recovery or its repeat did not close"
+
+/-- One read that carries the identical authorization violation twice ends the
+session: the first violation's retry is superseded by the repeat's terminal
+close, so the read offers no `reconnect` before it.  A read carrying the
+violation once is the control that the effect list does report the retry. -/
+def sameReadAuthorizationViolationClosesWithoutReconnect : IO Result :=
+  let name := "the repeat of an authorization violation in one read closes without a retry"
+  let text := "Authorization Violation"
+  let once := feed live s!"-ERR '{text}'\r\n".toUTF8
+  let twice := feed live s!"-ERR '{text}'\r\n-ERR '{text}'\r\n".toUTF8
+  check name
+    ((match once with
+        | .ok outcome => outcome.effects == [.reconnect text]
+        | .error _ => false)
+      && (match twice with
+          | .ok outcome => outcome.effects == [.closed (some text)]
+          | .error _ => false)
+      && (match stateOf twice with
+          | some ended => ended.phase == .closed (some text)
+          | none => false))
+    "one read with the identical authorization violation twice did not close without a retry, or the single-violation control did not request one"
 
 /-- A `PING` before the greeting is a protocol violation: the session closes with
 the violation's cause and no `PONG` is sent.  After a valid greeting the same
@@ -235,7 +280,7 @@ def fatalErrorPreservesTextAndStopsEffects : IO Result :=
         | some droppedState =>
           let pong := feed droppedState "PING\r\n".toUTF8
           let fatal := feed droppedState
-            "PING\r\n-ERR 'Authorization Violation'\r\nPING\r\n".toUTF8
+            "PING\r\n-ERR 'Unknown Protocol Operation'\r\nPING\r\n".toUTF8
           match stateOf fatal with
           | none => check name false "the fatal read was refused"
           | some endedState =>
@@ -251,10 +296,10 @@ def fatalErrorPreservesTextAndStopsEffects : IO Result :=
                     | .ok outcome =>
                       outcome.effects ==
                         [ .send "PONG\r\n".toUTF8
-                        , .settle { handle := handle, sid := "1", result := .error (.closed (some "Authorization Violation")) }
-                        , .closed (some "Authorization Violation") ]
+                        , .settle { handle := handle, sid := "1", result := .error (.closed (some "Unknown Protocol Operation")) }
+                        , .closed (some "Unknown Protocol Operation") ]
                     | .error _ => false)
-                && endedState.phase == .closed (some "Authorization Violation")
+                && endedState.phase == .closed (some "Unknown Protocol Operation")
                 && counters endedState sid == some (2, 0, 2, 0)
                 && (match after with
                     | .ok later => later.effects == [] && later.state.phase == endedState.phase
@@ -846,11 +891,41 @@ def queuedAndSettledMessagesKeepTheirFrames : IO Result :=
           | _ => check name false "the second frame did not decode as an HMSG"
         | _ => check name false "the first frame did not decode as a MSG"
 
+/-- A retired interest is retained while its accepted queue is nonempty,
+reclaimed after that queue drains, and a later auto-unsubscribe on the missing
+sid is refused as that subscription. -/
+def retiredInterestReclaimedAfterDrain : IO Result :=
+  let name :=
+    "a retired interest is reclaimed only after its accepted queue drains"
+  match subscribe live "orders.created" none {} with
+  | .error _ => check name false "the subscription was refused"
+  | .ok (sid, subscribed) =>
+    match stateOf (feed subscribed.state (msgFrame "orders.created" sid "a")) with
+    | none => check name false "the message read was refused"
+    | some queued =>
+      match autoUnsubscribe queued sid 0 with
+      | .error _ => check name false "retiring a live subscription was refused"
+      | .ok retired =>
+        let kept := reclaimRetiredInterest retired.state sid
+        let emptied := (dequeueInto kept sid).1
+        let cleaned := reclaimRetiredInterest emptied sid
+        let later := autoUnsubscribe cleaned sid 5
+        check name
+          ((retired.state.findInterest sid).isSome
+            && (kept.findInterest sid).isSome
+            && (cleaned.findInterest sid).isNone
+            && (match later with
+                | .error (.subscription refused) => refused == sid
+                | _ => false))
+          "the retired row left before its queue drained, stayed after, or was accepted again"
+
 /-- Every check in this module. -/
 def run : IO (List Result) :=
   [ invalidCommandsHaveNoEffects
   , handshakeRefusalsAreTyped
-  , malformedFrameClosesBeforeLaterEffects
+  , malformedFramePreservesPrefixAndReconnects
+  , authorizationViolationRetriesOnceThenCloses
+  , sameReadAuthorizationViolationClosesWithoutReconnect
   , protocolViolationClosesBeforeLaterEffects
   , fatalErrorPreservesTextAndStopsEffects
   , recoverableErrorReportsWithoutClosing
@@ -869,6 +944,7 @@ def run : IO (List Result) :=
   , headerResponseOnRequestInboxSettles
   , aliasedResponseSettlesItsOwnRequest
   , queuedAndSettledMessagesKeepTheirFrames
+  , retiredInterestReclaimedAfterDrain
   ].mapM id
 
 end NatsTest.Client.Session

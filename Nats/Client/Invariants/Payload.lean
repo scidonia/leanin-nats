@@ -66,6 +66,9 @@ private theorem deliver_mem_of_mem_deliveriesOf {effects : List Connection.Effec
   | flushAcked id => simp at hsome
   | report message => simp at hsome
   | closed cause => simp at hsome
+  | flushClosed id => simp at hsome
+  | stale => simp at hsome
+  | authFailure message => simp at hsome
 
 /-- A `MSG` step of the connection delivers the frame's own payload, or nothing
 at all. -/

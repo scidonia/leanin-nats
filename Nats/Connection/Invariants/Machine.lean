@@ -194,14 +194,16 @@ theorem update_noAck (s : State) (json : String) :
   · exact failure_noAck s _
   · simp
 
-/-- A recoverable complaint is a `Report` and a fatal one is a `failure`, so a
-complaint emits no `Send`. -/
+/-- A complaint emits no `Send`: a report, an authorization-failure report and a
+failure are all send-free. -/
 theorem complaint_noSend (s : State) (message : String) :
     NoSend (complaint s message).effects := by
   unfold complaint NoSend
   split
   · simp
-  · exact failure_noSend s message
+  · split
+    · simp
+    · exact failure_noSend s message
 
 /-- A complaint emits no flush acknowledgement. -/
 theorem complaint_noAck (s : State) (message : String) :
@@ -209,7 +211,9 @@ theorem complaint_noAck (s : State) (message : String) :
   unfold complaint NoAck
   split
   · simp
-  · exact failure_noAck s message
+  · split
+    · simp
+    · exact failure_noAck s message
 
 /-- A successful handshake was not refused for TLS: the greeting's demand is one
 the connection's carrier meets. -/
@@ -242,7 +246,7 @@ theorem handshake_accepts_verified_carrier :
         { state := { carrierTlsEstablished := true, phase := .connected }
           effects :=
             [.send (encode (.connect
-              "{\"verbose\":false,\"pedantic\":false,\"tls_required\":true,\"lang\":\"Lean\",\"version\":\"0.1.0\",\"protocol\":1}"))] } := by
+              "{\"verbose\":false,\"pedantic\":false,\"tls_required\":true,\"name\":\"\",\"lang\":\"Lean\",\"version\":\"0.1.0\",\"protocol\":1}"))] } := by
   rfl
 
 /-- A successful handshake emits no flush acknowledgement: its only effect is
@@ -281,7 +285,9 @@ theorem acknowledged_noSend (s : State) : NoSend (acknowledged s).effects := by
   unfold acknowledged
   split
   · simp [NoSend]
-  · cases hph : s.phase <;> (simp only [hph]; split <;> simp [NoSend])
+  · rename_i purpose rest _
+    cases hph : s.phase <;> cases purpose <;>
+      (simp [hph, NoSend]; try (split <;> simp [NoSend]))
 
 /-- A server frame other than `PONG` emits no flush acknowledgement.  A `PONG` is
 the only frame that can settle a flush, because it is the only frame `applyFrame`
@@ -913,7 +919,7 @@ increases the counter, and emits one `PING`. -/
 theorem flush_ok (s : State) (hphase : s.phase = .connected) :
     flush s
       = .ok { state :=
-                { s with pendingFlushes := s.pendingFlushes ++ [s.nextFlush]
+                { s with pendingPings := s.pendingPings ++ [.flush s.nextFlush]
                          nextFlush := s.nextFlush + 1 }
               effects := [.send (encode .ping)] } := by
   simp [flush, requireConnected, hphase] <;> rfl
@@ -1050,126 +1056,242 @@ first, together with the number the next flush will take.  `FlushQueueOk` says
 the list can be trusted: its ids are distinct, and each was issued by a flush
 that has already happened, because it is below the counter. -/
 
+/-- A purpose list with no flush ids has no flush entry either: used to discharge
+the draining condition's semantic form. -/
+theorem flushIdsOf_eq_nil_imp (purposes : List PingPurpose) (h : flushIdsOf purposes = []) :
+    ∀ purpose ∈ purposes,
+      (match purpose with | .flush id => some id | .heartbeat => none) = none := by
+  intro purpose hmem
+  cases purpose with
+  | heartbeat => rfl
+  | flush id =>
+    exfalso
+    have hfound : id ∈ flushIdsOf purposes := by
+      simp only [flushIdsOf, List.mem_filterMap]
+      exact ⟨.flush id, hmem, rfl⟩
+    rw [h] at hfound
+    simp at hfound
+
+/-- A purpose list with at least one flush id contains a flush entry. -/
+theorem flushIdsOf_ne_nil_imp (purposes : List PingPurpose) (h : flushIdsOf purposes ≠ []) :
+    ∃ purpose ∈ purposes,
+      (match purpose with | .flush id => some id | .heartbeat => none) ≠ none := by
+  induction purposes with
+  | nil => simp [flushIdsOf] at h
+  | cons purpose rest ih =>
+    cases purpose with
+    | flush id => exact ⟨.flush id, List.mem_cons_self, by simp⟩
+    | heartbeat =>
+      by_cases hrest : flushIdsOf rest = []
+      · exfalso
+        have hnone := flushIdsOf_eq_nil_imp rest hrest
+        simp [flushIdsOf, hrest] at h
+        obtain ⟨x, hx, hf⟩ := h
+        exact absurd (hnone x hx) hf
+      · obtain ⟨found, hmem, hne⟩ := ih hrest
+        exact ⟨found, List.mem_cons_of_mem _ hmem, hne⟩
+
 /-- The queue of flushes still owed an acknowledgement is well formed: its ids are
 distinct and each is below the counter the next flush takes, so an id can never
-be issued twice. -/
+be issued twice.  Heartbeat entries are not flush ids and place no constraint on
+the counter. -/
 def FlushQueueOk (s : State) : Prop :=
   s.pendingFlushes.Nodup ∧ ∀ id ∈ s.pendingFlushes, id < s.nextFlush
 
-/-- A state that keeps the queue and the counter of a well-formed state is well
-formed. -/
+/-- A state that keeps the purpose queue and the counter of a well-formed state
+is well formed. -/
 theorem FlushQueueOk.of_state_eq {s t : State} (h : FlushQueueOk s)
-    (hp : t.pendingFlushes = s.pendingFlushes) (hn : t.nextFlush = s.nextFlush) :
+    (hp : t.pendingPings = s.pendingPings) (hn : t.nextFlush = s.nextFlush) :
     FlushQueueOk t := by
   obtain ⟨hnodup, hlt⟩ := h
-  exact ⟨by simpa [hp] using hnodup,
-    by intro id hid; rw [hp] at hid; rw [hn]; exact hlt id hid⟩
+  have hproj : t.pendingFlushes = s.pendingFlushes := by
+    simp [State.pendingFlushes, hp]
+  exact ⟨by simpa [hproj] using hnodup,
+    by intro id hid; rw [hproj] at hid; rw [hn]; exact hlt id hid⟩
 
 /-! ## C18 — each flush is settled once, in issue order, by its own `PONG` -/
 
-/-- A `PONG` with no flush outstanding settles nothing and changes nothing: the
-server answers a `PING` it received rather than sending one on its own. -/
-theorem acknowledged_empty (s : State) (hp : s.pendingFlushes = []) :
-    acknowledged s = { state := s, effects := [] } := by
+/-- A `PONG` with no flush outstanding emits no flush acknowledgement and
+consumes no purpose: the server answers a `PING` it received rather than sending
+one on its own. -/
+theorem acknowledged_empty (s : State) (hp : s.pendingPings = []) :
+    (acknowledged s).state.pendingPings = [] ∧
+    (acknowledged s).effects = [] := by
   simp [acknowledged, hp]
 
-/-- A `PONG` outside the draining phase settles exactly the oldest outstanding
-flush and emits exactly one acknowledgement for it. -/
-theorem acknowledged_cons (s : State) (id : Nat) (rest : List Nat)
-    (hp : s.pendingFlushes = id :: rest) (hphase : s.phase ≠ .draining) :
-    acknowledged s
-      = { state := { s with pendingFlushes := rest }, effects := [.flushAcked id] } := by
+/-- A `PONG` leaves exactly one purpose entry less: the head is consumed and the
+tail is the result's queue, or an empty queue stays empty. -/
+theorem acknowledged_pendingPings (s : State) :
+    (acknowledged s).state.pendingPings =
+      (match s.pendingPings with
+       | [] => []
+       | _ :: rest => rest) := by
   unfold acknowledged
-  rw [hp]
-  cases hph : s.phase
-  · simp [hph]
-  · simp [hph]
-  · exact absurd hph hphase
-  · simp [hph]
-  · simp [hph]
+  cases hp : s.pendingPings with
+  | nil => simp [hp]
+  | cons purpose rest =>
+    simp only [hp]
+    cases hph : s.phase with
+    | draining =>
+      by_cases he : flushIdsOf rest = []
+      · simp [hph, he]
+      · simp [hph, he]
+    | connected => rfl
+    | awaitingInfo => rfl
+    | closed => rfl
+    | failed c => rfl
 
-/-- A `PONG` that settles the last flush of a draining connection also closes it,
-after acknowledging the flush. -/
-theorem acknowledged_draining_last (s : State) (id : Nat) (rest : List Nat)
-    (hp : s.pendingFlushes = id :: rest) (hphase : s.phase = .draining)
-    (hempty : rest.isEmpty = true) :
-    acknowledged s
-      = { state := { s with pendingFlushes := rest, phase := .closed }
-          effects := [.flushAcked id, .closed none] } := by
-  simp [acknowledged, hp, hphase, hempty] <;> rfl
+/-- A `PONG` does not move the flush counter. -/
+theorem acknowledged_nextFlush (s : State) :
+    (acknowledged s).state.nextFlush = s.nextFlush := by
+  unfold acknowledged
+  cases hp : s.pendingPings with
+  | nil => simp [hp]
+  | cons purpose rest =>
+    simp only [hp]
+    cases hph : s.phase with
+    | draining =>
+      by_cases he : flushIdsOf rest = []
+      · simp [hph, he]
+      · simp [hph, he]
+    | connected => rfl
+    | awaitingInfo => rfl
+    | closed => rfl
+    | failed c => rfl
 
-/-- A `PONG` that settles one of several outstanding flushes of a draining
-connection acknowledges it and leaves the connection draining. -/
-theorem acknowledged_draining_more (s : State) (id : Nat) (rest : List Nat)
-    (hp : s.pendingFlushes = id :: rest) (hphase : s.phase = .draining)
-    (hne : rest.isEmpty = false) :
-    acknowledged s
-      = { state := { s with pendingFlushes := rest }, effects := [.flushAcked id] } := by
-  simp [acknowledged, hp, hphase, hne] <;> rfl
-
-/-- A `PONG` settles exactly the oldest outstanding flush: the acknowledged id was
-the head of the queue, no other id is acknowledged, and the queue that remains is
-the tail. -/
-theorem pong_settles_head (s : State) (id : Nat) (rest : List Nat)
-    (hp : s.pendingFlushes = id :: rest) :
-    (acknowledged s).state.pendingFlushes = rest ∧
-    .flushAcked id ∈ (acknowledged s).effects ∧
-    (∀ other ∈ (acknowledged s).effects, ∀ otherId,
-      other = .flushAcked otherId → otherId = id) := by
+/-- A `PONG` whose head is a heartbeat emits no flush acknowledgement. -/
+theorem acknowledged_heartbeat (s : State) (rest : List PingPurpose)
+    (hp : s.pendingPings = .heartbeat :: rest) (hphase : s.phase ≠ .draining) :
+    (acknowledged s).effects = [] := by
   unfold acknowledged
   rw [hp]
   cases hph : s.phase with
-  | draining => dsimp only []; split <;> simp_all
-  | connected => simp_all [hph]
-  | awaitingInfo => simp_all [hph]
-  | closed => simp_all [hph]
-  | failed c => simp_all [hph]
+  | draining => exact absurd hph hphase
+  | connected => rfl
+  | awaitingInfo => rfl
+  | closed => rfl
+  | failed c => rfl
+
+/-- A `PONG` outside the draining phase emits exactly the acknowledgement of the
+flush at the head. -/
+theorem acknowledged_cons (s : State) (id : Nat) (rest : List PingPurpose)
+    (hp : s.pendingPings = .flush id :: rest) (hphase : s.phase ≠ .draining) :
+    (acknowledged s).effects = [.flushAcked id] := by
+  unfold acknowledged
+  rw [hp]
+  cases hph : s.phase with
+  | draining => exact absurd hph hphase
+  | connected => rfl
+  | awaitingInfo => rfl
+  | closed => rfl
+  | failed c => rfl
+
+/-- A `PONG` that settles the last flush of a draining connection acknowledges it
+and closes the connection. -/
+theorem acknowledged_draining_last (s : State) (id : Nat) (rest : List PingPurpose)
+    (hp : s.pendingPings = .flush id :: rest) (hphase : s.phase = .draining)
+    (hempty : flushIdsOf rest = []) :
+    (acknowledged s).state.phase = .closed ∧
+    (acknowledged s).effects = [.flushAcked id, .closed none] := by
+  unfold acknowledged
+  rw [hp]
+  simp [hphase, hempty]
+
+/-- A `PONG` that settles one of several outstanding flushes of a draining
+connection emits exactly its acknowledgement. -/
+theorem acknowledged_draining_more (s : State) (id : Nat) (rest : List PingPurpose)
+    (hp : s.pendingPings = .flush id :: rest) (hphase : s.phase = .draining)
+    (hne : flushIdsOf rest ≠ []) :
+    (acknowledged s).effects = [.flushAcked id] := by
+  unfold acknowledged
+  rw [hp]
+  simp [hphase, hne]
+
+/-- A `PONG` settles exactly the oldest outstanding flush: the acknowledged id was
+the head of the queue, no other id is acknowledged, and the flush ids that remain
+are the tail's. -/
+theorem pong_settles_head (s : State) (id : Nat) (rest : List PingPurpose)
+    (hp : s.pendingPings = .flush id :: rest) :
+    (acknowledged s).state.pendingFlushes = flushIdsOf rest ∧
+    .flushAcked id ∈ (acknowledged s).effects ∧
+    (∀ other ∈ (acknowledged s).effects, ∀ otherId,
+      other = .flushAcked otherId → otherId = id) := by
+  have hres : (acknowledged s).state.pendingPings = rest := by
+    rw [acknowledged_pendingPings]
+    simp [hp]
+  have hflush : (acknowledged s).state.pendingFlushes = flushIdsOf rest := by
+    simp [State.pendingFlushes, hres]
+  refine ⟨hflush, ?_, ?_⟩
+  · by_cases hd : s.phase = .draining
+    · by_cases he : flushIdsOf rest = []
+      · rw [(acknowledged_draining_last s id rest hp hd he).2]
+        simp
+      · rw [acknowledged_draining_more s id rest hp hd he]
+        simp
+    · rw [acknowledged_cons s id rest hp hd]
+      simp
+  · intro other hother otherId heq
+    rw [heq] at hother
+    by_cases hd : s.phase = .draining
+    · by_cases he : flushIdsOf rest = []
+      · rw [(acknowledged_draining_last s id rest hp hd he).2] at hother
+        simpa using hother
+      · rw [acknowledged_draining_more s id rest hp hd he] at hother
+        simpa using hother
+    · rw [acknowledged_cons s id rest hp hd] at hother
+      simpa using hother
 
 /-- An acknowledgement names the flush at the head of the queue: nothing but the
 oldest outstanding flush can be settled, so two `PONG`s cannot acknowledge the
 same flush. -/
 theorem acknowledged_ack_is_head (s : State) (id : Nat)
     (h : .flushAcked id ∈ (acknowledged s).effects) : s.pendingFlushes.head? = some id := by
-  cases hp : s.pendingFlushes with
+  cases hp : s.pendingPings with
   | nil =>
-    rw [acknowledged_empty s hp] at h
+    have hempty := (acknowledged_empty s hp).2
+    rw [hempty] at h
     simp at h
-  | cons id0 rest =>
-    cases hph : s.phase with
-    | draining =>
-      cases he : rest.isEmpty
-      · rw [acknowledged_draining_more s id0 rest hp hph he] at h
+  | cons purpose rest =>
+    cases purpose with
+    | heartbeat =>
+      cases hph : s.phase <;>
+        (simp [acknowledged, hp, hph] at h; try (split at h <;> simp at h))
+    | flush id0 =>
+      cases hph : s.phase with
+      | draining =>
+        by_cases he : flushIdsOf rest = []
+        · rw [(acknowledged_draining_last s id0 rest hp hph he).2] at h
+          simp at h
+          subst h
+          simp [State.pendingFlushes, flushIdsOf, hp]
+        · rw [acknowledged_draining_more s id0 rest hp hph he] at h
+          simp at h
+          subst h
+          simp [State.pendingFlushes, flushIdsOf, hp]
+      | connected =>
+        have hne : s.phase ≠ .draining := by rw [hph]; simp
+        rw [acknowledged_cons s id0 rest hp hne] at h
         simp at h
         subst h
-        simp [hp]
-      · rw [acknowledged_draining_last s id0 rest hp hph he] at h
+        simp [State.pendingFlushes, flushIdsOf, hp]
+      | awaitingInfo =>
+        have hne : s.phase ≠ .draining := by rw [hph]; simp
+        rw [acknowledged_cons s id0 rest hp hne] at h
         simp at h
         subst h
-        simp [hp]
-    | connected =>
-      have hne : s.phase ≠ .draining := by rw [hph]; simp
-      rw [acknowledged_cons s id0 rest hp hne] at h
-      simp at h
-      subst h
-      simp [hp]
-    | awaitingInfo =>
-      have hne : s.phase ≠ .draining := by rw [hph]; simp
-      rw [acknowledged_cons s id0 rest hp hne] at h
-      simp at h
-      subst h
-      simp [hp]
-    | closed =>
-      have hne : s.phase ≠ .draining := by rw [hph]; simp
-      rw [acknowledged_cons s id0 rest hp hne] at h
-      simp at h
-      subst h
-      simp [hp]
-    | failed c =>
-      have hne : s.phase ≠ .draining := by rw [hph]; simp
-      rw [acknowledged_cons s id0 rest hp hne] at h
-      simp at h
-      subst h
-      simp [hp]
+        simp [State.pendingFlushes, flushIdsOf, hp]
+      | closed =>
+        have hne : s.phase ≠ .draining := by rw [hph]; simp
+        rw [acknowledged_cons s id0 rest hp hne] at h
+        simp at h
+        subst h
+        simp [State.pendingFlushes, flushIdsOf, hp]
+      | failed c =>
+        have hne : s.phase ≠ .draining := by rw [hph]; simp
+        rw [acknowledged_cons s id0 rest hp hne] at h
+        simp at h
+        subst h
+        simp [State.pendingFlushes, flushIdsOf, hp]
 
 /-- The `PONG` frame is the only frame that settles a flush: it is the only one
 `applyFrame` routes to `acknowledged`, so a server `PING` acknowledges nothing. -/
@@ -1181,16 +1303,46 @@ formed, so acknowledging reduces the queue without duplicating an id. -/
 theorem acknowledged_queue (s : State) (h : FlushQueueOk s) :
     FlushQueueOk (acknowledged s).state := by
   obtain ⟨hnodup, hlt⟩ := h
-  unfold acknowledged
-  split
-  · exact ⟨hnodup, hlt⟩
-  · rename_i id rest hp
-    rw [hp] at hnodup
-    have hrest : rest.Nodup := (List.nodup_cons.mp hnodup).2
-    have hlt' : ∀ x ∈ rest, x < s.nextFlush := by
-      intro x hx
-      exact hlt x (by rw [hp]; exact List.mem_cons_of_mem _ hx)
-    cases hph : s.phase <;> dsimp only [] <;> split <;> simp_all [FlushQueueOk]
+  cases hp : s.pendingPings with
+  | nil =>
+    have hpings : (acknowledged s).state.pendingPings = [] :=
+      (acknowledged_empty s hp).1
+    have hpf : (acknowledged s).state.pendingFlushes = [] := by
+      simp [State.pendingFlushes, hpings, flushIdsOf]
+    refine ⟨?_, ?_⟩
+    · simp [hpf]
+    · intro id hid
+      simp [hpf] at hid
+  | cons purpose rest =>
+    have hres : (acknowledged s).state.pendingPings = rest := by
+      rw [acknowledged_pendingPings]
+      simp [hp]
+    have hnext : (acknowledged s).state.nextFlush = s.nextFlush :=
+      acknowledged_nextFlush s
+    have hflush : (acknowledged s).state.pendingFlushes = flushIdsOf rest := by
+      simp [State.pendingFlushes, hres]
+    cases purpose with
+    | heartbeat =>
+      have hproj : s.pendingFlushes = flushIdsOf rest := by
+        simp [State.pendingFlushes, flushIdsOf, hp]
+      have hrest : (flushIdsOf rest).Nodup := by simpa [hproj] using hnodup
+      have hlt' : ∀ x ∈ flushIdsOf rest, x < s.nextFlush := by
+        intro x hx
+        exact hlt x (by rw [hproj]; exact hx)
+      unfold FlushQueueOk
+      rw [hflush, hnext]
+      exact ⟨hrest, hlt'⟩
+    | flush id =>
+      have hproj : s.pendingFlushes = id :: flushIdsOf rest := by
+        simp [State.pendingFlushes, flushIdsOf, hp]
+      have hrest : (flushIdsOf rest).Nodup :=
+        (List.nodup_cons.mp (by simpa [hproj] using hnodup)).2
+      have hlt' : ∀ x ∈ flushIdsOf rest, x < s.nextFlush := by
+        intro x hx
+        exact hlt x (by rw [hproj]; exact List.mem_cons_of_mem _ hx)
+      unfold FlushQueueOk
+      rw [hflush, hnext]
+      exact ⟨hrest, hlt'⟩
 
 /-! ## Preserving the flush queue across operations -/
 
@@ -1218,19 +1370,22 @@ theorem deliver_queue (s : State) (subject sid : View) (replyTo : Option View)
   · exact failure_queue s _ h
   · exact FlushQueueOk.of_state_eq h rfl rfl
 
-/-- A complaint keeps the queue and the counter, whether it is reported or fatal. -/
+/-- A complaint keeps the queue and the counter, whether it is reported, an
+authorization failure, or fatal. -/
 theorem complaint_queue (s : State) (message : String) (h : FlushQueueOk s) :
     FlushQueueOk (complaint s message).state := by
   unfold complaint
   split
   · exact h
-  · exact failure_queue s message h
+  · split
+    · exact h
+    · exact failure_queue s message h
 
 /-- A successful handshake keeps the queue and the counter: it changes the phase
 and the policy, nothing else. -/
 theorem handshake_state {s : State} {info : Nats.Info.Info} {out : Outcome}
     (h : handshake s info = .ok out) :
-    out.state.pendingFlushes = s.pendingFlushes ∧ out.state.nextFlush = s.nextFlush := by
+    out.state.pendingPings = s.pendingPings ∧ out.state.nextFlush = s.nextFlush := by
   have hmet : tlsDemandUnmet s info = false := handshake_tls_demand_met h
   unfold handshake at h
   simp [hmet] at h
@@ -1348,7 +1503,7 @@ theorem feed_queue (s : State) (bytes : Bytes) (out : Outcome)
 theorem publish_state_eq {s : State} {subject : String} {replyTo : Option String}
     {payload : Bytes} {out : Outcome}
     (h : publish s subject replyTo payload = .ok out) :
-    out.state.pendingFlushes = s.pendingFlushes ∧ out.state.nextFlush = s.nextFlush := by
+    out.state.pendingPings = s.pendingPings ∧ out.state.nextFlush = s.nextFlush := by
   have hphase := publish_ok_phase s subject replyTo payload out h
   cases hlimit : s.policy.maxPayload with
   | none =>
@@ -1375,7 +1530,7 @@ theorem publish_queue {s : State} {subject : String} {replyTo : Option String}
 theorem subscribe_state_eq {s : State} {subject : String} {queueGroup : Option String}
     {sid : String} {out : Outcome}
     (h : subscribe s subject queueGroup sid = .ok out) :
-    out.state.pendingFlushes = s.pendingFlushes ∧ out.state.nextFlush = s.nextFlush := by
+    out.state.pendingPings = s.pendingPings ∧ out.state.nextFlush = s.nextFlush := by
   cases hph : s.phase with
   | awaitingInfo =>
     rw [subscribe_awaiting s subject queueGroup sid hph] at h
@@ -1413,7 +1568,7 @@ theorem subscribe_queue {s : State} {subject : String} {queueGroup : Option Stri
 /-- An unsubscribe keeps the queue and the counter: it changes the sid table only. -/
 theorem unsubscribe_state_eq {s : State} {sid : String} {maxMsgs : Option Nat}
     {out : Outcome} (h : unsubscribe s sid maxMsgs = .ok out) :
-    out.state.pendingFlushes = s.pendingFlushes ∧ out.state.nextFlush = s.nextFlush := by
+    out.state.pendingPings = s.pendingPings ∧ out.state.nextFlush = s.nextFlush := by
   cases hph : s.phase with
   | awaitingInfo =>
     rw [unsubscribe_awaiting s sid maxMsgs hph] at h
@@ -1458,7 +1613,7 @@ theorem unsubscribe_queue {s : State} {sid : String} {maxMsgs : Option Nat}
 
 /-- A close keeps the queue and the counter: it changes the phase only. -/
 theorem close_state_eq {s : State} {out : Outcome} (h : close s = .ok out) :
-    out.state.pendingFlushes = s.pendingFlushes ∧ out.state.nextFlush = s.nextFlush := by
+    out.state.pendingPings = s.pendingPings ∧ out.state.nextFlush = s.nextFlush := by
   obtain hph | hph := close_ok_phase s out h
   · rw [close_awaiting s hph] at h
     cases h
@@ -1485,21 +1640,26 @@ theorem flush_queue {s : State} {out : Outcome} (h : flush s = .ok out)
   rw [flush_ok s hphase] at h
   cases h
   obtain ⟨hnodup, hlt⟩ := hq
-  refine ⟨?_, ?_⟩
-  · show (s.pendingFlushes ++ [s.nextFlush]).Nodup
-    rw [List.nodup_append]
+  have hproj :
+      flushIdsOf (s.pendingPings ++ [.flush s.nextFlush])
+        = s.pendingFlushes ++ [s.nextFlush] := by
+    simp [State.pendingFlushes, flushIdsOf, List.filterMap_append]
+  simp only [FlushQueueOk, State.pendingFlushes]
+  rw [hproj]
+  constructor
+  · rw [List.nodup_append]
     refine ⟨hnodup, by simp, ?_⟩
-    intro x hx
-    simp only [List.mem_singleton]
-    have := hlt x hx
+    intro a ha b hb
+    simp only [List.mem_singleton] at hb
+    subst hb
+    have := hlt a ha
     omega
   · intro id hid
-    show id < s.nextFlush + 1
     rw [List.mem_append] at hid
     rcases hid with hid | hid
-    · have := hlt id hid; omega
+    · have := hlt id hid
+      omega
     · simp at hid
-      subst hid
       omega
 
 /-- C18: in every reachable state the flush queue is well formed — ids are
@@ -1507,7 +1667,8 @@ distinct and already issued — so an acknowledgement can settle each flush at m
 once, and always in the order the flushes were issued. -/
 theorem flush_queue_ok {s : State} (hs : Reachable s) : FlushQueueOk s := by
   induction hs with
-  | start credential signer => simp [Nats.Connection.start, FlushQueueOk]
+  | start credential signer =>
+    simp [Nats.Connection.start, FlushQueueOk, State.pendingFlushes, flushIdsOf]
   | step hreach hstep ih =>
     cases hstep with
     | publish subject replyTo payload out hp => exact publish_queue hp ih
@@ -1545,14 +1706,18 @@ theorem complaint_noDeliver (s : State) (message : String) :
   unfold complaint NoDeliver
   split
   · simp
-  · exact failure_noDeliver s message
+  · split
+    · simp
+    · exact failure_noDeliver s message
 
 /-- Acknowledging a flush emits no `Deliver`. -/
 theorem acknowledged_noDeliver (s : State) : NoDeliver (acknowledged s).effects := by
   unfold acknowledged
   split
   · simp [NoDeliver]
-  · cases hph : s.phase <;> (simp only [hph]; split <;> simp [NoDeliver])
+  · rename_i purpose rest _
+    cases hph : s.phase <;> cases purpose <;>
+      (simp [hph, NoDeliver]; try (split <;> simp [NoDeliver]))
 
 /-- A successful handshake emits no `Deliver`: its only effect is `CONNECT`. -/
 theorem handshake_noDeliver {s : State} {info : Nats.Info.Info} {out : Outcome}
@@ -1776,38 +1941,39 @@ example : FlushQueueOk (start none noSigner) :=
 
 /-- C18 witness: a flush from the empty queue with the next id at four issues
 that id and one `PING`. -/
-example : flush { phase := .connected, pendingFlushes := [], nextFlush := 4 }
-    = .ok { state := { phase := .connected, pendingFlushes := [4], nextFlush := 5 }
+example : flush { phase := .connected, pendingPings := [], nextFlush := 4 }
+    = .ok { state := { phase := .connected, pendingPings := [.flush 4], nextFlush := 5 }
             effects := [.send (encode .ping)] } :=
   flush_ok _ rfl
 
 /-- C18 witness: a `PONG` with flushes four and five outstanding settles four,
 leaves five, and acknowledges nothing else. -/
-example : ((acknowledged { phase := .connected, pendingFlushes := [4, 5],
+example : ((acknowledged { phase := .connected, pendingPings := [.flush 4, .flush 5],
                             nextFlush := 6 }).state).pendingFlushes = [5] ∧
-      .flushAcked 4 ∈ (acknowledged { phase := .connected, pendingFlushes := [4, 5],
+      .flushAcked 4 ∈ (acknowledged { phase := .connected, pendingPings := [.flush 4, .flush 5],
                                       nextFlush := 6 }).effects ∧
-      (∀ other ∈ (acknowledged { phase := .connected, pendingFlushes := [4, 5],
+      (∀ other ∈ (acknowledged { phase := .connected, pendingPings := [.flush 4, .flush 5],
                                  nextFlush := 6 }).effects,
         ∀ otherId, other = .flushAcked otherId → otherId = 4) :=
-  pong_settles_head { phase := .connected, pendingFlushes := [4, 5], nextFlush := 6 } 4 [5] rfl
+  pong_settles_head { phase := .connected, pendingPings := [.flush 4, .flush 5], nextFlush := 6 }
+    4 [.flush 5] rfl
 
 /-- C18 witness: an acknowledgement out of that queue names its head, four. -/
-example : ({ phase := .connected, pendingFlushes := [4, 5], nextFlush := 6 } : State).pendingFlushes.head?
+example : ({ phase := .connected, pendingPings := [.flush 4, .flush 5], nextFlush := 6 } : State).pendingFlushes.head?
     = some 4 :=
-  acknowledged_ack_is_head { phase := .connected, pendingFlushes := [4, 5], nextFlush := 6 } 4
+  acknowledged_ack_is_head { phase := .connected, pendingPings := [.flush 4, .flush 5], nextFlush := 6 } 4
     (by simp [acknowledged])
 
 /-- C18 witness: the `PONG` frame is the only one that can carry an
 acknowledgement, and an acknowledgement of four names the head of its queue. -/
 example : (ServerMessage.pong : ServerMessage) = .pong :=
-  step_ack_only_pong { phase := .connected, pendingFlushes := [4], nextFlush := 5 } .pong 4
+  step_ack_only_pong { phase := .connected, pendingPings := [.flush 4], nextFlush := 5 } .pong 4
     (by simp [step, applyFrame, acknowledged])
 
 /-- C18 witness: a `PONG` step that acknowledges four names the head of the
 source queue. -/
 example :
-    ({ phase := .connected, pendingFlushes := [4], nextFlush := 5 } : State).pendingFlushes.head?
+    ({ phase := .connected, pendingPings := [.flush 4], nextFlush := 5 } : State).pendingFlushes.head?
       = some 4 :=
   step_ack_is_head _ .pong 4 (by simp [step, applyFrame, acknowledged])
 
@@ -1815,25 +1981,25 @@ example :
 acknowledges four is the `PONG` frame and names the head of the source queue. -/
 example :
     (ServerMessage.pong : ServerMessage) = .pong ∧
-      ({ phase := .connected, pendingFlushes := [4], nextFlush := 5 } : State).pendingFlushes.head?
+      ({ phase := .connected, pendingPings := [.flush 4], nextFlush := 5 } : State).pendingFlushes.head?
         = some 4 :=
   frame_step_ack
-    (Step.frame { phase := .connected, pendingFlushes := [4], nextFlush := 5 } .pong)
+    (Step.frame { phase := .connected, pendingPings := [.flush 4], nextFlush := 5 } .pong)
     (by simp [step, applyFrame, acknowledged])
 
 /-- C18 witness: the `PONG` step from a one-flush queue leaves a well-formed
 queue. -/
 example : FlushQueueOk
-    (step { phase := .connected, pendingFlushes := [4], nextFlush := 5 } .pong).state :=
+    (step { phase := .connected, pendingPings := [.flush 4], nextFlush := 5 } .pong).state :=
   step_frame_queue _ .pong ⟨by decide, by decide⟩
 
 /-- C18 witness: applying a batch of two frames to a one-flush queue leaves a
 well-formed queue. -/
 example : FlushQueueOk
     (stepAll [.ping, .pong]
-      { state := { phase := .connected, pendingFlushes := [4], nextFlush := 5 },
+      { state := { phase := .connected, pendingPings := [.flush 4], nextFlush := 5 },
         effects := [] }).state := by
-  let s : State := { phase := .connected, pendingFlushes := [4], nextFlush := 5 }
+  let s : State := { phase := .connected, pendingPings := [.flush 4], nextFlush := 5 }
   have hq : FlushQueueOk s := ⟨by decide, by decide⟩
   exact stepAll_queue _ _ hq
 
@@ -1842,14 +2008,18 @@ example : FlushQueueOk
 /-- A non-recoverable `-ERR` ends the connection: `complaint` fails it, and a
 failure leaves a terminal phase. -/
 theorem complaint_fatal_terminal (s : State) (message : String)
-    (h : isRecoverable message = false) : Terminal (complaint s message).state := by
+    (h : isRecoverable message = false)
+    (hauth : isAuthorizationViolation message = false) :
+    Terminal (complaint s message).state := by
   unfold complaint
-  simp only [h]
+  simp only [h, hauth]
   exact failure_terminal s message
 
 /-- C16: processing a non-recoverable `-ERR` in any phase leaves a terminal
-connection and emits no `Send`. -/
-theorem err_step_noSend (s : State) (message : String) (h : isRecoverable message = false) :
+connection and emits no `Send`.  Authorization violations are excluded by the
+second premise: they are reported for one retry instead. -/
+theorem err_step_noSend (s : State) (message : String) (h : isRecoverable message = false)
+    (hauth : isAuthorizationViolation message = false) :
     NoSend (step s (.err message)).effects ∧ Terminal (step s (.err message)).state := by
   constructor
   · cases hph : s.phase with
@@ -1862,11 +2032,11 @@ theorem err_step_noSend (s : State) (message : String) (h : isRecoverable messag
     | closed => simp [step, hph, Terminal]
     | failed c => simp [step, hph, Terminal]
     | connected =>
-      simpa [step, hph, applyFrame] using complaint_fatal_terminal s message h
+      simpa [step, hph, applyFrame] using complaint_fatal_terminal s message h hauth
     | draining =>
-      simpa [step, hph, applyFrame] using complaint_fatal_terminal s message h
+      simpa [step, hph, applyFrame] using complaint_fatal_terminal s message h hauth
     | awaitingInfo =>
-      simpa [step, hph] using complaint_fatal_terminal s message h
+      simpa [step, hph] using complaint_fatal_terminal s message h hauth
 
 /-! ## C28 — a recoverable `-ERR` is reported with its own text
 
@@ -1993,12 +2163,14 @@ theorem terminal_of_reaches {s t : State} (h : Reaches s t) :
 /-- C16: once a non-recoverable `-ERR` has been processed, no later operation
 emits a `Send`. -/
 theorem fatal_err_no_later_send (s : State) (message : String)
-    (h : isRecoverable message = false) :
+    (h : isRecoverable message = false)
+    (hauth : isAuthorizationViolation message = false) :
     ∀ {t : State}, Reaches (step s (.err message)).state t →
       ∀ {op : Operation} {e : List Effect} {u : State},
         Step t op e u → NoSend e := by
   intro t hreach op e u hstep
-  exact terminal_no_send hstep (terminal_of_reaches hreach (err_step_noSend s message h).2)
+  exact terminal_no_send hstep
+    (terminal_of_reaches hreach (err_step_noSend s message h hauth).2)
 
 /-- C16 for a malformed frame: `feed`'s effects are the effects of the frames it
 decoded, or those effects followed by exactly one close effect from `failure`; the
@@ -2063,22 +2235,23 @@ theorem feed_outcome_accounted (s : State) (bytes : Bytes) (out : Outcome)
 
 /-! ### Concretely instantiated witnesses for C16 -/
 
-/-- C16 witness: a non-recoverable `Authorization Violation` applied to the
+/-- C16 witness: a non-recoverable `Unknown Protocol Operation` applied to the
 starting machine leaves a terminal state, and a following `PING` frame emits no
 `Send`. -/
 example :
-    NoSend (step ((step (start none noSigner) (.err "Authorization Violation")).state)
+    NoSend (step ((step (start none noSigner) (.err "Unknown Protocol Operation")).state)
       .ping).effects :=
-  fatal_err_no_later_send (start none noSigner) "Authorization Violation" (by decide)
-    (Reaches.refl _) (Step.frame _ .ping)
+  fatal_err_no_later_send (start none noSigner) "Unknown Protocol Operation"
+    (by decide) (by decide) (Reaches.refl _) (Step.frame _ .ping)
 
 /-- C16 witness over a terminal transition: from that same failed state, an
 operation the machine still answers emits no `Send`. -/
 example :
-    NoSend (step ((step (start none noSigner) (.err "Authorization Violation")).state)
+    NoSend (step ((step (start none noSigner) (.err "Unknown Protocol Operation")).state)
       .ping).effects :=
   terminal_no_send (Step.frame _ .ping)
-    (err_step_noSend (start none noSigner) "Authorization Violation" (by decide)).2
+    (err_step_noSend (start none noSigner) "Unknown Protocol Operation"
+      (by decide) (by decide)).2
 
 /-- C16 witness over a malformed read: a connected machine fed `PING\r\nBOGUS\r\n`
 answers the ping and then ends the connection with the decoder's reason, so the

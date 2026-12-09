@@ -9,11 +9,16 @@
   thread, no filesystem.  Every operation takes values and returns values, so a
   check can drive a whole handshake, a delivery and a failure from byte literals.
 
-  What the machine does not do is equally deliberate.  It does not reconnect,
-  replay subscriptions, buffer publishes across a drop, or carry bytes: those
-  belong to the transport phases.  It keeps the subscription table and the
-  outbound policy as state, so a later reconnect is a transition over retained
-  data rather than a rebuild, but no such transition exists yet.
+  What the machine does not do is equally deliberate.  It does not redial, read
+  a clock, schedule timers, carry bytes, or buffer publishes: retry timing,
+  heartbeat scheduling and socket orchestration belong to the transport phases.
+  What it does model is the connection-local half of a recovery: `disconnect`
+  resets the parser, INFO-derived policy, carrier TLS fact, outstanding PINGs
+  and missed-PONG count while retaining the credential, signer and subscription
+  table; `replay` re-establishes that table after a replacement handshake in
+  current-state order, including an active finite limit's remaining count; and
+  `heartbeat` advances the missed-PONG counter exactly as the Go policy does.
+  A transport drives those transitions; the machine decides their meaning.
 
   Two `INFO` readings are load-bearing:
 
@@ -42,10 +47,14 @@
 
   Server errors follow the protocol's own table.  `Invalid Subject` and the
   subscription and publish permission violations are recoverable: they are
-  reported and the connection continues.  Every other text — including one this
-  client does not classify — ends the connection carrying the server's text,
-  because continuing on an error whose meaning is unknown would act on a
-  connection the server has already given up on.
+  reported and the connection continues.  An authorization violation is
+  reported through the typed `authFailure` path, which identifies the
+  authorization class; the session retries the first occurrence, terminates on
+  a repeat in that class regardless of its raw wording, and clears the marker
+  after a successful recovery.  Every other text — including one this client
+  does not classify — ends the connection carrying the server's text, because
+  continuing on an error whose meaning is unknown would act on a connection the
+  server has already given up on.
 -/
 import Nats.Auth
 import Nats.Connection.Invariants.Wire
@@ -119,6 +128,20 @@ structure Delivery where
   payload : View := default
   deriving Repr, BEq, Inhabited
 
+/-- Why an outbound `PING` is outstanding.
+
+Every `PING` — a caller's numbered flush or the connection's periodic heartbeat
+— appends one entry to the machine's single ordered queue before its bytes are
+written.  A `PONG` consumes the head, so its purpose decides whether it
+acknowledges a flush; the heartbeat marker exists so a heartbeat's `PONG` can
+never settle a later flush. -/
+inductive PingPurpose where
+  /-- A periodic heartbeat `PING`, which settles no flush. -/
+  | heartbeat
+  /-- The `PING` of the numbered flush it names. -/
+  | flush (id : Nat)
+  deriving Repr, BEq, DecidableEq, Inhabited
+
 /-- What the machine asks of the world after one operation, in order.
 
 `send` is bytes for the transport; `deliver` is a message for the subscriber the
@@ -134,6 +157,17 @@ inductive Effect where
   | deliver (message : Delivery)
   /-- The flush with this number is acknowledged. -/
   | flushAcked (id : Nat)
+  /-- The flush with this number failed with `nats: connection closed` because
+  the connection was lost before its `PONG`; it is not re-armed. -/
+  | flushClosed (id : Nat)
+  /-- The heartbeat allowance was exceeded: this connection is stale and the
+  transport should treat it as a recoverable loss. -/
+  | stale
+  /-- A server authorization violation: this typed effect identifies the
+  authorization class.  The session retries the first occurrence, terminates a
+  repeat in that class regardless of its raw wording, and clears its marker
+  after a successful recovery. -/
+  | authFailure (message : String)
   /-- A server `-ERR` the protocol classes as recoverable, reported while the
   connection stays usable.  It is the only way a server complaint reaches the
   caller without ending the connection. -/
@@ -176,7 +210,18 @@ direction, because continuing past an error whose meaning is unknown acts on a
 connection the server has already given up on.
 -/
 def isRecoverable (message : String) : Bool :=
-  Wire.hasPrefix message "Invalid Subject" || Wire.hasPrefix message "Permissions Violation"
+  Wire.hasPrefix message "Invalid Subject"
+    || Wire.hasPrefix message "Permissions Violation"
+    || Wire.hasPrefix message "Maximum Subscriptions Exceeded"
+
+/-- Whether the server's `-ERR` text names an authorization violation.
+
+A violation is reported through the typed `.authFailure` effect, which
+identifies the authorization class; the session retries the first occurrence,
+terminates a repeat in that class regardless of its raw wording, and clears the
+marker after a successful recovery. -/
+def isAuthorizationViolation (message : String) : Bool :=
+  Wire.hasPrefix message "Authorization Violation"
 
 /-! ## `CONNECT` -/
 
@@ -243,12 +288,13 @@ The two topologies therefore differ only in the carrier: a direct TLS listener
 announces `tls_required:true` and a TLS-terminating ingress fronts a listener
 that announces `false`, while the client's `CONNECT` says `true` in either
 verified carrier because the client-to-carrier hop is verified either way. -/
-def connectOptions (carrierTlsEstablished : Bool) (policy : OutboundPolicy)
-    (fields : Auth.AuthFields) : String :=
+def connectOptions (carrierTlsEstablished : Bool) (clientName : String)
+    (policy : OutboundPolicy) (fields : Auth.AuthFields) : String :=
   let base : List (String × String) :=
     [ ("verbose", "false")
     , ("pedantic", "false")
     , ("tls_required", if carrierTlsEstablished then "true" else "false")
+    , ("name", jsonString clientName)
     , ("lang", jsonString "Lean")
     , ("version", jsonString clientVersion)
     , ("protocol", "1")
@@ -288,10 +334,11 @@ def noSigner : Auth.Signer := fun _ _ => .error "the connection has no signer"
 /-- Everything the machine knows, as data.
 
 `buffer` holds the bytes of a frame that has not completed yet, so a transport
-may hand over whatever a read returned.  `pendingFlushes` is the flushes a
-`PONG` still owes an acknowledgement to, oldest first; `nextFlush` numbers the
-next one `flush` issues.  `subscriptions` and `policy` are the retained state a
-later reconnect would replay from.  `carrierTlsEstablished` is the transport's
+may hand over whatever a read returned.  `pendingPings` is the single ordered
+queue of `PING`s still owed a `PONG`, each tagged with its purpose; `nextFlush`
+numbers the next one `flush` issues, and `missedPings` is the Go-compatible
+count of interval firings since the last `PONG`.  `subscriptions` and `policy`
+are the retained state a later reconnect would replay from.  `carrierTlsEstablished` is the transport's
 fact rather than the machine's: the machine speaks no TLS, so only a carrier
 that completed a verified TLS handshake — the `wss://` transport or the direct
 TLS one — sets it, and a plaintext `ws://` or TCP carrier leaves it false. -/
@@ -302,14 +349,19 @@ structure State where
   credential : Option Credential := none
   /-- The signer that answers the greeting's nonce. -/
   signer : Auth.Signer := noSigner
+  /-- The client name `CONNECT` reports as `name`, when the caller configured
+  one; the empty string is the default and is still a `CONNECT` member. -/
+  clientName : String := ""
   /-- What the machine retains about the server. -/
   policy : OutboundPolicy := {}
   /-- The live subscriptions, by sid. -/
   subscriptions : List Subscription := []
-  /-- The flushes still owed an acknowledgement, oldest first. -/
-  pendingFlushes : List Nat := []
+  /-- The `PING`s still owed a `PONG`, oldest first, tagged by purpose. -/
+  pendingPings : List PingPurpose := []
   /-- The number of the next flush. -/
   nextFlush : Nat := 1
+  /-- Interval firings since the last `PONG`, as Go's `pout` counts them. -/
+  missedPings : Nat := 0
   /-- The bytes of a frame that is not complete yet, as a grown buffer. -/
   buffer : Buffer := Buffer.empty
   /-- Whether the transport carrying this connection established verified TLS.
@@ -318,6 +370,23 @@ structure State where
   the server's demand for TLS can be answered and whether `CONNECT` declares
   TLS. -/
   carrierTlsEstablished : Bool := false
+
+/-- The numbered flushes in a purpose list, in order.
+
+A heartbeat entry is not a flush, so this projection is what a flush statement
+means by "the outstanding flushes". -/
+def flushIdsOf (purposes : List PingPurpose) : List Nat :=
+  purposes.filterMap (fun purpose =>
+    match purpose with
+    | .flush id => some id
+    | .heartbeat => none)
+
+/-- The numbered flushes still owed an acknowledgement, oldest first.
+
+This is a view of `pendingPings`: a heartbeat entry is not a flush and cannot
+settle one, so only the tagged flush ids count as pending flushes. -/
+def State.pendingFlushes (state : State) : List Nat :=
+  flushIdsOf state.pendingPings
 
 /-- What one operation produced: the state to keep and the effects to carry out,
 in order. -/
@@ -332,9 +401,11 @@ when it arrives and the signer that answers its nonce.
 
 The carrier's TLS fact starts false: this machine speaks no TLS, and only the
 transport that completed a verified TLS handshake sets `carrierTlsEstablished`
-on the state it hands over. -/
-def start (credential : Option Credential) (signer : Auth.Signer) : State :=
-  { credential, signer }
+on the state it hands over.  `clientName` is the caller's configured name; the
+empty default is still reported as `CONNECT`'s `name` member. -/
+def start (credential : Option Credential) (signer : Auth.Signer)
+    (clientName : String := "") : State :=
+  { credential, signer, clientName }
 
 /-! ## Transitions -/
 
@@ -387,13 +458,16 @@ def handshake (state : State) (info : Nats.Info.Info) : Except String Outcome :=
   return { state := { state with phase := .connected, policy }
            effects :=
              [.send (encode (.connect
-               (connectOptions state.carrierTlsEstablished policy fields)))] }
+               (connectOptions state.carrierTlsEstablished state.clientName policy fields)))] }
 
-/-- Report a recoverable server complaint and keep the connection as it was, or
-end the connection carrying the server's text. -/
+/-- Report a recoverable server complaint and keep the connection as it was,
+report an authorization violation for one retry, or end the connection carrying
+the server's text. -/
 def complaint (state : State) (message : String) : Outcome :=
   if isRecoverable message then
     { state, effects := [.report message] }
+  else if isAuthorizationViolation message then
+    { state, effects := [.authFailure message] }
   else
     failure state message
 
@@ -444,26 +518,108 @@ def deliver (state : State) (subject sid : View) (replyTo : Option View)
     { state := { state with subscriptions }
       effects := [.deliver { subject, sid, replyTo, header, payload }] }
 
-/-- Apply the server's answer to a flushed `PING`.
+/-- Apply the server's answer to an outstanding `PING`.
 
-Each `PONG` settles exactly the oldest outstanding flush, in the order the
-flushes were issued.  A `PONG` with none outstanding settles nothing and changes
-nothing: the server answers a `PING` it received rather than sending one on its
-own, so nothing in the machine is waiting for it.  In `draining` the last
+Every `PONG` consumes exactly the head of the single ordered purpose queue and
+resets the missed-PONG count to zero, matching Go's `processPong`.  Only a
+`.flush id` head emits `flushAcked id`; a heartbeat head settles nothing, so a
+heartbeat's `PONG` can never satisfy a later flush.  A `PONG` with none
+outstanding settles nothing and changes nothing: the server answers a `PING` it
+received rather than sending one on its own.  In `draining` the last flush
 acknowledgement is also what closes the connection. -/
 def acknowledged (state : State) : Outcome :=
-  match state.pendingFlushes with
+  match state.pendingPings with
   | [] => { state, effects := [] }
-  | id :: rest =>
-    let state := { state with pendingFlushes := rest }
-    let closes :=
+  | purpose :: rest =>
+    let state := { state with pendingPings := rest, missedPings := 0 }
+    let closes : Bool :=
       match state.phase with
-      | .draining => rest.isEmpty
+      | .draining => decide (flushIdsOf rest = [])
       | _ => false
+    let acknowledgement : List Effect :=
+      match purpose with
+      | .flush id => [.flushAcked id]
+      | .heartbeat => []
     if closes then
-      { state := { state with phase := .closed }, effects := [.flushAcked id, .closed none] }
+      { state := { state with phase := .closed }, effects := acknowledgement ++ [.closed none] }
     else
-      { state, effects := [.flushAcked id] }
+      { state, effects := acknowledgement }
+
+/-! ## Heartbeat -/
+
+/-- The exact public cause of a missed-heartbeat close, matching Go's
+`ErrStaleConnection`. -/
+def staleCause : String := "nats: stale connection"
+
+/-- The effective missed-PONG allowance: zero selects Go's default of two. -/
+def normalizeMaxPingsOut (maxPingsOut : Nat) : Nat :=
+  if maxPingsOut == 0 then 2 else maxPingsOut
+
+/-- Apply one heartbeat interval firing.
+
+The count advances first, as Go's timer does, and only a count within the
+allowance sends a `PING`; a count past it marks the connection stale before
+another heartbeat byte is written.  The heartbeat `PING` enters the ordered
+purpose queue ahead of the write, so its `PONG` consumes the heartbeat entry and
+settles no flush.
+
+A terminal or awaiting-greeting connection has no interval to serve, so its
+firing changes nothing.  Draining still answers the server and may heartbeat
+until the drain's own flush settles. -/
+def heartbeat (state : State) (maxPingsOut : Nat) : Outcome :=
+  match state.phase with
+  | .connected | .draining =>
+    let missed := state.missedPings + 1
+    if missed > normalizeMaxPingsOut maxPingsOut then
+      { state, effects := [.stale] }
+    else
+      { state :=
+          { state with
+              missedPings := missed
+              pendingPings := state.pendingPings ++ [.heartbeat] }
+        effects := [.send (encode .ping)] }
+  | _ => { state, effects := [] }
+
+/-! ## Recovery preparation and replay -/
+
+/-- Prepare this connection for a replacement at the same configured endpoint.
+
+The reset is connection-local.  The credential, signer, configured client name,
+subscription table and flush counter are retained, because the recovery is the
+same client's; the parser buffer and INFO-derived policy are cleared, the
+carrier's TLS fact is reset until the replacement carrier verifies its peer, and
+the ordered PING queue and missed-PONG count are cleared so no old `PONG` can
+settle anything on the replacement connection.  Each flush still outstanding is
+reported as `flushClosed`, which the transport turns into the typed
+`nats: connection closed` failure; it is not re-armed.
+
+A terminal connection is not recovered, and one already awaiting its greeting is
+not reset twice, so the transition is idempotent for those phases. -/
+def disconnect (state : State) : Outcome :=
+  match state.phase with
+  | .closed | .failed _ | .awaitingInfo => { state, effects := [] }
+  | .connected | .draining =>
+    let flushes := state.pendingFlushes
+    { state :=
+        { state with
+            phase := .awaitingInfo
+            policy := {}
+            buffer := Buffer.empty
+            pendingPings := []
+            missedPings := 0
+            carrierTlsEstablished := false }
+      effects := flushes.map (fun id => .flushClosed id) }
+
+/-- Write the `PING` for every held outstanding purpose after a replacement
+handshake.
+
+A flush submitted while the client was reconnecting is recorded in the ordered
+queue when the caller asks for it but cannot be written until a connection
+exists again; this sends one `PING` per such entry, in queue order.  Entries
+from the lost connection are never present here because `disconnect` cleared
+them, so this cannot re-arm a failed flush. -/
+def resendPings (state : State) : Outcome :=
+  { state, effects := state.pendingPings.map (fun _ => .send (encode .ping)) }
 
 /-- Apply an `INFO` that arrives after the handshake.
 
@@ -698,8 +854,33 @@ def flush (state : State) : Except String Outcome := do
   requireConnected state "flush"
   let id := state.nextFlush
   return { state :=
-             { state with pendingFlushes := state.pendingFlushes ++ [id], nextFlush := id + 1 }
+             { state with
+                 pendingPings := state.pendingPings ++ [.flush id]
+                 nextFlush := id + 1 }
            effects := [.send (encode .ping)] }
+
+/-- Re-establish the current subscription table on a replacement connection.
+
+Each retained subscription is replayed in table order as its `SUB`, binding the
+same subject, queue group and sid; an active finite limit is followed by its
+`UNSUB sid (maxMsgs - delivered)`, so the server resumes the limit with the
+remaining count rather than the original one.  A subscription already removed
+when its limit was reached is absent from the table and therefore receives
+neither command.  Request inboxes are ordinary table entries and are replayed
+the same way; a replaced inbox that a timeout removed is absent for the same
+reason. -/
+def replay (state : State) : Except String Outcome := do
+  requireConnected state "replay"
+  let replayOne (subscription : Subscription) : List Effect :=
+    let sub := .send (encode (.sub subscription.subject subscription.queueGroup subscription.sid))
+    match subscription.maxMsgs with
+    | some maxMsgs =>
+      if subscription.delivered < maxMsgs then
+        [sub, .send (encode (.unsub subscription.sid (some (maxMsgs - subscription.delivered))))]
+      else
+        [sub]
+    | none => [sub]
+  return { state, effects := state.subscriptions.map replayOne |>.flatten }
 
 /-- Close the connection.
 
@@ -728,8 +909,8 @@ The machine starts with a plaintext carrier's fact, so a greeting that demands
 TLS is refused here.  A transport that completed a verified TLS handshake sets
 `carrierTlsEstablished` on its own state and answers that greeting instead. -/
 def connect (info : Nats.Info.Info) (credential : Option Credential)
-    (signer : Auth.Signer) : Except String Outcome :=
-  handshake (start credential signer) info
+    (signer : Auth.Signer) (clientName : String := "") : Except String Outcome :=
+  handshake (start credential signer clientName) info
 
 /-! ## Decoding traces
 

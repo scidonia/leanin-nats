@@ -49,6 +49,8 @@ structure Pumped where
   deliveries : List Connection.Delivery
   /-- The `closed` effects the core emitted, in order. -/
   closes : List (Option String)
+  /-- The `authFailure` texts the core reported, in order. -/
+  authFailures : List String
   /-- The fatal cause the machine carries, when it reached `Phase.failed`. -/
   fatal : Option String
 
@@ -91,6 +93,13 @@ def closesOf (effects : List Connection.Effect) : List (Option String) :=
   effects.filterMap fun effect =>
     match effect with
     | .closed cause => some cause
+    | _ => none
+
+/-- The authorization-refusal texts an effect list reports, in order. -/
+def authFailuresOf (effects : List Connection.Effect) : List String :=
+  effects.filterMap fun effect =>
+    match effect with
+    | .authFailure message => some message
     | _ => none
 
 /-- Whether an effect list acknowledges flush `id`. -/
@@ -168,10 +177,15 @@ terminal phase.  A fatal phase is reported with its cause; every later byte
 belongs to a connection the broker has already ended. -/
 partial def pump (socket : Std.Async.TCP.Socket.Client) (state : Connection.State)
     (deliveries : List Connection.Delivery) (closesSoFar : List (Option String))
+    (authFailuresSoFar : List String)
     (stop : Connection.Outcome → List Connection.Delivery → Bool) : IO Pumped := do
   match state.phase with
-  | .failed cause => return { state, deliveries, closes := closesSoFar, fatal := some cause }
-  | .closed => return { state, deliveries, closes := closesSoFar, fatal := none }
+  | .failed cause =>
+    return { state, deliveries, closes := closesSoFar,
+             authFailures := authFailuresSoFar, fatal := some cause }
+  | .closed =>
+    return { state, deliveries, closes := closesSoFar,
+             authFailures := authFailuresSoFar, fatal := none }
   | _ =>
     let some chunk ← recvChunk socket
       | throw (IO.userError "the broker closed the connection before the expected frame arrived")
@@ -182,16 +196,20 @@ partial def pump (socket : Std.Async.TCP.Socket.Client) (state : Connection.Stat
       perform socket outcome
       let delivered := deliveries ++ deliveriesOf outcome.effects
       let closes := closesSoFar ++ closesOf outcome.effects
+      let authFailures := authFailuresSoFar ++ authFailuresOf outcome.effects
       match outcome.state.phase with
       | .failed cause =>
-        return { state := outcome.state, deliveries := delivered, closes, fatal := some cause }
+        return { state := outcome.state, deliveries := delivered, closes,
+                 authFailures, fatal := some cause }
       | .closed =>
-        return { state := outcome.state, deliveries := delivered, closes, fatal := none }
+        return { state := outcome.state, deliveries := delivered, closes,
+                 authFailures, fatal := none }
       | _ =>
         if stop outcome delivered then
-          return { state := outcome.state, deliveries := delivered, closes, fatal := none }
+          return { state := outcome.state, deliveries := delivered, closes,
+                   authFailures, fatal := none }
         else
-          pump socket outcome.state delivered closes stop
+          pump socket outcome.state delivered closes authFailures stop
 
 /-- Issue a flush and read until the broker acknowledges that exact `PING`.
 
@@ -204,7 +222,7 @@ def flushAndWait (live : Live) : IO Live := do
   | .error message => throw (IO.userError s!"the flush was refused: {message}")
   | .ok outcome =>
     perform live.socket outcome
-    let pumped ← pump live.socket outcome.state [] []
+    let pumped ← pump live.socket outcome.state [] [] []
       (fun outcome _ => acknowledges outcome.effects id)
     match pumped.fatal with
     | some cause => throw (IO.userError s!"the connection ended while waiting for flush {id}: {cause}")
@@ -235,7 +253,7 @@ def exchangeName (label : String) : String :=
 
 /-- The check name the refusal scenario reports. -/
 def refusalName (label : String) : String :=
-  s!"{label}: the broker refuses the credential and the connection ends as a fatal failure"
+  s!"{label}: the broker refuses the credential and the refusal is reported as an auth failure"
 
 /-- Whether a delivery belongs to `subject`. -/
 def onSubject (subject : String) (delivery : Connection.Delivery) : Bool :=
@@ -260,7 +278,7 @@ def exchange (label : String) (port : Nat) (credential : Connection.Credential) 
   let publisher ← connectLive port credential
   let publisher ← publish publisher checkSubject checkPayload
   let publisher ← flushAndWait publisher
-  let pumped ← pump subscriber.socket subscriber.state [] [] fun _ deliveries =>
+  let pumped ← pump subscriber.socket subscriber.state [] [] [] fun _ deliveries =>
     deliveries.any (onSubject checkSubject)
   let matching := pumped.deliveries.filter (onSubject checkSubject)
   let result ←
@@ -280,30 +298,24 @@ def exchange (label : String) (port : Nat) (credential : Connection.Credential) 
   Std.Async.Async.block subscriber.socket.shutdown
   return result
 
-/-- The server refuses the credential: the core ends the connection with the
-server's text, as a fatal phase rather than a recoverable report.
-
-`Connection.isRecoverable` is the core's classification of the `-ERR` table; the
-assertion that it is false is what makes the ending the fatal branch rather than
-the report branch, and `Phase.failed cause` is the typed value the machine
-carries.  No message may be delivered on a connection the broker refused. -/
+/-- The server refuses the credential: the core reports the server's text
+through the typed `authFailure` effect, not a fatal phase. The transport owns
+whether to retry; this direct connection-level observation asserts the refusal
+class and that no message is delivered. -/
 def refused (label : String) (port : Nat) (credential : Connection.Credential) : IO Result := do
   let name := refusalName label
   let live ← connectLive port credential
-  let pumped ← pump live.socket live.state [] [] (fun _ _ => false)
-  match pumped.fatal with
-  | none => check name false "the broker did not end the connection"
-  | some cause =>
-    let typed :=
-      match pumped.state.phase with
-      | .failed text => text == cause
-      | _ => false
+  let pumped ← pump live.socket live.state [] [] []
+    (fun outcome _ => !(authFailuresOf outcome.effects).isEmpty)
+  match pumped.authFailures with
+  | [] => check name false "the broker did not report an authorization failure"
+  | cause :: _ =>
     check name
-      (typed
-        && pumped.closes == [some cause]
-        && !Connection.isRecoverable cause
+      (!Connection.isRecoverable cause
         && mentions cause "Authorization Violation"
         && pumped.deliveries.isEmpty)
-      s!"expected one closed effect and Phase.failed carrying the server's text with no delivery, got phase {repr pumped.state.phase}, closes {repr pumped.closes}, cause {repr cause}, {pumped.deliveries.length} deliveries"
+      s!"expected the server's authorization text and no delivery, got authFailures \
+{repr pumped.authFailures}, phase {repr pumped.state.phase}, closes {repr pumped.closes}, \
+{pumped.deliveries.length} deliveries"
 
 end NatsAuthTest.Live

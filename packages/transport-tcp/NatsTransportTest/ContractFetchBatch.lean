@@ -641,6 +641,93 @@ private def requireControl (peer : FetchPeer) (client : Client) : IO Unit := do
     throw (IO.userError s!"the scenario's own one-message control did not hold: {detail}")
   | none => pure ()
 
+/-- Drive the scenario whose live inbox withdrawal is refused: a fresh client
+first runs the valid one-message control, and a second client whose next
+fetch-inbox withdrawal reports the injected refusal returns that typed refusal
+instead of its 404 batch.
+
+    The scenario owns the peer it starts and shuts it down when the case ends,
+    so it can be run on its own as well as alongside the other scenarios. -/
+private def exerciseTcp8g : IO (List (String × Option String)) := do
+  let peers ← IO.mkRef ([] : List FetchPeer)
+  let cleanupName :=
+    "pull fetch batch: a live inbox-withdrawal refusal is returned to the caller instead of the 404 batch"
+  let cleanupCase ← safe cleanupName do
+    let peer ← Peer.start
+    peers.modify (· ++ [peer])
+    let controlClient ← startClientAt peer
+    try requireControl peer controlClient
+    finally
+      let closing ← IO.asTask controlClient.close
+      let _ ← awaitTask closing 2000
+    let subCountBefore ← peer.subscriptionsMade.get
+    let pubCountBefore ← peer.publications.get
+    let unsubsBefore ← peer.unsubscriptionSids.get
+    let subsBefore ← peer.subscriptionSubjects.get
+    let pubsBefore ← peer.publishedFrames.get
+    let failing ← startRefusingCleanupClientAt peer
+    try
+      let result ← failing.fetch "ORDERS" "WORKERS" { batch := 1 } 2000
+      let flushed ← failing.flush 2000
+      let subCountAfter ← peer.subscriptionsMade.get
+      let pubCountAfter ← peer.publications.get
+      let unsubsAfter ← peer.unsubscriptionSids.get
+      match flushed with
+      | .error error =>
+        pure (some s!"the cleanup-refusal fetch's flush failed: {error.message}")
+      | .ok () =>
+        let subsAfter ← peer.subscriptionSubjects.get
+        let pubsAfter ← peer.publishedFrames.get
+        let newSubs := subsAfter.drop subsBefore.length
+        let newPubs := pubsAfter.drop pubsBefore.length
+        let newUnsubs := unsubsAfter.length - unsubsBefore.length
+        match result with
+        | .error (.command (.subscription sid)) =>
+          if sid != "injected-fetch-sid" then
+            pure (some
+              s!"the fetch returned the subscription refusal {repr sid}, \
+                 expected {repr "injected-fetch-sid"}")
+          else if subCountAfter != subCountBefore + 1 then
+            pure (some
+              s!"the peer parsed {subCountAfter - subCountBefore} SUB(s) for the cleanup-refusal fetch; expected exactly one")
+          else if pubCountAfter != pubCountBefore + 1 then
+            pure (some
+              s!"the peer parsed {pubCountAfter - pubCountBefore} PUB(s) for the cleanup-refusal fetch; expected exactly one")
+          else
+            match newSubs, newPubs with
+            | [inbox], [(requestSubject, requestReply, _payload)] =>
+              let expectedRequest := "$JS.API.CONSUMER.MSG.NEXT.ORDERS.WORKERS"
+              if requestSubject != expectedRequest then
+                pure (some
+                  s!"the peer parsed PUB subject {repr requestSubject}, expected {repr expectedRequest}")
+              else if requestReply != some inbox then
+                pure (some
+                  s!"the peer parsed PUB reply {repr requestReply}, expected the SUB subject {repr inbox}")
+              else if newUnsubs != 0 then
+                pure (some
+                  s!"the peer parsed {newUnsubs} UNSUB(s) after the refused withdrawal; expected none")
+              else pure none
+            | _, _ => pure (some
+              s!"the cleanup-refusal fetch left the peer with SUB subjects {repr newSubs} \
+                 and PUBs {repr newPubs}; expected exactly one of each")
+        | .error error =>
+          pure (some
+            s!"the fetch returned {repr error}, expected \
+               ClientError.command (.subscription \"injected-fetch-sid\")")
+        | .ok batch =>
+          pure (some
+            s!"the fetch returned {describeBatchResult result} although its live inbox \
+               withdrawal was refused; expected \
+               ClientError.command (.subscription \"injected-fetch-sid\")")
+    finally
+      let closing ← IO.asTask failing.close
+      let _ ← awaitTask closing 2000
+  let startedPeers ← peers.get
+  for peer in startedPeers do
+    let stopping ← IO.asTask (Peer.shutdown peer)
+    let _ ← awaitTask stopping 2000
+  pure [cleanupCase]
+
 /-- Drive every scenario.  Each scenario starts its own loopback peer (and its
 own client or clients) inside its own run and registers every started peer and
 client for shutdown, so no scenario depends on another's counters,
@@ -965,78 +1052,7 @@ private def exercise : IO (List (String × Option String)) := do
               s!"the pending fetch returned {describeBatchResult result} after the client closed, expected ClientError.transport")
     finally
       let _ ← clocked.close
-  let cleanupName :=
-    "pull fetch batch: a live inbox-withdrawal refusal is returned to the caller instead of the 404 batch"
-  let cleanupCase ← safe cleanupName do
-    let peer ← Peer.start
-    peers.modify (· ++ [peer])
-    let controlClient ← startClientAt peer
-    try requireControl peer controlClient
-    finally
-      let closing ← IO.asTask controlClient.close
-      let _ ← awaitTask closing 2000
-    let subCountBefore ← peer.subscriptionsMade.get
-    let pubCountBefore ← peer.publications.get
-    let unsubsBefore ← peer.unsubscriptionSids.get
-    let subsBefore ← peer.subscriptionSubjects.get
-    let pubsBefore ← peer.publishedFrames.get
-    let failing ← startRefusingCleanupClientAt peer
-    try
-      let result ← failing.fetch "ORDERS" "WORKERS" { batch := 1 } 2000
-      let flushed ← failing.flush 2000
-      let subCountAfter ← peer.subscriptionsMade.get
-      let pubCountAfter ← peer.publications.get
-      let unsubsAfter ← peer.unsubscriptionSids.get
-      match flushed with
-      | .error error =>
-        pure (some s!"the cleanup-refusal fetch's flush failed: {error.message}")
-      | .ok () =>
-        let subsAfter ← peer.subscriptionSubjects.get
-        let pubsAfter ← peer.publishedFrames.get
-        let newSubs := subsAfter.drop subsBefore.length
-        let newPubs := pubsAfter.drop pubsBefore.length
-        let newUnsubs := unsubsAfter.length - unsubsBefore.length
-        match result with
-        | .error (.command (.subscription sid)) =>
-          if sid != "injected-fetch-sid" then
-            pure (some
-              s!"the fetch returned the subscription refusal {repr sid}, \
-                 expected {repr "injected-fetch-sid"}")
-          else if subCountAfter != subCountBefore + 1 then
-            pure (some
-              s!"the peer parsed {subCountAfter - subCountBefore} SUB(s) for the cleanup-refusal fetch; expected exactly one")
-          else if pubCountAfter != pubCountBefore + 1 then
-            pure (some
-              s!"the peer parsed {pubCountAfter - pubCountBefore} PUB(s) for the cleanup-refusal fetch; expected exactly one")
-          else
-            match newSubs, newPubs with
-            | [inbox], [(requestSubject, requestReply, _payload)] =>
-              let expectedRequest := "$JS.API.CONSUMER.MSG.NEXT.ORDERS.WORKERS"
-              if requestSubject != expectedRequest then
-                pure (some
-                  s!"the peer parsed PUB subject {repr requestSubject}, expected {repr expectedRequest}")
-              else if requestReply != some inbox then
-                pure (some
-                  s!"the peer parsed PUB reply {repr requestReply}, expected the SUB subject {repr inbox}")
-              else if newUnsubs != 0 then
-                pure (some
-                  s!"the peer parsed {newUnsubs} UNSUB(s) after the refused withdrawal; expected none")
-              else pure none
-            | _, _ => pure (some
-              s!"the cleanup-refusal fetch left the peer with SUB subjects {repr newSubs} \
-                 and PUBs {repr newPubs}; expected exactly one of each")
-        | .error error =>
-          pure (some
-            s!"the fetch returned {repr error}, expected \
-               ClientError.command (.subscription \"injected-fetch-sid\")")
-        | .ok batch =>
-          pure (some
-            s!"the fetch returned {describeBatchResult result} although its live inbox \
-               withdrawal was refused; expected \
-               ClientError.command (.subscription \"injected-fetch-sid\")")
-    finally
-      let closing ← IO.asTask failing.close
-      let _ ← awaitTask closing 2000
+  let tcp8g ← exerciseTcp8g
   let startedClients ← clients.get
   for client in startedClients do
     let closing ← IO.asTask client.close
@@ -1045,8 +1061,8 @@ private def exercise : IO (List (String × Option String)) := do
   for peer in startedPeers do
     let stopping ← IO.asTask (Peer.shutdown peer)
     let _ ← awaitTask stopping 2000
-  pure [control, two, invalidStream, invalidConsumer, deadline, timeoutControl, invalidBatch,
-        closeCase, cleanupCase]
+  pure ([control, two, invalidStream, invalidConsumer, deadline, timeoutControl, invalidBatch,
+        closeCase] ++ tcp8g)
 
 /-- Print one check's outcome. -/
 private def report (name : String) (detail : Option String) : IO Bool := do
@@ -1054,10 +1070,11 @@ private def report (name : String) (detail : Option String) : IO Bool := do
   | none => IO.println s!"PASS  {name}"; return true
   | some text => IO.println s!"FAIL  {name}\n      {text}"; return false
 
-private def run : IO UInt32 := do
+/-- Report `scenarios`' outcomes and turn them into the process exit status. -/
+private def runScenarios (scenarios : IO (List (String × Option String))) : IO UInt32 := do
   let outcome ←
       Nats.Transport.TCP.Test.tryIO do
-        let results ← exercise
+        let results ← scenarios
         let mut allPassed := true
         for (name, detail) in results do
           if !(← report name detail) then
@@ -1070,12 +1087,36 @@ private def run : IO UInt32 := do
     IO.println s!"FAIL  pull fetch batch: the check run did not complete\n      {detail}"
     return 1
 
+/-- Run every scenario. -/
+private def run : IO UInt32 := runScenarios exercise
+
+/-- The scenario name the process accepts as its only argument. -/
+private def selector : String := "TCP8g"
+
+/-- The command shape this driver accepts. -/
+private def usage : String :=
+  "usage: lake env lean --run NatsTransportTest/ContractFetchBatch.lean [TCP8g]"
+
+/-- Refuse the arguments the driver does not accept. -/
+private def refuseSelector (arguments : List String) : IO UInt32 := do
+  IO.println s!"unrecognized selector {repr arguments}\n{usage}"
+  return 2
+
+/-- Run the scenarios the process asked for: every scenario when it was given no
+argument, and only the cleanup-refusal scenario when it named `TCP8g`. -/
+private def runSelector (arguments : List String) : IO UInt32 :=
+  match arguments with
+  | [] => run
+  | [name] => if name == selector then runScenarios exerciseTcp8g else refuseSelector [name]
+  | arguments => refuseSelector arguments
+
 end Nats.Transport.TCP.Test.FetchBatchContract
 
-/-- The check's entry point. -/
-def main : IO UInt32 :=
+/-- The check's entry point.  With no argument every scenario runs; `TCP8g`
+runs only the cleanup-refusal scenario. -/
+def main (args : List String) : IO UInt32 :=
   try
-    Nats.Transport.TCP.Test.FetchBatchContract.run
+    Nats.Transport.TCP.Test.FetchBatchContract.runSelector args
   catch error => do
     IO.println s!"FAIL  pull fetch batch: the check could not run\n      {error}"
     return 1

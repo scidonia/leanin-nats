@@ -184,7 +184,7 @@ private def textOf (message : Nats.Msg) : String :=
 private partial def drain (subscription : Nats.Transport.TCP.Subscription) :
     IO (List String) := do
   let rec go (acc : List String) : IO (List String) := do
-    match ← Std.CloseableChannel.tryRecv subscription.mailbox with
+    match ← subscription.tryNext with
     | some message => go (acc ++ [textOf message])
     | none => pure acc
   go []

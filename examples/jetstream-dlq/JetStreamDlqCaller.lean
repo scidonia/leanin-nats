@@ -75,7 +75,7 @@ def waitFor (subscription : Subscription) (timeoutMs : Nat) : IO Wait := do
     let timer ← Sleep.mk (Std.Time.Millisecond.Offset.ofNat timeoutMs)
     return Sleep.selector timer
   let arriving : Selectable Wait :=
-    { selector := Std.CloseableChannel.recvSelector subscription.mailbox
+    { selector := subscription.nextSelector
       cont := fun
         | some message => pure (.message message)
         | none => pure .closed }
@@ -83,7 +83,7 @@ def waitFor (subscription : Subscription) (timeoutMs : Nat) : IO Wait := do
     { selector := timer, cont := fun () => pure .deadline }
   match ← Async.block (Selectable.one #[arriving, expiring]) with
   | .deadline =>
-    match ← Std.CloseableChannel.tryRecv subscription.mailbox with
+    match ← subscription.tryNext with
     | some message => return .message message
     | none => return .deadline
   | .message message => return .message message

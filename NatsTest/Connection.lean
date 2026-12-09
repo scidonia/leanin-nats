@@ -49,6 +49,13 @@ def reports (outcome : Outcome) : List String :=
     | .report message => some message
     | _ => none)
 
+/-- The authorization violations the machine reported for a one-time retry. -/
+def authFailures (outcome : Outcome) : List String :=
+  outcome.effects.filterMap (fun effect =>
+    match effect with
+    | .authFailure message => some message
+    | _ => none)
+
 /-- The causes of the connection's endings, in order. -/
 def closes (outcome : Outcome) : List (Option String) :=
   outcome.effects.filterMap (fun effect =>
@@ -94,7 +101,7 @@ def checkRefused (name : String) (needle : String) (result : Except String Outco
 Spelled out here rather than taken from the machine, so an expectation cannot
 agree with a wrong implementation by construction. -/
 def options (extra : String) : String :=
-  "{\"verbose\":false,\"pedantic\":false,\"tls_required\":false,\"lang\":\"Lean\",\"version\":\"0.1.0\",\"protocol\":1" ++ extra ++ "}"
+  "{\"verbose\":false,\"pedantic\":false,\"tls_required\":false,\"name\":\"\",\"lang\":\"Lean\",\"version\":\"0.1.0\",\"protocol\":1" ++ extra ++ "}"
 
 /-- The `CONNECT` command carrying `options`. -/
 def connectCommand (extra : String) : Bytes :=
@@ -103,7 +110,7 @@ def connectCommand (extra : String) : Bytes :=
 /-- The `CONNECT` options object over a verified TLS carrier: the same mandatory
 members, with `tls_required` true, then `extra`. -/
 def optionsOverTls (extra : String) : String :=
-  "{\"verbose\":false,\"pedantic\":false,\"tls_required\":true,\"lang\":\"Lean\",\"version\":\"0.1.0\",\"protocol\":1" ++ extra ++ "}"
+  "{\"verbose\":false,\"pedantic\":false,\"tls_required\":true,\"name\":\"\",\"lang\":\"Lean\",\"version\":\"0.1.0\",\"protocol\":1" ++ extra ++ "}"
 
 /-- The `CONNECT` command over a verified TLS carrier. -/
 def connectCommandOverTls (extra : String) : Bytes :=
@@ -809,8 +816,16 @@ def checkFatalError (name : String) (text : String) : IO Result :=
 def unknownProtocolOperationEndsTheConnection : IO Result :=
   checkFatalError "Unknown Protocol Operation ends the connection" "Unknown Protocol Operation"
 
-def authorizationViolationEndsTheConnection : IO Result :=
-  checkFatalError "Authorization Violation ends the connection" "Authorization Violation"
+def authorizationViolationIsReportedForOneRetry : IO Result :=
+  let name := "Authorization Violation is reported for one retry instead of ending"
+  match serveError "Authorization Violation" with
+  | .error message => check name false s!"the machine refused the bytes: {message}"
+  | .ok outcome =>
+    check name
+      (outcome.state.phase == .connected
+        && authFailures outcome == ["Authorization Violation"]
+        && closes outcome == [])
+      s!"phase {phaseName outcome.state.phase}, authorization reports {repr (authFailures outcome)}, closes {repr (closes outcome)}"
 
 def authorizationTimeoutEndsTheConnection : IO Result :=
   checkFatalError "Authorization Timeout ends the connection" "Authorization Timeout"
@@ -1145,7 +1160,7 @@ def run : IO (List Result) :=
   , aPublishPermissionViolationIsReportedAndTheConnectionContinues
   , aSubscriptionPermissionViolationIsReportedAndTheConnectionContinues
   , unknownProtocolOperationEndsTheConnection
-  , authorizationViolationEndsTheConnection
+  , authorizationViolationIsReportedForOneRetry
   , authorizationTimeoutEndsTheConnection
   , invalidClientProtocolEndsTheConnection
   , maximumControlLineExceededEndsTheConnection
