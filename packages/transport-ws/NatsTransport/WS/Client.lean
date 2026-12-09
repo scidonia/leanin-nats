@@ -611,6 +611,16 @@ private def endedError (engine : Engine) : ClientError :=
   End.toClientError
     (engine.cause.getD (.text "the connection ended before the command was carried out"))
 
+/-- The refusal a command reports when the session already closed: the session's
+own closed-phase command error, exactly as it refuses any other phase that
+forbids the command.  An engine ended outside a session transition — a read or
+write failure — has no closed phase to report, so that end's cause is used
+instead. -/
+private def closedCommandError (engine : Engine) : ClientError :=
+  match engine.session.phase with
+  | .closed cause => .command (.phase (.closed cause))
+  | _ => endedError engine
+
 /-- A typed channel close failure as the client's own error.  Close failures
 use the existing `.transport` category, carrying the channel's own text (which
 names the carrier cause); a primary end cause stays the caller's main error. -/
@@ -1527,7 +1537,7 @@ def Client.publish (client : Client) (subject : String) (payload : ByteArray)
   let (result, engine) ← client.engine.atomically do
     let engine ← get
     if engine.closed then
-      return (Except.error (endedError engine), engine)
+      return (Except.error (closedCommandError engine), engine)
     else
       let attempted : Except ClientError Nats.Client.Session.Outcome :=
         if engine.session.connection.phase == .awaitingInfo then
@@ -1574,7 +1584,7 @@ def Client.publishWithReply (client : Client) (subject : String) (reply : String
   let (result, engine) ← client.engine.atomically do
     let engine ← get
     if engine.closed then
-      return (Except.error (endedError engine), engine)
+      return (Except.error (closedCommandError engine), engine)
     else
       let attempted : Except ClientError Nats.Client.Session.Outcome :=
         if engine.session.connection.phase == .awaitingInfo then
@@ -1617,7 +1627,7 @@ def Client.subscribe (client : Client) (subject : String)
   let (result, engine) ← client.engine.atomically do
     let engine ← get
     if engine.closed then
-      return (Except.error (endedError engine), engine)
+      return (Except.error (closedCommandError engine), engine)
     else
       let attempted :=
         if engine.session.connection.phase == .awaitingInfo then
@@ -1652,7 +1662,7 @@ def Client.unsubscribe (client : Client) (subscription : Subscription) :
   let (result, engine) ← client.engine.atomically do
     let engine ← get
     if engine.closed then
-      return (Except.error (endedError engine), engine)
+      return (Except.error (closedCommandError engine), engine)
     else
       let attempted :=
         if engine.session.connection.phase == .awaitingInfo then
@@ -1912,7 +1922,7 @@ def Client.request (client : Client) (subject : String) (payload : ByteArray)
   let (result, engine) ← client.engine.atomically do
     let engine ← get
     if engine.closed then
-      return (Except.error (endedError engine), engine)
+      return (Except.error (closedCommandError engine), engine)
     else
       let attempted : Except ClientError (Nat × Nats.Client.Session.Outcome) :=
         if engine.session.connection.phase == .awaitingInfo then
@@ -1985,7 +1995,7 @@ def Client.flush (client : Client) (timeoutMs : Nat := 5000) :
   let (result, engine) ← client.engine.atomically do
     let engine ← get
     if engine.closed then
-      return (Except.error (endedError engine), engine)
+      return (Except.error (closedCommandError engine), engine)
     else
       let attempted : Except ClientError (Option Nat × Nats.Client.Session.Outcome) :=
         if engine.session.connection.phase == .awaitingInfo then
@@ -2054,7 +2064,7 @@ def Client.drain (client : Client) (timeoutMs : Nat := 5000) :
   let (result, engine) ← client.engine.atomically do
     let engine ← get
     if engine.closed then
-      return (Except.error (endedError engine), engine)
+      return (Except.error (closedCommandError engine), engine)
     else
       match Nats.Client.Session.drain engine.session with
       | .error error => return (Except.error (commandError error), engine)
