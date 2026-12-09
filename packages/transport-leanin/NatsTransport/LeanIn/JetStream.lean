@@ -10,8 +10,9 @@ import LeanIn.Task.Error
 generated reply inbox and publishes the ordered header block in the same
 transition, so the `Nats-Msg-Id` header and the inbox the stream acknowledges
 on travel together.  That is the operation that carries a reply subject and a
-header block together; the plain `Client.publish` has no header parameter, and
-this module changes neither client operation.
+header block together; `Client.publish` also accepts an optional
+`headers : Option Nats.Headers.HeaderBlock := none` (`PUB` for `none` and
+`HPUB` for a present block), and this module changes neither client operation.
 
 A submit has two answers on two inboxes.  `submit` subscribes the application
 inbox the caller supplied before publishing, starts the bounded request on the

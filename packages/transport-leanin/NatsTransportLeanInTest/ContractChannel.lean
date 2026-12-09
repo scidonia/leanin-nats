@@ -46,6 +46,7 @@ private def renderNetError : LeanIn.Net.Error → String
   | .connect message => s!"connect: {message}"
   | .dns message => s!"dns: {message}"
   | .deadline => "deadline"
+  | .cancelled => "cancelled"
   | .busy => "busy"
   | .closed => "closed"
   | .io message => s!"io: {message}"
@@ -1365,14 +1366,14 @@ the observation. A control failure, a missing peer event, or an environment
 fault is setup (exit `2`), never the red. -/
 
 /-- The port of a loopback listener that has been retired: bind an ephemeral
-port, record it, and stop the loop before the active run starts. -/
+port, record it, and close the listener so connects to it are refused. -/
 private def retireLoopbackPort : IO UInt16 := do
   let listener ← Runtime.Listener.bind (Runtime.loopback 0)
   let port ← match ← Runtime.Listener.sockName listener with
     | .v4 addr => pure addr.port
     | .v6 _ =>
       throw (IO.userError "the refused-port listener was bound to an IPv6 address")
-  stopRuntime s!"WS2 retired listener (port {port})"
+  Runtime.Listener.close listener
   return port
 
 /-- Reveal an operation's typed failure as its `Except` value. -/
@@ -4407,12 +4408,14 @@ private def newCancelTask : IO (Task.Task Unit) := do
   let token ← Task.Cancel.new
   return ⟨cell, token⟩
 
-/-- Arm one harness-clock fire at an absolute virtual instant. -/
-private def lbcArm (harness : Runtime.HarnessClock) (instant : Nat) (fire : IO Unit) : IO Unit := do
-  let now ← Runtime.HarnessClock.now harness
-  let cancel ← Task.Cancel.new
-  (Runtime.HarnessClock.clock harness).schedule
-    (Std.Time.Millisecond.Offset.ofNat (instant - now)) cancel fire
+/-- A millisecond offset in the harness clock's nanosecond instants. -/
+private def lbcNanos (milliseconds : Nat) : Nat := milliseconds * 1000000
+
+/-- Arm one harness-clock fire at an absolute virtual instant. The harness
+clock's instants are nanoseconds, so the millisecond offsets above are scaled
+before they are added to a reading. -/
+private def lbcArm (harness : Runtime.HarnessClock) (instant : Nat) (fire : IO Unit) : IO Unit :=
+  Runtime.HarnessClock.schedule harness instant fire
 
 /-- Report a scenario's relations, or its setup failure. -/
 private def reportLbc (tag : String) (outcome : Except IO.Error (List C2Relation)) : IO UInt32 :=
@@ -4459,10 +4462,10 @@ private def lbcScenario (tag : String) (harness : Runtime.HarnessClock)
     -- the driver reaches the later release instant instead of parking.
     let _ ← Task.MonadAsync.spawn
       (Task.EAsync.ofAsync (Task.Async.await stop))
-    Task.EAsync.ofAsync (Task.Async.ofIO (lbcArm harness (start + offset)
+    Task.EAsync.ofAsync (Task.Async.ofIO (lbcArm harness (start + lbcNanos offset)
       (Task.Join.resolve stop.cell push ())))
   | none => pure ()
-  Task.EAsync.ofAsync (Task.Async.ofIO (lbcArm harness (start + lbcReleaseOffset)
+  Task.EAsync.ofAsync (Task.Async.ofIO (lbcArm harness (start + lbcNanos lbcReleaseOffset)
     (Task.Join.resolve peer.releaseCell push ())))
   let result ← captureOperation
     (Nats.Transport.LeanIn.Channel.readCancelable? channel stop deadline)
@@ -4498,8 +4501,8 @@ private def lbcScenario (tag : String) (harness : Runtime.HarnessClock)
 {expectDetail}" }
   let beforeRelation : C2Relation :=
     { name := "before-release",
-      holds := atResult == start + lbcCancelOffset && traceAtResult.payloadSent.isNone,
-      detail := s!"the public read returned at virtual {atResult - start} ms with the peer's \
+      holds := atResult == start + lbcNanos lbcCancelOffset && traceAtResult.payloadSent.isNone,
+      detail := s!"the public read returned at virtual {(atResult - start) / 1000000} ms with the peer's \
 payload event {traceAtResult.payloadSent.isSome}; the cancellation instant was \
 {lbcCancelOffset} ms and the peer's release {lbcReleaseOffset} ms" }
   let payloadRelation : C2Relation :=
@@ -4947,7 +4950,10 @@ private def l1cRunBounded (tag : String)
     | .error error => .error error
   cleanup
   Runtime.BlockingPool.shutdown pool
-  stopRuntime tag
+  -- A selector may run several routes in one process (L1C1 and L1C2 run four
+  -- each), so the default loop stays up across them and the process exit
+  -- retires it. Stopping it here would make the next route's connect land on a
+  -- closed loop.
   reportLbc tag outcome
 
 /-- Run one admission peer scenario on a fresh executor and virtual clock. -/
@@ -5206,11 +5212,11 @@ private def l1c2Scenario (tag : String) (setupClock : Runtime.Clock)
     let _ ← Task.MonadAsync.spawn
       (Task.EAsync.ofAsync (Task.Async.await stop))
     Task.EAsync.ofAsync (Task.Async.ofIO
-      (lbcArm harness (start + lbcCancelOffset) (Task.Join.resolve stop.cell push ())))
+      (lbcArm harness (start + lbcNanos lbcCancelOffset) (Task.Join.resolve stop.cell push ())))
   else
     pure ()
   Task.EAsync.ofAsync (Task.Async.ofIO
-    (lbcArm harness (start + lbcReleaseOffset)
+    (lbcArm harness (start + lbcNanos lbcReleaseOffset)
       (Task.Join.resolve peer.releaseCell push ())))
   let deadline :=
     if stopMode then none else some (Std.Time.Millisecond.Offset.ofNat lbcCancelOffset)
@@ -5242,9 +5248,9 @@ private def l1c2Scenario (tag : String) (setupClock : Runtime.Clock)
     | .ok (some none) => "end of stream"
     | .ok (some (some bytes)) => s!"data {renderBytes bytes}"
     | .error error => renderOperationError error
-  let instantHolds := returnedAt == start + lbcCancelOffset && traceAt.payloadSent.isNone
+  let instantHolds := returnedAt == start + lbcNanos lbcCancelOffset && traceAt.payloadSent.isNone
   let instantDetail :=
-    s!"the public cancelable read returned at virtual {returnedAt - start} ms with the peer's \
+    s!"the public cancelable read returned at virtual {(returnedAt - start) / 1000000} ms with the peer's \
 payload event {traceAt.payloadSent.isSome}; the cancellation instant was \
 {lbcCancelOffset} ms and the peer's release {lbcReleaseOffset} ms"
   let after1 ← captureOperation (Nats.Transport.LeanIn.Channel.read? channel)
@@ -5615,6 +5621,9 @@ private def l1cReportSelector (tag : String) (codes : List UInt32) : IO UInt32 :
   let worst := l1cWorst codes
   IO.println s!"{tag}|result|exit={worst}"
   (← IO.getStdout).flush
+  -- All of a batched selector's routes are complete; retire the loop so the
+  -- process exits instead of leaving the default pump alive.
+  stopRuntime tag
   pure worst
 
 /-- Run one `L1C2` stop or deadline scenario over a `CancelPeer`. -/

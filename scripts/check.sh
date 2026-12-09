@@ -116,7 +116,7 @@ for selector in tcp1 tcp2 ws1 ws2 lbc1tcp lbc1ws lbc2tcp lbc2ws lbc4ws l1c1 l1c2
 done
 
 step "packages/transport-leanin: client checks (plain TCP and WebSocket)"
-for selector in tcp ws lifecycle errors; do
+for selector in tcp ws lifecycle errors cross-call released-loop; do
   step "packages/transport-leanin: client $selector"
   (cd packages/transport-leanin \
     && unset NATS_LEANIN_C4_TEST_MODE \

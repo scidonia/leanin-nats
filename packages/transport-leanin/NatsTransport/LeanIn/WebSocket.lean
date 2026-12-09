@@ -61,6 +61,7 @@ private def netErrorName : LeanIn.Net.Error → String
   | .connect message => s!"connect: {message}"
   | .dns message     => s!"dns: {message}"
   | .deadline        => "deadline"
+  | .cancelled       => "cancelled"
   | .busy            => "busy"
   | .closed          => "closed"
   | .io message      => s!"io: {message}"
@@ -71,6 +72,7 @@ def WebSocketError.describe : WebSocketError → String
   | .transport (.connect message) => "transport.connect:" ++ message
   | .transport (.dns message)     => "transport.dns:" ++ message
   | .transport .deadline          => "transport.deadline"
+  | .transport .cancelled         => "transport.cancelled"
   | .transport .busy              => "transport.busy"
   | .transport .closed            => "transport.closed"
   | .transport (.io message)      => "transport.io:" ++ message

@@ -51,14 +51,20 @@ executables (WSS1–WSS4) and the nine direct-TLS contract executables
 (TLS1–TLS9): they generate certificates and start real brokers or
 test-controlled loopback peers, so `scripts/check-slow.sh` (or
 `NATS_LEAN_SLOW=1` with `scripts/check.sh`) runs them and the default gate
-skips them. The TCP and WebSocket `Running` sections name those non-default
-executables rather than the `lake env lean --run` form, so the derived fast
-driver lists do not pick them up. The TCP package's verified
+skips them. TLS9 is `packages/transport-tcp`'s cross-package contract, not a
+LeanIn route. The LeanIn boundary's observed coverage is the channel
+`tls1`–`tls8` and `wss1`/`wss3` selectors plus the public-client WSS1–WSS4
+contracts; channel WSS2's exact-message assertion remains open. The TCP and
+WebSocket `Running` sections name those non-default executables rather than the
+`lake env lean --run` form, so the derived fast driver lists do not pick them
+up. The TCP package's verified
 direct `tls://` uses the repository's own stream in `packages/transport-tls`,
-which depends on neither the core nor a WebSocket library; the WebSocket package
-uses `WebSocketStd` from `sc-http-lean` v0.4.0, whose verified `wss://` session
-comes from `sc-tls-lean` v0.1.0, while `packages/transport-leanin` uses the
-`Http.WebSocket` codecs over LeanIn's own TCP and TLS (`leanintls`) carriers.
+which depends on neither the core nor a WebSocket library; the WebSocket package uses `WebSocketStd` from `sc-http-lean` v0.4.0, whose verified `wss://` session
+comes from `sc-tls-lean` v0.1.0; separately, `packages/transport-leanin` uses
+the `Http.WebSocket` codecs over LeanIn v0.9.2's TCP carrier and
+`LeanIn.Net.Tls`, whose verified TLS session is supplied by the inherited
+`sc_tls` v0.6.0. The package's Lake manifest and the root flake's `leanin`
+input are separate declarations and resolutions.
 `scripts/packages-build.sh` is the separate build-only helper (the core build,
 `nats-test`, and every package and example build).
 `packages/README.md` states the boundary and the interfaces a package plugs
@@ -80,11 +86,15 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 
 Its contracts live in its own `tests/`; the channel driver's other selectors
 (`tcp2`, `tls1`–`tls8`, `ws1`–`ws2`, `wss1`–`wss3`, `can5`, the `lbc*` set)
-and the client's `tcp`, `tls`, `lifecycle`, `ws`, `wss` and `errors` selectors
-are listed in
-`packages/transport-leanin/README.md`. The package has a service driver: the
-service runtime and machine handlers are present, with the `service`, `machine`,
-`drain` and `failure` selectors.
+and the client's `tcp`, `tls`, `lifecycle`, `errors`, `ws`, `wss`, `fetch`,
+`cross-call` and `released-loop` selectors are listed in
+`packages/transport-leanin/README.md`; the `tcp` client contract also drives
+grouped delivery through `Client.subscribe`'s optional queue group. The package
+has a service driver: the four service entry points (`start`, `startMachine`,
+`startQueueGroup`, `startMachineQueueGroup`) are present, with the `service`,
+`machine`, `drain` and `failure` selectors. The queue-group routes have no
+approved path-specific service route contract, and the service topology
+outcomes C1, C2, C3, C5, C6 and C9 remain open.
 
 `lean-toolchain` and the flake's `leanPackages.lean4` are one unit: moving one
 without the other gives a `lake` that tries to fetch a toolchain of its own, and
@@ -144,6 +154,15 @@ says which instrument produced it.
   rather than proving that a peer was verified. The WebSocket package's
   `wss://` session is `sc-tls-lean`'s, reached through its pinned `sc-http-lean`
   dependency, and trusted on the same terms.
+- `packages/transport-leanin`'s TLS boundary is LeanIn's `LeanIn.Net.Tls` over
+  the inherited `sc_tls` v0.6.0 session and its OpenSSL bridge, trusted on the
+  same terms and not attributed to `transport-tls`. The observed LeanIn
+  boundary coverage is the channel `tls1`–`tls8` and `wss1`/`wss3` selectors
+  plus the public-client WSS1–WSS4 contracts. Channel WSS2 (C11) remains open:
+  its exact-message assertion expects the certificate-refusal diagnostic to
+  carry `: self-signed certificate`, and the upstream TLS error does not carry
+  that suffix. TLS9 is
+  `packages/transport-tcp`'s cross-package contract, not a LeanIn route.
 - A focused observation is used only for a property that can be neither proven
   nor checked, and it is recorded with what was observed, because it does not
   repeat itself.

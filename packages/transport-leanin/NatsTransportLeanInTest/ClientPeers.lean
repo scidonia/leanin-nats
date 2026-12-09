@@ -338,6 +338,7 @@ private def netErrorText : LeanIn.Net.Error → String
   | .connect message => s!"connect: {message}"
   | .dns message => s!"dns: {message}"
   | .deadline => "deadline"
+  | .cancelled => "cancelled"
   | .busy => "busy"
   | .closed => "closed"
   | .io message => s!"io: {message}"
@@ -1121,9 +1122,14 @@ structure S3Peer where
   control : Std.Mutex (List S3Control)
   wake : LeanIn.Task.Sync.Semaphore
   sendGate : LeanIn.Task.Sync.Mutex
+  /-- One cell per allocated request observation, in parse order, holding the
+  request's payload, reply inbox and sid. -/
+  requestCells : Std.Mutex (List
+    (Task.Join (String × String × String) × Task.Cancel))
 
-/-- Bind a loopback listener. Nothing is served until `serve` runs. -/
-def S3Peer.start : IO S3Peer := do
+/-- Bind a loopback listener and allocate `observedRequests` request cells.
+Nothing is served until `serve` runs. -/
+private def S3Peer.begin (observedRequests : Nat) : IO S3Peer := do
   let listener ← Runtime.Listener.bind (Runtime.loopback 0)
   let port ← match ← Runtime.Listener.sockName listener with
     | .v4 addr => pure addr.port
@@ -1131,12 +1137,40 @@ def S3Peer.start : IO S3Peer := do
       throw (IO.userError "ClientPeers: the S3 peer was bound to an IPv6 address")
   let wake ← LeanIn.Task.Sync.Semaphore.new 0
   let sendGate ← LeanIn.Task.Sync.Mutex.new
+  let cells ← (List.range observedRequests).mapM fun _ => do
+    let cell ← (Task.Join.new : IO (Task.Join (String × String × String)))
+    let token ← (Task.Cancel.new : IO Task.Cancel)
+    return (cell, token)
   return { listener, port, log := ← EventLog.new,
            state := ← Std.Mutex.new ({} : S3PeerState),
-           control := ← Std.Mutex.new ([] : List S3Control), wake, sendGate }
+           control := ← Std.Mutex.new ([] : List S3Control), wake, sendGate,
+           requestCells := ← Std.Mutex.new cells }
+
+/-- Bind a loopback listener. Nothing is served until `serve` runs. -/
+def S3Peer.start : IO S3Peer := S3Peer.begin 0
+
+/-- Bind a loopback listener that also publishes its first `observedRequests`
+parsed requests as event cells, so a contract binds a parsed request without
+sampling a clock. Nothing is served until `serve` runs. -/
+def S3Peer.startObserving (observedRequests : Nat) : IO S3Peer :=
+  S3Peer.begin observedRequests
 
 /-- The peer's ordered event log so far. -/
 def S3Peer.events (p : S3Peer) : IO (List String) := p.log.read
+
+/-- The event cell that settles when the peer parses the request at this
+1-based position, with its payload, reply inbox and sid. Awaiting it is an
+event wait: no clock value and no polling. -/
+def S3Peer.requestParsed (p : S3Peer) (index : Nat) :
+    IO (Task.Task (String × String × String)) := do
+  let cells ← p.requestCells.atomically do return (← get)
+  -- `index` is 1-based, so zero names no observation: `Nat` subtraction
+  -- saturates, and `index - 1` alone would select the first cell for it.
+  match (if index == 0 then none else cells.toArray[index - 1]?) with
+  | some (cell, token) => pure ⟨cell, token⟩
+  | none =>
+    throw (IO.userError
+      s!"ClientPeers: request observation {index} was not allocated")
 
 /-- Wake the peer's control loop once. -/
 private def s3Wake (p : S3Peer) : Task.Async Unit :=
@@ -1314,6 +1348,15 @@ private def S3Peer.handlePub (p : S3Peer) (subject : String)
           [({ payload := payload, inbox := inbox, sid := sid } : S3Request)] }))
       Task.EAsync.ofAsync (Task.Async.ofIO (p.log.note
         s!"REQ {payload} {inbox} {sid}"))
+      let index ← Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+        return (← get).requests.length))
+      let cells ← Task.EAsync.ofAsync
+        (Task.Async.ofIO (p.requestCells.atomically do return (← get)))
+      match cells.toArray[index - 1]? with
+      | some (cell, _) => do
+        let push ← Task.EAsync.ofAsync Task.Async.push
+        Task.EAsync.ofAsync (Task.Join.resolveFirst cell push (payload, inbox, sid))
+      | none => pure ()
     | none =>
       Task.EAsync.ofAsync (Task.Async.ofIO (p.log.note
         s!"REQ missing-sub {payload} {inbox}"))
@@ -1366,6 +1409,198 @@ partial def S3Peer.serve (p : S3Peer) (hooks : Runtime.Hooks) :
   let _ ← Task.MonadAsync.spawn (S3Peer.serveConnection p hooks conn)
   S3Peer.serve p hooks
 
+/-! ## A peer served on a carrier loop of its own
+
+The released-loop client scenario releases the loop its client was started on
+and then publishes on that client from a fresh loop. The peer that completed
+the handshake must keep its accepted socket served across both, so this peer
+runs its listener and its connection body on a carrier loop of its own:
+`start` spawns one dedicated `Runtime.run` program that binds the loopback
+listener on that program's own loop, reports the bound port, and serves until
+its executor stops. The caller's loops never drive this peer's loop. -/
+
+/-- A loopback peer whose serving program runs on its own `Runtime.run` carrier
+loop, with the bound port handed back once the listener exists. -/
+structure ReleasedLoopPeer where
+  /-- The loopback port the listener accepted on. -/
+  port : UInt16
+  /-- The executor whose stop ends the peer's serving loop. -/
+  executor : Runtime.Executor 1024
+  /-- The dedicated serving task, so a scenario can await the loop's end. -/
+  serving : _root_.Task (Except IO.Error (Except IO.Error Unit))
+  /-- The ordered events this peer recorded. -/
+  log : EventLog
+
+/-- Note one event on the peer's log from a computation step. -/
+private def releasedNote (log : EventLog) (name : String) : Task.EAsync IO.Error Unit :=
+  peerLiftIO (log.note name)
+
+/-- Read on the peer's own loop, bounded so the connection body can observe its
+executor's stop; `none` is the bound expiring with no bytes. The bound is the
+body's stop watchdog, never an observation the scenario's `Then` reads. -/
+private def releasedBoundedRecv (clock : Runtime.Clock) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) : Task.EAsync IO.Error (Option (Option ByteArray)) := do
+  match ← Task.EAsync.ofAsync
+      (Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 20)
+        (Runtime.Conn.recv conn hooks 4096)) with
+  | none => pure none
+  | some (.ok bytes) => pure (some bytes)
+  | some (.error error) => throw error
+
+/-- Parse every complete command line the buffer holds, answering the handshake
+`PING`, and return the incomplete tail and whether the handshake was answered. -/
+private partial def releasedParseLines (log : EventLog) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) (buffer : String) (answered : Bool) :
+    Task.EAsync IO.Error (String × Bool) := do
+  match splitLine buffer with
+  | none => pure (buffer, answered)
+  | some (line, rest) =>
+    if line.startsWith "CONNECT " then do
+      releasedNote log "CONNECT parsed"
+      releasedParseLines log hooks conn rest answered
+    else if line == "PING" then do
+      releasedNote log "PING parsed"
+      match ← captureAs (Runtime.Conn.send conn hooks peerPongLine) with
+      | .ok () => releasedNote log "PONG sent"
+      | .error error => releasedNote log s!"PONG failed {error}"
+      releasedParseLines log hooks conn rest true
+    else if line == "PONG" then do
+      releasedNote log "PONG parsed"
+      releasedParseLines log hooks conn rest answered
+    else if line.startsWith "SUB " || line.startsWith "UNSUB " ||
+        line.startsWith "PUB " || line.startsWith "HPUB " then do
+      releasedNote log s!"command parsed {line}"
+      releasedParseLines log hooks conn rest answered
+    else
+      releasedParseLines log hooks conn rest answered
+
+/-- Hold the accepted socket open after the handshake until the peer's executor
+stops, discarding anything further the caller sends. -/
+private partial def releasedHold (log : EventLog) (executor : Runtime.Executor 1024)
+    (clock : Runtime.Clock) (hooks : Runtime.Hooks) (conn : Runtime.Conn) :
+    Task.EAsync IO.Error Unit := do
+  if ← peerLiftIO (executor.isStopping : IO Bool) then
+    releasedNote log "stop observed"
+  else
+    match ← releasedBoundedRecv clock hooks conn with
+    | none => releasedHold log executor clock hooks conn
+    | some none => releasedNote log "EOF observed"
+    | some (some _) => releasedHold log executor clock hooks conn
+
+/-- Read until the caller's handshake `PING` is answered, then hold the socket
+open until the peer stops. -/
+private partial def releasedHandshake (log : EventLog) (executor : Runtime.Executor 1024)
+    (clock : Runtime.Clock) (hooks : Runtime.Hooks) (conn : Runtime.Conn)
+    (buffer : String) (answered : Bool) : Task.EAsync IO.Error Unit := do
+  if answered then
+    releasedHold log executor clock hooks conn
+  else
+    match ← releasedBoundedRecv clock hooks conn with
+    | none => releasedHandshake log executor clock hooks conn buffer answered
+    | some none => releasedNote log "EOF before the handshake"
+    | some (some bytes) =>
+      match ← releasedParseLines log hooks conn (buffer ++ bytesText bytes) answered with
+      | (rest, answered') =>
+        releasedHandshake log executor clock hooks conn rest answered'
+
+/-- Greet one accepted socket, answer its handshake, and hold it open until the
+peer is stopped. -/
+private def releasedServeConnection (log : EventLog) (executor : Runtime.Executor 1024)
+    (clock : Runtime.Clock) (hooks : Runtime.Hooks) (conn : Runtime.Conn) :
+    Task.EAsync IO.Error Unit := do
+  match ← captureAs (Runtime.Conn.send conn hooks peerInfoLine) with
+  | .error error => releasedNote log s!"INFO failed {error}"
+  | .ok () => do
+    releasedNote log "INFO sent"
+    releasedHandshake log executor clock hooks conn "" false
+
+/-- The peer's serving program: bind its listener on this program's own loop,
+publish the port, and serve until its executor stops. Readiness carries a port
+only after the bind and the address inspection both succeeded; a failure in
+either stays on the serving task, which is where the startup wait reads it. -/
+private def releasedServeProgram (log : EventLog) (executor : Runtime.Executor 1024)
+    (ready : IO.Promise (Except IO.Error UInt16)) : Task.EAsync IO.Error Unit := do
+  let listener ← peerLiftIO (Runtime.Listener.bind (Runtime.loopback 0))
+  let port ← peerLiftIO do
+    match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError
+        "ClientPeers: the released-loop peer was bound to an IPv6 address")
+  peerLiftIO (IO.Promise.resolve (.ok port) ready)
+  let hooks ← peerLiftIO Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  Runtime.serveUntilStopped hooks executor listener
+    (Std.Time.Millisecond.Offset.ofNat 10)
+    (releasedServeConnection log executor clock hooks) []
+
+/-- Await the peer's startup and return the port it published. Readiness and the
+serving task race, and whichever ends first decides the result. Readiness
+resolving with a port means the listener is bound and served, so the caller
+continues with that port. Readiness resolving with an error is reported with
+that cause. When the serving task ends first — its bind or address inspection
+failed, or it returned before publishing a port — a readiness wait would never
+end, so this stops the executor, awaits the task's cleanup, and reports the
+cause it carried instead of a port. -/
+def ReleasedLoopPeer.awaitStartup (executor : Runtime.Executor 1024)
+    (ready : IO.Promise (Except IO.Error UInt16))
+    (serving : _root_.Task (Except IO.Error (Except IO.Error Unit))) : IO UInt16 := do
+  let readiness : _root_.Task (Sum (Option (Except IO.Error UInt16))
+      (Except IO.Error (Except IO.Error Unit))) :=
+    _root_.Task.map (fun result => Sum.inl result) (IO.Promise.result? ready)
+  let ending : _root_.Task (Sum (Option (Except IO.Error UInt16))
+      (Except IO.Error (Except IO.Error Unit))) :=
+    _root_.Task.map (fun result => Sum.inr result) serving
+  match ← IO.waitAny' [readiness, ending] with
+  | (Sum.inl (some (.ok port)), _) => pure port
+  | (Sum.inl (some (.error error)), _) =>
+    throw (IO.userError
+      s!"ClientPeers: the released-loop peer reported no port: {error}")
+  | (Sum.inl none, _) =>
+    throw (IO.userError
+      "ClientPeers: the released-loop peer's readiness ended without a port")
+  | (Sum.inr _, _) => do
+    executor.stop
+    let cause ←
+      match ← IO.wait serving with
+      | .ok (.error error) => pure s!"{error}"
+      | .ok (.ok ()) => pure "the serving task ended before it published a port"
+      | .error error => pure s!"{error}"
+    throw (IO.userError
+      s!"ClientPeers: the released-loop peer stopped before its port was ready: {cause}")
+
+/-- Start the peer on a dedicated carrier loop and return once its listener is
+bound. The serving task runs on its own thread, so the scenario's caller loops
+never drive the peer's loop and vice versa; a startup failure is the serving
+task's own cause, reported rather than manufactured into a port. -/
+def ReleasedLoopPeer.start : IO ReleasedLoopPeer := do
+  let log ← EventLog.new
+  let ready ←
+    (IO.Promise.new : IO (IO.Promise (Except IO.Error UInt16)))
+  let executor : Runtime.Executor 1024 ←
+    Sched.Executor.new LeanIn.Task.Item 1024 4
+  let serving ← IO.asTask
+    (Runtime.run executor (releasedServeProgram log executor ready))
+    _root_.Task.Priority.dedicated
+  let port ← ReleasedLoopPeer.awaitStartup executor ready serving
+  pure ({ port := port, executor := executor, serving := serving, log := log } :
+    ReleasedLoopPeer)
+
+/-- The peer's ordered events so far. -/
+def ReleasedLoopPeer.events (p : ReleasedLoopPeer) : IO (List String) := p.log.read
+
+/-- Stop the peer's serving loop and await its end. The executor's stop ends the
+accept poll, the connection body observes the same flag on its bounded read, and
+the loop drains those bodies before `Runtime.run` returns. -/
+def ReleasedLoopPeer.stop (p : ReleasedLoopPeer) : IO Unit := do
+  p.executor.stop
+  match ← IO.wait p.serving with
+  | .ok (.ok ()) => pure ()
+  | .ok (.error error) =>
+    throw (IO.userError s!"ClientPeers: the released-loop peer failed: {error}")
+  | .error error =>
+    throw (IO.userError s!"ClientPeers: the released-loop peer task failed: {error}")
+
 /-! ## The transport-failure peers
 
 The transport-failure contracts need peers that stop reading while a publish is
@@ -1381,15 +1616,16 @@ def s4Info (maxPayload : Nat) : ByteArray :=
     toString maxPayload ++ "}\r\n").toUTF8
 
 /-- Reserve an OS-selected loopback port and close the listener, leaving a
-refused port behind. The shim has one listener at a time and no listener close,
-so stopping the loop is what releases the socket the bind took. -/
+refused port behind. The listener is closed rather than the loop being stopped:
+the same runtime loop still serves the scenario's peers and resolves after the
+reservation. -/
 def reserveClosedLoopbackPort : IO UInt16 := do
   let listener ← Runtime.Listener.bind (Runtime.loopback 0)
   let port ← match ← Runtime.Listener.sockName listener with
     | .v4 addr => pure addr.port
     | .v6 _ =>
       throw (IO.userError "ClientPeers: the reserved listener was bound to an IPv6 address")
-  Runtime.Io.stop
+  Runtime.Listener.close listener
   return port
 
 /-- A peer that completes the handshake, reads a PUB header and a bounded prefix
