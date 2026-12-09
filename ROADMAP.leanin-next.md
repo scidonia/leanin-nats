@@ -47,6 +47,34 @@ prepared now and dispatched once the external release lands.
           ]
         }
       ]
+    },
+    {
+      "revision": 4,
+      "source": "#steering",
+      "reason": "S2 owns the counter/error timing subset of ADR-32; the example SM4 path and the wider ADR additions are separate",
+      "changes": [
+        {
+          "item": "S2",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "the NatsTest service checks exercise the new ADR-32 rows",
+            "the existing service scenarios remain green"
+          ],
+          "to": [
+            "the NatsTest service checks exercise the counter/error timing",
+            "the existing NatsTest service scenarios remain green",
+            "the example SM4 conflict is reported, not edited"
+          ]
+        },
+        {
+          "item": "S2",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The service package implements the deferred ADR-32 semantics, observed by its service contract driver.",
+          "to": "The service core counts requests on handler return and reports num_errors/last_error for service-error responses, observed by the NatsTest service checks."
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -78,7 +106,7 @@ prepared now and dispatched once the external release lands.
     {
       "id": "S2",
       "title": "Service: close the deferred ADR-32 semantics",
-      "outcome": "The service package implements the deferred ADR-32 semantics, observed by its service contract driver.",
+      "outcome": "The service core counts requests on handler return and reports num_errors/last_error for service-error responses, observed by the NatsTest service checks.",
       "dependsOn": [],
       "ownedPaths": [
         "Nats/Service/",
@@ -89,8 +117,9 @@ prepared now and dispatched once the external release lands.
       "delivery": "pr",
       "branch": "wi/s2-service-adr32",
       "evidence": [
-        "the NatsTest service checks exercise the new ADR-32 rows",
-        "the existing service scenarios remain green"
+        "the NatsTest service checks exercise the counter/error timing",
+        "the existing NatsTest service scenarios remain green",
+        "the example SM4 conflict is reported, not edited"
       ],
       "commit": "service: implement the deferred ADR-32 semantics"
     },
