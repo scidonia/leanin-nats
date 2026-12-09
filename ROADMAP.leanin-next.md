@@ -168,6 +168,44 @@ prepared now and dispatched once the external release lands.
           ]
         }
       ]
+    },
+    {
+      "revision": 8,
+      "source": "#steering",
+      "reason": "The repo convention refreshes line citations and the check tally in the same commit; those doc paths join S2",
+      "changes": [
+        {
+          "item": "S2",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "Nats/Service",
+            "NatsTest"
+          ],
+          "to": [
+            "Nats/Service",
+            "NatsTest",
+            "code_map",
+            "docs/architecture.md",
+            "README.md"
+          ]
+        },
+        {
+          "item": "S2",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "the NatsTest service checks exercise the formatter's exact headers and decimal code",
+            "the existing NatsTest service scenarios remain green",
+            "the runtime exception-to-error-response mapping is recorded as a deferred boundary, not implemented"
+          ],
+          "to": [
+            "the NatsTest service checks exercise the formatter's exact headers and decimal code",
+            "the code_map and README citations and the 433-check tally are refreshed in the same commit",
+            "the runtime exception-to-error-response mapping is recorded as a deferred boundary, not implemented"
+          ]
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -203,8 +241,11 @@ prepared now and dispatched once the external release lands.
       "outcome": "The service core provides the ADR-32 error-response convention: the Nats-Service-Error and decimal Nats-Service-Error-Code headers and the service-side formatter, observed by the NatsTest service checks.",
       "dependsOn": [],
       "ownedPaths": [
-        "Nats/Service/",
-        "NatsTest/"
+        "Nats/Service",
+        "NatsTest",
+        "code_map",
+        "docs/architecture.md",
+        "README.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
@@ -212,7 +253,7 @@ prepared now and dispatched once the external release lands.
       "branch": "wi/s2-service-adr32",
       "evidence": [
         "the NatsTest service checks exercise the formatter's exact headers and decimal code",
-        "the existing NatsTest service scenarios remain green",
+        "the code_map and README citations and the 433-check tally are refreshed in the same commit",
         "the runtime exception-to-error-response mapping is recorded as a deferred boundary, not implemented"
       ],
       "commit": "service: implement the deferred ADR-32 semantics"
