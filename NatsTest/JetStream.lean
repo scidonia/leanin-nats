@@ -21,6 +21,7 @@ import NatsTest.JetStream.Submit
 import NatsTest.JetStream.RuntimePush
 import NatsTest.JetStream.RuntimeFlow
 import NatsTest.JetStream.RuntimePull
+import NatsTest.JetStream.Service
 
 namespace NatsTest.JetStream
 
@@ -42,8 +43,9 @@ def run : IO (List Result) := do
   let runtimePush ← RuntimePush.run
   let runtimeFlow ← RuntimeFlow.run
   let runtimePull ← RuntimePull.run
+  let service ← Service.run
   return streamConfig ++ consumerConfig ++ ack ++ streamApi ++ consumerApi ++
     consumer ++ fetch ++ fetchReceive ++ get ++ kv ++ objects ++ delivery ++
-    submit ++ runtimePush ++ runtimeFlow ++ runtimePull
+    submit ++ runtimePush ++ runtimeFlow ++ runtimePull ++ service
 
 end NatsTest.JetStream

@@ -17,6 +17,25 @@
   handler outcome one-to-one to that runtime's outcome, and publishes the
   optional result before the settlement.
 
+  Grouped explicit acknowledgement.  A push binding whose spec names
+  `deliverGroup` subscribes with that group through the transport's
+  queue-aware subscription: `Push.Ops.subscribeWithQueue` receives the
+  consumer's deliver subject and the group the spec names, so the transport
+  claims the subject as one member of that group.  The binding forwards the
+  group and the delivery configuration unchanged and adds no group-specific
+  settlement path.  Under `ack_policy := .explicit` a delivery that carries a
+  parsed acknowledgement address is settled once on that address, after its
+  handler returns and after any result it answers; an `.ack` outcome publishes
+  one terminal `+ACK` for the delivered work, and the binding publishes no
+  second settlement for it.  A handler's `.working` outcome is forwarded on
+  that same address as the runtime's working acknowledgement (`+WPI`): it is
+  not a terminal settlement, so the delivery stays pending and its
+  acknowledgement wait restarts, and the binding does not promise that the
+  broker accepts the working acknowledgement.  The settlements of the
+  remaining outcomes are the promise boundary recorded below.  A consumer that
+  names no group keeps the subject-only subscription, and a transport without
+  a queue-aware route keeps its subject-only behavior, as `Push.Ops` documents.
+
   Promise boundary.  The binding promises a settlement only under an
   explicit-acknowledgement consumer (`ack_policy := .explicit`): `.ack`
   publishes `+ACK`, a handler that raises is settled `-NAK` by the runtime's
@@ -24,7 +43,10 @@
   publishes `+TERM`.  `.working` is passed through as `+WPI` and is not
   promised.  An acknowledgement policy other than `.explicit` (`.all` or
   `.none`) is passed to the runtime as a whole and is not promised by this
-  module.
+  module.  A deliver group is supported by the binding only under `.explicit`:
+  grouped `.all` and grouped `.none` are unsupported, so the binding makes no
+  settlement or group-delivery promise for them, adds no refusal for either
+  combination, and does not inspect the policy itself.
 
   Result before settlement.  A `Reply.answer`'s publication is awaited inside
   the handler wrapper, so a delivery's settlement is never published before its
@@ -81,8 +103,9 @@ structure Spec where
   /-- The subject the consumer's server delivers to; required by the push mode
   and unread by the pull mode. -/
   deliverSubject : Option String := none
-  /-- The queue group the consumer names, when it names one; read by the push
-  mode and unread by the pull mode. -/
+  /-- The queue group the consumer names, when it names one; the push mode
+  joins it through the transport's queue-aware subscription, and the pull mode
+  does not read it. -/
   deliverGroup : Option String := none
   deriving Repr, DecidableEq, BEq
 
