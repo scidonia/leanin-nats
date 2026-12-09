@@ -55,12 +55,14 @@ test-controlled loopback peers, so `scripts/check-slow.sh` (or
 skips them. TLS9 is `packages/transport-tcp`'s cross-package contract, not a
 LeanIn route. The LeanIn boundary's observed coverage is the channel
 `tls1`–`tls8` and `wss1`/`wss3` selectors plus the public-client WSS1–WSS4
-contracts; channel WSS2's exact-message assertion remains open. The TCP and
+contracts; channel WSS2 (`wss2`) requires the generic chain refusal
+`the server's certificate chain did not verify` in its exact-message
+assertion, and the selector passes. The TCP and
 WebSocket `Running` sections name those non-default executables rather than the
 `lake env lean --run` form, so the derived fast driver lists do not pick them
 up. The TCP package's verified
 direct `tls://` uses the repository's own stream in `packages/transport-tls`,
-which depends on neither the core nor a WebSocket library; the WebSocket package uses `WebSocketStd` from `sc-http-lean` v0.4.0, whose verified `wss://` session
+which depends on neither the core nor a WebSocket library; the WebSocket package uses `WebSocketStd` from `sc-http-lean` v0.9.0, whose verified `wss://` session
 comes from `sc-tls-lean` v0.1.0; separately, `packages/transport-leanin` uses
 the `Http.WebSocket` codecs over LeanIn v0.9.2's TCP carrier, and its own
 `Tls.lean` adapter over the inherited `sc_tls` v0.6.0 `Tls` library (not
@@ -162,10 +164,11 @@ says which instrument produced it.
   the inherited `sc_tls` v0.6.0 session and its OpenSSL bridge, trusted on the
   same terms and not attributed to `transport-tls`. The observed LeanIn
   boundary coverage is the channel `tls1`–`tls8` and `wss1`/`wss3` selectors
-  plus the public-client WSS1–WSS4 contracts. Channel WSS2 (C11) remains open:
-  its exact-message assertion expects the certificate-refusal diagnostic to
-  carry `: self-signed certificate`, and the upstream TLS error does not carry
-  that suffix. TLS9 is
+  plus the public-client WSS1–WSS4 contracts. Channel WSS2 (C11) requires the
+  generic chain refusal whose message is exactly
+  `the server's certificate chain did not verify`, and the `wss2` selector
+  passes; a prior description of a `: self-signed certificate` suffix was
+  stale. TLS9 is
   `packages/transport-tcp`'s cross-package contract, not a LeanIn route.
 - A focused observation is used only for a property that can be neither proven
   nor checked, and it is recorded with what was observed, because it does not

@@ -5,7 +5,7 @@ open System Lake DSL
   The `transport-ws` package.
 
   The `ws://` and `wss://` carriers run over the shared `websocket-std` package
-  from `sc-http-lean` v0.4.0.  That client owns resolution, TCP, the verified
+  from `sc-http-lean` v0.9.0.  That client owns resolution, TCP, the verified
   TLS session, the upgrade, and the RFC 6455 frame and message layer, so this
   package keeps only the NATS-specific adapter: one binary message per NATS
   buffer, the channel's error classification, and the read loop's stop path.
@@ -32,7 +32,7 @@ outside Nix the source is fetched once into this package's own `.lake/packages`
 directory, and the subdirectory names the package inside that repository. -/
 require nats from "../.."
 
-require «websocket-std» from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.4.0" / "packages/websocket-std"
+require «websocket-std» from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.9.0" / "packages/websocket-std"
 
 /-! ## The Lean libraries and the check executable
 

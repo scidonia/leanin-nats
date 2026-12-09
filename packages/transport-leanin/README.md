@@ -76,9 +76,10 @@ tracked by `nats-lean#99`; the repository stays on the v0.9.2 interim until the
 ## The pinned sc-http source
 
 The runtime-free WebSocket and HTTP values are the `sc-http-lean` package's,
-pinned by this package's Lake `require` at the `v0.4.0` tag and resolved to a
-revision in `lake-manifest.json`. `Http.WebSocket.Handshake` renders and
-validates the Upgrade, `Http.Wire.parseResponseHead` reads the response head,
+pinned by this package's Lake `require` at the `v0.9.0` tag and resolved to
+`ea6f98187aa5145f5f2c9dc92454691ed916fbb8` in `lake-manifest.json`.
+`Http.WebSocket.Handshake` renders and validates the Upgrade,
+`Http.Wire.parseResponseHead` reads the response head,
 and `Http.WebSocket.Frame` and `Http.WebSocket.Message` own frame coding and
 message reassembly. The package is a pure library: it owns no socket and this
 package still carries its bytes on LeanIn.
@@ -452,12 +453,12 @@ trust store this repository does not run.
 
 The LeanIn TLS boundary coverage observed on this pin is the channel `tls1`–`tls8`
 and `wss1`/`wss3` selectors plus the public-client WSS1–WSS4 contracts. Channel
-WSS2 (C11) remains open: its exact-message assertion expects the
-certificate-refusal diagnostic to carry `: self-signed certificate`, and the
-upstream TLS error does not carry that suffix. TLS9 belongs to
+WSS2 (C11) requires the generic chain refusal
+`the server's certificate chain did not verify` in its exact-message
+assertion, and the `wss2` selector passes. TLS9 belongs to
 `packages/transport-tcp` and is a separate cross-package contract, not a LeanIn
-route. Channel WSS2 is not counted as a pass, and no broader TLS or server
-claim follows from these selectors.
+route. Channel WSS2's coverage is that observed refusal, and no broader TLS or
+server claim follows from these selectors.
 
 ## Trusted, not proven
 

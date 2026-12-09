@@ -7,7 +7,7 @@ effects land, and the service facade over the shared responder runtime. The core
 never imports anything from here.
 
 Both carriers run over the shared `websocket-std` client from `sc-http-lean`
-v0.4.0, which owns name resolution, TCP, the upgrade, the RFC 6455 frame and
+v0.9.0, which owns name resolution, TCP, the upgrade, the RFC 6455 frame and
 message layer, and — for `wss://` — the verified TLS session. `ws://` is the
 plaintext upgrade, where any TLS belongs to an ingress in front of the server;
 the nineteen-check suite runs the server's WebSocket listener with
@@ -417,14 +417,15 @@ are the slow set, so the default gate skips them.
 
 ## The dependency
 
-`websocket-std` is pinned to `scidonia/sc-http-lean` tag `v0.4.0` at commit
-`2124189bc88689db7ae9b40f71579b0c6db29cd8`, package subdirectory
+`websocket-std` is pinned to `scidonia/sc-http-lean` tag `v0.9.0` at commit
+`ea6f98187aa5145f5f2c9dc92454691ed916fbb8`, package subdirectory
 `packages/websocket-std` (`lakefile.lean`). Its own manifest pins
-`sc-tls-lean` v0.1.0 for the TLS bridge and carries the shared `http` and
-`transport-std` packages from the same repository. The pin's declared toolchain
-is the repository's Lean 4.35.0, and `fixedToolchain = true` keeps this package
-on it (`lakefile.lean`). Outside Nix, Lake fetches the pin and its transitive
-dependencies once into this package's own `.lake/packages`.
+`sc-tls-lean` v0.3.0 at commit
+`341d1edb3a5883d578e8b9a12e32e687738705c0` for the TLS bridge and carries the
+shared `http` and `transport-std` packages from the same repository. The pin's
+declared toolchain is the repository's Lean 4.35.0, and `fixedToolchain = true`
+keeps this package on it (`lakefile.lean`). Outside Nix, Lake fetches the pin
+and its transitive dependencies once into this package's own `.lake/packages`.
 
 This package's only native target is the test-only terminator archive linked into
 the WSS3 executable. Every other executable links the pinned bridge archive and
@@ -436,7 +437,7 @@ for `packages/transport-tcp` and the direct `tls://` contract set.
 ## Trusted, not proven
 
 The core's proofs are the core's evidence. What this package trusts is the
-shared `websocket-std` client from `sc-http-lean` v0.4.0 for the RFC 6455
+shared `websocket-std` client from `sc-http-lean` v0.9.0 for the RFC 6455
 upgrade, masking, framing and the message bounds, Lean's standard-library
 asynchronous IO and the libuv underneath it for the socket, timers and shutdown,
 and the pinned `sc-tls-lean` OpenSSL bridge it drives for a `wss://` peer's
