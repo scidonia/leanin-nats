@@ -95,7 +95,12 @@ step "core: policy invariants"
 lake build Nats.JetStream.Service.Policy.Invariants
 
 step "packages/transport-tcp: build and checks"
-(cd packages/transport-tcp && lake build && ./.lake/build/bin/nats-transport-tcp-test)
+(cd packages/transport-tcp && lake build)
+if [[ -n "$sandbox" ]]; then
+  printf '   skipped: the sandboxed check runs builds and pure checks; the workspace gate runs this live suite\n'
+else
+  (cd packages/transport-tcp && timeout 300 ./.lake/build/bin/nats-transport-tcp-test)
+fi
 
 step "packages/transport-tcp: coalesced event counter saturation"
 (cd packages/transport-tcp \
@@ -103,7 +108,12 @@ step "packages/transport-tcp: coalesced event counter saturation"
   && timeout 120 lake env lean --run NatsTransportTest/CoalescedEventCounter.lean)
 
 step "packages/transport-ws: build and checks"
-(cd packages/transport-ws && lake build && ./.lake/build/bin/nats-transport-ws-test)
+(cd packages/transport-ws && lake build)
+if [[ -n "$sandbox" ]]; then
+  printf '   skipped: the sandboxed check runs builds and pure checks; the workspace gate runs this live suite\n'
+else
+  (cd packages/transport-ws && timeout 300 ./.lake/build/bin/nats-transport-ws-test)
+fi
 
 step "packages/transport-leanin: build and contract drivers"
 (cd packages/transport-leanin \
@@ -113,6 +123,9 @@ step "packages/transport-leanin: build and contract drivers"
        nats-transport-leanin-contract-service \
        nats-transport-leanin-contract-jetstream)
 
+if [[ -n "$sandbox" ]]; then
+  printf '   skipped: the sandboxed check runs builds and pure checks; the workspace gate runs these LeanIn live selectors\n'
+else
 step "packages/transport-leanin: channel checks (plain TCP and WebSocket)"
 for selector in tcp1 tcp2 ws1 ws2 lbc1tcp lbc1ws lbc2tcp lbc2ws lbc4ws l1c1 l1c2 l1c3 l1c4 can5; do
   step "packages/transport-leanin: channel $selector"
@@ -145,9 +158,15 @@ for selector in c1 c2 c3 c4 c5 c6 c7a c7b c8 c9 kv object flow try-next pull pus
   (cd packages/transport-leanin \
     && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-jetstream "$selector")
 done
+fi
 
 step "packages/auth: build and checks, pure and live (its own brokers)"
-bash packages/auth/scripts/test.sh
+if [[ -n "$sandbox" ]]; then
+  (cd packages/auth && lake build)
+  printf '   skipped: the sandboxed check builds the auth package; the workspace gate runs its pure and live checks\n'
+else
+  bash packages/auth/scripts/test.sh
+fi
 
 step "packages/auth-nkey: build and pure checks"
 (cd packages/auth-nkey && lake build && ./.lake/build/bin/nats-auth-nkey-test)
@@ -338,6 +357,9 @@ done <<< "$driver_invocations"
 printf 'scenario drivers, transport-tcp (%d): %s\n' \
   "${#drivers[@]}" "${drivers[*]}"
 
+if [[ -n "$sandbox" ]]; then
+  printf '   skipped: the sandboxed check builds the scenario modules; the workspace gate runs these live transport-tcp drivers\n'
+else
 for index in "${!drivers[@]}"; do
   driver="${drivers[$index]}"
   args=()
@@ -348,6 +370,7 @@ for index in "${!drivers[@]}"; do
   (cd packages/transport-tcp \
     && timeout 120 lake env lean --run "NatsTransportTest/$driver.lean" "${args[@]}")
 done
+fi
 
 step "packages/transport-ws: build the scenario modules"
 (cd packages/transport-ws \
@@ -397,11 +420,15 @@ done <<< "$driver_names"
 printf 'scenario drivers, transport-ws (%d): %s\n' \
   "${#drivers[@]}" "${drivers[*]}"
 
+if [[ -n "$sandbox" ]]; then
+  printf '   skipped: the sandboxed check builds the scenario modules; the workspace gate runs these live transport-ws drivers\n'
+else
 for driver in "${drivers[@]}"; do
   step "packages/transport-ws: driver $driver"
   (cd packages/transport-ws \
     && timeout 240 lake env lean --run "NatsTransportWsTest/$driver.lean")
 done
+fi
 
 if [[ "${NATS_LEAN_SLOW:-0}" == "1" ]]; then
   step "packages/transport-leanin: channel TLS and WebSocket checks"
