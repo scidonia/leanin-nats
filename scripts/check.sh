@@ -98,6 +98,8 @@ step "packages/transport-tcp: build and checks"
 (cd packages/transport-tcp && lake build)
 if [[ -n "$sandbox" ]]; then
   printf '   skipped: the sandboxed check runs builds and pure checks; the workspace gate runs this live suite\n'
+elif [[ "${CI:-}" == "true" ]]; then
+  printf ' skipped in CI: the live transport-tcp suite is a known CI-harness flake; the local workspace gate runs it\n'
 else
   (cd packages/transport-tcp && timeout 300 ./.lake/build/bin/nats-transport-tcp-test)
 fi
