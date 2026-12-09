@@ -470,18 +470,22 @@ def checkServiceConcurrency (checks : Checks) (port : UInt16) : IO Unit :=
         return .error "the slow handler was not entered within 3000 ms"
       -- The slow handler is running and has not answered.  The fast request
       -- must be admitted and answered while the slow latch is still closed.
-      let fast ← caller.request fastSubject fastPayload 2000
+      let fastCall ← IO.asTask (caller.request fastSubject fastPayload 2000)
+      let fastResult ← IO.wait fastCall
       let _ ← release.resolve ()
       let slow ← IO.wait slowCall
       let fastVerdict : Except String Unit :=
-        match fast with
-        | .error error => .error s!"the fast request was refused: {error}"
-        | .ok (.error .timeout) =>
+        match fastResult with
+        | .error failure =>
+          .error s!"the fast request task failed: {failure}"
+        | .ok (.error refusal) =>
+          .error s!"the fast request was refused: {refusal}"
+        | .ok (.ok (.error .timeout)) =>
           .error
             "the fast request settled as its timeout while the slow handler was blocked; handler work still holds the model lock"
-        | .ok (.error error) =>
+        | .ok (.ok (.error error)) =>
           .error s!"the fast request settled as {repr error} while the slow handler was blocked, not answered"
-        | .ok (.ok message) =>
+        | .ok (.ok (.ok message)) =>
           if message.payload.toByteArray == fastPayload then .ok ()
           else
             .error
