@@ -1,5 +1,12 @@
 # WebSocket carriers on sc-http-lean
 
+> **Historical record.** This page records the WebSocket carrier migration as
+> it was planned; it is not a current-state description. The repository now
+> pins LeanIn v0.9.2 at `10f532be87525381cd681fff1012ebaab7b8757b` with the
+> inherited `sc_tls` v0.6.0, and the `leanintls` wording below describes the
+> earlier carrier. Current transport details, selectors and TLS coverage are in
+> `packages/transport-leanin/README.md`.
+
 Both WebSocket transports currently drive third-party WebSocket clients: `packages/transport-ws`
 uses the pinned `leanws` release, and `packages/transport-leanin` uses LeanIn's `Net.WebSocket`.
 Both are replaced with `scidonia/sc-http-lean` v0.4.0:

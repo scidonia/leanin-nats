@@ -42,7 +42,7 @@ graph TD
   session --> leanin["packages/transport-leanin · Http.WebSocket codecs over LeanIn TCP/TLS, all four carriers"]
   tls["packages/transport-tls · Nats.Transport.TLS · OpenSSL handshake, verified peer"] -.-> tcp
   sc_tls["sc-tls-lean · verified TLS session for wss://"] -.-> ws
-  leanin_tls["LeanIn.Net.Tls · leanintls OpenSSL, verified peer"] -.-> leanin
+  leanin_tls["LeanIn.Net.Tls · inherited sc_tls v0.6.0, verified peer"] -.-> leanin
   runtime --> tcp
   runtime --> ws
   signer["packages/auth-nkey · Ed25519 signer"] -.-> auth
@@ -101,11 +101,12 @@ the peer's chain and host name before the carrier protocol proceeds. The
 WebSocket package's `wss://` session is `sc_tls`'s, reached through its pinned
 `sc-http-lean` dependency and established before the upgrade.
 `packages/transport-leanin` does not use that stream: LeanIn's
-`LeanIn.Net.Tls` and its `leanintls` OpenSSL bridge verify its `tls://` and
-`wss://` peers, trusted on the same terms and not attributed to
-`transport-tls` or to the core. The carrier reports its verified-TLS fact to the
-core, which then knows whether a server's TLS demand can be answered and what
-`CONNECT` must declare. No certificate, key or cipher reaches the core.
+`LeanIn.Net.Tls` over the inherited `sc_tls` v0.6.0 session's OpenSSL bridge
+verifies its `tls://` and `wss://` peers, trusted on the same terms and not
+attributed to `transport-tls` or to the core. The carrier reports its
+verified-TLS fact to the core, which then knows whether a server's TLS demand
+can be answered and what `CONNECT` must declare. No certificate, key or cipher
+reaches the core.
 
 ## Packages
 
@@ -120,7 +121,7 @@ the unit that decides what a consumer pulls in.
 | `transport-tls` | the repository's own verified TLS stream: `Config`, `Error`, `establish` over a caller-owned socket, and the OpenSSL memory-BIO bridge; it serves the TCP package's direct `tls://` route | OpenSSL only — no core, no WebSocket library, no transport | TLS and OpenSSL are dependencies the pure core must not carry, and keeping the TCP route's TLS separate leaves the WebSocket dependency graph a self-contained pin |
 | `transport-tcp` | the socket, the read loop, plaintext `nats://` and verified direct `tls://` through `transport-tls`, and the TCP operations over the shared responder runtime | the core, Lean's `Std.Async`, `transport-tls` | the runtime and socket choice is a dependency the pure core must not carry |
 | `transport-ws` | the RFC 6455 upgrade and binary carrier over `WebSocketStd` from `sc-http-lean`, plaintext `ws://` or verified `wss://` through the pinned `sc-tls-lean` session that client establishes, the read loop, and the WebSocket operations over the same runtime | the core, `sc-http-lean` (`websocket-std`, `http`, `transport-std`) v0.4.0, `sc-tls-lean` v0.1.0 | WebSocket framing is a native dependency the pure core must not carry; the WebSocket client's TLS comes with that pinned dependency graph, not from `transport-tls` |
-| `transport-leanin` | the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, using the shared `Http.WebSocket` codecs over LeanIn's TCP and TLS, and the public client over the core session; its verified TLS is LeanIn's `LeanIn.Net.Tls`/`leanintls` OpenSSL bridge, not the `transport-tls` stream | the core, LeanIn (pinned `c1f95f08bf330d2a6515091e4905954e76d9a94c`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.4.0 (`http`) | LeanIn's socket, TLS and runtime stack and the shared WebSocket codecs are dependencies the pure core must not carry, and its own service runtime, machine handlers and JetStream runtime live in that package over the core session models |
+| `transport-leanin` | the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, using the shared `Http.WebSocket` codecs over LeanIn's TCP and TLS, and the public client over the core session; its verified TLS is LeanIn's `LeanIn.Net.Tls` over the inherited `sc_tls` v0.6.0 session's OpenSSL bridge, not the `transport-tls` stream | the core, LeanIn v0.9.2 (`10f532be87525381cd681fff1012ebaab7b8757b`; inherited `sc_tls` v0.6.0 at `de0adf131e4ee262e2ec9777b2f5fe9084857970`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.4.0 (`http`) | LeanIn's socket, TLS and runtime stack and the shared WebSocket codecs are dependencies the pure core must not carry, and its four service entry points, machine handlers and JetStream runtime live in that package over the core session models |
 
 The carriers' TLS is in the tree, and neither changes the boundary. Direct
 `tls://` is `TCP.Config.tls`: the server's plaintext `INFO` arrives first, the
@@ -157,9 +158,13 @@ Phase 3's `packages/auth` supplies token and user/password credentials, and
 bearer-JWT credentials. Phase 4's `wss://` and direct `tls://` carriers exist;
 their reconnect and replay do not. `packages/transport-leanin` supplies the same
 four carriers with the shared `Http.WebSocket` codecs over LeanIn's own runtime,
-socket and TLS, without reconnect or replay; its service runtime and machine handlers
-serve the core `Nats.Service.Session` transitions, and its JetStream adapter and
-runtime are in the tree.
+socket and TLS, without reconnect or replay; its four service entry points —
+`start`, `startMachine`, `startQueueGroup` and `startMachineQueueGroup` — each
+build a responder shell over the supplied client and serve the core
+`Nats.Service.Session` transitions, and its JetStream adapter and runtime are in
+the tree. The queue-group routes have no approved route contract and their
+delivery behavior is not claimed; the service topology outcomes C1, C2, C3, C5,
+C6 and C9 remain open.
 
 ## The invariant
 
@@ -229,9 +234,10 @@ The machine is data, which is why:
   own TCP and verified TLS carriers, the shared `Http.WebSocket` codecs supply
   the WebSocket layer, and `packages/transport-leanin`
   now carries `nats://`, `tls://`, `ws://` and `wss://` over them through one
-  public channel and client; its service runtime and machine handlers serve the
-  core `Nats.Service.Session` transitions, and its JetStream adapter and runtime
-  are in the tree.
+  public channel and client; each of its four service entry points builds its
+  own responder shell over the client it is given and serves the core
+  `Nats.Service.Session` transitions, and its JetStream adapter and runtime are
+  in the tree.
 
 ## The pure client session
 
@@ -664,15 +670,16 @@ RFC 6455 binary messages, keeps one client over one session, and carries `ws://`
 first, the same socket is upgraded through the `transport-tls` stream, and `CONNECT` then
 declares `tls_required:true`.
 
-> The LeanIn version and TLS-boundary details in this document are outdated: the package targets LeanIn v0.9.1 with inherited sc_tls v0.6.0, and TLS claims must reflect the current carrier implementation.
-
 The LeanIn transport is `packages/transport-leanin`, using the shared
-`Http.WebSocket` codecs over LeanIn's TCP and TLS (`leanintls`) carriers pinned
-at LeanIn commit `c1f95f08bf330d2a6515091e4905954e76d9a94c`. One `Channel` selects `nats://`,
+`Http.WebSocket` codecs over LeanIn's TCP and TLS, pinned to the `v0.9.2`
+release (`10f532be87525381cd681fff1012ebaab7b8757b`). One `Channel` selects `nats://`,
 `tls://`, `ws://` or `wss://`; the direct-TLS route reads the server's plaintext
 `INFO` and upgrades that same socket, and `wss://` runs its Upgrade inside the
-verified session. Its TLS decisions are `LeanIn.Net.Tls`'s, over LeanIn's own
-`leanintls` OpenSSL bridge, not `packages/transport-tls`'s.
+verified session. Its TLS decisions are `LeanIn.Net.Tls`'s, over the inherited
+`sc_tls` v0.6.0 session and its OpenSSL bridge, not
+`packages/transport-tls`'s. The package's Lake manifest and the root flake's
+`leanin` input are separate declarations and resolutions, and the earlier
+release pin is history.
 
 The TCP carrier's direct `tls://` route runs over the repository's verified TLS
 layer,
@@ -724,9 +731,9 @@ open.
 LeanIn provides the carrier stack for running the client on its executor — TCP and
 verified TLS — the shared `Http.WebSocket` codecs supply the WebSocket layer, and
 `packages/transport-leanin` carries `nats://`, `tls://`,
-`ws://` and `wss://` over them through one public `Channel` and `Client`. Its service
-runtime and machine handlers are in the tree, as are its JetStream adapter and
-runtime. The protocol model above the carrier is unchanged: the LeanIn-backed
+`ws://` and `wss://` over them through one public `Channel` and `Client`. Its four
+service entry points and their per-invocation responder shells are in the tree,
+as are its JetStream adapter and runtime. The protocol model above the carrier is unchanged: the LeanIn-backed
 transport supplies the same seam and no protocol.
 
 ### The JetStream base layer and runtime

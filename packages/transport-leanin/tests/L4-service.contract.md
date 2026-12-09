@@ -100,10 +100,10 @@ promise observable.
   to `Nats.Service.Session`; this contract is read from the source and claims
   no runtime behaviour of its own.
 - **Given:** the adapter keeps only a `private` `Model` wrapper holding the
-  core `Nats.Service.State` and the next request id (`Service.lean:104-111`),
+  core `Nats.Service.State` and the next request id (`Service.lean:106-113`),
   and the public `Responder` exposes the client plus the drain and fault routes
   with no accessor for that model, a pending entry or the core phase
-  (`Service.lean:931-988`), so no inspection API publishes a second session. It
+  (`Service.lean:953-1064`), so no inspection API publishes a second session. It
   defines no parallel service-session semantics, so every admission and
   completion is the core session's own.
 - **Then:** `Reply.answer` has type
@@ -112,26 +112,26 @@ promise observable.
   pair an answer with an entry it was not computed for; both routes admit only
   by `Nats.Service.Session.step`: the `IO` route calls
   `Nats.Service.Session.step service current.state (.request request)` in
-  `ioAdmit` (`Service.lean:170-189`) and the machine route calls
+  `ioAdmit` (`Service.lean:172-191`) and the machine route calls
   `Nats.Service.Session.step (machineService bundles) current.state
-  (.request request)` in `machineAdmit` (`Service.lean:838-923`); a
+  (.request request)` in `machineAdmit` (`Service.lean:866-951`); a
   handler-produced answer is completed only by
   `Nats.Service.Session.completeWith service current.state reply.pending
   `reply.answer` under the model mutex followed by `keepState`
-  (`Service.lean:600-615`); a handler failure enters settlement through
+  (`Service.lean:617-658`); a handler failure enters settlement through
   `AcceptedEntries.beginSettlement` before the retirement applies
   `Nats.Service.Session.step service current.state (.complete id none)` in
-  `releasePending` (`Service.lean:422-442`, `492-506`, `147-160`, `1071-1074`), so the
+  `releasePending` (`Service.lean:424-446`, `494-508`, `149-162`, `1151-1154`), so the
   failed entry is retired before its fault is reported; a registration that
   finds its id already in `begun` consumes that id instead of recording a
   handle no sweep could use (`AcceptedEntries.register`,
-  `Service.lean:473-490`); an entry is released from the core session only
+  `Service.lean:467-492`); an entry is released from the core session only
   when the shell's `LeanIn.Async.Service.Entry.cancel` succeeds, both at late
-  registration and in `cancelAll` (`Service.lean:473-490`, `518-526`, `147-160`, `672-725`, `784-791`, `1071-1074`, `1121-1124`, `751-764`); and the
+  registration and in `cancelAll` (`Service.lean:467-492`, `510-529`, `149-162`, `670-753`, `770-795`, `1151-1154`); and the
   `.full` and `.closed` refusals release the admitted entry with the core
   session's own
   `Nats.Service.Session.step service current.state (.complete admitted.pending.id
-  none)` and then `keepState` (`Service.lean:631-640`, `706-717`). The core session and
+  none)` and then `keepState` (`Service.lean:659-668`, `734-745`). The core session and
   its proofs are unchanged, and the package defines no second session model
   over them.
 
