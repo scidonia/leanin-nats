@@ -76,9 +76,10 @@ tracked by `nats-lean#99`; the repository stays on the v0.9.2 interim until the
 ## The pinned sc-http source
 
 The runtime-free WebSocket and HTTP values are the `sc-http-lean` package's,
-pinned by this package's Lake `require` at the `v0.4.0` tag and resolved to a
-revision in `lake-manifest.json`. `Http.WebSocket.Handshake` renders and
-validates the Upgrade, `Http.Wire.parseResponseHead` reads the response head,
+pinned by this package's Lake `require` at the `v0.9.0` tag and resolved to
+`ea6f98187aa5145f5f2c9dc92454691ed916fbb8` in `lake-manifest.json`.
+`Http.WebSocket.Handshake` renders and validates the Upgrade,
+`Http.Wire.parseResponseHead` reads the response head,
 and `Http.WebSocket.Frame` and `Http.WebSocket.Message` own frame coding and
 message reassembly. The package is a pure library: it owns no socket and this
 package still carries its bytes on LeanIn.
