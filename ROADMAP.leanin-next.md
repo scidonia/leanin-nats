@@ -383,6 +383,33 @@ prepared now and dispatched once the external release lands.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 13,
+      "source": "#steering",
+      "reason": "The reconnect/replay claims are the behaviour T3 changes; T3 owns those doc surfaces",
+      "changes": [
+        {
+          "item": "T3",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-ws",
+            "packages/transport-leanin",
+            "README.md",
+            "docs/architecture.md"
+          ],
+          "to": [
+            "packages/transport-ws",
+            "packages/transport-leanin",
+            "README.md",
+            "docs/architecture.md",
+            "docs/leanin-transport-roadmap.md",
+            "code_map/boundaries.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -596,7 +623,9 @@ prepared now and dispatched once the external release lands.
         "packages/transport-ws",
         "packages/transport-leanin",
         "README.md",
-        "docs/architecture.md"
+        "docs/architecture.md",
+        "docs/leanin-transport-roadmap.md",
+        "code_map/boundaries.md"
       ],
       "overlap": "serialize",
       "profile": "Standard",
