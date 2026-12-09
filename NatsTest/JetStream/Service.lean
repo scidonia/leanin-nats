@@ -25,6 +25,12 @@
   differing only in the spec's group, must subscribe with no group and still
   settle each work once.  A transport that records a constant group, or a
   binding that drops the group, therefore fails one of the two runs.
+
+  The working run uses the grouped explicit-ack spec over one delivery whose
+  handler answers `.working`, and requires exactly one working settlement on
+  that delivery's own reply and no terminal `.ack` or `.term` for it: the
+  binding forwards the runtime's working acknowledgement instead of settling
+  the work.
 -/
 import Nats.JetStream.Service
 import NatsTest.Harness
@@ -238,10 +244,75 @@ def forwardsNoGroupWithoutAName : IO Result := do
      still settles each delivered work once"
   attempt name (runCase none)
 
+/-- Run one grouped explicit-ack binding whose handler keeps its delivery
+pending, over one delivered work.
+
+The binding's spec names the worker group and explicit acknowledgement, its
+mode is an unbounded push over the scripted transport, and its handler answers
+`.working`.  A run must subscribe once with the spec's subject and group, flush
+the interest once, read the delivery, publish exactly one working settlement on
+that delivery's own reply and no terminal settlement for it, and end
+`.closed`. -/
+private def runWorkingCase : IO Observation := do
+  let address := scriptedAddress 7 1
+  let reply := acknowledgementSubject address
+  let delivery := deliveredWork address
+  let script ← newScript [delivery]
+  let binding : Nats.JetStream.Service.Binding Unit Unit String :=
+    { spec :=
+        { delivery := explicitDelivery
+          deliverSubject := some deliverySubject
+          deliverGroup := some workerGroup }
+      mode := .push (scriptOps script) none
+      handler := fun _ _ => pure (.settle .working)
+      publish := fun _ _ _ => pure (.ok ()) }
+  let outcome ← Nats.JetStream.Service.run binding ()
+  let subscriptions ← script.subscriptions.get
+  let flushes ← script.flushes.get
+  let reads ← script.reads.get
+  let settlements ← script.settlements.get
+  let expectedSettlements : List (String × Delivery.Settlement) :=
+    [(reply, .working 0)]
+  let settledOnce := settlements == expectedSettlements
+  let noTerminal :=
+    settlements.all fun entry =>
+      match entry.2 with
+      | .ack => false
+      | .term => false
+      | _ => true
+  let completed :=
+    match outcome with
+    | .ok .closed => true
+    | _ => false
+  pure
+    { ok :=
+        subscriptions == [(deliverySubject, some workerGroup)] &&
+          flushes == [5000] &&
+          reads == [delivery] &&
+          settledOnce && noTerminal && completed
+      detail :=
+        s!"subscriptions {repr subscriptions}, flushes {repr flushes}, \
+           reads {repr reads}, settlements {repr settlements}, \
+           outcome {repr outcome}" }
+
+/-- A grouped explicit-ack service forwards a handler's `.working` outcome as
+one working settlement on the delivered work's own acknowledgement reply,
+without converting it to a terminal `.ack` or `.term`.
+
+The run reads exactly the one delivery, and a settlement on another reply, a
+second settlement for the same work, or any terminal settlement fails the
+check. -/
+def forwardsWorkingOnItsOwnReply : IO Result := do
+  let name :=
+    "a grouped explicit-ack service forwards a working outcome as one working \
+     settlement on its own reply"
+  attempt name runWorkingCase
+
 /-- Every JetStream service check. -/
 def run : IO (List Result) := do
   let grouped ← settlesEachWorkOnce
   let control ← forwardsNoGroupWithoutAName
-  return [grouped, control]
+  let working ← forwardsWorkingOnItsOwnReply
+  return [grouped, control, working]
 
 end NatsTest.JetStream.Service

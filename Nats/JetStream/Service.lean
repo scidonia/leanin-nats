@@ -27,10 +27,14 @@
   parsed acknowledgement address is settled once on that address, after its
   handler returns and after any result it answers; an `.ack` outcome publishes
   one terminal `+ACK` for the delivered work, and the binding publishes no
-  second settlement for it.  The settlements of the other outcomes are the
-  promise boundary recorded below.  A consumer that names no group keeps the
-  subject-only subscription, and a transport without a queue-aware route keeps
-  its subject-only behavior, as `Push.Ops` documents.
+  second settlement for it.  A handler's `.working` outcome is forwarded on
+  that same address as the runtime's working acknowledgement (`+WPI`): it is
+  not a terminal settlement, so the delivery stays pending and its
+  acknowledgement wait restarts, and the binding does not promise that the
+  broker accepts the working acknowledgement.  The settlements of the
+  remaining outcomes are the promise boundary recorded below.  A consumer that
+  names no group keeps the subject-only subscription, and a transport without
+  a queue-aware route keeps its subject-only behavior, as `Push.Ops` documents.
 
   Promise boundary.  The binding promises a settlement only under an
   explicit-acknowledgement consumer (`ack_policy := .explicit`): `.ack`
