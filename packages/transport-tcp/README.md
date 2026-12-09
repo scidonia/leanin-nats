@@ -415,9 +415,11 @@ every server or every interleaving.
   is still possible — a read can enqueue more than the bound — but the checks do
   not manufacture one, because TCP segmentation decides whether a burst arrives
   in one read.
-- No reconnect and no WebSocket; a dropped connection ends the client with its
-  cause. The WebSocket transport is a separate package (`packages/transport-ws`),
-  and this package does not depend on it.
+- Established-session loss follows the client's reconnect policy; when retries
+  are enabled, exhaustion closes it with `ClientError.noServers` and the attempt
+  count. Initial connection failures are not retried by default
+  (`retryOnFailedConnect = false`). WebSocket support is a separate package
+  (`packages/transport-ws`); this package does not depend on it.
 - The direct-TLS carrier is INFO-before-TLS on an existing TCP socket, not a
   TLS-first handshake: the server's plaintext `INFO` is the protocol's first
   bytes. There is no client certificate (mTLS), no session resumption, and no
