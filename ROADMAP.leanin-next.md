@@ -1,0 +1,97 @@
+# LeanIn next: service and 0.10 migration
+
+This roadmap carries the work still open after the v0.9.2 transport release. The
+service items are independent of the LeanIn 0.10 release; the 0.10 items are
+prepared now and dispatched once the external release lands.
+
+```json
+{
+  "version": 2,
+  "collector": "leanin-upgrade",
+  "base": "origin/main",
+  "merge": "merge",
+  "delivery": "pr",
+  "ci": "advisory",
+  "gate": "nix flake check",
+  "items": [
+    {
+      "id": "S1",
+      "title": "Service policy: grouped ACK policies and working settlements",
+      "outcome": "The service package applies the grouped ACK policy and settlement rules, with the policy rows recorded and exercised by the existing service selectors.",
+      "dependsOn": [],
+      "ownedPaths": ["Nats/Service/", "NatsTest/"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/s1-service-policy",
+      "evidence": ["the service policy selectors pass", "the policy rows are named in the package README"],
+      "commit": "service: apply grouped ACK policies and settlements"
+    },
+    {
+      "id": "S2",
+      "title": "Service: close the deferred ADR-32 semantics",
+      "outcome": "The service package implements the deferred ADR-32 semantics, observed by its service contract driver.",
+      "dependsOn": [],
+      "ownedPaths": ["Nats/Service/", "NatsTest/"],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/s2-service-adr32",
+      "evidence": ["the service contract driver selects the new rows", "the existing service scenarios remain green"],
+      "commit": "service: implement the deferred ADR-32 semantics"
+    },
+    {
+      "id": "X1",
+      "title": "LeanIn 0.10 release prerequisite",
+      "outcome": "LeanIn 0.10 releases with the owner-loop `PinnedClient`, the cancellation/finalizer timer fix, and the service-supplied local await; the release tag and the three upstream issues are recorded.",
+      "dependsOn": [],
+      "ownedPaths": ["flake.nix", "flake.lock", "packages/transport-leanin/lakefile.lean", "packages/transport-leanin/lake-manifest.json"],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/x1-leanin-010",
+      "evidence": ["the 0.10 tag is resolved in the flake and the package require", "the release notes list the three issues"],
+      "commit": "leanin: pin the 0.10 runtime release"
+    },
+    {
+      "id": "X2",
+      "title": "NATS transport on the 0.10 pinned model",
+      "outcome": "The transport uses the owner-loop pinned client, the mailbox fan-out, and the one-shot request/reply, with TLS owned by this package and the WS/HTTP routes downstream.",
+      "dependsOn": ["X1"],
+      "ownedPaths": [
+        "packages/transport-leanin/NatsTransport/LeanIn/Client.lean",
+        "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean",
+        "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractClient.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+        "packages/transport-leanin/tests/L2-client-tcp.contract.md",
+        "packages/transport-leanin/tests/L4-service.contract.md"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/x2-pinned-transport",
+      "evidence": ["the client selector union passes on the pinned model", "the service per-carrier topology passes", "the TLS8/WSS contracts pass"],
+      "commit": "leanin: adopt the 0.10 pinned transport"
+    },
+    {
+      "id": "D1",
+      "title": "Service-supplied capability and topology standing records",
+      "outcome": "The service-supplied local await is implemented through the LeanIn capability, and the C1/C2/C3/C5/C6/C9 standing outcomes have a recorded disposition.",
+      "dependsOn": ["X1"],
+      "ownedPaths": [
+        "packages/transport-leanin/NatsTransport/LeanIn/Handler.lean",
+        "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ServicePeers.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "delivery": "pr",
+      "branch": "wi/d1-service-capability",
+      "evidence": ["the service-supplied capability route passes", "the standing outcomes are recorded as verified or deferred"],
+      "commit": "service: take the capability from the shell"
+    }
+  ]
+}
+```
