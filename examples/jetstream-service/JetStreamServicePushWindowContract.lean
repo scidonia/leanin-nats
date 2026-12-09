@@ -62,9 +62,14 @@
 
   The trace is read from the broker's `-DV` log at
   `NATS_JETSTREAM_SERVICE_BROKER_LOG`.  A trace header is paired only with the
-  payload line that follows it on the same connection, and a traced body is
-  accepted only when its declared byte size agrees with the parsed payload, so
-  a truncated line cannot satisfy a relation.
+  payload line that follows it in the same direction on the same connection.
+  The broker traces one connection's two directions from different goroutines,
+  so a line of the other direction may sit between an inbound `PUB` header and
+  its payload, and the same holds for an outbound message.  Pairing within a
+  direction therefore reads that direction's own payload rather than an
+  interleaved line's, and a traced body is accepted only when its declared byte
+  size agrees with the parsed payload, so a truncated line cannot satisfy a
+  relation.
 -/
 import JetStreamServiceSupport
 import JetStreamServiceTransport
@@ -337,6 +342,12 @@ them. -/
 private def rowsFor (rows : List TraceRow) (cid : Nat) : List TraceRow :=
   rows.filter fun row => row.cid == cid
 
+/-- Whether a trace row records a line the server sent to the client, as
+opposed to one the server read from it.  The broker traces a connection's two
+directions from different goroutines. -/
+private def outboundRow (row : TraceRow) : Bool :=
+  row.text.startsWith "->> "
+
 /-- The distinct connection ids the trace names, in first-appearance order. -/
 private def traceCids (rows : List TraceRow) : List Nat :=
   rows.foldl (fun seen row => if seen.contains row.cid then seen else seen ++ [row.cid]) []
@@ -503,8 +514,25 @@ where
       | .error _ => none
     | .error _ => none
 
+/-- The payload traced for a header row: the next row after it on the same
+connection in the same direction, when that row is a payload line.
+
+The broker traces one connection from two goroutines: its reader traces an
+inbound `PUB` header as it parses the command line and that publication's
+payload only once the body has arrived, while the server traces an outbound
+message's header and payload together.  A line of the other direction can
+therefore sit between a header and its payload.  This harness's broker
+configures no subject mappings and the reader writes each message's header and
+payload in read order, so the next same-direction row is the header's own
+payload, and pairing within a direction keeps a work publication's payload
+from standing in for a delivery's, or a delivery's for a settlement's. -/
+private def pairedPayload? (header : TraceRow) (rest : List TraceRow) : Option String :=
+  match rest.find? (fun row => outboundRow row == outboundRow header) with
+  | some row => payloadText? row.text
+  | none => none
+
 /-- One inbound publication, with its trace position, connection and the body
-the line after it recorded. -/
+the line after it in the same direction recorded. -/
 private structure InboundEntry where
   /-- The line's position in the trace. -/
   ordinal : Nat
@@ -512,11 +540,12 @@ private structure InboundEntry where
   cid : Nat
   /-- The publication's fields. -/
   publication : InboundPublication
-  /-- The body the following payload line recorded, when it recorded one. -/
+  /-- The body the following same-direction payload line recorded, when it
+  recorded one. -/
   body : Option String
 
 /-- Every inbound publication the trace records, paired with the payload row
-that follows it on the same connection. -/
+that follows it in the same direction on that connection. -/
 private def inboundEntries (rows : List TraceRow) : List InboundEntry :=
   (traceCids rows).flatMap fun cid =>
     let rec collect : List TraceRow → List InboundEntry
@@ -524,11 +553,8 @@ private def inboundEntries (rows : List TraceRow) : List InboundEntry :=
       | header :: rest =>
         match inboundPublication? header.text with
         | some publication =>
-          match rest with
-          | payload :: _ =>
-            { ordinal := header.ordinal, cid, publication, body := payloadText? payload.text } ::
-              collect rest
-          | [] => [{ ordinal := header.ordinal, cid, publication, body := none }]
+          { ordinal := header.ordinal, cid, publication, body := pairedPayload? header rest } ::
+            collect rest
         | none => collect rest
     collect (rowsFor rows cid)
 
@@ -557,7 +583,8 @@ private def bodyOf (headerSize : Option Nat) (totalSize : Nat) (traced : String)
     pure traced
 
 /-- One broker delivery: the outbound message that carried an acknowledgement
-reply and the payload row that followed it on that connection. -/
+reply and the payload row that followed it in the same direction on that
+connection. -/
 private structure DeliveryRow where
   /-- The line's position in the trace. -/
   ordinal : Nat
@@ -571,11 +598,13 @@ private structure DeliveryRow where
   headerSize : Option Nat
   /-- The declared total body bytes, including any header block. -/
   totalSize : Nat
-  /-- The body the following payload line recorded, when it recorded one. -/
+  /-- The body the following same-direction payload line recorded, when it
+  recorded one. -/
   body : Option String
 
 /-- Every outbound message on one connection that carries a reply subject,
-paired with the payload row that followed it on that connection. -/
+paired with the payload row that followed it in the same direction on that
+connection. -/
 private def deliveryRows (rows : List TraceRow) (cid : Nat) : List DeliveryRow :=
   let rec collect : List TraceRow → List DeliveryRow
     | [] => []
@@ -584,12 +613,9 @@ private def deliveryRows (rows : List TraceRow) (cid : Nat) : List DeliveryRow :
       | some message =>
         match message.reply with
         | some reply =>
-          let body :=
-            match rest with
-            | payload :: _ => payloadText? payload.text
-            | [] => none
           { ordinal := header.ordinal, cid, subject := message.subject, reply,
-            headerSize := message.headerSize, totalSize := message.totalSize, body } ::
+            headerSize := message.headerSize, totalSize := message.totalSize,
+            body := pairedPayload? header rest } ::
             collect rest
         | none => collect rest
       | none => collect rest
