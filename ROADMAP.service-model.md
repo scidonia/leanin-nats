@@ -126,6 +126,36 @@ their overlap rather than consuming an interface.
           ]
         }
       ]
+    },
+    {
+      "revision": 6,
+      "source": "#steering",
+      "reason": "S2's wildcard route needs its own contract and current-state docs; the LeanIn responder is the runtime scope",
+      "changes": [
+        {
+          "item": "S2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Nats/Service/Handler.lean",
+            "Nats/Service/Session.lean",
+            "Nats/Service/Invariants.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean"
+          ],
+          "to": [
+            "Nats/Service/Handler.lean",
+            "Nats/Service/Session.lean",
+            "Nats/Service/Invariants.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "tests/L4-service.contract.md",
+            "README.md",
+            "packages/transport-leanin/README.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/service-model",
@@ -168,7 +198,10 @@ their overlap rather than consuming an interface.
         "Nats/Service/Session.lean",
         "Nats/Service/Invariants.lean",
         "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean"
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+        "tests/L4-service.contract.md",
+        "README.md",
+        "packages/transport-leanin/README.md"
       ],
       "overlap": "serialize",
       "order": 1,
