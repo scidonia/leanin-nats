@@ -156,6 +156,40 @@ their overlap rather than consuming an interface.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 7,
+      "source": "#steering",
+      "reason": "The wildcard runtime route falsifies the architecture's no-runtime-route claim; S2 corrects it with the change",
+      "changes": [
+        {
+          "item": "S2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Nats/Service/Handler.lean",
+            "Nats/Service/Session.lean",
+            "Nats/Service/Invariants.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "tests/L4-service.contract.md",
+            "README.md",
+            "packages/transport-leanin/README.md"
+          ],
+          "to": [
+            "Nats/Service/Handler.lean",
+            "Nats/Service/Session.lean",
+            "Nats/Service/Invariants.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "tests/L4-service.contract.md",
+            "README.md",
+            "packages/transport-leanin/README.md",
+            "docs/architecture.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/service-model",
@@ -201,7 +235,8 @@ their overlap rather than consuming an interface.
         "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
         "tests/L4-service.contract.md",
         "README.md",
-        "packages/transport-leanin/README.md"
+        "packages/transport-leanin/README.md",
+        "docs/architecture.md"
       ],
       "overlap": "serialize",
       "order": 1,
