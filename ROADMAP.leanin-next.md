@@ -555,6 +555,48 @@ prepared now and dispatched once the external release lands.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 18,
+      "source": "#steering",
+      "reason": "The new core recovery module belongs in the code-map layer inventory",
+      "changes": [
+        {
+          "item": "T3",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-ws",
+            "packages/transport-leanin",
+            "Nats/Client/Recovery.lean",
+            "NatsTest",
+            "NatsTest.lean",
+            "Nats.lean",
+            "README.md",
+            "AGENTS.md",
+            "docs/architecture.md",
+            "docs/leanin-transport-roadmap.md",
+            "code_map/boundaries.md",
+            "code_map/modules.md"
+          ],
+          "to": [
+            "packages/transport-ws",
+            "packages/transport-leanin",
+            "Nats/Client/Recovery.lean",
+            "NatsTest",
+            "NatsTest.lean",
+            "Nats.lean",
+            "README.md",
+            "AGENTS.md",
+            "docs/architecture.md",
+            "docs/leanin-transport-roadmap.md",
+            "code_map/boundaries.md",
+            "code_map/modules.md",
+            "code_map/overview.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -776,7 +818,8 @@ prepared now and dispatched once the external release lands.
         "docs/architecture.md",
         "docs/leanin-transport-roadmap.md",
         "code_map/boundaries.md",
-        "code_map/modules.md"
+        "code_map/modules.md",
+        "code_map/overview.md"
       ],
       "overlap": "serialize",
       "profile": "Standard",
