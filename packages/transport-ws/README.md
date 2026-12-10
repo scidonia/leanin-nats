@@ -414,8 +414,8 @@ The nineteen checks are:
 Twenty-six scenario drivers under `NatsTransportWsTest/` drive the public
 paths through a loopback WebSocket peer, and `scripts/check.sh` derives them
 from the `Running` sections of `tests/*.md` rather than from a list: a
-default-gate run reports `scenario drivers, transport-ws (26)`. Three of them
-carry the recovery contracts: `ContractReconnectReplay` runs WS23, the
+default-gate run reports `scenario drivers, transport-ws (26)`. Two of them
+carry the three recovery contracts: `ContractReconnectReplay` runs WS23, the
 established `ws://` loss, and `ContractReconnectPolicies` runs WS24, the
 initial-retry control, and WS25, the reconnect budget's exhaustion. The three
 JetStream drivers are:
