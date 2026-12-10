@@ -63,7 +63,7 @@ WebSocket `Running` sections name those non-default executables rather than the
 up. The TCP package's verified
 direct `tls://` drives the shared `sc_tls` v0.6.0 session through
 `Nats.Transport.TLS`, and depends on neither the core nor a WebSocket library;
-the WebSocket package uses `WebSocketStd` from `sc-http-lean` v0.9.0, whose
+the WebSocket package uses `WebSocketStd` from `sc-http-lean` v0.15.0, whose
 verified `wss://` session is the same `sc_tls` v0.6.0 library this package
 requires directly; separately, `packages/transport-leanin` uses
 the `Http.WebSocket` codecs over LeanIn v0.9.2's TCP carrier, and its own

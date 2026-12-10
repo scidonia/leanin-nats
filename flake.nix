@@ -3,14 +3,14 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    # The `sc-http-lean` v0.9.0 release commit supplies the WebSocket client
+    # The `sc-http-lean` v0.15.0 release commit supplies the WebSocket client
     # `transport-ws` builds on (`websocket-std`) and, through that client's
     # dependency graph, the `http` and `transport-std` packages.
     # `transport-leanin` uses its `http` package for the WebSocket codecs.  It
     # is a plain source tree (no flake) so the sandbox check can place each
     # package at the path Lake is told to use, without a network fetch.
     sc-http-lean = {
-      url = "github:scidonia/sc-http-lean/ea6f98187aa5145f5f2c9dc92454691ed916fbb8";
+      url = "github:scidonia/sc-http-lean/31f2227d747e97438603d1ab483d6ed71c7bafb6";
       flake = false;
     };
     # The verified TLS session every carrier uses: the shared `sc_tls` v0.6.0

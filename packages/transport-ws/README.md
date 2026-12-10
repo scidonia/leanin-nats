@@ -7,7 +7,7 @@ effects land, and the service facade over the shared responder runtime. The core
 never imports anything from here.
 
 Both carriers run over the shared `websocket-std` client from `sc-http-lean`
-v0.9.0, which owns name resolution, TCP, the upgrade, the RFC 6455 frame and
+v0.15.0 (`31f2227`), which owns name resolution, TCP, the upgrade, the RFC 6455 frame and
 message layer, and — for `wss://` — the verified TLS session. `ws://` is the
 plaintext upgrade, where any TLS belongs to an ingress in front of the server;
 the nineteen-check suite runs the server's WebSocket listener with
@@ -503,7 +503,7 @@ session.
 ## Trusted, not proven
 
 The core's proofs are the core's evidence. What this package trusts is the
-shared `websocket-std` client from `sc-http-lean` v0.9.0 for the RFC 6455
+shared `websocket-std` client from `sc-http-lean` v0.15.0 for the RFC 6455
 upgrade, masking, framing and the message bounds, Lean's standard-library
 asynchronous IO and the libuv underneath it for the socket, timers and shutdown,
 and the shared `sc_tls` v0.6.0 OpenSSL bridge it drives for a `wss://` peer's

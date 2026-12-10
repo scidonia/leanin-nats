@@ -120,7 +120,7 @@ the unit that decides what a consumer pulls in.
 | `nats-auth-nkey` | seed-only NKey, seeded `.creds` JWT and bearer JWT; Ed25519 via OpenSSL | the core, OpenSSL | crypto is a native dependency the pure core must not carry |
 | `transport-tcp` | the socket, the read loop, plaintext `nats://` and verified direct `tls://` through the shared `sc_tls` v0.6.0 session, and the TCP operations over the shared responder runtime | the core, Lean's `Std.Async`, `sc_tls` v0.6.0 | the runtime and socket choice is a dependency the pure core must not carry |
 | `transport-ws` | the RFC 6455 upgrade and binary carrier over `WebSocketStd` from `sc-http-lean`, plaintext `ws://` or verified `wss://` through the shared `sc_tls` v0.6.0 session the package requires directly, the read loop, and the WebSocket operations over the same runtime | the core, `sc-http-lean` (`websocket-std`, `http`, `transport-std`) v0.4.0, `sc_tls` v0.6.0 (direct) | WebSocket framing is a native dependency the pure core must not carry; the TLS session is one shared OpenSSL implementation, not a second bridge |
-| `transport-leanin` | the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, using the shared `Http.WebSocket` codecs over LeanIn's TCP and TLS, and the public client over the core session; its verified TLS is LeanIn's `LeanIn.Net.Tls` over the inherited `sc_tls` v0.6.0 session's OpenSSL bridge | the core, LeanIn v0.9.2 (`10f532be87525381cd681fff1012ebaab7b8757b`; inherited `sc_tls` v0.6.0 at `de0adf131e4ee262e2ec9777b2f5fe9084857970`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.9.0 (`http`) | LeanIn's socket, TLS and runtime stack and the shared WebSocket codecs are dependencies the pure core must not carry, and its four service entry points, machine handlers and JetStream runtime live…
+| `transport-leanin` | the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, using the shared `Http.WebSocket` codecs over LeanIn's TCP and TLS, and the public client over the core session; its verified TLS is LeanIn's `LeanIn.Net.Tls` over the inherited `sc_tls` v0.6.0 session's OpenSSL bridge | the core, LeanIn v0.9.2 (`10f532be87525381cd681fff1012ebaab7b8757b`; inherited `sc_tls` v0.6.0 at `de0adf131e4ee262e2ec9777b2f5fe9084857970`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.15.0 (`http`) | LeanIn's socket, TLS and runtime stack and the shared WebSocket codecs are dependencies the pure core must not carry, and its four service entry points, machine handlers and JetStream runtime live…
 
 The carriers' TLS is in the tree, and none changes the boundary. Direct
 `tls://` is `TCP.Config.tls`: the server's plaintext `INFO` arrives first, the
@@ -676,7 +676,7 @@ does not expose, so they remain in phase 4.
 ### 4. Transports beyond plain TCP
 
 The WebSocket transport exists in `packages/transport-ws`, over
-`WebSocketStd` from `sc-http-lean` v0.9.0 (commit
+`WebSocketStd` from `sc-http-lean` v0.15.0 (commit
 `2124189bc88689db7ae9b40f71579b0c6db29cd8`), with its verified `wss://` TLS
 session from the shared `sc_tls` v0.6.0 library (commit
 `de0adf131e4ee262e2ec9777b2f5fe9084857970`). It carries the NATS byte stream in
@@ -1021,5 +1021,5 @@ path or a seed file is the caller's, and the transport `Config` carries the resu
 `Credential` and `Signer`.
 
 The WebSocket transport's library choice is settled: `WebSocketStd` from
-`sc-http-lean` v0.9.0, with its verified `wss://` session from the shared
+`sc-http-lean` v0.15.0, with its verified `wss://` session from the shared
 `sc_tls` v0.6.0 library.
