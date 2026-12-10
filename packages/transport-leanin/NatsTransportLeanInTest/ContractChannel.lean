@@ -1,5 +1,6 @@
 import LeanIn.Http.H1
 import NatsTransport.LeanIn.Tls
+import Http.WebSocket.Handshake
 import Http.Wire
 import Nats.Info
 import Nats.Wire
@@ -52,7 +53,7 @@ private def renderNetError : LeanIn.Net.Error → String
   | .io message => s!"io: {message}"
 
 /-- Render a TLS-layer failure. -/
-private def renderTlsError : LeanIn.Net.Tls.Error → String
+private def renderTlsError : Nats.Transport.LeanIn.Tls.Error → String
   | .connect message => s!"tls connect: {message}"
   | .timeout => "tls timeout"
   | .io message => s!"tls io: {message}"
@@ -100,6 +101,38 @@ private def removeScenarioDir (tag : String) (dir : System.FilePath) : IO Unit :
   try IO.FS.removeDirAll dir
   catch error =>
     throw (IO.userError s!"{tag}: the temporary directory {dir} could not be removed: {error}")
+
+/-- Run a scenario's cleanup steps in order, attempting every step even when an
+earlier one fails, and return the first failure once they have all run. -/
+private def attemptCleanUps (steps : List (IO Unit)) : IO (Option IO.Error) := do
+  let mut first : Option IO.Error := none
+  for step in steps do
+    try
+      step
+    catch error => do
+      if first.isNone then
+        first := some error
+  pure first
+
+/-- Run a scenario's cleanup steps in order, attempting every step even when an
+earlier one fails, and re-raise the first failure once they have all run. -/
+private def cleanUpSteps (steps : List (IO Unit)) : IO Unit := do
+  match ← attemptCleanUps steps with
+  | some error => throw error
+  | none => pure ()
+
+/-- Run one scenario computation. A run that fails before the scenario reaches
+its own cleanup has the resources created before it shut down and re-raises the
+run's failure; a cleanup that also fails is reported with it. -/
+private def runOrCleanUp {α : Type} (steps : List (IO Unit)) (run : IO α) : IO α := do
+  try
+    run
+  catch error => do
+    match ← attemptCleanUps steps with
+    | some cleanupError =>
+      throw (IO.userError
+        s!"{error}; the cleanup after the failed run also failed: {cleanupError}")
+    | none => throw error
 
 /-- Append `Channel.read?` chunks until at least `need` bytes have arrived. -/
 private partial def readChunksUntil (channel : Nats.Transport.LeanIn.Channel)
@@ -184,6 +217,78 @@ private def requestHeaderValues (head : LeanIn.Http.H1.Head) : Array Http.Header
 /-- Render `Array String` field values for a relation's detail line. -/
 private def renderFieldValues (values : Array String) : String :=
   "[" ++ String.intercalate ", " (values.toList.map (fun value => s!"\"{value}\"")) ++ "]"
+
+/-! ## The owner-loop drivers
+
+A controlled peer's `start` binds its listener on the carrier loop of the
+thread that runs it, and the channel it serves must connect from that same
+loop. Each driver below therefore creates the scenario's peer after entering
+the loop, and runs the scenario body — which spawns the peer's serving task —
+through the driver of that loop. The peer comes back with the outcome, so the
+runner keeps its shutdown, pool cleanup and reporting outside the run boundary.
+The virtual driver also advances the harness clock in an idle round, pumping the
+loop until that round has produced executor work or has nothing left to drive,
+so a fired harness deadline reaches the executor before the instant moves
+again. -/
+
+/-- Run one live scenario on a carrier loop the caller owns for the run,
+starting its controlled peer once that loop exists. -/
+private def runOnOwnerLoop {Peer α : Type} {cap : Nat}
+    (executor : Sched.Executor LeanIn.Task.Item cap)
+    (start : IO Peer) (body : Peer → Task.EAsync IO.Error α) :
+    IO (Peer × Except IO.Error α) := do
+  Runtime.withCarrierLoop fun loop => do
+    let peer ← start
+    let outcome ← Runtime.runOn loop executor (body peer)
+    pure (peer, outcome)
+
+/-- One idle round of the virtual driver: advance one pending harness instant,
+pump the calling thread's loop until that round has produced executor work or
+has nothing left to drive, and report whether the round moved anything. -/
+private def runVirtualOwnerIdle {cap : Nat} (harness : Runtime.HarnessClock)
+    (executor : Sched.Executor LeanIn.Task.Item cap) : IO Bool := do
+  let mut progress := false
+  let mut go := true
+  while go do
+    let advanced ← Runtime.HarnessClock.advance harness
+    let drove ← Runtime.Io.driveOnce true
+    progress := progress || advanced || drove
+    let (held, _) ← executor.observe
+    if held > 0 || (!advanced && !drove) then go := false
+  pure progress
+
+/-- Run one virtual-clock scenario on a carrier loop the caller owns for the
+run, starting its controlled peer once that loop exists. The harness reading
+stays the clock's and the advance stays the driver's; the loop is pumped in the
+same idle round so a deadline armed on its wheel fires before the instant moves
+again. -/
+private def runVirtualOnOwnerLoop {Peer α : Type} {cap : Nat}
+    (harness : Runtime.HarnessClock)
+    (executor : Sched.Executor LeanIn.Task.Item cap)
+    (start : IO Peer) (body : Peer → Task.EAsync IO.Error α) :
+    IO (Peer × Except IO.Error α) := do
+  Runtime.withCarrierLoop fun _loop => do
+    let peer ← start
+    let outcome ← Runtime.runWith executor (Runtime.HarnessClock.now harness)
+      (runVirtualOwnerIdle harness executor) (body peer)
+    pure (peer, outcome)
+
+/-- The live clock the `L1C` setup bounds read, with its arming moved off the
+scenario's carrier loop: the bound is real time, while that loop's wheel
+belongs to the scenario's harness clock. The deadline is registered on the
+default context's wheel from a loop-free thread, and the registration is joined
+before the arming returns, so the caller parks exactly as `Runtime.Clock.live`
+does. -/
+private def liveSetupClock (hooks : Runtime.Hooks) : Runtime.Clock :=
+  let live := Runtime.Clock.live hooks
+  { live with
+    schedule := fun d cancel fire => do
+      let now ← IO.monoNanosNow
+      let deadline := now + d.toInt.toNat * 1000000
+      match ← IO.wait (← IO.asTask (Runtime.Io.liveSchedule deadline cancel fire)
+          _root_.Task.Priority.dedicated) with
+      | .ok () => pure ()
+      | .error error => throw error }
 
 /-! ## `TLS2` — the preface, the handshake and the application exchange belong to one accepted connection -/
 
@@ -392,18 +497,17 @@ private def generateTls2Certificate (dir : System.FilePath) :
 
 /-- Run the `tls2` scenario over one controlled peer in one executor. -/
 private def runTls2With (cleanup : IO Unit) (cert key : System.FilePath) : IO UInt32 := do
-  let peer ← ChannelPeers.start cert key
   let hooks ← Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let pool ← Runtime.BlockingPool.new 4
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let body : Task.EAsync IO.Error Tls2Outcome := do
+  let body (peer : ChannelPeers.Peer) : Task.EAsync IO.Error Tls2Outcome := do
     let _ ← Task.MonadAsync.spawn (peer.serve hooks pool clock)
     tls2Scenario peer cert
-  let outcome ← Runtime.run executor body
-  peer.shutdown
-  Runtime.BlockingPool.shutdown pool
-  stopRuntime "TLS2"
+  let (peer, outcome) ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "TLS2"]
+    (runOnOwnerLoop executor (ChannelPeers.start cert key) body)
+  cleanUpSteps [peer.shutdown, Runtime.BlockingPool.shutdown pool, stopRuntime "TLS2"]
   let code ←
     match outcome with
     | .error error =>
@@ -516,7 +620,7 @@ whole untrusted phase is bounded: a third connection or its outcome that never
 arrives is setup, never an observation. -/
 private def wss2Scenario (peer : ChannelPeers.WssPeer) (clock : Runtime.Clock)
     (caFile : System.FilePath) : Task.EAsync IO.Error Wss2Outcome := do
-  let config : LeanIn.Net.Tls.Config := { caFile := some caFile }
+  let config : Nats.Transport.LeanIn.Tls.Config := { caFile := some caFile }
   match (← (capture (liftChannel
       (Nats.Transport.LeanIn.Channel.connect (.tls "127.0.0.1" peer.port config))) :
       Task.EAsync IO.Error (Except IO.Error Nats.Transport.LeanIn.Channel))) with
@@ -599,18 +703,19 @@ untrusted upgrade {renderWssEvent untrustedUpgrade}; untrusted call {untrustedDe
 /-- Run the `wss2` scenario over one controlled peer in one executor. -/
 private def runWss2With (cleanup : IO Unit)
     (trustedCert trustedKey untrustedCert untrustedKey : System.FilePath) : IO UInt32 := do
-  let peer ← ChannelPeers.WssPeer.start trustedCert trustedKey untrustedCert untrustedKey
   let hooks ← Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let pool ← Runtime.BlockingPool.new 4
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let body : Task.EAsync IO.Error Wss2Outcome := do
+  let body (peer : ChannelPeers.WssPeer) : Task.EAsync IO.Error Wss2Outcome := do
     let _ ← Task.MonadAsync.spawn (peer.serve hooks pool clock)
     wss2Scenario peer clock trustedCert
-  let outcome ← Runtime.run executor body
-  peer.shutdown
-  Runtime.BlockingPool.shutdown pool
-  stopRuntime "WSS2"
+  let (peer, outcome) ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "WSS2"]
+    (runOnOwnerLoop executor
+      (ChannelPeers.WssPeer.start trustedCert trustedKey untrustedCert untrustedKey
+        Http.WebSocket.Handshake.acceptKey) body)
+  cleanUpSteps [peer.shutdown, Runtime.BlockingPool.shutdown pool, stopRuntime "WSS2"]
   let code ←
     match outcome with
     | .error error =>
@@ -1129,7 +1234,7 @@ the parsed commands bound to one accepted connection. -/
 private def tls1Scenario (caFile : System.FilePath) (broker : Broker) :
     Task.EAsync IO.Error (List C2Relation) := do
   let subject := "l1a.tls1.payload"
-  let config : LeanIn.Net.Tls.Config := { caFile := some caFile }
+  let config : Nats.Transport.LeanIn.Tls.Config := { caFile := some caFile }
   let subscriber ← connectChannel "TLS1 subscriber" (.tls "127.0.0.1" broker.port config)
   let publisher ← connectChannel "TLS1 publisher" (.tls "127.0.0.1" broker.port config)
   let (subInfo, pubInfo, message) ← roundTrip subscriber publisher subject true
@@ -1223,7 +1328,7 @@ line and the commands parsed on each greeted connection are the observations. -/
 private def wss1Scenario (caFile : System.FilePath) (broker : Broker) :
     Task.EAsync IO.Error (List C2Relation) := do
   let subject := "l1a.wss1.payload"
-  let config : LeanIn.Net.Tls.Config := { caFile := some caFile }
+  let config : Nats.Transport.LeanIn.Tls.Config := { caFile := some caFile }
   let subscriber ← connectChannel "WSS1 subscriber" (.wss "127.0.0.1" broker.port config "/")
   let publisher ← connectChannel "WSS1 publisher" (.wss "127.0.0.1" broker.port config "/")
   let (subInfo, pubInfo, message) ← roundTrip subscriber publisher subject true
@@ -1421,12 +1526,11 @@ while the established control's post-close write reports
 private def runTcp2 : IO UInt32 := do
   let request := "C5/TCP2/request".toUTF8
   let reply := "C5/TCP2/reply".toUTF8
-  let peer ← ChannelPeers.TcpControlPeer.start request.size reply
   let hooks ← Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let pool ← Runtime.BlockingPool.new 4
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let body : Task.EAsync IO.Error C5Outcome := do
+  let body (peer : ChannelPeers.TcpControlPeer) : Task.EAsync IO.Error C5Outcome := do
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
     let channel ←
       match ← captureChannel
@@ -1507,16 +1611,175 @@ not Error.connect (.connect _)" }
               detail := s!"the post-close write reported {renderOperationResult closedWrite}" },
             refusedRelation ],
           setup := setup }
-  let outcome ← Runtime.run executor body
-  peer.shutdown
-  Runtime.BlockingPool.shutdown pool
-  stopRuntime "TCP2"
+  let (peer, outcome) ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "TCP2"]
+    (runOnOwnerLoop executor
+      (ChannelPeers.TcpControlPeer.start request.size reply) body)
+  cleanUpSteps [peer.shutdown, Runtime.BlockingPool.shutdown pool, stopRuntime "TCP2"]
   match outcome with
   | .error error =>
     IO.eprintln s!"TCP2|setup|the scenario computation failed: {error}"
     (← IO.getStdout).flush
     return 2
   | .ok observation => reportC5 "TCP2" observation
+
+/-! ## `TCP3` — a foreign-carrier step is refused while the owning carrier's step holds the wire
+
+A `Channel` is a value, so a caller can hand one to another carrier. The
+carrier behind a `tcp://` channel belongs to the worker that connected it, so a
+step issued from another worker must be refused before any socket work, and the
+refused step must leave the connection usable. The caller connects and writes
+on worker 0, writes the same channel from worker 1, then closes from worker 0.
+The peer reads its connection to its end, so the recorded stream is the whole
+wire: an implementation that refused every step fails the owning relations, and
+a foreign step that wrote anything shows up in the byte record. -/
+
+/-- What one step through the public channel returned. -/
+private inductive Tcp3Step where
+  /-- The public operation completed. -/
+  | completed
+  /-- The public operation was refused with this message. -/
+  | refused (message : String)
+  /-- The public operation failed with some other rendered category. -/
+  | failed (message : String)
+
+/-- The message the public channel reports when a step is issued from a carrier
+that is not the one that opened the pinned connection. -/
+private def tcp3OwnerRefusal : String :=
+  "PinnedClient: operation is not on its owning carrier"
+
+/-- Run one computation on the executor's named worker, handing back the
+handle its result is delivered to, so the scenario chooses the carrier that
+issues a step instead of taking whichever worker ran its driving chain. -/
+private def tcp3SpawnOn {cap : Nat} {α : Type}
+    (executor : Sched.Executor LeanIn.Task.Item cap) (worker : Nat)
+    (a : Task.Async α) : Task.EAsync IO.Error (Task.Task α) := do
+  let cell ← Task.EAsync.ofAsync (Task.Async.ofIO (Task.Join.new : IO (Task.Join α)))
+  let cancel ← Task.EAsync.ofAsync (Task.Async.ofIO (Task.Cancel.new : IO Task.Cancel))
+  Task.EAsync.ofAsync (Task.Async.ofIO do
+    executor.pushPinnedRaw worker
+      (Task.Item.ofIndexed (some cancel) (fun index =>
+        Runtime.fired cancel executor a
+          (fun value ctx => Task.Join.resolveFirst cell ctx.resumeShared value) index)))
+  return ⟨cell, cancel⟩
+
+/-- Write one fixed marker through the public channel, keeping the typed
+operation outcome. -/
+private def tcp3Write (channel : Nats.Transport.LeanIn.Channel) (payload : ByteArray) :
+    Task.EAsync IO.Error Tcp3Step := do
+  match ← captureOperation (Nats.Transport.LeanIn.Channel.write channel payload) with
+  | .ok () => return .completed
+  | .error (.transport (.io message)) => return .refused message
+  | .error error => return .failed (renderOperationError error)
+
+/-- Render a step's outcome for a relation's detail. -/
+private def renderTcp3Step : Tcp3Step → String
+  | .completed => "the public operation completed"
+  | .refused message => s!"the public operation was refused with «{message}»"
+  | .failed message => s!"the public operation failed with {message}"
+
+/-- The scenario: an owning connect and write, a foreign write on the same
+channel, then the owning close; the peer records the whole stream. -/
+private def tcp3Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (carriers : Std.Mutex (Option (Runtime.Carriers cap))) : Task.EAsync IO.Error C5Outcome := do
+  let payload := "C7/TCP3/owner-step".toUTF8
+  let foreignPayload := "C7/TCP3/foreign-step".toUTF8
+  let peer ← Task.EAsync.ofAsync (Task.Async.ofIO ChannelPeers.C7Peer.start)
+  let _ ← Task.MonadAsync.spawn (ChannelPeers.C7Peer.serve peer hooks)
+  let channel ←
+    match ← captureChannel
+        (Nats.Transport.LeanIn.Channel.connect (.tcp "127.0.0.1" peer.port 3)) with
+    | .ok channel => pure channel
+    | .error error =>
+      throw (IO.userError s!"the owning-carrier Channel.connect did not establish a channel \
+({renderChannelError error})")
+  let ownerWrite ← captureOperation (Nats.Transport.LeanIn.Channel.write channel payload)
+  let started ← Task.EAsync.ofAsync
+    (Task.Async.ofIO (Runtime.startCarriersFrom executor 1 1))
+  Task.EAsync.ofAsync (Task.Async.ofIO (carriers.atomically do set (some started)))
+  let foreignTask ← tcp3SpawnOn executor 1 (tcp3Write channel foreignPayload)
+  let wait : Task.EAsync IO.Error Tcp3Step := Task.Async.await foreignTask
+  let foreign ←
+    match ← Task.EAsync.ofAsync
+        (Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 30000) wait) with
+    | none =>
+      throw (IO.userError "the foreign-carrier step did not run within the driver's setup bound")
+    | some (.ok step) => pure step
+    | some (.error error) =>
+      throw (IO.userError s!"the foreign-carrier step failed on its carrier: {error}")
+  -- The close is an owner step too: the awaiting computation may have been
+  -- continued on the worker that resolved the foreign step, so the close runs
+  -- as a lane-0 item rather than on whichever carrier the body floated to.
+  let closeTask ← tcp3SpawnOn executor 0 (closeQuietly "TCP3" channel)
+  let closeWait : Task.EAsync IO.Error Unit := Task.Async.await closeTask
+  match ← Task.EAsync.ofAsync
+      (Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 30000) closeWait) with
+  | none =>
+    throw (IO.userError "the owning-carrier close did not run within the driver's setup bound")
+  | some (.ok ()) => pure ()
+  | some (.error error) =>
+    throw (IO.userError s!"the owning-carrier close failed on its carrier: {error}")
+  let cell ← Task.EAsync.ofAsync (Task.Async.ofIO (ChannelPeers.C7Peer.settled peer))
+  awaitC2Peer "TCP3" clock cell
+  let trace ← Task.EAsync.ofAsync (Task.Async.ofIO (ChannelPeers.C7Peer.trace peer))
+  let ownerOk :=
+    match ownerWrite with
+    | .ok () => true
+    | .error _ => false
+  let wireOk := trace.acceptedId != 0 && trace.bytes == payload
+  let refusalOk :=
+    match foreign with
+    | .refused message => message == tcp3OwnerRefusal
+    | _ => false
+  return {
+    relations := [
+      { name := "owner-step", holds := ownerOk,
+        detail := s!"the owning-carrier Channel.write on worker 0 reported \
+{renderOperationResult ownerWrite}" },
+      { name := "owner-wire-bytes", holds := wireOk,
+        detail := s!"the peer's connection {trace.acceptedId} read the whole stream \
+{renderBytes trace.bytes}; the owning carrier wrote {renderBytes payload}" },
+      { name := "foreign-refused", holds := refusalOk,
+        detail := s!"the same channel's step on worker 1 reported {renderTcp3Step foreign}; \
+the public refusal is «{tcp3OwnerRefusal}»" }],
+    setup := none }
+
+/-- `TCP3`: the foreign-carrier step is refused while the owning carrier's
+step delivers its bytes unchanged. -/
+private def runTcp3 : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 2
+  let carriers ← Std.Mutex.new (none : Option (Runtime.Carriers 1024))
+  let outcome ←
+    try
+      some <$> Runtime.withCarrierLoop fun loop =>
+        Runtime.runOn loop executor (tcp3Body executor hooks clock carriers)
+    catch error =>
+      IO.eprintln s!"TCP3|setup|the scenario computation raised: {error}"
+      pure none
+  let cleanup ←
+    try
+      match ← carriers.atomically get with
+      | some started => started.stop; started.join
+      | none => pure ()
+      pure none
+    catch error => pure (some error)
+  stopRuntime "TCP3"
+  match cleanup with
+  | some error =>
+    IO.eprintln s!"TCP3|setup|stopping the scenario's carriers failed: {error}"
+    (← IO.getStdout).flush
+    return 2
+  | none =>
+    match outcome with
+    | none => (← IO.getStdout).flush; return 2
+    | some (.error error) =>
+      IO.eprintln s!"TCP3|setup|the scenario computation failed: {error}"
+      (← IO.getStdout).flush
+      return 2
+    | some (.ok observation) => reportC5 "TCP3" observation
 
 /-- `TLS3`: a trusted control exchange with a post-close
 `OperationError.transport .closed`, then an incomplete plaintext preface whose
@@ -1525,13 +1788,12 @@ private def runTls3With (cleanup : IO Unit) (cert key : System.FilePath) : IO UI
   let request := "C5/TLS3/request".toUTF8
   let reply := "C5/TLS3/reply".toUTF8
   let fragment := "INFO {\"server_id\":\"transport-leanin-tls3-peer\"".toUTF8
-  let peer ← ChannelPeers.Tls3Peer.start cert key request.size reply fragment
   let hooks ← Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let pool ← Runtime.BlockingPool.new 4
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let config : LeanIn.Net.Tls.Config := { caFile := some cert }
-  let body : Task.EAsync IO.Error C5Outcome := do
+  let config : Nats.Transport.LeanIn.Tls.Config := { caFile := some cert }
+  let body (peer : ChannelPeers.Tls3Peer) : Task.EAsync IO.Error C5Outcome := do
     let _ ← Task.MonadAsync.spawn (peer.serve hooks pool clock)
     let control ←
       match ← captureChannel
@@ -1632,10 +1894,11 @@ newline on {renderEvent trace.partialPreface}" },
               detail := s!"the peer started no TLS child on {renderEvent trace.noChildStarted}" },
             faultRelation ],
           setup := setup }
-  let outcome ← Runtime.run executor body
-  peer.shutdown
-  Runtime.BlockingPool.shutdown pool
-  stopRuntime "TLS3"
+  let (peer, outcome) ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "TLS3"]
+    (runOnOwnerLoop executor
+      (ChannelPeers.Tls3Peer.start cert key request.size reply fragment) body)
+  cleanUpSteps [peer.shutdown, Runtime.BlockingPool.shutdown pool, stopRuntime "TLS3"]
   let code ←
     match outcome with
     | .error error =>
@@ -1663,12 +1926,11 @@ private def runWs2 : IO UInt32 := do
   let request := "C5/WS2/request".toUTF8
   let reply := "C5/WS2/reply".toUTF8
   let refusedPort ← retireLoopbackPort
-  let peer ← ChannelPeers.Ws2Peer.start reply
   let hooks ← Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let pool ← Runtime.BlockingPool.new 4
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let body : Task.EAsync IO.Error C5Outcome := do
+  let body (peer : ChannelPeers.Ws2Peer) : Task.EAsync IO.Error C5Outcome := do
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
     let control ←
       match ← captureChannel
@@ -1761,10 +2023,11 @@ peer sent {renderBytes reply}" },
 sent its status-400 response on {renderEvent trace.rejectStatusSent}" },
             rejectRelation ],
           setup := setup }
-  let outcome ← Runtime.run executor body
-  peer.shutdown
-  Runtime.BlockingPool.shutdown pool
-  stopRuntime "WS2"
+  let (peer, outcome) ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "WS2"]
+    (runOnOwnerLoop executor
+      (ChannelPeers.Ws2Peer.start reply Http.WebSocket.Handshake.acceptKey) body)
+  cleanUpSteps [peer.shutdown, Runtime.BlockingPool.shutdown pool, stopRuntime "WS2"]
   match outcome with
   | .error error =>
     IO.eprintln s!"WS2|setup|the scenario computation failed: {error}"
@@ -1783,12 +2046,11 @@ private def runWs3 : IO UInt32 := do
   let expectedMessage := "the websocket target has a malformed percent escape"
   let request := "C8/WS3/request".toUTF8
   let reply := "C8/WS3/reply".toUTF8
-  let peer ← ChannelPeers.Ws3Peer.start reply
   let hooks ← Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let pool ← Runtime.BlockingPool.new 4
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let body : Task.EAsync IO.Error C5Outcome := do
+  let body (peer : ChannelPeers.Ws3Peer) : Task.EAsync IO.Error C5Outcome := do
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
     let control ←
       match ← captureChannel
@@ -1875,10 +2137,11 @@ Error.websocket (.protocol \"{expectedMessage}\")" },
               detail := s!"the peer recorded {trace.invalidRawBytes.size} raw bytes on the \
 invalid-target connection ({renderBytes trace.invalidRawBytes}); expected zero" } ],
           setup := setup }
-  let outcome ← Runtime.run executor body
-  peer.shutdown
-  Runtime.BlockingPool.shutdown pool
-  stopRuntime "WS3"
+  let (peer, outcome) ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "WS3"]
+    (runOnOwnerLoop executor
+      (ChannelPeers.Ws3Peer.start reply Http.WebSocket.Handshake.acceptKey) body)
+  cleanUpSteps [peer.shutdown, Runtime.BlockingPool.shutdown pool, stopRuntime "WS3"]
   match outcome with
   | .error error =>
     IO.eprintln s!"WS3|setup|the scenario computation failed: {error}"
@@ -1892,12 +2155,11 @@ closed transport instead of being admitted. -/
 private def runWs4 : IO UInt32 := do
   let target := "/"
   let writeBytes := "C9/WS4/write".toUTF8
-  let peer ← ChannelPeers.Ws4Peer.start
   let hooks ← Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let pool ← Runtime.BlockingPool.new 4
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let body : Task.EAsync IO.Error C5Outcome := do
+  let body (peer : ChannelPeers.Ws4Peer) : Task.EAsync IO.Error C5Outcome := do
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
     let channel ←
       match ← captureChannel
@@ -1946,10 +2208,11 @@ OperationError.websocket (.protocol _)" },
 {renderOperationResult writeResult}; the peer recorded {trace.postFaultBytes.size} post-fault \
 bytes (read ended: {trace.postFaultEnded}); expected OperationError.websocket (.transport .closed)" } ],
         setup := setup }
-  let outcome ← Runtime.run executor body
-  peer.shutdown
-  Runtime.BlockingPool.shutdown pool
-  stopRuntime "WS4"
+  let (peer, outcome) ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "WS4"]
+    (runOnOwnerLoop executor
+      (ChannelPeers.Ws4Peer.start Http.WebSocket.Handshake.acceptKey) body)
+  cleanUpSteps [peer.shutdown, Runtime.BlockingPool.shutdown pool, stopRuntime "WS4"]
   match outcome with
   | .error error =>
     IO.eprintln s!"WS4|setup|the scenario computation failed: {error}"
@@ -1963,12 +2226,11 @@ run binds the parsed request offers against the parsed response selection. -/
 private def runWs5 : IO UInt32 := do
   let target := "/"
   let extensionField := "sec-websocket-extensions"
-  let peer ← ChannelPeers.Ws5Peer.start
   let hooks ← Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let pool ← Runtime.BlockingPool.new 4
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let body : Task.EAsync IO.Error C5Outcome := do
+  let body (peer : ChannelPeers.Ws5Peer) : Task.EAsync IO.Error C5Outcome := do
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
     let connect ← captureChannel
       (Nats.Transport.LeanIn.Channel.connect (.ws "127.0.0.1" peer.port target 3))
@@ -2021,10 +2283,11 @@ private def runWs5 : IO UInt32 := do
               detail := s!"the connect reported {renderChannelResult connect}; expected \
 Error.websocket (.protocol _), not a channel" } ],
           setup := setup }
-  let outcome ← Runtime.run executor body
-  peer.shutdown
-  Runtime.BlockingPool.shutdown pool
-  stopRuntime "WS5"
+  let (peer, outcome) ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "WS5"]
+    (runOnOwnerLoop executor
+      (ChannelPeers.Ws5Peer.start Http.WebSocket.Handshake.acceptKey) body)
+  cleanUpSteps [peer.shutdown, Runtime.BlockingPool.shutdown pool, stopRuntime "WS5"]
   match outcome with
   | .error error =>
     IO.eprintln s!"WS5|setup|the scenario computation failed: {error}"
@@ -2071,7 +2334,7 @@ private def ws6Frame (payload : ByteArray) : ByteArray := Id.run do
 /-- Build the response head the scripted transport sends, accepting the key
 the caller rendered into its request. -/
 private def ws6ResponseHead (key : String) : ByteArray :=
-  let accept := LeanIn.Net.WebSocket.Crypto.acceptKey key
+  let accept := Http.WebSocket.Handshake.acceptKey key
   ("HTTP/1.1 101 Switching Protocols\r\n" ++
    "Upgrade: websocket\r\n" ++
    "Connection: Upgrade\r\n" ++
@@ -2186,7 +2449,7 @@ private def runWs6 : IO UInt32 := do
     let acceptOk :=
       match parseUpgradeResponse snapshot.head with
       | .ok head => Http.Wire.headerValue? head.headers "sec-websocket-accept"
-          == some (LeanIn.Net.WebSocket.Crypto.acceptKey snapshot.key)
+          == some (Http.WebSocket.Handshake.acceptKey snapshot.key)
       | .error _ => false
     let handshakeOk := !snapshot.request.isEmpty && !snapshot.key.isEmpty
       && requestKey == some snapshot.key && acceptOk
@@ -2222,9 +2485,10 @@ read 1 + {frameSize} = {1 + frameSize} <= 65536; payload {snapshot.payload.size}
           detail := s!"{receiveDetail}; the scripted frame carried \
 {renderBytes snapshot.payload}" } ],
       setup := setup }
-  let outcome ← Runtime.run executor body
-  Runtime.BlockingPool.shutdown pool
-  stopRuntime "WS6"
+  let outcome ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "WS6"]
+    (Runtime.run executor body)
+  cleanUpSteps [Runtime.BlockingPool.shutdown pool, stopRuntime "WS6"]
   match outcome with
   | .error error =>
     IO.eprintln s!"WS6|setup|the scenario computation failed: {error}"
@@ -2372,9 +2636,10 @@ private def runWs7 : IO UInt32 := do
 {snapshot.closeInvoked}; expected .releaseFailure (.protocol \"{expectedPrimary}\") (.io \
 \"{expectedCleanup}\")" } ],
       setup := setup }
-  let outcome ← Runtime.run executor body
-  Runtime.BlockingPool.shutdown pool
-  stopRuntime "WS7"
+  let outcome ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "WS7"]
+    (Runtime.run executor body)
+  cleanUpSteps [Runtime.BlockingPool.shutdown pool, stopRuntime "WS7"]
   match outcome with
   | .error error =>
     IO.eprintln s!"WS7|setup|the scenario computation failed: {error}"
@@ -2432,9 +2697,10 @@ private def runWs8 : IO UInt32 := do
 \"{primaryText}\"; close invoked: {snapshot.closeInvoked}; expected .releaseFailure \
 (.protocol \"{expectedPrimary}\") (.io \"{expectedCleanup}\")" } ],
         setup := setup }
-  let outcome ← Runtime.run executor body
-  Runtime.BlockingPool.shutdown pool
-  stopRuntime "WS8"
+  let outcome ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "WS8"]
+    (Runtime.run executor body)
+  cleanUpSteps [Runtime.BlockingPool.shutdown pool, stopRuntime "WS8"]
   match outcome with
   | .error error =>
     IO.eprintln s!"WS8|setup|the scenario computation failed: {error}"
@@ -2859,9 +3125,10 @@ frames; expected exactly 1" },
               detail := s!"the scripted transport served {readCount} peer waits; expected \
 exactly 1 for the shared close exchange" } ],
           setup := snapshot.failure }
-  let outcome ← Runtime.run executor body
-  Runtime.BlockingPool.shutdown pool
-  stopRuntime "WS9"
+  let outcome ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "WS9"]
+    (Runtime.run executor body)
+  cleanUpSteps [Runtime.BlockingPool.shutdown pool, stopRuntime "WS9"]
   match outcome with
   | .error error =>
     IO.eprintln s!"WS9|setup|the scenario computation failed: {error}"
@@ -2935,9 +3202,10 @@ chunks; the control receive accounts for 1 and the distinct during-close message
             { name := "close-completes", holds := closeOk,
               detail := s!"the held close {renderSendResult closeResult}" } ],
           setup := snapshot.failure }
-  let outcome ← Runtime.run executor body
-  Runtime.BlockingPool.shutdown pool
-  stopRuntime "WS10"
+  let outcome ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "WS10"]
+    (Runtime.run executor body)
+  cleanUpSteps [Runtime.BlockingPool.shutdown pool, stopRuntime "WS10"]
   match outcome with
   | .error error =>
     IO.eprintln s!"WS10|setup|the scenario computation failed: {error}"
@@ -3018,9 +3286,10 @@ binary frames were [{renderedControlFrames}], expected one binary frame carrying
             { name := "close-completes", holds := closeOk,
               detail := s!"the held close {renderSendResult closeResult}" } ],
           setup := snapshot.failure }
-  let outcome ← Runtime.run executor body
-  Runtime.BlockingPool.shutdown pool
-  stopRuntime "WS11"
+  let outcome ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "WS11"]
+    (Runtime.run executor body)
+  cleanUpSteps [Runtime.BlockingPool.shutdown pool, stopRuntime "WS11"]
   match outcome with
   | .error error =>
     IO.eprintln s!"WS11|setup|the scenario computation failed: {error}"
@@ -3099,9 +3368,10 @@ private def runWs12 : IO UInt32 := do
               detail := s!"the later receive reported {renderWebSocketRead later}; expected \
 {renderBytes messagePayload}" } ],
           setup := snapshot.failure }
-  let outcome ← Runtime.run executor body
-  Runtime.BlockingPool.shutdown pool
-  stopRuntime "WS12"
+  let outcome ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "WS12"]
+    (Runtime.run executor body)
+  cleanUpSteps [Runtime.BlockingPool.shutdown pool, stopRuntime "WS12"]
   match outcome with
   | .error error =>
     IO.eprintln s!"WS12|setup|the scenario computation failed: {error}"
@@ -3359,12 +3629,13 @@ expected exactly one accepted Pong with that payload" } ],
   -- unmetered and the scenario arms no timer, so the queue-empty hook above is
   -- the whole driver seam. A constant keeps the run off the real clock.
   let schedulerNow : IO Nat := pure 0
-  let outcome ← Runtime.runWith executor schedulerNow idle body
+  let outcome ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "WS13"]
+    (Runtime.runWith executor schedulerNow idle body)
   -- The idle observation releases the send in every reached case; resolving it
   -- again leaves no unresolved gate behind when a run never reached the hook.
-  Task.Join.resolveFirst sendRelease (Runtime.sharedPush executor) ()
-  Runtime.BlockingPool.shutdown pool
-  stopRuntime "WS13"
+  cleanUpSteps [Task.Join.resolveFirst sendRelease (Runtime.sharedPush executor) (),
+    Runtime.BlockingPool.shutdown pool, stopRuntime "WS13"]
   match outcome with
   | .error error =>
     IO.eprintln s!"WS13|setup|the scenario computation failed: {error}"
@@ -3380,13 +3651,12 @@ private def runWss3With (cleanup : IO Unit) (cert key : System.FilePath) : IO UI
   let controlRequest := "C5/WSS3/control".toUTF8
   let faultRequest := "C5/WSS3/fault".toUTF8
   let reply := "C5/WSS3/reply".toUTF8
-  let peer ← ChannelPeers.Wss3Peer.start cert key reply
   let hooks ← Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let pool ← Runtime.BlockingPool.new 4
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let config : LeanIn.Net.Tls.Config := { caFile := some cert }
-  let body : Task.EAsync IO.Error C5Outcome := do
+  let config : Nats.Transport.LeanIn.Tls.Config := { caFile := some cert }
+  let body (peer : ChannelPeers.Wss3Peer) : Task.EAsync IO.Error C5Outcome := do
     let _ ← Task.MonadAsync.spawn (peer.serve hooks pool clock)
     let control ←
       match ← captureChannel
@@ -3485,10 +3755,11 @@ wrote {renderBytes faultRequest}" },
 request/response, request and expected truncation in order on one accepted connection" },
               faultReadRelation ],
             setup := setup }
-  let outcome ← Runtime.run executor body
-  peer.shutdown
-  Runtime.BlockingPool.shutdown pool
-  stopRuntime "WSS3"
+  let (peer, outcome) ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "WSS3"]
+    (runOnOwnerLoop executor
+      (ChannelPeers.Wss3Peer.start cert key reply Http.WebSocket.Handshake.acceptKey) body)
+  cleanUpSteps [peer.shutdown, Runtime.BlockingPool.shutdown pool, stopRuntime "WSS3"]
   let code ←
     match outcome with
     | .error error =>
@@ -3547,20 +3818,21 @@ private def awaitTlsFailurePeer (tag : String) (clock : Runtime.Clock)
   | none => Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
 
 /-- Run a scenario body against one bound fault peer, then report its relations
-or its setup failure. -/
-private def withTlsFailurePeer (tag : String) (peer : ChannelPeers.TlsFailurePeer)
-    (body : Runtime.Hooks → Runtime.Clock → Runtime.BlockingPool →
-      Task.EAsync IO.Error C5Outcome) : IO UInt32 := do
+or its setup failure. The peer is created on the scenario's carrier loop, so its
+listener, its serving task and the channel it serves share one driver. -/
+private def withTlsFailurePeer (tag : String) (start : IO ChannelPeers.TlsFailurePeer)
+    (body : ChannelPeers.TlsFailurePeer → Runtime.Hooks → Runtime.Clock →
+      Runtime.BlockingPool → Task.EAsync IO.Error C5Outcome) : IO UInt32 := do
   let hooks ← Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let pool ← Runtime.BlockingPool.new 4
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let outcome ← Runtime.run executor (do
-    let _ ← Task.MonadAsync.spawn (peer.serve hooks pool clock)
-    body hooks clock pool)
-  peer.shutdown
-  Runtime.BlockingPool.shutdown pool
-  stopRuntime tag
+  let (peer, outcome) ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime tag]
+    (runOnOwnerLoop executor start fun peer => do
+      let _ ← Task.MonadAsync.spawn (peer.serve hooks pool clock)
+      body peer hooks clock pool)
+  cleanUpSteps [peer.shutdown, Runtime.BlockingPool.shutdown pool, stopRuntime tag]
   match outcome with
   | .error error =>
     IO.eprintln s!"{tag}|setup|the scenario computation failed: {error}"
@@ -4021,10 +4293,10 @@ private def generateTls5Material (dir : System.FilePath) :
 with the same identity. -/
 private def runTls4With (cleanup : IO Unit) (controlCert controlKey
     faultCert faultKey : System.FilePath) : IO UInt32 := do
-  let peer ← ChannelPeers.TlsFailurePeer.start controlCert controlKey faultCert faultKey
-    .refusedHandshake ByteArray.empty
-  let code ← withTlsFailurePeer "TLS4" peer fun _hooks clock _pool =>
-    tlsRefusalOutcome "TLS4" clock peer controlCert
+  let code ← withTlsFailurePeer "TLS4"
+    (ChannelPeers.TlsFailurePeer.start controlCert controlKey faultCert faultKey
+      .refusedHandshake ByteArray.empty)
+    fun peer _hooks clock _pool => tlsRefusalOutcome "TLS4" clock peer controlCert
   cleanup
   pure code
 
@@ -4046,10 +4318,10 @@ private def runTls4 : IO UInt32 := do
 fault leaf carrying only `DNS:localhost` reached at `127.0.0.1`. -/
 private def runTls5With (cleanup : IO Unit) (caCert controlCert controlKey
     faultCert faultKey : System.FilePath) : IO UInt32 := do
-  let peer ← ChannelPeers.TlsFailurePeer.start controlCert controlKey faultCert faultKey
-    .refusedHandshake ByteArray.empty
-  let code ← withTlsFailurePeer "TLS5" peer fun _hooks clock _pool =>
-    tlsRefusalOutcome "TLS5" clock peer caCert
+  let code ← withTlsFailurePeer "TLS5"
+    (ChannelPeers.TlsFailurePeer.start controlCert controlKey faultCert faultKey
+      .refusedHandshake ByteArray.empty)
+    fun peer _hooks clock _pool => tlsRefusalOutcome "TLS5" clock peer caCert
   cleanup
   pure code
 
@@ -4065,9 +4337,9 @@ private def runTls5 : IO UInt32 := do
 
 /-- `TLS6`: the stalled fault sends `INFO` and answers no handshake. -/
 private def runTls6With (cleanup : IO Unit) (cert key : System.FilePath) : IO UInt32 := do
-  let peer ← ChannelPeers.TlsFailurePeer.start cert key cert key .stalledHandshake ByteArray.empty
-  let code ← withTlsFailurePeer "TLS6" peer fun _hooks clock _pool =>
-    tlsStalledOutcome "TLS6" clock peer cert
+  let code ← withTlsFailurePeer "TLS6"
+    (ChannelPeers.TlsFailurePeer.start cert key cert key .stalledHandshake ByteArray.empty)
+    fun peer _hooks clock _pool => tlsStalledOutcome "TLS6" clock peer cert
   cleanup
   pure code
 
@@ -4083,9 +4355,9 @@ private def runTls6 : IO UInt32 := do
 /-- `TLS7`: the plaintext-tail fault sends `INFO` and a tail in one buffer. -/
 private def runTls7With (cleanup : IO Unit) (cert key : System.FilePath) : IO UInt32 := do
   let tail := "TAIL/not-tls".toUTF8
-  let peer ← ChannelPeers.TlsFailurePeer.start cert key cert key .plaintextTail tail
-  let code ← withTlsFailurePeer "TLS7" peer fun _hooks clock _pool =>
-    tlsPlaintextTailOutcome "TLS7" clock peer cert tail
+  let code ← withTlsFailurePeer "TLS7"
+    (ChannelPeers.TlsFailurePeer.start cert key cert key .plaintextTail tail)
+    fun peer _hooks clock _pool => tlsPlaintextTailOutcome "TLS7" clock peer cert tail
   cleanup
   pure code
 
@@ -4100,9 +4372,9 @@ private def runTls7 : IO UInt32 := do
 
 /-- `TLS8`: the control receives `close_notify`, the fault's socket is truncated. -/
 private def runTls8With (cleanup : IO Unit) (cert key : System.FilePath) : IO UInt32 := do
-  let peer ← ChannelPeers.TlsFailurePeer.start cert key cert key .truncated ByteArray.empty
-  let code ← withTlsFailurePeer "TLS8" peer fun _hooks clock _pool =>
-    tlsTruncationOutcome "TLS8" clock peer cert
+  let code ← withTlsFailurePeer "TLS8"
+    (ChannelPeers.TlsFailurePeer.start cert key cert key .truncated ByteArray.empty)
+    fun peer _hooks clock _pool => tlsTruncationOutcome "TLS8" clock peer cert
   cleanup
   pure code
 
@@ -4168,20 +4440,17 @@ private def can5Relation (route : String)
 /-- Stop one route phase after its peer settled and its trace was read. -/
 private def can5FinishPhase {α : Type} (tag : String) (peerShutdown : IO Unit)
     (poolShutdown : IO Unit) (outcome : Except IO.Error α) : IO α := do
-  peerShutdown
-  poolShutdown
-  stopRuntime tag
+  cleanUpSteps [peerShutdown, poolShutdown, stopRuntime tag]
   match outcome with
   | .error error => throw (IO.userError s!"{tag}: {error}")
   | .ok value => pure value
 
 /-- `CAN5` plain TCP: one accepted connection and the caller's orderly end. -/
 private def can5TcpPhase : IO C2Relation := do
-  let peer ← ChannelPeers.TcpClosePeer.start
   let hooks ← Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let body : Task.EAsync IO.Error C2Relation := do
+  let body (peer : ChannelPeers.TcpClosePeer) : Task.EAsync IO.Error C2Relation := do
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
     let channel ← can5Connect "tcp" (.tcp "127.0.0.1" peer.port 3)
     let (first, second) ← can5ClosePair "CAN5 tcp" channel
@@ -4198,18 +4467,17 @@ private def can5TcpPhase : IO C2Relation := do
       s!"the peer recorded the caller's orderly end on {renderEvent trace.orderlyEnd} \
 (accepted {renderEvent trace.accepted})"
     pure (can5Relation "tcp" first second body detail)
-  let outcome ← Runtime.run executor body
+  let (peer, outcome) ← runOnOwnerLoop executor ChannelPeers.TcpClosePeer.start body
   can5FinishPhase "CAN5 tcp" peer.shutdown (pure ()) outcome
 
 /-- `CAN5` direct TLS: one accepted connection and the close-notify exchange. -/
 private def can5TlsPhase (cert key : System.FilePath) : IO C2Relation := do
-  let peer ← ChannelPeers.TlsClosePeer.start cert key
   let hooks ← Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let pool ← Runtime.BlockingPool.new 4
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let config : LeanIn.Net.Tls.Config := { caFile := some cert }
-  let body : Task.EAsync IO.Error C2Relation := do
+  let config : Nats.Transport.LeanIn.Tls.Config := { caFile := some cert }
+  let body (peer : ChannelPeers.TlsClosePeer) : Task.EAsync IO.Error C2Relation := do
     let _ ← Task.MonadAsync.spawn (peer.serve hooks pool clock)
     let channel ← can5Connect "tls" (.tls "127.0.0.1" peer.port config 3)
     let (first, second) ← can5ClosePair "CAN5 tls" channel
@@ -4236,17 +4504,18 @@ private def can5TlsPhase (cert key : System.FilePath) : IO C2Relation := do
 and the bounded terminal EOF {renderEvent trace.terminalEof} (accepted \
 {renderEvent trace.accepted})"
     pure (can5Relation "tls" first second body detail)
-  let outcome ← Runtime.run executor body
+  let (peer, outcome) ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "CAN5 tls"]
+    (runOnOwnerLoop executor (ChannelPeers.TlsClosePeer.start cert key) body)
   can5FinishPhase "CAN5 tls" peer.shutdown
     (Runtime.BlockingPool.shutdown pool) outcome
 
 /-- `CAN5` plain WebSocket: one Upgrade and one close-frame exchange. -/
 private def can5WsPhase : IO C2Relation := do
-  let peer ← ChannelPeers.WsClosePeer.start
   let hooks ← Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let body : Task.EAsync IO.Error C2Relation := do
+  let body (peer : ChannelPeers.WsClosePeer) : Task.EAsync IO.Error C2Relation := do
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
     let channel ← can5Connect "ws" (.ws "127.0.0.1" peer.port "/")
     let (first, second) ← can5ClosePair "CAN5 ws" channel
@@ -4266,19 +4535,19 @@ private def can5WsPhase : IO C2Relation := do
 {renderEvent trace.closeReply} (accepted {renderEvent trace.accepted}; extra request \
 {renderEvent trace.extraCloseRequest})"
     pure (can5Relation "ws" first second body detail)
-  let outcome ← Runtime.run executor body
+  let (peer, outcome) ← runOnOwnerLoop executor
+    (ChannelPeers.WsClosePeer.start Http.WebSocket.Handshake.acceptKey) body
   can5FinishPhase "CAN5 ws" peer.shutdown (pure ()) outcome
 
 /-- `CAN5` secure WebSocket: verified TLS, one Upgrade and one close-frame
 exchange. -/
 private def can5WssPhase (cert key : System.FilePath) : IO C2Relation := do
-  let peer ← ChannelPeers.WssClosePeer.start cert key
   let hooks ← Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let pool ← Runtime.BlockingPool.new 4
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let config : LeanIn.Net.Tls.Config := { caFile := some cert }
-  let body : Task.EAsync IO.Error C2Relation := do
+  let config : Nats.Transport.LeanIn.Tls.Config := { caFile := some cert }
+  let body (peer : ChannelPeers.WssClosePeer) : Task.EAsync IO.Error C2Relation := do
     let _ ← Task.MonadAsync.spawn (peer.serve hooks pool clock)
     let channel ← can5Connect "wss" (.wss "127.0.0.1" peer.port config "/")
     let (first, second) ← can5ClosePair "CAN5 wss" channel
@@ -4311,7 +4580,10 @@ alerts; the caller's {trace.callerApplicationBytes} application bytes account fo
 {trace.upgradeBytes}-byte Upgrade and the {trace.closeRequestBytes}-byte close frame; bounded \
 terminal EOF {renderEvent trace.terminalEof} (accepted {renderEvent trace.accepted})"
     pure (can5Relation "wss" first second body detail)
-  let outcome ← Runtime.run executor body
+  let (peer, outcome) ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "CAN5 wss"]
+    (runOnOwnerLoop executor
+      (ChannelPeers.WssClosePeer.start cert key Http.WebSocket.Handshake.acceptKey) body)
   can5FinishPhase "CAN5 wss" peer.shutdown
     (Runtime.BlockingPool.shutdown pool) outcome
 
@@ -4346,13 +4618,14 @@ private def runCan5 : IO UInt32 := do
 
 /-! ## `LBC1`, `LBC2`, `LBC4` — cancelable channel reads
 
-Each scenario runs one `Runtime.runVirtual` computation. The controlled peer
-completes its carrier first, while no timer is armed; the scenario then arms
-the caller's stop or deadline instant and the peer's payload release on the
-harness clock, and only then starts the public read. `runVirtual` advances the
-clock on an idle round, so the stop or deadline instant cannot fire until the
-read has registered its lower readiness wait, and the payload release is
-strictly later. Nothing here sleeps, polls or reads a wall clock.
+Each scenario runs one computation on a carrier loop the driver owns, with a
+harness clock. The controlled peer completes its carrier first, while no timer
+is armed; the scenario then arms the caller's stop or deadline instant and the
+peer's payload release on the harness clock, and only then starts the public
+read. The driver advances the clock on an idle round, so the stop or deadline
+instant cannot fire until the read has registered its lower readiness wait, and
+the payload release is strictly later. Nothing here sleeps, polls or reads a
+wall clock.
 
 The relations bind each operand to its source: the result shape to the caller's
 own stop or deadline, the return instant to the scheduled cancellation instant,
@@ -4588,21 +4861,22 @@ the peer's payload and left no byte for the next read (peer payload \
   else
     return [cancelRelation, beforeRelation, payloadRelation]
 
-/-- Run one cancelable-read scenario on a fresh executor, harness clock and
-blocking pool, serving the peer in the same virtual computation. -/
-private def lbcRun (tag : String) (peer : ChannelPeers.CancelPeer)
-    (body : Runtime.HarnessClock → (Task.Item → BaseIO Unit) →
+/-- Run one cancelable-read scenario on a fresh executor, harness clock, carrier
+loop and blocking pool, creating its peer on that loop and serving it in the
+same virtual computation. -/
+private def lbcRun (tag : String) (start : IO ChannelPeers.CancelPeer)
+    (body : ChannelPeers.CancelPeer → Runtime.HarnessClock → (Task.Item → BaseIO Unit) →
       Task.EAsync IO.Error (List C2Relation)) : IO UInt32 := do
   let harness ← Runtime.HarnessClock.new
   let hooks ← Runtime.Hooks.new
   let pool ← Runtime.BlockingPool.new 4
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let outcome ← Runtime.runVirtual harness executor (do
-    let _ ← Task.MonadAsync.spawn (peer.serve hooks pool)
-    body harness (Runtime.sharedPush executor))
-  peer.shutdown
-  Runtime.BlockingPool.shutdown pool
-  stopRuntime tag
+  let (peer, outcome) ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime tag]
+    (runVirtualOnOwnerLoop harness executor start fun peer => do
+      let _ ← Task.MonadAsync.spawn (peer.serve hooks pool)
+      body peer harness (Runtime.sharedPush executor))
+  cleanUpSteps [peer.shutdown, Runtime.BlockingPool.shutdown pool, stopRuntime tag]
   reportLbc tag outcome
 
 /-- Run a TLS scenario over one fixed-validity trusted certificate, removing the
@@ -4630,156 +4904,174 @@ private def withLbcCertificate (tag : String)
 /-- `LBC1TCP`: a stop-cancelled plain TCP read returns `none` and leaves the
 peer's payload for the next bounded public reads. -/
 private def runLbc1Tcp : IO UInt32 := do
-  let peer ← ChannelPeers.CancelPeer.start .tcp none lbcBytePayload none
-  lbcRun "LBC1TCP" peer fun harness push =>
-    lbcScenario "LBC1TCP" harness push peer
-      (Nats.Transport.LeanIn.Channel.connect
-        (.tcp "127.0.0.1" peer.port lbcByteReadSize))
-      false (some lbcCancelOffset) none
-      (fun result => match result with
-        | .ok none => true
-        | _ => false)
-      "outer none (the caller's stop)" false (some lbcByteReadSize.toNat) false
-
-/-- `LBC1TLS`: a stop-cancelled direct-TLS read, after the plaintext preface is
-drained, leaves the application payload for the next bounded public reads. -/
-private def runLbc1Tls : IO UInt32 := do
-  withLbcCertificate "LBC1TLS" fun cert key => do
-    let peer ← ChannelPeers.CancelPeer.start .tls (some (cert, key)) lbcBytePayload none
-    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
-    lbcRun "LBC1TLS" peer fun harness push =>
-      lbcScenario "LBC1TLS" harness push peer
+  lbcRun "LBC1TCP"
+    (ChannelPeers.CancelPeer.start .tcp none lbcBytePayload none
+      Http.WebSocket.Handshake.acceptKey)
+    fun peer harness push =>
+      lbcScenario "LBC1TCP" harness push peer
         (Nats.Transport.LeanIn.Channel.connect
-          (.tls "127.0.0.1" peer.port config lbcByteReadSize))
-        true (some lbcCancelOffset) none
+          (.tcp "127.0.0.1" peer.port lbcByteReadSize))
+        false (some lbcCancelOffset) none
         (fun result => match result with
           | .ok none => true
           | _ => false)
         "outer none (the caller's stop)" false (some lbcByteReadSize.toNat) false
 
+/-- `LBC1TLS`: a stop-cancelled direct-TLS read, after the plaintext preface is
+drained, leaves the application payload for the next bounded public reads. -/
+private def runLbc1Tls : IO UInt32 := do
+  withLbcCertificate "LBC1TLS" fun cert key => do
+    let config : Nats.Transport.LeanIn.Tls.Config := { caFile := some cert }
+    lbcRun "LBC1TLS"
+      (ChannelPeers.CancelPeer.start .tls (some (cert, key)) lbcBytePayload none
+        Http.WebSocket.Handshake.acceptKey)
+      fun peer harness push =>
+        lbcScenario "LBC1TLS" harness push peer
+          (Nats.Transport.LeanIn.Channel.connect
+            (.tls "127.0.0.1" peer.port config lbcByteReadSize))
+          true (some lbcCancelOffset) none
+          (fun result => match result with
+            | .ok none => true
+            | _ => false)
+          "outer none (the caller's stop)" false (some lbcByteReadSize.toNat) false
+
 /-- `LBC1WS`: a stop-cancelled plain WebSocket read leaves the whole message for
 the next public read. -/
 private def runLbc1Ws : IO UInt32 := do
-  let peer ← ChannelPeers.CancelPeer.start .ws none lbcLargeMessage none
-  lbcRun "LBC1WS" peer fun harness push =>
-    lbcScenario "LBC1WS" harness push peer
-      (Nats.Transport.LeanIn.Channel.connect (.ws "127.0.0.1" peer.port "/" 512))
-      false (some lbcCancelOffset) none
-      (fun result => match result with
-        | .ok none => true
-        | _ => false)
-      "outer none (the caller's stop)" false none true
-
-/-- `LBC1WSS`: a stop-cancelled verified-WebSocket read leaves the whole message
-for the next public read. -/
-private def runLbc1Wss : IO UInt32 := do
-  withLbcCertificate "LBC1WSS" fun cert key => do
-    let peer ← ChannelPeers.CancelPeer.start .wss (some (cert, key)) lbcLargeMessage none
-    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
-    lbcRun "LBC1WSS" peer fun harness push =>
-      lbcScenario "LBC1WSS" harness push peer
-        (Nats.Transport.LeanIn.Channel.connect (.wss "127.0.0.1" peer.port config "/" 512))
+  lbcRun "LBC1WS"
+    (ChannelPeers.CancelPeer.start .ws none lbcLargeMessage none
+      Http.WebSocket.Handshake.acceptKey)
+    fun peer harness push =>
+      lbcScenario "LBC1WS" harness push peer
+        (Nats.Transport.LeanIn.Channel.connect (.ws "127.0.0.1" peer.port "/" 512))
         false (some lbcCancelOffset) none
         (fun result => match result with
           | .ok none => true
           | _ => false)
         "outer none (the caller's stop)" false none true
 
+/-- `LBC1WSS`: a stop-cancelled verified-WebSocket read leaves the whole message
+for the next public read. -/
+private def runLbc1Wss : IO UInt32 := do
+  withLbcCertificate "LBC1WSS" fun cert key => do
+    let config : Nats.Transport.LeanIn.Tls.Config := { caFile := some cert }
+    lbcRun "LBC1WSS"
+      (ChannelPeers.CancelPeer.start .wss (some (cert, key)) lbcLargeMessage none
+        Http.WebSocket.Handshake.acceptKey)
+      fun peer harness push =>
+        lbcScenario "LBC1WSS" harness push peer
+          (Nats.Transport.LeanIn.Channel.connect (.wss "127.0.0.1" peer.port config "/" 512))
+          false (some lbcCancelOffset) none
+          (fun result => match result with
+            | .ok none => true
+            | _ => false)
+          "outer none (the caller's stop)" false none true
+
 /-- `LBC2TCP`: a plain-TCP deadline read reports `.transport .deadline` and
 leaves the peer's payload for the next bounded public reads. -/
 private def runLbc2Tcp : IO UInt32 := do
-  let peer ← ChannelPeers.CancelPeer.start .tcp none lbcBytePayload none
-  lbcRun "LBC2TCP" peer fun harness push =>
-    lbcScenario "LBC2TCP" harness push peer
-      (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
-        (.tcp "127.0.0.1" peer.port lbcByteReadSize))
-      false none (some (Std.Time.Millisecond.Offset.ofNat lbcCancelOffset))
-      (fun result => match result with
-        | .error (.transport .deadline) => true
-        | _ => false)
-      "OperationError.transport .deadline" false (some lbcByteReadSize.toNat) false
+  lbcRun "LBC2TCP"
+    (ChannelPeers.CancelPeer.start .tcp none lbcBytePayload none
+      Http.WebSocket.Handshake.acceptKey)
+    fun peer harness push =>
+      lbcScenario "LBC2TCP" harness push peer
+        (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+          (.tcp "127.0.0.1" peer.port lbcByteReadSize))
+        false none (some (Std.Time.Millisecond.Offset.ofNat lbcCancelOffset))
+        (fun result => match result with
+          | .error (.transport .deadline) => true
+          | _ => false)
+        "OperationError.transport .deadline" false (some lbcByteReadSize.toNat) false
 
 /-- `LBC2TLS`: a direct-TLS deadline read, after the preface is drained, reports
 `.transport .deadline` and leaves the application payload for the next bounded
 public reads. -/
 private def runLbc2Tls : IO UInt32 := do
   withLbcCertificate "LBC2TLS" fun cert key => do
-    let peer ← ChannelPeers.CancelPeer.start .tls (some (cert, key)) lbcBytePayload none
-    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
-    lbcRun "LBC2TLS" peer fun harness push =>
-      lbcScenario "LBC2TLS" harness push peer
-        (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
-          (.tls "127.0.0.1" peer.port config lbcByteReadSize))
-        true none (some (Std.Time.Millisecond.Offset.ofNat lbcCancelOffset))
-        (fun result => match result with
-          | .error (.transport .deadline) => true
-          | _ => false)
-        "OperationError.transport .deadline" false (some lbcByteReadSize.toNat) false
+    let config : Nats.Transport.LeanIn.Tls.Config := { caFile := some cert }
+    lbcRun "LBC2TLS"
+      (ChannelPeers.CancelPeer.start .tls (some (cert, key)) lbcBytePayload none
+        Http.WebSocket.Handshake.acceptKey)
+      fun peer harness push =>
+        lbcScenario "LBC2TLS" harness push peer
+          (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+            (.tls "127.0.0.1" peer.port config lbcByteReadSize))
+          true none (some (Std.Time.Millisecond.Offset.ofNat lbcCancelOffset))
+          (fun result => match result with
+            | .error (.transport .deadline) => true
+            | _ => false)
+          "OperationError.transport .deadline" false (some lbcByteReadSize.toNat) false
 
 /-- `LBC2WS`: a plain-WebSocket deadline read reports
 `.websocket (.transport .deadline)` and leaves the whole message for the next
 public read. -/
 private def runLbc2Ws : IO UInt32 := do
-  let peer ← ChannelPeers.CancelPeer.start .ws none lbcLargeMessage none
-  lbcRun "LBC2WS" peer fun harness push =>
-    lbcScenario "LBC2WS" harness push peer
-      (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
-        (.ws "127.0.0.1" peer.port "/" 512))
-      false none (some (Std.Time.Millisecond.Offset.ofNat lbcCancelOffset))
-      (fun result => match result with
-        | .error (.websocket (.transport .deadline)) => true
-        | _ => false)
-      "OperationError.websocket (.transport .deadline)" false none true
-
-/-- `LBC2WSS`: a verified-WebSocket deadline read reports
-`.websocket (.transport .deadline)` and leaves the whole message for the next
-public read. -/
-private def runLbc2Wss : IO UInt32 := do
-  withLbcCertificate "LBC2WSS" fun cert key => do
-    let peer ← ChannelPeers.CancelPeer.start .wss (some (cert, key)) lbcLargeMessage none
-    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
-    lbcRun "LBC2WSS" peer fun harness push =>
-      lbcScenario "LBC2WSS" harness push peer
+  lbcRun "LBC2WS"
+    (ChannelPeers.CancelPeer.start .ws none lbcLargeMessage none
+      Http.WebSocket.Handshake.acceptKey)
+    fun peer harness push =>
+      lbcScenario "LBC2WS" harness push peer
         (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
-          (.wss "127.0.0.1" peer.port config "/" 512))
+          (.ws "127.0.0.1" peer.port "/" 512))
         false none (some (Std.Time.Millisecond.Offset.ofNat lbcCancelOffset))
         (fun result => match result with
           | .error (.websocket (.transport .deadline)) => true
           | _ => false)
         "OperationError.websocket (.transport .deadline)" false none true
 
+/-- `LBC2WSS`: a verified-WebSocket deadline read reports
+`.websocket (.transport .deadline)` and leaves the whole message for the next
+public read. -/
+private def runLbc2Wss : IO UInt32 := do
+  withLbcCertificate "LBC2WSS" fun cert key => do
+    let config : Nats.Transport.LeanIn.Tls.Config := { caFile := some cert }
+    lbcRun "LBC2WSS"
+      (ChannelPeers.CancelPeer.start .wss (some (cert, key)) lbcLargeMessage none
+        Http.WebSocket.Handshake.acceptKey)
+      fun peer harness push =>
+        lbcScenario "LBC2WSS" harness push peer
+          (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+            (.wss "127.0.0.1" peer.port config "/" 512))
+          false none (some (Std.Time.Millisecond.Offset.ofNat lbcCancelOffset))
+          (fun result => match result with
+            | .error (.websocket (.transport .deadline)) => true
+            | _ => false)
+          "OperationError.websocket (.transport .deadline)" false none true
+
 /-- `LBC4WS`: a caller deadline across a real Ping/Pong reports the typed
 WebSocket deadline, the peer parsed the matching Pong, and the next public read
 returns the whole message. -/
 private def runLbc4Ws : IO UInt32 := do
-  let peer ← ChannelPeers.CancelPeer.start .ws none lbcLargeMessage
-    (some "L1B PING".toUTF8)
-  lbcRun "LBC4WS" peer fun harness push =>
-    lbcScenario "LBC4WS" harness push peer
-      (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
-        (.ws "127.0.0.1" peer.port "/" 512))
-      false none (some (Std.Time.Millisecond.Offset.ofNat lbcCancelOffset))
-      (fun result => match result with
-        | .error (.websocket (.transport .deadline)) => true
-        | _ => false)
-      "OperationError.websocket (.transport .deadline)" true none true
-
-/-- `LBC4WSS`: the same caller deadline across a Ping/Pong on a verified
-WebSocket. -/
-private def runLbc4Wss : IO UInt32 := do
-  withLbcCertificate "LBC4WSS" fun cert key => do
-    let peer ← ChannelPeers.CancelPeer.start .wss (some (cert, key)) lbcLargeMessage
-      (some "L1B PING".toUTF8)
-    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
-    lbcRun "LBC4WSS" peer fun harness push =>
-      lbcScenario "LBC4WSS" harness push peer
+  lbcRun "LBC4WS"
+    (ChannelPeers.CancelPeer.start .ws none lbcLargeMessage
+      (some "L1B PING".toUTF8) Http.WebSocket.Handshake.acceptKey)
+    fun peer harness push =>
+      lbcScenario "LBC4WS" harness push peer
         (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
-          (.wss "127.0.0.1" peer.port config "/" 512))
+          (.ws "127.0.0.1" peer.port "/" 512))
         false none (some (Std.Time.Millisecond.Offset.ofNat lbcCancelOffset))
         (fun result => match result with
           | .error (.websocket (.transport .deadline)) => true
           | _ => false)
         "OperationError.websocket (.transport .deadline)" true none true
+
+/-- `LBC4WSS`: the same caller deadline across a Ping/Pong on a verified
+WebSocket. -/
+private def runLbc4Wss : IO UInt32 := do
+  withLbcCertificate "LBC4WSS" fun cert key => do
+    let config : Nats.Transport.LeanIn.Tls.Config := { caFile := some cert }
+    lbcRun "LBC4WSS"
+      (ChannelPeers.CancelPeer.start .wss (some (cert, key)) lbcLargeMessage
+        (some "L1B PING".toUTF8) Http.WebSocket.Handshake.acceptKey)
+      fun peer harness push =>
+        lbcScenario "LBC4WSS" harness push peer
+          (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+            (.wss "127.0.0.1" peer.port config "/" 512))
+          false none (some (Std.Time.Millisecond.Offset.ofNat lbcCancelOffset))
+          (fun result => match result with
+            | .error (.websocket (.transport .deadline)) => true
+            | _ => false)
+          "OperationError.websocket (.transport .deadline)" true none true
 
 /-! ## `L1C1`–`L1C4` — the read-admission contracts
 
@@ -4906,51 +5198,59 @@ private def l1cReadWhole (channel : Nats.Transport.LeanIn.Channel) :
   | .ok none => pure (.error "the stream ended instead of returning the peer's message")
   | .error error => pure (.error s!"the public read failed ({renderOperationError error})")
 
-/-- Run one `L1C` scenario on a fresh executor and virtual clock, with a
-selector-wide setup bound. A body that does not finish is reported as setup,
-so the peer/child cleanup below always runs rather than leaving a live child or
-writer after a wrapper timeout. One live clock is created here and threaded to
-every setup-only wait; the scenario's scheduled stop/deadline actions keep the
-harness clock. -/
-private def l1cRunBounded (tag : String)
-    (serve : Runtime.Hooks → Runtime.BlockingPool → Task.EAsync IO.Error Unit)
-    (body : Runtime.Clock → Runtime.HarnessClock → (Task.Item → BaseIO Unit) →
+/-- Run one `L1C` scenario on a fresh executor and virtual clock, on a carrier
+loop the driver owns, with a selector-wide setup bound. The scenario's peer is
+created on that loop, so its listener, its serving task and the channel it
+serves share one driver. A body that does not finish is reported as setup, so
+the peer's child cleanup below always runs rather than leaving a live child or
+writer after a wrapper timeout. One live setup clock is created here and
+threaded to every setup-only wait; its deadline is armed off the loop so the
+loop's wheel keeps the scenario's harness clock, and the scenario's scheduled
+stop/deadline actions keep the harness clock. -/
+private def l1cRunBounded {Peer : Type} (tag : String)
+    (start : IO Peer)
+    (serve : Peer → Runtime.Hooks → Runtime.BlockingPool → Task.EAsync IO.Error Unit)
+    (body : Peer → Runtime.Clock → Runtime.HarnessClock → (Task.Item → BaseIO Unit) →
       Task.EAsync IO.Error (List C2Relation))
-    (cleanup : IO Unit) : IO UInt32 := do
+    (shutdown : Peer → IO Unit) : IO UInt32 := do
   let harness ← Runtime.HarnessClock.new
   let hooks ← Runtime.Hooks.new
-  let setupClock := Runtime.Clock.live hooks
+  let setupClock := liveSetupClock hooks
   let pool ← Runtime.BlockingPool.new 4
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let bounded : Task.EAsync IO.Error (Except IO.Error (List C2Relation)) := do
-    match ← Task.EAsync.ofAsync
-        (Runtime.withTimeout setupClock
-          (Std.Time.Millisecond.Offset.ofNat 120000)
-          (body setupClock harness (Runtime.sharedPush executor))) with
-    | none =>
-      pure (.error (IO.userError
-        s!"{tag}: the scenario did not finish within its setup bound"))
-    | some result => pure result
-  let wrapped ← Runtime.runVirtual harness executor (do
-    let _ ← Task.MonadAsync.spawn (serve hooks pool)
-    bounded)
+  let (peer, wrapped) ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool]
+    (runVirtualOnOwnerLoop harness executor start fun peer => do
+      let bounded : Task.EAsync IO.Error (Except IO.Error (List C2Relation)) := do
+        match ← Task.EAsync.ofAsync
+            (Runtime.withTimeout setupClock
+              (Std.Time.Millisecond.Offset.ofNat 120000)
+              (body peer setupClock harness (Runtime.sharedPush executor))) with
+        | none =>
+          pure (.error (IO.userError
+            s!"{tag}: the scenario did not finish within its setup bound"))
+        | some result => pure result
+      let _ ← Task.MonadAsync.spawn (serve peer hooks pool)
+      bounded)
   let outcome : Except IO.Error (List C2Relation) :=
     match wrapped with
     | .ok result => result
     | .error error => .error error
-  cleanup
-  Runtime.BlockingPool.shutdown pool
+  cleanUpSteps [shutdown peer, Runtime.BlockingPool.shutdown pool]
   -- A selector may run several routes in one process (L1C1 and L1C2 run four
-  -- each), so the default loop stays up across them and the process exit
-  -- retires it. Stopping it here would make the next route's connect land on a
-  -- closed loop.
+  -- each), so the default context stays up across them — the setup bounds are
+  -- armed on it — and the process exit retires it.
   reportLbc tag outcome
 
-/-- Run one admission peer scenario on a fresh executor and virtual clock. -/
-private def l1cRunAdmission (tag : String) (peer : ChannelPeers.AdmissionPeer)
-    (body : Runtime.Clock → Runtime.HarnessClock → (Task.Item → BaseIO Unit) →
-      Task.EAsync IO.Error (List C2Relation)) : IO UInt32 :=
-  l1cRunBounded tag (fun hooks pool => peer.serve hooks pool) body peer.shutdown
+/-- Run one admission peer scenario on a fresh executor and virtual clock,
+creating the peer on the scenario's carrier loop. -/
+private def l1cRunAdmission (tag : String) (start : IO ChannelPeers.AdmissionPeer)
+    (body : ChannelPeers.AdmissionPeer → Runtime.Clock → Runtime.HarnessClock →
+      (Task.Item → BaseIO Unit) → Task.EAsync IO.Error (List C2Relation)) : IO UInt32 :=
+  l1cRunBounded tag start
+    (fun peer hooks pool => peer.serve hooks pool)
+    body
+    (fun peer => peer.shutdown)
 
 /-- Await a peer's settle cell under a setup bound. -/
 private def l1cAwaitSettled (tag : String) (setupClock : Runtime.Clock)
@@ -5255,6 +5555,11 @@ payload event {traceAt.payloadSent.isSome}; the cancellation instant was \
       | _ => pure none
     else
       pure none
+  -- The peer records its payload after its send returns and resolves its settle
+  -- cell after that record, while the recovered public reads can finish first.
+  -- Sample the trace only once the peer's own settlement has made it final.
+  l1cAwaitSettled tag setupClock peer.settled
+  l1cCheckFailure tag peer.failure
   let traceAfter ← Task.EAsync.ofAsync (Task.Async.ofIO peer.trace)
   let expected := traceAfter.payloadBytes
   let recoveredHolds :=
@@ -5616,100 +5921,114 @@ private def l1cReportSelector (tag : String) (codes : List UInt32) : IO UInt32 :
   stopRuntime tag
   pure worst
 
-/-- Run one `L1C2` stop or deadline scenario over a `CancelPeer`. -/
-private def l1cRunCancel (tag : String) (peer : ChannelPeers.CancelPeer)
-    (connect : Runtime.HarnessClock → Task.EAsync Nats.Transport.LeanIn.Error
-      Nats.Transport.LeanIn.Channel)
+/-- Run one `L1C2` stop or deadline scenario over a `CancelPeer` created on the
+scenario's carrier loop. -/
+private def l1cRunCancel (tag : String) (start : IO ChannelPeers.CancelPeer)
+    (connect : ChannelPeers.CancelPeer → Runtime.HarnessClock → Task.EAsync
+      Nats.Transport.LeanIn.Error Nats.Transport.LeanIn.Channel)
     (drain : Bool) (bytesRoute : Bool) (readSize : Nat) (stopMode : Bool)
     (isBusy : Nats.Transport.LeanIn.OperationError → Bool)
     (isDeadline : Nats.Transport.LeanIn.OperationError → Bool) : IO UInt32 :=
-  l1cRunBounded tag (fun hooks pool => peer.serve hooks pool)
-    (fun setupClock harness push =>
-      l1c2Scenario tag setupClock harness push peer (connect harness) drain bytesRoute readSize
-        stopMode isBusy isDeadline)
-    peer.shutdown
+  l1cRunBounded tag start
+    (fun peer hooks pool => peer.serve hooks pool)
+    (fun peer setupClock harness push =>
+      l1c2Scenario tag setupClock harness push peer (connect peer harness) drain bytesRoute
+        readSize stopMode isBusy isDeadline)
+    (fun peer => peer.shutdown)
 
 /-! ### `L1C1` route runs -/
 
 private def l1c1Tcp : IO UInt32 := do
   let tag := "L1C1/TCP"
   let payloads := #[l1cPayload "L1C1" "A", l1cPayload "L1C1" "B", l1cPayload "L1C1" "C"]
-  let peer ← ChannelPeers.AdmissionPeer.start .tcp none payloads .none none
-  l1cRunAdmission tag peer fun setupClock harness push =>
-    l1c1Scenario tag setupClock harness push peer
-      (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
-        (.tcp "127.0.0.1" peer.port 64))
-      false true l1cTcpBusy
+  l1cRunAdmission tag
+    (ChannelPeers.AdmissionPeer.start .tcp none payloads .none none
+      Http.WebSocket.Handshake.acceptKey)
+    fun peer setupClock harness push =>
+      l1c1Scenario tag setupClock harness push peer
+        (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+          (.tcp "127.0.0.1" peer.port 64))
+        false true l1cTcpBusy
 
 private def l1c1Tls : IO UInt32 := do
   let tag := "L1C1/TLS"
   withLbcCertificate tag fun cert key => do
     let payloads := #[l1cPayload "L1C1" "A", l1cPayload "L1C1" "B", l1cPayload "L1C1" "C"]
-    let peer ← ChannelPeers.AdmissionPeer.start .tls (some (cert, key)) payloads .none none
-    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
-    l1cRunAdmission tag peer fun setupClock harness push =>
-      l1c1Scenario tag setupClock harness push peer
-        (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
-          (.tls "127.0.0.1" peer.port config 64))
-        true true l1cTcpBusy
+    let config : Nats.Transport.LeanIn.Tls.Config := { caFile := some cert }
+    l1cRunAdmission tag
+      (ChannelPeers.AdmissionPeer.start .tls (some (cert, key)) payloads .none none
+        Http.WebSocket.Handshake.acceptKey)
+      fun peer setupClock harness push =>
+        l1c1Scenario tag setupClock harness push peer
+          (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+            (.tls "127.0.0.1" peer.port config 64))
+          true true l1cTcpBusy
 
 private def l1c1Ws : IO UInt32 := do
   let tag := "L1C1/WS"
   let payloads := #[l1cPayload "L1C1" "A", l1cPayload "L1C1" "B", l1cPayload "L1C1" "C"]
-  let peer ← ChannelPeers.AdmissionPeer.start .ws none payloads .none none
-  l1cRunAdmission tag peer fun setupClock harness push =>
-    l1c1Scenario tag setupClock harness push peer
-      (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
-        (.ws "127.0.0.1" peer.port "/" 512))
-      false false l1cWsBusy
+  l1cRunAdmission tag
+    (ChannelPeers.AdmissionPeer.start .ws none payloads .none none
+      Http.WebSocket.Handshake.acceptKey)
+    fun peer setupClock harness push =>
+      l1c1Scenario tag setupClock harness push peer
+        (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+          (.ws "127.0.0.1" peer.port "/" 512))
+        false false l1cWsBusy
 
 private def l1c1Wss : IO UInt32 := do
   let tag := "L1C1/WSS"
   withLbcCertificate tag fun cert key => do
     let payloads := #[l1cPayload "L1C1" "A", l1cPayload "L1C1" "B", l1cPayload "L1C1" "C"]
-    let peer ← ChannelPeers.AdmissionPeer.start .wss (some (cert, key)) payloads .none none
-    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
-    l1cRunAdmission tag peer fun setupClock harness push =>
-      l1c1Scenario tag setupClock harness push peer
-        (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
-          (.wss "127.0.0.1" peer.port config "/" 512))
-        false false l1cWsBusy
+    let config : Nats.Transport.LeanIn.Tls.Config := { caFile := some cert }
+    l1cRunAdmission tag
+      (ChannelPeers.AdmissionPeer.start .wss (some (cert, key)) payloads .none none
+        Http.WebSocket.Handshake.acceptKey)
+      fun peer setupClock harness push =>
+        l1c1Scenario tag setupClock harness push peer
+          (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+            (.wss "127.0.0.1" peer.port config "/" 512))
+          false false l1cWsBusy
 
 /-! ### `L1C2` route runs -/
 
 private def l1c2Tcp (stopMode : Bool) : IO UInt32 := do
   let tag := if stopMode then "L1C2/TCP/stop" else "L1C2/TCP/deadline"
-  let peer ← ChannelPeers.CancelPeer.start .tcp none lbcBytePayload none
-  l1cRunCancel tag peer
-    (fun harness => Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+  l1cRunCancel tag
+    (ChannelPeers.CancelPeer.start .tcp none lbcBytePayload none
+      Http.WebSocket.Handshake.acceptKey)
+    (fun peer harness => Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
       (.tcp "127.0.0.1" peer.port lbcByteReadSize))
     false true lbcByteReadSize.toNat stopMode l1cTcpBusy l1cTcpDeadline
 
 private def l1c2Tls (stopMode : Bool) : IO UInt32 := do
   let tag := if stopMode then "L1C2/TLS/stop" else "L1C2/TLS/deadline"
   withLbcCertificate tag fun cert key => do
-    let peer ← ChannelPeers.CancelPeer.start .tls (some (cert, key)) lbcBytePayload none
-    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
-    l1cRunCancel tag peer
-      (fun harness => Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+    let config : Nats.Transport.LeanIn.Tls.Config := { caFile := some cert }
+    l1cRunCancel tag
+      (ChannelPeers.CancelPeer.start .tls (some (cert, key)) lbcBytePayload none
+        Http.WebSocket.Handshake.acceptKey)
+      (fun peer harness => Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
         (.tls "127.0.0.1" peer.port config lbcByteReadSize))
       true true lbcByteReadSize.toNat stopMode l1cTcpBusy l1cTcpDeadline
 
 private def l1c2Ws (stopMode : Bool) : IO UInt32 := do
   let tag := if stopMode then "L1C2/WS/stop" else "L1C2/WS/deadline"
-  let peer ← ChannelPeers.CancelPeer.start .ws none lbcLargeMessage none
-  l1cRunCancel tag peer
-    (fun harness => Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+  l1cRunCancel tag
+    (ChannelPeers.CancelPeer.start .ws none lbcLargeMessage none
+      Http.WebSocket.Handshake.acceptKey)
+    (fun peer harness => Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
       (.ws "127.0.0.1" peer.port "/" 512))
     false false 512 stopMode l1cWsBusy l1cWsDeadline
 
 private def l1c2Wss (stopMode : Bool) : IO UInt32 := do
   let tag := if stopMode then "L1C2/WSS/stop" else "L1C2/WSS/deadline"
   withLbcCertificate tag fun cert key => do
-    let peer ← ChannelPeers.CancelPeer.start .wss (some (cert, key)) lbcLargeMessage none
-    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
-    l1cRunCancel tag peer
-      (fun harness => Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+    let config : Nats.Transport.LeanIn.Tls.Config := { caFile := some cert }
+    l1cRunCancel tag
+      (ChannelPeers.CancelPeer.start .wss (some (cert, key)) lbcLargeMessage none
+        Http.WebSocket.Handshake.acceptKey)
+      (fun peer harness => Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
         (.wss "127.0.0.1" peer.port config "/" 512))
       false false 512 stopMode l1cWsBusy l1cWsDeadline
 
@@ -5717,104 +6036,115 @@ private def l1c2Wss (stopMode : Bool) : IO UInt32 := do
 
 private def l1c3Tcp : IO UInt32 := do
   let tag := "L1C3/TCP"
-  let peer ← ChannelPeers.AdmissionPeer.start .tcp none (#[] : Array ByteArray) .eof none
-  l1cRunAdmission tag peer fun setupClock harness push =>
-    l1c3Scenario tag setupClock harness push peer
-      (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
-        (.tcp "127.0.0.1" peer.port 64))
-      false false l1cTcpBusy
+  l1cRunAdmission tag
+    (ChannelPeers.AdmissionPeer.start .tcp none (#[] : Array ByteArray) .eof none
+      Http.WebSocket.Handshake.acceptKey)
+    fun peer setupClock harness push =>
+      l1c3Scenario tag setupClock harness push peer
+        (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+          (.tcp "127.0.0.1" peer.port 64))
+        false false l1cTcpBusy
 
 private def l1c3Tls : IO UInt32 := do
   let tag := "L1C3/TLS"
   withLbcCertificate tag fun cert key => do
-    let peer ← ChannelPeers.AdmissionPeer.start .tls (some (cert, key))
-      (#[] : Array ByteArray) .www none
-    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
-    l1cRunAdmission tag peer fun setupClock harness push =>
-      l1c3TlsScenario tag setupClock harness push peer
-        (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
-          (.tls "127.0.0.1" peer.port config 65536))
-        true l1cTcpBusy
+    let config : Nats.Transport.LeanIn.Tls.Config := { caFile := some cert }
+    l1cRunAdmission tag
+      (ChannelPeers.AdmissionPeer.start .tls (some (cert, key))
+        (#[] : Array ByteArray) .www none Http.WebSocket.Handshake.acceptKey)
+      fun peer setupClock harness push =>
+        l1c3TlsScenario tag setupClock harness push peer
+          (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+            (.tls "127.0.0.1" peer.port config 65536))
+          true l1cTcpBusy
 
 private def l1c3Ws : IO UInt32 := do
   let tag := "L1C3/WS"
-  let peer ← ChannelPeers.AdmissionPeer.start .ws none (#[] : Array ByteArray) .eof none
-  l1cRunAdmission tag peer fun setupClock harness push =>
-    l1c3Scenario tag setupClock harness push peer
-      (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
-        (.ws "127.0.0.1" peer.port "/" 512))
-      false true l1cWsBusy
+  l1cRunAdmission tag
+    (ChannelPeers.AdmissionPeer.start .ws none (#[] : Array ByteArray) .eof none
+      Http.WebSocket.Handshake.acceptKey)
+    fun peer setupClock harness push =>
+      l1c3Scenario tag setupClock harness push peer
+        (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+          (.ws "127.0.0.1" peer.port "/" 512))
+        false true l1cWsBusy
 
 private def l1c3Wss : IO UInt32 := do
   let tag := "L1C3/WSS"
   withLbcCertificate tag fun cert key => do
-    let peer ← ChannelPeers.AdmissionPeer.start .wss (some (cert, key))
-      (#[] : Array ByteArray) .eof none
-    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
-    l1cRunAdmission tag peer fun setupClock harness push =>
-      l1c3Scenario tag setupClock harness push peer
-        (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
-          (.wss "127.0.0.1" peer.port config "/" 512))
-        false true l1cWsBusy
+    let config : Nats.Transport.LeanIn.Tls.Config := { caFile := some cert }
+    l1cRunAdmission tag
+      (ChannelPeers.AdmissionPeer.start .wss (some (cert, key))
+        (#[] : Array ByteArray) .eof none Http.WebSocket.Handshake.acceptKey)
+      fun peer setupClock harness push =>
+        l1c3Scenario tag setupClock harness push peer
+          (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+            (.wss "127.0.0.1" peer.port config "/" 512))
+          false true l1cWsBusy
 
 /-! ### `L1C4` route runs -/
 
 private def l1c4Tcp : IO UInt32 := do
   let tag := "L1C4/TCP"
-  let peer ← ChannelPeers.AdmissionPeer.start .tcp none (#[] : Array ByteArray) .error none
-  l1cRunAdmission tag peer fun setupClock harness push =>
-    l1c4Scenario tag setupClock harness push peer
-      (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
-        (.tcp "127.0.0.1" peer.port 64))
-      false true true l1cTcpBusy
-      (fun error => match error with
-        | .transport (.io _) => true
-        | _ => false)
-
-private def l1c4Tls : IO UInt32 := do
-  let tag := "L1C4/TLS"
-  withLbcCertificate tag fun cert key => do
-    let peer ← ChannelPeers.AdmissionPeer.start .tls (some (cert, key))
-      (#[] : Array ByteArray) .error none
-    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
-    l1cRunAdmission tag peer fun setupClock harness push =>
+  l1cRunAdmission tag
+    (ChannelPeers.AdmissionPeer.start .tcp none (#[] : Array ByteArray) .error none
+      Http.WebSocket.Handshake.acceptKey)
+    fun peer setupClock harness push =>
       l1c4Scenario tag setupClock harness push peer
         (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
-          (.tls "127.0.0.1" peer.port config 64))
-        true true false l1cTcpBusy
+          (.tcp "127.0.0.1" peer.port 64))
+        false true true l1cTcpBusy
         (fun error => match error with
           | .transport (.io _) => true
           | _ => false)
 
+private def l1c4Tls : IO UInt32 := do
+  let tag := "L1C4/TLS"
+  withLbcCertificate tag fun cert key => do
+    let config : Nats.Transport.LeanIn.Tls.Config := { caFile := some cert }
+    l1cRunAdmission tag
+      (ChannelPeers.AdmissionPeer.start .tls (some (cert, key))
+        (#[] : Array ByteArray) .error none Http.WebSocket.Handshake.acceptKey)
+      fun peer setupClock harness push =>
+        l1c4Scenario tag setupClock harness push peer
+          (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+            (.tls "127.0.0.1" peer.port config 64))
+          true true false l1cTcpBusy
+          (fun error => match error with
+            | .transport (.io _) => true
+            | _ => false)
+
 private def l1c4Ws : IO UInt32 := do
   let tag := "L1C4/WS"
   let post := l1cPostError tag
-  let peer ← ChannelPeers.AdmissionPeer.start .ws none (#[] : Array ByteArray) .error
-    (some post)
-  l1cRunAdmission tag peer fun setupClock harness push =>
-    l1c4Scenario tag setupClock harness push peer
-      (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
-        (.ws "127.0.0.1" peer.port "/" 512))
-      false false false l1cWsBusy
-      (fun error => match error with
-        | .websocket (.protocol _) => true
-        | _ => false)
+  l1cRunAdmission tag
+    (ChannelPeers.AdmissionPeer.start .ws none (#[] : Array ByteArray) .error
+      (some post) Http.WebSocket.Handshake.acceptKey)
+    fun peer setupClock harness push =>
+      l1c4Scenario tag setupClock harness push peer
+        (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+          (.ws "127.0.0.1" peer.port "/" 512))
+        false false false l1cWsBusy
+        (fun error => match error with
+          | .websocket (.protocol _) => true
+          | _ => false)
 
 private def l1c4Wss : IO UInt32 := do
   let tag := "L1C4/WSS"
   withLbcCertificate tag fun cert key => do
     let post := l1cPostError tag
-    let peer ← ChannelPeers.AdmissionPeer.start .wss (some (cert, key))
-      (#[] : Array ByteArray) .error (some post)
-    let config : LeanIn.Net.Tls.Config := { caFile := some cert }
-    l1cRunAdmission tag peer fun setupClock harness push =>
-      l1c4Scenario tag setupClock harness push peer
-        (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
-          (.wss "127.0.0.1" peer.port config "/" 512))
-        false false false l1cWsBusy
-        (fun error => match error with
-          | .websocket (.protocol _) => true
-          | _ => false)
+    let config : Nats.Transport.LeanIn.Tls.Config := { caFile := some cert }
+    l1cRunAdmission tag
+      (ChannelPeers.AdmissionPeer.start .wss (some (cert, key))
+        (#[] : Array ByteArray) .error (some post) Http.WebSocket.Handshake.acceptKey)
+      fun peer setupClock harness push =>
+        l1c4Scenario tag setupClock harness push peer
+          (Nats.Transport.LeanIn.Channel.Testing.connectWithHarnessClock harness
+            (.wss "127.0.0.1" peer.port config "/" 512))
+          false false false l1cWsBusy
+          (fun error => match error with
+            | .websocket (.protocol _) => true
+            | _ => false)
 
 /-- `l1c1`: concurrent admission, the first reader's bytes, and a distinct
 sequential control on all four routes. -/
@@ -5877,6 +6207,7 @@ def main (args : List String) : IO UInt32 :=
     runAll [("tcp1", runTcp1), ("tls1", runTls1), ("ws1", runWs1), ("wss1", runWss1)] 0
   | ["tcp1"] => runTcp1
   | ["tcp2"] => runTcp2
+  | ["tcp3"] => runTcp3
   | ["tls1"] => runTls1
   | ["tls2"] => runTls2
   | ["tls3"] => runTls3

@@ -1664,7 +1664,9 @@ goes to the shared list. `npUvWheelWake` ends an I/O-loop poll the
 single-carrier driver may be parked in, exactly as the runtime's own
 off-carrier delivery path does. The condition variable is only the blocking
 thread's wait; the continuation that fills it runs on a carrier, so no carrier
-blocks. -/
+blocks. The waiter registers under `Task.Ctx.unbound` with the runtime's shared
+push: this thread owns no carrier, so the context records no owner and every
+route it supplies is the shared push. -/
 private def runOnRuntime (bridge : KvBridge) {α : Type}
     (computation : LeanIn.Task.EAsync KvTransportError α) :
     IO (Except KvTransportError α) := do
@@ -1675,7 +1677,7 @@ private def runOnRuntime (bridge : KvBridge) {α : Type}
   let ready ← Std.Condvar.new
   let waiter ← LeanIn.Task.Cancel.new
   let ctx : LeanIn.Task.Ctx :=
-    LeanIn.Task.Ctx.at waiter (fun _ _ => pure ()) (fun _ => pure ()) {} 0
+    LeanIn.Task.Ctx.unbound waiter (LeanIn.Runtime.sharedPush bridge.e)
   LeanIn.Task.Join.onReady handle.cell ctx fun result _ => do
     cell.atomically do set (some result)
     ready.notifyAll

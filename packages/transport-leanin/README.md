@@ -6,15 +6,16 @@ the place where the client's effects land. The core never imports anything from
 here, and this package changes no core module.
 
 One package carries all four NATS carriers — `nats://`, `tls://`, `ws://` and
-`wss://`. LeanIn supplies the TCP and TLS carriers; the WebSocket upgrade and
-message layer come from the shared `sc-http-lean` package. There is one channel
-value and one client engine, not four implementations.
+`wss://`. LeanIn supplies the pinned TCP carrier, this package's own TLS adapter
+supplies the verified stream over it, and the WebSocket upgrade and message
+layer come from the shared `sc-http-lean` package. There is one channel value
+and one client engine, not four implementations.
 
 ## Files
 
 | file | what it is |
 |---|---|
-| `NatsTransport/LeanIn/Channel.lean` | the one socket value: `Endpoint`, `connect`, `read?`, the cancelable `readCancelable?`, `write` and `close` over LeanIn's TCP and TLS carriers and the shared WebSocket layer |
+| `NatsTransport/LeanIn/Channel.lean` | the one socket value: `Endpoint`, `connect`, `read?`, the cancelable `readCancelable?`, `write` and `close` over the pinned LeanIn TCP client, this package's verified TLS stream and the shared WebSocket layer |
 | `NatsTransport/LeanIn/WebSocket.lean` | the WebSocket session over a LeanIn transport: the shared handshake, response-head parsing, frames, message reassembly and bounds |
 | `NatsTransport/LeanIn/Client.lean` | the public client: `Config`, `start`, the greeting and `CONNECT` handshake, the serialized effect executor, the subscription and event mailboxes, and the caller's commands |
 | `NatsTransportLeanInTest/` | the loopback TCP smoke, the controlled channel and client peers, and the four non-default contract drivers: channel, client, service and JetStream |
@@ -34,9 +35,9 @@ target name, and each compiles its own root module. The executables name
 
 ## The pinned LeanIn source
 
-LeanIn is a git pin, not a vendored tree, at the `v0.9.2` release:
+LeanIn is a git pin, not a vendored tree, at the `v0.10.1` release:
 
-`10f532be87525381cd681fff1012ebaab7b8757b`
+`ec6b1f40544c9cc85df16b66decbe06ea97eab35`
 (`https://github.com/scidonia/leanin`)
 
 The package's Lake `require` names that commit (`lakefile.lean:33`) and
@@ -53,26 +54,24 @@ the Lake override uses to resolve the inherited dependency without a network fet
 The package's Lake pin and the flake input are separate declarations and
 resolutions; the roadmap pages record the earlier release pin as history.
 
-LeanIn v0.9.2 requires `sc_tls` v0.6.0. Lake resolves it as an inherited
+LeanIn v0.10.1 requires `sc_tls` v0.6.0. Lake resolves it as an inherited
 dependency, recorded in `lake-manifest.json` at revision
 `de0adf131e4ee262e2ec9777b2f5fe9084857970`; this package declares no direct
 `sc_tls` require. The verified TLS session is that package's `Tls` library,
-which LeanIn drives over the socket it keeps.
+which this package's adapter drives over the pinned connection it keeps.
 
-LeanIn supplies the native runtime below this package: `LeanIn.Net.Tcp` for
-sockets and `LeanIn.Task`/`LeanIn.Runtime` for the async surface. Verified TLS
-is this package's own `NatsTransport/LeanIn/Tls.lean`, which re-exports
-LeanIn's `LeanIn.Net.Tls` adapter; that adapter keeps the `LeanIn.Net.Tcp`
-socket and drives the inherited `sc_tls` v0.6.0 `Tls` library over it. This
-package adds no executor, no `IO` client facade and no `Std.Async` socket
-reactor.
+LeanIn supplies the native runtime below this package: the pinned TCP client
+`LeanIn.Net.Tcp.PinnedClient` for sockets and `LeanIn.Task`/`LeanIn.Runtime` for
+the async surface. Verified TLS is this package's own
+`NatsTransport/LeanIn/Tls.lean`, which drives the inherited `sc_tls` v0.6.0
+`Tls` library over the connected pinned handle; it neither imports nor
+re-exports LeanIn's `LeanIn.Net.Tls`. This package adds no executor, no `IO`
+client facade and no `Std.Async` socket reactor.
 
-LeanIn 0.10 will be a runtime/transport-only release: it removes HTTP, TLS and
-WebSocket. This package already owns TLS through the adapter above, and the
-WebSocket route uses the downstream `sc-http-lean`/`leanws` packages rather than
-LeanIn. Adopting the 0.10 pinned client and mailbox for the NATS transport is
-tracked by `nats-lean#99`; the repository stays on the v0.9.2 interim until the
-0.10 release and its `PinnedClient` land.
+LeanIn v0.10.1 keeps `LeanIn.Net.Tls` and the optional `LeanIn.Http` library but
+removes its WebSocket client and crypto modules. This package's TLS route is its
+own `sc_tls` adapter over the pinned handle, and its WebSocket routes use the
+downstream `sc-http-lean` layer rather than LeanIn's.
 
 ## The pinned sc-http source
 
@@ -94,8 +93,8 @@ carries bytes.
 
 | endpoint | scheme | how it is established |
 |---|---|---|
-| `.tcp host port readSize` | `nats://` | one `LeanIn.Net.Tcp.Client`; no framing is added, every read is the carrier's chunk and every write is one whole buffer |
-| `.tls host port config readSize` | `tls://` | connect TCP, read the server's plaintext `INFO` greeting with `LeanIn.Net.Tls.readPreface`, then upgrade that same client with `Tls.start` |
+| `.tcp host port readSize` | `nats://` | one `LeanIn.Net.Tcp.PinnedClient`; no framing is added, every read is the carrier's chunk and every write is one whole buffer |
+| `.tls host port config readSize` | `tls://` | connect TCP, read the server's plaintext `INFO` greeting with this package's `Tls.readPreface`, then upgrade that same handle with `Tls.start` |
 | `.ws host port target readSize` | `ws://` | connect TCP, render the Upgrade with `Http.WebSocket.Handshake.renderRequest`, parse and validate the `101` response, and carry masked frames over that client to `target` |
 | `.wss host port config target readSize` | `wss://` | connect TCP, complete verified TLS with `Tls.start`, then run the same Upgrade and frame session inside the verified stream |
 
@@ -107,7 +106,7 @@ internal reads. `target` defaults to `/`.
 
 The direct-TLS route follows the server's protocol order: the greeting is read
 in plaintext on the accepted connection before the handshake, `Tls.start`
-claims that same client, and `read?` returns the exact greeting bytes — at most
+claims that same handle, and `read?` returns the exact greeting bytes — at most
 `readSize` per call — before any TLS application byte. The preface is never
 fed to TLS and never dropped. For `wss://` the TLS stage runs first and the
 Upgrade request travels inside the verified session, so a peer the TLS stage
@@ -135,8 +134,20 @@ The public operations are:
   connection. A second close after a successful one succeeds without closing
   again, so the peer observes one close exchange on every route.
 
+A pinned route belongs to the carrier loop that connected it. `Channel.connect`
+must run on that loop, and every later read, write and close on the channel must
+run there too: the pinned client binds at connect to the executor and worker
+that ran it and refuses a step from any other carrier through
+`LeanIn.Net.Error.io`, carrying the text
+`PinnedClient: operation is not on its owning carrier`; the channel reports that
+refusal unchanged, while a step on the owning carrier carries its bytes as on
+any other route. A whole program under one `LeanIn.Runtime.run` call is on
+that loop, and a channel that must outlive one call is opened under
+`Runtime.withCarrierLoop` and used through `Runtime.runOn`. `Client.start` opens
+one channel, so it carries the same precondition.
+
 `Channel.Error` keeps establishment stages apart: `.connect` carries
-`LeanIn.Net.Error`, `.tls` carries `LeanIn.Net.Tls.Error`, and `.websocket`
+`LeanIn.Net.Error`, `.tls` carries this package's `Tls.Error`, and `.websocket`
 carries `WebSocketError`. A read, write or close after establishment reports
 `OperationError`, whose `.transport` carries the byte carrier's typed cause and
 whose `.websocket` carries the WebSocket layer's `WebSocketError`, with its
@@ -400,6 +411,7 @@ The channel driver's selectors, each from a contract's `Focused runs` block:
 | selector | what it drives |
 |---|---|
 | `tcp1`, `tcp2` | plaintext TCP delivery and a typed connect refusal |
+| `tcp3` | one channel: a write from its owning carrier succeeds and is the peer's whole stream, while a write from a second carrier is refused with the typed pinned client cause |
 | `tls1` … `tls8` | direct TLS: greeting before the exchange, one-connection handshake, preface refusal, chain and name refusals, handshake bound, plaintext tail refusal, truncation, typed read failure |
 | `ws1`, `ws2` | plaintext WebSocket delivery and a refused Upgrade |
 | `wss1`, `wss2`, `wss3` | verified WebSocket delivery, untrusted chain, nested failure after TLS and Upgrade |
@@ -503,7 +515,7 @@ broker build, those peer behaviors, the test-defined transports and those
 fixture certificates — not a promise about another server version, a proxy or a
 trust store this repository does not run.
 
-The LeanIn TLS boundary coverage observed on this pin is the channel `tls1`–`tls8`
+The package's TLS boundary coverage observed on this pin is the channel `tls1`–`tls8`
 and `wss1`–`wss3` selectors plus the public-client WSS1–WSS4 contracts. Channel
 WSS2 (C11) passes with the exact TLS refusal
 `the server's certificate chain did not verify`; the untrusted connection
@@ -515,7 +527,7 @@ claim follows from these selectors.
 
 The core's proofs are the core's evidence. This package adds no theorem.
 It trusts LeanIn's native layer: libuv and LeanIn's `netuv` shim for socket
-connect, send, receive and shutdown; LeanIn's `LeanIn.Net.Tls` driving the
+connect, send, receive and shutdown; this package's `Tls.lean` driving the
 inherited `sc_tls` v0.6.0 session and its `openssl` bridge for the verified
 `tls://` and `wss://` routes; and
 `Http.WebSocket.Frame` and `Http.WebSocket.Message` for framing, reassembly and
@@ -523,11 +535,11 @@ the message bounds. OpenSSL makes the trust, chain and host-name decisions, and
 the contracts observe the refusals and the accepted connections rather than
 proving that a peer was verified.
 
-No LeanIn TLS decision is attributed to the core; the one OpenSSL session on
-this path is the shared `sc_tls` v0.6.0 library's, reached through
-`LeanIn.Net.Tls`. The caller's host is the name the certificate must carry,
-`LeanIn.Net.Tls.Config.caFile` is an additional PEM trust anchor, and there is no
-setting that skips verification.
+No TLS decision on this path is attributed to the core; the one OpenSSL session
+is the shared `sc_tls` v0.6.0 library's, reached through this package's
+`Tls.lean`. The caller's host is the name the certificate must carry,
+`Tls.Config.caFile` is an additional PEM trust anchor, and there is no setting
+that skips verification.
 
 ## Limits
 

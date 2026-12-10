@@ -46,7 +46,11 @@ preface's own deadline — is `ClientError.tls`, a greeting the session refuses 
 failed read or write after establishment is `ClientError.transport`, and an
 expired connect deadline on the plaintext route is
 `ClientError.connectTimeout`. The lower layers' typed causes are carried, not
-flattened into one message.
+flattened into one message. A write the pinned carrier refuses because the
+connection's owning carrier loop is gone — released, or already stopping before
+the write could park — reports that transport's typed `.closed` cause, which is
+the condition the same handle's close reports; every ordinary `.io` description
+and every other transport cause keeps its own type.
 
 **A live client is one owner carrier.** Once the handshake is complete `start`
 spawns one carrier task that owns the session and its mailboxes, and one reader.
@@ -203,9 +207,9 @@ inductive ClientError where
   | connect (error : LeanIn.Net.Error)
   /-- The greeting did not arrive within the configured deadline. -/
   | connectTimeout (timeoutMs : Nat)
-  /-- Secure establishment failed; the pinned TLS cause, including `.timeout`
+  /-- Secure establishment failed; this package's TLS cause, including `.timeout`
   for an expired preface deadline. -/
-  | tls (error : LeanIn.Net.Tls.Error)
+  | tls (error : Tls.Error)
   /-- The session refused the server's greeting. -/
   | handshake (error : Nats.Client.Session.ConnectError)
   /-- The session refused a caller command. -/
@@ -1551,6 +1555,33 @@ private inductive EffectStop where
   /-- The connection was lost. -/
   | lost (loss : Loss)
 
+/-- The runtime's own description of a loop that stopped before an operation
+could be parked.
+
+The pinned client's data path reports this refusal for a connection whose owning
+carrier loop is gone — released, or already stopping before the write could park
+— so the text is read from the runtime's exported
+`LeanIn.Runtime.Io.stoppedLoopError` rather than restated here: if the runtime
+changes its wording, both sides move together. -/
+private def stoppedLoopRefusal : String :=
+  match LeanIn.Runtime.Io.stoppedLoopError with
+  | .userError message => message
+  | error => toString error
+
+/-- The cause a session's write effect reports, with the pinned client's released
+owning loop read as the transport's typed closed cause.
+
+The pinned data path refuses a write on a connection whose owned loop is gone
+with the runtime's stopped-loop refusal, while the same handle's close reports
+that condition as its canonical loop-gone cause. So exactly that sentinel becomes
+`.transport .closed`; every ordinary `.io` description and every WebSocket cause
+is returned unchanged. -/
+private def writeFailureCause (error : OperationError) : OperationError :=
+  match error with
+  | .transport (.io message) =>
+    if message == stoppedLoopRefusal then .transport .closed else error
+  | _ => error
+
 /-- Carry out one transition's effects in order, settling a `flushClosed` with
 `flushClose`.
 
@@ -1586,7 +1617,8 @@ private partial def executeEffectsWith (flushClose : ClientError)
         "the session asked to write to a server, but the client has no connection")
     | some channel =>
       match ← captureAs (Channel.write channel bytes) with
-      | .error error => pure (.lost (.carrier (.transport error)))
+      | .error error =>
+        pure (.lost (.carrier (.transport (writeFailureCause error))))
       | .ok () => do
         if ← LeanIn.Task.EAsync.ofAsync (C4Seam.holdAfterSend rest) then
           LeanIn.Task.EAsync.ofAsync C4Seam.holdUntilReleased

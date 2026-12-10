@@ -1,31 +1,30 @@
 import LeanIn.Net.Tcp
 import NatsTransport.LeanIn.Tls
 import NatsTransport.LeanIn.WebSocket
-import LeanIn.Runtime.Time
 
 /-!
 # The LeanIn-backed byte channel
 
-The package's one socket value. An `Endpoint` selects how the channel connects,
+The package's one connected value. An `Endpoint` selects how the channel connects,
 `Channel.connect` returns a `Channel` only once that connection is established,
 and the connected value carries bytes: `Channel.read?` returns the next chunk of
 the stream, `Channel.write` carries one whole buffer, and `Channel.close`
 releases the connection.
 
 **Plain TCP is the raw carrier.** `Endpoint.tcp` connects one
-`LeanIn.Net.Tcp.Client` and applies no framing of its own; every read is the
-carrier's own chunk and every write is one whole buffer.
+`LeanIn.Net.Tcp.PinnedClient` and applies no framing of its own; every read is
+the pinned carrier's own chunk and every write is one whole buffer.
 
-**Direct TLS is a preface and then an upgrade of one socket.** A NATS server
+**Direct TLS is a preface and then an upgrade of one connection.** A NATS server
 using `tls://` sends its `INFO` greeting in plaintext on the accepted connection
 and only then begins the TLS handshake. So this channel connects one
-`LeanIn.Net.Tcp.Client`, reads the greeting with `LeanIn.Net.Tls.readPreface` on
-that client, and passes that same client to `LeanIn.Net.Tls.start`. `start`
-claims the client through its exclusive `claim`, which refuses a client that
-still has an admitted read or write outstanding; `readPreface` has returned by
-then, so the client it hands over is exactly the socket the greeting arrived on.
-The preface read returns the first newline-terminated line and refuses a
-plaintext suffix that arrived in the same read, before any TLS byte is produced.
+`LeanIn.Net.Tcp.PinnedClient`, reads the greeting with this package's
+`Tls.readPreface` on that handle, and passes that same handle to this package's
+`Tls.start`, whose `sc_tls` session drives the handle's `Transport` dictionary.
+`readPreface` has returned by then, so the handle it hands over is exactly the
+connection the greeting arrived on. The preface read returns the first
+newline-terminated line and refuses a plaintext suffix that arrived in the same
+read, before any TLS byte is produced.
 The greeting is the caller's first data, not the TLS session's: `connect` keeps
 the exact bytes `readPreface` returned, and `Channel.read?` hands them back in
 order — at most `readSize` bytes per call — before any TLS application byte.
@@ -34,17 +33,17 @@ those bytes are never fed to TLS and never dropped.
 
 **Secure WebSocket verifies and then upgrades.** A `wss://` server runs TLS from
 its first byte, so there is no greeting to read in the clear: this channel
-connects the TCP client, upgrades that client with `Tls.start` — the same
-verified handshake, with the endpoint's host as the identity its certificate
-must carry and its `Config` as the trust anchor — and only then runs the shared
-WebSocket upgrade inside `Tls.Stream.transport` of the resulting stream. The
-upgrade therefore runs inside the verified session, and a peer the TLS stage
-refuses is never sent an upgrade request. The connected channel keeps the
-WebSocket session that upgrade established.
+connects the pinned client, upgrades that handle with `Tls.start` — the same
+verified `sc_tls` handshake, with the endpoint's host as the identity its
+certificate must carry and its `Config` as the trust anchor — and only then runs
+the shared WebSocket upgrade inside `Tls.Stream.transport` of the resulting
+stream. The upgrade therefore runs inside the verified session, and a peer the
+TLS stage refuses is never sent an upgrade request. The connected channel keeps
+the WebSocket session that upgrade established.
 
 **Plain WebSocket upgrades the raw carrier.** `Endpoint.ws` runs the same shared
-WebSocket upgrade over the connected `Tcp.Client`; there is no TLS stage on that
-route.
+WebSocket upgrade over the connected `Tcp.PinnedClient`; there is no TLS stage
+on that route.
 
 **WebSocket routes are message-framed.** The upgrade renders its request with
 `Http.WebSocket.Handshake.renderRequest`, parses the response head with
@@ -98,26 +97,39 @@ wins while a pong is pending leaves that write with the layer, and the one
 later public read that claims it resumes the same send before reading another
 frame.
 
-Trust, certificate verification and the host-name decision are LeanIn's: this
-module passes the endpoint's host and `LeanIn.Net.Tls.Config` through unchanged
-and adds no policy of its own. There is no setting that skips verification.
+Trust, certificate verification and the host-name decision are the package
+TLS adapter's over `sc_tls` v0.6.0: this module passes the endpoint's host and
+the adapter's `Config` through unchanged and adds no policy of its own. There is
+no setting that skips verification.
 
 **Failure categories stay the pinned layer's, and establishment is separate
-from operation.** A failed TCP connection reports `LeanIn.Net.Error` unchanged, a
-failed preface read or handshake reports `LeanIn.Net.Tls.Error` unchanged, and a
-failed WebSocket upgrade reports this package's `WebSocketError` — `.protocol`
-for a refused or inconsistent handshake, `.transport` for the carrier below it —
-all on `Channel.connect`'s establishment `Error`, so a caller can distinguish the
-three stages and the causes inside each rather than parse one flattened message.
+from operation.** A failed TCP connection reports `LeanIn.Net.Error` unchanged,
+a failed preface read or handshake reports this package's `Tls.Error` unchanged,
+and a failed WebSocket upgrade reports this package's `WebSocketError` —
+`.protocol` for a refused or inconsistent handshake, `.transport` for the
+carrier below it — all on `Channel.connect`'s establishment `Error`, so a
+caller can distinguish the three stages and the causes inside each rather than
+parse one flattened message.
 A read, write or close after establishment reports `OperationError`, whose
 `.transport` carries the byte carrier's own `LeanIn.Net.Error` and whose
 `.websocket` carries the WebSocket layer's `WebSocketError` with its transport
 cause still nested inside `.transport`; neither is a string fold.
-A preface refusal leaves the plaintext socket unusable, so `connect` closes the
-TCP client before reporting it; `Tls.start` already closes the client on a
-failed establishment, and `WebSocket.connect` closes the stream it was handed
+A preface refusal leaves the plaintext connection unusable, so `connect` closes
+the pinned client before reporting it; `Tls.start` already closes the handle on
+a failed establishment, and `WebSocket.connect` closes the stream it was handed
 when its upgrade fails. When the preface cleanup itself fails, its own message
 is appended to the original failure instead of being discarded.
+
+**A pinned route belongs to the carrier that connected it.** Every operation
+that reaches the handle on `tcp://`, `ws://` and the TLS routes must run on
+the carrier that established the connection. On a `tcp://` channel this module
+calls the handle's own operations directly, so an operation from a foreign
+carrier is refused before any socket work and that refusal is surfaced
+unchanged: `OperationError.transport (.io "PinnedClient: operation is not on its
+owning carrier")` for an established read, write or close, and
+`Error.connect (.io …)` when establishment itself is refused. A WebSocket route
+keeps the layer's own wrapper around the same typed cause. This module adds no
+proxy that would hide or reclassify the handle's refusal.
 
 The runtime surface is LeanIn-native: the public computations are
 `LeanIn.Task.EAsync` on typed error channels, no executor is owned here, and no
@@ -140,7 +152,7 @@ inductive Endpoint where
   /-- A `tls://` server: connect TCP, read its plaintext `INFO` line, upgrade
   that same socket to verified TLS, and hand the line to `read?` before any
   application byte of the upgraded stream. -/
-  | tls (host : String) (port : UInt16) (config : LeanIn.Net.Tls.Config)
+  | tls (host : String) (port : UInt16) (config : Tls.Config)
       (readSize : UInt64 := 65536)
   /-- A `ws://` server: connect TCP, then upgrade that client to a WebSocket
   with `target` as the request path and `readSize` for the uniform endpoint
@@ -151,32 +163,33 @@ inductive Endpoint where
   upgrade the verified stream to a WebSocket with `target` as the request path
   and `readSize` for the uniform endpoint shape; a WebSocket route delivers
   whole messages. -/
-  | wss (host : String) (port : UInt16) (config : LeanIn.Net.Tls.Config)
+  | wss (host : String) (port : UInt16) (config : Tls.Config)
       (target : String := "/") (readSize : UInt64 := 65536)
 
 /-- Why establishing a channel failed.
 
 `connect` is the TCP connection stage and carries the pinned transport category —
 a refused connection, a resolution failure, an expired connect deadline or the
-runtime's own I/O description. `tls` is the TLS stage and carries the pinned TLS
-category, either the plaintext preface read or the handshake, so a caller still
-sees `connect`, `timeout` or `io` where the TLS layer reported one.
+runtime's own I/O description. `tls` is the TLS stage and carries this
+package's `Tls.Error`, either the plaintext preface read or the handshake, so a
+caller still sees `connect`, `timeout` or `io` where the TLS adapter reported
+one.
 `websocket` is the WebSocket upgrade stage and carries this package's
 `WebSocketError`, whose own `.transport` cause keeps the lower layer's
 constructor.
 -/
 inductive Error where
-  /-- The TCP client could not be connected; the cause is the pinned transport category. -/
+  /-- The pinned client could not be connected; the cause is the transport category. -/
   | connect (error : LeanIn.Net.Error)
-  /-- The plaintext preface or the TLS handshake failed; the cause is the pinned TLS category. -/
-  | tls (error : LeanIn.Net.Tls.Error)
+  /-- The plaintext preface or the TLS handshake failed; the cause is this package's `Tls.Error`. -/
+  | tls (error : Tls.Error)
   /-- The WebSocket upgrade failed; the cause is the pinned WebSocket category. -/
   | websocket (error : WebSocketError)
 
 /-- Why a byte operation on an established channel failed.
 
 The carrier's own constructors stay visible instead of being folded into one
-message: `.transport` is the byte transport below — a plain `Tcp.Client` or the
+message: `.transport` is the byte transport below — a plain `Tcp.PinnedClient` or the
 verified `Tls.Stream` of a secured WebSocket — and `.websocket` is the WebSocket
 layer above it, whose `.transport` constructor still carries that lower cause.
 A caller can therefore tell a protocol refusal from a carrier refusal without
@@ -212,12 +225,12 @@ private structure Suffix where
 /-- The carrier behind a connected channel: a plain TCP client, a direct-TLS
 stream, or a WebSocket session over one of the two. -/
 private inductive Connected where
-  | tcp (client : LeanIn.Net.Tcp.Client)
+  | tcp (client : LeanIn.Net.Tcp.PinnedClient)
   /-- The verified stream plus the plaintext preface read before the upgrade;
   `read?` delivers the preface before the stream's own bytes. -/
-  | tls (stream : LeanIn.Net.Tls.Stream) (preface : Std.Mutex Preface)
-  | ws (client : WebSocket.Client LeanIn.Net.Tcp.Client)
-  | wss (client : WebSocket.Client LeanIn.Net.Tls.Stream)
+  | tls (stream : Tls.Stream) (preface : Std.Mutex Preface)
+  | ws (client : WebSocket.Client LeanIn.Net.Tcp.PinnedClient)
+  | wss (client : WebSocket.Client Tls.Stream)
 
 /-- A connected channel. The constructor and the connected carrier are private,
 so a caller holds a channel only after `connect` has established it. -/
@@ -261,61 +274,48 @@ are created inside `connect`, and a preface chunk can be taken on
 private def liftIO {ε : Type} {α : Type} (act : IO α) : LeanIn.Task.EAsync ε α :=
   LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)
 
-/-- Report a preface failure after closing the client it came from.
+/-- Render a transport failure for a cleanup message. -/
+private def netErrorText : LeanIn.Net.Error → String
+  | .connect message => s!"connect: {message}"
+  | .dns message => s!"dns: {message}"
+  | .deadline => "deadline"
+  | .cancelled => "cancelled"
+  | .busy => "busy"
+  | .closed => "closed"
+  | .io message => s!"io: {message}"
+
+/-- Report a preface failure after closing the handle it came from.
 
 The preface refusal is the original cause and `Tls.start` must not be reached, so
-the socket is closed here. If closing fails too, that message is appended to the
-cause rather than replacing it, so the caller learns that the connection was
+the connection is closed here. If closing fails too, that message is appended to
+the cause rather than replacing it, so the caller learns that the connection was
 also left behind. `readPreface` reports its failures as `connect`; the other
 constructors are handled so a later preface failure can never be flattened by
 omission. -/
-private def failPreface {α : Type} (tcp : LeanIn.Net.Tcp.Client)
-    (original : LeanIn.Net.Tls.Error) : LeanIn.Task.EAsync Error α := do
-  match (← captureAs (LeanIn.Net.Tcp.close tcp) : Except IO.Error Unit) with
+private def failPreface {α : Type} (pc : LeanIn.Net.Tcp.PinnedClient)
+    (original : Tls.Error) : LeanIn.Task.EAsync Error α := do
+  match (← captureAs (LeanIn.Net.Tcp.PinnedClient.close pc) :
+      Except LeanIn.Net.Error Unit) with
   | .ok () => throw (.tls original)
   | .error cleanup =>
-    let detail := s!" (and the TCP socket could not be closed: {cleanup})"
+    let detail := s!" (and the connection could not be closed: {netErrorText cleanup})"
     throw (.tls (match original with
       | .connect message => .connect (message ++ detail)
       | .io message => .io (message ++ detail)
       | .timeout => .io ("the preface read timed out" ++ detail)))
 
-/-- Read the direct-TLS plaintext preface under an absolute deadline, reporting
-the deadline's expiry as the TLS layer's own `.timeout` constructor.
-
-`deadlineMs` is a monotonic-millisecond instant; when it has already passed the
-read is not started, and when the read is still outstanding at the instant the
-race resolves as `none`. Whatever the read had not yet delivered is left to
-`Tcp.close`, which the caller performs: the cancellation a timeout performs sets
-the read computation's token, and an outstanding raw read is released by closing
-the socket it was admitted on. -/
-private def readPrefaceUntil (tcp : LeanIn.Net.Tcp.Client) (deadlineMs : Nat) :
-    LeanIn.Task.EAsync Error (Except LeanIn.Net.Tls.Error ByteArray) := do
-  let now ← (liftIO IO.monoMsNow : LeanIn.Task.EAsync Error Nat)
-  if now >= deadlineMs then return .error .timeout
-  let hooks ← (liftIO LeanIn.Runtime.Hooks.new : LeanIn.Task.EAsync Error LeanIn.Runtime.Hooks)
-  let clock := LeanIn.Runtime.Clock.live hooks
-  let budget := deadlineMs - now
-  let bounded : LeanIn.Task.EAsync Error
-      (Option (Except LeanIn.Net.Tls.Error ByteArray)) :=
-    LeanIn.Task.EAsync.ofAsync
-      (LeanIn.Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat budget)
-        (LeanIn.Net.Tls.readPreface tcp))
-  match ← bounded with
-  | none => pure (.error .timeout)
-  | some result => pure result
-
-/-- Report an expired preface deadline after closing the socket the preface read
+/-- Report an expired preface deadline after closing the handle the preface read
 was admitted on. The failure stays the TLS layer's `.timeout`, as it would have
 been had the read itself timed out; a failed release is named inside
 `.tls (.io …)` instead, because then the connection was not left cleanly. -/
-private def failPrefaceTimeout {α : Type} (tcp : LeanIn.Net.Tcp.Client) :
+private def failPrefaceTimeout {α : Type} (pc : LeanIn.Net.Tcp.PinnedClient) :
     LeanIn.Task.EAsync Error α := do
-  match (← captureAs (LeanIn.Net.Tcp.close tcp) : Except IO.Error Unit) with
+  match (← captureAs (LeanIn.Net.Tcp.PinnedClient.close pc) :
+      Except LeanIn.Net.Error Unit) with
   | .ok () => throw (.tls .timeout)
   | .error cleanup =>
     throw (.tls (.io
-      s!"the preface read timed out and the TCP socket could not be closed: {cleanup}"))
+      s!"the preface read timed out and the connection could not be closed: {netErrorText cleanup}"))
 
 /-- Re-expose a byte-transport failure as an operation failure, constructor
 intact. -/
@@ -432,91 +432,132 @@ private def mkConnected (connected : Connected) (readSize : UInt64)
     LeanIn.Task.EAsync Error (Std.Mutex Suffix))
   return ⟨connected, readSize, hooks, clock, readAdmission, suffix⟩
 
+/-- The transport category a resolution failure keeps. -/
+private def resolveError : LeanIn.Runtime.Io.ResolveFailure → LeanIn.Net.Error
+  | .failed message => .dns message
+  | .local message => .io message
+
+/-- Try each resolved address in order until one connection is accepted.
+
+The default resolver's answers keep their order, so this is the same address
+preference the host connect path uses. A refused connect is the typed
+`.connect` category; when every address refuses, the last refusal is reported.
+An empty answer is `.dns`, because no connection was attempted. -/
+private partial def connectPinnedRecords (host : String) (records : Array LeanIn.Net.Resolved)
+    (index : Nat) (last? : Option LeanIn.Net.Error) :
+    LeanIn.Task.EAsync Error LeanIn.Net.Tcp.PinnedClient := do
+  match records[index]? with
+  | none =>
+      match last? with
+      | some error => throw (.connect error)
+      | none => throw (.connect (.dns s!"the resolver returned no address for {host}"))
+  | some record =>
+      match (← captureAs (LeanIn.Net.Tcp.PinnedClient.connect record.address) :
+          Except LeanIn.Net.Error LeanIn.Net.Tcp.PinnedClient) with
+      | .ok client => pure client
+      | .error error => connectPinnedRecords host records (index + 1) (some error)
+
+/-- Connect the owner-pinned carrier the `tcp://` and WebSocket routes use.
+
+`PinnedClient.connect` takes a resolved address, so the host is resolved first
+with the runtime's default resolver; a failed lookup is `.dns` and a local
+lookup failure is `.io`. -/
+private def connectPinned (host : String) (port : UInt16) :
+    LeanIn.Task.EAsync Error LeanIn.Net.Tcp.PinnedClient := do
+  match (← captureAs (LeanIn.Net.Resolver.default.resolveUntracked host port.toNat) :
+      Except (LeanIn.Runtime.Io.ResolveFailure × LeanIn.Net.ResolvedSource)
+        (Array LeanIn.Net.Resolved × LeanIn.Net.ResolvedSource)) with
+  | .error (failure, _) => throw (.connect (resolveError failure))
+  | .ok (records, _) => connectPinnedRecords host records 0 none
+
+/-- Upgrade one connected handle to TLS. Production `connect` passes `none`, so
+the stream is `Tls.start`'s own live-clock construction; the test-only seam in
+`Channel.Testing` passes the clock its TLS stream arms its timers on, which lets
+a virtual scenario keep the carrier loop's wheel on its harness clock. -/
+private def startTls (tlsClock : Option LeanIn.Runtime.Clock)
+    (client : LeanIn.Net.Tcp.PinnedClient) (host : String) (config : Tls.Config) :
+    LeanIn.Task.EAsync Tls.Error Tls.Stream :=
+  match tlsClock with
+  | none => Tls.start client host config
+  | some clock => Tls.Testing.startWithClock client host config clock
+
 /-- Establish a channel on a supplied runtime bookkeeping and clock pair.
 
 Production `connect` supplies `LeanIn.Runtime.Hooks.new` and
 `Runtime.Clock.live`; the test-only seam in `Channel.Testing` supplies a harness
 clock, so a cancelable read's deadline is advanced rather than waited out on the
-wall clock. -/
+wall clock. The optional TLS clock is what the TLS stream's own timers arm on:
+production leaves it to `Tls.start`, while the test-only seam supplies a live
+clock whose arms stay off the scenario's carrier loop, so the harness clock
+keeps that loop's wheel. -/
 private def connectWith (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock)
+    (tlsClock : Option LeanIn.Runtime.Clock)
     (endpoint : Endpoint) (prefaceDeadlineMs : Option Nat) :
     LeanIn.Task.EAsync Error Channel := do
   match endpoint with
   | .tcp host port readSize =>
-    match (← captureAs (LeanIn.Net.Tcp.connectHost host port) :
-        Except LeanIn.Net.Error (LeanIn.Net.Tcp.Client)) with
-    | .error error => throw (.connect error)
-    | .ok tcp => return ← mkConnected (.tcp tcp) readSize hooks clock
+    return ← mkConnected (.tcp (← connectPinned host port)) readSize hooks clock
   | .tls host port config readSize =>
-    match (← captureAs (LeanIn.Net.Tcp.connectHost host port) :
-        Except LeanIn.Net.Error (LeanIn.Net.Tcp.Client)) with
-    | .error error => throw (.connect error)
-    | .ok tcp =>
-      let prefaceResult ← match prefaceDeadlineMs with
-        | none => captureAs (LeanIn.Net.Tls.readPreface tcp)
-        | some deadline => readPrefaceUntil tcp deadline
-      match prefaceResult with
-      | .error .timeout =>
-        -- With no caller deadline the preface read's own constructors are the
-        -- only ones that can reach here, so a timeout value keeps the
-        -- pre-existing reporting rather than becoming the deadline's.
-        match prefaceDeadlineMs with
-        | some _ => failPrefaceTimeout tcp
-        | none => failPreface tcp .timeout
-      | .error error => failPreface tcp error
-      | .ok info =>
-        match (← captureAs (LeanIn.Net.Tls.start tcp host config) :
-            Except LeanIn.Net.Tls.Error LeanIn.Net.Tls.Stream) with
-        | .error error => throw (.tls error)
-        | .ok stream =>
-          let preface ← (liftIO (Std.Mutex.new { bytes := info, delivered := 0 }) :
-            LeanIn.Task.EAsync Error (Std.Mutex Preface))
-          return ← mkConnected (.tls stream preface) readSize hooks clock
-  | .ws host port target readSize =>
-    match (← captureAs (LeanIn.Net.Tcp.connectHost host port) :
-        Except LeanIn.Net.Error (LeanIn.Net.Tcp.Client)) with
-    | .error error => throw (.connect error)
-    | .ok tcp =>
-      match (← captureAs (WebSocket.connect LeanIn.Net.Tcp.transport hooks clock tcp
-          host port target) :
-          Except WebSocketError (WebSocket.Client LeanIn.Net.Tcp.Client)) with
-      | .error error => throw (.websocket error)
-      | .ok client => return ← mkConnected (.ws client) readSize hooks clock
-  | .wss host port config target readSize =>
-    match (← captureAs (LeanIn.Net.Tcp.connectHost host port) :
-        Except LeanIn.Net.Error (LeanIn.Net.Tcp.Client)) with
-    | .error error => throw (.connect error)
-    | .ok tcp =>
-      match (← captureAs (LeanIn.Net.Tls.start tcp host config) :
-          Except LeanIn.Net.Tls.Error LeanIn.Net.Tls.Stream) with
+    let client ← connectPinned host port
+    let prefaceResult ← match prefaceDeadlineMs with
+      | none => captureAs (Tls.readPreface client)
+      | some deadline => captureAs (Tls.readPrefaceUntil client 65536 deadline)
+    match prefaceResult with
+    | .error .timeout =>
+      -- With no caller deadline the preface read's own constructors are the
+      -- only ones that can reach here, so a timeout value keeps the
+      -- pre-existing reporting rather than becoming the deadline's.
+      match prefaceDeadlineMs with
+      | some _ => failPrefaceTimeout client
+      | none => failPreface client .timeout
+    | .error error => failPreface client error
+    | .ok info =>
+      match (← captureAs (startTls tlsClock client host config) :
+          Except Tls.Error Tls.Stream) with
       | .error error => throw (.tls error)
       | .ok stream =>
-        match (← captureAs (WebSocket.connect (LeanIn.Net.Tls.Stream.transport stream)
-            hooks clock stream host port target) :
-            Except WebSocketError (WebSocket.Client LeanIn.Net.Tls.Stream)) with
-        | .error error => throw (.websocket error)
-        | .ok client => return ← mkConnected (.wss client) readSize hooks clock
+        let preface ← (liftIO (Std.Mutex.new { bytes := info, delivered := 0 }) :
+          LeanIn.Task.EAsync Error (Std.Mutex Preface))
+        return ← mkConnected (.tls stream preface) readSize hooks clock
+  | .ws host port target readSize =>
+    let client ← connectPinned host port
+    match (← captureAs (WebSocket.connect LeanIn.Net.Tcp.PinnedClient.transport hooks clock client
+        host port target) :
+        Except WebSocketError (WebSocket.Client LeanIn.Net.Tcp.PinnedClient)) with
+    | .error error => throw (.websocket error)
+    | .ok ws => return ← mkConnected (.ws ws) readSize hooks clock
+  | .wss host port config target readSize =>
+    let client ← connectPinned host port
+    match (← captureAs (startTls tlsClock client host config) :
+        Except Tls.Error Tls.Stream) with
+    | .error error => throw (.tls error)
+    | .ok stream =>
+      match (← captureAs (WebSocket.connect (Tls.Stream.transport stream) hooks clock stream
+          host port target) :
+          Except WebSocketError (WebSocket.Client Tls.Stream)) with
+      | .error error => throw (.websocket error)
+      | .ok ws => return ← mkConnected (.wss ws) readSize hooks clock
 
 /-- Connect a channel from its endpoint.
 
-For `tcp://` this is one `Tcp.Client` connect. For `tls://` it is the direct-TLS
-sequence on one socket: connect the TCP client, read the plaintext `INFO`
-preface on it, then upgrade that same client with `Tls.start`.
+For `tcp://` this is one `Tcp.PinnedClient` connect. For `tls://` it is the
+direct-TLS sequence on one connection: connect the pinned client, read the
+plaintext `INFO` preface on it, then upgrade that same handle with `Tls.start`.
 
 For `wss://` this is verification and then the WebSocket upgrade: connect the
-TCP client, upgrade that client with `Tls.start`, then run the shared Upgrade
+pinned client, upgrade that handle with `Tls.start`, then run the shared Upgrade
 over `Tls.Stream.transport` of the verified stream with the endpoint's target.
 The upgrade travels inside the verified session, so a peer the TLS stage refuses
 never receives an upgrade request. The WebSocket session takes the stream over;
 its own failed upgrade closes the stream.
 
-For `ws://` the same shared Upgrade runs over the plain TCP client, with no TLS
-stage in between.
+For `ws://` the same shared Upgrade runs over the plain pinned client, with no
+TLS stage in between.
 
 A caller may bound the direct-TLS plaintext preface read with an absolute
 monotonic-millisecond deadline. When it expires while the preface is still
-outstanding, the TCP client socket — still hidden inside this computation — is
-closed before the failure is reported, and the failure is the TLS layer's
+outstanding, the pinned connection — still hidden inside this computation — is
+closed before the failure is reported, and the failure is the TLS adapter's
 `.timeout` constructor. No deadline leaves the preface read unbounded, which is
 how every call without one behaves.
 
@@ -530,7 +571,7 @@ def connect (endpoint : Endpoint) (prefaceDeadlineMs : Option Nat := none) :
   let hooks ← (liftIO LeanIn.Runtime.Hooks.new :
     LeanIn.Task.EAsync Error LeanIn.Runtime.Hooks)
   let clock := LeanIn.Runtime.Clock.live hooks
-  connectWith hooks clock endpoint prefaceDeadlineMs
+  connectWith hooks clock none endpoint prefaceDeadlineMs
 
 /-- Stash the carrier bytes past `readSize` for the next read. -/
 private def stashSuffix (channel : Channel) (bytes : ByteArray) : IO Unit :=
@@ -573,7 +614,7 @@ def read? (channel : Channel) :
         match ← liftIO (takeSuffix channel.suffix channel.readSize) with
         | some bytes => return some bytes
         | none =>
-          match ← fromTransport ((LeanIn.Net.Tcp.transport).recv client channel.readSize) with
+          match ← fromTransport ((LeanIn.Net.Tcp.PinnedClient.transport).recv client channel.readSize) with
           | some bytes => trimRead channel bytes
           | none => return none
     | .tls stream preface => do
@@ -583,7 +624,7 @@ def read? (channel : Channel) :
           match ← liftIO (takeSuffix channel.suffix channel.readSize) with
           | some bytes => return some bytes
           | none =>
-            match ← fromTransport (LeanIn.Net.Tls.recv stream channel.readSize) with
+            match ← fromTransport (Tls.recv stream channel.readSize) with
             | some bytes => trimRead channel bytes
             | none => return none
     | .ws client => fromWebSocket (WebSocket.recv client)
@@ -641,14 +682,14 @@ def readCancelable? (channel : Channel) (stop : LeanIn.Task.Task Unit)
   admittedRead channel (match channel.connected with
     | .tcp client =>
         readCancelableSuffix channel (fun () =>
-          recvCancelable LeanIn.Net.Tcp.transport client channel.hooks
+          recvCancelable LeanIn.Net.Tcp.PinnedClient.transport client channel.hooks
             channel.clock stop deadline)
     | .tls stream preface => do
         match ← liftIO (takePreface preface channel.readSize) with
         | some bytes => return (some (some bytes))
         | none =>
             readCancelableSuffix channel (fun () =>
-              recvCancelable (LeanIn.Net.Tls.Stream.transport stream) stream
+              recvCancelable (Tls.Stream.transport stream) stream
                 channel.hooks channel.clock stop deadline)
     | .ws client => fromWebSocket (WebSocket.recv? client stop deadline)
     | .wss client => fromWebSocket (WebSocket.recv? client stop deadline))
@@ -664,9 +705,9 @@ def write (channel : Channel) (bytes : ByteArray) :
     LeanIn.Task.EAsync OperationError Unit :=
   match channel.connected with
   | .tcp client =>
-      fromTransport ((LeanIn.Net.Tcp.transport).sendAll client #[bytes])
+      fromTransport ((LeanIn.Net.Tcp.PinnedClient.transport).sendAll client #[bytes])
   | .tls stream _ =>
-      fromTransport (LeanIn.Net.Tls.sendAll stream #[bytes])
+      fromTransport (Tls.sendAll stream #[bytes])
   | .ws client =>
       fromWebSocket (WebSocket.sendBinary client bytes)
   | .wss client =>
@@ -674,8 +715,9 @@ def write (channel : Channel) (bytes : ByteArray) :
 
 /-- Release the connection.
 
-The first close tears the connection down: a plain TCP client closes its
-socket. A TLS stream sends `close_notify` and closes the socket it owns. A
+The first close tears the connection down: a plain pinned client closes its
+connection. A TLS stream sends `close_notify` and closes the pinned client it
+owns. A
 WebSocket route sends a normal close frame, waits for the peer's answer within
 the layer's bound, and releases the transport. A read already outstanding owns
 the connection, so that route releases it directly instead of adding a frame.
@@ -697,9 +739,9 @@ the carrier's own behaviour, not a promise this operation adds.
 def close (channel : Channel) : LeanIn.Task.EAsync OperationError Unit :=
   match channel.connected with
   | .tcp client =>
-      fromTransport ((LeanIn.Net.Tcp.transport).close client)
+      fromTransport ((LeanIn.Net.Tcp.PinnedClient.transport).close client)
   | .tls stream _ =>
-      fromTransport (LeanIn.Net.Tls.close stream)
+      fromTransport (Tls.close stream)
   | .ws client => fromWebSocket (WebSocket.close client)
   | .wss client => fromWebSocket (WebSocket.close client)
 
@@ -710,22 +752,28 @@ namespace Testing
 
 /-- **Test-only:** connect a channel on a harness clock.
 
-The connection is built by the same `connectWith` sequence as `connect`, so
-every route — including the WebSocket session's retained clock — uses the
-harness clock for timer operations. The harness's virtual instant is already
-the monotone nanosecond reading `Clock.now` contractually reports, so the clock
-is installed unchanged. A scenario run with
-`Runtime.runVirtual harness executor …` then advances an armed deadline on an
-idle round instead of waiting on the wall clock, and may also call
-`Runtime.HarnessClock.advance` explicitly. The connect-time preface read is left
-unbounded, so no wall-clock deadline enters such a scenario. -/
+The connection is built by the same `connectWith` sequence as `connect`, so the
+channel and its public reads — including a WebSocket session's retained clock —
+use the harness clock for timer operations. The TLS stream is the one exception:
+it is established on the test-only `Tls.Testing.detachedLiveClock`, whose sleeps
+and deadlines keep real time and arm on the default context instead of on the
+loop's wheel that this harness clock drives. Only the TLS stream's own pump,
+close and handshake timers take that route; a public read, stop or deadline
+still races the harness clock. The harness's virtual instant is the monotone
+nanosecond reading reported by `Clock.now`, and the public channel keeps that
+clock unchanged. Tests must run this while the carrier's `PinnedClient` owner
+loop is active, using the suite's `withCarrierLoop` and `runWith` virtual
+driver. That driver advances `harness` within the owner-loop lifetime;
+`Runtime.runVirtual` without a carrier owner loop is unsupported. The
+connect-time preface read is left unbounded, so no wall-clock deadline enters
+such a scenario. -/
 def connectWithHarnessClock (harness : LeanIn.Runtime.HarnessClock)
     (endpoint : Endpoint) :
     LeanIn.Task.EAsync Error Channel := do
   let hooks ← (liftIO LeanIn.Runtime.Hooks.new :
     LeanIn.Task.EAsync Error LeanIn.Runtime.Hooks)
   let clock := LeanIn.Runtime.HarnessClock.clock harness
-  connectWith hooks clock endpoint none
+  connectWith hooks clock (some Tls.Testing.detachedLiveClock) endpoint none
 
 end Testing
 
