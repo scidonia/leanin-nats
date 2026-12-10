@@ -225,6 +225,44 @@ their overlap rather than consuming an interface.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 9,
+      "source": "#steering",
+      "reason": "The new wildcard route makes the advertised route lists incomplete; S2 corrects them with the change",
+      "changes": [
+        {
+          "item": "S2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Nats/Service/Handler.lean",
+            "Nats/Service/Session.lean",
+            "Nats/Service/Invariants.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "README.md",
+            "packages/transport-leanin/README.md",
+            "docs/architecture.md"
+          ],
+          "to": [
+            "Nats/Service/Handler.lean",
+            "Nats/Service/Session.lean",
+            "Nats/Service/Invariants.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "README.md",
+            "packages/transport-leanin/README.md",
+            "docs/architecture.md",
+            "AGENTS.md",
+            "code_map/boundaries.md",
+            "packages/README.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/service-model",
@@ -271,7 +309,10 @@ their overlap rather than consuming an interface.
         "packages/transport-leanin/tests/L4-service.contract.md",
         "README.md",
         "packages/transport-leanin/README.md",
-        "docs/architecture.md"
+        "docs/architecture.md",
+        "AGENTS.md",
+        "code_map/boundaries.md",
+        "packages/README.md"
       ],
       "overlap": "serialize",
       "order": 1,
