@@ -150,13 +150,14 @@ Phase 2a adds the pure client model: `Headers`, `Msg`, `Subject`,
 which is pure on the same terms — a contract, a handler that returns its answer
 with the proof that it keeps that contract, and the pure session that emits the
 publish effect for that answer. Phase 2b's driver and TCP carrier are in
-`packages/transport-tcp`, whose client retries an established loss and replays
-retained state from its own loop; that package also carries verified direct
-`tls://` through the shared `sc_tls` v0.6.0 session. The core's pure
-`Nats.Client.Recovery` states the retry, wait, bounded-writer and replay-order
-decisions. The WebSocket transport in `packages/transport-ws` carries `ws://` and
-verified `wss://` over `WebSocketStd` and a direct `sc_tls` v0.6.0 requirement,
-and its client takes those decisions from the shared module.
+`packages/transport-tcp`, whose client owns the transport loop and carrier I/O;
+the shared `Nats.Client.Recovery` decisions — the retry, the wait and the replay
+order — govern its retry of an established loss and replay of retained state, as
+they do for the WebSocket and LeanIn clients, while bounded offline-writer
+admission belongs to the shared `Nats.Client.Session`. The TCP package also
+carries verified direct `tls://` through the shared `sc_tls` v0.6.0 session.
+The WebSocket transport in `packages/transport-ws` carries `ws://` and verified
+`wss://` over `WebSocketStd` and a direct `sc_tls` v0.6.0 requirement.
 Phase 3's `packages/auth` supplies token and user/password credentials, and
 `packages/auth-nkey` implements the signer seam with the NKey, seeded-JWT and
 bearer-JWT credentials. Phase 4's `wss://` and direct `tls://` carriers exist.
@@ -622,10 +623,11 @@ Reconnect and subscription replay are carried out by the client over state the
 session already retains: `Nats.Client.Session.onLoss` resets the connection-local
 state, and the TCP loop retries the retained endpoint, replays the subscriptions,
 writes the publications accepted while offline, then re-arms the queued flushes.
-The pure decisions — whether to retry, the attempt, its wait, the bounded
-writer's admission and the replay order — are stated in the core's
-`Nats.Client.Recovery`, which the WebSocket and LeanIn clients use on every
-carrier they build; the TCP loop keeps its own copy of those rules. `CONNECT`
+The adapter classifies failures; `Nats.Client.Recovery` makes the retry
+decision and handles attempt accounting, jitter/deadline and replay order for
+the TCP, WebSocket and LeanIn clients. The shared `Nats.Client.Session`
+retains bounded-writer admission, while the TCP loop retains carrier-specific
+I/O and effects. `CONNECT`
 advertises `no_responders` whenever the server announced headers, so a request
 to a subject nobody subscribes to settles as `noResponders` on the server's
 status-503 header, and a request a live subscriber receives but does not answer
@@ -741,8 +743,9 @@ guarantee.
 Reconnect is the clients' and the session's. A transport supplies the same seam
 and no protocol; the machine retains the subscription table and outbound policy,
 and the session's `onLoss` and `replayOnRecovery` operations replay them. The
-WebSocket and LeanIn clients perform that on every carrier they build through the
-shared `Nats.Client.Recovery` decisions, with `allowReconnect` defaulting true and
+TCP, WebSocket and LeanIn clients perform that through the shared
+`Nats.Client.Recovery` decisions — the WebSocket and LeanIn clients on every
+carrier they build — with `allowReconnect` defaulting true and
 `retryOnFailedConnect` false. A WebSocket protocol, text or bounds refusal, a
 malformed frame remainder, a greeting that demands a credential none was supplied
 for (`.handshake .authRequired`), a command refusal, a failed caller effect, and a
