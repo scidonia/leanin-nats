@@ -1,0 +1,141 @@
+# Roadmap: service model, unfiled-by-LeanIn work
+
+## 1. Purpose
+
+Continue nats-lean's service-model work with the items that do not wait on LeanIn. The
+target model is one connection of any supported scheme (tcp/tls/ws/wss), handlers
+registered on subjects (optionally wildcarded) or JetStream consumers, work fanned across
+executors, handlers that reply and/or send, and uniform reconnect. This roadmap covers
+the parts of that model that are actionable today; the fan-out dispatch and handler
+request/reply wait on `leanin#117` and `leanin#73` and are not items here.
+
+## 2. Items
+
+| id | item | profile | outcome |
+| --- | --- | --- | --- |
+| S1 | Unified reconnect | Standard | `transport-tcp` imports `Nats.Client.Recovery`; its duplicate loss/retry/replay policy is gone; the same reconnect red->green is observed for tcp and tls, with ws/wss already on the shared layer. |
+| S2 | Wildcard responder | Assurance | wildcard subject handlers are served by the same responder runtime as exact subjects, with the wildcard pure model unchanged and routing observed. |
+| S3 | Handler-issued messages | Assurance | a handler can publish its own messages on the connection before completing its answer; handler request/reply stays out until `leanin#73`. |
+
+S2 and S3 share the service core and serialize; S1 is independent.
+
+## 3. Interfaces
+
+None declared: S1 shares no identifier with S2/S3, and S2/S3 take the serialize class for
+their overlap rather than consuming an interface.
+
+## 4. Notes
+
+- Evidence is a red before the change and green after, on the owned surfaces; a test that
+  passes before the change is not evidence.
+- The dispatch implementation (`nats-lean#116`, gated on `leanin#117`), handler
+  request/reply (`leanin#73`), mailbox ordering (`leanin#115`), and the proof-adoption
+  pairs (`leanin#112`-`#114`) are deliberately out of scope.
+- The gate is `nix flake check`.
+
+```json
+{
+  "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#steering",
+      "reason": "S2 owns only the service files it edits; its whole-directory claim made S1's existing Nats/Service/Runtime import look like a missing edge",
+      "changes": [
+        {
+          "item": "S2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Nats/Service",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean"
+          ],
+          "to": [
+            "Nats/Service/Handler.lean",
+            "Nats/Service/Session.lean",
+            "Nats/Service/Invariants.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean"
+          ],
+          "basis": "boundary"
+        }
+      ]
+    }
+  ],
+  "collector": "dag/service-model",
+  "base": "origin/main",
+  "merge": "merge",
+  "delivery": "pr",
+  "ci": "advisory",
+  "gate": "nix flake check",
+  "interfaces": [],
+  "settlements": [],
+  "items": [
+    {
+      "id": "S1",
+      "title": "Unify the TCP reconnect on the shared recovery layer",
+      "outcome": "transport-tcp imports Nats.Client.Recovery and its duplicate loss/retry/replay policy is deleted; the existing TCP reconnect contracts and per-scheme selectors observe the same red->green for tcp and tls, with ws/wss already covered by the shared layer.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "packages/transport-tcp/"
+      ],
+      "overlap": "advisory",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "the transport-tcp reconnect selectors red before and green after",
+        "the duplicate policy's call sites (handleLoss, waitRetryDelay, replay) are gone from the TCP client and the shared Recovery decisions are used instead",
+        "a per-scheme reconnect selector table for tcp, tls, ws, wss naming the shared layer each uses"
+      ],
+      "commit": "transport-tcp: use the shared reconnect recovery layer"
+    },
+    {
+      "id": "S2",
+      "title": "Wildcard service responder",
+      "outcome": "A client can register wildcard subject handlers and receive matching messages through the same responder runtime as exact subjects; the wildcard pure model is unchanged and the runtime routes a message to the matching handlers.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Nats/Service/Handler.lean",
+        "Nats/Service/Session.lean",
+        "Nats/Service/Invariants.lean",
+        "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean"
+      ],
+      "overlap": "serialize",
+      "order": 1,
+      "overlapNote": "S2 and S3 both edit Nats/Service/Handler.lean and the LeanIn Service.lean; S2 lands first.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "a wildcard registration contract red before and green after",
+        "a message matching a wildcard pattern is delivered to the matching handler and not to a non-matching one",
+        "the exact-subject service contracts remain green"
+      ],
+      "commit": "service: serve wildcard subject handlers"
+    },
+    {
+      "id": "S3",
+      "title": "Handler-issued messages",
+      "outcome": "A service handler can publish its own messages on the same connection before completing its answer; request/reply from a handler stays out of scope until leanin#73.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Nats/Service/Handler.lean",
+        "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean"
+      ],
+      "overlap": "serialize",
+      "order": 2,
+      "overlapNote": "Shares Nats/Service/Handler.lean and the LeanIn Service.lean with S2; lands after it.",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "a handler publishes an arbitrary subject during its execution and the peer observes those bytes before the reply",
+        "the handler contract still returns exactly one answer",
+        "the existing service contracts remain green"
+      ],
+      "commit": "service: let handlers publish their own messages"
+    }
+  ]
+}
+```
