@@ -68,7 +68,7 @@ lives under `packages/` as its own Lake package:
 | `auth-nkey/` | seed-only NKey, seeded `.creds` JWT and bearer JWT; Ed25519 via OpenSSL | the core, OpenSSL |
 | `transport-tcp/` | the socket reader/writer, the plaintext `nats://` feed loop, verified direct `tls://` on the same socket through the shared `sc_tls` v0.6.0 session, the TCP operations over the shared responder runtime, the two JetStream primitives a one-shot pull needs — a reply-capable publish and a batch fetch on a `FETCH.<inboxId>.<counter>` inbox, classified and counted by the core's `Nats.JetStream.Fetch` model — and a submit adapter (`NatsTransport/JetStream.lean`) that compiles and drives the core's `Submit` model; the adapter is not an advertised route, and its `submit` path is exercised by JS1–JS3 through `JetStreamServiceCaller` under the service's local `nats-server` v2.15.3 scenarios — service-composition coverage, not a dedicated adapter-package br…
 | `transport-ws/` | the RFC 6455 upgrade and binary carrier over `WebSocketStd` from `sc-http-lean` v0.15.0 (`packages/transport-ws/lakefile.lean:38`), plaintext `ws://` or verified `wss://` through the shared `sc_tls` v0.6.0 session this package requires directly (overriding the one its WebSocket client's graph carries), the read loop, the WebSocket operations over the same responder runtime, the same reply-capable publish and one-shot batch fetch as the TCP package, and a submit adapter (`NatsTransport/WS/JetStream.lean`) that compiles and drives the core's `Submit` model; the adapter is not an advertised route and has no broker contract | the core, `sc-http-lean` v0.15.0 (`websocket-std`, `http`, `transport-std`), `sc_tls` v0.6.0 (direct) |
-| `transport-leanin/` | the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, built on the shared `Http.WebSocket` codecs over LeanIn v0.10.1's pinned TCP carrier, and the public client over the core session, including bounded JetStream reply-stream fetch; its TLS decision is the package's own `Tls.lean` over the inherited `sc_tls` v0.6.0 session's OpenSSL bridge, the same shared session the other carriers use; the JetStream runtime adapts the core Flow, Pull, and Push loops over LeanIn; its four service entry points and per-invocation responder shells serve the core `Nats.Service.Session` transitions, and its JetStream transport adapter is present | the core, LeanIn v0.10.1 (`ec6b1f40544c9cc85df16b66decbe06ea97eab35`; inherited `sc_tls` v0.6.0 at `de0adf131e4ee262e2ec9777b2f5fe9084857970`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.15.0 (`http` codecs) |
+| `transport-leanin/` | the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, built on the shared `Http.WebSocket` codecs over LeanIn v0.10.1's pinned TCP carrier, and the public client over the core session, including bounded JetStream reply-stream fetch; its TLS decision is the package's own `Tls.lean` over the inherited `sc_tls` v0.6.0 session's OpenSSL bridge, the same shared session the other carriers use; the JetStream runtime adapts the core Flow, Pull, and Push loops over LeanIn; its five service entry points and per-invocation responder shells serve the core exact-key and wildcard session transitions, and its JetStream transport adapter is present | the core, LeanIn v0.10.1 (`ec6b1f40544c9cc85df16b66decbe06ea97eab35`; inherited `sc_tls` v0.6.0 at `de0adf131e4ee262e2ec9777b2f5fe9084857970`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.15.0 (`http` codecs) |
 
 All five exist. A package is added when its work starts, not before.
 
@@ -76,10 +76,10 @@ All five exist. A package is added when its work starts, not before.
 (`nix develop -c bash -c 'cd packages/transport-leanin && lake build'`);
 `scripts/check.sh` builds its four contract drivers and runs a partial
 selector list (full list: `scripts/check.sh:108-139`), leaving its TLS and `wss://`
-selectors in the slow set. The four service entry points — `start`,
-`startMachine`, `startQueueGroup` and `startMachineQueueGroup` — are in this
-tree: each call builds its own responder shell over the supplied client and
-serves the core responder model. The queue-group routes have no approved
+selectors in the slow set. The five service entry points — `start`,
+`startMachine`, `startWildcard`, `startQueueGroup` and `startMachineQueueGroup`
+— are in this tree: each call builds its own responder shell over the supplied
+client and serves the core responder model. The queue-group routes have no approved
 path-specific route contract and the service topology outcomes C1, C2, C3, C5,
 C6 and C9 remain open. `NatsTransport/LeanIn/JetStream.lean` supplies the
 JetStream adapter, and `packages/transport-leanin/README.md` states the current

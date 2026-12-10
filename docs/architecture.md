@@ -164,13 +164,13 @@ bearer-JWT credentials. Phase 4's `wss://` and direct `tls://` carriers exist.
 `packages/transport-leanin` supplies the same four carriers with the shared
 `Http.WebSocket` codecs over LeanIn's own runtime and pinned socket, with this
 package's verified TLS stream, and its client shares the recovery policy on all
-four; its four service entry points —
-`start`, `startMachine`, `startQueueGroup` and `startMachineQueueGroup` — each
-build a responder shell over the supplied client and serve the core
-`Nats.Service.Session` transitions, and its JetStream adapter and runtime are in
-the tree. The queue-group routes have no approved route contract and their
-delivery behavior is not claimed; the service topology outcomes C1, C2, C3, C5,
-C6 and C9 remain open.
+four; its five service entry points —
+`start`, `startMachine`, `startWildcard`, `startQueueGroup` and
+`startMachineQueueGroup` — each build a responder shell over the supplied
+client and serve the core service session transitions, and its JetStream
+adapter and runtime are in the tree. The queue-group routes have no approved
+route contract and their delivery behavior is not claimed; the service topology
+outcomes C1, C2, C3, C5, C6 and C9 remain open.
 
 ## The invariant
 
@@ -240,9 +240,9 @@ The machine is data, which is why:
   own TCP and verified TLS carriers, the shared `Http.WebSocket` codecs supply
   the WebSocket layer, and `packages/transport-leanin`
   now carries `nats://`, `tls://`, `ws://` and `wss://` over them through one
-  public channel and client; each of its four service entry points builds its
-  own responder shell over the client it is given and serves the core
-  `Nats.Service.Session` transitions, and its JetStream adapter and runtime are
+  public channel and client; its five service entry points build their own
+  responder shells over the client they are given and serve the core exact-key
+  and wildcard session transitions, and its JetStream adapter and runtime are
   in the tree.
 
 ## The pure client session
@@ -350,14 +350,21 @@ subject the request arrived on together with the proof that its handler's patter
 matches it. Its fifteen results are audited with the exact-key model's in the
 service gate (`Nats/Service/Invariants.lean`:
 `:21,24,27,30,48,73,82,109,124,141,157,173,189,205,220`).
-Neither route has a server-side subscription: matching is the model's own, and the
-runtime's setup subscribes only to the exact keys it is handed.
+Neither pure model carries a subscription: matching is the model's own. The core
+runtime's setup subscribes only the exact keys it is handed; the LeanIn
+transport adds a separate route that subscribes supplied patterns (below).
 
-The wildcard model is a model only. `Nats.Service.Runtime.Ops` subscribes one exact
-key and publishes one response per completion, so no transport serves the
-wildcard fan-out; the cover results under `Nats/Subject/` are retained theory,
-used by the subject model and its proofs, with no runtime or transport route
-using them. The served service is the exact-key model.
+The core responder runtime, `Nats.Service.Runtime.Ops`, is exact-key: it
+subscribes one exact key and publishes one response per completion, so the TCP
+and WebSocket transports serve the exact-key model only. The wildcard model is
+served by the LeanIn transport's `Nats.Transport.LeanIn.Service.startWildcard`
+— a no-group route with one subscription per distinct supplied pattern, on the
+same executor, model mutex, shell and publication path as its exact-key
+`start`, where every matching handler runs once and overlapping deliveries are
+dropped to the earliest registered matching pattern. The model and the core
+route are unchanged. The cover results under `Nats/Subject/` are retained
+theory, used by the subject model and its proofs, with no runtime or transport
+route using them.
 
 **The session holds accepted work as data.** `Session.State` is a phase, the
 request ids already accepted, and the pending entries still waiting for

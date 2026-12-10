@@ -525,10 +525,11 @@ thirteen service results above plus its fifteen wildcard-routing, six subject an
 wildcard-cover names. The JetStream gate's 6 are the four consumer results above, the
 fetch receive bound and the delivery-engine result; the delivery theorem is also
 audited beside its model (`Nats/JetStream/Invariants/Delivery.lean:947-948`), so a
-build reports it twice while the 164 counts it once. The wildcard-routing and cover
-names are model-only: no runtime
-or transport route drives them; the cover functions are used by the subject model and
-its proofs.
+build reports it twice while the 164 counts it once. The wildcard-routing names are
+served by the LeanIn transport's
+`Nats.Transport.LeanIn.Service.startWildcard`; the cover results remain unserved,
+with no runtime or transport route calling them, and the cover functions are used
+by the subject model and its proofs.
 The gate is the evidence for C20: a theorem resting on `sorryAx` or on any other axiom
 cannot pass, and the report makes each theorem's actual set visible rather than leaving
 a silent pass. What the gate does not do is establish a statement's meaning; a clean

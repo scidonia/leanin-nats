@@ -1447,9 +1447,11 @@ allowlist, the mechanism and the failure behaviour are the connection gate's
 (`Nats/Connection/Invariants.lean:48-81`); this module adds names,
 and `Nats.lean:25` imports it, so the default library build runs all 38.
 
-The wildcard-routing model and the cover results are model-only: no runtime or
-transport route drives them; the cover functions are used by the subject model and
-its proofs. The exact-key model is the served one.
+The wildcard-routing model is served by the LeanIn transport's
+`Nats.Transport.LeanIn.Service.startWildcard`; the cover results remain unserved,
+with no runtime or transport route calling them, and the cover functions are used
+by the subject model and its proofs. The core runtime serves the exact-key model,
+which the LeanIn `start` route keeps.
 
 The service model has no group in `NatsTest`: its concrete evidence is the witness
 beside each theorem, not a check. The transport packages' `service` checks exercise
