@@ -304,6 +304,49 @@ their overlap rather than consuming an interface.
           ]
         }
       ]
+    },
+    {
+      "revision": 11,
+      "source": "#steering",
+      "reason": "The wildcard route falsifies the current-state code-map claim in modules.md; S2 corrects it with the change",
+      "changes": [
+        {
+          "item": "S2",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "Nats/Service/Handler.lean",
+            "Nats/Service/Session.lean",
+            "Nats/Service/Invariants.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ServicePeers.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "README.md",
+            "packages/transport-leanin/README.md",
+            "docs/architecture.md",
+            "AGENTS.md",
+            "code_map/boundaries.md",
+            "packages/README.md"
+          ],
+          "to": [
+            "Nats/Service/Handler.lean",
+            "Nats/Service/Session.lean",
+            "Nats/Service/Invariants.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ServicePeers.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "README.md",
+            "packages/transport-leanin/README.md",
+            "docs/architecture.md",
+            "AGENTS.md",
+            "code_map/boundaries.md",
+            "code_map/modules.md",
+            "packages/README.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/service-model",
@@ -354,6 +397,7 @@ their overlap rather than consuming an interface.
         "docs/architecture.md",
         "AGENTS.md",
         "code_map/boundaries.md",
+        "code_map/modules.md",
         "packages/README.md"
       ],
       "overlap": "serialize",
