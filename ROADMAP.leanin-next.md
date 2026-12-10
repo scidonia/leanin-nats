@@ -625,6 +625,37 @@ prepared now and dispatched once the external release lands.
           "to": "The service-supplied capability route is blocked on LeanIn #77 (service handler affinity), deferred to 0.11; no partial is claimed."
         }
       ]
+    },
+    {
+      "revision": 20,
+      "source": "#steering",
+      "reason": "X2 needs the example manifests that resolve LeanIn, not the whole examples tree",
+      "changes": [
+        {
+          "item": "X2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin/NatsTransport/LeanIn/Client.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractClient.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/tests/L2-client-tcp.contract.md",
+            "packages/transport-leanin/tests/L4-service.contract.md"
+          ],
+          "to": [
+            "packages/transport-leanin",
+            "flake.nix",
+            "flake.lock",
+            "README.md",
+            "AGENTS.md",
+            "docs/architecture.md",
+            "examples/*/lake-manifest.json"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -706,13 +737,13 @@ prepared now and dispatched once the external release lands.
         "X1"
       ],
       "ownedPaths": [
-        "packages/transport-leanin/NatsTransport/LeanIn/Client.lean",
-        "packages/transport-leanin/NatsTransport/LeanIn/Channel.lean",
-        "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ContractClient.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
-        "packages/transport-leanin/tests/L2-client-tcp.contract.md",
-        "packages/transport-leanin/tests/L4-service.contract.md"
+        "packages/transport-leanin",
+        "flake.nix",
+        "flake.lock",
+        "README.md",
+        "AGENTS.md",
+        "docs/architecture.md",
+        "examples/*/lake-manifest.json"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
