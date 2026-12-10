@@ -622,10 +622,11 @@ Reconnect and subscription replay are carried out by the client over state the
 session already retains: `Nats.Client.Session.onLoss` resets the connection-local
 state, and the TCP loop retries the retained endpoint, replays the subscriptions,
 writes the publications accepted while offline, then re-arms the queued flushes.
-The pure decisions — whether to retry, the attempt, its wait, the bounded
-writer's admission and the replay order — are stated in the core's
-`Nats.Client.Recovery`, which the WebSocket and LeanIn clients use on every
-carrier they build; the TCP loop keeps its own copy of those rules. `CONNECT`
+The pure recovery decisions — retry eligibility, attempt accounting,
+jitter/deadline and replay order — are stated in `Nats.Client.Recovery`,
+which the TCP, WebSocket and LeanIn clients use. The shared
+`Nats.Client.Session` retains bounded-writer admission, while the TCP loop
+retains carrier-specific I/O and effects. `CONNECT`
 advertises `no_responders` whenever the server announced headers, so a request
 to a subject nobody subscribes to settles as `noResponders` on the server's
 status-503 header, and a request a live subscriber receives but does not answer
