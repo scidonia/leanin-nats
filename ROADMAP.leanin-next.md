@@ -656,6 +656,38 @@ prepared now and dispatched once the external release lands.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 21,
+      "source": "#steering",
+      "reason": "The LeanIn pin prose reaches AGENTS.md and packages/README.md; X2 owns those current-state claims",
+      "changes": [
+        {
+          "item": "X2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin",
+            "flake.nix",
+            "flake.lock",
+            "README.md",
+            "AGENTS.md",
+            "docs/architecture.md",
+            "examples/*/lake-manifest.json"
+          ],
+          "to": [
+            "packages/transport-leanin",
+            "flake.nix",
+            "flake.lock",
+            "README.md",
+            "AGENTS.md",
+            "packages/README.md",
+            "docs/architecture.md",
+            "examples/*/lake-manifest.json"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -742,6 +774,7 @@ prepared now and dispatched once the external release lands.
         "flake.lock",
         "README.md",
         "AGENTS.md",
+        "packages/README.md",
         "docs/architecture.md",
         "examples/*/lake-manifest.json"
       ],
