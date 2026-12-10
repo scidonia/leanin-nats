@@ -688,6 +688,40 @@ prepared now and dispatched once the external release lands.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 22,
+      "source": "#steering",
+      "reason": "The LeanIn TLS/pin boundary claim lives in code_map/boundaries.md; X2 owns it",
+      "changes": [
+        {
+          "item": "X2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin",
+            "flake.nix",
+            "flake.lock",
+            "README.md",
+            "AGENTS.md",
+            "packages/README.md",
+            "docs/architecture.md",
+            "examples/*/lake-manifest.json"
+          ],
+          "to": [
+            "packages/transport-leanin",
+            "flake.nix",
+            "flake.lock",
+            "README.md",
+            "AGENTS.md",
+            "packages/README.md",
+            "docs/architecture.md",
+            "code_map/boundaries.md",
+            "examples/*/lake-manifest.json"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -776,6 +810,7 @@ prepared now and dispatched once the external release lands.
         "AGENTS.md",
         "packages/README.md",
         "docs/architecture.md",
+        "code_map/boundaries.md",
         "examples/*/lake-manifest.json"
       ],
       "profile": "Assurance",
