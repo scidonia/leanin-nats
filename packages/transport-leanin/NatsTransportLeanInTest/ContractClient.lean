@@ -5330,7 +5330,7 @@ private def wss6Body (material : WssMaterial)
   let _ ← Task.MonadAsync.spawn (peer.serve hooks clock)
   match ← captureClient (Nats.Transport.LeanIn.Client.start
       { endpoint := .wss "127.0.0.1" peer.port { caFile := some material.ca },
-        connectTimeoutMs := 5000 }) with
+        connectTimeoutMs := 5000, allowReconnect := false }) with
   | .error error =>
     pure (startFailureRelations "wss-start-succeeds"
       ["wss-truncation-keeps-nested-transport", "wss-truncation-peer-observed"] error)
@@ -6444,7 +6444,8 @@ private def fetchEndedBody {cap : Nat} (peer : FetchPeer)
       Nats.JetStream.Fetch.Batch)))
   let config : Nats.Transport.LeanIn.Config :=
     { endpoint := .tcp "127.0.0.1" peer.port 65536,
-      connectTimeoutMs := 5000, inboxId := fetchInboxId }
+      connectTimeoutMs := 5000, inboxId := fetchInboxId,
+      allowReconnect := false }
   let client ←
     match ← captureClient
         (Nats.Transport.LeanIn.Client.Testing.startWithFetchClock config clock) with

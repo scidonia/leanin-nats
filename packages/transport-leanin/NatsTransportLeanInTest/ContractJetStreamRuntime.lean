@@ -1129,7 +1129,8 @@ private def flowTimeoutBody {cap : Nat} (peer : Peer)
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
   let client ← startClient
     { endpoint := .tcp "127.0.0.1" peer.port 65536,
-      connectTimeoutMs := 5000, inboxId := "l6flowtimeout" }
+      connectTimeoutMs := 5000, inboxId := "l6flowtimeout",
+      allowReconnect := false }
   let handle : Runtime.Handle Task.Item cap := Runtime.handle executor
   let pool ← liftIOAsync (Runtime.BlockingPool.new 2)
   let handler : Nats.Msg → Option Nats.JetStream.Ack.AckAddress →
@@ -1223,7 +1224,8 @@ private def pushBody {cap : Nat} (peer : Peer)
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
   let client ← startClient
     { endpoint := .tcp "127.0.0.1" peer.port 65536,
-      connectTimeoutMs := 5000, inboxId := "l6push" }
+      connectTimeoutMs := 5000, inboxId := "l6push",
+      allowReconnect := false }
   let handle : Runtime.Handle Task.Item cap := Runtime.handle executor
   let pool ← liftIOAsync (Runtime.BlockingPool.new 2)
   let failed ← liftIOAsync (IO.mkRef false)
