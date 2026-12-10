@@ -515,6 +515,46 @@ prepared now and dispatched once the external release lands.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 17,
+      "source": "#steering",
+      "reason": "C5's selector/count correction includes AGENTS.md; it joins T3",
+      "changes": [
+        {
+          "item": "T3",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-ws",
+            "packages/transport-leanin",
+            "Nats/Client/Recovery.lean",
+            "NatsTest",
+            "NatsTest.lean",
+            "Nats.lean",
+            "README.md",
+            "docs/architecture.md",
+            "docs/leanin-transport-roadmap.md",
+            "code_map/boundaries.md",
+            "code_map/modules.md"
+          ],
+          "to": [
+            "packages/transport-ws",
+            "packages/transport-leanin",
+            "Nats/Client/Recovery.lean",
+            "NatsTest",
+            "NatsTest.lean",
+            "Nats.lean",
+            "README.md",
+            "AGENTS.md",
+            "docs/architecture.md",
+            "docs/leanin-transport-roadmap.md",
+            "code_map/boundaries.md",
+            "code_map/modules.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -732,6 +772,7 @@ prepared now and dispatched once the external release lands.
         "NatsTest.lean",
         "Nats.lean",
         "README.md",
+        "AGENTS.md",
         "docs/architecture.md",
         "docs/leanin-transport-roadmap.md",
         "code_map/boundaries.md",
