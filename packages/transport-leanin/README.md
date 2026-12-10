@@ -336,13 +336,16 @@ publishes every answer on it; because a LeanIn client negotiates `echo:false`
 with a protocol-1 server, a caller must request on a different client. Several
 invocations may serve one process, each over its own client and shell.
 
-The four entry points, all in `Nats.Transport.LeanIn.Service`, are:
+The five entry points, all in `Nats.Transport.LeanIn.Service`, are:
 
 ```lean
 Service.start (client : Client) (service : Nats.Service.Service)
   (subjects : List String) : LeanIn.Task.EAsync ClientError Responder
 Service.startMachine {Env : Type} (client : Client) (env : Env)
   (bundles : List (MachineHandler Env)) (subjects : List String) :
+  LeanIn.Task.EAsync ClientError Responder
+Service.startWildcard (client : Client)
+  (service : Nats.Service.Wildcard.Service) (subjects : List String) :
   LeanIn.Task.EAsync ClientError Responder
 Service.startQueueGroup (client : Client) (service : Nats.Service.Service)
   (subjects : List String) (queueGroup : String) :
@@ -351,6 +354,14 @@ Service.startMachineQueueGroup {Env : Type} (client : Client) (env : Env)
   (bundles : List (MachineHandler Env)) (subjects : List String)
   (queueGroup : String) : LeanIn.Task.EAsync ClientError Responder
 ```
+
+`startWildcard` is the third no-group route and takes no queue-group parameter.
+It serves `Nats.Service.Wildcard.Service` through the same executor, model
+mutex, shell and publication path, subscribing one subscription per distinct
+supplied pattern. Each handler whose pattern matches an arriving subject runs
+once per request even when registered patterns overlap: the earliest registered
+matching pattern owns the concrete subject, and the copies delivered to the
+other matching subscriptions are dropped.
 
 The ordinary pair (`start`, `startMachine`) has no queue-group parameter; the
 grouped pair (`startQueueGroup`, `startMachineQueueGroup`) adds
@@ -565,9 +576,11 @@ that skips verification.
   heartbeat, none of which this recovery adds.
 - `Client.publish client subject payload (headers : Option Nats.Headers.HeaderBlock := none)`
   emits a `PUB` for `none` and an `HPUB` carrying the block for `some`.
-- The four service entry points are present: `start` and `startMachine` for the
-  no-group routes, and `startQueueGroup` and `startMachineQueueGroup` for the
-  queue-group routes. There is no approved path-specific service route
+- The five service entry points are present: `start`, `startMachine` and
+  `startWildcard` for the no-group routes, and `startQueueGroup` and
+  `startMachineQueueGroup` for the queue-group routes. `start` and `startMachine`
+  subscribe exact subject keys only, and `startWildcard` subscribes the supplied
+  patterns. There is no approved path-specific service route
   contract: the queue-group routes' subscription and delivery behavior is not
   claimed, and the service topology outcomes C1, C2, C3, C5, C6 and C9 remain
   open. The service driver carries the `service`, `machine`, `drain` and

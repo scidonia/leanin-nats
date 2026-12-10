@@ -333,3 +333,140 @@ absent `UNSUB` here is evidence about the closed connection rather than about
 the log; the fatal response, the recorded `SUB`, that absent `UNSUB` and the
 closed-phase error together bind the reported failure to what cleanup actually
 saw.
+
+## C7 — an arrival is dispatched by the pattern it matches, not by another handler
+
+- **Actor:** a LeanIn application that starts one public TCP client and calls
+  public `Nats.Transport.LeanIn.Service.startWildcard` with the patterns `a.*`
+  and `b.*`; a controlled loopback peer supplies the inbound messages and
+  records the commands the responder sends.
+- **Boundary:** public `Client.start`, public `Service.startWildcard` and public
+  `Service.Responder.drain` over
+  `NatsTransportLeanInTest.ServicePeers.RecordingPeer`'s loopback connection,
+  with the same still-open client's public `Client.flush` confirming the peer's
+  reader had processed the responder's publications: the peer's parsed `SUB`
+  rows, the `MSG` frame it sends for each delivery, and its parsed publication
+  records with each publication's subject and complete body bytes. No broker is
+  launched, and nothing outside loopback is reached.
+- **Given:** a wildcard service with one `a.*` handler whose reply-bearing,
+  headerless answer is the fixed bytes `matchedResponse`, and one `b.*` handler
+  whose answer is the distinct fixed bytes `nonmatchingResponse`; the route's
+  subscription list is `["a.*", "b.*"]`; the peer records every `SUB`'s
+  subject, sid and accepted connection, and every publication's subject and
+  body.
+- **When:** `startWildcard` returns; the peer delivers the positive-control
+  message at the concrete subject `b.example` over the subscription recorded
+  for `b.*` with reply field `replyB` and its own payload, then delivers the
+  target message at the concrete subject `a.example` over the subscription
+  recorded for `a.*` with reply field `replyA` and its own payload. The returned
+  `Responder` is retained: bounded response observations follow the deliveries
+  as watchdogs only and may expire, and their outcome gates nothing that
+  follows; the fixture then invokes its public `drain` and requires it to
+  settle, requires the same still-open client's public `flush` to settle on its
+  own `PONG`, and only then reads the peer's log for the final snapshot.
+- **Then:** the start returns `.ok` (`wildcard-start`); each registered pattern
+  is bound to its own recorded sid on the responder connection
+  (`wildcard-subscriptions`); the target `MSG` frame's subject is `a.example`,
+  its sid and connection are those of the parsed `SUB` row whose subject is
+  `a.*`, and its reply field is `replyA` (`wildcard-target-bound`); the public
+  drain settles (`wildcard-drain-settled`) and the same client's flush settles
+  on its `PONG` (`wildcard-flush-settled`); the responder's parsed publication
+  subject equals that same `MSG` reply field and its body bytes equal
+  `matchedResponse` (`wildcard-target-answered`); no parsed publication on that
+  reply field has body bytes equal to `nonmatchingResponse` after both settled
+  (`wildcard-target-no-nonmatching`); and, as the same-run positive control,
+  the `b.example` `MSG` is bound to the recorded `b.*` `SUB` sid and its own
+  `replyB`, and the same detector finds a publication on `replyB` whose body
+  bytes equal `nonmatchingResponse` (`wildcard-control-answered`). The bounded
+  starts, observations, drain and flush are watchdogs only: immediately after
+  the client's flush `PONG` the consumer has already processed every `PUB` byte
+  written before the flush, because a producer's sends cannot pass a message on
+  the same connection to a consumer's read.
+
+Focused run, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-service'
+nix develop -c bash -c 'cd packages/transport-leanin && timeout 60 lake env ./.lake/build/bin/nats-transport-leanin-contract-service wildcard'
+```
+
+**Why:** a concrete arrival that matches `a.*` must be admitted by that
+pattern's own subscription, answered by its matching handler, and correlated to
+that arrival's reply field. A responder that selected a handler by the
+configured pattern rather than by the received subject, or that answered from
+the other handler, could still publish on the right reply and look successful
+to a caller that reads only the subject. Binding the `MSG` subject, sid,
+connection and reply to the parsed `a.*` `SUB` row, requiring the matching
+handler's body bytes on that reply, requiring the other handler's bytes to be
+absent there, and then finding those bytes through the same detector on the
+control's own reply is what shows the dispatch chose the handler the arrival
+matches. The absent `b.*` body is claimed only once the retained responder's
+drain settled every accepted entry and publication attempt and the same
+client's flush settled on its `PONG`, so the absence is a property of the
+completed run rather than of a quiet window; the positive control shows the
+same detector finds the `b.*` bytes where they must appear.
+
+## C8 — one arrival matching two registrations is answered exactly once per handler
+
+- **Actor:** a LeanIn application that starts one public TCP client and calls
+  public `Nats.Transport.LeanIn.Service.startWildcard` with the patterns `a.*`,
+  `a.>` and `b.*`; a controlled loopback peer supplies the inbound messages and
+  records the commands the responder sends.
+- **Boundary:** public `Client.start`, public `Service.startWildcard` and public
+  `Service.Responder.drain` over `RecordingPeer`'s loopback connection, with the
+  same still-open client's public `Client.flush` confirming the peer's reader
+  had processed the responder's publications: the peer's parsed `SUB`, `MSG`
+  and publication records, including each publication's subject and complete
+  body bytes. No broker is launched, and nothing outside loopback is reached.
+- **Given:** a wildcard service whose handlers and registration patterns are
+  `a.*`, `a.>` and the nonmatching control `b.*`, each handler's reply-bearing,
+  headerless answer being its own distinct fixed bytes — `a.*`'s, `a.>`'s and
+  the control's; the route's subscription list is `["a.*", "a.>", "b.*"]`; the
+  peer records every `SUB`'s subject, sid and accepted connection, and every
+  publication's subject and complete body.
+- **When:** `startWildcard` returns; the peer delivers one logical message at
+  the concrete subject `a.example` twice, once over the subscription recorded
+  for `a.*` and once over the subscription recorded for `a.>`, both times with
+  the same fixed payload and the same reply field; then delivers the control
+  message at the concrete subject `b.example` over the subscription recorded for
+  `b.*` with its own separate reply. The returned `Responder` is retained:
+  bounded response observations follow the deliveries as watchdogs only and may
+  expire, and their outcome gates nothing that follows; the fixture then invokes
+  its public `drain` and requires it to settle, requires the same still-open
+  client's public `flush` to settle on its own `PONG`, and only then reads the
+  peer's log for the final snapshot.
+- **Then:** the start returns `.ok` (`overlap-start`); each registered pattern
+  is bound to its own recorded sid on the responder connection, with the three
+  sids distinct (`overlap-subscriptions`); each delivery's actual `MSG` subject,
+  sid and connection are those of the parsed `SUB` row of the pattern the
+  delivery selected, its reply field is the intended one, and the two target
+  records agree on subject and reply (`overlap-deliveries-bound`); the public
+  drain settles (`overlap-drain-settled`) and the same client's flush settles on
+  its `PONG` (`overlap-flush-settled`); on the shared target reply, counted by
+  each handler's own response body, the `a.*` handler's body appears exactly
+  once and so does the `a.>` handler's (`overlap-exactly-once`); no publication
+  on that reply carries the `b.*` handler's body (`overlap-target-no-b`); and,
+  as the same-run positive control, the control delivery is bound to the parsed
+  `b.*` `SUB` row and the same counter finds exactly one `b.*` body on the
+  control's own reply (`overlap-control-answered`). The bounded waits are
+  watchdogs only, and the claim holds only after the drain and flush settled.
+
+Focused run, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-service'
+nix develop -c bash -c 'cd packages/transport-leanin && timeout 60 lake env ./.lake/build/bin/nats-transport-leanin-contract-service overlap'
+```
+
+**Why:** one logical arrival that matches two registered patterns must reach
+each matching handler once and produce exactly one response for each on that
+arrival's reply, not one response per subscription. A route that runs a serving
+loop per registration, and has each loop admit every handler matching the
+concrete subject, still gets the right reply subject and the right handler
+bytes, and a caller that reads only the first answer cannot tell that each
+handler answered twice. Counting the parsed publications on the shared reply by
+each handler's own response bytes binds the outcome to the one arrival the
+driver delivered, and a duplicate answer is visible as a count of two. The
+nonmatching control's separate reply shows the same counter finding its one
+answer where it must, and the counted publications are the complete log because
+the retained responder's drain and the same client's flush both settled first.

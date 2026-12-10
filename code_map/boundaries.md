@@ -175,11 +175,12 @@ one member of an equal sorted fusion-normal cover; and
 (`Nats/Subject/CoverNormalFormEqOfSameLanguage.lean:14`) gives two valid
 pairwise-disjoint covers of one publish-subject language the same normal form.
 
-Neither the wildcard-routing model nor the cover results has a runtime route: the
-responder runtime's `Ops` is exact-key and one response per completion. The cover
-functions are used by the subject model and its proofs, and no runtime or
-transport route uses them; their proofs and witnesses stand on their own, and the
-served service is the exact-key model.
+The wildcard-routing model is served by the LeanIn transport's
+`Nats.Transport.LeanIn.Service.startWildcard`; the core responder runtime's `Ops`
+remains exact-key and one response per completion, so the TCP and WebSocket
+transports serve the exact-key model. The cover results remain unserved: the
+cover functions are used by the subject model and its proofs, and no runtime or
+transport route calls them; their proofs and witnesses stand on their own.
 
 **The JetStream models.** Six gated results state three pure JetStream models. Four
 ([proof map](proofs.md#the-jetstream-model-results)) are the acknowledgement-pending
@@ -371,12 +372,12 @@ The core library does not provide these, and no theorem is about them:
   `tls://` and `wss://` routes are verified by the package's own `Tls.lean` over
   the inherited `sc_tls` v0.6.0 session's OpenSSL bridge, on the same terms; the
   package supplies the carrier and adds no second protocol or service model. Its
-  four service entry points — `Nats.Transport.LeanIn.Service.start`,
-  `startMachine`, `startQueueGroup` and `startMachineQueueGroup` — each build a
-  responder shell over the supplied client, and its JetStream adapter/runtime
-  are in the tree over the core session models. The queue-group routes have no
-  approved route contract, and the service topology outcomes C1, C2, C3, C5, C6
-  and C9 remain open.
+  five service entry points — `Nats.Transport.LeanIn.Service.start`,
+  `startWildcard`, `startMachine`, `startQueueGroup` and
+  `startMachineQueueGroup` — each build a responder shell over the supplied
+  client, and its JetStream adapter/runtime are in the tree over the core session
+  models. The queue-group routes have no approved route contract, and the
+  service topology outcomes C1, C2, C3, C5, C6 and C9 remain open.
 - **Reconnect and replay's runtime.** The core supplies the model, not the loop: the
   machine retains the subscription table and outbound policy as state
   (`Nats/Connection.lean:12-17,80-84`), and the client session supplies the loss,
