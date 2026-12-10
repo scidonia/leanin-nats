@@ -16,8 +16,9 @@ the shared client's TLS session: the platform roots plus an optional PEM
 `Config.caFile`, the URI's host as the name the certificate must carry, TLS 1.2
 or later, and no configuration that skips verification. This package keeps only
 the NATS adapter: one binary message per buffer, the TLS-versus-transport error
-split, and the read loop's stop path. Four contracts observe `wss://` against
-real listeners and loopback peers; see [Evidence](#evidence). Direct `tls://` is
+split, and the read loop with its recovery path. Five `wss://` contract scenarios
+observe it against real listeners and test-controlled peers, on four slow
+executables; see [Evidence](#evidence). Direct `tls://` is
 not a carrier of this package; it belongs to `packages/transport-tcp`.
 
 ## Files
@@ -119,9 +120,9 @@ other: the core parses `INFO` and emits `CONNECT`, and `start` writes that
 `CONNECT` before it reports the client ready. `start` builds the URI from
 `Config.scheme` and the caller's port — neither scheme infers the other's — and
 records the carrier's verified-TLS fact on the state it hands the core
-(`Client.lean:642-670`). A greeting the core refuses — a TLS demand this carrier
-cannot meet, missing credentials — ends the start with the core's typed reason
-(`Client.lean:152-157`). After each transition the loop drains every
+(`Client.lean:876-884`, `:1382`). A greeting the core refuses — a TLS demand this
+carrier cannot meet, missing credentials — ends the start with the core's typed
+reason (`Client.lean:1436-1452`). After each transition the loop drains every
 subscription's queue into that subscription's mailbox, because the core hands a
 queued message to the caller only on a dequeue.
 
@@ -129,7 +130,41 @@ The core's `closed` effect ends the client, with the core's cause or the failed
 read or write's own text. The mailboxes and the event channel are closed but not
 emptied, so values already queued stay receivable; every pending request settles
 as `closed`, every waiting flush is answered, and the WebSocket session is
-closed (`Client.lean:379-398`).
+closed (`Client.lean:580-608`).
+
+An established connection that drops is not a terminal close. The read loop, or
+a failed write, records the cause, resets only the connection-local state
+(`Nats.Client.Session.onLoss`), and leaves the reader to the shared
+`Nats.Client.Recovery` decisions: whether the loss is retried at all, which
+attempt comes next, the fixed wait plus a jitter sample, whether the bounded
+offline writer admits a pending publication, and in what order a replacement
+replays retained state. Each retry dials the endpoint the `Config` retains, with
+the same `connectTimeoutMs` per attempt, answers the fresh `INFO`, replays the
+retained subscription table, then writes the publications the caller made while
+offline, then re-arms the flushes the caller queued — the order the TCP client
+uses. This package keeps the runtime work: dialling, timers, the binary
+messages, TLS and carrier error mapping, and settlement.
+
+Not every end is a loss. A WebSocket protocol, text or bounds refusal, a
+protocol-error end, and a clean close or drain are terminal and are not retried;
+a drain asked for while reconnecting ends the client rather than pretending the
+drain completed. `Config.allowReconnect := false` keeps an established loss
+terminal at its own cause, and `Config.retryOnFailedConnect := true` makes a
+retry-eligible initial handshake failure start a retrying client instead of
+returning the failure; `retryOnFailedConnect` defaults false, and a greeting the
+client cannot answer — a TLS demand this carrier cannot meet, a credential
+nobody supplied — stays terminal either way.
+
+The lifecycle is reported apart from message events. `Client.nextReconnectEvent?`
+hands over the latest `ReconnectEvent` — `.reconnecting attempt cause`,
+`.reconnected`, or the terminal `.closed cause attempts` — and events a caller
+does not read coalesce into that one slot rather than stalling retries. Retry
+exhaustion is one terminal `.closed` with `ClientError.noServers` and the outage's
+attempt count. The reconnect fields mirror the TCP client's, which are Go
+v1.56.0's defaults: `maxReconnect` 60 (negative is unlimited, `0` is an empty
+budget), `reconnectWaitMs` 2000, a plaintext jitter bound of 100 ms and a
+`wss` one of 1000 ms, and `reconnectBufferBytes` 8 MiB of serialized wire bytes
+as a pre-append threshold, so an admitted command is appended whole.
 
 ## Using it
 
@@ -182,11 +217,14 @@ mistake rather than a silent rewrite.
 
 The public surface, all in `Nats.Transport.WS`:
 
-- `Scheme` (`NatsTransport/WS/Client.lean:70`) and `Config` (`:91`): the carrier
-  (`ws` by default, or `wss`), the host, the listener's port, the upgrade target,
-  the optional `caFile` PEM anchor used only by `wss`, the core's `Credential` and
-  `Signer` unchanged, the inbox token, and one timeout bounding both the upgrade
-  and the wait for `INFO`.
+- `Scheme` (`NatsTransport/WS/Client.lean:101`) and `Config` (`:128`): the
+  carrier (`ws` by default, or `wss`), the host, the listener's port, the
+  upgrade target, the optional `caFile` PEM anchor used only by `wss`, the core's
+  `Credential` and `Signer` unchanged, the inbox token, one timeout bounding both
+  the upgrade and the wait for `INFO` on each attempt, and the reconnect fields
+  the TCP client also carries (`:151-173`): `allowReconnect` (default true),
+  `retryOnFailedConnect` (default false), `maxReconnect` (60), the wait and jitter
+  bounds, and `reconnectBufferBytes`.
 - `TLSConfig` (`NatsTransport/WS/TLS.lean`) and
   `Channel.connect : URI → Options → TLSConfig → IO (Except ConnectError
   Channel)`, with `Channel.connectDetailed` (keeping `ConnectFailure.tls` apart
@@ -194,17 +232,17 @@ The public surface, all in `Nats.Transport.WS`:
   `Channel.closeDetailed` (typed `ChannelFailure`) and `Channel.close` (raising
   wrapper) for a caller that wants the bytes without the client. `Options`
   is the supported subset of the old client options; see [The carrier](#the-carrier).
-- `start : Config → IO (Except ClientError Client)` (`Client.lean:726`).
-- `Client.publish` (`:778`; an optional `Nats.Headers.HeaderBlock` — `some`
-  sends `HPUB`, `none` sends `PUB`), `Client.subscribe` (`:825`),
-  `Client.unsubscribe` (`:852`)
-- `Client.publishWithReply` (`:803`) — the same publish with the caller's reply
+- `start : Config → IO (Except ClientError Client)` (`Client.lean:1468`).
+- `Client.publish` (`:1534`; an optional `Nats.Headers.HeaderBlock` — `some`
+  sends `HPUB`, `none` sends `PUB`), `Client.subscribe` (`:1624`),
+  `Client.unsubscribe` (`:1660`)
+- `Client.publishWithReply` (`:1582`) — the same publish with the caller's reply
   subject in the `PUB` frame; an ordinary `Client.publish` still sends none
-- `Client.request` (`:1099`) — the deadline is this transport's timer, reported to
+- `Client.request` (`:1917`) — the deadline is this transport's timer, reported to
   the core as its timeout input; an optional `Nats.Headers.HeaderBlock` travels
   on the request's own `HPUB`, while the generated inbox remains the reply
   subject
-- `Client.fetch` (`:1030`) — one batch from one pull consumer: the request goes
+- `Client.fetch` (`:1845`) — one batch from one pull consumer: the request goes
   out on `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` with a reply inbox from
   the client's own `FETCH.<inboxId>.<counter>` namespace, and the call returns
   the `Nats.JetStream.Fetch.Batch` the receive machine retained. A local
@@ -218,22 +256,33 @@ The public surface, all in `Nats.Transport.WS`:
   would have reported; an earlier publish or receive failure stays the error the
   call returns even when its cleanup also fails, and a refusal after the client
   ended is benign because that end already released the subscription
-- `Client.Testing.startWithFetchClock` (`:738`) — **test-only**: build a client
+- `Client.Testing.startWithFetchClock` (`:1481`) — **test-only**: build a client
   whose fetch deadline is read from the supplied `FetchClock` instead of the
   system clock. It is not part of the supported end-user API, and `Client.fetch`
   takes no clock argument
-- `Client.Testing.startWithFetchClockAndUnsubscribeFailure` (`:753`) — **test-only**:
+- `Client.Testing.startWithRecoveryClock` (`:1492`) — **test-only**: the same
+  constructor with the retry waits, jitter samples and replacement greeting
+  deadlines read from the supplied `RecoveryClock`; the initial establishment and
+  every fetch keep the system clock. It is not part of the supported end-user API
+- `Client.Testing.startWithFetchClockAndUnsubscribeFailure` (`:1507`) — **test-only**:
   the same constructor with one armed refusal, so the client's next fetch-inbox
   withdrawal reports `ClientError.command (.subscription "injected-fetch-sid")`
   instead of sending its `UNSUB`. The refusal is injected once, for that
   withdrawal only: the withdrawal that reports it sends no `UNSUB`, and a later
   fetch on the same client withdraws its inbox normally. It is not part of the
   supported end-user API
-- `Client.flush` (`:1148`, default 5000 ms; resolves on the `PONG`),
-  `Client.drain` (`:1191`, default 5000 ms), `Client.close` (`:1233`)
-- `Subscription.next` (`:207`), `Client.nextEvent` (`:1253`),
-  `Client.waitClosed` (`:1266`) and `Client.waitClosedDetailed` (`:1260`, the typed
+- `Client.flush` (`:1992`, default 5000 ms; resolves on the `PONG`),
+  `Client.drain` (`:2051`, default 5000 ms), `Client.close` (`:2118`). A drain
+  asked for while reconnecting ends the client with `ClientError.reconnecting`
+  instead of reporting a completed drain.
+- `Subscription.next` (`:317`), `Client.nextEvent` (`:2170`),
+  `Client.waitClosed` (`:2216`) and `Client.waitClosedDetailed` (`:2200`, the typed
   TLS-versus-text end cause)
+- `Client.nextReconnectEvent?` (`:2181`) — the latest lifecycle observation, or
+  `none` once the stream is closed. `ReconnectStatus` (`:252`) is one of
+  `.reconnecting attempt cause`, `.reconnected` and the terminal
+  `.closed cause attempts`; `ReconnectEvent` (`:266`) carries the status with the
+  count of unread events it coalesced.
 - `Nats.Transport.WS.Service.start : Client → Service → List String →
   IO (Except ClientError Responder)` (`NatsTransport/WS/Service.lean:111`),
   with `Responder.nextFault` (`:78`) and `Responder.drain`
@@ -241,12 +290,15 @@ The public surface, all in `Nats.Transport.WS`:
   work, leaving the client for the caller to close); a subject that is not an
   exact key is refused at start
 - `ClientError` — `handshake`, `command`, `subject`, `connect`, `tls`,
-  `fetchRequest` or
-  `transport` (`Client.lean:133-165`), kept apart because the repairs differ;
+  `fetchRequest`, `transport`, and the reconnect causes `noServers`,
+  `reconnecting`, `flushConnectionClosed` and `reconnectBufferExceeded`
+  (`Client.lean:196-220`), kept apart because the repairs differ;
   `connect` is the WebSocket upgrade or TCP connection never completing, `tls`
   keeps the package TLS error's category for a refused chain or name, a
-  handshake deadline and a TLS stream failure, and `fetchRequest` is a pull
-  request refused before anything was sent
+  handshake deadline and a TLS stream failure, `fetchRequest` is a pull
+  request refused before anything was sent, and the reconnect causes are the TCP
+  client's public text for an exhausted retry budget, a drain during recovery, a
+  flush lost with its connection and the bounded writer's overflow
 
 ## Headers
 
@@ -356,10 +408,13 @@ The nineteen checks are:
 | service flush rollback | a withheld flush acknowledgement withdraws the subscriptions and fails the setup |
 | service withdrawal failure | a setup whose withdrawal is refused reports the withdrawal's error, not the setup error |
 
-Twenty-four scenario drivers under `NatsTransportWsTest/` drive the public
+Twenty-six scenario drivers under `NatsTransportWsTest/` drive the public
 paths through a loopback WebSocket peer, and `scripts/check.sh` derives them
 from the `Running` sections of `tests/*.md` rather than from a list: a
-default-gate run reports `scenario drivers, transport-ws (24)`. The three
+default-gate run reports `scenario drivers, transport-ws (26)`. Three of them
+carry the recovery contracts: `ContractReconnectReplay` runs WS23, the
+established `ws://` loss, and `ContractReconnectPolicies` runs WS24, the
+initial-retry control, and WS25, the reconnect budget's exhaustion. The three
 JetStream drivers are:
 
 | driver | contract | what it asserts |
@@ -381,9 +436,11 @@ The channel close paths are `ContractChannelCloseHandshake` (WS21),
 
 ### The `wss://` contracts
 
-Four non-default executables, built and run by `scripts/check-slow.sh`, drive
-`wss://` against real listeners and loopback peers. They are the slow set, so the
-default `scripts/check.sh` gate skips them. Each has a contract under `tests/`:
+Four non-default executables, built and run by `scripts/check-slow.sh`, carry
+five `wss://` contract scenarios against real listeners and test-controlled
+peers. They are the slow set, so the default `scripts/check.sh` gate skips them.
+Each scenario has a contract under `tests/`; WSS5 runs inside the direct-WSS
+executable through its `wss5` selector, so the set stays four executables:
 
 | contract | fixture | what it asserts |
 | --- | --- | --- |
@@ -391,14 +448,16 @@ default `scripts/check.sh` gate skips them. Each has a contract under `tests/`:
 | WSS2 direct client (`tests/WSS2-client-uses-wss.contract.md`) | the same TLS listener, started with `-DV` so its protocol trace is kept | the preflight `Channel` reads an `INFO` with `tlsRequired = true`; the client's server trace shows that connection's `CONNECT` with `tls_required:true`, its exact `PUB` subject and payload, and the flush's `<<- [PING]` followed by `->> [PONG]` |
 | WSS3 pre-terminated client (`tests/WSS3-client-uses-preterminated-wss.contract.md`) | a plaintext `websocket { no_tls: true }` listener plus a test-only C TLS terminator (`NatsTransportWsTest/ContractWssTerminator.c`) | the preflight `INFO` reports `tlsRequired = false` while the client's carrier is verified TLS; the `CONNECT` still declares `tls_required:true`, the exact payload reaches the broker, and no flush is asserted |
 | WSS4 typed TLS errors (`tests/WSS4-client-reports-typed-tls-errors.contract.md`) | a loopback TLS listener with two fixture authorities and an `IP:127.0.0.1` certificate, plus a TCP peer that observes ClientHello and withholds its TLS response, plus the broker's abrupt-stop handle | four independently reported cases: an untrusted chain is `.tls (.connect message)` naming the chain refusal; a trusted certificate that does not name the configured host is `.tls (.connect message)` naming the name refusal; a stalled handshake is `.tls .timeout`; an abrupt `SIGKILL` without `close_notify` is reported by `waitClosedDetailed` as `.tls (.io message)`. Each case rejects a plain `ClientError.connect` or `.transport` in its place. |
+| WSS5 reconnect and replay (`tests/WSS5-client-reconnect-replay.contract.md`) | a local TLS/WebSocket listener behind a pinned `openssl s_server` terminator, with a run-generated authority and an `IP:127.0.0.1` certificate, plus the fake recovery clock through `Client.Testing.startWithRecoveryClock` | an established `wss://` session loses its TLS stream with a flush in flight, the caller's next publish is accepted, and the client retries: the first replacement's TLS stream ends before `INFO` so it carries no command, the later replacement greets and its parsed retained `SUB` has a lower index than exactly one buffered `PUB` naming the caller's subject and payload, and the final flush is acknowledged |
 
 The terminator is linked only into the WSS3 executable (`lakefile.lean:122-125`),
 never into `NatsTransportWs`, so neither the library nor the nineteen-check
 executable carries test-only native code. Each fixture generates its certificates
 with the shell's `openssl` and reaches nothing outside loopback. A contract is an
-observation of `nats-server` 2.15.3, those fixture certificates and, for WSS3,
-that terminator; none of them says anything about another server version or about
-an ingress service this repository does not run.
+observation of `nats-server` 2.15.3 or a test-controlled peer, those fixture
+certificates and, for WSS3 and WSS5, a TLS terminator child; none of them says
+anything about another server version or about an ingress service this
+repository does not run.
 
 Each check has a finite deadline and a named failure. The checks are listed at
 `NatsTransportWsTest/Suite.lean:910`, and the executable's entry point is
@@ -406,16 +465,17 @@ Each check has a finite deadline and a named failure. The checks are listed at
 
 Each file under `tests/` states one scenario — its actor, the public boundary it
 drives, the observable outcome and the exact command — with the driver under
-`NatsTransportWsTest/` that runs it. The `tests/` files name twenty-eight
-executables: twenty-four scenario drivers from twenty-three files, one file
-naming two, and four `wss://` contracts. The header routes are `WS15`–`WS17`
+`NatsTransportWsTest/` that runs it. The `tests/` files name thirty
+executables: twenty-six scenario drivers from twenty-six files — one file names
+two drivers and two files share one — and five `wss://` contract scenarios on
+four executables. The header routes are `WS15`–`WS17`
 (`ContractPublishHeaders`, `ContractRequestHeaders`, `ContractServiceHeaders`),
 beside the existing drivers. The peer-based drivers use a loopback WebSocket
 peer (no broker, no external network) so the scenario's own assertion is the
-thing observed; the four `wss://` contracts drive a real local broker or a
-test-controlled peer. `nix flake check` is the sandbox gate that builds and runs
-the check executable and the fast scenario drivers; the four `wss://` contracts
-are the slow set, so the default gate skips them.
+thing observed; the `wss://` contract scenarios drive a real local broker or
+test-controlled peers. `nix flake check` is the sandbox gate that builds and runs
+the check executable and the fast scenario drivers; the `wss://` contract
+scenarios are the slow set, so the default gate skips them.
 
 ## The dependency
 
@@ -459,11 +519,23 @@ proves that a verify call is correct.
   is the same `sc_tls` library. Here there is no client certificate
   (mTLS) and no way to skip verification — an untrusted chain or a name
   mismatch fails the connection before any WebSocket byte moves.
-- No reconnect and no subscription replay: a dropped connection ends the client
-  with its cause, and no publish is buffered across a drop.
+- An established `ws://` or `wss://` connection that drops is retried through
+  the shared `Nats.Client.Recovery` policy rather than ending the client: a
+  replacement replays the retained subscriptions, then the publications accepted
+  while offline (bounded by `Config.reconnectBufferBytes`), then the flushes the
+  caller queued. `Config.allowReconnect := false` keeps the loss terminal at its
+  own cause; an initial handshake failure is retried only under
+  `Config.retryOnFailedConnect := true`; a WebSocket protocol, text or bounds
+  refusal, a protocol-error end, and a clean close or drain are not retried, and
+  neither is a greeting the client cannot answer. The retry budget is per outage
+  (`maxReconnect`, default 60), and its exhaustion is a terminal
+  `ClientError.noServers`. The recovery contract is an observation against
+  loopback peers and a test-controlled TLS terminator, not a promise about a
+  proxy, a server version, or a remote cluster.
 - No control-PING generation and no address discovery: the only `PING` this side
   originates is a flush's, and `INFO`'s `connect_urls` and `ws_connect_urls` are
-  never followed. The previous library's idle liveness ping is gone with it.
+  never followed. The previous library's idle liveness ping is gone with it, and
+  the recovery path adds no periodic heartbeat or stale-connection timer.
 - `Options.maxMessageBytes = 4 MiB` (4194304 bytes) and
   `Options.maxMessageFragments = 1024` preserve the previous whole-message and
   fragment bounds. The shared client has no per-frame size cap, so the old

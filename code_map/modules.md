@@ -1605,9 +1605,9 @@ the same read (`DecodeSliceMsgOwnership.lean:525`,
 
 `NatsTest/Harness.lean` is the whole harness: `Result` (`:8`), `check` (`:18`) and
 `checkEq` (`:26`) print one line per check, and `summarize` (`:30`) prints the tally
-and decides the exit status. `NatsTest/Main.lean:21-28` runs eight groups in order —
-wire, `INFO`, auth, the machine, the client model, JetStream, the JWT handshake and
-the service model — and returns 0 only when every check passed.
+and decides the exit status. `NatsTest/Main.lean:22-32` runs nine groups in order —
+wire, `INFO`, auth, the machine, the client model, recovery, JetStream, the JWT
+handshake and the service model — and returns 0 only when every check passed.
 
 | module | checks | registered at | subject |
 | --- | --- | --- | --- |
@@ -1622,6 +1622,7 @@ the service model — and returns 0 only when every check passed.
 | `NatsTest/Client/Queue.lean` | 6 | `:353` | defaults and capacity, the three policies, the byte-cap boundary, block suspension and resumption, the slow-consumer edge, FIFO and closed state |
 | `NatsTest/Client/Request.lean` | 8 | `:233` | the opening `SUB`/`PUB`, the header-bearing opening's `SUB`-then-`HPUB` order, matching answer and timeout, late response and timeout, 503, close settlements |
 | `NatsTest/Client/Session.lean` | 21 | `:850` | invalid commands, typed handshake refusals, malformed and fatal frames, reports and drops, drain and deadline, caller close, dequeue, blocked-arrival drops, header-bearing publish and request, a header answer settling on the request inbox, an aliased answer settling its own request, queued and settled messages keeping their frames |
+| `NatsTest/Recovery.lean` | 28 | `:194` | an established loss under the defaults, `allowReconnect := false` and a drain's precedence; attempt accounting through the default sixtieth and a negative budget; a retry-eligible failed start with and without `retryOnFailedConnect`; the plaintext and TLS jitter bounds, the wait and deadline; the pending-writer threshold at, below and above; and the replay plan's subscription-first order with each absent step omitted |
 | `NatsTest/JetStream/StreamConfig.lean` | 14 | `:307` | literal server-shaped stream JSON, omission and zero-sentinel defaults, the duplicate-window clamp and refusal, policy spellings and refusals, canonical re-encoding |
 | `NatsTest/JetStream/ConsumerConfig.lean` | 9 | `:299` | literal consumer JSON, canonical re-encoding, policy defaults and spellings, zero sentinels, push versus pull names, the name relation, refusals |
 | `NatsTest/JetStream/Ack.lean` | 14 | `:240` | v1/v2 acknowledgement subjects and their refusals, exact body bytes, `PubAck` field binding and the `UInt16` boundary |
@@ -1640,12 +1641,15 @@ the service model — and returns 0 only when every check passed.
 | `NatsTest/JetStream/RuntimePull.lean` | 19 | `:1287` | the bounded window's fill and free-capacity fetch, the window slot held through the settlement, deadline and transport-end draining, a raising handler's negative acknowledgement, a redelivery after a negative acknowledgement starting a fresh handler, and an in-flight redelivery republished on its refreshed subject |
 | `NatsTest/Service.lean` | 9 | `:369` | exact and wildcard requests copying inbound headers into their pending entries, the handler callback receiving them, `completeWith` projecting the answer's response, no-answer completion, a response relation's positive and negative controls, wildcard fulfillment and completion preserving every typed response, and the service error formatter binding exactly its two fields with no status line and no other field |
 
-433 checks are registered in total, 173 of them in the JetStream group's sixteen
+467 checks are registered in total, 173 of them in the JetStream group's sixteen
 check modules (seventeen imports including the compile-only `Umbrellas`) — 14
 stream config, 9 consumer config, 14 acknowledgement, 14
 stream administration, 12 consumer administration, 11 consumer transitions, 13
 pull request and status, 7 fetch receive, 6 message get, 7 KV, 9 object, 13
-delivery, 6 submit, 9 runtime push, 10 runtime flow and 19 runtime pull.
+delivery, 6 submit, 9 runtime push, 10 runtime flow and 19 runtime pull. The
+per-group entries in the table above are their last measured counts and total 461;
+the runner's tally is 467 checks in nine groups, including the `NatsTest.Recovery`
+group's 28 checks.
 `NatsTest/JetStream/Umbrellas.lean` compiles the two
 JetStream entry points and `#check`s one declaration from each; it registers no check.
 Each check drives the public API with literal bytes or
