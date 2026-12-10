@@ -21,7 +21,7 @@ open System Lake DSL
 -/
 
 package «transport-ws» where
-  version := v!"0.1.0"
+  version := v!"0.2.0"
   license := "Apache-2.0"
   licenseFiles := #["../../LICENSE"]
   -- The package is built and checked against the repository's Lean 4.35.0, and
