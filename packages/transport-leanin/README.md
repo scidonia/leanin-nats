@@ -571,8 +571,10 @@ setting that skips verification.
   its TLS and `wss://` selectors are in the slow set
   (`scripts/check-slow.sh` or `NATS_LEAN_SLOW=1`). The client's
   `reconnect-replay` and `reconnect-controls` selectors are not in that list, so
-  the gate does not run the recovery or the retry-control contracts; the
-  commands above remain the package-local way to run one selector.
+  the gate does not run the recovery or the retry-control contracts; their
+  focused `Running` commands are in
+  `tests/L5-client-reconnect-replay.contract.md` and
+  `tests/L6-client-reconnect-controls.contract.md`.
 - The test-only `Client.Testing.startWithFetchClock` and
   `Client.Testing.startWithRecoveryClock` constructors take a clock; neither is a
   second production configuration, and `Client.start` takes no clock argument.
