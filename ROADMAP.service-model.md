@@ -61,6 +61,26 @@ their overlap rather than consuming an interface.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#steering",
+      "reason": "The refactor makes the TCP-keeps-its-own-policy claims in the architecture and boundaries docs false; correct them with the change",
+      "changes": [
+        {
+          "item": "S1",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "packages/transport-tcp"
+          ],
+          "to": [
+            "packages/transport-tcp",
+            "docs/architecture.md",
+            "code_map/boundaries.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/service-model",
@@ -78,7 +98,9 @@ their overlap rather than consuming an interface.
       "outcome": "transport-tcp imports Nats.Client.Recovery and its duplicate loss/retry/replay policy is deleted; the existing TCP reconnect contracts and per-scheme selectors observe the same red->green for tcp and tls, with ws/wss already covered by the shared layer.",
       "dependsOn": [],
       "ownedPaths": [
-        "packages/transport-tcp/"
+        "packages/transport-tcp",
+        "docs/architecture.md",
+        "code_map/boundaries.md"
       ],
       "overlap": "advisory",
       "profile": "Standard",
