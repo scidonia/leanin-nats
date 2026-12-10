@@ -81,6 +81,29 @@ their overlap rather than consuming an interface.
           ]
         }
       ]
+    },
+    {
+      "revision": 4,
+      "source": "#steering",
+      "reason": "The wiki audit found the same stale TCP-owns-its-own-policy claims in the README, architecture and boundaries docs; the refactor invalidates them",
+      "changes": [
+        {
+          "item": "S1",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "packages/transport-tcp",
+            "docs/architecture.md",
+            "code_map/boundaries.md"
+          ],
+          "to": [
+            "packages/transport-tcp",
+            "docs/architecture.md",
+            "code_map/boundaries.md",
+            "README.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/service-model",
@@ -100,7 +123,8 @@ their overlap rather than consuming an interface.
       "ownedPaths": [
         "packages/transport-tcp",
         "docs/architecture.md",
-        "code_map/boundaries.md"
+        "code_map/boundaries.md",
+        "README.md"
       ],
       "overlap": "advisory",
       "profile": "Standard",
