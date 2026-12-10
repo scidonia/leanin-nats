@@ -250,13 +250,14 @@ the theorem state the property a reader had in mind.
 
 ## 2. What is checked
 
-433 checks are registered across eight groups and run by `nats-test`
-(`NatsTest/Main.lean:20-30`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
+467 checks are registered across nine groups and run by `nats-test`
+(`NatsTest/Main.lean:22-32`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
 (`NatsTest/Info.lean:113`), 66 credentials (`NatsTest/Auth.lean:694`), 81 machine
 (`NatsTest/Connection.lean:1090`), 57 client-model checks
 (`NatsTest/Client.lean:17-24`) — 14 headers, 3 inbound, 5 subject, 6 queue, 8 request
-and 21 session — 173 JetStream checks (`NatsTest/JetStream.lean:7-47`) — 14 stream
-config, 9 consumer config, 14 acknowledgement, 14 stream administration, 12 consumer
+and 21 session — 28 recovery checks (`NatsTest/Recovery.lean:194`) — 173 JetStream
+checks (`NatsTest/JetStream.lean:7-47`) — 14 stream config, 9 consumer config, 14
+acknowledgement, 14 stream administration, 12 consumer
 administration, 11 consumer transitions, 13 pull request and status, 7 fetch
 receive, 6 message get, 7 KV, 9 object, 13 delivery, 6 submit, 9 runtime push, 10
 runtime flow and 19 runtime pull — 2 JWT handshake checks
@@ -264,7 +265,9 @@ runtime flow and 19 runtime pull — 2 JWT handshake checks
 Each drives a public function with literal bytes, JSON or a scripted state and
 asserts on the exact value or the ordered effects; none opens a socket, reads a
 file or consults a wall clock, and the runtime checks use check-supplied operations,
-fakes and clocks rather than a broker.
+fakes and clocks rather than a broker. The per-group entries above are their last
+measured counts and total 461; the runner's tally is 467 checks in nine groups,
+including the `NatsTest.Recovery` group's 28 checks.
 
 The service model now has its own group. `NatsTest/Service.lean` drives the pure
 `Nats.Service.Session` from the public side with literal header blocks and payloads:
@@ -356,23 +359,34 @@ The core library does not provide these, and no theorem is about them:
   `packages/transport-tcp` over `Std.Async.TCP`, which `examples/echo/` uses and the
   auth live checks run through, `packages/transport-ws` over `WebSocketStd` from
   `sc-http-lean`, and `packages/transport-leanin` over the shared `Http.WebSocket`
-  codecs and LeanIn's TCP and TLS carriers — and none
-  adds reconnect or subscription replay. The TCP carrier's verified direct `tls://`
+  codecs and LeanIn's TCP and TLS carriers — and their clients each retry an
+  established loss and replay retained state: the TCP client from its own loop,
+  the WebSocket and LeanIn clients from the shared pure `Nats.Client.Recovery`
+  decisions. None of that is in the core, which has no socket, timer or retry
+  loop. The TCP carrier's verified direct `tls://`
   is `Nats.Transport.TLS` over the shared `sc_tls` v0.6.0 session, and depends on
   neither the core nor a WebSocket library; the WebSocket package's `wss://` session
   is the same `sc_tls` v0.6.0 library, required directly by that package. LeanIn's
   `tls://` and `wss://` routes are verified by `LeanIn.Net.Tls` over the inherited
   `sc_tls` v0.6.0 session's OpenSSL bridge, on the same terms; the package supplies
-  the carrier and adds no second protocol or service model.
+  the carrier and adds no second protocol or service model. Its four service
   entry points — `Nats.Transport.LeanIn.Service.start`, `startMachine`,
   `startQueueGroup` and `startMachineQueueGroup` — each build a responder shell
   over the supplied client, and its JetStream adapter/runtime are in the tree
   over the core session models. The queue-group routes have no approved route
   contract, and the service topology outcomes C1, C2, C3, C5, C6 and C9 remain
   open.
-- **Reconnect and replay.** The subscription table and the outbound policy are retained
-  as state so a later reconnect can be a transition over them, but no such transition
-  exists, and no publish is buffered across a drop (`Nats/Connection.lean:12-17,80-84`).
+- **Reconnect and replay's runtime.** The core supplies the model, not the loop: the
+  machine retains the subscription table and outbound policy as state
+  (`Nats/Connection.lean:12-17,80-84`), and the client session supplies the loss,
+  offline-command and replay operations the carrier clients perform — `onLoss` resets the
+  connection-local state and reports `.reconnect`, `publishWhileReconnecting` and
+  `requestWhileReconnecting` admit an offline command at the pending threshold or refuse
+  it, and `replayOnRecovery` with `resendFlushesOnRecovery` orders the retained
+  interests, the buffered publications and the queued flushes. `Nats.Client.Recovery`
+  states the retry, wait, pending-writer and replay-order decisions. What the core does
+  not contain is the runtime: no socket, timer, carrier write or retry loop, and the
+  buffered bytes themselves live in the transport that will carry them.
 - **Request/reply through a connection.** The `Nats.Connection` caller commands are
   exactly `publish`, `subscribe`, `unsubscribe`, `flush` and `close`
   (`Nats/Connection.lean:628-722`). A request is a pure model instance above the
@@ -514,15 +528,18 @@ The core library does not provide these, and no theorem is about them:
   (`Nats/Service/Session.lean:1-36`, `:165-190`).
 
 The phases that own these are phase 2b (plaintext TCP and real-server scenarios, whose
-driver and TCP carrier are in `packages/transport-tcp`, without reconnect or replay),
+driver and TCP carrier are in `packages/transport-tcp` and whose client retries an
+established loss and replays retained state),
 phase 3 (the auth packages with the real signer and the observed server modes) and
 phase 4 (other transports: `packages/transport-ws` carries `ws://` and verified
 `wss://` over `WebSocketStd` and a direct `sc_tls` v0.6.0 requirement, while
 `packages/transport-tcp` carries direct `tls://` over the same shared session; `packages/transport-leanin` carries all four schemes with
 the shared `Http.WebSocket` codecs over LeanIn v0.9.2's TCP and TLS, with
 `LeanIn.Net.Tls` over the inherited `sc_tls` v0.6.0 session's OpenSSL bridge for
-its verified routes; reconnect, replay and client-certificate authentication
-are not in the tree) (`docs/architecture.md`, "Phases").
+its verified routes; the WebSocket and LeanIn clients retry an established loss
+and replay retained state through the shared `Nats.Client.Recovery` decisions,
+while client-certificate authentication is not in the tree)
+(`docs/architecture.md`, "Phases").
 
 ## 5. What no theorem here says
 
@@ -570,7 +587,7 @@ none of them says anything about another server version, a proxy or a trust stor
   (`Nats/JetStream/Invariants/Delivery.lean:947-948`), so the four-file count names
   it once while a build reports it twice. The
   check counts come from `nix develop -c lake build nats-test` followed by
-  `nix develop -c .lake/build/bin/nats-test`, whose tally is `433 checks passed`; the
+  `nix develop -c .lake/build/bin/nats-test`, whose tally is `467 checks passed`; the
   JetStream subtotal of 173 is the number the sixteen run modules under
   `NatsTest/JetStream/` register (seventeen imports including the compile-only
   `Umbrellas`) — the original eleven contribute 14, 9, 14, 14, 12, 11, 13, 7, 6, 7

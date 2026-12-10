@@ -130,21 +130,26 @@ private inductive Admission where
   /-- Another operation of the same kind is already in flight. -/
   | busy
 
-/-- Why a channel operation failed: the TLS carrier's own failure, or the
-WebSocket layer's.  The distinction is kept so a client reports a TLS stream
-failure as a TLS error and every other failure — a carrier read or write
-failure, a protocol refusal, a bound refusal, a text message from the peer —
-as a transport error. -/
+/-- Why a channel operation failed: the TLS carrier's own failure, a WebSocket
+protocol or bound refusal, or the carrier connection's failure.  The categories
+are kept because the client's recovery turns on them: a lost carrier connection
+is retried, while a text frame where NATS bytes were expected, a message past
+the carrier's bounds, and a protocol refusal are the connection's terminal
+condition and end the client with their text, as they did before recovery. -/
 inductive ChannelFailure where
   /-- The verified TLS stream failed. -/
   | tls (error : TLS.Error)
-  /-- The WebSocket session or channel failed. -/
+  /-- A WebSocket protocol, text or message-bound refusal: the connection cannot
+  continue past it. -/
+  | protocol (message : String)
+  /-- The WebSocket session or carrier connection failed. -/
   | transport (message : String)
   deriving Repr
 
 /-- A channel failure in words. -/
 def ChannelFailure.message : ChannelFailure → String
   | .tls error => Nats.Transport.WS.TLS.errorMessage error
+  | .protocol message => message
   | .transport message => message
 
 /-- One open connection: the shared WebSocket client and the shutdown
@@ -283,12 +288,32 @@ private def describe : WebSocketStd.Error → String
       describe operation ++ "; releasing the WebSocket carrier failed: "
         ++ TransportStd.Error.toString cleanup
 
-/-- An operation-time failure.  A TLS carrier cause stays typed; every other
-cause, including the peer's text message, is a transport failure. -/
+/-- Whether the WebSocket layer refused the connection's protocol rather than
+reporting its carrier failed.
+
+A text message where a binary NATS stream was expected, a message past the
+carrier's byte or fragment bounds, and a protocol violation are the layer's
+statement that this connection cannot continue.  A compound failure is
+classified by its operation: the failed carrier release does not turn a
+protocol refusal into a transport loss. -/
+private def protocolRefusal : WebSocketStd.Error → Bool
+  | .cleanupFailed operation _ => protocolRefusal operation
+  | .protocol _ => true
+  | .messageLimit _ => true
+  | .fragmentLimit _ => true
+  | _ => false
+
+/-- An operation-time failure.  A TLS carrier cause and a protocol or bound
+refusal keep their own categories; every other cause — a carrier read or write
+failure, a cancelled operation, an expired deadline — is a transport failure. -/
 private def operationFailure (error : WebSocketStd.Error) : ChannelFailure :=
   match transportTls? error with
   | some tls => .tls (TLS.ofCarrier tls)
-  | none => .transport (describe error)
+  | none =>
+    if protocolRefusal error then
+      .protocol (describe error)
+    else
+      .transport (describe error)
 
 /-- A close failure as the channel's operation failure.  A TLS carrier cause
 keeps its typed category; every other cause, including the close deadline,
@@ -297,6 +322,7 @@ apart from a data-path failure. -/
 private def closeFailure (error : WebSocketStd.Error) : ChannelFailure :=
   match operationFailure error with
   | .tls failure => .tls failure
+  | .protocol message => .transport s!"closing the WebSocket carrier failed: {message}"
   | .transport message => .transport s!"closing the WebSocket carrier failed: {message}"
 
 /-- One connection failure as the public connect error. -/
@@ -484,8 +510,9 @@ from the WebSocket layer's.
 
 A binary message is the NATS byte stream.  `none` means the session closed — the
 carrier ended cleanly or the peer sent its close frame, which the transport
-reports as the connection's end.  A text message is a transport failure, not a
-TLS one: NATS has no UTF-8 payload rule, and the caller ends the client with it. -/
+reports as the connection's end.  A text message is a protocol refusal, not a
+TLS or transport one: NATS has no UTF-8 payload rule, and the client ends with
+it rather than treating the connection as a recoverable loss. -/
 def Channel.readDetailed? (channel : Channel) :
     IO (Except ChannelFailure (Option ByteArray)) := do
   match ← channel.admitRead with
@@ -501,7 +528,7 @@ def Channel.readDetailed? (channel : Channel) :
       | .ok (.ok (some (.close _ _))) => return .ok none
       | .ok (.ok (some (.text text))) =>
         let preview := String.ofList (text.toList.take 40)
-        return .error (.transport
+        return .error (.protocol
           s!"the server sent a text frame ({text.utf8ByteSize} bytes, starting {repr preview}), \
              which is not a NATS byte stream")
     finally
@@ -649,6 +676,7 @@ every caller and only a shutdown that completed cleanly returns normally. -/
 def Channel.close (channel : Channel) : IO Unit := do
   match ← Channel.closeDetailed channel with
   | .ok () => pure ()
+  | .error (.protocol message) => throw (IO.userError message)
   | .error (.transport message) => throw (IO.userError message)
   | .error (.tls error) =>
       throw (IO.userError

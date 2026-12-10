@@ -275,6 +275,9 @@ private def exercise (peer : ClosePeer) : IO (Option String) := do
           | .error (.tls error) =>
               return some
                 s!"the detailed close reported a typed TLS failure rather than a typed transport failure: {ChannelFailure.message (.tls error)}"
+          | .error (.protocol message) =>
+              return some
+                s!"the detailed close reported a protocol failure rather than a typed transport failure: {message}"
           | .error (.transport message) =>
               if !message.contains deadlineText then
                 return some

@@ -217,14 +217,27 @@ skips verification. The core itself speaks no TLS. It records the carrier's
 verified-TLS fact and refuses a server `INFO` that demands TLS only when the
 carrier did not establish it (`Nats/Connection.lean:361`), so a direct TLS
 listener and a TLS-terminating ingress in front of a plaintext listener are both
-reachable while the core holds no certificate or cipher. None of the three
-transports adds reconnect or subscription replay. The WebSocket package's nineteen checks pass —
+reachable while the core holds no certificate or cipher. All three client
+packages retry an established loss and replay retained state from the same
+decisions, which the core states as the pure `Nats.Client.Recovery`: it decides
+whether a loss is retried, which attempt comes next, the wait and jitter, the
+bounded offline writer and the replay order, while each package dials, times,
+writes and settles. The TCP client's loop keeps its own version of those
+decisions; the WebSocket and LeanIn clients take them from the shared module on
+every carrier they build. `allowReconnect` defaults true and
+`retryOnFailedConnect` defaults false, so an established loss is retried and an
+ordinary `start` reports a failed first attempt. The pure model stays
+transport-free: `Nats.Client.Session.onLoss` and `replayOnRecovery` are the loss
+and replay operations, no publish bytes are retained in the core — the
+transport's bounded writer holds them — and nothing there opens a socket or
+reads a clock. The WebSocket package's nineteen checks pass —
 eleven against a `nats-server` v2.15.3 WebSocket listener and eight against a
-loopback peer — and four further contracts drive `wss://` against real listeners
-and loopback peers: six Channel cases, a direct `wss://` client against the TLS
-listener, a pre-terminated listener behind a test-only TLS terminator, and the
-typed TLS errors of a refused chain, a refused name, a handshake deadline and a
-truncated stream. The TCP package's fifteen checks cover the plaintext carrier,
+loopback peer — and five `wss://` contract scenarios run on four slow executables
+against real listeners and test-controlled peers: six Channel cases, a direct
+`wss://` client against the TLS listener, a pre-terminated listener behind a
+test-only TLS terminator, the typed TLS errors of a refused chain, a refused name,
+a handshake deadline and a truncated stream, and an established `wss://` drop
+retried after a failed first replacement and replayed on a later one. The TCP package's fifteen checks cover the plaintext carrier,
 and nine further contracts drive direct `tls://` against a loopback
 `nats-server` 2.15.3 TLS listener and two test-controlled peers: verified TLS
 before `CONNECT`, chain and name refusals, a bounded handshake, a refused
@@ -344,7 +357,7 @@ contract and lifecycle results, fifteen the wildcard-routing model's, eight the
 message-ownership results of the receive and hand-over path, six the carrier-TLS
 handshake results, four the wildcard-cover results, four the JetStream consumer
 model's, one the fetch receiver's batch bound, and one the delivery engine's
-pending-set invariant and exact-settlement rule — and `nats-test` runs 433
+pending-set invariant and exact-settlement rule — and `nats-test` runs 467
 checks, 173 of them in the JetStream group. The six JetStream names are registered at
 `Nats/JetStream/Invariants.lean:21-27`; the delivery theorem also has an audit
 beside its own model (`Nats/JetStream/Invariants/Delivery.lean:947-948`), so a
@@ -354,10 +367,10 @@ the default `Nats` build, so a broken proof fails `lake build`.
 The test library and the test executable are default targets, so `lake build`
 also compiles the checks, but it does not run them: a check whose assertion
 fails is reported when `nats-test` runs, which `scripts/packages-build.sh` and
-`nix flake check` make it do. Those 433 checks cover the protocol, the machine,
-the client model, the auth handshake and the service model, and the JetStream
-group's sixteen run modules (seventeen imports including the compile-only
-`Umbrellas`): the original eleven model checks plus `Delivery` (13), `Submit` (6)
+`nix flake check` make it do. Those 467 checks cover the protocol, the machine,
+the client model, the recovery policy, the auth handshake and the service model,
+and the JetStream group's sixteen run modules (seventeen imports including the
+compile-only `Umbrellas`): the original eleven model checks plus `Delivery` (13), `Submit` (6)
 and the three scripted runtime checks — `RuntimePush` (9), `RuntimeFlow` (10) and
 `RuntimePull` (19). The service model's group drives the
 pure transition with literal header
@@ -365,9 +378,9 @@ blocks and payloads, and each audited service result also has a witness beside i
 The KV, object and administration clients are not among them: their TCP adapters
 are built and exercised by the example packages' contracts, which run against a
 broker or a caller-supplied fake.
-The 433 and 173 figures are the rebuilt runner's tally
+The 467 and 173 figures are the rebuilt runner's tally
 (`nix develop -c lake build nats-test`, then
-`nix develop -c .lake/build/bin/nats-test`: `433 checks passed`), and the
+`nix develop -c .lake/build/bin/nats-test`: `467 checks passed`), and the
 JetStream subtotal is the sum of that group's sixteen check modules; the 164
 names are counted from the four `#assert_core_axioms` registration files rather
 than read from a build summary, and `code_map/boundaries.md` prints the counting
@@ -423,7 +436,11 @@ selectors, its client selectors (including `fetch`, `cross-call` and
 `released-loop`), the service, machine, drain and failure selectors, and the
 broker-backed JetStream driver's selectors
 (`c1`–`c6`, `c7a`, `c7b`, `c8`, `c9`, `kv`, `object`, `flow`, `try-next`, `pull`,
-`push`, `broker`) run by default. The slow set under
+`push`, `broker`) run by default. The client's `reconnect-replay` and
+`reconnect-controls` selectors are focused and non-default: the former covers
+one established loss on each of the four carriers, and the latter the
+initial-retry controls and the exhausted replacement deadlines on plaintext
+`tcp`. The slow set under
 `scripts/check-slow.sh` (`NATS_LEAN_SLOW=1`) is LeanIn's channel and client TLS
 and `wss://` selectors together with the four `wss://` and nine direct-TLS
 contract executables — the direct-TLS set includes `transport-tcp`'s TLS9,
@@ -654,9 +671,10 @@ the later ones build on the earlier ones.
    `Nats.Subscription`/`Nats.Options`, `Nats.Request` and `Nats.Client.Session`
    above the machine: bounded queues and their accounting, request instances and
    their settlement, two delivery routes, an open-phase caller `dequeue`, drain
-   and close. The pure model is complete, and authentication on the existing
-   route is complete (phase 3), while phase 2b's reconnect and replay remain
-   open. The model reads no clock,
+   and close. The pure model is complete, with the shared retry and replay policy
+   in `Nats.Client.Recovery` beside it, and authentication on the existing route
+   is complete (phase 3), while phase 2b's remaining real-server closure
+   observations are listed under its section. The model reads no clock,
    opens no socket and starts no thread: a deadline is an input, an inbox id is
    the caller's, and a transport that carries the effects belongs to phase 2b.
    It closes with every model transition and rejection exercised by scripted
@@ -689,13 +707,17 @@ the later ones build on the earlier ones.
    `INFO` is read first, the same socket is upgraded through the
    `packages/transport-tcp`'s `Nats.Transport.TLS` stream over the shared
    `sc_tls` v0.6.0 session, and only then is `CONNECT` sent with
-   `tls_required:true`. Reconnect and
-   subscription replay remain outstanding: the machine retains the subscription
-   table and outbound policy for a later transition, but no reconnect transition
-   or publish buffering across a drop exists. Scenarios
-   against a real `nats-server` observe delivery, request/reply, flush ordering,
-   drain and close, and their evidence is an observation of that server build, not
-   a proof of a delivery guarantee; this client claims none. The current auth live
+   `tls_required:true`. The client retries an established loss and replays the
+   retained subscriptions before the publications it accepted while offline,
+   bounded by its reconnect configuration; its own contracts (`TCP10`–`TCP30a`)
+   observe the retry, the replay, the lifecycle events and the terminal cases
+   against scripted loopback peers. The core's session supplies the loss and
+   replay operations (`Nats.Client.Session.onLoss`, `replayOnRecovery`), and
+   `Nats.Client.Recovery` states the policy the WebSocket and LeanIn clients
+   share with it. Scenarios against a real `nats-server` observe delivery,
+   request/reply, flush ordering, drain and close, and their evidence is an
+   observation of that server build, not a proof of a delivery guarantee; this
+   client claims none. The current auth live
    observations — the NKey, seeded-JWT and bearer flows plus the carried
    token/user-password flows — do observe their own SUB/PUB flush
    acknowledgements and their fatal `Authorization Violation` refusals, but they
@@ -727,11 +749,14 @@ the later ones build on the earlier ones.
    verified, and its `CONNECT` declares `tls_required:true`. A plaintext listener
    (`no_tls: true`) behind a TLS-terminating ingress announces `false` while the
    client's `CONNECT` still declares `true`, because the client-to-carrier hop is
-   verified either way. The `wss://` evidence is four contracts against local
-   `nats-server` builds: six Channel cases including certificate and host-name
-   refusals, a direct `.wss` client against that listener, the pre-terminated
-   case through a test-only TLS terminator, and the typed TLS errors of a refused
-   chain, a refused name, a handshake deadline and a truncated stream. Direct
+   verified either way. The `wss://` evidence is five contract scenarios on four
+   slow executables against local listeners and test-controlled peers: six
+   Channel cases including certificate and host-name refusals, a direct `.wss`
+   client against that listener, the pre-terminated case through a test-only TLS
+   terminator, the typed TLS errors of a refused chain, a refused name, a
+   handshake deadline and a truncated stream, and an established `wss://` drop
+   whose first replacement fails and whose later replacement receives the
+   replayed subscription before the buffered publication. Direct
    `tls://` is
    `TCP.Config.tls`: the client reads the server's plaintext `INFO`, upgrades the
    same socket through `Nats.Transport.TLS` over the shared `sc_tls` v0.6.0
@@ -752,10 +777,12 @@ the later ones build on the earlier ones.
    and `wss://` selectors in the slow set. Its four service entry points,
    machine handlers, JetStream adapter and JetStream runtime are in the tree
    (`NatsTransport/LeanIn/Service.lean`, `JetStream.lean`, `JetStreamRuntime.lean`).
-   The phase is not closed: reconnect and subscription
-   replay do not exist, and no dev machine has reached a cluster through `wss`.
-   Client certificates (mTLS) are not in the tree, and no direct-TLS or `wss://`
-   observation covers a general server, proxy or trust store.
+   The WebSocket and LeanIn clients retry an established loss and replay retained
+   state on every carrier they build, and the LeanIn client's `reconnect-replay`
+   selector covers all four of its carriers. The phase is not closed: no dev machine
+   has reached a cluster through `wss`, client certificates (mTLS) are not in the
+   tree, and no direct-TLS or `wss://` observation covers a general server, proxy or
+   trust store.
 
 The JetStream runtime is built on plain NATS, after these four phases rather than
 as a replacement for them: a client has to carry ordinary messages first.

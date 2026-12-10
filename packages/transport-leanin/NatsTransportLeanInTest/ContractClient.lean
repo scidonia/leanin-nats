@@ -1,5 +1,7 @@
 import NatsTransport.LeanIn.Client
 import NatsTransportLeanInTest.ClientPeers
+import NatsTransportLeanInTest.ContractReconnectReplay
+import NatsTransportLeanInTest.ContractReconnectPolicies
 import Nats.JetStream.Api
 import Nats.JetStream.Fetch
 import Nats.JetStream.Fetch.Json
@@ -29,7 +31,11 @@ reaches no broker. The `cross-call` selector opens the client under
 exists, and requires the second of two requests issued through separate
 `Runtime.runOn` calls to return its own answer. The `released-loop` selector
 starts the client on an owning loop, releases it, and requires a public publish
-and a public close on that client to report the typed closed cause.
+and a public close on that client to report the typed closed cause. The
+`reconnect-replay` selector drives one established loss and one replacement on
+each of the four carriers, and the `reconnect-controls` selector drives the
+initial-retry controls (`l6`) and the retry budget's exhausted deadline
+(`l7`) on the plaintext `tcp` route.
 
 Every relation is printed as one `CLIENT|<relation>|PASS|…` or
 `CLIENT|<relation>|FAIL|…` line and the selector ends with
@@ -3033,7 +3039,8 @@ private def c15ReadReset : IO (List Relation) := do
     let clock := Runtime.Clock.live hooks
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
     let client ← startClient
-      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000,
+        allowReconnect := false }
     publishClient client "l2.s4.c15.read.control" "control".toUTF8
     let payload := ByteArray.mk (Array.replicate (1024 * 1024) (120 : UInt8))
     let handle ← Task.MonadAsync.spawn
@@ -3126,7 +3133,7 @@ private def c15TlsTruncation : IO (List Relation) := do
           let _ ← Task.MonadAsync.spawn (peer.watchTruncate)
           let client ← startClient
             { endpoint := .tls "127.0.0.1" peer.port { caFile := some cert } 65536,
-              connectTimeoutMs := 5000 }
+              connectTimeoutMs := 5000, allowReconnect := false }
           peer.truncateNow
           let deadline ← liftIOAsync (do return (← clock.now) + 5000000000)
           match ← awaitPeerLog clock peer.events
@@ -3660,7 +3667,8 @@ private def c19PeerClose : IO (List Relation) := do
     let clock := Runtime.Clock.live hooks
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
     let client ← startClient
-      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000,
+        allowReconnect := false }
     let waiter ← Task.MonadAsync.spawn do
       liftIOAsync (peer.note "waiter parked")
       let result ← captureClient (Nats.Transport.LeanIn.Client.waitClosedDetailed client)
@@ -3771,7 +3779,8 @@ private def c19TransportCause : IO (List Relation) := do
     let clock := Runtime.Clock.live hooks
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
     let client ← startClient
-      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000,
+        allowReconnect := false }
     let subscription ← subscribeClient client "l2.s4.c19.subject"
     let first? ← nextWithin clock 5000 subscription
     unless matchesNext "l2.s4.c19.subject" "control-c19" first? do
@@ -4002,7 +4011,8 @@ private def c19PeerCloseCleanupErrorRetrieved : IO (List Relation) := do
       let clock := Runtime.Clock.live hooks
       let _ ← Task.MonadAsync.spawn (peer.serve hooks)
       let client ← startClient
-        { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+        { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000,
+          allowReconnect := false }
       liftIOAsync clearCloseGate
       liftIOAsync (setCloseTestMode "hold-before-release-then-inject")
       let waiter ← Task.MonadAsync.spawn do
@@ -4208,7 +4218,8 @@ private def c20TransportTerminal : IO (List Relation) := do
     let clock := Runtime.Clock.live hooks
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
     let client ← startClient
-      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000,
+        allowReconnect := false }
     publishClient client "l2.s4.c20.transport.control" "c20-control".toUTF8
     let controlDeadline ← liftIOAsync (do return (← clock.now) + 5000000000)
     match ← awaitPeerLog clock peer.events
@@ -5324,7 +5335,7 @@ private def wss6Body (material : WssMaterial)
   let _ ← Task.MonadAsync.spawn (peer.serve hooks clock)
   match ← captureClient (Nats.Transport.LeanIn.Client.start
       { endpoint := .wss "127.0.0.1" peer.port { caFile := some material.ca },
-        connectTimeoutMs := 5000 }) with
+        connectTimeoutMs := 5000, allowReconnect := false }) with
   | .error error =>
     pure (startFailureRelations "wss-start-succeeds"
       ["wss-truncation-keeps-nested-transport", "wss-truncation-peer-observed"] error)
@@ -6438,7 +6449,8 @@ private def fetchEndedBody {cap : Nat} (peer : FetchPeer)
       Nats.JetStream.Fetch.Batch)))
   let config : Nats.Transport.LeanIn.Config :=
     { endpoint := .tcp "127.0.0.1" peer.port 65536,
-      connectTimeoutMs := 5000, inboxId := fetchInboxId }
+      connectTimeoutMs := 5000, inboxId := fetchInboxId,
+      allowReconnect := false }
   let client ←
     match ← captureClient
         (Nats.Transport.LeanIn.Client.Testing.startWithFetchClock config clock) with
@@ -7116,6 +7128,12 @@ def main (args : List String) : IO UInt32 :=
   | ["cross-call"] => runCrossCall
   | ["released-loop"] => runReleasedLoop
   | ["errors"] => runErrors
+  | ["reconnect-replay"] => NatsTransportLeanInTest.ContractReconnectReplay.run
+  | ["reconnect-controls"] => NatsTransportLeanInTest.ContractReconnectPolicies.run []
+  | ["reconnect-controls", "l6"] =>
+    NatsTransportLeanInTest.ContractReconnectPolicies.run ["l6"]
+  | ["reconnect-controls", "l7"] =>
+    NatsTransportLeanInTest.ContractReconnectPolicies.run ["l7"]
   | selector => do
     IO.eprintln s!"client-contract|setup|unknown selector {selector}"
     return 2

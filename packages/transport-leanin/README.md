@@ -157,7 +157,8 @@ import the modules they use directly.
 
 `Nats.Transport.LeanIn.Client.start` opens one `Channel` and drives one
 `Nats.Client.Session` over it. `Config` holds the endpoint, an optional
-credential, the signer, the request-inbox token and the connect deadline:
+credential, the signer, the request-inbox token, the connect deadline and the
+reconnect policy fields:
 
 ```lean
 structure Config where
@@ -166,6 +167,13 @@ structure Config where
   signer : Nats.Auth.Signer := Nats.Connection.noSigner
   inboxId : String := "transport"
   connectTimeoutMs : Nat := 5000
+  allowReconnect : Bool := true
+  retryOnFailedConnect : Bool := false
+  maxReconnect : Int := 60
+  reconnectWaitMs : Nat := 2000
+  reconnectJitterMs : Nat := 100
+  reconnectJitterTlsMs : Nat := 1000
+  reconnectBufferBytes : Nat := 8 * 1024 * 1024
 ```
 
 The endpoint is the channel's own value, so host, port, read size and the TLS
@@ -190,21 +198,55 @@ executor or a second engine gate: the caller runs that loop with
 `LeanIn.Runtime.run`, and the package's one reader and owner queue serialize
 the session's transitions on it.
 
+An established carrier's read or write failure is a loss, not an end. The
+package records the cause, resets only the connection-local state through
+`Nats.Client.Session.onLoss`, and asks the shared `Nats.Client.Recovery` policy
+whether the loss is retried, which attempt comes next, how long its wait may
+take, whether a pending publish still fits the offline writer, and in what order
+a replacement replays retained state. A retry waits the fixed wait plus a jitter
+sample — the `tls` bound on the direct-TLS and `wss://` carriers — dials the
+retained `Endpoint`, answers the replacement's `INFO`, replays the retained
+subscriptions, then writes the publications accepted while offline, then
+re-arms the flushes the caller queued, which is the TCP client's order. This
+package keeps the dialling, timers, LeanIn task scheduling, I/O and carrier error
+mapping.
+
+Not every end is a loss. A parser refusal of a malformed frame remainder, a
+WebSocket protocol/text/bounds refusal, a greeting that demands a credential none
+was supplied for (`.handshake .authRequired`), a command refusal, and a failed
+caller effect stay terminal. Other initial establishment/greeting failures are
+retry-eligible when `Config.retryOnFailedConnect := true`. A drain asked for while
+reconnecting ends the client with `ClientError.reconnecting` rather than a
+completed drain,
+`Config.allowReconnect := false` reports the loss's own cause, and an exhausted
+budget reports `ClientError.noServers` with the attempt count. The lifecycle is
+reported apart from `nextEvent`: `Client.nextReconnectEvent?` pops at most one
+latest `ReconnectEvent` — `.reconnecting attempt cause`, `.reconnected`, or the
+terminal `.closed cause attempts` — and unread events coalesce into that slot
+instead of stalling retries. `retryOnFailedConnect` defaults false, so an
+ordinary `start` reports a failed first attempt; when it is true, a
+retry-eligible failure returns a live client that reports attempt one and
+retries to a successful initial session. `Config.reconnectBufferBytes` is a
+pre-append threshold of 8 MiB of serialized wire bytes by default, so an
+admitted command is appended whole.
+
 `ClientError` names the layer that failed: `.connect`, `.connectTimeout`,
 `.tls`, `.handshake`, `.command`, `.transport`, `.protocol`, `.peerClosed` and
-`.flushTimeout`, each carrying the lower typed value where one exists.
-`.fetchRequest` reports a pull refused before anything was sent — a stream or
-consumer name that is not a single subject token, or a request the encoder will
-not write. `.unsupportedScheme` is declared (`Client.lean:164`) and matched by
-`ClientError.message` (`Client.lean:191`) but never constructed at this
+`.flushTimeout`, each carrying the lower typed value where one exists, plus the
+reconnect causes `.noServers`, `.reconnecting`, `.flushConnectionClosed` and
+`.reconnectBufferExceeded`, whose text is the TCP client's. `.fetchRequest`
+reports a pull refused before anything was sent — a stream or consumer name that
+is not a single subject token, or a request the encoder will not write.
+`.unsupportedScheme` is declared (`Client.lean:198`) and matched by
+`ClientError.message` (`Client.lean:233`) but never constructed at this
 revision, and its message is stale — it still says the client connects only TCP
 and TLS. It promises no scheme-rejection route: the client accepts the four
 `Endpoint` constructors and parses no URL.
 
 The public operations are:
 
-- `Client.start` (the configuration above, plus an optional clock parameter
-  used by the greeting-deadline contracts)
+- `Client.start` (the configuration above; the `Client.Testing` constructors
+  supply a fetch or recovery clock for tests)
 - `Client.publish client subject payload (headers : Option Nats.Headers.HeaderBlock := none)`
   emits a `PUB` when `headers` is `none` and an `HPUB` when the block is `some`,
   preserving the transition's effect order.
@@ -244,6 +286,12 @@ The public operations are:
   that refusal rather than the batch.
 - `Client.nextEvent client` — the next recoverable session event, or `none`
   once the client ended and the queued events were taken.
+- `Client.nextReconnectEvent? client` — the latest connection-lifecycle
+  observation, or `none` once that stream is closed. `ReconnectStatus` is
+  `.reconnecting attempt cause`, `.reconnected` or the terminal
+  `.closed cause attempts`, and `ReconnectEvent` also carries how many unread
+  events it coalesced. It is separate from `nextEvent`, so a caller that reads
+  no lifecycle event does not stall retries.
 - `Client.waitClosedDetailed client` — the latched terminal cause, replayed to
   every later caller; `none` is a clean end.
 
@@ -377,10 +425,13 @@ The client driver's selectors:
 | `fetch` | public `Client.fetch` against a controlled loopback peer: the `FETCH` inbox, the bounded batch and terminal status, the local deadline's partial prefix and inbox withdrawal; it reaches no broker |
 | `cross-call` | one client opened under a carrier loop, with two requests issued through separate `Runtime.runOn` calls each returning its own answer |
 | `released-loop` | a client whose owning carrier loop was released: a public publish and a public close report the typed closed cause |
+| `reconnect-replay` | one established loss on each of `tcp`, `tls`, `ws` and `wss`, with the first replacement ending before its greeting and a later one greeting; the publication accepted after the loss is replayed on the replacement after the retained `SUB`, on that same connection, and the final flush is acknowledged |
+| `reconnect-controls` | the initial-retry controls on plaintext `tcp`: the default reports a retry-eligible failed start after one attempt, an explicit opt-in announces attempt one and retries to a usable session across a replacement, a non-retryable authentication refusal stays terminal, and two replacement attempts that each miss their greeting deadline end with exactly `.closed (some .noServers) 2` after three accepted connections |
 
 With no selector the client driver runs only `tcp`, `tls`, `lifecycle` and
-`errors`; `ws`, `wss`, `fetch`, `cross-call` and `released-loop` are named
-selectors of their own. The `tcp` contract's
+`errors`; `ws`, `wss`, `fetch`, `cross-call`, `released-loop`,
+`reconnect-replay` and `reconnect-controls` are named selectors of their own,
+and `reconnect-controls` takes `l6`, `l7` or both. The `tcp` contract's
 `Focused runs` block also unsets the test-only `NATS_LEANIN_C4_TEST_MODE` seam
 before building and running.
 
@@ -447,7 +498,7 @@ child (OpenSSL 3.5.9) and record the greeting, handshake and application
 exchange against the same connection id. The `wss://` fixtures generate a
 run-local authority and peer certificates the same way.
 
-The package's thirty contract files under `tests/` are observations of that
+The package's thirty-two contract files under `tests/` are observations of that
 broker build, those peer behaviors, the test-defined transports and those
 fixture certificates — not a promise about another server version, a proxy or a
 trust store this repository does not run.
@@ -480,8 +531,26 @@ setting that skips verification.
 
 ## Limits
 
-- There is no reconnect and no subscription replay; a dropped connection ends
-  the client with its typed cause.
+- An established connection that drops is retried on every carrier —
+  `nats://`, `tls://`, `ws://` and `wss://` — through the shared
+  `Nats.Client.Recovery` policy: the replacement replays the retained
+  subscriptions, then the publications accepted while offline (bounded by
+  `Config.reconnectBufferBytes`), then the flushes the caller queued.
+  `Config.allowReconnect := false` keeps the loss terminal at its typed cause,
+  `Config.retryOnFailedConnect` defaults false, so an ordinary `start` reports a
+  failed first attempt. When enabled, other initial establishment/greeting failures
+  are retry-eligible; among greeting failures, only a greeting that demands a
+  credential none was supplied for (`.handshake .authRequired`) remains terminal.
+  A malformed frame remainder, a WebSocket protocol/text/bounds refusal, a command
+  refusal, a failed caller effect, and a clean close or drain are not retried. Its
+  evidence is the
+  `reconnect-replay` selector's controlled loopback peers and run-generated
+  certificates — one established loss on each of `tcp`, `tls`, `ws` and `wss` —
+  together with the `reconnect-controls` selector's controlled plaintext `tcp`
+  peer, which covers the initial-retry controls and the exhausted replacement
+  deadlines on that one carrier and claims no carrier coverage of its own: not
+  a broker, a proxy, a remote cluster, a client certificate, or a periodic
+  heartbeat, none of which this recovery adds.
 - `Client.publish client subject payload (headers : Option Nats.Headers.HeaderBlock := none)`
   emits a `PUB` for `none` and an `HPUB` carrying the block for `some`.
 - The four service entry points are present: `start` and `startMachine` for the
@@ -500,7 +569,12 @@ setting that skips verification.
   and WebSocket channel selectors and the client's `tcp`, `ws`, `lifecycle`,
   `errors`, `cross-call` and `released-loop` selectors plus the `fetch` run;
   its TLS and `wss://` selectors are in the slow set
-  (`scripts/check-slow.sh` or `NATS_LEAN_SLOW=1`). The commands above remain the
-  package-local way to run one selector.
-- The `Client.start` clock parameter exists for the greeting-deadline
-  contracts; it is not a second production configuration.
+  (`scripts/check-slow.sh` or `NATS_LEAN_SLOW=1`). The client's
+  `reconnect-replay` and `reconnect-controls` selectors are not in that list, so
+  the gate does not run the recovery or the retry-control contracts; their
+  focused `Running` commands are in
+  `tests/L5-client-reconnect-replay.contract.md` and
+  `tests/L6-client-reconnect-controls.contract.md`.
+- The test-only `Client.Testing.startWithFetchClock` and
+  `Client.Testing.startWithRecoveryClock` constructors take a clock; neither is a
+  second production configuration, and `Client.start` takes no clock argument.

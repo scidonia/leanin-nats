@@ -234,11 +234,18 @@ L0a and L1a are independent after L0. L1b depends on L1a and L0a; L1c depends on
 
 ## Out of scope
 
-Reconnect, subscription replay, connection pooling, wildcard service routing,
-client certificates, proxies, HTTP/2 or QUIC, an `IO` client facade, and any
-change to the core's pure model or its proofs. The package does not add a
-theorem; its evidence is behavior against the carrier and the broker, and
-LeanIn's OpenSSL bridge remains trusted native code.
+Connection pooling, wildcard service routing, client certificates, proxies,
+HTTP/2 or QUIC, an `IO` client facade, and any change to the core's pure model
+or its proofs. The package does not add a theorem; its evidence is behavior
+against the carrier and the broker, and LeanIn's OpenSSL bridge remains trusted
+native code.
+
+Reconnect and subscription replay stood on this list when the roadmap was
+written. The client now retries an established carrier loss and replays its
+retained subscriptions before the publications accepted while offline, on all
+four carriers; `packages/transport-leanin/README.md` states that behavior and
+its contract, and the amendment below records the change in the roadmap's own
+record.
 
 ```json
 {
@@ -273,6 +280,23 @@ LeanIn's OpenSSL bridge remains trusted native code.
             "packages/transport-leanin/lakefile.lean"
           ],
           "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 3,
+      "source": "#out-of-scope",
+      "reason": "The LeanIn client retries an established carrier loss and replays its retained subscriptions before the publications accepted while offline, on all four carriers, so reconnect and subscription replay leave the out-of-scope list.",
+      "changes": [
+        {
+          "item": "out-of-scope",
+          "field": "entries",
+          "kind": "removal",
+          "from": [
+            "reconnect",
+            "subscription replay"
+          ],
+          "to": []
         }
       ]
     }
