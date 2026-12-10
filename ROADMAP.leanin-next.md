@@ -597,6 +597,34 @@ prepared now and dispatched once the external release lands.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 19,
+      "source": "#user",
+      "reason": "v0.10.0 released: X1 met; X2 runnable; D1 blocked on #77 (0.11); #68 not needed",
+      "changes": [
+        {
+          "item": "X1",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "LeanIn 0.10 releases with the owner-loop `PinnedClient`, the cancellation/finalizer timer fix, and the service-supplied local await; the release tag and the three upstream issues are recorded.",
+          "to": "The LeanIn 0.10.0 release is resolved and the repository pins it; the deferred D1 (#77) is not claimed."
+        },
+        {
+          "item": "X2",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The transport uses the owner-loop pinned client, the mailbox fan-out, and the one-shot request/reply, with TLS owned by this package and the WS/HTTP routes downstream.",
+          "to": "The NATS transport runs on LeanIn v0.10.0's pinned TCP/mailbox/one-shot with TLS and WebSocket downstream, observed by its contracts."
+        },
+        {
+          "item": "D1",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The service-supplied local await is implemented through the LeanIn capability, and the C1/C2/C3/C5/C6/C9 standing outcomes have a recorded disposition.",
+          "to": "The service-supplied capability route is blocked on LeanIn #77 (service handler affinity), deferred to 0.11; no partial is claimed."
+        }
+      ]
     }
   ],
   "collector": "leanin-upgrade",
@@ -652,7 +680,7 @@ prepared now and dispatched once the external release lands.
     {
       "id": "X1",
       "title": "LeanIn 0.10 release prerequisite",
-      "outcome": "LeanIn 0.10 releases with the owner-loop `PinnedClient`, the cancellation/finalizer timer fix, and the service-supplied local await; the release tag and the three upstream issues are recorded.",
+      "outcome": "The LeanIn 0.10.0 release is resolved and the repository pins it; the deferred D1 (#77) is not claimed.",
       "dependsOn": [],
       "ownedPaths": [
         "flake.nix",
@@ -673,7 +701,7 @@ prepared now and dispatched once the external release lands.
     {
       "id": "X2",
       "title": "NATS transport on the 0.10 pinned model",
-      "outcome": "The transport uses the owner-loop pinned client, the mailbox fan-out, and the one-shot request/reply, with TLS owned by this package and the WS/HTTP routes downstream.",
+      "outcome": "The NATS transport runs on LeanIn v0.10.0's pinned TCP/mailbox/one-shot with TLS and WebSocket downstream, observed by its contracts.",
       "dependsOn": [
         "X1"
       ],
@@ -700,7 +728,7 @@ prepared now and dispatched once the external release lands.
     {
       "id": "D1",
       "title": "Service-supplied capability and topology standing records",
-      "outcome": "The service-supplied local await is implemented through the LeanIn capability, and the C1/C2/C3/C5/C6/C9 standing outcomes have a recorded disposition.",
+      "outcome": "The service-supplied capability route is blocked on LeanIn #77 (service handler affinity), deferred to 0.11; no partial is claimed.",
       "dependsOn": [
         "X1"
       ],
