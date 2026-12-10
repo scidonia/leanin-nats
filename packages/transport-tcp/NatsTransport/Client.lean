@@ -27,7 +27,11 @@
   carrier-specific jitter sample, dials the configured endpoint with the
   existing per-attempt timeout, answers the fresh `INFO`, replays the current
   subscription table, drains buffered publishes and then writes queued flush
-  `PING`s.  Lifecycle is reported separately from message events through
+  `PING`s.  Whether a loss or a failed start is retried, which attempt comes
+  next, how long a retry waits, and the order a replacement replays retained
+  state are `Nats.Client.Recovery`'s decisions; this adapter supplies the
+  socket, the jitter sample and the effects those decisions name.  Lifecycle is
+  reported separately from message events through
   `nextReconnectEvent?`, which pops at most one latest event; unread events
   coalesce into that slot rather than stalling retries.  Exhaustion is one
   terminal `.closed` with `ClientError.noServers` and the attempt count.
@@ -62,6 +66,7 @@ import NatsTransport.Channel
 import NatsTransport.CoalescedEventCounter
 import NatsTransport.TLS
 import Nats.Client
+import Nats.Client.Recovery
 import Nats.JetStream.Fetch.Json
 import Nats.JetStream.Fetch.Receive
 import Std.Async.Basic
@@ -750,19 +755,6 @@ private def waitUntilOrStop (impl : Impl) (clock : FetchClock) (target : Nat) :
     IO Bool := do
   waitSelectorOrStop impl (← clock.waitUntil target)
 
-/-- Wait the configured retry delay on the client's clock, or return `true` when
-the client ends first. -/
-private def waitRetryDelay (impl : Impl) : IO Bool := do
-  let engine ← impl.engine.atomically do
-    let engine ← get
-    return engine
-  let clock := engine.fetchClock
-  let jitter ← clock.jitterBelow
-    (if engine.config.tls.isSome then engine.config.reconnectJitterTlsMs
-     else engine.config.reconnectJitterMs)
-  let now ← clock.nowMs
-  waitUntilOrStop impl clock (now + engine.config.reconnectWaitMs + jitter)
-
 /-- Dial the configured endpoint and read its plaintext greeting, upgrading the
 same socket to verified TLS when configured.
 
@@ -816,19 +808,42 @@ private def initialSession (config : Config) : Nats.Client.Session.State :=
       { Nats.Connection.start config.credential config.signer config.clientName with
           carrierTlsEstablished := config.tls.isSome } }
 
+/-! ## The shared recovery policy -/
+
+/-- The shared policy configuration this client's reconnect fields select.
+
+Whether a loss or a failed start is retried, which attempt comes next, how long
+a retry waits and the order a replacement replays retained state are
+`Nats.Client.Recovery`'s decisions; this structure only carries the caller's
+values to them. -/
+private def recoveryConfig (config : Config) : Nats.Client.Recovery.Config :=
+  { allowReconnect := config.allowReconnect
+    retryOnFailedConnect := config.retryOnFailedConnect
+    maxReconnect := config.maxReconnect
+    reconnectWaitMs := config.reconnectWaitMs
+    reconnectJitterMs := config.reconnectJitterMs
+    reconnectJitterTlsMs := config.reconnectJitterTlsMs
+    reconnectBufferBytes := config.reconnectBufferBytes }
+
+/-- Whether a failed initial attempt is retry-eligible.
+
+A greeting that demands a credential none was supplied for is the one refusal a
+retry cannot repair; every other start failure keeps its own retry-eligible
+classification.  The shared policy still requires `retryOnFailedConnect` and a
+non-empty budget. -/
+private def retryEligible : ClientError → Bool
+  | .handshake .authRequired => false
+  | _ => true
+
 /-! ## Retry accounting -/
 
-/-- Whether the retry budget for `attemptsMade` attempts is exhausted.
+/-- Record a failed attempt through the shared policy and either announce the
+next one or end with the final `noServers` cause.  Returns whether another
+attempt should run.
 
-A negative `maxReconnect` is unlimited; `0` is handled before any attempt. -/
-private def budgetExhausted (config : Config) (attemptsMade : Nat) : Bool :=
-  if config.maxReconnect < 0 then
-    false
-  else
-    attemptsMade ≥ config.maxReconnect.toNat
-
-/-- Record a failed attempt and either announce the next one or end with the
-final `noServers` cause.  Returns whether another attempt should run. -/
+`attemptsMade` is both the count the policy reads and the attempt a terminal
+event reports, so the announced attempt, the budget check and the final attempt
+count come from one decision. -/
 private def attemptFailed (impl : Impl) (attemptsMade : Nat) (cause : ClientError) :
     IO Bool := do
   impl.engine.atomically do
@@ -837,28 +852,31 @@ private def attemptFailed (impl : Impl) (attemptsMade : Nat) (cause : ClientErro
       return false
     else
       let engine := { engine with attempt := attemptsMade }
-      if budgetExhausted engine.config attemptsMade then
+      match Nats.Client.Recovery.attemptFailed (recoveryConfig engine.config) attemptsMade with
+      | .exhausted =>
         let engine ← endEngine impl engine (some .noServers)
         set engine
         return false
-      else
-        let engine := { engine with attempt := attemptsMade + 1 }
-        let engine := pushEvent engine (.reconnecting (attemptsMade + 1) cause)
+      | .retry attempt =>
+        let engine := { engine with attempt }
+        let engine := pushEvent engine (.reconnecting attempt cause)
         set engine
         return true
 
 /-! ## Recovery -/
 
-/-- Record an established loss and prepare the same client for a replacement at
-the configured endpoint.
+/-- Apply the shared loss decision and prepare the same client for a
+replacement at the configured endpoint.
 
-The session keeps its interests, request instances and their deadlines; only
-the connection-local state resets through `Session.onLoss`.  Each in-flight
-flush is reported through `flushClosed` and failed with `nats: connection
-closed`; it is not re-armed.  The old carrier is shut down, which wakes the
-reader so it enters recovery.  A drain in progress is reported as the typed
-reconnecting close instead of pretending it completed. -/
-private def handleLoss (impl : Impl) (cause : ClientError) : IO Unit := do
+`Nats.Client.Recovery.lossDecision` decides: a drain in progress ends as the
+typed reconnecting close, `allowReconnect := false` ends with the loss's own
+cause, an empty budget ends as `noServers`, and the remaining case enters
+recovery.  The session keeps its interests, request instances and their
+deadlines; only the connection-local state resets through `Session.onLoss`.
+Each in-flight flush is reported through `flushClosed` and failed with `nats:
+connection closed`; it is not re-armed.  The old carrier is shut down, which
+wakes the reader so it enters recovery. -/
+private def applyLossDecision (impl : Impl) (cause : ClientError) : IO Unit := do
   let oldChannel ← impl.engine.atomically do
     let engine ← get
     if engine.closed || engine.reconnecting then
@@ -869,19 +887,21 @@ private def handleLoss (impl : Impl) (cause : ClientError) : IO Unit := do
         match cause with
         | .tls failure => { engine with tlsFailure := some failure }
         | _ => { engine with tlsFailure := none }
-      if engine.session.phase == .draining then
+      match Nats.Client.Recovery.lossDecision
+          (recoveryConfig engine.config) (engine.session.phase == .draining) with
+      | .closeDraining =>
         let engine ← endEngine impl engine (some .reconnecting)
         set engine
         return oldChannel
-      else if !engine.config.allowReconnect then
+      | .closeTerminal =>
         let engine ← endEngine impl engine (some cause)
         set engine
         return oldChannel
-      else if engine.config.maxReconnect == 0 then
+      | .closeNoServers =>
         let engine ← endEngine impl engine (some .noServers)
         set engine
         return oldChannel
-      else
+      | .reconnect =>
         let loss := Nats.Client.Session.onLoss engine.session cause.message
         let effects := loss.effects.filter (fun effect =>
           match effect with
@@ -933,45 +953,56 @@ private def completeHandshake (impl : Impl) (channel : Channel) (greeting : Byte
         else if engine.session.connection.phase != .connected then
           return .error (.transport "the greeting did not complete the handshake")
         else
-          match Nats.Client.Session.replayOnRecovery engine.session with
-          | .error reason => return .error (.transport reason)
-          | .ok replay =>
-            let engine ← settleEffects impl { engine with session := replay.state } replay.effects
-            if engine.closed || engine.lossPending.isSome then
-              return .error (engine.causeDetailed.getD (.transport "subscription replay failed"))
-            else
+          let plan := Nats.Client.Recovery.replayPlan
+            (!engine.pending.isEmpty)
+            (!engine.session.connection.pendingPings.isEmpty)
+          let mut engine := engine
+          for step in plan do
+            match step with
+            | .replaySubscriptions =>
+              match Nats.Client.Session.replayOnRecovery engine.session with
+              | .error reason =>
+                return .error (.transport reason)
+              | .ok replay =>
+                let next ←
+                  settleEffects impl { engine with session := replay.state } replay.effects
+                engine := next
+                if engine.closed || engine.lossPending.isSome then
+                  return .error
+                    (engine.causeDetailed.getD (.transport "subscription replay failed"))
+            | .writePendingPublishes =>
               -- The pending writer is cleared after the write attempt, so a
               -- command the peer may already have received is never replayed.
-              let (engine, writeFailed) ←
-                match engine.channel with
-                | none => pure (engine, some (.transport "the replacement connection disappeared"))
-                | some channel =>
-                  if engine.pending.isEmpty then
-                    pure (engine, none)
-                  else
-                    match ← attempt (Channel.write channel engine.pending) with
-                    | .ok () => pure ({ engine with pending := ByteArray.empty }, none)
-                    | .error error =>
-                      pure ({ engine with pending := ByteArray.empty },
-                        some (.transport s!"writing buffered publishes failed: {error}"))
-              match writeFailed with
-              | some cause => return .error cause
+              match engine.channel with
               | none =>
-                let resent := Nats.Client.Session.resendFlushesOnRecovery engine.session
-                let engine ← settleEffects impl { engine with session := resent.state } resent.effects
-                if engine.closed || engine.lossPending.isSome then
-                  return .error (engine.causeDetailed.getD (.transport "queued flush writes failed"))
-                else
-                  let engine := { engine with reconnecting := false }
-                  let engine := { engine with attempt := 0 }
-                  let engine := { engine with tlsFailure := none }
-                  let engine := { engine with lossPending := none }
-                  -- A sent CONNECT does not prove the replacement was
-                  -- authorized.  Keep the one-retry marker until a later
-                  -- positive server response can clear it; otherwise a
-                  -- repeatedly refused credential would retry forever.
-                  set engine
-                  return .ok ()
+                return .error (.transport "the replacement connection disappeared")
+              | some channel =>
+                let bytes := engine.pending
+                let outcome ← attempt (Channel.write channel bytes)
+                engine := { engine with pending := ByteArray.empty }
+                match outcome with
+                | .ok () => pure ()
+                | .error error =>
+                  return .error (.transport s!"writing buffered publishes failed: {error}")
+            | .resendQueuedFlushes =>
+              let resent := Nats.Client.Session.resendFlushesOnRecovery engine.session
+              let next ←
+                settleEffects impl { engine with session := resent.state } resent.effects
+              engine := next
+              if engine.closed || engine.lossPending.isSome then
+                return .error
+                  (engine.causeDetailed.getD (.transport "queued flush writes failed"))
+          -- A sent CONNECT does not prove the replacement was authorized.
+          -- Keep the one-retry marker until a later positive server response
+          -- can clear it; otherwise a repeatedly refused credential would
+          -- retry forever.
+          set
+            { engine with
+                reconnecting := false
+                attempt := 0
+                tlsFailure := none
+                lossPending := none }
+          return .ok ()
   match result with
   | .ok () => return .ok ()
   | .error error =>
@@ -1081,7 +1112,7 @@ private partial def heartbeatLoop (impl : Impl) (generation : Nat)
       return (engine, engine.lossPending.isNone && !engine.closed)
   if engine.lossPending.isSome then
     let cause := engine.lossPending.getD .staleConnection
-    handleLoss impl cause
+    applyLossDecision impl cause
   else if rearm then
     heartbeatLoop impl generation none
   else
@@ -1132,8 +1163,8 @@ private def startHeartbeat (impl : Impl) :
 A lost established connection ends one iteration and the next one sees
 `reconnecting`: it waits the retry delay, dials, completes the handshake and
 returns to reading.  Retry exhaustion ends the client.  Complete frames before a
-malformed remainder are applied and delivered before `handleLoss` runs, which is
-what preserves a valid prefix across recovery.
+malformed remainder are applied and delivered before `applyLossDecision` runs,
+which is what preserves a valid prefix across recovery.
 
 `initialRead` wraps the reads of the one initial connection; it is retained
 across recursive reads while that connection stays live and dropped on a loss
@@ -1146,14 +1177,20 @@ private partial def readLoop (impl : Impl)
   if engine.closed then
     return
   else if engine.reconnecting then
-    if budgetExhausted engine.config 0 then
+    let policy := recoveryConfig engine.config
+    if Nats.Client.Recovery.budgetExhausted policy 0 then
       impl.engine.atomically do
         let engine ← get
         if !engine.closed then
           let engine ← endEngine impl engine (some .noServers)
           set engine
       return
-    if ← waitRetryDelay impl then
+    let clock := engine.fetchClock
+    let jitter ← clock.jitterBelow
+      (Nats.Client.Recovery.jitterBound policy engine.config.tls.isSome)
+    let now ← clock.nowMs
+    if ← waitUntilOrStop impl clock
+        (Nats.Client.Recovery.retryDeadline policy now jitter) then
       return
     let engine ← impl.engine.atomically do
       let engine ← get
@@ -1205,7 +1242,7 @@ private partial def readLoop (impl : Impl)
           match recorded with
           | some failure => ClientError.tls failure
           | none => .transport s!"reading from the server failed: {error}"
-        handleLoss impl cause
+        applyLossDecision impl cause
         readLoop impl none
       | .ok none =>
         let recorded ← Channel.recordedTlsFailure channel
@@ -1213,7 +1250,7 @@ private partial def readLoop (impl : Impl)
           match recorded with
           | some failure => ClientError.tls failure
           | none => .transport "the server closed the connection"
-        handleLoss impl cause
+        applyLossDecision impl cause
         readLoop impl none
       | .ok (some bytes) =>
         let (engine, ended) ← impl.engine.atomically do
@@ -1241,7 +1278,7 @@ private partial def readLoop (impl : Impl)
               return (engine, engine.closed)
         if engine.lossPending.isSome then
           let cause := engine.lossPending.getD (.transport "the connection was lost")
-          handleLoss impl cause
+          applyLossDecision impl cause
           readLoop impl none
         else if ended then
           shutdownChannel engine.channel
@@ -1269,7 +1306,7 @@ private def readerBody (impl : Impl)
 client. -/
 private def finishCommand (impl : Impl) (engine : Engine) : IO Unit := do
   match engine.lossPending with
-  | some cause => handleLoss impl cause
+  | some cause => applyLossDecision impl cause
   | none => if engine.closed then shutdownChannel engine.channel
 
 /-- Map a session refusal to the package's typed error, keeping a TLS cause when
@@ -1889,9 +1926,9 @@ private def startInternalWithOwner (config : Config) (fetchClock : FetchClock)
     IO (Except ClientError (Impl × Client × ReconnectOwner)) := do
   match ← dialect config fetchClock with
   | .error error =>
-    if !config.retryOnFailedConnect || config.maxReconnect == 0 then
-      return .error error
-    else
+    match Nats.Client.Recovery.initialFailure (recoveryConfig config) (retryEligible error) with
+    | .reportFailure => return .error error
+    | .retryInitial =>
       let (impl, client, owner) ← mkClient config fetchClock write
       impl.engine.atomically do
         let engine ← get
@@ -1937,13 +1974,16 @@ private def startInternalWithOwner (config : Config) (fetchClock : FetchClock)
       -- succeeds.
       let retrying ← impl.engine.atomically do
         let engine ← get
-        if error == .handshake .authRequired || engine.closed
-            || !config.retryOnFailedConnect || config.maxReconnect == 0 then
+        if engine.closed then
           return false
         else
-          let engine := { engine with reconnecting := true, attempt := 1 }
-          set (pushEvent engine (.reconnecting 1 error))
-          return true
+          match Nats.Client.Recovery.initialFailure
+              (recoveryConfig engine.config) (retryEligible error) with
+          | .reportFailure => return false
+          | .retryInitial =>
+            let engine := { engine with reconnecting := true, attempt := 1 }
+            set (pushEvent engine (.reconnecting 1 error))
+            return true
       if retrying then
         IO.Promise.resolve (.ok ()) impl.ready
         startReader impl

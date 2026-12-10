@@ -360,11 +360,11 @@ The core library does not provide these, and no theorem is about them:
   auth live checks run through, `packages/transport-ws` over `WebSocketStd` from
   `sc-http-lean`, and `packages/transport-leanin` over the shared `Http.WebSocket`
   codecs, LeanIn's pinned TCP carrier and the package's verified TLS stream — and
-  their clients each retry an established loss and replay retained state: the TCP
-  client from its own loop,
-  the WebSocket and LeanIn clients from the shared pure `Nats.Client.Recovery`
-  decisions. None of that is in the core, which has no socket, timer or retry
-  loop. The TCP carrier's verified direct `tls://`
+  their clients each retry an established loss and replay retained state using
+  the shared pure `Nats.Client.Recovery` decisions. The TCP client retains its
+  own transport loop; WebSocket and LeanIn use the same shared recovery
+  policy. None of that is in the core, which has no socket, timer or retry loop.
+  The TCP carrier's verified direct `tls://`
   is `Nats.Transport.TLS` over the shared `sc_tls` v0.6.0 session, and depends on
   neither the core nor a WebSocket library; the WebSocket package's `wss://` session
   is the same `sc_tls` v0.6.0 library, required directly by that package. LeanIn's
@@ -538,7 +538,7 @@ phase 4 (other transports: `packages/transport-ws` carries `ws://` and verified
 `packages/transport-leanin` carries all four schemes with the shared
 `Http.WebSocket` codecs over LeanIn v0.10.1's pinned TCP carrier, with the
 package's own `Tls.lean` over the inherited `sc_tls` v0.6.0 session's OpenSSL
-bridge for its verified routes; the WebSocket and LeanIn clients retry an
+bridge for its verified routes; the TCP, WebSocket and LeanIn clients retry an
 established loss and replay retained state through the shared
 `Nats.Client.Recovery` decisions, while client-certificate authentication is not
 in the tree)
