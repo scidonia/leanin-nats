@@ -423,10 +423,12 @@ The client driver's selectors:
 | `cross-call` | one client opened under a carrier loop, with two requests issued through separate `Runtime.runOn` calls each returning its own answer |
 | `released-loop` | a client whose owning carrier loop was released: a public publish and a public close report the typed closed cause |
 | `reconnect-replay` | one established loss on each of `tcp`, `tls`, `ws` and `wss`, with the first replacement ending before its greeting and a later one greeting; the publication accepted after the loss is replayed on the replacement after the retained `SUB`, on that same connection, and the final flush is acknowledged |
+| `reconnect-controls` | the initial-retry controls on plaintext `tcp`: the default reports a retry-eligible failed start after one attempt, an explicit opt-in announces attempt one and retries to a usable session across a replacement, a non-retryable authentication refusal stays terminal, and two replacement attempts that each miss their greeting deadline end with exactly `.closed (some .noServers) 2` after three accepted connections |
 
 With no selector the client driver runs only `tcp`, `tls`, `lifecycle` and
-`errors`; `ws`, `wss`, `fetch`, `cross-call`, `released-loop` and
-`reconnect-replay` are named selectors of their own. The `tcp` contract's
+`errors`; `ws`, `wss`, `fetch`, `cross-call`, `released-loop`,
+`reconnect-replay` and `reconnect-controls` are named selectors of their own,
+and `reconnect-controls` takes `l6`, `l7` or both. The `tcp` contract's
 `Focused runs` block also unsets the test-only `NATS_LEANIN_C4_TEST_MODE` seam
 before building and running.
 
@@ -493,7 +495,7 @@ child (OpenSSL 3.5.9) and record the greeting, handshake and application
 exchange against the same connection id. The `wss://` fixtures generate a
 run-local authority and peer certificates the same way.
 
-The package's thirty-one contract files under `tests/` are observations of that
+The package's thirty-two contract files under `tests/` are observations of that
 broker build, those peer behaviors, the test-defined transports and those
 fixture certificates — not a promise about another server version, a proxy or a
 trust store this repository does not run.
@@ -537,8 +539,12 @@ setting that skips verification.
   protocol/text/bounds refusal, a greeting or command refusal, a failed caller
   effect, and a clean close or drain are not retried. Its evidence is the
   `reconnect-replay` selector's controlled loopback peers and run-generated
-  certificates: not a broker, a proxy, a remote cluster, a client certificate,
-  or a periodic heartbeat, none of which this recovery adds.
+  certificates — one established loss on each of `tcp`, `tls`, `ws` and `wss` —
+  together with the `reconnect-controls` selector's controlled plaintext `tcp`
+  peer, which covers the initial-retry controls and the exhausted replacement
+  deadlines on that one carrier and claims no carrier coverage of its own: not
+  a broker, a proxy, a remote cluster, a client certificate, or a periodic
+  heartbeat, none of which this recovery adds.
 - `Client.publish client subject payload (headers : Option Nats.Headers.HeaderBlock := none)`
   emits a `PUB` for `none` and an `HPUB` carrying the block for `some`.
 - The four service entry points are present: `start` and `startMachine` for the
@@ -558,9 +564,9 @@ setting that skips verification.
   `errors`, `cross-call` and `released-loop` selectors plus the `fetch` run;
   its TLS and `wss://` selectors are in the slow set
   (`scripts/check-slow.sh` or `NATS_LEAN_SLOW=1`). The client's
-  `reconnect-replay` selector is not in that list, so the gate does not run the
-  recovery contract; the commands above remain the package-local way to run one
-  selector.
+  `reconnect-replay` and `reconnect-controls` selectors are not in that list, so
+  the gate does not run the recovery or the retry-control contracts; the
+  commands above remain the package-local way to run one selector.
 - The test-only `Client.Testing.startWithFetchClock` and
   `Client.Testing.startWithRecoveryClock` constructors take a clock; neither is a
   second production configuration, and `Client.start` takes no clock argument.

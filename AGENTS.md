@@ -95,8 +95,11 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 Its contracts live in its own `tests/`; the channel driver's other selectors
 (`tcp2`, `tls1`–`tls8`, `ws1`–`ws2`, `wss1`–`wss3`, `can5`, the `lbc*` set)
 and the client's `tcp`, `tls`, `lifecycle`, `errors`, `ws`, `wss`, `fetch`,
-`cross-call` and `released-loop` selectors are listed in
-`packages/transport-leanin/README.md`; the `tcp` client contract also drives
+`cross-call`, `released-loop` and `reconnect-replay` selectors are listed in
+`packages/transport-leanin/README.md`, where the focused, non-default
+`reconnect-replay` covers one established loss on each of the four carriers and
+`reconnect-controls` the initial-retry controls and exhausted replacement
+deadlines on plaintext `tcp`; the `tcp` client contract also drives
 grouped delivery through `Client.subscribe`'s optional queue group. The package
 has a service driver: the four service entry points (`start`, `startMachine`,
 `startQueueGroup`, `startMachineQueueGroup`) are present, with the `service`,

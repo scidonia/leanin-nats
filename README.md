@@ -436,7 +436,11 @@ selectors, its client selectors (including `fetch`, `cross-call` and
 `released-loop`), the service, machine, drain and failure selectors, and the
 broker-backed JetStream driver's selectors
 (`c1`–`c6`, `c7a`, `c7b`, `c8`, `c9`, `kv`, `object`, `flow`, `try-next`, `pull`,
-`push`, `broker`) run by default. The slow set under
+`push`, `broker`) run by default. The client's `reconnect-replay` and
+`reconnect-controls` selectors are focused and non-default: the former covers
+one established loss on each of the four carriers, and the latter the
+initial-retry controls and the exhausted replacement deadlines on plaintext
+`tcp`. The slow set under
 `scripts/check-slow.sh` (`NATS_LEAN_SLOW=1`) is LeanIn's channel and client TLS
 and `wss://` selectors together with the four `wss://` and nine direct-TLS
 contract executables — the direct-TLS set includes `transport-tcp`'s TLS9,
