@@ -13,7 +13,7 @@ request/reply wait on `leanin#117` and `leanin#73` and are not items here.
 
 | id | item | profile | outcome |
 | --- | --- | --- | --- |
-| S1 | Unified reconnect | Standard | `transport-tcp` imports `Nats.Client.Recovery`; its duplicate loss/retry/replay policy is gone; the same reconnect red->green is observed for tcp and tls, with ws/wss already on the shared layer. |
+| S1 | Unified reconnect | Standard | `transport-tcp` imports `Nats.Client.Recovery`; its duplicate loss/retry/replay policy is gone; the existing TCP/TLS reconnect selectors stay green on the base and after the migration (a behavior-preserving refactor with no valid pre-fix red), and ws/wss are already on the shared layer. |
 | S2 | Wildcard responder | Assurance | wildcard subject handlers are served by the same responder runtime as exact subjects, with the wildcard pure model unchanged and routing observed. |
 | S3 | Handler-issued messages | Assurance | a handler can publish its own messages on the connection before completing its answer; handler request/reply stays out until `leanin#73`. |
 
@@ -104,6 +104,28 @@ their overlap rather than consuming an interface.
           ]
         }
       ]
+    },
+    {
+      "revision": 5,
+      "source": "#steering",
+      "reason": "S1 is a behavior-preserving refactor; the accepted evidence is same-base green and green after, not a red",
+      "changes": [
+        {
+          "item": "S1",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "the existing TCP/TLS reconnect selectors green on the base and green after the migration (focused alternative; no valid pre-fix red)",
+            "the duplicate policy's call sites (handleLoss, waitRetryDelay, replay) are gone from the TCP client and the shared Recovery decisions are used instead",
+            "a per-scheme reconnect selector table for tcp, tls, ws, wss naming the shared layer each uses"
+          ],
+          "to": [
+            "the existing TCP/TLS reconnect selectors green on base 5998595 and green after the migration (focused alternative; no valid pre-fix red exists)",
+            "the duplicate policy's call sites (handleLoss, waitRetryDelay, replay) are gone from the TCP client and Nats.Client.Recovery is used for retry eligibility, attempt accounting, jitter/deadline and replay",
+            "a per-scheme reconnect selector table for tcp, tls, ws, wss naming the shared layer each uses"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/service-model",
@@ -118,7 +140,7 @@ their overlap rather than consuming an interface.
     {
       "id": "S1",
       "title": "Unify the TCP reconnect on the shared recovery layer",
-      "outcome": "transport-tcp imports Nats.Client.Recovery and its duplicate loss/retry/replay policy is deleted; the existing TCP reconnect contracts and per-scheme selectors observe the same red->green for tcp and tls, with ws/wss already covered by the shared layer.",
+      "outcome": "transport-tcp imports Nats.Client.Recovery and its duplicate loss/retry/replay policy is deleted; the existing TCP/TLS reconnect selectors stay green on the base and after the migration (focused alternative; no valid pre-fix red exists), with ws/wss already on the shared layer.",
       "dependsOn": [],
       "ownedPaths": [
         "packages/transport-tcp",
@@ -130,8 +152,8 @@ their overlap rather than consuming an interface.
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "the transport-tcp reconnect selectors red before and green after",
-        "the duplicate policy's call sites (handleLoss, waitRetryDelay, replay) are gone from the TCP client and the shared Recovery decisions are used instead",
+        "the existing TCP/TLS reconnect selectors green on base 5998595 and green after the migration (focused alternative; no valid pre-fix red exists)",
+        "the duplicate policy's call sites (handleLoss, waitRetryDelay, replay) are gone from the TCP client and Nats.Client.Recovery is used for retry eligibility, attempt accounting, jitter/deadline and replay",
         "a per-scheme reconnect selector table for tcp, tls, ws, wss naming the shared layer each uses"
       ],
       "commit": "transport-tcp: use the shared reconnect recovery layer"
