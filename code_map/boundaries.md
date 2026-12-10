@@ -538,7 +538,7 @@ phase 4 (other transports: `packages/transport-ws` carries `ws://` and verified
 `packages/transport-leanin` carries all four schemes with the shared
 `Http.WebSocket` codecs over LeanIn v0.10.1's pinned TCP carrier, with the
 package's own `Tls.lean` over the inherited `sc_tls` v0.6.0 session's OpenSSL
-bridge for its verified routes; the WebSocket and LeanIn clients retry an
+bridge for its verified routes; the TCP, WebSocket and LeanIn clients retry an
 established loss and replay retained state through the shared
 `Nats.Client.Recovery` decisions, while client-certificate authentication is not
 in the tree)

@@ -220,11 +220,11 @@ listener and a TLS-terminating ingress in front of a plaintext listener are both
 reachable while the core holds no certificate or cipher. All three client
 packages retry an established loss and replay retained state from the same
 decisions, which the core states as the pure `Nats.Client.Recovery`: it decides
-whether a loss is retried, which attempt comes next, the wait and jitter, the
-bounded offline writer and the replay order, while each package dials, times,
-writes and settles. The TCP client's loop keeps its own version of those
-decisions; the WebSocket and LeanIn clients take them from the shared module on
-every carrier they build. `allowReconnect` defaults true and
+whether a loss is retried, which attempt comes next, the wait, jitter and
+deadline, and the replay order, while each adapter classifies its failure and
+each package drives its own transport. Bounded offline-writer admission is the
+shared `Nats.Client.Session.publishWhileReconnecting`; the TCP loop owns
+carrier-specific I/O and effects. `allowReconnect` defaults true and
 `retryOnFailedConnect` defaults false, so an established loss is retried and an
 ordinary `start` reports a failed first attempt. The pure model stays
 transport-free: `Nats.Client.Session.onLoss` and `replayOnRecovery` are the loss
@@ -713,8 +713,8 @@ the later ones build on the earlier ones.
    observe the retry, the replay, the lifecycle events and the terminal cases
    against scripted loopback peers. The core's session supplies the loss and
    replay operations (`Nats.Client.Session.onLoss`, `replayOnRecovery`), and
-   `Nats.Client.Recovery` states the policy the WebSocket and LeanIn clients
-   share with it. Scenarios against a real `nats-server` observe delivery,
+   `Nats.Client.Recovery` states the policy the TCP, WebSocket and LeanIn
+   clients share. Scenarios against a real `nats-server` observe delivery,
    request/reply, flush ordering, drain and close, and their evidence is an
    observation of that server build, not a proof of a delivery guarantee; this
    client claims none. The current auth live
