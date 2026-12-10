@@ -740,8 +740,10 @@ and the session's `onLoss` and `replayOnRecovery` operations replay them. The
 WebSocket and LeanIn clients perform that on every carrier they build through the
 shared `Nats.Client.Recovery` decisions, with `allowReconnect` defaulting true and
 `retryOnFailedConnect` false. A WebSocket protocol, text or bounds refusal, a
-malformed frame remainder, a greeting or command refusal, a failed caller effect,
-and a clean close or drain stay terminal. The machine also
+malformed frame remainder, a greeting that demands a credential none was supplied
+for (`.handshake .authRequired`), a command refusal, a failed caller effect, and a
+clean close or drain stay terminal. Other initial establishment/greeting failures
+are retry-eligible when `retryOnFailedConnect` is enabled. The machine also
 generates no periodic `PING`: it answers a server `PING` and issues a `PING` only for a
 flush, and the recovery path adds no heartbeat or stale-connection timer. A tunnelled
 client must ignore `connect_urls` and `ws_connect_urls`; the core

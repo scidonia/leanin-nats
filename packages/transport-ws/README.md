@@ -120,11 +120,13 @@ other: the core parses `INFO` and emits `CONNECT`, and `start` writes that
 `CONNECT` before it reports the client ready. `start` builds the URI from
 `Config.scheme` and the caller's port — neither scheme infers the other's — and
 records the carrier's verified-TLS fact on the state it hands the core
-(`Client.lean:876-884`, `:1382`). A greeting the core refuses — a TLS demand this
-carrier cannot meet, missing credentials — ends the start with the core's typed
-reason (`Client.lean:1436-1452`). After each transition the loop drains every
-subscription's queue into that subscription's mailbox, because the core hands a
-queued message to the caller only on a dequeue.
+(`Client.lean:876-884`, `:1382`). A greeting the core refuses returns its typed
+reason when `Config.retryOnFailedConnect := false`. With retry enabled, only a
+greeting that demands a credential none was supplied for (`.handshake
+.authRequired`) remains terminal; other initial greeting failures, including a
+TLS demand this carrier cannot meet, are retry-eligible. After each transition
+the loop drains every subscription's queue into that subscription's mailbox,
+because the core hands a queued message to the caller only on a dequeue.
 
 The core's `closed` effect ends the client, with the core's cause or the failed
 read or write's own text. The mailboxes and the event channel are closed but not
@@ -149,11 +151,12 @@ Not every end is a loss. A WebSocket protocol, text or bounds refusal, a
 protocol-error end, and a clean close or drain are terminal and are not retried;
 a drain asked for while reconnecting ends the client rather than pretending the
 drain completed. `Config.allowReconnect := false` keeps an established loss
-terminal at its own cause, and `Config.retryOnFailedConnect := true` makes a
-retry-eligible initial handshake failure start a retrying client instead of
-returning the failure; `retryOnFailedConnect` defaults false, and a greeting the
-client cannot answer — a TLS demand this carrier cannot meet, a credential
-nobody supplied — stays terminal either way.
+terminal at its own cause. `Config.retryOnFailedConnect := true` makes
+retry-eligible initial handshake failures start a retrying client instead of
+returning the failure; the field defaults false. Only a greeting that demands a
+credential none was supplied for (`.handshake .authRequired`) remains terminal
+either way; other initial greeting failures—including a TLS demand this carrier
+cannot meet—are retry-eligible when the field is true.
 
 The lifecycle is reported apart from message events. `Client.nextReconnectEvent?`
 hands over the latest `ReconnectEvent` — `.reconnecting attempt cause`,
@@ -523,11 +526,12 @@ proves that a verify call is correct.
   the shared `Nats.Client.Recovery` policy rather than ending the client: a
   replacement replays the retained subscriptions, then the publications accepted
   while offline (bounded by `Config.reconnectBufferBytes`), then the flushes the
-  caller queued. `Config.allowReconnect := false` keeps the loss terminal at its
-  own cause; an initial handshake failure is retried only under
-  `Config.retryOnFailedConnect := true`; a WebSocket protocol, text or bounds
-  refusal, a protocol-error end, and a clean close or drain are not retried, and
-  neither is a greeting the client cannot answer. The retry budget is per outage
+  caller queued. `Config.allowReconnect := false` keeps an established loss
+  terminal at its own cause. An initial handshake/greeting failure is retried only
+  when `Config.retryOnFailedConnect := true`, except a greeting that demands a
+  credential none was supplied for (`.handshake .authRequired`), which remains
+  terminal. A WebSocket protocol, text or bounds refusal, a protocol-error end, and
+  a clean close or drain are not retried. The retry budget is per outage
   (`maxReconnect`, default 60), and its exhaustion is a terminal
   `ClientError.noServers`. The recovery contract is an observation against
   loopback peers and a test-controlled TLS terminator, not a promise about a

@@ -212,9 +212,12 @@ package keeps the dialling, timers, LeanIn task scheduling, I/O and carrier erro
 mapping.
 
 Not every end is a loss. A parser refusal of a malformed frame remainder, a
-WebSocket protocol/text/bounds refusal, a greeting or command refusal, and a
-failed caller effect stay terminal. A drain asked for while reconnecting ends
-the client with `ClientError.reconnecting` rather than a completed drain,
+WebSocket protocol/text/bounds refusal, a greeting that demands a credential none
+was supplied for (`.handshake .authRequired`), a command refusal, and a failed
+caller effect stay terminal. Other initial establishment/greeting failures are
+retry-eligible when `Config.retryOnFailedConnect := true`. A drain asked for while
+reconnecting ends the client with `ClientError.reconnecting` rather than a
+completed drain,
 `Config.allowReconnect := false` reports the loss's own cause, and an exhausted
 budget reports `ClientError.noServers` with the attempt count. The lifecycle is
 reported apart from `nextEvent`: `Client.nextReconnectEvent?` pops at most one
@@ -534,10 +537,13 @@ setting that skips verification.
   subscriptions, then the publications accepted while offline (bounded by
   `Config.reconnectBufferBytes`), then the flushes the caller queued.
   `Config.allowReconnect := false` keeps the loss terminal at its typed cause,
-  `Config.retryOnFailedConnect` defaults false so an ordinary `start` reports a
-  failed first attempt, and a malformed frame remainder, a WebSocket
-  protocol/text/bounds refusal, a greeting or command refusal, a failed caller
-  effect, and a clean close or drain are not retried. Its evidence is the
+  `Config.retryOnFailedConnect` defaults false, so an ordinary `start` reports a
+  failed first attempt. When enabled, other initial establishment/greeting failures
+  are retry-eligible; among greeting failures, only a greeting that demands a
+  credential none was supplied for (`.handshake .authRequired`) remains terminal.
+  A malformed frame remainder, a WebSocket protocol/text/bounds refusal, a command
+  refusal, a failed caller effect, and a clean close or drain are not retried. Its
+  evidence is the
   `reconnect-replay` selector's controlled loopback peers and run-generated
   certificates — one established loss on each of `tcp`, `tls`, `ws` and `wss` —
   together with the `reconnect-controls` selector's controlled plaintext `tcp`

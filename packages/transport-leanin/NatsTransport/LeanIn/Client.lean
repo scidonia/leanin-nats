@@ -113,8 +113,11 @@ the publications accepted while offline, and resumes reading. A drain in
 progress ends as the typed `reconnecting` close, `allowReconnect := false`
 reports the loss, and an exhausted budget reports `.noServers` with the attempt
 count. A parser refusal of a malformed frame remainder, a WebSocket
-protocol/text/bounds refusal, a greeting or command refusal, and a failed caller
-effect remain terminal. Every terminal path ends the client through one
+protocol/text/bounds refusal, a greeting that demands a credential none was
+supplied for (`.handshake .authRequired`), a command refusal, and a failed
+caller effect remain terminal. Other initial establishment/greeting failures are
+retry-eligible when `Config.retryOnFailedConnect := true`. Every terminal path
+ends the client through one
 finalizer: it records the first typed cause, settles pending requests, flushes
 and drains, ends the mailboxes, latches the cause for `waitClosedDetailed`
 (every concurrent or later call reads the same value), publishes the terminal
