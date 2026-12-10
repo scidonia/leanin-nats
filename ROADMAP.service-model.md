@@ -470,6 +470,36 @@ their overlap rather than consuming an interface.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 16,
+      "source": "#steering",
+      "reason": "The IO-route publish contract covers start and startQueueGroup; the AGENTS broad statement needs a narrow qualification",
+      "changes": [
+        {
+          "item": "S3",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Nats/Service/Handler.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "packages/transport-leanin/README.md",
+            "README.md"
+          ],
+          "to": [
+            "Nats/Service/Handler.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "packages/transport-leanin/README.md",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/service-model",
@@ -547,7 +577,8 @@ their overlap rather than consuming an interface.
         "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
         "packages/transport-leanin/tests/L4-service.contract.md",
         "packages/transport-leanin/README.md",
-        "README.md"
+        "README.md",
+        "AGENTS.md"
       ],
       "overlap": "serialize",
       "order": 2,
