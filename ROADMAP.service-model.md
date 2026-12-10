@@ -263,6 +263,47 @@ their overlap rather than consuming an interface.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 10,
+      "source": "#steering",
+      "reason": "The wildcard-delivery contract needs a pattern-aware peer helper; the exact-subscription shortcut does not prove it",
+      "changes": [
+        {
+          "item": "S2",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "Nats/Service/Handler.lean",
+            "Nats/Service/Session.lean",
+            "Nats/Service/Invariants.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "README.md",
+            "packages/transport-leanin/README.md",
+            "docs/architecture.md",
+            "AGENTS.md",
+            "code_map/boundaries.md",
+            "packages/README.md"
+          ],
+          "to": [
+            "Nats/Service/Handler.lean",
+            "Nats/Service/Session.lean",
+            "Nats/Service/Invariants.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ServicePeers.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "README.md",
+            "packages/transport-leanin/README.md",
+            "docs/architecture.md",
+            "AGENTS.md",
+            "code_map/boundaries.md",
+            "packages/README.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/service-model",
@@ -306,6 +347,7 @@ their overlap rather than consuming an interface.
         "Nats/Service/Invariants.lean",
         "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
         "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+        "packages/transport-leanin/NatsTransportLeanInTest/ServicePeers.lean",
         "packages/transport-leanin/tests/L4-service.contract.md",
         "README.md",
         "packages/transport-leanin/README.md",
