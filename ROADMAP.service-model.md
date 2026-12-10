@@ -500,6 +500,38 @@ their overlap rather than consuming an interface.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 17,
+      "source": "#steering",
+      "reason": "The S3Gate migration removes the env seam the existing drain fixture consumes; the gate module and the drain contract page are in S3's scope",
+      "changes": [
+        {
+          "item": "S3",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "Nats/Service/Handler.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "packages/transport-leanin/README.md",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "Nats/Service/Handler.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "packages/transport-leanin/README.md",
+            "README.md",
+            "AGENTS.md",
+            "packages/transport-leanin/tests/L4-service-drain.contract.md",
+            "packages/transport-leanin/NatsTransport/S3Gate.lean"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/service-model",
@@ -578,7 +610,9 @@ their overlap rather than consuming an interface.
         "packages/transport-leanin/tests/L4-service.contract.md",
         "packages/transport-leanin/README.md",
         "README.md",
-        "AGENTS.md"
+        "AGENTS.md",
+        "packages/transport-leanin/tests/L4-service-drain.contract.md",
+        "packages/transport-leanin/NatsTransport/S3Gate.lean"
       ],
       "overlap": "serialize",
       "order": 2,
