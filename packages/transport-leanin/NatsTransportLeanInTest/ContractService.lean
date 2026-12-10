@@ -70,6 +70,32 @@ retained in the queue, observes the queue's end, and drains. The
 publication-failure scenario reads its fault with the client open and then
 drains. Each drain is bounded.
 
+The `wildcard` selector drives the public `Service.startWildcard` route over the
+same controlled loopback peer. The service's handlers are `a.*` and `b.*` with
+distinct fixed response bytes, and both patterns are also the route's
+subscription list. After the start returns, the peer delivers a positive-control
+message with the concrete subject `b.example` through the subscription recorded
+for `b.*`, then the target `a.example` through the subscription recorded for
+`a.*`; each `MSG` names its own reply field. The driver then drains the retained
+responder through the public route, flushes the same still-open client, and reads
+the peer's log once, after both settled. The peer records each outbound
+publication's subject and complete body bytes, so the relations bind the target
+message's subject, sid, connection and reply to the parsed `a.*` `SUB` row, then
+require the `a.*` handler's bytes on that reply field and no `b.*` bytes there
+after the drain and flush, while the same detector finds the `b.*` handler's
+bytes on the control's reply.
+
+The `overlap` selector drives the same route with two registrations that both
+match one arrival. The handlers are `a.*`, `a.>` and a nonmatching `b.*` control,
+each with its own fixed response bytes, and all three patterns are the route's
+subscription list. The peer delivers the same `a.example` message — the same
+subject, reply field and payload — once on the `a.*` subscription and once on
+the `a.>` subscription, then `b.example` on `b.*` with its own reply. After the
+retained responder's drain and the same client's flush settled, the driver counts
+the publications on the arrival's own reply by each handler's bytes: exactly one
+for each matching handler and none from the control, while the same counter
+finds exactly one `b.*` body on the control's reply.
+
 The broker is the observation surface for the subject relation: its debug/trace
 log names the parsed request `PUB` with its reply field on the caller's accepted
 connection, and the parsed response `HPUB` with its subject, declared block size
@@ -2375,6 +2401,664 @@ private def runRollback : IO (List Relation) := do
   | .error error => throw (IO.userError s!"the rollback scenario did not complete: {error}")
   | .ok observation => pure (rollbackRelations observation)
 
+/-! ## The wildcard route scenarios (C7, C8)
+
+The wildcard route serves a `Nats.Service.Wildcard.Service` over the same
+connection model as the exact route. In both scenarios the actor is an
+application that starts one public TCP client and calls public
+`Service.startWildcard`; a controlled loopback peer records the client's `SUB`s
+and its own response publications, and delivers each requested message through
+the subscription the peer recorded for that pattern with a concrete arrival
+subject, so a pattern's own sid and connection carry a subject the pattern
+matches rather than an exact key.
+
+C7 delivers one control and one target arrival to a service whose patterns
+`a.*` and `b.*` do not overlap. Its two handlers answer with distinct,
+headerless byte strings, so the target's answer must be the `a.*` handler's
+bytes on the target message's own reply field and the `b.*` handler's bytes must
+be absent there; the same-run positive control shows the same detector finding
+the `b.*` bytes on its own reply. The responder is retained and its public drain
+is required to settle before the final log is read, so absence is established by
+the drained responder rather than by elapsed quiet time.
+
+C8 delivers one logical arrival twice, once on each of two overlapping
+registrations `a.*` and `a.>` that both match it, and counts the responses
+published on that arrival's shared reply for each matching handler. A third,
+nonmatching `b.*` registration answers the control arrival on its own reply. -/
+
+/-- The registered pattern of the handler that must answer the target. -/
+private def wildcardPatternA : String := "a.*"
+
+/-- The registered pattern of the handler that must not answer the target. -/
+private def wildcardPatternB : String := "b.*"
+
+/-- The target message's concrete arrival subject, matched by `a.*`. -/
+private def wildcardTargetSubject : String := "a.example"
+
+/-- The positive-control message's concrete arrival subject, matched by `b.*`. -/
+private def wildcardControlSubject : String := "b.example"
+
+/-- The target message's reply field. -/
+private def wildcardReplyA : String := "replyA"
+
+/-- The positive-control message's reply field. -/
+private def wildcardReplyB : String := "replyB"
+
+/-- The target message's payload. -/
+private def wildcardTargetPayload : ByteArray := "one request for the a.* handler".toUTF8
+
+/-- The positive-control message's payload. -/
+private def wildcardControlPayload : ByteArray := "one request for the b.* handler".toUTF8
+
+/-- The bytes the `a.*` handler answers. -/
+private def wildcardMatchedResponse : ByteArray := "the a.* handler answered".toUTF8
+
+/-- The bytes the `b.*` handler answers; distinct from `wildcardMatchedResponse`. -/
+private def wildcardNonmatchingResponse : ByteArray := "the b.* handler answered".toUTF8
+
+/-- The bound on the wildcard start's settlement. -/
+private def wildcardStartBound : Std.Time.Millisecond.Offset := 10000
+
+/-- The bound on a peer-event observation. -/
+private def wildcardEventBound : Nat := 5000
+
+/-- The bound on the retained responder's public drain: the watchdog that turns
+a drain which never settles into a reported observation instead of waiting
+forever. The drain itself, not this bound, is what establishes that the
+responder finished its accepted work. -/
+private def wildcardDrainBound : Std.Time.Millisecond.Offset := 10000
+
+/-- The bound on the scenario client's own flush after the drain: the watchdog
+that turns a flush whose acknowledgement never arrives into a reported
+observation. It is the flush's own `PONG`, not this bound, that establishes the
+peer's reader had processed the publications written before it. -/
+private def wildcardFlushBound : Std.Time.Millisecond.Offset := 10000
+
+/-- A wildcard contract whose reply-bearing answer is exactly one headerless
+response with this handler's fixed bytes. -/
+private def wildcardResponseContract (response : ByteArray) :
+    Nats.Service.Wildcard.Contract where
+  accepts := fun _ _ => true
+  relates := fun reply _ _ responses =>
+    match reply with
+    | some _ => responses = [{ headers := none, bytes := response }]
+    | none => responses = []
+
+/-- One wildcard handler: its pattern, the fixed reply-bearing response, and the
+proof that the pattern is a valid subscription subject. -/
+private def wildcardHandler (pattern : String) (response : ByteArray)
+    (valid : Nats.isSubscribeSubject pattern = true) :
+    Nats.Service.Wildcard.Handler where
+  subject := pattern
+  subject_valid := valid
+  queueGroup := none
+  queueGroup_valid := by
+    intro group h
+    cases h
+  replyPolicy := .replyBearingOnly
+  contract := wildcardResponseContract response
+  respond := fun reply _ _ _ =>
+    match reply with
+    | some _ => [{ headers := none, bytes := response }]
+    | none => []
+  fulfills := by
+    intro reply requestSubject payload requestHeaders _ _ _
+    cases reply <;> rfl
+  silent_without_reply := by
+    intro requestSubject payload requestHeaders _ h _
+    simp [Nats.Service.Wildcard.ReplyPolicy.permits] at h
+
+/-- The two-handler wildcard service the route serves. -/
+private def wildcardService : Nats.Service.Wildcard.Service where
+  handlers :=
+    [ wildcardHandler wildcardPatternA wildcardMatchedResponse (by decide),
+      wildcardHandler wildcardPatternB wildcardNonmatchingResponse (by decide) ]
+
+/-- The `SUB` row the peer parsed for one registered pattern: the connection
+that owns it and the sid the client allocated. -/
+private def wildcardSubscriptionRow (events : List String) (pattern : String) :
+    Option (Nat × String) :=
+  (events.filterMap fun event =>
+    match event.splitOn "|" with
+    | ["SUB", cidText, subject, sid] =>
+      match cidText.toNat? with
+      | some cid => if subject == pattern then some (cid, sid) else none
+      | none => none
+    | _ => none).head?
+
+/-- The `a.*` registration of the overlap service. -/
+private def overlapPatternA : String := "a.*"
+
+/-- The `a.>` registration of the overlap service; it also matches the target
+arrival, so the target matches two registrations at once. -/
+private def overlapPatternDeep : String := "a.>"
+
+/-- The nonmatching control registration of the overlap service. -/
+private def overlapPatternB : String := "b.*"
+
+/-- The target arrival's concrete subject, matched by both `a.*` and `a.>`. -/
+private def overlapTargetSubject : String := "a.example"
+
+/-- The control arrival's concrete subject, matched only by `b.*`. -/
+private def overlapControlSubject : String := "b.example"
+
+/-- The reply field shared by the one logical target arrival, delivered on each
+of the two matching registrations. -/
+private def overlapReply : String := "overlap-reply"
+
+/-- The control arrival's own reply field. -/
+private def overlapControlReply : String := "overlap-control-reply"
+
+/-- The payload both target deliveries carry: the same logical arrival arrives
+on both matching subscriptions. -/
+private def overlapTargetPayload : ByteArray :=
+  "one request for the overlapping a.* and a.> handlers".toUTF8
+
+/-- The control arrival's payload. -/
+private def overlapControlPayload : ByteArray :=
+  "one request for the b.* control handler".toUTF8
+
+/-- The bytes the `a.*` handler answers the target with. -/
+private def overlapResponseA : ByteArray := "the a.* handler answered the overlap".toUTF8
+
+/-- The bytes the `a.>` handler answers the target with. -/
+private def overlapResponseDeep : ByteArray := "the a.> handler answered the overlap".toUTF8
+
+/-- The bytes the `b.*` control handler answers with. -/
+private def overlapResponseB : ByteArray :=
+  "the b.* handler answered the overlap control".toUTF8
+
+/-- The three-handler wildcard service the overlap scenario serves: two
+registrations whose patterns both match the target arrival, and one
+nonmatching control. -/
+private def overlapService : Nats.Service.Wildcard.Service where
+  handlers :=
+    [ wildcardHandler overlapPatternA overlapResponseA (by decide),
+      wildcardHandler overlapPatternDeep overlapResponseDeep (by decide),
+      wildcardHandler overlapPatternB overlapResponseB (by decide) ]
+
+/-- The recorded body of every parsed publication the peer logged on `reply`,
+as the hex the peer wrote. This is the one publication reader behind the
+presence, absence and per-body count checks in both wildcard scenarios. -/
+private def publicationBodyHexes (events : List String) (reply : String) : List String :=
+  events.filterMap fun event =>
+    match event.splitOn "|" with
+    | ["PUB", _, subject, _size, recorded] =>
+      if subject == reply then some recorded else none
+    | ["PUB", _, subject, _actual, _size, recorded] =>
+      if subject == reply then some recorded else none
+    | ["HPUB", _, subject, _headerSize, _total, recorded] =>
+      if subject == reply then some recorded else none
+    | ["HPUB", _, subject, _actual, _headerSize, _total, recorded] =>
+      if subject == reply then some recorded else none
+    | _ => none
+
+/-- Whether the peer parsed a publication on `reply` whose recorded body bytes
+are exactly `body`. This is the same detector for the target's answer, for the
+absent nonmatching body, and for the positive control. -/
+private def publicationCarriesBody (events : List String) (reply : String)
+    (body : ByteArray) : Bool :=
+  let rendered := Nats.Wire.hexOf body
+  (publicationBodyHexes events reply).any fun recorded => recorded == rendered
+
+/-- How many parsed publications on `reply` carry exactly `body`: the number of
+answers one handler's own response bytes produced for that shared reply. -/
+private def publicationCountWithBody (events : List String) (reply : String)
+    (body : ByteArray) : Nat :=
+  let rendered := Nats.Wire.hexOf body
+  ((publicationBodyHexes events reply).filter fun recorded => recorded == rendered).length
+
+/-- Whether a pattern-aware delivery selected its own pattern's parsed `SUB` row
+and carried the intended concrete subject and reply field. -/
+private def wildcardDeliveryBound
+    (delivery : Option NatsTransportLeanInTest.ServicePeers.Delivery)
+    (sub : Option (Nat × String)) (pattern subject reply : String) : Bool :=
+  match delivery, sub with
+  | some actual, some (cid, sid) =>
+    actual.pattern == pattern && actual.subject == subject &&
+      actual.reply == reply && actual.sid == sid && actual.cid == cid
+  | _, _ => false
+
+/-- What the wildcard scenario observed through the public routes and the peer. -/
+private structure WildcardObservation where
+  /-- The public `Service.startWildcard` result; `none` is the expired bound. -/
+  start : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  /-- The positive-control delivery, when it was made. -/
+  control : Option NatsTransportLeanInTest.ServicePeers.Delivery
+  /-- The target delivery, when it was made. -/
+  target : Option NatsTransportLeanInTest.ServicePeers.Delivery
+  /-- The retained responder's public drain; `none` is the expired bound. -/
+  drain : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  /-- The same still-open client's own flush after the drain; `none` is the
+  expired bound. -/
+  flush : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  /-- The peer's ordered events, read after the drain and that flush settled. -/
+  events : List String
+
+/-- Render one settlement of the public drain or flush routes for a detail line. -/
+private def renderSettlement (label : String) :
+    Option (Except Nats.Transport.LeanIn.ClientError Unit) → String
+  | none => s!"the {label} did not settle within the observation bound"
+  | some (.ok ()) => s!"the {label} settled"
+  | some (.error error) => s!"the {label} failed: {error.message}"
+
+/-- Render the retained responder's public drain for a detail line. -/
+private def renderWildcardDrain :
+    Option (Except Nats.Transport.LeanIn.ClientError Unit) → String :=
+  renderSettlement "public responder drain"
+
+/-- Render the scenario client's public flush for a detail line. -/
+private def renderScenarioFlush :
+    Option (Except Nats.Transport.LeanIn.ClientError Unit) → String :=
+  renderSettlement "public client flush"
+
+/-- Close the scenario's client, reporting a close failure as a setup failure. -/
+private def closeScenarioClient (client : Nats.Transport.LeanIn.Client) :
+    Task.EAsync IO.Error Unit := do
+  match ← captureClient (Nats.Transport.LeanIn.Client.close client) with
+  | .error error =>
+    throw (IO.userError s!"the scenario client did not close: {error.message}")
+  | .ok () => pure ()
+
+/-- The wildcard scenario on the executor: start the public wildcard route, wait
+for the peer to parse both pattern `SUB`s, deliver the positive-control message
+through the `b.*` subscription, then deliver the target through the `a.*`
+subscription. The bounded response observations after those deliveries are
+watchdogs that may expire, and neither gates what follows: the retained
+responder's public drain and the same still-open client's public flush run
+unconditionally, and the peer's log is read once after both settled. The drain
+and the flush's own `PONG`, not elapsed time, are what establish that the
+responder finished its accepted work and that the peer's reader logged it. -/
+private def wildcardBody
+    (peer : NatsTransportLeanInTest.ServicePeers.RecordingPeer)
+    (live : Runtime.Clock) : Task.EAsync IO.Error WildcardObservation := do
+  let hooks ← liftIO Runtime.Hooks.new
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+  let client ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error =>
+      throw (IO.userError s!"the wildcard client did not start: {error.message}")
+    | .ok client => pure client
+  let startOutcome ← waitBounded live wildcardStartBound
+    (Nats.Transport.LeanIn.Service.startWildcard client wildcardService
+      [wildcardPatternA, wildcardPatternB])
+  match startOutcome with
+  | none =>
+    let events ← liftIO peer.events
+    closeScenarioClient client
+    let observation : WildcardObservation :=
+      { start := none, control := none, target := none, drain := none, flush := none,
+        events }
+    pure observation
+  | some (.error error) =>
+    let events ← liftIO peer.events
+    closeScenarioClient client
+    let observation : WildcardObservation :=
+      { start := some (.error error), control := none, target := none, drain := none,
+        flush := none, events }
+    pure observation
+  | some (.ok responder) =>
+    let _ ← awaitPeerEvents live peer.events
+      (fun events => (wildcardSubscriptionRow events wildcardPatternA).isSome &&
+        (wildcardSubscriptionRow events wildcardPatternB).isSome)
+      ((← liftIO IO.monoMsNow) + wildcardEventBound)
+    let control ←
+      NatsTransportLeanInTest.ServicePeers.RecordingPeer.deliverMatching peer hooks
+        wildcardPatternB wildcardControlSubject wildcardReplyB wildcardControlPayload
+    let _ ← awaitPeerEvents live peer.events
+      (fun events =>
+        publicationCarriesBody events wildcardReplyB wildcardNonmatchingResponse)
+      ((← liftIO IO.monoMsNow) + wildcardEventBound)
+    let target ←
+      NatsTransportLeanInTest.ServicePeers.RecordingPeer.deliverMatching peer hooks
+        wildcardPatternA wildcardTargetSubject wildcardReplyA wildcardTargetPayload
+    let _ ← awaitPeerEvents live peer.events
+      (fun events =>
+        publicationCarriesBody events wildcardReplyA wildcardMatchedResponse)
+      ((← liftIO IO.monoMsNow) + wildcardEventBound)
+    let drain ← waitBounded live wildcardDrainBound
+      (Nats.Transport.LeanIn.Service.Responder.drain responder)
+    let flush ← waitBounded live wildcardFlushBound
+      (Nats.Transport.LeanIn.Client.flush client)
+    let events ← liftIO peer.events
+    closeScenarioClient client
+    let observation : WildcardObservation :=
+      { start := some (.ok ()), control, target, drain, flush, events }
+    pure observation
+
+/-- The C7 relations: the route starts, each pattern is bound to its own parsed
+`SUB`, the target `MSG` is bound to the `a.*` row and its reply, the retained
+responder's drain and the same client's flush both settle, the target's answer
+is the `a.*` handler's bytes on that reply with no `b.*` bytes there after both
+settled, and the same detector finds the `b.*` bytes on the control's reply. -/
+private def wildcardRelations (observation : WildcardObservation) : List Relation :=
+  let subA := wildcardSubscriptionRow observation.events wildcardPatternA
+  let subB := wildcardSubscriptionRow observation.events wildcardPatternB
+  let subscriptionsBound := match subA, subB with
+    | some (cidA, sidA), some (cidB, sidB) => cidA == cidB && sidA != sidB
+    | _, _ => false
+  let targetBound := wildcardDeliveryBound observation.target subA
+    wildcardPatternA wildcardTargetSubject wildcardReplyA
+  let controlBound := wildcardDeliveryBound observation.control subB
+    wildcardPatternB wildcardControlSubject wildcardReplyB
+  let matchedAnswered := match observation.target with
+    | some delivery =>
+      publicationCarriesBody observation.events delivery.reply wildcardMatchedResponse
+    | none => false
+  let nonmatchingOnTarget := match observation.target with
+    | some delivery =>
+      publicationCarriesBody observation.events delivery.reply
+        wildcardNonmatchingResponse
+    | none => false
+  let nonmatchingOnControl := match observation.control with
+    | some delivery =>
+      publicationCarriesBody observation.events delivery.reply
+        wildcardNonmatchingResponse
+    | none => false
+  let drainOk := match observation.drain with
+    | some (.ok ()) => true
+    | _ => false
+  let flushOk := match observation.flush with
+    | some (.ok ()) => true
+    | _ => false
+  let startOk := match observation.start with
+    | some (.ok ()) => true
+    | _ => false
+  let renderStartOption :
+      Option (Except Nats.Transport.LeanIn.ClientError Unit) → String
+    | none => "the start did not settle within the observation bound"
+    | some result => renderStart result
+  [ { name := "wildcard-start", holds := startOk,
+      detail := renderStartOption observation.start },
+    { name := "wildcard-subscriptions",
+      holds := subscriptionsBound,
+      detail := s!"the parsed SUB rows bind {repr wildcardPatternA} and \
+{repr wildcardPatternB} to {repr subA} and {repr subB} (own sid, same responder \
+connection)" },
+    { name := "wildcard-target-bound",
+      holds := targetBound,
+      detail := s!"the target delivery is {repr observation.target}; the parsed \
+{repr wildcardPatternA} SUB is {repr subA}" },
+    { name := "wildcard-drain-settled",
+      holds := drainOk,
+      detail := renderWildcardDrain observation.drain },
+    { name := "wildcard-flush-settled",
+      holds := flushOk,
+      detail := renderScenarioFlush observation.flush },
+    { name := "wildcard-target-answered",
+      holds := targetBound && matchedAnswered,
+      detail := s!"the target's own reply carries body {repr wildcardMatchedResponse} = \
+{matchedAnswered}; target binding = {targetBound}; drain = \
+{renderWildcardDrain observation.drain}; flush = {renderScenarioFlush observation.flush}" },
+    { name := "wildcard-target-no-nonmatching",
+      holds := targetBound && drainOk && flushOk && !nonmatchingOnTarget,
+      detail := s!"after the drained responder settled and the same client's flush \
+settled, the target's own reply carries body {repr wildcardNonmatchingResponse} = \
+{nonmatchingOnTarget}; target binding = {targetBound}; drain = \
+{renderWildcardDrain observation.drain}; flush = {renderScenarioFlush observation.flush}" },
+    { name := "wildcard-control-answered",
+      holds := controlBound && nonmatchingOnControl,
+      detail := s!"the control delivery is {repr observation.control}; the parsed \
+{repr wildcardPatternB} SUB is {repr subB}; the control's own reply carries body \
+{repr wildcardNonmatchingResponse} = {nonmatchingOnControl}" } ]
+
+/-- Run the C7 scenario against one controlled peer. -/
+private def runWildcard : IO (List Relation) := do
+  let hooks ← Runtime.Hooks.new
+  let live := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← runPeerOnOwnerLoop "SERVICE" executor
+    NatsTransportLeanInTest.ServicePeers.RecordingPeer.start
+    (fun peer => wildcardBody peer live)
+  match outcome with
+  | .error error => throw (IO.userError s!"the wildcard scenario did not complete: {error}")
+  | .ok observation => pure (wildcardRelations observation)
+
+/-- Run only the C7 scenario and report its relations. -/
+private def runWildcardSelector : IO UInt32 := do
+  try
+    let allRelations ← runWildcard
+    for relation in allRelations do IO.println relation.render
+    let ok := allRelations.all (fun relation => relation.holds)
+    IO.println s!"SERVICE|result|{if ok then "PASS" else "FAIL"}|wildcard"
+    (← IO.getStdout).flush
+    return if ok then 0 else 1
+  catch error =>
+    setupFailure s!"wildcard: {error}"
+
+/-! ## The overlapping wildcard registrations scenario (C8)
+
+One logical arrival matches two registrations at once. The service registers
+handlers and subscriptions for `a.*`, `a.>` and the nonmatching control `b.*`,
+each with its own fixed response bytes. The peer delivers the same concrete
+`a.example` message — the same subject, reply field and payload — once on the
+`a.*` subscription's recorded sid and once on the `a.>` subscription's, then
+delivers `b.example` on the `b.*` sid with its own reply. The retained responder
+is drained before the final log is read.
+
+Counting the publications on the shared reply by each handler's own response
+bytes is therefore the number of times that handler produced an answer for one
+logical arrival: exactly once per matching handler, and none from the
+nonmatching control on that reply. The `b.*` control shows the same counter
+finding exactly one answer on its own reply, so a zero on the shared reply means
+the control handler did not run for the target arrival. -/
+
+/-- The bound on the overlap service start's settlement. -/
+private def overlapStartBound : Std.Time.Millisecond.Offset := 10000
+
+/-- The bound on the retained responder's public drain in the overlap scenario. -/
+private def overlapDrainBound : Std.Time.Millisecond.Offset := 10000
+
+/-- The bound on the overlap scenario client's own flush after the drain; the
+flush's own `PONG` is what establishes the peer's reader processed the counted
+publications. -/
+private def overlapFlushBound : Std.Time.Millisecond.Offset := 10000
+
+/-- The bound on a peer-event observation in the overlap scenario. -/
+private def overlapEventBound : Nat := 5000
+
+/-- What the overlap scenario observed through the public routes and the peer. -/
+private structure OverlapObservation where
+  /-- The public `Service.startWildcard` result; `none` is the expired bound. -/
+  start : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  /-- The `a.*` delivery of the one logical target arrival, when it was made. -/
+  shallow : Option NatsTransportLeanInTest.ServicePeers.Delivery
+  /-- The `a.>` delivery of the same logical target arrival, when it was made. -/
+  deep : Option NatsTransportLeanInTest.ServicePeers.Delivery
+  /-- The nonmatching `b.*` control delivery, when it was made. -/
+  control : Option NatsTransportLeanInTest.ServicePeers.Delivery
+  /-- The retained responder's public drain; `none` is the expired bound. -/
+  drain : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  /-- The same still-open client's own flush after the drain; `none` is the
+  expired bound. -/
+  flush : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  /-- The peer's ordered events, read after the drain and that flush settled. -/
+  events : List String
+
+/-- The overlap scenario on the executor: start the public wildcard route, wait
+for the peer to parse all three pattern `SUB`s, deliver the same logical target
+arrival on both matching registrations, deliver the nonmatching control, drain
+the retained responder, flush the same still-open client, and read the peer's
+log once after both settled. The bounded waits are watchdogs; the drain and the
+flush's own `PONG`, not elapsed time, are what establish that the counted
+publications are the responder's complete answer as the peer logged it. -/
+private def overlapBody
+    (peer : NatsTransportLeanInTest.ServicePeers.RecordingPeer)
+    (live : Runtime.Clock) : Task.EAsync IO.Error OverlapObservation := do
+  let hooks ← liftIO Runtime.Hooks.new
+  let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+  let client ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error =>
+      throw (IO.userError s!"the overlap client did not start: {error.message}")
+    | .ok client => pure client
+  let startOutcome ← waitBounded live overlapStartBound
+    (Nats.Transport.LeanIn.Service.startWildcard client overlapService
+      [overlapPatternA, overlapPatternDeep, overlapPatternB])
+  match startOutcome with
+  | none =>
+    let events ← liftIO peer.events
+    closeScenarioClient client
+    let observation : OverlapObservation :=
+      { start := none, shallow := none, deep := none, control := none, drain := none,
+        flush := none, events }
+    pure observation
+  | some (.error error) =>
+    let events ← liftIO peer.events
+    closeScenarioClient client
+    let observation : OverlapObservation :=
+      { start := some (.error error), shallow := none, deep := none, control := none,
+        drain := none, flush := none, events }
+    pure observation
+  | some (.ok responder) =>
+    let _ ← awaitPeerEvents live peer.events
+      (fun events => (wildcardSubscriptionRow events overlapPatternA).isSome &&
+        (wildcardSubscriptionRow events overlapPatternDeep).isSome &&
+          (wildcardSubscriptionRow events overlapPatternB).isSome)
+      ((← liftIO IO.monoMsNow) + overlapEventBound)
+    let shallow ←
+      NatsTransportLeanInTest.ServicePeers.RecordingPeer.deliverMatching peer hooks
+        overlapPatternA overlapTargetSubject overlapReply overlapTargetPayload
+    let deep ←
+      NatsTransportLeanInTest.ServicePeers.RecordingPeer.deliverMatching peer hooks
+        overlapPatternDeep overlapTargetSubject overlapReply overlapTargetPayload
+    let _ ← awaitPeerEvents live peer.events
+      (fun events =>
+        publicationCountWithBody events overlapReply overlapResponseA ≥ 1 &&
+          publicationCountWithBody events overlapReply overlapResponseDeep ≥ 1)
+      ((← liftIO IO.monoMsNow) + overlapEventBound)
+    let control ←
+      NatsTransportLeanInTest.ServicePeers.RecordingPeer.deliverMatching peer hooks
+        overlapPatternB overlapControlSubject overlapControlReply overlapControlPayload
+    let _ ← awaitPeerEvents live peer.events
+      (fun events =>
+        publicationCountWithBody events overlapControlReply overlapResponseB ≥ 1)
+      ((← liftIO IO.monoMsNow) + overlapEventBound)
+    let drain ← waitBounded live overlapDrainBound
+      (Nats.Transport.LeanIn.Service.Responder.drain responder)
+    let flush ← waitBounded live overlapFlushBound
+      (Nats.Transport.LeanIn.Client.flush client)
+    let events ← liftIO peer.events
+    closeScenarioClient client
+    let observation : OverlapObservation :=
+      { start := some (.ok ()), shallow, deep, control, drain, flush, events }
+    pure observation
+
+/-- The C8 relations: the route starts, all three patterns are bound to their own
+parsed `SUB` rows, each delivery is bound to its intended row, subject and reply,
+the retained responder's drain and the same client's flush both settle, and on
+the shared target reply the `a.*` and `a.>` handler bodies each appear exactly
+once with no `b.*` body, while the same counter finds exactly one `b.*` body on
+the control's own reply. -/
+private def overlapRelations (observation : OverlapObservation) : List Relation :=
+  let subA := wildcardSubscriptionRow observation.events overlapPatternA
+  let subDeep := wildcardSubscriptionRow observation.events overlapPatternDeep
+  let subB := wildcardSubscriptionRow observation.events overlapPatternB
+  let subscriptionsBound := match subA, subDeep, subB with
+    | some (cidA, sidA), some (cidDeep, sidDeep), some (cidB, sidB) =>
+      cidA == cidDeep && cidA == cidB &&
+        sidA != sidDeep && sidA != sidB && sidDeep != sidB
+    | _, _, _ => false
+  let shallowBound := wildcardDeliveryBound observation.shallow subA
+    overlapPatternA overlapTargetSubject overlapReply
+  let deepBound := wildcardDeliveryBound observation.deep subDeep
+    overlapPatternDeep overlapTargetSubject overlapReply
+  let controlBound := wildcardDeliveryBound observation.control subB
+    overlapPatternB overlapControlSubject overlapControlReply
+  let sameArrival := match observation.shallow, observation.deep with
+    | some first, some second =>
+      first.subject == second.subject && first.reply == second.reply
+    | _, _ => false
+  let reply := match observation.shallow with
+    | some delivery => delivery.reply
+    | none => overlapReply
+  let countA := publicationCountWithBody observation.events reply overlapResponseA
+  let countDeep := publicationCountWithBody observation.events reply overlapResponseDeep
+  let countBOnTarget :=
+    publicationCountWithBody observation.events reply overlapResponseB
+  let controlReply := match observation.control with
+    | some delivery => delivery.reply
+    | none => overlapControlReply
+  let countBOnControl :=
+    publicationCountWithBody observation.events controlReply overlapResponseB
+  let drainOk := match observation.drain with
+    | some (.ok ()) => true
+    | _ => false
+  let flushOk := match observation.flush with
+    | some (.ok ()) => true
+    | _ => false
+  let startOk := match observation.start with
+    | some (.ok ()) => true
+    | _ => false
+  let renderStartOption :
+      Option (Except Nats.Transport.LeanIn.ClientError Unit) → String
+    | none => "the start did not settle within the observation bound"
+    | some result => renderStart result
+  let targetsBound := shallowBound && deepBound && sameArrival
+  [ { name := "overlap-start", holds := startOk,
+      detail := renderStartOption observation.start },
+    { name := "overlap-subscriptions",
+      holds := subscriptionsBound,
+      detail := s!"the parsed SUB rows bind {repr overlapPatternA}, \
+{repr overlapPatternDeep} and {repr overlapPatternB} to {repr subA}, {repr subDeep} and \
+{repr subB} (own sid, same responder connection)" },
+    { name := "overlap-deliveries-bound",
+      holds := shallowBound && deepBound && controlBound && sameArrival,
+      detail := s!"the a.* delivery is {repr observation.shallow} bound = {shallowBound}; \
+the a.> delivery is {repr observation.deep} bound = {deepBound}; the control delivery is \
+{repr observation.control} bound = {controlBound}; both target deliveries were issued with \
+subject {repr overlapTargetSubject}, reply {repr overlapReply} and the same \
+{overlapTargetPayload.size}-byte payload argument, and their records agree on subject and \
+reply = {sameArrival}" },
+    { name := "overlap-drain-settled",
+      holds := drainOk,
+      detail := renderWildcardDrain observation.drain },
+    { name := "overlap-flush-settled",
+      holds := flushOk,
+      detail := renderScenarioFlush observation.flush },
+    { name := "overlap-exactly-once",
+      holds := targetsBound && drainOk && flushOk && countA == 1 && countDeep == 1,
+      detail := s!"after the drained responder settled and the same client's flush \
+settled, reply {repr reply} carries the a.* body {countA} time(s) and the a.> body \
+{countDeep} time(s); both target deliveries bound = {targetsBound}; drain = \
+{renderWildcardDrain observation.drain}; flush = {renderScenarioFlush observation.flush}" },
+    { name := "overlap-target-no-b",
+      holds := targetsBound && drainOk && flushOk && countBOnTarget == 0,
+      detail := s!"the shared target reply {repr reply} carries the b.* body \
+{countBOnTarget} time(s); both target deliveries bound = {targetsBound}; drain = \
+{renderWildcardDrain observation.drain}; flush = {renderScenarioFlush observation.flush}" },
+    { name := "overlap-control-answered",
+      holds := controlBound && countBOnControl == 1,
+      detail := s!"the control delivery is {repr observation.control}; the parsed \
+{repr overlapPatternB} SUB is {repr subB}; the control's own reply {repr controlReply} \
+carries the b.* body {countBOnControl} time(s)" } ]
+
+/-- Run the C8 scenario against one controlled peer. -/
+private def runOverlap : IO (List Relation) := do
+  let hooks ← Runtime.Hooks.new
+  let live := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← runPeerOnOwnerLoop "SERVICE" executor
+    NatsTransportLeanInTest.ServicePeers.RecordingPeer.start
+    (fun peer => overlapBody peer live)
+  match outcome with
+  | .error error => throw (IO.userError s!"the overlap scenario did not complete: {error}")
+  | .ok observation => pure (overlapRelations observation)
+
+/-- Run only the C8 scenario and report its relations. -/
+private def runOverlapSelector : IO UInt32 := do
+  try
+    let allRelations ← runOverlap
+    for relation in allRelations do IO.println relation.render
+    let ok := allRelations.all (fun relation => relation.holds)
+    IO.println s!"SERVICE|result|{if ok then "PASS" else "FAIL"}|overlap"
+    (← IO.getStdout).flush
+    return if ok then 0 else 1
+  catch error =>
+    setupFailure s!"overlap: {error}"
+
 /-! ## The drain and cancellation scenarios (C7–C10, C15)
 
 The first scenario uses a real loopback broker and the public request, service
@@ -2431,14 +3115,14 @@ private def taskPending {α : Type} (task : LeanIn.Task.Task α) :
 
 /-- Whether the peer recorded a publication on one exact reply subject. This is
 the same detector for an accepted answer and for the absence of a refused
-request's answer. -/
+request's answer; the reply is the publication's subject or one of its later
+fields, so a publication whose event carries its payload bytes is still read by
+the same rule. -/
 private def hasPublicationOnReply (events : List String) (reply : String) : Bool :=
   events.any fun event =>
     match event.splitOn "|" with
-    | ["PUB", _, subject, _] => subject == reply
-    | ["PUB", _, subject, actual, _] => subject == reply || actual == reply
-    | ["HPUB", _, subject, _, _] => subject == reply
-    | ["HPUB", _, subject, actual, _, _] => subject == reply || actual == reply
+    | "PUB" :: _cid :: subject :: rest => subject == reply || rest.contains reply
+    | "HPUB" :: _cid :: subject :: rest => subject == reply || rest.contains reply
     | _ => false
 
 /-- The service's publication-hold seam names. -/
@@ -3689,9 +4373,10 @@ end NatsTransportLeanInTest.ContractService
 open NatsTransportLeanInTest.ContractService
 
 /-- The driver's entry point: `service` is the `IO` route, `machine` is the
-compiled-machine route, `drain` covers the graceful and abrupt ends, and
-`failure` covers handler and publication fault reporting; no argument runs the
-`service` scenario. -/
+compiled-machine route, `drain` covers the graceful and abrupt ends, `failure`
+covers handler and publication fault reporting, `wildcard` covers the
+pattern-aware wildcard route, and `overlap` covers one arrival matching two
+registrations; no argument runs the `service` scenario. -/
 def main (args : List String) : IO UInt32 :=
   match args with
   | [] => runService
@@ -3699,6 +4384,8 @@ def main (args : List String) : IO UInt32 :=
   | ["machine"] => runMachine
   | ["drain"] => runDrain
   | ["failure"] => runFailure
+  | ["wildcard"] => runWildcardSelector
+  | ["overlap"] => runOverlapSelector
   | selector => do
     IO.eprintln s!"service-contract|setup|unknown selector {selector}"
     return 2

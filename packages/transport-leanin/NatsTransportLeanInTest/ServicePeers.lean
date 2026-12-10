@@ -34,6 +34,14 @@ namespace NatsTransportLeanInTest.ServicePeers
 
 open LeanIn
 
+/-- `Nats.subjectMatches` is a definition, so type-class search does not unfold
+it; this scoped instance makes the proposition decidable for the peer's own
+pattern check. -/
+private instance subjectMatchesDecidable (pattern subject : String) :
+    Decidable (Nats.subjectMatches pattern subject) := by
+  unfold Nats.subjectMatches
+  infer_instance
+
 /-! ## The recording peer -/
 
 private def peerInfoLine : ByteArray :=
@@ -58,6 +66,23 @@ uses the peer's configured acknowledgement, withholding or fatal response. -/
 private structure ConnectionState where
   /-- Whether the handshake `PING` was already answered on this connection. -/
   startupAnswered : Bool := false
+
+/-- One pattern-aware delivery the peer made: the concrete arrival subject it
+put in the `MSG` frame, the registered pattern that delivery selected, and that
+subscription's recorded sid and connection, so a driver can bind every field of
+the frame it caused to the `SUB` the client sent. -/
+structure Delivery where
+  /-- The registered pattern whose subscription carried the message. -/
+  pattern : String
+  /-- The concrete arrival subject in the `MSG` frame. -/
+  subject : String
+  /-- The sid recorded for that pattern's subscription. -/
+  sid : String
+  /-- The reply field in the `MSG` frame. -/
+  reply : String
+  /-- The accepted connection that owns the subscription. -/
+  cid : Nat
+  deriving Repr
 
 /-- One subscription the peer recorded, with the connection that owns it, so a
 driver can deliver a request to that exact `sid`. -/
@@ -138,83 +163,220 @@ def RecordingPeer.deliver (p : RecordingPeer) (hooks : Runtime.Hooks) (subject :
     | .ok () => pure true
     | .error _ => pure false
 
-/-- Handle every complete command line one connection sent. -/
-private partial def RecordingPeer.handleLines (p : RecordingPeer) (cid : Nat)
-    (hooks : Runtime.Hooks) (conn : Runtime.Conn) (state : ConnectionState)
-    (lines : List String) : Task.EAsync IO.Error ConnectionState := do
-  match lines with
-  | [] => pure state
-  | line :: rest =>
-    if line.startsWith "CONNECT " then do
-      peerLiftIO (p.note s!"CONNECT|{cid}")
-      RecordingPeer.handleLines p cid hooks conn state rest
-    else if line == "PING" then do
-      let startup := !state.startupAnswered
-      peerLiftIO (p.note s!"PING|{cid}|{if startup then "startup" else "flush"}")
-      let withhold ← peerLiftIO (p.withholdFlush.atomically do return (← get))
-      let fatal ← peerLiftIO (p.fatalFlush.atomically do return (← get))
-      if startup || (!withhold && !fatal) then
-        match ← captureAs (Runtime.Conn.send conn hooks peerPongLine) with
-        | .ok () => peerLiftIO (p.note s!"PONG|{cid}")
-        | .error _ => peerLiftIO (p.note s!"PONG|{cid}|failed")
-      else if fatal then
-        match ← captureAs (Runtime.Conn.send conn hooks peerFatalLine) with
-        | .ok () => peerLiftIO (p.note s!"FATAL|{cid}")
-        | .error _ => peerLiftIO (p.note s!"FATAL|{cid}|failed")
-      else
-        peerLiftIO (p.note s!"PONG|{cid}|withheld")
-      RecordingPeer.handleLines p cid hooks conn
-        { state with startupAnswered := true } rest
-    else if line.startsWith "SUB " then do
-      match line.splitOn " " with
-      | ["SUB", subject, sid] =>
-        peerLiftIO (p.note s!"SUB|{cid}|{subject}|{sid}")
-        peerLiftIO (p.subscriptions.atomically do
-          let current ← get
-          set (({ cid, subject, sid, conn } : PeerSubscription) :: current))
-      | ["SUB", subject, _queue, sid] =>
-        peerLiftIO (p.note s!"SUB|{cid}|{subject}|{sid}")
-        peerLiftIO (p.subscriptions.atomically do
-          let current ← get
-          set (({ cid, subject, sid, conn } : PeerSubscription) :: current))
-      | _ => peerLiftIO (p.note s!"SUB|{cid}|?")
-      RecordingPeer.handleLines p cid hooks conn state rest
-    else if line.startsWith "UNSUB " then do
-      match line.splitOn " " with
-      | ["UNSUB", sid] => peerLiftIO (p.note s!"UNSUB|{cid}|{sid}")
-      | _ => peerLiftIO (p.note s!"UNSUB|{cid}|?")
-      RecordingPeer.handleLines p cid hooks conn state rest
-    else if line.startsWith "PUB " then do
-      match line.splitOn " " with
-      | ["PUB", subject, size] =>
-        peerLiftIO (p.note s!"PUB|{cid}|{subject}|{size}")
-      | ["PUB", subject, reply, size] =>
-        peerLiftIO (p.note s!"PUB|{cid}|{subject}|{reply}|{size}")
-      | _ => peerLiftIO (p.note s!"PUB|{cid}|?")
-      RecordingPeer.handleLines p cid hooks conn state rest
-    else if line.startsWith "HPUB " then do
-      match line.splitOn " " with
-      | ["HPUB", subject, headerSize, total] =>
-        peerLiftIO (p.note s!"HPUB|{cid}|{subject}|{headerSize}|{total}")
-      | ["HPUB", subject, reply, headerSize, total] =>
-        peerLiftIO (p.note s!"HPUB|{cid}|{subject}|{reply}|{headerSize}|{total}")
-      | _ => peerLiftIO (p.note s!"HPUB|{cid}|?")
-      RecordingPeer.handleLines p cid hooks conn state rest
-    else
-      RecordingPeer.handleLines p cid hooks conn state rest
+/-- Deliver one message to the subscription the peer recorded for a registered
+pattern, carrying a concrete arrival subject the pattern must match. The
+selection is by the pattern the client subscribed, never by the arrival subject:
+a subscription recorded as `a.*` cannot be reached by `deliver`'s exact equality
+lookup, and this helper sends `MSG` with the concrete arrival subject over that
+pattern's own recorded sid and connection, naming the supplied reply field. The
+delivery is recorded in the peer's log and returned with the fields that made
+it, so the driver can bind the `MSG` frame to the `SUB` the client sent. A
+pattern with no recorded subscription, or an arrival the pattern does not match,
+delivers nothing; a send the connection refuses is propagated as the peer's own
+error instead of being reported as a missing delivery. -/
+def RecordingPeer.deliverMatching (p : RecordingPeer) (hooks : Runtime.Hooks)
+    (pattern subject reply : String) (payload : ByteArray) :
+    Task.EAsync IO.Error (Option Delivery) := do
+  let found ← peerLiftIO (p.subscriptions.atomically do
+    let current ← get
+    pure (current.find? fun subscription => subscription.subject == pattern))
+  match found with
+  | none => pure none
+  | some subscription =>
+    if Nats.subjectMatches pattern subject then
+      let head := s!"MSG {subject} {subscription.sid} {reply} {payload.size}\r\n".toUTF8
+      let _ ← Runtime.Conn.send subscription.conn hooks
+        (head ++ payload ++ "\r\n".toUTF8)
+      peerLiftIO (p.note
+        s!"MSG|{subscription.cid}|{pattern}|{subject}|{subscription.sid}|{reply}")
+      pure (some
+        { pattern := pattern, subject := subject, sid := subscription.sid,
+          reply := reply, cid := subscription.cid })
+    else pure none
 
-/-- Read the caller's bytes, splitting them into command lines. -/
+/-- Close the connection that carries the subscription recorded for `pattern`,
+awaiting the native close acknowledgement and leaving the record in place. A
+later `deliverMatching` for that pattern therefore still selects its recorded
+connection, so it exercises the send's own refusal instead of a missing
+subscription. Returns whether such a subscription was recorded. -/
+def RecordingPeer.closeSubscription (p : RecordingPeer) (pattern : String) :
+    Task.EAsync IO.Error Bool := do
+  let found ← peerLiftIO (p.subscriptions.atomically do
+    let current ← get
+    pure (current.find? fun subscription => subscription.subject == pattern))
+  match found with
+  | none => pure false
+  | some subscription =>
+    Runtime.Io.closeWait subscription.conn
+    pure true
+
+/-- Split the first CRLF-terminated command line off the peer's buffer, keeping
+the bytes after it. `none` when the buffer does not yet hold a whole line. -/
+private def splitCommand (buffer : ByteArray) : Option (String × ByteArray) :=
+  let rec scan : List UInt8 → Nat → Option Nat
+    | first :: second :: rest, index =>
+      if first == 13 && second == 10 then some index
+      else scan (second :: rest) (index + 1)
+    | _, _ => none
+  match scan buffer.toList 0 with
+  | none => none
+  | some index =>
+    some ((String.fromUTF8? (buffer.extract 0 index)).getD "",
+      buffer.extract (index + 2) buffer.size)
+
+/-- The payload sizes a `PUB` or `HPUB` command line declares: the header-block
+size (zero for `PUB`) and the number of bytes after the line. -/
+private def declaredFrame (line : String) : Option (Nat × Nat) :=
+  let field (text : String) : Option Nat := text.toNat?
+  match line.splitOn " " with
+  | ["PUB", _subject, size] =>
+    match field size with
+    | some total => some (0, total)
+    | none => none
+  | ["PUB", _subject, _reply, size] =>
+    match field size with
+    | some total => some (0, total)
+    | none => none
+  | ["HPUB", _subject, headerSize, total] =>
+    match field headerSize, field total with
+    | some header, some count => some (header, count)
+    | _, _ => none
+  | ["HPUB", _subject, _reply, headerSize, total] =>
+    match field headerSize, field total with
+    | some header, some count => some (header, count)
+    | _, _ => none
+  | _ => none
+
+/-- Whether the bytes a publication's payload must be followed by are the frame
+terminator. -/
+private def isCrlf (bytes : ByteArray) : Bool :=
+  bytes.size == 2 && bytes.toList == [13, 10]
+
+/-- One publication's log entry: the fields the peer already recorded, with the
+payload's bytes appended as hex so a driver can tell response bodies apart. An
+`HPUB`'s recorded body is the payload after the header block it declares. The
+existing subject and size fields keep their positions. -/
+private def publicationEvent (kind cid subject : String) (reply : Option String)
+    (headerSize total : Nat) (body : ByteArray) : String :=
+  let rendered := Nats.Wire.hexOf body
+  match reply with
+  | some actual =>
+    if kind == "HPUB" then
+      s!"HPUB|{cid}|{subject}|{actual}|{headerSize}|{total}|{rendered}"
+    else
+      s!"PUB|{cid}|{subject}|{actual}|{total}|{rendered}"
+  | none =>
+    if kind == "HPUB" then
+      s!"HPUB|{cid}|{subject}|{headerSize}|{total}|{rendered}"
+    else
+      s!"PUB|{cid}|{subject}|{total}|{rendered}"
+
+/-- Handle one complete command line, recording it at the site the peer learned
+it. A publication's payload bytes are recorded with it; every other command's
+event keeps its existing shape. -/
+private def RecordingPeer.handleCommand (p : RecordingPeer) (cid : Nat)
+    (hooks : Runtime.Hooks) (conn : Runtime.Conn) (state : ConnectionState)
+    (line : String) (body : Option ByteArray) :
+    Task.EAsync IO.Error ConnectionState := do
+  if line.startsWith "CONNECT " then do
+    peerLiftIO (p.note s!"CONNECT|{cid}")
+    pure state
+  else if line == "PING" then do
+    let startup := !state.startupAnswered
+    peerLiftIO (p.note s!"PING|{cid}|{if startup then "startup" else "flush"}")
+    let withhold ← peerLiftIO (p.withholdFlush.atomically do return (← get))
+    let fatal ← peerLiftIO (p.fatalFlush.atomically do return (← get))
+    if startup || (!withhold && !fatal) then
+      match ← captureAs (Runtime.Conn.send conn hooks peerPongLine) with
+      | .ok () => peerLiftIO (p.note s!"PONG|{cid}")
+      | .error _ => peerLiftIO (p.note s!"PONG|{cid}|failed")
+    else if fatal then
+      match ← captureAs (Runtime.Conn.send conn hooks peerFatalLine) with
+      | .ok () => peerLiftIO (p.note s!"FATAL|{cid}")
+      | .error _ => peerLiftIO (p.note s!"FATAL|{cid}|failed")
+    else
+      peerLiftIO (p.note s!"PONG|{cid}|withheld")
+    pure { state with startupAnswered := true }
+  else if line.startsWith "SUB " then do
+    match line.splitOn " " with
+    | ["SUB", subject, sid] =>
+      peerLiftIO (p.note s!"SUB|{cid}|{subject}|{sid}")
+      peerLiftIO (p.subscriptions.atomically do
+        let current ← get
+        set (({ cid, subject, sid, conn } : PeerSubscription) :: current))
+    | ["SUB", subject, _queue, sid] =>
+      peerLiftIO (p.note s!"SUB|{cid}|{subject}|{sid}")
+      peerLiftIO (p.subscriptions.atomically do
+        let current ← get
+        set (({ cid, subject, sid, conn } : PeerSubscription) :: current))
+    | _ => peerLiftIO (p.note s!"SUB|{cid}|?")
+    pure state
+  else if line.startsWith "UNSUB " then do
+    match line.splitOn " " with
+    | ["UNSUB", sid] => peerLiftIO (p.note s!"UNSUB|{cid}|{sid}")
+    | _ => peerLiftIO (p.note s!"UNSUB|{cid}|?")
+    pure state
+  else if line.startsWith "PUB " then do
+    match line.splitOn " ", body with
+    | ["PUB", subject, size], some payload =>
+      peerLiftIO (p.note (publicationEvent "PUB" (toString cid) subject none 0
+        (size.toNat?.getD 0) payload))
+    | ["PUB", subject, reply, size], some payload =>
+      peerLiftIO (p.note (publicationEvent "PUB" (toString cid) subject (some reply) 0
+        (size.toNat?.getD 0) payload))
+    | _, _ => peerLiftIO (p.note s!"PUB|{cid}|?")
+    pure state
+  else if line.startsWith "HPUB " then do
+    match line.splitOn " ", body with
+    | ["HPUB", subject, headerSize, total], some payload =>
+      peerLiftIO (p.note (publicationEvent "HPUB" (toString cid) subject none
+        (headerSize.toNat?.getD 0) (total.toNat?.getD 0) payload))
+    | ["HPUB", subject, reply, headerSize, total], some payload =>
+      peerLiftIO (p.note (publicationEvent "HPUB" (toString cid) subject (some reply)
+        (headerSize.toNat?.getD 0) (total.toNat?.getD 0) payload))
+    | _, _ => peerLiftIO (p.note s!"HPUB|{cid}|?")
+    pure state
+  else pure state
+
+/-- Handle every complete command the peer has buffered, returning the state and
+the bytes that do not yet form a complete command. A publication's payload is
+consumed with its command line, so a payload that itself contains CRLF cannot be
+read as further commands. -/
+private partial def RecordingPeer.handleBuffer (p : RecordingPeer) (cid : Nat)
+    (hooks : Runtime.Hooks) (conn : Runtime.Conn) (state : ConnectionState)
+    (buffer : ByteArray) : Task.EAsync IO.Error (ConnectionState × ByteArray) := do
+  match splitCommand buffer with
+  | none => pure (state, buffer)
+  | some (line, rest) =>
+    match declaredFrame line with
+    | some (headerSize, total) =>
+      if total + 2 ≤ rest.size then
+        let terminator := rest.extract total (total + 2)
+        if isCrlf terminator then
+          let frame := rest.extract 0 total
+          let body := frame.extract headerSize frame.size
+          let tail := rest.extract (total + 2) rest.size
+          let state ← RecordingPeer.handleCommand p cid hooks conn state line
+            (some body)
+          RecordingPeer.handleBuffer p cid hooks conn state tail
+        else
+          pure (state, buffer)
+      else
+        pure (state, buffer)
+    | none =>
+      let state ← RecordingPeer.handleCommand p cid hooks conn state line none
+      RecordingPeer.handleBuffer p cid hooks conn state rest
+
+/-- Read the caller's bytes, handling every complete command and keeping the
+unfinished remainder for the next read. -/
 private partial def RecordingPeer.readCommands (p : RecordingPeer) (cid : Nat)
     (hooks : Runtime.Hooks) (conn : Runtime.Conn) (state : ConnectionState)
-    (buffer : String) : Task.EAsync IO.Error Unit := do
+    (buffer : ByteArray) : Task.EAsync IO.Error Unit := do
   match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
   | .error _ => pure ()
   | .ok none => pure ()
   | .ok (some bytes) => do
-    let text := buffer ++ (String.fromUTF8? bytes).getD ""
-    let parts := text.splitOn "\r\n"
-    let rest := parts.getLast!
-    let state ← RecordingPeer.handleLines p cid hooks conn state parts.dropLast
+    let (state, rest) ← RecordingPeer.handleBuffer p cid hooks conn state (buffer ++ bytes)
     RecordingPeer.readCommands p cid hooks conn state rest
 
 /-- **Serve until the runtime stops.** Every accepted connection gets its own
@@ -227,7 +389,7 @@ partial def RecordingPeer.serve (p : RecordingPeer) (hooks : Runtime.Hooks) :
   let _ ← Task.MonadAsync.spawn (do
     match ← captureAs (Runtime.Conn.send conn hooks peerInfoLine) with
     | .error _ => pure ()
-    | .ok () => RecordingPeer.readCommands p cid hooks conn {} "")
+    | .ok () => RecordingPeer.readCommands p cid hooks conn {} ByteArray.empty)
   p.serve hooks
 
 /-! ## The concurrency machines -/

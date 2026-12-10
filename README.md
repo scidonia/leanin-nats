@@ -263,15 +263,17 @@ serving `IO` lives in the transport-neutral runtime
 `respond` field; that runtime is outside `Nats.lean`'s
 import graph (`Nats.lean:10-33`) and the TCP and WebSocket packages import it
 directly. `packages/transport-leanin` does not import it; its own service
-runtime has four entry points over the core's `Nats.Service.Session`
-transitions — `start` and `startMachine`, plus the queue-group variants
-`startQueueGroup` and `startMachineQueueGroup`
-(`NatsTransport/LeanIn/Service.lean:1230,1252,1259,1266`). Each invocation
+runtime has five entry points over the core's service session models — `start`
+and `startMachine` for exact subject keys, `startWildcard` for wildcard
+patterns, plus the queue-group variants `startQueueGroup` and
+`startMachineQueueGroup` (`NatsTransport/LeanIn/Service.lean:1605,1628,1635,1642,
+1659`). Each invocation
 builds its own responder shell and subscriptions over the `Client` it is
 handed; because that client negotiates `echo:false`, a caller must send its
-requests on a different client. The no-group routes subscribe only exact
-subject keys: a subject that is not one — a wildcard or a malformed token — is
-refused at start, loudly, before it is subscribed. The queue-group routes exist
+requests on a different client. The four exact-key routes refuse a wildcard or
+malformed subject token before subscribing; `startWildcard` subscribes one
+subscription per distinct supplied pattern and serves every matching handler
+once. The queue-group routes exist
 in the tree but have no approved path-specific service route contract; their
 group-filled subscription and delivery behavior is not claimed here, and the
 service topology outcomes C1, C2, C3, C5, C6 and C9 remain open.
@@ -389,11 +391,14 @@ default build does not import; they are audited only when
 `Nats.JetStream.Service.Policy.Invariants` is built by name, so the 164 is the
 four-file default-build count.
 
-The wildcard-routing model and the subject-cover results are proved models with no
-runtime route: `Nats.Service.Runtime` subscribes exact keys and publishes one
-response per completion; the cover functions are used by the subject model and
-its proofs, and no runtime or transport route uses them. They are retained as
-named model results, not served by either transport.
+The wildcard-routing model is served by the LeanIn transport's
+`Nats.Transport.LeanIn.Service.startWildcard`, which subscribes one subscription
+per distinct supplied pattern and runs every matching handler once per request.
+The core `Nats.Service.Runtime` remains exact-key — `Nats.Service.Runtime.Ops`
+subscribes one exact key and publishes one response per completion — so the TCP
+and WebSocket transports serve the exact-key model only. The subject-cover
+results remain unserved: the cover functions are used by the subject model and
+its proofs, and no runtime or transport route calls them.
 
 ## Building and testing
 
@@ -775,7 +780,7 @@ the later ones build on the earlier ones.
    resolutions, and the earlier release pin is history. The repository's
    `scripts/check.sh` builds its four contract drivers and runs a partial
    selector list (full list: `scripts/check.sh:108-139`), keeping its TLS
-   and `wss://` selectors in the slow set. Its four service entry points,
+   and `wss://` selectors in the slow set. Its five service entry points,
    machine handlers, JetStream adapter and JetStream runtime are in the tree
    (`NatsTransport/LeanIn/Service.lean`, `JetStream.lean`, `JetStreamRuntime.lean`).
    The WebSocket and LeanIn clients retry an established loss and replay retained
