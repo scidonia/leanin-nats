@@ -442,6 +442,34 @@ their overlap rather than consuming an interface.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 15,
+      "source": "#steering",
+      "reason": "The additive IO callback falsifies the root README's only-respond statement; S3 corrects the core API page",
+      "changes": [
+        {
+          "item": "S3",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Nats/Service/Handler.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "packages/transport-leanin/README.md"
+          ],
+          "to": [
+            "Nats/Service/Handler.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "packages/transport-leanin/README.md",
+            "README.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/service-model",
@@ -518,7 +546,8 @@ their overlap rather than consuming an interface.
         "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
         "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
         "packages/transport-leanin/tests/L4-service.contract.md",
-        "packages/transport-leanin/README.md"
+        "packages/transport-leanin/README.md",
+        "README.md"
       ],
       "overlap": "serialize",
       "order": 2,
