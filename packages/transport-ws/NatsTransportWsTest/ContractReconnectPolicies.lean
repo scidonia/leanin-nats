@@ -23,8 +23,16 @@
   replacements that each complete the upgrade but withhold `INFO` to their own
   `connectTimeoutMs` deadline.  With `maxReconnect := 2`, the caller consumes
   `.reconnecting 1`, releases each arm in order, consumes `.reconnecting 2`,
-  and observes the terminal `.closed (some .noServers) 2`; the peer accepts
-  exactly three connections and no fourth attempt starts.
+  and observes the terminal `.closed (some .noServers) 2`.  One mutex-protected
+  detector reads the fake clock's total scheduled retry arms and pending retry
+  ordinals; it is positively controlled before each retry release and required
+  to read the released count with nothing pending at the terminal event and
+  again after the full bounded peer-accept observation.  The peer's accept
+  counter is required to read exactly one connection before the first retry
+  wait is released, exactly two before the first replacement's greeting
+  deadline, exactly three before the second replacement's, and exactly three
+  both at the terminal event and after the full bounded post-terminal window,
+  which never ends early; no fourth attempt starts.
 
   Nothing here reaches a broker process, another host, or a clock the case does
   not release itself.  The loopback socket and the fake recovery clock exist
@@ -76,10 +84,12 @@ private def flushTimeoutMs : Nat := 5000
 watchdog, never a recovery deadline. -/
 private def waitBoundMs : Nat := 5000
 
-/-- How long the final accept count is watched after the terminal event before
-it is asserted, so a stray fourth attempt can appear.  It is a harness
-observation window, not a retry or deadline. -/
-private def strayAttemptWindowMs : Nat := 250
+/-- The bound on the post-terminal peer-accept observation.  The check observes
+the accept counter for this whole window, including after the third connection
+is already present, so a fourth connection accepted later is still seen.  It
+bounds only the peer-accept observation; it is never evidence about the fake
+clock's retry arms, which the detector reads directly. -/
+private def peerSettleMs : Nat := 250
 
 /-- The complete greeting an authentication-required listener sends: one
 `INFO` frame whose `auth_required` a no-credential session refuses. -/
@@ -149,14 +159,15 @@ private def withCleanup (primary : Result) (cleanup : Option String) : Result :=
 
 The client reads retry waits, jitter samples, and greeting deadlines from a
 `RecoveryClock`.  This fake returns a fixed time, samples zero jitter, and
-records every wait with its kind and ordinal, so a check releases exactly the
-arm it names: a retry arm is the fixed retry wait past the fake reading, and a
-greeting deadline is any other target.  An arm's ordinal is its position among
-arms of the same kind and never changes, so releasing the first replacement's
-greeting deadline does not renumber the second's.
+tracks every pending wait with its kind and ordinal under one mutex, so a check
+releases exactly the arm it names and can read the retry arms scheduled so far:
+a retry arm is the fixed retry wait past the fake reading, and a greeting
+deadline is any other target.  An arm's ordinal is its position among arms of
+the same kind and never changes, so releasing the first replacement's greeting
+deadline does not renumber the second's.
 -/
 
-/-- What a recorded arm is for.  A target one fixed retry wait past the fake
+/-- What an armed wait is for.  A target one fixed retry wait past the fake
 reading is a retry arm; every other target is a greeting deadline. -/
 private inductive ArmKind where
   /-- A retry wait armed by the shared recovery policy. -/
@@ -164,6 +175,12 @@ private inductive ArmKind where
   /-- One opening attempt's bounded `INFO` wait. -/
   | greeting
   deriving BEq
+
+/-- Render one reading of the retry-arm detector — the total scheduled retry
+arms and the pending retry ordinals — so a mismatch shows the reading it
+observed rather than only that it differed. -/
+private def describeRetryArms (total : Nat) (pending : List Nat) : String :=
+  s!"({total}, [{String.intercalate ", " (pending.map toString)}])"
 
 /-- One armed wait: the promise the check releases, its absolute target, its
 kind, and its position among arms of that kind. -/
@@ -178,31 +195,30 @@ private structure Arm where
   ordinal : Nat
 
 /-- The clock's guarded state: the arms not yet released and the next ordinal
-of each kind. -/
+of each kind.  `nextRetry` is also the count of every retry arm scheduled so
+far, because a retry ordinal is assigned once and never reused. -/
 private structure ClockState where
   /-- The arms awaiting release, in arm order. -/
   pending : List Arm := []
-  /-- The next retry ordinal. -/
+  /-- The next retry ordinal, which is the number of retry arms scheduled so
+  far. -/
   nextRetry : Nat := 0
   /-- The next greeting ordinal. -/
   nextGreeting : Nat := 0
 
-/-- The fake clock: its fixed reading, its guarded arm state, and every arm it
-recorded, in order. -/
+/-- The fake clock: its fixed reading and its guarded arm state. -/
 private structure FakeClock where
   /-- The fixed monotonic reading, so every target is deterministic. -/
   now : IO.Ref Nat
-  /-- The arms awaiting release and the ordinal counters. -/
+  /-- The arms awaiting release and the ordinal counters, all under one
+  mutex. -/
   state : Std.Mutex ClockState
-  /-- Every arm the client recorded, in order, for diagnostics. -/
-  armed : IO.Ref (Array (ArmKind × Nat))
 
 /-- A fresh fake clock, reading zero. -/
 private def FakeClock.new : IO FakeClock := do
   let now ← IO.mkRef 0
   let state ← Std.Mutex.new ({ } : ClockState)
-  let armed ← IO.mkRef (#[] : Array (ArmKind × Nat))
-  return { now, state, armed }
+  return { now, state }
 
 /-- A `Selector` that wins once `promise` is resolved. -/
 private def promiseSelector (promise : IO.Promise Unit) : Selector Unit :=
@@ -221,7 +237,9 @@ private def promiseSelector (promise : IO.Promise Unit) : Selector Unit :=
     unregisterFn := pure () }
 
 /-- Record a wait and return the selector the client races.  The ordinal is the
-arm's position among arms of its kind, assigned once and never reused. -/
+arm's position among arms of its kind, assigned once and never reused.  The
+pending arm and its kind's ordinal counter advance in one guarded update, so a
+reading never sees an arm without its ordinal. -/
 private def FakeClock.waitUntil (clock : FakeClock) (target : Nat) : IO (Selector Unit) := do
   let now ← clock.now.get
   let kind : ArmKind :=
@@ -240,8 +258,18 @@ private def FakeClock.waitUntil (clock : FakeClock) (target : Nat) : IO (Selecto
       set { state with
             pending := state.pending ++ [arm],
             nextGreeting := state.nextGreeting + 1 }
-  clock.armed.modify (·.push (kind, target))
   return promiseSelector promise
+
+/-- One coherent reading under the clock's mutex: how many retry arms it has
+scheduled in total, and the ordinals of the retry arms still awaiting release.
+Greeting deadlines are not part of this reading; the detector is about the retry
+budget alone. -/
+private def FakeClock.retryArms (clock : FakeClock) : IO (Nat × List Nat) :=
+  clock.state.atomically do
+    let state : ClockState ← get
+    let pending := state.pending.filterMap fun arm =>
+      if arm.kind == .retry then some arm.ordinal else none
+    return (state.nextRetry, pending)
 
 /-- Release the arm of `kind` with `ordinal`, returning its target.  A target
 the client never armed is `none`, never a silently different wait. -/
@@ -332,6 +360,38 @@ private partial def awaitAccepted (peer : PolicyPeer) (atLeast : Nat)
       return true
     else if (← IO.monoMsNow) ≥ deadline then
       return false
+    else do
+      sleepMillis 5
+      go
+  go
+
+/-- Require the peer's accept counter to read exactly `expected` at a causal
+barrier.  The bounded wait is only how long the check waits for the accept the
+barrier depends on; a count that never reaches it is a setup failure, while a
+count already past it is the scenario's own outcome failing. -/
+private def expectAcceptedExact (peer : PolicyPeer) (expected : Nat)
+    (barrier : String) : IO Result := do
+  if !(← awaitAccepted peer expected waitBoundMs) then
+    return .setup
+      s!"the peer had accepted {← peer.count} connections waiting for {expected} {barrier}; the barrier was not observed"
+  let accepted ← peer.count
+  if accepted == expected then
+    return .passed
+  else
+    return .assertion
+      s!"the peer had accepted {accepted} connections {barrier}, not exactly {expected}"
+
+/-- Observe the peer's accept counter for the whole bounded window, returning
+its reading at the deadline.  It samples until the window ends and never
+returns early when the expected count is already present, so the window is the
+observation and a fourth connection accepted after the counter first reads
+three is still counted. -/
+private partial def settleAccepts (peer : PolicyPeer) (milliseconds : Nat) : IO Nat := do
+  let deadline := (← IO.monoMsNow) + milliseconds
+  let rec go : IO Nat := do
+    let accepted ← peer.count
+    if (← IO.monoMsNow) ≥ deadline then
+      return accepted
     else do
       sleepMillis 5
       go
@@ -710,15 +770,58 @@ private def releaseExact (clock : FakeClock) (kind : ArmKind) (ordinal : Nat)
       return .assertion
         s!"the {what} armed {target}, not {expected}"
 
+/-- Wait at most `milliseconds` for the retry-arm detector to read `expected`,
+returning the last reading.  The wait bounds how long the check waits for the
+clock to have scheduled the arm; it never advances recovery. -/
+private partial def awaitRetryArms (clock : FakeClock) (expected : Nat × List Nat)
+    (milliseconds : Nat) : IO (Nat × List Nat) := do
+  let deadline := (← IO.monoMsNow) + milliseconds
+  let rec go : IO (Nat × List Nat) := do
+    let reading ← clock.retryArms
+    if reading == expected then
+      return reading
+    else if (← IO.monoMsNow) ≥ deadline then
+      return reading
+    else do
+      sleepMillis 5
+      go
+  go
+
+/-- Positively control the retry-arm detector: it must read `expected` within
+the bounded guard, so the terminal absence assertion is shown to observe the
+state rather than a detector that never worked.  A control that never reaches
+the reading is a setup failure, not the scenario's outcome. -/
+private def expectRetryArms (clock : FakeClock) (expected : Nat × List Nat)
+    (what : String) : IO Result := do
+  let reading ← awaitRetryArms clock expected waitBoundMs
+  if reading == expected then
+    return .passed
+  else
+    let (total, pending) := reading
+    return .setup
+      s!"the {what} positive control read (total scheduled retry arms, pending retry ordinals) = {describeRetryArms total pending}, not {describeRetryArms expected.1 expected.2}; the detector was not shown able to observe the state"
+
 /-- WS25's relations after the initial public start returned a client.  Each
 event is consumed before the arm that could produce the next one is released,
-so an unread event cannot be coalesced away. -/
+so an unread event cannot be coalesced away.  The peer's exact accept count is
+required at every causal barrier: the connection the next release depends on is
+already accepted, and no later one is. -/
 private def afterExhaustionStart (peer : PolicyPeer) (clock : FakeClock)
     (client : Client) : IO Result := do
   match ← expectReconnecting client 1 with
   | .passed => pure ()
   | other => return other
+  match ← expectRetryArms clock (1, [0]) "first retry arm" with
+  | .passed => pure ()
+  | other => return other
+  match ← expectAcceptedExact peer 1 "before the first retry wait is released" with
+  | .passed => pure ()
+  | other => return other
   match ← releaseExact clock .retry 0 retryWaitMs "first retry wait" with
+  | .passed => pure ()
+  | other => return other
+  match ← expectAcceptedExact peer 2
+      "before the first replacement's greeting deadline is released" with
   | .passed => pure ()
   | other => return other
   match ← releaseExact clock .greeting 1 connectTimeoutMs
@@ -728,7 +831,14 @@ private def afterExhaustionStart (peer : PolicyPeer) (clock : FakeClock)
   match ← expectReconnecting client 2 with
   | .passed => pure ()
   | other => return other
+  match ← expectRetryArms clock (2, [1]) "second retry arm" with
+  | .passed => pure ()
+  | other => return other
   match ← releaseExact clock .retry 1 retryWaitMs "second retry wait" with
+  | .passed => pure ()
+  | other => return other
+  match ← expectAcceptedExact peer 3
+      "before the second replacement's greeting deadline is released" with
   | .passed => pure ()
   | other => return other
   match ← releaseExact clock .greeting 2 connectTimeoutMs
@@ -750,18 +860,32 @@ private def afterExhaustionStart (peer : PolicyPeer) (clock : FakeClock)
     else if event.status != expected then
       return .assertion
         s!"the terminal lifecycle event was {repr event.status}, not {repr expected}"
-    else if !(← awaitAccepted peer 3 waitBoundMs) then
-      return .setup
-        s!"the peer accepted only {← peer.count} connections for the initial session and two replacements; the outcome was not observed"
     else do
-      -- Give a stray attempt past the budget a bounded window to appear.
-      sleepMillis strayAttemptWindowMs
+      -- At the terminal event the peer must have accepted exactly the initial
+      -- session and the two replacements.
       let accepted ← peer.count
-      if accepted == 3 then
-        return .passed
-      else
+      if accepted != 3 then
         return .assertion
-          s!"the peer accepted {accepted} connections, not the initial session and the two replacements the budget allowed"
+          s!"the peer had accepted {accepted} connections when the terminal event was consumed, not exactly the initial session and the two replacements"
+      -- At the terminal event the detector must read exactly the two retry
+      -- arms the budget allowed, with nothing pending.
+      let (total, pending) ← clock.retryArms
+      if total != 2 || pending != [] then
+        return .assertion
+          s!"the fake clock reported (total scheduled retry arms, pending retry ordinals) = {describeRetryArms total pending} when the terminal event was consumed, not (2, []): a retry arm beyond the two released ones was scheduled or left pending"
+      -- The window is the observation: it samples to its deadline even though
+      -- all three accepts are already present, so a fourth connection accepted
+      -- later is still seen.  It is about the peer's accept counter only,
+      -- never evidence about the clock's retry arms.
+      let settled ← settleAccepts peer peerSettleMs
+      if settled != 3 then
+        return .assertion
+          s!"the peer accepted {settled} connections over the full bounded {peerSettleMs} ms post-terminal peer-accept observation, not exactly the initial session and the two replacements"
+      let (settledTotal, settledPending) ← clock.retryArms
+      if settledTotal != 2 || settledPending != [] then
+        return .assertion
+          s!"after the full bounded peer-accept observation the fake clock reported (total scheduled retry arms, pending retry ordinals) = {describeRetryArms settledTotal settledPending}, not (2, []): a retry arm beyond the two released ones was scheduled or left pending"
+      return .passed
 
 /-- WS25: the established session drops, both replacements miss their greeting
 deadline, and the budget ends the client. -/
