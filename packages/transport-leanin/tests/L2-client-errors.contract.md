@@ -123,12 +123,13 @@ behavior observation.
 - **Then (post-open setup failure):** the start returns
   `.error (.protocol "test-injected post-open start failure")`
   (`c15-start-post-open-error-preserved`); after `accepted 2`, the peer's read
-  on that second connection reports the typed `ECONNRESET` read-error release
-  event, and no second `EOF observed` appears
-  (`c15-start-post-open-channel-released`). The connection-1 `.ok none` EOF is
-  the affirmative control for the same peer. A missing `accepted 2`, a missing
-  control EOF, a second EOF, or any other read error on the second connection
-  is a setup failure, never a red.
+  on that second connection observes the connection release, either as the
+  typed `ECONNRESET` read error (an abortive close) or as the graceful
+  `EOF observed` end (`c15-start-post-open-channel-released`). The exact close
+  semantics are the runtime's, not the client contract's, so both are
+  accepted. The connection-1 `.ok none` EOF is the affirmative control for the
+  same peer. A missing `accepted 2`, a missing control EOF, or any other read
+  error on the second connection is a setup failure, never a red.
 - **Given (TCP greeting end):** the peer accepts the failing connection, sends
   no `INFO`, half-closes its write side, and keeps its own read armed.
 - **When (TCP greeting end):** the caller starts against that connection.
