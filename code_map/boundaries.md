@@ -359,23 +359,24 @@ The core library does not provide these, and no theorem is about them:
   `packages/transport-tcp` over `Std.Async.TCP`, which `examples/echo/` uses and the
   auth live checks run through, `packages/transport-ws` over `WebSocketStd` from
   `sc-http-lean`, and `packages/transport-leanin` over the shared `Http.WebSocket`
-  codecs and LeanIn's TCP and TLS carriers — and their clients each retry an
-  established loss and replay retained state: the TCP client from its own loop,
+  codecs, LeanIn's pinned TCP carrier and the package's verified TLS stream — and
+  their clients each retry an established loss and replay retained state: the TCP
+  client from its own loop,
   the WebSocket and LeanIn clients from the shared pure `Nats.Client.Recovery`
   decisions. None of that is in the core, which has no socket, timer or retry
   loop. The TCP carrier's verified direct `tls://`
   is `Nats.Transport.TLS` over the shared `sc_tls` v0.6.0 session, and depends on
   neither the core nor a WebSocket library; the WebSocket package's `wss://` session
   is the same `sc_tls` v0.6.0 library, required directly by that package. LeanIn's
-  `tls://` and `wss://` routes are verified by `LeanIn.Net.Tls` over the inherited
-  `sc_tls` v0.6.0 session's OpenSSL bridge, on the same terms; the package supplies
-  the carrier and adds no second protocol or service model. Its four service
-  entry points — `Nats.Transport.LeanIn.Service.start`, `startMachine`,
-  `startQueueGroup` and `startMachineQueueGroup` — each build a responder shell
-  over the supplied client, and its JetStream adapter/runtime are in the tree
-  over the core session models. The queue-group routes have no approved route
-  contract, and the service topology outcomes C1, C2, C3, C5, C6 and C9 remain
-  open.
+  `tls://` and `wss://` routes are verified by the package's own `Tls.lean` over
+  the inherited `sc_tls` v0.6.0 session's OpenSSL bridge, on the same terms; the
+  package supplies the carrier and adds no second protocol or service model. Its
+  four service entry points — `Nats.Transport.LeanIn.Service.start`,
+  `startMachine`, `startQueueGroup` and `startMachineQueueGroup` — each build a
+  responder shell over the supplied client, and its JetStream adapter/runtime
+  are in the tree over the core session models. The queue-group routes have no
+  approved route contract, and the service topology outcomes C1, C2, C3, C5, C6
+  and C9 remain open.
 - **Reconnect and replay's runtime.** The core supplies the model, not the loop: the
   machine retains the subscription table and outbound policy as state
   (`Nats/Connection.lean:12-17,80-84`), and the client session supplies the loss,
@@ -408,8 +409,8 @@ The core library does not provide these, and no theorem is about them:
   WebSocket package's `wss://` session is the same `sc_tls` v0.6.0 library,
   required directly by that package and trusted on the same terms. LeanIn's
   `tls://` and
-  `wss://` routes use `LeanIn.Net.Tls` over the inherited `sc_tls` v0.6.0
-  session's OpenSSL bridge, trusted on the same terms, and no theorem
+  `wss://` routes use the package's own `Tls.lean` over the inherited `sc_tls`
+  v0.6.0 session's OpenSSL bridge, trusted on the same terms, and no theorem
   here covers those decisions either. The LeanIn channel contracts observed on
   the current pin are `tls1`–`tls8` and `wss1`–`wss3`, with public-client
   WSS1–WSS4. Channel WSS2 (C11) passes with the exact refusal
@@ -533,12 +534,14 @@ established loss and replays retained state),
 phase 3 (the auth packages with the real signer and the observed server modes) and
 phase 4 (other transports: `packages/transport-ws` carries `ws://` and verified
 `wss://` over `WebSocketStd` and a direct `sc_tls` v0.6.0 requirement, while
-`packages/transport-tcp` carries direct `tls://` over the same shared session; `packages/transport-leanin` carries all four schemes with
-the shared `Http.WebSocket` codecs over LeanIn v0.9.2's TCP and TLS, with
-`LeanIn.Net.Tls` over the inherited `sc_tls` v0.6.0 session's OpenSSL bridge for
-its verified routes; the WebSocket and LeanIn clients retry an established loss
-and replay retained state through the shared `Nats.Client.Recovery` decisions,
-while client-certificate authentication is not in the tree)
+`packages/transport-tcp` carries direct `tls://` over the same shared session;
+`packages/transport-leanin` carries all four schemes with the shared
+`Http.WebSocket` codecs over LeanIn v0.10.1's pinned TCP carrier, with the
+package's own `Tls.lean` over the inherited `sc_tls` v0.6.0 session's OpenSSL
+bridge for its verified routes; the WebSocket and LeanIn clients retry an
+established loss and replay retained state through the shared
+`Nats.Client.Recovery` decisions, while client-certificate authentication is not
+in the tree)
 (`docs/architecture.md`, "Phases").
 
 ## 5. What no theorem here says

@@ -65,13 +65,14 @@ direct `tls://` drives the shared `sc_tls` v0.6.0 session through
 `Nats.Transport.TLS`, and depends on neither the core nor a WebSocket library;
 the WebSocket package uses `WebSocketStd` from `sc-http-lean` v0.15.0, whose
 verified `wss://` session is the same `sc_tls` v0.6.0 library this package
-requires directly; separately, `packages/transport-leanin` uses
-the `Http.WebSocket` codecs over LeanIn v0.9.2's TCP carrier, and its own
-`Tls.lean` module re-exports LeanIn's `LeanIn.Net.Tls` adapter over the
-inherited `sc_tls` v0.6.0 `Tls` library. LeanIn 0.10 removes HTTP, TLS and WebSocket from LeanIn; this
-package already owns TLS through that adapter, and the 0.10 pinned-client and
-mailbox migration is `nats-lean#99`, with the repository staying on the v0.9.2
-interim until the release and its `PinnedClient` land. The package's Lake manifest and the root flake's `leanin`
+requires directly; separately, `packages/transport-leanin` carries the
+`Http.WebSocket` codecs over LeanIn v0.10.1's pinned TCP carrier, and its own
+`Tls.lean` module drives the inherited `sc_tls` v0.6.0 `Tls` library over that
+connected handle without importing LeanIn's `LeanIn.Net.Tls`. LeanIn v0.10.1
+keeps `LeanIn.Net.Tls` and the optional `LeanIn.Http` library but removes its
+WebSocket client and crypto modules; this package still owns TLS through its
+`sc_tls` adapter and keeps the WebSocket layer downstream in `sc-http-lean`.
+The package's Lake manifest and the root flake's `leanin`
 input are separate declarations and resolutions.
 `scripts/packages-build.sh` is the separate build-only helper (the core build,
 `nats-test`, and every package and example build).
@@ -161,13 +162,13 @@ says which instrument produced it.
   test-only terminator. None is a general server, proxy or trust-store guarantee.
 - The shared `sc_tls` v0.6.0 OpenSSL session is trusted native code: OpenSSL
   makes the trust, chain and host-name decisions for direct `tls://`, `wss://`
-  and LeanIn TLS, and the
+  and the LeanIn transport's TLS, and the
   contracts observe the refusals and the accepted connections
   rather than proving that a peer was verified. `packages/transport-tcp`
   drives it through `Nats.Transport.TLS`, `packages/transport-ws` through its
-  pinned `WebSocketStd`, and `packages/transport-leanin` through
-  `LeanIn.Net.Tls`, all on the same terms.
-- `packages/transport-leanin`'s TLS boundary is LeanIn's `LeanIn.Net.Tls` over
+  pinned `WebSocketStd`, and `packages/transport-leanin` through its own
+  `Tls.lean` over the inherited `sc_tls` v0.6.0 session, all on the same terms.
+- `packages/transport-leanin`'s TLS boundary is its own `Tls.lean` adapter over
   the inherited `sc_tls` v0.6.0 session and its OpenSSL bridge, trusted on the
   same terms. The observed LeanIn
   boundary coverage is the channel `tls1`–`tls8` and `wss1`–`wss3` selectors

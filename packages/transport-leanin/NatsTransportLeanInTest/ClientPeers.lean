@@ -1,7 +1,6 @@
 module
 
 public import LeanIn.Net.Tcp
-public import LeanIn.Net.WebSocket.Crypto
 public import LeanIn.Runtime.Blocking
 public import LeanIn.Runtime.Net
 public import LeanIn.Runtime.Time
@@ -32,6 +31,16 @@ connection was accepted" to "this connection closed" on the same record.
 **A bound belongs to the caller.** The peer itself never times out; the client
 contract that awaits its settle cell races that wait against its own clock, so a
 peer left live is a caller defect rather than a peer failure.
+
+**Two ways to run a peer.** A scenario that drives one loop itself starts the
+peer from its body and calls `serve` there. A scenario that keeps the run and
+the peer on separate loops starts the peer on a fresh loop of its own instead:
+the peer root binds and serves there, `serveUntil` waits for the run's release,
+and only a data-only view crosses back — the bound port, the ordered log and
+the events as `IO.Promise` cells. On release the peer root closes its listener,
+resolves any event still pending, awaits the handlers it accepted and runs its
+own cleanup before its loop is released, so no listener, connection or child
+outlives it.
 -/
 
 namespace NatsTransportLeanInTest.ClientPeers
@@ -162,11 +171,11 @@ private def EventLog.new : IO EventLog := do
   let entries ← Std.Mutex.new ([] : List String)
   return ⟨entries⟩
 
-private def EventLog.note (log : EventLog) (name : String) : IO Unit :=
+def EventLog.note (log : EventLog) (name : String) : IO Unit :=
   log.entries.atomically do
     set ((← get) ++ [name])
 
-private def EventLog.read (log : EventLog) : IO (List String) :=
+def EventLog.read (log : EventLog) : IO (List String) :=
   log.entries.atomically do return (← get)
 
 /-- One event's cell and its cancellation token, so a caller can await the
@@ -189,6 +198,108 @@ private def Signal.fire (s : Signal) : Task.EAsync IO.Error Unit := do
 private def peerLiftIO {ε : Type} {α : Type} (act : IO α) : Task.EAsync ε α :=
   Task.EAsync.ofAsync (Task.Async.ofIO act)
 
+/-- One event a computation on another loop waits for: the computation that
+observed it resolves it, and the peer's teardown resolves any still pending so
+no waiter outlives the peer. Only the first resolution has an effect. -/
+abbrev EventPromise := IO.Promise (Except IO.Error Unit)
+
+private def EventPromise.new : IO EventPromise :=
+  (IO.Promise.new : IO EventPromise)
+
+/-- Resolve one event from the computation that observed it. -/
+private def EventPromise.resolve (event : EventPromise) : Task.EAsync IO.Error Unit :=
+  peerLiftIO (IO.Promise.resolve (.ok ()) event)
+
+/-- Resolve one event with a cancellation cause, so a handler parked on it can
+finish its teardown instead of outliving the peer. -/
+private def EventPromise.cancel (event : EventPromise) : IO Unit :=
+  IO.Promise.resolve
+    (.error (IO.userError "the peer stopped before the event was signalled")) event
+
+/-- Finish a controlled peer's serving on the peer's own loop: wait for the
+run's release, stop the listener's accept side on this owner's route and close
+the listener while cancellation-resolving every event the run may still await,
+retain the accept loop's result, then cancel and await every accepted
+connection handler, and run the peer's own child/pool cleanup last, so nothing a
+handler uses is stopped underneath it.
+
+The accept loop's failure is the deliberate stop when `acceptWasStopped` reports
+one; otherwise its original `IO.Error` is rethrown unchanged after the cleanup
+has run, ahead of every secondary teardown diagnostic. The abort, close, handler,
+drain and cleanup failures are retained and reported together only when no
+unexpected accept failure takes precedence, so a teardown failure can never skip
+the release work or replace the accept cause. The run resolves the release
+through this executor's shared route, so this peer's loop is the only loop that
+touches its handles. -/
+private def finishPeerServing (listener : Runtime.Listener)
+    (conns : Task.Registry (Except IO.Error Unit))
+    (events : List EventPromise) (serve : Task.EAsync IO.Error Unit)
+    (stop : Task.Join Unit) (cleanup : IO Unit := pure ()) :
+    Task.EAsync IO.Error Unit := do
+  let accept ← Task.MonadAsync.spawn serve
+  let stopToken ← peerLiftIO (Task.Cancel.new : IO Task.Cancel)
+  Task.EAsync.ofAsync (Task.Async.await (show Task.Task Unit from ⟨stop, stopToken⟩))
+  -- The owner's abort sets `acceptStopped` and fails a parked accept through
+  -- this owner's route; the close then retires the native listener.
+  let abortFailure ←
+    try
+      peerLiftIO (Runtime.Listener.abortAccept listener)
+      pure (none : Option IO.Error)
+    catch error => pure (some error)
+  let closeFailure ←
+    try
+      peerLiftIO (Runtime.Listener.close listener)
+      pure (none : Option IO.Error)
+    catch error => pure (some error)
+  for event in events do
+    peerLiftIO event.cancel
+  let acceptResult ← Task.EAsync.ofAsync (Task.Async.await accept)
+  let wasStopped ← peerLiftIO (Runtime.Io.Listener.acceptWasStopped listener)
+  let acceptFailure : Option IO.Error :=
+    match acceptResult with
+    | .error error => if wasStopped then none else some error
+    | .ok () => none
+  let handlersFailure ←
+    try
+      let push ← Task.EAsync.ofAsync Task.Async.push
+      let handlers ← peerLiftIO (conns.state.atomically do return (← get))
+      for handler in handlers do
+        peerLiftIO (Task.Task.cancel handler push
+          (.error (IO.userError "the peer stopped before the connection ended")))
+      pure (none : Option IO.Error)
+    catch error => pure (some error)
+  let drainFailure ←
+    try
+      Task.EAsync.ofAsync (Task.Registry.drain conns)
+      pure (none : Option IO.Error)
+    catch error => pure (some error)
+  let cleanupFailure ←
+    try
+      peerLiftIO cleanup
+      pure (none : Option IO.Error)
+    catch error => pure (some error)
+  match acceptFailure with
+  | some error => throw error
+  | none => do
+    let failures : List String :=
+      (match abortFailure with
+       | some error => [s!"the listener's accept abort failed: {error}"]
+       | none => []) ++
+      (match closeFailure with
+       | some error => [s!"the listener close failed: {error}"]
+       | none => []) ++
+      (match handlersFailure with
+       | some error => [s!"the connection handlers could not be cancelled: {error}"]
+       | none => []) ++
+      (match drainFailure with
+       | some error => [s!"the connection handlers could not be drained: {error}"]
+       | none => []) ++
+      (match cleanupFailure with
+       | some error => [s!"the peer's cleanup failed: {error}"]
+       | none => [])
+    unless failures.isEmpty do
+      throw (IO.userError (String.intercalate "; " failures))
+
 private def peerInfoLine : ByteArray :=
   "INFO {\"server_id\":\"transport-leanin-client-peer\"}\r\n".toUTF8
 
@@ -201,18 +312,19 @@ its clear-text probe, so a bare `PONG` never reaches the session; a leading
 the same chunk carry the withheld `PONG` as its acknowledgement. -/
 private def tlsPongLine : ByteArray := "+OK\r\nPONG\r\n".toUTF8
 
-/-- The part of one peer the startup contract's driver reads. -/
+/-- The part of one controlled peer the run reads while the peer root serves it
+on its own loop: the bound port, the ordered event log and the events it
+publishes. It holds no listener, connection, child or serving closure, so the
+run observes the peer without owning anything only the peer's loop may touch. -/
 structure PeerView where
+  /-- The loopback port the listener accepted on. -/
+  port : UInt16
   /-- The ordered event log so far. -/
-  events : IO (List String)
-  /-- Append one caller-side event to the same log. -/
-  note : String → IO Unit
+  log : EventLog
   /-- The cell resolved when the peer parsed the caller's `PING`. -/
-  pingEvent : IO (Task.Task Unit)
-  /-- Release the withheld `PONG`. -/
-  openGate : Task.EAsync IO.Error Unit
-  /-- Serve accepted connections until the runtime stops. -/
-  serve : Runtime.Hooks → Runtime.Clock → Task.EAsync IO.Error Unit
+  pinged : EventPromise
+  /-- The cell resolved when the run releases the withheld `PONG`. -/
+  gate : EventPromise
 
 /-! ### The plaintext peer -/
 
@@ -223,30 +335,27 @@ structure PongPeer where
   /-- The loopback port the listener accepted on. -/
   port : UInt16
   log : EventLog
-  pinged : Signal
-  gate : Signal
+  pinged : EventPromise
+  gate : EventPromise
+  /-- The accepted connection handlers, awaited when the peer stops. -/
+  conns : Task.Registry (Except IO.Error Unit)
 
-/-- Bind a loopback listener. Nothing is served until `serve` runs. -/
+/-- Bind a loopback listener. Nothing is served until `serve` runs. A failure
+after the bind closes the listener again, so a startup failure leaves nothing
+bound behind. -/
 def PongPeer.start : IO PongPeer := do
   let listener ← Runtime.Listener.bind (Runtime.loopback 0)
-  let port ← match ← Runtime.Listener.sockName listener with
-    | .v4 addr => pure addr.port
-    | .v6 _ =>
-      throw (IO.userError "ClientPeers: the PONG peer was bound to an IPv6 address")
-  return { listener, port, log := ← EventLog.new,
-           pinged := ← Signal.new, gate := ← Signal.new }
-
-/-- The peer's ordered event log so far. -/
-def PongPeer.events (p : PongPeer) : IO (List String) := p.log.read
-
-/-- Append one caller-side event to the peer's log. -/
-def PongPeer.note (p : PongPeer) (name : String) : IO Unit := p.log.note name
-
-/-- The cell resolved when the peer parsed the caller's `PING`. -/
-def PongPeer.pingEvent (p : PongPeer) : IO (Task.Task Unit) := pure p.pinged.handle
-
-/-- Release the withheld `PONG`. -/
-def PongPeer.openGate (p : PongPeer) : Task.EAsync IO.Error Unit := p.gate.fire
+  try
+    let port ← match ← Runtime.Listener.sockName listener with
+      | .v4 addr => pure addr.port
+      | .v6 _ =>
+        throw (IO.userError "ClientPeers: the PONG peer was bound to an IPv6 address")
+    return { listener, port, log := ← EventLog.new,
+             pinged := ← EventPromise.new, gate := ← EventPromise.new,
+             conns := ← Task.Registry.new }
+  catch error => do
+    Runtime.Listener.close listener
+    throw error
 
 /-- Handle every complete command line the caller has sent. -/
 private partial def PongPeer.handleLines (p : PongPeer) (hooks : Runtime.Hooks)
@@ -258,8 +367,8 @@ private partial def PongPeer.handleLines (p : PongPeer) (hooks : Runtime.Hooks)
       PongPeer.handleLines p hooks conn rest
     else if line == "PING" then do
       peerLiftIO (p.log.note "PING parsed")
-      p.pinged.fire
-      Task.EAsync.ofAsync (Task.Async.await p.gate.handle)
+      p.pinged.resolve
+      Runtime.awaitPromiseE hooks p.gate
       match ← captureAs (Runtime.Conn.send conn hooks peerPongLine) with
       | .ok () => peerLiftIO (p.log.note "PONG send completed")
       | .error _ => pure ()
@@ -284,15 +393,20 @@ the next accept can happen while the previous connection is still open. -/
 partial def PongPeer.serve (p : PongPeer) (hooks : Runtime.Hooks) :
     Task.EAsync IO.Error Unit := do
   let conn ← Runtime.Listener.accept p.listener hooks
-  let _ ← Task.MonadAsync.spawn (do
+  let handler ← Task.MonadAsync.spawn (do
     match ← captureAs (Runtime.Conn.send conn hooks peerInfoLine) with
     | .error _ => pure ()
     | .ok () => PongPeer.readCommands p hooks conn "")
+  peerLiftIO (Task.Registry.add p.conns handler)
   PongPeer.serve p hooks
 
 def PongPeer.view (p : PongPeer) : PeerView :=
-  { events := p.events, note := p.note, pingEvent := p.pingEvent,
-    openGate := p.openGate, serve := fun hooks _clock => p.serve hooks }
+  { port := p.port, log := p.log, pinged := p.pinged, gate := p.gate }
+
+/-- Serve the plaintext peer until the run releases it. -/
+def PongPeer.serveUntil (p : PongPeer) (hooks : Runtime.Hooks) (stop : Task.Join Unit) :
+    Task.EAsync IO.Error Unit :=
+  finishPeerServing p.listener p.conns [p.pinged, p.gate] (p.serve hooks) stop
 
 /-! ### The direct-TLS peer -/
 
@@ -359,41 +473,68 @@ structure TlsPongPeer where
   cert : System.FilePath
   key : System.FilePath
   log : EventLog
-  pinged : Signal
-  gate : Signal
+  pinged : EventPromise
+  gate : EventPromise
   pool : Runtime.BlockingPool
   children : Std.Mutex (Array (IO Unit))
+  /-- The accepted connection handlers and the relays they own, awaited when the
+  peer stops. -/
+  conns : Task.Registry (Except IO.Error Unit)
   /-- Set once the withheld response has been written to the child, so the relay
   may account the application data it forwards; cleared when the relay records
   the response as forwarded. -/
   pongPending : IO.Ref Bool
 
+/-- Report one diagnostic line on stderr, best-effort. The write's own
+`IO.Error` is the only failure dropped here: the caller is about to rethrow the
+startup failure that stopped it, so a failing diagnostic write can never replace
+that error. -/
+private def logDiagnostic (message : String) : IO Unit := do
+  try
+    IO.eprintln message
+  catch _ => pure ()
+
+/-- Attempt one startup teardown step and report its failure as a diagnostic
+naming the resource it was releasing. The startup failure remains the error the
+caller sees, so a cleanup failure can never replace it. -/
+private def startupCleanup (resource : String) (act : IO Unit) : IO Unit := do
+  try
+    act
+  catch error =>
+    logDiagnostic s!"ClientPeers: {resource} failed after a startup failure: {error}"
+
+/-- Build the TLS peer once its listener and pool exist. A failure here shuts
+the pool down and rethrows that failure; `TlsPongPeer.start` closes the listener
+after it, so a startup failure releases both allocations and still reports the
+failure that stopped it. -/
+private def TlsPongPeer.assemble (listener : Runtime.Listener) (port : UInt16)
+    (cert key : System.FilePath) (pool : Runtime.BlockingPool) : IO TlsPongPeer := do
+  try
+    let children ← Std.Mutex.new (#[] : Array (IO Unit))
+    let pongPending ← IO.mkRef false
+    return { listener, port, cert, key, log := ← EventLog.new,
+             pinged := ← EventPromise.new, gate := ← EventPromise.new,
+             pool, children, conns := ← Task.Registry.new, pongPending }
+  catch error => do
+    startupCleanup "the blocking pool shutdown" (Runtime.BlockingPool.shutdown pool)
+    throw error
+
 /-- Bind a loopback listener and its blocking pool. Nothing is served until
-`serve` runs. -/
+`serve` runs. A failure after either allocation releases both: the pool is shut
+down and the listener is closed again, and the failure that stopped startup is
+the one reported, so a startup failure leaves nothing behind. -/
 def TlsPongPeer.start (cert key : System.FilePath) : IO TlsPongPeer := do
   let listener ← Runtime.Listener.bind (Runtime.loopback 0)
-  let port ← match ← Runtime.Listener.sockName listener with
-    | .v4 addr => pure addr.port
-    | .v6 _ =>
-      throw (IO.userError "ClientPeers: the TLS PONG peer was bound to an IPv6 address")
-  let pool ← Runtime.BlockingPool.new 4
-  let children ← Std.Mutex.new (#[] : Array (IO Unit))
-  let pongPending ← IO.mkRef false
-  return { listener, port, cert, key, log := ← EventLog.new,
-           pinged := ← Signal.new, gate := ← Signal.new,
-           pool, children, pongPending }
-
-/-- The peer's ordered event log so far. -/
-def TlsPongPeer.events (p : TlsPongPeer) : IO (List String) := p.log.read
-
-/-- Append one caller-side event to the peer's log. -/
-def TlsPongPeer.note (p : TlsPongPeer) (name : String) : IO Unit := p.log.note name
-
-/-- The cell resolved when the peer parsed the caller's `PING`. -/
-def TlsPongPeer.pingEvent (p : TlsPongPeer) : IO (Task.Task Unit) := pure p.pinged.handle
-
-/-- Release the withheld `PONG`. -/
-def TlsPongPeer.openGate (p : TlsPongPeer) : Task.EAsync IO.Error Unit := p.gate.fire
+  try
+    let port ← match ← Runtime.Listener.sockName listener with
+      | .v4 addr => pure addr.port
+      | .v6 _ =>
+        throw (IO.userError "ClientPeers: the TLS PONG peer was bound to an IPv6 address")
+    let pool ← Runtime.BlockingPool.new 4
+    TlsPongPeer.assemble listener port cert key pool
+  catch error => do
+    startupCleanup "the listener close" (Runtime.Listener.close listener)
+    throw error
 
 /-- Run a blocking pipe action on the pool, bounded by the live clock. The bound
 is the subprocess bound; it never becomes an observation. -/
@@ -620,8 +761,8 @@ private partial def TlsPongPeer.scanChild (p : TlsPongPeer) (hooks : Runtime.Hoo
       TlsPongPeer.scanChild p hooks clock child handshakeSeen
     else if line == "PING" then do
       peerLiftIO (p.log.note "PING parsed")
-      p.pinged.fire
-      Task.EAsync.ofAsync (Task.Async.await p.gate.handle)
+      p.pinged.resolve
+      Runtime.awaitPromiseE hooks p.gate
       peerLiftIO (p.pongPending.set true)
       TlsPongPeer.writePong p hooks clock child
     else
@@ -648,20 +789,29 @@ private def TlsPongPeer.serveConnection (p : TlsPongPeer) (hooks : Runtime.Hooks
           match ← captureAs (peerLiftTransport (LeanIn.Net.Tcp.claim client)) with
           | .error _ => pure ()
           | .ok backend => do
-            let _ ← Task.MonadAsync.spawn (relayForward hooks front backend)
-            let _ ← Task.MonadAsync.spawn (p.relayBackward hooks front backend {})
+            let forward ← Task.MonadAsync.spawn (relayForward hooks front backend)
+            let backward ← Task.MonadAsync.spawn (p.relayBackward hooks front backend {})
+            peerLiftIO (Task.Registry.add p.conns forward)
+            peerLiftIO (Task.Registry.add p.conns backward)
             p.scanChild hooks clock child false
 
 /-- **Serve until the runtime stops.** -/
 partial def TlsPongPeer.serve (p : TlsPongPeer) (hooks : Runtime.Hooks)
     (clock : Runtime.Clock) : Task.EAsync IO.Error Unit := do
   let front ← Runtime.Listener.accept p.listener hooks
-  let _ ← Task.MonadAsync.spawn (p.serveConnection hooks clock front)
+  let handler ← Task.MonadAsync.spawn (p.serveConnection hooks clock front)
+  peerLiftIO (Task.Registry.add p.conns handler)
   TlsPongPeer.serve p hooks clock
 
 def TlsPongPeer.view (p : TlsPongPeer) : PeerView :=
-  { events := p.events, note := p.note, pingEvent := p.pingEvent,
-    openGate := p.openGate, serve := fun hooks clock => p.serve hooks clock }
+  { port := p.port, log := p.log, pinged := p.pinged, gate := p.gate }
+
+/-- Serve the TLS peer until the run releases it, then stop its children and
+blocking pool after the handlers that use them have finished. -/
+def TlsPongPeer.serveUntil (p : TlsPongPeer) (hooks : Runtime.Hooks) (stop : Task.Join Unit) :
+    Task.EAsync IO.Error Unit :=
+  finishPeerServing p.listener p.conns [p.pinged, p.gate]
+    (p.serve hooks (Runtime.Clock.live hooks)) stop p.shutdown
 
 /-! ## The ordering peer
 
@@ -1626,6 +1776,16 @@ def reserveClosedLoopbackPort : IO UInt16 := do
     | .v6 _ =>
       throw (IO.userError "ClientPeers: the reserved listener was bound to an IPv6 address")
   Runtime.Listener.close listener
+  -- A carrier loop owns at most one listening handle and applies the queued
+  -- close on the owner's next drive, so pump once here: a caller on the same
+  -- loop must be able to bind again, either for a second reservation or for the
+  -- front listener of the peer it starts. The default-context path retires its
+  -- previous listener on the next bind and needs no pump.
+  if ← Runtime.Io.ownsCarrierLoop then
+    let _ ← Runtime.Io.driveOnce true
+    pure ()
+  else
+    pure ()
   return port
 
 /-- A peer that completes the handshake, reads a PUB header and a bounded prefix
@@ -2008,19 +2168,36 @@ structure ProtocolPeer where
   port : UInt16
   log : EventLog
   /-- The run's request for the malformed frame. -/
-  bogus : Signal
+  bogus : EventPromise
   /-- How many connections the listener accepted. -/
   accepts : Std.Mutex Nat
+  /-- The accepted connection handlers, awaited when the peer stops. -/
+  conns : Task.Registry (Except IO.Error Unit)
 
-/-- Bind a loopback listener. Nothing is served until `serve` runs. -/
+/-- The part of the protocol peer the run reads while the peer root serves it on
+its own loop: the bound port, the ordered log and the malformed-frame request. -/
+structure ProtocolPeerView where
+  port : UInt16
+  /-- The ordered event log so far. -/
+  log : EventLog
+  /-- The cell the run resolves to request the malformed frame. -/
+  bogus : EventPromise
+
+/-- Bind a loopback listener. Nothing is served until `serve` runs. A failure
+after the bind closes the listener again, so a startup failure leaves nothing
+bound behind. -/
 def ProtocolPeer.start : IO ProtocolPeer := do
   let listener ← Runtime.Listener.bind (Runtime.loopback 0)
-  let port ← match ← Runtime.Listener.sockName listener with
-    | .v4 addr => pure addr.port
-    | .v6 _ =>
-      throw (IO.userError "ClientPeers: the protocol peer was bound to an IPv6 address")
-  return { listener, port, log := ← EventLog.new, bogus := ← Signal.new,
-           accepts := ← Std.Mutex.new 0 }
+  try
+    let port ← match ← Runtime.Listener.sockName listener with
+      | .v4 addr => pure addr.port
+      | .v6 _ =>
+        throw (IO.userError "ClientPeers: the protocol peer was bound to an IPv6 address")
+    return { listener, port, log := ← EventLog.new, bogus := ← EventPromise.new,
+             accepts := ← Std.Mutex.new 0, conns := ← Task.Registry.new }
+  catch error => do
+    Runtime.Listener.close listener
+    throw error
 
 /-- The peer's ordered event log so far. -/
 def ProtocolPeer.events (p : ProtocolPeer) : IO (List String) := p.log.read
@@ -2029,8 +2206,12 @@ def ProtocolPeer.events (p : ProtocolPeer) : IO (List String) := p.log.read
 sits in the same order as the peer's. -/
 def ProtocolPeer.note (p : ProtocolPeer) (name : String) : IO Unit := p.log.note name
 
+def ProtocolPeer.view (p : ProtocolPeer) : ProtocolPeerView :=
+  { port := p.port, log := p.log, bogus := p.bogus }
+
 /-- Ask the peer to send its malformed frame. -/
-def ProtocolPeer.sendBogus (p : ProtocolPeer) : Task.EAsync IO.Error Unit := p.bogus.fire
+def ProtocolPeer.sendBogus (p : ProtocolPeer) : Task.EAsync IO.Error Unit :=
+  p.bogus.resolve
 
 /-- Read the caller's commands until the connection ends, noting the end. -/
 private partial def ProtocolPeer.readLoop (p : ProtocolPeer) (hooks : Runtime.Hooks)
@@ -2077,7 +2258,7 @@ private partial def ProtocolPeer.readLoop (p : ProtocolPeer) (hooks : Runtime.Ho
 completed. -/
 private def ProtocolPeer.sendBogusWhenAsked (p : ProtocolPeer) (hooks : Runtime.Hooks)
     (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
-  Task.EAsync.ofAsync (Task.Async.await p.bogus.handle)
+  Runtime.awaitPromiseE hooks p.bogus
   match ← captureAs (Runtime.Conn.send conn hooks bogusFrame) with
   | .ok () => peerLiftIO (p.log.note "BOGUS sent")
   | .error _ => peerLiftIO (p.log.note "BOGUS send failed")
@@ -2091,14 +2272,21 @@ partial def ProtocolPeer.serve (p : ProtocolPeer) (hooks : Runtime.Hooks) :
     set index
     return index)
   peerLiftIO (p.log.note s!"accepted {index}")
-  let _ ← Task.MonadAsync.spawn (do
+  let handler ← Task.MonadAsync.spawn (do
     match ← captureAs (Runtime.Conn.send conn hooks peerInfoLine) with
     | .error _ => pure ()
     | .ok () => do
       peerLiftIO (p.log.note "INFO sent")
-      let _ ← Task.MonadAsync.spawn (ProtocolPeer.sendBogusWhenAsked p hooks conn)
+      let sent ← Task.MonadAsync.spawn (ProtocolPeer.sendBogusWhenAsked p hooks conn)
+      peerLiftIO (Task.Registry.add p.conns sent)
       ProtocolPeer.readLoop p hooks conn "")
+  peerLiftIO (Task.Registry.add p.conns handler)
   ProtocolPeer.serve p hooks
+
+/-- Serve the protocol peer until the run releases it. -/
+def ProtocolPeer.serveUntil (p : ProtocolPeer) (hooks : Runtime.Hooks) (stop : Task.Join Unit) :
+    Task.EAsync IO.Error Unit :=
+  finishPeerServing p.listener p.conns [p.bogus] (p.serve hooks) stop
 
 /-! ## The half-close peer
 
@@ -2121,18 +2309,35 @@ structure HalfClosePeer where
   after the startup handshake. -/
   stopAfter : Option String
   /-- The run's request to shut the write side down. -/
-  finish : Signal
+  finish : EventPromise
+  /-- The accepted connection handlers, awaited when the peer stops. -/
+  conns : Task.Registry (Except IO.Error Unit)
 
-/-- Bind a loopback listener. Nothing is served until `serve` runs. -/
+/-- The part of the half-close peer the run reads while the peer root serves it
+on its own loop: the bound port, the ordered log and the FIN request. -/
+structure HalfClosePeerView where
+  port : UInt16
+  /-- The ordered event log so far. -/
+  log : EventLog
+  /-- The cell the run resolves to shut the write side down. -/
+  finish : EventPromise
+
+/-- Bind a loopback listener. Nothing is served until `serve` runs. A failure
+after the bind closes the listener again, so a startup failure leaves nothing
+bound behind. -/
 def HalfClosePeer.start (info : ByteArray) (stopAfter : Option String) :
     IO HalfClosePeer := do
   let listener ← Runtime.Listener.bind (Runtime.loopback 0)
-  let port ← match ← Runtime.Listener.sockName listener with
-    | .v4 addr => pure addr.port
-    | .v6 _ =>
-      throw (IO.userError "ClientPeers: the half-close peer was bound to an IPv6 address")
-  return { listener, port, log := ← EventLog.new, info, stopAfter,
-           finish := ← Signal.new }
+  try
+    let port ← match ← Runtime.Listener.sockName listener with
+      | .v4 addr => pure addr.port
+      | .v6 _ =>
+        throw (IO.userError "ClientPeers: the half-close peer was bound to an IPv6 address")
+    return { listener, port, log := ← EventLog.new, info, stopAfter,
+             finish := ← EventPromise.new, conns := ← Task.Registry.new }
+  catch error => do
+    Runtime.Listener.close listener
+    throw error
 
 /-- The peer's ordered event log so far. -/
 def HalfClosePeer.events (p : HalfClosePeer) : IO (List String) := p.log.read
@@ -2140,9 +2345,12 @@ def HalfClosePeer.events (p : HalfClosePeer) : IO (List String) := p.log.read
 /-- Append one caller-side event to the peer's log. -/
 def HalfClosePeer.note (p : HalfClosePeer) (name : String) : IO Unit := p.log.note name
 
+def HalfClosePeer.view (p : HalfClosePeer) : HalfClosePeerView :=
+  { port := p.port, log := p.log, finish := p.finish }
+
 /-- Ask the peer to shut its write side down and arm its read. -/
 def HalfClosePeer.finishNow (p : HalfClosePeer) : Task.EAsync IO.Error Unit :=
-  p.finish.fire
+  p.finish.resolve
 
 /-- Read after the FIN until the client's end, recording any bytes that arrive
 first. -/
@@ -2160,7 +2368,7 @@ private partial def HalfClosePeer.collect (p : HalfClosePeer) (hooks : Runtime.H
 /-- Shut the write side down, arm the read, and collect until the client ends. -/
 private def HalfClosePeer.finishAndArm (p : HalfClosePeer) (hooks : Runtime.Hooks)
     (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
-  Task.EAsync.ofAsync (Task.Async.await p.finish.handle)
+  Runtime.awaitPromiseE hooks p.finish
   match ← captureAs (Runtime.Conn.shutdown conn hooks) with
   | .ok () => peerLiftIO (p.log.note "FIN completed")
   | .error _ => peerLiftIO (p.log.note "FIN failed")
@@ -2225,8 +2433,14 @@ private def HalfClosePeer.serveConnection (p : HalfClosePeer) (hooks : Runtime.H
 partial def HalfClosePeer.serve (p : HalfClosePeer) (hooks : Runtime.Hooks) :
     Task.EAsync IO.Error Unit := do
   let conn ← Runtime.Listener.accept p.listener hooks
-  let _ ← Task.MonadAsync.spawn (HalfClosePeer.serveConnection p hooks conn)
+  let handler ← Task.MonadAsync.spawn (HalfClosePeer.serveConnection p hooks conn)
+  peerLiftIO (Task.Registry.add p.conns handler)
   HalfClosePeer.serve p hooks
+
+/-- Serve the half-close peer until the run releases it. -/
+def HalfClosePeer.serveUntil (p : HalfClosePeer) (hooks : Runtime.Hooks)
+    (stop : Task.Join Unit) : Task.EAsync IO.Error Unit :=
+  finishPeerServing p.listener p.conns [p.finish] (p.serve hooks) stop
 
 /-! ## The start-error peer
 
@@ -2675,9 +2889,10 @@ private def wsHeaderField (head : String) (name : String) : Option String :=
       some ((String.ofList (line.toList.drop needle.length)).trimAscii.toString)
     else none
 
-/-- The one valid `101` response for the observed random key. -/
-private def ws101Response (key : String) : ByteArray :=
-  let accept := LeanIn.Net.WebSocket.Crypto.acceptKey key
+/-- The one valid `101` response for the observed random key, derived with the
+accept-key function the caller supplies. -/
+private def ws101Response (acceptKey : String → String) (key : String) : ByteArray :=
+  let accept := acceptKey key
   ("HTTP/1.1 101 Switching Protocols\r\n" ++
     "Upgrade: websocket\r\n" ++
     "Connection: Upgrade\r\n" ++
@@ -2763,19 +2978,21 @@ structure WsPeer where
   /-- The loopback port the listener accepted on. -/
   port : UInt16
   mode : WsPeerMode
+  /-- The accept-key derivation the peer answers the Upgrade with. -/
+  acceptKey : String → String
   log : EventLog
   state : Std.Mutex WsPeerState
   /-- The gate that releases a held Upgrade's `101` response. -/
   upgrade : Signal
 
 /-- Bind a loopback listener for one mode. Nothing is served until `serve`. -/
-def WsPeer.start (mode : WsPeerMode) : IO WsPeer := do
+def WsPeer.start (mode : WsPeerMode) (acceptKey : String → String) : IO WsPeer := do
   let listener ← Runtime.Listener.bind (Runtime.loopback 0)
   let port ← match ← Runtime.Listener.sockName listener with
     | .v4 addr => pure addr.port
     | .v6 _ =>
       throw (IO.userError "ClientPeers: the WebSocket peer was bound to an IPv6 address")
-  return { listener, port, mode, log := ← EventLog.new,
+  return { listener, port, mode, acceptKey, log := ← EventLog.new,
            state := ← Std.Mutex.new {}, upgrade := ← Signal.new }
 
 /-- The peer's ordered event log so far. -/
@@ -2997,7 +3214,7 @@ private def WsPeer.serveConnection (p : WsPeer) (hooks : Runtime.Hooks)
         if p.mode == .heldUpgrade then do
           peerLiftIO (p.log.note "upgrade held")
           Task.EAsync.ofAsync (Task.Async.await p.upgrade.handle)
-        match ← captureAs (Runtime.Conn.send conn hooks (ws101Response key)) with
+        match ← captureAs (Runtime.Conn.send conn hooks (ws101Response p.acceptKey key)) with
         | .error _ => pure ()
         | .ok () => do
           peerLiftIO (p.log.note "upgrade complete")
@@ -3077,6 +3294,8 @@ structure WssPeer where
   cert : System.FilePath
   key : System.FilePath
   mode : WssPeerMode
+  /-- The accept-key derivation the peer answers the Upgrade with. -/
+  acceptKey : String → String
   log : EventLog
   pool : Runtime.BlockingPool
   child : IO.Process.Child wssChildStdio
@@ -3095,7 +3314,8 @@ listener the caller dials. The child's stdin is a FIFO held open by this peer,
 which keeps the child polling its socket; its quiet stdout carries exactly the
 decrypted application stream, and `-naccept 1` ends it once the relayed session
 is over. -/
-def WssPeer.start (mode : WssPeerMode) (cert key : System.FilePath) : IO WssPeer := do
+def WssPeer.start (mode : WssPeerMode) (cert key : System.FilePath)
+    (acceptKey : String → String) : IO WssPeer := do
   let childPort ← reserveClosedLoopbackPort
   let listener ← Runtime.Listener.bind (Runtime.loopback 0)
   let port ← match ← Runtime.Listener.sockName listener with
@@ -3118,7 +3338,8 @@ def WssPeer.start (mode : WssPeerMode) (cert key : System.FilePath) : IO WssPeer
     stdin := .null
     stdout := .piped
     stderr := .null } : IO (IO.Process.Child wssChildStdio))
-  return { listener, port, childPort, cert, key, mode, log := ← EventLog.new,
+  return { listener, port, childPort, cert, key, mode, acceptKey,
+           log := ← EventLog.new,
            pool := ← Runtime.BlockingPool.new 4, child,
            childAlive := ← IO.mkRef true, keep, fifoDir,
            fronts := ← Std.Mutex.new [],
@@ -3454,7 +3675,7 @@ private def WssPeer.serveDecrypted (p : WssPeer) (hooks : Runtime.Hooks)
           peerLiftIO (p.log.note "upgrade held")
           Task.EAsync.ofAsync (Task.Async.await p.upgrade.handle)
         p.boundedWrite hooks clock 20000 "the 101 write"
-          (wsWriteChild p.keep (ws101Response key))
+          (wsWriteChild p.keep (ws101Response p.acceptKey key))
         peerLiftIO (p.log.note "upgrade complete")
         peerLiftIO (p.state.atomically do
           let s ← get
@@ -3615,6 +3836,8 @@ structure ReconnectPeer where
   port : UInt16
   cert : System.FilePath
   key : System.FilePath
+  /-- The accept-key derivation the WebSocket peers answer the Upgrade with. -/
+  acceptKey : String → String
   log : EventLog
   state : Std.Mutex ReconnectObservation
   pool : Runtime.BlockingPool
@@ -3623,10 +3846,11 @@ structure ReconnectPeer where
   reserved : Std.Mutex (List UInt16)
 
 private def ReconnectPeer.startAt (scheme : ReconnectScheme)
-    (cert key : System.FilePath) : IO ReconnectPeer := do
-  -- The secure-WebSocket children need ports reserved while no carrier loop is
-  -- current; each native bind retires the previous one, so they are taken
-  -- before the listener this peer serves.
+    (cert key : System.FilePath) (acceptKey : String → String) : IO ReconnectPeer := do
+  -- The secure-WebSocket children need ports reserved before this peer binds the
+  -- listener it serves. A reservation made on a carrier loop is pumped so its
+  -- closed handle is released before the next bind; on the default context the
+  -- next native bind retires the previous one.
   let reserved ←
     if scheme == .wss then do
       let first ← reserveClosedLoopbackPort
@@ -3639,26 +3863,28 @@ private def ReconnectPeer.startAt (scheme : ReconnectScheme)
     | .v4 addr => pure addr.port
     | .v6 _ =>
       throw (IO.userError "ClientPeers: the reconnect peer was bound to an IPv6 address")
-  return { scheme, listener, port, cert, key, log := ← EventLog.new,
+  return { scheme, listener, port, cert, key, acceptKey, log := ← EventLog.new,
            state := ← Std.Mutex.new {}, pool := ← Runtime.BlockingPool.new 4,
            children := ← Std.Mutex.new (#[] : Array (IO Unit)),
            reserved := ← Std.Mutex.new reserved }
 
 /-- Bind a plaintext reconnect listener. Nothing is served until `serve`. -/
-def ReconnectPeer.startTcp : IO ReconnectPeer :=
-  ReconnectPeer.startAt .tcp "" ""
+def ReconnectPeer.startTcp (acceptKey : String → String) : IO ReconnectPeer :=
+  ReconnectPeer.startAt .tcp "" "" acceptKey
 
 /-- Bind a direct-TLS reconnect listener. Nothing is served until `serve`. -/
-def ReconnectPeer.startTls (cert key : System.FilePath) : IO ReconnectPeer :=
-  ReconnectPeer.startAt .tls cert key
+def ReconnectPeer.startTls (cert key : System.FilePath) (acceptKey : String → String) :
+    IO ReconnectPeer :=
+  ReconnectPeer.startAt .tls cert key acceptKey
 
 /-- Bind a plaintext WebSocket reconnect listener. -/
-def ReconnectPeer.startWs : IO ReconnectPeer :=
-  ReconnectPeer.startAt .ws "" ""
+def ReconnectPeer.startWs (acceptKey : String → String) : IO ReconnectPeer :=
+  ReconnectPeer.startAt .ws "" "" acceptKey
 
 /-- Bind a secure WebSocket reconnect listener. -/
-def ReconnectPeer.startWss (cert key : System.FilePath) : IO ReconnectPeer :=
-  ReconnectPeer.startAt .wss cert key
+def ReconnectPeer.startWss (cert key : System.FilePath) (acceptKey : String → String) :
+    IO ReconnectPeer :=
+  ReconnectPeer.startAt .wss cert key acceptKey
 
 /-- The peer's ordered event log so far. -/
 def ReconnectPeer.events (p : ReconnectPeer) : IO (List String) := p.log.read
@@ -3989,7 +4215,7 @@ private def reconnectWsServe (p : ReconnectPeer) (hooks : Runtime.Hooks)
       peerLiftIO (p.note "upgrade request carried no key")
       reconnectClose conn
     | some key => do
-      match ← captureAs (Runtime.Conn.send conn hooks (ws101Response key)) with
+      match ← captureAs (Runtime.Conn.send conn hooks (ws101Response p.acceptKey key)) with
       | .error _ => reconnectClose conn
       | .ok () => do
         if index == 1 then do
@@ -4134,7 +4360,7 @@ private def reconnectWssServe (p : ReconnectPeer) (hooks : Runtime.Hooks)
           peerLiftIO wc.kill
           reconnectClose front
         | some key => do
-          p.childWrite hooks clock wc.keep (ws101Response key)
+          p.childWrite hooks clock wc.keep (ws101Response p.acceptKey key)
           if index == 1 then do
             peerLiftIO (p.note s!"connection {index} upgraded and ended before the greeting")
             peerLiftIO wc.kill

@@ -200,11 +200,11 @@ verified TLS session (the shared `sc_tls` v0.6.0 library this package requires
 directly), the upgrade, and the RFC 6455
 frame and message layer. A third driver,
 `packages/transport-leanin`, carries the same four schemes with the shared
-`Http.WebSocket` codecs over LeanIn's TCP and TLS: one `Channel` selects
-`nats://`, `tls://`, `ws://`
+`Http.WebSocket` codecs over LeanIn's pinned TCP carrier and the package's own
+TLS adapter: one `Channel` selects `nats://`, `tls://`, `ws://`
 or `wss://`, the direct-TLS route reads the server's plaintext `INFO` and
 upgrades that same socket, and `wss://` runs its Upgrade inside the verified
-session. Its TLS decisions are LeanIn's `LeanIn.Net.Tls` over the inherited
+session. Its TLS decisions are the package's `Tls.lean` over the inherited
 `sc_tls` v0.6.0 session's OpenSSL bridge. The
 TCP package's verified direct `tls://` uses `Nats.Transport.TLS` in
 `packages/transport-tcp`: it drives the same shared `sc_tls` v0.6.0 session
@@ -465,7 +465,7 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 
 | Path | Contents |
 | --- | --- |
-| `flake.nix`, `flake.lock` | Lean 4.35.0 from nixpkgs, a C compiler, OpenSSL for the auth-nkey signer bridge and the shared `sc_tls` v0.6.0 OpenSSL bridge, libuv for LeanIn's `netuv`, `nats-server` and `natscli` for the transport broker checks and the live auth checks, and the three pinned source inputs — `sc-http-lean` v0.15.0, the `sc-tls-lean-v06` source (`sc_tls` v0.6.0 at `de0adf131e4ee262e2ec9777b2f5fe9084857970`) and `leanin` v0.9.2 at `10f532be87525381cd681fff1012ebaab7b8757b` |
+| `flake.nix`, `flake.lock` | Lean 4.35.0 from nixpkgs, a C compiler, OpenSSL for the auth-nkey signer bridge and the shared `sc_tls` v0.6.0 OpenSSL bridge, libuv for LeanIn's `netuv`, `nats-server` and `natscli` for the transport broker checks and the live auth checks, and the three pinned source inputs — `sc-http-lean` v0.15.0, the `sc-tls-lean-v06` source (`sc_tls` v0.6.0 at `de0adf131e4ee262e2ec9777b2f5fe9084857970`) and `leanin` v0.10.1 at `ec6b1f40544c9cc85df16b66decbe06ea97eab35` |
 | `lakefile.toml` | package `nats`: library `Nats`, test library `NatsTest`, executable `nats-test` |
 | `Nats/Wire.lean` | the protocol's byte format: `ClientCommand` encoding, the reference `ServerMessage` decoder, the view decoder and the grown receive buffer |
 | `Nats/Info.lean` | the `INFO` options object: nonce, payload limit, protocol generation, and the flags a client refuses to ignore |
@@ -481,7 +481,7 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 | `Nats/Service/` | the responder side: the contract, the handler whose `respond` work is `IO` and returns its answer with its proof, the pure responder session with its state invariants and total transition, the service gate blocks, and `Micro` — the ADR-32 discovery surface `$SRV.PING`/`INFO`/`STATS` with its endpoint counters, outside `Nats.lean` and with no gated result |
 | `Nats/Service/Runtime.lean` | the transport-neutral responder runtime: the explicit transport operations and the serving loops the TCP and WebSocket packages drive; not imported by `Nats.lean` |
 | `NatsTest/` | the checks and their harness; `NatsTest/Main.lean` is the executable's entry point |
-| `packages/` | one Lake package per dependency boundary: `auth` (token/user-password), `auth-nkey` (NKey, seeded JWT and bearer JWT via OpenSSL), `transport-tcp` (plaintext TCP and verified `tls://` through the shared `sc_tls` v0.6.0 session), `transport-ws` (`ws://` and verified `wss://` over `WebSocketStd` from `sc-http-lean` v0.15.0, with a direct `sc_tls` v0.6.0 requirement as its TLS session) and `transport-leanin` (all four schemes with the `Http.WebSocket` codecs over LeanIn v0.9.2's TCP and TLS, with the inherited `sc_tls` v0.6.0 session's OpenSSL bridge as its TLS boundary); see `packages/README.md` |
+| `packages/` | one Lake package per dependency boundary: `auth` (token/user-password), `auth-nkey` (NKey, seeded JWT and bearer JWT via OpenSSL), `transport-tcp` (plaintext TCP and verified `tls://` through the shared `sc_tls` v0.6.0 session), `transport-ws` (`ws://` and verified `wss://` over `WebSocketStd` from `sc-http-lean` v0.15.0, with a direct `sc_tls` v0.6.0 requirement as its TLS session) and `transport-leanin` (all four schemes with the `Http.WebSocket` codecs over LeanIn v0.10.1's pinned TCP carrier, with the package's own `Tls.lean` over the inherited `sc_tls` v0.6.0 session's OpenSSL bridge as its TLS boundary); see `packages/README.md` |
 | `code_map/` | the module, proof and boundary maps for the code in the tree |
 | `docs/architecture.md` | the layering: pure protocol core, protocol machine, pure client model, one package per dependency boundary |
 | `examples/echo/` | a runnable echo service and client: a complete service — its contract, handler and proof — served over the TCP transport |
@@ -767,9 +767,10 @@ the later ones build on the earlier ones.
    stream failure, and an idle client's typed passive close against a loopback
    `nats-server` 2.15.3 TLS listener and two test-controlled peers.
    `packages/transport-leanin` carries the same four schemes with the shared
-   `Http.WebSocket` codecs over LeanIn's TCP and TLS, pinned to the `v0.9.2`
-   release (`10f532be87525381cd681fff1012ebaab7b8757b`) with the inherited
-   `sc_tls` v0.6.0 session as its verified TLS boundary; the package's Lake
+   `Http.WebSocket` codecs over LeanIn's TCP carrier, pinned to the `v0.10.1`
+   release (`ec6b1f40544c9cc85df16b66decbe06ea97eab35`) with its own
+   `Tls.lean` over the inherited `sc_tls` v0.6.0 session as its verified TLS
+   boundary; the package's Lake
    manifest and the root flake's `leanin` input are separate declarations and
    resolutions, and the earlier release pin is history. The repository's
    `scripts/check.sh` builds its four contract drivers and runs a partial

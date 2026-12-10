@@ -30,7 +30,7 @@ pin, fetched once into this package's own `.lake/packages` directory outside
 Nix. -/
 require nats from "../.."
 
-require leanin from git "https://github.com/scidonia/leanin" @ "10f532be87525381cd681fff1012ebaab7b8757b"
+require leanin from git "https://github.com/scidonia/leanin" @ "ec6b1f40544c9cc85df16b66decbe06ea97eab35"
 
 /-! `http` is the shared `sc-http-lean` package. The WebSocket routes render and
 validate their Upgrade with `Http.WebSocket.Handshake`, parse the response head

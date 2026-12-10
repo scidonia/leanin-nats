@@ -1,5 +1,6 @@
 import NatsTransport.LeanIn.Client
 import NatsTransportLeanInTest.ClientPeers
+import Http.WebSocket.Handshake
 
 /-!
 # The LeanIn client's reconnect and replay contract
@@ -88,13 +89,6 @@ private def stopRuntime (tag : String) : IO Unit := do
   try Runtime.Io.stop
   catch error =>
     throw (IO.userError s!"{tag}: the runtime loop could not be stopped: {error}")
-
-/-- Run one case on a fresh executor and stop its loop on every path. -/
-private def runClient {α : Type} (tag : String) (body : Task.EAsync IO.Error α) :
-    IO (Except IO.Error α) := do
-  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let outcome ← try Runtime.run executor body finally stopRuntime tag
-  pure outcome
 
 /-! ## The recovery clock
 
@@ -333,21 +327,33 @@ private def caseList : List Case :=
 
 private def runCase (c : Case) : IO UInt32 := do
   let run (cert key : System.FilePath) : IO UInt32 := do
-    let peer ← match c.scheme with
-      | .tcp => ReconnectPeer.startTcp
-      | .tls => ReconnectPeer.startTls cert key
-      | .ws => ReconnectPeer.startWs
-      | .wss => ReconnectPeer.startWss cert key
-    let endpoint := match c.scheme with
-      | .tcp => .tcp "127.0.0.1" peer.port 65536
-      | .tls => .tls "127.0.0.1" peer.port { caFile := some cert } 65536
-      | .ws => .ws "127.0.0.1" peer.port
-      | .wss => .wss "127.0.0.1" peer.port { caFile := some cert }
-    let config : Nats.Transport.LeanIn.Config :=
-      { endpoint := endpoint, connectTimeoutMs := liveConnectTimeoutMs }
+    let start : IO ReconnectPeer := match c.scheme with
+      | .tcp => ReconnectPeer.startTcp Http.WebSocket.Handshake.acceptKey
+      | .tls => ReconnectPeer.startTls cert key Http.WebSocket.Handshake.acceptKey
+      | .ws => ReconnectPeer.startWs Http.WebSocket.Handshake.acceptKey
+      | .wss => ReconnectPeer.startWss cert key Http.WebSocket.Handshake.acceptKey
     let gates ← Gates.new
-    let outcome ← runClient c.tag (caseBody c.tag c.subject c.payload peer gates config)
-    peer.shutdown
+    let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+    let (peer, outcome) ← try
+      Runtime.withCarrierLoop fun loop => do
+        -- The peer binds its listener on the loop that exists now, and the case
+        -- body drives the public client on that same owning loop.
+        let peer ← start
+        let endpoint := match c.scheme with
+          | .tcp => .tcp "127.0.0.1" peer.port 65536
+          | .tls => .tls "127.0.0.1" peer.port { caFile := some cert } 65536
+          | .ws => .ws "127.0.0.1" peer.port
+          | .wss => .wss "127.0.0.1" peer.port { caFile := some cert }
+        let config : Nats.Transport.LeanIn.Config :=
+          { endpoint := endpoint, connectTimeoutMs := liveConnectTimeoutMs }
+        try
+          let outcome ← Runtime.runOn loop executor
+            (caseBody c.tag c.subject c.payload peer gates config)
+          pure (peer, outcome)
+        finally
+          peer.shutdown
+    finally
+      stopRuntime c.tag
     match outcome with
     | .error error => do
       let events ← peer.events
