@@ -100,6 +100,23 @@ private def stopRuntime (tag : String) : IO Unit := do
   catch error =>
     throw (IO.userError s!"{tag}: the runtime loop could not be stopped: {error}")
 
+/-- Run one scenario on a carrier loop the caller owns for the run, starting its
+controlled peer once that loop exists and driving the body against that same
+loop. The peer binds its listener on the loop that exists when it starts, so it
+must be created here rather than before the loop; the body then runs on the
+owning thread, which is what a pinned connect requires. The runtime is stopped
+afterwards on every path. -/
+private def runPeerOnOwnerLoop {P α : Type} {cap : Nat} (tag : String)
+    (executor : Sched.Executor LeanIn.Task.Item cap) (start : IO P)
+    (body : P → Task.EAsync IO.Error α) : IO (Except IO.Error α) := do
+  let outcome ← try
+    Runtime.withCarrierLoop fun loop => do
+      let peer ← start
+      Runtime.runOn loop executor (body peer)
+  finally
+    stopRuntime tag
+  pure outcome
+
 /-- Await a spawned task with a bound; `none` is the bound winning. -/
 private def awaitTask {α : Type} (clock : Runtime.Clock) (milliseconds : Nat)
     (task : Task.Task α) : Task.EAsync IO.Error (Option α) := do
@@ -1129,7 +1146,8 @@ private def flowTimeoutBody {cap : Nat} (peer : Peer)
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
   let client ← startClient
     { endpoint := .tcp "127.0.0.1" peer.port 65536,
-      connectTimeoutMs := 5000, inboxId := "l6flowtimeout" }
+      connectTimeoutMs := 5000, inboxId := "l6flowtimeout",
+      allowReconnect := false }
   let handle : Runtime.Handle Task.Item cap := Runtime.handle executor
   let pool ← liftIOAsync (Runtime.BlockingPool.new 2)
   let handler : Nats.Msg → Option Nats.JetStream.Ack.AckAddress →
@@ -1223,7 +1241,8 @@ private def pushBody {cap : Nat} (peer : Peer)
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
   let client ← startClient
     { endpoint := .tcp "127.0.0.1" peer.port 65536,
-      connectTimeoutMs := 5000, inboxId := "l6push" }
+      connectTimeoutMs := 5000, inboxId := "l6push",
+      allowReconnect := false }
   let handle : Runtime.Handle Task.Item cap := Runtime.handle executor
   let pool ← liftIOAsync (Runtime.BlockingPool.new 2)
   let failed ← liftIOAsync (IO.mkRef false)
@@ -2533,20 +2552,16 @@ private def scenarioBroker : IO (List Relation) := do
 /-! ## Selector entry points -/
 
 private def scenarioFlow : IO (List Relation) := do
-  let firstPeer ← Peer.start .flow
   let firstExecutor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let firstOutcome ←
-    try Runtime.run firstExecutor (flowBody firstPeer firstExecutor)
-    finally stopRuntime "C1/flow"
+  let firstOutcome ← runPeerOnOwnerLoop "C1/flow" firstExecutor
+    (Peer.start .flow) (fun firstPeer => flowBody firstPeer firstExecutor)
   let first ←
     match firstOutcome with
     | .error error => throw (IO.userError s!"C1/flow: {error}")
     | .ok relations => pure relations
-  let secondPeer ← Peer.start .flow
   let secondExecutor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let secondOutcome ←
-    try Runtime.run secondExecutor (flowTimeoutBody secondPeer secondExecutor)
-    finally stopRuntime "C1d/flow-timeout"
+  let secondOutcome ← runPeerOnOwnerLoop "C1d/flow-timeout" secondExecutor
+    (Peer.start .flow) (fun secondPeer => flowTimeoutBody secondPeer secondExecutor)
   match secondOutcome with
   | .error error => throw (IO.userError s!"C1d/flow-timeout: {error}")
   | .ok relations => pure (first ++ relations)
@@ -2570,21 +2585,17 @@ private def scenarioTryNext : IO (List Relation) := do
   pure (openEmpty ++ queued ++ ended)
 
 private def scenarioPull : IO (List Relation) := do
-  let peer ← Peer.start .pull
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let outcome ←
-    try Runtime.run executor (pullBody peer executor)
-    finally stopRuntime "C2/pull"
+  let outcome ← runPeerOnOwnerLoop "C2/pull" executor
+    (Peer.start .pull) (fun peer => pullBody peer executor)
   match outcome with
   | .error error => throw (IO.userError s!"C2/pull: {error}")
   | .ok relations => pure relations
 
 private def scenarioPush : IO (List Relation) := do
-  let peer ← Peer.start .push
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let outcome ←
-    try Runtime.run executor (pushBody peer executor)
-    finally stopRuntime "C3/push"
+  let outcome ← runPeerOnOwnerLoop "C3/push" executor
+    (Peer.start .push) (fun peer => pushBody peer executor)
   match outcome with
   | .error error => throw (IO.userError s!"C3/push: {error}")
   | .ok relations => pure relations

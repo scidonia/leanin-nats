@@ -30,14 +30,14 @@ pin, fetched once into this package's own `.lake/packages` directory outside
 Nix. -/
 require nats from "../.."
 
-require leanin from git "https://github.com/scidonia/leanin" @ "10f532be87525381cd681fff1012ebaab7b8757b"
+require leanin from git "https://github.com/scidonia/leanin" @ "ec6b1f40544c9cc85df16b66decbe06ea97eab35"
 
 /-! `http` is the shared `sc-http-lean` package. The WebSocket routes render and
 validate their Upgrade with `Http.WebSocket.Handshake`, parse the response head
 with `Http.Wire`, and carry frames and messages with `Http.WebSocket.Frame` and
 `Http.WebSocket.Message`. It is a pure library: this package still supplies the
 LeanIn TCP and TLS carriers. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "v0.4.0"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "31f2227d747e97438603d1ab483d6ed71c7bafb6"
 
 /-! ## The transport library
 
@@ -59,9 +59,10 @@ module is compiled on its own: the modules it imports must be provided by a
 library.  The modules the executable roots import are therefore one library
 target, which is what compiles `NatsTransportLeanInTest.SmokePeer` and puts its
 olean on the search path the executable is elaborated against.  The globs name
-the library's eight modules one by one — `ChannelPeers`, `ClientPeers`,
+the library's ten modules one by one — `ChannelPeers`, `ClientPeers`,
 `JetStreamPeers`, `MachineHandler`, `ServicePeers`, `ContractJetStream`,
-`Smoke` and `SmokePeer` — so the default build compiles those,
+`ContractReconnectReplay`, `ContractReconnectPolicies`, `Smoke` and
+`SmokePeer` — so the default build compiles those,
 `ContractJetStream` included, and not the four non-default driver roots
 `ContractChannel`, `ContractClient`, `ContractService` and
 `ContractJetStreamRuntime`, each of which its own executable declares.
@@ -82,6 +83,8 @@ lean_lib NatsTransportLeanInTest where
              .one `NatsTransportLeanInTest.MachineHandler,
              .one `NatsTransportLeanInTest.ServicePeers,
              .one `NatsTransportLeanInTest.ContractJetStream,
+             .one `NatsTransportLeanInTest.ContractReconnectReplay,
+             .one `NatsTransportLeanInTest.ContractReconnectPolicies,
              .one `NatsTransportLeanInTest.Smoke,
              .one `NatsTransportLeanInTest.SmokePeer]
 

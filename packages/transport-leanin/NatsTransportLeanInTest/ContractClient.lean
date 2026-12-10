@@ -1,5 +1,8 @@
 import NatsTransport.LeanIn.Client
 import NatsTransportLeanInTest.ClientPeers
+import Http.WebSocket.Handshake
+import NatsTransportLeanInTest.ContractReconnectReplay
+import NatsTransportLeanInTest.ContractReconnectPolicies
 import Nats.JetStream.Api
 import Nats.JetStream.Fetch
 import Nats.JetStream.Fetch.Json
@@ -29,7 +32,11 @@ reaches no broker. The `cross-call` selector opens the client under
 exists, and requires the second of two requests issued through separate
 `Runtime.runOn` calls to return its own answer. The `released-loop` selector
 starts the client on an owning loop, releases it, and requires a public publish
-and a public close on that client to report the typed closed cause.
+and a public close on that client to report the typed closed cause. The
+`reconnect-replay` selector drives one established loss and one replacement on
+each of the four carriers, and the `reconnect-controls` selector drives the
+initial-retry controls (`l6`) and the retry budget's exhausted deadline
+(`l7`) on the plaintext `tcp` route.
 
 Every relation is printed as one `CLIENT|<relation>|PASS|…` or
 `CLIENT|<relation>|FAIL|…` line and the selector ends with
@@ -72,6 +79,15 @@ private def setupFailure (message : String) : IO UInt32 := do
   IO.eprintln s!"CLIENT|setup|{message}"
   (← IO.getStdout).flush
   return 2
+
+/-- Report one scenario diagnostic on stderr, best-effort. The write's own
+`IO.Error` is the only failure dropped here: a caller that is about to return a
+source error must keep that error as the value thrown, so a failing diagnostic
+write can never replace it. -/
+private def logDiagnostic (message : String) : IO Unit := do
+  try
+    IO.eprintln message
+  catch _ => pure ()
 
 /-! ## The broker fixture
 
@@ -379,6 +395,32 @@ private def runClient {α : Type} (tag : String) (body : Task.EAsync IO.Error α
   let outcome ← try Runtime.run executor body finally stopRuntime tag
   pure outcome
 
+/-- Run one scenario on a carrier loop the caller owns for the run, starting its
+controlled peer once that loop exists and driving the body against that same
+loop. A controlled peer binds its listener on the loop that exists when it
+starts, so it must be created here rather than before the loop; the body then
+runs on the owning thread, which is what a pinned connect requires. The peer
+comes back with the outcome so the caller keeps its shutdown and observation
+reads outside the loop. A body that installs a manual harness clock keeps it:
+the driver never advances that clock, so the body makes its pending observation
+before its own explicit `HarnessClock.advance`. The runtime is stopped
+afterwards on every path. -/
+private def runOnOwnerLoop {Peer α : Type} {cap : Nat} (tag : String)
+    (executor : Sched.Executor LeanIn.Task.Item cap) (start : IO Peer)
+    (body : Peer → Task.EAsync IO.Error α) (cleanup : Peer → IO Unit := fun _ => pure ()) :
+    IO (Peer × Except IO.Error α) := do
+  let outcome ← try
+    Runtime.withCarrierLoop fun loop => do
+      let peer ← start
+      try
+        let outcome ← Runtime.runOn loop executor (body peer)
+        pure (peer, outcome)
+      finally
+        cleanup peer
+  finally
+    stopRuntime tag
+  pure outcome
+
 /-- Run one client computation on the explicit fresh-loop route and stop the
 runtime afterwards on every path. Unlike `runClient`, this entry names the
 fresh-loop branch directly, so a listener already bound on the default context
@@ -390,6 +432,138 @@ private def runClientFresh {α : Type} (tag : String)
     IO (Except IO.Error α) := do
   let outcome ← try Runtime.runFresh executor body finally stopRuntime tag
   pure outcome
+
+/-- Reveal one computation's `IO.Error` as its `Except` value. -/
+private def captureAs {α : Type} (a : Task.EAsync IO.Error α) :
+    Task.EAsync IO.Error (Except IO.Error α) :=
+  ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+
+/-- Release one event a controlled peer waits for: resolve the promise the peer
+awaits on its own loop. Only the first resolution has an effect. -/
+private def releasePeerEvent (event : IO.Promise (Except IO.Error Unit)) :
+    Task.EAsync IO.Error Unit :=
+  Task.EAsync.ofAsync (Task.Async.ofIO (IO.Promise.resolve (.ok ()) event))
+
+/-- Await one event a controlled peer published, bounded on the installed clock.
+`none` is the bound winning, never a value. -/
+private def awaitPeerPromise (hooks : Runtime.Hooks) (clock : Runtime.Clock)
+    (milliseconds : Nat) (event : IO.Promise (Except IO.Error Unit)) :
+    Task.EAsync IO.Error (Option Unit) := do
+  match ← Task.EAsync.ofAsync
+      (Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat milliseconds)
+        (Runtime.awaitPromiseE hooks event)) with
+  | none => pure none
+  | some (.ok ()) => pure (some ())
+  | some (.error error) => throw error
+
+/-- The peer root's program on its own fresh loop: bind the controlled peer,
+publish the run's data-only view once its listener and address are ready, then
+serve until the run releases the peer-local stop. A bind or address failure
+resolves the readiness cell with its own cause, so the run's readiness race
+reports it instead of waiting for a peer that will never arrive. -/
+private def peerProgram {Peer View : Type}
+    (start : IO Peer)
+    (serve : Peer → Runtime.Hooks → Task.Join Unit → Task.EAsync IO.Error Unit)
+    (view : Peer → View) (stop : Task.Join Unit)
+    (ready : IO.Promise (Except IO.Error View)) : Task.EAsync IO.Error Unit := do
+  let hooks ← Task.EAsync.ofAsync (Task.Async.ofIO Runtime.Hooks.new)
+  match ← captureAs (Task.EAsync.ofAsync (Task.Async.ofIO start)) with
+  | .error error =>
+    Task.EAsync.ofAsync (Task.Async.ofIO (IO.Promise.resolve (.error error) ready))
+  | .ok peer => do
+    Task.EAsync.ofAsync
+      (Task.Async.ofIO (IO.Promise.resolve (.ok (view peer)) ready))
+    serve peer hooks stop
+
+/-- Await the peer root's readiness, racing it against the serving task so a
+startup failure that never publishes a view is reported rather than waited on
+forever. The serving task carries two error layers, because `Runtime.runFresh`
+reports the fresh loop's own `IO` failure outside the peer program's `EAsync`
+result: the outer `.error` is that loop's failure to run the program, the inner
+`.ok (.error …)` is the program's own. Either layer is the peer's failure and is
+reported as the `IO.Error` it carries, unchanged. -/
+private def awaitPeerView {View : Type} (tag : String)
+    (ready : IO.Promise (Except IO.Error View))
+    (serving : _root_.Task (Except IO.Error (Except IO.Error Unit))) : IO View := do
+  let readiness : _root_.Task
+      (Sum (Option (Except IO.Error View)) (Except IO.Error (Except IO.Error Unit))) :=
+    _root_.Task.map (fun result => Sum.inl result) (IO.Promise.result? ready)
+  let ending : _root_.Task
+      (Sum (Option (Except IO.Error View)) (Except IO.Error (Except IO.Error Unit))) :=
+    _root_.Task.map (fun result => Sum.inr result) serving
+  match ← IO.waitAny' [readiness, ending] with
+  | (Sum.inl (some (.ok view)), _) => pure view
+  | (Sum.inl (some (.error error)), _) => do
+    logDiagnostic s!"{tag}: the controlled peer could not start: {error}"
+    throw error
+  | (Sum.inl none, _) =>
+    throw (IO.userError s!"{tag}: the controlled peer published no view")
+  | (Sum.inr _, _) => do
+    match ← IO.wait serving with
+    | .ok (.ok ()) =>
+      throw (IO.userError s!"{tag}: the controlled peer ended before its view was ready")
+    | .ok (.error error) => do
+      logDiagnostic s!"{tag}: the controlled peer's serving program stopped before its view \
+was ready: {error}"
+      throw error
+    | .error error => do
+      logDiagnostic s!"{tag}: the controlled peer's carrier task stopped before its view was \
+ready: {error}"
+      throw error
+
+/-- Run one client scenario with its controlled peer on a fresh loop of its own.
+The peer binds, serves and finishes on that loop, which this caller never
+drives, so the peer's listener and connections are only ever touched by it; just
+the data-only view crosses the readiness cell. The body runs on a carrier loop
+this caller owns, against a second executor, which is what a pinned connect
+requires. The peer's stop is resolved on the peer executor's shared route, so
+neither loop waits on the other's queue, and the peer's loop is released only
+after its serving program returned, including the listener close it queued. The
+peer task's result has two layers — the fresh loop's own `IO` failure outside
+the peer program's `EAsync` result — and either layer is a peer failure,
+carried out as the `IO.Error` it is rather than wrapped. -/
+private def runWithPeerLoop {Peer View α : Type} {cap : Nat} (tag : String)
+    (peerExecutor clientExecutor : Sched.Executor LeanIn.Task.Item cap)
+    (start : IO Peer)
+    (serve : Peer → Runtime.Hooks → Task.Join Unit → Task.EAsync IO.Error Unit)
+    (viewOf : Peer → View) (body : View → Task.EAsync IO.Error α) :
+    IO (Except IO.Error α) := do
+  let ready ← (IO.Promise.new : IO (IO.Promise (Except IO.Error View)))
+  let stop ← (Task.Join.new : IO (Task.Join Unit))
+  let serving ← IO.asTask
+    (Runtime.runFresh peerExecutor (peerProgram start serve viewOf stop ready))
+    _root_.Task.Priority.dedicated
+  let outcome : Except IO.Error (Except IO.Error α) ←
+    try
+      let view ← awaitPeerView tag ready serving
+      let bodyResult ← Runtime.withCarrierLoop fun loop =>
+        Runtime.runOn loop clientExecutor (body view)
+      pure (Except.ok bodyResult)
+    catch error => pure (Except.error error)
+  Task.Join.resolve stop (Runtime.sharedPush peerExecutor) ()
+  let peerOutcome ← IO.wait serving
+  match outcome, peerOutcome with
+  | .error error, .error peerError => do
+    logDiagnostic s!"{tag}: the controlled peer's carrier task also failed: {peerError}"
+    throw error
+  | .error error, .ok (.error peerError) => do
+    logDiagnostic s!"{tag}: the controlled peer's serving program also failed: {peerError}"
+    throw error
+  | .error error, .ok (.ok ()) => throw error
+  | .ok (.error bodyError), .error peerError => do
+    logDiagnostic s!"{tag}: the controlled peer's carrier task also failed: {peerError}"
+    pure (.error bodyError)
+  | .ok (.error bodyError), .ok (.error peerError) => do
+    logDiagnostic s!"{tag}: the controlled peer's serving program also failed: {peerError}"
+    pure (.error bodyError)
+  | .ok (.error bodyError), .ok (.ok ()) => pure (.error bodyError)
+  | .ok (.ok result), .error peerError => do
+    logDiagnostic s!"{tag}: the controlled peer's carrier task failed: {peerError}"
+    pure (.error peerError)
+  | .ok (.ok _), .ok (.error peerError) => do
+    logDiagnostic s!"{tag}: the controlled peer's serving program failed: {peerError}"
+    pure (.error peerError)
+  | .ok (.ok result), .ok (.ok ()) => pure (.ok result)
 
 /-- Await a handle with a bound. `none` is the bound winning, never a value. -/
 private def awaitHandle {α : Type} (clock : Runtime.Clock) (milliseconds : Nat)
@@ -556,25 +730,26 @@ private def c2Body (peer : NatsTransportLeanInTest.ClientPeers.PeerView)
     Task.EAsync IO.Error (List Relation) := do
   let hooks ← Task.EAsync.ofAsync (Task.Async.ofIO Runtime.Hooks.new)
   let clock := Runtime.Clock.live hooks
-  let _ ← Task.MonadAsync.spawn (peer.serve hooks clock)
-  let handle ← Task.MonadAsync.spawn (startRecorded peer.note config)
-  let pingCell ← Task.EAsync.ofAsync (Task.Async.ofIO peer.pingEvent)
-  match ← awaitHandle clock 5000 pingCell with
+  let handle ← Task.MonadAsync.spawn (startRecorded peer.log.note config)
+  match ← awaitPeerPromise hooks clock 5000 peer.pinged with
   | none =>
-    peer.openGate
+    releasePeerEvent peer.gate
     let _ ← awaitHandle clock 7000 handle
     throw (IO.userError "the controlled peer did not parse the caller's PING")
   | some () =>
     sleepMs clock 100
-    let before ← Task.EAsync.ofAsync (Task.Async.ofIO peer.events)
-    peer.openGate
+    let before ← Task.EAsync.ofAsync (Task.Async.ofIO peer.log.read)
+    releasePeerEvent peer.gate
     let gateOpened ← Task.EAsync.ofAsync (Task.Async.ofIO clock.now)
     match ← awaitHandle clock 7000 handle with
     | none =>
       throw (IO.userError "the public start did not return after the PONG gate was opened")
-    | some (.error error) => throw (IO.userError s!"the start computation failed: {error}")
+    | some (.error error) => do
+      Task.EAsync.ofAsync
+        (Task.Async.ofIO (logDiagnostic s!"the start computation failed: {error}"))
+      throw error
     | some (.ok (.error error)) =>
-      let after ← Task.EAsync.ofAsync (Task.Async.ofIO peer.events)
+      let after ← Task.EAsync.ofAsync (Task.Async.ofIO peer.log.read)
       pure
         [ pendingRelation before,
           { name := "c2-start-succeeds",
@@ -584,7 +759,7 @@ private def c2Body (peer : NatsTransportLeanInTest.ClientPeers.PeerView)
       -- The peer's response may be recorded just after the start returned, so
       -- hold the connection open until it is observed; a marker that never
       -- arrives is a fixture failure, not a behavior observation.
-      match ← awaitPeerEvent clock peer.events pongEvent
+      match ← awaitPeerEvent clock peer.log.read pongEvent
           (gateOpened + 5000000000) with
       | none =>
         throw (IO.userError s!"the peer recorded no {pongEvent} within 5000 ms of the \
@@ -599,7 +774,7 @@ PONG gate being opened")
           throw (IO.userError s!"C2 cleanup: the established client could not be closed \
 after the PONG gate was released: {error.message}")
         | .ok () =>
-          let after ← Task.EAsync.ofAsync (Task.Async.ofIO peer.events)
+          let after ← Task.EAsync.ofAsync (Task.Async.ofIO peer.log.read)
           pure
             [ pendingRelation before,
               { name := "c2-start-succeeds", holds := true,
@@ -609,12 +784,19 @@ PONG gate was released" },
 
 /-- Run the plaintext gated-handshake contract. -/
 private def scenarioC2Tcp : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ClientPeers.PongPeer.start
-  match ← runClient "C2/TCP" (c2Body peer.view
-      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
-      "PONG send completed"
-      ["CONNECT parsed", "PING parsed", "PONG send completed", "start returned"]) with
-  | .error error => throw (IO.userError s!"C2/TCP: {error}")
+  let peerExecutor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let clientExecutor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  match ← runWithPeerLoop "C2/TCP" peerExecutor clientExecutor
+      NatsTransportLeanInTest.ClientPeers.PongPeer.start
+      (fun peer hooks stop => peer.serveUntil hooks stop)
+      (fun peer => peer.view)
+      (fun view => c2Body view
+        { endpoint := .tcp "127.0.0.1" view.port 65536, connectTimeoutMs := 5000 }
+        "PONG send completed"
+        ["CONNECT parsed", "PING parsed", "PONG send completed", "start returned"]) with
+  | .error error => do
+    logDiagnostic s!"C2/TCP: {error}"
+    throw error
   | .ok relations => pure relations
 
 /-- Run the direct-TLS gated-handshake contract. -/
@@ -623,15 +805,21 @@ private def scenarioC2Tls : IO (List Relation) := do
     match ← generateCertificate directory with
     | none => throw (IO.userError "openssl could not create the gated TLS test certificate")
     | some (cert, key) =>
-      let peer ← NatsTransportLeanInTest.ClientPeers.TlsPongPeer.start cert key
-      let outcome ← runClient "C2/TLS" (c2Body peer.view
-        { endpoint := .tls "127.0.0.1" peer.port { caFile := some cert } 65536,
-          connectTimeoutMs := 5000 }
-        "PONG forwarded"
-        ["TLS complete", "CONNECT parsed", "PING parsed", "PONG forwarded", "start returned"])
-      peer.shutdown
+      let peerExecutor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+      let clientExecutor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+      let outcome ← runWithPeerLoop "C2/TLS" peerExecutor clientExecutor
+        (NatsTransportLeanInTest.ClientPeers.TlsPongPeer.start cert key)
+        (fun peer hooks stop => peer.serveUntil hooks stop)
+        (fun peer => peer.view)
+        (fun view => c2Body view
+          { endpoint := .tls "127.0.0.1" view.port { caFile := some cert } 65536,
+            connectTimeoutMs := 5000 }
+          "PONG forwarded"
+          ["TLS complete", "CONNECT parsed", "PING parsed", "PONG forwarded", "start returned"])
       match outcome with
-      | .error error => throw (IO.userError s!"C2/TLS: {error}")
+      | .error error => do
+        logDiagnostic s!"C2/TLS: {error}"
+        throw error
       | .ok relations => pure relations
 
 /-! ## `C3/TCP` and `C3/TLS` — the no-greeting deadline closes the accepted socket -/
@@ -704,19 +892,23 @@ end; its end event arrived within the {bound} ms bound: {observed.socketEnded}" 
 
 /-- Run the plaintext no-greeting contract. -/
 private def scenarioC3Tcp : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ClientPeers.SilentPeer.start
-  match ← runClient "C3/TCP" (silentBody peer
-      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 1000 } 1000) with
-  | .error error => throw (IO.userError s!"C3/TCP: {error}")
-  | .ok observed => pure (silentRelations 1000 false observed)
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  match ← runOnOwnerLoop "C3/TCP" executor
+      NatsTransportLeanInTest.ClientPeers.SilentPeer.start
+      (fun peer => silentBody peer
+        { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 1000 } 1000) with
+  | (_, .error error) => throw (IO.userError s!"C3/TCP: {error}")
+  | (_, .ok observed) => pure (silentRelations 1000 false observed)
 
 /-- Run the direct-TLS no-greeting preface contract. -/
 private def scenarioC3Tls : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ClientPeers.SilentPeer.start
-  match ← runClient "C3/TLS" (silentBody peer
-      { endpoint := .tls "127.0.0.1" peer.port {} 65536, connectTimeoutMs := 1000 } 1000) with
-  | .error error => throw (IO.userError s!"C3/TLS: {error}")
-  | .ok observed => pure (silentRelations 1000 true observed)
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  match ← runOnOwnerLoop "C3/TLS" executor
+      NatsTransportLeanInTest.ClientPeers.SilentPeer.start
+      (fun peer => silentBody peer
+        { endpoint := .tls "127.0.0.1" peer.port {} 65536, connectTimeoutMs := 1000 } 1000) with
+  | (_, .error error) => throw (IO.userError s!"C3/TLS: {error}")
+  | (_, .ok observed) => pure (silentRelations 1000 true observed)
 
 /-! ## Shared observations for the S2 scenarios -/
 
@@ -1037,11 +1229,13 @@ private def c4Body (peer : NatsTransportLeanInTest.ClientPeers.C4Peer)
 
 /-- Run the ordering contract against its controlled peer. -/
 private def scenarioC4 : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ClientPeers.C4Peer.start
-  match ← runClient "C4/TCP" (c4Body peer
-      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }) with
-  | .error error => throw (IO.userError s!"C4/TCP: {error}")
-  | .ok relations => pure relations
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  match ← runOnOwnerLoop "C4/TCP" executor
+      NatsTransportLeanInTest.ClientPeers.C4Peer.start
+      (fun peer => c4Body peer
+        { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }) with
+  | (_, .error error) => throw (IO.userError s!"C4/TCP: {error}")
+  | (_, .ok relations) => pure relations
 
 /-! ## `C5` — real broker deliveries reach their own mailboxes -/
 
@@ -1813,11 +2007,13 @@ to it" } ]
 
 /-- Run the unsubscribe lifecycle contract against its controlled peer. -/
 private def scenarioC6 : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ClientPeers.C6Peer.start
-  match ← runClient "C6/TCP" (c6Body peer
-      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }) with
-  | .error error => throw (IO.userError s!"C6/TCP: {error}")
-  | .ok relations => pure relations
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  match ← runOnOwnerLoop "C6/TCP" executor
+      NatsTransportLeanInTest.ClientPeers.C6Peer.start
+      (fun peer => c6Body peer
+        { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }) with
+  | (_, .error error) => throw (IO.userError s!"C6/TCP: {error}")
+  | (_, .ok relations) => pure relations
 
 /-! ## `C14` — recoverable and queue-pressure events reach `nextEvent` -/
 
@@ -1870,11 +2066,13 @@ private def c14Body (peer : NatsTransportLeanInTest.ClientPeers.C14Peer)
 
 /-- Run the event delivery contract against its controlled peer. -/
 private def scenarioC14 : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ClientPeers.C14Peer.start
-  match ← runClient "C14/TCP" (c14Body peer
-      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }) with
-  | .error error => throw (IO.userError s!"C14/TCP: {error}")
-  | .ok relations => pure relations
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  match ← runOnOwnerLoop "C14/TCP" executor
+      NatsTransportLeanInTest.ClientPeers.C14Peer.start
+      (fun peer => c14Body peer
+        { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }) with
+  | (_, .error error) => throw (IO.userError s!"C14/TCP: {error}")
+  | (_, .ok relations) => pure relations
 
 /-! ## Shared request, flush, drain and close observations -/
 
@@ -1997,17 +2195,19 @@ private def s3PingCount (entries : List String) : Nat :=
 private def s3LaterPingCount (entries : List String) : Nat :=
   (entries.filter (fun entry => entry.startsWith "PING parsed ")).length
 
-/-- Create one lifecycle peer, run one scenario against it on a fresh executor,
-and report a refused start or a failed peer as a setup failure. -/
+/-- Create one lifecycle peer and run one scenario against it on the caller's
+owning loop, reporting a refused start or a failed peer as a setup failure. -/
 private def runS3 (tag : String)
     (body : NatsTransportLeanInTest.ClientPeers.S3Peer →
       Nats.Transport.LeanIn.Config → Task.EAsync IO.Error (List Relation)) :
     IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ClientPeers.S3Peer.start
-  match ← runClient tag (body peer
-      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }) with
-  | .error error => throw (IO.userError s!"{tag}: {error}")
-  | .ok relations => pure relations
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  match ← runOnOwnerLoop tag executor
+      NatsTransportLeanInTest.ClientPeers.S3Peer.start
+      (fun peer => body peer
+        { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }) with
+  | (_, .error error) => throw (IO.userError s!"{tag}: {error}")
+  | (_, .ok relations) => pure relations
 
 /-- Wait for one request the lifecycle peer parsed, returning its inbox and sid. -/
 private def awaitRequest (clock : Runtime.Clock)
@@ -3000,19 +3200,26 @@ PING(s) including startup before close and {pingsAfter} after; peer end observed
 /-- `c15-connect-refusal`: a closed loopback port is refused as `.connect`, while
 a healthy controlled TCP start in the same run succeeds. -/
 private def c15ConnectRefusal : IO (List Relation) := do
-  let refusedPort ← NatsTransportLeanInTest.ClientPeers.reserveClosedLoopbackPort
-  let peer ← NatsTransportLeanInTest.ClientPeers.S3Peer.start
-  let outcome ← runClient "C15/connect-refusal" do
-    let hooks ← liftIOAsync Runtime.Hooks.new
-    let _ ← Task.MonadAsync.spawn (peer.serve hooks)
-    let refused ← attempt
-      { endpoint := .tcp "127.0.0.1" refusedPort 65536, connectTimeoutMs := 5000 }
-    let healthy ← attempt
-      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
-    pure (refused, healthy)
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← runOnOwnerLoop "C15/connect-refusal" executor
+    -- The reserved closed port and the healthy peer's listener are both bound on
+    -- this one owning loop; the reservation's own close is retired by the
+    -- helper before the peer binds.
+    (do
+      let refusedPort ← NatsTransportLeanInTest.ClientPeers.reserveClosedLoopbackPort
+      let peer ← NatsTransportLeanInTest.ClientPeers.S3Peer.start
+      pure (peer, refusedPort))
+    (fun (peer, refusedPort) => do
+      let hooks ← liftIOAsync Runtime.Hooks.new
+      let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+      let refused ← attempt
+        { endpoint := .tcp "127.0.0.1" refusedPort 65536, connectTimeoutMs := 5000 }
+      let healthy ← attempt
+        { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+      pure (refused, healthy))
   match outcome with
-  | .error error => throw (IO.userError s!"C15/connect-refusal: {error}")
-  | .ok (refused, healthy) =>
+  | (_, .error error) => throw (IO.userError s!"C15/connect-refusal: {error}")
+  | (_, .ok (refused, healthy)) =>
     pure
       [ { name := "c15-connect-refusal",
           holds := match refused with
@@ -3022,18 +3229,15 @@ private def c15ConnectRefusal : IO (List Relation) := do
         { name := "c15-connect-control", holds := healthy.isOk,
           detail := renderAttempt healthy } ]
 
-/-- `c15-read-reset`: a 1 MiB publish leaves a bounded prefix read and a positive
-unread remainder in the peer, which then closes the accepted connection without
-a shutdown; the terminal read is `.transport (.transport (.io _))`. -/
-private def c15ReadReset : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ClientPeers.ResetPeer.start
-    "l2.s4.c15.read" (NatsTransportLeanInTest.ClientPeers.s4Info 33554432)
-  let outcome ← runClient "C15/read-reset" do
+private def c15ReadResetBody
+    (peer : NatsTransportLeanInTest.ClientPeers.ResetPeer) :
+    Task.EAsync IO.Error (List Relation) := do
     let hooks ← liftIOAsync Runtime.Hooks.new
     let clock := Runtime.Clock.live hooks
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
     let client ← startClient
-      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000,
+        allowReconnect := false }
     publishClient client "l2.s4.c15.read.control" "control".toUTF8
     let payload := ByteArray.mk (Array.replicate (1024 * 1024) (120 : UInt8))
     let handle ← Task.MonadAsync.spawn
@@ -3063,17 +3267,23 @@ private def c15ReadReset : IO (List Relation) := do
         [ { name := "c15-read-reset", holds := detailedTransportIo detailed?,
             detail := s!"the peer recorded unread remainders {repr (unreadValues entries)}; \
 {renderDetailed detailed?}" } ]
-  match outcome with
-  | .error error => throw (IO.userError s!"C15/read-reset: {error}")
-  | .ok relations => pure relations
 
-/-- `c15-write-reset`: a bounded 16 MiB publish is observed pending, the peer
-leaves a positive unread remainder and closes without a shutdown, and the
-public publish returns `.transport (.transport (.io _))`. -/
-private def c15WriteReset : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ClientPeers.ResetPeer.start
-    "l2.s4.c15.write" (NatsTransportLeanInTest.ClientPeers.s4Info 33554432)
-  let outcome ← runClient "C15/write-reset" do
+/-- `c15-read-reset`: a 1 MiB publish leaves a bounded prefix read and a positive
+unread remainder in the peer, which then closes the accepted connection without
+a shutdown; the terminal read is `.transport (.transport (.io _))`. -/
+private def c15ReadReset : IO (List Relation) := do
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← runOnOwnerLoop "C15/read-reset" executor
+    (NatsTransportLeanInTest.ClientPeers.ResetPeer.start
+      "l2.s4.c15.read" (NatsTransportLeanInTest.ClientPeers.s4Info 33554432))
+    c15ReadResetBody
+  match outcome with
+  | (_, .error error) => throw (IO.userError s!"C15/read-reset: {error}")
+  | (_, .ok relations) => pure relations
+
+private def c15WriteResetBody
+    (peer : NatsTransportLeanInTest.ClientPeers.ResetPeer) :
+    Task.EAsync IO.Error (List Relation) := do
     let hooks ← liftIOAsync Runtime.Hooks.new
     let clock := Runtime.Clock.live hooks
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
@@ -3103,9 +3313,19 @@ private def c15WriteReset : IO (List Relation) := do
             | some (.ok (.error (.transport (.transport (.io _))))) => true
             | _ => false,
           detail := renderUnit result? } ]
+
+/-- `c15-write-reset`: a bounded 16 MiB publish is observed pending, the peer
+leaves a positive unread remainder and closes without a shutdown, and the
+public publish returns `.transport (.transport (.io _))`. -/
+private def c15WriteReset : IO (List Relation) := do
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← runOnOwnerLoop "C15/write-reset" executor
+    (NatsTransportLeanInTest.ClientPeers.ResetPeer.start
+      "l2.s4.c15.write" (NatsTransportLeanInTest.ClientPeers.s4Info 33554432))
+    c15WriteResetBody
   match outcome with
-  | .error error => throw (IO.userError s!"C15/write-reset: {error}")
-  | .ok relations => pure relations
+  | (_, .error error) => throw (IO.userError s!"C15/write-reset: {error}")
+  | (_, .ok relations) => pure relations
 
 /-- `c15-tls-truncation`: a direct-TLS peer closes the accepted front socket
 without `close_notify` after the public start succeeded, and the terminal read
@@ -3116,17 +3336,18 @@ private def c15TlsTruncation : IO (List Relation) := do
     | none =>
       throw (IO.userError "openssl could not create the TLS truncation certificate")
     | some (cert, key) =>
-      let peer ← NatsTransportLeanInTest.ClientPeers.TlsPeer.start cert key
-        (NatsTransportLeanInTest.ClientPeers.s4Info 33554432)
-      let outcome ← try
-        runClient "C15/tls-truncation" do
+      let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+      let outcome ← runOnOwnerLoop "C15/tls-truncation" executor
+        (NatsTransportLeanInTest.ClientPeers.TlsPeer.start cert key
+          (NatsTransportLeanInTest.ClientPeers.s4Info 33554432))
+        (fun peer => do
           let hooks ← liftIOAsync Runtime.Hooks.new
           let clock := Runtime.Clock.live hooks
           let _ ← Task.MonadAsync.spawn (peer.serve hooks clock)
           let _ ← Task.MonadAsync.spawn (peer.watchTruncate)
           let client ← startClient
             { endpoint := .tls "127.0.0.1" peer.port { caFile := some cert } 65536,
-              connectTimeoutMs := 5000 }
+              connectTimeoutMs := 5000, allowReconnect := false }
           peer.truncateNow
           let deadline ← liftIOAsync (do return (← clock.now) + 5000000000)
           match ← awaitPeerLog clock peer.events
@@ -3138,12 +3359,11 @@ private def c15TlsTruncation : IO (List Relation) := do
           let detailed? ← detailedWithin clock 5000 client
           pure
             [ { name := "c15-tls-truncation", holds := detailedTransportIo detailed?,
-                detail := renderDetailed detailed? } ]
-      finally
-        peer.shutdown
+                detail := renderDetailed detailed? } ])
+        (fun peer => peer.shutdown)
       match outcome with
-      | .error error => throw (IO.userError s!"C15/tls-truncation: {error}")
-      | .ok relations => pure relations
+      | (_, .error error) => throw (IO.userError s!"C15/tls-truncation: {error}")
+      | (_, .ok relations) => pure relations
 
 /-! ## `C15` — a failed `Client.start` releases the channel it opened
 
@@ -3216,41 +3436,36 @@ private def requireControlEof (tag : String) (clock : Runtime.Clock)
   | some _ => pure ()
   | none => throw (IO.userError s!"{tag}: the healthy control's EOF was not observed")
 
-/-- `c15-start-post-open-error`: the test-only post-open seam throws the fixed
-protocol failure after the channel opened; the typed error survives and the
-peer observes the failed start's release on its second connection as the typed
-`ECONNRESET` read error, never as a second EOF. -/
-private def c15StartPostOpenError : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ClientPeers.ProtocolPeer.start
-  let outcome ← runClient "C15/start-post-open" do
+private def c15StartPostOpenErrorBody
+    (peer : NatsTransportLeanInTest.ClientPeers.ProtocolPeerView) :
+    Task.EAsync IO.Error (List Relation) := do
     let hooks ← liftIOAsync Runtime.Hooks.new
     let clock := Runtime.Clock.live hooks
-    let _ ← Task.MonadAsync.spawn (peer.serve hooks)
     let config : Nats.Transport.LeanIn.Config :=
       { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
     let control ← attempt config
     unless control.isOk do
       throw (IO.userError s!"C15/start-post-open: the control start was \
 {renderAttempt control}")
-    match ← awaitAcceptedCount clock peer.events 1 with
+    match ← awaitAcceptedCount clock peer.log.read 1 with
     | some _ => pure ()
     | none =>
       throw (IO.userError
         "C15/start-post-open: the peer did not accept the control start")
-    requireControlEof "C15/start-post-open" clock peer.events
+    requireControlEof "C15/start-post-open" clock peer.log.read
     let failed ← withStartTestMode "fail-after-channel-open" (startMustFail config)
     let errorHolds := match failed with
       | .error (.protocol reason) => reason == "test-injected post-open start failure"
       | _ => false
-    match ← awaitAcceptedCount clock peer.events 2 with
+    match ← awaitAcceptedCount clock peer.log.read 2 with
     | some _ => pure ()
     | none =>
       throw (IO.userError
         "C15/start-post-open: the peer did not accept the failing start")
-    let observed? ← awaitResetReadError clock peer.events 2
+    let observed? ← awaitResetReadError clock peer.log.read 2
     let entries ← match observed? with
       | some entries => pure entries
-      | none => liftIOAsync peer.events
+      | none => liftIOAsync peer.log.read
     let secondConnection := entriesAfterAccept 2 entries
     let unexpected := secondConnection.filter
       (fun entry => readErrorEntry entry && !resetReadErrorEntry entry)
@@ -3267,16 +3482,28 @@ read error: {repr unexpected}")
           holds := resetSeen && !eofSeen,
           detail := s!"the failed start's connection-2 entries were \
 {repr secondConnection}" } ]
+
+/-- `c15-start-post-open-error`: the test-only post-open seam throws the fixed
+protocol failure after the channel opened; the typed error survives and the
+peer observes the failed start's release on its second connection as the typed
+`ECONNRESET` read error, never as a second EOF. -/
+private def c15StartPostOpenError : IO (List Relation) := do
+  let peerExecutor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let clientExecutor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← runWithPeerLoop "C15/start-post-open" peerExecutor clientExecutor
+    NatsTransportLeanInTest.ClientPeers.ProtocolPeer.start
+    (fun peer hooks stop => peer.serveUntil hooks stop)
+    (fun peer => peer.view)
+    c15StartPostOpenErrorBody
   match outcome with
-  | .error error => throw (IO.userError s!"C15/start-post-open: {error}")
+  | .error error => do
+    logDiagnostic s!"C15/start-post-open: {error}"
+    throw error
   | .ok relations => pure relations
 
-/-- `c15-start-tcp-greeting-error`: the peer accepts the failure connection and
-half-closes its write side before `INFO`; the start reports the peer's end and
-releases its channel. -/
-private def c15StartTcpGreetingError : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ClientPeers.StartErrorPeer.start .greetingEof
-  let outcome ← runClient "C15/start-tcp-greeting" do
+private def c15StartTcpGreetingErrorBody
+    (peer : NatsTransportLeanInTest.ClientPeers.StartErrorPeer) :
+    Task.EAsync IO.Error (List Relation) := do
     let hooks ← liftIOAsync Runtime.Hooks.new
     let clock := Runtime.Clock.live hooks
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
@@ -3309,17 +3536,22 @@ private def c15StartTcpGreetingError : IO (List Relation) := do
           detail := renderAttempt failed },
         { name := "c15-start-tcp-greeting-channel-released", holds := released,
           detail := s!"the peer's client-end count after the failed start was {eofSeen}" } ]
-  match outcome with
-  | .error error => throw (IO.userError s!"C15/start-tcp-greeting: {error}")
-  | .ok relations => pure relations
 
-/-- `c15-start-tcp-pong-error`: the peer sends `INFO`, parses `CONNECT` and the
-startup `PING`, then half-closes without answering the `PING` while keeping its
-read armed; the start reports the peer's end and releases its channel. -/
-private def c15StartTcpPongError : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ClientPeers.StartErrorPeer.start
-    .withholdStartupPong
-  let outcome ← runClient "C15/start-tcp-pong" do
+/-- `c15-start-tcp-greeting-error`: the peer accepts the failure connection and
+half-closes its write side before `INFO`; the start reports the peer's end and
+releases its channel. -/
+private def c15StartTcpGreetingError : IO (List Relation) := do
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← runOnOwnerLoop "C15/start-tcp-greeting" executor
+    (NatsTransportLeanInTest.ClientPeers.StartErrorPeer.start .greetingEof)
+    c15StartTcpGreetingErrorBody
+  match outcome with
+  | (_, .error error) => throw (IO.userError s!"C15/start-tcp-greeting: {error}")
+  | (_, .ok relations) => pure relations
+
+private def c15StartTcpPongErrorBody
+    (peer : NatsTransportLeanInTest.ClientPeers.StartErrorPeer) :
+    Task.EAsync IO.Error (List Relation) := do
     let hooks ← liftIOAsync Runtime.Hooks.new
     let clock := Runtime.Clock.live hooks
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
@@ -3352,9 +3584,18 @@ private def c15StartTcpPongError : IO (List Relation) := do
           detail := renderAttempt failed },
         { name := "c15-start-tcp-pong-channel-released", holds := released,
           detail := s!"the peer's client-end count after the failed start was {eofSeen}" } ]
+
+/-- `c15-start-tcp-pong-error`: the peer sends `INFO`, parses `CONNECT` and the
+startup `PING`, then half-closes without answering the `PING` while keeping its
+read armed; the start reports the peer's end and releases its channel. -/
+private def c15StartTcpPongError : IO (List Relation) := do
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← runOnOwnerLoop "C15/start-tcp-pong" executor
+    (NatsTransportLeanInTest.ClientPeers.StartErrorPeer.start .withholdStartupPong)
+    c15StartTcpPongErrorBody
   match outcome with
-  | .error error => throw (IO.userError s!"C15/start-tcp-pong: {error}")
-  | .ok relations => pure relations
+  | (_, .error error) => throw (IO.userError s!"C15/start-tcp-pong: {error}")
+  | (_, .ok relations) => pure relations
 
 /-- `c15-start-tls-pong-error`: the trusted direct-TLS peer completes TLS,
 parses `CONNECT` and the startup `PING`, then half-closes the raw TCP write side
@@ -3366,10 +3607,11 @@ private def c15StartTlsPongError : IO (List Relation) := do
     | none =>
       throw (IO.userError "openssl could not create the TLS start-error certificate")
     | some (cert, key) =>
-      let peer ← NatsTransportLeanInTest.ClientPeers.TlsPeer.startForStartError
-        cert key (NatsTransportLeanInTest.ClientPeers.s4Info 33554432)
-      let outcome ← try
-        runClient "C15/start-tls-pong" do
+      let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+      let outcome ← runOnOwnerLoop "C15/start-tls-pong" executor
+        (NatsTransportLeanInTest.ClientPeers.TlsPeer.startForStartError
+          cert key (NatsTransportLeanInTest.ClientPeers.s4Info 33554432))
+        (fun peer => do
           let hooks ← liftIOAsync Runtime.Hooks.new
           let clock := Runtime.Clock.live hooks
           let _ ← Task.MonadAsync.spawn (peer.serve hooks clock)
@@ -3404,12 +3646,11 @@ half-close")
             [ { name := "c15-start-tls-pong-error-preserved", holds := errorHolds,
                 detail := renderAttempt failed },
               { name := "c15-start-tls-pong-channel-released", holds := released,
-                detail := s!"the peer's client-end count after the failed start was {eofSeen}" } ]
-      finally
-        peer.shutdown
+                detail := s!"the peer's client-end count after the failed start was {eofSeen}" } ])
+        (fun peer => peer.shutdown)
       match outcome with
-      | .error error => throw (IO.userError s!"C15/start-tls-pong: {error}")
-      | .ok relations => pure relations
+      | (_, .error error) => throw (IO.userError s!"C15/start-tls-pong: {error}")
+      | (_, .ok relations) => pure relations
 
 /-- `c16-tls-establishment-error`: the trusted certificate completes the
 handshake, while an unrelated trust anchor fails as `.tls (.connect _)` after a
@@ -3429,89 +3670,92 @@ private def c16TlsEstablishment : IO (List Relation) := do
           -- Pass 1: the trusted TLS peer completes the handshake and its
           -- decrypted CONNECT is observed. The pass ends and retires its
           -- listener before the next pass binds one.
-          let trustedPeer ← NatsTransportLeanInTest.ClientPeers.TlsPeer.start
-            trustedCert trustedKey
-            (NatsTransportLeanInTest.ClientPeers.s4Info 33554432)
-          let trustedOutcome ← try
-            runClient "C16/trusted-tls" do
-              let hooks ← liftIOAsync Runtime.Hooks.new
-              let clock := Runtime.Clock.live hooks
-              let _ ← Task.MonadAsync.spawn (trustedPeer.serve hooks clock)
-              let trusted ← attempt
-                { endpoint :=
-                    .tls "127.0.0.1" trustedPeer.port { caFile := some trustedCert } 65536,
-                  connectTimeoutMs := 5000 }
-              let deadline ← liftIOAsync (do return (← clock.now) + 5000000000)
-              let entries? ← awaitPeerLog clock trustedPeer.events
-                (fun entries => entries.contains "CONNECT parsed") deadline
-              pure (trusted, entries?)
-          finally
-            trustedPeer.shutdown
+          let trustedExecutor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+          let (trustedPeer, trustedOutcome) ←
+            runOnOwnerLoop "C16/trusted-tls" trustedExecutor
+              (NatsTransportLeanInTest.ClientPeers.TlsPeer.start
+                trustedCert trustedKey
+                (NatsTransportLeanInTest.ClientPeers.s4Info 33554432))
+              (fun trustedPeer => do
+                let hooks ← liftIOAsync Runtime.Hooks.new
+                let clock := Runtime.Clock.live hooks
+                let _ ← Task.MonadAsync.spawn (trustedPeer.serve hooks clock)
+                let trusted ← attempt
+                  { endpoint :=
+                      .tls "127.0.0.1" trustedPeer.port { caFile := some trustedCert } 65536,
+                    connectTimeoutMs := 5000 }
+                let deadline ← liftIOAsync (do return (← clock.now) + 5000000000)
+                let entries? ← awaitPeerLog clock trustedPeer.events
+                  (fun entries => entries.contains "CONNECT parsed") deadline
+                pure (trusted, entries?))
+              (fun trustedPeer => trustedPeer.shutdown)
           match trustedOutcome with
           | .error error => throw (IO.userError s!"C16/trusted-tls: {error}")
           | .ok (trusted, trustedEntries?) =>
             -- Pass 2: the ordinary TCP raw-detector positive control on the same
             -- loopback endpoint, after the trusted pass retired its listener.
-            let tcpPeer ← NatsTransportLeanInTest.ClientPeers.RawConnectPeer.startAt
-              trustedPeer.port
-            let tcpOutcome ← runClient "C16/plaintext-control" do
-              let hooks ← liftIOAsync Runtime.Hooks.new
-              let clock := Runtime.Clock.live hooks
-              let _ ← Task.MonadAsync.spawn (tcpPeer.serve hooks)
-              let control ← attempt
-                { endpoint := .tcp "127.0.0.1" tcpPeer.port 65536,
-                  connectTimeoutMs := 5000 }
-              let deadline ← liftIOAsync (do return (← clock.now) + 5000000000)
-              let entries? ← awaitPeerLog clock tcpPeer.events
-                (fun entries => entries.contains "raw CONNECT" &&
-                  entries.contains "CONNECT parsed") deadline
-              let seen ← liftIOAsync tcpPeer.rawConnectSeen
-              pure (control, seen, entries?)
+            let tcpExecutor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+            let tcpOutcome ← runOnOwnerLoop "C16/plaintext-control" tcpExecutor
+              (NatsTransportLeanInTest.ClientPeers.RawConnectPeer.startAt trustedPeer.port)
+              (fun tcpPeer => do
+                let hooks ← liftIOAsync Runtime.Hooks.new
+                let clock := Runtime.Clock.live hooks
+                let _ ← Task.MonadAsync.spawn (tcpPeer.serve hooks)
+                let control ← attempt
+                  { endpoint := .tcp "127.0.0.1" tcpPeer.port 65536,
+                    connectTimeoutMs := 5000 }
+                let deadline ← liftIOAsync (do return (← clock.now) + 5000000000)
+                let entries? ← awaitPeerLog clock tcpPeer.events
+                  (fun entries => entries.contains "raw CONNECT" &&
+                    entries.contains "CONNECT parsed") deadline
+                let seen ← liftIOAsync tcpPeer.rawConnectSeen
+                pure (control, seen, entries?))
             match tcpOutcome with
-            | .error error =>
+            | (_, .error error) =>
               throw (IO.userError s!"C16/plaintext-control: {error}")
-            | .ok (control, seen, entries?) =>
+            | (_, .ok (control, seen, entries?)) =>
               -- Pass 3: a fresh listener binds the same host and port, presents
               -- certificate A, and the caller trusts unrelated B. The
               -- direct-TLS endpoint is therefore identical to pass 1's.
-              let peer ← NatsTransportLeanInTest.ClientPeers.TlsPeer.startAt
-                trustedPeer.port trustedCert trustedKey
-                (NatsTransportLeanInTest.ClientPeers.s4Info 33554432)
-              let untrustedOutcome ← try
-                runClient "C16/untrusted-tls" do
-                  let hooks ← liftIOAsync Runtime.Hooks.new
-                  let clock := Runtime.Clock.live hooks
-                  let _ ← Task.MonadAsync.spawn (peer.serve hooks clock)
-                  let before ← liftIOAsync peer.events
-                  let beforeAccepts ← liftIOAsync peer.acceptedCount
-                  let untrustedHandle ← Task.MonadAsync.spawn
-                    (captureClient (Nats.Transport.LeanIn.Client.start
-                      { endpoint :=
-                          .tls "127.0.0.1" peer.port { caFile := some unrelatedCert } 65536,
-                        connectTimeoutMs := 5000 }))
-                  let untrusted? ← awaitHandle clock 5000 untrustedHandle
-                  let untrusted : Except Nats.Transport.LeanIn.ClientError Unit ←
-                    match untrusted? with
-                    | none =>
-                      throw (IO.userError
-                        "C16: the untrusted TLS start did not return within its bound")
-                    | some (.error error) =>
-                      throw (IO.userError s!"C16: the untrusted TLS start raised {error}")
-                    | some (.ok (.error error)) => pure (.error error)
-                    | some (.ok (.ok client)) => do
-                      let _ ← captureClient (Nats.Transport.LeanIn.Client.close client)
-                      pure (.ok ())
-                  sleepMs clock 300
-                  let after ← liftIOAsync peer.events
-                  let afterAccepts ← liftIOAsync peer.acceptedCount
-                  let rawSeen ← liftIOAsync peer.rawConnectSeen
-                  pure (untrusted, after.drop before.length, beforeAccepts,
-                        afterAccepts, rawSeen)
-              finally
-                peer.shutdown
+              let untrustedExecutor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+              let untrustedOutcome ←
+                runOnOwnerLoop "C16/untrusted-tls" untrustedExecutor
+                  (NatsTransportLeanInTest.ClientPeers.TlsPeer.startAt
+                    trustedPeer.port trustedCert trustedKey
+                    (NatsTransportLeanInTest.ClientPeers.s4Info 33554432))
+                  (fun peer => do
+                    let hooks ← liftIOAsync Runtime.Hooks.new
+                    let clock := Runtime.Clock.live hooks
+                    let _ ← Task.MonadAsync.spawn (peer.serve hooks clock)
+                    let before ← liftIOAsync peer.events
+                    let beforeAccepts ← liftIOAsync peer.acceptedCount
+                    let untrustedHandle ← Task.MonadAsync.spawn
+                      (captureClient (Nats.Transport.LeanIn.Client.start
+                        { endpoint :=
+                            .tls "127.0.0.1" peer.port { caFile := some unrelatedCert } 65536,
+                          connectTimeoutMs := 5000 }))
+                    let untrusted? ← awaitHandle clock 5000 untrustedHandle
+                    let untrusted : Except Nats.Transport.LeanIn.ClientError Unit ←
+                      match untrusted? with
+                      | none =>
+                        throw (IO.userError
+                          "C16: the untrusted TLS start did not return within its bound")
+                      | some (.error error) =>
+                        throw (IO.userError s!"C16: the untrusted TLS start raised {error}")
+                      | some (.ok (.error error)) => pure (.error error)
+                      | some (.ok (.ok client)) => do
+                        let _ ← captureClient (Nats.Transport.LeanIn.Client.close client)
+                        pure (.ok ())
+                    sleepMs clock 300
+                    let after ← liftIOAsync peer.events
+                    let afterAccepts ← liftIOAsync peer.acceptedCount
+                    let rawSeen ← liftIOAsync peer.rawConnectSeen
+                    pure (untrusted, after.drop before.length, beforeAccepts,
+                          afterAccepts, rawSeen))
+                  (fun peer => peer.shutdown)
               match untrustedOutcome with
-              | .error error => throw (IO.userError s!"C16/untrusted-tls: {error}")
-              | .ok (untrusted, grown, beforeAccepts, afterAccepts, rawSeen) =>
+              | (_, .error error) => throw (IO.userError s!"C16/untrusted-tls: {error}")
+              | (_, .ok (untrusted, grown, beforeAccepts, afterAccepts, rawSeen)) =>
                 let rawHolds := !rawSeen && !grown.contains "raw CONNECT"
                 let noConnect := !grown.contains "CONNECT parsed"
                 let infoHolds := grown.contains "INFO sent"
@@ -3542,12 +3786,9 @@ was {repr grown}" },
                       detail := s!"the peer accepted {beforeAccepts} connection(s) before the \
 untrusted attempt and {afterAccepts} after it" } ]
 
-/-- `c17-malformed-protocol-terminal`: a malformed server frame ends the public
-terminal wait with `.protocol reason` whose reason begins `malformed server
-frame: `, and the peer observes client EOF after that result. -/
-private def c17Malformed : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ClientPeers.ProtocolPeer.start
-  let outcome ← runClient "C17/malformed-protocol" do
+private def c17MalformedBody
+    (peer : NatsTransportLeanInTest.ClientPeers.ProtocolPeer) :
+    Task.EAsync IO.Error (List Relation) := do
     let hooks ← liftIOAsync Runtime.Hooks.new
     let clock := Runtime.Clock.live hooks
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
@@ -3584,16 +3825,22 @@ private def c17Malformed : IO (List Relation) := do
           detail := s!"{renderDetailed detailed?}; reason {repr reason?}" },
         { name := "c19-protocol-channel-release", holds := releaseHolds,
           detail := s!"the peer log was {repr (eof?.getD [])}" } ]
-  match outcome with
-  | .error error => throw (IO.userError s!"C17: {error}")
-  | .ok relations => pure relations
 
-/-- `c18-invalid-command-no-effect`: an invalid publish is refused with
-`.command (.publishSubject "bad.>")`, and the peer parses exactly the earlier
-control PUB and the barrier PING, never the refused PUB. -/
-private def c18InvalidCommand : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ClientPeers.S3Peer.start
-  let outcome ← runClient "C18/invalid-command" do
+/-- `c17-malformed-protocol-terminal`: a malformed server frame ends the public
+terminal wait with `.protocol reason` whose reason begins `malformed server
+frame: `, and the peer observes client EOF after that result. -/
+private def c17Malformed : IO (List Relation) := do
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← runOnOwnerLoop "C17/malformed-protocol" executor
+    NatsTransportLeanInTest.ClientPeers.ProtocolPeer.start
+    c17MalformedBody
+  match outcome with
+  | (_, .error error) => throw (IO.userError s!"C17: {error}")
+  | (_, .ok relations) => pure relations
+
+private def c18InvalidCommandBody
+    (peer : NatsTransportLeanInTest.ClientPeers.S3Peer) :
+    Task.EAsync IO.Error (List Relation) := do
     let hooks ← liftIOAsync Runtime.Hooks.new
     let clock := Runtime.Clock.live hooks
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
@@ -3638,9 +3885,18 @@ private def c18InvalidCommand : IO (List Relation) := do
           holds := invalidHolds && exactLog && noInvalid && unitOk flushResult?,
           detail := s!"the invalid publish reported {invalidRender}; the peer parsed \
 {repr pubs}; the barrier flush returned {renderUnit flushResult?}" } ]
+
+/-- `c18-invalid-command-no-effect`: an invalid publish is refused with
+`.command (.publishSubject "bad.>")`, and the peer parses exactly the earlier
+control PUB and the barrier PING, never the refused PUB. -/
+private def c18InvalidCommand : IO (List Relation) := do
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← runOnOwnerLoop "C18/invalid-command" executor
+    NatsTransportLeanInTest.ClientPeers.S3Peer.start
+    c18InvalidCommandBody
   match outcome with
-  | .error error => throw (IO.userError s!"C18: {error}")
-  | .ok relations => pure relations
+  | (_, .error error) => throw (IO.userError s!"C18: {error}")
+  | (_, .ok relations) => pure relations
 
 /-! ## The C19 terminal-waiter contracts
 
@@ -3650,37 +3906,34 @@ the channel is released only after that value is published. The peer-close and
 transport-cause cases also bind the result to the peer's observed order and to
 the parked mailbox readers. -/
 
-/-- `c19-peer-close`: a peer FIN returns `.some .peerClosed`; the peer's armed
-read stays pending until the waiter returned and only then observes client EOF. -/
-private def c19PeerClose : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ClientPeers.HalfClosePeer.start
-    (NatsTransportLeanInTest.ClientPeers.s4Info 33554432) none
-  let outcome ← runClient "C19/peer-close" do
+private def c19PeerCloseBody
+    (peer : NatsTransportLeanInTest.ClientPeers.HalfClosePeerView) :
+    Task.EAsync IO.Error (List Relation) := do
     let hooks ← liftIOAsync Runtime.Hooks.new
     let clock := Runtime.Clock.live hooks
-    let _ ← Task.MonadAsync.spawn (peer.serve hooks)
     let client ← startClient
-      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000,
+        allowReconnect := false }
     let waiter ← Task.MonadAsync.spawn do
-      liftIOAsync (peer.note "waiter parked")
+      liftIOAsync (peer.log.note "waiter parked")
       let result ← captureClient (Nats.Transport.LeanIn.Client.waitClosedDetailed client)
-      liftIOAsync (peer.note "waitClosed returned")
+      liftIOAsync (peer.log.note "waitClosed returned")
       pure result
     let parkedDeadline ← liftIOAsync (do return (← clock.now) + 5000000000)
-    match ← awaitPeerLog clock peer.events
+    match ← awaitPeerLog clock peer.log.read
         (fun entries => entries.contains "waiter parked") parkedDeadline with
     | none => throw (IO.userError "C19/peer-close: the waiter did not park")
     | some _ => pure ()
-    peer.finishNow
+    releasePeerEvent peer.finish
     let armedDeadline ← liftIOAsync (do return (← clock.now) + 5000000000)
-    match ← awaitPeerLog clock peer.events
+    match ← awaitPeerLog clock peer.log.read
         (fun entries => entries.contains "recv armed") armedDeadline with
     | none =>
       throw (IO.userError "C19/peer-close: the peer did not arm its read after the FIN")
     | some _ => pure ()
     let detailed? ← awaitHandle clock 5000 waiter
     let eofDeadline ← liftIOAsync (do return (← clock.now) + 5000000000)
-    let eof? ← awaitPeerLog clock peer.events
+    let eof? ← awaitPeerLog clock peer.log.read
       (fun entries => entries.contains "client EOF observed") eofDeadline
     let orderHolds :=
       match eof? with
@@ -3697,15 +3950,27 @@ private def c19PeerClose : IO (List Relation) := do
           detail := renderDetailed detailed? },
         { name := "c19-peer-channel-release", holds := orderHolds,
           detail := s!"the peer log was {repr (eof?.getD [])}" } ]
+
+/-- `c19-peer-close`: a peer FIN returns `.some .peerClosed`; the peer's armed
+read stays pending until the waiter returned and only then observes client EOF. -/
+private def c19PeerClose : IO (List Relation) := do
+  let peerExecutor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let clientExecutor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← runWithPeerLoop "C19/peer-close" peerExecutor clientExecutor
+    (NatsTransportLeanInTest.ClientPeers.HalfClosePeer.start
+      (NatsTransportLeanInTest.ClientPeers.s4Info 33554432) none)
+    (fun peer hooks stop => peer.serveUntil hooks stop)
+    (fun peer => peer.view)
+    c19PeerCloseBody
   match outcome with
-  | .error error => throw (IO.userError s!"C19/peer-close: {error}")
+  | .error error => do
+    logDiagnostic s!"C19/peer-close: {error}"
+    throw error
   | .ok relations => pure relations
 
-/-- `c19-terminal-wait-replay`: two concurrent waiters and a later call on the
-same client all receive the same protocol cause. -/
-private def c19TerminalWaitReplay : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ClientPeers.ProtocolPeer.start
-  let outcome ← runClient "C19/terminal-wait-replay" do
+private def c19TerminalWaitReplayBody
+    (peer : NatsTransportLeanInTest.ClientPeers.ProtocolPeer) :
+    Task.EAsync IO.Error (List Relation) := do
     let hooks ← liftIOAsync Runtime.Hooks.new
     let clock := Runtime.Clock.live hooks
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
@@ -3756,22 +4021,27 @@ private def c19TerminalWaitReplay : IO (List Relation) := do
           detail := s!"the first two results were {repr (firstReason, secondReason)}" },
         { name := "c19-terminal-wait-replay", holds := allEqual,
           detail := s!"the three reasons were {repr (firstReason, secondReason, thirdReason)}" } ]
-  match outcome with
-  | .error error => throw (IO.userError s!"C19/terminal-wait-replay: {error}")
-  | .ok relations => pure relations
 
-/-- `c19-transport-cause`: a caller publish fails on the reset connection, the
-detailed result carries the same typed cause, and the parked reader ends. -/
-private def c19TransportCause : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ClientPeers.TransportCausePeer.start
-    "l2.s4.c19.subject" "control-c19".toUTF8
-    (NatsTransportLeanInTest.ClientPeers.s4Info 33554432)
-  let outcome ← runClient "C19/transport-cause" do
+/-- `c19-terminal-wait-replay`: two concurrent waiters and a later call on the
+same client all receive the same protocol cause. -/
+private def c19TerminalWaitReplay : IO (List Relation) := do
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← runOnOwnerLoop "C19/terminal-wait-replay" executor
+    NatsTransportLeanInTest.ClientPeers.ProtocolPeer.start
+    c19TerminalWaitReplayBody
+  match outcome with
+  | (_, .error error) => throw (IO.userError s!"C19/terminal-wait-replay: {error}")
+  | (_, .ok relations) => pure relations
+
+private def c19TransportCauseBody
+    (peer : NatsTransportLeanInTest.ClientPeers.TransportCausePeer) :
+    Task.EAsync IO.Error (List Relation) := do
     let hooks ← liftIOAsync Runtime.Hooks.new
     let clock := Runtime.Clock.live hooks
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
     let client ← startClient
-      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000,
+        allowReconnect := false }
     let subscription ← subscribeClient client "l2.s4.c19.subject"
     let first? ← nextWithin clock 5000 subscription
     unless matchesNext "l2.s4.c19.subject" "control-c19" first? do
@@ -3816,9 +4086,19 @@ private def c19TransportCause : IO (List Relation) := do
           detail := renderDetailed detailed? },
         { name := "c19-transport-mailbox-end", holds := endedNext parked?,
           detail := renderNext parked? } ]
+
+/-- `c19-transport-cause`: a caller publish fails on the reset connection, the
+detailed result carries the same typed cause, and the parked reader ends. -/
+private def c19TransportCause : IO (List Relation) := do
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← runOnOwnerLoop "C19/transport-cause" executor
+    (NatsTransportLeanInTest.ClientPeers.TransportCausePeer.start
+      "l2.s4.c19.subject" "control-c19".toUTF8
+      (NatsTransportLeanInTest.ClientPeers.s4Info 33554432))
+    c19TransportCauseBody
   match outcome with
-  | .error error => throw (IO.userError s!"C19/transport-cause: {error}")
-  | .ok relations => pure relations
+  | (_, .error error) => throw (IO.userError s!"C19/transport-cause: {error}")
+  | (_, .ok relations) => pure relations
 
 /-- `c19-clean-close`: the public close succeeds, the detailed result is clean,
 and the peer observes an orderly end. -/
@@ -3989,36 +4269,30 @@ private def c19DrainEffectCleanupErrorReported : IO (List Relation) := do
     clearCloseTestMode
   pure (control ++ target)
 
-/-- `c19-peer-close-cleanup-error-retrieved`: after a peer FIN the finalizer
-holds the real channel release; a concurrent public close stays pending, then
-returns the seam's typed failure, a later close replays it, the first terminal
-result stays `.peerClosed`, and the peer observes the client EOF. -/
-private def c19PeerCloseCleanupErrorRetrieved : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ClientPeers.HalfClosePeer.start
-    (NatsTransportLeanInTest.ClientPeers.s4Info 33554432) none
-  let outcome ← try
-    runClient "C19/peer-close-cleanup" do
+private def c19PeerCloseCleanupErrorBody
+    (peer : NatsTransportLeanInTest.ClientPeers.HalfClosePeerView) :
+    Task.EAsync IO.Error (List Relation) := do
       let hooks ← liftIOAsync Runtime.Hooks.new
       let clock := Runtime.Clock.live hooks
-      let _ ← Task.MonadAsync.spawn (peer.serve hooks)
       let client ← startClient
-        { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+        { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000,
+          allowReconnect := false }
       liftIOAsync clearCloseGate
       liftIOAsync (setCloseTestMode "hold-before-release-then-inject")
       let waiter ← Task.MonadAsync.spawn do
-        liftIOAsync (peer.note "waiter parked")
+        liftIOAsync (peer.log.note "waiter parked")
         let result ← captureClient (Nats.Transport.LeanIn.Client.waitClosedDetailed client)
-        liftIOAsync (peer.note "waitClosed returned")
+        liftIOAsync (peer.log.note "waitClosed returned")
         pure result
       let parkedDeadline ← liftIOAsync (do return (← clock.now) + 5000000000)
-      match ← awaitPeerLog clock peer.events
+      match ← awaitPeerLog clock peer.log.read
           (fun entries => entries.contains "waiter parked") parkedDeadline with
       | none =>
         throw (IO.userError "C19/peer-close-cleanup: the waiter did not park")
       | some _ => pure ()
-      peer.finishNow
+      releasePeerEvent peer.finish
       let armedDeadline ← liftIOAsync (do return (← clock.now) + 5000000000)
-      match ← awaitPeerLog clock peer.events
+      match ← awaitPeerLog clock peer.log.read
           (fun entries => entries.contains "recv armed") armedDeadline with
       | none =>
         throw (IO.userError
@@ -4026,18 +4300,18 @@ private def c19PeerCloseCleanupErrorRetrieved : IO (List Relation) := do
       | some _ => pure ()
       let detailed? ← awaitHandle clock 5000 waiter
       awaitCloseGateEntered clock 5000
-      liftIOAsync (peer.note "close gate entered")
+      liftIOAsync (peer.log.note "close gate entered")
       let closeHandle ← Task.MonadAsync.spawn
         (captureClient (Nats.Transport.LeanIn.Client.close client))
       sleepMs clock 100
       let held? ← awaitHandle clock 1 closeHandle
       liftIOAsync (setCloseGate "released")
       let eofDeadline ← liftIOAsync (do return (← clock.now) + 5000000000)
-      let eof? ← awaitPeerLog clock peer.events
+      let eof? ← awaitPeerLog clock peer.log.read
         (fun entries => entries.contains "client EOF observed") eofDeadline
       let closeRes? ← awaitHandle clock 5000 closeHandle
       let laterRes? ← closeWithin clock 5000 client
-      let entries ← liftIOAsync peer.events
+      let entries ← liftIOAsync peer.log.read
       let orderHolds :=
         match eventIndex entries "FIN completed", eventIndex entries "recv armed",
               eventIndex entries "waitClosed returned",
@@ -4053,12 +4327,29 @@ private def c19PeerCloseCleanupErrorRetrieved : IO (List Relation) := do
             detail := s!"first result {renderDetailed detailed?}; close while held \
 {renderUnit held?}; close after release {renderUnit closeRes?}; later close \
 {renderUnit laterRes?}; peer end observed: {eof?.isSome}; ordered log: {repr entries}" } ]
+
+/-- `c19-peer-close-cleanup-error-retrieved`: after a peer FIN the finalizer
+holds the real channel release; a concurrent public close stays pending, then
+returns the seam's typed failure, a later close replays it, the first terminal
+result stays `.peerClosed`, and the peer observes the client EOF. -/
+private def c19PeerCloseCleanupErrorRetrieved : IO (List Relation) := do
+  let peerExecutor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let clientExecutor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← try
+    runWithPeerLoop "C19/peer-close-cleanup" peerExecutor clientExecutor
+      (NatsTransportLeanInTest.ClientPeers.HalfClosePeer.start
+        (NatsTransportLeanInTest.ClientPeers.s4Info 33554432) none)
+      (fun peer hooks stop => peer.serveUntil hooks stop)
+      (fun peer => peer.view)
+      c19PeerCloseCleanupErrorBody
   finally
     setCloseGate "released"
     clearCloseTestMode
     clearCloseGate
   match outcome with
-  | .error error => throw (IO.userError s!"C19/peer-close-cleanup: {error}")
+  | .error error => do
+    logDiagnostic s!"C19/peer-close-cleanup: {error}"
+    throw error
   | .ok relations => pure relations
 
 /-! ## The C20 post-terminal refusal contracts
@@ -4072,12 +4363,9 @@ case starts from a core session that is already closed; the transport case
 starts from a core session still open after a peer FIN and exercises the Client
 layer's own guard. -/
 
-/-- `c20-protocol-terminal-phase-refusal`: after a malformed-frame terminal and
-peer EOF, a publish is refused with the protocol reason and nothing follows the
-control PUB on the wire. -/
-private def c20ProtocolTerminal : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ClientPeers.ProtocolPeer.start
-  let outcome ← runClient "C20/protocol-terminal" do
+private def c20ProtocolTerminalBody
+    (peer : NatsTransportLeanInTest.ClientPeers.ProtocolPeer) :
+    Task.EAsync IO.Error (List Relation) := do
     let hooks ← liftIOAsync Runtime.Hooks.new
     let clock := Runtime.Clock.live hooks
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
@@ -4137,21 +4425,25 @@ private def c20ProtocolTerminal : IO (List Relation) := do
         { name := "c20-protocol-terminal-phase-refusal", holds := phaseHolds,
           detail := s!"the post-terminal publish returned {renderUnit publish?}; the \
 protocol reason is {repr reason?}" } ]
+
+/-- `c20-protocol-terminal-phase-refusal`: after a malformed-frame terminal and
+peer EOF, a publish is refused with the protocol reason and nothing follows the
+control PUB on the wire. -/
+private def c20ProtocolTerminal : IO (List Relation) := do
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← runOnOwnerLoop "C20/protocol-terminal" executor
+    NatsTransportLeanInTest.ClientPeers.ProtocolPeer.start
+    c20ProtocolTerminalBody
   match outcome with
-  | .error error => throw (IO.userError s!"C20/protocol: {error}")
-  | .ok relations => pure relations
+  | (_, .error error) => throw (IO.userError s!"C20/protocol: {error}")
+  | (_, .ok relations) => pure relations
 
 /-- The exact marker the C20 calibration connection sends after the peer FIN. -/
 private def c20DetectorMarker : String := "c20-detector-positive-control"
 
-/-- `c20-post-terminal-byte-detector-control`: a separate `HalfClosePeer`
-control connection runs the same `collect` detector; after its FIN and
-`recv armed` barrier a raw probe sends the exact marker, which the control log
-records once before a true `.ok none` EOF. -/
-private def c20PostTerminalByteDetectorControl : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ClientPeers.HalfClosePeer.start
-    (NatsTransportLeanInTest.ClientPeers.s4Info 33554432) none
-  let outcome ← runClient "C20/detector-control" do
+private def c20PostTerminalByteDetectorControlBody
+    (peer : NatsTransportLeanInTest.ClientPeers.HalfClosePeer) :
+    Task.EAsync IO.Error (List Relation) := do
     let hooks ← liftIOAsync Runtime.Hooks.new
     let clock := Runtime.Clock.live hooks
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
@@ -4192,23 +4484,30 @@ private def c20PostTerminalByteDetectorControl : IO (List Relation) := do
               holds := posts == [markerEntry] && ordered,
               detail := s!"the control log was {repr entries}" } ]
     catch error => throw error
-  match outcome with
-  | .error error => throw (IO.userError s!"C20/detector-control: {error}")
-  | .ok relations => pure relations
 
-/-- `c20-transport-terminal-phase-refusal`: after a peer FIN terminal, the
-Client layer's guard refuses a publish with the peer-close phase and no byte
-follows the control PUB. -/
-private def c20TransportTerminal : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ClientPeers.HalfClosePeer.start
-    (NatsTransportLeanInTest.ClientPeers.s4Info 33554432)
-    (some "l2.s4.c20.transport.control")
-  let outcome ← runClient "C20/transport-terminal" do
+/-- `c20-post-terminal-byte-detector-control`: a separate `HalfClosePeer`
+control connection runs the same `collect` detector; after its FIN and
+`recv armed` barrier a raw probe sends the exact marker, which the control log
+records once before a true `.ok none` EOF. -/
+private def c20PostTerminalByteDetectorControl : IO (List Relation) := do
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← runOnOwnerLoop "C20/detector-control" executor
+    (NatsTransportLeanInTest.ClientPeers.HalfClosePeer.start
+      (NatsTransportLeanInTest.ClientPeers.s4Info 33554432) none)
+    c20PostTerminalByteDetectorControlBody
+  match outcome with
+  | (_, .error error) => throw (IO.userError s!"C20/detector-control: {error}")
+  | (_, .ok relations) => pure relations
+
+private def c20TransportTerminalBody
+    (peer : NatsTransportLeanInTest.ClientPeers.HalfClosePeer) :
+    Task.EAsync IO.Error (List Relation) := do
     let hooks ← liftIOAsync Runtime.Hooks.new
     let clock := Runtime.Clock.live hooks
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
     let client ← startClient
-      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
+      { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000,
+        allowReconnect := false }
     publishClient client "l2.s4.c20.transport.control" "c20-control".toUTF8
     let controlDeadline ← liftIOAsync (do return (← clock.now) + 5000000000)
     match ← awaitPeerLog clock peer.events
@@ -4265,9 +4564,20 @@ private def c20TransportTerminal : IO (List Relation) := do
           detail := s!"the peer parsed {repr pubs}; post-terminal bytes observed: {!noPost}" },
         { name := "c20-transport-terminal-phase-refusal", holds := phaseHolds,
           detail := s!"the post-terminal publish returned {renderUnit publish?}" } ]
+
+/-- `c20-transport-terminal-phase-refusal`: after a peer FIN terminal, the
+Client layer's guard refuses a publish with the peer-close phase and no byte
+follows the control PUB. -/
+private def c20TransportTerminal : IO (List Relation) := do
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← runOnOwnerLoop "C20/transport-terminal" executor
+    (NatsTransportLeanInTest.ClientPeers.HalfClosePeer.start
+      (NatsTransportLeanInTest.ClientPeers.s4Info 33554432)
+      (some "l2.s4.c20.transport.control"))
+    c20TransportTerminalBody
   match outcome with
-  | .error error => throw (IO.userError s!"C20/transport: {error}")
-  | .ok relations => pure relations
+  | (_, .error error) => throw (IO.userError s!"C20/transport: {error}")
+  | (_, .ok relations) => pure relations
 
 /-! ## `C28` — the cancellation renderings are their own messages
 
@@ -4867,6 +5177,59 @@ fresh 5000 ms budget and the start {startOutcome}" },
           detail := s!"the peer's end observation: {closeDetail}; its log was \
 {repr (closeEvents?.getD [])}" } ]
 
+/-! ### The harness clock for a client on an owner loop -/
+
+/-- Arm one harness deadline in the clock's own advance list, deciding the
+outcome at fire time exactly as the harness clock does off a carrier loop, and
+returning the retirement call that drops it again. -/
+private def armHarnessOffLoop (harness : Runtime.HarnessClock) (instant : Nat)
+    (cancel : Task.Cancel) (fire onCancel : IO Unit) : IO (IO Unit) := do
+  let id ← Runtime.HarnessClock.scheduleId harness instant (do
+    if ← Task.Cancel.isSet cancel then onCancel else fire)
+  return (Runtime.HarnessClock.cancelTimer harness id)
+
+/-- The harness clock a client reads while it runs on a carrier loop the
+scenario owns. The reading, the `swept` stall mode and the advance list are the
+harness clock's: `HarnessClock.advance` moves its instant and fires what is due
+from that list, and `HarnessClock.pending` counts it. Only `sleep`, `schedule`
+and `scheduleCancel` differ: each inserts its deadline in the list on the
+calling thread and returns once the insertion is complete, so the deadline
+never joins the loop's wheel and the harness reading is never installed as that
+loop's time base. The live timers a channel's establishment armed on the wheel
+therefore keep the reading they were measured on, and every harness deadline
+fires when the scenario advances the harness. -/
+private def harnessClockOffLoop (harness : Runtime.HarnessClock) : Runtime.Clock :=
+  { (Runtime.HarnessClock.clock harness) with
+    sleep := fun d => ⟨fun k ctx => do
+      let fire : IO Unit := do ctx.resumeShared (Task.Item.ofDeferred ctx (k ()))
+      let now ← Runtime.HarnessClock.now harness
+      let _ ← armHarnessOffLoop harness (now + harnessNanos d.toInt.toNat)
+        ctx.cancel fire fire
+      return ()⟩
+    schedule := fun d cancel fire => do
+      let now ← Runtime.HarnessClock.now harness
+      let _ ← armHarnessOffLoop harness (now + harnessNanos d.toInt.toNat)
+        cancel fire (pure ())
+      pure ()
+    scheduleCancel := fun d cancel fire onCancel => do
+      let now ← Runtime.HarnessClock.now harness
+      armHarnessOffLoop harness (now + harnessNanos d.toInt.toNat) cancel fire onCancel }
+
+/-- `harnessClockOffLoop` with the wake `HarnessClock.clockWithWake` adds: each
+registration is followed by a marker on the scenario's shared inject, so a
+driver parked on its own executor runs again once the deadline list changed. -/
+private def harnessClockOffLoopWithWake (harness : Runtime.HarnessClock)
+    (push : Task.Item → BaseIO Unit) : Runtime.Clock :=
+  let base := harnessClockOffLoop harness
+  { base with
+    schedule := fun d cancel fire => do
+      base.schedule d cancel fire
+      push (Task.Item.ofAction (pure ()))
+    scheduleCancel := fun d cancel fire onCancel => do
+      let retire ← base.scheduleCancel d cancel fire onCancel
+      push (Task.Item.ofAction (pure ()))
+      return retire }
+
 /-! ### `WS1` and `WSS1` — publish and flush through the real broker -/
 
 private def successTraceBody (broker : Broker) (scheme subject : String)
@@ -5197,7 +5560,7 @@ private def ws8Body (peer : NatsTransportLeanInTest.ClientPeers.WsPeer) :
     { endpoint := .ws "127.0.0.1" peer.port, connectTimeoutMs := 5000 }
   let deadline ← peerDeadline clock 5000
   let _ ← Task.MonadAsync.spawn
-    (attemptWithClockInto cell config (some (LeanIn.Runtime.HarnessClock.clock harness)))
+    (attemptWithClockInto cell config (some (harnessClockOffLoop harness)))
   let outcome ← captureIO (heldUpgradeMeasure "ws" clock harness cell deadline
     peer.events peer.releaseUpgrade "connection ended"
     (do
@@ -5212,12 +5575,17 @@ private def ws8Body (peer : NatsTransportLeanInTest.ClientPeers.WsPeer) :
     pure (heldUpgradeFailureRelations "ws"
       s!"the held-Upgrade observations were not reached: {error}")
 
-/-- Run a plaintext peer scenario and shut its runtime down afterwards. -/
+/-- Run a plaintext peer scenario on the caller's owning loop and stop the
+runtime down afterwards. -/
 private def plainWsScenario (tag : String) (mode : NatsTransportLeanInTest.ClientPeers.WsPeerMode)
     (body : NatsTransportLeanInTest.ClientPeers.WsPeer → Task.EAsync IO.Error (List Relation)) :
     IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ClientPeers.WsPeer.start mode
-  scenarioFrom tag (body peer)
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  match ← runOnOwnerLoop tag executor
+      (NatsTransportLeanInTest.ClientPeers.WsPeer.start mode
+        Http.WebSocket.Handshake.acceptKey) body with
+  | (_, .error error) => throw (IO.userError s!"{tag}: {error}")
+  | (_, .ok relations) => pure relations
 
 /-! ### `WSS2`–`WSS7` — verified route faults and the secure greeting timeout -/
 
@@ -5324,7 +5692,7 @@ private def wss6Body (material : WssMaterial)
   let _ ← Task.MonadAsync.spawn (peer.serve hooks clock)
   match ← captureClient (Nats.Transport.LeanIn.Client.start
       { endpoint := .wss "127.0.0.1" peer.port { caFile := some material.ca },
-        connectTimeoutMs := 5000 }) with
+        connectTimeoutMs := 5000, allowReconnect := false }) with
   | .error error =>
     pure (startFailureRelations "wss-start-succeeds"
       ["wss-truncation-keeps-nested-transport", "wss-truncation-peer-observed"] error)
@@ -5363,7 +5731,7 @@ private def wss7Body (material : WssMaterial)
       connectTimeoutMs := 5000 }
   let deadline ← peerDeadline clock 10000
   let _ ← Task.MonadAsync.spawn
-    (attemptWithClockInto cell config (some (LeanIn.Runtime.HarnessClock.clock harness)))
+    (attemptWithClockInto cell config (some (harnessClockOffLoop harness)))
   let outcome ← captureIO (heldUpgradeMeasure "wss" clock harness cell deadline
     peer.events peer.releaseUpgrade "TLS child output ended"
     (do
@@ -5412,36 +5780,49 @@ private def scenarioWss3 : IO (List Relation) :=
 private def scenarioWss4 : IO (List Relation) :=
   withWssMaterial fun material =>
     withBroker "wss" material.cert material.key fun broker => do
-      let peer ← NatsTransportLeanInTest.ClientPeers.TlsAlertPeer.start
-      scenarioFrom "WSS4" (wss4Body material broker peer)
+      let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+      match ← runOnOwnerLoop "WSS4" executor
+          NatsTransportLeanInTest.ClientPeers.TlsAlertPeer.start
+          (fun peer => wss4Body material broker peer) with
+      | (_, .error error) => throw (IO.userError s!"WSS4: {error}")
+      | (_, .ok relations) => pure relations
 
 private def scenarioWss5 : IO (List Relation) :=
   withWssMaterial fun material =>
     withBroker "wss" material.cert material.key fun broker => do
-      let peer ← NatsTransportLeanInTest.ClientPeers.WssPeer.start
-        .refuseUpgrade material.cert material.key
-      try
-        scenarioFrom "WSS5" (wss5Body material broker peer)
-      finally
-        peer.shutdown
+      let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+      let outcome ← runOnOwnerLoop "WSS5" executor
+        (NatsTransportLeanInTest.ClientPeers.WssPeer.start
+          .refuseUpgrade material.cert material.key Http.WebSocket.Handshake.acceptKey)
+        (fun peer => wss5Body material broker peer)
+        (fun peer => peer.shutdown)
+      match outcome with
+      | (_, .error error) => throw (IO.userError s!"WSS5: {error}")
+      | (_, .ok relations) => pure relations
 
 private def scenarioWss6 : IO (List Relation) :=
   withWssMaterial fun material => do
-    let peer ← NatsTransportLeanInTest.ClientPeers.WssPeer.start
-      .establishedCut material.cert material.key
-    try
-      scenarioFrom "WSS6" (wss6Body material peer)
-    finally
-      peer.shutdown
+    let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+    let outcome ← runOnOwnerLoop "WSS6" executor
+      (NatsTransportLeanInTest.ClientPeers.WssPeer.start
+        .establishedCut material.cert material.key Http.WebSocket.Handshake.acceptKey)
+      (fun peer => wss6Body material peer)
+      (fun peer => peer.shutdown)
+    match outcome with
+    | (_, .error error) => throw (IO.userError s!"WSS6: {error}")
+    | (_, .ok relations) => pure relations
 
 private def scenarioWss7 : IO (List Relation) :=
   withWssMaterial fun material => do
-    let peer ← NatsTransportLeanInTest.ClientPeers.WssPeer.start
-      .heldUpgrade material.cert material.key
-    try
-      scenarioFrom "WSS7" (wss7Body material peer)
-    finally
-      peer.shutdown
+    let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+    let outcome ← runOnOwnerLoop "WSS7" executor
+      (NatsTransportLeanInTest.ClientPeers.WssPeer.start
+        .heldUpgrade material.cert material.key Http.WebSocket.Handshake.acceptKey)
+      (fun peer => wss7Body material peer)
+      (fun peer => peer.shutdown)
+    match outcome with
+    | (_, .error error) => throw (IO.userError s!"WSS7: {error}")
+    | (_, .ok relations) => pure relations
 
 /-! ## `fetch` — a pull consumer's reply inbox and batch
 
@@ -6027,15 +6408,6 @@ private def FetchRunCell.write (cell : FetchRunCell)
     Task.Join.resolveFirst cell.wait.armedOrReturned push ()
     Task.Join.resolveFirst cell.wait.returned push ())
 
-/-- Run a computation on the live I/O driver while its fetch clock stays a
-manual harness clock: the driver never advances that clock, so the body makes
-the pending observation before its own explicit `HarnessClock.advance`. -/
-private def runClientManual {α : Type} {cap : Nat} (tag : String)
-    (executor : Sched.Executor LeanIn.Task.Item cap)
-    (body : Task.EAsync IO.Error α) : IO (Except IO.Error α) := do
-  let outcome ← try Runtime.run executor body finally stopRuntime tag
-  pure outcome
-
 /-- One shared finite fuel for the live-event polls. A result-poll miss may
 advance one actually registered 5 ms fetch poll tick, so 16 fuel is at most
 80 ms of fake time against the 2,000 ms fetch timeout. Each turn is the
@@ -6117,7 +6489,7 @@ private def fetchBody {cap : Nat} (peer : FetchPeer)
         (Nats.Transport.LeanIn.Client.Testing.startWithFetchClock
           { endpoint := .tcp "127.0.0.1" peer.port 65536,
             connectTimeoutMs := 5000, inboxId := fetchInboxId }
-          (Runtime.HarnessClock.clock harness)) with
+          (harnessClockOffLoop harness)) with
     | .ok client => pure client
     | .error error =>
       throw (IO.userError s!"the fetch client did not start: {error.message}")
@@ -6196,7 +6568,7 @@ private def fetchBodyTerminal {cap : Nat} (peer : FetchPeer)
         (Nats.Transport.LeanIn.Client.Testing.startWithFetchClock
           { endpoint := .tcp "127.0.0.1" peer.port 65536,
             connectTimeoutMs := 5000, inboxId := fetchInboxId }
-          (Runtime.HarnessClock.clock harness)) with
+          (harnessClockOffLoop harness)) with
     | .ok client => pure client
     | .error error =>
       throw (IO.userError s!"the fetch client did not start: {error.message}")
@@ -6408,7 +6780,7 @@ private def fetchEndedBody {cap : Nat} (peer : FetchPeer)
   let pollArmed ← (liftIOAsync (Task.Join.new : IO (Task.Join Unit)) :
     Task.EAsync IO.Error (Task.Join Unit))
   let phase ← liftIOAsync (IO.mkRef 0)
-  let base := Runtime.HarnessClock.clock harness
+  let base := harnessClockOffLoop harness
   let clock : Runtime.Clock :=
     { now := do
         let current ← phase.get
@@ -6438,7 +6810,8 @@ private def fetchEndedBody {cap : Nat} (peer : FetchPeer)
       Nats.JetStream.Fetch.Batch)))
   let config : Nats.Transport.LeanIn.Config :=
     { endpoint := .tcp "127.0.0.1" peer.port 65536,
-      connectTimeoutMs := 5000, inboxId := fetchInboxId }
+      connectTimeoutMs := 5000, inboxId := fetchInboxId,
+      allowReconnect := false }
   let client ←
     match ← captureClient
         (Nats.Transport.LeanIn.Client.Testing.startWithFetchClock config clock) with
@@ -6487,52 +6860,56 @@ private def fetchEndedBody {cap : Nat} (peer : FetchPeer)
 
 /-- Run the ended-inbox deadline tie on the fixture harness clock. -/
 private def scenarioFetchEnded : IO (List Relation) := do
-  let peer ← FetchPeer.start
-  let peer : FetchPeer := { peer with endAfterOneReply := true }
   let harness ← Runtime.HarnessClock.new
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  match ← runClientManual "C5/fetch-ended" executor
-      (fetchEndedBody peer harness executor) with
-  | .error error => throw (IO.userError s!"C5/fetch-ended: {error}")
-  | .ok relations => pure relations
+  match ← runOnOwnerLoop "C5/fetch-ended" executor
+      (do
+        let peer ← FetchPeer.start
+        pure ({ peer with endAfterOneReply := true } : FetchPeer))
+      (fun peer => fetchEndedBody peer harness executor) with
+  | (_, .error error) => throw (IO.userError s!"C5/fetch-ended: {error}")
+  | (_, .ok relations) => pure relations
 
 /-- Run the bounded-batch contract with registered 5 ms poll-tick advancement. -/
 private def scenarioFetch : IO (List Relation) := do
-  let peer ← FetchPeer.start
-  let peer : FetchPeer := { peer with scriptOnSubscribe := true }
   let harness ← Runtime.HarnessClock.new
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  match ← runClientManual "C5/fetch" executor
-      (fetchBody peer harness executor) with
-  | .error error => throw (IO.userError s!"C5/fetch: {error}")
-  | .ok relations => pure relations
+  match ← runOnOwnerLoop "C5/fetch" executor
+      (do
+        let peer ← FetchPeer.start
+        pure ({ peer with scriptOnSubscribe := true } : FetchPeer))
+      (fun peer => fetchBody peer harness executor) with
+  | (_, .error error) => throw (IO.userError s!"C5/fetch: {error}")
+  | (_, .ok relations) => pure relations
 
 /-- Run the terminal-status contract with registered 5 ms poll-tick advancement. -/
 private def scenarioFetchTerminal : IO (List Relation) := do
-  let peer ← FetchPeer.start
-  let peer : FetchPeer := { peer with scriptOnSubscribe := true,
-                                      oneMessageGiven := true }
   let harness ← Runtime.HarnessClock.new
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  match ← runClientManual "C5/fetch-terminal" executor
-      (fetchBodyTerminal peer harness executor) with
-  | .error error => throw (IO.userError s!"C5/fetch-terminal: {error}")
-  | .ok relations => pure relations
+  match ← runOnOwnerLoop "C5/fetch-terminal" executor
+      (do
+        let peer ← FetchPeer.start
+        pure ({ peer with scriptOnSubscribe := true,
+                           oneMessageGiven := true } : FetchPeer))
+      (fun peer => fetchBodyTerminal peer harness executor) with
+  | (_, .error error) => throw (IO.userError s!"C5/fetch-terminal: {error}")
+  | (_, .ok relations) => pure relations
 
 /-- Run the local-deadline contract on the manually advanced harness clock. -/
 private def scenarioFetchDeadline : IO (List Relation) := do
-  let peer ← FetchPeer.start
-  let peer : FetchPeer := { peer with deliverOnSubscribe := true }
   let harness ← Runtime.HarnessClock.new
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
   let wait ← FetchWait.new
-  let base := Runtime.HarnessClock.clockWithWake harness
+  let base := harnessClockOffLoopWithWake harness
     (Runtime.sharedPush executor)
   let fetchClock := fetchWaitClock base wait
-  match ← runClientManual "C5/fetch-deadline" executor
-      (fetchDeadlineBody peer harness executor fetchClock wait) with
-  | .error error => throw (IO.userError s!"C5/fetch-deadline: {error}")
-  | .ok relations => pure relations
+  match ← runOnOwnerLoop "C5/fetch-deadline" executor
+      (do
+        let peer ← FetchPeer.start
+        pure ({ peer with deliverOnSubscribe := true } : FetchPeer))
+      (fun peer => fetchDeadlineBody peer harness executor fetchClock wait) with
+  | (_, .error error) => throw (IO.userError s!"C5/fetch-deadline: {error}")
+  | (_, .ok relations) => pure relations
 
 /-! ## `cross-call` — the session outlives the call that drove it
 
@@ -7116,6 +7493,12 @@ def main (args : List String) : IO UInt32 :=
   | ["cross-call"] => runCrossCall
   | ["released-loop"] => runReleasedLoop
   | ["errors"] => runErrors
+  | ["reconnect-replay"] => NatsTransportLeanInTest.ContractReconnectReplay.run
+  | ["reconnect-controls"] => NatsTransportLeanInTest.ContractReconnectPolicies.run []
+  | ["reconnect-controls", "l6"] =>
+    NatsTransportLeanInTest.ContractReconnectPolicies.run ["l6"]
+  | ["reconnect-controls", "l7"] =>
+    NatsTransportLeanInTest.ContractReconnectPolicies.run ["l7"]
   | selector => do
     IO.eprintln s!"client-contract|setup|unknown selector {selector}"
     return 2

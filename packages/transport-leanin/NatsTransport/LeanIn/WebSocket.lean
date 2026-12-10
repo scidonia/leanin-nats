@@ -16,8 +16,8 @@ by `Http.Wire.parseResponseHead`; frames are decoded and encoded by
 bounds and UTF-8 rules, by `Http.WebSocket.Message`.
 
 The carrier stays LeanIn's: `Client` is parameterised by any
-`LeanIn.Net.Transport`, so `ws://` is a `Tcp.Client` and `wss://` is the
-verified `Tls.Stream`'s transport. A read still races only the transport's
+`LeanIn.Net.Transport`, so `ws://` is the pinned TCP client's transport and
+`wss://` is the verified `Tls.Stream`'s. A read still races only the transport's
 non-consuming readiness wait, so a caller's stop or expired deadline leaves the
 transport's buffered outcome and this layer's accumulated bytes for the next
 read.

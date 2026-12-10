@@ -469,6 +469,23 @@ private def stopRuntime (tag : String) : IO Unit := do
   catch error =>
     throw (IO.userError s!"{tag}: the runtime loop could not be stopped: {error}")
 
+/-- Run one scenario on a carrier loop the caller owns for the run, starting its
+controlled peer once that loop exists and driving the body against that same
+loop. The peer binds its listener on the loop that exists when it starts, so it
+must be created here rather than before the loop; the body then runs on the
+owning thread, which is what a pinned connect requires. The runtime is stopped
+afterwards on every path. -/
+private def runPeerOnOwnerLoop {Peer α : Type} {cap : Nat} (tag : String)
+    (executor : Sched.Executor LeanIn.Task.Item cap) (start : IO Peer)
+    (body : Peer → Task.EAsync IO.Error α) : IO (Except IO.Error α) := do
+  let outcome ← try
+    Runtime.withCarrierLoop fun loop => do
+      let peer ← start
+      Runtime.runOn loop executor (body peer)
+  finally
+    stopRuntime tag
+  pure outcome
+
 /-- What the scenario observed through the public routes. -/
 private structure Observation where
   /-- The public service `start` result. -/
@@ -2203,12 +2220,12 @@ the exact control SUB = {controlSubscribed}" } ]
 
 /-- Run the C5 scenario against one controlled peer. -/
 private def runRefusal : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ServicePeers.RecordingPeer.start
   let hooks ← Runtime.Hooks.new
   let live := Runtime.Clock.live hooks
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let outcome ← try Runtime.run executor (refusalBody peer live)
-    finally stopRuntime "SERVICE"
+  let outcome ← runPeerOnOwnerLoop "SERVICE" executor
+    NatsTransportLeanInTest.ServicePeers.RecordingPeer.start
+    (fun peer => refusalBody peer live)
   match outcome with
   | .error error => throw (IO.userError s!"the refusal scenario did not complete: {error}")
   | .ok observation => pure (refusalRelations observation)
@@ -2348,12 +2365,12 @@ closed-phase error before an UNSUB reached the peer = {!precedenceUnsubscribed}"
 
 /-- Run the C6 scenario against one controlled peer. -/
 private def runRollback : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ServicePeers.RecordingPeer.start
   let hooks ← Runtime.Hooks.new
   let live := Runtime.Clock.live hooks
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let outcome ← try Runtime.run executor (rollbackBody peer live)
-    finally stopRuntime "SERVICE"
+  let outcome ← runPeerOnOwnerLoop "SERVICE" executor
+    NatsTransportLeanInTest.ServicePeers.RecordingPeer.start
+    (fun peer => rollbackBody peer live)
   match outcome with
   | .error error => throw (IO.userError s!"the rollback scenario did not complete: {error}")
   | .ok observation => pure (rollbackRelations observation)
@@ -2822,7 +2839,6 @@ request entered a handler" },
 
 /-- Run the late-request drain scenario against one controlled peer. -/
 private def runDrainLate : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ServicePeers.RecordingPeer.start
   let hooks ← Runtime.Hooks.new
   let live := Runtime.Clock.live hooks
   let gate ← newTask Unit
@@ -2831,8 +2847,9 @@ private def runDrainLate : IO (List Relation) := do
   let controls : NatsTransportLeanInTest.ServicePeers.DrainControls :=
     { gate := gate, entered := entered, entries := entries }
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let outcome ← try Runtime.run executor (drainLateBody executor live peer hooks controls peer.port)
-    finally stopRuntime "SERVICE"
+  let outcome ← runPeerOnOwnerLoop "SERVICE" executor
+    NatsTransportLeanInTest.ServicePeers.RecordingPeer.start
+    (fun peer => drainLateBody executor live peer hooks controls peer.port)
   match outcome with
   | .error error => throw (IO.userError s!"the late-request drain scenario did not complete: {error}")
   | .ok observation => pure (drainLateRelations observation)
@@ -2948,7 +2965,6 @@ returned before the handler's gate was released = {closeOk}" },
 
 /-- Run the abrupt-close cancellation scenario against one controlled peer. -/
 private def runDrainCancel : IO (List Relation) := do
-  let peer ← NatsTransportLeanInTest.ServicePeers.RecordingPeer.start
   let hooks ← Runtime.Hooks.new
   let live := Runtime.Clock.live hooks
   let gate ← newTask Unit
@@ -2956,8 +2972,9 @@ private def runDrainCancel : IO (List Relation) := do
   let controls : NatsTransportLeanInTest.ServicePeers.ConcurrencyControls :=
     { gate := gate, entered := entered }
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let outcome ← try Runtime.run executor (drainCancelBody executor live peer hooks controls peer.port)
-    finally stopRuntime "SERVICE"
+  let outcome ← runPeerOnOwnerLoop "SERVICE" executor
+    NatsTransportLeanInTest.ServicePeers.RecordingPeer.start
+    (fun peer => drainCancelBody executor live peer hooks controls peer.port)
   match outcome with
   | .error error => throw (IO.userError s!"the cancellation scenario did not complete: {error}")
   | .ok observation => pure (drainCancelRelations observation)

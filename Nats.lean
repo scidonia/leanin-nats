@@ -22,6 +22,7 @@ import Nats.Subject.InterestContainsPatternOfCover
 import Nats.Subject.CoverNormalFormEqOfSameLanguage
 import Nats.Client
 import Nats.Client.Invariants
+import Nats.Client.Recovery
 import Nats.Service.Invariants
 import Nats.JetStream.Api.Stream
 import Nats.JetStream.Api.Consumer

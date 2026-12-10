@@ -81,10 +81,11 @@ the upgrade request, and the upgrade response — as one deadline.  A `wss://`
 deadline is reported as a TLS timeout in each of those phases, including a
 deadline that elapses while the HTTP upgrade response is awaited: the previous
 carrier carried the upgrade response stream inside its TLS failure category, so
-this keeps that classification.  A `wss://` setup that expires before TLS begins
-— the overall deadline during name resolution or the TCP connect — is
-indistinguishable at this layer and takes the same category.  That pre-TLS
-ambiguity is a documented residual, not a second classification.
+this keeps that classification.  The shared client names the phase a failure
+came from, but this module assigns categories by scheme and cause alone, so a
+`wss://` setup that expires before TLS begins — the overall deadline during name
+resolution or the TCP connect — keeps the TLS timeout category.  That pre-TLS
+residual is a compatibility choice, not a second classification.
 `recvChunkBytes` is the size of one parked carrier
 read; a WebSocket read still returns one whole message, however many chunks it
 arrived in.  `closeTimeoutMs` bounds the close handshake and the wait for an
@@ -129,21 +130,26 @@ private inductive Admission where
   /-- Another operation of the same kind is already in flight. -/
   | busy
 
-/-- Why a channel operation failed: the TLS carrier's own failure, or the
-WebSocket layer's.  The distinction is kept so a client reports a TLS stream
-failure as a TLS error and every other failure — a carrier read or write
-failure, a protocol refusal, a bound refusal, a text message from the peer —
-as a transport error. -/
+/-- Why a channel operation failed: the TLS carrier's own failure, a WebSocket
+protocol or bound refusal, or the carrier connection's failure.  The categories
+are kept because the client's recovery turns on them: a lost carrier connection
+is retried, while a text frame where NATS bytes were expected, a message past
+the carrier's bounds, and a protocol refusal are the connection's terminal
+condition and end the client with their text, as they did before recovery. -/
 inductive ChannelFailure where
   /-- The verified TLS stream failed. -/
   | tls (error : TLS.Error)
-  /-- The WebSocket session or channel failed. -/
+  /-- A WebSocket protocol, text or message-bound refusal: the connection cannot
+  continue past it. -/
+  | protocol (message : String)
+  /-- The WebSocket session or carrier connection failed. -/
   | transport (message : String)
   deriving Repr
 
 /-- A channel failure in words. -/
 def ChannelFailure.message : ChannelFailure → String
   | .tls error => Nats.Transport.WS.TLS.errorMessage error
+  | .protocol message => message
   | .transport message => message
 
 /-- One open connection: the shared WebSocket client and the shutdown
@@ -282,12 +288,32 @@ private def describe : WebSocketStd.Error → String
       describe operation ++ "; releasing the WebSocket carrier failed: "
         ++ TransportStd.Error.toString cleanup
 
-/-- An operation-time failure.  A TLS carrier cause stays typed; every other
-cause, including the peer's text message, is a transport failure. -/
+/-- Whether the WebSocket layer refused the connection's protocol rather than
+reporting its carrier failed.
+
+A text message where a binary NATS stream was expected, a message past the
+carrier's byte or fragment bounds, and a protocol violation are the layer's
+statement that this connection cannot continue.  A compound failure is
+classified by its operation: the failed carrier release does not turn a
+protocol refusal into a transport loss. -/
+private def protocolRefusal : WebSocketStd.Error → Bool
+  | .cleanupFailed operation _ => protocolRefusal operation
+  | .protocol _ => true
+  | .messageLimit _ => true
+  | .fragmentLimit _ => true
+  | _ => false
+
+/-- An operation-time failure.  A TLS carrier cause and a protocol or bound
+refusal keep their own categories; every other cause — a carrier read or write
+failure, a cancelled operation, an expired deadline — is a transport failure. -/
 private def operationFailure (error : WebSocketStd.Error) : ChannelFailure :=
   match transportTls? error with
   | some tls => .tls (TLS.ofCarrier tls)
-  | none => .transport (describe error)
+  | none =>
+    if protocolRefusal error then
+      .protocol (describe error)
+    else
+      .transport (describe error)
 
 /-- A close failure as the channel's operation failure.  A TLS carrier cause
 keeps its typed category; every other cause, including the close deadline,
@@ -296,6 +322,7 @@ apart from a data-path failure. -/
 private def closeFailure (error : WebSocketStd.Error) : ChannelFailure :=
   match operationFailure error with
   | .tls failure => .tls failure
+  | .protocol message => .transport s!"closing the WebSocket carrier failed: {message}"
   | .transport message => .transport s!"closing the WebSocket carrier failed: {message}"
 
 /-- One connection failure as the public connect error. -/
@@ -313,6 +340,11 @@ private def connectError (host : String) : WebSocketStd.Error → ConnectError
   | .transport .deadlineExpired => .timeout
   | .transport .cancelled => .io "the connection was cancelled"
   | .transport (.protocolFailed failure) => .malformedResponse (reprStr failure)
+  -- The shared transport refuses a one-shot HTTP/2 exchange with `h2`; the
+  -- WebSocket client speaks HTTP/1.1, so this case keeps the transport's error
+  -- exhaustive and is carried as a connection refusal.
+  | .transport (.h2 failure) =>
+      .connect (TransportStd.Error.toString (TransportStd.Error.h2 failure))
   | .protocol message =>
       match message.dropPrefix? "unsupported websocket scheme: " with
       | some scheme => .unsupportedScheme scheme.toString
@@ -337,10 +369,11 @@ while a name or TCP failure, an upgrade refusal and a protocol refusal are
 upgrade failures.  The expired deadline is a TLS failure whether it elapses
 during the TLS handshake or while waiting for the HTTP upgrade response,
 because the previous carrier carried the upgrade response stream inside its TLS
-failure category and this mapping keeps that classification.  A `wss://` setup
-that expires before TLS begins — during name resolution or the TCP connect — is
-indistinguishable at this layer and takes the same category; that pre-TLS
-ambiguity is documented rather than guessed at. -/
+failure category and this mapping keeps that classification.  The shared client
+reports the failing phase, but the phase does not change the category: a
+`wss://` setup that expires before TLS begins — during name resolution or the
+TCP connect — keeps the same TLS timeout category, decided by scheme and cause
+so the caller sees the documented classification. -/
 private def connectFailure (scheme : String) (host : String) :
     WebSocketStd.Error → ConnectFailure :=
   let rec go : WebSocketStd.Error → ConnectFailure
@@ -390,9 +423,9 @@ and a socket that closes during the upgrade are `upgrade`.  The deadline covers
 the TLS handshake, the upgrade request and the upgrade response, and a `wss://`
 deadline is a TLS timeout in each phase — including while the upgrade response
 is awaited, matching the previous carrier's classification of the upgrade
-response stream.  A `wss://` setup that expires before TLS begins cannot be told
-apart from the TLS handshake's here; it takes the same category, and that
-residual ambiguity is documented rather than inferred away.  The ordinary
+response stream.  A `wss://` setup that expires before TLS begins takes the same
+category even though the shared client reports the phase: this mapping decides
+by scheme and cause, so the caller's classification is unchanged.  The ordinary
 `Channel.connect` reports both through one connect error. -/
 def Channel.connectDetailed (uri : Std.Http.URI) (options : Options := {})
     (tls : TLSConfig := {}) : IO (Except ConnectFailure Channel) := do
@@ -400,7 +433,7 @@ def Channel.connectDetailed (uri : Std.Http.URI) (options : Options := {})
   let scheme := uri.scheme.val
   let host := hostOf uri
   match ← WebSocketStd.connect (carrierConfig options tls cancel) (toString uri) with
-  | .error error => return .error (connectFailure scheme host error)
+  | .error failure => return .error (connectFailure scheme host failure.cause)
   | .ok client =>
       let gate ← Std.Mutex.new ({} : Gate)
       let writeLock ← Std.Mutex.new ()
@@ -477,8 +510,9 @@ from the WebSocket layer's.
 
 A binary message is the NATS byte stream.  `none` means the session closed — the
 carrier ended cleanly or the peer sent its close frame, which the transport
-reports as the connection's end.  A text message is a transport failure, not a
-TLS one: NATS has no UTF-8 payload rule, and the caller ends the client with it. -/
+reports as the connection's end.  A text message is a protocol refusal, not a
+TLS or transport one: NATS has no UTF-8 payload rule, and the client ends with
+it rather than treating the connection as a recoverable loss. -/
 def Channel.readDetailed? (channel : Channel) :
     IO (Except ChannelFailure (Option ByteArray)) := do
   match ← channel.admitRead with
@@ -494,7 +528,7 @@ def Channel.readDetailed? (channel : Channel) :
       | .ok (.ok (some (.close _ _))) => return .ok none
       | .ok (.ok (some (.text text))) =>
         let preview := String.ofList (text.toList.take 40)
-        return .error (.transport
+        return .error (.protocol
           s!"the server sent a text frame ({text.utf8ByteSize} bytes, starting {repr preview}), \
              which is not a NATS byte stream")
     finally
@@ -642,6 +676,7 @@ every caller and only a shutdown that completed cleanly returns normally. -/
 def Channel.close (channel : Channel) : IO Unit := do
   match ← Channel.closeDetailed channel with
   | .ok () => pure ()
+  | .error (.protocol message) => throw (IO.userError message)
   | .error (.transport message) => throw (IO.userError message)
   | .error (.tls error) =>
       throw (IO.userError

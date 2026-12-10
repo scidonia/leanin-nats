@@ -4,6 +4,12 @@ license = "Apache-2.0"
 licenseFiles = ["../../LICENSE"]
 defaultTargets = ["NatsTransport", "NatsTransportTest", "nats-transport-tcp-test"]
 
+# `-lssl -lcrypto` are the OpenSSL libraries the shared `sc_tls` session
+# bridge wraps.  Lake links a dependency's extern archive into a dependent
+# executable, so every executable this package builds names the system
+# libraries that archive's symbols need.
+moreLinkArgs = ["-lssl", "-lcrypto"]
+
 # The core is a path dependency, so a package build elaborates it from this
 # checkout rather than from a registry copy.  The transport's own dependency on
 # Lean's standard library is the one the toolchain carries; it is not a Lake
@@ -13,10 +19,12 @@ defaultTargets = ["NatsTransport", "NatsTransportTest", "nats-transport-tcp-test
 name = "nats"
 path = "../.."
 
-# The shared verified TLS stream.
+# The shared verified TLS session.  The direct `tls://` stream drives this
+# package's `Tls.Session` over the socket this transport already owns.
 [[require]]
-name = "transport-tls"
-path = "../transport-tls"
+name = "sc_tls"
+git = "https://github.com/scidonia/sc-tls-lean.git"
+rev = "v0.6.0"
 
 [[lean_lib]]
 name = "NatsTransport"

@@ -2,8 +2,7 @@ module
 
 public import LeanIn.Http.H1
 public import LeanIn.Net.Tcp
-public import LeanIn.Net.Tls
-public import LeanIn.Net.WebSocket.Crypto
+public import NatsTransport.LeanIn.Tls
 public import LeanIn.Runtime.Net
 public import LeanIn.Runtime.Blocking
 public import LeanIn.Runtime.Time
@@ -668,12 +667,12 @@ byte, so the peer sends no plaintext greeting on a WSS connection; only the
 first accepted connection — the scenario's direct-TLS control — receives the
 `INFO` line. After the child's handshake marker, the peer parses the
 *decrypted* HTTP Upgrade head that the child writes to its stdout, derives
-`Sec-WebSocket-Accept` from the observed random key with the pinned client's
-own `Crypto.acceptKey`, and writes one `101` response to the child's stdin so
-the child encrypts it. Where a connection's first bytes are the plain `GET`
-request instead of a TLS record, the same head parser reads them and the peer
-answers over the front socket. The peer classifies on those first bytes, never
-on a marker timeout.
+`Sec-WebSocket-Accept` from the observed random key with the accept-key
+function the contract driver supplies, and writes one `101` response to the
+child's stdin so the child encrypts it. Where a connection's first bytes are the
+plain `GET` request instead of a TLS record, the same head parser reads them and
+the peer answers over the front socket. The peer classifies on those first
+bytes, never on a marker timeout.
 
 Connection IDs are assigned in accept order, so the direct-TLS control is the
 first accepted connection, the trusted WSS call the second, and the untrusted
@@ -744,6 +743,8 @@ structure WssPeer where
   private trustedKey : System.FilePath
   private untrustedCert : System.FilePath
   private untrustedKey : System.FilePath
+  /-- The accept-key derivation the peer answers the Upgrade with. -/
+  private acceptKey : String → String
   private state : Std.Mutex WssState
   private settle : Task.Join Unit
   private settleToken : Task.Cancel
@@ -755,7 +756,8 @@ private def wssInfoLine : ByteArray :=
   "INFO {\"server_id\":\"transport-leanin-wss1-peer\"}\r\n".toUTF8
 
 /-- Bind a loopback listener for a trusted and an untrusted certificate pair. -/
-def WssPeer.start (trustedCert trustedKey untrustedCert untrustedKey : System.FilePath) :
+def WssPeer.start (trustedCert trustedKey untrustedCert untrustedKey : System.FilePath)
+    (acceptKey : String → String) :
     IO WssPeer := do
   let listener ← Runtime.Listener.bind (Runtime.loopback 0)
   let port ← match ← Runtime.Listener.sockName listener with
@@ -767,7 +769,7 @@ def WssPeer.start (trustedCert trustedKey untrustedCert untrustedKey : System.Fi
   let settleToken ← (Task.Cancel.new : IO Task.Cancel)
   let children ← Std.Mutex.new (#[] : Array (IO Unit))
   return { listener, port, trustedCert, trustedKey, untrustedCert, untrustedKey,
-           state, settle, settleToken, children }
+           acceptKey, state, settle, settleToken, children }
 
 /-- The peer's trace so far. -/
 def WssPeer.trace (p : WssPeer) : IO WssTrace :=
@@ -985,9 +987,10 @@ private partial def readFrontUpgrade (hooks : Runtime.Hooks) (front : Runtime.Co
     | .failed error =>
       pure (.error s!"the front socket's upgrade head did not parse: {repr error}")
 
-/-- The one valid `101` response for the observed random key. -/
-private def wss101 (key : String) : String :=
-  let accept := LeanIn.Net.WebSocket.Crypto.acceptKey key
+/-- The one valid `101` response for the observed random key, derived with the
+accept-key function the caller supplies. -/
+private def wss101 (acceptKey : String → String) (key : String) : String :=
+  let accept := acceptKey key
   "HTTP/1.1 101 Switching Protocols\r\n" ++
   "Upgrade: websocket\r\n" ++
   "Connection: Upgrade\r\n" ++
@@ -995,10 +998,11 @@ private def wss101 (key : String) : String :=
 
 /-- Write the `101` response to the still-open child stdin and flush it, so the
 child encrypts it and the TLS client receives it. -/
-private def writeChild101 (child : IO.Process.Child serverStdio) (key : String) :
+private def writeChild101 (child : IO.Process.Child serverStdio)
+    (acceptKey : String → String) (key : String) :
     IO (Except String Unit) := do
   try
-    child.stdin.write (wss101 key).toUTF8
+    child.stdin.write (wss101 acceptKey key).toUTF8
     child.stdin.flush
     return .ok ()
   catch error => return .error s!"the peer could not write the 101 response: {error}"
@@ -1007,7 +1011,7 @@ private def writeChild101 (child : IO.Process.Child serverStdio) (key : String) 
 private def respondRaw (p : WssPeer) (hooks : Runtime.Hooks) (id : Nat)
     (front : Runtime.Conn) (key : String) : Task.EAsync IO.Error Unit := do
   Task.EAsync.ofAsync (Task.Async.ofIO (p.recordEvent .upgradeRequested id))
-  match (← (capture (Runtime.Conn.send front hooks (wss101 key).toUTF8) :
+  match (← (capture (Runtime.Conn.send front hooks (wss101 p.acceptKey key).toUTF8) :
       Task.EAsync IO.Error (Except IO.Error Unit))) with
   | .error error =>
     failWss p .other s!"the peer could not write the raw 101 response: {error}"
@@ -1078,7 +1082,7 @@ private def serveTrustedWss (p : WssPeer) (pool : Runtime.BlockingPool)
               "the upgrade request carried no Sec-WebSocket-Key"
           | some key => do
             Task.EAsync.ofAsync (Task.Async.ofIO (p.recordEvent .upgradeRequested id))
-            match (← Task.EAsync.ofAsync (Task.Async.ofIO (writeChild101 child key))) with
+            match (← Task.EAsync.ofAsync (Task.Async.ofIO (writeChild101 child p.acceptKey key))) with
             | .error message => failWssClose p hooks front .other message
             | .ok () => do
               Task.EAsync.ofAsync (Task.Async.ofIO (p.recordEvent .upgradeResponseSent id))
@@ -1187,7 +1191,7 @@ connected"
         wssSettleNow done
       | some key => do
         Task.EAsync.ofAsync (Task.Async.ofIO (p.recordEvent .upgradeRequested id))
-        match (← Task.EAsync.ofAsync (Task.Async.ofIO (writeChild101 child key))) with
+        match (← Task.EAsync.ofAsync (Task.Async.ofIO (writeChild101 child p.acceptKey key))) with
         | .error message => do
           closeFront hooks front
           let _ ← Task.EAsync.ofAsync (Task.Async.ofIO (p.noteFailure .other message))
@@ -1903,13 +1907,15 @@ structure Ws2Peer where
   /-- The loopback port the listener accepted on. -/
   port : UInt16
   private reply : ByteArray
+  /-- The accept-key derivation the peer answers the Upgrade with. -/
+  private acceptKey : String → String
   private state : Std.Mutex Ws2State
   private settle : Task.Join Unit
   private settleToken : Task.Cancel
 
 /-- Bind a loopback listener for one valid control connection and one rejected
 Upgrade connection. -/
-def Ws2Peer.start (reply : ByteArray) : IO Ws2Peer := do
+def Ws2Peer.start (reply : ByteArray) (acceptKey : String → String) : IO Ws2Peer := do
   let listener ← Runtime.Listener.bind (Runtime.loopback 0)
   let port ← match ← Runtime.Listener.sockName listener with
     | .v4 addr => pure addr.port
@@ -1918,7 +1924,7 @@ def Ws2Peer.start (reply : ByteArray) : IO Ws2Peer := do
   let state ← Std.Mutex.new ({} : Ws2State)
   let settle ← (Task.Join.new : IO (Task.Join Unit))
   let settleToken ← (Task.Cancel.new : IO Task.Cancel)
-  return { listener, port, reply, state, settle, settleToken }
+  return { listener, port, reply, acceptKey, state, settle, settleToken }
 
 /-- The peer's trace so far. -/
 def Ws2Peer.trace (p : Ws2Peer) : IO Ws2Trace :=
@@ -1993,7 +1999,7 @@ private def Ws2Peer.serveControl (p : Ws2Peer) (hooks : Runtime.Hooks) (id : Nat
     match head.headerValue? "sec-websocket-key".toUTF8 with
     | none => p.failSetup "the control upgrade request carried no Sec-WebSocket-Key"
     | some key =>
-      match ← (capture (Runtime.Conn.send front hooks (wss101 key).toUTF8)) with
+      match ← (capture (Runtime.Conn.send front hooks (wss101 p.acceptKey key).toUTF8)) with
       | .error error => p.failSetup s!"the peer could not send its 101 response: {error}"
       | .ok () => do
         Task.EAsync.ofAsync (Task.Async.ofIO
@@ -2091,13 +2097,15 @@ structure Ws3Peer where
   /-- The loopback port the listener accepted on. -/
   port : UInt16
   private reply : ByteArray
+  /-- The accept-key derivation the peer answers the Upgrade with. -/
+  private acceptKey : String → String
   private state : Std.Mutex Ws3State
   private settle : Task.Join Unit
   private settleToken : Task.Cancel
 
 /-- Bind a loopback listener for one control connection and any invalid-target
 connection the caller opens. -/
-def Ws3Peer.start (reply : ByteArray) : IO Ws3Peer := do
+def Ws3Peer.start (reply : ByteArray) (acceptKey : String → String) : IO Ws3Peer := do
   let listener ← Runtime.Listener.bind (Runtime.loopback 0)
   let port ← match ← Runtime.Listener.sockName listener with
     | .v4 addr => pure addr.port
@@ -2106,7 +2114,7 @@ def Ws3Peer.start (reply : ByteArray) : IO Ws3Peer := do
   let state ← Std.Mutex.new ({} : Ws3State)
   let settle ← (Task.Join.new : IO (Task.Join Unit))
   let settleToken ← (Task.Cancel.new : IO Task.Cancel)
-  return { listener, port, reply, state, settle, settleToken }
+  return { listener, port, reply, acceptKey, state, settle, settleToken }
 
 /-- The peer's trace so far. -/
 def Ws3Peer.trace (p : Ws3Peer) : IO Ws3Trace :=
@@ -2192,7 +2200,7 @@ complete Upgrade head ({raw.size} raw bytes)"))
     | none => Task.EAsync.ofAsync (Task.Async.ofIO
         (p.noteFailure "the control upgrade request carried no Sec-WebSocket-Key"))
     | some key =>
-      match ← (capture (Runtime.Conn.send front hooks (wss101 key).toUTF8)) with
+      match ← (capture (Runtime.Conn.send front hooks (wss101 p.acceptKey key).toUTF8)) with
       | .error error =>
         Task.EAsync.ofAsync (Task.Async.ofIO
           (p.noteFailure s!"the peer could not send its 101 response: {error}"))
@@ -2249,7 +2257,7 @@ private def Ws3Peer.serveInvalid (p : Ws3Peer) (hooks : Runtime.Hooks) (id : Nat
     | none => Task.EAsync.ofAsync (Task.Async.ofIO
         (p.noteFailure "the invalid-target upgrade request carried no Sec-WebSocket-Key"))
     | some key =>
-      match ← (capture (Runtime.Conn.send front hooks (wss101 key).toUTF8)) with
+      match ← (capture (Runtime.Conn.send front hooks (wss101 p.acceptKey key).toUTF8)) with
       | .error error =>
         Task.EAsync.ofAsync (Task.Async.ofIO
           (p.noteFailure s!"the peer could not send its 101 response: {error}"))
@@ -2299,12 +2307,14 @@ structure Ws4Peer where
   private listener : Runtime.Listener
   /-- The loopback port the listener accepted on. -/
   port : UInt16
+  /-- The accept-key derivation the peer answers the Upgrade with. -/
+  private acceptKey : String → String
   private state : Std.Mutex Ws4State
   private settle : Task.Join Unit
   private settleToken : Task.Cancel
 
 /-- Bind a loopback listener for one Upgrade and one malformed frame. -/
-def Ws4Peer.start : IO Ws4Peer := do
+def Ws4Peer.start (acceptKey : String → String) : IO Ws4Peer := do
   let listener ← Runtime.Listener.bind (Runtime.loopback 0)
   let port ← match ← Runtime.Listener.sockName listener with
     | .v4 addr => pure addr.port
@@ -2313,7 +2323,7 @@ def Ws4Peer.start : IO Ws4Peer := do
   let state ← Std.Mutex.new ({} : Ws4State)
   let settle ← (Task.Join.new : IO (Task.Join Unit))
   let settleToken ← (Task.Cancel.new : IO Task.Cancel)
-  return { listener, port, state, settle, settleToken }
+  return { listener, port, acceptKey, state, settle, settleToken }
 
 /-- The peer's trace so far. -/
 def Ws4Peer.trace (p : Ws4Peer) : IO Ws4Trace :=
@@ -2392,7 +2402,7 @@ private def Ws4Peer.serveConnection (p : Ws4Peer) (hooks : Runtime.Hooks) (id : 
       Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
         let s ← get
         set { s with trace := { s.trace with responseKey := key } }))
-      match ← (capture (Runtime.Conn.send front hooks (wss101 key).toUTF8)) with
+      match ← (capture (Runtime.Conn.send front hooks (wss101 p.acceptKey key).toUTF8)) with
       | .error error => p.failSetup s!"the peer could not send its 101 response: {error}"
       | .ok () => do
         Task.EAsync.ofAsync (Task.Async.ofIO
@@ -2444,13 +2454,15 @@ structure Ws5Peer where
   private listener : Runtime.Listener
   /-- The loopback port the listener accepted on. -/
   port : UInt16
+  /-- The accept-key derivation the peer answers the Upgrade with. -/
+  private acceptKey : String → String
   private state : Std.Mutex Ws5State
   private settle : Task.Join Unit
   private settleToken : Task.Cancel
 
 /-- Bind a loopback listener for one Upgrade answered with
 `Sec-WebSocket-Extensions: permessage-deflate`. -/
-def Ws5Peer.start : IO Ws5Peer := do
+def Ws5Peer.start (acceptKey : String → String) : IO Ws5Peer := do
   let listener ← Runtime.Listener.bind (Runtime.loopback 0)
   let port ← match ← Runtime.Listener.sockName listener with
     | .v4 addr => pure addr.port
@@ -2459,7 +2471,7 @@ def Ws5Peer.start : IO Ws5Peer := do
   let state ← Std.Mutex.new ({} : Ws5State)
   let settle ← (Task.Join.new : IO (Task.Join Unit))
   let settleToken ← (Task.Cancel.new : IO Task.Cancel)
-  return { listener, port, state, settle, settleToken }
+  return { listener, port, acceptKey, state, settle, settleToken }
 
 /-- The peer's trace so far. -/
 def Ws5Peer.trace (p : Ws5Peer) : IO Ws5Trace :=
@@ -2505,8 +2517,8 @@ private def Ws5Peer.failSetup (p : Ws5Peer) (message : String) :
 
 /-- The valid `101` for the observed key, selecting an extension the client did
 not offer. The accept is derived from the actual request key. -/
-private def ws5Response (key : String) : ByteArray :=
-  let accept := LeanIn.Net.WebSocket.Crypto.acceptKey key
+private def ws5Response (acceptKey : String → String) (key : String) : ByteArray :=
+  let accept := acceptKey key
   ("HTTP/1.1 101 Switching Protocols\r\n" ++
    "Upgrade: websocket\r\n" ++
    "Connection: Upgrade\r\n" ++
@@ -2531,7 +2543,7 @@ private def Ws5Peer.serveConnection (p : Ws5Peer) (hooks : Runtime.Hooks) (id : 
     match head.headerValue? "sec-websocket-key".toUTF8 with
     | none => p.failSetup "the Upgrade request carried no Sec-WebSocket-Key"
     | some key =>
-      let response := ws5Response key
+      let response := ws5Response p.acceptKey key
       Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
         let s ← get
         set { s with trace := { s.trace with
@@ -2600,6 +2612,8 @@ structure Wss3Peer where
   private cert : System.FilePath
   private key : System.FilePath
   private reply : ByteArray
+  /-- The accept-key derivation the peer answers the Upgrade with. -/
+  private acceptKey : String → String
   private state : Std.Mutex Wss3State
   private settle : Task.Join Unit
   private settleToken : Task.Cancel
@@ -2608,7 +2622,8 @@ structure Wss3Peer where
 /-- Bind a loopback listener for one trusted control connection and one trusted
 fault connection whose write side is shut down without a WebSocket close frame
 or a TLS `close_notify`. -/
-def Wss3Peer.start (cert key : System.FilePath) (reply : ByteArray) : IO Wss3Peer := do
+def Wss3Peer.start (cert key : System.FilePath) (reply : ByteArray)
+    (acceptKey : String → String) : IO Wss3Peer := do
   let listener ← Runtime.Listener.bind (Runtime.loopback 0)
   let port ← match ← Runtime.Listener.sockName listener with
     | .v4 addr => pure addr.port
@@ -2618,7 +2633,7 @@ def Wss3Peer.start (cert key : System.FilePath) (reply : ByteArray) : IO Wss3Pee
   let settle ← (Task.Join.new : IO (Task.Join Unit))
   let settleToken ← (Task.Cancel.new : IO Task.Cancel)
   let children ← Std.Mutex.new (#[] : Array (IO Unit))
-  return { listener, port, cert, key, reply, state, settle, settleToken, children }
+  return { listener, port, cert, key, reply, acceptKey, state, settle, settleToken, children }
 
 /-- The peer's trace so far. -/
 def Wss3Peer.trace (p : Wss3Peer) : IO Wss3Trace :=
@@ -2784,7 +2799,7 @@ private def Wss3Peer.completeUpgrade (p : Wss3Peer) (hooks : Runtime.Hooks)
                     return none
                   | some key =>
                     match ← Task.EAsync.ofAsync (Task.Async.ofIO
-                        (c2WriteChild child (wss101 key).toUTF8)) with
+                        (c2WriteChild child (wss101 p.acceptKey key).toUTF8)) with
                     | .error message => do
                       p.failSetup message
                       return none
@@ -3888,12 +3903,14 @@ structure WsClosePeer where
   private listener : Runtime.Listener
   /-- The loopback port the listener accepted on. -/
   port : UInt16
+  /-- The accept-key derivation the peer answers the Upgrade with. -/
+  private acceptKey : String → String
   private state : Std.Mutex WsCloseState
   private settle : Task.Join Unit
   private settleToken : Task.Cancel
 
 /-- Bind a loopback listener for one plain-WebSocket connection. -/
-def WsClosePeer.start : IO WsClosePeer := do
+def WsClosePeer.start (acceptKey : String → String) : IO WsClosePeer := do
   let listener ← Runtime.Listener.bind (Runtime.loopback 0)
   let port ← match ← Runtime.Listener.sockName listener with
     | .v4 addr => pure addr.port
@@ -3902,7 +3919,7 @@ def WsClosePeer.start : IO WsClosePeer := do
   let state ← Std.Mutex.new ({} : WsCloseState)
   let settle ← (Task.Join.new : IO (Task.Join Unit))
   let settleToken ← (Task.Cancel.new : IO Task.Cancel)
-  return { listener, port, state, settle, settleToken }
+  return { listener, port, acceptKey, state, settle, settleToken }
 
 /-- The peer's trace so far. -/
 def WsClosePeer.trace (p : WsClosePeer) : IO WsCloseTrace :=
@@ -3970,7 +3987,7 @@ partial def WsClosePeer.serve (p : WsClosePeer) (hooks : Runtime.Hooks) :
     match head.headerValue? "sec-websocket-key".toUTF8 with
     | none => p.failSetup "the Upgrade request carried no Sec-WebSocket-Key"
     | some key =>
-      match (← (capture (Runtime.Conn.send front hooks (wss101 key).toUTF8) :
+      match (← (capture (Runtime.Conn.send front hooks (wss101 p.acceptKey key).toUTF8) :
           Task.EAsync IO.Error (Except IO.Error Unit))) with
       | .error error => p.failSetup s!"the peer could not send its 101 response: {error}"
       | .ok () => do
@@ -4045,13 +4062,16 @@ structure WssClosePeer where
   private key : System.FilePath
   /-- Where the child writes its protocol trace, apart from its stdout. -/
   private tracePath : System.FilePath
+  /-- The accept-key derivation the peer answers the Upgrade with. -/
+  private acceptKey : String → String
   private state : Std.Mutex WssCloseState
   private settle : Task.Join Unit
   private settleToken : Task.Cancel
   private children : Std.Mutex (Array (IO.Process.Child serverStdio))
 
 /-- Bind a loopback listener for one secure-WebSocket connection. -/
-def WssClosePeer.start (cert key : System.FilePath) : IO WssClosePeer := do
+def WssClosePeer.start (cert key : System.FilePath) (acceptKey : String → String) :
+    IO WssClosePeer := do
   let listener ← Runtime.Listener.bind (Runtime.loopback 0)
   let port ← match ← Runtime.Listener.sockName listener with
     | .v4 addr => pure addr.port
@@ -4062,7 +4082,7 @@ def WssClosePeer.start (cert key : System.FilePath) : IO WssClosePeer := do
   let settleToken ← (Task.Cancel.new : IO Task.Cancel)
   let children ← Std.Mutex.new (#[] : Array (IO.Process.Child serverStdio))
   let tracePath := System.FilePath.mk (cert.toString ++ ".can5-wss-trace")
-  return { listener, port, cert, key, tracePath, state, settle, settleToken, children }
+  return { listener, port, cert, key, tracePath, acceptKey, state, settle, settleToken, children }
 
 /-- The peer's trace so far. -/
 def WssClosePeer.trace (p : WssClosePeer) : IO WssCloseTrace :=
@@ -4224,7 +4244,7 @@ partial def WssClosePeer.serve (p : WssClosePeer) (hooks : Runtime.Hooks)
                   | none => p.failSetup "the Upgrade request carried no Sec-WebSocket-Key"
                   | some key =>
                     match ← Task.EAsync.ofAsync (Task.Async.ofIO
-                        (writeChild101 child key)) with
+                        (writeChild101 child p.acceptKey key)) with
                     | .error message => p.failSetup message
                     | .ok () => do
                       Task.EAsync.ofAsync (Task.Async.ofIO
@@ -4345,6 +4365,8 @@ structure CancelPeer where
   port : UInt16
   private route : CancelRoute
   private cert : Option (System.FilePath × System.FilePath)
+  /-- The accept-key derivation the peer answers the Upgrade with. -/
+  private acceptKey : String → String
   private payload : ByteArray
   /-- The Ping payload the peer sends before withholding its message, when the
   scenario asks for a Ping/Pong exchange. -/
@@ -4360,7 +4382,8 @@ structure CancelPeer where
 /-- Bind a loopback listener for one accepted connection on `route`. A `tls` or
 `wss` route needs the certificate and key its child presents. -/
 def CancelPeer.start (route : CancelRoute) (cert : Option (System.FilePath × System.FilePath))
-    (payload : ByteArray) (ping : Option ByteArray) : IO CancelPeer := do
+    (payload : ByteArray) (ping : Option ByteArray) (acceptKey : String → String) :
+    IO CancelPeer := do
   let listener ← Runtime.Listener.bind (Runtime.loopback 0)
   let port ← match ← Runtime.Listener.sockName listener with
     | .v4 addr => pure addr.port
@@ -4372,7 +4395,7 @@ def CancelPeer.start (route : CancelRoute) (cert : Option (System.FilePath × Sy
   let releaseCell ← (Task.Join.new : IO (Task.Join Unit))
   let releaseToken ← (Task.Cancel.new : IO Task.Cancel)
   let children ← Std.Mutex.new (#[] : Array (IO Unit))
-  return { listener, port, route, cert, payload, pingPayload := ping,
+  return { listener, port, route, cert, acceptKey, payload, pingPayload := ping,
            releaseCell, releaseToken, state, settle, settleToken, children }
 
 /-- The peer's trace so far. -/
@@ -4545,9 +4568,10 @@ private def CancelPeer.serveTls (p : CancelPeer) (hooks : Runtime.Hooks)
   cancelSendPayload p (pure ()) id
 
 /-- The one valid `101` for the observed key, sent to the caller's socket. -/
-private def cancelSend101 (key : String) (send : ByteArray → Task.EAsync IO.Error Unit) :
+private def cancelSend101 (acceptKey : String → String) (key : String)
+    (send : ByteArray → Task.EAsync IO.Error Unit) :
     Task.EAsync IO.Error Unit :=
-  send (wss101 key).toUTF8
+  send (wss101 acceptKey key).toUTF8
 
 /-- Send a Ping frame to `id` and read the caller's Pong. `none` is the
 connection ending before a complete Pong. -/
@@ -4581,7 +4605,7 @@ private def CancelPeer.serveWs (p : CancelPeer) (hooks : Runtime.Hooks) (id : Na
     match head.headerValue? "sec-websocket-key".toUTF8 with
     | none => throw (IO.userError "the Upgrade request carried no Sec-WebSocket-Key")
     | some key =>
-      cancelSend101 key (fun bytes => Runtime.Conn.send front hooks bytes)
+      cancelSend101 p.acceptKey key (fun bytes => Runtime.Conn.send front hooks bytes)
       Task.EAsync.ofAsync (Task.Async.ofIO
         (p.recordEvent (fun trace event =>
           { trace with upgradeResponse := some event }) id))
@@ -4622,7 +4646,7 @@ private def CancelPeer.serveWss (p : CancelPeer) (hooks : Runtime.Hooks)
     match head.headerValue? "sec-websocket-key".toUTF8 with
     | none => throw (IO.userError "the Upgrade request carried no Sec-WebSocket-Key")
     | some key =>
-      cancelChildSend pool hooks child (wss101 key).toUTF8
+      cancelChildSend pool hooks child (wss101 p.acceptKey key).toUTF8
       Task.EAsync.ofAsync (Task.Async.ofIO
         (p.recordEvent (fun trace event =>
           { trace with upgradeResponse := some event }) id))
@@ -4765,6 +4789,8 @@ structure AdmissionPeer where
   port : UInt16
   private route : AdmissionRoute
   private cert : Option (System.FilePath × System.FilePath)
+  /-- The accept-key derivation the peer answers the Upgrade with. -/
+  private acceptKey : String → String
   private steps : Array AdmissionStep
   private terminal : AdmissionTerminal
   private postError : Option ByteArray
@@ -4784,7 +4810,7 @@ frame. A `tls` or `wss` route needs the certificate and key its child presents. 
 def AdmissionPeer.start (route : AdmissionRoute)
     (cert : Option (System.FilePath × System.FilePath))
     (payloads : Array ByteArray) (terminal : AdmissionTerminal)
-    (postError : Option ByteArray) : IO AdmissionPeer := do
+    (postError : Option ByteArray) (acceptKey : String → String) : IO AdmissionPeer := do
   let listener ← Runtime.Listener.bind (Runtime.loopback 0)
   let port ← match ← Runtime.Listener.sockName listener with
     | .v4 addr => pure addr.port
@@ -4802,7 +4828,7 @@ def AdmissionPeer.start (route : AdmissionRoute)
   let terminalToken ← (Task.Cancel.new : IO Task.Cancel)
   let children ← Std.Mutex.new (#[] : Array (IO Unit))
   let backend ← Std.Mutex.new (none : Option Runtime.Conn)
-  return { listener, port, route, cert, steps, terminal, postError,
+  return { listener, port, route, cert, acceptKey, steps, terminal, postError,
            state, settle, settleToken, terminalCell, terminalToken, children, backend }
 
 /-- The peer's trace so far. -/
@@ -5109,7 +5135,7 @@ private def AdmissionPeer.serveWs (p : AdmissionPeer) (hooks : Runtime.Hooks) (i
     match head.headerValue? "sec-websocket-key".toUTF8 with
     | none => throw (IO.userError "the Upgrade request carried no Sec-WebSocket-Key")
     | some key =>
-      Runtime.Conn.send front hooks (wss101 key).toUTF8
+      Runtime.Conn.send front hooks (wss101 p.acceptKey key).toUTF8
       Task.EAsync.ofAsync (Task.Async.ofIO
         (p.recordEvent (fun trace event =>
           { trace with upgradeResponse := some event }) id))
@@ -5162,7 +5188,7 @@ private def AdmissionPeer.serveWss (p : AdmissionPeer) (hooks : Runtime.Hooks)
     match head.headerValue? "sec-websocket-key".toUTF8 with
     | none => throw (IO.userError "the decrypted Upgrade carried no Sec-WebSocket-Key")
     | some key =>
-      cancelChildSend pool hooks child (wss101 key).toUTF8
+      cancelChildSend pool hooks child (wss101 p.acceptKey key).toUTF8
       Task.EAsync.ofAsync (Task.Async.ofIO
         (p.recordEvent (fun trace event =>
           { trace with upgradeResponse := some event }) id))
@@ -5222,6 +5248,77 @@ partial def AdmissionPeer.serve (p : AdmissionPeer) (hooks : Runtime.Hooks)
   | .error error =>
     let recorded ← Task.EAsync.ofAsync (Task.Async.ofIO (p.noteFailure (toString error)))
     if recorded then c2SettleNow p.settle
+
+/-! ### `TCP3` — the complete stream one channel's owning carrier wrote -/
+
+/-- What the `TCP3` peer observed on its one accepted connection: every byte it
+read before the stream ended. -/
+structure C7Trace where
+  /-- The accepted connection's ID, `0` before a connection is accepted. -/
+  acceptedId : Nat := 0
+  /-- The complete byte stream the peer read on that connection. -/
+  bytes : ByteArray := ByteArray.empty
+
+private structure C7State where
+  trace : C7Trace := {}
+
+/-- A bound `TCP3` peer: it accepts one connection and reads it to the end, so
+the observation is that connection's whole stream. A write the caller did not
+make on the owning carrier still appears in the record, rather than being left
+unread beyond a fixed-length prefix. -/
+structure C7Peer where
+  private listener : Runtime.Listener
+  /-- The loopback port the listener accepted on. -/
+  port : UInt16
+  private state : Std.Mutex C7State
+  private settle : Task.Join Unit
+  private settleToken : Task.Cancel
+
+/-- Bind a loopback listener for the `TCP3` observation. -/
+def C7Peer.start : IO C7Peer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ChannelPeers: the TCP3 listener was bound to an IPv6 address")
+  let state ← Std.Mutex.new ({} : C7State)
+  let settle ← (Task.Join.new : IO (Task.Join Unit))
+  let settleToken ← (Task.Cancel.new : IO Task.Cancel)
+  return { listener, port, state, settle, settleToken }
+
+/-- The peer's trace so far. -/
+def C7Peer.trace (p : C7Peer) : IO C7Trace :=
+  p.state.atomically do return (← get).trace
+
+/-- The peer's settle cell: resolved once its read reached the end of the
+stream. -/
+def C7Peer.settled (p : C7Peer) : IO (Task.Task Unit) :=
+  pure ⟨p.settle, p.settleToken⟩
+
+/-- Read the connection to its end, accumulating every chunk. The fuel bound is
+a setup guard: a stream longer than it records the bytes read so far, and the
+scenario's own equality then fails on that record. -/
+private partial def c7RecvAll (conn : Runtime.Conn) (hooks : Runtime.Hooks)
+    (acc : ByteArray) (fuel : Nat) : Task.EAsync IO.Error ByteArray := do
+  if fuel == 0 then return acc
+  else
+    match ← Runtime.Conn.recv conn hooks 65536 with
+    | some bytes => c7RecvAll conn hooks (acc.append bytes) (fuel - 1)
+    | none => return acc
+
+/-- Accept one connection and read it to its end. -/
+partial def C7Peer.serve (p : C7Peer) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Unit := do
+  let front ← Runtime.Listener.accept p.listener hooks
+  let id := 1
+  Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+    let s ← get
+    set { s with trace := { s.trace with acceptedId := id } }))
+  let bytes ← c7RecvAll front hooks ByteArray.empty 4096
+  Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+    let s ← get
+    set { s with trace := { s.trace with bytes := bytes } }))
+  c2SettleNow p.settle
 
 end NatsTransportLeanInTest.ChannelPeers
 

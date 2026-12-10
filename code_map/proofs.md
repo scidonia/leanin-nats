@@ -260,7 +260,7 @@ beside it.
 
 | result | declaration | what it states | witness |
 | --- | --- | --- | --- |
-| the handler's answer | `Handler.answer_satisfies_contract` (`Nats/Service/Handler.lean:99`) | an `Answer`'s own proof: its response block and bytes stand in the handler's contract relation to the payload they answer | examples `:122`, `:128`, the echo handler at a literal payload; `:150` at a contract naming a required block |
+| the handler's answer | `Handler.answer_satisfies_contract` (`Nats/Service/Handler.lean:117`) | an `Answer`'s own proof: its response block and bytes stand in the handler's contract relation to the payload they answer | examples `:140`, `:146`, the echo handler at a literal payload; `:168` at a contract naming a required block |
 | acceptance | `Session.request_adds_one_pending` (`Nats/Service/Session.lean:356`) | an accepted reply-bearing request is appended as one pending entry binding id, reply subject, payload, inbound header block, handler and acceptance proof, reported as `Outcome.scheduled`, and its id is recorded, with nothing emitted | example `:398`, a literal request at id `7` |
 | completion projection | `Session.completionPublishes` (`:452`) | a completion publishes the supplied response — its optional header block and bytes — once on the pending entry's own reply subject, or nothing when it carries `none`, and removes that entry | example `:531` (reply, id `7`), `:684` (`none`, same detector) |
 | exactly-once completion | `Session.complete_emits_exactly_once` (`:476`) | a pending request's first completion publishes the supplied response exactly once, and the repeat publishes nothing | example `:531`, id `7` completed twice |

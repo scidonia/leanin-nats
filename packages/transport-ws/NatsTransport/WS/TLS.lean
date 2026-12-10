@@ -68,9 +68,12 @@ A chain that did not verify, a certificate that does not name the configured
 host, a trust file that would not load, a protocol-version refusal and a
 handshake refusal are connection refusals.  A transport that ended without the
 peer's `close_notify`, a record-layer failure, and a native allocation failure
-are stream failures.  The wording of the two certificate checks is the
-diagnostic the WSS contracts assert, so it is stated here rather than left to
-the bridge's constructor names. -/
+are stream failures.  The client-identity refusals — a certificate or key that
+would not load, a key that does not match its certificate, and a peer that
+required an identity the session did not present — happen before a verified
+connection is established, so they are connection refusals too.  The wording
+of the two certificate checks is the diagnostic the WSS contracts assert, so it
+is stated here rather than left to the bridge's constructor names. -/
 def ofCarrier : _root_.Tls.Error → Error
   | .untrustedCa => .connect "the server's certificate chain did not verify"
   | .hostnameMismatch =>
@@ -84,6 +87,14 @@ def ofCarrier : _root_.Tls.Error → Error
   | .allocation => .io "the TLS session state could not be allocated"
   | .setup => .connect "the TLS session configuration was refused"
   | .handshake => .connect "the TLS handshake failed"
+  | .clientCertificate =>
+      .connect "the configured client certificate could not be loaded"
+  | .clientKey =>
+      .connect "the configured client private key could not be loaded"
+  | .clientKeyCheck =>
+      .connect "the configured client private key does not match the client certificate"
+  | .clientIdentityRequired =>
+      .connect "the server required a client identity the session did not present"
 
 end TLS
 

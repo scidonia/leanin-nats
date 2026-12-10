@@ -1,0 +1,318 @@
+/-
+  Checks for `Nats.JetStream.Service`: the grouped push route and its
+  settlement of delivered work.
+
+  Each check drives the public `Service.run` against injected `Push.Ops`, so
+  the transport is a scripted subscription rather than a broker.  The fake
+  transport keeps one ordered record of the operations the binding asked of it
+  — the queue-aware subscription with the subject and group the spec's
+  delivery names, the interest flush, and the deliveries read — and a second
+  record of every settlement it accepted.  The records are separate because the
+  reads are made by the runtime's reading loop while settlements are published
+  by handler tasks under the coordinator mutex; the settlement record is
+  therefore appended one at a time.
+
+  The grouped run's spec names `deliverGroup := some "workers"` and
+  `ack_policy := .explicit`, and its two deliveries carry distinct
+  acknowledgement replies.  The check requires one queue-aware subscription
+  carrying that group, one interest flush, both deliveries read, and exactly
+  one `+ACK` settlement on each delivery's own reply subject.  The settlements
+  are compared as a multiset — length equality plus one occurrence of each
+  expected pair — because an unbounded push run publishes settlements in
+  handler-completion order, which is not part of what this route promises.
+
+  The no-group run is the control for the grouped run: the same binding,
+  differing only in the spec's group, must subscribe with no group and still
+  settle each work once.  A transport that records a constant group, or a
+  binding that drops the group, therefore fails one of the two runs.
+
+  The working run uses the grouped explicit-ack spec over one delivery whose
+  handler answers `.working`, and requires exactly one working settlement on
+  that delivery's own reply and no terminal `.ack` or `.term` for it: the
+  binding forwards the runtime's working acknowledgement instead of settling
+  the work.
+-/
+import Nats.JetStream.Service
+import NatsTest.Harness
+
+namespace NatsTest.JetStream.Service
+
+open NatsTest
+open Nats.Wire
+open Nats.JetStream
+open Nats.JetStream.Ack
+open Nats.JetStream.Runtime
+
+/-- The subject the consumer's server delivers to. -/
+private def deliverySubject : String := "deliveries.ORDERS.C"
+
+/-- The queue group the grouped run's consumer names. -/
+private def workerGroup : String := "workers"
+
+/-- The version-1 acknowledgement subject naming `address`:
+
+`$JS.ACK.<stream>.<consumer>.<delivery>.<streamSeq>.<consumerSeq>
+.<timestamp>.<pending>`. -/
+private def acknowledgementSubject (address : AckAddress) : String :=
+  String.intercalate "."
+    [ "$JS", "ACK", address.stream, address.consumer
+    , toString address.delivery, toString address.streamSeq
+    , toString address.consumerSeq, toString address.timestamp
+    , toString address.pending ]
+
+/-- The acknowledgement address one delivered work carries. -/
+private def scriptedAddress (streamSeq consumerSeq : Nat) : AckAddress :=
+  { stream := "ORDERS"
+    consumer := "C"
+    delivery := 1
+    streamSeq := streamSeq
+    consumerSeq := consumerSeq
+    timestamp := 1700000000000000000 + streamSeq
+    pending := 9 }
+
+/-- The work `address` names, delivered on the consumer's delivery subject and
+answered on that address's reply. -/
+private def deliveredWork (address : AckAddress) : Nats.Msg :=
+  { subject := viewOfString deliverySubject
+    reply := some (viewOfString (acknowledgementSubject address))
+    payload := viewOfString s!"work:{address.streamSeq}" }
+
+/-- The consumer configuration both runs use: explicit acknowledgement with a
+bounded redelivery count and no pending bound. -/
+private def explicitDelivery : Delivery.Config :=
+  { ackPolicy := .explicit
+    ackWait := 30
+    maxDeliver := some 3
+    maxAckPending := none }
+
+/-- One scripted run's records: the deliveries still to read, the
+queue-aware subscriptions, the interest flushes, the deliveries read, and the
+settlements the transport accepted. -/
+private structure Script where
+  /-- The deliveries the subscription still yields, in order. -/
+  remaining : IO.Ref (List Nats.Msg)
+  /-- Every queue-aware subscription, as the subject and group it named. -/
+  subscriptions : IO.Ref (List (String × Option String))
+  /-- Every interest flush's limit. -/
+  flushes : IO.Ref (List Nat)
+  /-- Every delivery the reading loop took off the subscription. -/
+  reads : IO.Ref (List Nats.Msg)
+  /-- Every settlement the transport accepted, with the reply subject it
+  published on. -/
+  settlements : IO.Ref (List (String × Delivery.Settlement))
+
+/-- A script that yields `deliveries`, in order. -/
+private def newScript (deliveries : List Nats.Msg) : IO Script := do
+  let remaining ← IO.mkRef deliveries
+  let subscriptions ← IO.mkRef ([] : List (String × Option String))
+  let flushes ← IO.mkRef ([] : List Nat)
+  let reads ← IO.mkRef ([] : List Nats.Msg)
+  let settlements ← IO.mkRef ([] : List (String × Delivery.Settlement))
+  pure
+    { remaining := remaining
+      subscriptions := subscriptions
+      flushes := flushes
+      reads := reads
+      settlements := settlements }
+
+/-- The scripted transport.  `subscribeWithQueue` records the exact subject
+and group the push runtime forwarded, so a binding that drops or replaces the
+spec's group is visible in the record; `subscribe` records a subscription that
+named no group, so a transport route bypassing the queue-aware operation is
+visible too.  `settle` records the settlement under the runtime's coordinator
+mutex, which serializes the handler tasks that publish it. -/
+private def scriptOps (script : Script) : Push.Ops Unit Unit String :=
+  { subscribe := fun _ subject => do
+      script.subscriptions.modify
+        (fun entries => entries ++ [(subject, none)])
+      pure (.ok ())
+    subscribeWithQueue := fun _ subject group => do
+      script.subscriptions.modify
+        (fun entries => entries ++ [(subject, group)])
+      pure (.ok ())
+    unsubscribe := fun _ _ => pure (.ok ())
+    next := fun _ => do
+      let remaining ← script.remaining.get
+      match remaining with
+      | [] => pure none
+      | message :: rest =>
+        script.remaining.set rest
+        script.reads.modify (fun messages => messages ++ [message])
+        pure (some message)
+    settle := fun _ reply settlement => do
+      script.settlements.modify
+        (fun entries => entries ++ [(reply, settlement)])
+      pure (.ok ())
+    nowMs := pure 0
+    flush := fun _ milliseconds => do
+      script.flushes.modify (fun entries => entries ++ [milliseconds])
+      pure (.ok ())
+    errorMessage := id }
+
+/-- How many times `target` occurs in `items`, so each work's settlement can
+be counted rather than assumed from the list's length. -/
+private def countOf [BEq α] (target : α) (items : List α) : Nat :=
+  items.foldl
+    (fun count item => if item == target then count + 1 else count) 0
+
+/-- One scripted run's observations: whether its assertions held and, in
+words, what the run produced. -/
+private structure Observation where
+  /-- Whether the run's assertions held. -/
+  ok : Bool
+  /-- What the run produced, for the check's failure summary. -/
+  detail : String
+
+/-- Report one scripted run as a check; a scaffold failure is the check's own
+failure rather than an aborted module. -/
+private def attempt (name : String) (observation : IO Observation) : IO Result := do
+  try
+    let observed ← observation
+    check name observed.ok observed.detail
+  catch error =>
+    check name false s!"the scenario could not run: {error}"
+
+/-- Run one grouped or ungrouped explicit-ack binding over two deliveries.
+
+The binding's spec differs between runs only in `deliverGroup`; its mode is an
+unbounded push over the scripted transport, and its handler settles every work
+it receives with `.ack`.  A run must subscribe once with the spec's subject and
+group, flush the interest once, read both deliveries, settle each delivery's
+reply exactly once with `+ACK`, and end `.closed`. -/
+private def runCase (group : Option String) : IO Observation := do
+  let first := scriptedAddress 7 1
+  let second := scriptedAddress 8 2
+  let firstReply := acknowledgementSubject first
+  let secondReply := acknowledgementSubject second
+  let deliveries := [deliveredWork first, deliveredWork second]
+  let script ← newScript deliveries
+  let binding : Nats.JetStream.Service.Binding Unit Unit String :=
+    { spec :=
+        { delivery := explicitDelivery
+          deliverSubject := some deliverySubject
+          deliverGroup := group }
+      mode := .push (scriptOps script) none
+      handler := fun _ _ => pure (.settle .ack)
+      publish := fun _ _ _ => pure (.ok ()) }
+  let outcome ← Nats.JetStream.Service.run binding ()
+  let subscriptions ← script.subscriptions.get
+  let flushes ← script.flushes.get
+  let reads ← script.reads.get
+  let settlements ← script.settlements.get
+  let expectedSubscriptions := [(deliverySubject, group)]
+  let expectedSettlements : List (String × Delivery.Settlement) :=
+    [(firstReply, .ack), (secondReply, .ack)]
+  let settledOnce :=
+    settlements.length == expectedSettlements.length &&
+      expectedSettlements.all (fun entry => countOf entry settlements == 1)
+  let completed :=
+    match outcome with
+    | .ok .closed => true
+    | _ => false
+  pure
+    { ok :=
+        subscriptions == expectedSubscriptions &&
+          flushes == [5000] &&
+          reads == deliveries &&
+          settledOnce && completed
+      detail :=
+        s!"subscriptions {repr subscriptions}, flushes {repr flushes}, \
+           reads {repr reads}, settlements {repr settlements}, \
+           outcome {repr outcome}" }
+
+/-- A grouped explicit-ack push binding subscribes with the spec's deliver
+group and publishes exactly one terminal settlement for each delivered work.
+
+Both deliveries are read and settled `+ACK` on their own acknowledgement
+replies; a second settlement for either work, a settlement on another work's
+reply, or a subscription that does not carry `workers` fails the check. -/
+def settlesEachWorkOnce : IO Result := do
+  let name :=
+    "a grouped explicit-ack service subscribes with its deliver group and \
+     settles each delivered work once"
+  attempt name (runCase (some workerGroup))
+
+/-- The no-group control: a spec that names no deliver group is forwarded as
+no group, and each delivered work is still settled exactly once.
+
+The observation depends only on the spec's group, which differs from the
+grouped run, so a constant group in the transport or a dropped group in the
+binding cannot satisfy both runs. -/
+def forwardsNoGroupWithoutAName : IO Result := do
+  let name :=
+    "a service whose spec names no deliver group subscribes with no group and \
+     still settles each delivered work once"
+  attempt name (runCase none)
+
+/-- Run one grouped explicit-ack binding whose handler keeps its delivery
+pending, over one delivered work.
+
+The binding's spec names the worker group and explicit acknowledgement, its
+mode is an unbounded push over the scripted transport, and its handler answers
+`.working`.  A run must subscribe once with the spec's subject and group, flush
+the interest once, read the delivery, publish exactly one working settlement on
+that delivery's own reply and no terminal settlement for it, and end
+`.closed`. -/
+private def runWorkingCase : IO Observation := do
+  let address := scriptedAddress 7 1
+  let reply := acknowledgementSubject address
+  let delivery := deliveredWork address
+  let script ← newScript [delivery]
+  let binding : Nats.JetStream.Service.Binding Unit Unit String :=
+    { spec :=
+        { delivery := explicitDelivery
+          deliverSubject := some deliverySubject
+          deliverGroup := some workerGroup }
+      mode := .push (scriptOps script) none
+      handler := fun _ _ => pure (.settle .working)
+      publish := fun _ _ _ => pure (.ok ()) }
+  let outcome ← Nats.JetStream.Service.run binding ()
+  let subscriptions ← script.subscriptions.get
+  let flushes ← script.flushes.get
+  let reads ← script.reads.get
+  let settlements ← script.settlements.get
+  let expectedSettlements : List (String × Delivery.Settlement) :=
+    [(reply, .working 0)]
+  let settledOnce := settlements == expectedSettlements
+  let noTerminal :=
+    settlements.all fun entry =>
+      match entry.2 with
+      | .ack => false
+      | .term => false
+      | _ => true
+  let completed :=
+    match outcome with
+    | .ok .closed => true
+    | _ => false
+  pure
+    { ok :=
+        subscriptions == [(deliverySubject, some workerGroup)] &&
+          flushes == [5000] &&
+          reads == [delivery] &&
+          settledOnce && noTerminal && completed
+      detail :=
+        s!"subscriptions {repr subscriptions}, flushes {repr flushes}, \
+           reads {repr reads}, settlements {repr settlements}, \
+           outcome {repr outcome}" }
+
+/-- A grouped explicit-ack service forwards a handler's `.working` outcome as
+one working settlement on the delivered work's own acknowledgement reply,
+without converting it to a terminal `.ack` or `.term`.
+
+The run reads exactly the one delivery, and a settlement on another reply, a
+second settlement for the same work, or any terminal settlement fails the
+check. -/
+def forwardsWorkingOnItsOwnReply : IO Result := do
+  let name :=
+    "a grouped explicit-ack service forwards a working outcome as one working \
+     settlement on its own reply"
+  attempt name runWorkingCase
+
+/-- Every JetStream service check. -/
+def run : IO (List Result) := do
+  let grouped ← settlesEachWorkOnce
+  let control ← forwardsNoGroupWithoutAName
+  let working ← forwardsWorkingOnItsOwnReply
+  return [grouped, control, working]
+
+end NatsTest.JetStream.Service

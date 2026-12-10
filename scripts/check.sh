@@ -469,9 +469,9 @@ if [[ "${NATS_LEAN_SLOW:-0}" == "1" ]]; then
   # package builds above do not produce them.  Each runs the public client
   # against a real broker or a test-controlled loopback peer: the run needs the
   # shell's `openssl` and `nats-server` on `PATH`; the nine transport-tcp
-  # direct-TLS executables link the shared `transport-tls` archive, while the
-  # four transport-ws `wss://` executables use `websocket-std`'s pinned `sc_tls`
-  # from `sc-tls-lean` (the WSS3 contract adds its own test-only terminator).
+  # direct-TLS executables link the shared `sc_tls` v0.6.0 OpenSSL bridge, as do
+  # the four transport-ws `wss://` executables (the WSS3 contract adds its own
+  # test-only terminator).
   # A step that blocks turns into a failed step rather
   # than a hung gate.  This is the slow set; the default gate skips it.
   step "packages/transport-ws: wss contracts (slow set)"
