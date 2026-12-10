@@ -392,6 +392,30 @@ their overlap rather than consuming an interface.
           ]
         }
       ]
+    },
+    {
+      "revision": 13,
+      "source": "#steering",
+      "reason": "The new handler-publish scenario needs its contract document alongside the driver",
+      "changes": [
+        {
+          "item": "S3",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Nats/Service/Handler.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean"
+          ],
+          "to": [
+            "Nats/Service/Handler.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/service-model",
@@ -466,7 +490,8 @@ their overlap rather than consuming an interface.
       "ownedPaths": [
         "Nats/Service/Handler.lean",
         "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
-        "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean"
+        "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+        "packages/transport-leanin/tests/L4-service.contract.md"
       ],
       "overlap": "serialize",
       "order": 2,
