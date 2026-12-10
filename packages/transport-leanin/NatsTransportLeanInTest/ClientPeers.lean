@@ -4167,6 +4167,235 @@ partial def ReconnectPeer.serve (p : ReconnectPeer) (hooks : Runtime.Hooks)
     (clock : Runtime.Clock) : Task.EAsync IO.Error Unit :=
   ReconnectPeer.serveFrom p hooks clock 0
 
+/-! ### The reconnect-controls peer
+
+The `L6` and `L7` contract drives one public client through the initial-retry
+controls and the retry budget's exhaustion on a plaintext `tcp` endpoint. One
+loopback listener per scenario numbers every accepted connection in acceptance
+order and speaks that connection's scripted dialogue:
+
+- the `L6` listener serves three rows the driver selects in order. The opt-in
+  row's first attempt ends before its greeting and its replacement greets and
+  answers the caller's `PING`s; the default row's attempt ends before its
+  greeting; the terminal-auth row greets with `auth_required` and drains.
+- the `L7` listener greets its initial session, answers the handshake and one
+  caller flush, then withholds the next flush's `PONG` and closes. Both
+  replacements are accepted and withheld from a greeting until the client's own
+  deadline closes them.
+
+Every parsed `CONNECT` and `PING` is recorded with its accepted connection, and
+the cumulative accept counter is the positive detector the scenarios assert
+against. The fixture reuses this module's loopback, close and line helpers; no
+broker or non-loopback service is involved. -/
+
+/-- One NATS command a reconnect-controls peer parsed, tagged with its connection. -/
+structure PolicyCommand where
+  /-- The zero-based accepted connection the command arrived on. -/
+  connection : Nat
+  /-- The command name this fixture models. -/
+  kind : String
+  deriving BEq
+
+/-- What a reconnect-controls peer observed across its accepted connections. -/
+structure PolicyObservation where
+  /-- How many connections the listener accepted, across every row. -/
+  accepted : Nat := 0
+  /-- Every parsed command, in arrival order across connections. -/
+  commands : List PolicyCommand := []
+  /-- Whether the initial `L7` session withheld a `PONG` and closed the carrier. -/
+  dropped : Bool := false
+
+/-- The scripted accept dialogues a reconnect-controls peer can speak. -/
+inductive PolicyScript where
+  /-- The `L6` initial-retry controls, selected row by row by the driver. -/
+  | initialRetry
+  /-- The `L7` established loss followed by two withheld replacements. -/
+  | deadlineExhaustion
+  deriving BEq
+
+/-- What one accepted connection speaks. -/
+private inductive PolicyDialogue where
+  /-- Accept and end the socket before any greeting. -/
+  | endBeforeGreeting
+  /-- Greet and answer every caller `PING`. -/
+  | greetAndServe
+  /-- Greet with `auth_required` and drain until the caller ends. -/
+  | authThenDrain
+  /-- Accept without a greeting and drain until the caller's deadline ends it. -/
+  | withholdGreeting
+
+/-- One loopback listener with a scripted reconnect-controls dialogue. -/
+structure PolicyPeer where
+  script : PolicyScript
+  listener : Runtime.Listener
+  /-- The loopback port the listener accepted on. -/
+  port : UInt16
+  log : EventLog
+  state : Std.Mutex PolicyObservation
+  /-- The `L6` row the driver is currently driving. -/
+  row : IO.Ref Nat
+  /-- How many connections the current `L6` row has had accepted. -/
+  rowCount : IO.Ref Nat
+
+/-- Bind a loopback listener for one scripted dialogue. Nothing is served until
+`serve` runs. -/
+def PolicyPeer.start (script : PolicyScript) : IO PolicyPeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ClientPeers: the reconnect-controls peer was bound to an IPv6 address")
+  return { script, listener, port, log := ← EventLog.new,
+           state := ← Std.Mutex.new {}, row := ← IO.mkRef 0,
+           rowCount := ← IO.mkRef 0 }
+
+/-- The peer's ordered event log so far. -/
+def PolicyPeer.events (p : PolicyPeer) : IO (List String) := p.log.read
+
+/-- Append one fixture event to the peer's log. -/
+def PolicyPeer.note (p : PolicyPeer) (name : String) : IO Unit := p.log.note name
+
+/-- The peer's parsed observation so far. -/
+def PolicyPeer.observation (p : PolicyPeer) : IO PolicyObservation :=
+  p.state.atomically do return (← get)
+
+/-- How many connections the peer has accepted so far. -/
+def PolicyPeer.accepted (p : PolicyPeer) : IO Nat := p.state.atomically do
+  return (← get).accepted
+
+/-- Select the `L6` row the next accepted connection belongs to. -/
+def PolicyPeer.selectRow (p : PolicyPeer) (row : Nat) : IO Unit := do
+  p.row.set row
+  p.rowCount.set 0
+
+/-- Count one accepted connection, reporting the count before it. -/
+private def PolicyPeer.recordAccepted (p : PolicyPeer) : IO Nat :=
+  p.state.atomically do
+    let s ← get
+    set { s with accepted := s.accepted + 1 }
+    return s.accepted
+
+private def PolicyPeer.record (p : PolicyPeer) (command : PolicyCommand) : IO Unit :=
+  p.state.atomically do
+    let s ← get
+    set { s with commands := s.commands ++ [command] }
+
+/-- Close an accepted carrier abruptly, ignoring the end's own failure, which is
+the client side already being gone. -/
+private def policyClose (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  let _ ← captureAs (Runtime.Io.closeWait conn)
+  pure ()
+
+/-- The greeting an authentication-required listener sends. -/
+private def policyAuthInfoLine : ByteArray :=
+  "INFO {\"auth_required\":true}\r\n".toUTF8
+
+/-- Read an accepted socket until its peer side ends. -/
+private partial def policyDrain (hooks : Runtime.Hooks) (conn : Runtime.Conn) :
+    Task.EAsync IO.Error Unit := do
+  match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
+  | .error _ => pure ()
+  | .ok none => pure ()
+  | .ok (some _) => policyDrain hooks conn
+
+/-- Answer one caller `PING`. -/
+private def policyPong (hooks : Runtime.Hooks) (conn : Runtime.Conn) :
+    Task.EAsync IO.Error Unit := do
+  let _ ← captureAs (Runtime.Conn.send conn hooks peerPongLine)
+  pure ()
+
+/-- Consume complete command lines, recording each and answering the scripted
+`PING`s.
+
+`answered` is the number of `PING`s already answered on this connection. The
+`L7` initial session answers its handshake `PING` and the first caller flush,
+then withholds the next flush's `PONG` and closes. The `L6` replacement answers
+every caller `PING`. -/
+private partial def policyRead (p : PolicyPeer) (hooks : Runtime.Hooks)
+    (index : Nat) (conn : Runtime.Conn) (buffer : String) (answered : Nat) :
+    Task.EAsync IO.Error Unit := do
+  match splitLine buffer with
+  | none =>
+    match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
+    | .error _ => pure ()
+    | .ok none => pure ()
+    | .ok (some bytes) =>
+      policyRead p hooks index conn (buffer ++ (String.fromUTF8? bytes).getD "") answered
+  | some (line, rest) =>
+    if line.startsWith "CONNECT " then do
+      peerLiftIO (p.record { connection := index, kind := "CONNECT" })
+      policyRead p hooks index conn rest answered
+    else if line == "PING" then do
+      peerLiftIO (p.record { connection := index, kind := "PING" })
+      if p.script == .initialRetry then do
+        policyPong hooks conn
+        policyRead p hooks index conn rest (answered + 1)
+      else if answered < 2 then do
+        policyPong hooks conn
+        policyRead p hooks index conn rest (answered + 1)
+      else do
+        peerLiftIO (p.state.atomically do
+          let s ← get
+          set { s with dropped := true })
+        policyClose conn
+    else
+      policyRead p hooks index conn rest answered
+
+/-- The dialogue one accepted connection speaks. -/
+private def policyDialogue (p : PolicyPeer) (row rowIndex : Nat) : PolicyDialogue :=
+  match p.script with
+  | .initialRetry =>
+    match row with
+    | 0 => if rowIndex == 0 then .endBeforeGreeting else .greetAndServe
+    | 1 => .endBeforeGreeting
+    | 2 => if rowIndex == 0 then .authThenDrain else .endBeforeGreeting
+    | _ => .endBeforeGreeting
+  | .deadlineExhaustion =>
+    if rowIndex == 0 then .greetAndServe else .withholdGreeting
+
+/-- Serve one accepted connection with its scripted dialogue. -/
+private def policyServe (p : PolicyPeer) (hooks : Runtime.Hooks)
+    (dialogue : PolicyDialogue) (index : Nat) (conn : Runtime.Conn) :
+    Task.EAsync IO.Error Unit := do
+  match dialogue with
+  | .endBeforeGreeting => do
+    peerLiftIO (p.note s!"connection {index} accepted and ended before the greeting")
+    policyClose conn
+  | .greetAndServe => do
+    match ← captureAs (Runtime.Conn.send conn hooks peerInfoLine) with
+    | .error _ => policyClose conn
+    | .ok () => do
+      peerLiftIO (p.note s!"connection {index} greeted")
+      policyRead p hooks index conn "" 0
+  | .authThenDrain => do
+    match ← captureAs (Runtime.Conn.send conn hooks policyAuthInfoLine) with
+    | .error _ => policyClose conn
+    | .ok () => do
+      peerLiftIO (p.note s!"connection {index} greeted with auth_required")
+      policyDrain hooks conn
+  | .withholdGreeting => do
+    peerLiftIO (p.note s!"connection {index} accepted and withheld its greeting")
+    policyDrain hooks conn
+
+/-- **Serve until the runtime stops.** One accept at a time; each scripted
+session runs on its own task so the next accept is already pending. -/
+private partial def PolicyPeer.serveFrom (p : PolicyPeer) (hooks : Runtime.Hooks)
+    (index : Nat) : Task.EAsync IO.Error Unit := do
+  let conn ← Runtime.Listener.accept p.listener hooks
+  let _ ← peerLiftIO (p.recordAccepted)
+  peerLiftIO (p.note s!"connection {index} accepted")
+  let row ← Task.EAsync.ofAsync (Task.Async.ofIO p.row.get)
+  let rowIndex ← Task.EAsync.ofAsync (Task.Async.ofIO
+    (p.rowCount.modifyGet fun count => (count, count + 1)))
+  let dialogue := policyDialogue p row rowIndex
+  let _ ← Task.MonadAsync.spawn (policyServe p hooks dialogue index conn)
+  PolicyPeer.serveFrom p hooks (index + 1)
+
+/-- **Serve until the runtime stops.** -/
+partial def PolicyPeer.serve (p : PolicyPeer) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Unit :=
+  PolicyPeer.serveFrom p hooks 0
+
 end NatsTransportLeanInTest.ClientPeers
 
 end

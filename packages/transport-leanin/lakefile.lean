@@ -59,9 +59,10 @@ module is compiled on its own: the modules it imports must be provided by a
 library.  The modules the executable roots import are therefore one library
 target, which is what compiles `NatsTransportLeanInTest.SmokePeer` and puts its
 olean on the search path the executable is elaborated against.  The globs name
-the library's eight modules one by one — `ChannelPeers`, `ClientPeers`,
+the library's ten modules one by one — `ChannelPeers`, `ClientPeers`,
 `JetStreamPeers`, `MachineHandler`, `ServicePeers`, `ContractJetStream`,
-`Smoke` and `SmokePeer` — so the default build compiles those,
+`ContractReconnectReplay`, `ContractReconnectPolicies`, `Smoke` and
+`SmokePeer` — so the default build compiles those,
 `ContractJetStream` included, and not the four non-default driver roots
 `ContractChannel`, `ContractClient`, `ContractService` and
 `ContractJetStreamRuntime`, each of which its own executable declares.
@@ -83,6 +84,7 @@ lean_lib NatsTransportLeanInTest where
              .one `NatsTransportLeanInTest.ServicePeers,
              .one `NatsTransportLeanInTest.ContractJetStream,
              .one `NatsTransportLeanInTest.ContractReconnectReplay,
+             .one `NatsTransportLeanInTest.ContractReconnectPolicies,
              .one `NatsTransportLeanInTest.Smoke,
              .one `NatsTransportLeanInTest.SmokePeer]
 

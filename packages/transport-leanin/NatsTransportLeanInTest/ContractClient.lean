@@ -1,6 +1,7 @@
 import NatsTransport.LeanIn.Client
 import NatsTransportLeanInTest.ClientPeers
 import NatsTransportLeanInTest.ContractReconnectReplay
+import NatsTransportLeanInTest.ContractReconnectPolicies
 import Nats.JetStream.Api
 import Nats.JetStream.Fetch
 import Nats.JetStream.Fetch.Json
@@ -30,7 +31,11 @@ reaches no broker. The `cross-call` selector opens the client under
 exists, and requires the second of two requests issued through separate
 `Runtime.runOn` calls to return its own answer. The `released-loop` selector
 starts the client on an owning loop, releases it, and requires a public publish
-and a public close on that client to report the typed closed cause.
+and a public close on that client to report the typed closed cause. The
+`reconnect-replay` selector drives one established loss and one replacement on
+each of the four carriers, and the `reconnect-controls` selector drives the
+initial-retry controls (`l6`) and the retry budget's exhausted deadline
+(`l7`) on the plaintext `tcp` route.
 
 Every relation is printed as one `CLIENT|<relation>|PASS|…` or
 `CLIENT|<relation>|FAIL|…` line and the selector ends with
@@ -7124,6 +7129,11 @@ def main (args : List String) : IO UInt32 :=
   | ["released-loop"] => runReleasedLoop
   | ["errors"] => runErrors
   | ["reconnect-replay"] => NatsTransportLeanInTest.ContractReconnectReplay.run
+  | ["reconnect-controls"] => NatsTransportLeanInTest.ContractReconnectPolicies.run []
+  | ["reconnect-controls", "l6"] =>
+    NatsTransportLeanInTest.ContractReconnectPolicies.run ["l6"]
+  | ["reconnect-controls", "l7"] =>
+    NatsTransportLeanInTest.ContractReconnectPolicies.run ["l7"]
   | selector => do
     IO.eprintln s!"client-contract|setup|unknown selector {selector}"
     return 2
