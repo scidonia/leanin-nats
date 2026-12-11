@@ -260,25 +260,25 @@ beside it.
 
 | result | declaration | what it states | witness |
 | --- | --- | --- | --- |
-| the handler's answer | `Handler.answer_satisfies_contract` (`Nats/Service/Handler.lean:117`) | an `Answer`'s own proof: its response block and bytes stand in the handler's contract relation to the payload they answer | examples `:140`, `:146`, the echo handler at a literal payload; `:168` at a contract naming a required block |
-| acceptance | `Session.request_adds_one_pending` (`Nats/Service/Session.lean:356`) | an accepted reply-bearing request is appended as one pending entry binding id, reply subject, payload, inbound header block, handler and acceptance proof, reported as `Outcome.scheduled`, and its id is recorded, with nothing emitted | example `:398`, a literal request at id `7` |
-| completion projection | `Session.completionPublishes` (`:452`) | a completion publishes the supplied response — its optional header block and bytes — once on the pending entry's own reply subject, or nothing when it carries `none`, and removes that entry | example `:531` (reply, id `7`), `:684` (`none`, same detector) |
-| exactly-once completion | `Session.complete_emits_exactly_once` (`:476`) | a pending request's first completion publishes the supplied response exactly once, and the repeat publishes nothing | example `:531`, id `7` completed twice |
-| the carried answer's contract | `Session.completeWith_publishes` (`:583`) | completing a pending entry with its handler's `Answer` publishes that answer's own response on the entry's reply subject, that block and those bytes stand in the entry's own contract relation to its stored payload, and the entry is consumed | example `:620`, the echo answer at id `7` |
-| no-answer completion | `Session.no_answer_completion_publishes_nothing` (`:658`) | a completion carrying `none` publishes nothing and releases the pending entry | example `:684`, the same id-`7` entry released |
-| no reply | `Session.request_without_reply_has_no_response` (`:727`) | a request whose reply is `none` publishes nothing | example `:754`, with a reply-bearing control that does publish |
-| interleaving | `Session.interleaved_completions_do_not_cross_talk` (`:825`) | two distinct pending requests completed one after the other publish each entry's own id, reply subject and response | example `:897`, two completions in the opposite order from acceptance |
-| drain | `Session.drain_waits_for_outstanding` (`:969`) | a drain from `open` with work outstanding moves to `draining`, keeps the pending list and emits nothing | example `:989`, the echo entry at id `7` |
-| drain completion | `Session.drain_closes_after_last_completion` (`:1021`) | completing the last pending request while draining emits that response and then `closed`, and the phase is `closed` | example `:1049`, the publish ordered before the close |
-| close refused | `Session.close_refuses_while_pending` (`:1087`) | a close with work outstanding is refused as `outstanding`, emits nothing and leaves the state unchanged | example `:1109`, the echo entry at id `7` |
-| close completed | `Session.close_completes_when_empty` (`:1137`) | a close of an `open` session with nothing pending moves to `closed` with exactly one `closed` effect and no refusal | example `:1152`, the default empty state |
-| the phase fence | `Session.nonopen_refuses_new_request` (`:1167`) | a request on a session that is not `open` emits nothing and is refused as `phase` | example `:1188`, the same literal request against a draining and a closed session, with an open control that emits the publish effect |
+| the handler's answer | `Handler.answer_satisfies_contract` (`Nats/Service/Handler.lean:134`) | an `Answer`'s own proof: its response block and bytes stand in the handler's contract relation to the payload they answer | examples `:157`, `:163`, the echo handler at a literal payload; `:185` at a contract naming a required block |
+| acceptance | `Session.request_adds_one_pending` (`Nats/Service/Session.lean:358`) | an accepted reply-bearing request is appended as one pending entry binding id, reply subject, payload, inbound header block, handler and acceptance proof, reported as `Outcome.scheduled`, and its id is recorded, with nothing emitted | example `:400`, a literal request at id `7` |
+| completion projection | `Session.completionPublishes` (`:454`) | a completion publishes the supplied response — its optional header block and bytes — once on the pending entry's own reply subject, or nothing when it carries `none`, and removes that entry | example `:533` (reply, id `7`), `:686` (`none`, same detector) |
+| exactly-once completion | `Session.complete_emits_exactly_once` (`:478`) | a pending request's first completion publishes the supplied response exactly once, and the repeat publishes nothing | example `:533`, id `7` completed twice |
+| the carried answer's contract | `Session.completeWith_publishes` (`:585`) | completing a pending entry with its handler's `Answer` publishes that answer's own response on the entry's reply subject, that block and those bytes stand in the entry's own contract relation to its stored payload, and the entry is consumed | example `:622`, the echo answer at id `7` |
+| no-answer completion | `Session.no_answer_completion_publishes_nothing` (`:660`) | a completion carrying `none` publishes nothing and releases the pending entry | example `:686`, the same id-`7` entry released |
+| no reply | `Session.request_without_reply_has_no_response` (`:729`) | a request whose reply is `none` publishes nothing | example `:756`, with a reply-bearing control that does publish |
+| interleaving | `Session.interleaved_completions_do_not_cross_talk` (`:827`) | two distinct pending requests completed one after the other publish each entry's own id, reply subject and response | example `:899`, two completions in the opposite order from acceptance |
+| drain | `Session.drain_waits_for_outstanding` (`:971`) | a drain from `open` with work outstanding moves to `draining`, keeps the pending list and emits nothing | example `:991`, the echo entry at id `7` |
+| drain completion | `Session.drain_closes_after_last_completion` (`:1023`) | completing the last pending request while draining emits that response and then `closed`, and the phase is `closed` | example `:1051`, the publish ordered before the close |
+| close refused | `Session.close_refuses_while_pending` (`:1089`) | a close with work outstanding is refused as `outstanding`, emits nothing and leaves the state unchanged | example `:1111`, the echo entry at id `7` |
+| close completed | `Session.close_completes_when_empty` (`:1139`) | a close of an `open` session with nothing pending moves to `closed` with exactly one `closed` effect and no refusal | example `:1154`, the default empty state |
+| the phase fence | `Session.nonopen_refuses_new_request` (`:1169`) | a request on a session that is not `open` emits nothing and is refused as `phase` | example `:1190`, the same literal request against a draining and a closed session, with an open control that emits the publish effect |
 
 The wildcard model mirrors the contract at every step: its `Contract.relates`
 operands are the reply, subject, payload and `List Response`, its handler's
 `respond` also takes the inbound header block, and its completion projection
 `Nats.Service.Wildcard.Session.completionPublishes`
-(`Nats/Service/Session.lean:1938`) is the newest of the wildcard model's fifteen
+(`Nats/Service/Session.lean:1940`) is the newest of the wildcard model's fifteen
 gated results, registered at `Nats/Service/Invariants.lean:81`.
 The inbound request's header block is stored on the entry and passed to the
 handler; neither the exact-key nor the wildcard relation takes it as an operand.

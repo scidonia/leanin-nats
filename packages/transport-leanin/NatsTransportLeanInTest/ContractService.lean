@@ -1,14 +1,17 @@
 import Std.Sync.Mutex
 import NatsTransport.LeanIn.Client
 import NatsTransport.LeanIn.Service
+import NatsTransport.S3Gate
 import NatsTransportLeanInTest.MachineHandler
 import NatsTransportLeanInTest.ServicePeers
 
 /-!
 # The `transport-leanin` service contract driver
 
-The `service` selector drives one request/reply exchange at the public service
-boundary against a real loopback `nats-server` 2.15.3.
+The `service` selector drives the C1 and C3–C6 service scenarios and the
+HP1–HP4 handler-publish and refused-publication scenarios at the public service
+boundary against a real loopback `nats-server` 2.15.3, except C5 and C6, which
+use a controlled `RecordingPeer`.
 
 The actor is a NATS application that starts two LeanIn clients — a responder
 connection and a caller connection — starts the public
@@ -649,10 +652,10 @@ the handler's block encodes to {answerHeaders.encodedSize} bytes" },
 
 /-! ## The `service` selector
 
-The `service` selector runs one real-broker request/reply scenario for C1 and
-then the concurrency, duplicate-key, refusal and rollback scenarios for C3–C6.
-Each scenario returns its relations; the selector prints them in order and
-reports one result line. -/
+The `service` selector runs the C1 request/reply scenario, the concurrency,
+duplicate-key, refusal and rollback scenarios for C3–C6, and the HP1–HP4
+handler-publish and refused-publication scenarios. Each scenario returns its
+relations; the selector prints them in order and reports one result line. -/
 
 /-- Run the C1 request/reply scenario against one real broker and read its
 trace while the broker is still running. -/
@@ -3125,12 +3128,6 @@ private def hasPublicationOnReply (events : List String) (reply : String) : Bool
     | "HPUB" :: _cid :: subject :: rest => subject == reply || rest.contains reply
     | _ => false
 
-/-- The service's publication-hold seam names. -/
-private def publicationSeamMode : String := "NATS_LEANIN_SERVICE_PUBLISH_TEST_MODE"
-
-/-- The publication seam's gate value. -/
-private def publicationSeamGate : String := "NATS_LEANIN_SERVICE_PUBLISH_TEST_GATE"
-
 /-- The service's admitted-to-shell handoff gate names. -/
 private def handoffSeamMode : String := "NATS_LEANIN_SERVICE_HANDOFF_TEST_MODE"
 
@@ -3147,10 +3144,28 @@ private partial def awaitSeam (live : Runtime.Clock) (name : String) (value : St
   let _ ← liftA (live.sleep 5)
   awaitSeam live name value deadline
 
-/-- Clear the publication seam so no later scenario inherits the hold. -/
-private def clearPublicationSeam : IO Unit := do
-  Std.Async.System.setEnvVar publicationSeamMode ""
-  Std.Async.System.setEnvVar publicationSeamGate ""
+/-- Await one gate cell's entry signal, bounded. -/
+private def gateEntered (live : Runtime.Clock) (bound : Std.Time.Millisecond.Offset)
+    (cell : LeanIn.Task.Sync.Semaphore) : Task.EAsync IO.Error Bool := do
+  match ← waitBounded live bound (LeanIn.Task.Sync.Semaphore.acquire cell) with
+  | some () => pure true
+  | none => pure false
+
+/-- Release both gate cells and clear any gate the service did not consume, so
+no later scenario inherits a parked publication or fault callback. -/
+private def clearGate (executor : Runtime.Executor 1024)
+    (holder : IO.Ref (Option NatsTransport.Gate)) : IO Unit := do
+  let release (gate : NatsTransport.Gate) : IO Unit := do
+    LeanIn.Task.Sync.Semaphore.release gate.publicationRelease
+      (Runtime.sharedPush executor)
+    LeanIn.Task.Sync.Semaphore.release gate.faultRelease
+      (Runtime.sharedPush executor)
+  match ← holder.get with
+  | some gate => release gate
+  | none => pure ()
+  match ← NatsTransport.take with
+  | some gate => release gate
+  | none => pure ()
 
 /-- Clear the handoff seam so no later scenario inherits the hold. -/
 private def clearHandoffSeam : IO Unit := do
@@ -3184,7 +3199,8 @@ private structure DrainGateObservation where
 the drain are public actions against the loopback broker; the publication
 callback is held by the service's own test seam, not by network backpressure. -/
 private def drainGateBody (executor : Runtime.Executor 1024) (live : Runtime.Clock)
-    (controls : NatsTransportLeanInTest.ServicePeers.DrainControls) (port : UInt16) :
+    (controls : NatsTransportLeanInTest.ServicePeers.DrainControls)
+    (gateHolder : IO.Ref (Option NatsTransport.Gate)) (port : UInt16) :
     Task.EAsync IO.Error DrainGateObservation := do
   let config : Nats.Transport.LeanIn.Config :=
     { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000, inboxId := "drain" }
@@ -3197,15 +3213,14 @@ private def drainGateBody (executor : Runtime.Executor 1024) (live : Runtime.Clo
       let _ ← captureClient (Nats.Transport.LeanIn.Client.close responder)
       throw (IO.userError s!"the drain caller client did not start: {error.message}")
     | .ok client => pure client
-  liftIO (Std.Async.System.setEnvVar publicationSeamMode "hold")
-  liftIO (Std.Async.System.setEnvVar publicationSeamGate "")
+  let gate ← liftIO NatsTransport.arm
+  liftIO (gateHolder.set (some gate))
   let startResult ← captureClient
     (Nats.Transport.LeanIn.Service.startMachine responder controls
       [NatsTransportLeanInTest.ServicePeers.drainBundle]
       [NatsTransportLeanInTest.ServicePeers.drainSubject])
   match startResult with
   | .error error =>
-    liftIO clearPublicationSeam
     let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close caller)
     let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close responder)
     return { start := .error error, requestIssued := false, entered := false,
@@ -3226,10 +3241,12 @@ private def drainGateBody (executor : Runtime.Executor 1024) (live : Runtime.Clo
     let _ ← liftA (live.sleep 50)
     let pendingWhileHandler ← taskPending drainTask
     liftIO (LeanIn.Task.Join.resolve controls.gate.cell (Runtime.sharedPush executor) ())
-    let publicationHeld ← awaitSeam live publicationSeamGate "entered"
-      ((← liftIO IO.monoMsNow) + drainEventBound * 2)
+    let publicationHeld ← gateEntered live drainHandlerBound gate.publicationEntered
+    unless publicationHeld do
+      throw (IO.userError "the publication gate did not report entry")
     let pendingWhilePublication ← taskPending drainTask
-    liftIO (Std.Async.System.setEnvVar publicationSeamGate "released")
+    liftIO (LeanIn.Task.Sync.Semaphore.release gate.publicationRelease
+      (Runtime.sharedPush executor))
     let requestResult ← waitBounded live drainAbruptBound (LeanIn.Task.Async.await requestTask)
     let drainResult ← waitBounded live drainAbruptBound (LeanIn.Task.Async.await drainTask)
     let requestAnswered := match requestResult with
@@ -3239,7 +3256,6 @@ private def drainGateBody (executor : Runtime.Executor 1024) (live : Runtime.Clo
             NatsTransportLeanInTest.ServicePeers.drainAnswerSuffix
       | _ => false
     let flush ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.flush responder)
-    liftIO clearPublicationSeam
     let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close caller)
     let close ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close responder)
     return { start := .ok (), requestIssued := true, entered, pendingWhileHandler,
@@ -3283,17 +3299,18 @@ private def runDrainGate : IO (List Relation) := do
   let gate ← newTask Unit
   let entered ← newTask Unit
   let entries ← IO.mkRef 0
+  let gateHolder ← IO.mkRef (none : Option NatsTransport.Gate)
   let controls : NatsTransportLeanInTest.ServicePeers.DrainControls :=
     { gate := gate, entered := entered, entries := entries }
-  let outcome ← try
+  let outcome ←
     withBroker fun broker => do
       let hooks ← Runtime.Hooks.new
       let live := Runtime.Clock.live hooks
       let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-      try Runtime.run executor (drainGateBody executor live controls broker.port)
-      finally stopRuntime "SERVICE"
-  finally
-    clearPublicationSeam
+      try Runtime.run executor (drainGateBody executor live controls gateHolder broker.port)
+      finally
+        clearGate executor gateHolder
+        stopRuntime "SERVICE"
   match outcome with
   | .error error => throw (IO.userError s!"the drain gate scenario did not complete: {error}")
   | .ok observation => pure (drainGateRelations observation)
@@ -4353,20 +4370,1134 @@ private def runFailure : IO UInt32 := do
   catch error =>
     setupFailure s!"failure: {error}"
 
-/-- Run the C1 and C3–C6 scenarios and report every relation. -/
+/-! ## Handler-issued publications (HP1–HP4)
+
+The publisher-aware `IO` route runs the handler's `respondWithPublish` with an
+invocation-local `publish(subject, payload)` action. The handler's calls append
+while it runs; after it returns its one ordinary `Answer`, the adapter sends the
+appended messages in append order on the responder connection before completing
+the entry and publishing the answer.
+
+These scenarios drive that route through public clients only. Each one first
+establishes its publication detector with a marker published through the
+responder client's own public connection and consumed on the caller's exact
+subscription, so an absent handler message is evidence about the handler rather
+than about the detector. The broker trace supplies the accepted connection, the
+subject and reply relation, the body sizes and the publication order; a trace
+size is never read as byte equality. -/
+
+/-- The exact subject the queued-publication scenarios serve. -/
+private def publishSubject : String := "transport.leanin.service.publish"
+
+/-- The control subject of the limited-broker scenarios. -/
+private def publishControlSubject : String := "transport.leanin.service.publish.control"
+
+/-- The first side subject a handler queues. -/
+private def publishSideA : String := "transport.leanin.service.publish.side.a"
+
+/-- The second side subject a handler queues. -/
+private def publishSideB : String := "transport.leanin.service.publish.side.b"
+
+/-- The side subject the refused first queued message names. -/
+private def publishOversizeSide : String := "transport.leanin.service.publish.side.oversize"
+
+/-- The tail side subject the refused flush must not reach. -/
+private def publishTail : String := "transport.leanin.service.publish.side.tail"
+
+/-- The queue-group scenario's own request subject. -/
+private def publishGroupSubject : String := "transport.leanin.service.publish.group"
+
+/-- The held-failing scenario's control subject. -/
+private def publishGateControlSubject : String := "transport.leanin.service.publish.gate.control"
+
+/-- The held-failing scenario's request subject. -/
+private def publishGateSubject : String := "transport.leanin.service.publish.gate"
+
+/-- The one explicit queue group of the queue-group scenario. -/
+private def publishQueueGroup : String := "transport-leanin-publish-group"
+
+/-- The caller's request payload. -/
+private def publishRequestPayload : ByteArray := "transport-leanin publish request".toUTF8
+
+/-- The suffix the handler appends to its answer. -/
+private def publishSuffix : ByteArray := " | published".toUTF8
+
+/-- The answer the request must receive. -/
+private def publishAnswerBytes : ByteArray := publishRequestPayload ++ publishSuffix
+
+/-- The first queued side payload. -/
+private def publishSidePayloadA : ByteArray := "transport-leanin handler side A".toUTF8
+
+/-- The second queued side payload. -/
+private def publishSidePayloadB : ByteArray := "transport-leanin handler side B".toUTF8
+
+/-- The in-limit marker published on each side subject before the request. -/
+private def publishMarkerPayload : ByteArray := "transport-leanin side marker".toUTF8
+
+/-- The 512-byte first queued payload the 128-byte broker refuses. -/
+private def publishOversizePayload : ByteArray :=
+  (String.ofList (List.replicate 512 'p')).toUTF8
+
+/-- The small otherwise publishable tail payload. -/
+private def publishTailPayload : ByteArray := "transport-leanin tail payload".toUTF8
+
+/-- The in-limit marker on the tail subject; its size differs from the tail's. -/
+private def publishMarkerTailPayload : ByteArray := "transport-leanin tail marker".toUTF8
+
+/-- The control request's in-limit payload. -/
+private def publishControlPayload : ByteArray := "control".toUTF8
+
+/-- The control answer's suffix. -/
+private def publishControlSuffix : ByteArray := " | control".toUTF8
+
+/-- The control answer this request must receive. -/
+private def publishControlAnswer : ByteArray :=
+  publishControlPayload ++ publishControlSuffix
+
+/-- The payload limit the limited broker advertises. -/
+private def publishLimit : Nat := 128
+
+/-- The caller's request deadline. -/
+private def publishRequestTimeoutMs : Nat := 5000
+
+/-- The driver's bound on a drain or request observation. -/
+private def publishObservationBound : Std.Time.Millisecond.Offset := 15000
+
+/-- The bound on a delivery that must follow the settled request. -/
+private def publishDeliveryBound : Std.Time.Millisecond.Offset := 2000
+
+/-- The bound on a side reader's registration signal. -/
+private def publishReadyBound : Std.Time.Millisecond.Offset := 5000
+
+/-- The bound on the broker trace poll. -/
+private def publishTraceBoundMs : Nat := 3000
+
+/-- The quiet window in which an absent publication would be observed. -/
+private def publishQuietWindowMs : Nat := 500
+
+/-- The exact public fault text a payload over the advertised limit renders,
+taken from the client's own `ClientError.message` rather than retyped. -/
+private def publishLimitFault : String :=
+  "the service publication failed: " ++
+    Nats.Transport.LeanIn.ClientError.message
+      (.command (.connection
+        s!"publish: the payload is {publishOversizePayload.size} bytes and the server accepts at most \
+{publishLimit}"))
+
+/-- A contract binding the answer to this request's payload plus a suffix. -/
+private def publishContract (suffix : ByteArray) : Nats.Service.Contract where
+  accepts := fun _ => true
+  relates := fun request _ response => response = request ++ suffix
+
+/-- A handler that queues its side messages through the publisher it is given
+and returns its one ordinary answer. -/
+private def publishQueuedHandler (subject : String) (suffix : ByteArray)
+    (first second : Option (String × ByteArray)) : Nats.Service.Handler where
+  subject
+  contract := publishContract suffix
+  respond := fun payload _ _ =>
+    pure ⟨{ headers := none, bytes := payload ++ suffix }, rfl⟩
+  respondWithPublish := fun publish payload _ _ => do
+    match first with
+    | some (side, bytes) => publish side bytes
+    | none => pure ()
+    match second with
+    | some (side, bytes) => publish side bytes
+    | none => pure ()
+    pure ⟨{ headers := none, bytes := payload ++ suffix }, rfl⟩
+
+/-- The two-pair handler of the plaintext-broker scenarios. -/
+private def publishQueuedSideHandler : Nats.Service.Handler :=
+  publishQueuedHandler publishSubject publishSuffix
+    (some (publishSideA, publishSidePayloadA))
+    (some (publishSideB, publishSidePayloadB))
+
+/-- The in-limit control handler. -/
+private def publishControlHandler : Nats.Service.Handler :=
+  publishQueuedHandler publishControlSubject publishControlSuffix none none
+
+/-- The queue-group scenario's two-pair handler, on its own request key. -/
+private def publishGroupHandler : Nats.Service.Handler :=
+  publishQueuedHandler publishGroupSubject publishSuffix
+    (some (publishSideA, publishSidePayloadA))
+    (some (publishSideB, publishSidePayloadB))
+
+/-- The held-failing scenario's control handler. -/
+private def publishGateControlHandler : Nats.Service.Handler :=
+  publishQueuedHandler publishGateControlSubject publishControlSuffix none none
+
+/-- The held-failing scenario's refused handler, on its own request key. -/
+private def publishGateHandler : Nats.Service.Handler :=
+  publishQueuedHandler publishGateSubject publishSuffix
+    (some (publishOversizeSide, publishOversizePayload))
+    (some (publishTail, publishTailPayload))
+
+/-- The handler whose first queued publication the limited broker refuses. -/
+private def publishRefusedHandler : Nats.Service.Handler :=
+  publishQueuedHandler publishSubject publishSuffix
+    (some (publishOversizeSide, publishOversizePayload))
+    (some (publishTail, publishTailPayload))
+
+/-- The service routing the exact key to the two-pair handler. -/
+private def publishQueuedService : Nats.Service.Service where
+  handlerFor := fun key =>
+    if key = publishSubject then some publishQueuedSideHandler else none
+  handlerFor_is_keyed := by
+    intro key found h
+    by_cases hs : key = publishSubject
+    · simp [hs] at h
+      cases h
+      rw [hs]
+      rfl
+    · simp [hs] at h
+
+/-- The control service whose answer is an ordinary unheld publication. -/
+private def publishControlService : Nats.Service.Service where
+  handlerFor := fun key =>
+    if key = publishControlSubject then some publishControlHandler else none
+  handlerFor_is_keyed := by
+    intro key found h
+    by_cases hs : key = publishControlSubject
+    · simp [hs] at h
+      cases h
+      rw [hs]
+      rfl
+    · simp [hs] at h
+
+/-- The service routing the queue-group key to its two-pair handler. -/
+private def publishGroupService : Nats.Service.Service where
+  handlerFor := fun key =>
+    if key = publishGroupSubject then some publishGroupHandler else none
+  handlerFor_is_keyed := by
+    intro key found h
+    by_cases hs : key = publishGroupSubject
+    · simp [hs] at h
+      cases h
+      rw [hs]
+      rfl
+    · simp [hs] at h
+
+/-- The held-failing scenario's unarmed control service. -/
+private def publishGateControlService : Nats.Service.Service where
+  handlerFor := fun key =>
+    if key = publishGateControlSubject then some publishGateControlHandler else none
+  handlerFor_is_keyed := by
+    intro key found h
+    by_cases hs : key = publishGateControlSubject
+    · simp [hs] at h
+      cases h
+      rw [hs]
+      rfl
+    · simp [hs] at h
+
+/-- The held-failing scenario's armed service on its own request key. -/
+private def publishGateService : Nats.Service.Service where
+  handlerFor := fun key =>
+    if key = publishGateSubject then some publishGateHandler else none
+  handlerFor_is_keyed := by
+    intro key found h
+    by_cases hs : key = publishGateSubject
+    · simp [hs] at h
+      cases h
+      rw [hs]
+      rfl
+    · simp [hs] at h
+
+/-- The service routing the control key and the refused-flush key. -/
+private def publishFailureService : Nats.Service.Service where
+  handlerFor := fun key =>
+    if key = publishControlSubject then some publishControlHandler
+    else if key = publishSubject then some publishRefusedHandler
+    else none
+  handlerFor_is_keyed := by
+    intro key found h
+    by_cases hc : key = publishControlSubject
+    · simp [hc] at h
+      cases h
+      rw [hc]
+      rfl
+    · by_cases hf : key = publishSubject
+      · simp [hf] at h
+        cases h
+        rw [hf]
+        rfl
+      · simp [hc, hf] at h
+
+/-- Open the responder and caller clients on the broker's loopback endpoint. -/
+private def openPublishClients (tag : String) (port : UInt16) :
+    Task.EAsync IO.Error (Nats.Transport.LeanIn.Client × Nats.Transport.LeanIn.Client) := do
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000, inboxId := tag }
+  let responder ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error =>
+      throw (IO.userError s!"the {tag} responder client did not start: {error.message}")
+    | .ok client => pure client
+  let caller ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error => do
+      let _ ← captureClient (Nats.Transport.LeanIn.Client.close responder)
+      throw (IO.userError s!"the {tag} caller client did not start: {error.message}")
+    | .ok client => pure client
+  pure (responder, caller)
+
+/-- Subscribe the caller to one exact side subject. -/
+private def subscribePublishSubject (caller : Nats.Transport.LeanIn.Client) (subject : String) :
+    Task.EAsync IO.Error Nats.Transport.LeanIn.Subscription := do
+  match ← captureClient (Nats.Transport.LeanIn.Client.subscribe caller subject) with
+    | .error error =>
+      throw (IO.userError s!"the caller could not subscribe on {repr subject}: {error.message}")
+    | .ok subscription => pure subscription
+
+/-- Await one delivery on a subscription, bounded. -/
+private def deliveryWithin (live : Runtime.Clock) (bound : Std.Time.Millisecond.Offset)
+    (subscription : Nats.Transport.LeanIn.Subscription) :
+    Task.EAsync IO.Error (Option Nats.Msg) := do
+  match ← waitBounded live bound
+      (Nats.Transport.LeanIn.Subscription.next subscription) with
+  | some (.ok message) => pure message
+  | some (.error _) => pure none
+  | none => pure none
+
+/-- Whether one read delivered exactly the expected bytes. -/
+private def deliveredExactly (read : Option Nats.Msg) (expected : ByteArray) : Bool :=
+  match read with
+  | some message => message.payload.toByteArray == expected
+  | none => false
+
+/-- The delivery a bounded, spawned subscription read carried. -/
+private def readDelivery
+    (read : Option (Except Nats.Transport.LeanIn.ClientError (Option Nats.Msg))) :
+    Option Nats.Msg :=
+  match read with
+  | some (.ok message) => message
+  | _ => none
+
+/-- A side reader armed before the request. It resolves `ready` once its
+`Subscription.next` step has registered a waiter (or completed synchronously),
+and returns the delivery it received. -/
+private def sideReader (subscription : Nats.Transport.LeanIn.Subscription)
+    (ready : LeanIn.Task.Join Unit) :
+    Task.EAsync Nats.Transport.LeanIn.ClientError (Option Nats.Msg) :=
+  ⟨fun k ctx => do
+    (Nats.Transport.LeanIn.Subscription.next subscription).step
+      (fun result ctx' => do
+        let message := match result with
+          | .ok message => message
+          | .error _ => none
+        k (.ok message) ctx') ctx
+    LeanIn.Task.Join.resolve ready ctx.resume ()⟩
+
+/-- Whether the caller's request settled with exactly the expected bytes and no
+header block. -/
+private def requestAnsweredExactly
+    (result : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult))
+    (expected : ByteArray) : Bool :=
+  match result with
+  | some (.ok (.ok message)) =>
+    message.payload.toByteArray == expected && message.headers == none
+  | _ => false
+
+/-- Publish one in-limit marker through the responder's public connection and
+consume its exact bytes on the caller's subscription. -/
+private def publishMarkerWithin (live : Runtime.Clock)
+    (running : Nats.Transport.LeanIn.Service.Responder)
+    (subscription : Nats.Transport.LeanIn.Subscription)
+    (subject : String) (payload : ByteArray) : Task.EAsync IO.Error Bool := do
+  match ← captureClient (Nats.Transport.LeanIn.Client.publish
+      (Nats.Transport.LeanIn.Service.Responder.client running) subject payload) with
+  | .error _ => pure false
+  | .ok () =>
+    pure (deliveredExactly (← deliveryWithin live publishDeliveryBound subscription) payload)
+
+/-- The publication rows on one subject and body size on one accepted
+connection. -/
+private def rowsOnConnection (publications : List Publication) (subject : String)
+    (size : Nat) (cid : Nat) : List Publication :=
+  publications.filter (fun (publication : Publication) =>
+    publication.subject == subject && publication.reply.isNone &&
+      publication.size == size && publication.cid == cid)
+
+/-- Every publication on one subject on one accepted connection, whatever its
+body size or reply field. -/
+private def publicationsOnConnection (publications : List Publication) (subject : String)
+    (cid : Nat) : List Publication :=
+  publications.filter (fun (publication : Publication) =>
+    publication.subject == subject && publication.cid == cid)
+
+/-! ### HP1 and HP2: the queued pairs precede the answer -/
+
+/-- What one queued-publication scenario observed through the public routes. -/
+private structure QueuedPublishObservation where
+  /-- The public service start result. -/
+  start : Except Nats.Transport.LeanIn.ClientError Unit
+  /-- Whether the request was issued. -/
+  requestIssued : Bool
+  /-- Whether both markers were delivered with their exact bytes. -/
+  markers : Bool
+  /-- Whether both side readers registered before the request was issued. -/
+  readersArmed : Bool
+  /-- Whether each side subscription yielded its own queued payload. -/
+  sides : Bool
+  /-- The request's settlement. -/
+  answer : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+  /-- The responder's drain. -/
+  drain : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+
+/-- Drive one request through the publisher-aware route, with the queue-group
+entry point when a group is supplied. -/
+private def queuedPublishBody (live : Runtime.Clock) (tag requestSubject : String)
+    (service : Nats.Service.Service) (queueGroup : Option String)
+    (port : UInt16) : Task.EAsync IO.Error QueuedPublishObservation := do
+  let (responder, caller) ← openPublishClients tag port
+  let sideA ← subscribePublishSubject caller publishSideA
+  let sideB ← subscribePublishSubject caller publishSideB
+  let startResult ← match queueGroup with
+    | some group =>
+      captureClient (Nats.Transport.LeanIn.Service.startQueueGroup responder
+        service [requestSubject] group)
+    | none =>
+      captureClient (Nats.Transport.LeanIn.Service.start responder service
+        [requestSubject])
+  match startResult with
+  | .error error => do
+    let _ ← captureClient (Nats.Transport.LeanIn.Client.close caller)
+    let _ ← captureClient (Nats.Transport.LeanIn.Client.close responder)
+    return { start := .error error, requestIssued := false, markers := false,
+             readersArmed := false, sides := false, answer := none, drain := none }
+  | .ok running => do
+    let markerA ← publishMarkerWithin live running sideA publishSideA publishMarkerPayload
+    let markerB ← publishMarkerWithin live running sideB publishSideB publishMarkerPayload
+    let requestCell ← liftIO (LeanIn.Task.Join.new
+      (α := Except Nats.Transport.LeanIn.ClientError Nats.RequestResult))
+    let requestToken ← liftIO LeanIn.Task.Cancel.new
+    let requestTask : LeanIn.Task.Task
+        (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult) :=
+      ⟨requestCell, requestToken⟩
+    let readyCellA ← liftIO (LeanIn.Task.Join.new (α := Unit))
+    let readyCellB ← liftIO (LeanIn.Task.Join.new (α := Unit))
+    let readyTokenA ← liftIO LeanIn.Task.Cancel.new
+    let readyTokenB ← liftIO LeanIn.Task.Cancel.new
+    let readyTaskA : LeanIn.Task.Task Unit := ⟨readyCellA, readyTokenA⟩
+    let readyTaskB : LeanIn.Task.Task Unit := ⟨readyCellB, readyTokenB⟩
+    let sideATask ← spawnClient (sideReader sideA readyCellA)
+    let sideBTask ← spawnClient (sideReader sideB readyCellB)
+    let armedA ← waitBounded live publishReadyBound
+      (LeanIn.Task.Async.await readyTaskA)
+    let armedB ← waitBounded live publishReadyBound
+      (LeanIn.Task.Async.await readyTaskB)
+    unless armedA.isSome && armedB.isSome do
+      throw (IO.userError "the side readers did not register before the request")
+    let readersArmed := armedA.isSome && armedB.isSome
+    let issue : LeanIn.Task.Async Unit :=
+      ⟨fun k ctx =>
+        (Nats.Transport.LeanIn.Client.request caller requestSubject publishRequestPayload
+          publishRequestTimeoutMs).step
+          (fun result ctx' => do
+            LeanIn.Task.Join.resolve requestCell ctx'.resume result
+            k () ctx') ctx⟩
+    let _ ← Task.EAsync.ofAsync (Task.Async.spawn issue)
+    let sideARead ← waitBounded live publishDeliveryBound
+      (LeanIn.Task.Async.await sideATask)
+    let sideBRead ← waitBounded live publishDeliveryBound
+      (LeanIn.Task.Async.await sideBTask)
+    let sideADelivery := readDelivery sideARead
+    let sideBDelivery := readDelivery sideBRead
+    let sides := deliveredExactly sideADelivery publishSidePayloadA &&
+      deliveredExactly sideBDelivery publishSidePayloadB
+    let answer ← waitBounded live publishObservationBound
+      (LeanIn.Task.Async.await requestTask)
+    let drain ← waitBounded live publishObservationBound
+      (Nats.Transport.LeanIn.Service.Responder.drain running)
+    let _ ← captureClient (Nats.Transport.LeanIn.Client.close caller)
+    let _ ← captureClient (Nats.Transport.LeanIn.Client.close responder)
+    return { start := .ok (), requestIssued := true,
+             markers := markerA && markerB, readersArmed, sides, answer, drain }
+
+/-- The HP1/HP2 relations: the markers prove the detector and the responder
+connection; the two side publications are on that connection in append order
+before exactly one answer on the request's parsed reply field. -/
+private def queuedPublishRelations (relationPrefix route requestSubject : String)
+    (observation : QueuedPublishObservation) (rows : List TraceRow) : List Relation :=
+  let publications := publicationsOf rows
+  let requestRows := publications.filter (fun (publication : Publication) =>
+    publication.subject == requestSubject && publication.reply.isSome)
+  let requestRow := requestRows.head?
+  let answerRows := match requestRow with
+    | some request => match request.reply with
+      | some reply => publications.filter (fun (publication : Publication) =>
+          publication.subject == reply)
+      | none => []
+    | none => []
+  let responderConnection : Option Nat := answerRows.head?.map
+    (fun (publication : Publication) => publication.cid)
+  let markerRowsA := match responderConnection with
+    | some cid => rowsOnConnection publications publishSideA publishMarkerPayload.size cid
+    | none => []
+  let markerRowsB := match responderConnection with
+    | some cid => rowsOnConnection publications publishSideB publishMarkerPayload.size cid
+    | none => []
+  let sideRowsA := match responderConnection with
+    | some cid => rowsOnConnection publications publishSideA publishSidePayloadA.size cid
+    | none => []
+  let sideRowsB := match responderConnection with
+    | some cid => rowsOnConnection publications publishSideB publishSidePayloadB.size cid
+    | none => []
+  let requestIndex := publications.findIdx? (fun (publication : Publication) =>
+    publication.subject == requestSubject && publication.reply.isSome)
+  let markerIndexA := match responderConnection with
+    | some cid => publications.findIdx? (fun (publication : Publication) =>
+        publication.subject == publishSideA && publication.reply.isNone &&
+          publication.size == publishMarkerPayload.size && publication.cid == cid)
+    | none => none
+  let markerIndexB := match responderConnection with
+    | some cid => publications.findIdx? (fun (publication : Publication) =>
+        publication.subject == publishSideB && publication.reply.isNone &&
+          publication.size == publishMarkerPayload.size && publication.cid == cid)
+    | none => none
+  let sideIndexA := match responderConnection with
+    | some cid => publications.findIdx? (fun (publication : Publication) =>
+        publication.subject == publishSideA && publication.reply.isNone &&
+          publication.size == publishSidePayloadA.size && publication.cid == cid)
+    | none => none
+  let sideIndexB := match responderConnection with
+    | some cid => publications.findIdx? (fun (publication : Publication) =>
+        publication.subject == publishSideB && publication.reply.isNone &&
+          publication.size == publishSidePayloadB.size && publication.cid == cid)
+    | none => none
+  let answerIndex := match requestRow with
+    | some request => match request.reply with
+      | some reply => publications.findIdx? (fun (publication : Publication) =>
+          publication.subject == reply)
+      | none => none
+    | none => none
+  let markersBeforeRequest := match markerIndexA, markerIndexB, requestIndex with
+    | some first, some second, some request =>
+      first < request && second < request
+    | _, _, _ => false
+  let fifo := match requestIndex, sideIndexA, sideIndexB, answerIndex with
+    | some request, some first, some second, some answer =>
+      request < first && first < second && second < answer
+    | _, _, _, _ => false
+  let answerBound := match requestRow, answerRows.head? with
+    | some request, some answer =>
+      answer.reply.isNone && answer.headerSize == 0 &&
+        answer.size == publishAnswerBytes.size &&
+        some answer.cid == responderConnection && answer.cid != request.cid
+    | _, _ => false
+  let answered := requestAnsweredExactly observation.answer publishAnswerBytes
+  [ { name := s!"{relationPrefix}-start",
+      holds := observation.start.isOk && observation.requestIssued,
+      detail := s!"{route}: {renderStart observation.start}; the public request was \
+issued = {observation.requestIssued}" },
+    { name := s!"{relationPrefix}-marker",
+      holds := observation.markers && markerRowsA.length == 1 &&
+        markerRowsB.length == 1 && markersBeforeRequest,
+      detail := s!"the markers were delivered with their exact bytes = \
+{observation.markers}; the parsed trace carries {markerRowsA.length} marker PUB(s) on \
+{repr publishSideA} and {markerRowsB.length} on {repr publishSideB}, before the request \
+PUB = {markersBeforeRequest}" },
+    { name := s!"{relationPrefix}-side-deliveries",
+      holds := observation.readersArmed && observation.sides,
+      detail := s!"both side readers registered before the request = \
+{observation.readersArmed}; each of the caller's two side subscriptions yielded its own \
+queued payload = {observation.sides}" },
+    { name := s!"{relationPrefix}-responder-publications",
+      holds := sideRowsA.length == 1 && sideRowsB.length == 1,
+      detail := s!"on the responder connection {repr responderConnection} the parsed trace \
+carries {sideRowsA.length} PUB(s) on {repr publishSideA} with the first payload's body size \
+and {sideRowsB.length} on {repr publishSideB} with the second's" },
+    { name := s!"{relationPrefix}-fifo-before-answer",
+      holds := requestRows.length == 1 && fifo && answerBound && answerRows.length == 1,
+      detail := s!"the parsed trace carries {requestRows.length} request PUB(s) on \
+{repr requestSubject} with a reply field; the request PUB index {repr requestIndex} precedes \
+the side PUB indexes {repr sideIndexA}/{repr sideIndexB}, which precede the answer index \
+{repr answerIndex} = {fifo}; exactly one answer publication on the request's parsed reply \
+field with the answer's body size, no header block and on the responder connection = \
+{answerBound}; the reply field carried {answerRows.length} publication(s)" },
+    { name := s!"{relationPrefix}-answer-once",
+      holds := answered && answerRows.length == 1,
+      detail := s!"{renderFailureRequest observation.answer}; the request's parsed reply \
+field carried {answerRows.length} publication(s)" } ]
+
+/-! ### HP3: the refused first publication faults once and drops the tail -/
+
+/-- What the refused-flush scenario observed through the public routes. -/
+private structure PublishFailureObservation where
+  /-- The public service start result. -/
+  start : Except Nats.Transport.LeanIn.ClientError Unit
+  /-- The in-limit control request's settlement. -/
+  control : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+  /-- The failing request's settlement. -/
+  failing : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+  /-- Whether the marker on the refused message's subject was delivered. -/
+  oversizeMarker : Bool
+  /-- Whether the marker on the tail subject was delivered. -/
+  tailMarker : Bool
+  /-- Whether a later delivery appeared on the refused message's subject. -/
+  oversizeAfterRequest : Bool
+  /-- Whether a later delivery appeared on the tail subject. -/
+  tailAfterRequest : Bool
+  /-- The fault `nextFault` reported. -/
+  fault : Option String
+  /-- Whether a fault arrived inside the bound. -/
+  faultObserved : Bool
+  /-- The responder's drain. -/
+  drain : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  /-- The post-close fault read. -/
+  finalFault : Option String
+  /-- Whether the post-close read returned inside the bound. -/
+  finalFaultObserved : Bool
+
+/-- Drive the control request and the refused-flush request on one limited
+broker. -/
+private def publishFailureBody (live : Runtime.Clock) (port : UInt16) :
+    Task.EAsync IO.Error PublishFailureObservation := do
+  let (responder, caller) ← openPublishClients "publish-failure" port
+  let oversizeSub ← subscribePublishSubject caller publishOversizeSide
+  let tailSub ← subscribePublishSubject caller publishTail
+  let startResult ← captureClient
+    (Nats.Transport.LeanIn.Service.start responder publishFailureService
+      [publishControlSubject, publishSubject])
+  match startResult with
+  | .error error => do
+    let _ ← captureClient (Nats.Transport.LeanIn.Client.close caller)
+    let _ ← captureClient (Nats.Transport.LeanIn.Client.close responder)
+    return { start := .error error, control := none, failing := none,
+             oversizeMarker := false, tailMarker := false,
+             oversizeAfterRequest := false, tailAfterRequest := false,
+             fault := none, faultObserved := false, drain := none,
+             finalFault := none, finalFaultObserved := false }
+  | .ok running => do
+    let oversizeMarker ← publishMarkerWithin live running oversizeSub
+      publishOversizeSide publishMarkerPayload
+    let tailMarker ← publishMarkerWithin live running tailSub
+      publishTail publishMarkerTailPayload
+    let control ← captureClient
+      (Nats.Transport.LeanIn.Client.request caller publishControlSubject publishControlPayload
+        publishRequestTimeoutMs)
+    let failing ← captureClient
+      (Nats.Transport.LeanIn.Client.request caller publishSubject publishRequestPayload
+        publishRequestTimeoutMs)
+    let oversizeRead ← deliveryWithin live publishDeliveryBound oversizeSub
+    let tailRead ← deliveryWithin live publishDeliveryBound tailSub
+    let (fault, faultObserved) ← nextFaultWithin live running
+    let drain ← waitBounded live publishObservationBound
+      (Nats.Transport.LeanIn.Service.Responder.drain running)
+    let _ ← captureClient (Nats.Transport.LeanIn.Client.close responder)
+    let (finalFault, finalFaultObserved) ← nextFaultWithin live running
+    let _ ← captureClient (Nats.Transport.LeanIn.Client.close caller)
+    return { start := .ok (), control := some control, failing := some failing,
+             oversizeMarker, tailMarker,
+             oversizeAfterRequest := oversizeRead.isSome,
+             tailAfterRequest := tailRead.isSome,
+             fault, faultObserved, drain, finalFault, finalFaultObserved }
+
+/-- The HP3 relations: the control answer and the two markers prove both
+detectors; the failing request is unanswered and unanswered on the wire; one
+exact typed fault arrives and the queue then ends; no tail or answer
+publication appears. -/
+private def publishFailureRelations (observation : PublishFailureObservation)
+    (rows : List TraceRow) : List Relation :=
+  let publications := publicationsOf rows
+  let controlRequest := requestRowOn rows publishControlSubject
+  let failingRequest := requestRowOn rows publishSubject
+  let controlAnswerRows := match controlRequest with
+    | some request => match request.reply with
+      | some reply => publications.filter (fun (publication : Publication) =>
+          publication.subject == reply)
+      | none => []
+    | none => []
+  let responderConnection : Option Nat := controlAnswerRows.head?.map
+    (fun (publication : Publication) => publication.cid)
+  let oversizeRows := match responderConnection with
+    | some cid => rowsOnConnection publications publishOversizeSide
+        publishMarkerPayload.size cid
+    | none => []
+  let tailRows := match responderConnection with
+    | some cid => rowsOnConnection publications publishTail
+        publishMarkerTailPayload.size cid
+    | none => []
+  let oversizePublications := match responderConnection with
+    | some cid => publicationsOnConnection publications publishOversizeSide cid
+    | none => []
+  let tailPublications := match responderConnection with
+    | some cid => publicationsOnConnection publications publishTail cid
+    | none => []
+  let failingPublished := match failingRequest with
+    | some request => publishedOnReply rows request
+    | none => false
+  let controlAnswered := requestAnsweredExactly observation.control publishControlAnswer
+  let controlBound := match controlRequest, controlAnswerRows.head? with
+    | some request, some answer =>
+      controlAnswerRows.length == 1 && answer.reply.isNone && answer.headerSize == 0 &&
+        answer.size == publishControlAnswer.size && answer.cid != request.cid
+    | _, _ => false
+  let oversizeIndex := match responderConnection with
+    | some cid => publications.findIdx? (fun (publication : Publication) =>
+        publication.subject == publishOversizeSide && publication.reply.isNone &&
+          publication.size == publishMarkerPayload.size && publication.cid == cid)
+    | none => none
+  let tailIndex := match responderConnection with
+    | some cid => publications.findIdx? (fun (publication : Publication) =>
+        publication.subject == publishTail && publication.reply.isNone &&
+          publication.size == publishMarkerTailPayload.size && publication.cid == cid)
+    | none => none
+  let failingIndex := publications.findIdx? (fun (publication : Publication) =>
+    publication.subject == publishSubject && publication.reply.isSome)
+  let markersBeforeFailing := match oversizeIndex, tailIndex, failingIndex with
+    | some oversize, some tail, some failing => oversize < failing && tail < failing
+    | _, _, _ => false
+  let failingTimedOut := match observation.failing with
+    | some (.ok (.error .timeout)) => true
+    | _ => false
+  let faultHolds := observation.faultObserved && observation.fault == some publishLimitFault
+  let oneFault := observation.faultObserved && observation.finalFaultObserved &&
+    observation.finalFault.isNone
+  let drainFinished := match observation.drain with
+    | some (.ok ()) => true
+    | _ => false
+  [ { name := "hp3-start", holds := observation.start.isOk,
+      detail := renderStart observation.start },
+    { name := "hp3-control-answered", holds := controlAnswered && controlBound,
+      detail := s!"{renderFailureRequest observation.control}; the parsed trace carries \
+{controlAnswerRows.length} control answer publication(s) on the control request's parsed \
+reply field, on the responder connection and distinct from the caller = {controlBound}" },
+    { name := "hp3-markers",
+      holds := observation.oversizeMarker && observation.tailMarker &&
+        oversizeRows.length == 1 && tailRows.length == 1 && markersBeforeFailing,
+      detail := s!"the markers were delivered with their exact bytes = \
+{observation.oversizeMarker}/{observation.tailMarker}; the parsed trace carries \
+{oversizeRows.length} marker PUB(s) on {repr publishOversizeSide} and {tailRows.length} on \
+{repr publishTail} on the responder connection {repr responderConnection}, before the \
+failing request PUB = {markersBeforeFailing}" },
+    { name := "hp3-failing-request-unanswered",
+      holds := failingTimedOut && failingRequest.isSome && !failingPublished,
+      detail := s!"{renderFailureRequest observation.failing}; the failing request PUB was \
+parsed = {failingRequest.isSome}; a publication appeared on its parsed reply field = \
+{failingPublished}" },
+    { name := "hp3-publication-fault", holds := faultHolds,
+      detail := match observation.fault with
+        | some fault => s!"the fault arrived inside the bound = {observation.faultObserved}; \
+text {repr fault}; the typed payload-limit text is {repr publishLimitFault}"
+        | none => "no fault arrived inside the bound" },
+    { name := "hp3-one-fault", holds := oneFault,
+      detail := s!"a fault arrived = {observation.faultObserved}; after the drain and close \
+the next bounded read returned {repr observation.finalFault} inside its bound = \
+{observation.finalFaultObserved}, so the queue ended" },
+    { name := "hp3-no-tail-publication",
+      holds := !observation.oversizeAfterRequest && !observation.tailAfterRequest &&
+        oversizePublications.length == 1 && tailPublications.length == 1,
+      detail := s!"after the failing request the caller received a delivery on the refused \
+message's subject = {observation.oversizeAfterRequest} and on the tail subject = \
+{observation.tailAfterRequest}; the parsed trace carries \
+{oversizePublications.length} publication(s) on {repr publishOversizeSide} and \
+{tailPublications.length} on {repr publishTail}, so only the markers are there" },
+    { name := "hp3-drain-returns", holds := drainFinished,
+      detail := s!"the drain after the refused publication returned without error = \
+{drainFinished}" } ]
+
+/-! ### HP4: drain waits for the held failing publication -/
+
+/-- What the held-failing-publication scenario observed. -/
+private structure PublishHeldFailureObservation where
+  /-- The control service's start result. -/
+  controlStart : Except Nats.Transport.LeanIn.ClientError Unit
+  /-- The control request's settlement. -/
+  control : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+  /-- The failing service's start result. -/
+  start : Except Nats.Transport.LeanIn.ClientError Unit
+  /-- Whether the failing request was issued. -/
+  requestIssued : Bool
+  /-- Whether the marker on the refused message's subject was delivered. -/
+  oversizeMarker : Bool
+  /-- Whether the marker on the tail subject was delivered. -/
+  tailMarker : Bool
+  /-- Whether the gate reported its entry before release. -/
+  flushHeld : Bool
+  /-- Whether the drain's continuation had not fired while held. -/
+  pendingWhileHeld : Bool
+  /-- Whether the fault callback's gate reported its hold. -/
+  faultHeld : Bool
+  /-- Whether the drain's continuation had not fired while that callback was
+  held. -/
+  pendingDuringFault : Bool
+  /-- Whether a later delivery appeared on the refused message's subject. -/
+  oversizeAfterRequest : Bool
+  /-- Whether a later delivery appeared on the tail subject. -/
+  tailAfterRequest : Bool
+  /-- The failing request's settlement. -/
+  answer : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+  /-- The fault `nextFault` reported. -/
+  fault : Option String
+  /-- Whether a fault arrived inside the bound. -/
+  faultObserved : Bool
+  /-- The drain's settlement. -/
+  drain : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  /-- The post-close fault read. -/
+  finalFault : Option String
+  /-- Whether the post-close read returned inside the bound. -/
+  finalFaultObserved : Bool
+
+/-- Start one computation and execute exactly one of its steps, returning the
+handle its continuation resolves and whether that continuation fired. This is
+the driver's single-step control-signal observation: a computation that parks
+returns from the step without resolving its handle. -/
+private def singleStepContinuation {α : Type} (a : LeanIn.Task.Async α) :
+    LeanIn.Task.Async (LeanIn.Task.Task α × Bool) :=
+  ⟨fun k ctx => do
+    let cell ← LeanIn.Task.Join.new (α := α)
+    let fired ← IO.mkRef false
+    a.step (fun result ctx' => do
+      fired.set true
+      LeanIn.Task.Join.resolve cell ctx'.resume result) ctx
+    let completed ← fired.get
+    k (⟨cell, ctx.cancel⟩, !completed) ctx⟩
+
+/-- The isolated staged-cut run's drain-completion control. Only that run sets
+it: while the fault callback is held, the driver awaits the same drain handle
+so a drain the cut has already released is observed before the fixed-path
+probe. With it unset, the fixed tree takes only the one-step probe. -/
+private def completionSeamMode : String := "NATS_LEANIN_SERVICE_HP4_COMPLETION_TEST_MODE"
+
+/-- Drive the held failing publication: one unarmed control answer, then the
+armed service whose first queued send is held before its client write. -/
+private def publishHeldFailureBody (executor : Runtime.Executor 1024)
+    (live : Runtime.Clock) (gateHolder : IO.Ref (Option NatsTransport.Gate))
+    (port : UInt16) : Task.EAsync IO.Error PublishHeldFailureObservation := do
+  let (responder, caller) ← openPublishClients "publish-held-failure" port
+  let oversizeSub ← subscribePublishSubject caller publishOversizeSide
+  let tailSub ← subscribePublishSubject caller publishTail
+  let controlStart ← captureClient
+    (Nats.Transport.LeanIn.Service.start responder publishGateControlService
+      [publishGateControlSubject])
+  match controlStart with
+  | .error error => do
+    let _ ← captureClient (Nats.Transport.LeanIn.Client.close caller)
+    let _ ← captureClient (Nats.Transport.LeanIn.Client.close responder)
+    return { controlStart := .error error, control := none, start := .error error,
+             requestIssued := false, oversizeMarker := false, tailMarker := false,
+             flushHeld := false, pendingWhileHeld := false,
+             faultHeld := false, pendingDuringFault := false,
+             oversizeAfterRequest := false, tailAfterRequest := false, answer := none,
+             fault := none, faultObserved := false, drain := none,
+             finalFault := none, finalFaultObserved := false }
+  | .ok _ => do
+    let control ← captureClient
+      (Nats.Transport.LeanIn.Client.request caller publishGateControlSubject
+        publishControlPayload publishRequestTimeoutMs)
+    let gate ← liftIO NatsTransport.arm
+    liftIO (gateHolder.set (some gate))
+    let startResult ← captureClient
+      (Nats.Transport.LeanIn.Service.start responder publishGateService [publishGateSubject])
+    match startResult with
+    | .error error => do
+      let _ ← captureClient (Nats.Transport.LeanIn.Client.close caller)
+      let _ ← captureClient (Nats.Transport.LeanIn.Client.close responder)
+      return { controlStart := .ok (), control := some control, start := .error error,
+               requestIssued := false, oversizeMarker := false, tailMarker := false,
+               flushHeld := false, pendingWhileHeld := false,
+               faultHeld := false, pendingDuringFault := false,
+               oversizeAfterRequest := false, tailAfterRequest := false, answer := none,
+               fault := none, faultObserved := false, drain := none,
+               finalFault := none, finalFaultObserved := false }
+    | .ok running => do
+      let oversizeMarker ← publishMarkerWithin live running oversizeSub
+        publishOversizeSide publishMarkerPayload
+      let tailMarker ← publishMarkerWithin live running tailSub
+        publishTail publishMarkerTailPayload
+      let requestTask ← spawnClient
+        (Nats.Transport.LeanIn.Client.request caller publishGateSubject publishRequestPayload
+          publishRequestTimeoutMs)
+      let flushHeld ← gateEntered live publishReadyBound gate.publicationEntered
+      unless flushHeld do
+        throw (IO.userError "the publication gate did not report entry")
+      let (drainTask, pendingWhileHeld) ← liftA
+        (singleStepContinuation (Nats.Transport.LeanIn.Service.Responder.drain running))
+      liftIO (LeanIn.Task.Sync.Semaphore.release gate.publicationRelease
+        (Runtime.sharedPush executor))
+      let faultHeld ← gateEntered live publishReadyBound gate.faultEntered
+      unless faultHeld do
+        throw (IO.userError "the fault callback gate did not report entry")
+      let (fault, faultObserved) ← nextFaultWithin live running
+      let completionMode ← liftIO (IO.getEnv completionSeamMode)
+      match completionMode with
+      | some "complete" =>
+        match ← waitBounded live publishReadyBound
+            (LeanIn.Task.Async.await drainTask) with
+        | some _ => pure ()
+        | none => throw (IO.userError
+            "the staged-cut drain did not settle before the callback release")
+      | _ => pure ()
+      let (_drainWait, pendingDuringFault) ← liftA
+        (singleStepContinuation (LeanIn.Task.Async.await drainTask))
+      liftIO (LeanIn.Task.Sync.Semaphore.release gate.faultRelease
+        (Runtime.sharedPush executor))
+      let answer ← waitBounded live publishObservationBound
+        (LeanIn.Task.Async.await requestTask)
+      let oversizeRead ← deliveryWithin live publishDeliveryBound oversizeSub
+      let tailRead ← deliveryWithin live publishDeliveryBound tailSub
+      let drain ← waitBounded live publishObservationBound
+        (LeanIn.Task.Async.await drainTask)
+      let _ ← captureClient (Nats.Transport.LeanIn.Client.close responder)
+      let (finalFault, finalFaultObserved) ← nextFaultWithin live running
+      let _ ← captureClient (Nats.Transport.LeanIn.Client.close caller)
+      return { controlStart := .ok (), control := some control, start := .ok (),
+               requestIssued := true, oversizeMarker, tailMarker, flushHeld,
+               pendingWhileHeld, faultHeld, pendingDuringFault,
+               oversizeAfterRequest := oversizeRead.isSome,
+               tailAfterRequest := tailRead.isSome, answer := answer,
+               fault, faultObserved, drain, finalFault, finalFaultObserved }
+
+/-- The HP4 relations: a control answer proves the parsed-reply detector; the
+two markers prove the side detectors; the drain's continuation had not fired
+while the first queued send was held; after release exactly one typed fault
+arrives and the same drain is still pending while the fault callback is held;
+after the callback releases, the queue ends, no tail or answer publication
+appears, and the drain returns. -/
+private def publishHeldFailureRelations (observation : PublishHeldFailureObservation)
+    (rows : List TraceRow) : List Relation :=
+  let publications := publicationsOf rows
+  let controlRequest := requestRowOn rows publishGateControlSubject
+  let controlAnswerRows := match controlRequest with
+    | some request => match request.reply with
+      | some reply => publications.filter (fun (publication : Publication) =>
+          publication.subject == reply)
+      | none => []
+    | none => []
+  let responderConnection : Option Nat := controlAnswerRows.head?.map
+    (fun (publication : Publication) => publication.cid)
+  let failingRequest := requestRowOn rows publishGateSubject
+  let failingPublished := match failingRequest with
+    | some request => publishedOnReply rows request
+    | none => false
+  let markerRowsOversize := match responderConnection with
+    | some cid => rowsOnConnection publications publishOversizeSide
+        publishMarkerPayload.size cid
+    | none => []
+  let markerRowsTail := match responderConnection with
+    | some cid => rowsOnConnection publications publishTail
+        publishMarkerTailPayload.size cid
+    | none => []
+  let oversizePublications := match responderConnection with
+    | some cid => publicationsOnConnection publications publishOversizeSide cid
+    | none => []
+  let tailPublications := match responderConnection with
+    | some cid => publicationsOnConnection publications publishTail cid
+    | none => []
+  let controlAnswered := requestAnsweredExactly observation.control publishControlAnswer
+  let controlBound := match controlRequest, controlAnswerRows.head? with
+    | some request, some answer =>
+      controlAnswerRows.length == 1 && answer.reply.isNone && answer.headerSize == 0 &&
+        answer.size == publishControlAnswer.size && answer.cid != request.cid
+    | _, _ => false
+  let oversizeIndex := match responderConnection with
+    | some cid => publications.findIdx? (fun (publication : Publication) =>
+        publication.subject == publishOversizeSide && publication.reply.isNone &&
+          publication.size == publishMarkerPayload.size && publication.cid == cid)
+    | none => none
+  let tailIndex := match responderConnection with
+    | some cid => publications.findIdx? (fun (publication : Publication) =>
+        publication.subject == publishTail && publication.reply.isNone &&
+          publication.size == publishMarkerTailPayload.size && publication.cid == cid)
+    | none => none
+  let failingIndex := publications.findIdx? (fun (publication : Publication) =>
+    publication.subject == publishGateSubject && publication.reply.isSome)
+  let markersBeforeRequest := match oversizeIndex, tailIndex, failingIndex with
+    | some oversize, some tail, some failing => oversize < failing && tail < failing
+    | _, _, _ => false
+  let faultHolds := observation.faultObserved && observation.fault == some publishLimitFault
+  let oneFault := observation.faultObserved && observation.finalFaultObserved &&
+    observation.finalFault.isNone
+  let drainFinished := match observation.drain with
+    | some (.ok ()) => true
+    | _ => false
+  [ { name := "hp4-start",
+      holds := observation.controlStart.isOk && observation.start.isOk &&
+        observation.requestIssued,
+      detail := s!"the control service start {renderStart observation.controlStart}; the \
+failing service start {renderStart observation.start}; the public request was issued = \
+{observation.requestIssued}" },
+    { name := "hp4-control-answered", holds := controlAnswered && controlBound,
+      detail := s!"{renderFailureRequest observation.control}; the parsed trace carries \
+{controlAnswerRows.length} control answer publication(s) on the control request's parsed \
+reply field, on the responder connection and distinct from the caller = {controlBound}" },
+    { name := "hp4-markers",
+      holds := observation.oversizeMarker && observation.tailMarker &&
+        markerRowsOversize.length == 1 && markerRowsTail.length == 1 &&
+        markersBeforeRequest,
+      detail := s!"the markers were delivered with their exact bytes = \
+{observation.oversizeMarker}/{observation.tailMarker}; the parsed trace carries \
+{markerRowsOversize.length} marker PUB(s) on {repr publishOversizeSide} and \
+{markerRowsTail.length} on {repr publishTail} on the responder connection \
+{repr responderConnection}, before the request PUB = {markersBeforeRequest}" },
+    { name := "hp4-flush-held", holds := observation.flushHeld,
+      detail := s!"the publication gate reported its entry before release = \
+{observation.flushHeld}" },
+    { name := "hp4-drain-still-pending",
+      holds := observation.flushHeld && observation.pendingWhileHeld,
+      detail := s!"the publication gate held = {observation.flushHeld}; the drain's \
+continuation had not fired while that held send awaited release = \
+{observation.pendingWhileHeld}" },
+    { name := "hp4-publication-fault", holds := faultHolds,
+      detail := match observation.fault with
+        | some fault => s!"the fault arrived inside the bound = {observation.faultObserved}; \
+text {repr fault}; the typed payload-limit text is {repr publishLimitFault}"
+        | none => "no fault arrived inside the bound" },
+    { name := "hp4-fault-callback-held", holds := observation.faultHeld,
+      detail := s!"the fault callback's gate reported its hold after the fault was reported \
+and before it left the fence = {observation.faultHeld}" },
+    { name := "hp4-drain-pending-during-fault",
+      holds := observation.faultHeld && observation.pendingDuringFault,
+      detail := s!"the fault callback's gate held = {observation.faultHeld}; the same \
+drain's continuation had not fired while that callback awaited release = \
+{observation.pendingDuringFault}" },
+    { name := "hp4-one-fault", holds := oneFault,
+      detail := s!"a fault arrived = {observation.faultObserved}; after the drain and close \
+the next bounded read returned {repr observation.finalFault} inside its bound = \
+{observation.finalFaultObserved}, so the queue ended" },
+    { name := "hp4-no-tail-or-answer",
+      holds := failingRequest.isSome && !failingPublished &&
+        !observation.oversizeAfterRequest && !observation.tailAfterRequest &&
+        oversizePublications.length == 1 && tailPublications.length == 1,
+      detail := s!"the failing request PUB was parsed = {failingRequest.isSome}; a \
+publication appeared on its parsed reply field = {failingPublished}; after the request the \
+caller received a delivery on the refused message's subject = \
+{observation.oversizeAfterRequest} and on the tail subject = \
+{observation.tailAfterRequest}; the parsed trace carries \
+{oversizePublications.length} publication(s) on {repr publishOversizeSide} and \
+{tailPublications.length} on {repr publishTail}, so only the markers are there" },
+    { name := "hp4-drain-returns", holds := drainFinished,
+      detail := s!"the drain returned without error only after the release and the failed \
+flush = {drainFinished}" } ]
+
+/-- Poll the broker's trace until the predicate holds, then hold one quiet window
+in which a further publication would appear. -/
+private def pollPublicationTrace (broker : Broker) (ready : List TraceRow → Bool) :
+    IO (List TraceRow) := do
+  let _ ← pollTraceUntil broker ((← IO.monoMsNow) + publishTraceBoundMs) ready
+  pollTraceUntil broker ((← IO.monoMsNow) + publishQuietWindowMs) (fun _ => false)
+
+/-- Readiness for the HP1/HP2 trace: the request PUB and one answer publication
+on its reply field. -/
+private def queuedPublishTraceReady (requestSubject : String) (rows : List TraceRow) : Bool :=
+  let publications := publicationsOf rows
+  match publications.find? (fun (publication : Publication) =>
+      publication.subject == requestSubject && publication.reply.isSome) with
+  | some request => match request.reply with
+    | some reply => publications.any (fun (publication : Publication) =>
+        publication.subject == reply)
+    | none => false
+  | none => false
+
+/-- Readiness for the HP4 trace: the control answer and the request PUB. -/
+private def heldFailureTraceReady (rows : List TraceRow) : Bool :=
+  let publications := publicationsOf rows
+  publications.any (fun (publication : Publication) =>
+      publication.subject == publishGateControlSubject && publication.reply.isSome) &&
+    publications.any (fun (publication : Publication) =>
+      publication.subject == publishGateSubject && publication.reply.isSome)
+
+/-- Run HP1 on one broker. -/
+private def runQueuedPublish (broker : Broker) : IO (List Relation) := do
+  let hooks ← Runtime.Hooks.new
+  let live := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← try Runtime.run executor (queuedPublishBody live "publish-queued"
+      publishSubject publishQueuedService none broker.port)
+    finally stopRuntime "SERVICE"
+  match outcome with
+  | .error error =>
+    throw (IO.userError s!"the queued-publish scenario did not complete: {error}")
+  | .ok observation => do
+    let rows ← pollPublicationTrace broker (queuedPublishTraceReady publishSubject)
+    pure (queuedPublishRelations "hp1" "Service.start" publishSubject observation rows)
+
+/-- Run HP2 on one broker. -/
+private def runQueuedPublishGroup (broker : Broker) : IO (List Relation) := do
+  let hooks ← Runtime.Hooks.new
+  let live := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← try Runtime.run executor (queuedPublishBody live "publish-group"
+      publishGroupSubject publishGroupService (some publishQueueGroup) broker.port)
+    finally stopRuntime "SERVICE"
+  match outcome with
+  | .error error =>
+    throw (IO.userError s!"the queue-group publication scenario did not complete: {error}")
+  | .ok observation => do
+    let rows ← pollPublicationTrace broker (queuedPublishTraceReady publishGroupSubject)
+    pure (queuedPublishRelations "hp2" "Service.startQueueGroup" publishGroupSubject
+      observation rows)
+
+/-- Run HP3 on one limited broker. -/
+private def runPublishFailure (broker : Broker) : IO (List Relation) := do
+  let hooks ← Runtime.Hooks.new
+  let live := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← try Runtime.run executor (publishFailureBody live broker.port)
+    finally stopRuntime "SERVICE"
+  match outcome with
+  | .error error =>
+    throw (IO.userError s!"the refused-publication scenario did not complete: {error}")
+  | .ok observation => do
+    let rows ← pollFailureTrace broker publishControlSubject [publishSubject]
+    pure (publishFailureRelations observation rows)
+
+/-- Run HP4 on one limited broker. -/
+private def runPublishHeldFailure (broker : Broker) : IO (List Relation) := do
+  let hooks ← Runtime.Hooks.new
+  let live := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let gateHolder ← IO.mkRef (none : Option NatsTransport.Gate)
+  let outcome ← try Runtime.run executor (publishHeldFailureBody executor live gateHolder broker.port)
+    finally
+      clearGate executor gateHolder
+      stopRuntime "SERVICE"
+  match outcome with
+  | .error error =>
+    throw (IO.userError s!"the held-publication scenario did not complete: {error}")
+  | .ok observation => do
+    let rows ← pollPublicationTrace broker heldFailureTraceReady
+    pure (publishHeldFailureRelations observation rows)
+
+/-- Run the C1 and C3–C6 scenarios, the handler-publish scenarios and the
+refused-publication scenarios, and report every relation. -/
 private def runService : IO UInt32 := do
   unless ← checkBrokerVersion do return 2
   try
-    withBroker fun broker => do
-      let allRelations := (← runC1 broker) ++ (← runConcurrency broker) ++
-        (← runDuplicate broker) ++ (← runRefusal) ++ (← runRollback)
-      for relation in allRelations do IO.println relation.render
-      let ok := allRelations.all (fun relation => relation.holds)
-      IO.println s!"SERVICE|result|{if ok then "PASS" else "FAIL"}|service"
-      (← IO.getStdout).flush
-      return if ok then 0 else 1
+    let plain ← withBroker fun broker => do
+      pure ((← runC1 broker) ++ (← runConcurrency broker) ++
+        (← runDuplicate broker) ++ (← runRefusal) ++ (← runRollback) ++
+        (← runQueuedPublish broker) ++ (← runQueuedPublishGroup broker))
+    let limited ← withBrokerConfig (some publishLimit) fun broker => do
+      pure ((← runPublishHeldFailure broker) ++ (← runPublishFailure broker))
+    let allRelations := plain ++ limited
+    for relation in allRelations do IO.println relation.render
+    let ok := allRelations.all (fun relation => relation.holds)
+    IO.println s!"SERVICE|result|{if ok then "PASS" else "FAIL"}|service"
+    (← IO.getStdout).flush
+    return if ok then 0 else 1
   catch error =>
     setupFailure s!"service: {error}"
+
+/-- Run every pre-existing service scenario plus HP1–HP3, excluding HP4. This is
+the driver-only reconstruction selector: the no-flush base has no failing
+publication path to observe. -/
+private def runServiceWithoutHp4 : IO UInt32 := do
+  unless ← checkBrokerVersion do return 2
+  try
+    let plain ← withBroker fun broker => do
+      pure ((← runC1 broker) ++ (← runConcurrency broker) ++
+        (← runDuplicate broker) ++ (← runRefusal) ++ (← runRollback) ++
+        (← runQueuedPublish broker) ++ (← runQueuedPublishGroup broker))
+    let limited ← withBrokerConfig (some publishLimit) fun broker => do
+      pure (← runPublishFailure broker)
+    let allRelations := plain ++ limited
+    for relation in allRelations do IO.println relation.render
+    let ok := allRelations.all (fun relation => relation.holds)
+    IO.println s!"SERVICE|result|{if ok then "PASS" else "FAIL"}|service-without-hp4"
+    (← IO.getStdout).flush
+    return if ok then 0 else 1
+  catch error =>
+    setupFailure s!"service-without-hp4: {error}"
 
 end NatsTransportLeanInTest.ContractService
 
@@ -4376,11 +5507,14 @@ open NatsTransportLeanInTest.ContractService
 compiled-machine route, `drain` covers the graceful and abrupt ends, `failure`
 covers handler and publication fault reporting, `wildcard` covers the
 pattern-aware wildcard route, and `overlap` covers one arrival matching two
-registrations; no argument runs the `service` scenario. -/
+registrations; no argument runs the `service` scenario. `service-without-hp4`
+runs every pre-existing service scenario plus HP1–HP3 and excludes HP4 for the
+driver-only reconstruction. -/
 def main (args : List String) : IO UInt32 :=
   match args with
   | [] => runService
   | ["service"] => runService
+  | ["service-without-hp4"] => runServiceWithoutHp4
   | ["machine"] => runMachine
   | ["drain"] => runDrain
   | ["failure"] => runFailure

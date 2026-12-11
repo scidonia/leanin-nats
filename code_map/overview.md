@@ -7,21 +7,21 @@ specification. `README.md` says what the client and the responder side do,
 the code that implements them.
 
 Everything described here is pure data and functions, except a service handler's
-`respond` work, the responder runtime that runs it, `Nats.JetStream.Service.run`
-(the binding over the push and pull loops), `Nats.JetStream.Service.Policy.run`
-(the dedupe store's `IO` behind a mutex), `Nats.Service.Micro.build` with its
-injectable `Clock`, the JetStream runtime's three `IO` loops, and the three
-JetStream clients' caller-supplied callbacks. Neither the protocol, the client
-model, the JetStream value and model modules, the policy `Model` and `Invariants`,
-nor the micro encoders name `IO`, read a clock, spawn a thread,
-open a socket or touch a file (`Nats/Wire.lean:1-22`, `Nats/Auth.lean:1-35`,
+`respond` and `respondWithPublish` work, the responder runtime that runs it,
+`Nats.JetStream.Service.run` (the binding over the push and pull loops),
+`Nats.JetStream.Service.Policy.run` (the dedupe store's `IO` behind a mutex),
+`Nats.Service.Micro.build` with its injectable `Clock`, the JetStream runtime's
+three `IO` loops, and the three JetStream clients' caller-supplied callbacks.
+Neither the protocol, the client model, the JetStream value and model modules,
+the policy `Model` and `Invariants`, nor the micro encoders name `IO`, read a
+clock, spawn a thread, open a socket or touch a file (`Nats/Wire.lean:1-22`, `Nats/Auth.lean:1-35`,
 `Nats/Connection.lean:1-48`, `Nats/Headers.lean:1-29`,
 `Nats/Client/Session.lean:1-78`, `Nats/Service/Session.lean:1-43`,
 `Nats/JetStream/Consumer.lean:1-19`, `Nats/JetStream/Delivery.lean:1-60`,
 `Nats/JetStream/Submit.lean:1-45`). In the core,
-`IO` appears in a handler's `respond` field, in the transport-neutral responder
-runtime, `Nats/Service/Runtime.lean`, which is mapped below and is not in
-`Nats.lean`'s import graph, in the transport-neutral
+`IO` appears in a handler's `respond` and `respondWithPublish` fields, in the
+transport-neutral responder runtime, `Nats/Service/Runtime.lean`, which is
+mapped below and is not in `Nats.lean`'s import graph, in the transport-neutral
 `Nats/JetStream/Runtime/Push.lean`, `Flow.lean` and `Pull.lean`, and in the
 `Host` and `Broker` callbacks the KV, object and administration clients are given,
 beside the object client's identifier for one put. The KV and administration
@@ -65,7 +65,7 @@ are outside this map's scope.
 | [Nats/JetStream/Service/Policy.lean](../Nats/JetStream/Service/Policy.lean) | the delivery policy over a binding: bounded dedupe, bounded retry with a delay and dead-letter publication, with a pure log `Model` and a by-name `Invariants` | `Config` (`:97`), `Policy` (`:149`), `run` (`:277`); `Log.record_bounded` (`Nats/JetStream/Service/Policy/Invariants.lean:96`), `Log.record_lookup_self` (`:103`), `Log.record_lookup_other` (`:114`), registration (`:165-168`) |
 | [Nats/Service/Micro.lean](../Nats/Service/Micro.lean) | the ADR-32 micro discovery surface: a definition, an injectable clock, the three discovery encoders and `build` | `Definition` (`:75`), `Clock` (`:94`), `build` (`:458`) |
 | [Nats/JetStream/Invariants.lean](../Nats/JetStream/Invariants.lean) | the JetStream gate blocks | `#assert_core_axioms` (`:21-27`), six names in one block; the delivery theorem is also audited beside its model (`Nats/JetStream/Invariants/Delivery.lean:947-948`) |
-| [Nats/Service/Handler.lean](../Nats/Service/Handler.lean) | a subject-keyed handler, its contract, the proof-carrying typed answer its `IO` work returns, and the service error header formatter | `Response` (`:46`), `formatErrorHeaders` (`:63`), `Contract` (`:77`), `Answer` (`:91`), `Handler` (`:104`), `answer_satisfies_contract` (`:117`) |
+| [Nats/Service/Handler.lean](../Nats/Service/Handler.lean) | a subject-keyed handler, its contract, the proof-carrying typed answer its `IO` work returns, and the service error header formatter | `Response` (`:52`), `formatErrorHeaders` (`:69`), `Contract` (`:83`), `Answer` (`:97`), `Handler` (`:110`), `answer_satisfies_contract` (`:134`) |
 | [Nats/Service/Session.lean](../Nats/Service/Session.lean) | the responder session: pending entries, the total transition and the lifecycle | `Request` (`:66`), `Pending` (`:86`), `State` (`:128`), `step` (`:237`), `Session.publishes` (`:436`) |
 | [Nats/Service/Runtime.lean](../Nats/Service/Runtime.lean) | the transport-neutral responder runtime: the explicit transport operations and the serving loops the packages drive | `Ops` (`:87`), `answerOne` (`:168`), `serveOne` (`:231`), `Responder` (`:278`), `nextFault` (`:299`), `Responder.drain` (`:347`), `start` (`:433`) |
 | [Nats/Service/Invariants.lean](../Nats/Service/Invariants.lean) | the service gate blocks | `#assert_core_axioms` (`:17-281`), 38 names in 38 blocks, four of them wildcard-cover results (`:272,275,278,281`) |
@@ -114,7 +114,8 @@ in the object client, the identifier it mints for one put — and no root module
 imports a transport.
 `Nats/Service/Runtime.lean` imports the model and `Std` only and is not imported by
 `Nats.lean`: the transport packages import it directly, so the root library carries
-no serving loop; a handler's `respond` field is the only `IO` in its import graph.
+no serving loop; a handler's `respond` and `respondWithPublish` fields are the only
+`IO` in its import graph.
 `Nats/JetStream/Service.lean` composes the push and pull loops and is outside the
 root too; its `Policy` adds the dedupe store and deliberately does not import its
 `Invariants`, so the shipped path carries no proof dependency; and `Nats/Service/Micro`
@@ -204,7 +205,7 @@ result and the delivery engine's result module
     `Nats.Service.Session.step` takes a request, a completion naming one id and the
     typed `Response` it publishes (or `none`), a drain or a close and returns the next
     state, ordered effects, the pending entry that an acceptance scheduled, and an
-    optional refusal (`Nats/Service/Session.lean:237`). A request is accepted into a
+    optional refusal (`Nats/Service/Session.lean:239`). A request is accepted into a
     pending entry carrying its handler, reply subject, payload, inbound header block
     and acceptance proof; a completion emits `publish id reply headers bytes` from
     that record and the supplied response, to the reply subject stored with that id
@@ -303,7 +304,7 @@ PW1-CAP; SM1–SM7; and JDP1–JDP3, selectors `duplicate`, `dead-letter` and
 the `Running` section of their contract files under
 `packages/transport-tcp/tests/` and `packages/transport-ws/tests/`, and the
 `transport-leanin` contract drivers, which the script lists explicitly: a
-partial selector list (full list: `scripts/check.sh:108-139`) — the plain TCP
+partial selector list (full list: `scripts/check.sh:131-162,452-466`) — the plain TCP
 and WebSocket channel and client selectors, the fetch run, the
 service, machine, drain and failure selectors, and the broker-backed JetStream
 driver's selectors (`c1`–`c6`, `c7a`, `c7b`, `c8`, `c9`, `kv`, `object`, `flow`,

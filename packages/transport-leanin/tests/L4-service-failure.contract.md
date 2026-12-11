@@ -1,8 +1,8 @@
 # The public LeanIn responder's handler and publication failures
 
-This contract covers the public service boundary's failure reporting:
-`Nats.Transport.LeanIn.Service.start` on the `IO` compatibility route through
-`Handler.ioHandler`, observed through `Responder.nextFault` and
+This contract covers failure reporting from the public `IO` `start` route:
+`Nats.Transport.LeanIn.Service.start` and `startQueueGroup` run through
+`publishingHandler`/`Handler.respondWithPublish`; failures are observed through `Responder.nextFault` and
 `Responder.drain`. Two scenarios run against a real loopback `nats-server`
 2.15.3 with distinct responder and caller clients: a handler that raises, and a
 handler whose answer exceeds the broker's advertised payload limit so the

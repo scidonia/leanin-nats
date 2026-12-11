@@ -156,10 +156,10 @@ is outside the model — no result relates it to a clock, a socket, or another
 request's progress.
 
 **The rest of the service gate.** The same module audits the wildcard-routing model
-(`Nats.Service.Wildcard`, `Nats/Service/Handler.lean:179-587` and
-`Nats/Service/Session.lean:1437-2617`) with fifteen results, including the
+(`Nats.Service.Wildcard`, `Nats/Service/Handler.lean:196-604` and
+`Nats/Service/Session.lean:1439-2619`) with fifteen results, including the
 header-aware completion projection `Session.completionPublishes`
-(`Nats/Service/Session.lean:1938`), the six subject results in
+(`Nats/Service/Session.lean:1940`), the six subject results in
 `Nats/Subject.lean` — `subjectPatternsOverlap_iff` (`:539`), `moreSpecific_irrefl`
 (`:1231`), `moreSpecific_trans` (`:1247`), `moreSpecific_total` (`:1433`),
 `exactPattern_moreSpecific_than_other` (`:1501`) and `splitTokens_joinTokens_of_valid`
@@ -376,8 +376,10 @@ The core library does not provide these, and no theorem is about them:
   `startWildcard`, `startMachine`, `startQueueGroup` and
   `startMachineQueueGroup` — each build a responder shell over the supplied
   client, and its JetStream adapter/runtime are in the tree over the core session
-  models. The queue-group routes have no approved route contract, and the
-  service topology outcomes C1, C2, C3, C5, C6 and C9 remain open.
+  models. Handler publishing on the IO `start` and `startQueueGroup` routes is
+  covered by `packages/transport-leanin/tests/L4-service.contract.md`;
+  queue-group subscription and delivery topology is not claimed, and the service
+  topology outcomes C1, C2, C3, C5, C6 and C9 remain open.
 - **Reconnect and replay's runtime.** The core supplies the model, not the loop: the
   machine retains the subscription table and outbound policy as state
   (`Nats/Connection.lean:12-17,80-84`), and the client session supplies the loss,
@@ -516,7 +518,7 @@ The core library does not provide these, and no theorem is about them:
   `docs/architecture.md`, "Phases").
 - **A carrier for a responder's effects in the model.** `Nats.Service.Session` returns
   `publish` and `closed` effects and carries no transport of its own
-  (`Nats/Service/Session.lean:182`). The core's `Nats.Service.Runtime` takes an explicit
+  (`Nats/Service/Session.lean:187`). The core's `Nats.Service.Runtime` takes an explicit
   operations record and carries those effects to whatever client it is given
   (`Nats/Service/Runtime.lean:87-103,433-459`); the socket itself belongs to the transport
   package. No theorem here says a request arrived or a response left the process. The
