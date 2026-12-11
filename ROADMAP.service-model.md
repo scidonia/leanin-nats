@@ -532,6 +532,41 @@ their overlap rather than consuming an interface.
           ]
         }
       ]
+    },
+    {
+      "revision": 18,
+      "source": "#steering",
+      "reason": "The IO handler-route change makes the pre-existing failure-contract opening stale; S3 corrects that one sentence",
+      "changes": [
+        {
+          "item": "S3",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "Nats/Service/Handler.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "packages/transport-leanin/README.md",
+            "README.md",
+            "AGENTS.md",
+            "packages/transport-leanin/tests/L4-service-drain.contract.md",
+            "packages/transport-leanin/NatsTransport/S3Gate.lean"
+          ],
+          "to": [
+            "Nats/Service/Handler.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "packages/transport-leanin/README.md",
+            "README.md",
+            "AGENTS.md",
+            "packages/transport-leanin/tests/L4-service-drain.contract.md",
+            "packages/transport-leanin/NatsTransport/S3Gate.lean",
+            "packages/transport-leanin/tests/L4-service-failure.contract.md"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/service-model",
@@ -612,7 +647,8 @@ their overlap rather than consuming an interface.
         "README.md",
         "AGENTS.md",
         "packages/transport-leanin/tests/L4-service-drain.contract.md",
-        "packages/transport-leanin/NatsTransport/S3Gate.lean"
+        "packages/transport-leanin/NatsTransport/S3Gate.lean",
+        "packages/transport-leanin/tests/L4-service-failure.contract.md"
       ],
       "overlap": "serialize",
       "order": 2,
