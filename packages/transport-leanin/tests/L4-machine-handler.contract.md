@@ -124,20 +124,21 @@ constant.
   (`Handler.lean:88-101`); admission pairs the exact scheduled `Pending` with the
   bundle whose handler the session used and a real equality
   `pending.handler = bundle.handler` (`Handler.lean:113-126`;
-  `Service.lean:866-951`); `MachineHandler.lean:51-65`, `97-112` defines the concrete
+  `Service.lean:1058-1143`); `MachineHandler.lean:51-65`, `97-112` defines the concrete
   contract, the external `async def` at that contract, and the bundle.
 - **Then:** `machineHandler` builds the machine's completion at
   `request.bundle.handler.contract`, and when the machine returns its typed
   answer the boundary returns a `Reply` carrying the same `Pending` with the
   answer rewritten along `handler_eq` (`Handler.lean:128-149`); the responder
   publishes only through `Nats.Service.Session.completeWith service
-  current.state reply.pending reply.answer` (`Service.lean:617-658`);
+  current.state reply.pending reply.answer` (`Service.lean:772-796`);
   `startMachine` builds the core service from those same bundles
-  (`Service.lean:850-864`) and serves it with `machineHandler env` and
-  `machineAdmit bundles` (`Service.lean:1252-1256`); and the machine route calls
-  no `respond` — `Handler.ioHandler` is the route that calls
-  `pending.handler.respond` (`Handler.lean:64-68`), while the compiled machine's
-  runner receives the accepted proof and the typed completion instead.
+  (`Service.lean:1042-1056`) and serves it with `machineHandler env` and
+  `machineAdmit bundles` (`Service.lean:1455-1459`); and the machine route calls
+  no `respond` — the IO route's `publishingHandler` calls
+  `pending.handler.respondWithPublish` (which defaults to `respond`) in
+  `Service.lean:752-759`, while the compiled machine's runner receives the
+  accepted proof and the typed completion instead.
 
 **Why:** the type of the completion is what makes the machine's answer carry a
 `relates` proof for its own handler's contract, and the answer path is what

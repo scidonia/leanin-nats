@@ -25,6 +25,12 @@
   matches on; it is held here so a handler carries the key it answers, rather
   than relying on a lookup table to agree with it.
 
+  `respondWithPublish` is that same work with a publisher beside it: a handler
+  that needs to send messages of its own sends them through the supplied action
+  instead of holding a client.  The action is the handler's only capability, the
+  core sends nothing itself, and the field defaults to `respond`, so a handler
+  that needs no publisher is written exactly as before.
+
   This module also states the relation-surfacing theorem and carries an echo
   handler as its concrete instance.  The responder session that accepts requests
   and emits response effects is a separate layer.
@@ -110,6 +116,17 @@ structure Handler where
   respond : (payload : Wire.Bytes) →
     (requestHeaders : Option Headers.HeaderBlock) →
     contract.accepts payload = true → IO (Answer contract payload)
+  /-- The same work with a publisher for messages of the handler's own.
+
+  `publish` names a subject and payload; the transport that supplies it owns the
+  send, so the core makes no claim about when it reaches the wire.  A handler
+  that needs no publisher is the one its `respond` describes, which is this
+  field's default. -/
+  respondWithPublish : (publish : String → Wire.Bytes → IO Unit) →
+    (payload : Wire.Bytes) →
+    (requestHeaders : Option Headers.HeaderBlock) →
+    contract.accepts payload = true → IO (Answer contract payload) :=
+  fun _ => respond
 
 /-- An answer's response stands in the handler's contract relation to the
 payload it answers: the `Answer`'s own proof, surfaced at the handler's

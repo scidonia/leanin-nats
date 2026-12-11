@@ -356,7 +356,17 @@ The ordinary pair (`start`, `startMachine`) has no queue-group parameter; the
 grouped pair (`startQueueGroup`, `startMachineQueueGroup`) adds
 `queueGroup : String` as its last parameter.
 
-`start` runs the core handler's `IO` callback through `Handler.ioHandler`;
+`start` and `startQueueGroup` run `Handler.respondWithPublish`. The handler
+receives `publish(subject, payload)`, which queues that subject and payload
+locally and returns. When the callback returns, the service publishes its queue
+in call order on the responder connection and awaits each publish before
+sending the answer. Each call to the publisher must finish before
+`respondWithPublish` returns; retaining or forking it for post-return use is
+unsupported and has no publication or drain guarantee. There is no queue-close
+or late-call runtime error. A failed queued publish discards later messages,
+retires the request without an answer, and reports the typed publication fault;
+drain waits for queued publishing and its fault callback to finish.
+
 `startMachine` serves compiled `async def` machines whose `Completion` carries
 the core `Answer`. Both subscribe exact subject keys only and refuse a wildcard
 or malformed key before subscribing. The `machine` selector's topology scenario
@@ -365,12 +375,11 @@ subjects and reads each `SUB`'s group from the broker trace. Admission,
 completion, drain counting and publication use the core's
 `Nats.Service.Session` transitions unchanged.
 
-There is no approved path-specific service route contract: the queue-group
-entry points' subscription and delivery behavior is not a verified or
-advertised route, and no same-subject distribution is claimed. The service
-topology outcomes C1, C2, C3, C5, C6 and C9 remain open standing questions. The
-existing `service`, `machine`, `drain` and `failure` selectors remain the
-package's service evidence.
+Handler-publish behavior for the IO `start` and `startQueueGroup` routes is
+covered by `L4-service.contract.md`. This does not verify queue-group
+subscription or delivery topology, or same-subject distribution; those
+outcomes remain open. The existing `service`, `machine`, `drain` and `failure`
+selectors remain package evidence.
 
 A JetStream transport adapter is present at
 `NatsTransport/LeanIn/JetStream.lean`: `publishWithAck` publishes one message
@@ -567,16 +576,18 @@ that skips verification.
   emits a `PUB` for `none` and an `HPUB` carrying the block for `some`.
 - The four service entry points are present: `start` and `startMachine` for the
   no-group routes, and `startQueueGroup` and `startMachineQueueGroup` for the
-  queue-group routes. There is no approved path-specific service route
-  contract: the queue-group routes' subscription and delivery behavior is not
-  claimed, and the service topology outcomes C1, C2, C3, C5, C6 and C9 remain
-  open. The service driver carries the `service`, `machine`, `drain` and
+  queue-group routes. Handler publishing on the IO `start` and `startQueueGroup`
+  routes is covered by `L4-service.contract.md`. The queue-group routes'
+  subscription and delivery topology, including same-subject distribution, is
+  not claimed, and the service topology outcomes C1, C2, C3, C5, C6 and C9
+  remain open. The service driver carries the `service`, `machine`, `drain` and
   `failure` contracts. The JetStream transport adapter
   (`NatsTransport/LeanIn/JetStream.lean`) provides `publishWithAck` and
   `submit`. Key-value and object/object-chunk are reached only through the
   test-local hosts and brokers in
   `NatsTransportLeanInTest/ContractJetStream.lean`, not through a package host,
-  broker or route.
+  broker or route. Handler request/reply awaits the LeanIn v0.11.0 pin bump,
+  tracked by leanin#73.
 - `scripts/check.sh` builds the four contract drivers and runs the plain TCP
   and WebSocket channel selectors and the client's `tcp`, `ws`, `lifecycle`,
   `errors`, `cross-call` and `released-loop` selectors plus the `fetch` run;

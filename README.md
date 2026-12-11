@@ -126,10 +126,11 @@ and that side's evidence is its audited theorems and their witnesses:
   work receiving the inbound request's optional header block and returning an
   `Answer` — a typed `Response` (an optional header block and the bytes) together
   with the proof that it stands in the contract's relation to the request. A
-  handler can therefore do whatever work its answer needs, and read request
-  headers while doing it, while acceptance and the relation stay pure: both are
-  values, and only `respond` runs in `IO`. Inbound request headers are metadata,
-  not operands of `accepts` or `relates`.
+  handler can do the work its answer needs and read request headers while doing
+  it. It may instead define `respondWithPublish`, an IO callback receiving a
+  publisher with the same request inputs; that field defaults to `respond`. Both
+  callbacks run in `IO`, while acceptance and relation remain pure. Inbound
+  request headers are metadata, not operands of `accepts` or `relates`.
 - `Nats.Service.Session` models accepted handler work behind the service's
   exact-key routing as a pure responder session: it holds the pending entries,
   enforces the lifecycle, and emits the publish effect. Accepting a request
@@ -266,15 +267,16 @@ directly. `packages/transport-leanin` does not import it; its own service
 runtime has four entry points over the core's `Nats.Service.Session`
 transitions — `start` and `startMachine`, plus the queue-group variants
 `startQueueGroup` and `startMachineQueueGroup`
-(`NatsTransport/LeanIn/Service.lean:1230,1252,1259,1266`). Each invocation
+(`packages/transport-leanin/NatsTransport/LeanIn/Service.lean:1432,1455,1462,1469`). Each invocation
 builds its own responder shell and subscriptions over the `Client` it is
 handed; because that client negotiates `echo:false`, a caller must send its
 requests on a different client. The no-group routes subscribe only exact
 subject keys: a subject that is not one — a wildcard or a malformed token — is
 refused at start, loudly, before it is subscribed. The queue-group routes exist
-in the tree but have no approved path-specific service route contract; their
-group-filled subscription and delivery behavior is not claimed here, and the
-service topology outcomes C1, C2, C3, C5, C6 and C9 remain open.
+in the tree; handler publishing on the IO `startQueueGroup` route is covered by
+`packages/transport-leanin/tests/L4-service.contract.md`. Their group-filled
+subscription and delivery behavior is not claimed here, and the service
+topology outcomes C1, C2, C3, C5, C6 and C9 remain open.
 `Nats.JetStream` holds the JetStream layer and its transport-neutral runtime. A
 pure base layer — configuration values, administration request and response
 shapes, acknowledgement subjects and bodies, the publish acknowledgement, the
@@ -684,10 +686,10 @@ the later ones build on the earlier ones.
    `Nats.Service`, is proved to the same standard: its thirteen audited results
    fix the handler's answer proof and the responder session's pure acceptance,
    completion of each typed response (header block and bytes) or of no answer,
-   interleaving and lifecycle. Its only `IO`
-   is a handler's `respond`, which the runtime outside `Nats.lean`'s imports
-   runs; the model itself adds no transport. The message-ownership results
-   connect the view decoder to the
+   interleaving and lifecycle. Its `IO` callbacks are a handler's `respond` and
+   `respondWithPublish` (defaulting to `respond`), which runtimes outside
+   `Nats.lean`'s imports run; the model itself adds no transport. The
+   message-ownership results connect the view decoder to the
    model's hand-over:
    a completed message owns its frame, and its field and header ranges are views
    of that frame; the connection delivery, the subscription queue and a

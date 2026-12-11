@@ -79,9 +79,12 @@ selector list (full list: `scripts/check.sh:108-139`), leaving its TLS and `wss:
 selectors in the slow set. The four service entry points — `start`,
 `startMachine`, `startQueueGroup` and `startMachineQueueGroup` — are in this
 tree: each call builds its own responder shell over the supplied client and
-serves the core responder model. The queue-group routes have no approved
-path-specific route contract and the service topology outcomes C1, C2, C3, C5,
-C6 and C9 remain open. `NatsTransport/LeanIn/JetStream.lean` supplies the
+serves the core responder model. Handler publishing on the IO `start` and
+`startQueueGroup` routes is covered by
+`packages/transport-leanin/tests/L4-service.contract.md`; queue-group
+subscription and delivery topology, including same-subject distribution, is
+not claimed, and the service topology outcomes C1, C2, C3, C5, C6 and C9
+remain open. `NatsTransport/LeanIn/JetStream.lean` supplies the
 JetStream adapter, and `packages/transport-leanin/README.md` states the current
 interface.
 

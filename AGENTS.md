@@ -103,10 +103,11 @@ and the client's `tcp`, `tls`, `lifecycle`, `errors`, `ws`, `wss`, `fetch`,
 deadlines on plaintext `tcp`; the `tcp` client contract also drives
 grouped delivery through `Client.subscribe`'s optional queue group. The package
 has a service driver: the four service entry points (`start`, `startMachine`,
-`startQueueGroup`, `startMachineQueueGroup`) are present, with the `service`,
-`machine`, `drain` and `failure` selectors. The queue-group routes have no
-approved path-specific service route contract, and the service topology
-outcomes C1, C2, C3, C5, C6 and C9 remain open.
+`startQueueGroup`, `startMachineQueueGroup`) are present. The `service` selector
+covers handler publishing for the IO `start` and `startQueueGroup` routes via
+`packages/transport-leanin/tests/L4-service.contract.md`. Queue-group
+subscription and delivery topology, including same-subject distribution,
+remain open.
 
 `lean-toolchain` and the flake's `leanPackages.lean4` are one unit: moving one
 without the other gives a `lake` that tries to fetch a toolchain of its own, and

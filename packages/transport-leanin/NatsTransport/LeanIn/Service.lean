@@ -3,6 +3,7 @@ import LeanIn.Task.Sync
 import Nats.Msg
 import NatsTransport.LeanIn.Client
 import NatsTransport.LeanIn.Handler
+import NatsTransport.S3Gate
 
 /-!
 # The service responder over the LeanIn client
@@ -30,20 +31,25 @@ which is the protocol's own behaviour: the caller's request settles as its
 timeout. The request id is the responder's own counter and never reaches the
 wire.
 
-**Completion.** The shell dispatches one `Reply` — the exact `Pending` with the
-`Answer` computed for it — and its publication computation applies
-`Session.completeWith` under the same model mutex and publishes the effect that
-transition emitted, on the reply subject stored with that entry. The shell
-counts the handler and its publication as one unit, so the completion and the
-publication are the answer's one transition.
+**Completion.** The shell dispatches one reply value — the exact `Pending` with
+the `Answer` computed for it, and on the publisher-aware route the messages the
+handler queued — and its publication computation applies `Session.completeWith`
+under the same model mutex and publishes the effect that transition emitted, on
+the reply subject stored with that entry. On the publisher-aware route the
+queued messages are flushed first, in append order on the responder connection,
+each write awaited, so the peer sees them before the answer. The shell counts
+the handler and its publication as one unit, so the flush, the completion and
+the publication are the answer's one transition.
 
 **Header blocks.** The answer's `Response` is published whole: its optional
 header block travels with its bytes in the client's `HPUB` form, so the caller
 parses exactly the block and payload the `Answer` proved for the entry's
 contract.
 
-**No-group handler routes.** `start` runs an `IO` handler through the
-`Handler.ioHandler` compatibility bridge. `startMachine` builds the core service
+**No-group handler routes.** `start` and `startQueueGroup` run an `IO` handler
+through the publisher-aware bridge: the core handler's `respondWithPublish` runs
+with a publisher that appends to a per-invocation FIFO, and the queued messages
+are flushed before the entry is completed. `startMachine` builds the core service
 from the bound `Handler.machineHandler` bundles and serves it through the same
 executor, model mutex, shell and publication path: admission selects the bundle
 owning the subject, `Session.request_adds_one_pending` pairs the scheduled entry
@@ -87,6 +93,9 @@ application-facing cancellation or acquisition handle is exposed.
 
 **Faults.** A handler that raises and a response the client refuses are
 reported on the responder's fault queue, read with `Responder.nextFault`.
+A queued handler publication the client refuses is a publication fault as well:
+the remaining queued messages are not attempted, the entry is released without
+an answer, and the fault carries that typed error.
 Either way the accepted entry is settled without an answer, its lifecycle
 handle is retired so an abrupt close does not sweep it again, and its pending
 id is retired from the core session under the model mutex: the caller's request
@@ -421,10 +430,10 @@ this wrapper owns the retirement, from a late exception after a completion was
 delivered, where the success and publication path owns it. A thrown error that
 arrives before a completion is forwarded as `done.fail`, so it takes the same
 retirement and the same fence as the handler's own failure callback. -/
-private def fencedHandler {Req : Type} (fence : LeanIn.Task.Sync.WaitGroup)
-    (handler : LeanIn.Async.Service.Handler Req Reply)
+private def fencedHandler {Req Resp : Type} (fence : LeanIn.Task.Sync.WaitGroup)
+    (handler : LeanIn.Async.Service.Handler Req Resp)
     (pendingOf : Req → Nats.Service.Pending) (retire : Nat → IO Unit) :
-    LeanIn.Async.Service.Handler Req Reply where
+    LeanIn.Async.Service.Handler Req Resp where
   run := fun push accepted done => do
     let pending := pendingOf accepted.payload.payload
     let completed ← IO.mkRef false
@@ -472,8 +481,8 @@ abrupt close from stranding the shell's outstanding count. A cancellation that
 succeeds means the shell no longer owns the entry's answer transition, so its
 core pending id is retired here; a `false` result means the success or failure
 publication path already owns that transition and must not be pre-empted. -/
-private def AcceptedEntries.register {Req : Type}
-    (shell : LeanIn.Async.Service.Service Req Reply ClientError)
+private def AcceptedEntries.register {Req Resp : Type}
+    (shell : LeanIn.Async.Service.Service Req Resp ClientError)
     (entries : Std.Mutex AcceptedEntries) (release : Nat → IO Unit) (id : Nat)
     (entry : LeanIn.Async.Service.Entry) : IO Unit := do
   let late ← entries.atomically do
@@ -517,8 +526,8 @@ cancellations, so a concurrent registration cancels itself rather than escaping
 the sweep. A successful cancellation transfers the entry's core transition to
 this sweep, so its pending id is retired without an answer; a refused
 cancellation means a publication already owns that transition. -/
-private def AcceptedEntries.cancelAll {Req : Type}
-    (shell : LeanIn.Async.Service.Service Req Reply ClientError)
+private def AcceptedEntries.cancelAll {Req Resp : Type}
+    (shell : LeanIn.Async.Service.Service Req Resp ClientError)
     (entries : Std.Mutex AcceptedEntries) (release : Nat → IO Unit) : IO Unit := do
   let held ← entries.atomically do
     let current ← get
@@ -533,24 +542,30 @@ private def capture {ε α : Type} (a : LeanIn.Task.EAsync ε α) :
     LeanIn.Task.EAsync ε (Except ε α) :=
   ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
-/-! ## The counted-hold seams (test-only)
+/-! ## The bounded seams (test-only)
 
-Three environment gates hold a boundary for the service contract scenarios; all
-are unset in every ordinary run, so the paths below pass straight through. With
-`NATS_LEANIN_SERVICE_PUBLISH_TEST_MODE=hold`, the publication callback signals
-`entered` on `NATS_LEANIN_SERVICE_PUBLISH_TEST_GATE` after the entry's
-completion and before the real publish, and waits for `released`. With
-`NATS_LEANIN_SERVICE_HANDOFF_TEST_MODE=hold`, the serving loop signals
-`entered` on `NATS_LEANIN_SERVICE_HANDOFF_TEST_GATE` after the core session
-scheduled the entry and before the shell accepts it, and waits for `released`.
-With `NATS_LEANIN_SERVICE_WITHDRAW_TEST_MODE=hold`, a successful subscription
+Two environment gates hold a boundary for the service contract scenarios; both
+are unset in every ordinary run, so those paths pass straight through. With
+`NATS_LEANIN_SERVICE_HANDOFF_TEST_MODE=hold`, the serving loop signals `entered`
+on `NATS_LEANIN_SERVICE_HANDOFF_TEST_GATE` after the core session scheduled the
+entry and before the shell accepts it, and waits for `released`. With
+`NATS_LEANIN_SERVICE_WITHDRAW_TEST_MODE=hold`, a successful subscription
 withdrawal writes `entered` once on `NATS_LEANIN_SERVICE_WITHDRAW_TEST_ENTERED`
 after the client's `UNSUB` write completed and before the start can return, and
-waits for `released` on `NATS_LEANIN_SERVICE_WITHDRAW_TEST_RELEASED`. The
-driver owns `RELEASED` and that value is terminal: an entry after a release
-returns immediately instead of waiting again. Each wait is bounded so a missing
-release cannot hang the process. These are the service's own seams, not network
-backpressure; the Client's close and drain seams are the established pattern. -/
+waits for `released` on `NATS_LEANIN_SERVICE_WITHDRAW_TEST_RELEASED`. The driver
+owns `RELEASED` and that value is terminal: an entry after a release returns
+immediately instead of waiting again.
+
+The two held boundaries are in-process instead: the contract driver
+arms `NatsTransport.S3Gate` after its control service and before the failing
+start, and `startWith` consumes that one-shot registration once. The armed
+gate's `publicationEntered`/`publicationRelease` cells hold each real
+publication write, and its `faultEntered`/`faultRelease` cells hold the
+publication-fault callback after the fault is reported and before the fence
+leaves. An ordinary start has no armed gate, so both paths pass straight
+through. Each wait is bounded so a missing release cannot hang the process.
+These are the service's own seams, not network backpressure; the Client's close
+and drain seams are the established pattern. -/
 
 /-- Read one seam environment variable. -/
 private def seamValue (name : String) :
@@ -570,24 +585,33 @@ private partial def awaitSeamRelease (clock : LeanIn.Runtime.Clock) (name : Stri
         (LeanIn.Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat 1))
       awaitSeamRelease clock name (remaining - 1)
 
-/-- Hold this publication attempt when the service was started under the test
-mode. With the mode unset this is one boolean check and no waiting. -/
-private def holdPublication (seamHold : Bool) (clock : LeanIn.Runtime.Clock) :
-    LeanIn.Task.EAsync ClientError Unit := do
-  if seamHold then
+/-- Hold one real publication attempt when the contract driver armed a gate.
+
+The carrier signals `publicationEntered`, then parks on `publicationRelease`
+under a 20 s watchdog; the timeout cancels the acquire, so a cancelled
+publication takes no release permit. An ordinary start has no armed gate, so
+this is one match and no waiting. -/
+private def holdPublication (gate? : Option NatsTransport.Gate)
+    (clock : LeanIn.Runtime.Clock) : LeanIn.Task.EAsync ClientError Unit := do
+  match gate? with
+  | none => pure ()
+  | some gate => do
+    let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
     LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
-      (Std.Async.System.setEnvVar "NATS_LEANIN_SERVICE_PUBLISH_TEST_GATE" "entered"))
-    awaitSeamRelease clock "NATS_LEANIN_SERVICE_PUBLISH_TEST_GATE" 20000
-  else pure ()
+      (LeanIn.Task.Sync.Semaphore.release gate.publicationEntered push))
+    let _ ← LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 20000)
+        (LeanIn.Task.Sync.Semaphore.acquire gate.publicationRelease))
+    pure ()
 
 /-- Hold one admitted entry before the shell accepts it when the service was
 started under the handoff test mode. The core session has already scheduled the
 entry and the admission count already includes it, so this is exactly the
 admitted-to-shell handoff boundary a drain must wait for. With the mode unset
 this is one boolean check and no waiting. -/
-private def holdHandoff (seamHold : Bool) (clock : LeanIn.Runtime.Clock) :
+private def holdHandoff (handoffHold : Bool) (clock : LeanIn.Runtime.Clock) :
     LeanIn.Task.EAsync ClientError Unit := do
-  if seamHold then
+  if handoffHold then
     LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
       (Std.Async.System.setEnvVar "NATS_LEANIN_SERVICE_HANDOFF_TEST_GATE" "entered"))
     awaitSeamRelease clock "NATS_LEANIN_SERVICE_HANDOFF_TEST_GATE" 20000
@@ -614,6 +638,126 @@ private def holdWithdrawal : LeanIn.Task.EAsync ClientError Unit := do
         "NATS_LEANIN_SERVICE_WITHDRAW_TEST_RELEASED" 20000
   | _ => pure ()
 
+/-- Poll the fault gate's release cell until it yields a permit, or the bound
+expires. The fault callback is an `IO` task, so this polls `tryAcquire` with a
+1 ms sleep; a missing driver release cannot strand the fence. -/
+private partial def awaitFaultGateRelease (gate : NatsTransport.Gate)
+    (remaining : Nat) : IO Unit := do
+  if remaining == 0 then pure ()
+  else
+    if ← LeanIn.Task.Sync.Semaphore.tryAcquire gate.faultRelease then pure ()
+    else do
+      IO.sleep 1
+      awaitFaultGateRelease gate (remaining - 1)
+
+/-- Report one publication fault and leave its fault fence, detaching that work
+when the contract driver armed a gate.
+
+With a gate, a dedicated task reports the fault on its queue, signals
+`faultEntered` through the captured shared push, and polls `faultRelease` for at
+most 20,000 ms before it leaves the fence in a `finally`; the callback returns as
+soon as that task is dispatched, so the carrier that invoked it stays runnable
+while the fence is still held. Without a gate this is the original inline report
+followed by the fence leave. -/
+private def reportPublishFault (faults : FaultQueue)
+    (fault : LeanIn.Async.Service.Fault ClientError)
+    (fence : LeanIn.Task.Sync.WaitGroup)
+    (gate? : Option NatsTransport.Gate)
+    (push : LeanIn.Task.Item → BaseIO Unit) : IO Unit := do
+  match gate? with
+  | some gate => do
+    let _ ← IO.asTask (do
+        try
+          FaultQueue.report faults (faultText fault)
+          LeanIn.Task.Sync.Semaphore.release gate.faultEntered push
+          awaitFaultGateRelease gate 20000
+        finally
+          faultLeave fence)
+      _root_.Task.Priority.dedicated
+    pure ()
+  | none => do
+    FaultQueue.report faults (faultText fault)
+    faultLeave fence
+
+/-- Publish the effects of one completion, in order: each response's optional
+header block and bytes go to its reply subject on the responder connection. -/
+private def publishEffects (client : Client) (gate? : Option NatsTransport.Gate)
+    (seamClock : LeanIn.Runtime.Clock) (effects : List Nats.Service.Session.Effect) :
+    LeanIn.Task.EAsync ClientError Unit := do
+  for effect in effects do
+    match effect with
+    | .publish _ subject headers bytes =>
+      holdPublication gate? seamClock
+      Nats.Transport.LeanIn.Client.publish client subject bytes headers
+    | .closed => pure ()
+
+/-- One message a handler queued while it ran: the subject to publish on and the
+payload bytes, retained rather than copied. -/
+private structure QueuedPublish where
+  /-- The subject the handler asked for. -/
+  subject : String
+  /-- The payload bytes the handler asked for. -/
+  payload : Nats.Wire.Bytes
+
+/-- One handler invocation's queued publications, newest first.
+
+The publisher a handler receives appends under the queue's lock and returns;
+the publication path drains the queue once, in append order, after the handler
+has returned its answer. -/
+private structure PublishQueue where
+  /-- The queued publishes, newest first. -/
+  queued : Std.Mutex (List QueuedPublish)
+
+namespace PublishQueue
+
+/-- An empty queue. -/
+private def new : IO PublishQueue :=
+  return { queued := ← Std.Mutex.new ([] : List QueuedPublish) }
+
+/-- Append one message to be published after the handler's answer. -/
+private def append (queue : PublishQueue) (subject : String)
+    (payload : Nats.Wire.Bytes) : IO Unit :=
+  queue.queued.atomically do
+    let entries ← get
+    set ({ subject := subject, payload := payload } :: entries)
+
+/-- Take every queued message in append order, leaving the queue empty. -/
+private def drain (queue : PublishQueue) : IO (List QueuedPublish) :=
+  queue.queued.atomically do
+    let entries ← get
+    set ([] : List QueuedPublish)
+    return entries.reverse
+
+end PublishQueue
+
+/-- One handler's result on the publisher-aware route: the exact accepted
+`Pending`, the typed `Answer` computed for it, and the messages the handler
+queued while it ran.
+
+The queue travels with the answer so the publication path can flush it in order
+before it completes the entry; nothing else can observe or drain it. -/
+private structure PublishingReply where
+  /-- The core entry this answer completes. -/
+  pending : Nats.Service.Pending
+  /-- The answer for exactly that entry. -/
+  answer : Nats.Service.Answer pending.handler.contract pending.payload
+  /-- The messages the handler queued during this invocation. -/
+  queued : PublishQueue
+
+/-- The publisher-aware `IO` route: the core handler's `respondWithPublish` runs
+as one executor step with a per-invocation queue behind the publisher it is
+given.  Each call appends the subject and payload and returns at once; the
+queued messages travel back with the answer so the publication path can flush
+them before it completes the entry. -/
+private def publishingHandler : LeanIn.Async.Service.Handler Request PublishingReply :=
+  LeanIn.Async.Service.Handler.io fun accepted => do
+    let pending := accepted.payload.payload
+    let queued ← PublishQueue.new
+    let answer ← pending.handler.respondWithPublish
+      (fun subject payload => queued.append subject payload)
+      pending.payload pending.headers pending.accepted
+    pure { pending := pending, answer := answer, queued := queued }
+
 /-- Apply one accepted entry's completion and publish the effect it emitted.
 
 The completion is `Session.completeWith` on the exact `Pending` the handler ran
@@ -628,7 +772,7 @@ shell settles the entry and only then invokes the fault callback. -/
 private def publishAnswer (client : Client) (service : Nats.Service.Service)
     (model : Std.Mutex Model) (entries : Std.Mutex AcceptedEntries)
     (fence : LeanIn.Task.Sync.WaitGroup)
-    (seamHold : Bool) (seamClock : LeanIn.Runtime.Clock) :
+    (gate? : Option NatsTransport.Gate) (seamClock : LeanIn.Runtime.Clock) :
     Reply → LeanIn.Task.EAsync ClientError Unit :=
   fun reply => do
     LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
@@ -641,12 +785,7 @@ private def publishAnswer (client : Client) (service : Nats.Service.Service)
             Nats.Service.Session.completeWith service current.state reply.pending reply.answer
           set (keepState current completed.state)
           return completed.effects)
-      for effect in effects do
-        match effect with
-        | .publish _ subject headers bytes =>
-          holdPublication seamHold seamClock
-          Nats.Transport.LeanIn.Client.publish client subject bytes headers
-        | .closed => pure ()
+      publishEffects client gate? seamClock effects
     match outcome with
     | .ok () => pure ()
     | .error error => do
@@ -655,6 +794,59 @@ private def publishAnswer (client : Client) (service : Nats.Service.Service)
       -- closing the fault queue ahead of that callback.
       LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO (faultEnter fence))
       throw error
+
+/-- Apply one accepted entry's result on the publisher-aware route: flush the
+messages the handler queued while it ran, then complete the entry and publish
+the answer's effects.
+
+Every queued message is written on the responder connection and awaited in
+append order before `Session.completeWith`, so the peer sees them before the
+answer and the entry's transition happens only after they all succeeded. A
+refused or failed write stops the remaining queued messages, retires this
+entry's pending id without an answer, and enters the fault fence before the
+typed error is returned, so the shell reports it as a publication fault and no
+answer is published for a request whose queued publishing failed. The entry is
+still pending at that point, which is why the no-answer transition is applied
+here; the answer's own completion has not run. -/
+private def publishQueuedAnswer (client : Client) (service : Nats.Service.Service)
+    (model : Std.Mutex Model) (entries : Std.Mutex AcceptedEntries)
+    (fence : LeanIn.Task.Sync.WaitGroup)
+    (gate? : Option NatsTransport.Gate) (seamClock : LeanIn.Runtime.Clock) :
+    PublishingReply → LeanIn.Task.EAsync ClientError Unit :=
+  fun reply => do
+    LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
+      (AcceptedEntries.beginSettlement entries reply.pending.id))
+    let flush ← capture do
+      let queued ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO reply.queued.drain)
+      for message in queued do
+        holdPublication gate? seamClock
+        Nats.Transport.LeanIn.Client.publish client message.subject message.payload none
+    match flush with
+    | .error error => do
+      -- The entry is still pending: no completion ran, so the no-answer
+      -- transition retires it and the request cannot stay outstanding.
+      LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
+        (releasePending service model reply.pending.id))
+      -- The shell settles the entry and only then calls `onFault`; entering the
+      -- fence before the failure is returned keeps a concurrent drain from
+      -- closing the fault queue ahead of that callback.
+      LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO (faultEnter fence))
+      throw error
+    | .ok () => do
+      let outcome ← capture do
+        let effects ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
+          model.atomically do
+            let current ← get
+            let completed :=
+              Nats.Service.Session.completeWith service current.state reply.pending reply.answer
+            set (keepState current completed.state)
+            return completed.effects)
+        publishEffects client gate? seamClock effects
+      match outcome with
+      | .ok () => pure ()
+      | .error error => do
+        LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO (faultEnter fence))
+        throw error
 
 /-- Release one admitted entry the shell refused without an answer, then report
 the refusal. The core session's own no-answer transition retires the scheduled
@@ -697,9 +889,9 @@ names the refusal: the caller times out, and no accepted work is stranded. A
 request the session refuses is dropped silently, which is the model's protocol
 behaviour. An error in the handoff releases the admission when the shell never
 took it and always decrements the count before the loop's error propagates. -/
-private partial def serve {Req : Type} (service : Nats.Service.Service)
+private partial def serve {Req Resp : Type} (service : Nats.Service.Service)
     (model : Std.Mutex Model) (handoffs : LeanIn.Task.Sync.WaitGroup)
-    (shell : LeanIn.Async.Service.Service Req Reply ClientError)
+    (shell : LeanIn.Async.Service.Service Req Resp ClientError)
     (entries : Std.Mutex AcceptedEntries)
     (admit : Nats.Msg → LeanIn.Task.EAsync ClientError (Option (Admitted Req)))
     (faults : FaultQueue) (release : Nat → IO Unit)
@@ -776,9 +968,9 @@ what makes the close safe: the shell settles an entry before it invokes the
 callback, so waiting the shell alone could close the queue in that window and
 drop a fault the test reads as queued. A fault queued before the close stays
 readable, and no producer can report one afterwards. -/
-private def finalize {Req : Type} (service : Nats.Service.Service)
+private def finalize {Req Resp : Type} (service : Nats.Service.Service)
     (model : Std.Mutex Model)
-    (shell : LeanIn.Async.Service.Service Req Reply ClientError)
+    (shell : LeanIn.Async.Service.Service Req Resp ClientError)
     (entries : Std.Mutex AcceptedEntries) (fence : LeanIn.Task.Sync.WaitGroup)
     (faults : FaultQueue) :
     LeanIn.Task.EAsync ClientError Unit := do
@@ -804,9 +996,9 @@ close retires the shared registry and only then can no other subscription admit
 or report. An ordinary graceful drain does not end a subscription: it refuses
 admission and waits, so the entries it accepted reach their own publication and
 no finalizer runs. -/
-private def serveGuarded {Req : Type} (service : Nats.Service.Service)
+private def serveGuarded {Req Resp : Type} (service : Nats.Service.Service)
     (model : Std.Mutex Model) (handoffs : LeanIn.Task.Sync.WaitGroup)
-    (shell : LeanIn.Async.Service.Service Req Reply ClientError)
+    (shell : LeanIn.Async.Service.Service Req Resp ClientError)
     (entries : Std.Mutex AcceptedEntries)
     (admit : Nats.Msg → LeanIn.Task.EAsync ClientError (Option (Admitted Req)))
     (faults : FaultQueue) (release : Nat → IO Unit)
@@ -1126,12 +1318,21 @@ private def uniqueSubjects (subjects : List String) : List String :=
     else (subject :: kept, subject :: seen)) ([], ([] : List String))
   kept.reverse
 
+/-- How a route turns one accepted entry's result into the shell's publication:
+settle the entry, complete it or release it, and write in order on the responder
+connection. -/
+private abbrev Publication (Resp : Type) :=
+  Client → Nats.Service.Service → Std.Mutex Model → Std.Mutex AcceptedEntries →
+    LeanIn.Task.Sync.WaitGroup → Option NatsTransport.Gate → LeanIn.Runtime.Clock →
+      Resp → LeanIn.Task.EAsync ClientError Unit
+
 /-- The one executor and serving loop both routes share. -/
-private def startWith {Req : Type} (client : Client) (service : Nats.Service.Service)
-    (subjects : List String) (handler : LeanIn.Async.Service.Handler Req Reply)
+private def startWith {Req Resp : Type} (client : Client) (service : Nats.Service.Service)
+    (subjects : List String) (handler : LeanIn.Async.Service.Handler Req Resp)
     (pendingOf : Req → Nats.Service.Pending)
     (admit : Std.Mutex Model → LeanIn.Task.Sync.WaitGroup → Nats.Msg →
       LeanIn.Task.EAsync ClientError (Option (Admitted Req)))
+    (publication : Publication Resp)
     (queueGroup : Option String) :
     LeanIn.Task.EAsync ClientError Responder := do
   let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.resumeShared
@@ -1152,25 +1353,23 @@ private def startWith {Req : Type} (client : Client) (service : Nats.Service.Ser
   let retire : Nat → IO Unit := fun id => do
     AcceptedEntries.beginSettlement entries id
     release id
-  -- The live clock's leaf registry: the counted-hold sleeps register there, so
-  -- the seam's own clock needs the hooks and nothing else does.
+  -- The live clock's leaf registry: the held handoff, the withdrawal wait and
+  -- the publication watchdog register there, so the seam's own clock needs the
+  -- hooks and nothing else does.
   let seamHooks ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
     LeanIn.Runtime.Hooks.new)
   let seamClock := LeanIn.Runtime.Clock.live seamHooks
-  let seamHold ← match ← seamValue "NATS_LEANIN_SERVICE_PUBLISH_TEST_MODE" with
-    | some "hold" => pure true
-    | _ => pure false
+  let gate? ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO NatsTransport.take)
   let handoffHold ← match ← seamValue "NATS_LEANIN_SERVICE_HANDOFF_TEST_MODE" with
     | some "hold" => pure true
     | _ => pure false
   let shell ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
     (LeanIn.Async.Service.new (fencedHandler fence handler pendingOf retire)
-      (publishAnswer client service model entries fence seamHold seamClock)
+      (publication client service model entries fence gate? seamClock)
       (fun fault => do
-        FaultQueue.report faults (faultText fault)
         match fault with
-        | .publish _ => faultLeave fence
-        | .handler _ => pure ())
+        | .publish _ => reportPublishFault faults fault fence gate? push
+        | .handler _ => FaultQueue.report faults (faultText fault))
       push dispatchCapacity))
   let subscriptions ← subscribeAll client (uniqueSubjects subjects) queueGroup []
   match ← capture (Nats.Transport.LeanIn.Client.flush client) with
@@ -1223,13 +1422,17 @@ the responder connection negotiates `echo:false`, so it does not receive its own
 publishes. A flush failure leaves no serving loop running. The responder serves
 until the client ends; the caller owns and closes the responder client.
 
-This is the `IO` compatibility route: the core handler's `IO` callback runs
-through `Handler.ioHandler`, and its answer is the typed `Answer` for the exact
-`Pending` entry the session accepted. `startMachine` serves the compiled-machine
-route through the same executor and serving loop. -/
+This is the publisher-aware `IO` route: the core handler's
+`respondWithPublish` runs with a publisher that appends to a per-invocation
+FIFO, and the queued subject/payload messages are flushed in append order on
+this same client before the entry is completed and its answer published. Its
+answer is the typed `Answer` for the exact `Pending` entry the session accepted.
+`startMachine` serves the compiled-machine route through the same executor and
+serving loop. -/
 def start (client : Client) (service : Nats.Service.Service) (subjects : List String) :
     LeanIn.Task.EAsync ClientError Responder :=
-  startWith client service subjects ioHandler (fun pending => pending) (ioAdmit service) none
+  startWith client service subjects publishingHandler (fun pending => pending)
+    (ioAdmit service) publishQueuedAnswer none
 
 /-- Start serving a machine entry: the core service is built from the same
 bundles the machines are bound to, so each admitted entry's handler is the
@@ -1253,14 +1456,14 @@ def startMachine {Env : Type} (client : Client) (env : Env)
     (bundles : List (MachineHandler Env)) (subjects : List String) :
     LeanIn.Task.EAsync ClientError Responder :=
   startWith client (machineService bundles) subjects (machineHandler env)
-    (fun request => request.pending) (machineAdmit bundles) none
+    (fun request => request.pending) (machineAdmit bundles) publishAnswer none
 
 /-- Takes a `queueGroup : String` parameter. -/
 def startQueueGroup (client : Client) (service : Nats.Service.Service)
     (subjects : List String) (queueGroup : String) :
     LeanIn.Task.EAsync ClientError Responder :=
-  startWith client service subjects ioHandler (fun pending => pending)
-    (ioAdmit service) (some queueGroup)
+  startWith client service subjects publishingHandler (fun pending => pending)
+    (ioAdmit service) publishQueuedAnswer (some queueGroup)
 
 /-- Takes a `queueGroup : String` parameter. -/
 def startMachineQueueGroup {Env : Type} (client : Client) (env : Env)
@@ -1268,6 +1471,6 @@ def startMachineQueueGroup {Env : Type} (client : Client) (env : Env)
     (queueGroup : String) :
     LeanIn.Task.EAsync ClientError Responder :=
   startWith client (machineService bundles) subjects (machineHandler env)
-    (fun request => request.pending) (machineAdmit bundles) (some queueGroup)
+    (fun request => request.pending) (machineAdmit bundles) publishAnswer (some queueGroup)
 
 end Nats.Transport.LeanIn.Service

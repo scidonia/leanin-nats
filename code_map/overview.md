@@ -114,7 +114,8 @@ in the object client, the identifier it mints for one put — and no root module
 imports a transport.
 `Nats/Service/Runtime.lean` imports the model and `Std` only and is not imported by
 `Nats.lean`: the transport packages import it directly, so the root library carries
-no serving loop; a handler's `respond` field is the only `IO` in its import graph.
+no serving loop; a handler's `respond` and `respondWithPublish` fields are the only
+`IO` in its import graph.
 `Nats/JetStream/Service.lean` composes the push and pull loops and is outside the
 root too; its `Policy` adds the dedupe store and deliberately does not import its
 `Invariants`, so the shipped path carries no proof dependency; and `Nats/Service/Micro`

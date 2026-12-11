@@ -167,9 +167,10 @@ four; its four service entry points —
 `start`, `startMachine`, `startQueueGroup` and `startMachineQueueGroup` — each
 build a responder shell over the supplied client and serve the core
 `Nats.Service.Session` transitions, and its JetStream adapter and runtime are in
-the tree. The queue-group routes have no approved route contract and their
-delivery behavior is not claimed; the service topology outcomes C1, C2, C3, C5,
-C6 and C9 remain open.
+the tree. Handler publishing on the IO `start` and `startQueueGroup` routes is
+covered by `packages/transport-leanin/tests/L4-service.contract.md`;
+queue-group subscription and delivery topology is not claimed, and the service
+topology outcomes C1, C2, C3, C5, C6 and C9 remain open.
 
 ## The invariant
 
