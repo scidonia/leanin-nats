@@ -607,6 +607,54 @@ their overlap rather than consuming an interface.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 20,
+      "source": "#steering",
+      "reason": "S3 shifts Handler.lean lines and adds a second IO field plus a selector, so the code-map pages, the architecture/boundaries wildcard range, and the leanin source docstrings carry the same S3-induced drift",
+      "changes": [
+        {
+          "item": "S3",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Nats/Service/Handler.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "packages/transport-leanin/README.md",
+            "README.md",
+            "AGENTS.md",
+            "packages/transport-leanin/tests/L4-service-drain.contract.md",
+            "packages/transport-leanin/NatsTransport/S3Gate.lean",
+            "packages/transport-leanin/tests/L4-service-failure.contract.md",
+            "packages/transport-leanin/tests/L4-machine-handler.contract.md",
+            "code_map/overview.md",
+            "packages/README.md"
+          ],
+          "to": [
+            "Nats/Service/Handler.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "packages/transport-leanin/README.md",
+            "README.md",
+            "AGENTS.md",
+            "packages/transport-leanin/tests/L4-service-drain.contract.md",
+            "packages/transport-leanin/NatsTransport/S3Gate.lean",
+            "packages/transport-leanin/tests/L4-service-failure.contract.md",
+            "packages/transport-leanin/tests/L4-machine-handler.contract.md",
+            "code_map/overview.md",
+            "packages/README.md",
+            "code_map/modules.md",
+            "code_map/proofs.md",
+            "docs/architecture.md",
+            "code_map/boundaries.md",
+            "packages/transport-leanin/NatsTransport/LeanIn/Handler.lean"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/service-model",
@@ -691,7 +739,12 @@ their overlap rather than consuming an interface.
         "packages/transport-leanin/tests/L4-service-failure.contract.md",
         "packages/transport-leanin/tests/L4-machine-handler.contract.md",
         "code_map/overview.md",
-        "packages/README.md"
+        "packages/README.md",
+        "code_map/modules.md",
+        "code_map/proofs.md",
+        "docs/architecture.md",
+        "code_map/boundaries.md",
+        "packages/transport-leanin/NatsTransport/LeanIn/Handler.lean"
       ],
       "overlap": "serialize",
       "order": 2,
