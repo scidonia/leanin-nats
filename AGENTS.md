@@ -81,7 +81,7 @@ into. When a package adds a dependency, that dependency belongs in the flake's
 check inputs and in that package's manifest, never in the core.
 
 `packages/transport-leanin` runs in that gate: `scripts/check.sh` builds its
-four contract drivers and runs a partial selector list (full list: `scripts/check.sh:108-139`);
+four contract drivers and runs a partial selector list (full list: `scripts/check.sh:131-162,452-466`);
 its TLS and `wss://` selectors are in the slow set. These commands remain the
 package-local way to run one selector:
 
@@ -104,9 +104,13 @@ deadlines on plaintext `tcp`; the `tcp` client contract also drives
 grouped delivery through `Client.subscribe`'s optional queue group. The package
 has a service driver: the five service entry points (`start`, `startMachine`,
 `startWildcard`, `startQueueGroup`, `startMachineQueueGroup`) are present, with
-the `service`, `machine`, `drain` and `failure` selectors. The queue-group
-routes have no approved path-specific service route contract, and the service
-topology outcomes C1, C2, C3, C5, C6 and C9 remain open.
+the `service`, `machine`, `drain` and `failure` selectors, and
+`service-without-hp4`, which runs the service relations without HP4. The
+`service` selector covers handler publishing for the IO `start` and
+`startQueueGroup` routes via
+`packages/transport-leanin/tests/L4-service.contract.md`. Queue-group
+subscription and delivery topology, including same-subject distribution,
+remain open.
 
 `lean-toolchain` and the flake's `leanPackages.lean4` are one unit: moving one
 without the other gives a `lake` that tries to fetch a toolchain of its own, and

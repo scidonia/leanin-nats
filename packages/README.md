@@ -21,8 +21,8 @@ imports anything from this directory.
 
 It also holds the responder runtime the TCP and WebSocket transports serve through,
 `Nats/Service/Runtime.lean` (`:1-459`). The session is pure; the runtime is
-where serving happens in `IO`, and a handler's `respond` is the model's one
-`IO` hook. The runtime is not in `Nats.lean`'s import graph
+where serving happens in `IO`, and a handler's `respond` and `respondWithPublish`
+fields are the model's `IO` hooks. The runtime is not in `Nats.lean`'s import graph
 (`Nats.lean:10-33`), so a consumer of the pure model does not pull it in, and the
 TCP and WebSocket packages import it directly. It adds no second copy of the model's
 semantics: each inbound message becomes a `Nats.Service.Request` for
@@ -75,13 +75,16 @@ All five exist. A package is added when its work starts, not before.
 `packages/transport-leanin` builds and runs its contracts from its directory
 (`nix develop -c bash -c 'cd packages/transport-leanin && lake build'`);
 `scripts/check.sh` builds its four contract drivers and runs a partial
-selector list (full list: `scripts/check.sh:108-139`), leaving its TLS and `wss://`
+selector list (full list: `scripts/check.sh:131-162,452-466`), leaving its TLS and `wss://`
 selectors in the slow set. The five service entry points — `start`,
 `startMachine`, `startWildcard`, `startQueueGroup` and `startMachineQueueGroup`
 — are in this tree: each call builds its own responder shell over the supplied
-client and serves the core responder model. The queue-group routes have no approved
-path-specific route contract and the service topology outcomes C1, C2, C3, C5,
-C6 and C9 remain open. `NatsTransport/LeanIn/JetStream.lean` supplies the
+client and serves the core responder model. Handler publishing on the IO `start` and
+`startQueueGroup` routes is covered by
+`packages/transport-leanin/tests/L4-service.contract.md`; queue-group
+subscription and delivery topology, including same-subject distribution, is
+not claimed, and the service topology outcomes C1, C2, C3, C5, C6 and C9
+remain open. `NatsTransport/LeanIn/JetStream.lean` supplies the
 JetStream adapter, and `packages/transport-leanin/README.md` states the current
 interface.
 

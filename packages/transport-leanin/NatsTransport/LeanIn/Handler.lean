@@ -54,7 +54,7 @@ structure Reply where
 closes over the exact `Pending` the session recorded. -/
 abbrev Request := Nats.Service.Pending
 
-/-- The `IO` route to the core handler.
+/-- A shell handler that runs the core handler's `respond` action.
 
 `Handler.io` runs the body as one executor step, so the core `respond` action is
 not interrupted by cancellation and the shell counts it and waits for it like

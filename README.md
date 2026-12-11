@@ -6,8 +6,9 @@ A NATS client written in Lean 4.
 
 The client protocol and the client model above it are implemented as pure data,
 and checked against byte strings; the service side's contract and responder
-session are pure data too, with one `IO` field where a handler does its work,
-and that side's evidence is its audited theorems and their witnesses:
+session are pure data too, with a handler's `IO` work in its `respond` and
+`respondWithPublish` fields, and that side's evidence is its audited theorems
+and their witnesses:
 
 - `Nats.Wire` encodes the commands a client sends and decodes the frames a
   server sends, incrementally. The receive path grows one buffer and scans it
@@ -126,10 +127,11 @@ and that side's evidence is its audited theorems and their witnesses:
   work receiving the inbound request's optional header block and returning an
   `Answer` — a typed `Response` (an optional header block and the bytes) together
   with the proof that it stands in the contract's relation to the request. A
-  handler can therefore do whatever work its answer needs, and read request
-  headers while doing it, while acceptance and the relation stay pure: both are
-  values, and only `respond` runs in `IO`. Inbound request headers are metadata,
-  not operands of `accepts` or `relates`.
+  handler can do the work its answer needs and read request headers while doing
+  it. It may instead define `respondWithPublish`, an IO callback receiving a
+  publisher with the same request inputs; that field defaults to `respond`. Both
+  callbacks run in `IO`, while acceptance and relation remain pure. Inbound
+  request headers are metadata, not operands of `accepts` or `relates`.
 - `Nats.Service.Session` models accepted handler work behind the service's
   exact-key routing as a pure responder session: it holds the pending entries,
   enforces the lifecycle, and emits the publish effect. Accepting a request
@@ -266,17 +268,18 @@ directly. `packages/transport-leanin` does not import it; its own service
 runtime has five entry points over the core's service session models — `start`
 and `startMachine` for exact subject keys, `startWildcard` for wildcard
 patterns, plus the queue-group variants `startQueueGroup` and
-`startMachineQueueGroup` (`NatsTransport/LeanIn/Service.lean:1605,1628,1635,1642,
-1659`). Each invocation
+`startMachineQueueGroup` (`NatsTransport/LeanIn/Service.lean:1807,1833,1845,1856,
+1877`). Each invocation
 builds its own responder shell and subscriptions over the `Client` it is
 handed; because that client negotiates `echo:false`, a caller must send its
 requests on a different client. The four exact-key routes refuse a wildcard or
 malformed subject token before subscribing; `startWildcard` subscribes one
 subscription per distinct supplied pattern and serves every matching handler
 once. The queue-group routes exist
-in the tree but have no approved path-specific service route contract; their
-group-filled subscription and delivery behavior is not claimed here, and the
-service topology outcomes C1, C2, C3, C5, C6 and C9 remain open.
+in the tree; handler publishing on the IO `startQueueGroup` route is covered by
+`packages/transport-leanin/tests/L4-service.contract.md`. Their group-filled
+subscription and delivery behavior is not claimed here, and the service topology
+outcomes C1, C2, C3, C5, C6 and C9 remain open.
 `Nats.JetStream` holds the JetStream layer and its transport-neutral runtime. A
 pure base layer — configuration values, administration request and response
 shapes, acknowledgement subjects and bodies, the publish acknowledgement, the
@@ -689,10 +692,10 @@ the later ones build on the earlier ones.
    `Nats.Service`, is proved to the same standard: its thirteen audited results
    fix the handler's answer proof and the responder session's pure acceptance,
    completion of each typed response (header block and bytes) or of no answer,
-   interleaving and lifecycle. Its only `IO`
-   is a handler's `respond`, which the runtime outside `Nats.lean`'s imports
-   runs; the model itself adds no transport. The message-ownership results
-   connect the view decoder to the
+   interleaving and lifecycle. Its `IO` callbacks are a handler's `respond` and
+   `respondWithPublish` (defaulting to `respond`), which runtimes outside
+   `Nats.lean`'s imports run; the model itself adds no transport. The
+   message-ownership results connect the view decoder to the
    model's hand-over:
    a completed message owns its frame, and its field and header ranges are views
    of that frame; the connection delivery, the subscription queue and a
@@ -779,7 +782,7 @@ the later ones build on the earlier ones.
    manifest and the root flake's `leanin` input are separate declarations and
    resolutions, and the earlier release pin is history. The repository's
    `scripts/check.sh` builds its four contract drivers and runs a partial
-   selector list (full list: `scripts/check.sh:108-139`), keeping its TLS
+   selector list (full list: `scripts/check.sh:131-162,452-466`), keeping its TLS
    and `wss://` selectors in the slow set. Its five service entry points,
    machine handlers, JetStream adapter and JetStream runtime are in the tree
    (`NatsTransport/LeanIn/Service.lean`, `JetStream.lean`, `JetStreamRuntime.lean`).
