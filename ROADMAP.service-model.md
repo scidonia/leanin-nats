@@ -567,6 +567,46 @@ their overlap rather than consuming an interface.
           ]
         }
       ]
+    },
+    {
+      "revision": 19,
+      "source": "#steering",
+      "reason": "The IO-callback change leaves stale reader-facing claims in the code-map overview and the machine-handler contract; S3 corrects them",
+      "changes": [
+        {
+          "item": "S3",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Nats/Service/Handler.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "packages/transport-leanin/README.md",
+            "README.md",
+            "AGENTS.md",
+            "packages/transport-leanin/tests/L4-service-drain.contract.md",
+            "packages/transport-leanin/NatsTransport/S3Gate.lean",
+            "packages/transport-leanin/tests/L4-service-failure.contract.md"
+          ],
+          "to": [
+            "Nats/Service/Handler.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "packages/transport-leanin/README.md",
+            "README.md",
+            "AGENTS.md",
+            "packages/transport-leanin/tests/L4-service-drain.contract.md",
+            "packages/transport-leanin/NatsTransport/S3Gate.lean",
+            "packages/transport-leanin/tests/L4-service-failure.contract.md",
+            "packages/transport-leanin/tests/L4-machine-handler.contract.md",
+            "code_map/overview.md",
+            "packages/README.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/service-model",
@@ -648,7 +688,10 @@ their overlap rather than consuming an interface.
         "AGENTS.md",
         "packages/transport-leanin/tests/L4-service-drain.contract.md",
         "packages/transport-leanin/NatsTransport/S3Gate.lean",
-        "packages/transport-leanin/tests/L4-service-failure.contract.md"
+        "packages/transport-leanin/tests/L4-service-failure.contract.md",
+        "packages/transport-leanin/tests/L4-machine-handler.contract.md",
+        "code_map/overview.md",
+        "packages/README.md"
       ],
       "overlap": "serialize",
       "order": 2,
