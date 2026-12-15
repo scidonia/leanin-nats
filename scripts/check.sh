@@ -451,7 +451,7 @@ fi
 
 if [[ "${NATS_LEAN_SLOW:-0}" == "1" ]]; then
   step "packages/transport-leanin: channel TLS and WebSocket checks"
-  for selector in tls1 lbc1tls lbc2tls lbc1wss lbc2wss lbc4wss wss1 wss2 wss3; do
+  for selector in tls1 lbc1tls lbc2tls lbc1wss lbc2wss lbc4wss wss1 wss2 wss3 wsf; do
     step "packages/transport-leanin: channel $selector"
     (cd packages/transport-leanin \
       && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-channel "$selector")
@@ -464,6 +464,10 @@ if [[ "${NATS_LEAN_SLOW:-0}" == "1" ]]; then
       && unset NATS_LEANIN_C4_TEST_MODE \
       && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-client "$selector")
   done
+
+  step "packages/transport-leanin: service tls check"
+  (cd packages/transport-leanin \
+    && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-service tls)
 
   # The `wss://` and direct-TLS contracts are non-default executables, so the
   # package builds above do not produce them.  Each runs the public client

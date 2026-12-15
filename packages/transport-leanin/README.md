@@ -442,6 +442,7 @@ The channel driver's selectors, each from a contract's `Focused runs` block:
 | `tcp3` | one channel: a write from its owning carrier succeeds and is the peer's whole stream, while a write from a second carrier is refused with the typed pinned client cause |
 | `tls1` … `tls8` | direct TLS: greeting before the exchange, one-connection handshake, preface refusal, chain and name refusals, handshake bound, plaintext tail refusal, truncation, typed read failure |
 | `ws1`, `ws2` | plaintext WebSocket delivery and a refused Upgrade |
+| `wsf` | raw WebSocket framing tolerance against a plaintext broker listener: a PUB protocol header or payload split across two binary WebSocket messages stays one MSG, and a batched PUB plus PING answers MSG before PONG |
 | `wss1`, `wss2`, `wss3` | verified WebSocket delivery, untrusted chain, nested failure after TLS and Upgrade |
 | `can5` | two sequential closes succeed with one peer close exchange |
 | `lbc1tcp`, `lbc1tls`, `lbc1ws`, `lbc1wss` | a stop ends a pending read and consumes no byte |
@@ -457,7 +458,7 @@ The client driver's selectors:
 | selector | what it drives |
 |---|---|
 | `tcp` | the accepted plaintext route, the handshake `CONNECT`, the greeting deadline, effect ordering, subscriptions and request/reply, plus grouped delivery: two public clients subscribe to one subject with the same explicit queue group, and one request reaches exactly one of them |
-| `tls` | the accepted direct-TLS route and the same startup behavior over TLS |
+| `tls` | the accepted direct-TLS route, the gated handshake, the preface deadline, the TLS2/TLS3/TLS5/TLS8/TLS9 refusal and termination relations, and the real broker's per-subscription deliveries over direct TLS |
 | `lifecycle` | unsubscribe, events, request deadlines, no-responders, close, numbered flush, drain and abrupt close |
 | `errors` | typed establishment, transport, protocol and terminal failures, including the latched terminal result |
 | `ws` | the plaintext WebSocket route through the public client |
@@ -475,9 +476,11 @@ and `reconnect-controls` takes `l6`, `l7` or both. The `tcp` contract's
 `Focused runs` block also unsets the test-only `NATS_LEANIN_C4_TEST_MODE` seam
 before building and running.
 
-The service driver's selectors include `service`, `machine`, `drain`, `failure`
-and `service-without-hp4`. With no selector it runs `service`. `Focused runs`
-commands, from the repository root:
+The service driver's selectors include `service`, `machine`, `drain`, `failure`,
+`wildcard`, `overlap`, `tls` and `service-without-hp4`. The `tls` selector drives
+public `Service.start`, `Client.request`, `Responder.drain` and `Client.close`
+over verified direct TLS against a run-generated certificate (TLS7). With no
+selector it runs `service`. `Focused runs` commands, from the repository root:
 
 ```bash
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-service'
@@ -485,6 +488,7 @@ LEAN_NUM_THREADS=2 nix develop -c bash -c 'cd packages/transport-leanin && lake 
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-service machine'
 LEAN_NUM_THREADS=2 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-service drain'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-service failure'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-service tls'
 ```
 
 The JetStream driver's `kv` selector runs the key-value contract: the core
@@ -538,18 +542,24 @@ child (OpenSSL 3.5.9) and record the greeting, handshake and application
 exchange against the same connection id. The `wss://` fixtures generate a
 run-local authority and peer certificates the same way.
 
-The package's thirty-two contract files under `tests/` are observations of that
+The package's thirty-three contract files under `tests/` are observations of that
 broker build, those peer behaviors, the test-defined transports and those
 fixture certificates — not a promise about another server version, a proxy or a
 trust store this repository does not run.
 
-The package's TLS boundary coverage observed on this pin is the channel `tls1`–`tls8`
-and `wss1`–`wss3` selectors plus the public-client WSS1–WSS4 contracts. Channel
+The package's TLS boundary coverage observed on this pin is the channel
+`tls1`–`tls8` and `wss1`–`wss3` selectors, the channel `wsf` framing probe, the
+public-client `tls` selector, and the public-client WSS1–WSS4 contracts. Channel
 WSS2 (C11) passes with the exact TLS refusal
 `the server's certificate chain did not verify`; the untrusted connection
-receives no Upgrade. TLS9 belongs to `packages/transport-tcp` and is a
-separate cross-package contract, not a LeanIn route. No broader TLS or server
-claim follows from these selectors.
+receives no Upgrade. The client `tls` selector carries the TLS2/TLS3/TLS5 ports
+(an unrelated authority's exact chain refusal, a leaf naming another address's
+exact host mismatch, and a plaintext tail refused as `ClientError.tls (.connect
+_)`) and the TLS8/TLS9 ports (a pending flush and an idle passive close each
+reporting `ClientError.transport (.transport (.io _))` rather than the removed
+TCP carrier's `.tls (.io _)`), while the service `tls` selector carries the
+TLS7 direct-TLS drain and close. No broader TLS or server claim follows from
+these selectors.
 
 ## Trusted, not proven
 

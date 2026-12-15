@@ -1,6 +1,6 @@
 # The public LeanIn client over direct TLS
 
-Seven contracts drive `Nats.Transport.LeanIn.Client.start` over `Endpoint.tls`
+Twelve contracts drive `Nats.Transport.LeanIn.Client.start` over `Endpoint.tls`
 from the application caller's side. One starts and closes the accepted
 direct-TLS route against a real loopback `nats-server` 2.15.3; one holds the
 handshake `PONG` behind a controlled direct-TLS peer and binds the peer's
@@ -10,12 +10,15 @@ to return the TLS layer's timeout and close the hidden socket; one confirms
 that a real broker's deliveries over direct TLS reach the subscription whose
 `next` the caller holds; one drives two public requests over direct TLS
 through a real broker with a second public client as responder, binding each
-caller result to the reply inbox the broker delivered for that request; and one
+caller result to the reply inbox the broker delivered for that request; one
 asks a real JetStream pull consumer for its short stored message through public
 `Client.request`, binding the returned subject and bytes to the seeded message
-under the default 65,536-byte endpoint read size. One drives a 174,947-byte
+under the default 65,536-byte endpoint read size; one drives a 174,947-byte
 reply through direct TLS at the 65,536- and 32,768-byte read bounds, binding
-the settled result to the request's exact inbox.
+the settled result to the request's exact inbox; and five state the direct-TLS
+refusal and termination surface carried by this selector: an untrusted chain,
+a certificate naming another address, a plaintext suffix after `INFO`, a
+pending flush when the broker is killed, and an idle client's passive close.
 
 A direct-TLS NATS listener sends its `INFO` greeting in plaintext on the
 accepted connection and only then begins the TLS handshake on that same
@@ -45,6 +48,15 @@ Focused runs, from the repository root:
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-client'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-client tls'
 ```
+
+The direct-TLS category notes: an untrusted chain (`TLS2`) and a certificate
+naming another address (`TLS3`) are `ClientError.tls (.connect message)` with
+the exact refusal wording, and each has a trusted or matching-address control
+in the same run; a plaintext suffix after `INFO` (`TLS5`) is
+`ClientError.tls (.connect _)` rather than the removed TCP carrier's
+`.transport message`; and post-establishment failures (`TLS8`, `TLS9`) are
+`ClientError.transport (.transport (.io _))` with a non-empty diagnostic,
+not the removed TCP carrier's `.tls (.io _)`.
 
 ## C1 — the accepted direct-TLS route starts and closes
 
@@ -269,3 +281,133 @@ the first multi-chunk frame. This contract binds the settled result to the
 answer the responder published and to the request's own inbox, and runs it at
 two read bounds over direct TLS, so the chunk reassembly and the settlement are
 observable together.
+
+## TLS2 — an unrelated authority's chain is refused at the TLS stage
+
+- **Actor:** an application caller invoking public `Client.start` with
+  `endpoint = .tls "127.0.0.1" <port> { caFile := some otherCa } 65536` and
+  `connectTimeoutMs = 5000`.
+- **Boundary:** public `Client.start` and `Client.close` against a real
+  loopback TLS-required `nats-server` 2.15.3 whose leaf a run-generated
+  authority signed, audited through the server's debug/trace log.
+- **Given:** a listener certificate signed by the run's first authority; a
+  second run-generated authority that signed nothing the listener presents; and
+  the same run's parsed trace, whose trusted control must first carry a parsed
+  `CONNECT`.
+- **When:** the caller attempts a start with the unrelated authority, then a
+  trusted start/publish/flush/close control with the signing authority.
+- **Then:** the refused start is `ClientError.tls (.connect message)` with a
+  non-empty message (`tls-untrusted-chain-is-tls`) containing exactly
+  `the server's certificate chain did not verify`
+  (`tls-untrusted-chain-exact-text`); before the control the broker's trace
+  carries no parsed `CONNECT`, and after the control it carries exactly one
+  (`tls-untrusted-no-connect`); and the trusted control succeeds
+  (`tls-trusted-control-succeeds`).
+
+**Why:** the refusal must be observable before any NATS protocol byte, and the
+same-run trusted control proves the listener, trust file and trace detector
+work when the unrelated authority is removed.
+
+## TLS3 — a trusted certificate naming another address is refused with the host wording
+
+- **Actor:** an application caller invoking public `Client.start` for host
+  `127.0.0.1` with the signing authority, and a control caller for the address
+  the leaf does name.
+- **Boundary:** public `Client.start` against a real loopback TLS-required
+  `nats-server` 2.15.3 bound on all loopback addresses whose leaf carries only
+  `IP:127.0.0.2`, audited through the server's debug/trace log.
+- **Given:** a run-generated authority and a leaf whose only subject
+  alternative name is `IP:127.0.0.2`; the listener reachable at `127.0.0.1` and
+  `127.0.0.2`; and the same run's parsed trace.
+- **When:** the caller attempts a start for `127.0.0.1`, then a
+  start/publish/flush/close control for `127.0.0.2`.
+- **Then:** the refused start is `ClientError.tls (.connect message)` with a
+  non-empty message (`tls-host-mismatch-is-tls`) containing exactly
+  `the server's certificate does not match 127.0.0.1`
+  (`tls-host-mismatch-exact-text`); before the control the broker's trace
+  carries no parsed `CONNECT`, and after it carries exactly one
+  (`tls-host-mismatch-no-connect`); and the matching-address control succeeds
+  (`tls-matching-address-control-succeeds`).
+
+**Why:** trusting a chain is not enough when the certificate does not name the
+host; the matching-address control on the same listener shows the refusal comes
+from the leaf's name rather than from reachability or trust configuration.
+
+## TLS5 — a plaintext suffix after INFO is refused before TLS
+
+- **Actor:** an application caller invoking public `Client.start` with
+  `endpoint = .tls "127.0.0.1" <port> {} 65536`.
+- **Boundary:** public `Client.start` against a controlled loopback peer that
+  sends one plaintext `INFO {"max_payload":1048576,"tls_required":false}` line
+  followed by the plaintext suffix `PUB tls.tail 4\r\nabcd\r\n` in one send and
+  starts no TLS child.
+- **Given:** the peer records each accepted connection and whether its combined
+  send completed.
+- **When:** the caller starts once against the peer.
+- **Then:** the start is `ClientError.tls (.connect message)` with a non-empty
+  message (`tls-plaintext-tail-is-tls`); the peer accepted exactly one
+  connection and sent its combined greeting-and-tail buffer
+  (`tls-plaintext-tail-peer-observed`). The removed TCP carrier reported
+  `.transport message` for this case; the LeanIn category is
+  `ClientError.tls (.connect _)`.
+
+**Why:** bytes after the greeting on the same read are neither greeting nor
+TLS; reinterpreting them as ciphertext would feed plaintext chosen by the peer
+into the session, and the peer's own send record establishes the input the
+refusal came from.
+
+## TLS8 — a pending direct-TLS flush reports the nested transport failure when the broker is killed
+
+- **Actor:** an application caller that starts public `Client.start` with
+  `endpoint = .tls "127.0.0.1" <relay-port> { caFile := some ca } 65536`,
+  `connectTimeoutMs = 5000` and `allowReconnect := false`, then calls public
+  `Client.flush` with a 30,000 ms deadline.
+- **Boundary:** public `Client.start`, `Client.flush` and `Client.close` through
+  a loopback byte relay in front of a real TLS-required `nats-server` 2.15.3,
+  audited through the server's debug/trace log.
+- **Given:** a verified start through the relay; the relay set to withhold every
+  byte the listener sends, so the flush's `PONG` cannot arrive; the broker's
+  trace must record the flush `PING` before termination.
+- **When:** the flush is pending, the broker log shows its `PING`, the fixture
+  terminates the broker with `SIGKILL` without a TLS `close_notify`, and the
+  relay cuts the client's connection; the driver awaits the flush for at most
+  5,000 ms.
+- **Then:** the start succeeded (`tls-flush-start-succeeds`); the broker trace
+  recorded the flush `PING` before termination (`tls-flush-broker-parsed-ping`);
+  and the flush settled as `ClientError.transport (.transport (.io message))`
+  with a non-empty diagnostic (`tls-flush-truncation-is-transport-io`). A
+  successful flush, a clean end, any other category, the bound expiring, or a
+  raised exception fails this relation. This is the direct-TLS analogue of the
+  `wss` selector's nested transport cut; the removed TCP carrier's
+  `.tls (.io _)` category has no LeanIn equivalent, and the mapping records
+  that rename.
+
+**Why:** a caller must distinguish an abruptly cut verified stream from an
+orderly close and from a TLS establishment refusal. Holding the `PONG` and
+watching the broker's own `PING` trace makes the failure the pending flush's
+outcome rather than a race against an answered flush.
+
+## TLS9 — an idle verified client reports an abrupt passive close within five seconds
+
+- **Actor:** an application caller holding one idle verified direct-TLS client
+  started with `allowReconnect := false`, and calling public
+  `Client.waitClosedDetailed`.
+- **Boundary:** public `Client.start` and `Client.waitClosedDetailed` against a
+  real loopback TLS-required `nats-server` 2.15.3.
+- **Given:** a verified start with no command issued and none pending after
+  `start`; the fixture then kills the broker with `SIGKILL`, so the TLS stream
+  ends without a `close_notify`.
+- **When:** the application calls `waitClosedDetailed` once with a 5,000 ms
+  bound.
+- **Then:** the start succeeded (`tls-idle-start-succeeds`); within 5,000 ms
+  the call returns `some (ClientError.transport (.transport (.io message)))`
+  with a non-empty diagnostic (`tls-idle-passive-close-is-transport-io`). A
+  clean `none`, any other typed cause, a raised exception, or the bound
+  expiring fails this relation. This is the LeanIn port of the removed TCP
+  contract's TLS9; the `.tls (.io _)` category becomes `.transport` with the
+  nested operation cause, and the abrupt death of an idle verified carrier
+  stays observed rather than retired.
+
+**Why:** an idle verified connection that the peer kills must report the loss
+as a typed non-clean end; a client that reports `none` would hide a truncated
+TLS stream behind an orderly-close shape.

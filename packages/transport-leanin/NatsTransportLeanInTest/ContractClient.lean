@@ -109,6 +109,9 @@ private structure Broker where
   log : IO String
   /-- Stop the server and reap the child. Idempotent. -/
   stop : IO Unit
+  /-- Terminate the server abruptly with `SIGKILL`, leaving no TLS
+  `close_notify`. Idempotent. -/
+  abruptStop : IO Unit
 
 /-- Whether a character is an ASCII digit. -/
 private def isAsciiDigit (char : Char) : Bool :=
@@ -139,10 +142,10 @@ private def websocketBlock (certFile keyFile : System.FilePath) : String :=
         keyFile.toString ++ "\"\n  }\n") ++
     "}\n"
 
-/-- The server configuration for one scheme. -/
-private def brokerConfiguration (scheme : String) (certFile keyFile : System.FilePath)
-    (logFile : System.FilePath) : String :=
-  "host: \"127.0.0.1\"\nport: -1\ndebug: true\ntrace: true\n" ++
+/-- The server configuration for one scheme on `bindHost`. -/
+private def brokerConfigurationOn (bindHost scheme : String)
+    (certFile keyFile : System.FilePath) (logFile : System.FilePath) : String :=
+  s!"host: \"{bindHost}\"\nport: -1\ndebug: true\ntrace: true\n" ++
     "log_file: \"" ++ logFile.toString ++ "\"\n" ++
     match scheme with
     | "tcp" => ""
@@ -150,6 +153,11 @@ private def brokerConfiguration (scheme : String) (certFile keyFile : System.Fil
     | "ws" => websocketBlock "" ""
     | "wss" => websocketBlock certFile keyFile
     | _ => ""
+
+/-- The server configuration for one scheme on loopback `127.0.0.1`. -/
+private def brokerConfiguration (scheme : String) (certFile keyFile : System.FilePath)
+    (logFile : System.FilePath) : String :=
+  brokerConfigurationOn "127.0.0.1" scheme certFile keyFile logFile
 
 /-- The URL marker the scheme's listener reports in the ports file. -/
 private def schemeUrlPrefix : String → String
@@ -180,15 +188,16 @@ private partial def waitForPort {cfg : IO.Process.StdioConfig} (directory : Syst
         IO.sleep 20
         waitForPort directory child marker fuel
 
-/-- Run `action` against a freshly started broker of `scheme`, and stop the
-broker afterwards however the action ends. -/
-private def withBroker {α : Type} (scheme : String) (certFile keyFile : System.FilePath)
-    (action : Broker → IO α) (jetStream : Bool := false) : IO α :=
+/-- Run `action` against a freshly started broker of `scheme` on `bindHost`, and
+stop the broker afterwards however the action ends. -/
+private def withBrokerOn {α : Type} (bindHost scheme : String)
+    (certFile keyFile : System.FilePath) (action : Broker → IO α)
+    (jetStream : Bool := false) : IO α :=
   IO.FS.withTempDir fun directory => do
     let logFile := directory / "nats.log"
     let configPath := directory / "nats.conf"
     let storeDir := directory / "store"
-    let configuration := brokerConfiguration scheme certFile keyFile logFile ++
+    let configuration := brokerConfigurationOn bindHost scheme certFile keyFile logFile ++
       (if jetStream then
         "jetstream {\n  store_dir: \"" ++ storeDir.toString ++ "\"\n}\n"
       else "")
@@ -235,6 +244,15 @@ during cleanup: {error}"
               | none =>
                 throw <| IO.userError s!"force-killing the broker (pid {child.pid}) during \
 cleanup exited {signal.exitCode}: {signal.stderr.trimAscii}"
+    let abruptStop : IO Unit := do
+      if ← stopped.get then return ()
+      stopped.set true
+      match ← child.tryWait with
+      | some _ => pure ()
+      | none => do
+        let _ ← IO.Process.output { cmd := "kill", args := #["-9", toString child.pid] }
+        let _ ← child.wait
+        pure ()
     let log : IO String := do
       try
         IO.FS.readFile logFile
@@ -244,9 +262,15 @@ cleanup exited {signal.exitCode}: {signal.stderr.trimAscii}"
         | _ => throw <| IO.userError s!"cannot read the broker log {logFile}: {error}"
     try
       let port ← waitForPort directory child (schemeUrlPrefix scheme) 500
-      action { port, log, stop }
+      action { port, log, stop, abruptStop }
     finally
       stop
+
+/-- Run `action` against a freshly started loopback broker of `scheme`, and stop
+the broker afterwards however the action ends. -/
+private def withBroker {α : Type} (scheme : String) (certFile keyFile : System.FilePath)
+    (action : Broker → IO α) (jetStream : Bool := false) : IO α :=
+  withBrokerOn "127.0.0.1" scheme certFile keyFile action jetStream
 
 /-- Run `action` against a freshly started broker with JetStream enabled and a
 store under the run's temporary directory. -/
@@ -7391,9 +7415,258 @@ private def runWss : IO UInt32 := do
   catch error =>
     setupFailure s!"wss: {error}"
 
+/-! ## Direct-TLS refusal, tail, truncation and passive-close relations
+
+These relations state the direct-TLS failure surface at the public `Client`
+boundary: an untrusted chain and a certificate naming another address are
+typed TLS stage refusals with their exact wording; a plaintext suffix after
+`INFO` is refused before TLS; an abruptly killed broker fails a pending flush
+as the nested transport operation cause; and an idle verified client reports a
+passive close as that same typed cause rather than a clean end. -/
+
+/-- The exact chain-refusal wording the TLS stage reports. -/
+private def chainRefusalText : String :=
+  "the server's certificate chain did not verify"
+
+/-- The exact host-mismatch wording for an endpoint naming `127.0.0.1`. -/
+private def nameRefusalText : String :=
+  "the server's certificate does not match 127.0.0.1"
+
+/-- Whether a start result is a typed TLS stage refusal carrying `text`. -/
+private def tlsConnectText
+    (text : String) : Except Nats.Transport.LeanIn.ClientError Unit → Bool
+  | .error (.tls (.connect message)) => message.contains text
+  | _ => false
+
+/-- `TLS2`: an unrelated authority is a typed chain refusal with no `CONNECT`,
+and the trusted authority's control client completes in the same run. -/
+private def scenarioTls2 : IO (List Relation) := do
+  withWssMaterial fun material =>
+    withBroker "tls" material.cert material.key fun broker => do
+      let failing ← runClient "TLS2" (attempt
+        { endpoint := .tls "127.0.0.1" broker.port { caFile := some material.otherCa } 65536,
+          connectTimeoutMs := 5000 })
+      match failing with
+      | .error error => throw (IO.userError s!"TLS2: {error}")
+      | .ok failingResult => do
+        let rowsBefore ← traceRows <$> broker.log
+        let noConnectBefore := !rowsBefore.any TraceRow.connect
+        let control ← runClient "TLS2 control" (startFlushAttempt
+          { endpoint := .tls "127.0.0.1" broker.port { caFile := some material.ca } 65536,
+            connectTimeoutMs := 5000 })
+        match control with
+        | .error error => throw (IO.userError s!"TLS2 control: {error}")
+        | .ok controlResult => do
+          let rows ← pollTrace broker (fun rows => rows.any TraceRow.connect) 3000
+          let connectRows := rows.filter TraceRow.connect
+          let typed :=
+            match failingResult with
+            | .error (.tls (.connect message)) => !message.isEmpty
+            | _ => false
+          pure
+            [ { name := "tls-untrusted-chain-is-tls", holds := typed,
+                detail := s!"the public Client.start returned {renderAttempt failingResult}" },
+              { name := "tls-untrusted-chain-exact-text",
+                holds := tlsConnectText chainRefusalText failingResult,
+                detail := s!"the public Client.start returned {renderAttempt failingResult}; \
+the chain-refusal text is {repr chainRefusalText}" },
+              { name := "tls-untrusted-no-connect",
+                holds := noConnectBefore && connectRows.length == 1,
+                detail := s!"after the refused attempt the broker's trace carried \
+{rowsBefore.filter TraceRow.connect |>.length} CONNECT row(s); after the trusted control it \
+carried {connectRows.length} CONNECT row(s)" },
+              { name := "tls-trusted-control-succeeds", holds := controlResult.succeeded,
+                detail := renderControl controlResult } ]
+
+/-- `TLS3`: a trusted leaf naming only `127.0.0.2` is refused for `127.0.0.1`
+with the exact identity wording, while the same listener reached at `127.0.0.2`
+completes. -/
+private def scenarioTls3 : IO (List Relation) := do
+  IO.FS.withTempDir fun directory => do
+    let authority ← makeAuthority directory "ca"
+    let (cert, key) ← makeLeaf directory "server" authority "IP:127.0.0.2"
+    withBrokerOn "0.0.0.0" "tls" cert key fun broker => do
+      let failing ← runClient "TLS3" (attempt
+        { endpoint := .tls "127.0.0.1" broker.port
+            { caFile := some authority.certificate } 65536,
+          connectTimeoutMs := 5000 })
+      match failing with
+      | .error error => throw (IO.userError s!"TLS3: {error}")
+      | .ok failingResult => do
+        let rowsBefore ← traceRows <$> broker.log
+        let noConnectBefore := !rowsBefore.any TraceRow.connect
+        let control ← runClient "TLS3 control" (startFlushAttempt
+          { endpoint := .tls "127.0.0.2" broker.port
+              { caFile := some authority.certificate } 65536,
+            connectTimeoutMs := 5000 })
+        match control with
+        | .error error => throw (IO.userError s!"TLS3 control: {error}")
+        | .ok controlResult => do
+          let rows ← pollTrace broker (fun rows => rows.any TraceRow.connect) 3000
+          let connectRows := rows.filter TraceRow.connect
+          let typed :=
+            match failingResult with
+            | .error (.tls (.connect message)) => !message.isEmpty
+            | _ => false
+          pure
+            [ { name := "tls-host-mismatch-is-tls", holds := typed,
+                detail := s!"the public Client.start returned {renderAttempt failingResult}" },
+              { name := "tls-host-mismatch-exact-text",
+                holds := tlsConnectText nameRefusalText failingResult,
+                detail := s!"the public Client.start returned {renderAttempt failingResult}; \
+the name-refusal text is {repr nameRefusalText}" },
+              { name := "tls-host-mismatch-no-connect",
+                holds := noConnectBefore && connectRows.length == 1,
+                detail := s!"after the refused attempt the broker's trace carried \
+{rowsBefore.filter TraceRow.connect |>.length} CONNECT row(s); after the matching-address \
+control it carried {connectRows.length} CONNECT row(s)" },
+              { name := "tls-matching-address-control-succeeds",
+                holds := controlResult.succeeded, detail := renderControl controlResult } ]
+
+/-- `TLS5`: a plaintext suffix after `INFO` is refused at the TLS establishment
+stage, before any TLS byte, while the peer records the combined buffer it sent. -/
+private def scenarioTls5 : IO (List Relation) := do
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  match ← runOnOwnerLoop "TLS5" executor
+      NatsTransportLeanInTest.ClientPeers.TlsTailPeer.start
+      (fun peer => do
+        let hooks ← Task.EAsync.ofAsync (Task.Async.ofIO Runtime.Hooks.new)
+        let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+        let result ← captureClient (Nats.Transport.LeanIn.Client.start
+          { endpoint := .tls "127.0.0.1" peer.port {} 65536, connectTimeoutMs := 5000 })
+        let accepted ← Task.EAsync.ofAsync (Task.Async.ofIO peer.acceptedCount)
+        let sent ← Task.EAsync.ofAsync (Task.Async.ofIO peer.sentTail)
+        match result with
+        | .ok client => do
+          let _ ← captureClient (Nats.Transport.LeanIn.Client.close client)
+          pure
+            [ { name := "tls-plaintext-tail-is-tls", holds := false,
+                detail := "the public Client.start accepted the plaintext tail and established a client" },
+              { name := "tls-plaintext-tail-peer-observed", holds := accepted == 1 && sent,
+                detail := s!"the peer accepted {accepted} connection(s) and sent its \
+combined INFO-and-tail buffer: {sent}" } ]
+        | .error error =>
+          let typed :=
+            match error with
+            | .tls (.connect message) => !message.isEmpty
+            | _ => false
+          pure
+            [ { name := "tls-plaintext-tail-is-tls", holds := typed,
+                detail := s!"the public Client.start returned {renderAttempt (.error error)}" },
+              { name := "tls-plaintext-tail-peer-observed", holds := accepted == 1 && sent,
+                detail := s!"the peer accepted {accepted} connection(s) and sent its \
+combined INFO-and-tail buffer: {sent}" } ])
+  with
+  | (_, .error error) => throw (IO.userError s!"TLS5: {error}")
+  | (_, .ok relations) => pure relations
+
+/-- Whether a flush result is the typed nested transport operation failure the
+established direct-TLS channel reports after an abrupt cut. -/
+private def flushTransportIo : Option (Except IO.Error
+    (Except Nats.Transport.LeanIn.ClientError Unit)) → Bool
+  | some (.ok (.error (.transport (.transport (.io message))))) => !message.isEmpty
+  | _ => false
+
+/-- Render one bounded flush observation. -/
+private def renderFlush :
+    Option (Except IO.Error (Except Nats.Transport.LeanIn.ClientError Unit)) → String
+  | none => "the flush did not settle within the bound"
+  | some (.error error) => s!"the flush raised {error}"
+  | some (.ok (.ok ())) => "the flush succeeded"
+  | some (.ok (.error error)) => s!"the flush failed with {error.message}"
+
+/-- `TLS8`: a verified direct-TLS flush held in flight when the broker is killed
+with `SIGKILL` fails as the nested transport operation cause, not a clean end. -/
+private def scenarioTls8 : IO (List Relation) := do
+  withWssMaterial fun material =>
+    withBroker "tls" material.cert material.key fun broker => do
+      let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+      match ← runOnOwnerLoop "TLS8" executor
+          (NatsTransportLeanInTest.ClientPeers.TlsRelay.start broker.port)
+          (fun relay => do
+            let hooks ← Task.EAsync.ofAsync (Task.Async.ofIO Runtime.Hooks.new)
+            let clock := Runtime.Clock.live hooks
+            let _ ← Task.MonadAsync.spawn (relay.serve hooks)
+            match ← captureClient (Nats.Transport.LeanIn.Client.start
+                { endpoint := .tls "127.0.0.1" relay.port
+                    { caFile := some material.ca } 65536,
+                  connectTimeoutMs := 5000, allowReconnect := false }) with
+            | .error error =>
+              pure
+                [ { name := "tls-flush-start-succeeds", holds := false,
+                    detail := renderAttempt (.error error) },
+                  { name := "tls-flush-broker-parsed-ping", holds := false,
+                    detail := "the start was refused, so no flush was in flight" },
+                  { name := "tls-flush-truncation-is-transport-io", holds := false,
+                    detail := "the start was refused, so no flush outcome existed" } ]
+            | .ok client => do
+              let _ ← Task.EAsync.ofAsync (Task.Async.ofIO relay.hold)
+              let flushHandle ← Task.MonadAsync.spawn
+                (captureClient (Nats.Transport.LeanIn.Client.flush client 30000))
+              let rows ← Task.EAsync.ofAsync (Task.Async.ofIO
+                (pollTrace broker (fun rows =>
+                  rows.any TraceRow.connect &&
+                    rows.any (fun row => row.text == "<<- [PING]")) 3000))
+              let pingSeen := rows.any (fun row => row.text == "<<- [PING]")
+              let _ ← Task.EAsync.ofAsync (Task.Async.ofIO broker.abruptStop)
+              let _ ← relay.cutNow
+              let flushResult ← awaitHandle clock 5000 flushHandle
+              let _ ← captureClient (Nats.Transport.LeanIn.Client.close client)
+              pure
+                [ { name := "tls-flush-start-succeeds", holds := true,
+                    detail := "the public Client.start returned the established verified client" },
+                  { name := "tls-flush-broker-parsed-ping", holds := pingSeen,
+                    detail := s!"the broker's trace recorded the flush PING before termination: \
+{pingSeen}" },
+                  { name := "tls-flush-truncation-is-transport-io",
+                    holds := flushTransportIo flushResult,
+                    detail := renderFlush flushResult } ])
+      with
+      | (_, .error error) => throw (IO.userError s!"TLS8: {error}")
+      | (_, .ok relations) => pure relations
+
+/-- Whether a detailed terminal result is a typed transport operation failure
+with a non-empty diagnostic. -/
+private def detailedTransportIoMessage : Option DetailedOutcome → Bool :=
+  detailedMatches fun
+    | .transport (.transport (.io message)) => !message.isEmpty
+    | _ => false
+
+/-- `TLS9`: an idle verified direct-TLS client whose broker was killed reports
+the passive close as the nested transport operation cause within five seconds. -/
+private def scenarioTls9 : IO (List Relation) := do
+  withWssMaterial fun material =>
+    withBroker "tls" material.cert material.key fun broker => do
+      match ← runClient "TLS9" (do
+          let hooks ← Task.EAsync.ofAsync (Task.Async.ofIO Runtime.Hooks.new)
+          let clock := Runtime.Clock.live hooks
+          match ← captureClient (Nats.Transport.LeanIn.Client.start
+              { endpoint := .tls "127.0.0.1" broker.port
+                  { caFile := some material.ca } 65536,
+                connectTimeoutMs := 5000, allowReconnect := false }) with
+          | .error error =>
+            pure
+              [ { name := "tls-idle-start-succeeds", holds := false,
+                  detail := renderAttempt (.error error) },
+                { name := "tls-idle-passive-close-is-transport-io", holds := false,
+                  detail := "the start was refused, so no idle client existed" } ]
+          | .ok client => do
+            let _ ← Task.EAsync.ofAsync (Task.Async.ofIO broker.abruptStop)
+            let detailed? ← detailedWithin clock 5000 client
+            let _ ← captureClient (Nats.Transport.LeanIn.Client.close client)
+            pure
+              [ { name := "tls-idle-start-succeeds", holds := true,
+                  detail := "the public Client.start returned the established verified client" },
+                { name := "tls-idle-passive-close-is-transport-io",
+                  holds := detailedTransportIoMessage detailed?,
+                  detail := s!"within 5000 ms after SIGKILL the client reported \
+{renderDetailed detailed?}" } ]) with
+      | .error error => throw (IO.userError s!"TLS9: {error}")
+      | .ok relations => pure relations
+
 /-- The `tls` selector: the accepted direct-TLS route, the gated handshake, the
-no-greeting preface deadline, and the real broker's per-subscription deliveries
-over direct TLS. -/
+no-greeting preface deadline, the real broker's per-subscription deliveries
+over direct TLS, and the TLS2/3/5/8/9 relations ported from the TCP contract. -/
 private def runTls : IO UInt32 := do
   unless ← checkBrokerVersion do return 2
   let failedRef ← IO.mkRef false
@@ -7406,6 +7679,11 @@ private def runTls : IO UInt32 := do
     step failedRef scenarioC2LargeReplyTls
     step failedRef scenarioC2LargeReplyTls32
     step failedRef scenarioC21Tls
+    step failedRef scenarioTls2
+    step failedRef scenarioTls3
+    step failedRef scenarioTls5
+    step failedRef scenarioTls8
+    step failedRef scenarioTls9
     finishAccumulated "tls" failedRef
   catch error =>
     setupFailure s!"tls: {error}"

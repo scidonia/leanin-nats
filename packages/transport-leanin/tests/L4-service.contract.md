@@ -1,4 +1,4 @@
-# The public LeanIn service responder over plaintext TCP
+# The public LeanIn service responder over plaintext TCP and direct TLS
 
 This contract covers `Nats.Transport.LeanIn.Service.start`,
 `Nats.Transport.LeanIn.Service.startQueueGroup`,
@@ -8,7 +8,10 @@ and their answers through the public service and client routes against a real
 loopback `nats-server` 2.15.3 or the controlled loopback peer, and one
 source-level conformance statement binds those routes to the core service
 session rather than to a second model. The compiled `async def` machine-handler
-surface is exercised by C3's `Service.startMachine` scenario.
+surface is exercised by C3's `Service.startMachine` scenario. The `tls`
+selector drives the same public `Service.start`, `Client.request`,
+`Responder.drain` and `Client.close` routes over verified direct TLS against a
+TLS-required broker whose certificate the run generated (TLS7).
 
 The behaviour actor is a NATS application that starts two public clients — a
 responder connection and a caller connection — starts the public service route
@@ -75,6 +78,7 @@ Focused runs, from the repository root:
 ```sh
 LEAN_NUM_THREADS=2 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-service'
 LEAN_NUM_THREADS=2 nix develop -c bash -c 'cd packages/transport-leanin && timeout 60 lake env ./.lake/build/bin/nats-transport-leanin-contract-service service'
+nix develop -c bash -c 'cd packages/transport-leanin && timeout 60 lake env ./.lake/build/bin/nats-transport-leanin-contract-service tls'
 ```
 
 ## C1 — a request is answered with its own answer's bytes and headers
@@ -728,3 +732,39 @@ the retained responder's drain and the same client's flush both settled first.
   callback releases, the one typed fault, the absent tail and answer, and the
   drained return show the same failure in flight completed through the
   responder's fault path rather than being abandoned or multiplied.
+
+## TLS7 — a direct-TLS service answers requests then drains and closes
+
+- **Actor:** two NATS applications that start public `Client.start` over
+  `Endpoint.tls`, one serving public `Service.start` for the exact subject
+  `tls7.contract` and one issuing two public `Client.request` calls.
+- **Boundary:** public `Client.start`, `Service.start`, `Client.request`,
+  `Responder.drain` and `Client.close` against a real TLS-required loopback
+  `nats-server` 2.15.3 whose certificate the run generated, audited through the
+  server's debug/trace log.
+- **Given:** a broker configured with the run-generated self-signed leaf
+  carrying `IP:127.0.0.1` (the caller's `caFile`); both clients configured with
+  `endpoint = .tls "127.0.0.1" <port> { caFile := some cert } 65536`; the
+  handler's contract accepts every payload and answers with the request payload
+  plus the suffix ` | tls7` and no header block.
+- **When:** the responder and caller start over TLS; the responder starts
+  `Service.start` for `tls7.contract`; the caller requests payloads
+  `tls7-request-a` and `tls7-request-b`; the driver drains the responder and
+  closes the caller and responder clients; the broker log is read after the
+  work settles.
+- **Then:** the service start returns a responder (`tls7-start`); each request
+  settles `.ok` with exactly its own payload plus the suffix and no header block
+  (`tls7-request-a-answered`, `tls7-request-b-answered`); the handler observed
+  exactly the subject key `tls7.contract` for both requests and accepted exactly
+  the two request payloads in order (`tls7-handler-observed`); the broker's
+  trace carries at least two TLS handshake completions and at least two parsed
+  `CONNECT` commands on the TLS listener (`tls7-tls-connection`); drain returns
+  success (`tls7-drain-returns`); and both client closes return success
+  (`tls7-close-returns`).
+
+**Why:** the service boundary must work on the verified direct-TLS route as it
+does on plaintext TCP: both requests cross the TLS listener, the handler is
+selected for the exact key and answers each request's own bytes, and the
+graceful drain and close succeed after that work. Binding the answers and the
+handler's recorded payloads together, plus the broker's own TLS handshake and
+`CONNECT` rows, keeps a plaintext fallback or a constant answer from passing.

@@ -4622,6 +4622,172 @@ partial def PolicyPeer.serve (p : PolicyPeer) (hooks : Runtime.Hooks) :
     Task.EAsync IO.Error Unit :=
   PolicyPeer.serveFrom p hooks 0
 
+/-! ## The plaintext-tail peer and the byte relay
+
+The direct-TLS client contracts need two more fixtures: a plain loopback peer
+that sends one `INFO` line followed by a plaintext suffix in one send, and a
+byte relay in front of a real TLS listener that can withhold the listener's
+bytes so a pending flush stays parked while the broker is terminated. -/
+
+/-- The plaintext greeting the tail peer sends. -/
+private def tlsTailInfoLine : ByteArray :=
+  "INFO {\"max_payload\":1048576,\"tls_required\":false}\r\n".toUTF8
+
+/-- The plaintext protocol suffix sent after the greeting in the same write. -/
+private def tlsTailSuffix : ByteArray := "PUB tls.tail 4\r\nabcd\r\n".toUTF8
+
+/-- A loopback peer that sends one plaintext `INFO` followed by a plaintext tail
+in one send and records what the caller sent back. -/
+structure TlsTailPeer where
+  listener : Runtime.Listener
+  /-- The loopback port the listener accepted on. -/
+  port : UInt16
+  log : EventLog
+  /-- How many connections the peer accepted. -/
+  accepted : Std.Mutex Nat
+  /-- Whether the peer's one combined send completed. -/
+  sent : Std.Mutex Bool
+  /-- Every byte the caller sent on the accepted connection. -/
+  received : Std.Mutex ByteArray
+
+/-- Bind a loopback listener. Nothing is served until `serve` runs. -/
+def TlsTailPeer.start : IO TlsTailPeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ClientPeers: the tail peer was bound to an IPv6 address")
+  return { listener, port, log := ← EventLog.new,
+           accepted := ← Std.Mutex.new 0, sent := ← Std.Mutex.new false,
+           received := ← Std.Mutex.new ByteArray.empty }
+
+/-- How many connections the peer accepted. -/
+def TlsTailPeer.acceptedCount (p : TlsTailPeer) : IO Nat :=
+  p.accepted.atomically do return (← get)
+
+/-- Whether the peer sent its combined greeting-and-tail buffer. -/
+def TlsTailPeer.sentTail (p : TlsTailPeer) : IO Bool :=
+  p.sent.atomically do return (← get)
+
+/-- Every byte the peer read back from the caller. -/
+def TlsTailPeer.receivedBytes (p : TlsTailPeer) : IO ByteArray :=
+  p.received.atomically do return (← get)
+
+/-- Read and retain the caller's bytes until the socket ends. -/
+private partial def TlsTailPeer.drain (p : TlsTailPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
+  | .error _ => pure ()
+  | .ok none => pure ()
+  | .ok (some bytes) => do
+    peerLiftIO (p.received.atomically do set ((← get) ++ bytes))
+    p.drain hooks conn
+
+/-- Serve one accepted connection: send the greeting and suffix together, then
+drain the caller's response. -/
+private def TlsTailPeer.serveConnection (p : TlsTailPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  peerLiftIO (p.accepted.atomically do set ((← get) + 1))
+  let combined := tlsTailInfoLine ++ tlsTailSuffix
+  match ← captureAs (Runtime.Conn.send conn hooks combined) with
+  | .error _ => pure ()
+  | .ok () => do
+    peerLiftIO (p.log.note "tail sent")
+    peerLiftIO (p.sent.atomically do set true)
+    p.drain hooks conn
+
+/-- **Serve until the runtime stops.** -/
+partial def TlsTailPeer.serve (p : TlsTailPeer) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Unit := do
+  let conn ← Runtime.Listener.accept p.listener hooks
+  let _ ← Task.MonadAsync.spawn (p.serveConnection hooks conn)
+  p.serve hooks
+
+/-- A loopback byte relay between a caller and a TLS listener. It parses
+nothing and copies bytes both ways; `hold` makes it withhold the listener's
+bytes so a pending flush cannot receive its `PONG`. -/
+structure TlsRelay where
+  listener : Runtime.Listener
+  /-- The loopback port the caller connects to. -/
+  port : UInt16
+  brokerPort : UInt16
+  holding : Std.Mutex Bool
+  fronts : Std.Mutex (List Runtime.Conn)
+
+/-- Start a relay in front of the listener on `brokerPort`. -/
+def TlsRelay.start (brokerPort : UInt16) : IO TlsRelay := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ClientPeers: the relay was bound to an IPv6 address")
+  return { listener, port, brokerPort,
+           holding := ← Std.Mutex.new false,
+           fronts := ← Std.Mutex.new ([] : List Runtime.Conn) }
+
+/-- Withhold every byte the listener sends from now on. -/
+def TlsRelay.hold (p : TlsRelay) : IO Unit :=
+  p.holding.atomically do set true
+
+/-- Close every retained front connection without a TLS `close_notify`. -/
+def TlsRelay.cutNow (p : TlsRelay) : Task.EAsync IO.Error Unit := do
+  let fronts ← Task.EAsync.ofAsync (Task.Async.ofIO
+    (p.fronts.atomically do return (← get)))
+  for front in fronts do
+    match ← captureAs (Runtime.Io.closeWait front) with
+    | .ok () => pure ()
+    | .error _ => pure ()
+
+/-- Forward the caller's bytes to the listener. -/
+private partial def TlsRelay.forward (p : TlsRelay) (hooks : Runtime.Hooks)
+    (front backend : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  match ← captureAs (Runtime.Conn.recv front hooks 65536) with
+  | .error _ =>
+    try Runtime.Conn.shutdown backend hooks catch _ => pure ()
+  | .ok none =>
+    try Runtime.Conn.shutdown backend hooks catch _ => pure ()
+  | .ok (some bytes) =>
+    match ← captureAs (Runtime.Conn.send backend hooks bytes) with
+    | .error _ =>
+      try Runtime.Conn.shutdown backend hooks catch _ => pure ()
+    | .ok () => p.forward hooks front backend
+
+/-- Forward the listener's bytes to the caller, dropping them while holding. -/
+private partial def TlsRelay.backward (p : TlsRelay) (hooks : Runtime.Hooks)
+    (front backend : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  match ← captureAs (Runtime.Conn.recv backend hooks 65536) with
+  | .error _ =>
+    try Runtime.Conn.shutdown front hooks catch _ => pure ()
+  | .ok none =>
+    try Runtime.Conn.shutdown front hooks catch _ => pure ()
+  | .ok (some bytes) => do
+    let held ← Task.EAsync.ofAsync (Task.Async.ofIO
+      (p.holding.atomically do return (← get)))
+    if !held then
+      match ← captureAs (Runtime.Conn.send front hooks bytes) with
+      | .error _ => pure ()
+      | .ok () => pure ()
+    p.backward hooks front backend
+
+/-- Serve one accepted connection by relaying it to the broker. -/
+private def TlsRelay.serveConnection (p : TlsRelay) (hooks : Runtime.Hooks)
+    (front : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  match ← captureAs (Runtime.Io.connect (Runtime.loopback p.brokerPort) 5000) with
+  | .error _ =>
+    try Runtime.Conn.shutdown front hooks catch _ => pure ()
+  | .ok backend => do
+    let _ ← Task.MonadAsync.spawn (p.forward hooks front backend)
+    p.backward hooks front backend
+
+/-- **Serve until the runtime stops.** -/
+partial def TlsRelay.serve (p : TlsRelay) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Unit := do
+  let front ← Runtime.Listener.accept p.listener hooks
+  let _ ← Task.EAsync.ofAsync (Task.Async.ofIO
+    (p.fronts.atomically do set ((← get) ++ [front])))
+  let _ ← Task.MonadAsync.spawn (p.serveConnection hooks front)
+  p.serve hooks
+
 end NatsTransportLeanInTest.ClientPeers
 
 end
