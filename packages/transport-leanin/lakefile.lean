@@ -11,8 +11,9 @@ open System Lake DSL
   smoke whose subject is `LeanIn.Net.Tcp` driven from a LeanIn executor and
   scheduler, and the channel contract driver is a non-default target.
 
-  LeanIn builds its transitive `netuv` extern library itself and takes its TLS
-  session from the `sc_tls` package.
+  LeanIn builds its transitive `netuv` extern library itself. LeanIn v0.18.0
+  declares no `sc_tls` dependency of its own, so this package requires the
+  shared `sc_tls` v0.6.0 TLS session directly.
   Lake 4.35 links a dependency's transitive extern archives into a downstream
   executable, so the only link arguments named here are the system libraries
   those archives wrap.  LeanIn's own package-relative `-L .lake/build/lib`
@@ -30,14 +31,19 @@ pin, fetched once into this package's own `.lake/packages` directory outside
 Nix. -/
 require nats from "../.."
 
-require leanin from git "https://github.com/scidonia/leanin" @ "ec6b1f40544c9cc85df16b66decbe06ea97eab35"
+require leanin from git "https://github.com/scidonia/leanin" @ "1fabec32967773c64c25278cb3880c9136f84d5d"
 
 /-! `http` is the shared `sc-http-lean` package. The WebSocket routes render and
 validate their Upgrade with `Http.WebSocket.Handshake`, parse the response head
 with `Http.Wire`, and carry frames and messages with `Http.WebSocket.Frame` and
 `Http.WebSocket.Message`. It is a pure library: this package still supplies the
 LeanIn TCP and TLS carriers. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "31f2227d747e97438603d1ab483d6ed71c7bafb6"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "2f16f23d66283cea27d0a53a0206b89c156cc0bb"
+
+/-! `sc_tls` is the shared verified TLS session the LeanIn carrier's TLS paths
+use. LeanIn v0.18.0 declares no `sc_tls` dependency of its own, so this package
+requires it directly. -/
+require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git" @ "v0.6.0"
 
 /-! ## The transport library
 
