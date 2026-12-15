@@ -13,8 +13,8 @@ a submit with no stream to store it is refused rather than retained, and the
 caller reports that nothing was subscribed to store the publication and exits
 `1`.
 
-All three executables reach the broker over TCP at `127.0.0.1` on the port
-argument, so the broker this example addresses is a local one.
+All three executables reach the broker over the LeanIn transport at `127.0.0.1`
+on the port argument, so the broker this example addresses is a local one.
 
 ## The executables
 
@@ -170,7 +170,7 @@ and then ends by draining the work it already accepted. The service starts a
 fresh loop with a new horizon, and because the durable consumer's position is
 on the server, the handover loses no work. In the observed JS4 path, the local
 broker is killed while the pull server is connected; the server prints
-`the server closed the connection` on stderr and exits `1`. The runtime's
+`the peer closed the connection` on stderr and exits `1`. The runtime's
 causeless end is produced by a caller-owned `Client.close` (the core's
 `Session.close`), which the serving path does not call, so the pull
 command-line service has no clean stop to report.
@@ -194,7 +194,7 @@ they expect the flake's shell, which supplies `nats-server`.
    connect; the broker listens on `4222` and prints `Server is ready`; leave it
    running.
 
-2. Build the package from its own directory. It fetches the core and the TCP
+2. Build the package from its own directory. It fetches the core and the LeanIn
    transport by path, so nothing needs installing:
 
    ```bash
@@ -275,7 +275,7 @@ port, or a missing driver — exits nonzero without that summary.
 | JS1, push completion | the result publication on the inbox the work payload named carries `push:` followed by that payload's body, it precedes the `+ACK` on that delivery's exact acknowledgement reply, and the push consumer's acknowledgement floor reaches the delivered stream sequence |
 | JS2, pull bounded window | every pull request on `$JS.API.CONSUMER.MSG.NEXT.SERVICE.pull-worker` asks for a batch of 1; two concurrent submissions each receive `pull:` followed by their own body on their own inbox; the worker never holds more than one delivery unsettled; and the broker describes `pull-worker` with `max_waiting` 4 and no delivery subject, while the same run's `push-worker` reports `service.deliver.push` |
 | JS3, failed-handler redelivery | the first delivery's acknowledgement reply receives the complete body `-NAK`, the same stream sequence is delivered again, exactly one result publication follows the retry on the payload's inbox, and it precedes the `+ACK` on the retried delivery |
-| JS4, pull failure exit | the pull server prints its ready line for the broker's port; after the driver sends the broker `SIGKILL`, the child exits nonzero and its stderr carries the transport-end diagnostic whose cause is exactly `the server closed the connection` |
+| JS4, pull failure exit | the pull server prints its ready line for the broker's port; after the driver sends the broker `SIGKILL`, the child exits nonzero and its stderr carries the transport-end diagnostic whose cause is exactly `the peer closed the connection` |
 | JSB1, binding order | for each answered delivery, push and pull alike, exactly one result arrives on the inbox its payload named, before exactly one `+ACK` on that delivery's raw reply on the service connection; the `.settle .term` item receives exactly one `+TERM` and no result; and both runs end `.ok .closed` |
 | JSB2, grouped and bounded push | the grouped consumer's traced `SUB` carries its queue group and six deliveries settle once each; the ungrouped consumer's `SUB` carries no group and its slow-handler burst peaks at exactly the configured two concurrent handlers |
 
@@ -313,7 +313,7 @@ check-supplied clock. They exercise selected loop paths but do not prove generic
 runtime IO completion or settlement, a broker acknowledgement or a delivery
 guarantee. JS1–JS4 and JSB1–JSB2 remain separate `nats-server` v2.15.3 broker
 observations. `Nats.JetStream.Submit` is model-checked in
-`NatsTest/JetStream/Submit.lean`. The TCP submit adapter is not an advertised
+`NatsTest/JetStream/Submit.lean`. The LeanIn submit adapter is not an advertised
 route; JS1–JS3 exercise its `submit` path through `JetStreamServiceCaller` under
 this service's local `nats-server` v2.15.3 scenarios — service-composition
 coverage, not a dedicated adapter-package broker contract.
@@ -339,7 +339,7 @@ redelivery, breach, or hang rates are measured.
   configuration it forwards, each mode's settings, the settlement every handler
   outcome publishes, the promise boundary, and the result-before-settlement
   rule.
-- `JetStreamServiceTransport.lean` for the TCP operations the bindings are
+- `JetStreamServiceTransport.lean` for the LeanIn operations the bindings are
   parameterized over, the queue-group subscription a consumer's `deliver_group`
   selects, and the settlement bodies they publish.
 - `JetStreamServiceCaller.lean` for the submit, the two answers it requires and
@@ -348,8 +348,8 @@ redelivery, breach, or hang rates are measured.
 - `Nats/JetStream/Runtime/Push.lean` and `Nats/JetStream/Runtime/Pull.lean` for
   the unbounded and bounded push dispatch and the completion-paced pull loop,
   and `Nats/JetStream/Submit.lean` with
-  `packages/transport-tcp/NatsTransport/JetStream.lean` for the submit that
-  waits for both answers.
+  `packages/transport-leanin/NatsTransport/LeanIn/JetStream.lean` for the submit
+  that waits for both answers.
 - `examples/jetstream-echo/README.md` for the smaller worker-and-client pair
   built on the same base layer, and `examples/jetstream-kv/README.md` and
   `examples/jetstream-object/README.md` for the store-shaped clients.

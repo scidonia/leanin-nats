@@ -51,7 +51,7 @@ import Nats.JetStream.Service
 namespace JetStreamService
 
 open Nats
-open Nats.Transport.TCP
+open TransportBridge
 open Nats.JetStream
 open Nats.JetStream.Runtime
 
@@ -118,7 +118,7 @@ def describeFailure : Pull.Failure ClientError → String
 consumer's spec, the pull runtime over the transport's operations, the handler,
 and the publication of its optional result. -/
 def pullBinding (nowMs : Nat) (publishResult : ResultPublish) :
-    Service.Binding Client Nats.Transport.TCP.Subscription ClientError where
+    Service.Binding Client TransportBridge.Subscription ClientError where
   spec := pullSpec
   mode :=
     .pull (pullOps serviceStreamName pullConsumerName) pullWindow

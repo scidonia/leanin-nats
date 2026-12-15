@@ -1,13 +1,11 @@
 #!/usr/bin/env bash
 # Build the core and every optional package, and run the core's checks.
 #
-# This is the build-only helper.  The full gate, which also runs the transport
-# and auth package suites, the auth-nkey pure checks and flow contract, the echo
-# build and each package's scenario drivers, whose lists are derived from the
-# contract files under `packages/transport-tcp/tests/` and
-# `packages/transport-ws/tests/`, is `scripts/check.sh`;
-# `nix flake check` runs that script in a sandbox.  The auth-nkey live script is
-# outside the gate.
+# This is the build-only helper. The full gate, which also runs the
+# transport-leanin package's contract drivers and selectors, the auth and
+# auth-nkey checks, and every example package's build and live scenarios, is
+# `scripts/check.sh`; `nix flake check` runs that script in a sandbox. The
+# auth-nkey live script runs inside the workspace gate.
 #
 # The core is the repository root and has no Lake dependencies.  A package
 # under packages/ declares its own; this script builds it where it lives so a

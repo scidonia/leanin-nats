@@ -14,8 +14,8 @@ and the policy wraps the handler and composes `Service.run`. The caller builds
 the policy over the binding and runs it where the client exists. Like
 `Nats.JetStream.Service`, the policy is outside `Nats.lean`'s import graph.
 
-Both executables reach the broker over TCP at `127.0.0.1` on the port
-argument, so the broker this example addresses is a local one.
+Both executables reach the broker over the LeanIn transport at `127.0.0.1` on
+the port argument, so the broker this example addresses is a local one.
 
 ## The executables
 
@@ -249,7 +249,7 @@ they expect the flake's shell, which supplies `nats-server`.
    connect; the broker listens on `4222` and prints `Server is ready`; leave it
    running.
 
-2. Build the package from its own directory. It fetches the core and the TCP
+2. Build the package from its own directory. It fetches the core and the LeanIn
    transport by path, so nothing needs installing:
 
    ```bash
@@ -378,7 +378,7 @@ handling.
   configuration, the handler, and the serving entry point with its exit codes.
 - `JetStreamDlqCaller.lean` for the two submits, the inbox and key each run
   names, the bounded wait, and the answer and dead-letter reporting.
-- `JetStreamDlqTransport.lean` for the TCP operations the push runtime is
+- `JetStreamDlqTransport.lean` for the LeanIn operations the push runtime is
   parameterized over and the settlement bodies they publish on a delivery's raw
   reply subject.
 - `Nats/JetStream/Service/Policy.lean` for the policy itself: the configuration,

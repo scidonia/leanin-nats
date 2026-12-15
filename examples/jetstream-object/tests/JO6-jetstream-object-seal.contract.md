@@ -10,9 +10,9 @@ count and last sequence are unchanged across it.
 
 - **Actor:** a caller running the JO6 driver through the public
   `Nats.JetStream.Object.Client` API — `createBucket`, `put`, `seal`,
-  `bucketStatus` and `deleteBucket` — over the `JetStreamObjectTcp` TCP
+  `bucketStatus` and `deleteBucket` — over the `JetStreamObjectTcp` LeanIn
   adapter.
-- **Boundary:** one real TCP transport connected to the isolated
+- **Boundary:** one real LeanIn transport connected to the isolated
   `nats-server` JetStream process the fixture harness starts. The bucket
   creation, the control object's publication, the sealing update, the second
   object's publication and both status reads travel that connection. The
@@ -63,7 +63,7 @@ status reader that never reports messages.
 ## Fixture
 
 `JetStreamObjectSealContract.lean` is the scenario driver. It starts one
-`Nats.Transport.TCP` client for the broker the harness supplies and builds the
+`TransportBridge.Client` for the broker the harness supplies and builds the
 object client over the `JetStreamObjectTcp` adapter on that transport. The
 driver stores the control object, reads the status, seals, reads the status,
 puts the refused object, reads the status, and evaluates the post-put

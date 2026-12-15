@@ -10,4 +10,4 @@
 import JetStreamEchoWorker
 
 /-- The entry point: `jetstream-echo-server [port]`. -/
-def main (args : List String) : IO UInt32 := JetStreamEcho.run args
+def main (args : List String) : IO UInt32 := TransportBridge.runMain (JetStreamEcho.run args)

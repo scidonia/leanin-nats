@@ -5,18 +5,51 @@ licenseFiles = ["../../LICENSE"]
 defaultTargets = ["JetStreamObjectTcp"]
 
 # The example uses the packages from outside: the core for the object model and
-# the transport-neutral object client, the TCP transport for the socket.  It
+# the transport-neutral object client, the LeanIn transport for the socket.  It
 # imports only published modules.
 [[require]]
 name = "nats"
 path = "../.."
 
 [[require]]
-name = "transport-tcp"
-path = "../../packages/transport-tcp"
+name = "transport-leanin"
+path = "../../packages/transport-leanin"
+
+[[lean_lib]]
+name = "TransportBridge"
 
 # The adapter is the package's whole surface: it maps the transport's request
-# and publish operations onto the object client's broker seam.  A scenario
-# driver runs through `lake env lean --run` and is not a default target.
+# and publish operations onto the object client's broker seam. Broker-backed
+# scenario drivers are native non-default targets; JO2 is core-only.
 [[lean_lib]]
 name = "JetStreamObjectTcp"
+
+# Native scenario drivers; scripts/test.sh builds the selected one by name.
+[[lean_exe]]
+name = "jetstream-object-contract"
+root = "JetStreamObjectContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-object-watch-contract"
+root = "JetStreamObjectWatchContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-object-bucket-lifecycle-contract"
+root = "JetStreamObjectBucketLifecycleContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-object-link-contract"
+root = "JetStreamObjectLinkContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-object-seal-contract"
+root = "JetStreamObjectSealContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-object-metadata-update-contract"
+root = "JetStreamObjectMetadataUpdateContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-object-link-get-contract"
+root = "JetStreamObjectLinkGetContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]

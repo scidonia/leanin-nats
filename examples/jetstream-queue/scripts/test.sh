@@ -14,11 +14,9 @@
 # reaped by the exit trap, which also removes the stores and traces, so a run
 # leaves no process and no state behind.
 #
-# The scenario driver is `JetStreamQueueJQ1Contract.lean` in this example.  It
-# runs in `examples/jetstream-service`'s Lake environment, which already
-# carries the core and the TCP transport: the example package's own manifest
-# and modules are not needed, and the public `Push.run` API is driven directly.
-# The harness builds only that environment's support/transport/push chain.
+# The scenario driver is `JetStreamQueueJQ1Contract.lean` in this example. It
+# builds the native `jetstream-queue-jq1-contract` target in this package and
+# runs that binary, driving the public `Push.run` API directly.
 #
 # Run from the flake's shell:
 #
@@ -27,11 +25,13 @@ set -euo pipefail
 
 package="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 root="$(cd "$package/../.." && pwd)"
+cd "$package"
 
 selector="${1:-JQ1}"
 case "$selector" in
   JQ1)
     driver="$package/JetStreamQueueJQ1Contract.lean"
+    target="jetstream-queue-jq1-contract"
     ;;
   *)
     echo "unknown scenario selector '$selector': expected JQ1" >&2
@@ -110,9 +110,6 @@ if [[ ! -f "$driver" ]]; then
   exit 1
 fi
 
-(
-  cd "$root/examples/jetstream-service"
-  lake build JetStreamServicePush
-  timeout 180 lake env lean --run "$driver" \
-    "$grouped_port" "$tmp/grouped.log" "$control_port" "$tmp/control.log"
-)
+lake build "$target"
+timeout 180 ".lake/build/bin/$target" \
+  "$grouped_port" "$tmp/grouped.log" "$control_port" "$tmp/control.log"

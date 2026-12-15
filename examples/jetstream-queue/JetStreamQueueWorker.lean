@@ -25,7 +25,7 @@
 
   `JetStreamQueueTransport.pushConfigOf` maps the consumer's own settings —
   its delivery subject and `deliver_group` — onto `Push.Config`, and
-  `JetStreamQueueTransport.pushOps` supplies the TCP operations.  The direct
+  `JetStreamQueueTransport.pushOps` supplies the LeanIn operations.  The direct
   `Push.run` route is what this worker drives; the flow runtime is not used
   here.
 
@@ -40,7 +40,7 @@ import Nats.JetStream.Api
 
 namespace JetStreamQueue
 
-open Nats.Transport.TCP
+open TransportBridge
 open Nats.JetStream
 open Nats.JetStream.Runtime
 

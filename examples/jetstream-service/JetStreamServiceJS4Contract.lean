@@ -23,7 +23,7 @@
   Then: the child's exit status is asserted first and must be nonzero.  Only
   after a nonzero status is stderr asserted to carry the service's
   transport-end diagnostic whose cause is the exact literal
-  `the server closed the connection`, so unrelated stderr text carrying the
+  `the peer closed the connection`, so unrelated stderr text carrying the
   same words does not satisfy the relation.  A causeful transport end must not
   be reported as successful service completion, so a run that exits `0` while
   printing the cause fails on the status assertion.
@@ -43,7 +43,7 @@ namespace JetStreamServiceJS4Contract
 
 /-- The property this scenario states, as the line a run reports. -/
 private def checkName : String :=
-  "jetstream service (pull): a broker-ended transport exits the pull server nonzero and reports the cause the server closed the connection on stderr"
+  "jetstream service (pull): a broker-ended transport exits the pull server nonzero and reports the cause the peer closed the connection on stderr"
 
 /-- The built pull-server executable, relative to the package root. -/
 private def pullServerBinary : String :=
@@ -61,9 +61,7 @@ private def readyPrefix (port : UInt16) : String :=
 
 /-- Sleep for a number of milliseconds without blocking the runtime's thread. -/
 private def sleepMillis (milliseconds : Nat) : IO Unit :=
-  Async.block do
-    let sleep ← Sleep.mk (Std.Time.Millisecond.Offset.ofNat milliseconds)
-    Sleep.wait sleep
+  IO.sleep milliseconds.toUInt32
 
 /-- Poll `ready` until it holds or `deadline` passes. -/
 private partial def pollUntil (deadline : Nat) (ready : IO Bool) : IO Bool := do
@@ -204,10 +202,10 @@ private def causeProblems (stderrText : String) : List String :=
   if causes.isEmpty then
     [s!"the pull server's stderr carries no transport-end diagnostic; observed stderr \
         {repr stderrText}"]
-  else if causes.all (· == "the server closed the connection") then []
+  else if causes.all (· == "the peer closed the connection") then []
   else
     [s!"the pull server's transport-end diagnostic did not report the cause \
-        {repr "the server closed the connection"}: observed causes {repr causes}"]
+        {repr "the peer closed the connection"}: observed causes {repr causes}"]
 
 /-! ## The scenario -/
 
@@ -234,7 +232,7 @@ private def runScenario (args : List String) : IO UInt32 := do
       if exitCode == 0 then
         throw (IO.userError
           s!"the pull server exited 0 after the broker was killed, so a transport end \
-             carrying the cause {repr "the server closed the connection"} was reported \
+             carrying the cause {repr "the peer closed the connection"} was reported \
              as successful service completion; observed stderr {repr (← server.stderrText)}")
       let stderrText ← server.stderrText
       let problems := causeProblems stderrText

@@ -5,11 +5,11 @@
 
   Actor: a caller running this driver through the public
   `Nats.JetStream.Object.Client` API (`create`, `createBucket`, `put`, `link`,
-  `bucketLink`, `get`, `deleteBucket`) and the `JetStreamObjectTcp` TCP
-  adapter, with every bucket's client created through public
+  `bucketLink`, `get`, `deleteBucket`) and the `JetStreamObjectTcp` LeanIn
+  adapter., with every bucket's client created through public
   `Nats.JetStream.Object.Client.create` over that adapter's broker seam on the
   one started transport.
-  Boundary: one real TCP transport to the isolated `nats-server` JetStream
+  Boundary: one real LeanIn transport to the isolated `nats-server` JetStream
   process the fixture harness starts; every creation, publication and content
   read travels that one transport.  No fake or in-process broker is involved.
   Given: for each case, its own buckets in the empty temporary store.  JO8a
@@ -43,7 +43,7 @@
   and nothing more.
 -/
 import Lean.Data.Json
-import NatsTransport
+import TransportBridge
 import Nats.JetStream.Object.Client
 import Nats.JetStream.Object.Meta
 import JetStreamObjectTcp
@@ -52,7 +52,7 @@ namespace JetStreamObjectLinkGetContract
 
 open Lean
 
-private abbrev Transport := Nats.Transport.TCP.Client
+private abbrev Transport := TransportBridge.Client
 private abbrev ObjectClient := Nats.JetStream.Object.Client
 
 /-- The requirement this scenario states. -/
@@ -334,7 +334,7 @@ private def brokerPort (args : List String) : IO UInt16 := do
 
 /-- Start the one transport every case uses. -/
 private def startTransport (port : UInt16) : IO Transport := do
-  match ← Nats.Transport.TCP.start
+  match ← TransportBridge.start
       { host := "127.0.0.1", port := port
         inboxId := "contracts-jetstream-object-link-get" } with
   | .ok client => pure client
@@ -353,7 +353,7 @@ private def run (args : List String) : IO UInt32 := do
         failures := failures ++ (← runCase "JO8d" (caseDanglingLink transport))
         pure failures
       finally
-        let _ ← Nats.Transport.TCP.Client.close transport
+        let _ ← TransportBridge.Client.close transport
     report failures
   catch error =>
     IO.println s!"FAIL  {checkName}\n      {error}"
@@ -362,4 +362,5 @@ private def run (args : List String) : IO UInt32 := do
 end JetStreamObjectLinkGetContract
 
 /-- The scenario's entry point. -/
-def main (args : List String) : IO UInt32 := JetStreamObjectLinkGetContract.run args
+def main (args : List String) : IO UInt32 :=
+  TransportBridge.runMain (JetStreamObjectLinkGetContract.run args)

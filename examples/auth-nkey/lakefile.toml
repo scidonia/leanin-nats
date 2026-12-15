@@ -12,7 +12,7 @@ defaultTargets = ["nats-auth-nkey-transport-test"]
 srcDir = "NatsAuthNKeyTest"
 
 # The example uses the packages from outside: the auth-nkey package for the
-# credentials and signer, and the TCP transport for the actual client start.
+# credentials and signer, and the LeanIn transport for the actual client start.
 # It depends on no broker; its peer is a literal local socket in FakeBroker.
 [[require]]
 name = "nats"
@@ -23,8 +23,11 @@ name = "nats-auth-nkey"
 path = "../../packages/auth-nkey"
 
 [[require]]
-name = "transport-tcp"
-path = "../../packages/transport-tcp"
+name = "transport-leanin"
+path = "../../packages/transport-leanin"
+
+[[lean_lib]]
+name = "TransportBridge"
 
 [[lean_lib]]
 name = "FakeBroker"
@@ -41,9 +44,11 @@ name = "AuthFlowContract"
 [[lean_exe]]
 name = "nats-auth-nkey-transport-test"
 root = "Main"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 
 # The authentication-flow scenarios: the three credentials at the transport's
 # public start boundary, each against its own local peer.
 [[lean_exe]]
 name = "nats-auth-nkey-flow-contract"
 root = "AuthFlowContractMain"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]

@@ -2,8 +2,8 @@
   JO1: the object store's lifecycle against a real broker.
 
   Actor: a caller running this driver through the public
-  `Nats.JetStream.Object.Client` API and the `JetStreamObjectTcp` TCP adapter.
-  Boundary: one real TCP transport to the isolated `nats-server` JetStream
+  `Nats.JetStream.Object.Client` API and the `JetStreamObjectTcp` LeanIn adapter.
+  Boundary: one real LeanIn transport to the isolated `nats-server` JetStream
   process the fixture harness starts; raw `STREAM.INFO` and `STREAM.MSG.GET`
   requests travel the same transport for the independent broker observations.
   Given: an empty temporary store, bucket `jo1`, and the submitted object
@@ -25,7 +25,7 @@
   reports the result and nothing more.
 -/
 import Lean.Data.Json
-import NatsTransport
+import TransportBridge
 import Nats.JetStream.Object.Client
 import Nats.JetStream.Object.Meta
 import Nats.JetStream.Object.Chunk
@@ -37,7 +37,7 @@ namespace JetStreamObjectContract
 
 open Lean
 
-private abbrev Transport := Nats.Transport.TCP.Client
+private abbrev Transport := TransportBridge.Client
 private abbrev ObjectClient := Nats.JetStream.Object.Client
 private abbrev GetSelector := Nats.JetStream.Get.GetSelector
 private abbrev GetResponse := Nats.JetStream.Get.GetResponse
@@ -134,12 +134,12 @@ private def member (assertion : String) (json : Json) (key : String) : IO Json :
 
 /-- Send one request on `subject` and decode its reply as JSON.
 
-This is the driver's own observation channel: it uses the same started TCP
+This is the driver's own observation channel: it uses the same started LeanIn
 transport as the adapter, and it reads the broker's structured reply rather
 than the object client's state. -/
 private def rawRequest (transport : Transport) (subject : String) (body : Json) :
     IO Json := do
-  match ← Nats.Transport.TCP.Client.request transport subject body.compress.toUTF8 5000 with
+  match ← TransportBridge.Client.request transport subject body.compress.toUTF8 5000 with
   | .error error =>
     fail "the broker request is sent" s!"{subject} failed: {error}"
   | .ok (.error requestError) =>
@@ -462,7 +462,7 @@ private def brokerPort (args : List String) : IO UInt16 := do
 /-- Start the one transport the driver uses for the public client and its own
 broker observations. -/
 private def startTransport (port : UInt16) : IO Transport := do
-  match ← Nats.Transport.TCP.start
+  match ← TransportBridge.start
       { host := "127.0.0.1", port := port, inboxId := "contracts-jetstream-object" } with
   | .ok client => pure client
   | .error error => throw (IO.userError s!"the transport could not start: {error}")
@@ -474,7 +474,7 @@ private def run (args : List String) : IO UInt32 := do
     try
       exercise transport
     finally
-      let _ ← Nats.Transport.TCP.Client.close transport
+      let _ ← TransportBridge.Client.close transport
     IO.println s!"PASS  {checkName}"
     return 0
   catch error =>
@@ -484,4 +484,5 @@ private def run (args : List String) : IO UInt32 := do
 end JetStreamObjectContract
 
 /-- The scenario's entry point. -/
-def main (args : List String) : IO UInt32 := JetStreamObjectContract.run args
+def main (args : List String) : IO UInt32 :=
+  TransportBridge.runMain (JetStreamObjectContract.run args)

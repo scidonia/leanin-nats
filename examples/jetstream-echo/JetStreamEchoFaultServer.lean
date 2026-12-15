@@ -20,7 +20,7 @@
 -/
 import JetStreamEchoWorker
 
-open Nats.Transport.TCP
+open TransportBridge
 
 namespace JetStreamEcho.Fault
 
@@ -44,6 +44,8 @@ def firstRefused (client : Client) (refused : IO.Ref Bool) : EchoPublish :=
 end JetStreamEcho.Fault
 
 /-- The entry point: `jetstream-echo-fault-server [port]`. -/
-def main (args : List String) : IO UInt32 := do
+def run (args : List String) : IO UInt32 := do
   let refused ← IO.mkRef false
   JetStreamEcho.runWith (fun client => JetStreamEcho.Fault.firstRefused client refused) args
+
+def main (args : List String) : IO UInt32 := TransportBridge.runMain (run args)

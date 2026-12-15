@@ -2,7 +2,7 @@
   The three credentials at the transport's public start boundary, against a
   literal local peer.
 
-  Each scenario constructs a credential with the package, starts the real TCP
+  Each scenario constructs a credential with the package, starts the real LeanIn
   client with that credential and the package signer, and compares the
   `CONNECT` authentication fields the peer parsed with the expected list.  The
   seeded and NKey scenarios use the peer's nonce `r`, whose signature is an
@@ -11,11 +11,11 @@
 -/
 import NatsAuthNKey
 import FakeBroker
-import NatsTransport
+import TransportBridge
 
 namespace NatsAuthNKeyTest
 
-open Nats.Transport.TCP
+open TransportBridge
 
 /-! ## Check harness -/
 

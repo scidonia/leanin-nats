@@ -3,8 +3,8 @@
 ## PW1
 
 - **Actor:** an application caller configuring a JetStream push consumer and
-  running it through `Nats.JetStream.Runtime.Push.run` with the TCP transport's
-  `Push.Ops` against a real local `nats-server` JetStream process.
+  running it through `Nats.JetStream.Runtime.Push.run` with the LeanIn
+  transport's `Push.Ops` against a real local `nats-server` JetStream process.
 - **Boundary:** the public `Push.run` caller surface: the `Push.Config` the
   caller constructs, the caller-supplied handler's delivery-keyed
   `START`/`END` events, the broker's verbose protocol trace, and the run
@@ -60,7 +60,7 @@ durable explicit-ack push consumer through `STREAM.INFO`/`CONSUMER.INFO`,
 which decide and only create on the server's 404, so no case reuses another's
 state.
 
-Every case supplies its own `Push.Ops` literal: the TCP client's subscription,
+Every case supplies its own `Push.Ops` literal: the LeanIn client's subscription,
 reading, flushing and settlement, with `nowMs := pure 0` so no acknowledgement
 wait expires.  The handler wrapper records a delivery-keyed `START` before the
 case's work and an `END` in a `finally`, so a handler that raises still
@@ -240,7 +240,7 @@ From the repository root, with no broker:
     nix develop -c bash examples/jetstream-push-window/scripts/test.sh PW1-CAP
 
 The script builds the package and runs `lake env lean --run
-`JetStreamPushWindowContract.lean --cap-only`; it starts no `nats-server` and
+JetStreamPushWindowContract.lean --cap-only`; it starts no `nats-server` and
 reads no trace.  A run prints `PW1-CAP: PASS` with the read/fourth-read and
 absence observations, the control's third `START` and zero-`END` fourth read,
 the full-sequence checks and both run results, or `PW1-CAP: FAIL` with either

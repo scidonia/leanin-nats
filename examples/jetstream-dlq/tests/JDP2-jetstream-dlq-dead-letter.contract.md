@@ -94,7 +94,7 @@ the scenario's own assertion rather than as a watchdog expiry. A missing
 subscription, a missing `SUB` control or a run that never settles is a setup
 failure, not this scenario's red.
 
-Nothing external is faked: the broker, the TCP transport, `pushOps`, the
+Nothing external is faked: the broker, the LeanIn transport, `pushOps`, the
 policy, the runtimes and the clocks are real. The only caller-supplied values
 are the example's `policyConfig`, the example's binding over the service
 client's publisher, the counted and timed wrapper around the example's

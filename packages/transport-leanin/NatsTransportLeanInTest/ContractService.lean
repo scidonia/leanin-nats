@@ -188,26 +188,27 @@ private def brokerConfiguration (logFile : System.FilePath) (maxPayload : Option
      | none => "") ++
     "debug: true\ntrace: true\nlog_file: \"" ++ logFile.toString ++ "\"\n"
 
-/-- Wait for the server's ports file, then read its loopback port from it. -/
+/-- Wait for the server's ports file, then read the listener's port from it using
+`marker`. -/
 private partial def waitForPort {cfg : IO.Process.StdioConfig} (directory : System.FilePath)
-    (child : IO.Process.Child cfg) : Nat → IO UInt16
+    (child : IO.Process.Child cfg) (marker : String) : Nat → IO UInt16
   | 0 => throw (IO.userError "nats-server did not write a ports file within the deadline")
   | fuel + 1 => do
     let entries ← directory.readDir
     match entries.find? (fun entry => entry.fileName.endsWith ".ports") with
     | some entry =>
       let ports ← IO.FS.readFile (IO.FS.DirEntry.path entry)
-      match portAfter ports "nats://127.0.0.1:" with
+      match portAfter ports marker with
       | some port => return port
       | none =>
-        throw (IO.userError s!"nats-server wrote a ports file with no nats URL: {ports}")
+        throw (IO.userError s!"nats-server wrote a ports file with no {marker} URL: {ports}")
     | none =>
       match ← child.tryWait with
       | some code =>
         throw (IO.userError s!"nats-server exited with status {code} before writing its ports file")
       | none =>
         IO.sleep 20
-        waitForPort directory child fuel
+        waitForPort directory child marker fuel
 
 /-- Run `action` against a freshly started broker and stop the broker afterwards
 however the action ends. `maxPayload` is the limit the greeting advertises;
@@ -246,7 +247,7 @@ private def withBrokerConfig {α : Type} (maxPayload : Option Nat) (action : Bro
         | .noFileOrDirectory .. => pure ""
         | _ => throw <| IO.userError s!"cannot read the broker log {logFile}: {error}"
     try
-      let port ← waitForPort directory child 500
+      let port ← waitForPort directory child "nats://127.0.0.1:" 500
       action { port, log, stop }
     finally
       stop
@@ -255,6 +256,66 @@ private def withBrokerConfig {α : Type} (maxPayload : Option Nat) (action : Bro
 server's own payload limit. -/
 private def withBroker {α : Type} (action : Broker → IO α) : IO α :=
   withBrokerConfig none action
+
+/-- Run `action` against a freshly started TLS-required loopback broker whose
+certificate the run generated; the generated certificate is also the caller's
+trust anchor. -/
+private def withTlsBroker {α : Type} (action : Broker → System.FilePath → IO α) :
+    IO α :=
+  IO.FS.withTempDir fun directory => do
+    let cert := directory / "server-cert.pem"
+    let key := directory / "server-key.pem"
+    let outcome ← IO.Process.output
+      { cmd := "openssl",
+        args := #["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
+                  "-not_before", "20200101000000Z", "-not_after", "20400101000000Z",
+                  "-keyout", key.toString, "-out", cert.toString,
+                  "-subj", "/CN=127.0.0.1",
+                  "-addext", "subjectAltName=IP:127.0.0.1"],
+        stdin := .null }
+    if outcome.exitCode != 0 then
+      throw (IO.userError s!"openssl could not create the TLS certificate: \
+{outcome.stderr.trimAscii.toString}")
+    let logFile := directory / "nats.log"
+    let configPath := directory / "nats.conf"
+    let configuration :=
+      "host: \"127.0.0.1\"\nport: -1\ndebug: true\ntrace: true\nlog_file: \"" ++
+        logFile.toString ++ "\"\n" ++
+        "tls {\n  cert_file: \"" ++ cert.toString ++ "\"\n  key_file: \"" ++
+        key.toString ++ "\"\n}\n"
+    IO.FS.writeFile configPath configuration
+    let child ← IO.Process.spawn
+      { cmd := "nats-server"
+        args := #["-c", toString configPath, "--ports_file_dir", toString directory]
+        stdout := .null
+        stderr := .null }
+    let stopped ← IO.mkRef false
+    let stop : IO Unit := do
+      if ← stopped.get then return ()
+      stopped.set true
+      match ← child.tryWait with
+      | some _ => pure ()
+      | none => do
+        child.kill
+        IO.sleep 100
+        match ← child.tryWait with
+        | some _ => pure ()
+        | none => do
+          let _ ← IO.Process.output { cmd := "kill", args := #["-9", toString child.pid] }
+          let _ ← child.wait
+          pure ()
+    let log : IO String := do
+      try
+        IO.FS.readFile logFile
+      catch error =>
+        match error with
+        | .noFileOrDirectory .. => pure ""
+        | _ => throw <| IO.userError s!"cannot read the broker log {logFile}: {error}"
+    try
+      let port ← waitForPort directory child "tls://127.0.0.1:" 500
+      action { port, log, stop } cert
+    finally
+      stop
 
 /-- Whether the broker binary is the pinned 2.15.3 build. A different or missing
 binary is a setup/prerequisite failure, never a behavior red. -/
@@ -5499,6 +5560,193 @@ private def runServiceWithoutHp4 : IO UInt32 := do
   catch error =>
     setupFailure s!"service-without-hp4: {error}"
 
+/-! ## The `tls` selector (TLS7)
+
+The direct-TLS service scenario starts a responder and a caller client over
+`Endpoint.tls` against a real TLS-required loopback broker whose certificate the
+run generated. The responder serves one exact subject key over public
+`Service.start`; the caller issues two distinct requests over the verified
+connection; the handler answers each with its own payload plus a fixed suffix.
+The relations bind each answer to the request's bytes, the handler's observation
+to the exact subject key and both payloads, drain and both client closes to
+their successes, and the broker's trace to a TLS handshake before the parsed
+commands on at least the two connections. -/
+
+private def tls7Subject : String := "tls7.contract"
+private def tls7Suffix : ByteArray := " | tls7".toUTF8
+private def tls7PayloadA : ByteArray := "tls7-request-a".toUTF8
+private def tls7PayloadB : ByteArray := "tls7-request-b".toUTF8
+private def tls7RequestTimeoutMs : Nat := 8000
+private def tls7ObservationBound : Std.Time.Millisecond.Offset := 15000
+
+private structure Tls7Observation where
+  start : Except Nats.Transport.LeanIn.ClientError Unit
+  requestA : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+  requestB : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+  drain : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  closeCaller : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  closeResponder : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  categories : List (String × ByteArray)
+
+private def tls7Handler (key : String)
+    (recorded : Std.Mutex (List (String × ByteArray))) : Nats.Service.Handler where
+  subject := key
+  contract :=
+    { accepts := fun _ => true
+      relates := fun request _ response => response = request ++ tls7Suffix }
+  respond := fun payload _ _ => do
+    recorded.atomically do set ((← get) ++ [(key, payload)])
+    pure ⟨{ headers := none, bytes := payload ++ tls7Suffix }, rfl⟩
+
+private def tls7Service (recorded : Std.Mutex (List (String × ByteArray))) :
+    Nats.Service.Service where
+  handlerFor := fun key =>
+    if key = tls7Subject then some (tls7Handler key recorded) else none
+  handlerFor_is_keyed := by
+    intro key found h
+    by_cases hk : key = tls7Subject
+    · simp [hk] at h
+      cases h
+      rw [hk]
+      rfl
+    · simp [hk] at h
+
+private def tls7Body (live : Runtime.Clock) (port : UInt16) (caFile : System.FilePath) :
+    Task.EAsync IO.Error Tls7Observation := do
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .tls "127.0.0.1" port { caFile := some caFile } 65536,
+      connectTimeoutMs := 5000, inboxId := "tls7" }
+  let responder ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error =>
+      throw (IO.userError s!"the TLS7 responder client did not start: {error.message}")
+    | .ok client => pure client
+  let caller ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error => do
+      let _ ← captureClient (Nats.Transport.LeanIn.Client.close responder)
+      throw (IO.userError s!"the TLS7 caller client did not start: {error.message}")
+    | .ok client => pure client
+  let recorded ← Task.EAsync.ofAsync
+    (Task.Async.ofIO (Std.Mutex.new ([] : List (String × ByteArray))))
+  let start ← captureClient
+    (Nats.Transport.LeanIn.Service.start responder (tls7Service recorded) [tls7Subject])
+  match start with
+  | .error error => do
+    let closeCaller ← captureClient (Nats.Transport.LeanIn.Client.close caller)
+    let closeResponder ← captureClient (Nats.Transport.LeanIn.Client.close responder)
+    pure { start := .error error, requestA := none, requestB := none, drain := none,
+           closeCaller := some closeCaller, closeResponder := some closeResponder,
+           categories := [] }
+  | .ok running => do
+    let requestA ← captureClient
+      (Nats.Transport.LeanIn.Client.request caller tls7Subject tls7PayloadA
+        tls7RequestTimeoutMs)
+    let requestB ← captureClient
+      (Nats.Transport.LeanIn.Client.request caller tls7Subject tls7PayloadB
+        tls7RequestTimeoutMs)
+    let drain ← waitBounded live tls7ObservationBound
+      (Nats.Transport.LeanIn.Service.Responder.drain running)
+    let closeCaller ← captureClient (Nats.Transport.LeanIn.Client.close caller)
+    let closeResponder ← captureClient (Nats.Transport.LeanIn.Client.close responder)
+    let categories ← Task.EAsync.ofAsync (Task.Async.ofIO
+      (recorded.atomically do return (← get)))
+    pure { start := .ok (), requestA := some requestA, requestB := some requestB,
+           drain, closeCaller := some closeCaller, closeResponder := some closeResponder,
+           categories }
+
+private def tls7Answered
+    (result : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult))
+    (expected : ByteArray) : Bool :=
+  match result with
+  | some (.ok (.ok message)) =>
+    message.payload.toByteArray == expected && message.headers == none
+  | _ => false
+
+private def tls7RenderRequest
+    (result : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)) : String :=
+  match result with
+  | none => "no request was issued"
+  | some (.error error) => s!"the request was refused: {error.message}"
+  | some (.ok (.error .timeout)) => "the request timed out"
+  | some (.ok (.error .noResponders)) => "the request found no responders"
+  | some (.ok (.error (.closed cause))) =>
+    s!"the request was closed before an answer ({repr cause})"
+  | some (.ok (.ok message)) =>
+    s!"the request answered {message.payload.toByteArray.size} bytes"
+
+private def tls7Relations (observation : Tls7Observation) (connectRows : Nat)
+    (tlsHandshakes : Nat) : List Relation :=
+  let expectedA := tls7PayloadA ++ tls7Suffix
+  let expectedB := tls7PayloadB ++ tls7Suffix
+  let drainOk := match observation.drain with
+    | some (.ok ()) => true
+    | _ => false
+  let closeCallerOk := match observation.closeCaller with
+    | some (.ok ()) => true
+    | _ => false
+  let closeResponderOk := match observation.closeResponder with
+    | some (.ok ()) => true
+    | _ => false
+  let observedOk :=
+    observation.categories.map (fun entry => entry.1) == [tls7Subject, tls7Subject] &&
+      observation.categories.map (fun entry => entry.2) == [tls7PayloadA, tls7PayloadB]
+  [ { name := "tls7-start", holds := observation.start.isOk,
+      detail := renderStart observation.start },
+    { name := "tls7-request-a-answered",
+      holds := tls7Answered observation.requestA expectedA,
+      detail := s!"{tls7RenderRequest observation.requestA}; the handler's answer for request A \
+is {expectedA.size} bytes" },
+    { name := "tls7-request-b-answered",
+      holds := tls7Answered observation.requestB expectedB,
+      detail := s!"{tls7RenderRequest observation.requestB}; the handler's answer for request B \
+is {expectedB.size} bytes" },
+    { name := "tls7-handler-observed",
+      holds := observedOk,
+      detail := s!"the handler was selected for {repr (observation.categories.map (fun entry => entry.1))} \
+and accepted {observation.categories.map (fun entry => entry.2.size)} payload byte(s)" },
+    { name := "tls7-tls-connection",
+      holds := connectRows >= 2 && tlsHandshakes >= 2,
+      detail := s!"the broker's trace carried {tlsHandshakes} TLS handshake completion(s) and \
+{connectRows} parsed CONNECT command(s) on the TLS listener" },
+    { name := "tls7-drain-returns", holds := drainOk,
+      detail := match observation.drain with
+        | some (.ok ()) => "the responder drain returned success"
+        | some (.error error) => s!"the responder drain failed: {error.message}"
+        | none => "the responder drain did not return within the bound" },
+    { name := "tls7-close-returns", holds := closeCallerOk && closeResponderOk,
+      detail := s!"the caller close succeeded = {closeCallerOk}; the responder close succeeded \
+= {closeResponderOk}" } ]
+
+private def runTls7 : IO (List Relation) := do
+  withTlsBroker fun broker caFile => do
+    let hooks ← Runtime.Hooks.new
+    let live := Runtime.Clock.live hooks
+    let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+    let outcome ← try Runtime.run executor (tls7Body live broker.port caFile)
+      finally stopRuntime "TLS7"
+    match outcome with
+    | .error error => throw (IO.userError s!"the TLS7 scenario did not complete: {error}")
+    | .ok observation => do
+      let deadline ← IO.monoMsNow
+      let rows ← pollTraceUntil broker (deadline + 3000) (fun rows =>
+        (rows.filter (fun row => row.text.startsWith "<<- [CONNECT ")).length >= 2)
+      let connectRows := (rows.filter (fun row => row.text.startsWith "<<- [CONNECT ")).length
+      let raw ← broker.log
+      let tlsHandshakes := (raw.splitOn "TLS handshake complete").length - 1
+      pure (tls7Relations observation connectRows tlsHandshakes)
+
+/-- Run the TLS7 scenario and report every relation. -/
+private def runTlsSelector : IO UInt32 := do
+  unless ← checkBrokerVersion do return 2
+  try
+    let allRelations ← runTls7
+    for relation in allRelations do IO.println relation.render
+    let ok := allRelations.all (fun relation => relation.holds)
+    IO.println s!"SERVICE|result|{if ok then "PASS" else "FAIL"}|tls"
+    (← IO.getStdout).flush
+    return if ok then 0 else 1
+  catch error =>
+    setupFailure s!"tls: {error}"
+
 end NatsTransportLeanInTest.ContractService
 
 open NatsTransportLeanInTest.ContractService
@@ -5520,6 +5768,7 @@ def main (args : List String) : IO UInt32 :=
   | ["failure"] => runFailure
   | ["wildcard"] => runWildcardSelector
   | ["overlap"] => runOverlapSelector
+  | ["tls"] => runTlsSelector
   | selector => do
     IO.eprintln s!"service-contract|setup|unknown selector {selector}"
     return 2

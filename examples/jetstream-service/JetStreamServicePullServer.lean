@@ -8,4 +8,4 @@
 import JetStreamServicePull
 
 /-- The entry point: `jetstream-service-pull-server [port]`. -/
-def main (args : List String) : IO UInt32 := JetStreamService.run args
+def main (args : List String) : IO UInt32 := TransportBridge.runMain (JetStreamService.run args)

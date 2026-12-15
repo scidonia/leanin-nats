@@ -190,82 +190,44 @@ audit them.
 **The core opens no socket.** `Nats.Client.Session`'s `connect` takes an `INFO`
 the caller has already read, and its `feed` applies bytes the caller hands it;
 neither reads from a socket, and a `deliver` effect is a message the model has
-accepted and left for the caller, not a broker-delivery guarantee. The drivers
-that carry those effects are optional packages under `packages/`: a TCP
-transport over Lean's `Std.Async` (`packages/transport-tcp`), which carries
-plaintext `nats://` by default and verified `tls://` when `Config.tls` is
-supplied (`NatsTransport/Client.lean:88`), and a WebSocket transport over
-`WebSocketStd` from `sc-http-lean` v0.15.0 (`packages/transport-ws`;
-`NatsTransport/WS/Channel.lean`, and `start` is
-`NatsTransport/WS/Client.lean:769-770`). That client owns resolution, TCP, the
-verified TLS session (the shared `sc_tls` v0.6.0 library this package requires
-directly), the upgrade, and the RFC 6455
-frame and message layer. A third driver,
-`packages/transport-leanin`, carries the same four schemes with the shared
-`Http.WebSocket` codecs over LeanIn's pinned TCP carrier and the package's own
-TLS adapter: one `Channel` selects `nats://`, `tls://`, `ws://`
-or `wss://`, the direct-TLS route reads the server's plaintext `INFO` and
-upgrades that same socket, and `wss://` runs its Upgrade inside the verified
-session. Its TLS decisions are the package's `Tls.lean` over the inherited
-`sc_tls` v0.6.0 session's OpenSSL bridge. The
-TCP package's verified direct `tls://` uses `Nats.Transport.TLS` in
-`packages/transport-tcp`: it drives the same shared `sc_tls` v0.6.0 session
-over the socket the transport already owns, and no carrier keeps a second
-OpenSSL bridge. The WebSocket package carries `ws://` by
-default and verified `wss://` through the shared `sc_tls` v0.6.0 session; the TCP
-package carries `tls://` when configured. `Config.caFile` adds a PEM trust anchor to the system roots, the
-caller's host is the name the certificate must carry, and no configuration
-skips verification. The core itself speaks no TLS. It records the carrier's
-verified-TLS fact and refuses a server `INFO` that demands TLS only when the
-carrier did not establish it (`Nats/Connection.lean:361`), so a direct TLS
-listener and a TLS-terminating ingress in front of a plaintext listener are both
-reachable while the core holds no certificate or cipher. All three client
-packages retry an established loss and replay retained state from the same
-decisions, which the core states as the pure `Nats.Client.Recovery`: it decides
-whether a loss is retried, which attempt comes next, the wait, jitter and
-deadline, and the replay order, while each adapter classifies its failure and
-each package drives its own transport. Bounded offline-writer admission is the
-shared `Nats.Client.Session.publishWhileReconnecting`; the TCP loop owns
+accepted and left for the caller, not a broker-delivery guarantee. The driver that carries those effects is the optional package
+`packages/transport-leanin`: one `Channel` selects `nats://`, `tls://`, `ws://`
+or `wss://` over LeanIn's pinned TCP carrier and the shared `Http.WebSocket`
+codecs, the direct-TLS route reads the server's plaintext `INFO` and upgrades
+that same socket, and `wss://` runs its Upgrade inside the verified session.
+Its TLS decisions are the package's `Tls.lean` over the inherited `sc_tls`
+v0.6.0 session's OpenSSL bridge, and no carrier keeps a second OpenSSL bridge.
+`Config.caFile` adds a PEM trust anchor to the system roots, the caller's host is
+the name the certificate must carry, and no configuration skips verification.
+The core itself speaks no TLS. It records the carrier's verified-TLS fact and
+refuses a server `INFO` that demands TLS only when the carrier did not
+establish it (`Nats/Connection.lean:361`), so a direct TLS listener and a
+TLS-terminating ingress in front of a plaintext listener are both reachable
+while the core holds no certificate or cipher. The LeanIn client retries an
+established loss and replays retained state from the same decisions, which the
+core states as the pure `Nats.Client.Recovery`: it decides whether a loss is
+retried, which attempt comes next, the wait, jitter and deadline, and the
+replay order, while the adapter classifies its failure and drives its own
+transport. Bounded offline-writer admission is the shared
+`Nats.Client.Session.publishWhileReconnecting`; the LeanIn loop owns
 carrier-specific I/O and effects. `allowReconnect` defaults true and
 `retryOnFailedConnect` defaults false, so an established loss is retried and an
 ordinary `start` reports a failed first attempt. The pure model stays
 transport-free: `Nats.Client.Session.onLoss` and `replayOnRecovery` are the loss
 and replay operations, no publish bytes are retained in the core — the
 transport's bounded writer holds them — and nothing there opens a socket or
-reads a clock. The WebSocket package's nineteen checks pass —
-eleven against a `nats-server` v2.15.3 WebSocket listener and eight against a
-loopback peer — and five `wss://` contract scenarios run on four slow executables
-against real listeners and test-controlled peers: six Channel cases, a direct
-`wss://` client against the TLS listener, a pre-terminated listener behind a
-test-only TLS terminator, the typed TLS errors of a refused chain, a refused name,
-a handshake deadline and a truncated stream, and an established `wss://` drop
-retried after a failed first replacement and replayed on a later one. The TCP package's fifteen checks cover the plaintext carrier,
-and nine further contracts drive direct `tls://` against a loopback
-`nats-server` 2.15.3 TLS listener and two test-controlled peers: verified TLS
-before `CONNECT`, chain and name refusals, a bounded handshake, a refused
-plaintext tail, subscription delivery, service request/reply and drain, a typed
-TLS stream failure, and an idle client's typed passive close. The default gate
-also drives six contracts per package over deterministic loopback peers: a
-publish and a request carrying the caller's
-typed header block, whose peer-parsed `HPUB` holds the block's canonical bytes
-and whose request's `HMSG` answer keeps its own block; a service round trip that
-answers with the value its handler read from the request's block; a
-reply-capable publish, whose parsed `PUB` carries the caller's reply subject
-beside an ordinary publish that carries none; a pull fetch, whose batch arrives
-on the one `FETCH.<inboxId>.<counter>` inbox the request named, with its
-zero-batch and bad-name refusals, its locally expired partial batch, a server
-408 kept apart from that expiry, a pending fetch ended by the client's own
-close, and a live inbox-withdrawal refusal returned as its typed error instead
-of the batch; and the typed outcomes of statuses 404, 408, 409, 100 and an
-unrecognized one, where 100 is an idle heartbeat that fills no slot. These are
-observations of that build, those peers and those fixtures, not a promise about
-other versions, proxies or trust stores. In the core package, the responder's
-serving `IO` lives in the transport-neutral runtime
-`Nats/Service/Runtime.lean:1-459` and in a handler's
-`respond` field; that runtime is outside `Nats.lean`'s
-import graph (`Nats.lean:10-33`) and the TCP and WebSocket packages import it
-directly. `packages/transport-leanin` does not import it; its own service
-runtime has five entry points over the core's service session models — `start`
+reads a clock. The package's observed broker evidence is the channel, client,
+service and JetStream drivers over a loopback `nats-server` 2.15.3 and
+controlled loopback peers. Its slow set adds the channel direct-TLS and
+`wss://` selectors, the client `tls`/`wss` selectors including the ported
+TLS2/3/5/8/9 relations, the service `tls` selector and the channel `wsf`
+framing probe; these are observations of that build, those peers and those
+fixtures, not a promise about other versions, proxies or trust stores. In the
+core package, the responder's serving `IO` lives in a transport-neutral runtime
+`Nats/Service/Runtime.lean:1-459` and in a handler's `respond` field; that
+runtime is outside `Nats.lean`'s import graph (`Nats.lean:10-33`). No package
+currently imports it. `packages/transport-leanin` has its own service runtime
+with five entry points over the core's service session models — `start`
 and `startMachine` for exact subject keys, `startWildcard` for wildcard
 patterns, plus the queue-group variants `startQueueGroup` and
 `startMachineQueueGroup` (`NatsTransport/LeanIn/Service.lean:1807,1833,1845,1856,
@@ -297,25 +259,22 @@ mode over Push, and Pull keeps a bounded completion-paced window, fetches free
 capacity, settles after handler completion and drains accepted work. They name
 no concrete transport and `Nats.lean` does not import them; the core embeds no
 transport.
-The TCP and WebSocket packages
-carry two one-shot primitives of their own: `Client.publishWithReply`, which sends the
-reply field an ordinary publish leaves out, and `Client.fetch`, which pulls one
-batch from one pull consumer and returns it with the status that ended it. A
+The LeanIn package carries the one-shot primitives of the core's JetStream
+clients: `Client.fetch`, which pulls one batch from one pull consumer and
+returns it with the status that ended it, and
+`Nats.Transport.LeanIn.JetStream`'s `publishWithAck` and `submit` adapter. A
 fetch whose reply inbox its still-open client refuses to withdraw returns that
 refusal instead of the batch, so a cleanup failure is never reported as a
-successful fetch. Each also carries a submit adapter,
-`NatsTransport/JetStream.lean` and `NatsTransport/WS/JetStream.lean`; each
-adapter module compiles, the core `Submit` model it drives is checked by scripted
-checks, and neither adapter is an advertised route. The TCP adapter's `submit`
-path is exercised by JS1–JS3 through `JetStreamServiceCaller` under the service's
-local `nats-server` v2.15.3 scenarios — service-composition coverage, not a
-dedicated adapter-package broker contract — while the WebSocket adapter has no
-broker contract. The
-core sequences each KV, object
-or administration operation and hands it to caller-supplied callbacks; the
-examples under `examples/` supply the TCP hosts. The runtime IO checks drive scripted operations
-and fakes, not a broker, and no theorem establishes IO completion or settlement;
-Flow has no broker contract for its external control signal either.
+successful fetch. The submit adapter module compiles, the core `Submit` model
+it drives is checked by scripted checks, and it is not an advertised route. Its
+`submit` path is exercised by JS1–JS3 through `JetStreamServiceCaller` under the
+service's local `nats-server` v2.15.3 scenarios — service-composition coverage,
+not a dedicated adapter-package broker contract. The core sequences each KV,
+object or administration operation and hands it to caller-supplied callbacks;
+the examples under `examples/` supply the LeanIn hosts through their local
+bridges. The runtime IO checks drive scripted operations and fakes, not a
+broker, and no theorem establishes IO completion or settlement; Flow has no
+broker contract for its external control signal either.
 The core observes no broker; the listed broker evidence is limited to a local
 `nats-server` v2.15.3. The JetStream exchanges observed here are
 `examples/jetstream-echo/`'s three real-broker scenarios (the round trip,
@@ -380,9 +339,9 @@ and the three scripted runtime checks — `RuntimePush` (9), `RuntimeFlow` (10) 
 `RuntimePull` (19). The service model's group drives the
 pure transition with literal header
 blocks and payloads, and each audited service result also has a witness beside it.
-The KV, object and administration clients are not among them: their TCP adapters
-are built and exercised by the example packages' contracts, which run against a
-broker or a caller-supplied fake.
+The KV, object and administration clients are not among them: their LeanIn
+bridges are built and exercised by the example packages' contracts, which run
+against a broker or a caller-supplied fake.
 The 467 and 173 figures are the rebuilt runner's tally
 (`nix develop -c lake build nats-test`, then
 `nix develop -c .lake/build/bin/nats-test`: `467 checks passed`), and the
@@ -398,8 +357,9 @@ The wildcard-routing model is served by the LeanIn transport's
 `Nats.Transport.LeanIn.Service.startWildcard`, which subscribes one subscription
 per distinct supplied pattern and runs every matching handler once per request.
 The core `Nats.Service.Runtime` remains exact-key — `Nats.Service.Runtime.Ops`
-subscribes one exact key and publishes one response per completion — so the TCP
-and WebSocket transports serve the exact-key model only. The subject-cover
+subscribes one exact key and publishes one response per completion — and no
+package currently drives that runtime; the LeanIn transport serves both the
+exact-key and wildcard models. The subject-cover
 results remain unserved: the cover functions are used by the subject model and
 its proofs, and no runtime or transport route calls them.
 
@@ -417,46 +377,43 @@ nix develop -c bash scripts/check-slow.sh          # the gate plus the slow TLS/
 nix flake check                                    # builds + pure checks in a sandbox; live examples: workspace gate
 ```
 
-`scripts/check.sh` runs the core suite, the transport and auth package suites
-(the auth suites and the auth-nkey live script start their own brokers), the
-auth-nkey flow contract, the echo and JetStream echo builds, the JetStream echo's
-three live scenarios — the round trip, terminal malformed work, and a failed echo
-publication recovered by redelivery — the JetStream KV example's ten
-contracts (KV1–KV10), the object example's eight (JO1 and JO3–JO8 against an
-isolated broker, JO2 over a caller-supplied fake), the administration example's
-build and three contracts (AD1–AD3), the service example's build and four live
-scenarios (JS1 push completion and acknowledgement, JS2 pull bounded window, JS3
-failed-handler redelivery, JS4 pull failure exit), the queue, push-window,
-service-micro and dead-letter examples' builds and their thirteen live steps
-(JQ1; PW1 and PW1-CAP; SM1–SM7; and JDP1–JDP3, selectors `duplicate`,
-`dead-letter` and `eviction`), and the TCP and WebSocket packages' scenario
-drivers. `nix flake check` sets `NATS_LEAN_SANDBOX=1`: its sandboxed run
-performs the gate's explicit build steps and the pure checks and prints
-`skipped` for each live step, while the workspace gate runs those steps. A live
-step whose script builds its example (the KV and object examples) is therefore
-skipped whole.
-Each of those two driver lists is derived from its own `tests/*.md` contract
-files — TCP from `packages/transport-tcp/tests/`, WebSocket from
-`packages/transport-ws/tests/` — so a new scenario is added there rather than in
-the script. The `transport-leanin` package is explicit instead: the script
-builds its four contract drivers and names their selectors, so its channel
-selectors, its client selectors (including `fetch`, `cross-call` and
-`released-loop`), the service, machine, drain and failure selectors, and the
-broker-backed JetStream driver's selectors
-(`c1`–`c6`, `c7a`, `c7b`, `c8`, `c9`, `kv`, `object`, `flow`, `try-next`, `pull`,
-`push`, `broker`) run by default. The client's `reconnect-replay` and
-`reconnect-controls` selectors are focused and non-default: the former covers
-one established loss on each of the four carriers, and the latter the
-initial-retry controls and the exhausted replacement deadlines on plaintext
-`tcp`. The slow set under
+`scripts/check.sh` runs the core suite, the LeanIn package's four contract
+drivers and default selectors, `packages/auth/scripts/test.sh` (pure and live),
+the auth-nkey pure checks, flow contract and live script, the echo and JetStream
+echo builds, the JetStream echo's three live scenarios — the round trip,
+terminal malformed work, and a failed echo publication recovered by redelivery
+— the JetStream KV example's ten contracts (KV1–KV10), the object example's
+eight (JO1 and JO3–JO8 against an isolated broker, JO2 over a caller-supplied
+fake), the administration example's build and three contracts (AD1–AD3), the
+service example's build and four live scenarios (JS1 push completion and
+acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4
+pull failure exit), the queue, push-window, service-micro and dead-letter
+examples' builds and their thirteen live steps (JQ1; PW1 and PW1-CAP; SM1–SM7;
+and JDP1–JDP3, selectors `duplicate`, `dead-letter` and `eviction`). `nix flake
+check` sets `NATS_LEAN_SANDBOX=1`: its sandboxed run performs the gate's
+explicit build steps and the pure checks and prints `skipped` for each live
+step, while the workspace gate runs those steps. A live step whose script
+builds its example is therefore skipped whole.
+The `transport-leanin` package is explicit in the script: it builds its four
+contract drivers and names their selectors, so its channel selectors, its client
+selectors (including `fetch`, `cross-call` and `released-loop`), the service,
+machine, drain and failure selectors, and the broker-backed JetStream driver's
+selectors (`c1`–`c6`, `c7a`, `c7b`, `c8`, `c9`, `kv`, `object`, `flow`,
+`try-next`, `pull`, `push`, `broker`) run by default. The client's
+`reconnect-replay` and `reconnect-controls` selectors are focused and
+non-default: the former covers one established loss on each of the four
+carriers, and the latter the initial-retry controls and the exhausted
+replacement deadlines on plaintext `tcp`. The slow set under
 `scripts/check-slow.sh` (`NATS_LEAN_SLOW=1`) is LeanIn's channel and client TLS
-and `wss://` selectors together with the four `wss://` and nine direct-TLS
-contract executables — the direct-TLS set includes `transport-tcp`'s TLS9,
-which is cross-package and not a LeanIn route. The LeanIn boundary's observed
-coverage is the channel `tls1`–`tls8` and `wss1`–`wss3` selectors plus the
-public-client WSS1–WSS4 contracts; channel WSS2 passes with the exact TLS
-refusal `the server's certificate chain did not verify`, and the untrusted
-connection receives no Upgrade. The default gate and `nix flake check` skip the slow set.
+and `wss://` selectors, the service `tls` selector and the channel `wsf` framing
+probe. The LeanIn boundary's observed coverage is the channel `tls1`–`tls8`,
+`wss1`–`wss3` and `wsf` selectors, the client `tls`/`wss` selectors including
+the ported TLS2/3/5/8/9 relations, and the service `tls` selector; channel WSS2
+passes with the exact TLS refusal `the server's certificate chain did not
+verify`, and the untrusted connection receives no Upgrade. TLS2/3/5 are kept-as
+and ported, TLS7 is ported to the service driver, and TLS8/9 are ported with the
+`.transport` nested-cause category rename. The default gate and `nix flake
+check` skip the slow set.
 
 The sandboxed `nix flake check` runs the gate's explicit build steps and the
 pure checks and prints `skipped` for each live step; the live example scenarios
@@ -487,17 +444,17 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 | `Nats/Client.lean`, `Nats/Client/` | the pure client session: inbound limit, queues, request tracker, session, and `Nats.Event` |
 | `Nats/JetStream/` | the JetStream base layer, its clients and its runtime: policy values, stream and consumer configuration JSON, stream and consumer administration subjects and typed responses (including the LIST/NAMES page builders), acknowledgement subjects and bodies, the publish acknowledgement, the consumer's ack-pending bookkeeping, the pure `Delivery` engine, the pure `Submit` classification and retry model, a pull request with its JSON body and typed statuses, the receive machine that counts a batch, the transport-neutral `Runtime/Push`, `Runtime/Flow` and `Runtime/Pull` IO loops over caller-supplied operations, and the merged `Get` exchange and `Kv`/`Object` models with their transport-neutral clients, beside the transport-neutral administration client; the value and model modules are pure, the runtime loops name no concrete transport, the clients hold no transport, and `Nats.lean` imports the two administration leaves (`:26-27`), the group's axiom gate and `Delivery`, `Submit`, `Get`, `Kv` and `Object` (`:28-33`) while the runtime loops, the three clients, the object metadata and chunk modules stay outside its closure; the `Service` binding (`Nats/JetStream/Service.lean`) and its `Policy` (`Nats/JetStream/Service/Policy.lean`, with the pure `Model` and the by-name `Invariants`) are outside it too; `Get` and the administration leaves are the JSON-bearing ones |
 | `Nats/Service/` | the responder side: the contract, the handler whose `respond` work is `IO` and returns its answer with its proof, the pure responder session with its state invariants and total transition, the service gate blocks, and `Micro` — the ADR-32 discovery surface `$SRV.PING`/`INFO`/`STATS` with its endpoint counters, outside `Nats.lean` and with no gated result |
-| `Nats/Service/Runtime.lean` | the transport-neutral responder runtime: the explicit transport operations and the serving loops the TCP and WebSocket packages drive; not imported by `Nats.lean` |
+| `Nats/Service/Runtime.lean` | the transport-neutral responder runtime: the explicit transport operations and serving loops for a transport that supplies them; no package currently imports it, and it is not imported by `Nats.lean` |
 | `NatsTest/` | the checks and their harness; `NatsTest/Main.lean` is the executable's entry point |
-| `packages/` | one Lake package per dependency boundary: `auth` (token/user-password), `auth-nkey` (NKey, seeded JWT and bearer JWT via OpenSSL), `transport-tcp` (plaintext TCP and verified `tls://` through the shared `sc_tls` v0.6.0 session), `transport-ws` (`ws://` and verified `wss://` over `WebSocketStd` from `sc-http-lean` v0.15.0, with a direct `sc_tls` v0.6.0 requirement as its TLS session) and `transport-leanin` (all four schemes with the `Http.WebSocket` codecs over LeanIn v0.10.1's pinned TCP carrier, with the package's own `Tls.lean` over the inherited `sc_tls` v0.6.0 session's OpenSSL bridge as its TLS boundary); see `packages/README.md` |
+| `packages/` | one Lake package per dependency boundary: `auth` (token/user-password), `auth-nkey` (NKey, seeded JWT and bearer JWT via OpenSSL), and `transport-leanin` — the transport boundary, carrying all four schemes with the `Http.WebSocket` codecs over LeanIn v0.10.1's pinned TCP carrier and the package's own `Tls.lean` over the inherited `sc_tls` v0.6.0 session's OpenSSL bridge as its TLS boundary; see `packages/README.md` |
 | `code_map/` | the module, proof and boundary maps for the code in the tree |
 | `docs/architecture.md` | the layering: pure protocol core, protocol machine, pure client model, one package per dependency boundary |
-| `examples/echo/` | a runnable echo service and client: a complete service — its contract, handler and proof — served over the TCP transport |
+| `examples/echo/` | a runnable echo service and client: a complete service — its contract, handler and proof — served over the LeanIn transport |
 | `examples/jetstream-echo/` | a runnable worker and client over a JetStream stream and durable pull consumer: the client submits work with its reply inbox in the payload, the worker echoes there and acknowledges the delivery. Its `scripts/test.sh` runs the round trip by default and the terminal-malformed-work and failed-publication contracts by selector, each against an isolated `nats-server` v2.15.3 with JetStream enabled; its non-default `jetstream-echo-fault-server` is the same worker with a first echo publication that fails, so the redelivery is observable |
-| `examples/jetstream-kv/` | the TCP host for the core KV client and ten live contracts: put/get/delete, create-if-absent, compare-and-update, the bucket and key watches in order, history, purge with its marker, a two-connection live watch, keys enumeration, and bucket info/update/storage-refusal/delete. Its `scripts/test.sh` runs one scenario per selector (KV1–KV10), each against an isolated `nats-server` v2.15.3 with JetStream enabled; see `examples/jetstream-kv/README.md` |
-| `examples/jetstream-object/` | the TCP adapter for the core object client and eight contracts: the multi-chunk lifecycle (JO1), a delete whose chunk purge fails after the tombstone (JO2, over a caller-supplied fake), the metadata watch (JO3), bucket lifecycle (JO4), links (JO5), seal refusal (JO6), metadata update (JO7), and link-chain get with bucket-link and cycle refusals (JO8). Its `scripts/test.sh` runs one contract per selector; see `examples/jetstream-object/README.md` |
-| `examples/jetstream-admin/` | the TCP host for the transport-neutral administration client and three contracts: stream create/info/update/delete (AD1), consumer create/info/delete (AD2), and the stream/consumer list and names pages (AD3), each against an isolated `nats-server` v2.15.3 with JetStream enabled; see `examples/jetstream-admin/README.md` |
-| `examples/jetstream-service/` | a caller, two workers and the service binding over one JetStream stream and two durable consumers: the push server runs `Nats.JetStream.Service`'s push mode over `Runtime.Push`, the pull server runs its pull mode over the completion-paced `Nats.JetStream.Runtime.Pull`, and the binding publishes the handler's result before that delivery's settlement, while the caller submits with `Nats.JetStream.Submit` over the TCP adapter. Its `scripts/test.sh` runs one real-broker scenario per gate selector (JS1 push completion and acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4 pull failure exit), each against an isolated `nats-server` v2.15.3 with JetStream enabled, except that JS4 kills its broker with `SIGKILL`; JSB1 (binding result-before-settlement) and JSB2 (grouped and bounded push) are focused library-caller scenarios and not gate steps; see `examples/jetstream-service/README.md` |
+| `examples/jetstream-kv/` | the LeanIn host for the core KV client and ten live contracts: put/get/delete, create-if-absent, compare-and-update, the bucket and key watches in order, history, purge with its marker, a two-connection live watch, keys enumeration, and bucket info/update/storage-refusal/delete. Its `scripts/test.sh` runs one scenario per selector (KV1–KV10), each against an isolated `nats-server` v2.15.3 with JetStream enabled; see `examples/jetstream-kv/README.md` |
+| `examples/jetstream-object/` | the LeanIn adapter for the core object client and eight contracts: the multi-chunk lifecycle (JO1), a delete whose chunk purge fails after the tombstone (JO2, over a caller-supplied fake), the metadata watch (JO3), bucket lifecycle (JO4), links (JO5), seal refusal (JO6), metadata update (JO7), and link-chain get with bucket-link and cycle refusals (JO8). Its `scripts/test.sh` runs one contract per selector; see `examples/jetstream-object/README.md` |
+| `examples/jetstream-admin/` | the LeanIn host for the transport-neutral administration client and three contracts: stream create/info/update/delete (AD1), consumer create/info/delete (AD2), and the stream/consumer list and names pages (AD3), each against an isolated `nats-server` v2.15.3 with JetStream enabled; see `examples/jetstream-admin/README.md` |
+| `examples/jetstream-service/` | a caller, two workers and the service binding over one JetStream stream and two durable consumers: the push server runs `Nats.JetStream.Service`'s push mode over `Runtime.Push`, the pull server runs its pull mode over the completion-paced `Nats.JetStream.Runtime.Pull`, and the binding publishes the handler's result before that delivery's settlement, while the caller submits with `Nats.JetStream.Submit` over the LeanIn submit adapter. Its `scripts/test.sh` runs one real-broker scenario per gate selector (JS1 push completion and acknowledgement, JS2 pull bounded window, JS3 failed-handler redelivery, JS4 pull failure exit), each against an isolated `nats-server` v2.15.3 with JetStream enabled, except that JS4 kills its broker with `SIGKILL`; JSB1 (binding result-before-settlement) and JSB2 (grouped and bounded push) are focused library-caller scenarios and not gate steps; see `examples/jetstream-service/README.md` |
 | `examples/jetstream-queue/` | a worker over a durable explicit-acknowledgement push consumer, and the JQ1 driver, which builds `Push.Config` with `deliver_group = some "s2-workers"` and supplies its own `Push.Ops`. Its `scripts/test.sh` runs JQ1 as a gate step against two isolated `nats-server` v2.15.3 brokers, one grouped and one ungrouped control, and verifies the traced `SUB` queue field and one `+ACK` per delivery; grouped `ack_policy=all`/`.none` and the flow runtime are outside JQ1 |
 | `examples/jetstream-push-window/` | the finite push-window driver: PW1 (gate step) runs over a real `nats-server` v2.15.3 for capped settlement order, the omitted default's unbounded burst, and a zero window refused before subscribing; PW1-CAP (gate step) runs no broker and caps handler concurrency over a fake `Push.Ops` |
 | `examples/service-micro/` | the ADR-32 micro service: `micro-server` builds and serves a definition, `micro-client` discovers it from another connection, and `scripts/test.sh` runs SM1–SM7 as gate steps — SM1–SM4 and SM7 against an isolated broker, SM5 and SM6 refusing a definition before any broker call |
@@ -555,8 +512,8 @@ The format is the one documented at
   sid names. `no_responders` is what makes a server answer a request to a
   subject nobody subscribes to with a status-503 header on the request's
   inbox, which `Request` settles as `noResponders`; a request a live subscriber
-  receives but does not answer still settles as `timeout`. The TCP and WebSocket
-  transports observe both outcomes against a real server.
+  receives but does not answer still settles as `timeout`. The LeanIn transport
+  observes both outcomes against a real server.
 - **A later `INFO` is normal traffic.** The protocol lets a server re-send it
   whenever something changes, so the machine applies the payload limit it
   carries instead of failing. It never follows an advertised address: the URL
@@ -649,8 +606,8 @@ The format is the one documented at
 ## Roadmap
 
 `docs/architecture.md` fixes the layering — a pure protocol core, a connection state
-machine, a pure client session, and a carrier boundary the transport packages
-implement — and the four capability phases, with phase 2 split into a pure-model part
+machine, a pure client session, and a carrier boundary the LeanIn transport
+package implements — and the four capability phases, with phase 2 split into a pure-model part
 and a transport part.
 They are a capability order: each phase is something a client has to be able to do, and
 the later ones build on the earlier ones.
@@ -702,36 +659,33 @@ the later ones build on the earlier ones.
    request settlement retain that same message. What it does not establish is a
    server: a `deliver` effect is the model's acceptance of a message, not a
    broker's delivery.
-2b. **Plain TCP driver and carrier** — `packages/transport-tcp` supplies the
-   driver that couples the session to a carrier, the `Std.Async.TCP` carrier and
-   the `IO`/async loop. The transport `Config` carries an optional credential and
-   signer, so an unauthenticated `CONNECT` is one configuration rather than the
-   only one. The client advertises `no_responders` in `CONNECT` whenever the
-   server announced headers, so a request to a subject nobody subscribes to
-   settles as `noResponders` on the server's status-503 header, and a request a
-   live subscriber receives but does not answer still settles as `timeout`; both
-   transports observe both outcomes against a real server. The same `Config`
-   also selects verified direct TLS with `Config.tls`: the server's plaintext
-   `INFO` is read first, the same socket is upgraded through the
-   `packages/transport-tcp`'s `Nats.Transport.TLS` stream over the shared
-   `sc_tls` v0.6.0 session, and only then is `CONNECT` sent with
-   `tls_required:true`. The client retries an established loss and replays the
-   retained subscriptions before the publications it accepted while offline,
-   bounded by its reconnect configuration; its own contracts (`TCP10`–`TCP30a`)
-   observe the retry, the replay, the lifecycle events and the terminal cases
-   against scripted loopback peers. The core's session supplies the loss and
-   replay operations (`Nats.Client.Session.onLoss`, `replayOnRecovery`), and
-   `Nats.Client.Recovery` states the policy the TCP, WebSocket and LeanIn
-   clients share. Scenarios against a real `nats-server` observe delivery,
+2b. **LeanIn driver and carrier** — `packages/transport-leanin` supplies the
+   driver that couples the session to a carrier over LeanIn's pinned TCP loop.
+   The transport `Config` carries an optional credential and signer, so an
+   unauthenticated `CONNECT` is one configuration rather than the only one. The
+   client advertises `no_responders` in `CONNECT` whenever the server announced
+   headers, so a request to a subject nobody subscribes to settles as
+   `noResponders` on the server's status-503 header, and a request a live
+   subscriber receives but does not answer still settles as `timeout`. The
+   direct-TLS route reads the server's plaintext `INFO` first, upgrades the same
+   socket through the package's `Tls.lean` over the shared `sc_tls` v0.6.0
+   session, and only then sends `CONNECT` with `tls_required:true`. The client
+   retries an established loss and replays retained subscriptions before the
+   publications it accepted while offline, bounded by its reconnect
+   configuration; its `reconnect-replay` and `reconnect-controls` selectors
+   observe one established loss on each of the four carriers and the
+   initial-retry and exhausted-replacement controls. The core's session supplies
+   the loss and replay operations (`Nats.Client.Session.onLoss`,
+   `replayOnRecovery`), and `Nats.Client.Recovery` states the policy the client
+   follows. Scenarios against a real `nats-server` observe delivery,
    request/reply, flush ordering, drain and close, and their evidence is an
    observation of that server build, not a proof of a delivery guarantee; this
-   client claims none. The current auth live
-   observations — the NKey, seeded-JWT and bearer flows plus the carried
-   token/user-password flows — do observe their own SUB/PUB flush
-   acknowledgements and their fatal `Authorization Violation` refusals, but they
-   do not cover the broader phase-2b closure scenarios: queue-group delivery,
-   request/reply, reconnect/replay, or a generic protocol-error path. This phase
-   remains open.
+   client claims none. The current auth live observations — the NKey,
+   seeded-JWT and bearer flows plus the carried token/user-password flows — do
+   observe their own SUB/PUB flush acknowledgements and their fatal
+   `Authorization Violation` refusals, but they do not cover the broader
+   phase-2b closure scenarios: queue-group delivery, request/reply,
+   reconnect/replay, or a generic protocol-error path. This phase remains open.
 3. **Authentication** — complete. `packages/auth` (`nats-auth`) supplies token
    and user/password; `packages/auth-nkey` (`nats-auth-nkey`) supplies the
    OpenSSL Ed25519 signer and the seed-only NKey, seeded `.creds` JWT and
@@ -743,55 +697,30 @@ the later ones build on the earlier ones.
    observations of that setup, not a general server-acceptance guarantee.
    Reading credentials and binding `CONNECT` fields was phase 1.
 4. **Transports beyond plain TCP** — `ws://` and verified `wss://`, each
-   supplying only a carrier, plus verified direct `tls://` in the TCP package.
-   The WebSocket carriers are in `packages/transport-ws` over `WebSocketStd`
-   from `sc-http-lean` v0.15.0 (commit
-   `2124189bc88689db7ae9b40f71579b0c6db29cd8`), with its verified `wss://` TLS
-   session from the shared `sc_tls` v0.6.0 library (commit
-   `de0adf131e4ee262e2ec9777b2f5fe9084857970`): `Config.scheme` selects the
-   plaintext upgrade or the same upgrade
-   over a TLS connection whose peer chain and host name are verified first, with
-   `Config.caFile` adding a PEM trust anchor to the system roots and no way to
-   skip verification. A listener that requires TLS announces `tls_required:true`
-   in its `INFO`; the client accepts that greeting because its carrier is
-   verified, and its `CONNECT` declares `tls_required:true`. A plaintext listener
-   (`no_tls: true`) behind a TLS-terminating ingress announces `false` while the
-   client's `CONNECT` still declares `true`, because the client-to-carrier hop is
-   verified either way. The `wss://` evidence is five contract scenarios on four
-   slow executables against local listeners and test-controlled peers: six
-   Channel cases including certificate and host-name refusals, a direct `.wss`
-   client against that listener, the pre-terminated case through a test-only TLS
-   terminator, the typed TLS errors of a refused chain, a refused name, a
-   handshake deadline and a truncated stream, and an established `wss://` drop
-   whose first replacement fails and whose later replacement receives the
-   replayed subscription before the buffered publication. Direct
-   `tls://` is
-   `TCP.Config.tls`: the client reads the server's plaintext `INFO`, upgrades the
-   same socket through `Nats.Transport.TLS` over the shared `sc_tls` v0.6.0
-   session, and sends
-   `CONNECT` with `tls_required:true`; nine contracts observe the verified
-   handshake, chain and name refusals, a bounded handshake, a refused plaintext
-   tail, subscription delivery, service request/reply and drain, a typed TLS
-   stream failure, and an idle client's typed passive close against a loopback
-   `nats-server` 2.15.3 TLS listener and two test-controlled peers.
-   `packages/transport-leanin` carries the same four schemes with the shared
-   `Http.WebSocket` codecs over LeanIn's TCP carrier, pinned to the `v0.10.1`
-   release (`ec6b1f40544c9cc85df16b66decbe06ea97eab35`) with its own
-   `Tls.lean` over the inherited `sc_tls` v0.6.0 session as its verified TLS
-   boundary; the package's Lake
-   manifest and the root flake's `leanin` input are separate declarations and
-   resolutions, and the earlier release pin is history. The repository's
+   supplying only a carrier, plus verified direct `tls://`, are all carried by
+   `packages/transport-leanin`. It uses the shared `Http.WebSocket` codecs over
+   LeanIn's TCP carrier, pinned to the `v0.10.1` release
+   (`ec6b1f40544c9cc85df16b66decbe06ea97eab35`), with its own `Tls.lean` over
+   the inherited `sc_tls` v0.6.0 session as its verified TLS boundary; the
+   package's Lake manifest and the root flake's `leanin` input are separate
+   declarations and resolutions, and the earlier release pin is history.
+   `Config.caFile` adds a PEM trust anchor to the system roots and no
+   configuration skips verification. A listener that requires TLS announces
+   `tls_required:true` in its `INFO`; the client accepts that greeting because
+   its carrier is verified, and its `CONNECT` declares `tls_required:true`. The
+   slow evidence covers the channel `tls1`–`tls8` and `wss1`–`wss3` selectors,
+   the `wsf` framing probe, the client `tls`/`wss` selectors with the ported
+   TLS2/3/5/8/9 relations, and the service `tls` selector. TLS2/3/5 are kept-as
+   and ported, TLS7 is ported to the service driver, and TLS8/9 are ported with
+   the `.transport` nested-cause category rename. The repository's
    `scripts/check.sh` builds its four contract drivers and runs a partial
-   selector list (full list: `scripts/check.sh:131-162,452-466`), keeping its TLS
-   and `wss://` selectors in the slow set. Its five service entry points,
-   machine handlers, JetStream adapter and JetStream runtime are in the tree
-   (`NatsTransport/LeanIn/Service.lean`, `JetStream.lean`, `JetStreamRuntime.lean`).
-   The WebSocket and LeanIn clients retry an established loss and replay retained
-   state on every carrier they build, and the LeanIn client's `reconnect-replay`
-   selector covers all four of its carriers. The phase is not closed: no dev machine
-   has reached a cluster through `wss`, client certificates (mTLS) are not in the
-   tree, and no direct-TLS or `wss://` observation covers a general server, proxy or
-   trust store.
+   selector list (full list: `scripts/check.sh:74-117,260-279`), keeping those
+   TLS and `wss://` selectors in the slow set. The LeanIn client retries an
+   established loss and replays retained state on every carrier it builds, and
+   its `reconnect-replay` selector covers all four of its carriers. The phase is
+   not closed: no dev machine has reached a cluster through `wss`, client
+   certificates (mTLS) are not in the tree, and no direct-TLS or `wss://`
+   observation covers a general server, proxy or trust store.
 
 The JetStream runtime is built on plain NATS, after these four phases rather than
 as a replacement for them: a client has to carry ordinary messages first.
@@ -800,8 +729,8 @@ consumer configuration JSON, administration request and response shapes,
 acknowledgement subjects and bodies, publish acknowledgement, consumer
 acknowledgement-pending model, the pure `Delivery` engine, the pure `Submit`
 classification and retry model, a pull request with its typed statuses, and the
-receive machine that counts a batch — and the TCP and WebSocket packages add two one-shot
-primitives over it: `Client.publishWithReply` and `Client.fetch`. The
+receive machine that counts a batch — and the LeanIn package adds the one-shot
+`Client.fetch` and `publishWithAck` primitives over them. The
 key-value, object-store and administration surfaces with their transport-neutral
 clients are in the tree too:
 `Nats.JetStream.Kv` maps a bucket's keys, stream settings and mutation
@@ -813,17 +742,17 @@ eleven-operation stream and consumer administration set over the `Api.Stream`
 and `Api.Consumer` request shapes, with `ListRequest`/`NamesRequest` in both
 leaves and listings paged by the server-reported `offset + limit`. Each client
 sequences each operation through caller-supplied callbacks, and the examples
-under `examples/` supply the TCP adapters. The completion-paced runtime is the three transport-neutral IO loops
-under `Nats/JetStream/Runtime/` — `Push`, `Flow` and `Pull` — and
-`examples/jetstream-service/` runs the push and pull loops over TCP through the
-service binding. Their evidence is the scripted
-runtime checks and fakes, not a broker contract, and Flow has no broker contract
-for its external control signal; the TCP and WebSocket `Submit` adapters compile
-and drive the scripted-checked pure model, and neither is an advertised route. The
-TCP adapter's `submit` path is exercised by JS1–JS3 through
-`JetStreamServiceCaller` under the service's local `nats-server` v2.15.3
-scenarios — service-composition coverage, not a dedicated adapter-package broker
-contract — while the WebSocket adapter has no broker contract. The core embeds no
+under `examples/` supply the LeanIn hosts through their local bridges. The
+completion-paced runtime is the three transport-neutral IO loops under
+`Nats/JetStream/Runtime/` — `Push`, `Flow` and `Pull` — and
+`examples/jetstream-service/` runs the push and pull loops over the LeanIn
+transport through the service binding. Their evidence is the scripted runtime
+checks and fakes, not a broker contract, and Flow has no broker contract for its
+external control signal; the LeanIn `Submit` adapter compiles and drives the
+scripted-checked pure model, and it is not an advertised route. Its `submit`
+path is exercised by JS1–JS3 through `JetStreamServiceCaller` under the
+service's local `nats-server` v2.15.3 scenarios — service-composition coverage,
+not a dedicated adapter-package broker contract. The core embeds no
 concrete transport. The listed broker evidence is limited to a local
 `nats-server` v2.15.3. The JetStream
 exchanges observed

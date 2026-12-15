@@ -101,7 +101,7 @@ delivery settled `+ACK` while no result publication reaches its parsed inbox
 fails the relation after the `+ACK` is observed. The term item's settlement and
 each run's clean end are separate relations.
 
-No external system is faked: the broker, the TCP transport, the runtimes and
+No external system is faked: the broker, the LeanIn transport, the runtimes and
 the clocks are real; the only caller-supplied values are the handler's
 composed body and outcome, the `publish` closure, and the observer's inbox
 subscriptions. There is no fake `Ops` and no scripted clock. Every broker-state

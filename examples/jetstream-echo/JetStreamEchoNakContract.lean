@@ -29,13 +29,13 @@
   truncated payload line cannot satisfy the `-NAK` relation.  The
   acknowledgement bodies are short so the trace line is complete.
 -/
-import NatsTransport
+import TransportBridge
 import Nats.JetStream.Api
 import Nats.JetStream.Fetch
 import Nats.JetStream.Ack.Protocol
 import Lean.Data.Json
 
-open Nats.Transport.TCP
+open TransportBridge
 open Nats.JetStream
 open Std
 open Std.Async
@@ -72,9 +72,7 @@ private def nakBody : String := "-NAK"
 
 /-- Sleep for a number of milliseconds without blocking the runtime's thread. -/
 private def sleepMillis (milliseconds : Nat) : IO Unit :=
-  Async.block do
-    let sleep ← Sleep.mk (Std.Time.Millisecond.Offset.ofNat milliseconds)
-    Sleep.wait sleep
+  IO.sleep milliseconds.toUInt32
 
 /-- Poll `ready` until it holds or `deadline` passes. -/
 private partial def pollUntil (deadline : Nat) (ready : IO Bool) : IO Bool := do
@@ -230,8 +228,19 @@ private def payloadText? (row : TraceRow) : Option String := do
 private def traceCids (rows : List TraceRow) : List Nat :=
   rows.foldl (fun seen row => if seen.contains row.cid then seen else seen ++ [row.cid]) []
 
+/-- Whether a trace row records a line the server sent to the client. -/
+private def outboundRow (row : TraceRow) : Bool :=
+  row.text.startsWith "->> "
+
+/-- The payload paired with a header row: the next row on the same connection
+in the same direction. -/
+private def pairedPayload? (header : TraceRow) (rest : List TraceRow) : Option String :=
+  match rest.find? (fun row => outboundRow row == outboundRow header) with
+  | some row => payloadText? row
+  | none => none
+
 /-- Every outbound `MSG` the trace records, paired with the payload row that
-follows it on the same connection. -/
+follows it in the same direction on the same connection. -/
 private def msgFrames (rows : List TraceRow) : List (MsgFrame × Option String) :=
   (traceCids rows).flatMap fun cid =>
     let group := rows.filter (fun row => row.cid == cid)
@@ -241,17 +250,12 @@ private def msgFrames (rows : List TraceRow) : List (MsgFrame × Option String) 
       | header :: rest =>
         match outboundMsg? header with
         | some frame =>
-          match rest with
-          | payload :: _ =>
-            match payloadText? payload with
-            | some body => (frame, some body) :: collect rest
-            | none => (frame, none) :: collect rest
-          | [] => [(frame, none)]
+          (frame, pairedPayload? header rest) :: collect rest
         | none => collect rest
     collect group
 
 /-- Every inbound `PUB` the trace records, paired with the payload row that
-follows it on the same connection. -/
+follows it in the same direction on the same connection. -/
 private def pubFrames (rows : List TraceRow) : List (PubFrame × Option String) :=
   (traceCids rows).flatMap fun cid =>
     let group := rows.filter (fun row => row.cid == cid)
@@ -261,12 +265,7 @@ private def pubFrames (rows : List TraceRow) : List (PubFrame × Option String) 
       | header :: rest =>
         match inboundPub? header with
         | some frame =>
-          match rest with
-          | payload :: _ =>
-            match payloadText? payload with
-            | some body => (frame, some body) :: collect rest
-            | none => (frame, none) :: collect rest
-          | [] => [(frame, none)]
+          (frame, pairedPayload? header rest) :: collect rest
         | none => collect rest
     collect group
 
@@ -624,7 +623,7 @@ private def exercise (client : Client) (port : UInt16) : IO Unit := do
 
 /-- Start the observing client against the broker. -/
 private def startObserver (port : UInt16) : IO Client := do
-  match ← Nats.Transport.TCP.start
+  match ← TransportBridge.start
       { host := "127.0.0.1", port, inboxId := "contracts-jetstream-echo-nak" } with
   | .ok client => pure client
   | .error error => throw (IO.userError s!"the observing client could not start: {error}")
@@ -652,4 +651,5 @@ private def run (args : List String) : IO UInt32 := do
 end JetStreamEchoNakContract
 
 /-- The scenario's entry point. -/
-def main (args : List String) : IO UInt32 := JetStreamEchoNakContract.run args
+def main (args : List String) : IO UInt32 :=
+  TransportBridge.runMain (JetStreamEchoNakContract.run args)

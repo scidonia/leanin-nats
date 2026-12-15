@@ -12,7 +12,7 @@
   It also compares the other INFO fields that carry the same character, so a
   response that drops or mangles it anywhere fails.
 
-  `$SRV.INFO` is requested on a TCP connection of its own, distinct from the
+  `$SRV.INFO` is requested on a LeanIn connection of its own, distinct from the
   connection serving the service: the responder's connection advertises
   `echo:false`, so a publication from it cannot reach its own subscription.
 
@@ -20,8 +20,8 @@
   as the first argument:
 
       nats-server -a 127.0.0.1 -p 4222 &
-      lake build
-      lake env lean --run tests/MicroJsonEscaping.lean 4222
+      lake build micro-json-escaping
+      ./.lake/build/bin/micro-json-escaping 4222
 
   The harness runs the same check as its SM7 scenario, starting and removing the
   broker itself:
@@ -32,11 +32,11 @@
   no broker port is given.  It needs no clock beyond a fixed one and no state
   beyond the broker's.
 -/
-import NatsTransport
+import TransportBridge
 import Nats.Service.Micro
 import Lean.Data.Json
 
-open Nats.Transport.TCP
+open TransportBridge
 open Nats.Service
 
 namespace MicroJsonEscaping
@@ -174,7 +174,7 @@ def expectInfo (micro : Micro.Micro) (json : Lean.Json) : Except String Unit := 
 failed.  Both are attempted, and when both fail the drain's message comes first
 with the close's following, so neither result is lost. -/
 def cleanupFailure
-    (drained closed : Except Nats.Transport.TCP.ClientError Unit) : Option String :=
+    (drained closed : Except TransportBridge.ClientError Unit) : Option String :=
   match drained, closed with
   | .error error, .error closeError =>
     some (s!"the responder could not drain: {error.message}; " ++
@@ -201,13 +201,13 @@ def withService (port : UInt16) (body : Micro.Micro → IO (Except String Unit))
       let _ ← client.close
       return .error s!"the definition was refused: {error.message}"
     | .ok micro =>
-      match ← Nats.Transport.TCP.Service.start client micro.service micro.subjects with
+      match ← TransportBridge.Service.start client micro.service micro.subjects with
       | .error error => do
         let _ ← client.close
         return .error s!"the service could not serve: {error.message}"
       | .ok responder => do
         let result ← body micro
-        let drained ← Nats.Transport.TCP.Service.Responder.drain responder
+        let drained ← TransportBridge.Service.Responder.drain responder
         let closed ← client.close
         match cleanupFailure drained closed with
         | some message =>
@@ -251,7 +251,7 @@ def run (port : UInt16) : IO (Except String Unit) :=
 def main (args : List String) : IO UInt32 := do
   match portOf args with
   | none =>
-    IO.eprintln "usage: lake env lean --run tests/MicroJsonEscaping.lean <broker-port>"
+    IO.eprintln "usage: ./.lake/build/bin/micro-json-escaping <broker-port>"
     return 2
   | some port => do
     match ← run port with
@@ -264,4 +264,5 @@ def main (args : List String) : IO UInt32 := do
 
 end MicroJsonEscaping
 
-def main (args : List String) : IO UInt32 := MicroJsonEscaping.main args
+def main (args : List String) : IO UInt32 :=
+  TransportBridge.runMain (MicroJsonEscaping.main args)

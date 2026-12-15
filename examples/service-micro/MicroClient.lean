@@ -6,9 +6,9 @@
   elsewhere, and this client only sends requests.  Run a broker and
   `micro-server` first, then `micro-client [port]` (default 4222).
 -/
-import NatsTransport
+import TransportBridge
 
-open Nats.Transport.TCP
+open TransportBridge
 
 /-- The protocol's three discovery verbs, in the broker-wide form. -/
 def subjects : List String := ["$SRV.PING", "$SRV.INFO", "$SRV.STATS"]
@@ -17,7 +17,7 @@ def subjects : List String := ["$SRV.PING", "$SRV.INFO", "$SRV.STATS"]
 def portOf (args : List String) : UInt16 :=
   ((args.head?.bind String.toNat?).getD 4222).toUInt16
 
-def main (args : List String) : IO UInt32 := do
+def run (args : List String) : IO UInt32 := do
   let port := portOf args
   match ← start { host := "127.0.0.1", port } with
   | .error error =>
@@ -39,3 +39,6 @@ def main (args : List String) : IO UInt32 := do
         failed := true
     let _ ← client.close
     return if failed then 1 else 0
+
+/-- The entry point: `micro-client [port]`. -/
+def main (args : List String) : IO UInt32 := TransportBridge.runMain (run args)

@@ -19,10 +19,10 @@
 # directory and the broker are both removed by the exit trap, so a run leaves
 # no process and no state behind.
 #
-# The example package is built first; the selected driver is run through
-# `lake env lean --run` from this directory, so it sees this package's own
-# dependencies, and it receives the broker's port as its first argument and in
-# `NATS_JETSTREAM_KV_PORT`.  The driver is required: a run without it fails,
+# The example package is built first, including the selected native driver
+# target; the built binary runs from this directory and receives the broker's
+# port as its first argument and in `NATS_JETSTREAM_KV_PORT`.  The driver is
+# required: a run without it fails,
 # because an absent scenario check must not become a build-only success.
 #
 # Run from the flake's shell:
@@ -35,16 +35,16 @@ cd "$package"
 
 selector="${1:-KV1}"
 case "$selector" in
-  KV1) driver="JetStreamKvKV1Contract.lean" ;;
-  KV2) driver="JetStreamKvKV2Contract.lean" ;;
-  KV3) driver="JetStreamKvKV3Contract.lean" ;;
-  KV4) driver="JetStreamKvKV4Contract.lean" ;;
-  KV5) driver="JetStreamKvKV5Contract.lean" ;;
-  KV6) driver="JetStreamKvKV6Contract.lean" ;;
-  KV7) driver="JetStreamKvKV7Contract.lean" ;;
-  KV8) driver="JetStreamKvKV8Contract.lean" ;;
-  KV9) driver="JetStreamKvKV9Contract.lean" ;;
-  KV10) driver="JetStreamKvKV10Contract.lean" ;;
+  KV1) driver="JetStreamKvKV1Contract.lean"; target="jetstream-kv-kv1-contract" ;;
+  KV2) driver="JetStreamKvKV2Contract.lean"; target="jetstream-kv-kv2-contract" ;;
+  KV3) driver="JetStreamKvKV3Contract.lean"; target="jetstream-kv-kv3-contract" ;;
+  KV4) driver="JetStreamKvKV4Contract.lean"; target="jetstream-kv-kv4-contract" ;;
+  KV5) driver="JetStreamKvKV5Contract.lean"; target="jetstream-kv-kv5-contract" ;;
+  KV6) driver="JetStreamKvKV6Contract.lean"; target="jetstream-kv-kv6-contract" ;;
+  KV7) driver="JetStreamKvKV7Contract.lean"; target="jetstream-kv-kv7-contract" ;;
+  KV8) driver="JetStreamKvKV8Contract.lean"; target="jetstream-kv-kv8-contract" ;;
+  KV9) driver="JetStreamKvKV9Contract.lean"; target="jetstream-kv-kv9-contract" ;;
+  KV10) driver="JetStreamKvKV10Contract.lean"; target="jetstream-kv-kv10-contract" ;;
   *)
     echo "unknown scenario selector '$selector': expected KV1, KV2, KV3, KV4, KV5, KV6, KV7, KV8, KV9 or KV10" >&2
     exit 2
@@ -72,7 +72,7 @@ trap cleanup EXIT INT TERM
 
 echo "== $(nats-server --version)"
 
-lake build
+lake build "$target"
 
 # `-p -1` lets the kernel choose a free port; the server reports it on its
 # readiness line, which is what this loop reads.
@@ -113,4 +113,4 @@ if [[ ! -f "$driver" ]]; then
   exit 1
 fi
 
-NATS_JETSTREAM_KV_PORT="$port" timeout 120 lake env lean --run "$driver" "$port"
+NATS_JETSTREAM_KV_PORT="$port" timeout 120 ".lake/build/bin/$target" "$port"

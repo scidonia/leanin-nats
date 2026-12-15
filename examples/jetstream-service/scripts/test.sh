@@ -15,10 +15,10 @@
 # directory and the broker are both removed by the exit trap, so a run leaves
 # no process and no state behind.
 #
-# The example package is built first; the selected driver is run through
-# `lake env lean --run` from this directory, so it sees this package's own
-# dependencies, and it receives the broker's port as its first argument and in
-# `NATS_JETSTREAM_SERVICE_PORT`.  The driver is required: a run without it
+# The example package is built first; the selected native driver target is
+# built and its binary run from this directory (JS4 stays core-only on
+# `lake env lean --run`), receiving the broker's port as its first argument and
+# in `NATS_JETSTREAM_SERVICE_PORT`. The driver is required: a run without it
 # fails, because the workspace gate runs this script and an absent
 # advertised-route check must not become a build-only success.
 #
@@ -57,15 +57,21 @@ case "$selector" in
   JS1)
     driver="JetStreamServiceJS1Contract.lean"
     trace=1
+    exe_target="jetstream-service-js1-contract"
+    exe_name="jetstream-service-js1-contract"
     ;;
   JS2)
     driver="JetStreamServiceJS2Contract.lean"
     trace=1
+    exe_target="jetstream-service-js2-contract"
+    exe_name="jetstream-service-js2-contract"
     ;;
   JS3)
     driver="JetStreamServiceJS3Contract.lean"
     trace=1
     extra_target="jetstream-service-push-fault-server"
+    exe_target="jetstream-service-js3-contract"
+    exe_name="jetstream-service-js3-contract"
     ;;
   JS4)
     driver="JetStreamServiceJS4Contract.lean"

@@ -4,10 +4,10 @@
 
   Actor: a caller running this driver through the public
   `Nats.JetStream.Object.Client` API (`createBucket`, `bucketStatus`, `put`,
-  `updateBucket`, `deleteBucket`) and the `JetStreamObjectTcp` TCP adapter,
-  beside an independent second TCP observer issuing raw `STREAM.INFO` and the
+  `updateBucket`, `deleteBucket`) and the `JetStreamObjectTcp` LeanIn adapter,
+  beside an independent second LeanIn observer issuing raw `STREAM.INFO` and the
   setup `STREAM.UPDATE` request.
-  Boundary: one real TCP transport for the public client and a second one for
+  Boundary: one real LeanIn transport for the public client and a second one for
   the observer, both connected to the isolated `nats-server` JetStream process
   the fixture harness starts; the observer's `STREAM.INFO` and `STREAM.UPDATE`
   requests travel the second connection, so the broker's configuration and
@@ -37,7 +37,7 @@
   reports the result and nothing more.
 -/
 import Lean.Data.Json
-import NatsTransport
+import TransportBridge
 import Nats.JetStream.Object.Client
 import Nats.JetStream.Object.Chunk
 import Nats.JetStream.Api.Stream
@@ -47,7 +47,7 @@ namespace JetStreamObjectBucketLifecycleContract
 
 open Lean
 
-private abbrev Transport := Nats.Transport.TCP.Client
+private abbrev Transport := TransportBridge.Client
 private abbrev ObjectClient := Nats.JetStream.Object.Client
 private abbrev StreamInfoResponse := Nats.JetStream.Api.Stream.StreamInfoResponse
 private abbrev ApiError := Nats.JetStream.ApiError
@@ -118,11 +118,11 @@ private def member (assertion : String) (json : Json) (key : String) : IO Json :
 
 /-- Send one request on `subject` and decode its reply as JSON.
 
-The observer's own channel: it uses the second started TCP transport, so its
+The observer's own channel: it uses the second started LeanIn transport, so its
 reads do not travel the object client's connection. -/
 private def rawRequest (transport : Transport) (subject : String) (body : Json) :
     IO Json := do
-  match ← Nats.Transport.TCP.Client.request transport subject body.compress.toUTF8 5000 with
+  match ← TransportBridge.Client.request transport subject body.compress.toUTF8 5000 with
   | .error error =>
     fail "the observer's broker request is sent" s!"{subject} failed: {error}"
   | .ok (.error requestError) =>
@@ -383,7 +383,7 @@ private def brokerPort (args : List String) : IO UInt16 := do
 
 /-- Start one transport on the broker's loopback port. -/
 private def startTransport (port : UInt16) (inboxId : String) : IO Transport := do
-  match ← Nats.Transport.TCP.start
+  match ← TransportBridge.start
       { host := "127.0.0.1", port := port, inboxId := inboxId } with
   | .ok client => pure client
   | .error error => throw (IO.userError s!"the transport could not start: {error}")
@@ -397,9 +397,9 @@ private def run (args : List String) : IO UInt32 := do
       try
         exercise transport observer
       finally
-        let _ ← Nats.Transport.TCP.Client.close observer
-    finally
-      let _ ← Nats.Transport.TCP.Client.close transport
+        let _ ← TransportBridge.Client.close observer
+      finally
+        let _ ← TransportBridge.Client.close transport
     IO.println s!"PASS  {checkName}"
     return 0
   catch error =>
@@ -410,4 +410,4 @@ end JetStreamObjectBucketLifecycleContract
 
 /-- The scenario's entry point. -/
 def main (args : List String) : IO UInt32 :=
-  JetStreamObjectBucketLifecycleContract.run args
+  TransportBridge.runMain (JetStreamObjectBucketLifecycleContract.run args)

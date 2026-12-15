@@ -14,11 +14,11 @@ and a seeded `description` — survive unchanged, apart from `max_bytes`.
 
 - **Actor:** a caller running the JO4 driver through the public
   `Nats.JetStream.Object.Client` API — `createBucket`, `bucketStatus`, `put`,
-  `updateBucket` and `deleteBucket` — over the `JetStreamObjectTcp` TCP adapter,
-  beside an independent second TCP observer issuing raw
+  `updateBucket` and `deleteBucket` — over the `JetStreamObjectTcp` LeanIn adapter,
+  beside an independent second LeanIn observer issuing raw
   `$JS.API.STREAM.INFO.OBJ_jo4` and setup `$JS.API.STREAM.UPDATE.OBJ_jo4`
   requests.
-- **Boundary:** two real TCP transports connected to the isolated
+- **Boundary:** two real LeanIn transports connected to the isolated
   `nats-server` JetStream process the fixture harness starts. The public
   operations travel the client transport; the observer's requests travel the
   second connection, so the broker's configuration and state are read
@@ -95,7 +95,7 @@ check.
 ## Fixture
 
 `JetStreamObjectBucketLifecycleContract.lean` is the scenario driver. It
-starts two `Nats.Transport.TCP` clients for the broker the harness supplies:
+starts two `TransportBridge.Client` clients for the broker the harness supplies:
 the object client is built over the `JetStreamObjectTcp` adapter on the first,
 and the observer's raw `STREAM.INFO` and `STREAM.UPDATE` exchanges use the
 second. The observer's request subjects and bodies come from the shared

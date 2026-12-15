@@ -1,0 +1,382 @@
+/-
+  The LeanIn transport bridge for this example.
+
+  The example's entry points and contract drivers are plain `IO`; the transport
+  is `Nats.Transport.LeanIn` and its operations are `LeanIn.Task.EAsync` on a
+  LeanIn carrier loop.  This module owns the one executor loop and carrier loop
+  for the process on a dedicated thread, and exposes an `IO` client facade whose
+  operations start their computation on that runtime and wait for its typed
+  result.  Every operation crosses the bridge; the loop is never driven from a
+  calling thread, and no callback blocks a carrier.
+
+  The facade mirrors the shape the example code already uses: `start` returns a
+  `Client` or `ClientError`, a subscription's `next` blocks for a message, and
+  the methods keep the client's typed `ClientError`.  The module is private to
+  this example and is compiled into its executables.
+-/
+import NatsTransport.LeanIn.Client
+import NatsTransport.LeanIn.Service
+import NatsTransport.LeanIn.JetStream
+import Nats.Service.Session
+import LeanIn.Async
+import LeanIn.Runtime.Basic
+import LeanIn.Runtime.Leaf
+import LeanIn.Runtime.Blocking
+import LeanIn.Runtime.Time
+import LeanIn.Task.Error
+import LeanIn.Task.Sync
+import Std.Sync.Mutex
+
+namespace TransportBridge
+
+open LeanIn
+
+/-- The LeanIn client's typed failure. -/
+abbrev ClientError := Nats.Transport.LeanIn.ClientError
+
+/-- The error's own rendered diagnostic. -/
+def ClientError.message (error : ClientError) : String :=
+  Nats.Transport.LeanIn.ClientError.message error
+
+/-- A printable rendering of the client's typed failure. -/
+instance : Repr ClientError where
+  reprPrec error _ := repr error.message
+
+/-- Equality by the error's own rendered diagnostic. -/
+instance : BEq ClientError where
+  beq left right := left.message == right.message
+
+/-- The connection configuration the example code supplies. -/
+structure Config where
+  /-- The host to connect to. -/
+  host : String := "127.0.0.1"
+  /-- The port to connect to. -/
+  port : UInt16 := 4222
+  /-- The credential `CONNECT` carries, when there is one. -/
+  credential : Option Nats.Connection.Credential := none
+  /-- The signer that answers the greeting's nonce. -/
+  signer : Nats.Auth.Signer := Nats.Connection.noSigner
+  /-- The token the core builds request inboxes from. -/
+  inboxId : String := "transport"
+  /-- How long one connection attempt may wait for the greeting. -/
+  connectTimeoutMs : Nat := 5000
+  /-- Whether an established-session loss is retried. -/
+  allowReconnect : Bool := true
+
+/-- Translate the example configuration onto the LeanIn client's own. -/
+def Config.toLeanIn (config : Config) : Nats.Transport.LeanIn.Config :=
+  { endpoint := .tcp config.host config.port
+    credential := config.credential
+    signer := config.signer
+    inboxId := config.inboxId
+    connectTimeoutMs := config.connectTimeoutMs
+    allowReconnect := config.allowReconnect }
+
+/-! ## The process runtime -/
+
+private abbrev RuntimeHandle := LeanIn.Runtime.Handle LeanIn.Task.Item 1024
+
+/-- The keep-alive promise the runtime's root waits on; stored so it is not
+collected while the process lives. -/
+private abbrev KeepPromise := IO.Promise (Except IO.Error Unit)
+
+/-- The process runtime's handle, its keep-alive promise and its driver task. -/
+private structure RuntimeState where
+  handle : RuntimeHandle
+  keep : KeepPromise
+  thread : _root_.Task (Except IO.Error Unit)
+
+/-- The one runtime this process creates, lazily. -/
+private initialize bridgeCell : Std.Mutex (Option RuntimeState) ← Std.Mutex.new none
+
+/-- Start the one carrier-loop driver this process uses, on its own thread,
+once. -/
+private def ensureBridge : IO RuntimeHandle :=
+  bridgeCell.atomically do
+    let current : Option RuntimeState ← get
+    match current with
+    | some state => pure state.handle
+    | none => do
+      let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+      let handle : RuntimeHandle := LeanIn.Runtime.handle executor
+      let hooks ← LeanIn.Runtime.Hooks.new
+      let keep ← (IO.Promise.new (α := Except IO.Error Unit) : IO KeepPromise)
+      let thread ← IO.asTask
+        (do
+          match ← LeanIn.Runtime.run executor
+              (LeanIn.Runtime.awaitPromiseE hooks keep) with
+          | .ok () => pure ()
+          | .error error =>
+            throw (IO.userError s!"the transport runtime ended: {error}"))
+        _root_.Task.Priority.dedicated
+      set (some ({ handle := (handle : RuntimeHandle), keep := keep, thread := thread } :
+        RuntimeState))
+      pure handle
+
+/-- Stop the process runtime after one example action and join its driver. -/
+private def shutdownBridge : IO Unit := do
+  let state ← bridgeCell.atomically do
+    let current : Option RuntimeState ← get
+    set (none : Option RuntimeState)
+    pure current
+  match state with
+  | none => pure ()
+  | some state => do
+    IO.Promise.resolve (.ok ()) state.keep
+    match ← IO.wait state.thread with
+    | .ok () => pure ()
+    | .error error =>
+      throw (IO.userError s!"the transport runtime failed during shutdown: {error}")
+
+/-- Run one example action on the process runtime and stop it afterwards. -/
+def runMain {α : Type} (action : IO α) : IO α := do
+  let result ← try action finally shutdownBridge
+  pure result
+
+/-- Start one computation on the process runtime and return its handle. -/
+private def spawnAsync {α : Type} (computation : LeanIn.Task.Async α) :
+    IO (LeanIn.Task.Task α) := do
+  let handle ← ensureBridge
+  let task ← handle.spawn .normal computation
+  LeanIn.Runtime.npUvWheelWake
+  return task
+
+/-- Wait on an already-started computation from a non-carrier thread. -/
+private def awaitAsync {α : Type} (handle : LeanIn.Task.Task α) : IO α := do
+  let bridgeHandle ← ensureBridge
+  let cell ← Std.Mutex.new (none : Option α)
+  let ready ← Std.Condvar.new
+  let waiter ← LeanIn.Task.Cancel.new
+  let ctx : LeanIn.Task.Ctx :=
+    LeanIn.Task.Ctx.unbound waiter (LeanIn.Runtime.sharedPush bridgeHandle.e)
+  LeanIn.Task.Join.onReady handle.cell ctx fun result _ => do
+    cell.atomically do set (some result)
+    ready.notifyAll
+  cell.atomicallyOnce ready
+    (pred := do
+      let pending : Option α ← get
+      return pending.isSome)
+    (k := do
+      let pending : Option α ← get
+      match pending with
+      | some result => pure result
+      | none =>
+        throw (IO.userError "the transport bridge woke with no result"))
+
+/-- Run one computation on the process runtime and return its result. -/
+private def runAsync {α : Type} (computation : LeanIn.Task.Async α) : IO α := do
+  awaitAsync (← spawnAsync computation)
+
+/-- Run one client computation and return its typed result. -/
+private def runClient {α : Type}
+    (computation : LeanIn.Task.EAsync ClientError α) :
+    IO (Except ClientError α) :=
+  runAsync computation
+
+/-! ## The client and subscription facade -/
+
+/-- One client subscription. -/
+structure Subscription where
+  inner : Nats.Transport.LeanIn.Subscription
+
+namespace Subscription
+
+/-- Take the next message, or `none` once the subscription has ended. -/
+def next (subscription : Subscription) : IO (Option Nats.Msg) := do
+  match ← runClient (Nats.Transport.LeanIn.Subscription.next subscription.inner) with
+  | .ok message => pure message
+  | .error error =>
+    throw (IO.userError s!"the subscription read failed: {error.message}")
+
+/-- Take an already-delivered message without waiting, or `none` when none is
+queued or the subscription has ended. -/
+def tryNext (subscription : Subscription) : IO (Option Nats.Msg) := do
+  match ← runClient (Nats.Transport.LeanIn.Subscription.tryNext subscription.inner) with
+  | .ok (.message message) => pure (some message)
+  | .ok .empty => pure none
+  | .ok .ended => pure none
+  | .error error =>
+    throw (IO.userError s!"the subscription read failed: {error.message}")
+
+end Subscription
+
+/-- One client over the LeanIn carrier. -/
+structure Client where
+  inner : Nats.Transport.LeanIn.Client
+  terminal : Std.Mutex (Option (Option ClientError))
+
+/-- Watch the client's terminal cause and latch it for the nonblocking poll. -/
+private def watchTerminal (client : Client) : IO Unit := do
+  let watch : LeanIn.Task.EAsync ClientError Unit := do
+    let cause ← Nats.Transport.LeanIn.Client.waitClosedDetailed client.inner
+    LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
+      (client.terminal.atomically do set (some cause)))
+  let _ ← spawnAsync watch
+  pure ()
+
+/-- Connect to the configured endpoint and return the client, or its refusal. -/
+def start (config : Config) : IO (Except ClientError Client) := do
+  match ← runClient (Nats.Transport.LeanIn.Client.start config.toLeanIn) with
+  | .error error => pure (.error error)
+  | .ok inner => do
+    let terminal ← Std.Mutex.new (none : Option (Option ClientError))
+    let client := { inner, terminal }
+    watchTerminal client
+    pure (.ok client)
+
+namespace Client
+
+/-- Send one request and wait for its answer. -/
+def request (client : Client) (subject : String) (payload : ByteArray)
+    (timeoutMs : Nat := 5000)
+    (headers : Option Nats.Headers.HeaderBlock := none) :
+    IO (Except ClientError Nats.RequestResult) :=
+  runClient (Nats.Transport.LeanIn.Client.request client.inner subject payload
+    timeoutMs headers)
+
+/-- Publish one message on a subject. -/
+def publish (client : Client) (subject : String) (payload : ByteArray)
+    (headers : Option Nats.Headers.HeaderBlock := none) :
+    IO (Except ClientError Unit) :=
+  runClient (Nats.Transport.LeanIn.Client.publish client.inner subject payload headers)
+
+/-- Subscribe to a subject. -/
+def subscribe (client : Client) (subject : String) (options : Nats.Options := {}) :
+    IO (Except ClientError Subscription) := do
+  match ← runClient (Nats.Transport.LeanIn.Client.subscribe client.inner subject options) with
+  | .ok inner => pure (.ok { inner })
+  | .error error => pure (.error error)
+
+/-- Subscribe as one member of a queue group. -/
+def subscribeWithQueue (client : Client) (subject : String) (queueGroup : String)
+    (options : Nats.Options := {}) :
+    IO (Except ClientError Subscription) := do
+  match ← runClient (Nats.Transport.LeanIn.Client.subscribe client.inner subject
+      options (some queueGroup)) with
+  | .ok inner => pure (.ok { inner })
+  | .error error => pure (.error error)
+
+/-- Withdraw a subscription's interest. -/
+def unsubscribe (client : Client) (subscription : Subscription) :
+    IO (Except ClientError Unit) :=
+  runClient (Nats.Transport.LeanIn.Client.unsubscribe client.inner subscription.inner)
+
+/-- Fetch one batch of messages from one pull consumer. -/
+def fetch (client : Client) (stream consumer : String)
+    (request : Nats.JetStream.Fetch.FetchRequest) (timeoutMs : Nat := 30000) :
+    IO (Except ClientError Nats.JetStream.Fetch.Batch) :=
+  runClient (Nats.Transport.LeanIn.Client.fetch client.inner stream consumer
+    request timeoutMs)
+
+/-- Ask the server to confirm everything sent so far. -/
+def flush (client : Client) (timeoutMs : Nat := 5000) :
+    IO (Except ClientError Unit) :=
+  runClient (Nats.Transport.LeanIn.Client.flush client.inner timeoutMs)
+
+/-- Drain and close. -/
+def drain (client : Client) (timeoutMs : Nat := 5000) :
+    IO (Except ClientError Unit) :=
+  runClient (Nats.Transport.LeanIn.Client.drain client.inner timeoutMs)
+
+/-- Close now. -/
+def close (client : Client) : IO (Except ClientError Unit) :=
+  runClient (Nats.Transport.LeanIn.Client.close client.inner)
+
+/-- Wait for the client to end and return its cause in words. -/
+def waitClosed (client : Client) : IO (Option String) := do
+  match ← runClient (Nats.Transport.LeanIn.Client.waitClosedDetailed client.inner) with
+  | .ok cause => pure (cause.map ClientError.message)
+  | .error error =>
+    throw (IO.userError s!"waiting for the client's end failed: {error.message}")
+
+/-- Read the terminal snapshot the client's end watcher maintains, without
+waiting. -/
+def pollClosedDetailed (client : Client) : IO (Option (Option ClientError)) :=
+  client.terminal.atomically do return (← get)
+
+end Client
+
+/-! ## The service facade -/
+
+namespace Service
+
+/-- One core handler as a machine whose `respond` runs on a blocking-pool
+thread, so a handler that waits does not occupy a carrier step. -/
+private def blockingMachine (pool : Runtime.BlockingPool) (hooks : Runtime.Hooks)
+    (handler : Nats.Service.Handler) :
+    Nats.Transport.LeanIn.Service.MachineHandler Unit :=
+  { handler := handler
+    run := fun _ push () payload headers accepted completion => do
+      let job : LeanIn.Task.EAsync IO.Error
+          (Nats.Service.Answer handler.contract payload) :=
+        Runtime.spawnBlockingE pool hooks
+          (handler.respond payload headers accepted)
+      LeanIn.Async.awaitOp push job fun result =>
+        match result with
+        | .ok answer => completion.done answer
+        | .error error => completion.fail error }
+
+/-- The distinct subjects in first-appearance order. -/
+private def uniqueSubjects (subjects : List String) : List String :=
+  subjects.foldl (fun seen subject =>
+    if seen.contains subject then seen else seen ++ [subject]) []
+
+/-- A running service responder. -/
+structure Responder where
+  inner : Nats.Transport.LeanIn.Service.Responder
+  pool : Runtime.BlockingPool
+
+/-- Start serving a core service over a client.  The core handlers are bound
+to the machine route and each `respond` runs on a blocking-pool thread; the
+pool is wide enough for several handlers to be in flight at once, so one held
+handler does not starve another subject's answer. -/
+def start (client : Client) (service : Nats.Service.Service) (subjects : List String) :
+    IO (Except ClientError Responder) := do
+  let hooks <- Runtime.Hooks.new
+  let pool <- Runtime.BlockingPool.new 8
+  let subjects := uniqueSubjects subjects
+  let bundles := subjects.filterMap fun subject =>
+    (service.handlerFor subject).map fun handler =>
+      blockingMachine pool hooks handler
+  match ← runClient
+      (Nats.Transport.LeanIn.Service.startMachine client.inner () bundles subjects) with
+  | .ok inner => pure (.ok { inner, pool })
+  | .error error => do
+    Runtime.BlockingPool.shutdown pool
+    pure (.error error)
+
+namespace Responder
+
+/-- Stop admitting requests and wait for accepted work, then release the
+handler pool. -/
+def drain (responder : Responder) : IO (Except ClientError Unit) := do
+  let outcome <- runClient (Nats.Transport.LeanIn.Service.Responder.drain responder.inner)
+  Runtime.BlockingPool.shutdown responder.pool
+  pure outcome
+
+/-- The next fault a serving loop reported, or `none` once the queue ended. -/
+def nextFault (responder : Responder) : IO (Option String) :=
+  runAsync (Nats.Transport.LeanIn.Service.Responder.nextFault responder.inner)
+
+end Responder
+
+end Service
+
+/-! ## The JetStream submit facade -/
+
+namespace JetStream
+
+/-- Submit one message and wait for the stream acknowledgement and the
+application result on the supplied inbox. -/
+def submit (client : Client)
+    (submission : Nats.JetStream.Submit.Submission)
+    (applicationInbox : String) (timeoutMs : Nat := 5000) :
+    IO (Except String Nats.JetStream.Submit.SubmitResult) := do
+  match ← runClient (Nats.Transport.LeanIn.JetStream.submit client.inner
+      submission applicationInbox timeoutMs) with
+  | .ok result => pure result
+  | .error error => pure (.error error.message)
+
+end JetStream
+
+end TransportBridge

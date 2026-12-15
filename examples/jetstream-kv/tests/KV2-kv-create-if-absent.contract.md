@@ -54,7 +54,7 @@ remains stored.
 `examples/jetstream-kv` package. It builds bucket `"KV2B"`, key `"alpha"`, two
 distinct payloads, and the small fixture stream's name, subject, exact
 admin-create body, and 64-byte payload. The fixture stream is created through
-the transport's own `Nats.Transport.TCP.Client.request` on
+the transport's own `TransportBridge.Client.request` on
 `$JS.API.STREAM.CREATE.KV_KV2SMALL`; its reply must decode as a successful
 stream-create response, so a setup failure is the run's failure rather than an
 assertion. The caller's public client comes from `JetStreamKv.withClient`,

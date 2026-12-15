@@ -4,8 +4,8 @@
 
   Actor: a caller running this driver through the public
   `Nats.JetStream.Object.Client` API (`createBucket`, `put`, `seal`,
-  `bucketStatus`, `deleteBucket`) and the `JetStreamObjectTcp` TCP adapter.
-  Boundary: one real TCP transport to the isolated `nats-server` JetStream
+  `bucketStatus`, `deleteBucket`) and the `JetStreamObjectTcp` LeanIn adapter.
+  Boundary: one real LeanIn transport to the isolated `nats-server` JetStream
   process the fixture harness starts; every creation, publication, update and
   status read travels that one transport.  No fake or in-process broker is
   involved.
@@ -30,7 +30,7 @@
   and nothing more.
 -/
 import Lean.Data.Json
-import NatsTransport
+import TransportBridge
 import Nats.JetStream.Object.Client
 import Nats.JetStream.Object.Chunk
 import Nats.JetStream.Api.Stream
@@ -40,7 +40,7 @@ namespace JetStreamObjectSealContract
 
 open Lean
 
-private abbrev Transport := Nats.Transport.TCP.Client
+private abbrev Transport := TransportBridge.Client
 private abbrev ObjectClient := Nats.JetStream.Object.Client
 private abbrev StreamInfoResponse := Nats.JetStream.Api.Stream.StreamInfoResponse
 private abbrev ApiError := Nats.JetStream.ApiError
@@ -224,7 +224,7 @@ private def brokerPort (args : List String) : IO UInt16 := do
 
 /-- Start the one transport the driver uses. -/
 private def startTransport (port : UInt16) : IO Transport := do
-  match ← Nats.Transport.TCP.start
+  match ← TransportBridge.start
       { host := "127.0.0.1", port := port
         inboxId := "contracts-jetstream-object-seal" } with
   | .ok client => pure client
@@ -239,7 +239,7 @@ private def run (args : List String) : IO UInt32 := do
       IO.println s!"PASS  {checkName}"
       return 0
     finally
-      let _ ← Nats.Transport.TCP.Client.close transport
+      let _ ← TransportBridge.Client.close transport
   catch error =>
     IO.println s!"FAIL  {checkName}\n      {error}"
     return 1
@@ -247,4 +247,5 @@ private def run (args : List String) : IO UInt32 := do
 end JetStreamObjectSealContract
 
 /-- The scenario's entry point. -/
-def main (args : List String) : IO UInt32 := JetStreamObjectSealContract.run args
+def main (args : List String) : IO UInt32 :=
+  TransportBridge.runMain (JetStreamObjectSealContract.run args)

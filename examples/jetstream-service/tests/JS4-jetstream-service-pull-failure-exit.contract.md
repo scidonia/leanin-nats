@@ -19,7 +19,7 @@
 - **Then:** the child's exit status is asserted first and must be nonzero. Only
   after a nonzero status is stderr asserted to carry the service's
   transport-end diagnostic whose cause is the exact literal
-  `the server closed the connection`, so unrelated stderr text carrying the same
+  `the peer closed the connection`, so unrelated stderr text carrying the same
   words does not satisfy the relation.
 
 **Why:** a transport end that carries a failure cause must not be reported as
@@ -70,5 +70,5 @@ flake's shell; the transport-end cause is scoped to that observed server
 version. A passing run prints one `PASS` line and exits `0`. A pull server that
 does not print its ready line, that does not exit within the deadline, that
 exits `0` after the broker is killed, or whose stderr carries no transport-end
-diagnostic or a cause that is not `the server closed the connection` prints
+diagnostic or a cause that is not `the peer closed the connection` prints
 `FAIL` with the observed values and exits `1`.

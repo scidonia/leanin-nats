@@ -79,7 +79,7 @@ import Nats.JetStream.Service
 import Lean.Data.Json
 import Std.Sync.Mutex
 
-open Nats.Transport.TCP
+open TransportBridge
 open Nats.JetStream
 open Nats.JetStream.Ack
 open Std
@@ -218,9 +218,7 @@ private def acknowledgement : String := Nats.Wire.render (Ack.AckKind.body .ack)
 
 /-- Sleep for a number of milliseconds without blocking the runtime's thread. -/
 private def sleepMillis (milliseconds : Nat) : IO Unit :=
-  Async.block do
-    let sleep ← Sleep.mk (Std.Time.Millisecond.Offset.ofNat milliseconds)
-    Sleep.wait sleep
+  IO.sleep milliseconds.toUInt32
 
 /-- The broker port the harness passes: the first argument, or
 `NATS_JETSTREAM_SERVICE_PORT`. -/
@@ -239,7 +237,7 @@ private def brokerPort (args : List String) : IO UInt16 := do
 
 /-- Start one client against the broker, under its own inbox namespace. -/
 private def startClient (port : UInt16) (inboxId : String) : IO Client := do
-  match ← Nats.Transport.TCP.start
+  match ← TransportBridge.start
       { host := "127.0.0.1", port, inboxId } with
   | .ok client => pure client
   | .error error =>
@@ -995,4 +993,4 @@ end JetStreamServicePushWindowContract
 
 /-- The scenario's entry point. -/
 def main (args : List String) : IO UInt32 :=
-  JetStreamServicePushWindowContract.runScenario args
+  TransportBridge.runMain (JetStreamServicePushWindowContract.runScenario args)

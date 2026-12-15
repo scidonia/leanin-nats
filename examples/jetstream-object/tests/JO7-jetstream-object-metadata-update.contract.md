@@ -12,8 +12,8 @@ replaced metadata message.
 - **Actor:** a caller running the JO7 driver through the public
   `Nats.JetStream.Object.Client` API — `createBucket`, `put`, `metadata`,
   `bucketStatus`, `update` and `deleteBucket` — over the `JetStreamObjectTcp`
-  TCP adapter.
-- **Boundary:** one real TCP transport connected to the isolated
+  LeanIn adapter.
+- **Boundary:** one real LeanIn transport connected to the isolated
   `nats-server` JetStream process the fixture harness starts. The bucket
   creation, the object's chunk and metadata publications, the update's
   metadata publication and both metadata and status reads travel that
@@ -67,7 +67,7 @@ chunk or metadata message.
 ## Fixture
 
 `JetStreamObjectMetadataUpdateContract.lean` is the scenario driver. It starts
-one `Nats.Transport.TCP` client for the broker the harness supplies and builds
+one `TransportBridge.Client` for the broker the harness supplies and builds
 the object client over the `JetStreamObjectTcp` adapter on that transport. The
 driver stores the two-chunk object with its initial description, reads the
 pre-update metadata and status, calls `update` with a distinct description and

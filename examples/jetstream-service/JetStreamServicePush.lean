@@ -45,7 +45,7 @@ import Nats.JetStream.Service
 namespace JetStreamService
 
 open Nats
-open Nats.Transport.TCP
+open TransportBridge
 open Nats.JetStream
 open Nats.JetStream.Runtime
 
@@ -93,7 +93,7 @@ def describeFailure : Push.Failure ClientError → String
 transport's operations, the handler, and the publication of its optional
 result. -/
 def pushBinding (publishResult : ResultPublish) :
-    Service.Binding Client Nats.Transport.TCP.Subscription ClientError where
+    Service.Binding Client TransportBridge.Subscription ClientError where
   spec := pushSpec
   mode := .push pushOps none
   handler := handleDelivery

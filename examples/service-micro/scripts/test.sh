@@ -170,8 +170,8 @@ if (( live )); then
 fi
 
 case "$driver" in
-  contract) driver_file="tests/MicroServiceContract.lean" ;;
-  escaping) driver_file="tests/MicroJsonEscaping.lean" ;;
+  contract) driver_file="tests/MicroServiceContract.lean"; target="micro-service-contract" ;;
+  escaping) driver_file="tests/MicroJsonEscaping.lean"; target="micro-json-escaping" ;;
 esac
 
 if [[ ! -f "$driver_file" ]]; then
@@ -180,12 +180,14 @@ if [[ ! -f "$driver_file" ]]; then
   exit 1
 fi
 
+lake build "$target"
+
 if [[ "$driver" = escaping ]]; then
   # The escaping check serves its own definition and takes only the broker port.
-  timeout 120 lake env lean --run "$driver_file" "$port"
+  timeout 120 ".lake/build/bin/$target" "$port"
 elif (( live )); then
   env "${driver_env[@]}" \
-    timeout 120 lake env lean --run "$driver_file" "$selector" "$port"
+    timeout 120 ".lake/build/bin/$target" "$selector" "$port"
 else
-  timeout 120 lake env lean --run "$driver_file" "$selector"
+  timeout 120 ".lake/build/bin/$target" "$selector"
 fi

@@ -1,8 +1,8 @@
 /-
-  The service example's TCP operations.
+  The service example's LeanIn operations.
 
   The push and pull runtimes take their transport surface as a parameter, so
-  this module supplies the TCP client's operations for those loops and maps
+  this module supplies the LeanIn client's operations for those loops and maps
   their settlement commands onto the acknowledgement bodies a consumer's
   delivery address accepts.  It adds no delivery decision of its own: the
   runtime chooses which settlement a handler's outcome publishes, and this
@@ -17,7 +17,7 @@
   consumer's server delivers to the group's interest; a consumer without a
   group keeps the plain `Client.subscribe`.
 -/
-import NatsTransport
+import TransportBridge
 import Nats.JetStream.Delivery
 import Nats.JetStream.Ack.Protocol
 import Nats.JetStream.Runtime.Push
@@ -25,7 +25,7 @@ import Nats.JetStream.Runtime.Pull
 
 namespace JetStreamService
 
-open Nats.Transport.TCP
+open TransportBridge
 open Nats.JetStream
 open Nats.JetStream.Runtime
 
@@ -59,12 +59,11 @@ def pushOps : Push.Ops Client Subscription ClientError where
 
 /-- Whether the client has ended, without waiting for it.
 
-`Client.pollClosedDetailed` reads the client's latched terminal snapshot under
-its own mutex and returns immediately: `none` while the client is active or
-reconnecting, and `some cause` once it has ended.  The pull loop cannot wait on
-`waitClosedDetailed` at an admission point, and an asynchronous watcher could
-lag the latch, so this synchronous poll is what keeps both `Ops.ended` checks
-classifying a close that has already happened as `.closed` rather than
+`Client.pollClosedDetailed` reads the terminal snapshot the example's LeanIn
+bridge maintains from the client's end watcher and returns immediately: `none`
+while no end has been recorded, and `some cause` once one has.  The pull loop
+cannot wait on `waitClosedDetailed` at an admission point, so this snapshot
+lets both `Ops.ended` checks classify a recorded close as `.closed` rather than
 `.transport`. -/
 def pullEnded (client : Client) : IO (Option (Option String)) := do
   match ← client.pollClosedDetailed with

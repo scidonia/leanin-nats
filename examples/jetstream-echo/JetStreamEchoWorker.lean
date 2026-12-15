@@ -39,13 +39,13 @@
   entry point, and the test-only `JetStreamEchoFaultServer.lean` is the same
   worker with a substituted echo publisher, so both run this settlement path.
 -/
-import NatsTransport
+import TransportBridge
 import Nats.JetStream.Api
 import Nats.JetStream.Ack.Protocol
 import Nats.JetStream.Fetch
 import Lean.Data.Json
 
-open Nats.Transport.TCP
+open TransportBridge
 
 namespace JetStreamEcho
 

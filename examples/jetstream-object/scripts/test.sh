@@ -29,7 +29,7 @@
 # JO4 runs against the same isolated real broker as JO1.  Its driver reads the
 # bucket status, puts one object, updates the max bytes and deletes the bucket
 # through the public client, and observes the raw configuration and the
-# post-delete absence over a second TCP connection.
+# post-delete absence over a second LeanIn connection.
 #
 # JO5 runs against the same isolated real broker as JO1.  Its driver creates a
 # source and a target bucket for each case, links an object and a bucket
@@ -53,11 +53,12 @@
 # mutually targeting pair, observing the returned bytes and the typed
 # `Error.linkObject` refusals.
 #
-# The example's adapter is built first.  The selected driver is run through
-# `lake env lean --run` from this directory, so it sees this package's own
-# dependencies.  Every broker-backed driver (JO1 and JO3-JO8) receives the
-# broker's port as its first argument and in `NATS_JETSTREAM_OBJECT_PORT`;
-# JO2's driver takes no port.  The driver is required: a run without it fails,
+# The example's adapter is built first, and every broker-backed driver (JO1 and
+# JO3-JO8) is built as a native target and run as its binary from this
+# directory. Every broker-backed driver receives the broker's port as its first
+# argument and in `NATS_JETSTREAM_OBJECT_PORT`; JO2 is core-only and keeps
+# `lake env lean --run`, taking no port. The driver is required: a run without
+# it fails,
 # because an absent check must not become a build-only success.
 #
 # Run from the flake's shell:
@@ -79,34 +80,42 @@ selector="${1:-JO1}"
 case "$selector" in
   JO1)
     driver="JetStreamObjectContract.lean"
+    target="jetstream-object-contract"
     with_broker=1
     ;;
   JO2)
     driver="JetStreamObjectPurgeFailureContract.lean"
+    target=""
     with_broker=0
     ;;
   JO3)
     driver="JetStreamObjectWatchContract.lean"
+    target="jetstream-object-watch-contract"
     with_broker=1
     ;;
   JO4)
     driver="JetStreamObjectBucketLifecycleContract.lean"
+    target="jetstream-object-bucket-lifecycle-contract"
     with_broker=1
     ;;
   JO5)
     driver="JetStreamObjectLinkContract.lean"
+    target="jetstream-object-link-contract"
     with_broker=1
     ;;
   JO6)
     driver="JetStreamObjectSealContract.lean"
+    target="jetstream-object-seal-contract"
     with_broker=1
     ;;
   JO7)
     driver="JetStreamObjectMetadataUpdateContract.lean"
+    target="jetstream-object-metadata-update-contract"
     with_broker=1
     ;;
   JO8)
     driver="JetStreamObjectLinkGetContract.lean"
+    target="jetstream-object-link-get-contract"
     with_broker=1
     ;;
   *)
@@ -136,6 +145,9 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 lake build
+if [[ -n "$target" ]]; then
+  lake build "$target"
+fi
 
 if [[ "$with_broker" == 1 ]]; then
   mkdir -p "$tmp/store"
@@ -183,7 +195,7 @@ if [[ "$with_broker" == 1 ]]; then
   fi
 
   NATS_JETSTREAM_OBJECT_PORT="$port" \
-    timeout 120 lake env lean --run "$driver" "$port"
+    timeout 120 ".lake/build/bin/$target" "$port"
 else
   if [[ ! -f "$driver" ]]; then
     echo "$driver is absent: the $selector driver is required." >&2

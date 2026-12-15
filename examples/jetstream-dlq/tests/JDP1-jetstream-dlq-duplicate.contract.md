@@ -97,7 +97,7 @@ the publication and its body.
 The policy configuration is the example's own, unmodified, and the only
 caller-supplied values are the counted wrapper around the example's handler,
 the two work items and the observer's subscriptions. Nothing external is
-faked: the broker, the TCP transport, `pushOps`, the policy, the runtimes and
+faked: the broker, the LeanIn transport, `pushOps`, the policy, the runtimes and
 the clocks are real.
 
 ## Running

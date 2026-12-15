@@ -5,19 +5,20 @@ A caller running a JetStream push consumer through
 scenarios that state what the window bounds, what an omitted window means, and
 that a zero window is refused before subscribing.
 
-The example ships no executable and no client program. Its only target is the
-driver `jetstream-push-window-contract`, whose root module is
+The example ships no client program. Its default target is the native driver
+`jetstream-push-window-contract`, whose root module is
 `JetStreamPushWindowContract`; [`JetStreamPushWindowContract.lean`](JetStreamPushWindowContract.lean)
 constructs each `Push.Config`, supplies the handler and, for the fake-transport
 scenario, its own `Push.Ops`, then drives the public `Push.run` directly.
 
 ## The package
 
-The package is its own Lake package, requiring the core at `../..` and the TCP
-transport at `../../packages/transport-tcp` ([`lakefile.toml`](lakefile.toml)).
-Its default and only target is the `jetstream-push-window-contract` driver, so
-`lake build` builds the scenario driver and the harness runs it through
-`lake env lean --run`. The package imports published modules only.
+The package is its own Lake package, requiring the core at `../..` and the
+LeanIn transport at `../../packages/transport-leanin`
+([`lakefile.toml`](lakefile.toml)). Its default target is the native
+`jetstream-push-window-contract` driver: the live selector runs the built
+binary, while the transport-free `PW1-CAP` mode keeps the interpreter runner.
+The package imports published modules only.
 
 ## The window
 
@@ -40,7 +41,8 @@ with `invalid Push config: maxInFlight must be positive`.
 
 [`scripts/test.sh`](scripts/test.sh) takes an optional selector; no argument
 runs `PW1`, and any other selector exits `2`. The harness builds the package
-first and then runs the selected driver through `lake env lean --run`.
+first: the live selector runs the built native driver, and `PW1-CAP` runs the
+driver through `lake env lean --run`.
 
 | selector | broker | what it observes |
 | --- | --- | --- |
@@ -57,8 +59,8 @@ default cases ensure their own stream and durable explicit-ack push consumer
 through `STREAM.INFO` and `CONSUMER.INFO`, creating only on the server's 404,
 so no case reuses another's state; the zero case's two subjects have no
 consumer, so its control's `SUB` is the subscription the run itself makes.
-Every case supplies its own `Push.Ops` over the TCP client with the clock fixed
-at zero so no acknowledgement wait expires. The handler wrapper records a
+Every case supplies its own `Push.Ops` over the LeanIn client with the clock
+fixed at zero so no acknowledgement wait expires. The handler wrapper records a
 delivery-keyed `START` before the case's work and an `END` in a `finally`, so a
 handler that raises still releases its active count.
 
@@ -168,7 +170,7 @@ broker's port and trace path:
 ```bash
 cd examples/jetstream-push-window
 nix develop ../.. -c lake build
-nix develop ../.. -c lake env lean --run JetStreamPushWindowContract.lean 4333 "$root/broker.log"
+nix develop ../.. -c ./.lake/build/bin/jetstream-push-window-contract 4333 "$root/broker.log"
 ```
 
 Use a fresh broker and a fresh trace for each run: a reused trace contains an

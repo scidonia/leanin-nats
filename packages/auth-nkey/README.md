@@ -117,16 +117,20 @@ deterministic test vectors. `examples/auth-nkey/scripts/test.sh` observed:
 
 1. an NKey credential derived from the configured seed subscribing, flushing
    and receiving the exact payload;
-2. an NKey credential from a different seed ending with the broker's fatal
-   `Authorization Violation` and no delivery;
+2. an NKey credential from a different seed refused with the broker's fatal
+   `Authorization Violation` - as a startup refusal of `Client.start` on the
+   LeanIn carrier, or a terminal cause after the marker publish - and no
+   delivery;
 3. a seeded JWT from `.creds` subscribing, flushing and receiving the exact
    payload;
-4. the same JWT paired with a different seed ending with the fatal
-   `Authorization Violation` and no delivery;
+4. the same JWT paired with a different seed refused with the fatal
+   `Authorization Violation` - as a startup refusal or a terminal cause after
+   the marker publish - and no delivery;
 5. a bearer JWT without a seed subscribing, flushing and receiving the exact
    payload, with a signer that errors if called but is never called;
-6. a bearer JWT with an invalid issuer signature ending with the fatal
-   `Authorization Violation` and no delivery.
+6. a bearer JWT with an invalid issuer signature refused with the fatal
+   `Authorization Violation` - as a startup refusal or a terminal cause after
+   the marker publish - and no delivery.
 
 These are observations of that server version and those configurations, not a
 general server-acceptance guarantee for other versions, modes or settings, and

@@ -15,10 +15,10 @@
 #
 # The example's server and client are built first; JE3 additionally builds
 # `jetstream-echo-fault-server`, the test-only worker whose first echo
-# publication is refused, because it is not a default target.  The selected
-# driver is run through `lake env lean --run` from this directory, so it sees
-# this package's own dependencies, and it receives the broker's port as its
-# first argument and in `NATS_JETSTREAM_ECHO_PORT`.  JE2 and JE3 parse the
+# publication is refused, because it is not a default target. The selected
+# native driver target is built and its binary run from this directory,
+# receiving the broker's port as its first argument and in
+# `NATS_JETSTREAM_ECHO_PORT`. JE2 and JE3 parse the
 # broker's protocol trace, so their broker runs with `-DV` and its log path is
 # passed in `NATS_JETSTREAM_ECHO_BROKER_LOG`; JE1's broker invocation is
 # unchanged.  The driver is required: a run without it fails, because the
@@ -37,14 +37,17 @@ selector="${1:-JE1}"
 case "$selector" in
   JE1)
     driver="JetStreamEchoContract.lean"
+    target="jetstream-echo-contract"
     trace=0
     ;;
   JE2)
     driver="JetStreamEchoTermContract.lean"
+    target="jetstream-echo-term-contract"
     trace=1
     ;;
   JE3)
     driver="JetStreamEchoNakContract.lean"
+    target="jetstream-echo-nak-contract"
     trace=1
     ;;
   *)
@@ -74,7 +77,7 @@ trap cleanup EXIT INT TERM
 
 echo "== $(nats-server --version)"
 
-lake build
+lake build "$target"
 if [[ "$selector" == "JE3" ]]; then
   lake build jetstream-echo-fault-server
 fi
@@ -126,8 +129,8 @@ fi
 if (( trace )); then
   NATS_JETSTREAM_ECHO_BROKER_LOG="$tmp/broker.log" \
   NATS_JETSTREAM_ECHO_PORT="$port" \
-    timeout 120 lake env lean --run "$driver" "$port"
+    timeout 120 ".lake/build/bin/$target" "$port"
 else
   NATS_JETSTREAM_ECHO_PORT="$port" \
-    timeout 120 lake env lean --run "$driver" "$port"
+    timeout 120 ".lake/build/bin/$target" "$port"
 fi

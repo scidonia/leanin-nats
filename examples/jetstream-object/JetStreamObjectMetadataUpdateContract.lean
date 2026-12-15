@@ -4,9 +4,9 @@
 
   Actor: a caller running this driver through the public
   `Nats.JetStream.Object.Client` API (`createBucket`, `put`, `metadata`,
-  `bucketStatus`, `update`, `deleteBucket`) and the `JetStreamObjectTcp` TCP
+  `bucketStatus`, `update`, `deleteBucket`) and the `JetStreamObjectTcp` LeanIn
   adapter.
-  Boundary: one real TCP transport to the isolated `nats-server` JetStream
+  Boundary: one real LeanIn transport to the isolated `nats-server` JetStream
   process the fixture harness starts; every creation, publication and read
   travels that one transport.  No fake or in-process broker is involved.
   Given: an empty temporary store, bucket `jo7`, and the deterministic
@@ -29,7 +29,7 @@
   and nothing more.
 -/
 import Lean.Data.Json
-import NatsTransport
+import TransportBridge
 import Nats.JetStream.Object.Client
 import Nats.JetStream.Object.Meta
 import Nats.JetStream.Object.Chunk
@@ -40,7 +40,7 @@ namespace JetStreamObjectMetadataUpdateContract
 
 open Lean
 
-private abbrev Transport := Nats.Transport.TCP.Client
+private abbrev Transport := TransportBridge.Client
 private abbrev ObjectClient := Nats.JetStream.Object.Client
 private abbrev Document := Nats.JetStream.Object.Meta.Document
 private abbrev StreamInfoResponse := Nats.JetStream.Api.Stream.StreamInfoResponse
@@ -230,7 +230,7 @@ private def brokerPort (args : List String) : IO UInt16 := do
 
 /-- Start the one transport the driver uses. -/
 private def startTransport (port : UInt16) : IO Transport := do
-  match ← Nats.Transport.TCP.start
+  match ← TransportBridge.start
       { host := "127.0.0.1", port := port
         inboxId := "contracts-jetstream-object-metadata-update" } with
   | .ok client => pure client
@@ -243,7 +243,7 @@ private def run (args : List String) : IO UInt32 := do
     try
       exercise transport
     finally
-      let _ ← Nats.Transport.TCP.Client.close transport
+      let _ ← TransportBridge.Client.close transport
     IO.println s!"PASS  {checkName}"
     return 0
   catch error =>
@@ -253,4 +253,5 @@ private def run (args : List String) : IO UInt32 := do
 end JetStreamObjectMetadataUpdateContract
 
 /-- The scenario's entry point. -/
-def main (args : List String) : IO UInt32 := JetStreamObjectMetadataUpdateContract.run args
+def main (args : List String) : IO UInt32 :=
+  TransportBridge.runMain (JetStreamObjectMetadataUpdateContract.run args)

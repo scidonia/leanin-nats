@@ -1,13 +1,13 @@
 /-
   The shared reconnect and replay policy.
 
-  Both clients above a transport ask the same questions when an established
+  A client above a transport asks the same questions when an established
   connection is lost: whether the loss is retried at all, which attempt comes
   next, how long its wait may take, whether a pending publish still fits the
   offline writer, and in what order a replacement connection replays retained
   state.  This module answers them as total functions over the configuration and
-  the counts an adapter reports, so the WebSocket and LeanIn clients decide
-  those cases the way the TCP client does without each carrying its own copy.
+  the counts an adapter reports, so the LeanIn client decides those cases
+  through the shared policy without carrying its own copy.
 
   Nothing here opens a socket, reads a clock, samples a random source or
   performs `IO`.  The adapter supplies the facts — whether the session was
@@ -16,7 +16,8 @@
   flush to replay — and keeps the runtime work: dialling, timers, writes,
   carrier error mapping and settlement.
 
-  The policy is the TCP client's, not a new one.  `allowReconnect` defaults true,
+  The policy is not a new one: it originated in the deleted Std.Async TCP
+  client.  `allowReconnect` defaults true,
   so an established loss is retried; `retryOnFailedConnect` defaults false, so
   an ordinary failed start returns to the caller; `maxReconnect` is Go's 60,
   with a negative value unlimited and `0` an empty budget; the pending publish
@@ -165,7 +166,7 @@ def jitterBound (config : Config) (tls : Bool) : Nat :=
 /-- The retry wait: the fixed wait plus the sampled jitter, in milliseconds.
 
 The adapter samples the jitter below `jitterBound` for its carrier; the policy
-adds it unchanged, as the TCP client does, so a sample stays the adapter's. -/
+adds it unchanged, so a sample stays the adapter's. -/
 def retryDelay (config : Config) (jitter : Nat) : Nat :=
   config.reconnectWaitMs + jitter
 

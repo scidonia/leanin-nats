@@ -111,7 +111,7 @@ payload must parse as the example's work payload; each of the phase's six
 fixture bodies must appear in exactly one delivery. The `+ACK` expectation is
 the protocol body the transport publishes for `.ack`, not a retyped string.
 
-No external system is faked: the broker, the TCP transport, the example's
+No external system is faked: the broker, the LeanIn transport, the example's
 `pushOps`, the runtimes and the clock are real; the only caller-supplied values
 are the two consumer specs the driver creates, phase 1's plain `.settle .ack`
 handler, and phase 2's handler with its concurrency counter and 250 ms

@@ -4,9 +4,9 @@
 
   Actor: a caller running this driver through the public
   `Nats.JetStream.Object.Client` API (`createBucket`, `put`, `link`,
-  `bucketLink`, `metadata`, `deleteBucket`) and the `JetStreamObjectTcp` TCP
+  `bucketLink`, `metadata`, `deleteBucket`) and the `JetStreamObjectTcp` LeanIn
   adapter.
-  Boundary: one real TCP transport to the isolated `nats-server` JetStream
+  Boundary: one real LeanIn transport to the isolated `nats-server` JetStream
   process the fixture harness starts; every creation, publication and read
   travels that one transport.  No fake or in-process broker is involved.
   Given: for each case, its own source and target buckets in the empty
@@ -27,7 +27,7 @@
   and nothing more.
 -/
 import Lean.Data.Json
-import NatsTransport
+import TransportBridge
 import Nats.JetStream.Object.Client
 import Nats.JetStream.Object.Meta
 import JetStreamObjectTcp
@@ -36,7 +36,7 @@ namespace JetStreamObjectLinkContract
 
 open Lean
 
-private abbrev Transport := Nats.Transport.TCP.Client
+private abbrev Transport := TransportBridge.Client
 private abbrev ObjectClient := Nats.JetStream.Object.Client
 private abbrev Document := Nats.JetStream.Object.Meta.Document
 private abbrev Link := Nats.JetStream.Object.Meta.Link
@@ -204,7 +204,7 @@ private def brokerPort (args : List String) : IO UInt16 := do
 
 /-- Start the one transport every case uses. -/
 private def startTransport (port : UInt16) : IO Transport := do
-  match ← Nats.Transport.TCP.start
+  match ← TransportBridge.start
       { host := "127.0.0.1", port := port
         inboxId := "contracts-jetstream-object-link" } with
   | .ok client => pure client
@@ -221,7 +221,7 @@ private def run (args : List String) : IO UInt32 := do
         failures := failures ++ (← runCase "JO5b" (caseBucketLink transport))
         pure failures
       finally
-        let _ ← Nats.Transport.TCP.Client.close transport
+        let _ ← TransportBridge.Client.close transport
     report failures
   catch error =>
     IO.println s!"FAIL  {checkName}\n      {error}"
@@ -230,4 +230,5 @@ private def run (args : List String) : IO UInt32 := do
 end JetStreamObjectLinkContract
 
 /-- The scenario's entry point. -/
-def main (args : List String) : IO UInt32 := JetStreamObjectLinkContract.run args
+def main (args : List String) : IO UInt32 :=
+  TransportBridge.runMain (JetStreamObjectLinkContract.run args)

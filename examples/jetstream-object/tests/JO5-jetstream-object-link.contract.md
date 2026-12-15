@@ -12,8 +12,8 @@ bucket and no target object name.
 - **Actor:** a caller running the JO5 driver through the public
   `Nats.JetStream.Object.Client` API — `createBucket`, `put`, `link`,
   `bucketLink`, `metadata` and `deleteBucket` — over the `JetStreamObjectTcp`
-  TCP adapter.
-- **Boundary:** one real TCP transport connected to the isolated
+  LeanIn adapter.
+- **Boundary:** one real LeanIn transport connected to the isolated
   `nats-server` JetStream process the fixture harness starts. The bucket
   creations, the target object's publication, the two link publications and
   both metadata reads travel that connection. The process binds only to
@@ -61,7 +61,7 @@ fails.
 ## Fixture
 
 `JetStreamObjectLinkContract.lean` is the scenario driver. It starts one
-`Nats.Transport.TCP` client for the broker the harness supplies and builds one
+`TransportBridge.Client` for the broker the harness supplies and builds one
 object client per bucket over the `JetStreamObjectTcp` adapter on that
 transport. Each case creates its source and target buckets, stores JO5a's
 target object, creates its link, reads the link's metadata, asserts the parsed

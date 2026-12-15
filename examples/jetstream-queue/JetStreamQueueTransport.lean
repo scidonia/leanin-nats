@@ -1,13 +1,13 @@
 /-
   The queue example's translation from a consumer's own settings to the push
-  runtime, and the TCP operations the runtime drives.
+  runtime, and the LeanIn operations the runtime drives.
 
   A consumer that names `deliver_group` subscribes to its delivery subject
   with that group: `Client.subscribeWithQueue` emits the group in the `SUB`,
   which is what places the subscription in the group.  A consumer without one
   uses the ordinary subject-only subscription.  The push runtime's
   `subscribeWithQueue` default ignores the group; this module overrides it
-  because the TCP client has a queue-group route.
+  because the LeanIn client has a queue-group route.
 
   The group is passed through as the consumer names it.  This adapter's
   `ConsumerConfig` to queue-`SUB` route is not independently supported or
@@ -17,13 +17,13 @@
   delivery, flow control, grouped `ack_policy=all` and grouped
   `ack_policy=none` are outside it.
 -/
-import NatsTransport
+import TransportBridge
 import Nats.JetStream.Config.Consumer
 import Nats.JetStream.Runtime.Push
 
 namespace JetStreamQueue
 
-open Nats.Transport.TCP
+open TransportBridge
 open Nats.JetStream
 open Nats.JetStream.Runtime
 
@@ -33,7 +33,7 @@ private def defaultAckWaitNs : Nat := 30_000_000_000
 /-- A wire `ack_wait` in the runtime's millisecond unit.
 
 The consumer carries nanoseconds and `Delivery.Config.ackWait` is in the unit
-`Push.Ops.nowMs` reports, which the TCP operations read in milliseconds.  An
+`Push.Ops.nowMs` reports, which the LeanIn operations read in milliseconds.  An
 absent wire value leaves the server's default, 30 seconds, in place.  A
 positive wait is rounded up to the next millisecond, so the runtime never
 observes a shorter wait than the server names, and a positive wait never
@@ -96,7 +96,7 @@ def settle (client : Client) (subject : String)
 /-- The transport operations the push runtime drives.
 
 A named group subscribes with `Client.subscribeWithQueue`, and no group keeps
-`Client.subscribe`.  Every other operation is the TCP client's own.  This
+`Client.subscribe`.  Every other operation is the LeanIn client's own.  This
 override is not an independently supported grouped route; the grouped claim is
 `Push.run` driven directly by a caller with its own `Push.Ops`. -/
 def pushOps : Push.Ops Client Subscription ClientError where

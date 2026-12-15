@@ -93,9 +93,9 @@ private def consumerConfig : ConsumerConfig :=
     max_waiting := none }
 
 /-- The transport error type this driver's host reports. -/
-private abbrev TransportError := Nats.Transport.TCP.ClientError
+private abbrev TransportError := TransportBridge.ClientError
 
-/-- An administration client over the example's TCP host. -/
+/-- An administration client over the example's LeanIn host. -/
 private abbrev AdminClient := Nats.JetStream.Admin.Client TransportError
 
 /-- Whether a list of stream configuration names contains the seeded stream's
@@ -150,12 +150,12 @@ private def describeError : Nats.JetStream.Admin.Client.Error TransportError →
 
 /-- Seed the fixture stream through the leaf stream-create request.  Setup
 failure is the run's own failure rather than a membership assertion. -/
-private def seedStream (tcp : Nats.Transport.TCP.Client) :
+private def seedStream (tcp : TransportBridge.Client) :
     IO (Except String Unit) := do
   match Api.Stream.CreateRequest.make? streamName streamConfig with
   | .error message => return .error s!"the fixture stream request was refused: {message}"
   | .ok request =>
-    match ← Nats.Transport.TCP.Client.request tcp request.subject
+    match ← TransportBridge.Client.request tcp request.subject
         (Api.Stream.CreateRequest.body request).compress.toUTF8 with
     | .error error =>
       return .error s!"the fixture stream request failed: {repr error}"
@@ -179,13 +179,13 @@ private def seedStream (tcp : Nats.Transport.TCP.Client) :
               instead of {repr streamName}"
 
 /-- Seed the fixture consumer through the leaf consumer-create request. -/
-private def seedConsumer (tcp : Nats.Transport.TCP.Client) :
+private def seedConsumer (tcp : TransportBridge.Client) :
     IO (Except String Unit) := do
   match Api.Consumer.CreateRequest.make? streamName consumerName streamName
       consumerConfig with
   | .error message => return .error s!"the fixture consumer request was refused: {message}"
   | .ok request =>
-    match ← Nats.Transport.TCP.Client.request tcp request.subject
+    match ← TransportBridge.Client.request tcp request.subject
         (Api.Consumer.CreateRequest.body request).compress.toUTF8 with
     | .error error =>
       return .error s!"the fixture consumer request failed: {repr error}"
@@ -210,12 +210,12 @@ private def seedConsumer (tcp : Nats.Transport.TCP.Client) :
               {repr (streamName, consumerName)}"
 
 /-- Confirm the fixture stream exists through the leaf stream-info request. -/
-private def confirmStream (tcp : Nats.Transport.TCP.Client) :
+private def confirmStream (tcp : TransportBridge.Client) :
     IO (Except String Unit) := do
   match Api.Stream.InfoRequest.make? streamName none with
   | .error message => return .error s!"the fixture stream info request was refused: {message}"
   | .ok request =>
-    match ← Nats.Transport.TCP.Client.request tcp request.subject
+    match ← TransportBridge.Client.request tcp request.subject
         (Api.Stream.InfoRequest.body request).compress.toUTF8 with
     | .error error =>
       return .error s!"the fixture stream info request failed: {repr error}"
@@ -240,12 +240,12 @@ private def confirmStream (tcp : Nats.Transport.TCP.Client) :
 
 /-- Confirm the fixture consumer exists through the leaf consumer-info
 request. -/
-private def confirmConsumer (tcp : Nats.Transport.TCP.Client) :
+private def confirmConsumer (tcp : TransportBridge.Client) :
     IO (Except String Unit) := do
   match Api.Consumer.InfoRequest.make? streamName consumerName with
   | .error message => return .error s!"the fixture consumer info request was refused: {message}"
   | .ok request =>
-    match ← Nats.Transport.TCP.Client.request tcp request.subject
+    match ← TransportBridge.Client.request tcp request.subject
         (Api.Consumer.InfoRequest.body request).compress.toUTF8 with
     | .error error =>
       return .error s!"the fixture consumer info request failed: {repr error}"
@@ -277,7 +277,7 @@ consumer does not exist, which is `none`.  A transport failure, a request that
 settled without an answer, a reply that is not text or not the typed
 description, and any other API error are setup failures: they do not prove
 anything about the consumer's presence. -/
-private def observeConsumer (tcp : Nats.Transport.TCP.Client) :
+private def observeConsumer (tcp : TransportBridge.Client) :
     ExceptT String IO (Option Api.Consumer.ConsumerInfo) := do
   let request ←
     match Api.Consumer.InfoRequest.make? streamName consumerName with
@@ -285,7 +285,7 @@ private def observeConsumer (tcp : Nats.Transport.TCP.Client) :
       throw s!"the broker consumer info request was refused: {message}"
     | .ok request => pure request
   let message ←
-    match ← Nats.Transport.TCP.Client.request tcp request.subject
+    match ← TransportBridge.Client.request tcp request.subject
         (Api.Consumer.InfoRequest.body request).compress.toUTF8 with
     | .error error =>
       throw s!"the broker consumer info request failed: {repr error}"
@@ -311,7 +311,7 @@ private def observeConsumer (tcp : Nats.Transport.TCP.Client) :
 absence at the broker, re-seed and confirm the consumer, read both stream and
 both consumer views, delete the consumer again and re-read its views, delete
 the stream and re-read its views. -/
-private def exercise (client : AdminClient) (tcp : Nats.Transport.TCP.Client) :
+private def exercise (client : AdminClient) (tcp : TransportBridge.Client) :
     ExceptT String IO Unit := do
   -- Fixture setup, completed and confirmed before any administration effect.
   let _ ← seedStream tcp
@@ -448,4 +448,5 @@ private def run (args : List String) : IO UInt32 := do
 end JetStreamAdminAD3Contract
 
 /-- The scenario's entry point. -/
-def main (args : List String) : IO UInt32 := JetStreamAdminAD3Contract.run args
+def main (args : List String) : IO UInt32 :=
+  TransportBridge.runMain (JetStreamAdminAD3Contract.run args)

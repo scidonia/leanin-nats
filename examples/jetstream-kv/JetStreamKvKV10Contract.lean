@@ -5,7 +5,7 @@
   the consumer name can be reused.
 
   The live scenario runs on one connection through the example's public client
-  and reads the stream's raw configuration through a separate direct TCP
+  and reads the stream's raw configuration through a separate direct LeanIn
   observer.  It creates `KV10B` with history 4, writes alpha twice and beta
   once, and binds the bucket info to: the requested stream name and settings;
   the config's `$KV.KV10B.>` filter; a message count of 3; the final put's
@@ -137,9 +137,9 @@ private def mismatchConfig : BucketConfig :=
   { name := mismatchBucket, history := 3, maxAge := 0, storage := .file }
 
 /-- The transport error type the live driver's host reports. -/
-private abbrev TransportError := Nats.Transport.TCP.ClientError
+private abbrev TransportError := TransportBridge.ClientError
 
-/-- A KV client over the example's TCP host. -/
+/-- A KV client over the example's LeanIn host. -/
 private abbrev KvClient := Client TransportError
 
 /-- The stream a bucket is stored in, from the bucket's name alone. -/
@@ -734,7 +734,7 @@ private def deleteBucket (client : KvClient) : ExceptT String IO Unit := do
              {describeDeleteBucketError error}"
 
 /-- Read the raw `config` object of `bucket`'s `STREAM.INFO` reply through a
-direct TCP connection of its own, not through the KV client. -/
+direct LeanIn connection of its own, not through the KV client. -/
 private def observeRawConfig (port : Nat) (bucket : String) :
     ExceptT String IO Json := do
   let streamName := streamOf bucket
@@ -745,7 +745,7 @@ private def observeRawConfig (port : Nat) (bucket : String) :
       throw s!"the raw STREAM.INFO request for {streamName}: {message}"
   let body := (Api.Stream.InfoRequest.body request).compress.toUTF8
   JetStreamKv.withClient port (fun tcp => do
-      match ← Nats.Transport.TCP.Client.request tcp request.subject body with
+      match ← TransportBridge.Client.request tcp request.subject body with
       | .error error =>
         return .error s!"the raw STREAM.INFO exchange for {streamName} failed: \
                          {repr error}"
@@ -993,4 +993,5 @@ private def run (args : List String) : IO UInt32 := do
 end JetStreamKvKV10Contract
 
 /-- The scenario's entry point. -/
-def main (args : List String) : IO UInt32 := JetStreamKvKV10Contract.run args
+def main (args : List String) : IO UInt32 :=
+  TransportBridge.runMain (JetStreamKvKV10Contract.run args)

@@ -13,10 +13,10 @@
 # are both removed by the exit trap, so a run leaves no process and no state
 # behind.  No external network is used.
 #
-# The example package is built first; the selected driver is run through
-# `lake env lean --run` from this directory, so it sees this package's own
-# dependencies, and it receives the broker's port as its first argument and in
-# `NATS_JETSTREAM_ADMIN_PORT`.  The driver is required: a run without it fails,
+# The example package is built first, including the selected native driver
+# target; the built binary runs from this directory and receives the broker's
+# port as its first argument and in `NATS_JETSTREAM_ADMIN_PORT`.  The driver is
+# required: a run without it fails,
 # because an absent scenario check must not become a build-only success.
 #
 # Run from the flake's shell:
@@ -29,9 +29,9 @@ cd "$package"
 
 selector="${1:-AD1}"
 case "$selector" in
-  AD1) driver="JetStreamAdminAD1Contract.lean" ;;
-  AD2) driver="JetStreamAdminAD2Contract.lean" ;;
-  AD3) driver="JetStreamAdminAD3Contract.lean" ;;
+  AD1) driver="JetStreamAdminAD1Contract.lean"; target="jetstream-admin-ad1-contract" ;;
+  AD2) driver="JetStreamAdminAD2Contract.lean"; target="jetstream-admin-ad2-contract" ;;
+  AD3) driver="JetStreamAdminAD3Contract.lean"; target="jetstream-admin-ad3-contract" ;;
   *)
     echo "unknown scenario selector '$selector': expected AD1, AD2 or AD3" >&2
     exit 2
@@ -59,7 +59,7 @@ trap cleanup EXIT INT TERM
 
 echo "== $(nats-server --version)"
 
-lake build
+lake build "$target"
 
 # `-p -1` lets the kernel choose a free port; the server reports it on its
 # readiness line, which is what this loop reads.
@@ -100,4 +100,4 @@ if [[ ! -f "$driver" ]]; then
   exit 1
 fi
 
-NATS_JETSTREAM_ADMIN_PORT="$port" timeout 120 lake env lean --run "$driver" "$port"
+NATS_JETSTREAM_ADMIN_PORT="$port" timeout 120 ".lake/build/bin/$target" "$port"

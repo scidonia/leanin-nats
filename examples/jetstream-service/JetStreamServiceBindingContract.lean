@@ -61,7 +61,7 @@ import Nats.JetStream.Ack.Protocol
 import Nats.JetStream.Service
 import Lean.Data.Json
 
-open Nats.Transport.TCP
+open TransportBridge
 open Nats.JetStream
 open Nats.JetStream.Ack
 open Std
@@ -149,9 +149,7 @@ private def explicitDelivery : Delivery.Config where
 
 /-- Sleep for a number of milliseconds without blocking the runtime's thread. -/
 private def sleepMillis (milliseconds : Nat) : IO Unit :=
-  Async.block do
-    let sleep ← Sleep.mk (Std.Time.Millisecond.Offset.ofNat milliseconds)
-    Sleep.wait sleep
+  IO.sleep milliseconds.toUInt32
 
 /-- The broker port the harness passes: the first argument, or
 `NATS_JETSTREAM_SERVICE_PORT`. -/
@@ -170,7 +168,7 @@ private def brokerPort (args : List String) : IO UInt16 := do
 
 /-- Start one client against the broker, under its own inbox namespace. -/
 private def startClient (port : UInt16) (inboxId : String) : IO Client := do
-  match ← Nats.Transport.TCP.start
+  match ← TransportBridge.start
       { host := "127.0.0.1", port, inboxId } with
   | .ok client => pure client
   | .error error =>
@@ -434,8 +432,19 @@ where
       | .error _ => none
     | .error _ => none
 
+/-- Whether a trace row records a line the server sent to the client. -/
+private def outboundRow (row : TraceRow) : Bool :=
+  row.text.startsWith "->> "
+
+/-- The payload paired with a header row: the next row on the same connection
+in the same direction. -/
+private def pairedPayload? (header : TraceRow) (rest : List TraceRow) : Option String :=
+  match rest.find? (fun row => outboundRow row == outboundRow header) with
+  | some row => payloadText? row.text
+  | none => none
+
 /-- One inbound publication, with its trace position, connection and the body
-the line after it recorded. -/
+the next same-direction payload line recorded. -/
 private structure InboundEntry where
   /-- The line's position in the trace. -/
   ordinal : Nat
@@ -447,7 +456,7 @@ private structure InboundEntry where
   body : Option String
 
 /-- Every inbound publication the trace records, paired with the payload row
-that follows it on the same connection. -/
+that follows it in the same direction on the same connection. -/
 private def inboundEntries (rows : List TraceRow) : List InboundEntry :=
   (traceCids rows).flatMap fun cid =>
     let rec collect : List TraceRow → List InboundEntry
@@ -455,11 +464,8 @@ private def inboundEntries (rows : List TraceRow) : List InboundEntry :=
       | header :: rest =>
         match inboundPublication? header.text with
         | some publication =>
-          match rest with
-          | payload :: _ =>
-            { ordinal := header.ordinal, cid, publication, body := payloadText? payload.text } ::
-              collect rest
-          | [] => [{ ordinal := header.ordinal, cid, publication, body := none }]
+          { ordinal := header.ordinal, cid, publication, body := pairedPayload? header rest } ::
+            collect rest
         | none => collect rest
     collect (rowsFor rows cid)
 
@@ -515,12 +521,9 @@ private def deliveryRows (rows : List TraceRow) (cid : Nat) : List DeliveryRow :
       | some message =>
         match message.reply with
         | some reply =>
-          let body :=
-            match rest with
-            | payload :: _ => payloadText? payload.text
-            | [] => none
           { ordinal := header.ordinal, cid, subject := message.subject, reply,
-            headerSize := message.headerSize, totalSize := message.totalSize, body } ::
+            headerSize := message.headerSize, totalSize := message.totalSize,
+            body := pairedPayload? header rest } ::
             collect rest
         | none => collect rest
       | none => collect rest
@@ -1014,4 +1017,5 @@ private def runScenario (args : List String) : IO UInt32 := do
 end JetStreamServiceBindingContract
 
 /-- The scenario's entry point. -/
-def main (args : List String) : IO UInt32 := JetStreamServiceBindingContract.runScenario args
+def main (args : List String) : IO UInt32 :=
+  TransportBridge.runMain (JetStreamServiceBindingContract.runScenario args)

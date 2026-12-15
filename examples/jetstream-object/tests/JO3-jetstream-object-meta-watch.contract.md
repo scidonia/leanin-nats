@@ -22,11 +22,11 @@ state, because the tombstone's publication replaces it.
 - **Actor:** a caller running the JO3 driver through the public
   `Nats.JetStream.Object.Client` API — `watch`, `watchNext`, `stopWatch`, and
   the `put`, `list` and `delete` operations that produce and confirm the
-  metadata — over the `JetStreamObjectTcp` TCP adapter.
-- **Boundary:** one real TCP transport connected to the isolated `nats-server`
+  metadata — over the `JetStreamObjectTcp` LeanIn adapter.
+- **Boundary:** one real LeanIn transport connected to the isolated `nats-server`
   JetStream process the fixture harness starts. The watch consumer reads the
   bucket's metadata subject `$O.jo3.M.>`, and every client operation crosses
-  the same TCP transport. The process binds only to `127.0.0.1`; nothing
+  the same LeanIn transport. The process binds only to `127.0.0.1`; nothing
   reaches an external network service, and no fake or in-process broker stands
   in for the server.
 - **Given:** an initially empty temporary store; bucket `jo3`, created before
@@ -90,7 +90,7 @@ the pull.
 ## Fixture
 
 `JetStreamObjectWatchContract.lean` is the scenario driver. It starts one
-`Nats.Transport.TCP` client for the broker the harness supplies and builds the
+`TransportBridge.Client` for the broker the harness supplies and builds the
 object client over the `JetStreamObjectTcp` adapter, so the public `watch`,
 `watchNext`, `stopWatch`, `put` and `delete` calls all travel the real
 transport. The driver decodes no raw wire message for its assertions: each

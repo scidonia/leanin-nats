@@ -6183,6 +6183,213 @@ private def runL1c4 : IO UInt32 := do
   let c4 ← l1c4Wss
   l1cReportSelector "L1C4" [c1, c2, c3, c4]
 
+/-! ## `WSF` — the raw WebSocket framing-tolerance probe
+
+This selector makes no `Channel` object and drives no pump: it opens a raw
+LeanIn loopback TCP connection to a real plaintext WebSocket listener, sends a
+hand-built RFC 6455 Upgrade and masked binary frames itself, and reads the
+server's WebSocket frames directly. The three probes reuse the pre-PUB
+`SUB wsf.subject 1` subscription on the same connection and terminate each probe
+with a protocol `PING`, so the server's `PONG` is the ordered sentinel after
+every delivery the probe caused. -/
+
+private structure WsRawState where
+  buffer : ByteArray := ByteArray.empty
+  stream : ByteArray := ByteArray.empty
+
+private def wsfLiftIO {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
+  Task.EAsync.ofAsync (Task.Async.ofIO act)
+
+/-- Parse every complete server frame in `buf`, appending binary payloads to
+`acc`, and return the accumulated bytes with the incomplete tail. -/
+private partial def wsRawParse (buf : ByteArray) (acc : ByteArray) :
+    Except String (ByteArray × ByteArray) := do
+  if buf.size < 2 then return (acc, buf)
+  let b0 := buf.get! 0
+  let b1 := buf.get! 1
+  let opcode := b0 &&& 0x0F
+  if b1 &&& 0x80 != 0 then throw "the server sent a masked WebSocket frame"
+  let len7 := b1 &&& 0x7F
+  let extended : Nat ←
+    if len7 < 126 then pure 2
+    else if len7 == 126 then
+      if buf.size < 4 then return (acc, buf)
+      pure 4
+    else
+      if buf.size < 10 then return (acc, buf)
+      pure 10
+  let len : Nat ←
+    if len7 < 126 then pure len7.toNat
+    else if len7 == 126 then
+      pure ((buf.get! 2).toNat * 256 + (buf.get! 3).toNat)
+    else
+      let mut n := 0
+      for i in [0:8] do
+        n := (n <<< 8) ||| (buf.get! (2 + i)).toNat
+      pure n
+  if buf.size < extended + len then return (acc, buf)
+  let payload := buf.extract extended (extended + len)
+  let rest := buf.extract (extended + len) buf.size
+  let nextAcc := if opcode == 0x2 || opcode == 0x0 then acc ++ payload else acc
+  wsRawParse rest nextAcc
+
+private def wsRawFeed (state : WsRawState) (bytes : ByteArray) :
+    Except String WsRawState := do
+  let (added, rest) ← wsRawParse (state.buffer ++ bytes) ByteArray.empty
+  return { buffer := rest, stream := state.stream ++ added }
+
+/-- One masked client frame with a fixed mask key. -/
+private def wsfFrame (opcode : UInt8) (payload : ByteArray) : ByteArray := Id.run do
+  let mask : Array UInt8 := #[0x37, 0xfa, 0x21, 0x3d]
+  let n := payload.size
+  let mut out := ByteArray.empty
+  out := out.push (0x80 ||| opcode)
+  if n ≤ 125 then
+    out := out.push (0x80 ||| n.toUInt8)
+  else if n ≤ 65535 then
+    out := out.push (0x80 ||| 126)
+    out := out.push ((n >>> 8).toUInt8)
+    out := out.push (n.toUInt8)
+  else
+    out := out.push (0x80 ||| 127)
+    for i in [0:8] do
+      out := out.push ((n >>> (56 - i * 8)).toUInt8)
+  for i in [0:4] do
+    out := out.push mask[i]!
+  for i in [0:n] do
+    out := out.push (payload.get! i ^^^ mask[i % 4]!)
+  return out
+
+private def wsfRecv (conn : Runtime.Conn) :
+    Task.EAsync IO.Error (Option (Option ByteArray)) :=
+  Runtime.Io.recvStall conn (Std.Time.Millisecond.Offset.ofNat 3000) 65536
+
+private partial def wsfReadUntil (conn : Runtime.Conn) (state : WsRawState)
+    (ready : WsRawState → Bool) (fuel : Nat) :
+    Task.EAsync IO.Error WsRawState := do
+  if ready state then return state
+  if fuel == 0 then return state
+  match ← wsfRecv conn with
+  | none => return state
+  | some none => return state
+  | some (some bytes) =>
+    match wsRawFeed state bytes with
+    | .error message => throw (IO.userError message)
+    | .ok next => wsfReadUntil conn next ready (fuel - 1)
+
+private partial def wsfReadHeader (conn : Runtime.Conn) (acc : ByteArray) (fuel : Nat) :
+    Task.EAsync IO.Error (String × ByteArray) := do
+  let text := (String.fromUTF8? acc).getD ""
+  if text.contains "\r\n\r\n" then
+    let head := (text.splitOn "\r\n\r\n").headD ""
+    let headerBytes := (head ++ "\r\n\r\n").toUTF8
+    return (head, acc.extract headerBytes.size acc.size)
+  if fuel == 0 then
+    throw (IO.userError "the WebSocket Upgrade response head did not arrive")
+  match ← wsfRecv conn with
+  | none => throw (IO.userError "the WebSocket Upgrade response head stalled")
+  | some none =>
+    throw (IO.userError "the WebSocket Upgrade response ended before its head")
+  | some (some bytes) => wsfReadHeader conn (acc ++ bytes) (fuel - 1)
+
+private def wsfCount (text needle : String) : Nat :=
+  (text.splitOn needle).length - 1
+
+private def wsfStreamText (bytes : ByteArray) : String :=
+  (String.fromUTF8? bytes).getD ""
+
+private def wsfPongCount (bytes : ByteArray) : Nat :=
+  wsfCount (wsfStreamText bytes) "PONG\r\n"
+
+private def wsfSegmentText (stream : ByteArray) (baseline : Nat) : String :=
+  wsfStreamText (stream.extract baseline stream.size)
+
+private def wsfHasSegmentPong (stream : ByteArray) (baseline : Nat) : Bool :=
+  (wsfSegmentText stream baseline).contains "PONG\r\n"
+
+private def wsfScenario (broker : Broker) : Task.EAsync IO.Error (List C2Relation) := do
+  let conn ← Runtime.Io.connect (Runtime.loopback broker.port) 5000
+  let upgrade :=
+    s!"GET / HTTP/1.1\r\nHost: 127.0.0.1:{broker.port}\r\nUpgrade: websocket\r\n" ++
+      "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" ++
+      "Sec-WebSocket-Version: 13\r\n\r\n"
+  Runtime.Io.send conn upgrade.toUTF8
+  let (head, leftover) ← wsfReadHeader conn ByteArray.empty 64
+  if !(head.startsWith "HTTP/1.1 101") then
+    throw (IO.userError s!"the WebSocket Upgrade response was not 101: {repr head}")
+  let state0 ← match wsRawFeed {} leftover with
+    | .error message => throw (IO.userError message)
+    | .ok next => pure next
+  -- Read the post-upgrade greeting binary frame before sending any protocol.
+  let stateInfo ← wsfReadUntil conn state0
+    (fun state => (wsfStreamText state.stream).contains "INFO ") 16
+  if !((wsfStreamText stateInfo.stream).contains "INFO ") then
+    throw (IO.userError "the broker sent no INFO frame after the WebSocket Upgrade")
+  let connect :=
+    "CONNECT {\"verbose\":false,\"pedantic\":false,\"tls_required\":false," ++
+      "\"name\":\"wsf-raw\",\"lang\":\"Lean\",\"version\":\"0.1.0\",\"protocol\":1}\r\n"
+  Runtime.Io.send conn (wsfFrame 0x2 connect.toUTF8)
+  Runtime.Io.send conn (wsfFrame 0x2 "PING\r\n".toUTF8)
+  let state1 ← wsfReadUntil conn stateInfo
+    (fun state => wsfPongCount state.stream ≥ 1) 32
+  if wsfPongCount state1.stream < 1 then
+    throw (IO.userError "the broker answered no PONG for the raw CONNECT handshake")
+  Runtime.Io.send conn (wsfFrame 0x2 "SUB wsf.subject 1\r\nPING\r\n".toUTF8)
+  let state2 ← wsfReadUntil conn state1
+    (fun state => wsfPongCount state.stream ≥ 2) 32
+  if wsfPongCount state2.stream < 2 then
+    throw (IO.userError "the broker answered no PONG for the raw SUB setup")
+  let expectedMsg := "MSG wsf.subject 1 4\r\nabcd\r\n"
+  -- A1: the PUB protocol frame split mid-protocol-header across two binary
+  -- WebSocket messages.
+  let baseA1 := state2.stream.size
+  Runtime.Io.send conn (wsfFrame 0x2 "PUB wsf.subject ".toUTF8)
+  wsfLiftIO (brokerSleep 50)
+  Runtime.Io.send conn (wsfFrame 0x2 "4\r\nabcd\r\n".toUTF8)
+  Runtime.Io.send conn (wsfFrame 0x2 "PING\r\n".toUTF8)
+  let stateA1 ← wsfReadUntil conn state2 (fun state => wsfHasSegmentPong state.stream baseA1) 64
+  let segmentA1 := wsfSegmentText stateA1.stream baseA1
+  let countA1 := wsfCount segmentA1 expectedMsg
+  -- A2: the PUB protocol frame split mid-payload.
+  let baseA2 := stateA1.stream.size
+  Runtime.Io.send conn (wsfFrame 0x2 "PUB wsf.subject 4\r\nab".toUTF8)
+  wsfLiftIO (brokerSleep 50)
+  Runtime.Io.send conn (wsfFrame 0x2 "cd\r\n".toUTF8)
+  Runtime.Io.send conn (wsfFrame 0x2 "PING\r\n".toUTF8)
+  let stateA2 ← wsfReadUntil conn stateA1 (fun state => wsfHasSegmentPong state.stream baseA2) 64
+  let segmentA2 := wsfSegmentText stateA2.stream baseA2
+  let countA2 := wsfCount segmentA2 expectedMsg
+  -- B: PUB and PING batched in one binary WebSocket message; the MSG must
+  -- precede the PONG in the server's ordered response bytes.
+  let baseB := stateA2.stream.size
+  Runtime.Io.send conn (wsfFrame 0x2 "PUB wsf.subject 4\r\nabcd\r\nPING\r\n".toUTF8)
+  let stateB ← wsfReadUntil conn stateA2 (fun state => wsfHasSegmentPong state.stream baseB) 64
+  let segmentB := wsfSegmentText stateB.stream baseB
+  let countB := wsfCount segmentB expectedMsg
+  let orderedB :=
+    match segmentB.splitOn expectedMsg with
+    | _ :: after :: _ => after.contains "PONG\r\n"
+    | _ => false
+  Runtime.Io.closeWait conn
+  pure
+    [ { name := "a1-mid-header",
+        holds := countA1 == 1,
+        detail := s!"two binary WS messages splitting the PUB header; the stream after the \
+probe baseline carried {countA1} exact MSG frame(s): {repr segmentA1}" },
+      { name := "a2-mid-payload",
+        holds := countA2 == 1,
+        detail := s!"two binary WS messages splitting the PUB payload; the stream after the \
+probe baseline carried {countA2} exact MSG frame(s): {repr segmentA2}" },
+      { name := "b-pub-ping-order",
+        holds := countB == 1 && orderedB,
+        detail := s!"one binary WS message batching PUB and PING; the stream after the probe \
+baseline carried {countB} exact MSG frame(s), MSG before PONG = {orderedB}: {repr segmentB}" } ]
+
+/-- `wsf`: the raw WebSocket framing-tolerance probes against a real plaintext
+WebSocket listener. -/
+private def runWsf : IO UInt32 :=
+  runBrokerScenario "WSF" "ws" "" "" wsfScenario
+
 end NatsTransportLeanInTest.ContractChannel
 
 open NatsTransportLeanInTest.ContractChannel
@@ -6247,6 +6454,7 @@ def main (args : List String) : IO UInt32 :=
   | ["l1c2"] => runL1c2
   | ["l1c3"] => runL1c3
   | ["l1c4"] => runL1c4
+  | ["wsf"] => runWsf
   | selector => do
     IO.eprintln s!"channel-contract|setup|unknown selector {selector}"
     return 2

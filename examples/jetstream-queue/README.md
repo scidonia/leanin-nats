@@ -17,16 +17,16 @@ queue group.
 | --- | --- |
 | `jetstream-queue-worker [port]` | ensures the `QUEUE` stream and its durable push consumer, then serves push deliveries until stopped |
 
-The port defaults to `4222` and the broker is reached over TCP at
-`127.0.0.1`. The startup line names the stream, the consumer, the delivery
+The port defaults to `4222` and the broker is reached over the LeanIn transport
+at `127.0.0.1`. The startup line names the stream, the consumer, the delivery
 subject and the subscription mode; a connection, administration or push-loop
 failure is reported on stderr and exits `1`.
 
-The package is its own Lake package, requiring the core at `../..` and the TCP
-transport at `../../packages/transport-tcp`
+The package is its own Lake package, requiring the core at `../..` and the
+LeanIn transport at `../../packages/transport-leanin`
 ([`lakefile.toml`](lakefile.toml)). Its default target is the
-`jetstream-queue-worker` executable; the scenario driver is not a package
-target.
+`jetstream-queue-worker` executable; the scenario driver is a native non-default
+target built by its script.
 
 ## One stream, one durable push consumer
 
@@ -63,11 +63,11 @@ The runtime carries the group in the runtime configuration and subscription
 operation: `Push.Config` has a `deliverGroup`, `Push.Ops` has a
 `subscribeWithQueue` whose default ignores the group and delegates to
 `subscribe`, and `Push.run` calls `subscribeWithQueue`. A transport that can
-join a group overrides it; the TCP client's `Client.subscribeWithQueue` puts the
-group in its `SUB` ([`NatsTransport/Client.lean`](../../packages/transport-tcp/NatsTransport/Client.lean)).
+join a group overrides it; the LeanIn client's `Client.subscribeWithQueue` puts
+the group in its `SUB` ([`NatsTransport/LeanIn/Client.lean`](../../packages/transport-leanin/NatsTransport/LeanIn/Client.lean)).
 The JQ1 driver builds its `Push.Config` from a consumer that names
 `deliver_group = some "s2-workers"` and supplies its own fresh `Push.Ops` literal
-that sets both subscription routes through the TCP client; it is the direct
+that sets both subscription routes through the LeanIn client; it is the direct
 `Push.run` route that JQ1 verifies.
 
 Only that direct route is the example's grouped claim. The
@@ -105,9 +105,8 @@ started before the driver runs, and both are stopped and reaped by the exit
 trap, which also removes the stores and traces. `-DV` adds the trace and changes
 no broker behavior.
 
-The driver runs in `examples/jetstream-service`'s Lake environment, which
-already carries the core and the TCP transport; the harness builds only that
-environment's `JetStreamServicePush` target and then runs the driver there.
+The harness builds the native `jetstream-queue-jq1-contract` driver in this
+example's Lake package and runs it there.
 
 From the repository root:
 
@@ -174,11 +173,11 @@ must be `127.0.0.1`, and the worker's only advertised argument is the port.
   consumer configurations, the ensure exchanges, the handler and the
   `Push.run` call site.
 - [`JetStreamQueueTransport.lean`](JetStreamQueueTransport.lean) for the
-  consumer-to-runtime mapping, the settlement bodies and the TCP operations.
+  consumer-to-runtime mapping, the settlement bodies and the LeanIn operations.
 - [`JetStreamQueueWorkerMain.lean`](JetStreamQueueWorkerMain.lean) for the
   executable's entry point.
 - [`scripts/test.sh`](scripts/test.sh) for the JQ1 harness, its two brokers and
-  the driver's compile-and-run step.
+  the driver's native build-and-run step.
 - [`../jetstream-service/README.md`](../jetstream-service/README.md) for the
   flow and pull runtimes and the service-shaped example over the same stream
   and consumer administration.

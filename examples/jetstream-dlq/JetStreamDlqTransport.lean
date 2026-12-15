@@ -1,8 +1,8 @@
 /-
-  The JetStream dead-letter example's TCP operations.
+  The JetStream dead-letter example's LeanIn operations.
 
   The push runtime takes its transport surface as a parameter, so this module
-  supplies the TCP client's operations for the loop and maps the loop's
+  supplies the LeanIn client's operations for the loop and maps the loop's
   settlement commands onto the acknowledgement bodies a consumer's delivery
   address accepts.  It adds no delivery decision of its own: the runtime
   chooses which settlement a handler's outcome publishes, and this module only
@@ -15,14 +15,14 @@
   The consumer names no queue group, so the queue-group route delegates to the
   subject-only subscription; the example has one worker.
 -/
-import NatsTransport
+import TransportBridge
 import Nats.JetStream.Delivery
 import Nats.JetStream.Ack.Protocol
 import Nats.JetStream.Runtime.Push
 
 namespace JetStreamDlq
 
-open Nats.Transport.TCP
+open TransportBridge
 open Nats.JetStream
 open Nats.JetStream.Runtime
 

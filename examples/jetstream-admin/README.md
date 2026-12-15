@@ -1,13 +1,13 @@
 # JetStream administration
 
 A transport-neutral client for JetStream stream and consumer administration,
-one adapter that runs it over TCP, and three live scenarios that state what the
+one adapter that runs it over the LeanIn transport, and three live scenarios that state what the
 operations do.
 
 `Nats/JetStream/Admin/Client.lean` is the client. It builds each administration
 request over the existing leaf shapes, performs one bounded request/reply
 exchange per operation through a caller-supplied host, and classifies the
-reply. `JetStreamAdminSupport.lean` is that host for the TCP transport: it
+reply. `JetStreamAdminSupport.lean` is that host for the LeanIn transport: it
 supplies the exchange and owns the connection's lifetime. The drivers under
 this directory run it against a local broker that `scripts/test.sh` starts.
 
@@ -51,18 +51,18 @@ this directory run it against a local broker that `scripts/test.sh` starts.
   `Nats/JetStream/Api/Consumer.lean` (`ListRequest`, `NamesRequest`,
   `ListResult`, `NamesResult`).
 
-## The TCP adapter
+## The LeanIn adapter
 
 `JetStreamAdminSupport.lean` supplies what the core deliberately does not:
 
-- `host tcp` maps each `Exchange` to one `Nats.Transport.TCP.Client.request`
+- `host tcp` maps each `Exchange` to one `TransportBridge.Client.request`
   with the exchange's subject, payload and deadline, and no header block. The
   transport's `ClientError` is returned unchanged, so the client's `transport`
   case carries exactly what the transport reported.
 - `client tcp` builds an administration client over that host with the default
   5000 ms deadline; a caller that needs another bound builds
   `{ client with timeoutMs := ... }`.
-- `withClient port action` starts the TCP client on `127.0.0.1:<port>`, runs
+- `withClient port action` starts the LeanIn client on `127.0.0.1:<port>`, runs
   the action and always closes the client. A connection failure returns before
   the action runs. A close failure replaces the action's result, because a
   client that could not be closed did not finish cleanly; when the action
@@ -70,14 +70,15 @@ this directory run it against a local broker that `scripts/test.sh` starts.
   port must be in `0..65535`.
 
 The adapter is example-only. Nothing in `Nats/JetStream/Admin/Client.lean`
-imports it or depends on TCP.
+imports it or depends on the transport.
 
 ## Building
 
 The example is its own Lake package. It requires the core package at `../..`
-and the TCP transport at `../../packages/transport-tcp`; its library
-`JetStreamAdmin` has the adapter as its only root, so the scenario drivers are
-not default targets. From the repository root:
+and the LeanIn transport at `../../packages/transport-leanin`; its library
+`JetStreamAdmin` has the adapter as its only root, and its three scenario
+drivers are native non-default targets built by the scenario script. From the
+repository root:
 
 ```bash
 cd examples/jetstream-admin
@@ -136,4 +137,4 @@ text for tokens.
   `../../Nats/JetStream/Api/Consumer.lean` for the request shapes, the LIST and
   NAMES builders and the response decoders.
 - `tests/` for the AD1–AD3 contract documents, and
-  `JetStreamAdminSupport.lean` for the TCP host and its `withClient` helper.
+  `JetStreamAdminSupport.lean` for the LeanIn host and its `withClient` helper.

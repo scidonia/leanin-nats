@@ -17,10 +17,10 @@
   `jetstream-echo-client [payload] [port]` (defaults: `hello, jetstream`, 4222).
   The received body is printed on stdout; diagnostics go to stderr.
 -/
-import NatsTransport
+import TransportBridge
 import Lean.Data.Json
 
-open Nats.Transport.TCP
+open TransportBridge
 open Std
 open Std.Async
 
@@ -62,24 +62,27 @@ inductive Wait where
 The inbox is raced against a timer, so an echo that never arrives is reported
 instead of waiting forever.  A message the transport already handed over when
 the timer wins is still taken: the deadline never discards a delivery. -/
-def waitForEcho (subscription : Subscription) (timeoutMs : Nat) : IO Wait := do
-  let timer ← Async.block do
-    let timer ← Sleep.mk (Std.Time.Millisecond.Offset.ofNat timeoutMs)
-    return Sleep.selector timer
-  let arriving : Selectable Wait :=
-    { selector := subscription.nextSelector
-      cont := fun
+private partial def waitForEchoLoop (client : Client) (subscription : Subscription)
+    (deadline : Nat) : IO Wait := do
+  match ← subscription.tryNext with
+  | some message => pure (.echo message)
+  | none =>
+    match ← client.pollClosedDetailed with
+    | some _ =>
+      match ← subscription.tryNext with
+      | some message => pure (.echo message)
+      | none => pure .closed
+    | none =>
+      if (← IO.monoMsNow) ≥ deadline then
+        match ← subscription.tryNext with
         | some message => pure (.echo message)
-        | none => pure .closed }
-  let expiring : Selectable Wait :=
-    { selector := timer, cont := fun () => pure .deadline }
-  match ← Async.block (Selectable.one #[arriving, expiring]) with
-  | .deadline =>
-    match ← subscription.tryNext with
-    | some message => return .echo message
-    | none => return .deadline
-  | .echo message => return .echo message
-  | .closed => return .closed
+        | none => pure .deadline
+      else
+        IO.sleep 10
+        waitForEchoLoop client subscription deadline
+
+def waitForEcho (client : Client) (subscription : Subscription) (timeoutMs : Nat) : IO Wait := do
+  waitForEchoLoop client subscription ((← IO.monoMsNow) + timeoutMs)
 
 /-- Connect, submit the work, and print the echo that comes back.
 
@@ -111,7 +114,7 @@ def run (args : List String) : IO UInt32 := do
         return 1
       | .ok () =>
         IO.eprintln s!"submitted on {workSubject}; waiting for the echo on {inbox}"
-        match ← waitForEcho subscription echoTimeoutMs with
+        match ← waitForEcho client subscription echoTimeoutMs with
         | .echo message =>
           let _ ← client.close
           match Nats.Wire.viewText? message.payload with
@@ -133,4 +136,4 @@ def run (args : List String) : IO UInt32 := do
 end JetStreamEcho
 
 /-- The entry point: `jetstream-echo-client [payload] [port]`. -/
-def main (args : List String) : IO UInt32 := JetStreamEcho.run args
+def main (args : List String) : IO UInt32 := TransportBridge.runMain (JetStreamEcho.run args)

@@ -966,7 +966,7 @@ clustered response can omit a missing or offline entry while still counting it i
 `total` (`collectStreams`, `:269`; `collectConsumers`, `:419`). A page whose
 `offset + limit` does not advance past the requested offset is `malformed` rather
 than a loop that never ends. The client stays outside `Nats.lean`'s imports, and
-`examples/jetstream-admin/` supplies the TCP host.
+`examples/jetstream-admin/` supplies the LeanIn host.
 
 ### `Nats.JetStream.Delivery` — the delivery and acknowledgement engine
 
@@ -1018,20 +1018,17 @@ folds acknowledgements into the store count a caller can inspect.
 **Left to other layers.** This model has no theorem: its classification,
 correlation and retry rules are established by `NatsTest/JetStream/Submit.lean`'s
 scripted checks. It names no `IO` and no transport; a transport supplies the
-answer, the deadline event and its own close. Three adapters build on this
-model and all three are unadvertised: the TCP and WebSocket adapters
-(`packages/transport-tcp/NatsTransport/JetStream.lean`,
-`packages/transport-ws/NatsTransport/WS/JetStream.lean`) and the LeanIn
-adapter (`packages/transport-leanin/NatsTransport/LeanIn/JetStream.lean`),
-whose own header calls it a transport adapter, not an advertised route. The TCP
-adapter's `submit` path is exercised by JS1–JS3
-through `JetStreamServiceCaller` under the service's local `nats-server` v2.15.3
-scenarios — service-composition coverage, not a dedicated adapter-package broker
-contract — while the WebSocket adapter has no broker contract. The LeanIn
-adapter's public boundary is covered by
+answer, the deadline event and its own close. One adapter builds on this model,
+and it is unadvertised: the LeanIn adapter
+(`packages/transport-leanin/NatsTransport/LeanIn/JetStream.lean`), whose own
+header calls it a transport adapter, not an advertised route. Its public
+boundary is covered by
 `packages/transport-leanin/tests/L6-jetstream-submit.contract.md`, whose nine
 contracts drive `publishWithAck` and `submit` through loopback `nats-server`
-2.15.3 and controlled peers.
+2.15.3 and controlled peers; its `submit` path is also exercised by JS1–JS3
+through `JetStreamServiceCaller` under the service's local `nats-server` v2.15.3
+scenarios — service-composition coverage, not a dedicated adapter-package broker
+contract.
 
 ### `Nats.JetStream.Runtime` — push, flow and pull loops
 
@@ -1076,7 +1073,7 @@ the deadline or the transport's end arrives, and turns a raising handler into a
 negative acknowledgement before reporting the failure.
 
 **Left to other layers.** All three loops are `IO` and none names a concrete
-transport; `examples/jetstream-service/` supplies the TCP operations. Their checks
+transport; `examples/jetstream-service/` supplies the LeanIn operations. Their checks
 (`NatsTest/JetStream/RuntimePush.lean`, `RuntimeFlow.lean`, `RuntimePull.lean`)
 drive scripted operations, fakes and check-supplied clocks, not a broker, and no
 theorem establishes IO completion or settlement.
@@ -1125,11 +1122,11 @@ resolves the declarations and witnesses, with the
 administration request stops at constructing a subject and a JSON object, an
 acknowledgement stops at its bytes, a delivery or settlement is an input to the
 delivery engine, and a batch or a decoded get response stops at the values retained;
-carrying any of them is a client's business. The transport packages add the two
-one-shot primitives a pull needs — `Client.publishWithReply` and `Client.fetch` — a
-submit adapter that compiles and drives the pure `Submit` model, and the example
-adapters carry the KV, object and administration clients' exchanges and the
-runtime loops' operations. The runtime loops themselves are mapped above. No check in this group
+carrying any of them is a client's business. The LeanIn package adds the one-shot
+primitives — `Client.fetch` and `publishWithAck` — and a submit adapter that
+compiles and drives the pure `Submit` model, while the example bridges carry the
+KV, object and administration clients' exchanges and the runtime loops'
+operations. The runtime loops themselves are mapped above. No check in this group
 contacts a broker, so nothing here establishes a server's response to any JetStream
 exchange, and the runtime checks establish scripted operation effects rather than IO
 completion or settlement.
@@ -1366,7 +1363,7 @@ than a wire field.
 `Nats/Service/Runtime.lean` carries a responder session's effects to whatever client
 it is given, and carries that client's inbound messages back to the session. It is
 where the core's responder serving `IO` lives — `Nats.lean` does not import it, and
-the transport packages import it directly — and a handler's `respond` and
+no package currently imports it — and a handler's `respond` and
 `respondWithPublish` fields are the model's `IO` hooks. The JetStream runtime
 loops are the core's other serving `IO`, mapped above.
 
@@ -1455,8 +1452,8 @@ by the subject model and its proofs. The core runtime serves the exact-key model
 which the LeanIn `start` route keeps.
 
 The service model has no group in `NatsTest`: its concrete evidence is the witness
-beside each theorem, not a check. The transport packages' `service` checks exercise
-the runtime that drives it, against a broker or a loopback peer (see
+beside each theorem, not a check. The LeanIn package's `service` checks exercise
+its own service routes over that model against a broker or a loopback peer (see
 [boundaries](boundaries.md)).
 
 ## `Nats.Client.Invariants` — the client axiom gate

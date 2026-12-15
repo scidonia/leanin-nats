@@ -8,7 +8,7 @@
   script-started, loopback-only JetStream broker; the route runs the KV10
   driver, the live assertions read only the driver's public
   `JetStreamKv.client` results and the raw `STREAM.INFO.config` object read by
-  a separate direct TCP connection, and the deterministic branches run over
+  a separate direct LeanIn connection, and the deterministic branches run over
   `Client.Host String` fakes that perform no broker exchange.
 - **Given:** a fresh bucket `KV10B` with `history := 4`, `maxAge := 0` and file
   storage; key `"alpha"` written twice and key `"beta"` written once through
@@ -24,7 +24,7 @@
 - **When:** the live scenario runs first. The caller creates the bucket, writes
   `"alpha"` twice and `"beta"` once, and reads `Client.bucketInfo` for
   `KV10B`. It captures the raw stream configuration through a separate direct
-  TCP `STREAM.INFO` exchange, updates the bucket to history 2, a 600-second
+  LeanIn `STREAM.INFO` exchange, updates the bucket to history 2, a 600-second
   maximum age and file storage, reads `Client.bucketInfo` again, and captures
   the raw configuration again. Immediately before requesting memory storage it
   captures the raw configuration, reads `Client.bucketInfo` for `KV10B`, and
@@ -146,7 +146,7 @@ requests memory storage, purges `"alpha"`, creates the `KV10WATCH` bucket
 watch, reads the info while it exists, deletes with `Client.deleteBucket`,
 reads the deleted info, recreates, reads the recreated info, creates the watch
 under the same consumer name and stops it. The raw configuration snapshots
-come from a second direct TCP connection that issues the `STREAM.INFO`
+come from a second direct LeanIn connection that issues the `STREAM.INFO`
 request built by the shared request constructor and reads the reply's
 `config` object; they never go through `Kv.Client.host`. The expected
 per-subject pairs are the full subjects derived from the key grammar, not
