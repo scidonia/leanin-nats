@@ -177,8 +177,9 @@ pairwise-disjoint covers of one publish-subject language the same normal form.
 
 The wildcard-routing model is served by the LeanIn transport's
 `Nats.Transport.LeanIn.Service.startWildcard`; the core responder runtime's `Ops`
-remains exact-key and one response per completion, so the TCP and WebSocket
-transports serve the exact-key model. The cover results remain unserved: the
+remains exact-key and one response per completion, and no package currently
+drives that runtime. The LeanIn transport serves both the exact-key and wildcard
+models. The cover results remain unserved: the
 cover functions are used by the subject model and its proofs, and no runtime or
 transport route calls them; their proofs and witnesses stand on their own.
 
@@ -278,9 +279,9 @@ a no-answer completion publishes nothing, a response relation accepts its requir
 block and rejects every near miss beside it, wildcard fulfillment and completion
 preserve each typed response, and the service error formatter binds exactly its
 two fields with no status line and no other field. Those are model checks, not
-transport observations; the TCP and WebSocket packages' `service` checks drive
-the same model through
-`Nats.Service.Runtime` against a broker or a loopback peer.
+transport observations; the LeanIn package's service driver observes its own
+service routes over the same core session models against a broker or a loopback
+peer.
 
 Checking establishes a different thing from proving. A check covers the bytes it
 passes; a theorem covers every input its statement quantifies over. The two are kept
@@ -357,21 +358,14 @@ The core library does not provide these, and no theorem is about them:
   effects for the caller to carry out (`README.md`, "Status";
   `Nats/Client/Session.lean:1-78`). A `deliver` effect is the model's hand-over to its
   caller, not a broker-delivery guarantee. The drivers are the optional packages —
-  `packages/transport-tcp` over `Std.Async.TCP`, which `examples/echo/` uses and the
-  auth live checks run through, `packages/transport-ws` over `WebSocketStd` from
-  `sc-http-lean`, and `packages/transport-leanin` over the shared `Http.WebSocket`
-  codecs, LeanIn's pinned TCP carrier and the package's verified TLS stream — and
-  their clients each retry an established loss and replay retained state using
-  the shared pure `Nats.Client.Recovery` decisions. The TCP client retains its
-  own transport loop; WebSocket and LeanIn use the same shared recovery
-  policy. None of that is in the core, which has no socket, timer or retry loop.
-  The TCP carrier's verified direct `tls://`
-  is `Nats.Transport.TLS` over the shared `sc_tls` v0.6.0 session, and depends on
-  neither the core nor a WebSocket library; the WebSocket package's `wss://` session
-  is the same `sc_tls` v0.6.0 library, required directly by that package. LeanIn's
-  `tls://` and `wss://` routes are verified by the package's own `Tls.lean` over
-  the inherited `sc_tls` v0.6.0 session's OpenSSL bridge, on the same terms; the
-  package supplies the carrier and adds no second protocol or service model. Its
+  `packages/transport-leanin`, over the shared `Http.WebSocket` codecs, LeanIn's
+  pinned TCP carrier and the package's verified TLS stream — and its client
+  retries an established loss and replays retained state using the shared pure
+  `Nats.Client.Recovery` decisions. None of that is in the core, which has no
+  socket, timer or retry loop. Its `tls://` and `wss://` routes are verified by
+  the package's own `Tls.lean` over the inherited `sc_tls` v0.6.0 session's
+  OpenSSL bridge; the package supplies the carrier and adds no second protocol
+  or service model. Its
   five service entry points — `Nats.Transport.LeanIn.Service.start`,
   `startWildcard`, `startMachine`, `startQueueGroup` and
   `startMachineQueueGroup` — each build a responder shell over the supplied
@@ -405,27 +399,20 @@ The core library does not provide these, and no theorem is about them:
   `Nats/Connection.lean:361`); a verified `wss://` or direct `tls://` carrier answers
   the same greeting, and `CONNECT` then declares `tls_required:true`. A plaintext
   carrier declares `tls_required:false`, and the core itself holds no certificate, key
-  or cipher. The TCP carrier's verified direct `tls://` stream is
-  `Nats.Transport.TLS`, which drives the shared `sc_tls` v0.6.0 OpenSSL session;
-  its trust, chain
-  and host-name decisions are OpenSSL's, so no theorem here covers them. The
-  WebSocket package's `wss://` session is the same `sc_tls` v0.6.0 library,
-  required directly by that package and trusted on the same terms. LeanIn's
-  `tls://` and
-  `wss://` routes use the package's own `Tls.lean` over the inherited `sc_tls`
-  v0.6.0 session's OpenSSL bridge, trusted on the same terms, and no theorem
-  here covers those decisions either. The LeanIn channel contracts observed on
-  the current pin are `tls1`–`tls8` and `wss1`–`wss3`, with public-client
-  WSS1–WSS4. Channel WSS2 (C11) passes with the exact refusal
-  `the server's certificate chain did not verify`; the untrusted connection
-  receives no Upgrade. The direct route's startup boundary is the
-  TCP package's: `TCP.Config.tls` selects it, the server's first plaintext `INFO` is
-  read and bounded on the raw socket, that same socket is upgraded to TLS and verified,
-  and only then is `CONNECT` sent over the stream. Nothing here proves a server sends
-  `INFO` before its TLS handshake, or that a peer's certificate was valid; the
-  `packages/transport-tcp` TLS1–TLS9 contracts observe that sequence against a
-  loopback `nats-server` 2.15.3 TLS listener and two test-controlled peers.
-  TLS9 is that package's cross-package contract, not a LeanIn route.
+  or cipher. The LeanIn `tls://` and `wss://` routes use the package's own
+  `Tls.lean` over the inherited `sc_tls` v0.6.0 session's OpenSSL bridge; its
+  trust, chain and host-name decisions are OpenSSL's, so no theorem here covers
+  them. The LeanIn channel contracts observed on the current pin are `tls1`–`tls8`,
+  `wss1`–`wss3` and `wsf`; the client `tls` selector includes the ported
+  TLS2/3/5/8/9 relations and the service driver has its `tls` selector. Channel
+  WSS2 (C11) passes with the exact refusal `the server's certificate chain did
+  not verify`; the untrusted connection receives no Upgrade. The direct route's
+  startup boundary is the LeanIn endpoint: the server's first plaintext `INFO` is
+  read and bounded on the raw socket, that same socket is upgraded to TLS and
+  verified, and only then is `CONNECT` sent over the stream. Nothing here proves
+  a server sends `INFO` before its TLS handshake, or that a peer's certificate
+  was valid; the LeanIn TLS contracts observe that sequence against a loopback
+  `nats-server` 2.15.3 TLS listener and test-controlled peers.
 - **Cryptography and authentication happening.** `Nats.Auth` assembles the `CONNECT`
   fields and encodes a user public NKey; it does not verify a JWT signature, derive a
   key from a seed, or sign anything. `packages/auth-nkey` supplies the OpenSSL Ed25519
@@ -451,18 +438,17 @@ The core library does not provide these, and no theorem is about them:
   is one bounded request/reply exchange per request, with a listing's pages
   aggregated from the server-reported `offset + limit`. The runtime's checks drive scripted operations and fakes rather
   than a broker, and no theorem establishes its IO completion or settlement;
-  `Submit` has no theorem. No check in the group contacts a broker; the transport
-  packages carry the two one-shot primitives (`Client.publishWithReply`, `Client.fetch`)
-  and three submit adapters (`NatsTransport/JetStream.lean`,
-  `NatsTransport/WS/JetStream.lean` and `NatsTransport/LeanIn/JetStream.lean`) that
-  compile and drive the pure `Submit` model. All three are unadvertised. The LeanIn
-  adapter's public boundary is covered by its own dedicated broker and peer contract,
+  `Submit` has no theorem. No check in the group contacts a broker; the LeanIn
+  package carries `Client.fetch`, `publishWithAck` and the submit adapter
+  (`NatsTransport/LeanIn/JetStream.lean`) that compiles and drives the pure
+  `Submit` model. The adapter is unadvertised. Its public boundary is covered by
+  its own dedicated broker and peer contract,
   `packages/transport-leanin/tests/L6-jetstream-submit.contract.md`, nine contracts
-  against a loopback `nats-server` 2.15.3 and controlled peers; the TCP adapter's
-  `submit` path is exercised by JS1–JS3 through `JetStreamServiceCaller` under the
-  service's local `nats-server` v2.15.3 scenarios — service-composition coverage, not
-  a dedicated adapter-package broker contract — while the WebSocket adapter has no broker
-  contract, and Flow has no broker contract for its external control signal. The
+  against a loopback `nats-server` 2.15.3 and controlled peers; its `submit` path
+  is also exercised by JS1–JS3 through `JetStreamServiceCaller` under the
+  service's local `nats-server` v2.15.3 scenarios — service-composition coverage,
+  not a dedicated adapter-package broker contract — and Flow has no broker
+  contract for its external control signal. The
   LeanIn package also carries a runtime adapter
   (`NatsTransport/LeanIn/JetStreamRuntime.lean`): its public `Push`, `Flow` and
   `Pull` entrypoints run the core loops unchanged over a caller-owned runtime
@@ -499,11 +485,10 @@ The core library does not provide these, and no theorem is about them:
   does parse the `jetstream` flag (`Nats/Info.lean:320,402`), but neither
   `Nats.Connection`, the client model nor the JetStream value and model modules
   read it. The core supplies the JetStream models and the transport-neutral
-  `Push`, `Flow` and `Pull` loops; the optional TCP and WebSocket packages
-  supply their `Submit` adapters. JS1–JS3 exercise the TCP adapter only through
-  `JetStreamServiceCaller` service composition against a local `nats-server`
-  v2.15.3, not as a dedicated adapter-package broker contract; the WebSocket
-  adapter has no broker contract. The scripted runtime checks are not broker
+  `Push`, `Flow` and `Pull` loops; the LeanIn package supplies the `Submit`
+  adapter. JS1–JS3 exercise that adapter only through `JetStreamServiceCaller`
+  service composition against a local `nats-server` v2.15.3, not as a dedicated
+  adapter-package broker contract. The scripted runtime checks are not broker
   contracts, and Flow's external control signal also lacks one. Reasoning about
   JetStream delivery remains conditional, and the value and model modules run no
   exchange of their own.
@@ -531,18 +516,14 @@ The core library does not provide these, and no theorem is about them:
   with no wildcard matching and no server-side subscription
   (`Nats/Service/Session.lean:1-36`, `:165-190`).
 
-The phases that own these are phase 2b (plaintext TCP and real-server scenarios, whose
-driver and TCP carrier are in `packages/transport-tcp` and whose client retries an
-established loss and replays retained state),
-phase 3 (the auth packages with the real signer and the observed server modes) and
-phase 4 (other transports: `packages/transport-ws` carries `ws://` and verified
-`wss://` over `WebSocketStd` and a direct `sc_tls` v0.6.0 requirement, while
-`packages/transport-tcp` carries direct `tls://` over the same shared session;
-`packages/transport-leanin` carries all four schemes with the shared
-`Http.WebSocket` codecs over LeanIn v0.10.1's pinned TCP carrier, with the
-package's own `Tls.lean` over the inherited `sc_tls` v0.6.0 session's OpenSSL
-bridge for its verified routes; the TCP, WebSocket and LeanIn clients retry an
-established loss and replay retained state through the shared
+The phases that own these are phase 2b (the carrier boundary in
+`packages/transport-leanin`, whose client retries an established loss and
+replays retained state), phase 3 (the auth packages with the real signer and the
+observed server modes) and phase 4 (`packages/transport-leanin` carries all four
+schemes with the shared `Http.WebSocket` codecs over LeanIn v0.10.1's pinned TCP
+carrier, with the package's own `Tls.lean` over the inherited `sc_tls` v0.6.0
+session's OpenSSL bridge for its verified routes; the LeanIn client retries an
+established loss and replays retained state through the shared
 `Nats.Client.Recovery` decisions, while client-certificate authentication is not
 in the tree)
 (`docs/architecture.md`, "Phases").
@@ -573,7 +554,7 @@ between a proof, an observation and a hypothesis: a proof is about the code, an
 observation is what a scenario saw a server do, and a hypothesis is a named assumption a
 later phase reasons under. The tree has proofs and checks: the connection bundles and
 the client-model bundles, whose observations are of their own scripted bytes. The
-transport packages' broker checks are observations of one server build and
+transport package's broker checks are observations of one server build and
 configuration — delivery, request/reply, flush, drain and close against
 `nats-server v2.15.3` — and not guarantees, and the examples' JetStream contract
 runs are observations of that build and its temporary store. Their TLS

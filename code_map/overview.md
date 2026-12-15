@@ -113,7 +113,7 @@ The KV, object and administration clients' `IO` is the caller's callbacks — pl
 in the object client, the identifier it mints for one put — and no root module
 imports a transport.
 `Nats/Service/Runtime.lean` imports the model and `Std` only and is not imported by
-`Nats.lean`: the transport packages import it directly, so the root library carries
+`Nats.lean`: no package currently imports it, so the root library carries
 no serving loop; a handler's `respond` and `respondWithPublish` fields are the only
 `IO` in its import graph.
 `Nats/JetStream/Service.lean` composes the push and pull loops and is outside the
@@ -286,35 +286,31 @@ check whose assertion fails is reported only by `nats-test`, the run
 elaborate fails `lake build`.
 
 `scripts/check.sh` is the workspace gate: it runs the core suite, the
-`transport-tcp` and `transport-ws` suites, `packages/auth/scripts/test.sh`
-(pure and live), the auth-nkey pure checks, flow contract and live script, the
-echo and JetStream echo builds, the JetStream echo's three live scenarios (the
-round trip, terminal malformed work, and a failed echo publication recovered by
-redelivery), the JetStream KV example's ten contracts (KV1–KV10), the object
-example's eight (JO1 and JO3–JO8 against an isolated broker, JO2 over a
-caller-supplied fake), the administration example's build and three contracts
-(AD1–AD3), the service example's build and four live scenarios (JS1 push
-completion and acknowledgement, JS2 pull bounded window, JS3 failed-handler
-redelivery, JS4 pull failure exit), and the queue, push-window, service-micro and
-dead-letter examples' builds and their thirteen live steps (JQ1; PW1 and
-PW1-CAP; SM1–SM7; and JDP1–JDP3, selectors `duplicate`, `dead-letter` and
-`eviction`) as separate steps
-(`scripts/check.sh:154-258`), the
-`transport-tcp` and `transport-ws` scenario drivers, whose lists it derives from
-the `Running` section of their contract files under
-`packages/transport-tcp/tests/` and `packages/transport-ws/tests/`, and the
-`transport-leanin` contract drivers, which the script lists explicitly: a
-partial selector list (full list: `scripts/check.sh:131-162,452-466`) — the plain TCP
-and WebSocket channel and client selectors, the fetch run, the
-service, machine, drain and failure selectors, and the broker-backed JetStream
-driver's selectors (`c1`–`c6`, `c7a`, `c7b`, `c8`, `c9`, `kv`, `object`, `flow`,
-`try-next`, `pull`, `push`, `broker`) run by default, while its channel
-and client TLS and `wss://` selectors join the four `wss://` and nine
-direct-TLS contract executables in the slow set under `scripts/check-slow.sh`.
-`nix flake check` sets `NATS_LEAN_SANDBOX=1`, so its sandboxed run performs the
-gate's explicit build steps and the pure checks and prints `skipped` for each
-live step; the workspace gate runs those steps. A live step whose script builds
-its example (the KV and object examples) is skipped whole.
+`transport-leanin` package's four contract drivers and their default selectors,
+`packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure checks, flow
+contract and live script, the echo and JetStream echo builds, the JetStream
+echo's three live scenarios (the round trip, terminal malformed work, and a
+failed echo publication recovered by redelivery), the JetStream KV example's ten
+contracts (KV1–KV10), the object example's eight (JO1 and JO3–JO8 against an
+isolated broker, JO2 over a caller-supplied fake), the administration example's
+build and three contracts (AD1–AD3), the service example's build and four live
+scenarios (JS1 push completion and acknowledgement, JS2 pull bounded window, JS3
+failed-handler redelivery, JS4 pull failure exit), and the queue, push-window,
+service-micro and dead-letter examples' builds and their thirteen live steps
+(JQ1; PW1 and PW1-CAP; SM1–SM7; and JDP1–JDP3, selectors `duplicate`,
+`dead-letter` and `eviction`) as separate steps (`scripts/check.sh:145-259`).
+The `transport-leanin` contract drivers are listed explicitly: a partial selector
+list (full list: `scripts/check.sh:74-117,260-279`) — the plain tcp, ws, tls and
+wss channel and client selectors, the fetch run, the service, machine, drain and
+failure selectors, and the broker-backed JetStream driver's selectors (`c1`–`c6`,
+`c7a`, `c7b`, `c8`, `c9`, `kv`, `object`, `flow`, `try-next`, `pull`, `push`,
+`broker`) run by default, while the channel TLS/`wss://` selectors and `wsf`
+probe, the client `tls`/`wss` selectors and the service `tls` selector are the
+slow set under `scripts/check-slow.sh`. `nix flake check` sets
+`NATS_LEAN_SANDBOX=1`, so its sandboxed run performs the gate's explicit build
+steps and the pure checks and prints `skipped` for each live step; the workspace
+gate runs those steps. A live step whose script builds its example (the KV and
+object examples) is skipped whole.
 
 ## Conventions
 

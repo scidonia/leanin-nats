@@ -379,11 +379,10 @@ retires the request without an answer, and reports the typed publication fault;
 drain waits for queued publishing and its fault callback to finish. The LeanIn
 IO routes `start` and `startQueueGroup` are the only ones that invoke
 `respondWithPublish` (`Service.lean:772-779,1813,1852`); the core
-`Nats.Service.Runtime` (`Nats/Service/Runtime.lean:176-179`) and the TCP and
-WebSocket routes (`packages/transport-tcp/README.md:266`,
-`packages/transport-ws/README.md:339-340`) run `respond` alone, so work placed
-only in `respondWithPublish` is inert there, and a handler that defines only
-`respond` is unaffected because the field defaults to it.
+`Nats.Service.Runtime` (`Nats/Service/Runtime.lean:176-179`) runs `respond`
+alone, so work placed only in `respondWithPublish` is inert there, and a
+handler that defines only `respond` is unaffected because the field defaults
+to it.
 
 `startMachine` serves compiled `async def` machines whose `Completion` carries
 the core `Answer`. Both subscribe exact subject keys only and refuse a wildcard

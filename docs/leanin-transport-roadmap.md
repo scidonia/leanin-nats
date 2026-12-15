@@ -39,7 +39,7 @@ WebSocket codecs:
 
 The package is one package, not four, because every carrier is LeanIn-backed
 and shares one channel, one client engine and one service runtime. The core
-never imports it, and it never imports `NatsTransport` or `NatsTransportWs`.
+never imports it, and it did not import `NatsTransport` or `NatsTransportWs`.
 
 ## Collector and delivery
 
