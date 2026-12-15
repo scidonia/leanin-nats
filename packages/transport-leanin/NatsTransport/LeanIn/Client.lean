@@ -239,7 +239,7 @@ inductive ClientError where
 /-- A `ClientError` in words, naming the layer and the repair where there is one. -/
 def ClientError.message : ClientError → String
   | .unsupportedScheme scheme =>
-    s!"this client connects tcp and tls endpoints; {scheme} is not one of them"
+    s!"this client connects tcp, tls, ws and wss endpoints; {scheme} is not one of them"
   | .connect error =>
     match error with
     | .connect message => s!"the TCP connection was refused: {message}"
