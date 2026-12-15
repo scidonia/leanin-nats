@@ -156,10 +156,10 @@ is outside the model — no result relates it to a clock, a socket, or another
 request's progress.
 
 **The rest of the service gate.** The same module audits the wildcard-routing model
-(`Nats.Service.Wildcard`, `Nats/Service/Handler.lean:179-587` and
-`Nats/Service/Session.lean:1437-2617`) with fifteen results, including the
+(`Nats.Service.Wildcard`, `Nats/Service/Handler.lean:196-604` and
+`Nats/Service/Session.lean:1439-2619`) with fifteen results, including the
 header-aware completion projection `Session.completionPublishes`
-(`Nats/Service/Session.lean:1938`), the six subject results in
+(`Nats/Service/Session.lean:1940`), the six subject results in
 `Nats/Subject.lean` — `subjectPatternsOverlap_iff` (`:539`), `moreSpecific_irrefl`
 (`:1231`), `moreSpecific_trans` (`:1247`), `moreSpecific_total` (`:1433`),
 `exactPattern_moreSpecific_than_other` (`:1501`) and `splitTokens_joinTokens_of_valid`
@@ -175,11 +175,12 @@ one member of an equal sorted fusion-normal cover; and
 (`Nats/Subject/CoverNormalFormEqOfSameLanguage.lean:14`) gives two valid
 pairwise-disjoint covers of one publish-subject language the same normal form.
 
-Neither the wildcard-routing model nor the cover results has a runtime route: the
-responder runtime's `Ops` is exact-key and one response per completion. The cover
-functions are used by the subject model and its proofs, and no runtime or
-transport route uses them; their proofs and witnesses stand on their own, and the
-served service is the exact-key model.
+The wildcard-routing model is served by the LeanIn transport's
+`Nats.Transport.LeanIn.Service.startWildcard`; the core responder runtime's `Ops`
+remains exact-key and one response per completion, so the TCP and WebSocket
+transports serve the exact-key model. The cover results remain unserved: the
+cover functions are used by the subject model and its proofs, and no runtime or
+transport route calls them; their proofs and witnesses stand on their own.
 
 **The JetStream models.** Six gated results state three pure JetStream models. Four
 ([proof map](proofs.md#the-jetstream-model-results)) are the acknowledgement-pending
@@ -360,23 +361,25 @@ The core library does not provide these, and no theorem is about them:
   auth live checks run through, `packages/transport-ws` over `WebSocketStd` from
   `sc-http-lean`, and `packages/transport-leanin` over the shared `Http.WebSocket`
   codecs, LeanIn's pinned TCP carrier and the package's verified TLS stream — and
-  their clients each retry an established loss and replay retained state: the TCP
-  client from its own loop,
-  the WebSocket and LeanIn clients from the shared pure `Nats.Client.Recovery`
-  decisions. None of that is in the core, which has no socket, timer or retry
-  loop. The TCP carrier's verified direct `tls://`
+  their clients each retry an established loss and replay retained state using
+  the shared pure `Nats.Client.Recovery` decisions. The TCP client retains its
+  own transport loop; WebSocket and LeanIn use the same shared recovery
+  policy. None of that is in the core, which has no socket, timer or retry loop.
+  The TCP carrier's verified direct `tls://`
   is `Nats.Transport.TLS` over the shared `sc_tls` v0.6.0 session, and depends on
   neither the core nor a WebSocket library; the WebSocket package's `wss://` session
   is the same `sc_tls` v0.6.0 library, required directly by that package. LeanIn's
   `tls://` and `wss://` routes are verified by the package's own `Tls.lean` over
   the inherited `sc_tls` v0.6.0 session's OpenSSL bridge, on the same terms; the
   package supplies the carrier and adds no second protocol or service model. Its
-  four service entry points — `Nats.Transport.LeanIn.Service.start`,
-  `startMachine`, `startQueueGroup` and `startMachineQueueGroup` — each build a
-  responder shell over the supplied client, and its JetStream adapter/runtime
-  are in the tree over the core session models. The queue-group routes have no
-  approved route contract, and the service topology outcomes C1, C2, C3, C5, C6
-  and C9 remain open.
+  five service entry points — `Nats.Transport.LeanIn.Service.start`,
+  `startWildcard`, `startMachine`, `startQueueGroup` and
+  `startMachineQueueGroup` — each build a responder shell over the supplied
+  client, and its JetStream adapter/runtime are in the tree over the core session
+  models. Handler publishing on the IO `start` and `startQueueGroup` routes is
+  covered by `packages/transport-leanin/tests/L4-service.contract.md`;
+  queue-group subscription and delivery topology is not claimed, and the service
+  topology outcomes C1, C2, C3, C5, C6 and C9 remain open.
 - **Reconnect and replay's runtime.** The core supplies the model, not the loop: the
   machine retains the subscription table and outbound policy as state
   (`Nats/Connection.lean:12-17,80-84`), and the client session supplies the loss,
@@ -515,7 +518,7 @@ The core library does not provide these, and no theorem is about them:
   `docs/architecture.md`, "Phases").
 - **A carrier for a responder's effects in the model.** `Nats.Service.Session` returns
   `publish` and `closed` effects and carries no transport of its own
-  (`Nats/Service/Session.lean:182`). The core's `Nats.Service.Runtime` takes an explicit
+  (`Nats/Service/Session.lean:187`). The core's `Nats.Service.Runtime` takes an explicit
   operations record and carries those effects to whatever client it is given
   (`Nats/Service/Runtime.lean:87-103,433-459`); the socket itself belongs to the transport
   package. No theorem here says a request arrived or a response left the process. The
@@ -538,7 +541,7 @@ phase 4 (other transports: `packages/transport-ws` carries `ws://` and verified
 `packages/transport-leanin` carries all four schemes with the shared
 `Http.WebSocket` codecs over LeanIn v0.10.1's pinned TCP carrier, with the
 package's own `Tls.lean` over the inherited `sc_tls` v0.6.0 session's OpenSSL
-bridge for its verified routes; the WebSocket and LeanIn clients retry an
+bridge for its verified routes; the TCP, WebSocket and LeanIn clients retry an
 established loss and replay retained state through the shared
 `Nats.Client.Recovery` decisions, while client-certificate authentication is not
 in the tree)

@@ -12,13 +12,13 @@ is closed abruptly instead of drained.
 The drain has two waits that look alike from outside and must not be confused:
 the accepted handler running, and that handler's response publication attempt.
 The handler-and-publication scenario makes the second wait visible through the
-service's own counted publication callback, a test-only environment gate placed
-immediately before the real publish in `Service.publishAnswer`. With
-`NATS_LEANIN_SERVICE_PUBLISH_TEST_MODE` unset the callback publishes directly,
-so an ordinary process carries no hold; when the driven service starts under
-`hold`, the callback signals `entered` on
-`NATS_LEANIN_SERVICE_PUBLISH_TEST_GATE` and waits up to 20,000 ms for that value
-to become `released` before it publishes. This is the service's publication
+service's own counted publication callback, a test-only in-process gate placed
+immediately before the real publish in `Service.publishAnswer`. The driver
+arms one `NatsTransport.Gate` (from `NatsTransport.S3Gate`) before the service
+starts, and that start consumes the one armed gate; with a gate the callback
+releases `publicationEntered` and then parks on `publicationRelease` under a
+20,000 ms watchdog until the driver releases it, while an ordinary start arms
+no gate and publishes directly. This is the service's publication
 seam, not network backpressure: no byte is withheld by a peer, and the scenario
 never claims that a broker or a socket was slow.
 
@@ -49,8 +49,8 @@ scenario reaches a network outside loopback.
 Focused runs, from the repository root:
 
 ```sh
-nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-service'
-nix develop -c bash -c 'cd packages/transport-leanin && timeout 60 lake env ./.lake/build/bin/nats-transport-leanin-contract-service drain'
+LEAN_NUM_THREADS=2 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-service'
+LEAN_NUM_THREADS=2 nix develop -c bash -c 'cd packages/transport-leanin && timeout 60 lake env ./.lake/build/bin/nats-transport-leanin-contract-service drain'
 ```
 
 ## C7 — the drain waits for the accepted handler and its publication attempt

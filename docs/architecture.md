@@ -52,14 +52,15 @@ graph TD
 `Nats.Wire`, `Nats.Info`, `Nats.Auth`, `Nats.Connection`, `Nats.Headers`,
 `Nats.Msg`, `Nats.Subject`, `Nats.Subscription`, `Nats.Request` and `Nats.Client`
 are pure: values in, values and effects out. `Nats.Service`'s contract and
-responder session are pure on the same terms; a handler's `respond` is the model's
-one `IO` field, and it returns its answer with the proof that it keeps the
-contract. `Nats.JetStream`'s base layer is pure on the same terms:
-policy values, configuration and administration JSON, acknowledgement subjects and
-bodies, the consumer's acknowledgement bookkeeping, the delivery engine, the
-publish-acknowledgement and submit model, a pull request with its typed
-statuses, the receive machine that counts one batch, and the message-get, key-value
-and object-store models are values and functions, with no `IO` and no transport.
+responder session are pure on the same terms; a handler's `respond` and
+`respondWithPublish` fields are the model's `IO`, and each returns its answer
+with the proof that it keeps the contract. `Nats.JetStream`'s base layer is pure
+on the same terms: policy values, configuration and administration JSON,
+acknowledgement subjects and bodies, the consumer's acknowledgement bookkeeping,
+the delivery engine, the publish-acknowledgement and submit model, a pull
+request with its typed statuses, the receive machine that counts one batch, and
+the message-get, key-value and object-store models are values and functions,
+with no `IO` and no transport.
 The three transport-neutral clients — `Kv.Client` for enumeration, history, the
 bucket lifecycle and watches; `Object.Client` for content, links, sealing, bucket
 lifecycle and the metadata watch; and `Admin.Client` for the closed eleven-operation
@@ -150,26 +151,29 @@ Phase 2a adds the pure client model: `Headers`, `Msg`, `Subject`,
 which is pure on the same terms — a contract, a handler that returns its answer
 with the proof that it keeps that contract, and the pure session that emits the
 publish effect for that answer. Phase 2b's driver and TCP carrier are in
-`packages/transport-tcp`, whose client retries an established loss and replays
-retained state from its own loop; that package also carries verified direct
-`tls://` through the shared `sc_tls` v0.6.0 session. The core's pure
-`Nats.Client.Recovery` states the retry, wait, bounded-writer and replay-order
-decisions. The WebSocket transport in `packages/transport-ws` carries `ws://` and
-verified `wss://` over `WebSocketStd` and a direct `sc_tls` v0.6.0 requirement,
-and its client takes those decisions from the shared module.
+`packages/transport-tcp`, whose client owns the transport loop and carrier I/O;
+the shared `Nats.Client.Recovery` decisions — the retry, the wait and the replay
+order — govern its retry of an established loss and replay of retained state, as
+they do for the WebSocket and LeanIn clients, while bounded offline-writer
+admission belongs to the shared `Nats.Client.Session`. The TCP package also
+carries verified direct `tls://` through the shared `sc_tls` v0.6.0 session.
+The WebSocket transport in `packages/transport-ws` carries `ws://` and verified
+`wss://` over `WebSocketStd` and a direct `sc_tls` v0.6.0 requirement.
 Phase 3's `packages/auth` supplies token and user/password credentials, and
 `packages/auth-nkey` implements the signer seam with the NKey, seeded-JWT and
 bearer-JWT credentials. Phase 4's `wss://` and direct `tls://` carriers exist.
 `packages/transport-leanin` supplies the same four carriers with the shared
 `Http.WebSocket` codecs over LeanIn's own runtime and pinned socket, with this
 package's verified TLS stream, and its client shares the recovery policy on all
-four; its four service entry points —
-`start`, `startMachine`, `startQueueGroup` and `startMachineQueueGroup` — each
-build a responder shell over the supplied client and serve the core
-`Nats.Service.Session` transitions, and its JetStream adapter and runtime are in
-the tree. The queue-group routes have no approved route contract and their
-delivery behavior is not claimed; the service topology outcomes C1, C2, C3, C5,
-C6 and C9 remain open.
+four; its five service entry points —
+`start`, `startMachine`, `startWildcard`, `startQueueGroup` and
+`startMachineQueueGroup` — each build a responder shell over the supplied
+client and serve the core service session transitions, and its JetStream
+adapter and runtime are in the tree. Handler publishing on the IO `start` and
+`startQueueGroup` routes is covered by
+`packages/transport-leanin/tests/L4-service.contract.md`; queue-group
+subscription and delivery topology is not claimed, and the service topology
+outcomes C1, C2, C3, C5, C6 and C9 remain open.
 
 ## The invariant
 
@@ -239,9 +243,9 @@ The machine is data, which is why:
   own TCP and verified TLS carriers, the shared `Http.WebSocket` codecs supply
   the WebSocket layer, and `packages/transport-leanin`
   now carries `nats://`, `tls://`, `ws://` and `wss://` over them through one
-  public channel and client; each of its four service entry points builds its
-  own responder shell over the client it is given and serves the core
-  `Nats.Service.Session` transitions, and its JetStream adapter and runtime are
+  public channel and client; its five service entry points build their own
+  responder shells over the client they are given and serve the core exact-key
+  and wildcard session transitions, and its JetStream adapter and runtime are
   in the tree.
 
 ## The pure client session
@@ -308,8 +312,8 @@ effects out. Its handler and session modules import `Nats.Wire`,
 `Nats.Subject`, `Nats.Headers` and each other alone, so the
 model holds no connection, no client session and no transport; only its audit module
 imports anything further, and only for the gate command. A handler's `respond`
-field is the model's one `IO` hook: the work is the handler author's, and it is
-not part of the transition.
+and `respondWithPublish` fields are the model's `IO` hooks: the work is the
+handler author's, and it is not part of the transition.
 
 The IO side is a separate module beside them. `Nats.Service.Runtime` takes an
 explicit operations record (`Ops`, `Nats/Service/Runtime.lean:87-105`) and serves
@@ -332,31 +336,39 @@ one exact subject key, its contract, and `respond`: concrete `IO` work that take
 the payload, the inbound request's optional header block and the proof the contract
 accepts the payload, and returns an `Answer` — a `Response` (an optional header
 block and the bytes) together with the proof that it stands in the contract's
-relation to that payload. The inbound block is metadata the handler may read; it
-is not an operand of `accepts` or `relates`. The proof travels in the returned
-value, so a handler cannot produce an answer without its obligation, and the
-session can emit the publish effect for that response without running handler
-work or trusting a value computed elsewhere.
+relation to that payload. `respondWithPublish` is that same work with a publisher
+beside it, and defaults to `respond`. The inbound block is metadata the handler
+may read; it is not an operand of `accepts` or `relates`. The proof travels in
+the returned value, so a handler cannot produce an answer without its obligation,
+and the session can emit the publish effect for that response without running
+handler work or trusting a value computed elsewhere.
 `Handler.answer_satisfies_contract` surfaces that proof for one payload.
 `Service.handlerFor` is exact-key lookup, and
 `handlerFor_is_keyed` says the handler returned for a key carries that key, so
 routing cannot answer a subject with a handler that names a different one, and the
 runtime subscribes once per distinct key it is handed. Beside that route sits a
-wildcard-routing model, `Nats.Service.Wildcard` (`Nats/Service/Handler.lean:179-587`,
-`Nats/Service/Session.lean:1437-2617`): `Service.handlersFor` returns every listed
+wildcard-routing model, `Nats.Service.Wildcard` (`Nats/Service/Handler.lean:196-604`,
+`Nats/Service/Session.lean:1439-2619`): `Service.handlersFor` returns every listed
 handler whose pattern matches an arriving subject, and a pending entry stores the
 subject the request arrived on together with the proof that its handler's pattern
 matches it. Its fifteen results are audited with the exact-key model's in the
 service gate (`Nats/Service/Invariants.lean`:
 `:21,24,27,30,48,73,82,109,124,141,157,173,189,205,220`).
-Neither route has a server-side subscription: matching is the model's own, and the
-runtime's setup subscribes only to the exact keys it is handed.
+Neither pure model carries a subscription: matching is the model's own. The core
+runtime's setup subscribes only the exact keys it is handed; the LeanIn
+transport adds a separate route that subscribes supplied patterns (below).
 
-The wildcard model is a model only. `Nats.Service.Runtime.Ops` subscribes one exact
-key and publishes one response per completion, so no transport serves the
-wildcard fan-out; the cover results under `Nats/Subject/` are retained theory,
-used by the subject model and its proofs, with no runtime or transport route
-using them. The served service is the exact-key model.
+The core responder runtime, `Nats.Service.Runtime.Ops`, is exact-key: it
+subscribes one exact key and publishes one response per completion, so the TCP
+and WebSocket transports serve the exact-key model only. The wildcard model is
+served by the LeanIn transport's `Nats.Transport.LeanIn.Service.startWildcard`
+— a no-group route with one subscription per distinct supplied pattern, on the
+same executor, model mutex, shell and publication path as its exact-key
+`start`, where every matching handler runs once and overlapping deliveries are
+dropped to the earliest registered matching pattern. The model and the core
+route are unchanged. The cover results under `Nats/Subject/` are retained
+theory, used by the subject model and its proofs, with no runtime or transport
+route using them.
 
 **The session holds accepted work as data.** `Session.State` is a phase, the
 request ids already accepted, and the pending entries still waiting for
@@ -622,10 +634,11 @@ Reconnect and subscription replay are carried out by the client over state the
 session already retains: `Nats.Client.Session.onLoss` resets the connection-local
 state, and the TCP loop retries the retained endpoint, replays the subscriptions,
 writes the publications accepted while offline, then re-arms the queued flushes.
-The pure decisions — whether to retry, the attempt, its wait, the bounded
-writer's admission and the replay order — are stated in the core's
-`Nats.Client.Recovery`, which the WebSocket and LeanIn clients use on every
-carrier they build; the TCP loop keeps its own copy of those rules. `CONNECT`
+The adapter classifies failures; `Nats.Client.Recovery` makes the retry
+decision and handles attempt accounting, jitter/deadline and replay order for
+the TCP, WebSocket and LeanIn clients. The shared `Nats.Client.Session`
+retains bounded-writer admission, while the TCP loop retains carrier-specific
+I/O and effects. `CONNECT`
 advertises `no_responders` whenever the server announced headers, so a request
 to a subject nobody subscribes to settles as `noResponders` on the server's
 status-503 header, and a request a live subscriber receives but does not answer
@@ -741,8 +754,9 @@ guarantee.
 Reconnect is the clients' and the session's. A transport supplies the same seam
 and no protocol; the machine retains the subscription table and outbound policy,
 and the session's `onLoss` and `replayOnRecovery` operations replay them. The
-WebSocket and LeanIn clients perform that on every carrier they build through the
-shared `Nats.Client.Recovery` decisions, with `allowReconnect` defaulting true and
+TCP, WebSocket and LeanIn clients perform that through the shared
+`Nats.Client.Recovery` decisions — the WebSocket and LeanIn clients on every
+carrier they build — with `allowReconnect` defaulting true and
 `retryOnFailedConnect` false. A WebSocket protocol, text or bounds refusal, a
 malformed frame remainder, a greeting that demands a credential none was supplied
 for (`.handshake .authRequired`), a command refusal, a failed caller effect, and a
@@ -766,7 +780,7 @@ LeanIn provides the pinned TCP carrier stack for running the client on its execu
 this package's TLS adapter provides the verified stream, the shared
 `Http.WebSocket` codecs supply the WebSocket layer, and
 `packages/transport-leanin` carries `nats://`, `tls://`,
-`ws://` and `wss://` over them through one public `Channel` and `Client`. Its four
+`ws://` and `wss://` over them through one public `Channel` and `Client`. Its five
 service entry points and their per-invocation responder shells are in the tree,
 as are its JetStream adapter and runtime. The protocol model above the carrier is unchanged: the LeanIn-backed
 transport supplies the same seam and no protocol.

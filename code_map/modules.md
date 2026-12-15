@@ -1241,41 +1241,42 @@ imported by `Nats.lean`, and states no gated result.
 service promises about its answers, and the responder that keeps the promise. It
 imports `Nats.Wire`, `Nats.Subject` and `Nats.Headers`.
 
-**Values.** `Response` (`:46`) is an optional `Headers.HeaderBlock` and the
+**Values.** `Response` (`:52`) is an optional `Headers.HeaderBlock` and the
 payload bytes; `headers := none` is a response without a block, which is not the
 same as a present empty block, because the two follow `PUB` and `HPUB`.
-`formatErrorHeaders` (`:63`) builds an error header block from the supplied
+`formatErrorHeaders` (`:69`) builds an error header block from the supplied
 description and signed decimal code: `Nats-Service-Error` bound to the
 description and `Nats-Service-Error-Code` to the code, in that order, with no
 status line and no other field. `Contract`
-(`:77`) is `accepts : Wire.Bytes → Bool` and
+(`:83`) is `accepts : Wire.Bytes → Bool` and
 `relates : Wire.Bytes → Option Headers.HeaderBlock → Wire.Bytes → Prop`: whether
 a request payload is taken at all, and which response block and bytes satisfy the
 contract for a request payload. The two are separate so a refusal and a wrong
 answer stay different failures, and the response's block is part of what the
-relation constrains. `Answer` (`:91`) is the `Response` to publish for one payload
+relation constrains. `Answer` (`:97`) is the `Response` to publish for one payload
 together with
 `satisfies : contract.relates payload response.headers response.bytes`, so the
-correctness proof travels in the value. `Handler` (`:104`) is an exact subject key,
+correctness proof travels in the value. `Handler` (`:110`) is an exact subject key,
 a `Contract`, and
 `respond : (payload : Wire.Bytes) → (requestHeaders : Option Headers.HeaderBlock) →
 contract.accepts payload = true → IO (Answer contract payload)`: concrete `IO`
 work that receives the inbound request's optional block — inspectable metadata,
 not a contract operand — and returns its typed answer and proof, so a handler can
 do whatever work the answer needs while the session that emits the publish effect
-for it stays pure.
+for it stays pure. `respondWithPublish` (`:125`), defaulting to `respond`, is that
+same work with a `publish : String → Wire.Bytes → IO Unit` beside it.
 
-**The contract surface.** `Handler.answer_satisfies_contract` (`:117`) surfaces an
+**The contract surface.** `Handler.answer_satisfies_contract` (`:134`) surfaces an
 answer's own proof for one payload: its response block and bytes stand in the
-handler's contract relation to that payload. `echoContract` (`:125`) takes every
+handler's contract relation to that payload. `echoContract` (`:142`) takes every
 payload and requires the response to equal the request, leaving the block
-unconstrained; `echoHandler` (`:132`) answers the key `"echo"` with the request's
+unconstrained; `echoHandler` (`:149`) answers the key `"echo"` with the request's
 own bytes in a headerless response from
 `pure ⟨{ headers := none, bytes := payload }, rfl⟩`, and the witnesses instantiate
-the theorem at a literal payload (`:140`, `:146`). The same file's wildcard model
+the theorem at a literal payload (`:157`, `:163`). The same file's wildcard model
 (`Nats.Service.Wildcard`) relates a request to a `List Response`;
-`Handler.fulfill` (`:231`) packages a handler's response list with its proof, and
-`Handler.responses_satisfy_contract` (`:245`) surfaces it.
+`Handler.fulfill` (`:248`) packages a handler's response list with its proof, and
+`Handler.responses_satisfy_contract` (`:262`) surfaces it.
 
 **Left to other layers.** Nothing here routes, accepts or emits: the subject key is
 held so a handler carries the key it answers, and matching a request to a handler
@@ -1337,21 +1338,21 @@ ordered `(request id, reply subject, response)` tuples, rebuilding each typed
 completion and interleaving results are stated over it, so "one response" is a
 statement about that list rather than about the shape of an effect list.
 
-**Its theorems.** Twelve gated results: `request_adds_one_pending` (`:356`),
-`completionPublishes` (`:452`), `complete_emits_exactly_once` (`:476`),
-`completeWith_publishes` (`:583`),
-`no_answer_completion_publishes_nothing` (`:658`),
-`request_without_reply_has_no_response` (`:727`),
-`interleaved_completions_do_not_cross_talk` (`:825`),
-`drain_waits_for_outstanding` (`:969`),
-`drain_closes_after_last_completion` (`:1021`),
-`close_refuses_while_pending` (`:1087`), `close_completes_when_empty` (`:1137`) and
-`nonopen_refuses_new_request` (`:1167`), each with a literal witness beside it,
-plus the private `find?_filter_eq` (`:793`) that keeps a completion's search
-stable after another entry's id is filtered out. `echoService` (`:377`) routes
+**Its theorems.** Twelve gated results: `request_adds_one_pending` (`:358`),
+`completionPublishes` (`:454`), `complete_emits_exactly_once` (`:478`),
+`completeWith_publishes` (`:585`),
+`no_answer_completion_publishes_nothing` (`:660`),
+`request_without_reply_has_no_response` (`:729`),
+`interleaved_completions_do_not_cross_talk` (`:827`),
+`drain_waits_for_outstanding` (`:971`),
+`drain_closes_after_last_completion` (`:1023`),
+`close_refuses_while_pending` (`:1089`), `close_completes_when_empty` (`:1139`) and
+`nonopen_refuses_new_request` (`:1169`), each with a literal witness beside it,
+plus the private `find?_filter_eq` (`:795`) that keeps a completion's search
+stable after another entry's id is filtered out. `echoService` (`:379`) routes
 `"echo"` to `echoHandler` and no other subject. The wildcard session
-(`Nats.Service.Wildcard`, `:1437-2617`) mirrors the transition over a `List
-Response` and adds `completionPublishes` (`:1938`) to the gated results.
+(`Nats.Service.Wildcard`, `:1439-2619`) mirrors the transition over a `List
+Response` and adds `completionPublishes` (`:1940`) to the gated results.
 
 **Left to other layers.** The module encodes nothing and sends nothing: it names the
 subject keys it answers and the effects it asks for, and it runs no handler work —
@@ -1365,9 +1366,9 @@ than a wire field.
 `Nats/Service/Runtime.lean` carries a responder session's effects to whatever client
 it is given, and carries that client's inbound messages back to the session. It is
 where the core's responder serving `IO` lives — `Nats.lean` does not import it, and
-the transport packages import it directly — and a handler's `respond` field is the
-model's one `IO` hook. The JetStream runtime loops are the core's other serving
-`IO`, mapped above.
+the transport packages import it directly — and a handler's `respond` and
+`respondWithPublish` fields are the model's `IO` hooks. The JetStream runtime
+loops are the core's other serving `IO`, mapped above.
 
 **The transport record.** `Ops` (`:87`) is the smallest surface the loop needs,
 parameterized by the client, the subscription and the error type: `subscribe`,
@@ -1437,9 +1438,9 @@ the handler's answer result, then the session's acceptance, completion projectio
 exactly-once completion, `completeWith` contract, no-answer completion, no-reply,
 interleaving, drain, drain-completion, close-refusal, close-completion and
 phase-fence results. Fifteen are the
-wildcard-routing model's (`Nats.Service.Wildcard`, `Nats/Service/Handler.lean:179-587` and
-`Nats/Service/Session.lean:1437-2617`), including the header-aware
-`completionPublishes` (`Nats/Service/Session.lean:1938`); six are the subject results —
+wildcard-routing model's (`Nats.Service.Wildcard`, `Nats/Service/Handler.lean:196-604` and
+`Nats/Service/Session.lean:1439-2619`), including the header-aware
+`completionPublishes` (`Nats/Service/Session.lean:1940`); six are the subject results —
 `Nats.subjectPatternsOverlap_iff`, the three `moreSpecific` properties,
 `Nats.exactPattern_moreSpecific_than_other` and `Nats.splitTokens_joinTokens_of_valid`
 — and four are the wildcard-cover results audited at `:272,275,278,281`. The
@@ -1447,9 +1448,11 @@ allowlist, the mechanism and the failure behaviour are the connection gate's
 (`Nats/Connection/Invariants.lean:48-81`); this module adds names,
 and `Nats.lean:25` imports it, so the default library build runs all 38.
 
-The wildcard-routing model and the cover results are model-only: no runtime or
-transport route drives them; the cover functions are used by the subject model and
-its proofs. The exact-key model is the served one.
+The wildcard-routing model is served by the LeanIn transport's
+`Nats.Transport.LeanIn.Service.startWildcard`; the cover results remain unserved,
+with no runtime or transport route calling them, and the cover functions are used
+by the subject model and its proofs. The core runtime serves the exact-key model,
+which the LeanIn `start` route keeps.
 
 The service model has no group in `NatsTest`: its concrete evidence is the witness
 beside each theorem, not a check. The transport packages' `service` checks exercise
