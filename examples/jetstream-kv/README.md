@@ -16,7 +16,7 @@ the current stream configuration then sends it back with only the requested
 history, maximum age and storage members replaced. History and key enumeration
 use an initial `num_pending` count and one no-wait, single-message pull per
 retained message; a watch makes one bounded single-message pull per
-`watchNext`. `JetStreamKvSupport.lean` is that host for the TCP transport: it supplies the
+`watchNext`. `JetStreamKvSupport.lean` is that host for the LeanIn transport: it supplies the
 exchange and the pull, and owns the connection's lifetime. The scenario drivers
 here run the adapter against a local broker that `scripts/test.sh` starts.
 
@@ -158,7 +158,7 @@ build-only success. The scenarios' broker claims are scoped to
 | KV5, key watch filter | `JetStreamKvKV5Contract.lean` | a key-target watch created at start sequence `2` after an earlier alpha put at sequence `1` delivers the later alpha put: its `streamSeq` equals that put's acknowledgement sequence and the requested `2`, and differs from the pre-watch put's sequence, with alpha's key subject, the submitted payload bytes and kind `.put`; after a beta-only publish the same watch's next `watchNext` returns `none` within its bounded wait, so another key's update is not delivered |
 | KV6, history revisions | `JetStreamKvKV6Contract.lean` | history returns exactly three entries in broker order — alpha's two put revisions and its delete marker — each `streamSeq` equal to its write's acknowledgement sequence, with the key subject, the submitted payload bytes and the matching kind |
 | KV7, purge history | `JetStreamKvKV7Contract.lean` | before the purge, history returns both put revisions in order and `get` returns the second revision as a value; after purge the same history route returns exactly the purge marker, whose `streamSeq` equals the purge acknowledgement's sequence, with an empty payload and kind `.purge`, so the older revisions are gone and the marker remains, and the post-purge `get` reports that marker as missing with `Missing.deleted`, never as a value |
-| KV8, bucket and key watches | `JetStreamKvKV8Contract.lean` | a bucket watch and a watch for `selected` start at stream sequence `1` before a second TCP connection writes; the six bucket entries (alpha put, delete, purge, selected put, other put, sentinel put) are printed and checked in writer order, each bound to its own acknowledgement sequence, subject, payload and kind; the bucket loop ends on the sentinel, the key watch delivers its selected put then returns `none` after another key's publish, and both watches and connections close |
+| KV8, bucket and key watches | `JetStreamKvKV8Contract.lean` | a bucket watch and a watch for `selected` start at stream sequence `1` before a second LeanIn connection writes; the six bucket entries (alpha put, delete, purge, selected put, other put, sentinel put) are printed and checked in writer order, each bound to its own acknowledgement sequence, subject, payload and kind; the bucket loop ends on the sentinel, the key watch delivers its selected put then returns `none` after another key's publish, and both watches and connections close |
 | KV9, live bucket keys | `JetStreamKvKV9Contract.lean` | the same keys `gone` and `purged` are returned before their delete and purge markers and omitted after them; a later put restores a key, dotted suffixes are preserved, and the ephemeral consumer can be reused after cleanup |
 | KV10, bucket lifecycle | `JetStreamKvKV10Contract.lean` | filtered paged bucket info reports settings, aggregate state and exact per-key counts; history and maximum age update while other raw config is preserved; storage changes are refused by `nats-server v2.15.3` and leave the config and stored state (message count, last sequence, per-key counts and values) unchanged; purge, consumer deletion, bucket recreation and same-name consumer reuse succeed |
 
@@ -172,5 +172,5 @@ build-only success. The scenarios' broker claims are scoped to
 - `Nats/JetStream/Get.lean` and `Nats/JetStream/Ack.lean` for the stored-message
   and publish-acknowledgement models the client decodes.
 - `tests/` for the contract documents behind the ten scenarios, and
-  `JetStreamKvSupport.lean` for the TCP host and its `withClient` connection
+  `JetStreamKvSupport.lean` for the LeanIn host and its `withClient` connection
   helper.

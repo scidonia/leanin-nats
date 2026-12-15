@@ -1,9 +1,9 @@
 /-
-  The three authentication flows at the TCP transport's public start boundary,
+  The three authentication flows at the LeanIn transport's public start boundary,
   against a literal local peer.
 
   Each scenario is independent: it constructs one credential with the package,
-  starts the real `Nats.Transport.TCP.Client.start` with that credential, and
+  starts the real `TransportBridge.start` with that credential, and
   compares the authentication fields the peer parsed out of the `CONNECT` object
   with the exact expected pairs.  The comparison is on parsed structure, so a
   field that is missing, extra, empty or rewritten fails even when the rest of
@@ -19,11 +19,11 @@
 -/
 import NatsAuthNKey
 import FakeBroker
-import NatsTransport
+import TransportBridge
 
 namespace NatsAuthNKeyTest
 
-open Nats.Transport.TCP
+open TransportBridge
 
 /-! ## Fixtures -/
 

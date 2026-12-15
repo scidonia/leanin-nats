@@ -83,9 +83,9 @@ private def consumerConfig : ConsumerConfig :=
     max_waiting := none }
 
 /-- The transport error type this driver's host reports. -/
-private abbrev TransportError := Nats.Transport.TCP.ClientError
+private abbrev TransportError := TransportBridge.ClientError
 
-/-- An administration client over the example's TCP host. -/
+/-- An administration client over the example's LeanIn host. -/
 private abbrev AdminClient := Nats.JetStream.Admin.Client TransportError
 
 /-- Why an administration operation produced no typed response, in words. -/
@@ -111,12 +111,12 @@ This is fixture setup, not a caller operation: a transport failure, a request
 without an answer, a reply that does not decode, or a refusal is the run's own
 failure rather than an assertion the scenario makes.  The stream is created
 over the same connection the administration client uses. -/
-private def seedStream (tcp : Nats.Transport.TCP.Client) :
+private def seedStream (tcp : TransportBridge.Client) :
     IO (Except String Unit) := do
   match Api.Stream.CreateRequest.make? streamName streamConfig with
   | .error message => return .error s!"the fixture stream request was refused: {message}"
   | .ok request =>
-    match ← Nats.Transport.TCP.Client.request tcp request.subject
+    match ← TransportBridge.Client.request tcp request.subject
         (Api.Stream.CreateRequest.body request).compress.toUTF8 with
     | .error error =>
       return .error s!"the fixture stream request failed: {repr error}"
@@ -147,7 +147,7 @@ consumer does not exist, which is `none`.  A transport failure, a request that
 settled without an answer, a reply that is not text or not the typed
 description, and any other API error are setup failures: they do not prove
 anything about the consumer's presence. -/
-private def observeConsumer (tcp : Nats.Transport.TCP.Client) :
+private def observeConsumer (tcp : TransportBridge.Client) :
     ExceptT String IO (Option Api.Consumer.ConsumerInfo) := do
   let request ←
     match Api.Consumer.InfoRequest.make? streamName consumerName with
@@ -155,7 +155,7 @@ private def observeConsumer (tcp : Nats.Transport.TCP.Client) :
       throw s!"the broker consumer info request was refused: {message}"
     | .ok request => pure request
   let message ←
-    match ← Nats.Transport.TCP.Client.request tcp request.subject
+    match ← TransportBridge.Client.request tcp request.subject
         (Api.Consumer.InfoRequest.body request).compress.toUTF8 with
     | .error error =>
       throw s!"the broker consumer info request failed: {repr error}"
@@ -179,7 +179,7 @@ private def observeConsumer (tcp : Nats.Transport.TCP.Client) :
 
 /-- Assert that the broker reports this scenario's consumer, and return its
 description.  A recognized API not-found is the observable absence. -/
-private def requireConsumerPresent (tcp : Nats.Transport.TCP.Client) (label : String) :
+private def requireConsumerPresent (tcp : TransportBridge.Client) (label : String) :
     ExceptT String IO Api.Consumer.ConsumerInfo := do
   match ← observeConsumer tcp with
   | some response => pure response
@@ -189,7 +189,7 @@ private def requireConsumerPresent (tcp : Nats.Transport.TCP.Client) (label : St
 
 /-- The scenario: seed the stream, then one consumer create, info and delete,
 in that order, through the same public client. -/
-private def exercise (client : AdminClient) (tcp : Nats.Transport.TCP.Client) :
+private def exercise (client : AdminClient) (tcp : TransportBridge.Client) :
     ExceptT String IO Unit := do
   let _ ← seedStream tcp
 
@@ -263,4 +263,5 @@ private def run (args : List String) : IO UInt32 := do
 end JetStreamAdminAD2Contract
 
 /-- The scenario's entry point. -/
-def main (args : List String) : IO UInt32 := JetStreamAdminAD2Contract.run args
+def main (args : List String) : IO UInt32 :=
+  TransportBridge.runMain (JetStreamAdminAD2Contract.run args)

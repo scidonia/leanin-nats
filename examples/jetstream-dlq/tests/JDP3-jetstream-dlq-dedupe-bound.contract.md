@@ -98,7 +98,7 @@ mailbox after the run ends.
 driver constructed after `Policy.run` returned; it changes no decision and
 inspects no private state.
 
-Nothing external is faked: the broker, the TCP transport, `pushOps`, the
+Nothing external is faked: the broker, the LeanIn transport, `pushOps`, the
 policy, the runtimes and the clocks are real. The only caller-supplied values
 are the policy configuration (one field overridden from the example's own) and
 the counted wrapper around the example's handler.

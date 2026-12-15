@@ -1,11 +1,11 @@
 /-
-  The object-store client's TCP adapter.
+  The object-store client's LeanIn adapter.
 
   The core client is transport-neutral: it sends through a
   `Nats.JetStream.Object.Broker` holding a request, a publish, an acknowledged
   publish and a bounded pull operation, so the core imports no optional
   package.  This example supplies those operations from an already-started
-  `Nats.Transport.TCP.Client`, mapping the transport's typed failures onto the
+  `TransportBridge.Client`, mapping the transport's typed failures onto the
   seam's strings.
 
   The mapping keeps what a caller can act on.  A command refusal or a client
@@ -18,15 +18,15 @@
   `Client.request`.
 
   This module is the package's default target, so `lake build` compiles it.  A
-  scenario driver is not a default target; it runs through
-  `lake env lean --run`.
+  broker-backed scenario driver is a native non-default target; JO2 is
+  core-only and keeps `lake env lean --run`.
 -/
-import NatsTransport
+import TransportBridge
 import Nats.JetStream.Object.Client
 
 namespace JetStreamObjectTcp
 
-open Nats.Transport.TCP
+open TransportBridge
 
 /-- Why a request produced no message, in words.
 
@@ -39,7 +39,7 @@ def requestErrorText : Nats.RequestError → String
   | .closed (some cause) =>
     s!"the client closed before the request was answered: {cause}"
 
-/-- The object client's broker seam over a started TCP client.
+/-- The object client's broker seam over a started LeanIn client.
 
 `request` maps the transport's command failure and the request's own settlement
 to the seam's string failure; `publish` maps the transport's command failure and
@@ -70,7 +70,7 @@ def brokerFor (transport : Client) : Nats.JetStream.Object.Broker :=
       | .error error => return .error error.message
       | .ok batch => return .ok batch }
 
-/-- Build an object client for `bucket` over a started TCP client.
+/-- Build an object client for `bucket` over a started LeanIn client.
 
 The bucket is validated by the core client: it must be one subject token.  A
 refused bucket is the core client's typed `invalidInput` error. -/

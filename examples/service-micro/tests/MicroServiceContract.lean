@@ -2,7 +2,7 @@
   The service-micro contract fixture: one definition, one discovering client, and
   the parsed relations the six scenarios state.
 
-  SM1–SM4 act as a discovering NATS client on a TCP connection of its own,
+  SM1–SM4 act as a discovering NATS client on a LeanIn connection of its own,
   distinct from the connection that serves the service, against a local
   `nats-server`.  Each requests the exact root discovery subject `$SRV.<verb>`,
   and the response's instance `id` is bound to the built service's `Micro.id`,
@@ -25,11 +25,11 @@
 
   A run prints one `PASS` or `FAIL` line and exits 0 or 1.
 -/
-import NatsTransport
+import TransportBridge
 import Nats.Service.Micro
 import Lean.Data.Json
 
-open Nats.Transport.TCP
+open TransportBridge
 open Nats.Service
 
 namespace MicroServiceContract
@@ -126,7 +126,7 @@ structure ServedService where
   /-- The built service, when this fixture built one. -/
   micro : Option Micro.Micro := none
   /-- The running responder, when this fixture started one. -/
-  responder : Option Nats.Transport.TCP.Service.Responder := none
+  responder : Option TransportBridge.Service.Responder := none
 
 /-- The instance id the built service reported.  An external responder is not
 built here, so the fixture cannot state an id for it: a response that arrived
@@ -160,13 +160,13 @@ def withService (external : Bool) (clock : Micro.Clock)
         let _ ← client.close
         return .error s!"the definition was refused: {error.message}"
       | .ok micro =>
-        match ← Nats.Transport.TCP.Service.start client micro.service micro.subjects with
+        match ← TransportBridge.Service.start client micro.service micro.subjects with
         | .error error => do
           let _ ← client.close
           return .error s!"the service could not serve: {error.message}"
         | .ok responder => do
           let result ← body { micro := some micro, responder := some responder }
-          let drained ← Nats.Transport.TCP.Service.Responder.drain responder
+          let drained ← TransportBridge.Service.Responder.drain responder
           let closed ← client.close
           let cleanupError := match drained, closed with
             | .ok (), .ok () => none
@@ -191,7 +191,7 @@ def openClient (port : UInt16) : IO (Except String Client) := do
   | .error error => return .error s!"a client could not connect to the broker: {error.message}"
   | .ok client => return .ok client
 
-/-- Make one request on a TCP connection of the discovering client's own and
+/-- Make one request on a LeanIn connection of the discovering client's own and
 parse the answer as JSON.  A request that settles without an answer, or an
 answer that is not text or not JSON, is reported as no valid response. -/
 def requestJson (port : UInt16) (subject : String) (timeoutMs : Nat) :
@@ -313,9 +313,9 @@ def inFlight (label : String) (entry : Lean.Json) : Except String Nat := do
 /-- Wait up to `deadlineMs` for the responder's fault channel to report a
 handler failure.  A runtime that reports nothing is a setup failure, not a
 scenario assertion, and is reported as such rather than blocking a run. -/
-def nextFaultWithin (responder : Nats.Transport.TCP.Service.Responder)
+def nextFaultWithin (responder : TransportBridge.Service.Responder)
     (deadlineMs : Nat) : IO (Except String Unit) := do
-  let task ← IO.asTask (Nats.Transport.TCP.Service.Responder.nextFault responder)
+  let task ← IO.asTask (TransportBridge.Service.Responder.nextFault responder)
   let mut waited := 0
   while waited < deadlineMs do
     if ← IO.hasFinished task then
@@ -578,4 +578,4 @@ def run (args : List String) : IO UInt32 := do
 end MicroServiceContract
 
 def main (args : List String) : IO UInt32 :=
-  MicroServiceContract.run args
+  TransportBridge.runMain (MicroServiceContract.run args)

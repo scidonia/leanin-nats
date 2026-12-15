@@ -17,7 +17,7 @@ payload submitted to the target bucket, not by inspecting the link documents.
   `bucketLink`, `get` and `deleteBucket` — with every bucket's client created
   by public `Nats.JetStream.Object.Client.create` using
   `JetStreamObjectTcp.brokerFor` on the one shared transport.
-- **Boundary:** one real TCP transport connected to the isolated
+- **Boundary:** one real LeanIn transport connected to the isolated
   `nats-server` JetStream process the fixture harness starts. The three
   buckets' creations, the target payload's publication, the link publications
   and every content read travel that connection. The process binds only to
@@ -88,7 +88,7 @@ satisfy.
 ## Fixture
 
 `JetStreamObjectLinkGetContract.lean` is the scenario driver. It starts one
-`Nats.Transport.TCP` client for the broker the harness supplies and builds each
+`TransportBridge.Client` for the broker the harness supplies and builds each
 bucket's object client through the public
 `Nats.JetStream.Object.Client.create` over the `JetStreamObjectTcp` adapter's
 broker seam on that transport. Each case creates its own buckets, creates its links, performs its

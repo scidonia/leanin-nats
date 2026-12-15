@@ -4,16 +4,16 @@
   Everything a service is made of is here — the contract, the handler, the
   routing — and the only thing it borrows is the runtime that carries the
   model's answers over a socket:
-  `Nats.Transport.TCP.Service.start`.  The three declarations below are the
+ `TransportBridge.Service.start`. The three declarations below are the
   service; the `main` at the bottom is the wiring.
 
   Run a broker first (`nats-server`), then `echo-server [port]` (default 4222).
   Stop it with Ctrl-C.
 -/
-import NatsTransport
+import TransportBridge
 import Nats.Service.Session
 
-open Nats.Transport.TCP
+open TransportBridge
 
 /-- What the service promises about its answers.
 
@@ -62,14 +62,14 @@ def echoService : Nats.Service.Service where
 def portOf (args : List String) : UInt16 :=
   ((args.head?.bind String.toNat?).getD 4222).toUInt16
 
-def main (args : List String) : IO UInt32 := do
+def run (args : List String) : IO UInt32 := do
   let port := portOf args
   match ← start { host := "127.0.0.1", port } with
   | .error error =>
     IO.eprintln s!"could not connect to nats://127.0.0.1:{port}: {error.message}"
     return 1
   | .ok client =>
-    match ← Nats.Transport.TCP.Service.start client echoService ["echo"] with
+    match ← TransportBridge.Service.start client echoService ["echo"] with
     | .error error =>
       IO.eprintln s!"could not serve echo: {error.message}"
       return 1
@@ -83,3 +83,6 @@ def main (args : List String) : IO UInt32 := do
       | some cause =>
         IO.eprintln s!"the connection ended with a fault: {cause}"
         return 1
+
+/-- The entry point: `echo-server [port]`. -/
+def main (args : List String) : IO UInt32 := TransportBridge.runMain (run args)

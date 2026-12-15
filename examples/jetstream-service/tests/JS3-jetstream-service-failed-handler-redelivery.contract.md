@@ -54,7 +54,7 @@ still waiting.
 
 The one-shot publisher is the fault worker's own substitution: its first result
 attempt returns a typed local error before any `PUB`, and every later attempt
-calls `clientResult` over the real connection. The caller, the TCP transport,
+calls `clientResult` over the real connection. The caller, the LeanIn transport,
 the broker, the stream and durable consumer, the push worker's `-NAK`
 publication, the broker's redelivery, the retry's result publication and its
 `+ACK` are all real. The caller has no fault switch, no payload for it, and no

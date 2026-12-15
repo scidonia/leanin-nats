@@ -3,7 +3,7 @@
 ### SM2 — A discoverer receives INFO for the configured endpoints
 
 - **Actor:** a discovering NATS client using the public
-  `Nats.Transport.TCP.Client.request`, on its own TCP connection, distinct from
+  `TransportBridge.Client.request`, on its own LeanIn connection, distinct from
   the connection that serves the service.
 - **Boundary:** the discovering client's request on the exact root discovery
   subject `$SRV.INFO` and the response the broker delivers to it.

@@ -3,8 +3,8 @@
 
   Actor: a caller running this driver through the public
   `Nats.JetStream.Object.Client` API (`watch`, `watchNext`, `stopWatch`) and the
-  `JetStreamObjectTcp` TCP adapter.
-  Boundary: one real TCP transport to the isolated `nats-server` JetStream
+  `JetStreamObjectTcp` LeanIn adapter.
+  Boundary: one real LeanIn transport to the isolated `nats-server` JetStream
   process the fixture harness starts; the watch consumer reads the bucket's
   metadata subject, and the `put` and `delete` calls that produce the metadata
   travel the same transport.  No fake or in-process broker is involved.
@@ -44,7 +44,7 @@
   nothing more.
 -/
 import Lean.Data.Json
-import NatsTransport
+import TransportBridge
 import Nats.JetStream.Object.Client
 import Nats.JetStream.Object.Meta
 import JetStreamObjectTcp
@@ -53,7 +53,7 @@ namespace JetStreamObjectWatchContract
 
 open Lean
 
-private abbrev Transport := Nats.Transport.TCP.Client
+private abbrev Transport := TransportBridge.Client
 private abbrev WatchEntry := Nats.JetStream.Object.Watch.Entry
 
 /-- The requirement this scenario states. -/
@@ -215,7 +215,7 @@ private def brokerPort (args : List String) : IO UInt16 := do
 
 /-- Start the one transport the driver uses for the public client. -/
 private def startTransport (port : UInt16) : IO Transport := do
-  match ← Nats.Transport.TCP.start
+  match ← TransportBridge.start
       { host := "127.0.0.1", port := port
         inboxId := "contracts-jetstream-object-watch" } with
   | .ok client => pure client
@@ -228,7 +228,7 @@ private def run (args : List String) : IO UInt32 := do
     try
       exercise transport
     finally
-      let _ ← Nats.Transport.TCP.Client.close transport
+      let _ ← TransportBridge.Client.close transport
     IO.println s!"PASS  {checkName}"
     return 0
   catch error =>
@@ -238,4 +238,5 @@ private def run (args : List String) : IO UInt32 := do
 end JetStreamObjectWatchContract
 
 /-- The scenario's entry point. -/
-def main (args : List String) : IO UInt32 := JetStreamObjectWatchContract.run args
+def main (args : List String) : IO UInt32 :=
+  TransportBridge.runMain (JetStreamObjectWatchContract.run args)

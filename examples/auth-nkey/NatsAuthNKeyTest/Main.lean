@@ -11,6 +11,7 @@
 -/
 import Live
 import Transport
+import TransportBridge
 
 open NatsAuthNKeyTest
 
@@ -61,7 +62,7 @@ def parse (raw : Raw) : List String → Except String Raw
 def readTrim (path : String) : IO String := do
   return (← IO.FS.readFile path).trimAscii.toString
 
-def main (args : List String) : IO UInt32 := do
+def runCli (args : List String) : IO UInt32 := do
   if args.isEmpty then
     let results ← run
     let ok ← summarize results
@@ -92,3 +93,6 @@ def main (args : List String) : IO UInt32 := do
       | _, _, _, _, _, _, _, _ =>
         IO.eprintln "missing a live flag; run examples/auth-nkey/scripts/test.sh"
         return 2
+
+/-- The entry point: fake-peer checks with no arguments, or the live flags. -/
+def main (args : List String) : IO UInt32 := TransportBridge.runMain (runCli args)

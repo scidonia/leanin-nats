@@ -5,13 +5,13 @@
   raw reply; the same consumer without a group keeps the subject-only route as
   an affirmative control.
 
-  Actor: a caller that starts two independent TCP workers through
+  Actor: a caller that starts two independent LeanIn workers through
   `Nats.JetStream.Runtime.Push.run` for the queue example's explicit-ack push
   consumer, with `ConsumerConfig.deliver_group = some "s2-workers"`, then
   publishes a finite, uniquely tagged batch; the same caller runs a no-group
   control against a second fresh broker.
 
-  Boundary: the caller's public `Push.run` use with real TCP `Push.Ops`,
+  Boundary: the caller's public `Push.run` use with real LeanIn `Push.Ops`,
   observed at the broker's `-DV` SUB, delivery and PUB trace and at the
   caller-supplied handler effects.
 
@@ -43,13 +43,13 @@
   explicit 30 seconds while the wait for the batch's settlements is bounded
   well below it.
 -/
-import NatsTransport
+import TransportBridge
 import Nats.JetStream.Api
 import Nats.JetStream.Ack.Protocol
 import Nats.JetStream.Runtime.Push
 import Lean.Data.Json
 
-open Nats.Transport.TCP
+open TransportBridge
 open Nats.JetStream
 open Nats.JetStream.Runtime
 open Std
@@ -88,9 +88,7 @@ private def payloads : List String :=
 
 /-- Sleep for a number of milliseconds without blocking the runtime's thread. -/
 private def sleepMillis (milliseconds : Nat) : IO Unit :=
-  Async.block do
-    let sleep ← Sleep.mk (Std.Time.Millisecond.Offset.ofNat milliseconds)
-    Sleep.wait sleep
+  IO.sleep milliseconds.toUInt32
 
 /-! ## The consumer, its settings and the runtime's operations -/
 
@@ -163,7 +161,7 @@ private def acknowledgementBody : Delivery.Settlement → Nats.Wire.Bytes
   | .working _ => Ack.AckKind.body .inProgress
   | .term => Ack.AckKind.body .term
 
-/-- The transport operations the push runtime drives: real TCP subscription,
+/-- The transport operations the push runtime drives: real LeanIn subscription,
 reading, flushing and settlement, with the queue-aware route for a named
 group.  The monotonic clock is the one input fixed to zero, so no
 acknowledgement wait expires during the run. -/
@@ -370,27 +368,41 @@ private def inboundPublication? (text : String) : Option InboundPublication :=
       | none => none
     | none => none
 
-/-- The body a payload trace row records, when it records a complete printable
-body.  The row after the marker is a JSON array whose first element is the
-body string. -/
-private def payloadText? (text : String) : Option String :=
-  match text.dropPrefix? "<<- MSG_PAYLOAD: " with
-  | some inner => payloadOf inner.toString
-  | none =>
-    match text.dropPrefix? "->> MSG_PAYLOAD: " with
-    | some inner => payloadOf inner.toString
-    | none => none
-where
-  payloadOf (inner : String) : Option String :=
-    match Json.parse inner with
-    | .ok json =>
-      match json.getArr? with
-      | .ok array =>
-        match array[0]? with
-        | some first => first.getStr?.toOption
-        | none => none
-      | .error _ => none
+/-- The decoded body of a trace payload array. -/
+private def payloadOf (inner : String) : Option String :=
+  match Json.parse inner with
+  | .ok json =>
+    match json.getArr? with
+    | .ok array =>
+      match array[0]? with
+      | some first => first.getStr?.toOption
+      | none => none
     | .error _ => none
+  | .error _ => none
+
+/-- The next inbound payload line after `rows`, skipping unrelated lines on the
+same connection but stopping at another inbound publication. -/
+private partial def nextInboundPayload? : List TraceRow → Option String
+  | [] => none
+  | row :: rest =>
+    match inboundPublication? row.text with
+    | some _ => none
+    | none =>
+      match row.text.dropPrefix? "<<- MSG_PAYLOAD: " with
+      | some inner => payloadOf inner.toString
+      | none => nextInboundPayload? rest
+
+/-- The next outbound payload line after `rows`, skipping unrelated lines on
+the same connection but stopping at another outbound message. -/
+private partial def nextOutboundPayload? : List TraceRow → Option String
+  | [] => none
+  | row :: rest =>
+    match outboundMessage? row.text with
+    | some _ => none
+    | none =>
+      match row.text.dropPrefix? "->> MSG_PAYLOAD: " with
+      | some inner => payloadOf inner.toString
+      | none => nextOutboundPayload? rest
 
 /-- One inbound publication, with its trace position, connection and the body
 the line after it recorded. -/
@@ -413,11 +425,8 @@ private def inboundEntries (rows : List TraceRow) : List InboundEntry :=
       | header :: rest =>
         match inboundPublication? header.text with
         | some publication =>
-          match rest with
-          | payload :: _ =>
-            { ordinal := header.ordinal, cid, publication, body := payloadText? payload.text } ::
-              collect rest
-          | [] => [{ ordinal := header.ordinal, cid, publication, body := none }]
+          { ordinal := header.ordinal, cid, publication,
+            body := nextInboundPayload? rest } :: collect rest
         | none => collect rest
     collect (rowsFor rows cid)
 
@@ -453,13 +462,9 @@ private def deliveryRows (rows : List TraceRow) : List DeliveryRow :=
         | some message =>
           match message.reply with
           | some reply =>
-            let body :=
-              match rest with
-              | payload :: _ => payloadText? payload.text
-              | [] => none
             { ordinal := header.ordinal, cid, subject := message.subject, sid := message.sid,
               reply, headerSize := message.headerSize, totalSize := message.totalSize,
-              body } :: collect rest
+              body := nextOutboundPayload? rest } :: collect rest
           | none => collect rest
         | none => collect rest
     collect (rowsFor rows cid)
@@ -596,9 +601,9 @@ private def workerFailure? (task : RunTask) : IO (Option String) := do
   else
     pure none
 
-/-- Connect a TCP client to the broker. -/
+/-- Connect a LeanIn client to the broker. -/
 private def startClient (port : UInt16) : IO Client := do
-  match ← Nats.Transport.TCP.start { host := "127.0.0.1", port } with
+  match ← TransportBridge.start { host := "127.0.0.1", port } with
   | .ok client => pure client
   | .error error =>
     throw (IO.userError s!"could not connect to nats://127.0.0.1:{port}: {error.message}")
@@ -1005,4 +1010,5 @@ private def runScenario (args : List String) : IO UInt32 := do
 end JetStreamQueueJQ1Contract
 
 /-- The scenario's entry point. -/
-def main (args : List String) : IO UInt32 := JetStreamQueueJQ1Contract.runScenario args
+def main (args : List String) : IO UInt32 :=
+  TransportBridge.runMain (JetStreamQueueJQ1Contract.runScenario args)

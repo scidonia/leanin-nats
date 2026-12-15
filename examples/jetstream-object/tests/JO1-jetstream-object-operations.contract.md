@@ -9,8 +9,8 @@ tombstone — and that each of those outcomes is observed at the broker rather
 than inferred from the client's own requests.
 
 - **Actor:** a caller running the JO1 driver through the public
-  `Nats.JetStream.Object.Client` API and the `JetStreamObjectTcp` TCP adapter.
-- **Boundary:** one real TCP transport connected to the isolated `nats-server`
+  `Nats.JetStream.Object.Client` API and the `JetStreamObjectTcp` LeanIn adapter.
+- **Boundary:** one real LeanIn transport connected to the isolated `nats-server`
   JetStream process the fixture harness starts. Raw `STREAM.INFO` and
   `STREAM.MSG.GET` requests travel that same transport, so the broker's state is
   read independently of the object client. The process binds only to
@@ -79,7 +79,7 @@ satisfy them.
 ## Fixture
 
 `JetStreamObjectContract.lean` is the scenario driver. It starts one
-`Nats.Transport.TCP` client for the broker the harness supplies and builds the
+`TransportBridge.Client` for the broker the harness supplies and builds the
 object client over the `JetStreamObjectTcp` adapter, so every public operation
 travels the real transport. Its own broker observations use the same client:
 `STREAM.INFO` through the public stream API types for the stream description,
@@ -149,9 +149,10 @@ and runs the driver:
     nix develop -c bash examples/jetstream-object/scripts/test.sh JO1
 
 Or, with an already-started `nats-server -js` whose port is known, from the
-example package after `lake build`:
+example package after building the native driver:
 
-    lake env lean --run JetStreamObjectContract.lean <port>
+    lake build jetstream-object-contract
+    ./.lake/build/bin/jetstream-object-contract <port>
 
 A passing run prints one `PASS` line and exits `0`. A failure prints `FAIL`
 with the observed values and exits `1`.

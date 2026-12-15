@@ -59,13 +59,13 @@
   argument and reads no broker trace.  Every handler gate is a caller latch,
   and `Ops.nowMs` is fixed to zero so no acknowledgement wait expires.
 -/
-import NatsTransport
+import TransportBridge
 import Nats.JetStream.Api
 import Nats.JetStream.Ack.Protocol
 import Nats.JetStream.Runtime.Push
 import Lean.Data.Json
 
-open Nats.Transport.TCP
+open TransportBridge
 open Nats.JetStream
 open Nats.JetStream.Ack
 open Nats.JetStream.Runtime
@@ -130,9 +130,7 @@ private def zeroSubject : String := "pw1.zero.deliver"
 
 /-- Sleep for a number of milliseconds without blocking the runtime's thread. -/
 private def sleepMillis (milliseconds : Nat) : IO Unit :=
-  Async.block do
-    let sleep ← Sleep.mk (Std.Time.Millisecond.Offset.ofNat milliseconds)
-    Sleep.wait sleep
+  IO.sleep milliseconds.toUInt32
 
 /-- Poll `ready` until it holds or `deadline` passes. -/
 private partial def pollUntil (deadline : Nat) (ready : IO Bool) : IO Bool := do
@@ -526,8 +524,19 @@ where
       | .error _ => none
     | .error _ => none
 
+/-- Whether a trace row records a line the server sent to the client. -/
+private def outboundRow (row : TraceRow) : Bool :=
+  row.text.startsWith "->> "
+
+/-- The payload paired with a header row: the next row on the same connection
+in the same direction. -/
+private def pairedPayload? (header : TraceRow) (rest : List TraceRow) : Option String :=
+  match rest.find? (fun row => outboundRow row == outboundRow header) with
+  | some row => payloadText? row.text
+  | none => none
+
 /-- One inbound publication, with its trace position, connection and the body
-the line after it recorded. -/
+the next same-direction payload line recorded. -/
 private structure InboundEntry where
   ordinal : Nat
   cid : Nat
@@ -535,7 +544,7 @@ private structure InboundEntry where
   body : Option String
 
 /-- Every inbound publication the trace records, paired with the payload row
-that follows it on the same connection. -/
+that follows it in the same direction on the same connection. -/
 private def inboundEntries (rows : List TraceRow) : List InboundEntry :=
   (traceCids rows).flatMap fun cid =>
     let rec collect : List TraceRow → List InboundEntry
@@ -543,11 +552,8 @@ private def inboundEntries (rows : List TraceRow) : List InboundEntry :=
       | header :: rest =>
         match inboundPublication? header.text with
         | some publication =>
-          match rest with
-          | payload :: _ =>
-            { ordinal := header.ordinal, cid, publication, body := payloadText? payload.text } ::
-              collect rest
-          | [] => [{ ordinal := header.ordinal, cid, publication, body := none }]
+          { ordinal := header.ordinal, cid, publication, body := pairedPayload? header rest } ::
+            collect rest
         | none => collect rest
     collect (rowsFor rows cid)
 
@@ -565,7 +571,7 @@ private structure DeliveryRow where
   deriving Repr
 
 /-- Every outbound message carrying a reply subject, paired with the payload
-row that followed it on the same connection. -/
+row that followed it in the same direction on the same connection. -/
 private def deliveryRows (rows : List TraceRow) : List DeliveryRow :=
   (traceCids rows).flatMap fun cid =>
     let rec collect : List TraceRow → List DeliveryRow
@@ -575,13 +581,9 @@ private def deliveryRows (rows : List TraceRow) : List DeliveryRow :=
         | some message =>
           match message.reply with
           | some reply =>
-            let body :=
-              match rest with
-              | payload :: _ => payloadText? payload.text
-              | [] => none
             { ordinal := header.ordinal, cid, subject := message.subject, sid := message.sid,
               reply, headerSize := message.headerSize, totalSize := message.totalSize,
-              body } :: collect rest
+              body := pairedPayload? header rest } :: collect rest
           | none => collect rest
         | none => collect rest
     collect (rowsFor rows cid)
@@ -627,7 +629,7 @@ private def settlementOrdinals (rows : List TraceRow) (reply : String) : List Na
 
 /-- Sleep-independent connection to the harness's broker. -/
 private def startClient (port : UInt16) : IO Client := do
-  match ← Nats.Transport.TCP.start { host := "127.0.0.1", port } with
+  match ← TransportBridge.start { host := "127.0.0.1", port } with
   | .ok client => pure client
   | .error error =>
     throw (IO.userError s!"could not connect to nats://127.0.0.1:{port}: {error.message}")
@@ -805,7 +807,7 @@ private def acknowledgementBody : Delivery.Settlement → Nats.Wire.Bytes
   | .working _ => Ack.AckKind.body .inProgress
   | .term => Ack.AckKind.body .term
 
-/-- The transport operations one case drives: real TCP subscription, reading,
+/-- The transport operations one case drives: real LeanIn subscription, reading,
 flushing and settlement, with the caller's own gates observing the runtime's
 post-subscribe flush and its failure withdrawal, and the fixed clock. -/
 private def caseOps (flushed withdrew : Gate)
@@ -2306,6 +2308,7 @@ end JetStreamPushWindowContract
 
 /-- The scenario's entry point. -/
 def main (args : List String) : IO UInt32 :=
-  match args with
-  | "--cap-only" :: _ => JetStreamPushWindowContract.runCapHarness
-  | _ => JetStreamPushWindowContract.runScenario args
+  TransportBridge.runMain do
+    match args with
+    | "--cap-only" :: _ => JetStreamPushWindowContract.runCapHarness
+    | _ => JetStreamPushWindowContract.runScenario args

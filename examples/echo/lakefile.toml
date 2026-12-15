@@ -5,19 +5,24 @@ licenseFiles = ["../../LICENSE"]
 defaultTargets = ["echo-server", "echo-client"]
 
 # The examples use the packages from outside: the core for the service model,
-# the TCP transport for the socket.  They import only published modules.
+# the LeanIn transport for the socket.  They import only published modules.
 [[require]]
 name = "nats"
 path = "../.."
 
 [[require]]
-name = "transport-tcp"
-path = "../../packages/transport-tcp"
+name = "transport-leanin"
+path = "../../packages/transport-leanin"
+
+[[lean_lib]]
+name = "TransportBridge"
 
 [[lean_exe]]
 name = "echo-server"
 root = "EchoServer"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 
 [[lean_exe]]
 name = "echo-client"
 root = "EchoClient"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]

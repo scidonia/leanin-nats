@@ -17,10 +17,11 @@
 # caller-supplied fake `Push.Ops`, so this script builds the package and runs
 # the driver in its cap mode without starting a server or reading a trace.
 #
-# The example package is built first; the selected driver runs through
-# `lake env lean --run` from this directory, so it sees the package's own
-# dependencies.  The live selector receives the broker's client port as its
-# first argument and in `NATS_JETSTREAM_PUSH_WINDOW_PORT`, and the trace's
+# The example package is built first. The live selector runs the built native
+# `jetstream-push-window-contract` binary; PW1-CAP keeps the `lake env lean
+# --run` interpreter path because it never reaches the transport. The live
+# selector receives the broker's client port as its first argument and in
+# `NATS_JETSTREAM_PUSH_WINDOW_PORT`, and the trace's
 # path as its second argument and in
 # `NATS_JETSTREAM_PUSH_WINDOW_BROKER_LOG`.  The driver is required: a run
 # without it fails, because a contract must not become a build-only success.
@@ -58,10 +59,13 @@ lake build
 
 if [[ "$mode" == "cap" ]]; then
   # No broker: the fake transport and the scripted deliveries are inside the
-  # driver.
+  # driver, and this mode never reaches the transport.
   timeout 180 lake env lean --run "$driver" --cap-only
   exit $?
 fi
+
+target="jetstream-push-window-contract"
+lake build "$target"
 
 tmp="$(mktemp -d)"
 mkdir -p "$tmp/store"
@@ -119,4 +123,4 @@ fi
 
 NATS_JETSTREAM_PUSH_WINDOW_PORT="$port" \
 NATS_JETSTREAM_PUSH_WINDOW_BROKER_LOG="$tmp/broker.log" \
-  timeout 180 lake env lean --run "$driver" "$port" "$tmp/broker.log"
+  timeout 180 ".lake/build/bin/$target" "$port" "$tmp/broker.log"

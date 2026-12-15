@@ -113,7 +113,7 @@ model.
 ### 4. Serving it
 
 ```lean
-match ← Nats.Transport.TCP.Service.start client echoService ["echo"] with
+match ← TransportBridge.Service.start client echoService ["echo"] with
 | .error error => IO.eprintln s!"could not serve echo: {error.message}"
 | .ok _responder =>
   IO.println "serving echo; Ctrl-C to stop"
@@ -161,7 +161,7 @@ produced.
 A handler that answers with a header it read back would return something like
 `{ headers := some observed, bytes := "ack".toUTF8 }` and state in `relates`
 that `observed` is the block it produced; `EchoServer.lean` keeps the echo
-example headerless, and the transport packages' header round-trip contracts
+example headerless, and the LeanIn package's header round-trip contracts
 exercise the two-sided path on the wire.
 
 ## What happens to what the service cannot answer

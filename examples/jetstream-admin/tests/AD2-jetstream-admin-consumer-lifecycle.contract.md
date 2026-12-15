@@ -39,7 +39,7 @@ a delivery loop that the lifecycle does not need.
 `JetStreamAdminAD2Contract.lean` is the scenario driver, run from the
 `examples/jetstream-admin` package. Its fixture step sends the leaf
 `Api.Stream.CreateRequest` for `AD2_STREAM` through
-`Nats.Transport.TCP.Client.request` on the connection the public client also
+`TransportBridge.Client.request` on the connection the public client also
 uses, and treats a transport failure, a missing answer, an undecodable reply or
 a refusal as setup failure rather than as an assertion. The driver retains the
 public create's typed result, then sends the leaf `Api.Consumer.InfoRequest`

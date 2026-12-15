@@ -6,15 +6,18 @@ defaultTargets = ["jetstream-dlq-caller", "jetstream-dlq-server"]
 
 # The example uses the packages from outside: the core for the JetStream model,
 # the service policy, the runtime loop and the administration/acknowledgement
-# values, and the TCP transport for the socket and the submit route.  It
+# values, and the LeanIn transport for the socket and the submit route.  It
 # imports only published modules.
 [[require]]
 name = "nats"
 path = "../.."
 
 [[require]]
-name = "transport-tcp"
-path = "../../packages/transport-tcp"
+name = "transport-leanin"
+path = "../../packages/transport-leanin"
+
+[[lean_lib]]
+name = "TransportBridge"
 
 # The work payload, the stream and consumer configurations, the dedupe-key
 # reader, the dead-letter subject and the administration exchanges the entry
@@ -22,7 +25,7 @@ path = "../../packages/transport-tcp"
 [[lean_lib]]
 name = "JetStreamDlqSupport"
 
-# The TCP operations the push runtime is parameterized over, and the settlement
+# The LeanIn operations the push runtime is parameterized over, and the settlement
 # commands they publish.
 [[lean_lib]]
 name = "JetStreamDlqTransport"
@@ -42,10 +45,12 @@ name = "JetStreamDlqTrace"
 [[lean_exe]]
 name = "jetstream-dlq-caller"
 root = "JetStreamDlqCaller"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 
 [[lean_exe]]
 name = "jetstream-dlq-server"
 root = "JetStreamDlqServer"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 
 # A test-only executable: the live duplicate-delivery contract.  It is an
 # in-process library caller that runs the policy over the example's own binding
@@ -55,6 +60,7 @@ root = "JetStreamDlqServer"
 [[lean_exe]]
 name = "jetstream-dlq-duplicate-contract"
 root = "JetStreamDlqDuplicateContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 
 # A test-only executable: the live dead-letter contract.  It is an in-process
 # library caller that runs the policy over the example's own binding with a
@@ -65,6 +71,7 @@ root = "JetStreamDlqDuplicateContract"
 [[lean_exe]]
 name = "jetstream-dlq-dead-letter-contract"
 root = "JetStreamDlqDeadLetterContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 
 # A test-only executable: the live dedupe-bound contract.  It is an in-process
 # library caller that runs one policy with a small capacity over a burst, and
@@ -74,3 +81,4 @@ root = "JetStreamDlqDeadLetterContract"
 [[lean_exe]]
 name = "jetstream-dlq-eviction-contract"
 root = "JetStreamDlqEvictionContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]

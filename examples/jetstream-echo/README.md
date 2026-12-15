@@ -159,8 +159,8 @@ three as separate steps:
 - `Nats/JetStream/Fetch.lean` and `Nats/JetStream/Fetch/Receive.lean` for the
   pull request's options, its typed statuses, and the pure receive machine this
   worker's fetch drives.
-- `packages/transport-tcp/NatsTransport/Client.lean` for `Client.fetch` and
-  `Client.publishWithReply`, and `packages/transport-tcp/tests/` for the
-  scenarios that pin them.
+- `packages/transport-leanin/NatsTransport/LeanIn/Client.lean` for `Client.fetch`
+  and `Client.publish`, and `packages/transport-leanin/tests/` for the
+  contracts that pin them.
 - `examples/jetstream-kv/README.md` and `examples/jetstream-object/README.md`
   for the key-value and object-store layers built on the same base layer.

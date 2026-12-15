@@ -5,15 +5,18 @@ licenseFiles = ["../../LICENSE"]
 defaultTargets = ["jetstream-echo-server", "jetstream-echo-client"]
 
 # The examples use the packages from outside: the core for the JetStream model
-# and the administration/acknowledgement values, the TCP transport for the
+# and the administration/acknowledgement values, the LeanIn transport for the
 # socket and the pull-consumer fetch.  They import only published modules.
 [[require]]
 name = "nats"
 path = "../.."
 
 [[require]]
-name = "transport-tcp"
-path = "../../packages/transport-tcp"
+name = "transport-leanin"
+path = "../../packages/transport-leanin"
+
+[[lean_lib]]
+name = "TransportBridge"
 
 # The worker lives in a library module so both entry points — the ordinary
 # server and the test-only fault server — run one implementation of the
@@ -24,10 +27,12 @@ name = "JetStreamEchoWorker"
 [[lean_exe]]
 name = "jetstream-echo-server"
 root = "JetStreamEchoServer"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 
 [[lean_exe]]
 name = "jetstream-echo-client"
 root = "JetStreamEchoClient"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 
 # A test-only executable: the same worker with a publisher whose first echo
 # publication is refused, so the failed-publish settlement can be observed
@@ -36,3 +41,18 @@ root = "JetStreamEchoClient"
 [[lean_exe]]
 name = "jetstream-echo-fault-server"
 root = "JetStreamEchoFaultServer"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+
+# Native scenario drivers; scripts/test.sh builds the selected one by name.
+[[lean_exe]]
+name = "jetstream-echo-contract"
+root = "JetStreamEchoContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-echo-nak-contract"
+root = "JetStreamEchoNakContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-echo-term-contract"
+root = "JetStreamEchoTermContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]

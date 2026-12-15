@@ -50,7 +50,7 @@ namespace JetStreamDlqEvictionContract
 
 open Lean
 open Nats
-open Nats.Transport.TCP
+open TransportBridge
 open Nats.JetStream
 open Nats.JetStream.Ack
 open Nats.JetStream.Service
@@ -128,7 +128,7 @@ private def brokerPort (args : List String) : IO UInt16 := do
 
 /-- Start one client against the broker, under its own inbox namespace. -/
 private def startClient (port : UInt16) (inboxId : String) : IO Client := do
-  match ← Nats.Transport.TCP.start { host := "127.0.0.1", port, inboxId } with
+  match ← TransportBridge.start { host := "127.0.0.1", port, inboxId } with
   | .ok client => pure client
   | .error error =>
     throw (IO.userError s!"the client could not start: {error.message}")
@@ -148,7 +148,7 @@ private def ensureAll (client : Client) : IO Unit := do
 
 /-- Subscribe one inbox on the observer client, failing loudly on a refusal. -/
 private def subscribeInbox (client : Client) (inbox : String) :
-    IO Nats.Transport.TCP.Subscription := do
+    IO TransportBridge.Subscription := do
   match ← client.subscribe inbox with
   | .ok subscription => pure subscription
   | .error error =>
@@ -181,7 +181,7 @@ private def textOf (message : Nats.Msg) : String :=
   | none => s!"<a payload of {message.payload.size} bytes that is not UTF-8 text>"
 
 /-- Every message the subscription's mailbox already holds, in arrival order. -/
-private partial def drain (subscription : Nats.Transport.TCP.Subscription) :
+private partial def drain (subscription : TransportBridge.Subscription) :
     IO (List String) := do
   let rec go (acc : List String) : IO (List String) := do
     match ← subscription.tryNext with
@@ -191,9 +191,9 @@ private partial def drain (subscription : Nats.Transport.TCP.Subscription) :
 
 /-- Take every message each subscription's mailbox already holds, appending to
 the readings already collected for it. -/
-private def drainEach (subscriptions : List Nats.Transport.TCP.Subscription)
+private def drainEach (subscriptions : List TransportBridge.Subscription)
     (readings : List (List String)) : IO (List (List String)) := do
-  let rec go : List (Nats.Transport.TCP.Subscription × List String) →
+  let rec go : List (TransportBridge.Subscription × List String) →
       IO (List (List String))
     | [] => pure []
     | (subscription, receipts) :: rest => do
@@ -210,7 +210,7 @@ the fifth may legitimately never be answered.  The last reading is returned
 whether or not the wait completed, so a missing receipt is reported by the
 scenario's own assertion rather than by this wait. -/
 private partial def awaitInboxReceipts
-    (subscriptions : List Nats.Transport.TCP.Subscription) (required : Nat)
+    (subscriptions : List TransportBridge.Subscription) (required : Nat)
     (deadline : Nat) (readings : List (List String)) : IO (List (List String)) := do
   let readings ← drainEach subscriptions readings
   if (readings.take required).all (fun receipts => !receipts.isEmpty) then
@@ -543,7 +543,7 @@ private def runScenario (args : List String) : IO UInt32 := do
       try
         let counter ← IO.mkRef (0 : Nat)
         let policy ← Nats.JetStream.Service.Policy.new policyConfig
-        let binding : Service.Binding Client Nats.Transport.TCP.Subscription ClientError :=
+        let binding : Service.Binding Client TransportBridge.Subscription ClientError :=
           { JetStreamDlq.binding (JetStreamDlq.clientResult client) with
             handler := fun message address => do
               counter.modify (· + 1)
@@ -590,4 +590,4 @@ end JetStreamDlqEvictionContract
 
 /-- The scenario's entry point. -/
 def main (args : List String) : IO UInt32 :=
-  JetStreamDlqEvictionContract.runScenario args
+  TransportBridge.runMain (JetStreamDlqEvictionContract.runScenario args)

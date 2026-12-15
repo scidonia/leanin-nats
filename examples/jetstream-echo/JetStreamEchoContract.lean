@@ -34,13 +34,13 @@
   publication's own body.  Every child process and client connection is torn
   down however the run ends.
 -/
-import NatsTransport
+import TransportBridge
 import Nats.JetStream.Api
 import Nats.JetStream.Fetch
 import Nats.JetStream.Ack.Protocol
 import Lean.Data.Json
 
-open Nats.Transport.TCP
+open TransportBridge
 open Nats.JetStream
 open Std
 open Std.Async
@@ -71,9 +71,7 @@ private def clientBinary : String := ".lake/build/bin/jetstream-echo-client"
 
 /-- Sleep for a number of milliseconds without blocking the runtime's thread. -/
 private def sleepMillis (milliseconds : Nat) : IO Unit :=
-  Async.block do
-    let sleep ← Sleep.mk (Std.Time.Millisecond.Offset.ofNat milliseconds)
-    Sleep.wait sleep
+  IO.sleep milliseconds.toUInt32
 
 /-- Poll `ready` until it holds or `deadline` passes. -/
 private partial def pollUntil (deadline : Nat) (ready : IO Bool) : IO Bool := do
@@ -472,7 +470,7 @@ private def exercise (client : Client) (port : UInt16) : IO Unit := do
 
 /-- Start the observing client against the broker. -/
 private def startObserver (port : UInt16) : IO Client := do
-  match ← Nats.Transport.TCP.start
+  match ← TransportBridge.start
       { host := "127.0.0.1", port, inboxId := "contracts-jetstream-echo" } with
   | .ok client => pure client
   | .error error => throw (IO.userError s!"the observing client could not start: {error}")
@@ -511,4 +509,5 @@ private def run (args : List String) : IO UInt32 := do
 end JetStreamEchoContract
 
 /-- The scenario's entry point. -/
-def main (args : List String) : IO UInt32 := JetStreamEchoContract.run args
+def main (args : List String) : IO UInt32 :=
+  TransportBridge.runMain (JetStreamEchoContract.run args)

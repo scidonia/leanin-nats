@@ -43,11 +43,11 @@
   The trace is read from `NATS_JETSTREAM_SERVICE_BROKER_LOG`, which the harness
   sets when it starts the broker with `-DV`.
 -/
-import NatsTransport
+import TransportBridge
 import Nats.JetStream.Api
 import Nats.JetStream.Ack.Protocol
 
-open Nats.Transport.TCP
+open TransportBridge
 open Nats.JetStream
 open Std
 open Std.Async
@@ -111,9 +111,7 @@ private def callerBinary : String := ".lake/build/bin/jetstream-service-caller"
 
 /-- Sleep for a number of milliseconds without blocking the runtime's thread. -/
 private def sleepMillis (milliseconds : Nat) : IO Unit :=
-  Async.block do
-    let sleep ← Sleep.mk (Std.Time.Millisecond.Offset.ofNat milliseconds)
-    Sleep.wait sleep
+  IO.sleep milliseconds.toUInt32
 
 /-- Poll `ready` until it holds or `deadline` passes. -/
 private partial def pollUntil (deadline : Nat) (ready : IO Bool) : IO Bool := do
@@ -353,8 +351,19 @@ where
       | .error _ => none
     | .error _ => none
 
+/-- Whether a trace row records a line the server sent to the client. -/
+private def outboundRow (row : TraceRow) : Bool :=
+  row.text.startsWith "->> "
+
+/-- The payload paired with a header row: the next row on the same connection
+in the same direction. -/
+private def pairedPayload? (header : TraceRow) (rest : List TraceRow) : Option String :=
+  match rest.find? (fun row => outboundRow row == outboundRow header) with
+  | some row => payloadText? row.text
+  | none => none
+
 /-- Every inbound publication the trace records, paired with the payload row
-that follows it on the same connection. -/
+that follows it in the same direction on the same connection. -/
 private def inboundEntries (rows : List TraceRow) : List InboundEntry :=
   (traceCids rows).flatMap fun cid =>
     let rec collect : List TraceRow → List InboundEntry
@@ -362,11 +371,8 @@ private def inboundEntries (rows : List TraceRow) : List InboundEntry :=
       | header :: rest =>
         match inboundPublication? header.text with
         | some publication =>
-          match rest with
-          | payload :: _ =>
-            { ordinal := header.ordinal, cid, publication, body := payloadText? payload.text } ::
-              collect rest
-          | [] => [{ ordinal := header.ordinal, cid, publication, body := none }]
+          { ordinal := header.ordinal, cid, publication, body := pairedPayload? header rest } ::
+            collect rest
         | none => collect rest
     collect (rowsFor rows cid)
 
@@ -945,7 +951,7 @@ private def startCaller (port : UInt16) (body : String) : IO Caller := do
 
 /-- Start the observing client against the broker. -/
 private def startObserver (port : UInt16) : IO Client := do
-  match ← Nats.Transport.TCP.start
+  match ← TransportBridge.start
       { host := "127.0.0.1", port, inboxId := "contracts-jetstream-service-js2" } with
   | .ok client => pure client
   | .error error => throw (IO.userError s!"the observing client could not start: {error.message}")
@@ -996,4 +1002,5 @@ private def runScenario (args : List String) : IO UInt32 := do
 end JetStreamServiceJS2Contract
 
 /-- The scenario's entry point. -/
-def main (args : List String) : IO UInt32 := JetStreamServiceJS2Contract.runScenario args
+def main (args : List String) : IO UInt32 :=
+  TransportBridge.runMain (JetStreamServiceJS2Contract.runScenario args)

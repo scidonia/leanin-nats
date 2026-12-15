@@ -39,7 +39,7 @@ supplies the socket.
   the state a caller can act on (`:222-260`).
 
 `JetStreamObjectTcp.lean` is the example's adapter and its default target. It
-supplies the `Broker` from an already-started `Nats.Transport.TCP.Client`,
+supplies the `Broker` from an already-started `TransportBridge.Client`,
 mapping that client's request, publish, acknowledged publish and pull
 operations onto the seam (`:53-71`); it maps a request that produced no
 message — a deadline, no responder, or a close before the answer — to words
@@ -104,7 +104,7 @@ caller-supplied fake broker.
 | JO1, object operations | `JetStreamObjectContract.lean` | an isolated `nats-server` v2.15.3 with JetStream enabled and a temporary store directory | the created bucket's stream settings; a 300 KiB object stored as chunks of 131072, 131072 and 45056 bytes; `get` returning the submitted bytes and digest; `list` holding the object before deletion and nothing after; and `delete` removing the chunks and tombstoning the metadata, with affirmative pre-delete controls for both absence detectors |
 | JO2, failed chunk purge | `JetStreamObjectPurgeFailureContract.lean` | a caller-supplied fake `Nats.JetStream.Object.Broker`; no broker process, socket or external file | `delete` returning `Error.purgeFailed` naming the object, after a tombstone publication whose decoded payload is a deleted zero-byte zero-chunk record and which is placed before the purge request to `$JS.API.STREAM.PURGE.OBJ_jo2`; a success control returns `.ok ()` with the same order |
 | JO3, metadata watch | `JetStreamObjectWatchContract.lean` | the isolated real broker | a `.new` metadata watch delivering the put of `jo3-object`, its delete, and a later put of `jo3-sentinel` as typed `Watch.Entry` values, with each mutation confirmed in `list` before the pull and the watch stopped afterwards |
-| JO4, bucket lifecycle | `JetStreamObjectBucketLifecycleContract.lean` | the isolated real broker plus a second TCP observer issuing raw stream-info and stream-update requests | `bucketStatus` reporting the creation's settings and the stored object's state; `updateBucket` applying the requested max bytes while `allow_rollup_hdrs` and a seeded `description` survive; `deleteBucket` leaving the stream reported not found to the independent observer |
+| JO4, bucket lifecycle | `JetStreamObjectBucketLifecycleContract.lean` | the isolated real broker plus a second LeanIn observer issuing raw stream-info and stream-update requests | `bucketStatus` reporting the creation's settings and the stored object's state; `updateBucket` applying the requested max bytes while `allow_rollup_hdrs` and a seeded `description` survive; `deleteBucket` leaving the stream reported not found to the independent observer |
 | JO5, link metadata | `JetStreamObjectLinkContract.lean` | the isolated real broker | `link` and `bucketLink` storing targets readable through public `metadata`: an object link carrying `some targetName` and a bucket link carrying `none`, both naming the supplied target bucket |
 | JO6, seal refusal | `JetStreamObjectSealContract.lean` | the isolated real broker | `seal` succeeding and a later `put` returning exactly `Error.api` with status `400` and error code `some 10109`, the sealed-stream refusal, while the stored message count and last sequence are unchanged across it |
 | JO7, metadata update | `JetStreamObjectMetadataUpdateContract.lean` | the isolated real broker | `update` replacing the description and user-metadata map; the reread metadata reporting the supplied values while `nuid`, `size`, `chunks` and `digest` stay unchanged; and the bucket's message count and first sequence preserved with `last_seq` advanced by exactly one |
@@ -143,8 +143,9 @@ nix develop -c bash examples/jetstream-object/scripts/test.sh JO8
 — JO1 and JO3–JO8 — starts an isolated broker, takes its kernel-chosen port
 from the readiness line, and passes that port to the driver as its first
 argument and in `NATS_JETSTREAM_OBJECT_PORT` (`:140-186`); JO2 starts no broker
-and takes no port (`:187-193`). Both paths run the selected driver through
-`lake env lean --run` under a 120-second timeout, and the exit trap removes the
+and takes no port (`:187-193`). The broker-backed paths build the selected
+native driver and run `.lake/build/bin/<driver>` under a 120-second timeout;
+JO2 remains the core-only `lake env lean --run` path. The exit trap removes the
 broker process and the store directory on every path out, including an
 interrupted run (`:122-136`). An unknown selector exits 2, and an absent driver
 fails the run (`:112-115`, `:179-183`, `:188-191`), so a wrong selector cannot
@@ -162,20 +163,19 @@ cd examples/jetstream-object
 nix develop ../.. -c lake build
 ```
 
-A scenario driver is not a default target; the script runs the selected one
-through `lake env lean --run`. JO1's Running section gives the direct form for
-an already-started broker, which passes that broker's port as the driver's first
-argument
+A broker-backed scenario driver is a native non-default target; the script
+builds the selected one and runs it. JO1's Running section gives the direct
+form for an already-started broker, which passes that broker's port as the
+driver's first argument
 (`examples/jetstream-object/tests/JO1-jetstream-object-operations.contract.md:144-157`);
 JO2's takes no port
 (`examples/jetstream-object/tests/JO2-jetstream-object-purge-failure.contract.md:90-101`).
 JO3–JO8 each start through the same selector with their contract's own Running
 section.
 
-The workspace gate runs JO1 and JO2 as separate steps
-(`scripts/check.sh:113-117`) beside the JetStream KV example's seven
-(`scripts/check.sh:92-111`). The remaining six object selectors run through
-`scripts/test.sh` and are not wired into that gate.
+The workspace gate runs JO1-JO8 as separate steps
+(`scripts/check.sh:186-200`) beside the JetStream KV example's ten
+(`scripts/check.sh:166-184`). Each selector runs through `scripts/test.sh`.
 
 ## See also
 

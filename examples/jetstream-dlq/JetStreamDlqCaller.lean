@@ -31,7 +31,7 @@ import Nats.JetStream.Service.Policy.Model
 namespace JetStreamDlq
 
 open Lean
-open Nats.Transport.TCP
+open TransportBridge
 open Nats.JetStream.Service.Policy
 open Std
 open Std.Async
@@ -70,24 +70,27 @@ The subscription is raced against a timer, so an answer that never arrives is
 reported instead of waiting forever.  A message the transport already handed
 over when the timer wins is still taken: the deadline never discards a
 delivery. -/
-def waitFor (subscription : Subscription) (timeoutMs : Nat) : IO Wait := do
-  let timer ← Async.block do
-    let timer ← Sleep.mk (Std.Time.Millisecond.Offset.ofNat timeoutMs)
-    return Sleep.selector timer
-  let arriving : Selectable Wait :=
-    { selector := subscription.nextSelector
-      cont := fun
+private partial def waitForLoop (client : Client) (subscription : Subscription)
+    (deadline : Nat) : IO Wait := do
+  match ← subscription.tryNext with
+  | some message => pure (.message message)
+  | none =>
+    match ← client.pollClosedDetailed with
+    | some _ =>
+      match ← subscription.tryNext with
+      | some message => pure (.message message)
+      | none => pure .closed
+    | none =>
+      if (← IO.monoMsNow) ≥ deadline then
+        match ← subscription.tryNext with
         | some message => pure (.message message)
-        | none => pure .closed }
-  let expiring : Selectable Wait :=
-    { selector := timer, cont := fun () => pure .deadline }
-  match ← Async.block (Selectable.one #[arriving, expiring]) with
-  | .deadline =>
-    match ← subscription.tryNext with
-    | some message => return .message message
-    | none => return .deadline
-  | .message message => return .message message
-  | .closed => return .closed
+        | none => pure .deadline
+      else
+        IO.sleep 10
+        waitForLoop client subscription deadline
+
+def waitFor (client : Client) (subscription : Subscription) (timeoutMs : Nat) : IO Wait := do
+  waitForLoop client subscription ((← IO.monoMsNow) + timeoutMs)
 
 /-- Print the service's answer body. -/
 def reportAnswer (inbox : String) (message : Nats.Msg) : IO UInt32 := do
@@ -158,7 +161,7 @@ def run (args : List String) : IO UInt32 := do
       | .ok () =>
         IO.eprintln s!"submitted on {workSubject} with Idempotency-Key {key}; \
           waiting on {subject}"
-        match ← waitFor subscription answerTimeoutMs with
+        match ← waitFor client subscription answerTimeoutMs with
         | .message message =>
           let _ ← client.close
           if mode == "fail" then
@@ -177,4 +180,4 @@ def run (args : List String) : IO UInt32 := do
 end JetStreamDlq
 
 /-- The entry point: `jetstream-dlq-caller [ok|fail] [payload] [port]`. -/
-def main (args : List String) : IO UInt32 := JetStreamDlq.run args
+def main (args : List String) : IO UInt32 := TransportBridge.runMain (JetStreamDlq.run args)

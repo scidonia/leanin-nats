@@ -5,21 +5,39 @@ licenseFiles = ["../../LICENSE"]
 defaultTargets = ["JetStreamAdmin"]
 
 # The example uses the packages from outside: the core for the transport-neutral
-# administration client and the TCP transport for the socket.  It imports only
-# published modules, and the transport stays in the example rather than in the
-# core client.
+# administration client and the LeanIn transport for the socket.  It imports
+# only published modules, and the transport stays in the example rather than in
+# the core client.
 [[require]]
 name = "nats"
 path = "../.."
 
 [[require]]
-name = "transport-tcp"
-path = "../../packages/transport-tcp"
+name = "transport-leanin"
+path = "../../packages/transport-leanin"
+
+[[lean_lib]]
+name = "TransportBridge"
 
 # The library target is `JetStreamAdmin`; its root module is the adapter
-# `JetStreamAdminSupport`, and the default glob for that root builds it.  The
-# scenario drivers are not library roots: `scripts/test.sh` runs them through
-# `lake env lean --run`, and no executable and no driver is a default target.
+# `JetStreamAdminSupport`, and the default glob for that root builds it. The
+# scenario drivers are native non-default executables built by `scripts/test.sh`.
 [[lean_lib]]
 name = "JetStreamAdmin"
 roots = ["JetStreamAdminSupport"]
+
+# The scenario drivers are native executables because they reach the LeanIn
+# transport's native runtime. They are not default targets; scripts/test.sh
+# builds the selected one by name.
+[[lean_exe]]
+name = "jetstream-admin-ad1-contract"
+root = "JetStreamAdminAD1Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-admin-ad2-contract"
+root = "JetStreamAdminAD2Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-admin-ad3-contract"
+root = "JetStreamAdminAD3Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]

@@ -10,19 +10,20 @@
 
   Each negative scenario keeps a good subscriber on the same subject, then asks
   the broker to accept a credential that must fail.  The refusal must be the
-  transport's fatal `-ERR` carrying `Authorization Violation`, and the good
-  subscriber's close-then-`next` must yield nothing, which is the "no delivery"
-  side of the observation.
+  transport's fatal `-ERR` carrying `Authorization Violation`, observed either
+  as a refused `Client.start` or as a terminal cause after the marker
+  publication, and the good subscriber's close-then-`next` must yield nothing,
+  which is the "no delivery" side of the observation.
 -/
 import NatsAuthNKey
 import Nats.Connection
-import NatsTransport
+import TransportBridge
 import Transport
 
 namespace NatsAuthNKeyTest.Live
 
 open NatsAuthNKeyTest
-open Nats.Transport.TCP
+open TransportBridge
 
 /-- The input the live script supplies: the two broker ports and the generated
 seed, credentials and JWT texts. -/
@@ -205,14 +206,12 @@ def refusal (name : String) (port : UInt16)
                     let _ ← subscriber.close
                     check name false
                       s!"the refused client's marker publish was refused locally, so no delivery was attempted: {error.message}"
-                | .error (.transport cause) => do
-                  let _ ← subscriber.close
-                  check name false
-                    s!"the refused client never started, so no marker publish was attempted (start: {cause})"
                 | .error error => do
                   let _ ← subscriber.close
-                  check name false
-                    s!"the refused client never started, so no marker publish was attempted: {error.message}"
+                  let delivered ← subscription.next
+                  check name
+                    (mentions error.message "Authorization Violation" && delivered.isNone)
+                    s!"expected the refused start to report Authorization Violation and no delivery, got start error {repr error.message} and {repr delivered}"
 
 /-- The signer a bearer JWT must never reach. -/
 def bearerSigner : Nats.Auth.Signer := fun _ _ =>

@@ -31,14 +31,14 @@
   example acts on are read; a member that is present with the wrong type is a
   refusal rather than a default.
 -/
-import NatsTransport
+import TransportBridge
 import Nats.JetStream.Api
 import Lean.Data.Json
 
 namespace JetStreamService
 
 open Lean
-open Nats.Transport.TCP
+open TransportBridge
 open Nats.JetStream
 
 /-- The work a caller submits: the application inbox to answer on and the body

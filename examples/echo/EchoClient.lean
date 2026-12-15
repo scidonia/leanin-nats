@@ -10,9 +10,9 @@
   Run a broker and `echo-server` first, then `echo-client [payload] [port]`
   (defaults: `hello, nats`, 4222).
 -/
-import NatsTransport
+import TransportBridge
 
-open Nats.Transport.TCP
+open TransportBridge
 
 /-- The payload the first argument names, or `hello, nats`. -/
 def payloadOf (args : List String) : String :=
@@ -22,7 +22,7 @@ def payloadOf (args : List String) : String :=
 def portOf (args : List String) : UInt16 :=
   ((args.drop 1).head?.bind String.toNat?).getD 4222 |>.toUInt16
 
-def main (args : List String) : IO UInt32 := do
+def run (args : List String) : IO UInt32 := do
   let payload := payloadOf args
   let port := portOf args
   match ← start { host := "127.0.0.1", port } with
@@ -43,3 +43,6 @@ def main (args : List String) : IO UInt32 := do
     | .error refusal =>
       IO.eprintln s!"the request was refused: {refusal.message}"
       return 1
+
+/-- The entry point: `echo-client [payload] [port]`. -/
+def main (args : List String) : IO UInt32 := TransportBridge.runMain (run args)

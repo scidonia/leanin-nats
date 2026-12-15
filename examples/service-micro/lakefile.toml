@@ -5,15 +5,18 @@ licenseFiles = ["../../LICENSE"]
 defaultTargets = ["micro-server", "micro-client"]
 
 # The example uses the packages from outside: the core for the micro protocol
-# and the service model, the TCP transport for the socket.  It imports only
+# and the service model, the LeanIn transport for the socket.  It imports only
 # published modules.
 [[require]]
 name = "nats"
 path = "../.."
 
 [[require]]
-name = "transport-tcp"
-path = "../../packages/transport-tcp"
+name = "transport-leanin"
+path = "../../packages/transport-leanin"
+
+[[lean_lib]]
+name = "TransportBridge"
 
 # The definition is a library so the server entry point and a contract driver
 # build the same service value.
@@ -23,7 +26,19 @@ name = "MicroService"
 [[lean_exe]]
 name = "micro-server"
 root = "MicroServer"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 
 [[lean_exe]]
 name = "micro-client"
 root = "MicroClient"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+
+# Native contract drivers; scripts/test.sh builds the selected one by name.
+[[lean_exe]]
+name = "micro-service-contract"
+root = "tests.MicroServiceContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "micro-json-escaping"
+root = "tests.MicroJsonEscaping"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]

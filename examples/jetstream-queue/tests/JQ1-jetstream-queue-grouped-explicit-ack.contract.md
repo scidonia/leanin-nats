@@ -3,11 +3,11 @@
 ## JQ1
 
 - **Actor:** a caller driving `Nats.JetStream.Runtime.Push.run` directly for
-  the queue example's explicit-ack push consumer: two independent TCP workers
+  the queue example's explicit-ack push consumer: two independent LeanIn workers
   with `ConsumerConfig.deliver_group = some "s2-workers"`, then a finite batch
   of distinctly tagged payloads; and the same caller running a no-group
   control on a second fresh broker.
-- **Boundary:** the caller's public `Push.run` use with real TCP `Push.Ops`,
+- **Boundary:** the caller's public `Push.run` use with real LeanIn `Push.Ops`,
   observed at the brokers' verbose `SUB`, delivery and `PUB` traces and at the
   caller-supplied handler effects.
 - **Given:** a fresh `nats-server` JetStream process with its own temporary
@@ -52,7 +52,7 @@ subject `queue.deliver`, durable consumer `queue-worker`, explicit
 acknowledgements — but constructs `Push.Config` from a `ConsumerConfig` so the
 configured `deliver_group` is the value the runtime is asked to use. Its
 `Push.Ops` is a fresh literal that sets both the subject-only and the
-queue-aware subscription routes, the second through the TCP client's
+queue-aware subscription routes, the second through the LeanIn client's
 `subscribeWithQueue`; the only fixed input is `nowMs := pure 0`, so no
 acknowledgement wait expires during a run. The handler records the payload and
 the delivery's raw reply from the worker whose client subscribed, and returns
@@ -92,10 +92,9 @@ From the repository root:
 
     nix develop -c bash examples/jetstream-queue/scripts/test.sh JQ1
 
-The harness prints the observed `nats-server` version and builds only the
-existing `JetStreamServicePush` target in `examples/jetstream-service`, which
-carries the core and the TCP transport; the driver is compiled and run from
-that environment. The observations are scoped to `nats-server: v2.15.3`.
+The harness prints the observed `nats-server` version, builds the native
+`jetstream-queue-jq1-contract` driver in this example's Lake package and runs
+it from that package. The observations are scoped to `nats-server: v2.15.3`.
 
 A run prints one line per phase. The control phase prints `PASS` when its
 subject-only `SUB`, one delivery, one handler invocation and one raw-reply

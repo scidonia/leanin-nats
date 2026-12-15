@@ -7,7 +7,7 @@
 
   A delivery's `reply` subject is the consumer's acknowledgement address, not a
   route back to the caller, so the caller holds an inbox of its own and names it
-  in the work payload (`{"reply": "<inbox>", "body": "<text>"}`).  The TCP
+  in the work payload (`{"reply": "<inbox>", "body": "<text>"}`).  The LeanIn
   transport's submit route subscribes that inbox before it publishes, carries a
   `Nats-Msg-Id` header on the publication, and waits for two independent
   answers under one bounded deadline: the stream's publish acknowledgement and
@@ -25,13 +25,13 @@
   diagnostics go to stderr.
 -/
 import JetStreamServiceSupport
-import NatsTransport.JetStream
+import TransportBridge
 import Nats.JetStream.Submit
 
 namespace JetStreamService
 
 open Nats
-open Nats.Transport.TCP
+open TransportBridge
 open Nats.JetStream
 
 /-- How long the caller waits for both the storage acknowledgement and the
@@ -92,7 +92,7 @@ def run (args : List String) : IO UInt32 := do
         return 1
       | .ok client => do
         let outcome ←
-          Nats.Transport.TCP.JetStream.submit client submission inbox resultTimeoutMs
+          TransportBridge.JetStream.submit client submission inbox resultTimeoutMs
         let _ ← client.close
         match outcome with
         | .error problem =>
@@ -128,4 +128,4 @@ def run (args : List String) : IO UInt32 := do
 end JetStreamService
 
 /-- The entry point: `jetstream-service-caller <push|pull> [payload] [port]`. -/
-def main (args : List String) : IO UInt32 := JetStreamService.run args
+def main (args : List String) : IO UInt32 := TransportBridge.runMain (JetStreamService.run args)

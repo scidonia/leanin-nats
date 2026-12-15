@@ -51,7 +51,7 @@ absent after a successful deletion.
 
 `JetStreamAdminAD3Contract.lean` is the scenario driver, run from the
 `examples/jetstream-admin` package. Its setup sends the leaf stream-create and
-consumer-create requests through `Nats.Transport.TCP.Client.request` on the
+consumer-create requests through `TransportBridge.Client.request` on the
 connection the public client also uses, then sends the matching leaf info
 requests and checks the returned names. A transport failure, a missing answer,
 an undecodable reply or a refusal at any of those steps is setup failure rather

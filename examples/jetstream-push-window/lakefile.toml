@@ -5,21 +5,25 @@ licenseFiles = ["../../LICENSE"]
 defaultTargets = ["jetstream-push-window-contract"]
 
 # The example uses the packages from outside: the core for the JetStream
-# delivery engine, the push runtime and the acknowledgement values, and the TCP
-# transport for the socket, the subscription and the settlement publication.
-# It imports only published modules.
+# delivery engine, the push runtime and the acknowledgement values, and the
+# LeanIn transport for the socket, the subscription and the settlement
+# publication.  It imports only published modules.
 [[require]]
 name = "nats"
 path = "../.."
 
 [[require]]
-name = "transport-tcp"
-path = "../../packages/transport-tcp"
+name = "transport-leanin"
+path = "../../packages/transport-leanin"
 
-# The live contract driver: it runs one isolated real broker and drives the
-# push runtime's order, default and zero cases.  The fake-transport cap driver
+[[lean_lib]]
+name = "TransportBridge"
+
+# The native contract driver: it runs one isolated real broker and drives the
+# push runtime's order, default and zero cases. The fake-transport cap mode
 # asserts the bounded in-flight window and its settlement order without a
-# broker.  They are the package's targets, so `lake build` builds both drivers.
+# broker. It is the package's default target.
 [[lean_exe]]
 name = "jetstream-push-window-contract"
 root = "JetStreamPushWindowContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]

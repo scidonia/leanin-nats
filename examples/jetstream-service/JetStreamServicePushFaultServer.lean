@@ -23,7 +23,7 @@
 -/
 import JetStreamServicePush
 
-open Nats.Transport.TCP
+open TransportBridge
 
 namespace JetStreamService.PushFault
 
@@ -48,7 +48,9 @@ def firstRefused (client : Client) (refused : IO.Ref Bool) : ResultPublish :=
 end JetStreamService.PushFault
 
 /-- The entry point: `jetstream-service-push-fault-server [port]`. -/
-def main (args : List String) : IO UInt32 := do
+def run (args : List String) : IO UInt32 := do
   let refused ← IO.mkRef false
   JetStreamService.runWith
     (fun client => JetStreamService.PushFault.firstRefused client refused) args
+
+def main (args : List String) : IO UInt32 := TransportBridge.runMain (run args)

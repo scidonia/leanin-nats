@@ -11,7 +11,7 @@
   stream is setup, not a caller operation.
   Given: bucket `KV2B`; key `alpha` absent before the first create; two
   distinct byte payloads; a fixture stream `KV_KV2SMALL` over
-  `$KV.KV2SMALL.>` with `max_msg_size` 16, created through the same TCP
+  `$KV.KV2SMALL.>` with `max_msg_size` 16, created through the same LeanIn
   transport.
   When: create-if-absent `"KV2SMALL" "oversize"` with a 64-byte payload and
   assert the generic API error before continuing; then create-if-absent
@@ -85,9 +85,9 @@ private def config : BucketConfig :=
   { name := bucketName }
 
 /-- The transport error type this driver's host reports. -/
-private abbrev TransportError := Nats.Transport.TCP.ClientError
+private abbrev TransportError := TransportBridge.ClientError
 
-/-- A KV client over the example's TCP host. -/
+/-- A KV client over the example's LeanIn host. -/
 private abbrev KvClient := Client TransportError
 
 /-- The bytes of a value as printable text with their exact size. -/
@@ -143,9 +143,9 @@ This is setup, not a caller operation: a transport failure, a request without
 an answer, a reply that does not decode as a stream-create response, or a
 refusal is the run's own failure rather than an assertion the scenario makes.
 -/
-private def ensureSmallStream (tcp : Nats.Transport.TCP.Client) :
+private def ensureSmallStream (tcp : TransportBridge.Client) :
     IO (Except String Unit) := do
-  match ← Nats.Transport.TCP.Client.request tcp fixtureSubject fixtureBody with
+  match ← TransportBridge.Client.request tcp fixtureSubject fixtureBody with
   | .error error =>
     return .error s!"the KV_KV2SMALL fixture stream admin request failed: {repr error}"
   | .ok (.error error) =>
@@ -168,7 +168,7 @@ private def ensureSmallStream (tcp : Nats.Transport.TCP.Client) :
 /-- The scenario: the small fixture stream's negative control first, then one
 caller's create-if-absent, get, second create-if-absent and get, in that order,
 through the same public client. -/
-private def exercise (client : KvClient) (tcp : Nats.Transport.TCP.Client) :
+private def exercise (client : KvClient) (tcp : TransportBridge.Client) :
     ExceptT String IO Unit := do
   ensureSmallStream tcp
 
@@ -275,4 +275,5 @@ private def run (args : List String) : IO UInt32 := do
 end JetStreamKvKV2Contract
 
 /-- The scenario's entry point. -/
-def main (args : List String) : IO UInt32 := JetStreamKvKV2Contract.run args
+def main (args : List String) : IO UInt32 :=
+  TransportBridge.runMain (JetStreamKvKV2Contract.run args)

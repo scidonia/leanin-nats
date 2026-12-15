@@ -53,9 +53,9 @@ private def config : BucketConfig :=
   { name := bucketName, history := 3, storage := .file }
 
 /-- The transport error type this driver's host reports. -/
-private abbrev TransportError := Nats.Transport.TCP.ClientError
+private abbrev TransportError := TransportBridge.ClientError
 
-/-- A KV client over the example's TCP host. -/
+/-- A KV client over the example's LeanIn host. -/
 private abbrev KvClient := Client TransportError
 
 /-- The bytes of a value as printable text with their exact size. -/
@@ -215,4 +215,5 @@ private def run (args : List String) : IO UInt32 := do
 end JetStreamKvKV1Contract
 
 /-- The scenario's entry point. -/
-def main (args : List String) : IO UInt32 := JetStreamKvKV1Contract.run args
+def main (args : List String) : IO UInt32 :=
+  TransportBridge.runMain (JetStreamKvKV1Contract.run args)

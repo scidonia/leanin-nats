@@ -1,6 +1,6 @@
 # Service micro protocol
 
-A micro service answered by the core over TCP. A service definition — name,
+A micro service answered by the core over the LeanIn transport. A service definition — name,
 version, description, metadata and endpoints — answers the discovery subjects
 `$SRV.PING`, `$SRV.INFO` and `$SRV.STATS` with the protocol's JSON, and each
 endpoint's work is counted. The definition is a library, the server serves it,
@@ -25,8 +25,8 @@ member; and discovery answers exact keys only, with no wildcard subscription.
 | `scripts/test.sh` | the harness that builds the package, starts an isolated broker where a scenario needs one, and runs one selected driver |
 
 The example's Lake package is `examples-service-micro`. Its default targets are
-the two executables, and it requires the core and `transport-tcp` by path, so
-nothing needs installing. It imports only published modules.
+the two executables, and it requires the core and `transport-leanin` by path,
+so nothing needs installing. It imports only published modules.
 
 ## Run it
 
@@ -209,8 +209,8 @@ connection or a transport, and the clock and counter effects are the caller's
 - `Nats/Service/Session.lean` for the exact-key responder session the service
   routing comes from, and `Nats/Service/Handler.lean` for the contract, handler
   and typed answer the endpoints are written with.
-- `packages/transport-tcp/NatsTransport/Service.lean` for the TCP serving loop
-  and `Responder.drain`.
+- `packages/transport-leanin/NatsTransport/LeanIn/Service.lean` for the LeanIn
+  serving loop and `Responder.drain`.
 - `tests/SM1-micro-ping.contract.md` through
   `tests/SM6-micro-reserved-subject.contract.md` for the scenario contracts,
   and `tests/MicroJsonEscaping.lean` for the escaping check's own description.

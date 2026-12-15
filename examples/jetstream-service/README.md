@@ -13,8 +13,8 @@ a submit with no stream to store it is refused rather than retained, and the
 caller reports that nothing was subscribed to store the publication and exits
 `1`.
 
-All three executables reach the broker over TCP at `127.0.0.1` on the port
-argument, so the broker this example addresses is a local one.
+All three executables reach the broker over the LeanIn transport at `127.0.0.1`
+on the port argument, so the broker this example addresses is a local one.
 
 ## The executables
 
@@ -194,7 +194,7 @@ they expect the flake's shell, which supplies `nats-server`.
    connect; the broker listens on `4222` and prints `Server is ready`; leave it
    running.
 
-2. Build the package from its own directory. It fetches the core and the TCP
+2. Build the package from its own directory. It fetches the core and the LeanIn
    transport by path, so nothing needs installing:
 
    ```bash
@@ -313,7 +313,7 @@ check-supplied clock. They exercise selected loop paths but do not prove generic
 runtime IO completion or settlement, a broker acknowledgement or a delivery
 guarantee. JS1–JS4 and JSB1–JSB2 remain separate `nats-server` v2.15.3 broker
 observations. `Nats.JetStream.Submit` is model-checked in
-`NatsTest/JetStream/Submit.lean`. The TCP submit adapter is not an advertised
+`NatsTest/JetStream/Submit.lean`. The LeanIn submit adapter is not an advertised
 route; JS1–JS3 exercise its `submit` path through `JetStreamServiceCaller` under
 this service's local `nats-server` v2.15.3 scenarios — service-composition
 coverage, not a dedicated adapter-package broker contract.
@@ -339,7 +339,7 @@ redelivery, breach, or hang rates are measured.
   configuration it forwards, each mode's settings, the settlement every handler
   outcome publishes, the promise boundary, and the result-before-settlement
   rule.
-- `JetStreamServiceTransport.lean` for the TCP operations the bindings are
+- `JetStreamServiceTransport.lean` for the LeanIn operations the bindings are
   parameterized over, the queue-group subscription a consumer's `deliver_group`
   selects, and the settlement bodies they publish.
 - `JetStreamServiceCaller.lean` for the submit, the two answers it requires and
@@ -348,8 +348,8 @@ redelivery, breach, or hang rates are measured.
 - `Nats/JetStream/Runtime/Push.lean` and `Nats/JetStream/Runtime/Pull.lean` for
   the unbounded and bounded push dispatch and the completion-paced pull loop,
   and `Nats/JetStream/Submit.lean` with
-  `packages/transport-tcp/NatsTransport/JetStream.lean` for the submit that
-  waits for both answers.
+  `packages/transport-leanin/NatsTransport/LeanIn/JetStream.lean` for the submit
+  that waits for both answers.
 - `examples/jetstream-echo/README.md` for the smaller worker-and-client pair
   built on the same base layer, and `examples/jetstream-kv/README.md` and
   `examples/jetstream-object/README.md` for the store-shaped clients.

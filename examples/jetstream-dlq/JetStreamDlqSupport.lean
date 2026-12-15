@@ -33,14 +33,14 @@
   caller-named header is not the server's dedupe id, so both messages are stored
   and both are delivered — which is the situation the policy's store exists for.
 -/
-import NatsTransport
+import TransportBridge
 import Nats.JetStream.Api
 import Lean.Data.Json
 
 namespace JetStreamDlq
 
 open Lean
-open Nats.Transport.TCP
+open TransportBridge
 open Nats.JetStream
 
 /-- The work a caller submits: the application inbox to answer on, the body the

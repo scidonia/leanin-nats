@@ -2,7 +2,7 @@
   A fake NATS peer: one local socket, one literal `INFO`, one `CONNECT` read
   back.
 
-  It is not `nats-server` and makes no external call.  It exists so the TCP
+  It is not `nats-server` and makes no external call.  It exists so the LeanIn
   client's real start path — socket, greeting, handshake, `CONNECT` write — can
   be observed with deterministic bytes.  The `CONNECT` is parsed as a JSON
   object, and only the authentication fields are decoded, so an assertion binds

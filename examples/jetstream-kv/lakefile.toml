@@ -5,20 +5,64 @@ licenseFiles = ["../../LICENSE"]
 defaultTargets = ["JetStreamKv"]
 
 # The example uses the packages from outside: the core for the KV client and
-# the TCP transport for the socket.  It imports only published modules, and the
-# transport stays in the example rather than in the core client.
+# the LeanIn transport for the socket.  It imports only published modules, and
+# the transport stays in the example rather than in the core client.
 [[require]]
 name = "nats"
 path = "../.."
 
 [[require]]
-name = "transport-tcp"
-path = "../../packages/transport-tcp"
+name = "transport-leanin"
+path = "../../packages/transport-leanin"
+
+[[lean_lib]]
+name = "TransportBridge"
 
 # The library target is `JetStreamKv`; its root module is the adapter
-# `JetStreamKvSupport`, and the default glob for that root builds it.  The
-# scenario drivers are not library roots: `scripts/test.sh` runs them through
-# `lake env lean --run`, and no executable and no driver is a default target.
+# `JetStreamKvSupport`, and the default glob for that root builds it. The
+# scenario drivers are native non-default executables built by `scripts/test.sh`.
 [[lean_lib]]
 name = "JetStreamKv"
 roots = ["JetStreamKvSupport"]
+
+# Native scenario drivers; scripts/test.sh builds the selected one by name.
+[[lean_exe]]
+name = "jetstream-kv-kv1-contract"
+root = "JetStreamKvKV1Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-kv-kv2-contract"
+root = "JetStreamKvKV2Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-kv-kv3-contract"
+root = "JetStreamKvKV3Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-kv-kv4-contract"
+root = "JetStreamKvKV4Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-kv-kv5-contract"
+root = "JetStreamKvKV5Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-kv-kv6-contract"
+root = "JetStreamKvKV6Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-kv-kv7-contract"
+root = "JetStreamKvKV7Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-kv-kv8-contract"
+root = "JetStreamKvKV8Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-kv-kv9-contract"
+root = "JetStreamKvKV9Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-kv-kv10-contract"
+root = "JetStreamKvKV10Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]

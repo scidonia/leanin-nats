@@ -9,4 +9,4 @@
 import JetStreamDlqWorker
 
 /-- The entry point: `jetstream-dlq-server [port]`. -/
-def main (args : List String) : IO UInt32 := JetStreamDlq.run args
+def main (args : List String) : IO UInt32 := TransportBridge.runMain (JetStreamDlq.run args)

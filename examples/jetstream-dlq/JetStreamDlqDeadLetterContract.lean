@@ -52,7 +52,7 @@ namespace JetStreamDlqDeadLetterContract
 
 open Lean
 open Nats
-open Nats.Transport.TCP
+open TransportBridge
 open Nats.JetStream
 open Nats.JetStream.Ack
 open Nats.JetStream.Service
@@ -109,7 +109,7 @@ private def brokerPort (args : List String) : IO UInt16 := do
 
 /-- Start one client against the broker, under its own inbox namespace. -/
 private def startClient (port : UInt16) (inboxId : String) : IO Client := do
-  match ← Nats.Transport.TCP.start { host := "127.0.0.1", port, inboxId } with
+  match ← TransportBridge.start { host := "127.0.0.1", port, inboxId } with
   | .ok client => pure client
   | .error error =>
     throw (IO.userError s!"the client could not start: {error.message}")
@@ -130,7 +130,7 @@ private def ensureAll (client : Client) : IO Unit := do
 /-- Subscribe one subject on the observer client, failing loudly on a
 refusal. -/
 private def subscribeOn (client : Client) (subject : String) :
-    IO Nats.Transport.TCP.Subscription := do
+    IO TransportBridge.Subscription := do
   match ← client.subscribe subject with
   | .ok subscription => pure subscription
   | .error error =>
@@ -164,7 +164,7 @@ private def textOf (message : Nats.Msg) : String :=
   | none => s!"<a payload of {message.payload.size} bytes that is not UTF-8 text>"
 
 /-- Every message the subscription's mailbox already holds, in arrival order. -/
-private partial def drain (subscription : Nats.Transport.TCP.Subscription) :
+private partial def drain (subscription : TransportBridge.Subscription) :
     IO (List String) := do
   let rec go (acc : List String) : IO (List String) := do
     match ← subscription.tryNext with
@@ -473,7 +473,7 @@ private def runScenario (args : List String) : IO UInt32 := do
         let counter ← IO.mkRef (0 : Nat)
         let times ← IO.mkRef ([] : List Nat)
         let policy ← Nats.JetStream.Service.Policy.new JetStreamDlq.policyConfig
-        let binding : Service.Binding Client Nats.Transport.TCP.Subscription ClientError :=
+        let binding : Service.Binding Client TransportBridge.Subscription ClientError :=
           { JetStreamDlq.binding (JetStreamDlq.clientResult client) with
             handler := fun message address => do
               let now ← IO.monoMsNow
@@ -514,4 +514,4 @@ end JetStreamDlqDeadLetterContract
 
 /-- The scenario's entry point. -/
 def main (args : List String) : IO UInt32 :=
-  JetStreamDlqDeadLetterContract.runScenario args
+  TransportBridge.runMain (JetStreamDlqDeadLetterContract.runScenario args)

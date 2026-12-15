@@ -44,7 +44,7 @@ at that point and must report `num_ack_pending > 0`; the control delivery is
 acknowledged on its own reply subject, and the same field must return to zero.
 That control is the positive observation of the detector the final zero depends
 on, and it uses the same durable consumer the caller's work uses. The driver
-then restarts the worker, settles two observations through the public TCP client
+then restarts the worker, settles two observations through the public LeanIn client
 — the work submission on `echo.>` and the delivery on the caller's inbox space —
 and runs `.lake/build/bin/jetstream-echo-client` with the payload and the
 broker's port under a bounded wait. The inbox operand is the `reply` member of
@@ -72,9 +72,10 @@ and runs the driver:
     nix develop -c bash examples/jetstream-echo/scripts/test.sh
 
 Or, with an already-started `nats-server -js` whose port is known, from the
-example package after `lake build`:
+example package after building the native driver:
 
-    lake env lean --run JetStreamEchoContract.lean <port>
+    lake build jetstream-echo-contract
+    ./.lake/build/bin/jetstream-echo-contract <port>
 
 The scenario is verified against `nats-server: v2.15.3` as provided by the
 flake's shell; the acknowledgement-position and JetStream API claims are scoped

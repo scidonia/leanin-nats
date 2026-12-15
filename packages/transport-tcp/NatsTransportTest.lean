@@ -1,2 +1,0 @@
-import NatsTransportTest.Suite
-import NatsTransportTest.Main

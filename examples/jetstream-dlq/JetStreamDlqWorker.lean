@@ -50,7 +50,7 @@ import Nats.JetStream.Service.Policy
 namespace JetStreamDlq
 
 open Nats
-open Nats.Transport.TCP
+open TransportBridge
 open Nats.JetStream
 open Nats.JetStream.Runtime
 open Nats.JetStream.Service
@@ -114,7 +114,7 @@ transport's operations, the handler, and the publication of its optional
 result.  The publication surface accepts any subject, so the policy's dead
 letter travels through it too. -/
 def binding (publishResult : ResultPublish) :
-    Service.Binding Client Nats.Transport.TCP.Subscription ClientError where
+    Service.Binding Client TransportBridge.Subscription ClientError where
   spec := dlqSpec
   mode := .push pushOps none
   handler := handleDelivery

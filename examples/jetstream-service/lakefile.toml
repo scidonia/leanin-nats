@@ -6,23 +6,26 @@ defaultTargets = ["jetstream-service-caller", "jetstream-service-push-server",
   "jetstream-service-pull-server"]
 
 # The example uses the packages from outside: the core for the JetStream model,
-# the runtime loops and the administration/acknowledgement values, and the TCP
-# transport for the socket, the publish acknowledgement and the submit route.
-# It imports only published modules.
+# the runtime loops and the administration/acknowledgement values, and the
+# LeanIn transport for the socket, the publish acknowledgement and the submit
+# route.  It imports only published modules.
 [[require]]
 name = "nats"
 path = "../.."
 
 [[require]]
-name = "transport-tcp"
-path = "../../packages/transport-tcp"
+name = "transport-leanin"
+path = "../../packages/transport-leanin"
+
+[[lean_lib]]
+name = "TransportBridge"
 
 # The work payload, the stream and consumer configurations, and the
 # administration exchanges the entry points use.
 [[lean_lib]]
 name = "JetStreamServiceSupport"
 
-# The TCP operations the runtime loops are parameterized over: the push
+# The LeanIn operations the runtime loops are parameterized over: the push
 # and pull surfaces, and the settlement commands they publish.
 [[lean_lib]]
 name = "JetStreamServiceTransport"
@@ -40,14 +43,17 @@ name = "JetStreamServicePull"
 [[lean_exe]]
 name = "jetstream-service-caller"
 root = "JetStreamServiceCaller"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 
 [[lean_exe]]
 name = "jetstream-service-push-server"
 root = "JetStreamServicePushServer"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 
 [[lean_exe]]
 name = "jetstream-service-pull-server"
 root = "JetStreamServicePullServer"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 
 # A test-only executable: the same push worker with a publisher whose first
 # result publication is refused, so the refused publication's redelivery and
@@ -56,6 +62,7 @@ root = "JetStreamServicePullServer"
 [[lean_exe]]
 name = "jetstream-service-push-fault-server"
 root = "JetStreamServicePushFaultServer"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 
 # A test-only executable: the live binding contract.  It is an in-process
 # library caller that binds push and pull services through
@@ -65,6 +72,7 @@ root = "JetStreamServicePushFaultServer"
 [[lean_exe]]
 name = "jetstream-service-binding-contract"
 root = "JetStreamServiceBindingContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
 
 # A test-only executable: the live push-window contract.  It is an in-process
 # library caller that runs the service binding in push mode over the example's
@@ -74,3 +82,20 @@ root = "JetStreamServiceBindingContract"
 [[lean_exe]]
 name = "jetstream-service-push-window-contract"
 root = "JetStreamServicePushWindowContract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+
+# Native scenario drivers for JS1-JS3; scripts/test.sh builds the selected
+# one by name. JS4 drives only the pull server's process boundary and keeps
+# the interpreter runner.
+[[lean_exe]]
+name = "jetstream-service-js1-contract"
+root = "JetStreamServiceJS1Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-service-js2-contract"
+root = "JetStreamServiceJS2Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]
+[[lean_exe]]
+name = "jetstream-service-js3-contract"
+root = "JetStreamServiceJS3Contract"
+moreLinkArgs = ["-luv", "-lssl", "-lcrypto"]

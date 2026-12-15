@@ -20,7 +20,7 @@
   `JetStreamDlqWorker`, `JetStreamDlqServer` or `JetStreamDlqCaller`, so the
   shipped example path carries no test module.
 -/
-import NatsTransport
+import TransportBridge
 import Nats.JetStream.Ack.Protocol
 import Lean.Data.Json
 
@@ -298,27 +298,40 @@ structure Publication where
   body : String
   deriving Repr
 
+/-- Whether a trace row records a line the server sent to the client. -/
+private def outboundRow (row : TraceRow) : Bool :=
+  row.text.startsWith "->> "
+
+/-- The payload paired with a publication frame: the next row on the same
+connection in the same direction.  The broker traces the two directions from
+different goroutines, so a line of the other direction can sit between a
+header and its payload. -/
+private def pairedPayload? (direction : Direction) (rest : List TraceRow) : Option String :=
+  let outbound := match direction with
+    | .outbound => true
+    | .inbound => false
+  match rest.find? (fun row => outboundRow row == outbound) with
+  | some row => payloadText? row.text
+  | none => none
+
 /-- Every publication on one connection, in that connection's order, each
-paired only with the payload line that follows it on the same connection and
-accepted only when the declared size agrees. -/
+paired with the next payload line in the same direction on the same connection,
+and accepted only when the declared size agrees. -/
 def publicationsFor (rows : List TraceRow) (cid : Nat) : List Publication :=
   let rec collect : List TraceRow → List Publication
     | [] => []
     | row :: rest =>
       match frame? row with
       | some frame =>
-        match rest with
-        | payload :: _ =>
-          match payloadText? payload.text with
-          | some traced =>
-            match bodyOf frame.headerSize frame.totalSize traced with
-            | .ok body =>
-              { ordinal := frame.ordinal, cid := frame.cid, direction := frame.direction,
-                subject := frame.subject, reply := frame.reply,
-                headerSize := frame.headerSize, body } :: collect rest
-            | .error _ => collect rest
-          | none => collect rest
-        | [] => []
+        match pairedPayload? frame.direction rest with
+        | some traced =>
+          match bodyOf frame.headerSize frame.totalSize traced with
+          | .ok body =>
+            { ordinal := frame.ordinal, cid := frame.cid, direction := frame.direction,
+              subject := frame.subject, reply := frame.reply,
+              headerSize := frame.headerSize, body } :: collect rest
+          | .error _ => collect rest
+        | none => collect rest
       | none => collect rest
   collect (rowsFor rows cid)
 
@@ -334,9 +347,7 @@ def ackPublication? (publication : Publication) : Option Ack.AckAddress :=
 
 /-- Sleep for a number of milliseconds without blocking the runtime's thread. -/
 def sleepMillis (milliseconds : Nat) : IO Unit :=
-  Async.block do
-    let sleep ← Sleep.mk (Std.Time.Millisecond.Offset.ofNat milliseconds)
-    Sleep.wait sleep
+  IO.sleep milliseconds.toUInt32
 
 /-- Poll `poll` until it produces a value or the monotonic `deadline` in
 milliseconds is reached.
