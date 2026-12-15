@@ -139,21 +139,21 @@ nix develop -c bash examples/jetstream-object/scripts/test.sh JO8
 ```
 
 `scripts/test.sh` selects the driver from its first argument, JO1 by default
-(`:78-116`), and builds the package first (`:138`). Every broker-backed driver
+(`:79-125`), and builds the package first (`:147-150`). Every broker-backed driver
 — JO1 and JO3–JO8 — starts an isolated broker, takes its kernel-chosen port
 from the readiness line, and passes that port to the driver as its first
-argument and in `NATS_JETSTREAM_OBJECT_PORT` (`:140-186`); JO2 starts no broker
-and takes no port (`:187-193`). The broker-backed paths build the selected
+argument and in `NATS_JETSTREAM_OBJECT_PORT` (`:152-198`); JO2 starts no broker
+and takes no port (`:199-205`). The broker-backed paths build the selected
 native driver and run `.lake/build/bin/<driver>` under a 120-second timeout;
 JO2 remains the core-only `lake env lean --run` path. The exit trap removes the
 broker process and the store directory on every path out, including an
-interrupted run (`:122-136`). An unknown selector exits 2, and an absent driver
-fails the run (`:112-115`, `:179-183`, `:188-191`), so a wrong selector cannot
+interrupted run (`:127-145`). An unknown selector exits 2, and an absent driver
+fails the run (`:121-124`, `:191-195`, `:200-203`), so a wrong selector cannot
 pass as a build-only success.
 
 A passing run prints one `PASS` line and exits `0`; a failure prints `FAIL` with
 the failed case and the observed values and exits `1`. The broker-backed runs
-print the broker's `--version` line first (`:143`).
+print the broker's `--version` line first (`:155`).
 
 To build only the adapter, change into the example's directory — it has no flake
 of its own — and select the repository's flake:
@@ -167,7 +167,7 @@ A broker-backed scenario driver is a native non-default target; the script
 builds the selected one and runs it. JO1's Running section gives the direct
 form for an already-started broker, which passes that broker's port as the
 driver's first argument
-(`examples/jetstream-object/tests/JO1-jetstream-object-operations.contract.md:144-157`);
+(`examples/jetstream-object/tests/JO1-jetstream-object-operations.contract.md:144-158`);
 JO2's takes no port
 (`examples/jetstream-object/tests/JO2-jetstream-object-purge-failure.contract.md:90-101`).
 JO3–JO8 each start through the same selector with their contract's own Running
@@ -183,7 +183,7 @@ The workspace gate runs JO1-JO8 as separate steps
   `tests/JO8-jetstream-object-link-get.contract.md` for the eight contracts,
   their fixtures and the observed-facts sections.
 - `examples/jetstream-kv/README.md` for the sibling key-value bucket client and
-  its seven live scenarios.
+  its ten live scenarios.
 - `Nats/JetStream/Object/Client.lean` for the exchange sequence of each
   operation, and `Nats/JetStream/Get.lean` for the shared message-get request and
   typed response the client reads metadata and chunks through.

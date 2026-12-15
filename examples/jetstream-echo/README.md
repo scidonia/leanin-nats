@@ -9,9 +9,9 @@ meet on a subscription — the work is stored in a stream and pulled by a durabl
 consumer, so work published after the stream exists waits there while the
 worker is down and is delivered to it when it runs. The other worked JetStream
 examples build on different parts of the same base layer:
-`examples/jetstream-kv/` supplies the key-value bucket client and its seven
+`examples/jetstream-kv/` supplies the key-value bucket client and its ten
 live scenarios, and `examples/jetstream-object/` supplies the object-store
-client and its two.
+client and its eight.
 
 ## What the pair shows
 

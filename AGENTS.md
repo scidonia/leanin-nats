@@ -80,7 +80,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 ```
 
 Its contracts live in its own `tests/`; the channel driver's other selectors
-(`tcp2`, `tls1`–`tls8`, `ws1`–`ws2`, `wsf`, `wss1`–`wss3`, `can5`, the `lbc*` set)
+(`tcp2`, `tcp3`, `tls1`–`tls8`, `ws1`–`ws13`, `wsf`, `wss1`–`wss3`, `can5`, the
+`lbc*` set and `l1c1`–`l1c4`)
 and the client's `tcp`, `tls`, `lifecycle`, `errors`, `ws`, `wss`, `fetch`,
 `cross-call`, `released-loop` and `reconnect-replay` selectors are listed in
 `packages/transport-leanin/README.md`, where the focused, non-default
@@ -90,9 +91,9 @@ deadlines on plaintext `tcp`; the `tcp` client contract also drives
 grouped delivery through `Client.subscribe`'s optional queue group. The package
 has a service driver: the five service entry points (`start`, `startMachine`,
 `startWildcard`, `startQueueGroup`, `startMachineQueueGroup`) are present, with
-the `service`, `machine`, `drain`, `failure` and `tls` selectors, and
-`service-without-hp4`, which runs the service relations without HP4. The
-`service` selector covers handler publishing for the IO `start` and
+the `service`, `machine`, `drain`, `failure`, `wildcard`, `overlap` and `tls`
+selectors, and `service-without-hp4`, which runs the service relations without
+HP4. The `service` selector covers handler publishing for the IO `start` and
 `startQueueGroup` routes via
 `packages/transport-leanin/tests/L4-service.contract.md`. Queue-group
 subscription and delivery topology, including same-subject distribution,

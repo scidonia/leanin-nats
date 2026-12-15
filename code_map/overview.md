@@ -300,8 +300,8 @@ service-micro and dead-letter examples' builds and their thirteen live steps
 (JQ1; PW1 and PW1-CAP; SM1–SM7; and JDP1–JDP3, selectors `duplicate`,
 `dead-letter` and `eviction`) as separate steps (`scripts/check.sh:145-259`).
 The `transport-leanin` contract drivers are listed explicitly: a partial selector
-list (full list: `scripts/check.sh:74-117,260-279`) — the plain tcp, ws, tls and
-wss channel and client selectors, the fetch run, the service, machine, drain and
+list (full list: `scripts/check.sh:74-117,260-279`) — the plain tcp and ws
+channel and client selectors, the fetch run, the service, machine, drain and
 failure selectors, and the broker-backed JetStream driver's selectors (`c1`–`c6`,
 `c7a`, `c7b`, `c8`, `c9`, `kv`, `object`, `flow`, `try-next`, `pull`, `push`,
 `broker`) run by default, while the channel TLS/`wss://` selectors and `wsf`
@@ -319,5 +319,5 @@ object examples) is skipped whole.
 - A claim in these pages is about this repository's code unless it names a document
   or a check as its source.
 - Nothing here describes a server or a later phase except to say it is absent. The
-  transport packages under `packages/` are outside this map except where the shared
+  transport package under `packages/` is outside this map except where the shared
   runtime is named; see [Boundaries](boundaries.md).

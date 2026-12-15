@@ -2,12 +2,13 @@
 
 > **Historical record.** This page records the package's roadmap and decisions
 > as they were written; it is not a current-state description. The repository
-> now pins LeanIn v0.9.2 at `10f532be87525381cd681fff1012ebaab7b8757b` with
+> now pins LeanIn v0.10.1 at `ec6b1f40544c9cc85df16b66decbe06ea97eab35` with
 > the inherited `sc_tls` v0.6.0 at
-> `de0adf131e4ee262e2ec9777b2f5fe9084857970`, and LeanIn's verified TLS is
-> that session's OpenSSL bridge. The earlier pins (`v0.9.1`,
-> `b365502`, `be15e0f`, `a8e1252`) and the `leanintls` wording below are the
-> earlier record. Current interface,
+> `de0adf131e4ee262e2ec9777b2f5fe9084857970`; the package's own `Tls.lean`
+> drives that session's OpenSSL bridge. The earlier pins (`v0.9.2` at
+> `10f532be87525381cd681fff1012ebaab7b8757b`, `v0.9.1`, `b365502`, `be15e0f`,
+> `a8e1252`) and the `leanintls` wording below are the earlier record.
+> Current interface,
 > selectors, service topology, TLS coverage, and the passing channel WSS2/C11
 > refusal `the server's certificate chain did not verify` with no untrusted
 > Upgrade are in `packages/transport-leanin/README.md`.

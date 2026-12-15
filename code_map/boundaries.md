@@ -357,10 +357,10 @@ The core library does not provide these, and no theorem is about them:
   caller read, the bytes a caller read and the deadlines a caller observed, and returns
   effects for the caller to carry out (`README.md`, "Status";
   `Nats/Client/Session.lean:1-78`). A `deliver` effect is the model's hand-over to its
-  caller, not a broker-delivery guarantee. The drivers are the optional packages —
+  caller, not a broker-delivery guarantee. The driver is the optional package
   `packages/transport-leanin`, over the shared `Http.WebSocket` codecs, LeanIn's
-  pinned TCP carrier and the package's verified TLS stream — and its client
-  retries an established loss and replays retained state using the shared pure
+  pinned TCP carrier and the package's verified TLS stream; its client retries an
+  established loss and replays retained state using the shared pure
   `Nats.Client.Recovery` decisions. None of that is in the core, which has no
   socket, timer or retry loop. Its `tls://` and `wss://` routes are verified by
   the package's own `Tls.lean` over the inherited `sc_tls` v0.6.0 session's

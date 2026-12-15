@@ -218,7 +218,8 @@ a replacement replays retained state. A retry waits the fixed wait plus a jitter
 sample — the `tls` bound on the direct-TLS and `wss://` carriers — dials the
 retained `Endpoint`, answers the replacement's `INFO`, replays the retained
 subscriptions, then writes the publications accepted while offline, then
-re-arms the flushes the caller queued, which is the TCP client's order. This
+re-arms the flushes the caller queued — the replay order the shared
+`Nats.Client.Recovery` policy states. This
 package keeps the dialling, timers, LeanIn task scheduling, I/O and carrier error
 mapping.
 
@@ -245,13 +246,13 @@ admitted command is appended whole.
 `.tls`, `.handshake`, `.command`, `.transport`, `.protocol`, `.peerClosed` and
 `.flushTimeout`, each carrying the lower typed value where one exists, plus the
 reconnect causes `.noServers`, `.reconnecting`, `.flushConnectionClosed` and
-`.reconnectBufferExceeded`, whose text is the TCP client's. `.fetchRequest`
+`.reconnectBufferExceeded`. `.fetchRequest`
 reports a pull refused before anything was sent — a stream or consumer name that
 is not a single subject token, or a request the encoder will not write.
-`.unsupportedScheme` is declared (`Client.lean:198`) and matched by
-`ClientError.message` (`Client.lean:233`) but never constructed at this
-revision, and its message is stale — it still says the client connects only TCP
-and TLS. It promises no scheme-rejection route: the client accepts the four
+`.unsupportedScheme` is declared (`Client.lean:205`) and matched by
+`ClientError.message` (`Client.lean:241-242`, whose text says the client
+connects `tcp`, `tls`, `ws` and `wss` endpoints) but never constructed at this
+revision. It promises no scheme-rejection route: the client accepts the four
 `Endpoint` constructors and parses no URL.
 
 The public operations are:
@@ -441,12 +442,17 @@ The channel driver's selectors, each from a contract's `Focused runs` block:
 | `tcp3` | one channel: a write from its owning carrier succeeds and is the peer's whole stream, while a write from a second carrier is refused with the typed pinned client cause |
 | `tls1` … `tls8` | direct TLS: greeting before the exchange, one-connection handshake, preface refusal, chain and name refusals, handshake bound, plaintext tail refusal, truncation, typed read failure |
 | `ws1`, `ws2` | plaintext WebSocket delivery and a refused Upgrade |
+| `ws3`–`ws5` | a malformed target is refused before the Upgrade with no peer bytes, a malformed server frame refuses the read and closes the channel for writes while a text refusal stays non-fatal, and a selected extension that was not offered is refused before the session starts |
+| `ws6`–`ws8` | adapter head-suffix acceptance, failed-Upgrade release-failure reporting and fatal-session release-failure reporting |
+| `ws9`–`ws11` | a closing adapter session fences overlapping closes, receives and writes |
+| `ws12`, `ws13` | a cancelled WebSocket receive retains its pending pong, before the write and during an in-flight send |
 | `wsf` | raw WebSocket framing tolerance against a plaintext broker listener: a PUB protocol header or payload split across two binary WebSocket messages stays one MSG, and a batched PUB plus PING answers MSG before PONG |
 | `wss1`, `wss2`, `wss3` | verified WebSocket delivery, untrusted chain, nested failure after TLS and Upgrade |
 | `can5` | two sequential closes succeed with one peer close exchange |
 | `lbc1tcp`, `lbc1tls`, `lbc1ws`, `lbc1wss` | a stop ends a pending read and consumes no byte |
 | `lbc2tcp`, `lbc2tls`, `lbc2ws`, `lbc2wss` | an expired deadline ends a pending read and consumes no byte |
 | `lbc4ws`, `lbc4wss` | a caller deadline crosses a pending WebSocket ping/pong |
+| `l1c1`–`l1c4` | public read admission on all four routes: overlapping reads refuse while the first reader keeps the peer bytes, stop and deadline recovery, end-of-stream release and operation-error release |
 
 With no selector the channel driver runs only the four success contracts —
 `tcp1`, `tls1`, `ws1` and `wss1` — and prints a summary line for each. It is
@@ -610,8 +616,10 @@ that skips verification.
   covered by `L4-service.contract.md`. The queue-group routes' subscription and
   delivery topology, including same-subject distribution, is not claimed, and
   the service topology outcomes C1, C2, C3, C5, C6 and C9 remain open. The
-  service driver carries the `service`, `machine`, `drain` and
-  `failure` contracts. The JetStream transport adapter
+  service driver's selectors include `service`, `machine`, `drain`, `failure`,
+  `wildcard`, `overlap`, `tls` and `service-without-hp4`; the gate runs
+  `service`, `machine`, `drain` and `failure` by default and `tls` in the slow
+  set. The JetStream transport adapter
   (`NatsTransport/LeanIn/JetStream.lean`) provides `publishWithAck` and
   `submit`. Key-value and object/object-chunk are reached only through the
   test-local hosts and brokers in
@@ -619,9 +627,13 @@ that skips verification.
   broker or route. Handler request/reply awaits the LeanIn v0.11.0 pin bump,
   tracked by leanin#73.
 - `scripts/check.sh` builds the four contract drivers and runs the plain TCP
-  and WebSocket channel selectors and the client's `tcp`, `ws`, `lifecycle`,
-  `errors`, `cross-call` and `released-loop` selectors plus the `fetch` run;
-  its TLS and `wss://` selectors are in the slow set
+  and WebSocket channel selectors, the client's `tcp`, `ws`, `lifecycle`,
+  `errors`, `cross-call` and `released-loop` selectors plus the `fetch` run, the
+  service `service`, `machine`, `drain` and `failure` selectors, and the
+  broker-backed JetStream driver's selectors (`c1`–`c6`, `c7a`, `c7b`, `c8`,
+  `c9`, `kv`, `object`, `flow`, `try-next`, `pull`, `push`, `broker`); the
+  channel TLS/`wss://` selectors and `wsf` probe, the client `tls`/`wss`
+  selectors and the service `tls` selector are in the slow set
   (`scripts/check-slow.sh` or `NATS_LEAN_SLOW=1`). The client's
   `reconnect-replay` and `reconnect-controls` selectors are not in that list, so
   the gate does not run the recovery or the retry-control contracts; their
