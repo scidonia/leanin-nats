@@ -170,7 +170,7 @@ and then ends by draining the work it already accepted. The service starts a
 fresh loop with a new horizon, and because the durable consumer's position is
 on the server, the handover loses no work. In the observed JS4 path, the local
 broker is killed while the pull server is connected; the server prints
-`the server closed the connection` on stderr and exits `1`. The runtime's
+`the peer closed the connection` on stderr and exits `1`. The runtime's
 causeless end is produced by a caller-owned `Client.close` (the core's
 `Session.close`), which the serving path does not call, so the pull
 command-line service has no clean stop to report.
@@ -275,7 +275,7 @@ port, or a missing driver — exits nonzero without that summary.
 | JS1, push completion | the result publication on the inbox the work payload named carries `push:` followed by that payload's body, it precedes the `+ACK` on that delivery's exact acknowledgement reply, and the push consumer's acknowledgement floor reaches the delivered stream sequence |
 | JS2, pull bounded window | every pull request on `$JS.API.CONSUMER.MSG.NEXT.SERVICE.pull-worker` asks for a batch of 1; two concurrent submissions each receive `pull:` followed by their own body on their own inbox; the worker never holds more than one delivery unsettled; and the broker describes `pull-worker` with `max_waiting` 4 and no delivery subject, while the same run's `push-worker` reports `service.deliver.push` |
 | JS3, failed-handler redelivery | the first delivery's acknowledgement reply receives the complete body `-NAK`, the same stream sequence is delivered again, exactly one result publication follows the retry on the payload's inbox, and it precedes the `+ACK` on the retried delivery |
-| JS4, pull failure exit | the pull server prints its ready line for the broker's port; after the driver sends the broker `SIGKILL`, the child exits nonzero and its stderr carries the transport-end diagnostic whose cause is exactly `the server closed the connection` |
+| JS4, pull failure exit | the pull server prints its ready line for the broker's port; after the driver sends the broker `SIGKILL`, the child exits nonzero and its stderr carries the transport-end diagnostic whose cause is exactly `the peer closed the connection` |
 | JSB1, binding order | for each answered delivery, push and pull alike, exactly one result arrives on the inbox its payload named, before exactly one `+ACK` on that delivery's raw reply on the service connection; the `.settle .term` item receives exactly one `+TERM` and no result; and both runs end `.ok .closed` |
 | JSB2, grouped and bounded push | the grouped consumer's traced `SUB` carries its queue group and six deliveries settle once each; the ungrouped consumer's `SUB` carries no group and its slow-handler burst peaks at exactly the configured two concurrent handlers |
 
