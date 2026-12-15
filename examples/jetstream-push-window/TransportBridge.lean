@@ -18,8 +18,10 @@ import NatsTransport.LeanIn.Client
 import NatsTransport.LeanIn.Service
 import NatsTransport.LeanIn.JetStream
 import Nats.Service.Session
+import LeanIn.Async
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Leaf
+import LeanIn.Runtime.Blocking
 import LeanIn.Runtime.Time
 import LeanIn.Task.Error
 import LeanIn.Task.Sync
@@ -298,22 +300,59 @@ end Client
 
 namespace Service
 
+/-- One core handler as a machine whose `respond` runs on a blocking-pool
+thread, so a handler that waits does not occupy a carrier step. -/
+private def blockingMachine (pool : Runtime.BlockingPool) (hooks : Runtime.Hooks)
+    (handler : Nats.Service.Handler) :
+    Nats.Transport.LeanIn.Service.MachineHandler Unit :=
+  { handler := handler
+    run := fun _ push () payload headers accepted completion => do
+      let job : LeanIn.Task.EAsync IO.Error
+          (Nats.Service.Answer handler.contract payload) :=
+        Runtime.spawnBlockingE pool hooks
+          (handler.respond payload headers accepted)
+      LeanIn.Async.awaitOp push job fun result =>
+        match result with
+        | .ok answer => completion.done answer
+        | .error error => completion.fail error }
+
+/-- The distinct subjects in first-appearance order. -/
+private def uniqueSubjects (subjects : List String) : List String :=
+  subjects.foldl (fun seen subject =>
+    if seen.contains subject then seen else seen ++ [subject]) []
+
 /-- A running service responder. -/
 structure Responder where
   inner : Nats.Transport.LeanIn.Service.Responder
+  pool : Runtime.BlockingPool
 
-/-- Start serving a core service over a client. -/
+/-- Start serving a core service over a client.  The core handlers are bound
+to the machine route and each `respond` runs on a blocking-pool thread; the
+pool is wide enough for several handlers to be in flight at once, so one held
+handler does not starve another subject's answer. -/
 def start (client : Client) (service : Nats.Service.Service) (subjects : List String) :
     IO (Except ClientError Responder) := do
-  match ← runClient (Nats.Transport.LeanIn.Service.start client.inner service subjects) with
-  | .ok inner => pure (.ok { inner })
-  | .error error => pure (.error error)
+  let hooks <- Runtime.Hooks.new
+  let pool <- Runtime.BlockingPool.new 8
+  let subjects := uniqueSubjects subjects
+  let bundles := subjects.filterMap fun subject =>
+    (service.handlerFor subject).map fun handler =>
+      blockingMachine pool hooks handler
+  match ← runClient
+      (Nats.Transport.LeanIn.Service.startMachine client.inner () bundles subjects) with
+  | .ok inner => pure (.ok { inner, pool })
+  | .error error => do
+    Runtime.BlockingPool.shutdown pool
+    pure (.error error)
 
 namespace Responder
 
-/-- Stop admitting requests and wait for accepted work. -/
-def drain (responder : Responder) : IO (Except ClientError Unit) :=
-  runClient (Nats.Transport.LeanIn.Service.Responder.drain responder.inner)
+/-- Stop admitting requests and wait for accepted work, then release the
+handler pool. -/
+def drain (responder : Responder) : IO (Except ClientError Unit) := do
+  let outcome <- runClient (Nats.Transport.LeanIn.Service.Responder.drain responder.inner)
+  Runtime.BlockingPool.shutdown responder.pool
+  pure outcome
 
 /-- The next fault a serving loop reported, or `none` once the queue ended. -/
 def nextFault (responder : Responder) : IO (Option String) :=
