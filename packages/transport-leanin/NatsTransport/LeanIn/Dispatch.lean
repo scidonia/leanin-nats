@@ -3,25 +3,29 @@ import Nats.Client.Recovery
 import Nats.Connection
 import Nats.Headers
 import Nats.Msg
+import NatsTransport.LeanIn.Tls
+import LeanIn.Net.Tcp
 import LeanIn.Runtime.Basic
-import LeanIn.Runtime.Net
 import LeanIn.Runtime.Time
 import LeanIn.Task.Sync
 
 /-!
-# The born-pinned dispatch connection support
+# The dispatch connection support
 
 One NATS connection episode is owned by one carrier from birth. `start` dials
-with `LeanIn.Runtime.connectPinned` (shape A: the `PinnedConn` handle lives for
-the whole connection episode, the body's return closes the socket, and the
-typed `PinnedBodyExit.done` / `.lost` result is what the retry loop consumes).
-A successful body return is the connection ending on its own — the clean close —
-while a pinned-channel failure or body error is the connection-lost arm that the
-retry loop re-dials under the pure `Nats.Client.Recovery` policy. A protocol
-failure is a normal body return with the protocol's own cause, so it is never
-mistaken for a redial.
+through the unified byte-transport abstraction: plain TCP connects a
+`LeanIn.Net.Tcp.PinnedClient` and uses `PinnedClient.transport`; direct TLS
+connects the same way, reads the plaintext `INFO` preface with
+`Tls.readPrefaceUntil`, upgrades the handle with `Tls.start`, and uses
+`Tls.Stream.transport`. The owning carrier is the handle's owner for the whole
+episode. A clean body end is the connection ending on its own; a carrier failure
+or body error is the connection-lost arm that the retry loop re-dials under the
+pure `Nats.Client.Recovery` policy. A protocol failure is a normal body end with
+the protocol's own cause, so it is never mistaken for a redial. Teardown closes
+the selected transport and classifies a close failure as the lost arm, as a
+body error combined with a close error is also lost.
 
-Inside the pinned body one owner loop holds every connection value: the
+Inside the owner loop one Task computation holds every connection value: the
 `Nats.Client.Session.State` is carried through the loop and advanced only there,
 the owner is the sole socket reader and sole socket writer, and its effects run
 in order. Control items (subscribe, unsubscribe, publish, flush, close) arrive
@@ -37,20 +41,24 @@ order: each read chunk is fed to `Nats.Client.Session.feed`, whose splitter
 keeps partial frames buffered until the rest arrives, so frames are applied in
 the order their bytes arrived.
 
-**The live reader and leanin's abandoned-read rule.** The live loop uses one
-persistent reader task (`liveReader`) per connection body instead of racing a
-fresh `PinnedConn.recv?` arm against each control wake. The reader submits one
-stop-raced read at a time, appends the resulting `ReadOutcome` to the owner's
-read-outcome queue under its mutex, resolves the owner wake cell, and only then
-issues the next read. No read is ever abandoned or reticketed: bytes arriving in
-a wake-to-reissue window belong to the one in-flight read, are appended to the
-queue, and are drained by the owner in append order before `Session.feed` sees
-the next outcome. The owner loop installs the wake cell, drains a queued control
-or takes the oldest read outcome, and for a plain data frame with no wire effects
-or due flush waiters feeds the core session and offers delivery heads in the same
-owner-lane step. `finishStop` cancels the reader task when the body stops; the
-connection close settles a pending receive and the cancelled continuation is
-skipped.
+**The live reader and the no-loss read discipline.** The live loop uses one
+persistent reader task (`liveReader`) per connection body. The reader calls the
+transport's size-aware selectable read (`Transport.recvSized?`) once at a time,
+appends the resulting `ReadOutcome` to the owner's read-outcome queue under its
+mutex, resolves the owner wake cell, and only then issues the next read. The
+stop task passed to the carrier is never resolved while the episode is live, so
+no read is stopped or reissued across a control wake: bytes arriving in a
+wake-to-reissue window remain in the carrier's `ReadSlot` and are drained by the
+persistent reader in order before `Session.feed` sees the next outcome. The
+owner loop installs the wake cell, drains a queued control or takes the oldest
+read outcome, and for a plain data frame with no wire effects or due flush
+waiters feeds the core session and offers delivery heads in the same owner-lane
+step. `finishStop` cancels the reader task when the body stops; the transport
+close settles the parked read and the cancelled continuation is skipped. The
+underlying `PinnedClient` and `Tls.Stream` read-slot stop/deadline contract is
+the `lbc1tcp`/`lbc2tcp`/`lbc1tls`/`lbc2tls` family (a stop or deadline ends the
+pending read without consuming a byte, and any retained suffix stays for the
+next read).
 
 **Subscription homes.** A public push subscription created with
 `Episode.subscribeWithHandler` carries its affinity in the subscribe control
@@ -83,7 +91,7 @@ never a silent drop): the correlation names a home, a shared worker, or an
 accepted pending id; the item carries the handler-issued publication list in
 append order and an ack, a completion transition, or a handler fault. The owner
 drains one item at a time; an ack updates home readiness inline, while a
-completion or fault runs as a separate owner-lane Pinned batch computation so
+completion or fault runs as a separate owner-lane Task batch computation so
 the event loop keeps draining controls and read events while the batch awaits a
 publication seam, a socket write, or a failure callback. The batch encodes and
 writes each queued publication in order (using the core session's publish
@@ -104,19 +112,24 @@ open Nats
 
 /-! ## Configuration and typed results -/
 
-/-- What a born-pinned dispatch connection needs to reach a server.
+/-- What a dispatch connection needs to reach a server.
 
-`address` is the already-resolved socket address `Runtime.connectPinned` dials.
-`credential` and `signer` are the core connection's values for `CONNECT`, and
-`carrierTlsEstablished` states the carrier's verified-TLS fact for the session's
-greeting check (false for the plaintext pinned TCP carrier this slice dials).
-`recovery` is the pure `Nats.Client.Recovery.Config` the retry loop consults.
-`readSize` is the maximum bytes one socket read asks for; it is a byte count.
+`address` is the already-resolved socket address `Tcp.PinnedClient.connect`
+dials. `tls` carries the host name used to verify a direct-TLS server and the
+trust configuration when the endpoint is `tls://`; `none` is the plain TCP
+carrier. `credential` and `signer` are the core connection's values for
+`CONNECT`, and `carrierTlsEstablished` states the carrier's verified-TLS fact
+for the session's greeting check. `recovery` is the pure
+`Nats.Client.Recovery.Config` the retry loop consults. `readSize` is the maximum
+bytes one byte-transport read asks for; it is a byte count.
 -/
 structure Config where
-  /-- The resolved address the born-pinned connection dials. -/
+  /-- The resolved address the TCP client dials. -/
   address : Std.Net.SocketAddress
-  /-- The dial timeout in milliseconds passed to `Runtime.connectPinned`. -/
+  /-- Direct-TLS setup: the host name verified by `Tls.start` and its trust
+  configuration. `none` selects plain TCP. -/
+  tls : Option (String × Tls.Config) := none
+  /-- The dial/preface timeout in milliseconds. -/
   connectTimeoutMs : UInt32 := 10000
   /-- The credential `CONNECT` carries, when there is one. -/
   credential : Option Nats.Connection.Credential := none
@@ -124,25 +137,28 @@ structure Config where
   signer : Nats.Auth.Signer := Nats.Connection.noSigner
   /-- The token the core builds request inboxes from. -/
   inboxId : String := "transport"
-  /-- Whether the carrier established verified TLS before the greeting. The
-  pinned TCP carrier of this slice is plaintext, so this stays false here. -/
+  /-- Whether the carrier established verified TLS before the greeting. It is
+  true for a `tls://` endpoint and false for plain TCP. -/
   carrierTlsEstablished : Bool := false
   /-- The reconnect policy the outer retry loop derives from the pure core. -/
   recovery : Nats.Client.Recovery.Config := {}
-  /-- The maximum bytes one pinned socket read requests. It is a byte count and
+  /-- The maximum bytes one byte-transport read requests. It is a byte count and
   never a character count. -/
   readSize : UInt64 := 65536
 
 /-- Why a dispatch operation or episode failed.
 
-`connect` is a dial refusal from `Runtime.connectPinned`; `command` is the
+`connect` is a dial refusal from `Tcp.PinnedClient.connect`; `tls` is a direct-TLS
+preface or handshake failure from `Tls.readPreface`/`Tls.start`; `command` is the
 session's typed refusal of a caller command; `protocol` is the connection-level
 protocol failure (greeting refusal, malformed or fatal server input); the two
 ends distinguish a lost carrier (`connectionLost`, carrying its typed cause) from
 a clean end (`closed`). -/
 inductive Error where
-  /-- The born-pinned dial could not be made. -/
+  /-- The TCP dial could not be made. -/
   | connect (error : LeanIn.Runtime.Io.ConnectFailure)
+  /-- Direct TLS establishment failed in its preface or handshake stage. -/
+  | tls (error : Tls.Error)
   /-- The core session refused the caller's command. -/
   | command (error : Nats.Client.Session.CommandError)
   /-- The connection ended on input the session could not accept. -/
@@ -154,8 +170,8 @@ inductive Error where
 
 /-- The typed exit causes this slice distinguishes.
 
-`bodyEnded` is the clean close (the pinned body returned normally and the
-connection was closed by `connectPinned`); `connectionLost` is the IO-error
+`bodyEnded` is the clean close (the episode body returned normally and the
+selected byte transport closed cleanly); `connectionLost` is the IO-error
 loss the retry loop redials under policy; `protocolFailure` is terminal protocol
 input that must not be redialled. Later slices extend this vocabulary. -/
 inductive ExitCause where
@@ -173,6 +189,7 @@ def message : Error → String
   | .connect (.timedOut) => "the born-pinned dial deadline expired"
   | .connect (.failed message) => s!"the born-pinned dial failed: {message}"
   | .connect (.local message) => s!"the born-pinned dial was refused locally: {message}"
+  | .tls error => s!"the TLS connection failed: {reprStr error}"
   | .command error => s!"the session refused the command: {repr error}"
   | .protocol reason => s!"the connection ended on protocol input: {reason}"
   | .connectionLost error => s!"the connection was lost: {causeText error}"
@@ -515,6 +532,15 @@ private def wakeReturnOwner (resources : Resources) : IO Unit := do
       pure ()
   | none => pure ()
 
+/-- Foreign-safe push onto the owner executor's worker-0 pinned lane. Used for
+owner wakes and handler-context pushes so continuations stay on the owner lane
+required by `Tcp.PinnedClient`/`Tls.Stream` owner checks. -/
+private def ownerPinnedPush {cap : Nat} (e : LeanIn.Runtime.Executor cap) :
+    LeanIn.Task.Item -> BaseIO Unit := fun item => do
+  match ← LeanIn.Sched.Executor.tryPushPinnedRaw e 0 item with
+  | .accepted => LeanIn.Runtime.wakeOwnerLoops
+  | .refused => pure ()
+
 /-- Send one typed return item on the bounded channel and wake the owner after
 the send commits. The blocking send parks the handler computation on a full
 channel; the returned result is visible to the caller. -/
@@ -574,9 +600,9 @@ private structure Engine where
   /-- The fixed shared worker pool, created on the first shared subscription. -/
   sharedPool : Option SharedPool := none
   /-- The live reader task, cancelled when the connection body stops. -/
-  readerTask : Option (LeanIn.Runtime.PinnedTask Unit) := none
+  readerTask : Option (LeanIn.Task.Task (Except IO.Error Unit)) := none
   /-- The active owner-lane return-batch computation, cancelled when the body stops. -/
-  batchTask : Option (LeanIn.Runtime.PinnedTask Unit) := none
+  batchTask : Option (LeanIn.Task.Task (Except IO.Error Unit)) := none
 
 /-- What survives one connection episode in a replacement.
 
@@ -593,9 +619,8 @@ private structure Retained where
   subscriptions : List SubscriptionRecord := []
   sharedPool : Option SharedPool := none
 
-/-- The two-arm result of the inner pinned body: a clean end or a terminal
-protocol failure are normal body returns (`PinnedBodyExit.done`), while carrier
-loss travels on the pinned error channel (`PinnedBodyExit.lost`). -/
+/-- The episode body's outcome: a clean end or a terminal protocol failure are
+normal body returns, while carrier loss travels on the Owner error channel. -/
 private inductive BodyExit where
   | ended
   | protocol (reason : String)
@@ -630,13 +655,15 @@ private def witnessEngine : Engine :=
 
 private instance : Nonempty StepOutcome := ⟨StepOutcome.live witnessEngine⟩
 
-private instance : Nonempty (LeanIn.Runtime.Pinned StepOutcome) :=
-  ⟨LeanIn.Runtime.Pinned.ret (StepOutcome.live witnessEngine)⟩
+/-- The owner-lane computation monad over the byte transport. Both transport
+schemes run the same `Task.EAsync IO.Error` owner loop on the dedicated
+carrier's owner lane. -/
+private abbrev Owner (α : Type) := LeanIn.Task.EAsync IO.Error α
 
-private instance : Nonempty (Except IO.Error BodyExit) := ⟨Except.ok BodyExit.ended⟩
+private instance : Nonempty (Owner StepOutcome) :=
+  ⟨pure (StepOutcome.live witnessEngine)⟩
 
-private instance : Nonempty (LeanIn.Runtime.Pinned (Except IO.Error BodyExit)) :=
-  ⟨LeanIn.Runtime.Pinned.ret (Except.ok BodyExit.ended)⟩
+private instance : Nonempty (Owner BodyExit) := ⟨pure BodyExit.ended⟩
 
 /-- What the handshake walk prepares next. -/
 private inductive HandshakeStep where
@@ -651,29 +678,25 @@ private inductive FlushStart where
   | started (engine : Engine) (id : Nat)
   | stopped (engine : Engine) (stop : Stop)
 
-/-! ## Pinned crossings -/
+/-! ## Owner-lane crossings -/
 
-/-- Run a runtime `Task.Async` on the connection owner's lane and resume there. -/
-private def pinnedAsync {α : Type} (a : LeanIn.Task.Async α) : LeanIn.Runtime.Pinned α :=
-  LeanIn.Runtime.Pinned.awaitShared (LeanIn.Runtime.Shared.ofEAsync
-    (show LeanIn.Task.EAsync IO.Error α from LeanIn.Task.EAsync.ofAsync a))
+/-- Await a runtime `Task.Async` value on the owner lane. -/
+private def pinnedAsync {α : Type} (a : LeanIn.Task.Async α) : Owner α :=
+  LeanIn.Task.EAsync.ofAsync a
 
-/-- Run a plain `IO` action on the connection owner's lane. -/
-private def pinnedIO {α : Type} (act : IO α) : LeanIn.Runtime.Pinned α :=
+/-- Run a plain `IO` action on the owner lane. -/
+private def pinnedIO {α : Type} (act : IO α) : Owner α :=
   pinnedAsync (LeanIn.Task.Async.ofIO act)
 
-/-- Await a one-shot `Join` cell on the connection owner's lane. The waiter's
-context is the owner's pinned context, so its continuation is placed back on
-the owner lane by `Pinned.awaitShared`. -/
-private def pinnedAwaitJoin {α : Type} (cell : LeanIn.Task.Join α) :
-    LeanIn.Runtime.Pinned α :=
+/-- Await a one-shot `Join` cell on the owner lane. -/
+private def pinnedAwaitJoin {α : Type} (cell : LeanIn.Task.Join α) : Owner α :=
   pinnedAsync (show LeanIn.Task.Async α from
     ⟨fun k ctx => LeanIn.Task.Join.onReady cell ctx k⟩)
 
 /-- Resolve a `Join` cell from the owner lane, first-writer-wins so an owner
 that stopped is never reported a second time. -/
 private def pinnedResolve {α : Type} (cell : LeanIn.Task.Join α) (value : α) :
-    LeanIn.Runtime.Pinned Unit := do
+    Owner Unit := do
   let _ ← pinnedAsync (show LeanIn.Task.Async Bool from
     ⟨fun k ctx => do
       let _ ← LeanIn.Task.Join.resolveFirst? cell ctx.resume value
@@ -681,20 +704,30 @@ private def pinnedResolve {α : Type} (cell : LeanIn.Task.Join α) (value : α) 
   pure ()
 
 /-- Take one queued control item from the bounded channel without parking the
-owner. The receiver's route is only a wake fallback for a sender without an
-owner, exactly as `Task.Sync.Channel.tryRecv` documents. -/
+owner. -/
 private def pinnedTryRecv {α : Type} (channel : LeanIn.Task.Sync.Channel α) :
-    LeanIn.Runtime.Pinned (LeanIn.Task.Sync.RecvResult α) :=
+    Owner (LeanIn.Task.Sync.RecvResult α) :=
   pinnedAsync (show LeanIn.Task.Async (LeanIn.Task.Sync.RecvResult α) from
     ⟨fun k ctx => do
       let result ← LeanIn.Task.Sync.Channel.tryRecv channel ctx.resume
       k result ctx⟩)
 
-/-- Wake the owner slot from any computation: take the current one-shot wake
-cell and resolve it first-wins. The slot is cleared before resolution, so the
-owner installs a fresh cell on its next wait. -/
-private def wakeOwnerSlot (wake : Std.Mutex (Option (LeanIn.Task.Join Unit))) :
-    LeanIn.Task.Async Unit := do
+/-- Spawn a child computation on the current owner lane and return its handle. -/
+private def ownerSpawn (task : Owner Unit) :
+    Owner (LeanIn.Task.Task (Except IO.Error Unit)) :=
+  LeanIn.Task.MonadAsync.spawn task
+
+/-- Cancel a child owner-lane computation, first-wins. -/
+private def ownerCancel (task : LeanIn.Task.Task (Except IO.Error Unit)) : Owner Unit := do
+  let push ← pinnedAsync LeanIn.Task.Async.push
+  let _ ← pinnedIO (LeanIn.Task.Task.cancel task push
+    (.error (.userError "the owner task was cancelled")))
+  pure ()
+
+/-- Wake the owner slot from any computation through the owner's foreign-safe
+pinned-lane push, so the woken owner continuation runs on the owner lane. -/
+private def wakeOwnerSlot (wake : Std.Mutex (Option (LeanIn.Task.Join Unit)))
+    (push : LeanIn.Task.Item -> BaseIO Unit) : LeanIn.Task.Async Unit := do
   let cell? ← LeanIn.Task.Async.ofIO (wake.atomically do
     let current ← get
     set (none : Option (LeanIn.Task.Join Unit))
@@ -702,7 +735,6 @@ private def wakeOwnerSlot (wake : Std.Mutex (Option (LeanIn.Task.Join Unit))) :
   match cell? with
   | none => pure ()
   | some cell =>
-      let push ← LeanIn.Task.Async.push
       let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst? cell push ())
       pure ()
 
@@ -710,11 +742,12 @@ private def wakeOwnerSlot (wake : Std.Mutex (Option (LeanIn.Task.Join Unit))) :
 owner loop. Delivery-home events carry no reply cell; a closed control channel
 means the episode is ending and the receiver returns `false` to stop. -/
 private def sendOwnerEvent (control : LeanIn.Task.Sync.Channel Control)
-    (wake : Std.Mutex (Option (LeanIn.Task.Join Unit))) (item : Control) :
+    (wake : Std.Mutex (Option (LeanIn.Task.Join Unit)))
+    (push : LeanIn.Task.Item -> BaseIO Unit) (item : Control) :
     LeanIn.Task.Async Bool := do
   match ← LeanIn.Task.Sync.Channel.send control item with
   | .sent =>
-      wakeOwnerSlot wake
+      wakeOwnerSlot wake push
       pure true
   | .closed => pure false
   | .full => pure false
@@ -800,7 +833,7 @@ creates when its first shared subscription arrives. -/
 private def sharedWorkerCount : Nat := 4
 
 private partial def createSharedWorkers (resources : Resources) (id remaining : Nat)
-    (acc : List SharedWorker) : LeanIn.Runtime.Pinned (List SharedWorker) := do
+    (acc : List SharedWorker) : Owner (List SharedWorker) := do
   if remaining == 0 then pure acc.reverse
   else
     let mailbox ← pinnedIO (LeanIn.Task.Sync.Channel.new Unit 1)
@@ -816,7 +849,7 @@ private partial def createSharedWorkers (resources : Resources) (id remaining : 
 subscription. Every mailbox is bounded at capacity one and owned here; workers
 never discover a mailbox, they are handed their own at creation. -/
 private def ensureSharedPool (resources : Resources) (engine : Engine) :
-    LeanIn.Runtime.Pinned Engine := do
+    Owner Engine := do
   match engine.sharedPool with
   | some _ => pure engine
   | none =>
@@ -998,43 +1031,179 @@ private def closeDelivery (subscriptions : List SubscriptionRecord)
 /-- Drop one subscription's home record and close its channel, keeping the
 owner-only state advanced in one place. -/
 private def dropSubscription (engine : Engine) (sid : String) :
-    LeanIn.Runtime.Pinned Engine := do
+    Owner Engine := do
   match engine.subscriptions.find? (fun record => record.sid == sid) with
   | some record => pinnedIO (closeSubscriptionChannel record)
   | none => pure ()
   pure { engine with
     subscriptions := engine.subscriptions.filter (fun record => record.sid != sid) }
 
-/-- Read one chunk with `PinnedConn.recv?` and keep every outcome as a value.
+/-- The scheme-independent byte source/sink of one connection episode. `read`
+returns one chunk or a classified end/failure; `write` writes one whole wire
+buffer and awaits its completion; `close` releases the carrier. The read
+implementation uses the carrier's size-aware selectable read
+(`Transport.recvSized?`) with a stop task the live episode never resolves, so a
+persistent reader keeps exactly one read admitted and never reissues a stopped
+read; the underlying `PinnedClient`/`Tls.Stream` ReadSlot contract is the
+lbc1tcp/lbc2tcp/lbc1tls/lbc2tls stop-consumes-no-byte family. -/
+private structure ByteTransport where
+  read : UInt64 -> Owner ReadOutcome
+  write : ByteArray -> Owner (Except IO.Error Unit)
+  close : Owner (Except IO.Error Unit)
 
-The stop-raced receive's outer `none` is the owner executor's close, `some
-none` is end of stream, `some (some bytes)` is data, and its read failure is
-caught here onto the owner's own classified outcome rather than escaping the
-race. The race's abandoned-read contract is recorded in the module docstring. -/
-private def readOnce (pc : LeanIn.Runtime.PinnedConn) (size : UInt64) :
-    LeanIn.Runtime.Pinned ReadOutcome := do
-  match ← LeanIn.Runtime.Pinned.handle
-      (show LeanIn.Runtime.Pinned (Except IO.Error (Option (Option ByteArray))) from do
-        let result ← LeanIn.Runtime.PinnedConn.recv? pc size
-        pure (.ok result))
-      (fun error => pure (.error error)) with
-  | .ok none => pure .stopped
-  | .ok (some none) => pure .eof
-  | .ok (some (some bytes)) => pure (.data bytes)
-  | .error error => pure (.failed error)
+private def ioErrorOfNet : LeanIn.Net.Error -> IO.Error
+  | .connect message => .userError message
+  | .dns message => .userError message
+  | .deadline => .userError "the byte transport deadline expired"
+  | .cancelled => .userError "the byte transport operation was cancelled"
+  | .busy => .userError "the byte transport already has an active operation"
+  | .closed => .userError "the byte transport is closed"
+  | .io message => .userError message
 
-/-- Write one buffer whole on the pinned connection, capturing its IO failure.
+private def captureNet {α : Type} (a : LeanIn.Task.EAsync LeanIn.Net.Error α) :
+    Owner (Except LeanIn.Net.Error α) :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
+
+private def captureTls {α : Type} (a : LeanIn.Task.EAsync Tls.Error α) :
+    Owner (Except Tls.Error α) :=
+  ⟨fun k ctx => a.step (fun r ctx' => k (.ok r) ctx') ctx⟩
+
+private def normalizeReadSize (n : UInt64) : Nat :=
+  if n == 0 || 65536 < n then 65536 else n.toNat
+
+private def transportReadThrough {α : Type} (tr : LeanIn.Net.Transport α)
+    (conn : α) (readSize : UInt64) (hooks : LeanIn.Runtime.Hooks)
+    (clock : LeanIn.Runtime.Clock) (stop : LeanIn.Task.Task Unit) : Owner ReadOutcome := do
+  match tr.recvSized? with
+  | some recvSized =>
+      match ← captureNet (recvSized hooks clock conn readSize stop none) with
+      | .ok none => pure .stopped
+      | .ok (some none) => pure .eof
+      | .ok (some (some bytes)) => pure (.data bytes)
+      | .error error => pure (.failed (ioErrorOfNet error))
+  | none => pure (.failed (.userError "the byte transport offers no sized read"))
+
+private def transportWriteThrough {α : Type} (tr : LeanIn.Net.Transport α)
+    (conn : α) (bytes : ByteArray) : Owner (Except IO.Error Unit) := do
+  match ← captureNet (tr.sendAll conn #[bytes]) with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (ioErrorOfNet error))
+
+private def transportCloseThrough {α : Type} (tr : LeanIn.Net.Transport α)
+    (conn : α) : Owner (Except IO.Error Unit) := do
+  match ← captureNet (tr.close conn) with
+  | .ok () => pure (.ok ())
+  | .error error => pure (.error (ioErrorOfNet error))
+
+private def tcpByteTransport (client : LeanIn.Net.Tcp.PinnedClient)
+    (readSize : UInt64) (hooks : LeanIn.Runtime.Hooks)
+    (clock : LeanIn.Runtime.Clock) (stop : LeanIn.Task.Task Unit) : ByteTransport :=
+  { read := fun size =>
+      transportReadThrough LeanIn.Net.Tcp.PinnedClient.transport client
+        (if size == 0 then readSize else size) hooks clock stop
+    write := fun bytes =>
+      transportWriteThrough LeanIn.Net.Tcp.PinnedClient.transport client bytes
+    close :=
+      transportCloseThrough LeanIn.Net.Tcp.PinnedClient.transport client }
+
+/-- A direct-TLS byte transport: `preface` is the plaintext greeting
+`Tls.readPrefaceUntil` read before the handshake, delivered in `readSize`
+chunks before any upgraded application byte. -/
+private def tlsByteTransport (stream : Tls.Stream) (preface : ByteArray)
+    (readSize : UInt64) (hooks : LeanIn.Runtime.Hooks)
+    (clock : LeanIn.Runtime.Clock) (stop : LeanIn.Task.Task Unit) :
+    Owner ByteTransport := do
+  let remaining ← pinnedIO (Std.Mutex.new preface)
+  pure
+    { read := fun size => do
+        let bound := normalizeReadSize (if size == 0 then readSize else size)
+        let prefix? ← pinnedIO (remaining.atomically do
+          let bytes ← get
+          if bytes.isEmpty then pure (none : Option ByteArray)
+          else
+            let count := Nat.min bytes.size bound
+            let chunk := bytes.extract 0 count
+            set (bytes.extract count bytes.size)
+            pure (some chunk))
+        match prefix? with
+        | some chunk => pure (.data chunk)
+        | none =>
+            transportReadThrough (Tls.Stream.transport stream) stream
+              (if size == 0 then readSize else size) hooks clock stop
+      write := fun bytes =>
+        transportWriteThrough (Tls.Stream.transport stream) stream bytes
+      close := transportCloseThrough (Tls.Stream.transport stream) stream }
+
+private def newNeverStopTask : IO (LeanIn.Task.Task Unit) := do
+  let cell ← LeanIn.Task.Join.new
+  let token ← LeanIn.Task.Cancel.new
+  pure { cell := cell, token := token }
+
+private inductive DialFailure where
+  | connect (failure : LeanIn.Runtime.Io.ConnectFailure)
+  | tls (error : Tls.Error)
+
+private def dialFailureError : DialFailure -> Error
+  | .connect failure => .connect failure
+  | .tls error => .tls error
+
+private def netErrorToConnectFailure : LeanIn.Net.Error -> LeanIn.Runtime.Io.ConnectFailure
+  | .deadline => .timedOut
+  | .connect message => .failed message
+  | .dns message => .failed message
+  | .io message => .failed message
+  | .cancelled => .failed "the connection attempt was cancelled"
+  | .busy => .failed "the connection transport was busy"
+  | .closed => .failed "the connection transport was closed"
+
+private def dialRetryEligible : DialFailure -> Bool
+  | .connect (.local _) => false
+  | .connect _ => true
+  | .tls _ => true
+
+/-- Establish one connection attempt's byte transport. TCP dials the
+owner-pinned `Tcp.PinnedClient`; direct TLS does the same, reads the plaintext
+`INFO` preface on that handle, then upgrades that same handle with `Tls.start`
+and serves the preface bytes before the upgraded application stream. -/
+private def dialTransport (config : Config) :
+    Owner (Except DialFailure ByteTransport) := do
+  let hooks ← pinnedIO LeanIn.Runtime.Hooks.new
+  let clock := LeanIn.Runtime.Clock.live hooks
+  let stop ← pinnedIO newNeverStopTask
+  match ← captureNet (LeanIn.Net.Tcp.PinnedClient.connect config.address) with
+  | .error error =>
+      pure (.error (.connect (netErrorToConnectFailure error)))
+  | .ok client =>
+      match config.tls with
+      | none =>
+          pure (.ok (tcpByteTransport client config.readSize hooks clock stop))
+      | some (host, tlsConfig) =>
+          let now ← pinnedIO IO.monoMsNow
+          let deadline := now + config.connectTimeoutMs.toNat
+          match ← captureTls (Tls.readPrefaceUntil client 65536 deadline) with
+          | .error error =>
+              let _ ← captureNet (LeanIn.Net.Tcp.PinnedClient.close client)
+              pure (.error (.tls error))
+          | .ok preface =>
+              match ← captureTls
+                  (Tls.start client host tlsConfig
+                    (Std.Time.Millisecond.Offset.ofNat config.connectTimeoutMs.toNat)) with
+              | .error error => pure (.error (.tls error))
+              | .ok stream =>
+                  let transport ←
+                    tlsByteTransport stream preface config.readSize hooks clock stop
+                  pure (.ok transport)
+
+/-- Read one chunk through the byte transport. -/
+private def readOnce (transport : ByteTransport) (size : UInt64) : Owner ReadOutcome :=
+  transport.read size
+
+/-- Write one buffer whole through the byte transport, capturing its IO failure.
 The protocol's payload lengths are byte counts on the wire; the session's
 encode effects are already whole wire buffers. -/
-private def sendBytes (pc : LeanIn.Runtime.PinnedConn) (bytes : ByteArray) :
-    LeanIn.Runtime.Pinned (Except IO.Error Unit) := do
-  match ← LeanIn.Runtime.Pinned.handle
-      (show LeanIn.Runtime.Pinned (Except IO.Error Unit) from do
-        LeanIn.Runtime.PinnedConn.send pc bytes
-        pure (.ok ()))
-      (fun error => pure (.error error)) with
-  | .ok () => pure (.ok ())
-  | .error error => pure (.error error)
+private def sendBytes (transport : ByteTransport) (bytes : ByteArray) :
+    Owner (Except IO.Error Unit) :=
+  transport.write bytes
 
 /-! ## Owner-loop helpers -/
 
@@ -1054,10 +1223,10 @@ socket, awaiting each write. The first refusal stops immediately; the remaining
 tail is not attempted. `item.beforePublication` runs before each publication
 attempt on the owner's batch computation, so a held test seam parks the batch
 computation rather than the owner event loop. -/
-private partial def writeReturnPublications (pc : LeanIn.Runtime.PinnedConn)
+private partial def writeReturnPublications (transport : ByteTransport)
     (session : Nats.Client.Session.State) (item : ReturnItem)
     (publications : List ReturnPublication) :
-    LeanIn.Runtime.Pinned (Except ReturnPublicationFailure Unit) := do
+    Owner (Except ReturnPublicationFailure Unit) := do
   match publications with
   | [] => pure (.ok ())
   | publication :: rest => do
@@ -1070,55 +1239,49 @@ private partial def writeReturnPublications (pc : LeanIn.Runtime.PinnedConn)
           | none =>
               pure (.error (.command (.connection "publish produced no wire effect")))
           | some bytes =>
-              match ← sendBytes pc bytes with
-              | .ok () => writeReturnPublications pc session item rest
+              match ← sendBytes transport bytes with
+              | .ok () => writeReturnPublications transport session item rest
               | .error error => pure (.error (.write error))
 
 /-- The owner-lane batch execution for one drained return item: queued
 publications in list order, then the typed completion/ack transition, then the
 answer publications in order. The first failed write or refused encode stops
 the tail and invokes the item's single failure callback. -/
-private def runReturnBatchBody (pc : LeanIn.Runtime.PinnedConn)
+private def runReturnBatchBody (transport : ByteTransport)
     (session : Nats.Client.Session.State) (item : ReturnItem) :
-    LeanIn.Runtime.Pinned Unit := do
+    Owner Unit := do
   match item.outcome with
   | .ack =>
-      match ← writeReturnPublications pc session item item.publications with
+      match ← writeReturnPublications transport session item item.publications with
       | .ok () => pinnedIO item.commit
       | .error failure => pinnedIO (item.fail false (.publication failure))
   | .fault text =>
       pinnedIO (item.fail false (.handler text))
   | .completion complete =>
-      match ← writeReturnPublications pc session item item.publications with
+      match ← writeReturnPublications transport session item item.publications with
       | .error failure => pinnedIO (item.fail false (.publication failure))
       | .ok () =>
           let answers? ← pinnedIO complete
           match answers? with
           | none => pure ()
           | some answers =>
-              match ← writeReturnPublications pc session item answers with
+              match ← writeReturnPublications transport session item answers with
               | .ok () => pinnedIO item.commit
               | .error failure => pinnedIO (item.fail true (.publication failure))
 
 /-- Run one return item's owner-lane batch computation and signal the owner
-that the batch is finished. The batch runs as its own Pinned computation on
-the owner lane so a held publication seam or a pending socket write parks that
-computation while the owner event loop keeps draining controls and return
-items. -/
-private def runReturnBatch (pc : LeanIn.Runtime.PinnedConn) (resources : Resources)
+that the batch is finished. The batch is its own owner-lane computation, so a
+held publication seam or a pending socket write parks that computation while
+the owner event loop keeps draining controls and return items. -/
+private def runReturnBatch (transport : ByteTransport) (resources : Resources)
     (session : Nats.Client.Session.State) (item : ReturnItem) :
-    LeanIn.Runtime.Pinned Unit := do
-  let _ ← LeanIn.Runtime.Pinned.handle
-      (show LeanIn.Runtime.Pinned (Except IO.Error Unit) from do
-        runReturnBatchBody pc session item
-        pure (.ok ()))
-      (fun error => do
-        let _ ← LeanIn.Runtime.Pinned.handle
-            (show LeanIn.Runtime.Pinned (Except IO.Error Unit) from do
-              pinnedIO (item.fail false (.handler (causeText error)))
-              pure (.ok ()))
-            (fun inner => pure (.error inner))
-        pure (.error error))
+    Owner Unit := do
+  try
+    runReturnBatchBody transport session item
+  catch error =>
+    try
+      pinnedIO (item.fail false (.handler (causeText error)))
+    catch _ => pure ()
   pinnedIO do
     resources.batchDone.atomically do
       set true
@@ -1141,7 +1304,7 @@ private def stopError : Stop → Error
 /-- Resolve every flush waiter whose numbered flush is no longer pending,
 reporting `.ok ()`: the core removes a flush from `pendingFlushes` exactly when
 its matching `PONG` was applied. -/
-private def settleFlushes (engine : Engine) : LeanIn.Runtime.Pinned Engine := do
+private def settleFlushes (engine : Engine) : Owner Engine := do
   let pending := engine.session.connection.pendingFlushes
   let (done, rest) := engine.flushWaiters.partition
     (fun waiter => !(pending.any (fun id => id == waiter.id)))
@@ -1151,7 +1314,7 @@ private def settleFlushes (engine : Engine) : LeanIn.Runtime.Pinned Engine := do
 
 /-- Fail every still-waiting flush caller with the transition's own error. -/
 private def failWaiters (engine : Engine) (error : Error) :
-    LeanIn.Runtime.Pinned Engine := do
+    Owner Engine := do
   for waiter in engine.flushWaiters do
     let _ ← pinnedResolve waiter.cell (.error error)
   pure { engine with flushWaiters := [] }
@@ -1164,8 +1327,8 @@ session-level `reconnect` (malformed frame remainder or stale-connection
 retry), a fatal `closed cause`, and any effect this slice cannot carry out end
 as protocol failures; a clean `closed none` is the clean end. `.flushClosed`
 settles its caller with the connection-closed cause. -/
-private partial def runEffects (pc : LeanIn.Runtime.PinnedConn) (engine : Engine) :
-    List Nats.Client.Session.Effect → LeanIn.Runtime.Pinned StepOutcome
+private partial def runEffects (pc : ByteTransport) (engine : Engine) :
+    List Nats.Client.Session.Effect → Owner StepOutcome
   | [] => pure (.live engine)
   | effect :: rest => do
     match effect with
@@ -1205,8 +1368,8 @@ private partial def runEffects (pc : LeanIn.Runtime.PinnedConn) (engine : Engine
 order. `Session.feed` joins the connection's buffered partial frame across
 reads, so a frame split across two chunks completes once, in wire order.
 After the feed lands, every subscription home gets a delivery opportunity. -/
-private def applyFeed (pc : LeanIn.Runtime.PinnedConn) (resources : Resources)
-    (engine : Engine) (bytes : ByteArray) : LeanIn.Runtime.Pinned StepOutcome := do
+private def applyFeed (pc : ByteTransport) (resources : Resources)
+    (engine : Engine) (bytes : ByteArray) : Owner StepOutcome := do
   match Nats.Client.Session.feed engine.session bytes with
   | .error error =>
       pure (.stopped engine (.protocol (connectErrorText error)))
@@ -1223,7 +1386,7 @@ private def applyFeed (pc : LeanIn.Runtime.PinnedConn) (resources : Resources)
 dedicated blocking worker mailbox; the shared pool is created once, by the
 owner, on the first shared subscription. -/
 private def registerHome (resources : Resources) (engine : Engine) (sid : String)
-    (handler : DeliveryHandler) (placement : Placement) : LeanIn.Runtime.Pinned Engine := do
+    (handler : DeliveryHandler) (placement : Placement) : Owner Engine := do
   match placement with
   | .bound =>
       let worker ← pinnedIO HandlerMailbox.new
@@ -1244,8 +1407,8 @@ private def registerHome (resources : Resources) (engine : Engine) (sid : String
 and resolve its caller only after those effects have run. The control item's
 subject/payload checks happen before anything reaches the wire, through the
 session's own typed command refusal. -/
-private def applyControl (pc : LeanIn.Runtime.PinnedConn) (resources : Resources)
-    (engine : Engine) (control : Control) : LeanIn.Runtime.Pinned StepOutcome := do
+private def applyControl (pc : ByteTransport) (resources : Resources)
+    (engine : Engine) (control : Control) : Owner StepOutcome := do
   match control with
   | .subscribe subject queueGroup options placement handler onRegistered cell =>
       match Nats.Client.Session.subscribe engine.session subject queueGroup options with
@@ -1350,9 +1513,9 @@ private def applyControl (pc : LeanIn.Runtime.PinnedConn) (resources : Resources
 
 /-- Drain every control item already queued in the bounded channel, without
 parking the owner. -/
-private partial def drainControls (pc : LeanIn.Runtime.PinnedConn)
+private partial def drainControls (pc : ByteTransport)
     (resources : Resources) (engine : Engine) :
-    LeanIn.Runtime.Pinned StepOutcome := do
+    Owner StepOutcome := do
   match ← pinnedTryRecv resources.control with
   | .value item =>
       match ← applyControl pc resources engine item with
@@ -1367,8 +1530,8 @@ first; this slice holds no offline publication buffer and fails a lost
 connection's flush callers rather than re-arming them, so those two plan steps
 are skipped. `Session.replayOnRecovery` emits the current-state `SUB`/`UNSUB`
 effects. -/
-private partial def replaySteps (pc : LeanIn.Runtime.PinnedConn) (engine : Engine) :
-    List Nats.Client.Recovery.ReplayStep → LeanIn.Runtime.Pinned StepOutcome
+private partial def replaySteps (pc : ByteTransport) (engine : Engine) :
+    List Nats.Client.Recovery.ReplayStep → Owner StepOutcome
   | [] => pure (.live { engine with needsReplay := false })
   | step :: rest => do
     match step with
@@ -1386,8 +1549,8 @@ private partial def replaySteps (pc : LeanIn.Runtime.PinnedConn) (engine : Engin
     | .resendQueuedFlushes => replaySteps pc engine rest
 
 /-- Replay retained interests on this connection when a replacement needs it. -/
-private def replayIfNeeded (pc : LeanIn.Runtime.PinnedConn) (engine : Engine) :
-    LeanIn.Runtime.Pinned StepOutcome := do
+private def replayIfNeeded (pc : ByteTransport) (engine : Engine) :
+    Owner StepOutcome := do
   if !engine.needsReplay then pure (.live engine)
   else
     let plan := Nats.Client.Recovery.replayPlan false false
@@ -1395,8 +1558,8 @@ private def replayIfNeeded (pc : LeanIn.Runtime.PinnedConn) (engine : Engine) :
 
 /-- Write the handshake flush `PING` after `CONNECT` (and any replay) and keep
 its number, so the owner knows exactly which `PONG` acknowledges it. -/
-private def startHandshakeFlush (pc : LeanIn.Runtime.PinnedConn) (engine : Engine) :
-    LeanIn.Runtime.Pinned FlushStart := do
+private def startHandshakeFlush (pc : ByteTransport) (engine : Engine) :
+    Owner FlushStart := do
   let id := engine.session.connection.nextFlush
   match Nats.Connection.flush engine.session.connection with
   | .error reason => pure (.stopped engine (.protocol reason))
@@ -1417,24 +1580,24 @@ runs `Session.onLoss` so the next episode's session state retains its interests
 and the disconnect reset, and records the replacement state for the next
 handshake. -/
 private def finishStop (retained : IO.Ref Retained) (engine : Engine) (stop : Stop) :
-    LeanIn.Runtime.Pinned (Except IO.Error BodyExit) := do
+    Owner BodyExit := do
   let _ ← match engine.readerTask with
-    | some task => LeanIn.Runtime.Pinned.cancel task LeanIn.Runtime.Pinned.cancelledError
+    | some task => ownerCancel task
     | none => pure ()
   let _ ← match engine.batchTask with
-    | some task => LeanIn.Runtime.Pinned.cancel task LeanIn.Runtime.Pinned.cancelledError
+    | some task => ownerCancel task
     | none => pure ()
   match stop with
   | .ended =>
       let _ ← pinnedIO engine.hooks.onEnd
       let _ ← pinnedIO (closeDelivery engine.subscriptions engine.sharedPool)
       let _ ← failWaiters engine .closed
-      pure (.ok .ended)
+      pure .ended
   | .protocol reason =>
       let _ ← pinnedIO engine.hooks.onEnd
       let _ ← pinnedIO (closeDelivery engine.subscriptions engine.sharedPool)
       let _ ← failWaiters engine (.protocol reason)
-      pure (.ok (.protocol reason))
+      pure (.protocol reason)
   | .lost error =>
       let lost := Nats.Client.Session.onLoss engine.session (causeText error)
       let engine := { engine with session := lost.state }
@@ -1445,13 +1608,13 @@ private def finishStop (retained : IO.Ref Retained) (engine : Engine) (stop : St
         needsReplay := current.needsReplay || !engine.session.interests.isEmpty
         subscriptions := engine.subscriptions
         sharedPool := engine.sharedPool })
-      pure (.error error)
+      throw error
 
 /-- Decide what the handshake walk does next: still read, wait for the flush's
 `PONG`, enter the live loop, or stop. -/
-private def handshakePrepare (pc : LeanIn.Runtime.PinnedConn)
+private def handshakePrepare (pc : ByteTransport)
     (resources : Resources) (retained : IO.Ref Retained) (engine : Engine)
-    (flushId? : Option Nat) : LeanIn.Runtime.Pinned HandshakeStep := do
+    (flushId? : Option Nat) : Owner HandshakeStep := do
   match flushId? with
   | some id =>
       if engine.session.connection.phase == .connected &&
@@ -1489,10 +1652,10 @@ private def handshakePrepare (pc : LeanIn.Runtime.PinnedConn)
 appends the outcome to the owner's read-outcome queue under its mutex, resolves
 the owner wake cell, and immediately reads the next chunk; no read is abandoned
 or reticketed, and the owner drains read outcomes in append order. -/
-private partial def liveReader (pc : LeanIn.Runtime.PinnedConn) (readSize : UInt64)
+private partial def liveReader (pc : ByteTransport) (readSize : UInt64)
     (ownerPush : LeanIn.Task.Item -> BaseIO Unit)
     (resources : Resources) (outcomes : Std.Mutex (List ReadOutcome)) :
-    LeanIn.Runtime.Pinned Unit := do
+    Owner Unit := do
   let outcome ← readOnce pc readSize
   let _ ← pinnedIO do
     outcomes.atomically do
@@ -1521,10 +1684,10 @@ one owner-lane batch computation (`runReturnBatch`) and the owner loop keeps
 draining controls and read events while that batch awaits its publication
 seam, writes, or failure callback. Only one return batch is active at a time;
 the bounded return channel holds later results until the active batch finishes. -/
-private partial def liveLoop (pc : LeanIn.Runtime.PinnedConn) (readSize : UInt64)
+private partial def liveLoop (pc : ByteTransport) (readSize : UInt64)
     (resources : Resources) (retained : IO.Ref Retained) (engine : Engine)
     (outcomes : Std.Mutex (List ReadOutcome)) :
-    LeanIn.Runtime.Pinned (Except IO.Error BodyExit) := do
+    Owner BodyExit := do
   let (wakeCell, control?, outcome?, engineBase, fastEngine?, returnItem?, returnImmediate) ←
     pinnedIO do
       let wakeCell ← LeanIn.Task.Join.new
@@ -1592,7 +1755,7 @@ private partial def liveLoop (pc : LeanIn.Runtime.PinnedConn) (readSize : UInt64
   let batchTask? ← match returnItem? with
     | some item =>
         let session := engineBase.session
-        let task ← LeanIn.Runtime.Pinned.spawn
+        let task ← ownerSpawn
           (runReturnBatch pc resources session item)
         pure (some task)
     | none => pure none
@@ -1661,9 +1824,9 @@ private partial def liveLoop (pc : LeanIn.Runtime.PinnedConn) (readSize : UInt64
 replacement, and wait for the handshake flush's `PONG`. A control item queued
 during this phase stays in the bounded control channel until the live loop
 drains it; the owner does not park on controls before it is established. -/
-private partial def handshakeLoop (pc : LeanIn.Runtime.PinnedConn) (readSize : UInt64)
+private partial def handshakeLoop (pc : ByteTransport) (readSize : UInt64)
     (resources : Resources) (retained : IO.Ref Retained) (engine : Engine)
-    (flushId? : Option Nat) : LeanIn.Runtime.Pinned (Except IO.Error BodyExit) := do
+    (flushId? : Option Nat) : Owner BodyExit := do
   let step ← handshakePrepare pc resources retained engine flushId?
   match step with
   | .live engine =>
@@ -1671,7 +1834,7 @@ private partial def handshakeLoop (pc : LeanIn.Runtime.PinnedConn) (readSize : U
         (show LeanIn.Task.Async (LeanIn.Task.Item -> BaseIO Unit) from
           LeanIn.Task.Async.push)
       let outcomes ← pinnedIO (Std.Mutex.new ([] : List ReadOutcome))
-      let readerTask ← LeanIn.Runtime.Pinned.spawn
+      let readerTask ← ownerSpawn
         (liveReader pc readSize ownerPush resources outcomes)
       let engine := { engine with readerTask := some readerTask }
       liveLoop pc readSize resources retained engine outcomes
@@ -1705,14 +1868,14 @@ private partial def handshakeLoop (pc : LeanIn.Runtime.PinnedConn) (readSize : U
             (.lost (.userError "the connection owner's executor closed"))
       | .failed error => finishStop retained engine (.lost error)
 
-/-- One pinned body for one connection episode. The body starts from the
-retained session state, completes the handshake (with replay when retained
-interests exist), then runs the live owner loop. Its return value is the clean
-end or protocol failure; an IO failure returns `.error`, which
-`Runtime.connectPinned` reports as `PinnedBodyExit.lost` for the retry loop. -/
+/-- One body for one connection episode over the selected byte transport. The
+body starts from the retained session state, completes the handshake (with
+replay when retained interests exist), then runs the live owner loop. Its
+return value is the clean end or protocol failure; an IO failure is the lost arm
+the retry loop consumes. -/
 private def episodeBody (config : Config) (resources : Resources)
-    (retained : IO.Ref Retained) (pc : LeanIn.Runtime.PinnedConn) :
-    LeanIn.Runtime.Pinned (Except IO.Error BodyExit) := do
+    (retained : IO.Ref Retained) (pc : ByteTransport) :
+    Owner BodyExit := do
   let current ← pinnedIO retained.get
   let _ ← pinnedIO (retained.set { current with episodeEstablished := false })
   let engine : Engine :=
@@ -1723,7 +1886,7 @@ private def episodeBody (config : Config) (resources : Resources)
       sharedPool := current.sharedPool }
   handshakeLoop pc config.readSize resources retained engine none
 
-/-! ## The outer retry loop consuming `PinnedBodyExit` -/
+/-! ## The outer retry loop consuming attempt outcomes -/
 
 /-- Resolve a one-shot cell from the retry loop's own route, first writer wins. -/
 private def resolveOnce {α : Type} (cell : LeanIn.Task.Join α) (value : α) :
@@ -1823,53 +1986,88 @@ private def terminateResources (resources : Resources) (retained : IO.Ref Retain
   closeRetainedDelivery retained
   LeanIn.Task.Async.ofIO (stopHandlerPool resources)
 
-/-- The outer retry loop: call `Runtime.connectPinned` per connection episode
-with the same body closure and consume its typed two-outcome exit under the pure
-`Nats.Client.Recovery` policy. `done .ended` is the clean end, `done .protocol`
-a terminal protocol failure, and `lost cause` an established loss that may be
-redialled. An initial dial failure consults `initialFailure`; a failed
-replacement attempt consults `attemptFailed`; an established loss consults
-`lossDecision`, a drain-in-progress is terminal, and an exhausted budget closes
-with the typed connection-lost cause. -/
-private partial def retryLoop {cap : Nat} (e : LeanIn.Runtime.Executor cap)
+private inductive AttemptResult where
+  | dialFailure (failure : DialFailure)
+  | ended
+  | protocol (reason : String)
+  | lost (cause : IO.Error)
+
+private def flattenOwner {α : Type} : Except IO.Error (Except IO.Error α) -> Except IO.Error α
+  | .error error => .error error
+  | .ok (.ok value) => .ok value
+  | .ok (.error error) => .error error
+
+private def dialFailureCause : DialFailure -> IO.Error
+  | .connect failure => connectFailureCause failure
+  | .tls error => .userError (Error.message (.tls error))
+
+/-- Run one connection attempt over the scheme-selected byte transport: dial,
+run the shared episode body, then close the carrier and classify the attempt's
+typed outcome for the recovery policy. -/
+private def runAttempt (config : Config) (resources : Resources)
+    (retained : IO.Ref Retained) : LeanIn.Task.Async AttemptResult := do
+  let dialed ← dialTransport config
+  match dialed with
+  | .error error => pure (.dialFailure (.connect (.failed (causeText error))))
+  | .ok (.error failure) => pure (.dialFailure failure)
+  | .ok (.ok transport) =>
+      let bodyOutcome ← episodeBody config resources retained transport
+      let closeOutcome ← transport.close
+      match bodyOutcome, flattenOwner closeOutcome with
+      | .ok .ended, .ok () => pure .ended
+      | .ok .ended, .error closeError => pure (.lost closeError)
+      | .ok (.protocol reason), .ok () => pure (.protocol reason)
+      | .ok (.protocol _), .error closeError => pure (.lost closeError)
+      | .error bodyError, .ok () => pure (.lost bodyError)
+      | .error bodyError, .error closeError =>
+          pure (.lost (.userError
+            s!"{causeText bodyError}; closing the connection also failed: {causeText closeError}"))
+
+/-- The outer retry loop: run one connection attempt over the byte transport
+with the same body closure and consume its typed outcome under the pure
+`Nats.Client.Recovery` policy. `.ended` is the clean end, `.protocol` a terminal
+protocol failure, and `.lost cause` an established loss that may be redialled.
+An initial dial failure consults `initialFailure`; a failed replacement attempt
+consults `attemptFailed`; an established loss consults `lossDecision`, a
+drain-in-progress is terminal, and an exhausted budget closes with the typed
+connection-lost cause. -/
+private partial def retryLoop {cap : Nat} (_e : LeanIn.Runtime.Executor cap)
     (config : Config) (clock : LeanIn.Runtime.Clock) (resources : Resources)
     (retained : IO.Ref Retained) : LeanIn.Task.Async Unit := do
   let policy := config.recovery
-  let body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned (Except IO.Error BodyExit) :=
-    fun pc => episodeBody config resources retained pc
   let rec loop (initial : Bool) (attempt : Nat) : LeanIn.Task.Async Unit := do
-    let outcome : Except LeanIn.Runtime.Io.ConnectFailure (LeanIn.Runtime.PinnedBodyExit BodyExit) ←
-      LeanIn.Runtime.connectPinned e config.address config.connectTimeoutMs body
+    let outcome ← runAttempt config resources retained
     match outcome with
-    | .error failure =>
+    | .dialFailure failure =>
+        let error := dialFailureError failure
         if initial then
-          match Nats.Client.Recovery.initialFailure policy (connectRetryEligible failure) with
+          match Nats.Client.Recovery.initialFailure policy (dialRetryEligible failure) with
           | .reportFailure =>
-              terminateResources resources retained (.connect failure)
-              resolveOnce resources.ready (.error (.connect failure))
-              resolveOnce resources.closed (.error (.connect failure))
+              terminateResources resources retained error
+              resolveOnce resources.ready (.error error)
+              resolveOnce resources.closed (.error error)
           | .retryInitial =>
               sleepRetry clock policy
               loop false 1
         else
           match Nats.Client.Recovery.attemptFailed policy attempt with
           | .exhausted =>
-              terminateResources resources retained (.connect failure)
-              resolveOnce resources.ready (.error (.connect failure))
+              terminateResources resources retained error
+              resolveOnce resources.ready (.error error)
               resolveOnce resources.closed
-                (.ok (.connectionLost (connectFailureCause failure)))
+                (.ok (.connectionLost (dialFailureCause failure)))
           | .retry next =>
               sleepRetry clock policy
               loop false next
-    | .ok (.done .ended) =>
+    | .ended =>
         terminateResources resources retained .closed
         resolveOnce resources.ready (.error .closed)
         resolveOnce resources.closed (.ok .bodyEnded)
-    | .ok (.done (.protocol reason)) =>
+    | .protocol reason =>
         terminateResources resources retained (.protocol reason)
         resolveOnce resources.ready (.error (.protocol reason))
         resolveOnce resources.closed (.ok (.protocolFailure reason))
-    | .ok (.lost cause) =>
+    | .lost cause =>
         let current ← LeanIn.Task.Async.ofIO retained.get
         if current.episodeEstablished then
           match Nats.Client.Recovery.lossDecision policy
@@ -1933,7 +2131,7 @@ private def episodeSpecImpl : EpisodeSpec where
 
 private opaque episodeSpec : EpisodeSpec := episodeSpecImpl
 
-/-- A service-owned born-pinned dispatch connection. Its representation is the
+/-- A service-owned dispatch connection. Its representation is the
 private spec above: a caller can issue the operations below and observe a typed
 result, but cannot reach the owner loop, the session state or the socket. -/
 def Episode : Type := (episodeSpec).ty
@@ -1945,6 +2143,8 @@ private def control (episode : Episode) : LeanIn.Task.Sync.Channel Control :=
   (episodeSpec).control episode
 private def wake (episode : Episode) : Std.Mutex (Option (LeanIn.Task.Join Unit)) :=
   (episodeSpec).wake episode
+private def push (episode : Episode) : LeanIn.Task.Item -> BaseIO Unit :=
+  ((episodeSpec).toImpl episode).offerPush
 private def ready (episode : Episode) : LeanIn.Task.Join (Except Error Unit) :=
   (episodeSpec).ready episode
 private def closed (episode : Episode) : LeanIn.Task.Join (Except Error ExitCause) :=
@@ -2021,7 +2221,7 @@ def take (subscription : PullSubscription) :
       pure true)
   if announce then
     let sent ← sendOwnerEvent (Episode.control core.episode) (Episode.wake core.episode)
-      (.homeReady core.sid)
+      (Episode.push core.episode) (.homeReady core.sid)
     if !sent then pure none
     else do
       let message? ← takeLoop core
@@ -2055,7 +2255,7 @@ def ack (subscription : PullSubscription) : LeanIn.Task.Async Unit := do
     else pure false)
   if claim then
     let _ ← sendOwnerEvent (Episode.control core.episode) (Episode.wake core.episode)
-      (.homeDone core.sid)
+      (Episode.push core.episode) (.homeDone core.sid)
     pure ()
   else pure ()
 
@@ -2087,7 +2287,7 @@ private def wakeOwner (episode : Episode) : LeanIn.Task.EAsync Error Unit := do
   match cell? with
   | none => pure ()
   | some cell => do
-      let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+      let push := Episode.push episode
       let _ ← liftIO (LeanIn.Task.Join.resolveFirst? cell push ())
       pure ()
 
@@ -2107,11 +2307,12 @@ private def submitControl {α : Type} (episode : Episode) (control : Control)
 
 /-! ## Starting an episode -/
 
-/-- Start one born-pinned dispatch episode on the supplied executor.
+/-- Start one dispatch episode on the supplied executor.
 
-The calling step must fire on a carrier of executor `e`: this is the same
-ownership rule `Runtime.connectPinned` verifies, and the background owner and
-retry loop it starts run on that executor's carrier lane. The call returns once
+The calling step must fire on a carrier of executor `e`, because the transport
+dialer records that carrier as the `PinnedClient`/`Tls.Stream` owner and the
+background owner and retry loop it starts run on that executor's carrier lane.
+The call returns once
 the first connection is established — the greeting is applied, `CONNECT` (and
 the replacement replay, when this is a retry) is written, and the handshake
 flush's matching `PONG` is acknowledged — or once establishment fails terminally
@@ -2140,7 +2341,7 @@ def startWithHooks {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Confi
   let batchDone ← liftIO (Std.Mutex.new true)
   let resources : Resources :=
     { control, wake, ready, closed, hooks := ownerHooks, spawnShared, handlers
-      offerPush := LeanIn.Runtime.sharedPush e, returns, batchDone }
+      offerPush := ownerPinnedPush e, returns, batchDone }
   let episode : Episode := (episodeSpec).ofImpl resources
   LeanIn.Task.background
     (show LeanIn.Task.EAsync Error Unit from
@@ -2149,9 +2350,8 @@ def startWithHooks {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Confi
   | .ok () => pure episode
   | .error error => throw error
 
-/-- Start one born-pinned dispatch episode on the supplied executor with the
-owner-lane hooks a serving route needs. The public `start` is this with the
-empty hooks. -/
+/-- Start one dispatch episode on the supplied executor with the owner-lane
+hooks a serving route needs. The public `start` is this with the empty hooks. -/
 def start {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Config) :
     LeanIn.Task.EAsync Error Episode :=
   startWithHooks e config {}
@@ -2280,9 +2480,8 @@ def flush (episode : Episode) : LeanIn.Task.EAsync Error Unit := do
   submitControl episode (Control.flush cell) cell
 
 /-- End the episode cleanly. The owner resolves this call's reply, returns from
-its pinned body, and `Runtime.connectPinned` closes the connection; the body's
-normal return is the clean-close (`PinnedBodyExit.done`) arm the retry loop
-reads as `ExitCause.bodyEnded`. -/
+the episode body, and the selected byte transport closes; the body's normal
+return is the clean-close arm the retry loop reads as `ExitCause.bodyEnded`. -/
 def close (episode : Episode) : LeanIn.Task.EAsync Error Unit := do
   let cell ← liftIO (LeanIn.Task.Join.new :
     IO (LeanIn.Task.Join (Except Error Unit)))

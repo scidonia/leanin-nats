@@ -59,7 +59,7 @@ connection the peer tore down, and the retry policy would treat them
 identically. Binding each run's parsed constructor to its initiating side makes
 that distinction observable at the public exit surface.
 
-### ar — the abandoned-read rule keeps a mid-stream delivery stream exact and ordered
+### ar — the persistent reader keeps a mid-stream delivery stream exact and ordered
 
 The `ar` selector runs two cases over the same public delivery surface and
 prints one `AR|<relation>|PASS|…` or `AR|<relation>|FAIL|…` line per relation and
@@ -84,13 +84,20 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   with a `DeliveryHandler` that records each delivered `Nats.Msg`'s payload
   sequence number under a test-owned mutex — against a byte-scripted loopback
   TCP peer; no broker and no external system is contacted.
-- **Boundary:** the public delivery surface. The race composition
-  (`Pinned.race2` of `PinnedConn.recv?` against the owner wake cell) and the home
+- **Boundary:** the public delivery surface. The owner loop's persistent reader
+  (`liveReader`, issuing one `Transport.recvSized?` at a time with a
+  never-resolved stop and queueing each outcome to the owner) and the home
   internals (cap-1 channel, one-slot handoff cell, homeDone events) are
   implementation sites and are never asserted directly. The composition relies
-  on LeanIn v0.18's abandoned-read contract family: stop-raced `recv?`
-  `leanin:LeanIn/Runtime/Net.lean:1210`, `race2` `:1086`, pinned-conn SC1–SC6,
-  and the `lbc*` stop-ends-pending-read selectors.
+  on the byte-transport read contract: `PinnedClient.transport`'s read and
+  `recvSized?` contract keeping one read at a time
+  `leanin:LeanIn/Net/Tcp.lean:2434-2527`; the direct-TLS bounded-stall pump read
+  and the pending/sized read split retaining the unreturned suffix
+  `NatsTransport/LeanIn/Tls.lean:411, :453-467, :567`; `ReadSlot.close`
+  resolving waiters without consuming data
+  `leanin:LeanIn/Net/Transport.lean:456-465`; and the
+  `lbc1tcp`/`lbc2tcp`/`lbc1tls`/`lbc2tls` stop/deadline-ends-pending-read
+  contract family in `tests/L1-channel-cancellation.contract.md`.
 - **Given:** one controlled loopback listener on an OS-chosen port; the peer
   greets with one `INFO`, answers the handshake `PING` with `PONG`, and records
   the subscription's `SUB`; the episode's `Config.recovery` disables redial on an
@@ -115,24 +122,28 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   bytes are gated by its own socket flow, never by sleeps or elapsed time; a
   timeout is a watchdog that turns a hang into a failure, never the `Then`.
 
-**Why:** when an owner wake wins the read race while `PinnedConn.recv?` is
-parked, LeanIn's abandoned-read rule delivers later bytes to the newest read
-ticket. A delivery path that does not re-issue a fresh read after a wake, or
-that drops or duplicates queued frames while offering them to a bound home,
-loses or repeats sequence numbers across the wake boundary. Comparing the
-handler's delivered sequence with the peer's sent sequence across a control
-event that crosses that boundary makes lost, duplicated or reordered delivery
-observable at the public surface without asserting the internal race state.
+**Why:** the live owner loop reads through one persistent reader task that
+issues one `Transport.recvSized?` at a time with a never-resolved stop and
+queues each outcome to the owner in append order; a control wake never stops or
+re-issues a read, so bytes arriving across a control event stay in the
+carrier's read slot and are drained before `Session.feed` sees a later outcome.
+A delivery path that drops or duplicates queued frames while offering them to a
+bound home, or whose reader fails to drain the retained suffix before feeding
+the next outcome, loses or repeats sequence numbers across the control event.
+Comparing the handler's delivered sequence with the peer's sent sequence across
+a control event that crosses that boundary makes lost, duplicated or reordered
+delivery observable at the public surface without asserting the internal reader
+state.
 
-- **Case 2 — an ungated frame sent across the wake race is not lost:**
+- **Case 2 — an ungated frame sent across a control wake is not lost:**
   - **Actor:** the same test caller driving the public episode delivery surface
     with two bound subscriptions — A on `dispatch.ar.ungated.a`, whose handler
     records each delivered payload and parks once on `ParkGate`, and B on
     `dispatch.ar.ungated.b` with a recording handler — against a byte-scripted
     loopback TCP peer; no broker and no external system is contacted.
   - **Boundary:** the same public delivery surface. The parked one-in-flight
-    handoff, the read race, and the owner loop's re-issue are implementation
-    sites and are never asserted directly.
+    handoff, the persistent reader's outcome queue, and the owner loop's drain
+    are implementation sites and are never asserted directly.
   - **Given:** one controlled loopback listener on an OS-chosen port; the peer
     greets with one `INFO`, answers the handshake `PING` with `PONG`, and
     records both subscriptions' `SUB` lines; once both subscriptions are
@@ -151,17 +162,20 @@ observable at the public surface without asserting the internal race state.
     after release and resumption, A's recorded sequence equals the full sent
     sequence `["ar-wake-1", "ar-wake-2", "ar-wake-end"]`, with no gap at the
     ungated second frame (`ungated-frame-not-lost-across-wake`). The peer's
-    second frame is deliberately ungated across the wake race; its trailing
+    second frame is deliberately ungated across the control wake; its trailing
     frame is written only after the peer observes the flush `PING`, never on a
     sleep or elapsed time, and a timeout is a watchdog that turns a hang into a
     failure, never the `Then`.
 
-**Why (Case 2):** a control wake that wins the read race abandons the parked
-`PinnedConn.recv?` arm. Bytes that complete that loser, or that arrive before
-the next iteration issues a fresh read, are consumed at the race boundary and
-must not vanish before `Session.feed`. Sending the next frame for a parked
-subscription ungated across that wake puts bytes inside the wake-to-reissue
-window, so a read loop that discards the losing arm's bytes loses the frame
+**Why (Case 2):** a control wake does not race the read: the persistent reader
+keeps its one `Transport.recvSized?` in flight across the wake with a stop that
+is never resolved, and the owner drains queued read outcomes in append order.
+Bytes that complete the in-flight read while the owner handles the flush
+control are queued and must not vanish before `Session.feed`; on direct TLS, a
+sized read's unreturned suffix stays in the pending buffer, and a close resolves
+parked waiters without consuming data. Sending the next frame for a parked
+subscription ungated across that wake puts bytes inside the wake window, so a
+read loop that discards or duplicates bytes across that window loses the frame
 while the gated Case 1 pacing stays green; comparing A's recorded sequence with
 the sent sequence after release makes that loss observable at the public
 delivery surface.

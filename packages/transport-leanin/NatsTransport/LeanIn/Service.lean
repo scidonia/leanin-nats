@@ -10,10 +10,11 @@ import NatsTransport.LeanIn.Dispatch
 import NatsTransport.S3Gate
 
 /-!
-# The service responder over the born-pinned dispatch episode
+# The service responder over the dispatch episode
 
 `Nats.Transport.LeanIn.Service.start` serves the core's responder model over a
-born-pinned dispatch episode. The transport supplies only what the model
+dispatch episode, whose byte transport is plain TCP or direct TLS selected from
+the caller client's endpoint. The transport supplies only what the model
 deliberately lacks: subscriptions and the service connection installed on the
 episode's single carried connection, the publication of the session's response
 effects on that same connection, and one handler computation per accepted
@@ -23,12 +24,13 @@ entry. Every admission and every answer is the core's own transition —
 for the accepted entry's typed `Answer` — so this module adds no second service
 model.
 
-**One owner lane, no service mutex.** Each route owns a born-pinned dispatch
-episode (`NatsTransport.LeanIn.Dispatch`) on a dedicated one-carrier executor
-and carrier loop, because the public route signatures take a caller `Client`
-rather than an executor and `Runtime.connectPinned` binds an episode to the
-executor lane that dials it. That dedicated loop is the responder connection's
-sole reader and sole writer. The service session state, the request id counter
+**One owner lane, no service mutex.** Each route owns a dispatch episode
+(`NatsTransport.LeanIn.Dispatch`) on a dedicated one-carrier executor and
+carrier loop, because the public route signatures take a caller `Client` rather
+than an executor and the episode's owner lane must stay bound to the carrier
+that dials its transport (`PinnedClient` or `Tls.Stream`). That dedicated loop
+is the responder connection's sole reader and sole writer. The service session
+state, the request id counter
 and the subscription registry live in owner-lane state: during service they are
 read or advanced only inside the admission action each subscription home
 submits to the owner through `Episode.runHost`, the other owner-lane control
@@ -109,13 +111,15 @@ configuration. The supplied client is the caller-side handle and is never
 closed by the responder.
 
 **The dedicated-loop decision.** `Dispatch.start` requires the executor lane it
-was called on (`Runtime.connectPinned` validates that the firing thread is one of
-that executor's lanes), while every public route keeps its `Client`-taking
-signature. Each responder therefore creates one single-worker executor and one
-carrier loop on a dedicated thread, runs the episode and the service's
-completions/reads on that loop, and releases the loop when the episode ends.
-The extra thread and loop are the per-responder cost of keeping the born-pinned
-carrier shape without changing the public route signatures.
+was called on (`Tcp.PinnedClient.connect` binds the carrier that dials it as the
+transport owner), while every public route keeps its `Client`-taking signature.
+Each responder therefore creates one single-worker executor and one carrier loop
+on a dedicated thread, runs the episode and the service's completions/reads on
+that loop, and releases the loop when the episode ends. The extra thread and
+loop are the per-responder cost of the owner-bound transport without changing
+the public route signatures. The responder client's terminal hook waits for
+the episode teardown to finish (unless the hook already runs on the responder
+thread), so a public close does not outrun the carrier loop's own close work.
 -/
 
 namespace Nats.Transport.LeanIn.Service
@@ -406,6 +410,7 @@ private def runHostIgnoring (episode : Dispatch.Episode) (action : IO Unit) :
 
 /-- Map a dispatch episode failure onto the route's public error vocabulary. -/
 private def toClientError : Dispatch.Error → ClientError
+  | .tls error => .tls error
   | .command error => .command error
   | .protocol reason => .protocol reason
   | .closed => .command (.phase (.closed none))
@@ -1130,6 +1135,41 @@ private def ServiceHandlerPool.stop (pool : ServiceHandlerPool) : IO Unit := do
   for stop in pool.stops do
     let _ ← stop
 
+/-- The signal that the responder's serving program has finished its episode
+teardown. The supplied client's terminal hook resolves the responder's stop
+cell and then waits for this signal unless it is already running on the
+responder's own dedicated thread; so a public close of that client does not
+return while the episode is still closing a TLS stream on its carrier loop. -/
+private structure ResponderTeardown where
+  finished : Std.Mutex Bool
+  cv : Std.Condvar
+  ownerTid : Std.Mutex (Option Nat)
+
+private def ResponderTeardown.new : IO ResponderTeardown := do
+  let finished <- Std.Mutex.new false
+  let cv <- Std.Condvar.new
+  let ownerTid <- Std.Mutex.new (none : Option Nat)
+  pure { finished, cv, ownerTid }
+
+private def ResponderTeardown.setOwner (teardown : ResponderTeardown) : IO Unit :=
+  teardown.ownerTid.atomically do
+    set (some (← IO.getTID).toNat)
+
+private def ResponderTeardown.finish (teardown : ResponderTeardown) : IO Unit := do
+  teardown.finished.atomically do set true
+  teardown.cv.notifyAll
+
+private def ResponderTeardown.waitUnlessOwner (teardown : ResponderTeardown) : IO Unit := do
+  let tid := (← IO.getTID).toNat
+  let owner <- teardown.ownerTid.atomically do get
+  if owner == some tid then pure ()
+  else
+    teardown.finished.atomicallyOnce teardown.cv
+      (pred := do
+        let done <- get
+        return done)
+      (k := do pure ())
+
 /-- One route's serving program on the dedicated responder loop. -/
 private def runServing {σ Req Res : Type} (spec : RouteSpec σ Req Res)
     (client : Client) (dispatchConfig : Dispatch.Config)
@@ -1140,7 +1180,8 @@ private def runServing {σ Req Res : Type} (spec : RouteSpec σ Req Res)
     (ready : LeanIn.Task.Join (Except ClientError (Responder.ResponderImpl × Dispatch.Episode)))
     (e : LeanIn.Runtime.Executor 1024)
     (handlerPool : ServiceHandlerPool)
-    (wakePush : LeanIn.Task.Item → BaseIO Unit) :
+    (wakePush : LeanIn.Task.Item → BaseIO Unit)
+    (teardown : ResponderTeardown) :
     LeanIn.Task.Async Unit := do
   let patterns := uniqueSubjects subjects
   let patternsList := patterns
@@ -1280,7 +1321,7 @@ private def runServing {σ Req Res : Type} (spec : RouteSpec σ Req Res)
         (Nats.Transport.LeanIn.Client.onTerminal client
           (do
             let _ ← LeanIn.Task.Join.resolveFirst? stopCell ownerPush ()
-            pure ()))
+            teardown.waitUnlessOwner))
       let endWatcher : LeanIn.Task.Async Unit := do
         let _ ← captureE (Dispatch.Episode.waitClosed episode)
         LeanIn.Task.Async.ofIO do
@@ -1294,18 +1335,19 @@ private def runServing {σ Req Res : Type} (spec : RouteSpec σ Req Res)
       let _ ← LeanIn.Task.Sync.WaitGroup.wait outstanding
       let _ ← LeanIn.Task.Sync.WaitGroup.wait fence
       LeanIn.Task.Async.ofIO (FaultQueue.close faults)
+      LeanIn.Task.Async.ofIO teardown.finish
       pure ()
 
 /-! ## The public route start -/
 
-/-- Read the connection addressing a route's episode uses from the caller client's
-configuration. The pinned episode carries plaintext TCP; a TLS or WebSocket
-endpoint is outside its carrier this slice. -/
+/-- Read the connection addressing and TLS parameters a route's episode uses
+from the caller client's configuration. `tls` carries the direct-TLS trust
+configuration for a `tls://` endpoint; `ws`/`wss` remain outside the carrier. -/
 private def endpointOf (config : Nats.Transport.LeanIn.Config) :
-    Except ClientError (String × UInt16 × UInt64) :=
+    Except ClientError (String × UInt16 × UInt64 × Option Nats.Transport.LeanIn.Tls.Config) :=
   match config.endpoint with
-  | .tcp host port readSize => .ok (host, port, readSize)
-  | .tls _ _ _ _ => .error (.unsupportedScheme "tls")
+  | .tcp host port readSize => .ok (host, port, readSize, none)
+  | .tls host port tlsConfig readSize => .ok (host, port, readSize, some tlsConfig)
   | .ws _ _ _ _ => .error (.unsupportedScheme "ws")
   | .wss _ _ _ _ _ => .error (.unsupportedScheme "wss")
 
@@ -1316,7 +1358,7 @@ private def startWithRoute {σ Req Res : Type} (spec : RouteSpec σ Req Res)
     (client : Client) (subjects : List String) (queueGroup : Option String) :
     LeanIn.Task.EAsync ClientError Responder := do
   let config := Nats.Transport.LeanIn.Client.config client
-  let (host, port, readSize) ←
+  let (host, port, readSize, tlsConfig?) ←
     match endpointOf config with
     | .ok values => pure values
     | .error error => throw error
@@ -1331,11 +1373,12 @@ private def startWithRoute {σ Req Res : Type} (spec : RouteSpec σ Req Res)
     | none => throw (.protocol s!"the responder address {host} resolved to no record")
   let dispatchConfig : Dispatch.Config :=
     { address
+      tls := tlsConfig?.map (fun tlsConfig => (host, tlsConfig))
       connectTimeoutMs := config.connectTimeoutMs.toUInt32
       credential := config.credential
       signer := config.signer
       inboxId := config.inboxId
-      carrierTlsEstablished := false
+      carrierTlsEstablished := tlsConfig?.isSome
       recovery :=
         { allowReconnect := config.allowReconnect
           retryOnFailedConnect := config.retryOnFailedConnect
@@ -1359,8 +1402,10 @@ private def startWithRoute {σ Req Res : Type} (spec : RouteSpec σ Req Res)
     (LeanIn.Task.Async.ofIO (LeanIn.Task.Join.new :
       IO (LeanIn.Task.Join
         (Except ClientError (Responder.ResponderImpl × Dispatch.Episode)))))
+  let teardown <- LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO ResponderTeardown.new)
   let _thread ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
     IO.asTask (do
+      teardown.setOwner
       let lp ← LeanIn.Runtime.Io.CarrierLoop.new
       try
         lp.bootstrap
@@ -1369,7 +1414,7 @@ private def startWithRoute {σ Req Res : Type} (spec : RouteSpec σ Req Res)
         try
           let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 1024 1
           let program := runServing spec client dispatchConfig subjects queueGroup
-            faults outstanding fence callerPush ready e handlerPool callerPush
+            faults outstanding fence callerPush ready e handlerPool callerPush teardown
           LeanIn.Runtime.runOn lp e program
         finally
           handlerPool.stop
@@ -1378,6 +1423,7 @@ private def startWithRoute {σ Req Res : Type} (spec : RouteSpec σ Req Res)
           (.error (.protocol s!"the responder carrier loop failed: {error}"))
         pure ()
       finally
+        teardown.finish
         lp.shutdownAndFree) _root_.Task.Priority.dedicated)
   let (impl, _) ← awaitJoin ready
   pure ((Responder.spec).ofImpl impl)
