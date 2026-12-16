@@ -156,3 +156,13 @@ system libraries. -/
 lean_exe «nats-transport-leanin-contract-service» where
   root := `NatsTransportLeanInTest.ContractService
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-! ## The dispatch contract driver
+
+The dispatch driver is non-default like the other contract drivers: it is built
+and run by target name once its root module is present, and it carries the same
+system libraries. -/
+
+lean_exe «nats-transport-leanin-contract-dispatch» where
+  root := `NatsTransportLeanInTest.ContractDispatch
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

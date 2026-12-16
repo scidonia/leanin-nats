@@ -19,6 +19,7 @@ import NatsTransport.S3Gate
 import NatsTransport.LeanIn.Tls
 import NatsTransport.LeanIn.WebSocket
 import NatsTransport.LeanIn.Channel
+import NatsTransport.LeanIn.Dispatch
 import NatsTransport.LeanIn.Client
 import NatsTransport.LeanIn.Handler
 import NatsTransport.LeanIn.Service

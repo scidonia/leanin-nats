@@ -956,8 +956,11 @@ private def fetchClock (client : Client) : LeanIn.Runtime.Clock :=
 private def recoveryClock (client : Client) : Testing.RecoveryClock :=
   (spec).recoveryClock client
 
-/-- The configuration the client was built from. -/
-private def config (client : Client) : Config := (spec).config client
+/-- The configuration the client was built from, read-only: the endpoint,
+credential, signer, inbox id and recovery policy a caller-side handle retains.
+The dispatch episode derives its own connection settings from it without
+touching the client's runtime engine. -/
+def config (client : Client) : Config := (spec).config client
 
 /-- The single latest unread lifecycle event slot. -/
 private def eventSlot (client : Client) : Std.Mutex (Option ReconnectEvent) :=
