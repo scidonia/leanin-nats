@@ -30,21 +30,25 @@ rather than an executor and `Runtime.connectPinned` binds an episode to the
 executor lane that dials it. That dedicated loop is the responder connection's
 sole reader and sole writer. The service session state, the request id counter
 and the subscription registry live in owner-lane state: during service they are
-read or advanced only inside the owner's delivery hook, the owner-lane control
-actions submitted through `Episode.runHost`, and the owner's terminal hook.
-Handlers never read or mutate that state: an accepted entry is admitted in the
-owner lane and handed to its own computation off the owner, and every
-completion, retirement or settlement reaches the owner as a control item. The
+read or advanced only inside the admission action each subscription home
+submits to the owner through `Episode.runHost`, the other owner-lane control
+actions, and the owner's terminal hook. Handlers never read or mutate that
+state: an accepted entry is admitted in the owner lane and handed to its own
+computation off the owner, and every completion, retirement or settlement
+reaches the owner as a control item. The
 post-episode finalizer clears any accepted entries left when a terminal
 connection loss stopped the owner loop before its terminal hook could run, and
 runs no concurrent owner.
 
-**Admission.** A delivery dequeued from the client session's subscription queue
-is admitted in the owner lane. The core service session schedules the exact
-`Pending` entry; the owner counts the entry as outstanding, records its id as
-live, and spawns one computation for it. The handler computation receives the
-accepted entry itself, so it carries no route state. A request the core session
-refuses schedules no entry and is dropped without a response.
+**Admission.** Each service subscription is bound to an owner-created home on
+the episode; the home's receiving computation hands one message at a time to
+the route's admission callback, which submits the admission action to the owner
+lane and acknowledges only after the owner ran it. The core service session
+schedules the exact `Pending` entry; the owner counts the entry as outstanding,
+records its id as live, and spawns one computation for it. The handler
+computation receives the accepted entry itself, so it carries no route state. A
+request the core session refuses schedules no entry and is dropped without a
+response.
 
 **Completion.** A handler result returns to the owner as a control item; the
 owner applies the route's completion transition — `Session.completeWith` for the
@@ -999,27 +1003,28 @@ private def uniqueSubjects (subjects : List String) : List String :=
 /-- Withdraw every subscription already made, keeping the first withdrawal that
 failed. Each successful withdrawal passes the route's withdrawal seam. -/
 private partial def withdrawAllEpisode (episode : Dispatch.Episode)
-    (onForgotten : String → IO Unit) (claimed : List (String × String))
+    (claimed : List (String × String))
     (firstFailure : Option ClientError) :
     LeanIn.Task.EAsync ClientError (Option ClientError) := do
   match claimed with
   | [] => pure firstFailure
   | (_, sid) :: rest =>
-    match ← runDispatchE (Dispatch.Episode.unsubscribeWith episode sid (onForgotten sid)) with
+    match ← runDispatchE (Dispatch.Episode.unsubscribe episode sid) with
     | .ok () => do
       holdWithdrawal
-      withdrawAllEpisode episode onForgotten rest firstFailure
+      withdrawAllEpisode episode rest firstFailure
     | .error error =>
       let kept := match firstFailure with
         | some _ => firstFailure
         | none => some (toClientError error)
-      withdrawAllEpisode episode onForgotten rest kept
+      withdrawAllEpisode episode rest kept
 
-/-- Subscribe to each subject, withdrawing the claims already made if one is
-refused or the route's grammar does not accept it. -/
+/-- Subscribe to each subject, binding its owner-created home to the route's
+delivery handler, and withdrawing the claims already made if one is refused or
+the route's grammar does not accept it. -/
 private partial def subscribeAllEpisode (episode : Dispatch.Episode)
     (valid : String → Bool)
-    (onRegistered : String → String → IO Unit) (onForgotten : String → IO Unit)
+    (handlerFor : String → Dispatch.DeliveryHandler)
     (subjects : List String) (queueGroup : Option String)
     (claimed : List (String × String)) :
     LeanIn.Task.EAsync ClientError (List (String × String)) := do
@@ -1028,17 +1033,18 @@ private partial def subscribeAllEpisode (episode : Dispatch.Episode)
   | subject :: rest =>
     if valid subject then
       let pattern := subject
-      match ← runDispatchE (Dispatch.Episode.subscribeWith episode subject queueGroup {}
-          (fun sid => onRegistered pattern sid)) with
+      match ← runDispatchE
+          (Dispatch.Episode.subscribeWithHandler episode subject (handlerFor pattern)
+            (affinity := .bound) queueGroup {}) with
       | .ok sid =>
-        subscribeAllEpisode episode valid onRegistered onForgotten rest queueGroup
+        subscribeAllEpisode episode valid handlerFor rest queueGroup
           ((pattern, sid) :: claimed)
       | .error error =>
-        match ← withdrawAllEpisode episode onForgotten claimed none with
+        match ← withdrawAllEpisode episode claimed none with
         | some cleanup => throw cleanup
         | none => throw (toClientError error)
     else
-      match ← withdrawAllEpisode episode onForgotten claimed none with
+      match ← withdrawAllEpisode episode claimed none with
       | some cleanup => throw cleanup
       | none => throw (.command (.subscribeSubject subject))
 
@@ -1108,8 +1114,6 @@ private def runServing {σ Req Res : Type} (spec : RouteSpec σ Req Res)
   let patternsList := patterns
   let stateRef ← LeanIn.Task.Async.ofIO
     (IO.mkRef (spec.initial : RouteState σ))
-  let patternsRef ← LeanIn.Task.Async.ofIO
-    (IO.mkRef ([] : List (String × String)))
   let liveRef ← LeanIn.Task.Async.ofIO (IO.mkRef ([] : List Nat))
   let episodeRef ← LeanIn.Task.Async.ofIO
     (IO.mkRef (none : Option Dispatch.Episode))
@@ -1120,12 +1124,16 @@ private def runServing {σ Req Res : Type} (spec : RouteSpec σ Req Res)
   let seamClock := LeanIn.Runtime.Clock.live seamHooks
   let gate? ← LeanIn.Task.Async.ofIO NatsTransport.take
   let ownerPush : LeanIn.Task.Item → BaseIO Unit := LeanIn.Runtime.sharedPush e
-  let ownerHooks : Dispatch.OwnerHooks :=
-    { onDeliver := fun sid message => do
-        let registrations ← patternsRef.get
-        let registration :=
-          (registrations.find? (fun entry => entry.2 == sid)).map (fun entry => entry.1)
-            |>.getD ""
+  -- A subscription home's delivery: admit one message in the owner lane and
+  -- start one handler computation per accepted entry. The home receiver awaits
+  -- this action, so the delivery is acknowledged only after admission and the
+  -- entry's computation has been started.
+  let admitRegistration (registration : String) (message : Nats.Msg) :
+      LeanIn.Task.Async Unit := do
+    match ← episodeRef.get with
+    | none => pure ()
+    | some episode =>
+      let action : IO Unit := do
         let current ← stateRef.get
         let (next, admitted) :=
           spec.admit patternsList current registration message
@@ -1146,7 +1154,10 @@ private def runServing {σ Req Res : Type} (spec : RouteSpec σ Req Res)
             stateRef.modify (fun current => spec.retire current id)
             liveRef.modify (fun live => live.filter (fun other => other != id))
             LeanIn.Task.Sync.WaitGroup.done outstanding
-      onEnd := do
+      match ← captureE (Dispatch.Episode.runHost episode action) with
+      | _ => pure ()
+  let ownerHooks : Dispatch.OwnerHooks :=
+    { onEnd := do
         let live ← liveRef.get
         if !live.isEmpty then
           liveRef.set []
@@ -1181,20 +1192,18 @@ private def runServing {σ Req Res : Type} (spec : RouteSpec σ Req Res)
     pure ()
   | .ok episode =>
     episodeRef.set (some episode)
-    let onRegistered : String → String → IO Unit := fun pattern sid => do
-      patternsRef.modify (fun entries => (pattern, sid) :: entries)
-    let onForgotten : String → IO Unit := fun sid => do
-      patternsRef.modify (fun entries => entries.filter (fun entry => entry.2 != sid))
+    let handlerFor : String → Dispatch.DeliveryHandler :=
+      fun pattern message => admitRegistration pattern message
     let setup : LeanIn.Task.Async (Except ClientError (List (String × String))) := do
       match ← captureE
-          (subscribeAllEpisode episode spec.subjectValid onRegistered onForgotten
+          (subscribeAllEpisode episode spec.subjectValid handlerFor
             patterns queueGroup []) with
       | .error error => pure (.error error)
       | .ok claimed =>
         match ← captureE (withTimeoutE seamClock (Std.Time.Millisecond.Offset.ofNat 5000)
             (Dispatch.Episode.flush episode)) with
         | .ok none =>
-          match ← captureE (withdrawAllEpisode episode onForgotten claimed none) with
+          match ← captureE (withdrawAllEpisode episode claimed none) with
           | .error error => pure (.error error)
           | .ok cleanup => pure (.error (cleanup.getD (.flushTimeout 5000)))
         | .ok (some ()) => pure (.ok claimed)
@@ -1205,7 +1214,7 @@ private def runServing {σ Req Res : Type} (spec : RouteSpec σ Req Res)
           match error with
           | .protocol _ => discard (captureE (Dispatch.Episode.waitClosed episode))
           | _ => pure ()
-          match ← captureE (withdrawAllEpisode episode onForgotten claimed none) with
+          match ← captureE (withdrawAllEpisode episode claimed none) with
           | .error err => pure (.error err)
           | .ok cleanup => pure (.error (cleanup.getD (toClientError error)))
     let setupResult ← setup

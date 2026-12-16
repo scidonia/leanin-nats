@@ -58,3 +58,65 @@ recognise a cause from its text, cannot tell a deliberate local close from a
 connection the peer tore down, and the retry policy would treat them
 identically. Binding each run's parsed constructor to its initiating side makes
 that distinction observable at the public exit surface.
+
+### ar — the abandoned-read rule keeps a mid-stream delivery stream exact and ordered
+
+The `ar` selector prints one `AR|<relation>|PASS|…` or `AR|<relation>|FAIL|…`
+line per relation and ends with `AR|result|PASS|<n> relations` or
+`AR|result|FAIL|<failed> of <n> relations failed`. It exits `0` when every
+relation holds, `1` when a relation fails, and `2` when the run could not reach
+its observations (a listener, a watchdog bound, a start, a subscribe, a
+delivery observation, a flush, a close, or a runtime-loop failure).
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch ar'
+```
+
+- **Actor:** a test caller driving the public episode delivery surface —
+  `Nats.Transport.LeanIn.Dispatch.start`, then
+  `Episode.subscribeWithHandler episode subject handler SubscriptionAffinity.bound`
+  with a `DeliveryHandler` that records each delivered `Nats.Msg`'s payload
+  sequence number under a test-owned mutex — against a byte-scripted loopback
+  TCP peer; no broker and no external system is contacted.
+- **Boundary:** the public delivery surface. The race composition
+  (`Pinned.race2` of `PinnedConn.recv?` against the owner wake cell) and the home
+  internals (cap-1 channel, one-slot handoff cell, homeDone events) are
+  implementation sites and are never asserted directly. The composition relies
+  on LeanIn v0.18's abandoned-read contract family: stop-raced `recv?`
+  `leanin:LeanIn/Runtime/Net.lean:1210`, `race2` `:1086`, pinned-conn SC1–SC6,
+  and the `lbc*` stop-ends-pending-read selectors.
+- **Given:** one controlled loopback listener on an OS-chosen port; the peer
+  greets with one `INFO`, answers the handshake `PING` with `PONG`, and records
+  the subscription's `SUB`; the episode's `Config.recovery` disables redial on an
+  established loss; the subject is `dispatch.ar.subject` with six
+  sequence-numbered payloads (`"1"` through `"6"`); the watchdog is a setup bound
+  only.
+- **When:** the caller starts the episode and subscribes a bound handler; the
+  peer writes the first batch (frames `"1"`, `"2"`) and gates the rest on its own
+  read flow; once those two deliveries are recorded, the caller submits the
+  public `Episode.flush` control from a separate task; the peer observes the
+  flush `PING` on the wire and only then releases frames `"3"` through `"6"`,
+  followed by the flush `PONG`; the caller awaits every delivery and the flush,
+  then closes the episode.
+- **Then:** all six frames arrive at the bound handler exactly once, in wire
+  order — the delivered sequence equals the sent sequence `["1", "2", "3", "4",
+  "5", "6"]`, with no gaps, duplicates or reordering, which is also the
+  near-miss control (`all-frames-delivered`,
+  `delivered-sequence-equals-sent-sequence`); and the control wake crossed
+  mid-stream, with exactly the two first-batch frames delivered when the flush
+  control was submitted and the four tail frames released only after the peer
+  observed that control's `PING` (`midstream-control-gate-crossed`). The peer's
+  bytes are gated by its own socket flow, never by sleeps or elapsed time; a
+  timeout is a watchdog that turns a hang into a failure, never the `Then`.
+
+**Why:** when an owner wake wins the read race while `PinnedConn.recv?` is
+parked, LeanIn's abandoned-read rule delivers later bytes to the newest read
+ticket. A delivery path that does not re-issue a fresh read after a wake, or
+that drops or duplicates queued frames while offering them to a bound home,
+loses or repeats sequence numbers across the wake boundary. Comparing the
+handler's delivered sequence with the peer's sent sequence across a control
+event that crosses that boundary makes lost, duplicated or reordered delivery
+observable at the public surface without asserting the internal race state.
