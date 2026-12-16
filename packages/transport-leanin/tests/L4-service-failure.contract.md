@@ -3,14 +3,19 @@
 This contract covers failure reporting from the public `IO` `start` route:
 `Nats.Transport.LeanIn.Service.start` and `startQueueGroup` run through
 `publishingHandler`/`Handler.respondWithPublish`; failures are observed through `Responder.nextFault` and
-`Responder.drain`. Two scenarios run against a real loopback `nats-server`
+`Responder.drain`, and the route's refusal of a `ws://` or `wss://` client
+configuration is observed as the typed `ClientError.unsupportedScheme` return.
+The handler and publication scenarios run against a real loopback `nats-server`
 2.15.3 with distinct responder and caller clients: a handler that raises, and a
 handler whose answer exceeds the broker's advertised payload limit so the
-LeanIn client session refuses to publish it. The compiled-machine route is not
-under test here; this contract exercises only the `IO` compatibility route.
+LeanIn client session refuses to publish it. The scheme-refusal scenario runs no
+broker or peer: the service routes serve `tcp://` and `tls://` endpoints, and a
+`ws://` or `wss://` client configuration is refused before any resolution or
+connection. The compiled-machine route is not under test here; this contract
+exercises only the `IO` compatibility route.
 
-Each scenario first completes an in-limit control request through the same
-trace detector used on the failing request, so an absent response on the
+Each broker scenario first completes an in-limit control request through the
+same trace detector used on the failing request, so an absent response on the
 failing request's parsed reply field is evidence from a detector shown to
 observe publications in that same run rather than silence over an unobserved
 surface. The control handler answers with the request payload plus a suffix,
@@ -33,16 +38,28 @@ the trace. `Responder.nextFault` is read through its public route within a
 a missing fault or an unsettled drain is reported as the failed relation, not
 as a hung run, and the caller's own request deadline is 5,000 ms.
 
+The service route's scheme dispatch is the boundary under contract. At the
+dependency-adoption revision `7fd1402`, `endpointOf` occurs zero times in
+`NatsTransport/LeanIn/Service.lean` and the service route has no scheme
+dispatch; the client layer already connects all four schemes and reports its
+refusals through `ClientError`'s typed constructors, so the refusal's typed
+error vocabulary and scheme handling exist at the client boundary while the
+service-route dispatch is new. The `tls` selector drives the same public
+`Service.start` route over `Endpoint.tls` and binds its typed start and
+connection observations on the TLS broker's trace, exercising the typed-start
+detector on a dispatched scheme on the current bytes.
+
 The driver is `NatsTransportLeanInTest.ContractService`, built as the
 non-default `nats-transport-leanin-contract-service` target. The `failure`
-selector runs both scenarios, each against its own broker, and prints one
-`SERVICE|<relation>|PASS|…` or `SERVICE|<relation>|FAIL|…` line per relation,
-followed by `SERVICE|result|PASS|failure` or `SERVICE|result|FAIL|failure`. It
-exits `0` when every relation holds, `1` when a relation fails, and `2` when the
-run could not reach its observations — a missing or non-2.15.3 broker, a
-temporary directory, a child process, or a runtime-loop failure. No broker
-outlives the invocation that created it, and no scenario reaches a network
-outside loopback.
+selector runs the two broker scenarios, each against its own broker, and the
+scheme-refusal scenario, which runs no broker or peer and reserves a closed
+loopback port for each sub-run; it prints one `SERVICE|<relation>|PASS|…` or
+`SERVICE|<relation>|FAIL|…` line per relation, followed by
+`SERVICE|result|PASS|failure` or `SERVICE|result|FAIL|failure`. It exits `0`
+when every relation holds, `1` when a relation fails, and `2` when the run
+could not reach its observations — a missing or non-2.15.3 broker, a temporary
+directory, a child process, or a runtime-loop failure. No broker outlives the
+invocation that created it, and no scenario reaches a network outside loopback.
 
 Focused runs, from the repository root:
 
@@ -204,3 +221,50 @@ same-run in-limit control, parsed through the same reply-subject detector with
 its own 13-byte answer, shows that detector observes a publication in this run
 when one is made. The refusal is the client session's check against the limit
 the greeting advertised, so the scenario claims no broker-side rejection.
+
+## C13 — a ws or wss client configuration is refused with its typed scheme and no responder
+
+- **Actor:** a NATS application that starts a public client configured for a
+  `ws://` endpoint (first sub-run) and then a second public client configured
+  for a `wss://` endpoint (second sub-run) through public
+  `Nats.Transport.LeanIn.Client.start` against a reserved closed loopback port
+  with `retryOnFailedConnect := true`, calls public
+  `Nats.Transport.LeanIn.Service.start` on that client for one exact subject
+  key with the route's empty service, and closes that client through public
+  `Client.close`.
+- **Boundary:** the public service route's scheme dispatch at
+  `Nats.Transport.LeanIn.Service.start`, taking the endpoint from the client
+  configuration supplied to that client's public `Client.start`. No broker or
+  loopback peer runs in either sub-run: the reserved port has no listener, and
+  the retry-enabled client returns in its reconnecting state with no
+  established connection, so the service route has no connection to make
+  before or during the refusal. The scheme dispatch is observable only through
+  the public start result; no internal dispatch structure is read.
+- **Given:** each sub-run reserves an OS-selected loopback port whose listener
+  is closed before the client starts; the client configuration names that port
+  with the sub-run's own scheme (`ws://` or `wss://`), `connectTimeoutMs :=
+  5000`, `retryOnFailedConnect := true`, a fixed `reconnectWaitMs := 60000`
+  with zero jitter, and no credential; the service route is given the empty
+  service and one exact subject key; the refused start must return no responder
+  within the run.
+- **When:** the public client starts and hands back its live reconnecting
+  client; the application calls public `Service.start` on that client for the
+  exact subject key; then closes the client through public `Client.close`.
+- **Then:** the `ws://` sub-run's `Service.start` returns
+  `ClientError.unsupportedScheme "ws"` with no responder
+  (`ws-scheme-refused-typed`); the `wss://` sub-run's `Service.start` returns
+  `ClientError.unsupportedScheme "wss"` with no responder
+  (`wss-scheme-refused-typed`). Each relation pattern-matches the typed
+  constructor and its own scheme payload and fails on a responder result or any
+  other `ClientError` constructor.
+
+**Why:** the documentation advertises that the service routes serve `tcp://`
+and `tls://` while `ws://` and `wss://` return `ClientError.unsupportedScheme`;
+without a contract on that route, a client configured over either WebSocket
+scheme would fall into some other path or serve over the scheme unnoticed.
+Binding the exact typed constructor and the scheme payload to the absence of a
+responder makes a wrong scheme, a message-only refusal, or a route that started
+serving distinguishable. The retry-enabled client against a closed loopback
+port makes the refusal observable with no broker or peer and no established
+connection, so the observation rests on the service route's scheme dispatch
+rather than on any server reply.

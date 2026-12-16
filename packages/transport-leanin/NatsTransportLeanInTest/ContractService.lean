@@ -2,6 +2,7 @@ import Std.Sync.Mutex
 import NatsTransport.LeanIn.Client
 import NatsTransport.LeanIn.Service
 import NatsTransport.S3Gate
+import NatsTransportLeanInTest.ClientPeers
 import NatsTransportLeanInTest.MachineHandler
 import NatsTransportLeanInTest.ServicePeers
 
@@ -71,7 +72,11 @@ receives one exact fault through that reader's wake. It waits both callbacks
 through the public drain, closes the responder, reads the other exact fault
 retained in the queue, observes the queue's end, and drains. The
 publication-failure scenario reads its fault with the client open and then
-drains. Each drain is bounded.
+drains. Each drain is bounded. The same selector also drives the service
+route's typed scheme refusal: a public client started with initial retry
+enabled against a reserved closed loopback port is configured once for `ws://`
+and once for `wss://`, and each public `Service.start` on that client must
+return `ClientError.unsupportedScheme` naming its own scheme with no responder.
 
 The `wildcard` selector drives the public `Service.startWildcard` route over the
 same controlled loopback peer. The service's handlers are `a.*` and `b.*` with
@@ -4896,12 +4901,102 @@ private def runPublicationFailure : IO (List Relation) := do
       publicationControlSubject publicationFailureSubject publicationControlPayload
       publicationRequestPayload publicationFailureRelations
 
-/-- Run the handler-failure and publication-failure scenarios and report every
-relation. -/
+/-! ## The ws/wss scheme refusal (C13)
+
+The service routes serve `tcp://` and `tls://` endpoints; a client configured
+for `ws://` or `wss://` is refused at the public service route with the typed
+`ClientError.unsupportedScheme` naming that scheme, before anything is resolved
+or connected. Each sub-run obtains a live client configured for its scheme
+through public `Client.start` with initial retry enabled against an OS-selected
+loopback port whose listener was closed, so the client is in its reconnecting
+state with no established connection and no broker or peer exists to observe a
+dial. The relation binds the typed constructor and its scheme payload to the
+absence of a responder start result. -/
+
+/-- The subject handed to the refused service start. It is never subscribed:
+the route refuses the scheme before touching the client. -/
+private def schemeRefusalSubject : String := "transport.leanin.service.scheme-refusal"
+
+/-- What one scheme-refusal sub-run observed through the public routes. -/
+private structure SchemeRefusalObservation where
+  /-- The public service start result, with its responder reduced to unit. -/
+  start : Except Nats.Transport.LeanIn.ClientError Unit
+
+/-- Whether the observation is exactly the typed `unsupportedScheme` refusal
+naming `scheme`, with no responder returned. -/
+private def schemeRefusalHolds (observation : SchemeRefusalObservation)
+    (scheme : String) : Bool :=
+  match observation.start with
+  | .error (.unsupportedScheme refused) => refused == scheme
+  | _ => false
+
+/-- Render a scheme-refusal observation for its detail line. -/
+private def renderSchemeRefusal (observation : SchemeRefusalObservation) : String :=
+  match observation.start with
+  | .ok () => "the public service start returned a responder instead of a typed refusal"
+  | .error (.unsupportedScheme refused) =>
+    s!"the public service start was refused with ClientError.unsupportedScheme {repr refused}"
+  | .error error =>
+    s!"the public service start was refused with another ClientError: {error.message}"
+
+/-- One scheme-refusal sub-run on the executor: start a retry-enabled public
+client for `endpoint` against the reserved closed loopback port, call public
+`Service.start` for the empty service, and close the client. The retry-enabled
+start returns a live reconnecting client with no established connection; the
+reserved port has no listener, so no server or peer exists for a dial to reach. -/
+private def schemeRefusalBody (scheme : String)
+    (endpoint : Nats.Transport.LeanIn.Endpoint) :
+    Task.EAsync IO.Error SchemeRefusalObservation := do
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint
+      connectTimeoutMs := 5000
+      retryOnFailedConnect := true
+      reconnectWaitMs := 60000
+      reconnectJitterMs := 0
+      inboxId := s!"scheme-refusal-{scheme}" }
+  match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+  | .error error =>
+    throw (IO.userError s!"the {scheme} client did not start: {error.message}")
+  | .ok client => do
+    let startResult ← captureClient
+      (Nats.Transport.LeanIn.Service.start client emptyService [schemeRefusalSubject])
+    let start := unitStart startResult
+    match ← captureClient (Nats.Transport.LeanIn.Client.close client) with
+    | .ok () => pure ()
+    | .error error =>
+      match error with
+      | .command (.phase (.closed _)) => pure ()
+      | .peerClosed => pure ()
+      | .noServers => pure ()
+      | _ => throw (IO.userError s!"the {scheme} client did not close: {error.message}")
+    pure { start }
+
+/-- Run one scheme-refusal sub-run against its own reserved closed loopback
+port and return its relation. -/
+private def runSchemeRefusal (scheme : String) (relationName : String)
+    (endpointOf : UInt16 → Nats.Transport.LeanIn.Endpoint) : IO (List Relation) := do
+  let port ← NatsTransportLeanInTest.ClientPeers.reserveClosedLoopbackPort
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← try Runtime.run executor (schemeRefusalBody scheme (endpointOf port))
+    finally stopRuntime "SERVICE"
+  match outcome with
+  | .error error =>
+    throw (IO.userError s!"the {scheme} scheme-refusal scenario did not complete: {error}")
+  | .ok observation =>
+    pure [ { name := relationName,
+             holds := schemeRefusalHolds observation scheme,
+             detail := s!"configured for {scheme}://; {renderSchemeRefusal observation}" } ]
+
+/-- Run the handler-failure and publication-failure scenarios and the ws/wss
+scheme-refusal sub-runs, and report every relation. -/
 private def runFailure : IO UInt32 := do
   unless ← checkBrokerVersion do return 2
   try
-    let allRelations := (← runHandlerFailure) ++ (← runPublicationFailure)
+    let allRelations := (← runHandlerFailure) ++ (← runPublicationFailure) ++
+      (← runSchemeRefusal "ws" "ws-scheme-refused-typed"
+        (fun port => .ws "127.0.0.1" port)) ++
+      (← runSchemeRefusal "wss" "wss-scheme-refused-typed"
+        (fun port => .wss "127.0.0.1" port { caFile := none }))
     for relation in allRelations do IO.println relation.render
     let ok := allRelations.all (fun relation => relation.holds)
     IO.println s!"SERVICE|result|{if ok then "PASS" else "FAIL"}|failure"
@@ -6400,12 +6495,13 @@ open NatsTransportLeanInTest.ContractService
 
 /-- The driver's entry point: `service` is the `IO` route, `machine` is the
 compiled-machine route, `drain` covers the graceful and abrupt ends, `failure`
-covers handler and publication fault reporting, `wildcard` covers the
-pattern-aware wildcard route, and `overlap` covers one arrival matching two
-registrations; no argument runs the `service` scenario. `service-without-hp4`
-runs every pre-existing service scenario plus HP1–HP3 and excludes HP4 for the
-driver-only reconstruction. `c2` runs the source-level conformance check of
-`Handler.lean` and `Service.lean` to the core service session. -/
+covers handler and publication fault reporting and the ws/wss scheme refusal,
+`wildcard` covers the pattern-aware wildcard route, and `overlap` covers one
+arrival matching two registrations; no argument runs the `service` scenario.
+`service-without-hp4` runs every pre-existing service scenario plus HP1–HP3 and
+excludes HP4 for the driver-only reconstruction. `c2` runs the source-level
+conformance check of `Handler.lean` and `Service.lean` to the core service
+session. -/
 def main (args : List String) : IO UInt32 :=
   match args with
   | [] => runService

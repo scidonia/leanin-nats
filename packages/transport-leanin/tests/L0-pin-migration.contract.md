@@ -182,8 +182,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   | client | `fetch` | 14 |
   | service | `service` | 51 |
   | service | `machine` | 13 |
-  | service | `drain` | 23 |
-  | service | `failure` | 19 |
+  | service | `drain` | 27 |
+  | service | `failure` | 21 |
   | service | `wildcard` | 9 |
   | service | `overlap` | 9 |
   | jetstream | `c1` | 3 |
@@ -209,7 +209,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   relation, gains an unaccounted one, or stops a relation from holding would
   otherwise pass by having no failing row, or fail only by a count mismatch;
   the fixed per-selector totals pin both the six service selectors'
-  `51`/`13`/`23`/`19`/`9`/`9` accounting and every channel, client and
+  `51`/`13`/`27`/`21`/`9`/`9` accounting and every channel, client and
   JetStream selector's covered relations.
 
 ## M4 — the client driver's released-loop selector reports its six baseline rows
