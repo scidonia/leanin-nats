@@ -217,8 +217,8 @@ transport-free: `Nats.Client.Session.onLoss` and `replayOnRecovery` are the loss
 and replay operations, no publish bytes are retained in the core — the
 transport's bounded writer holds them — and nothing there opens a socket or
 reads a clock. The package's observed broker evidence is the channel, client,
-service and JetStream drivers over a loopback `nats-server` 2.15.3 and
-controlled loopback peers. Its slow set adds the channel direct-TLS and
+service, dispatch and JetStream drivers over a loopback `nats-server` 2.15.3
+and controlled loopback peers. Its slow set adds the channel direct-TLS and
 `wss://` selectors, the client `tls`/`wss` selectors including the ported
 TLS2/3/5/8/9 relations, the service `tls` selector and the channel `wsf`
 framing probe; these are observations of that build, those peers and those
@@ -226,22 +226,23 @@ fixtures, not a promise about other versions, proxies or trust stores. In the
 core package, the responder's serving `IO` lives in a transport-neutral runtime
 `Nats/Service/Runtime.lean:1-459` and in a handler's `respond` field; that
 runtime is outside `Nats.lean`'s import graph (`Nats.lean:10-33`). No package
-currently imports it. `packages/transport-leanin` has its own service runtime
-with five entry points over the core's service session models — `start`
-and `startMachine` for exact subject keys, `startWildcard` for wildcard
-patterns, plus the queue-group variants `startQueueGroup` and
-`startMachineQueueGroup` (`NatsTransport/LeanIn/Service.lean:1807,1833,1845,1856,
-1877`). Each invocation
-builds its own responder shell and subscriptions over the `Client` it is
-handed; because that client negotiates `echo:false`, a caller must send its
-requests on a different client. The four exact-key routes refuse a wildcard or
-malformed subject token before subscribing; `startWildcard` subscribes one
-subscription per distinct supplied pattern and serves every matching handler
-once. The queue-group routes exist
-in the tree; handler publishing on the IO `startQueueGroup` route is covered by
-`packages/transport-leanin/tests/L4-service.contract.md`. Their group-filled
-subscription and delivery behavior is not claimed here, and the service topology
-outcomes C1, C2, C3, C5, C6 and C9 remain open.
+currently imports it. `packages/transport-leanin` serves the core's service
+session models through its `Nats.Transport.LeanIn.Dispatch` episode with five
+entry points — `start` and `startMachine` for exact subject keys,
+`startWildcard` for wildcard patterns, and the queue-group variants
+`startQueueGroup` and `startMachineQueueGroup`. Each invocation dials its own
+dispatch episode over `tcp` or `tls` from the supplied client's connection
+configuration and returns a sealed `Responder` exposing `Responder.client`
+(the supplied client), `Responder.drain` and `Responder.nextFault`; `ws` and
+`wss` are refused and deferred for the service routes. Because the supplied
+client negotiates `echo:false`, a caller must send its requests on a different
+client. The four exact-key routes refuse a wildcard or malformed subject token
+before subscribing; `startWildcard` has no queue-group parameter and subscribes
+one subscription per distinct supplied pattern, serving every matching handler
+once. Handler publishing on the IO `start` and `startQueueGroup` routes is
+covered by `packages/transport-leanin/tests/L4-service.contract.md`; queue-group
+distribution is pinned by the dispatch `hq` selector, per-home failure scoping
+by `hf`, and end-to-end per-subscription ordering by `hd`.
 `Nats.JetStream` holds the JetStream layer and its transport-neutral runtime. A
 pure base layer — configuration values, administration request and response
 shapes, acknowledgement subjects and bodies, the publish acknowledgement, the
@@ -354,8 +355,9 @@ default build does not import; they are audited only when
 four-file default-build count.
 
 The wildcard-routing model is served by the LeanIn transport's
-`Nats.Transport.LeanIn.Service.startWildcard`, which subscribes one subscription
-per distinct supplied pattern and runs every matching handler once per request.
+`Nats.Transport.LeanIn.Service.startWildcard`, which has no queue-group
+parameter, subscribes one subscription per distinct supplied pattern and runs
+every matching handler once per request on its dispatch episode.
 The core `Nats.Service.Runtime` remains exact-key — `Nats.Service.Runtime.Ops`
 subscribes one exact key and publishes one response per completion — and no
 package currently drives that runtime; the LeanIn transport serves both the
@@ -377,7 +379,7 @@ nix develop -c bash scripts/check-slow.sh          # the gate plus the slow TLS/
 nix flake check                                    # builds + pure checks in a sandbox; live examples: workspace gate
 ```
 
-`scripts/check.sh` runs the core suite, the LeanIn package's four contract
+`scripts/check.sh` runs the core suite, the LeanIn package's five contract
 drivers and default selectors, `packages/auth/scripts/test.sh` (pure and live),
 the auth-nkey pure checks, flow contract and live script, the echo and JetStream
 echo builds, the JetStream echo's three live scenarios — the round trip,
@@ -394,12 +396,13 @@ check` sets `NATS_LEAN_SANDBOX=1`: its sandboxed run performs the gate's
 explicit build steps and the pure checks and prints `skipped` for each live
 step, while the workspace gate runs those steps. A live step whose script
 builds its example is therefore skipped whole.
-The `transport-leanin` package is explicit in the script: it builds its four
+The `transport-leanin` package is explicit in the script: it builds its five
 contract drivers and names their selectors, so its channel selectors, its client
-selectors (including `fetch`, `cross-call` and `released-loop`), the service,
-machine, drain and failure selectors, and the broker-backed JetStream driver's
-selectors (`c1`–`c6`, `c7a`, `c7b`, `c8`, `c9`, `kv`, `object`, `flow`,
-`try-next`, `pull`, `push`, `broker`) run by default. The client's
+selectors (including `fetch`, `cross-call` and `released-loop`), the service
+`service`, `machine`, `drain` and `failure` selectors, the dispatch `ar`, `ha`,
+`hc`, `hb`, `hw`, `hf`, `hq`, `hd` and `ec` selectors, and the broker-backed
+JetStream driver's selectors (`c1`–`c6`, `c7a`, `c7b`, `c8`, `c9`, `kv`,
+`object`, `flow`, `try-next`, `pull`, `push`, `broker`) run by default. The client's
 `reconnect-replay` and `reconnect-controls` selectors are focused and
 non-default: the former covers one established loss on each of the four
 carriers, and the latter the initial-retry controls and the exhausted
@@ -717,8 +720,8 @@ the later ones build on the earlier ones.
    TLS2/3/5/8/9 relations, and the service `tls` selector. TLS2/3/5 are kept-as
    and ported, TLS7 is ported to the service driver, and TLS8/9 are ported with
    the `.transport` nested-cause category rename. The repository's
-   `scripts/check.sh` builds its four contract drivers and runs a partial
-   selector list (full list: `scripts/check.sh:74-117,260-279`), keeping those
+   `scripts/check.sh` builds its five contract drivers and runs a partial
+   selector list (full list: `scripts/check.sh:74-124,269-289`), keeping those
    TLS and `wss://` selectors in the slow set. The LeanIn client retries an
    established loss and replays retained state on every carrier it builds, and
    its `reconnect-replay` selector covers all four of its carriers. The phase is

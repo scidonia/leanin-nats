@@ -9,11 +9,14 @@ contract driver; nothing else may import it. It exists only for two test
 fixtures: the `drainGateBody` publication gate and the HP4 publication/fault
 gate.
 
-Two boundaries inside the service are held by those fixtures: one before a
-real publication write, one inside the publication-fault callback after the
-fault is queued and before the fault fence is left. Both are driven across
-threads, so the signal is an in-process `Task.Sync` cell rather than an
-environment variable.
+Two boundaries inside the service's owner return-batch path are held by those
+fixtures: one before a real publication write in the batch computation, one
+inside the publication-fault callback task after the fault is queued and before
+the fault fence is left. Both are driven across threads, so the signal is an
+in-process `Task.Sync` cell rather than an environment variable. The batch
+computation parks on the publication gate while the owner event loop keeps
+draining controls and return items; the fault callback runs on its own task so
+it cannot block the owner loop either.
 
 A test fixture arms one `Gate` and keeps that handle; `startWith` consumes the
 registered handle once, and every service entry point routes through it (the
@@ -31,11 +34,12 @@ namespace NatsTransport
 The driver holds this value and the service consumes the same one from the
 one-shot registry, so both sides of each boundary share these semaphores. -/
 structure Gate where
-  /-- Released once by a real publication write before it waits for release. -/
+  /-- Released once by the owner return-batch computation before its real
+  publication write; that computation then parks on `publicationRelease`. -/
   publicationEntered : LeanIn.Task.Sync.Semaphore
-  /-- A publication write parks on this cell until the driver releases it. -/
+  /-- The owner batch parks on this cell until the driver releases it. -/
   publicationRelease : LeanIn.Task.Sync.Semaphore
-  /-- Released once by the fault task after the fault was queued. -/
+  /-- Released once by the dedicated fault task after the fault was queued. -/
   faultEntered : LeanIn.Task.Sync.Semaphore
   /-- The fault task polls this cell until the driver releases it. -/
   faultRelease : LeanIn.Task.Sync.Semaphore

@@ -67,7 +67,7 @@ are outside this map's scope.
 | [Nats/JetStream/Invariants.lean](../Nats/JetStream/Invariants.lean) | the JetStream gate blocks | `#assert_core_axioms` (`:21-27`), six names in one block; the delivery theorem is also audited beside its model (`Nats/JetStream/Invariants/Delivery.lean:947-948`) |
 | [Nats/Service/Handler.lean](../Nats/Service/Handler.lean) | a subject-keyed handler, its contract, the proof-carrying typed answer its `IO` work returns, and the service error header formatter | `Response` (`:52`), `formatErrorHeaders` (`:69`), `Contract` (`:83`), `Answer` (`:97`), `Handler` (`:110`), `answer_satisfies_contract` (`:134`) |
 | [Nats/Service/Session.lean](../Nats/Service/Session.lean) | the responder session: pending entries, the total transition and the lifecycle | `Request` (`:66`), `Pending` (`:86`), `State` (`:128`), `step` (`:237`), `Session.publishes` (`:436`) |
-| [Nats/Service/Runtime.lean](../Nats/Service/Runtime.lean) | the transport-neutral responder runtime: the explicit transport operations and the serving loops the packages drive | `Ops` (`:87`), `answerOne` (`:168`), `serveOne` (`:231`), `Responder` (`:278`), `nextFault` (`:299`), `Responder.drain` (`:347`), `start` (`:433`) |
+| [Nats/Service/Runtime.lean](../Nats/Service/Runtime.lean) | the transport-neutral responder runtime: the explicit transport operations and serving loops for a transport that supplies them (no package imports it) | `Ops` (`:87`), `answerOne` (`:168`), `serveOne` (`:231`), `Responder` (`:278`), `nextFault` (`:299`), `Responder.drain` (`:347`), `start` (`:433`) |
 | [Nats/Service/Invariants.lean](../Nats/Service/Invariants.lean) | the service gate blocks | `#assert_core_axioms` (`:17-281`), 38 names in 38 blocks, four of them wildcard-cover results (`:272,275,278,281`) |
 | [Nats/Client/Invariants.lean](../Nats/Client/Invariants.lean) | the client gate blocks | `#assert_core_axioms` (`:24-94`), 38 names in nine blocks |
 | [Nats/Connection/Invariants/Wire.lean](../Nats/Connection/Invariants/Wire.lean) | theorems about the codec and the view decoder | `decode_success_strictly_consumes` (`:324`), the frame theorems (`:786-1054`), `decodeSlice_refines_decode` (`:2701`) |
@@ -286,7 +286,7 @@ check whose assertion fails is reported only by `nats-test`, the run
 elaborate fails `lake build`.
 
 `scripts/check.sh` is the workspace gate: it runs the core suite, the
-`transport-leanin` package's four contract drivers and their default selectors,
+`transport-leanin` package's five contract drivers and their default selectors,
 `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure checks, flow
 contract and live script, the echo and JetStream echo builds, the JetStream
 echo's three live scenarios (the round trip, terminal malformed work, and a
@@ -300,13 +300,14 @@ service-micro and dead-letter examples' builds and their thirteen live steps
 (JQ1; PW1 and PW1-CAP; SM1–SM7; and JDP1–JDP3, selectors `duplicate`,
 `dead-letter` and `eviction`) as separate steps (`scripts/check.sh:145-259`).
 The `transport-leanin` contract drivers are listed explicitly: a partial selector
-list (full list: `scripts/check.sh:74-117,260-279`) — the plain tcp and ws
-channel and client selectors, the fetch run, the service, machine, drain and
-failure selectors, and the broker-backed JetStream driver's selectors (`c1`–`c6`,
-`c7a`, `c7b`, `c8`, `c9`, `kv`, `object`, `flow`, `try-next`, `pull`, `push`,
-`broker`) run by default, while the channel TLS/`wss://` selectors and `wsf`
-probe, the client `tls`/`wss` selectors and the service `tls` selector are the
-slow set under `scripts/check-slow.sh`. `nix flake check` sets
+list (full list: `scripts/check.sh:74-124,269-289`) — the plain tcp and ws
+channel and client selectors, the fetch run, the service `service`, `machine`,
+`drain` and `failure` selectors, the dispatch `ar`, `ha`, `hc`, `hb`, `hw`, `hf`,
+`hq`, `hd` and `ec` selectors, and the broker-backed JetStream driver's selectors
+(`c1`–`c6`, `c7a`, `c7b`, `c8`, `c9`, `kv`, `object`, `flow`, `try-next`, `pull`,
+`push`, `broker`) run by default, while the channel TLS/`wss://` selectors and
+`wsf` probe, the client `tls`/`wss` selectors and the service `tls` selector are
+the slow set under `scripts/check-slow.sh`. `nix flake check` sets
 `NATS_LEAN_SANDBOX=1`, so its sandboxed run performs the gate's explicit build
 steps and the pure checks and prints `skipped` for each live step; the workspace
 gate runs those steps. A live step whose script builds its example (the KV and

@@ -17,7 +17,7 @@ builds without a network beyond the flake's own inputs. Optional packages under
 `packages/` declare their own dependencies — a runtime, a crypto library, an
 HTTP library, a TLS stream — and the core never imports them;
 `scripts/check.sh` is the gate: it runs the core suite, the LeanIn package's
-four contract drivers and their default selectors, `packages/auth/scripts/test.sh`
+five contract drivers and their default selectors, `packages/auth/scripts/test.sh`
 (pure and live), the auth-nkey pure checks, the auth-nkey flow contract, the
 auth-nkey live script, the echo and JetStream echo builds, the JetStream echo's
 three live scenarios (JE1–JE3), the JetStream KV example's ten contracts
@@ -32,12 +32,15 @@ JQ1; PW1 and PW1-CAP; SM1–SM7; and JDP1–JDP3, whose selectors are `duplicate
 its sandboxed run performs the gate's explicit build steps and the pure checks,
 and prints `skipped` for each live step; a live step whose script builds its
 example is skipped whole, and the workspace gate runs those steps. The
-`transport-leanin` package is listed explicitly: the script builds its four
-contract drivers (channel, client, service and JetStream) and names their
-selectors, so its tcp/ws/lifecycle/errors/fetch/cross-call/released-loop client
-selectors, the service, machine, drain and failure selectors, and the
-broker-backed JetStream driver's selectors (`c1`–`c6`, `c7a`, `c7b`, `c8`, `c9`,
-`kv`, `object`, `flow`, `try-next`, `pull`, `push`, `broker`) run by default.
+`transport-leanin` package is listed explicitly: the script builds its five
+contract drivers (channel, client, service, dispatch and JetStream) and names
+their selectors, so its tcp/ws/lifecycle/errors/fetch/cross-call/released-loop
+client selectors, the service `service`, `machine`, `drain` and `failure`
+selectors, the dispatch `ar`, `ha`, `hc`, `hb`, `hw`, `hf`, `hq`, `hd` and `ec`
+selectors,
+and the broker-backed JetStream driver's selectors (`c1`–`c6`, `c7a`, `c7b`,
+`c8`, `c9`, `kv`, `object`, `flow`, `try-next`, `pull`, `push`, `broker`) run
+by default.
 The slow set holds its channel and client TLS and `wss://` selectors, the
 service `tls` selector and the channel `wsf` framing probe: they generate
 certificates or start real brokers or test-controlled loopback peers, so
@@ -74,9 +77,10 @@ into. When a package adds a dependency, that dependency belongs in the flake's
 check inputs and in that package's manifest, never in the core.
 
 `packages/transport-leanin` runs in that gate: `scripts/check.sh` builds its
-four contract drivers and runs a partial selector list (full list: `scripts/check.sh:74-117,260-279`);
-its TLS and `wss://` selectors, service `tls` and channel `wsf` are in the slow
-set. These commands remain the package-local way to run one selector:
+five contract drivers and runs a partial selector list (full list:
+`scripts/check.sh:74-124,269-289`); its TLS and `wss://` selectors, service
+`tls` and channel `wsf` are in the slow set. These commands remain the
+package-local way to run one selector:
 
 ```bash
 nix develop -c bash -c 'cd packages/transport-leanin && lake build'
@@ -98,13 +102,16 @@ deadlines on plaintext `tcp`; the `tcp` client contract also drives
 grouped delivery through `Client.subscribe`'s optional queue group. The package
 has a service driver: the five service entry points (`start`, `startMachine`,
 `startWildcard`, `startQueueGroup`, `startMachineQueueGroup`) are present, with
-the `service`, `machine`, `drain`, `failure`, `wildcard`, `overlap` and `tls`
-selectors, and `service-without-hp4`, which runs the service relations without
-HP4. The `service` selector covers handler publishing for the IO `start` and
-`startQueueGroup` routes via
-`packages/transport-leanin/tests/L4-service.contract.md`. Queue-group
-subscription and delivery topology, including same-subject distribution,
-remain open.
+the `service`, `machine`, `drain`, `failure`, `wildcard`, `overlap`, `tls`,
+`c2` and `service-without-hp4` selectors. The `service` selector covers handler
+publishing for the IO `start` and `startQueueGroup` routes via
+`packages/transport-leanin/tests/L4-service.contract.md`. The five service
+routes dial a dispatch episode over `tcp` or `tls` from the supplied client's
+connection configuration (`ws`/`wss` refused and deferred for service routes),
+and the package's dispatch driver pins its own surface with selectors `ar`,
+`ha`, `hc`, `hb`, `hw`, `hf`, `hq`, `hd` and `ec`; queue-group distribution is
+pinned by `hq`, per-home fault scoping by `hf`, and end-to-end per-subscription
+ordering by `hd`.
 
 `lean-toolchain` and the flake's `leanPackages.lean4` are one unit: moving one
 without the other gives a `lake` that tries to fetch a toolchain of its own, and
@@ -136,9 +143,10 @@ says which instrument produced it.
   contract steps — including the service example's JS1–JS4 and the queue,
   push-window, service-micro and dead-letter examples' JQ1, PW1/PW1-CAP, SM1–SM7
   and JDP1–JDP3 — are run by `scripts/check.sh`, as is the `transport-leanin`
-  package: its four contract drivers are explicit in the script rather than
+  package: its five contract drivers are explicit in the script rather than
   derived, and its plain TCP/WebSocket channel and client selectors, fetch run,
-  service selectors and the broker-backed JetStream driver's selectors (`c1`–`c6`,
+  service selectors, dispatch selectors (`ar`, `ha`, `hc`, `hb`, `hw`, `hf`,
+  `hq`, `hd`, `ec`) and the broker-backed JetStream driver's selectors (`c1`–`c6`,
   `c7a`, `c7b`, `c8`, `c9`, `kv`, `object`, `flow`, `try-next`, `pull`, `push`,
   `broker`) are in the default set. The slow set under `scripts/check-slow.sh`
   is LeanIn's channel and client TLS/`wss://` selectors, the service `tls`

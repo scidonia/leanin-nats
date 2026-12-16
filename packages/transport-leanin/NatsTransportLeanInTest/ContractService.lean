@@ -2,6 +2,7 @@ import Std.Sync.Mutex
 import NatsTransport.LeanIn.Client
 import NatsTransport.LeanIn.Service
 import NatsTransport.S3Gate
+import NatsTransportLeanInTest.ClientPeers
 import NatsTransportLeanInTest.MachineHandler
 import NatsTransportLeanInTest.ServicePeers
 
@@ -71,7 +72,11 @@ receives one exact fault through that reader's wake. It waits both callbacks
 through the public drain, closes the responder, reads the other exact fault
 retained in the queue, observes the queue's end, and drains. The
 publication-failure scenario reads its fault with the client open and then
-drains. Each drain is bounded.
+drains. Each drain is bounded. The same selector also drives the service
+route's typed scheme refusal: a public client started with initial retry
+enabled against a reserved closed loopback port is configured once for `ws://`
+and once for `wss://`, and each public `Service.start` on that client must
+return `ClientError.unsupportedScheme` naming its own scheme with no responder.
 
 The `wildcard` selector drives the public `Service.startWildcard` route over the
 same controlled loopback peer. The service's handlers are `a.*` and `b.*` with
@@ -2267,7 +2272,7 @@ private def refusalBody (peer : NatsTransportLeanInTest.ServicePeers.RecordingPe
   let now ← liftIO IO.monoMsNow
   let deadline := now + peerEventBound
   let events ← awaitPeerEvents live peer.events
-    (fun events => hasSubscriptionOn events 2 exactControlSubject) deadline
+    (fun events => hasSubscriptionOn events 5 exactControlSubject) deadline
   return { wildcardStart, malformedStart, controlStart, events }
 
 /-- Whether a public start refused this exact invalid subject before subscribing. -/
@@ -2287,7 +2292,7 @@ private def refusalRelations (observation : RefusalObservation) : List Relation 
   let malformedSubscribed := hasSubscription observation.events malformedSubject
   let connectionCount := (observation.events.filter
     (fun event => event.startsWith "CONNECT|")).length
-  let controlSubscribed := hasSubscriptionOn observation.events 2 exactControlSubject
+  let controlSubscribed := hasSubscriptionOn observation.events 5 exactControlSubject
   let controlOk := match observation.controlStart with
     | some (.ok ()) => true
     | _ => false
@@ -2296,11 +2301,11 @@ private def refusalRelations (observation : RefusalObservation) : List Relation 
     | none => "the start did not settle within the observation bound"
     | some result => renderStart result
   [ { name := "wildcard-refused",
-      holds := wildcardRefused && !wildcardSubscribed && connectionCount == 3,
+      holds := wildcardRefused && !wildcardSubscribed && connectionCount == 6,
       detail := s!"{renderStartOption observation.wildcardStart}; peer connections = \
 {connectionCount}; a SUB for {repr wildcardSubject} = {wildcardSubscribed}" },
     { name := "malformed-refused",
-      holds := malformedRefused && !malformedSubscribed && connectionCount == 3,
+      holds := malformedRefused && !malformedSubscribed && connectionCount == 6,
       detail := s!"{renderStartOption observation.malformedStart}; peer connections = \
 {connectionCount}; a SUB for {repr malformedSubject} = {malformedSubscribed}" },
     { name := "refusal-control-subscribed",
@@ -2354,7 +2359,7 @@ private def rollbackBody (peer : NatsTransportLeanInTest.ServicePeers.RecordingP
     | .ok client => pure client
   let controlResult ← waitBounded live peerStartBound
     (Nats.Transport.LeanIn.Service.start controlClient emptyService [rollbackSubject])
-  liftIO (noteStartReturned peer 0 controlResult)
+  liftIO (noteStartReturned peer 1 controlResult)
   let controlStart := controlResult.map unitStart
   match ← captureClient (Nats.Transport.LeanIn.Client.close controlClient) with
   | .error error =>
@@ -2366,7 +2371,7 @@ private def rollbackBody (peer : NatsTransportLeanInTest.ServicePeers.RecordingP
       throw (IO.userError s!"the setup client did not start: {error.message}")
     | .ok client => pure client
   let (setupStart, setupHeld) ← heldRollbackStart peer live setupClient
-    [rollbackSubject, wildcardSubject] 1
+    [rollbackSubject, wildcardSubject] 3
   match ← captureClient (Nats.Transport.LeanIn.Client.close setupClient) with
   | .error error =>
     throw (IO.userError s!"the setup client did not close: {error.message}")
@@ -2378,7 +2383,7 @@ private def rollbackBody (peer : NatsTransportLeanInTest.ServicePeers.RecordingP
       throw (IO.userError s!"the flush client did not start: {error.message}")
     | .ok client => pure client
   let (flushStart, flushHeld) ← heldRollbackStart peer live flushClient
-    [rollbackSubject] 2
+    [rollbackSubject] 5
   match ← captureClient (Nats.Transport.LeanIn.Client.close flushClient) with
   | .error error =>
     throw (IO.userError s!"the flush client did not close: {error.message}")
@@ -2393,14 +2398,14 @@ private def rollbackBody (peer : NatsTransportLeanInTest.ServicePeers.RecordingP
     | .ok client => pure client
   let precedenceResult ← waitBounded live peerStartBound
     (Nats.Transport.LeanIn.Service.start precedenceClient emptyService [rollbackSubject])
-  liftIO (noteStartReturned peer 3 precedenceResult)
+  liftIO (noteStartReturned peer 7 precedenceResult)
   let precedenceStart := precedenceResult.map unitStart
   let now ← liftIO IO.monoMsNow
   let deadline := now + peerEventBound * 2
   let events ← awaitPeerEvents live peer.events (fun events =>
-    (matchingUnsubscribe events 1 rollbackSubject).isSome &&
-      (matchingUnsubscribe events 2 rollbackSubject).isSome &&
-      hasSubscriptionOn events 3 rollbackSubject && events.contains "FATAL|3") deadline
+    (matchingUnsubscribe events 3 rollbackSubject).isSome &&
+      (matchingUnsubscribe events 5 rollbackSubject).isSome &&
+      hasSubscriptionOn events 7 rollbackSubject && events.contains "FATAL|7") deadline
   return { controlStart, setupStart, setupHeld, flushStart, flushHeld, precedenceStart, events }
 
 /-- The C6 relations: successful control, typed setup/flush failures with each
@@ -2420,14 +2425,14 @@ private def rollbackRelations (observation : RollbackObservation) : List Relatio
     | some (.error (.command (.phase (.closed _)))) => true
     | _ => false
   let wildcardSubscribed := hasSubscription observation.events wildcardSubject
-  let controlSubscribed := hasSubscriptionOn observation.events 0 rollbackSubject
-  let controlBeforeReturn := subscribedBeforeStartReturn observation.events 0 rollbackSubject
-  let setupOrdered := rollbackBeforeStartReturn observation.events 1 rollbackSubject
-  let flushOrdered := rollbackBeforeStartReturn observation.events 2 rollbackSubject
-  let precedenceSubscribed := hasSubscriptionOn observation.events 3 rollbackSubject
-  let fatalSent := observation.events.contains "FATAL|3"
+  let controlSubscribed := hasSubscriptionOn observation.events 1 rollbackSubject
+  let controlBeforeReturn := subscribedBeforeStartReturn observation.events 1 rollbackSubject
+  let setupOrdered := rollbackBeforeStartReturn observation.events 3 rollbackSubject
+  let flushOrdered := rollbackBeforeStartReturn observation.events 5 rollbackSubject
+  let precedenceSubscribed := hasSubscriptionOn observation.events 7 rollbackSubject
+  let fatalSent := observation.events.contains "FATAL|7"
   let precedenceUnsubscribed := observation.events.any
-    (fun event => event.startsWith "UNSUB|3|")
+    (fun event => event.startsWith "UNSUB|7|")
   let renderStartOption :
       Option (Except Nats.Transport.LeanIn.ClientError Unit) → String
     | none => "the start did not settle within the observation bound"
@@ -3741,12 +3746,491 @@ private def runDrainCancel : IO (List Relation) := do
   | .error error => throw (IO.userError s!"the cancellation scenario did not complete: {error}")
   | .ok observation => pure (drainCancelRelations observation)
 
-/-- Run the drain, late-request and cancellation scenarios and report every
-relation. -/
+/-! ## D5: owner-loop liveness during a held owner-batch publication
+
+The handler serves one exact subject and queues two side publications before
+returning its answer. With the publication gate armed, the owner return-batch
+computation parks before its first queued publication; the driver observes a
+public flush on the caller's own connection completing while that gate is held,
+then releases the gate for the three publication attempts and checks that the
+queued publications precede the answer on the responder connection. -/
+
+/-- The exact subject the held-batch handler serves. -/
+private def drainBatchSubject : String := "transport.leanin.service.drain.batch"
+
+/-- The first queued side publication's subject. -/
+private def drainBatchSideA : String := "transport.leanin.service.drain.batch.side.a"
+
+/-- The second queued side publication's subject. -/
+private def drainBatchSideB : String := "transport.leanin.service.drain.batch.side.b"
+
+/-- The held-batch request's payload. -/
+private def drainBatchPayload : ByteArray := "transport-leanin held batch request".toUTF8
+
+/-- The answer's added bytes. -/
+private def drainBatchSuffix : ByteArray := " | batch".toUTF8
+
+/-- The first queued side publication's bytes. -/
+private def drainBatchSidePayloadA : ByteArray := "transport-leanin held batch side a".toUTF8
+
+/-- The second queued side publication's bytes. -/
+private def drainBatchSidePayloadB : ByteArray := "transport-leanin held batch side b".toUTF8
+
+/-- The held-batch handler's contract: every payload is taken and the answer is
+this request's bytes plus the batch suffix. -/
+private def drainBatchContract : Nats.Service.Contract where
+  accepts := fun _ => true
+  relates := fun request _ response => response = request ++ drainBatchSuffix
+
+/-- The held-batch handler: queue two side publications, then answer. -/
+private def drainBatchHandler : Nats.Service.Handler where
+  subject := drainBatchSubject
+  contract := drainBatchContract
+  respond := fun payload _ _ =>
+    pure ⟨{ headers := none, bytes := payload ++ drainBatchSuffix }, rfl⟩
+  respondWithPublish := fun publish payload _ _ => do
+    publish drainBatchSideA drainBatchSidePayloadA
+    publish drainBatchSideB drainBatchSidePayloadB
+    pure ⟨{ headers := none, bytes := payload ++ drainBatchSuffix }, rfl⟩
+
+/-- The service routing the held-batch subject to its handler. -/
+private def drainBatchService : Nats.Service.Service where
+  handlerFor := fun key =>
+    if key = drainBatchSubject then some drainBatchHandler else none
+  handlerFor_is_keyed := by
+    intro key found h
+    by_cases hs : key = drainBatchSubject
+    · simp [hs] at h
+      cases h
+      rw [hs]
+      rfl
+    · simp [hs] at h
+
+/-- Whether the parsed trace carries the caller's request `PUB` and, after it on
+that same accepted connection, the flush's `<<- [PING]` answered by
+`->> [PONG]`. -/
+private def callerFlushOnRequestConnection (rows : List TraceRow) (subject : String) :
+    Bool :=
+  let indexed := rows.zipIdx
+  match indexed.find? (fun (row, _) =>
+      match row.publication with
+      | some publication => publication.subject == subject && publication.reply.isSome
+      | none => false) with
+  | none => false
+  | some (requestRow, requestIndex) =>
+    let cid := requestRow.cid
+    match indexed.find? (fun (row, index) =>
+        index > requestIndex && row.cid == cid && row.text == "<<- [PING]") with
+    | none => false
+    | some (_, pingIndex) =>
+      indexed.any (fun (row, index) =>
+        index > pingIndex && row.cid == cid && row.text == "->> [PONG]")
+
+/-- Whether the trace read while the gate was held carries this request's `PUB`
+with a parsed reply field and no publication on the queued side subjects or on
+that reply field. -/
+private def drainBatchHeldAbsent (rows : List TraceRow) : Bool :=
+  let publications := rows.filterMap TraceRow.publication
+  match publications.find? (fun publication =>
+      publication.subject == drainBatchSubject && publication.reply.isSome) with
+  | none => false
+  | some request =>
+    match request.reply with
+    | none => false
+    | some reply =>
+      publications.all fun publication =>
+        publication.subject != drainBatchSideA &&
+          publication.subject != drainBatchSideB &&
+          publication.subject != reply
+
+/-- Whether the post-release trace carries the two queued side publications in
+order before exactly one answer on the request's parsed reply field, all on the
+responder's distinct episode connection. -/
+private def drainBatchOrdered (rows : List TraceRow) : Bool :=
+  let publications := rows.filterMap TraceRow.publication
+  let requestRows := publications.filter (fun publication =>
+    publication.subject == drainBatchSubject && publication.reply.isSome)
+  match requestRows with
+  | [request] =>
+    match request.reply with
+    | none => false
+    | some reply =>
+      let answerRows := publications.filter (fun publication =>
+        publication.subject == reply)
+      match answerRows with
+      | [answer] =>
+        let episodeConnection := answer.cid
+        let sideRowsA := publications.filter (fun publication =>
+          publication.subject == drainBatchSideA && publication.reply.isNone &&
+            publication.size == drainBatchSidePayloadA.size &&
+            publication.cid == episodeConnection)
+        let sideRowsB := publications.filter (fun publication =>
+          publication.subject == drainBatchSideB && publication.reply.isNone &&
+            publication.size == drainBatchSidePayloadB.size &&
+            publication.cid == episodeConnection)
+        let requestIndex := publications.findIdx? (fun publication =>
+          publication.subject == drainBatchSubject && publication.reply.isSome &&
+            publication.cid == request.cid)
+        let sideIndexA := publications.findIdx? (fun publication =>
+          publication.subject == drainBatchSideA && publication.reply.isNone &&
+            publication.size == drainBatchSidePayloadA.size &&
+            publication.cid == episodeConnection)
+        let sideIndexB := publications.findIdx? (fun publication =>
+          publication.subject == drainBatchSideB && publication.reply.isNone &&
+            publication.size == drainBatchSidePayloadB.size &&
+            publication.cid == episodeConnection)
+        let answerIndex := publications.findIdx? (fun publication =>
+          publication.subject == reply)
+        let answerBound := answer.reply.isNone && answer.headerSize == 0 &&
+          answer.size == (drainBatchPayload ++ drainBatchSuffix).size &&
+          episodeConnection != request.cid
+        let ordered := match requestIndex, sideIndexA, sideIndexB, answerIndex with
+          | some requestAt, some firstAt, some secondAt, some answerAt =>
+            requestAt < firstAt && firstAt < secondAt && secondAt < answerAt
+          | _, _, _, _ => false
+        sideRowsA.length == 1 && sideRowsB.length == 1 && answerRows.length == 1 &&
+          episodeConnection != request.cid && answerBound && ordered
+      | _ => false
+  | _ => false
+
+/-- What the held-batch scenario observed through the public routes. -/
+private structure DrainBatchObservation where
+  /-- The public service start result. -/
+  start : Except Nats.Transport.LeanIn.ClientError Unit
+  /-- Whether the public request was issued. -/
+  requestIssued : Bool
+  /-- Whether the publication gate reported its hold. -/
+  gateEntered : Bool
+  /-- The caller's public flush settlement, awaited while the gate was held. -/
+  flushResult : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  /-- Whether the request was still unanswered while the gate was held. -/
+  requestPendingWhileHeld : Bool
+  /-- The broker trace read while the gate was still held. -/
+  heldRows : List TraceRow
+  /-- The request's settlement after the gate was released. -/
+  requestResult : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+  /-- The broker trace read after the release and answer. -/
+  rows : List TraceRow
+
+/-- The held-batch scenario on the executor: the public `Service.start`
+handler route with the armed publication gate holding the first queued
+publication in the owner return batch; the caller flushes its own connection
+while the gate is held, then the gate releases the three publication attempts
+and the request settles with the queued-before-answer order preserved. -/
+private def drainBatchBody (executor : Runtime.Executor 1024) (live : Runtime.Clock)
+    (gateHolder : IO.Ref (Option NatsTransport.Gate)) (broker : Broker) :
+    Task.EAsync IO.Error DrainBatchObservation := do
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .tcp "127.0.0.1" broker.port 65536, connectTimeoutMs := 5000,
+      inboxId := "drain-batch" }
+  let responder ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error =>
+      throw (IO.userError s!"the held-batch responder client did not start: {error.message}")
+    | .ok client => pure client
+  let caller ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error => do
+      let _ ← captureClient (Nats.Transport.LeanIn.Client.close responder)
+      throw (IO.userError s!"the held-batch caller client did not start: {error.message}")
+    | .ok client => pure client
+  let gate ← liftIO NatsTransport.arm
+  liftIO (gateHolder.set (some gate))
+  let startResult ← captureClient
+    (Nats.Transport.LeanIn.Service.start responder drainBatchService [drainBatchSubject])
+  match startResult with
+  | .error error =>
+    let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close caller)
+    let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close responder)
+    return { start := .error error, requestIssued := false, gateEntered := false,
+             flushResult := none, requestPendingWhileHeld := false, heldRows := [],
+             requestResult := none, rows := [] }
+  | .ok _running =>
+    let requestTask ← spawnClient
+      (Nats.Transport.LeanIn.Client.request caller drainBatchSubject drainBatchPayload
+        concurrencySlowRequestTimeoutMs)
+    let holdEntered ← gateEntered live drainHandlerBound gate.publicationEntered
+    unless holdEntered do
+      throw (IO.userError "the publication gate did not report entry")
+    let flushTask ← spawnClient (Nats.Transport.LeanIn.Client.flush caller)
+    let flushResult ← waitBounded live drainIoBound (LeanIn.Task.Async.await flushTask)
+    let heldRows ← liftIO do
+      pollTraceUntil broker ((← IO.monoMsNow) + drainEventBound)
+        (fun rows => callerFlushOnRequestConnection rows drainBatchSubject)
+    let requestPendingWhileHeld ← taskPending requestTask
+    -- One permit per publication attempt: the two queued side publications and
+    -- the answer. The gate is still fully held until this point.
+    liftIO (LeanIn.Task.Sync.Semaphore.release gate.publicationRelease
+      (Runtime.sharedPush executor))
+    liftIO (LeanIn.Task.Sync.Semaphore.release gate.publicationRelease
+      (Runtime.sharedPush executor))
+    liftIO (LeanIn.Task.Sync.Semaphore.release gate.publicationRelease
+      (Runtime.sharedPush executor))
+    let requestResult ← waitBounded live drainAbruptBound (LeanIn.Task.Async.await requestTask)
+    let rows ← liftIO do
+      match (heldRows.filterMap TraceRow.publication).find? (fun publication =>
+          publication.subject == drainBatchSubject && publication.reply.isSome) with
+      | some request =>
+        match request.reply with
+        | some reply =>
+          pollTraceUntil broker ((← IO.monoMsNow) + drainEventBound * 2)
+            (fun rows =>
+              let publications := rows.filterMap TraceRow.publication
+              publications.any (fun publication => publication.subject == drainBatchSideA) &&
+              publications.any (fun publication => publication.subject == drainBatchSideB) &&
+              publications.any (fun publication => publication.subject == reply))
+        | none => pure []
+      | none => pure []
+    let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close caller)
+    let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close responder)
+    return { start := .ok (), requestIssued := true, gateEntered := holdEntered,
+             flushResult, requestPendingWhileHeld, heldRows, requestResult, rows }
+
+/-- The held-batch relations: the caller's flush completed while the gate still
+held the batch, and after release the held invocation answered only with its
+queued publications in order. -/
+private def drainBatchRelations (observation : DrainBatchObservation) :
+    List Relation :=
+  let flushOk := match observation.flushResult with
+    | some (.ok ()) => true
+    | _ => false
+  let flushBound := callerFlushOnRequestConnection observation.heldRows drainBatchSubject
+  let heldAbsent := drainBatchHeldAbsent observation.heldRows
+  let ordered := drainBatchOrdered observation.rows
+  let answered := match observation.requestResult with
+    | some (.ok (.ok message)) =>
+      message.payload.toByteArray == drainBatchPayload ++ drainBatchSuffix &&
+        message.headers == none
+    | _ => false
+  [ { name := "owner-live-during-held-batch",
+      holds := observation.gateEntered && flushOk && flushBound &&
+        observation.requestPendingWhileHeld && heldAbsent,
+      detail := s!"{renderStart observation.start}; the publication gate reported its \
+hold = {observation.gateEntered}; the caller's public flush completed before the gate was \
+released = {flushOk}; the parsed trace binds the flush's PING and PONG to the caller \
+client's own connection after this request's PUB = {flushBound}; the held request was \
+still unanswered = {observation.requestPendingWhileHeld}; while held the trace carried no \
+queued or answer publication on the responder = {heldAbsent}" },
+    { name := "queued-before-answer-after-release",
+      holds := observation.gateEntered && observation.requestPendingWhileHeld &&
+        heldAbsent && answered && ordered,
+      detail := s!"the held invocation was still unanswered before release = \
+{observation.requestPendingWhileHeld} with no queued or answer publication on the wire = \
+{heldAbsent}; after release the request received this handler's answer = {answered}; the \
+parsed trace carried both queued publications in order before the answer on the \
+responder's distinct connection = {ordered}" } ]
+
+/-- Run the held-batch scenario against one real broker. -/
+private def runDrainBatch : IO (List Relation) := do
+  let gateHolder ← IO.mkRef (none : Option NatsTransport.Gate)
+  let outcome ← withBroker fun broker => do
+    let hooks ← Runtime.Hooks.new
+    let live := Runtime.Clock.live hooks
+    let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+    try Runtime.run executor (drainBatchBody executor live gateHolder broker)
+    finally
+      clearGate executor gateHolder
+      stopRuntime "SERVICE"
+  match outcome with
+  | .error error =>
+    throw (IO.userError s!"the held-batch drain scenario did not complete: {error}")
+  | .ok observation => pure (drainBatchRelations observation)
+
+/-! ## D6: a blocking handler body keeps the sibling and owner loop live
+
+The public `Service.start` route runs `IO` handler bodies off the responder's
+owner lane. With two exact subjects on one service, the first request's handler
+body announces entry on a driver-controlled gate and busy-waits there; while it
+is held, the second request is issued and must receive its own sibling answer.
+The driver samples that the first request is still pending and the gate is not
+released, releases the gate, and observes the first request complete with its
+own answer. The service route's owner thread is internal to the responder, so
+the offload is pinned through the sibling-progress pair rather than a
+thread-identity relation. -/
+
+/-- The core service routing the two offload subjects to their handlers. -/
+private def offloadService
+    (gate : NatsTransportLeanInTest.ServicePeers.SpinGate)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (answers : Std.Mutex (List ByteArray)) : Nats.Service.Service where
+  handlerFor := fun key =>
+    if key = NatsTransportLeanInTest.ServicePeers.offloadBlockingSubject then
+      some (NatsTransportLeanInTest.ServicePeers.offloadBlockingHandler gate push)
+    else if key = NatsTransportLeanInTest.ServicePeers.offloadSiblingSubject then
+      some (NatsTransportLeanInTest.ServicePeers.offloadSiblingHandler answers)
+    else none
+  handlerFor_is_keyed := by
+    intro key found h
+    by_cases blocking : key = NatsTransportLeanInTest.ServicePeers.offloadBlockingSubject
+    · simp [blocking] at h
+      cases h
+      rw [blocking]
+      rfl
+    · by_cases sibling : key = NatsTransportLeanInTest.ServicePeers.offloadSiblingSubject
+      · simp [blocking, sibling] at h
+        cases h
+        rw [sibling]
+        rfl
+      · simp [blocking, sibling] at h
+
+/-- What the offload scenario observed through the public service route. -/
+private structure OffloadObservation where
+  /-- The public service `start` result. -/
+  start : Except Nats.Transport.LeanIn.ClientError Unit
+  /-- Whether the first (blocking) request was issued. -/
+  firstIssued : Bool
+  /-- Whether the blocking handler announced entry on the gate. -/
+  entered : Bool
+  /-- Whether the second (sibling) request was issued. -/
+  secondIssued : Bool
+  /-- Whether the first request was still pending when the sibling was sampled. -/
+  firstPendingAtSample : Bool
+  /-- Whether the blocking gate was still unreleased at that sample. -/
+  gateReleasedAtSample : Bool
+  /-- The sibling request's settlement, when it settled within the bound. -/
+  siblingResult : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+  /-- The answers the sibling handler recorded before returning them. -/
+  siblingRecorded : List ByteArray
+  /-- The first request's settlement after the gate release. -/
+  firstResult : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+
+/-- Whether a request settled with exactly the expected answer bytes. -/
+private def offloadResultMatches
+    (result : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult))
+    (expected : ByteArray) : Bool :=
+  match result with
+  | some (.ok (.ok message)) => message.payload.toByteArray == expected
+  | _ => false
+
+/-- Render one request settlement for a relation detail. -/
+private def renderOffloadResult
+    (result : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)) : String :=
+  match result with
+  | some (.ok request) => renderRequest (some request)
+  | some (.error error) => s!"the request client failed: {error.message}"
+  | none => "the request did not settle within the bound"
+
+/-- The offload scenario on the executor: start the two-handler service, issue
+the blocking request, wait for gate entry, issue the sibling request while the
+blocking handler is held, sample the first request and gate before release,
+release the gate, and observe the first request's answer. -/
+private def offloadBody (executor : Runtime.Executor 1024) (live : Runtime.Clock)
+    (gate : NatsTransportLeanInTest.ServicePeers.SpinGate)
+    (siblingAnswers : Std.Mutex (List ByteArray)) (port : UInt16) :
+    Task.EAsync IO.Error OffloadObservation := do
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000, inboxId := "offload" }
+  let responder ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error =>
+      throw (IO.userError s!"the offload responder client did not start: {error.message}")
+    | .ok client => pure client
+  let caller ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error => do
+      let _ ← captureClient (Nats.Transport.LeanIn.Client.close responder)
+      throw (IO.userError s!"the offload caller client did not start: {error.message}")
+    | .ok client => pure client
+  let push := Runtime.sharedPush executor
+  let service := offloadService gate push siblingAnswers
+  let startResult ← captureClient
+    (Nats.Transport.LeanIn.Service.start responder service
+      [NatsTransportLeanInTest.ServicePeers.offloadBlockingSubject,
+       NatsTransportLeanInTest.ServicePeers.offloadSiblingSubject])
+  match startResult with
+  | .error error =>
+    let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close caller)
+    let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close responder)
+    return { start := .error error, firstIssued := false, entered := false,
+             secondIssued := false, firstPendingAtSample := false,
+             gateReleasedAtSample := false, siblingResult := none,
+             siblingRecorded := [], firstResult := none }
+  | .ok _ =>
+    let firstTask ← spawnClient
+      (Nats.Transport.LeanIn.Client.request caller
+        NatsTransportLeanInTest.ServicePeers.offloadBlockingSubject
+        NatsTransportLeanInTest.ServicePeers.offloadBlockingPayload
+        concurrencySlowRequestTimeoutMs)
+    let entered ← match ← waitBounded live drainHandlerBound
+        (LeanIn.Task.Async.await gate.entered) with
+      | some () => pure true
+      | none => pure false
+    let secondTask ← spawnClient
+      (Nats.Transport.LeanIn.Client.request caller
+        NatsTransportLeanInTest.ServicePeers.offloadSiblingSubject
+        NatsTransportLeanInTest.ServicePeers.offloadSiblingPayload
+        concurrencySlowRequestTimeoutMs)
+    let siblingResult ← waitBounded live drainAbruptBound
+      (LeanIn.Task.Async.await secondTask)
+    let firstPendingAtSample ← taskPending firstTask
+    let gateReleasedAtSample ← liftIO
+      (NatsTransportLeanInTest.ServicePeers.SpinGate.isReleased gate)
+    let siblingRecorded ← liftIO
+      (siblingAnswers.atomically do return (← get))
+    liftIO (NatsTransportLeanInTest.ServicePeers.SpinGate.release gate)
+    let firstResult ← waitBounded live drainAbruptBound
+      (LeanIn.Task.Async.await firstTask)
+    let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close caller)
+    let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close responder)
+    return { start := .ok (), firstIssued := true, entered, secondIssued := true,
+             firstPendingAtSample, gateReleasedAtSample, siblingResult,
+             siblingRecorded, firstResult }
+
+/-- The offload relations: while the blocking handler is held, the sibling
+request receives its own answer; after release the blocking request receives
+its own answer. -/
+private def offloadRelations (observation : OffloadObservation) : List Relation :=
+  let siblingOk :=
+    offloadResultMatches observation.siblingResult
+      NatsTransportLeanInTest.ServicePeers.offloadSiblingExpected
+  let siblingRecordedMatch :=
+    match observation.siblingResult with
+    | some (.ok (.ok message)) =>
+      observation.siblingRecorded.any (fun answer =>
+        answer == message.payload.toByteArray)
+    | _ => false
+  let firstOk :=
+    offloadResultMatches observation.firstResult
+      NatsTransportLeanInTest.ServicePeers.offloadBlockingExpected
+  [ { name := "sibling-progress-during-block",
+      holds := observation.start.isOk && observation.firstIssued &&
+        observation.secondIssued && observation.entered &&
+        observation.firstPendingAtSample && !observation.gateReleasedAtSample &&
+        siblingOk && siblingRecordedMatch,
+      detail := s!"{renderStart observation.start}; the blocking handler entered = \
+{observation.entered}; the first request was still pending at the sample = \
+{observation.firstPendingAtSample}; the gate was released at the sample = \
+{observation.gateReleasedAtSample}; the sibling request received this sibling handler's \
+answer = {siblingOk} and the sibling handler recorded that answer = \
+{siblingRecordedMatch}; recorded sibling answers = {repr observation.siblingRecorded}; \
+sibling result: {renderOffloadResult observation.siblingResult}" },
+    { name := "blocked-request-completes-after-release",
+      holds := observation.start.isOk && observation.firstIssued &&
+        observation.entered && observation.firstPendingAtSample && firstOk,
+      detail := s!"the blocking request was still pending before the gate release = \
+{observation.firstPendingAtSample}; after release it received this blocking handler's \
+answer = {firstOk}; first result: {renderOffloadResult observation.firstResult}" } ]
+
+/-- Run the blocking-handler offload scenario against one real broker. -/
+private def runOffload : IO (List Relation) := do
+  let gate ← NatsTransportLeanInTest.ServicePeers.SpinGate.new
+  let siblingAnswers ← Std.Mutex.new ([] : List ByteArray)
+  let outcome ← withBroker fun broker => do
+    let hooks ← Runtime.Hooks.new
+    let live := Runtime.Clock.live hooks
+    let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+    try Runtime.run executor (offloadBody executor live gate siblingAnswers broker.port)
+    finally
+      NatsTransportLeanInTest.ServicePeers.SpinGate.release gate
+      stopRuntime "SERVICE"
+  match outcome with
+  | .error error =>
+    throw (IO.userError s!"the offload scenario did not complete: {error}")
+  | .ok observation => pure (offloadRelations observation)
+
+/-- Run the drain, late-request, cancellation, held-batch and offload scenarios
+and report every relation. -/
 private def runDrain : IO UInt32 := do
   try
     let allRelations :=
-      (← runDrainGate) ++ (← runDrainHandoff) ++ (← runDrainLate) ++ (← runDrainCancel)
+      (← runDrainGate) ++ (← runDrainHandoff) ++ (← runDrainLate) ++ (← runDrainCancel) ++
+        (← runDrainBatch) ++ (← runOffload)
     for relation in allRelations do IO.println relation.render
     let ok := allRelations.all (fun relation => relation.holds)
     IO.println s!"SERVICE|result|{if ok then "PASS" else "FAIL"}|drain"
@@ -4417,12 +4901,102 @@ private def runPublicationFailure : IO (List Relation) := do
       publicationControlSubject publicationFailureSubject publicationControlPayload
       publicationRequestPayload publicationFailureRelations
 
-/-- Run the handler-failure and publication-failure scenarios and report every
-relation. -/
+/-! ## The ws/wss scheme refusal (C13)
+
+The service routes serve `tcp://` and `tls://` endpoints; a client configured
+for `ws://` or `wss://` is refused at the public service route with the typed
+`ClientError.unsupportedScheme` naming that scheme, before anything is resolved
+or connected. Each sub-run obtains a live client configured for its scheme
+through public `Client.start` with initial retry enabled against an OS-selected
+loopback port whose listener was closed, so the client is in its reconnecting
+state with no established connection and no broker or peer exists to observe a
+dial. The relation binds the typed constructor and its scheme payload to the
+absence of a responder start result. -/
+
+/-- The subject handed to the refused service start. It is never subscribed:
+the route refuses the scheme before touching the client. -/
+private def schemeRefusalSubject : String := "transport.leanin.service.scheme-refusal"
+
+/-- What one scheme-refusal sub-run observed through the public routes. -/
+private structure SchemeRefusalObservation where
+  /-- The public service start result, with its responder reduced to unit. -/
+  start : Except Nats.Transport.LeanIn.ClientError Unit
+
+/-- Whether the observation is exactly the typed `unsupportedScheme` refusal
+naming `scheme`, with no responder returned. -/
+private def schemeRefusalHolds (observation : SchemeRefusalObservation)
+    (scheme : String) : Bool :=
+  match observation.start with
+  | .error (.unsupportedScheme refused) => refused == scheme
+  | _ => false
+
+/-- Render a scheme-refusal observation for its detail line. -/
+private def renderSchemeRefusal (observation : SchemeRefusalObservation) : String :=
+  match observation.start with
+  | .ok () => "the public service start returned a responder instead of a typed refusal"
+  | .error (.unsupportedScheme refused) =>
+    s!"the public service start was refused with ClientError.unsupportedScheme {repr refused}"
+  | .error error =>
+    s!"the public service start was refused with another ClientError: {error.message}"
+
+/-- One scheme-refusal sub-run on the executor: start a retry-enabled public
+client for `endpoint` against the reserved closed loopback port, call public
+`Service.start` for the empty service, and close the client. The retry-enabled
+start returns a live reconnecting client with no established connection; the
+reserved port has no listener, so no server or peer exists for a dial to reach. -/
+private def schemeRefusalBody (scheme : String)
+    (endpoint : Nats.Transport.LeanIn.Endpoint) :
+    Task.EAsync IO.Error SchemeRefusalObservation := do
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint
+      connectTimeoutMs := 5000
+      retryOnFailedConnect := true
+      reconnectWaitMs := 60000
+      reconnectJitterMs := 0
+      inboxId := s!"scheme-refusal-{scheme}" }
+  match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+  | .error error =>
+    throw (IO.userError s!"the {scheme} client did not start: {error.message}")
+  | .ok client => do
+    let startResult ← captureClient
+      (Nats.Transport.LeanIn.Service.start client emptyService [schemeRefusalSubject])
+    let start := unitStart startResult
+    match ← captureClient (Nats.Transport.LeanIn.Client.close client) with
+    | .ok () => pure ()
+    | .error error =>
+      match error with
+      | .command (.phase (.closed _)) => pure ()
+      | .peerClosed => pure ()
+      | .noServers => pure ()
+      | _ => throw (IO.userError s!"the {scheme} client did not close: {error.message}")
+    pure { start }
+
+/-- Run one scheme-refusal sub-run against its own reserved closed loopback
+port and return its relation. -/
+private def runSchemeRefusal (scheme : String) (relationName : String)
+    (endpointOf : UInt16 → Nats.Transport.LeanIn.Endpoint) : IO (List Relation) := do
+  let port ← NatsTransportLeanInTest.ClientPeers.reserveClosedLoopbackPort
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome ← try Runtime.run executor (schemeRefusalBody scheme (endpointOf port))
+    finally stopRuntime "SERVICE"
+  match outcome with
+  | .error error =>
+    throw (IO.userError s!"the {scheme} scheme-refusal scenario did not complete: {error}")
+  | .ok observation =>
+    pure [ { name := relationName,
+             holds := schemeRefusalHolds observation scheme,
+             detail := s!"configured for {scheme}://; {renderSchemeRefusal observation}" } ]
+
+/-- Run the handler-failure and publication-failure scenarios and the ws/wss
+scheme-refusal sub-runs, and report every relation. -/
 private def runFailure : IO UInt32 := do
   unless ← checkBrokerVersion do return 2
   try
-    let allRelations := (← runHandlerFailure) ++ (← runPublicationFailure)
+    let allRelations := (← runHandlerFailure) ++ (← runPublicationFailure) ++
+      (← runSchemeRefusal "ws" "ws-scheme-refused-typed"
+        (fun port => .ws "127.0.0.1" port)) ++
+      (← runSchemeRefusal "wss" "wss-scheme-refused-typed"
+        (fun port => .wss "127.0.0.1" port { caFile := none }))
     for relation in allRelations do IO.println relation.render
     let ok := allRelations.all (fun relation => relation.holds)
     IO.println s!"SERVICE|result|{if ok then "PASS" else "FAIL"}|failure"
@@ -4888,38 +5462,47 @@ private def queuedPublishRelations (relationPrefix route requestSubject : String
           publication.subject == reply)
       | none => []
     | none => []
-  let responderConnection : Option Nat := answerRows.head?.map
+  let episodeConnection : Option Nat := answerRows.head?.map
     (fun (publication : Publication) => publication.cid)
-  let markerRowsA := match responderConnection with
+  -- The caller-supplied client starts before the requesting client, so its
+  -- accepted connection is the one before the request's on the broker.
+  let markerConnection : Option Nat := match requestRow with
+    | some request => if request.cid > 0 then some (request.cid - 1) else none
+    | none => none
+  let markerDistinct := match markerConnection, episodeConnection, requestRow with
+    | some marker, some episode, some request =>
+      marker != episode && marker != request.cid
+    | _, _, _ => false
+  let markerRowsA := match markerConnection with
     | some cid => rowsOnConnection publications publishSideA publishMarkerPayload.size cid
     | none => []
-  let markerRowsB := match responderConnection with
+  let markerRowsB := match markerConnection with
     | some cid => rowsOnConnection publications publishSideB publishMarkerPayload.size cid
     | none => []
-  let sideRowsA := match responderConnection with
+  let sideRowsA := match episodeConnection with
     | some cid => rowsOnConnection publications publishSideA publishSidePayloadA.size cid
     | none => []
-  let sideRowsB := match responderConnection with
+  let sideRowsB := match episodeConnection with
     | some cid => rowsOnConnection publications publishSideB publishSidePayloadB.size cid
     | none => []
   let requestIndex := publications.findIdx? (fun (publication : Publication) =>
     publication.subject == requestSubject && publication.reply.isSome)
-  let markerIndexA := match responderConnection with
+  let markerIndexA := match markerConnection with
     | some cid => publications.findIdx? (fun (publication : Publication) =>
         publication.subject == publishSideA && publication.reply.isNone &&
           publication.size == publishMarkerPayload.size && publication.cid == cid)
     | none => none
-  let markerIndexB := match responderConnection with
+  let markerIndexB := match markerConnection with
     | some cid => publications.findIdx? (fun (publication : Publication) =>
         publication.subject == publishSideB && publication.reply.isNone &&
           publication.size == publishMarkerPayload.size && publication.cid == cid)
     | none => none
-  let sideIndexA := match responderConnection with
+  let sideIndexA := match episodeConnection with
     | some cid => publications.findIdx? (fun (publication : Publication) =>
         publication.subject == publishSideA && publication.reply.isNone &&
           publication.size == publishSidePayloadA.size && publication.cid == cid)
     | none => none
-  let sideIndexB := match responderConnection with
+  let sideIndexB := match episodeConnection with
     | some cid => publications.findIdx? (fun (publication : Publication) =>
         publication.subject == publishSideB && publication.reply.isNone &&
           publication.size == publishSidePayloadB.size && publication.cid == cid)
@@ -4942,7 +5525,7 @@ private def queuedPublishRelations (relationPrefix route requestSubject : String
     | some request, some answer =>
       answer.reply.isNone && answer.headerSize == 0 &&
         answer.size == publishAnswerBytes.size &&
-        some answer.cid == responderConnection && answer.cid != request.cid
+        some answer.cid == episodeConnection && answer.cid != request.cid
     | _, _ => false
   let answered := requestAnsweredExactly observation.answer publishAnswerBytes
   [ { name := s!"{relationPrefix}-start",
@@ -4951,11 +5534,13 @@ private def queuedPublishRelations (relationPrefix route requestSubject : String
 issued = {observation.requestIssued}" },
     { name := s!"{relationPrefix}-marker",
       holds := observation.markers && markerRowsA.length == 1 &&
-        markerRowsB.length == 1 && markersBeforeRequest,
+        markerRowsB.length == 1 && markerDistinct && markersBeforeRequest,
       detail := s!"the markers were delivered with their exact bytes = \
 {observation.markers}; the parsed trace carries {markerRowsA.length} marker PUB(s) on \
-{repr publishSideA} and {markerRowsB.length} on {repr publishSideB}, before the request \
-PUB = {markersBeforeRequest}" },
+{repr publishSideA} and {markerRowsB.length} on {repr publishSideB} on the \
+caller-supplied client connection {repr markerConnection}, distinct from the request \
+connection and the episode connection {repr episodeConnection} = {markerDistinct}, \
+before the request PUB = {markersBeforeRequest}" },
     { name := s!"{relationPrefix}-side-deliveries",
       holds := observation.readersArmed && observation.sides,
       detail := s!"both side readers registered before the request = \
@@ -4963,17 +5548,18 @@ PUB = {markersBeforeRequest}" },
 queued payload = {observation.sides}" },
     { name := s!"{relationPrefix}-responder-publications",
       holds := sideRowsA.length == 1 && sideRowsB.length == 1,
-      detail := s!"on the responder connection {repr responderConnection} the parsed trace \
-carries {sideRowsA.length} PUB(s) on {repr publishSideA} with the first payload's body size \
-and {sideRowsB.length} on {repr publishSideB} with the second's" },
+      detail := s!"on the episode connection {repr episodeConnection} that published the answer \
+the parsed trace carries {sideRowsA.length} PUB(s) on {repr publishSideA} with the first \
+payload's body size and {sideRowsB.length} on {repr publishSideB} with the second's" },
     { name := s!"{relationPrefix}-fifo-before-answer",
       holds := requestRows.length == 1 && fifo && answerBound && answerRows.length == 1,
       detail := s!"the parsed trace carries {requestRows.length} request PUB(s) on \
 {repr requestSubject} with a reply field; the request PUB index {repr requestIndex} precedes \
 the side PUB indexes {repr sideIndexA}/{repr sideIndexB}, which precede the answer index \
 {repr answerIndex} = {fifo}; exactly one answer publication on the request's parsed reply \
-field with the answer's body size, no header block and on the responder connection = \
-{answerBound}; the reply field carried {answerRows.length} publication(s)" },
+field with the answer's body size, no header block and on the episode connection that \
+carried the handler's queued publications = {answerBound}; the reply field carried \
+{answerRows.length} publication(s)" },
     { name := s!"{relationPrefix}-answer-once",
       holds := answered && answerRows.length == 1,
       detail := s!"{renderFailureRequest observation.answer}; the request's parsed reply \
@@ -5069,20 +5655,31 @@ private def publishFailureRelations (observation : PublishFailureObservation)
     | none => []
   let responderConnection : Option Nat := controlAnswerRows.head?.map
     (fun (publication : Publication) => publication.cid)
-  let oversizeRows := match responderConnection with
+  let markerConnection : Option Nat := match failingRequest with
+    | some request => if request.cid > 0 then some (request.cid - 1) else none
+    | none => none
+  let markerDistinct := match markerConnection, responderConnection, failingRequest with
+    | some marker, some episode, some request =>
+      marker != episode && marker != request.cid
+    | _, _, _ => false
+  let oversizeRows := match markerConnection with
     | some cid => rowsOnConnection publications publishOversizeSide
         publishMarkerPayload.size cid
     | none => []
-  let tailRows := match responderConnection with
+  let tailRows := match markerConnection with
     | some cid => rowsOnConnection publications publishTail
         publishMarkerTailPayload.size cid
     | none => []
-  let oversizePublications := match responderConnection with
-    | some cid => publicationsOnConnection publications publishOversizeSide cid
-    | none => []
-  let tailPublications := match responderConnection with
-    | some cid => publicationsOnConnection publications publishTail cid
-    | none => []
+  let scenarioConnections : List Nat :=
+    (match markerConnection with | some cid => [cid] | none => []) ++
+    (match responderConnection with | some cid => [cid] | none => []) ++
+    (match controlRequest with | some request => [request.cid] | none => []) ++
+    (match failingRequest with | some request => [request.cid] | none => [])
+  let oversizePublications := publications.filter (fun (publication : Publication) =>
+    publication.subject == publishOversizeSide &&
+      scenarioConnections.contains publication.cid)
+  let tailPublications := publications.filter (fun (publication : Publication) =>
+    publication.subject == publishTail && scenarioConnections.contains publication.cid)
   let failingPublished := match failingRequest with
     | some request => publishedOnReply rows request
     | none => false
@@ -5092,12 +5689,12 @@ private def publishFailureRelations (observation : PublishFailureObservation)
       controlAnswerRows.length == 1 && answer.reply.isNone && answer.headerSize == 0 &&
         answer.size == publishControlAnswer.size && answer.cid != request.cid
     | _, _ => false
-  let oversizeIndex := match responderConnection with
+  let oversizeIndex := match markerConnection with
     | some cid => publications.findIdx? (fun (publication : Publication) =>
         publication.subject == publishOversizeSide && publication.reply.isNone &&
           publication.size == publishMarkerPayload.size && publication.cid == cid)
     | none => none
-  let tailIndex := match responderConnection with
+  let tailIndex := match markerConnection with
     | some cid => publications.findIdx? (fun (publication : Publication) =>
         publication.subject == publishTail && publication.reply.isNone &&
           publication.size == publishMarkerTailPayload.size && publication.cid == cid)
@@ -5124,12 +5721,14 @@ private def publishFailureRelations (observation : PublishFailureObservation)
 reply field, on the responder connection and distinct from the caller = {controlBound}" },
     { name := "hp3-markers",
       holds := observation.oversizeMarker && observation.tailMarker &&
-        oversizeRows.length == 1 && tailRows.length == 1 && markersBeforeFailing,
+        oversizeRows.length == 1 && tailRows.length == 1 && markerDistinct &&
+        markersBeforeFailing,
       detail := s!"the markers were delivered with their exact bytes = \
 {observation.oversizeMarker}/{observation.tailMarker}; the parsed trace carries \
 {oversizeRows.length} marker PUB(s) on {repr publishOversizeSide} and {tailRows.length} on \
-{repr publishTail} on the responder connection {repr responderConnection}, before the \
-failing request PUB = {markersBeforeFailing}" },
+{repr publishTail} on the caller-supplied client connection {repr markerConnection}, \
+distinct from the request connection and the episode connection {repr responderConnection} \
+= {markerDistinct}, before the failing request PUB = {markersBeforeFailing}" },
     { name := "hp3-failing-request-unanswered",
       holds := failingTimedOut && failingRequest.isSome && !failingPublished,
       detail := s!"{renderFailureRequest observation.failing}; the failing request PUB was \
@@ -5151,7 +5750,8 @@ the next bounded read returned {repr observation.finalFault} inside its bound = 
 message's subject = {observation.oversizeAfterRequest} and on the tail subject = \
 {observation.tailAfterRequest}; the parsed trace carries \
 {oversizePublications.length} publication(s) on {repr publishOversizeSide} and \
-{tailPublications.length} on {repr publishTail}, so only the markers are there" },
+{tailPublications.length} on {repr publishTail} on this scenario's connections, so only \
+the markers are there" },
     { name := "hp3-drain-returns", holds := drainFinished,
       detail := s!"the drain after the refused publication returned without error = \
 {drainFinished}" } ]
@@ -5330,32 +5930,50 @@ private def publishHeldFailureRelations (observation : PublishHeldFailureObserva
   let failingPublished := match failingRequest with
     | some request => publishedOnReply rows request
     | none => false
-  let markerRowsOversize := match responderConnection with
+  let failingConnection : Option Nat :=
+    ((rows.filterMap TraceRow.subscription).find? (fun (row : SubscribeRow) =>
+      row.subject == publishGateSubject)).map (fun row => row.cid)
+  -- The caller-supplied client starts before the requesting client, so its
+  -- accepted connection is the one before the request's on the broker.
+  let markerConnection : Option Nat := match failingRequest with
+    | some request => if request.cid > 0 then some (request.cid - 1) else none
+    | none => none
+  let markerDistinct := match markerConnection, responderConnection, failingConnection,
+      failingRequest with
+    | some marker, some controlEpisode, some failingEpisode, some request =>
+      marker != controlEpisode && marker != failingEpisode && marker != request.cid
+    | _, _, _, _ => false
+  let markerRowsOversize := match markerConnection with
     | some cid => rowsOnConnection publications publishOversizeSide
         publishMarkerPayload.size cid
     | none => []
-  let markerRowsTail := match responderConnection with
+  let markerRowsTail := match markerConnection with
     | some cid => rowsOnConnection publications publishTail
         publishMarkerTailPayload.size cid
     | none => []
-  let oversizePublications := match responderConnection with
-    | some cid => publicationsOnConnection publications publishOversizeSide cid
-    | none => []
-  let tailPublications := match responderConnection with
-    | some cid => publicationsOnConnection publications publishTail cid
-    | none => []
+  let scenarioConnections : List Nat :=
+    (match markerConnection with | some cid => [cid] | none => []) ++
+    (match responderConnection with | some cid => [cid] | none => []) ++
+    (match failingConnection with | some cid => [cid] | none => []) ++
+    (match controlRequest with | some request => [request.cid] | none => []) ++
+    (match failingRequest with | some request => [request.cid] | none => [])
+  let oversizePublications := publications.filter (fun (publication : Publication) =>
+    publication.subject == publishOversizeSide &&
+      scenarioConnections.contains publication.cid)
+  let tailPublications := publications.filter (fun (publication : Publication) =>
+    publication.subject == publishTail && scenarioConnections.contains publication.cid)
   let controlAnswered := requestAnsweredExactly observation.control publishControlAnswer
   let controlBound := match controlRequest, controlAnswerRows.head? with
     | some request, some answer =>
       controlAnswerRows.length == 1 && answer.reply.isNone && answer.headerSize == 0 &&
         answer.size == publishControlAnswer.size && answer.cid != request.cid
     | _, _ => false
-  let oversizeIndex := match responderConnection with
+  let oversizeIndex := match markerConnection with
     | some cid => publications.findIdx? (fun (publication : Publication) =>
         publication.subject == publishOversizeSide && publication.reply.isNone &&
           publication.size == publishMarkerPayload.size && publication.cid == cid)
     | none => none
-  let tailIndex := match responderConnection with
+  let tailIndex := match markerConnection with
     | some cid => publications.findIdx? (fun (publication : Publication) =>
         publication.subject == publishTail && publication.reply.isNone &&
           publication.size == publishMarkerTailPayload.size && publication.cid == cid)
@@ -5384,12 +6002,15 @@ reply field, on the responder connection and distinct from the caller = {control
     { name := "hp4-markers",
       holds := observation.oversizeMarker && observation.tailMarker &&
         markerRowsOversize.length == 1 && markerRowsTail.length == 1 &&
-        markersBeforeRequest,
+        markerDistinct && markersBeforeRequest,
       detail := s!"the markers were delivered with their exact bytes = \
 {observation.oversizeMarker}/{observation.tailMarker}; the parsed trace carries \
 {markerRowsOversize.length} marker PUB(s) on {repr publishOversizeSide} and \
-{markerRowsTail.length} on {repr publishTail} on the responder connection \
-{repr responderConnection}, before the request PUB = {markersBeforeRequest}" },
+{markerRowsTail.length} on {repr publishTail} on the caller-supplied client connection \
+{repr markerConnection}, distinct from the request connection, the control episode \
+connection {repr responderConnection} and the failing episode connection \
+{repr failingConnection} = {markerDistinct}, before the request PUB = \
+{markersBeforeRequest}" },
     { name := "hp4-flush-held", holds := observation.flushHeld,
       detail := s!"the publication gate reported its entry before release = \
 {observation.flushHeld}" },
@@ -5425,7 +6046,8 @@ caller received a delivery on the refused message's subject = \
 {observation.oversizeAfterRequest} and on the tail subject = \
 {observation.tailAfterRequest}; the parsed trace carries \
 {oversizePublications.length} publication(s) on {repr publishOversizeSide} and \
-{tailPublications.length} on {repr publishTail}, so only the markers are there" },
+{tailPublications.length} on {repr publishTail} on this scenario's connections, so only \
+the markers are there" },
     { name := "hp4-drain-returns", holds := drainFinished,
       detail := s!"the drain returned without error only after the release and the failed \
 flush = {drainFinished}" } ]
@@ -5747,17 +6369,139 @@ private def runTlsSelector : IO UInt32 := do
   catch error =>
     setupFailure s!"tls: {error}"
 
+/-! ## The `c2` selector (C2 source conformance)
+
+The `c2` selector reads the package's own `Handler.lean` and `Service.lean`
+source bytes and checks the source-level conformance relations to the core
+service session: the owner-loop admission and completion sites apply
+`Nats.Service.Session.step` and `Nats.Service.Session.completeWith`, and the
+removed shell leaves no service-state mutex, no `LeanIn.Async.Service`
+occurrence, no shell identifier and no per-subscription serving loop. The type
+identity of `Reply.answer` and the unchanged core session remain anchored
+review readings in the contract text. No runtime or network is reached. -/
+
+/-- Whether `needle` occurs in `text`. -/
+private def c2Contains (text needle : String) : Bool :=
+  !needle.isEmpty && (text.splitOn needle).length > 1
+
+/-- How many times `needle` occurs in `text`. -/
+private def c2Occurrences (text needle : String) : Nat :=
+  if needle.isEmpty then 0 else (text.splitOn needle).length - 1
+
+/-- The patterns from `patterns` that occur in `text`. -/
+private def c2Present (text : String) (patterns : List String) : List String :=
+  patterns.filter (fun pattern => c2Contains text pattern)
+
+/-- Render a list of present patterns for a relation detail. -/
+private def c2RenderList (items : List String) : String :=
+  if items.isEmpty then "none"
+  else String.intercalate ", " (items.map (fun item => s!"{repr item}"))
+
+/-- Render one C2 relation line. -/
+private def renderC2 (relation : Relation) : String :=
+  s!"C2|{relation.name}|{if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
+
+/-- The owner delivery hook's admission call. -/
+private def c2OwnerAdmissionHook : String :=
+  "let (next, admitted) :=\n          spec.admit patternsList current registration message"
+
+/-- The exact admission site applying the core session's step. -/
+private def c2ExactAdmitSite : String :=
+  "  fun _ current _ message =>\n    match Nats.Wire.viewText? message.subject with\n    | none => (current, [])\n    | some subject =>\n      let request := requestFor current message subject\n      let advanced : RouteState Nats.Service.State :=\n        { current with nextId := current.nextId + 1 }\n      let outcome := Nats.Service.Session.step service current.state (.request request)"
+
+/-- The exact completion site applying the core session's completeWith. -/
+private def c2ExactCompleteSite : String :=
+  "  fun current reply =>\n    let completed :=\n      Nats.Service.Session.completeWith service current.state reply.pending reply.answer"
+
+/-- The exact route binding its completion to the shared complete site. -/
+private def c2ExactRouteComplete : String :=
+  "complete := fun current reply =>\n    exactComplete service current { pending := reply.pending, answer := reply.answer }"
+
+/-- Read one source file, turning an IO failure into a setup message. -/
+private def c2ReadSource (path : String) : IO (Except String String) := do
+  try
+    pure (.ok (← IO.FS.readFile path))
+  catch error =>
+    pure (.error s!"cannot read {path}: {error}")
+
+/-- Run the C2 source-conformance relations and print their lines. -/
+private def runC2 : IO UInt32 := do
+  let handlerResult ← c2ReadSource "NatsTransport/LeanIn/Handler.lean"
+  let serviceResult ← c2ReadSource "NatsTransport/LeanIn/Service.lean"
+  match handlerResult, serviceResult with
+  | .ok handler, .ok service => do
+    let hookPresent := c2Contains service c2OwnerAdmissionHook
+    let admitSitePresent := c2Contains service c2ExactAdmitSite
+    let admitRoutePresent := c2Contains service "admit := exactAdmit service"
+    let ownerCompletePresent := c2Contains service "private def completeOwner"
+    let ownerApplyPresent :=
+      c2Contains service "let (next, publications) := spec.complete current res"
+    let completeSitePresent := c2Contains service c2ExactCompleteSite
+    let completeRoutePresent := c2Contains service c2ExactRouteComplete
+    let mutexPatterns :=
+      ["Std.Mutex (Model", "Std.Mutex AcceptedEntries", "model : Std.Mutex", "model.atomically"]
+    let presentMutex := c2Present service mutexPatterns
+    let handlerAsync := c2Occurrences handler "LeanIn.Async.Service"
+    let serviceAsync := c2Occurrences service "LeanIn.Async.Service"
+    let shellIdentifiers :=
+      ["AcceptedEntries", "Entry.cancel", "fencedHandler", "dispatchCapacity"]
+    let handlerShell := c2Present handler shellIdentifiers
+    let serviceShell := c2Present service shellIdentifiers
+    let loopPatterns := ["def serve", "serveGuarded"]
+    let presentLoops := c2Present service loopPatterns
+    let relations : List Relation :=
+      [ { name := "r2-owner-admission",
+          holds := hookPresent && admitSitePresent && admitRoutePresent,
+          detail := s!"the owner delivery hook's `spec.admit` call present = {hookPresent}; \
+the `exactAdmit` site's exact `Nats.Service.Session.step service current.state \
+(.request request)` block present = {admitSitePresent}; the exact route binds \
+`admit := exactAdmit service` = {admitRoutePresent}" },
+        { name := "r2-owner-completion",
+          holds := ownerCompletePresent && ownerApplyPresent && completeSitePresent &&
+            completeRoutePresent,
+          detail := s!"the owner completion site `completeOwner` present = \
+{ownerCompletePresent}; it applies `spec.complete current res` = {ownerApplyPresent}; the \
+exact completion site's `Nats.Service.Session.completeWith service current.state \
+reply.pending reply.answer` block present = {completeSitePresent}; the exact route binds \
+its completion to `exactComplete` = {completeRoutePresent}" },
+        { name := "r3-no-service-mutex", holds := presentMutex.isEmpty,
+          detail := s!"service-state mutex forms present in Service.lean = \
+{c2RenderList presentMutex}; expected none" },
+        { name := "r3-no-async-service", holds := handlerAsync == 0 && serviceAsync == 0,
+          detail := s!"`LeanIn.Async.Service` occurrences in Handler.lean = {handlerAsync}, \
+in Service.lean = {serviceAsync}; expected none" },
+        { name := "r3-shell-identifiers-absent",
+          holds := handlerShell.isEmpty && serviceShell.isEmpty,
+          detail := s!"removed shell identifiers present in Handler.lean = \
+{c2RenderList handlerShell}, in Service.lean = {c2RenderList serviceShell}; expected none" },
+        { name := "r3-no-per-subscription-loops", holds := presentLoops.isEmpty,
+          detail := s!"per-subscription serving loop definitions present in Service.lean = \
+{c2RenderList presentLoops}; expected none" } ]
+    for relation in relations do IO.println (renderC2 relation)
+    let ok := relations.all (fun relation => relation.holds)
+    IO.println s!"C2|result|{if ok then "PASS" else "FAIL"}|c2"
+    (← IO.getStdout).flush
+    return if ok then 0 else 1
+  | .error message, _ => do
+    IO.eprintln s!"C2|setup|{message}"
+    return 2
+  | _, .error message => do
+    IO.eprintln s!"C2|setup|{message}"
+    return 2
+
 end NatsTransportLeanInTest.ContractService
 
 open NatsTransportLeanInTest.ContractService
 
 /-- The driver's entry point: `service` is the `IO` route, `machine` is the
 compiled-machine route, `drain` covers the graceful and abrupt ends, `failure`
-covers handler and publication fault reporting, `wildcard` covers the
-pattern-aware wildcard route, and `overlap` covers one arrival matching two
-registrations; no argument runs the `service` scenario. `service-without-hp4`
-runs every pre-existing service scenario plus HP1–HP3 and excludes HP4 for the
-driver-only reconstruction. -/
+covers handler and publication fault reporting and the ws/wss scheme refusal,
+`wildcard` covers the pattern-aware wildcard route, and `overlap` covers one
+arrival matching two registrations; no argument runs the `service` scenario.
+`service-without-hp4` runs every pre-existing service scenario plus HP1–HP3 and
+excludes HP4 for the driver-only reconstruction. `c2` runs the source-level
+conformance check of `Handler.lean` and `Service.lean` to the core service
+session. -/
 def main (args : List String) : IO UInt32 :=
   match args with
   | [] => runService
@@ -5769,6 +6513,7 @@ def main (args : List String) : IO UInt32 :=
   | ["wildcard"] => runWildcardSelector
   | ["overlap"] => runOverlapSelector
   | ["tls"] => runTlsSelector
+  | ["c2"] => runC2
   | selector => do
     IO.eprintln s!"service-contract|setup|unknown selector {selector}"
     return 2

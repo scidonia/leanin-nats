@@ -1,0 +1,777 @@
+# The born-pinned dispatch episode over plaintext TCP
+
+This contract covers `Nats.Transport.LeanIn.Dispatch.start` and the public
+`Episode` operations against a scripted loopback TCP peer. The actor is a test
+caller driving one born-pinned dispatch episode per sub-run, with a
+controller loopback peer that speaks the NATS handshake and a subscription and
+nothing else; no broker and no external system is contacted.
+
+The driver is `NatsTransportLeanInTest.ContractDispatch`, built as the
+non-default `nats-transport-leanin-contract-dispatch` target. The `ec` selector
+prints one `EC|<relation>|PASS|…` or `EC|<relation>|FAIL|…` line per relation
+and ends with `EC|result|PASS|<n> relations` or
+`EC|result|FAIL|<failed> of <n> relations failed`. It exits `0` when
+every relation holds, `1` when a relation fails, and `2` when the run could not
+reach its observations (a listener, a watchdog bound, a start, a subscribe, a
+close, or a runtime-loop failure). No peer outlives the invocation that created
+it, and no scenario reaches a network outside loopback.
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch ec'
+```
+
+### ec — a peer-initiated clean close and a local close report distinct typed exit causes
+
+- **Actor:** a test caller driving the public
+  `Nats.Transport.LeanIn.Dispatch` episode surface (`Dispatch.start`,
+  `Episode.subscribe`, `Episode.close`, `Episode.waitClosed`) against a
+  scripted loopback TCP peer that greets with one `INFO`, answers the
+  handshake `PING` with `PONG`, and records the `SUB`.
+- **Boundary:** the public `Episode.waitClosed` exit surface (`ExitCause` at
+  `Dispatch.lean:134`). The peer's bytes and the driver's calls are the only
+  inputs; no internal `race2` or session state is asserted.
+- **Given:** one controlled loopback listener on an OS-chosen port; the peer
+  answers the handshake on each accepted connection; the episode's
+  `Config.recovery` disables redial on an established loss so a peer-initiated
+  close is observed as a terminal exit without elapsed time; the watchdog is a
+  setup bound only.
+- **When:** two sub-runs in one selector — (a) a fresh episode completes its
+  handshake and `Episode.subscribe`, then the peer closes the connection
+  cleanly, and the caller awaits `Episode.waitClosed`; (b) a fresh episode
+  completes its handshake, the caller calls public `Episode.close`, and awaits
+  `Episode.waitClosed`.
+- **Then:** the peer-initiated clean close yields an `ExitCause` whose parsed
+  constructor is `connectionLost` (`peer-clean-close-connection-lost`); the
+  local `Episode.close` yields an `ExitCause` whose parsed constructor is
+  `bodyEnded` (`local-close-body-ended`); and the two causes are distinct
+  constructors, each bound to the side that initiated its run's end
+  (`distinct-exit-cause-constructors`), judged by pattern match on the parsed
+  value rather than the presence of any token in printed text.
+
+**Why:** the episode's retry loop consumes the pinned body's two outcomes —
+a clean body end versus a lost carrier — and maps them to structurally distinct
+exit causes. A caller that receives the same cause for both, or that can only
+recognise a cause from its text, cannot tell a deliberate local close from a
+connection the peer tore down, and the retry policy would treat them
+identically. Binding each run's parsed constructor to its initiating side makes
+that distinction observable at the public exit surface.
+
+### ar — the persistent reader keeps a mid-stream delivery stream exact and ordered
+
+The `ar` selector runs two cases over the same public delivery surface and
+prints one `AR|<relation>|PASS|…` or `AR|<relation>|FAIL|…` line per relation and
+ends with `AR|result|PASS|<n> relations` or
+`AR|result|FAIL|<failed> of <n> relations failed`. It exits `0` when every
+relation holds, `1` when a relation fails, and `2` when the run could not reach
+its observations (a listener, a watchdog bound, a start, a subscribe, a
+delivery observation, a flush, a close, or a runtime-loop failure). Case 1
+gates the tail on the control's own wire event; Case 2 leaves A's second frame
+ungated so it races the control wake.
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch ar'
+```
+
+- **Actor:** a test caller driving the public episode delivery surface —
+  `Nats.Transport.LeanIn.Dispatch.start`, then
+  `Episode.subscribeWithHandler episode subject handler SubscriptionAffinity.bound`
+  with a `DeliveryHandler` that records each delivered `Nats.Msg`'s payload
+  sequence number under a test-owned mutex — against a byte-scripted loopback
+  TCP peer; no broker and no external system is contacted.
+- **Boundary:** the public delivery surface. The owner loop's persistent reader
+  (`liveReader`, issuing one `Transport.recvSized?` at a time with a
+  never-resolved stop and queueing each outcome to the owner) and the home
+  internals (cap-1 channel, one-slot handoff cell, homeDone events) are
+  implementation sites and are never asserted directly. The composition relies
+  on the byte-transport read contract: `PinnedClient.transport`'s read and
+  `recvSized?` contract keeping one read at a time
+  `leanin:LeanIn/Net/Tcp.lean:2434-2527`; the direct-TLS bounded-stall pump read
+  and the pending/sized read split retaining the unreturned suffix
+  `NatsTransport/LeanIn/Tls.lean:411, :453-467, :567`; `ReadSlot.close`
+  resolving waiters without consuming data
+  `leanin:LeanIn/Net/Transport.lean:456-465`; and the
+  `lbc1tcp`/`lbc2tcp`/`lbc1tls`/`lbc2tls` stop/deadline-ends-pending-read
+  contract family in `tests/L1-channel-cancellation.contract.md`.
+- **Given:** one controlled loopback listener on an OS-chosen port; the peer
+  greets with one `INFO`, answers the handshake `PING` with `PONG`, and records
+  the subscription's `SUB`; the episode's `Config.recovery` disables redial on an
+  established loss; the subject is `dispatch.ar.subject` with six
+  sequence-numbered payloads (`"1"` through `"6"`); the watchdog is a setup bound
+  only.
+- **When:** the caller starts the episode and subscribes a bound handler; the
+  peer writes the first batch (frames `"1"`, `"2"`) and gates the rest on its own
+  read flow; once those two deliveries are recorded, the caller submits the
+  public `Episode.flush` control from a separate task; the peer observes the
+  flush `PING` on the wire and only then releases frames `"3"` through `"6"`,
+  followed by the flush `PONG`; the caller awaits every delivery and the flush,
+  then closes the episode.
+- **Then:** all six frames arrive at the bound handler exactly once, in wire
+  order — the delivered sequence equals the sent sequence `["1", "2", "3", "4",
+  "5", "6"]`, with no gaps, duplicates or reordering, which is also the
+  near-miss control (`all-frames-delivered`,
+  `delivered-sequence-equals-sent-sequence`); and the control wake crossed
+  mid-stream, with exactly the two first-batch frames delivered when the flush
+  control was submitted and the four tail frames released only after the peer
+  observed that control's `PING` (`midstream-control-gate-crossed`). The peer's
+  bytes are gated by its own socket flow, never by sleeps or elapsed time; a
+  timeout is a watchdog that turns a hang into a failure, never the `Then`.
+
+**Why:** the live owner loop reads through one persistent reader task that
+issues one `Transport.recvSized?` at a time with a never-resolved stop and
+queues each outcome to the owner in append order; a control wake never stops or
+re-issues a read, so bytes arriving across a control event stay in the
+carrier's read slot and are drained before `Session.feed` sees a later outcome.
+A delivery path that drops or duplicates queued frames while offering them to a
+bound home, or whose reader fails to drain the retained suffix before feeding
+the next outcome, loses or repeats sequence numbers across the control event.
+Comparing the handler's delivered sequence with the peer's sent sequence across
+a control event that crosses that boundary makes lost, duplicated or reordered
+delivery observable at the public surface without asserting the internal reader
+state.
+
+- **Case 2 — an ungated frame sent across a control wake is not lost:**
+  - **Actor:** the same test caller driving the public episode delivery surface
+    with two bound subscriptions — A on `dispatch.ar.ungated.a`, whose handler
+    records each delivered payload and parks once on `ParkGate`, and B on
+    `dispatch.ar.ungated.b` with a recording handler — against a byte-scripted
+    loopback TCP peer; no broker and no external system is contacted.
+  - **Boundary:** the same public delivery surface. The parked one-in-flight
+    handoff, the persistent reader's outcome queue, and the owner loop's drain
+    are implementation sites and are never asserted directly.
+  - **Given:** one controlled loopback listener on an OS-chosen port; the peer
+    greets with one `INFO`, answers the handshake `PING` with `PONG`, and
+    records both subscriptions' `SUB` lines; once both subscriptions are
+    registered the peer writes A's first two frames (`ar-wake-1`, `ar-wake-2`)
+    back-to-back with no gate, so the second frame is in flight while A's
+    handler is parked on the first; the episode's `Config.recovery` disables
+    redial on an established loss; the watchdog is a setup bound only.
+  - **When:** A's handler records `ar-wake-1` and parks, announcing entry on
+    `ParkGate.entered`; the caller samples A's recorded payloads and submits the
+    public `Episode.flush` control from a separate task; the peer answers that
+    flush's `PING` by writing the trailing frame `ar-wake-end` for A and then
+    `PONG`; the caller awaits the flush completion, releases A with
+    `ParkGate.releaseFromTask`, and awaits A's trailing-frame delivery.
+  - **Then:** while A is parked, one in-flight is held and A's recorded
+    sequence is exactly the first frame (`one-in-flight-held-while-parked`);
+    after release and resumption, A's recorded sequence equals the full sent
+    sequence `["ar-wake-1", "ar-wake-2", "ar-wake-end"]`, with no gap at the
+    ungated second frame (`ungated-frame-not-lost-across-wake`). The peer's
+    second frame is deliberately ungated across the control wake; its trailing
+    frame is written only after the peer observes the flush `PING`, never on a
+    sleep or elapsed time, and a timeout is a watchdog that turns a hang into a
+    failure, never the `Then`.
+
+**Why (Case 2):** a control wake does not race the read: the persistent reader
+keeps its one `Transport.recvSized?` in flight across the wake with a stop that
+is never resolved, and the owner drains queued read outcomes in append order.
+Bytes that complete the in-flight read while the owner handles the flush
+control are queued and must not vanish before `Session.feed`; on direct TLS, a
+sized read's unreturned suffix stays in the pending buffer, and a close resolves
+parked waiters without consuming data. Sending the next frame for a parked
+subscription ungated across that wake puts bytes inside the wake window, so a
+read loop that discards or duplicates bytes across that window loses the frame
+while the gated Case 1 pacing stays green; comparing A's recorded sequence with
+the sent sequence after release makes that loss observable at the public
+delivery surface.
+
+### ha — a parked handler releases the connection lane
+
+The `ha` selector prints one `HA|<relation>|PASS|…` or `HA|<relation>|FAIL|…`
+line per relation and ends with `HA|result|PASS|<n> relations` or
+`HA|result|FAIL|<failed> of <n> relations failed`. It exits `0` when every
+relation holds, `1` when a relation fails, and `2` when the run could not reach
+its observations (a listener, a watchdog bound, a start, a subscribe, a parked
+entry, a sibling delivery, a flush, a resumed delivery, a close, or a
+runtime-loop failure).
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch ha'
+```
+
+- **Actor:** a test caller driving the public episode delivery surface —
+  `Nats.Transport.LeanIn.Dispatch.start`, then two
+  `Episode.subscribeWithHandler episode subject handler SubscriptionAffinity.bound`
+  subscriptions (A on `dispatch.ha.a`, B on `dispatch.ha.b`) with handlers built
+  from `NatsTransportLeanInTest.DispatchPeers` (`ParkGate` for A's parked
+  downstream, a recording handler for B, and the `ThreadLog`/`currentThreadId`
+  thread-id recorder on both handlers' delivery steps) — against a byte-scripted
+  loopback TCP peer that speaks the NATS handshake and two subscriptions; no
+  broker and no external system is contacted.
+- **Boundary:** the public delivery surface's handler-execution seam. The owner
+  loop internals (`liveLoop`, `offerHeads`, `race2`) and the home records
+  (capacity-one channel, one-slot handoff cell, one-in-flight flag) are
+  implementation sites and are never asserted directly.
+- **Given:** one controlled loopback listener on an OS-chosen port; the peer
+  greets with one `INFO`, answers the handshake `PING` with `PONG`, records both
+  subscriptions' `SUB` lines, sends A's first frame (`ha-a-1`) once both
+  subscriptions are registered, and on the public flush's `PING` awaits A's
+  `ParkGate.entered` cell and only then writes A's second frame (`ha-a-2`) and
+  B's frames (`ha-b-1`, `ha-b-2`) before its `PONG`; the episode's
+  `Config.recovery` disables redial on an established loss; the driver records
+  the connection owner thread's OS thread id — the thread running the episode
+  body/carrier loop — and each handler delivery step records its own executing
+  thread id in the scenario's `ThreadLog`; the watchdog is a setup bound only.
+- **When:** A's handler records the first delivery and its executing thread id,
+  then enters `ParkGate.park`, announcing entry on the gate's `entered` cell;
+  while A is parked, the driver submits a public `Episode.flush` from a separate
+  task and awaits B's first recorded delivery and the flush completion; the
+  driver then samples both subscriptions' recorded payloads, calls
+  `ParkGate.releaseFromTask` from its own task, and awaits A's second delivery;
+  B's handler likewise records each of its delivery steps and its executing
+  thread id.
+- **Then:** while A is parked, B's handler records at least one delivery from
+  the peer-driven B frames and the public flush completes
+  (`sibling-progress-during-park`); A's second message is not delivered before
+  release — A's recorded set is exactly the first message (`one-in-flight-held`);
+  after release A's second message is delivered with the sequence preserved —
+  A's recorded payloads equal `["ha-a-1", "ha-a-2"]` (`resumed-after-release`);
+  and every recorded A and B handler-step thread id differs from the connection
+  owner thread id (`handler-steps-off-owner-lane`), binding the recorded handler
+  ids to the owner thread the episode body recorded. The peer's B frames are
+  gated on the observed park entry, never on sleeps or elapsed time; a timeout
+  is a watchdog that turns a hang into a failure, never the `Then`. The
+  sibling-progress relation is also the near-miss control: a topology where A's
+  park blocks the owner loop cannot complete B's delivery or the public flush
+  while A is parked.
+
+**Why:** a parked handler's await must release the connection lane so sibling
+subscriptions' deliveries and the owner loop's control traffic continue, while
+the subscription's own one-in-flight discipline keeps its next head queued
+until the handler returns. A topology that runs the handler on the owner lane,
+or that offers the next head while the first delivery is still unacknowledged,
+fails one of the four relations at the public delivery surface.
+
+**What is pinned and what is not (option A).** This contract pins owner-lane
+exclusion via thread identity (every handler delivery step runs on a thread
+whose id differs from the connection owner thread), per-home serialization (the
+one-in-flight-held and resumed-after-release relations), and sibling progress
+during the park. It does not claim per-home resumption affinity for arbitrary
+handler-body awaits: under LeanIn v0.18's documented resolver-push delivery
+rule, a waiting computation's continuation is delivered as an item on the
+resolving step's route — `Task/Basic.lean:1444-1445` (`Join.deliver push w v`)
+and `Task/Basic.lean:1686-1702` (`Task.Async.await`), with channel wakes routed
+the same way at `Task/Sync.lean:123-160` and `Task/Sync.lean:198-221` — so a
+handler body that awaits may resume on the resolver's lane rather than a fixed
+per-home carrier. The relation therefore asserts only that the handler's
+recorded delivery-step threads are not the owner lane, not which non-owner
+thread resumes a handler await. CO1 resumption affinity is pinned instead for
+the pull receiver and home receiver in `hc`.
+
+### hb — a blocking handler releases the connection lane
+
+The `hb` selector prints one `HB|<relation>|PASS|…` or `HB|<relation>|FAIL|…`
+line per relation and ends with `HB|result|PASS|<n> relations` or
+`HB|result|FAIL|<failed> of <n> relations failed`. It exits `0` when every
+relation holds, `1` when a relation fails, and `2` when the run could not reach
+its observations (a listener, a watchdog bound, a start, a subscribe, a blocking
+entry, a peer send, a resumed handler, a close, or a runtime-loop failure).
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch hb'
+```
+
+- **Actor:** a test caller driving the public episode delivery surface —
+  `Nats.Transport.LeanIn.Dispatch.start`, then two
+  `Episode.subscribeWithHandler episode subject handler SubscriptionAffinity.bound`
+  subscriptions (A on `dispatch.hb.a`, B on `dispatch.hb.b`) with handlers built
+  from `NatsTransportLeanInTest.DispatchPeers` (`SpinGate` for A's synchronous
+  blocking work, a recording handler for B) — against a byte-scripted loopback
+  TCP peer that speaks the NATS handshake and two subscriptions; no broker and
+  no external system is contacted.
+- **Boundary:** the public delivery surface's handler-execution seam. The
+  executor worker layout, the owner loop, and `runHandlerTask` are
+  implementation sites and are never asserted directly.
+- **Given:** one controlled loopback listener on an OS-chosen port; the peer
+  greets with one `INFO`, answers the handshake `PING` with `PONG`, records both
+  subscriptions' `SUB` lines, and sends A's first frame (`hb-a-1`) once both
+  subscriptions are registered; the episode runs on its own dedicated carrier
+  thread against the peer's loopback connection with
+  `Config.recovery` disabling redial on an established loss; the watchdog is a
+  setup bound only. The bounded wait for B's first delivery during A's block is
+  a pacing bound: its expiry leaves B's sample empty rather than failing setup,
+  and the sibling-progress relation is judged on that sample.
+- **When:** A's handler records the first delivery, announces entry on the gate's
+  `entered` cell, and performs deterministic blocking synchronous work by
+  busy-waiting on the gate's mutex flag until the test releases it; once
+  `entered` resolves, the peer writes B's frames (`hb-b-1`, `hb-b-2`) and A's
+  second frame (`hb-a-2`) and signals the driver; while A is still blocked, the
+  driver waits bounded on B's first recorded delivery, samples B's recorded
+  deliveries, releases the gate, and then awaits A's handler completion, A's
+  second delivery, and B's delivery.
+- **Then:** while A is blocked, B's handler records at least one delivery from
+  the peer-driven B frames, and every sampled delivery is one of B's own
+  subject payloads (`blocking-handler-sibling-progress`); and after release A's
+  handler completes, having not completed before release, with A's recorded
+  payload sequence equal to the sent sequence `["hb-a-1", "hb-a-2"]`
+  (`blocking-handler-resumes`). The busy-wait is the mock's blocking work, not
+  an elapsed-time or sleep-based wait; the peer's frames are gated on the
+  observed entry, never on sleeps or elapsed time; a timeout is a watchdog that
+  turns a hang into a failure, never the `Then`. The sibling-progress relation
+  is also the near-miss control: a topology where a blocking handler blocks the
+  connection lane cannot deliver B's frames while A is blocked.
+
+**Why:** a handler body that performs synchronous blocking work inline on the
+connection lane holds the owner loop for as long as that work runs, so sibling
+subscriptions' deliveries and the connection's control processing stall until
+the blocking handler returns. Running handler bodies off the connection lane
+(non-owner worker or blocking pool) lets sibling deliveries proceed while a
+blocking handler is still held, and the resumed delivery after release shows
+the held handler was not abandoned.
+
+### hc — a pull receiver resumes on the caller's carrier
+
+The `hc` selector prints one `HC|<relation>|PASS|…` or `HC|<relation>|FAIL|…`
+line per relation and ends with `HC|result|PASS|<n> relations` or
+`HC|result|FAIL|<failed> of <n> relations failed`. It exits `0` when every
+relation holds, `1` when a relation fails, and `2` when the run could not reach
+its observations (a listener, a watchdog bound, a start, a subscribe, a parked
+take, an acknowledgement, a close, or a runtime-loop failure).
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch hc'
+```
+
+- **Actor:** a test caller driving the public pull delivery surface —
+  `Nats.Transport.LeanIn.Dispatch.start`, then
+  `Episode.subscribePull episode "dispatch.hc.subject"` and a pull loop of
+  `PullSubscription.take` and `PullSubscription.ack` — against a byte-scripted
+  loopback TCP peer that speaks the NATS handshake and one subscription; no
+  broker and no external system is contacted.
+- **Boundary:** the public pull delivery surface (`Episode.subscribePull`,
+  `PullSubscription.take`, `PullSubscription.ack`). The owner loop internals,
+  the capacity-one wake channel, the one-slot in-flight message cell, and the
+  home-ready/home-done events are implementation sites and are never asserted
+  directly.
+- **Given:** one controlled loopback listener on an OS-chosen port; the peer
+  greets with one `INFO`, answers the handshake `PING` with `PONG`, records the
+  subscription's `SUB`, and writes two sequence-numbered frames (`"1"`, `"2"`)
+  once that `SUB` is recorded; the episode's `Config.recovery` disables redial
+  on an established loss; the caller records its executing thread id with the
+  `NatsTransportLeanInTest.DispatchPeers.currentThreadId` primitive; the
+  watchdog is a setup bound only.
+- **When:** the caller starts the episode and subscribes the pull home, records
+  its executing thread id before its first `PullSubscription.take`, then for
+  each of the two scripted frames parks in `PullSubscription.take`, records its
+  executing thread id immediately after receiving the message, calls
+  `PullSubscription.ack`, and takes the next frame; after the two frames it
+  closes the episode.
+- **Then:** the thread id recorded before the first parked `take` equals the
+  thread id recorded after receiving each of the two sequence-numbered messages
+  (`pull-resumes-on-caller-carrier`), binding the same caller computation's
+  thread before and after the parked take. The peer's frames are written on the
+  observed `SUB` wire event, never on a sleep or elapsed time; a timeout is a
+  watchdog that turns a hang into a failure, never the `Then`.
+
+**Why:** a pull subscription's single receiver parks on the home's wake channel
+inside `PullSubscription.take`; when the owner offers a message, the channel
+wake must route the parked caller's retry back to the caller's recorded
+carrier (CO1 resumption affinity), so the same caller computation resumes after
+the take on the thread that parked it. Comparing the caller's thread id before
+the first take with the ids recorded after each received message makes a resume
+that drifts to another carrier observable at the public pull surface. What is
+pinned here is CO1 resumption affinity for the pull receiver (and the home
+receiver path), alongside owner-lane exclusion and per-home serialization in
+`ha`; per-home resumption for arbitrary handler-body awaits is not claimed,
+because LeanIn v0.18's documented resolver-push delivery rule delivers a waking
+waiter's continuation on the resolving step's route (`Task/Basic.lean:1444-1445`
+`Join.deliver push w v`; `Task/Basic.lean:1686-1702` `Task.Async.await`; and
+the channel wake routing at `Task/Sync.lean:123-160` and
+`Task/Sync.lean:198-221`).
+
+### hw — the not-yet-scheduled window applies the bounded-with-drop policy
+
+The `hw` selector prints one `HW|<relation>|PASS|…` or `HW|<relation>|FAIL|…`
+line per relation and ends with `HW|result|PASS|<n> relations` or
+`HW|result|FAIL|<failed> of <n> relations failed`. It exits `0` when every
+relation holds, `1` when a relation fails, and `2` when the run could not reach
+its observations (a listener, a watchdog bound, a start, a subscribe, a
+flush, an observation, a first take, an acknowledgement, a close, or a
+runtime-loop failure).
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch hw'
+```
+
+- **Actor:** a test caller driving the public pull delivery surface —
+  `Nats.Transport.LeanIn.Dispatch.start`, then
+  `Episode.subscribePull episode "dispatch.hw.subject" none options` with
+  `options` carrying a bounded-with-drop policy (`queueCapacity := 2`,
+  `queuePolicy := .dropNewest`, no byte cap), and a pull loop of
+  `PullSubscription.take` and `PullSubscription.ack` — against a byte-scripted
+  loopback TCP peer that speaks the NATS handshake and one subscription and
+  delivers N = 5 sequence-numbered payloads (`"hw-1"` through `"hw-5"`) as
+  `MSG` frames for the recorded sid once that `SUB` is observed; no broker and
+  no external system is contacted.
+- **Boundary:** the public pull delivery surface (`Episode.subscribePull`,
+  `PullSubscription.take`, `PullSubscription.ack`) and the read-only
+  `Episode.observeSubscription` snapshot (`SubscriptionObservation` in
+  `Dispatch.lean`). The owner loop, the capacity-one wake channel, the one-slot
+  in-flight message cell, the core queue's internal transitions, and the
+  `slowConsumer` event plumbing are implementation sites and are never asserted
+  directly; the policy's accounting and the delivered sequence are observed at
+  the public surface.
+- **Given:** one controlled loopback listener on an OS-chosen port; the peer
+  greets with one `INFO`, answers the handshake `PING` with `PONG`, records the
+  subscription's `SUB` sid, and once that `SUB` is observed writes all
+  N = 5 `MSG` frames for the sid in one whole buffer before answering any later
+  `PING`; the caller knows this subscription's sid from the peer's recorded
+  `SUB`; the episode's `Config.recovery` disables redial on an established
+  loss; the watchdog is a setup bound only. The pull home has no receiver until
+  the caller's first `PullSubscription.take`, so the messages stay at the core
+  queue head under the subscribe-time policy until that first take.
+- **When:** the caller starts the episode and subscribes the pull home with no
+  receiver under the capacity-k (`k = 2`) `dropNewest` policy; the peer writes
+  the N = 5 sequence-numbered payloads (`"hw-1"` through `"hw-5"`) once it has
+  observed the `SUB`, and the caller awaits public `Episode.flush` so every
+  arrival is applied before sampling; the caller then reads
+  `Episode.observeSubscription episode sid` before its first `take`, runs a
+  take/ack loop for the retained count calling `PullSubscription.take` and
+  `PullSubscription.ack` and recording each payload, and closes the episode.
+- **Then:** before the first take, the subscription observation for this sid
+  reports the retained set bounded by the policy — `queued = k` (bounded by k),
+  nothing delivered (`delivered = 0`, `inFlight` false), no block slot, and the
+  observation bound to the subscribed sid (`retained-set-bounded`); the
+  observation accounts for exactly N arrivals with `received = N = 5`,
+  `dropped = N − k = 3` and the slow-consumer edge reported (`slowConsumer`
+  true with at least one report), with both operands bound to this sid's
+  observation (`drops-counted`); and the take loop's delivered sequence matches
+  the retained sequence — the pulled payloads equal the retained first k
+  (`["hw-1", "hw-2"]`) in wire order, with the dropped suffix (`"hw-3"` through
+  `"hw-5"`) absent (`retained-deliver-in-order-after-start`). The window is
+  deterministic: the caller's first `take` happens only after the observation
+  sampling, so no scheduling decides which arrivals are retained or dropped.
+  The peer's frames are written on the observed `SUB` wire event in one whole
+  batch, never on a sleep or elapsed time; a timeout is a watchdog that turns a
+  hang into a failure, never the `Then`. With N > k the queue capacity is
+  exceeded and the drop path engaged, so a policy that did not apply would
+  report `dropped = 0` and `queued = N` and deliver past the retained set.
+
+**Why (and the subscribe-time policy decision):** `Nats.Options` is carried by
+the subscribe control into the core session's interest. Its default is a
+bounded queue — `queueCapacity := 64`, `queuePolicy := .dropNewest`, no byte
+cap — and this contract pins the bounded-with-drop decision at the subscribe
+site: `queueCapacity` and `queuePolicy` are chosen at subscribe time, kept on
+the core interest, and applied by the core `Queue.receive` on every arriving
+message; capacity and byte-cap drops are counted by the core `dropped` counter
+with its edge-triggered `slowConsumer` signal, and the retained messages stay
+in the core subscription queue (C45–C49 remain the store contract). The
+dispatch owner holds no second queue: it peeks the core head, offers it to a
+ready home, and dequeues through the core `dequeue` transition only after the
+offer is accepted, so messages waiting for a handler stay at the core queue
+head and are re-offered when the home is ready. `block` is a compatibility
+policy only — one pending message outside the queue, later arrivals counted as
+drops — not per-subscription backpressure, and whole-connection read
+withholding is not offered by this transport. The push side's window between
+subscribe and the handler's first run is scheduler-dependent — the handler's
+first run can park after marking entry, so the owner may offer the head while
+later arrivals fill the queue, and the peer's single write does not guarantee a
+single transport read — so its accounting invariants are pinned by the core
+queue proofs and the `ha`/`ar` delivery relations rather than by exact
+retained/drop counts here; this pull variant is that window's deterministic
+pin, with the caller's first `take` controlling when the window closes.
+
+**Reachability (`new surface` at `7fd1402`).** The intended external boundary —
+the dispatch episode's subscribe-time policy surface and
+`Episode.observeSubscription` / `SubscriptionObservation` — is absent at
+`7fd1402` under any name, so there is no pre-change observation and no red
+reconstruction. The base's equivalent boundary is the shell's serving path,
+which holds not-yet-consumed messages in the unbounded `Mailbox` with no
+policy application and no drop counting.
+
+### hf — a faulting bound handler stays scoped and keeps serving while siblings flow
+
+The `hf` selector prints one `HF|<relation>|PASS|…` or `HF|<relation>|FAIL|…`
+line per relation and ends with `HF|result|PASS|<n> relations` or
+`HF|result|FAIL|<failed> of <n> relations failed`. It exits `0` when every
+relation holds, `1` when a relation fails, and `2` when the run could not reach
+its observations (a listener, a watchdog bound, a start, a subscribe, a handler
+entry, a delivery observation, a flush, a close, or a runtime-loop failure).
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch hf'
+```
+
+- **Actor:** a test caller driving the public episode delivery surface —
+  `Nats.Transport.LeanIn.Dispatch.start`, then two
+  `Episode.subscribeWithHandler episode subject handler SubscriptionAffinity.bound`
+  subscriptions (A on `dispatch.hf.a`, B on `dispatch.hf.b`) against a
+  byte-scripted loopback TCP peer that speaks the NATS handshake and two
+  subscriptions; no broker and no external system is contacted.
+- **Boundary:** the episode's per-home fault-scoping surface: the public
+  subscribe/deliver path plus `Episode.observeSubscription`'s `faults` and
+  `lastFault` observation (`SubscriptionObservation` in `Dispatch.lean`), and
+  the public `Episode.flush` connection-liveness control.
+- **Given:** one controlled loopback listener on an OS-chosen port; the peer
+  greets with one `INFO`, answers the handshake `PING` with `PONG`, records
+  both subscriptions' `SUB` lines, and sends A's first frame once both
+  subscriptions are registered; A's handler is a test seam that parks on a
+  per-delivery `ParkGate` and then raises the fixed
+  `IO.userError "transport-leanin controlled dispatch fault"` on every message
+  it receives; B's handler records every delivered payload in a test-owned log
+  and resolves delivery-count milestone cells; each later flush `PING` releases
+  the next peer-gated wave (A's second frame, B's first pair, A's third with
+  B's second pair, then A's fourth) before its `PONG`; the episode's
+  `Config.recovery` disables redial on an established loss; the watchdog is a
+  setup bound only.
+- **When:** the caller starts the episode and subscribes both bound homes; A's
+  first handler enters its gate, the caller releases it to raise the first
+  fault and runs public `Episode.flush`; A's second handler entering its gate
+  proves the first fault was recorded and the home re-offered, and the caller
+  samples `Episode.observeSubscription episode aSid`; a second public flush
+  carries B's first two frames while A's second handler is parked before it
+  faults, the caller awaits B's two-delivery milestone and samples the A
+  observation again; the caller releases A's second gate to raise the second
+  fault and runs a third flush carrying A's third frame and B's second pair,
+  awaits A's third handler entry and B's four-delivery milestone, and samples
+  A's observation; it releases A's third gate to raise the third fault and runs
+  a fourth flush carrying A's fourth frame, awaits A's fourth handler entry,
+  and samples A's observation; it then releases A's fourth handler, awaits its
+  throw, and closes the episode. No frame is written on a sleep or elapsed
+  time, and no observation depends on the next handler's fault returning.
+- **Then:** each successive observation of A's subscription binds `lastFault` to
+  the subscribed A sid with the exact typed fault message and advances the
+  fault count one per delivered fault (`faults-typed-and-scoped`); B's recorded
+  payloads grow from its first pair to its full four-payload sequence while A's
+  observations report the advancing scoped faults (`sibling-flows-during-faults`);
+  A's `received` and `delivered` counters advance through `2, 3, 4` across the
+  observed faults `1, 2, 3`, showing the home keeps serving after every fault
+  (`keep-serving-after-faults`); and all four public `Episode.flush` controls
+  complete while A is faulting and its faults keep being recorded, so the
+  connection stays live (`connection-stays-live`).
+
+**Why:** a bound handler that faults on every message must report each failure
+as one typed fault scoped to its own subscription and home, release that home
+once per delivery, and keep serving its next queued message while sibling
+subscriptions and the connection's control traffic continue. A handler failure
+that stayed unscoped, stranded the home after the first fault, or stalled the
+connection would stop A's next delivery (the next observation's `received` or
+`delivered` would not advance) or prevent B's deliveries and the public flush
+from completing. Sustaining the fault across multiple gated deliveries, with
+the next handler parked before it faults, binds each observation to a completed
+prior fault and makes a single-fault or stranded-home implementation
+observable at the public surface.
+
+**Reachability (`new surface` at `7fd1402`).** The intended external boundary —
+the dispatch episode's delivery surface and its per-home fault-scoping paths
+(`Episode.subscribeWithHandler`, `Episode.observeSubscription`,
+`SubscriptionFault`, and the episode's fault recording) — is absent at
+`7fd1402` under any name, so there is no pre-change observation and no red
+reconstruction. Base confirmation in the archived `7fd1402`
+`packages/transport-leanin` tree found 0 matching lines and 0 files for each of
+`observeSubscription`, `SubscriptionFault`, and `subscribeWithHandler`; the
+same detector applied to the existing symbol `subscribe` found 27 files and 313
+lines, confirming the search detects an existing route. The equivalent boundary
+under another name is the preserved shell route's fault reporting: HP3 in
+`tests/L4-service.contract.md` records the shell route's fault-once,
+drop-tail, and no-answer behavior for a refused queued publication through
+`Service.start`, observed via `Responder.nextFault`; the affirmative control is
+the service contract driver's `failure` selector, run on the same bytes, which
+reported 18 relations passing including the exact scoped handler-fault texts
+and publication-fault text, ending `SERVICE|result|PASS|failure` (exit 0). The
+dispatch episode's `hf` relations are pinned green on the final bytes.
+
+### hq — queue-group distribution delivers each message once across the group's members
+
+The `hq` selector prints one `HQ|<relation>|PASS|…` or `HQ|<relation>|FAIL|…`
+line per relation and ends with `HQ|result|PASS|<n> relations` or
+`HQ|result|FAIL|<failed> of <n> relations failed`. It exits `0` when every
+relation holds, `1` when a relation fails, and `2` when the run could not reach
+its observations (a missing or unpinned broker, a temporary directory or
+child-process failure, a member or caller carrier failure, or a carrier
+establishment, subscription, close, or publish failure).
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch hq'
+```
+
+- **Actor:** a test caller starting two dispatch episodes, one per dedicated
+  carrier, each subscribing the same subject and queue group via
+  `Nats.Transport.LeanIn.Dispatch.Episode.subscribeWithHandler episode subject
+  handler SubscriptionAffinity.bound (queueGroup := some "dispatch-hq-group")`
+  with recording handlers from
+  `NatsTransportLeanInTest.DispatchPeers.recordingGroupHandler`, plus a caller
+  client (`Nats.Transport.LeanIn.Client.start`, `publish`, `flush`, `close`)
+  publishing 20 ordered messages, all against a real loopback `nats-server`
+  2.15.3.
+- **Boundary:** the public episode subscribe surface over a real broker; the
+  broker's distribution decision is observed through the delivered payloads and
+  the broker's debug/trace log, never asserted internally. The two members are
+  two episodes with their own connections; no cross-member registry or affinity
+  is asserted.
+- **Given:** one freshly started loopback broker on a `127.0.0.1` wildcard port
+  with its debug/trace log in a temporary directory; member A and member B each
+  start an episode on their own dedicated carrier loop and subscribe the shared
+  subject `dispatch.hq.subject` with the one queue group
+  `dispatch-hq-group` through the public `subscribeWithHandler` route, each also
+  subscribing a distinct marker subject (`dispatch.hq.member.a`,
+  `dispatch.hq.member.b`) on the same connection so the traced `SUB` rows bind
+  to each member's own connection, and flushing so the broker has parsed both
+  subscriptions; the caller client starts on a third dedicated carrier loop;
+  the payload sequence is `["hq-1", …, "hq-20"]`; every episode disables redial
+  on an established loss; watchdogs are setup bounds only.
+- **When:** the caller client publishes the 20 ordered payloads in order and
+  flushes, then closes; the driver waits bounded for the union of the two
+  members' recorded deliveries to cover all 20 payloads, samples both recorded
+  sequences, closes both episodes through public `Episode.close` and awaits
+  `Episode.waitClosed`, then reads the broker's trace log once and parses its
+  `SUB` rows bound to the accepted connection ids.
+- **Then:** the union of the two members' delivered payload sequences covers
+  all 20 sent payloads with no duplicates, omissions, or unexpected payloads
+  (`group-distribution-exactly-once`); each member's own delivered sequence is
+  a subsequence of the sent order, preserving per-member order with no
+  cross-member order claimed (`per-member-order-preserved`); and the broker
+  trace holds exactly one `SUB` for the shared subject on each member's own
+  connection, each carrying the queue group token, on distinct connections
+  bound through the two marker subjects' `SUB` rows
+  (`group-on-both-members-subs`). The exactly-once union is the near-miss
+  control: a duplicate delivery or a lost message fails it. The broker chooses
+  the member per message, so the per-member split may vary from run to run; the
+  relations do not depend on the split. Pacing is publish-gated: the driver
+  publishes the ordered messages and waits bounded for the union to complete,
+  with no sleeps in the delivery pacing, and a bounded delivery wait's expiry
+  leaves the sampled sequences judged by the relation rather than failing
+  setup.
+
+**Why:** two dispatch episodes that subscribe the same subject under one queue
+group ask the broker to distribute each published message to exactly one
+member. A subscription path that dropped the queue-group token, registered a
+member twice, or lost or duplicated a delivery across the two connections would
+break the exactly-once union or per-member order, while a missing group token
+would show on the broker's own traced `SUB` rows. Binding the union and order
+to the members' delivered payload sequences, and the `SUB` rows to both
+members' connections and the group token, makes distribution observable at the
+public episode surface over a real broker without asserting broker internals.
+Both members receive at least one delivery across the repeated runs, so the
+exactly-once union is not satisfied by a single member receiving everything.
+
+**Reachability (`new surface` at `7fd1402`).** The intended external boundary —
+the dispatch episode's subscribe surface with queue-group distribution
+(`Episode.subscribeWithHandler` and `Dispatch.start`) — is absent at `7fd1402`
+under any name, so there is no pre-change observation and no red
+reconstruction. Base confirmation in the archived `7fd1402`
+`packages/transport-leanin` tree found 0 matching lines and 0 files for each of
+`subscribeWithHandler` and `Dispatch.start`, and 0 dispatch module paths; the
+same detector applied to the existing symbol `subscribe` found 27 files and 313
+lines, confirming the search detects an existing route. The equivalent
+boundaries under another name are the `machine` selector's queue-group `SUB`
+topology over the service routes (`Service.startMachineQueueGroup`, whose
+`SERVICE|capability-topology` relation records `SUB <subject> <group>` per
+connection) and the client `tcp` selector's grouped delivery. The affirmative
+control is the service contract driver's `machine` selector, run on the same
+bytes, which reported 13 PASS rows ending `SERVICE|result|PASS|machine` (exit
+0), including `SERVICE|capability-topology|PASS` with two `SUB` rows carrying
+`transport-leanin-capability` on distinct connections 7 and 8. The dispatch
+episode's `hq` relations are pinned green on the final bytes.
+
+### hd — an end-to-end pipelined publish stream is delivered in exact publish order
+
+The `hd` selector prints one `HD|<relation>|PASS|…` or `HD|<relation>|FAIL|…`
+line per relation and ends with `HD|result|PASS|<n> relations` or
+`HD|result|FAIL|<failed> of <n> relations failed`. It exits `0` when every
+relation holds, `1` when a relation fails, and `2` when the run could not reach
+its observations (a missing or unpinned broker, a temporary directory or
+child-process failure, a carrier establishment, subscription, flush, publish,
+or close failure).
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch hd'
+```
+
+- **Actor:** a test caller starting one dispatch episode over a real loopback
+  `nats-server` 2.15.3, subscribing one subject (`dispatch.hd.subject`)
+  through `Nats.Transport.LeanIn.Dispatch.Episode.subscribeWithHandler
+  episode subject handler SubscriptionAffinity.bound` with a recording handler
+  from `NatsTransportLeanInTest.DispatchPeers.recordingGroupHandler`, and a
+  caller client (`Nats.Transport.LeanIn.Client.start`, `publish`, `flush`,
+  `close`) publishing N = 50 sequence-numbered payloads (`"hd-1"` through
+  `"hd-50"`) pipelined with no flush between publishes and one final flush.
+- **Boundary:** the public episode subscribe/publish surface over a real
+  broker; the ordering is observed through the subscription's recording
+  handler and never asserted internally. The broker's own dispatch and the
+  episode's read composition are not inspected; the handler's recorded payload
+  sequence is the only delivery observation.
+- **Given:** one freshly started loopback broker on a `127.0.0.1` wildcard port
+  with its debug/trace log in a temporary directory; the episode runs on a
+  dedicated carrier loop and subscribes `dispatch.hd.subject` through the
+  public bound-handler route, then flushes so the broker has parsed the `SUB`
+  before the caller starts; the caller client runs on a second dedicated
+  carrier loop; the episode disables redial on an established loss; watchdogs
+  are setup bounds only.
+- **When:** the caller client submits all 50 publishes in order without an
+  intervening flush and issues one final flush, then closes; the driver waits
+  bounded for the recording to complete (the handler resolves its completion
+  promise once the recorded count reaches 50). After the 50th recording the
+  driver closes the delivery path before sampling: it calls public
+  `Episode.unsubscribe` for the subscription's sid and awaits its completion
+  (the withdrawn home accepts no further delivery), awaits the completing
+  handler's return and acknowledgement, and only then samples the recorded
+  payloads and asserts the relations; the post-unsubscribe
+  `Episode.observeSubscription` result is noted in the relation detail and not
+  asserted on. The driver then closes the episode through public
+  `Episode.close` and awaits `Episode.waitClosed`.
+- **Then:** the delivered sequence equals the sent sequence exactly — the
+  handler's recorded payloads equal `["hd-1", …, "hd-50"]` in publish order,
+  with both operands bound to this subscription's recording
+  (`end-to-end-order-preserved`); and each sent payload appears exactly once
+  across the recording, with no missing, duplicated or unexpected payload
+  (`exactly-once-delivery`). The exact-sequence equality is the near-miss
+  control: any reordering, loss, or duplication fails it. Pacing is
+  publish-gated: the caller pipelines all 50 publishes and flushes once, and
+  the driver's bounded delivery wait only bounds the wait; no sleep paces a
+  frame, and a bounded wait's expiry leaves the recorded sequence judged by the
+  relations rather than failing setup.
+
+**Why:** the ordered path carries every published message through one
+persistent serial reader whose outcomes the owner drains oldest-first,
+`Session.feed` wire-order processing with partial-frame retention, core-queue
+head-only offers, the one-in-flight bound home, and ack/re-offer, with no
+second queue or reordering point. A pipeline of 50 publishes followed by one
+flush puts the whole run of frames through that read composition under broker
+load; comparing the bound handler's recorded sequence with the sent sequence
+makes any reordering, loss, or duplication observable at the public delivery
+surface.
+
+**Reachability (`new surface` at `7fd1402`).** The intended external boundary —
+the dispatch episode's subscribe surface with the bound-handler delivery
+surface (`Episode.subscribeWithHandler` and `Dispatch.start`) — is absent at
+`7fd1402` under any name, so there is no pre-change observation and no red
+reconstruction. Base confirmation in the archived `7fd1402`
+`packages/transport-leanin` tree found 0 matching files and 0 matching lines
+for each of `subscribeWithHandler` and `Dispatch.start`; the same detector
+applied to the existing symbol `subscribe` found 27 files and 313 lines,
+confirming the search detects an existing route. The equivalent boundary under
+another name is the client `tcp` selector's per-subscription delivery
+observations over the shell route (`Client.subscribe`'s own mailbox FIFO and
+broker `MSG` trace rows in `tests/L2-client-tcp.contract.md`); the affirmative
+control is the client contract driver's `tcp` selector, run on the same bytes,
+which exited 0 with 21 `|PASS|` rows (20 relations plus the result row) ending
+`CLIENT|result|PASS|tcp`, including the `c5-own-mailbox-fifo` relation's
+per-subscription delivery order. The dispatch episode's `hd` relations are
+pinned green on the final bytes.

@@ -41,10 +41,12 @@ headers, reply or server acknowledgement, so the handler cannot request or
 reply through it.
 
 For every handler-publish scenario the caller first establishes the detector:
-it publishes a known marker on the exact side subject through the responder
-client's public connection, consumes those exact bytes on its own subscription,
-and the parsed trace records that `PUB` on the responder's accepted connection
-before the handler's request is issued. The handler's own message is then an
+it publishes a known marker on the exact side subject through `Responder.client`,
+the caller-supplied client's public connection, consumes those exact bytes on
+its own subscription, and the parsed trace records that `PUB` on that
+caller-supplied client's accepted connection — the connection before the
+requesting client's, distinct from the responder's episode connection — before
+the handler's request is issued. The handler's own message is then an
 additional delivery in the expected order, never a reinterpretation of the
 marker. Payload equality is the caller subscription's exact bytes; the trace
 supplies the accepted connection, the subject and reply relation, the body
@@ -55,9 +57,12 @@ The broker is the observation surface for the subject relation: its
 debug/trace log names the accepted connections, the parsed request `PUB` with
 its reply field on the caller's connection, and the parsed response `HPUB`
 with its subject, declared header-block size and declared body size on the
-responder's connection. The driver requires the response subject to be the
-reply field parsed from that request, the declared sizes to be the `Answer`'s
-own sizes, and the two publications to be on distinct accepted connections.
+responder episode connection — the same connection that carries the handler's
+queued publications, so the answer and those publications have one writer
+connection. The driver requires the response subject to be the reply field
+parsed from that request, the declared sizes to be the `Answer`'s own sizes,
+and the request and response publications to be on distinct accepted
+connections.
 
 The driver is `NatsTransportLeanInTest.ContractService`, built as the
 non-default `nats-transport-leanin-contract-service` target. The `service`
@@ -70,8 +75,11 @@ directory, a child process, or a runtime-loop failure. The `service` selector ru
 plaintext broker and HP3 and HP4 against a broker whose greeting advertises a
 128-byte payload limit; every scenario closes its clients before its broker
 stops. `service-without-hp4` runs every relation of the `service` selector
-except HP4. No broker outlives the invocation that created it, and no scenario
-reaches a network outside loopback.
+except HP4. The `c2` selector runs the source-level C2 relations described
+below and prints `C2|<relation>|PASS|…` or `C2|<relation>|FAIL|…` lines ending
+in `C2|result|PASS|c2` or `C2|result|FAIL|c2`, exiting `0`, `1` or `2` for
+all-pass, any-fail or could-not-read. No broker outlives the invocation that
+created it, and no scenario reaches a network outside loopback.
 
 Focused runs, from the repository root:
 
@@ -130,47 +138,59 @@ promise observable.
 
 - **Boundary:** source-level conformance of
   `NatsTransport/LeanIn/Handler.lean` and `NatsTransport/LeanIn/Service.lean`
-  to `Nats.Service.Session`; this contract is read from the source and claims
-  no runtime behaviour of its own.
-- **Given:** the adapter keeps only a `private` `Model` wrapper holding the
-  core `Nats.Service.State` and the next request id (`Service.lean:118-122`),
-  and the public `Responder` exposes the client plus the drain and fault routes
-  with no accessor for that model, a pending entry or the core phase
-  (`Service.lean:1173-1279`), so no inspection API publishes a second session. It
-  defines no parallel service-session semantics, so every admission and
-  completion is the core session's own.
-- **Then:** `Reply.answer` has type
+  to `Nats.Service.Session`, checked from the package source tree by the `c2`
+  selector and by anchored review reading; it claims no runtime behaviour of
+  its own.
+- **Given:** the adapter keeps no second session model. `Service.lean` has one
+  owner loop on the responder's dedicated carrier lane holding the core
+  session state and the next request id, and the removed shell is gone:
+  `Service.lean` has no `Std.Mutex` over service state (the only mutexes left
+  in the module are the per-invocation publication queue and the fault queue);
+  `Handler.lean` and `Service.lean` contain no `LeanIn.Async.Service` import or
+  reference; none of the removed identifiers `AcceptedEntries`, `Entry.cancel`,
+  `fencedHandler`, `dispatchCapacity` appears; and no per-subscription
+  `serveGuarded`/`serve` loop remains. The public `Responder` exposes the
+  caller-supplied client plus the drain and fault routes with no accessor for
+  the session state, a pending entry or the core phase, so no inspection API
+  publishes a second session.
+- **Then:** (R1, anchored review reading) `Reply.answer` has type
   `Nats.Service.Answer pending.handler.contract pending.payload` beside
-  `pending : Nats.Service.Pending` (`Handler.lean:46-51`), so a reply cannot
-  pair an answer with an entry it was not computed for; both routes admit only
-  by `Nats.Service.Session.step`: the `IO` route calls
-  `Nats.Service.Session.step service current.state (.request request)` in
-  `ioAdmit` (`Service.lean:208`) and the machine route calls
-  `Nats.Service.Session.step (machineService bundles) current.state
-  (.request request)` in `machineAdmit` (`Service.lean:1091-1166`); a
-  handler-produced answer is completed only by
-  `Nats.Service.Session.completeWith service current.state reply.pending`
-  `reply.answer` under the model mutex followed by `keepState`
-  (`Service.lean:790-818` for machine `publishAnswer`, `Service.lean:1398` for IO `publishQueuedAnswer`); a handler failure enters settlement through
-  `AcceptedEntries.beginSettlement` before the route's no-answer retirement
-  applies `Nats.Service.Session.step service current.state (.complete id none)`
-  and then `keepState` in `exactRetire` (`Service.lean:173-176`), which
-  `releasePending` (`Service.lean:186-190`) runs under the model mutex, so the
-  failed entry is retired before its fault is reported; a registration that
-  finds its id already in `begun` consumes that id instead of recording a
-  handle no sweep could use (`AcceptedEntries.register`,
-  `Service.lean:507-524`); an entry is released from the core session only
-  when the shell's `LeanIn.Async.Service.Entry.cancel` succeeds, both at late
-  registration and in `cancelAll` (`Service.lean:507-524` and `552-560`, the
-  `Entry.cancel` sites at `:523` and `:560`); and the
-  `.full` and `.closed` refusals release the admitted entry with the core
-  session's own
-  `Nats.Service.Session.step service current.state (.complete admitted.pending.id
-  none)` and then `keepState` (`Service.lean:896-907` for the two branches,
-  `823-826` for `refuseAdmission`, `186-190` for `releasePending`, and
-  `exactRetire` at `173-176`). The core session and
-  its proofs are unchanged, and the package defines no second session model
-  over them.
+  `pending : Nats.Service.Pending` (`Handler.lean:42-47`), so a reply cannot
+  pair an answer with an entry it was not computed for. (R2, executable source
+  relations in `Service.lean`) admission happens by
+  `Nats.Service.Session.step` at the owner loop's request-admission site: the
+  owner delivery hook calls `spec.admit patternsList current registration
+  message`, the exact route binds `admit := exactAdmit service`, and
+  `exactAdmit` applies `Nats.Service.Session.step service current.state
+  (.request request)` (the machine route binds `admit := machineAdmit bundles`
+  and `machineAdmit` applies `Nats.Service.Session.step (machineService
+  bundles) current.state (.request request)`); completion happens by
+  `Nats.Service.Session.completeWith` at the owner's completion site:
+  `completeOwner` applies `spec.complete current res` in the owner lane, the
+  exact route binds its completion to `exactComplete`, and `exactComplete`
+  applies `Nats.Service.Session.completeWith service current.state
+  reply.pending reply.answer` followed by `keepState`. (R3, executable absence
+  relations) the shell is gone: none of `Std.Mutex (Model`,
+  `Std.Mutex AcceptedEntries`, `model : Std.Mutex`, `model.atomically` appears
+  in `Service.lean`; no `LeanIn.Async.Service` occurs in `Handler.lean` or
+  `Service.lean`; none of `AcceptedEntries`, `Entry.cancel`, `fencedHandler`,
+  `dispatchCapacity` appears in either file; and no `def serve` or
+  `serveGuarded` per-subscription loop remains in `Service.lean`. (R4, anchored
+  review reading) the core session and its proofs are unchanged, and the
+  package defines no second session model over them.
+
+The `c2` selector reads `NatsTransport/LeanIn/Handler.lean` and
+`NatsTransport/LeanIn/Service.lean` relative to the package root, prints one
+`C2|<relation>|PASS|…` or `C2|<relation>|FAIL|…` line per executable relation
+above, ends with `C2|result|PASS|c2` or `C2|result|FAIL|c2`, and exits `0` when
+every relation holds, `1` when a relation fails, and `2` when a source file
+could not be read. It reaches no runtime and no network.
+
+Focused run, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-service && lake env ./.lake/build/bin/nats-transport-leanin-contract-service c2'
+```
 
 ## C3 — a fast machine answer while the slow machine is still held
 
@@ -251,9 +271,9 @@ responses, not only the caller's reply, makes the duplicate delivery visible.
 ## C5 — a wildcard or malformed service key is refused before its subscription
 
 - **Actor:** an application that calls public `Service.start` for a wildcard
-  subject and, on its own connection, for a malformed subject, then starts the
-  same public route for an exact key on a third connection of the same
-  controlled peer as the positive control.
+  subject and, on its own client connection, for a malformed subject, then
+  starts the same public route for an exact key on a third client connection of
+  the same controlled peer as the positive control.
 - **Boundary:** the controlled loopback peer's ordered parsed-command log: the
   `SUB`/`UNSUB` commands the peer received, not calls made to the fixture.
 - **Given:** the controlled peer greets each accepted connection and records
@@ -265,11 +285,13 @@ responses, not only the caller's reply, makes the duplicate delivery visible.
   client is closed after its start settles.
 - **Then:** the wildcard start returns the typed `.command
   (.subscribeSubject subject)` error naming the wildcard, no `SUB` for the
-  wildcard is recorded, and the peer saw exactly three accepted connections
-  (`wildcard-refused`); the malformed start returns the same typed error naming
-  the malformed subject with no `SUB` for it (`malformed-refused`); the exact
-  control start returns `.ok` and its exact `SUB` is recorded on the control's
-  own connection (`refusal-control-subscribed`).
+  wildcard is recorded, and the peer saw exactly six accepted connections —
+  each of the three starts opens its client connection and its responder
+  episode connection — (`wildcard-refused`); the malformed start returns the
+  same typed error naming the malformed subject with no `SUB` for it
+  (`malformed-refused`); the exact control start returns `.ok` and its exact
+  `SUB` is recorded on the control episode's own connection, connection 5
+  (`refusal-control-subscribed`).
 
 **Why:** a wildcard subscription would accept requests no exact-key handler
 owns and would never match the service's exact-key lookup, while a malformed
@@ -280,8 +302,9 @@ merely reports an error after the subscription was attempted.
 ## C6a — a refusal during setup withdraws the subscription already made
 
 - **Actor:** an application that calls public `Service.start` with one exact
-  key followed by a wildcard key, on its own connection to the controlled peer;
-  the same run's exact-key start on another connection is the control.
+  key followed by a wildcard key, on its own client connection to the
+  controlled peer; the responder dials its episode connection and subscribes
+  there; the same run's exact-key start is the control.
 - **Boundary:** the controlled loopback peer's one ordered log — its parsed
   `SUB`/`UNSUB` commands interleaved with the driver's
   `START_RETURNED|<cid>` marker — and the public start result; the bounded
@@ -296,11 +319,13 @@ merely reports an error after the subscription was attempted.
   the gate, and observed the public start settle.
 - **Then:** the start result is `.command (.subscribeSubject subject)` naming
   the wildcard; in that gate-controlled log the exact key's `SUB` on that
-  connection precedes its matching `UNSUB`, which precedes the
-  `START_RETURNED` marker appended only after the public start settled, and no
-  wildcard `SUB` is recorded (`setup-refusal-rollback`); the same run's
-  exact-key control start returns `.ok`, its `SUB` is recorded, and that `SUB`
-  precedes its own `START_RETURNED` marker (`rollback-control-subscribed`).
+  start's episode connection (connection 3, after its client on connection 2)
+  precedes its matching `UNSUB`, which precedes the `START_RETURNED|3` marker
+  appended only after the public start settled, and no wildcard `SUB` is
+  recorded (`setup-refusal-rollback`); the same run's exact-key control start
+  returns `.ok`, its `SUB` is recorded on episode connection 1 (after its client
+  on connection 0), and that `SUB` precedes its own `START_RETURNED|1` marker
+  (`rollback-control-subscribed`).
 
 **Why:** a start that fails after it already claimed a subscription must not
 leave that claim live, or the process has a responder it cannot name and the
@@ -326,9 +351,10 @@ than the start simply reporting its error.
   observed the gate entry and the exact key's parsed `UNSUB`, it releases the
   gate and observes the public start settle.
 - **Then:** the start returns the typed `.flushTimeout 5000`; in that
-  gate-controlled log the exact key's `SUB` on that connection precedes its
-  matching `UNSUB`, which precedes the `START_RETURNED` marker appended only
-  after the public start settled (`flush-failure-rollback`).
+  gate-controlled log the exact key's `SUB` on that start's episode connection
+  (connection 5, after its client on connection 4) precedes its matching
+  `UNSUB`, which precedes the `START_RETURNED|5` marker appended only after the
+  public start settled (`flush-failure-rollback`).
 
 **Why:** the flush is what confirms the broker holds the subscription, so a
 start that cannot get that acknowledgement has not established the responder
@@ -352,13 +378,14 @@ timeout over a live subscription.
   made.
 - **When:** the start observes the fatal protocol error at its setup flush and
   attempts to withdraw the subscription it installed.
-- **Then:** the peer records the exact-key `SUB` and the fatal response; the
+- **Then:** the peer records the exact-key `SUB` on episode connection 7
+  (after its client on connection 6) and the fatal response (`FATAL|7`); the
   withdrawal cannot reach the now-closed connection, so no `UNSUB` for that
   subscription reaches the peer, while the same run's `setup-refusal-rollback`
-  relation has a matching `SUB`/`UNSUB` pair on its own connection as the
-  positive control; and the start result is
-  the cleanup `.command (.phase (.closed _))` error rather than the initiating
-  protocol error (`cleanup-error-precedence`).
+  relation has a matching `SUB`/`UNSUB` pair on its own episode connection 3
+  as the positive control; and the start result is the cleanup
+  `.command (.phase (.closed _))` error rather than the initiating protocol
+  error (`cleanup-error-precedence`).
 
 **Why:** the caller must learn that the subscription may still be live, not the
 protocol error that began the rollback. A start that returns the initiating
@@ -529,8 +556,11 @@ the retained responder's drain and the same client's flush both settled first.
   distinct exact publish subject; the marker payload differs from both queued
   payloads and its body size differs from theirs, so a marker row and a handler
   row on the same subject cannot be confused; every publisher call the handler
-  makes completes while the callback is running; the request deadline is finite
-  and below the driver's observation bound.
+  makes completes while the callback is running; the markers are published on
+  the caller-supplied client connection, which is the accepted connection
+  before the requesting client's and distinct from the responder episode
+  connection that carries the handler's side publications and the answer; the
+  request deadline is finite and below the driver's observation bound.
 - **When:** the caller publishes the marker on each side subject through the
   responder's public client and consumes those exact bytes on its own
   subscription; the driver then arms both side subscriptions' reads and waits
@@ -539,19 +569,22 @@ the retained responder's drain and the same client's flush both settled first.
   answer; the driver drains the responder and closes both clients.
 - **Then:** the service start returned a responder and the request was issued
   (`hp1-start`); each marker was delivered with its exact bytes and the parsed
-  trace carries its `PUB`, with no reply field, on the responder's accepted
-  connection before this request's `PUB` (`hp1-marker`); each of the caller's
-  side subscriptions then yields exactly its own queued handler payload
-  (`hp1-side-deliveries`); the parsed trace carries exactly one
+  trace carries its `PUB`, with no reply field, on the caller-supplied client's
+  accepted connection (before the request's connection and distinct from the
+  responder episode connection) before this request's `PUB` (`hp1-marker`);
+  each of the caller's side subscriptions then yields exactly its own queued
+  handler payload (`hp1-side-deliveries`); the parsed trace carries exactly one
   `PUB` on each side subject with that payload's body size, no reply field, on
-  the responder connection the markers named (`hp1-responder-publications`);
-  in the same ordered parsed-publication list, this request's `PUB` precedes
-  exactly one `PUB` on the first side subject carrying that queued payload's
-  body size, which precedes exactly one `PUB` on the second side subject
-  carrying that queued payload's body size, which precedes exactly one answer
-  `PUB`, whose subject is the reply field parsed from this request's `PUB` on
-  the caller's connection, on the responder's connection, with a body size
-  equal to the answer's bytes and no header block (`hp1-fifo-before-answer`); and the
+  the responder episode connection that also published the answer
+  (`hp1-responder-publications`); in the same ordered parsed-publication list,
+  this request's `PUB` precedes exactly one `PUB` on the first side subject
+  carrying that queued payload's body size, which precedes exactly one `PUB` on
+  the second side subject carrying that queued payload's body size, which
+  precedes exactly one answer `PUB`, whose subject is the reply field parsed
+  from this request's `PUB` on the caller's connection, on the responder episode
+  connection shared by the handler's queued publications, with a body size
+  equal to the answer's bytes and no header block (`hp1-fifo-before-answer`);
+  and the
   request settled `.ok` carrying exactly the answer's bytes and no header
   block, with exactly one publication on its parsed reply field
   (`hp1-answer-once`).
@@ -560,9 +593,10 @@ the retained responder's drain and the same client's flush both settled first.
   without the side messages, a flush that sends only one of them, a reordering,
   or a side publication attributed to another connection would each still leave
   the caller with a successful answer. Exact bytes from the caller's own
-  subscriptions plus the marker-bound connection and the parsed trace's two
-  body sizes and their order before the reply field are what make the
-  before-answer claim, and distinguish the handler's own messages from the
+  subscriptions plus the marker-bound client connection, the responder episode
+  connection shared by the side publications and the answer, and the parsed
+  trace's two body sizes and their order before the reply field are what make
+  the before-answer claim, and distinguish the handler's own messages from the
   control publication and from a second responder.
 
 ## HP2 — `startQueueGroup` keeps the same handler-publish order
@@ -577,8 +611,8 @@ the retained responder's drain and the same client's flush both settled first.
 - **Given:** the same broker, markers, queued payloads, handler contract and
   finite deadlines as HP1, with its own exact request key; the queue group
   names one group on that one configured subject.
-- **When:** the caller publishes and consumes the same markers through the
-  responder's public client; the driver arms both side subscription reads and
+- **When:** the caller publishes and consumes the same markers through
+  `Responder.client`; the driver arms both side subscription reads and
   waits until each has registered, issues the same public request payload on
   its own request key, observes each side subscription's exact bytes as they
   arrive, and waits for the answer; the driver drains the responder and closes
@@ -586,7 +620,9 @@ the retained responder's drain and the same client's flush both settled first.
 - **Then:** the six HP1 relations hold under the queue-group route
   (`hp2-start`, `hp2-marker`, `hp2-side-deliveries`,
   `hp2-responder-publications`, `hp2-fifo-before-answer`, `hp2-answer-once`):
-  each side subscription yields its exact queued payload, and the same ordered
+  each side subscription yields its exact queued payload, the markers bind to
+  the caller-supplied client connection and the handler's queued publications
+  and the answer share the responder episode connection, and the same ordered
   parsed-publication list places this request's `PUB` before exactly one `PUB`
   on the first side subject carrying that queued payload's body size, before
   exactly one `PUB` on the second side subject carrying that queued payload's
@@ -621,10 +657,11 @@ the retained responder's drain and the same client's flush both settled first.
   valid tail pair second, then returns its ordinary answer; the caller
   subscribes to both side subjects; both markers are in-limit bytes published,
   one on the refused message's subject and one on the exact tail subject,
-  through the responder's public client before the failing request, and their
-  body sizes differ from the refused payload's and the tail payload's sizes, so
-  a marker row and a would-be handler row cannot be confused; the failing
-  request's deadline is finite and below the driver's fault bound.
+  through `Responder.client`, the caller-supplied client's connection, before
+  the failing request, and their body sizes differ from the refused payload's
+  and the tail payload's sizes, so a marker row and a would-be handler row
+  cannot be confused; the failing request's deadline is finite and below the
+  driver's fault bound.
 - **When:** the caller publishes both markers through the responder's public
   client and consumes their exact bytes, issues the control request and reads
   its answer, then issues the failing request and observes its settlement; the
@@ -633,19 +670,22 @@ the retained responder's drain and the same client's flush both settled first.
 - **Then:** the service start returned a responder (`hp3-start`); the control
   request settled `.ok` with exactly the control answer and the parsed trace
   carries its single answer `PUB` on that control request's parsed reply field,
-  on the responder connection (`hp3-control-answered`); both markers were
-  delivered with their exact bytes and their parsed `PUB`s, with no reply
-  field, appear on the responder connection before the failing request's `PUB`
+  on the responder episode connection shared by both keys of the one start
+  (`hp3-control-answered`); both markers were delivered with their exact bytes
+  and their parsed `PUB`s, with no reply field, appear on the caller-supplied
+  client connection (the connection before the failing request's and distinct
+  from the responder episode connection) before the failing request's `PUB`
   (`hp3-markers`); the failing request settled `.ok` as `.timeout` and the
   parsed trace carries no publication on its parsed reply field
   (`hp3-failing-request-unanswered`); `Responder.nextFault` returned exactly
   `the service publication failed: the session refused the command: Nats.Client.Session.CommandError.connection "publish: the payload is 512 bytes and the server accepts at most 128"`
   (`hp3-publication-fault`), and the bounded read after the drain and close
   observed the queue's end (`hp3-one-fault`); the caller received no delivery
-  on either side subject after the failing request, and the parsed trace
-  carries only the two markers there and none on the refused message's own
-  subject beyond its marker (`hp3-no-tail-publication`); and the drain returned
-  without error (`hp3-drain-returns`).
+  on either side subject after the failing request, and on this scenario's
+  connections the parsed trace carries only the two markers there and no
+  publication on the refused message's own subject beyond its marker
+  (`hp3-no-tail-publication`); and the drain returned without error
+  (`hp3-drain-returns`).
 - **Why:** the accepted policy is that the first queued publication the client
   refuses ends the flush, releases the entry without an answer, and reports one
   typed fault. An implementation that attempted the tail would put a message on
@@ -677,20 +717,21 @@ the retained responder's drain and the same client's flush both settled first.
   after the fault was reported on the responder's fault queue and before the
   callback leaves the fault fence. Each waits for the driver's release. The
   gates are not the action boundary; the scenario acts through the public
-  request, drain, subscriptions and fault read. The control service is started
-  and its request completes before the single shared `NatsTransport.Gate` is
-  armed, so its own answer is an ordinary publication on the same responder
-  connection.
+  request, drain, subscriptions and fault read. Each service start dials its
+  own responder episode connection; the control service is started and its
+  request completes before the single shared `NatsTransport.Gate` is armed, so
+  its own answer is an ordinary publication on the control episode connection.
+  The markers are published on the caller-supplied client connection.
 - **Given:** the control request is admitted and answered within the limit on
   its own parsed reply field before the single shared `NatsTransport.Gate` is
   armed; that gate's publication and fault-callback holds are armed before the
   second service starts; that handler queues the refused
   512-byte message first and a small valid tail second, then returns its
   ordinary answer; both markers are in-limit bytes published, one on the
-  refused message's subject and one on the tail subject, through the
-  responder's public client before the request, and their body sizes differ
-  from the queued payloads' sizes; the request deadline is finite and below the
-  driver's observation bound.
+  refused message's subject and one on the tail subject, through
+  `Responder.client`, the caller-supplied client's connection, before the
+  request, and their body sizes differ from the queued payloads' sizes; the
+  request deadline is finite and below the driver's observation bound.
 - **When:** the caller publishes both markers through the responder's public
   client and consumes their exact bytes; the driver issues the request, waits
   for the publication gate's entry, starts public `Responder.drain` and
@@ -703,10 +744,12 @@ the retained responder's drain and the same client's flush both settled first.
   and the drain's return before closing both clients.
 - **Then:** both service starts returned responders, the control request
   settled `.ok` with exactly the control answer and its single parsed `PUB` on
-  its own reply field on the responder connection, and the request was issued
-  (`hp4-start`, `hp4-control-answered`); both markers were delivered with their
-  exact bytes and their parsed `PUB`s appear on the responder connection before
-  the request's `PUB` (`hp4-markers`); the publication gate reported its hold
+  its own reply field on the control service's episode connection, and the
+  request was issued (`hp4-start`, `hp4-control-answered`); both markers were
+  delivered with their exact bytes and their parsed `PUB`s appear on the
+  caller-supplied client connection (before the request's connection and
+  distinct from the control and failing episode connections) before the
+  request's `PUB` (`hp4-markers`); the publication gate reported its hold
   before release (`hp4-flush-held`); the drain's continuation had not fired
   while the first queued publication was held before its client write
   (`hp4-drain-still-pending`); after release `Responder.nextFault` returned
@@ -717,10 +760,11 @@ the retained responder's drain and the same client's flush both settled first.
   step of a computation that awaits that drain task (`hp4-drain-pending-during-fault`);
   the bounded read after the drain and close observed the queue's end
   (`hp4-one-fault`); the caller received no delivery on either side subject
-  after the request and the parsed trace carries only the two markers there and
-  no publication on the request's parsed reply field
-  (`hp4-no-tail-or-answer`); and the drain returned without error only after
-  the failed flush and its fault callback had settled (`hp4-drain-returns`).
+  after the request and on this scenario's connections the parsed trace carries
+  only the two markers there and no publication on the request's parsed reply
+  field (`hp4-no-tail-or-answer`); and the drain returned without error only
+  after the failed flush and its fault callback had settled
+  (`hp4-drain-returns`).
 - **Why:** a drain that returns while a handler's queued publication is still
   suspended claims the accepted work is finished while a message the handler
   asked for has not even been refused, and one that returns while the fault

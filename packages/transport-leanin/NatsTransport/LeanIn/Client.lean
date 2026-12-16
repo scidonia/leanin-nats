@@ -872,6 +872,10 @@ private structure ClientImpl where
   once, after the detailed terminal result is latched, so a caller can report
   the release failure without it replacing the recorded cause. -/
   cleanupOutcome : ReplayCell (Option ClientError)
+  /-- Callbacks registered to run once the terminal result is latched. The
+  terminal finalizer drains them; a registration after the latch runs at once.
+  Observation only: it changes no delivery behaviour. -/
+  terminalHooks : Std.Mutex (List (IO Unit))
 
 /-- A client's representation and the operations over it.
 
@@ -904,6 +908,8 @@ private structure Spec where
   terminal : ty → ReplayCell (Option ClientError)
   /-- The one channel release's typed outcome. -/
   cleanupOutcome : ty → ReplayCell (Option ClientError)
+  /-- The terminal-observation callback list. -/
+  terminalHooks : ty → Std.Mutex (List (IO Unit))
   /-- The same client with a different fetch clock. -/
   withFetchClock : ty → LeanIn.Runtime.Clock → ty
 
@@ -920,6 +926,7 @@ private def specImpl : Spec where
   inboxId := fun client => client.inboxId
   terminal := fun client => client.terminal
   cleanupOutcome := fun client => client.cleanupOutcome
+  terminalHooks := fun client => client.terminalHooks
   withFetchClock := fun client clock => { client with fetchClock := clock }
 
 private opaque spec : Spec := specImpl
@@ -956,8 +963,11 @@ private def fetchClock (client : Client) : LeanIn.Runtime.Clock :=
 private def recoveryClock (client : Client) : Testing.RecoveryClock :=
   (spec).recoveryClock client
 
-/-- The configuration the client was built from. -/
-private def config (client : Client) : Config := (spec).config client
+/-- The configuration the client was built from, read-only: the endpoint,
+credential, signer, inbox id and recovery policy a caller-side handle retains.
+The dispatch episode derives its own connection settings from it without
+touching the client's runtime engine. -/
+def config (client : Client) : Config := (spec).config client
 
 /-- The single latest unread lifecycle event slot. -/
 private def eventSlot (client : Client) : Std.Mutex (Option ReconnectEvent) :=
@@ -973,6 +983,10 @@ private def terminal (client : Client) : ReplayCell (Option ClientError) :=
 /-- The one channel release's typed outcome. -/
 private def cleanupOutcome (client : Client) : ReplayCell (Option ClientError) :=
   (spec).cleanupOutcome client
+
+/-- The terminal-observation callback list. -/
+private def terminalHooks (client : Client) : Std.Mutex (List (IO Unit)) :=
+  (spec).terminalHooks client
 
 end Client
 
@@ -1356,6 +1370,12 @@ private def finishTerminal (client : Client) (state : Engine) (settle : Engine)
     closeMailboxes client mailboxes
     pushEvent client (.closed cause state.attempt)
     ReplayCell.offer client.terminal cause
+    let hooks ← LeanIn.Task.Async.ofIO
+      (client.terminalHooks.atomically do
+        let pending ← get
+        set ([] : List (IO Unit))
+        return pending)
+    LeanIn.Task.Async.ofIO (for hook in hooks do hook)
     let cleanup ← captureOutcome (CloseSeam.close client state.channel)
     let outcome : Option ClientError :=
       match cleanup with
@@ -2635,6 +2655,9 @@ private def completeStart (config : Config) (endpoint : Endpoint)
         let eventSlot ←
           (liftIO (Std.Mutex.new (none : Option ReconnectEvent)) :
             LeanIn.Task.EAsync ClientError (Std.Mutex (Option ReconnectEvent)))
+        let terminalHooks ←
+          (liftIO (Std.Mutex.new ([] : List (IO Unit))) :
+            LeanIn.Task.EAsync ClientError (Std.Mutex (List (IO Unit))))
         let client : Client :=
           (spec).ofImpl
             { owner
@@ -2646,7 +2669,8 @@ private def completeStart (config : Config) (endpoint : Endpoint)
               eventSlot
               inboxId := config.inboxId
               terminal
-              cleanupOutcome := cleanup }
+              cleanupOutcome := cleanup
+              terminalHooks }
         let engine : Engine :=
           { session := state, config, channel := some channel, epoch := 1 }
         LeanIn.Task.background
@@ -2691,6 +2715,9 @@ private def enterInitialRetry (config : Config) (clock : LeanIn.Runtime.Clock)
   let eventSlot ←
     (liftIO (Std.Mutex.new (none : Option ReconnectEvent)) :
       LeanIn.Task.EAsync ClientError (Std.Mutex (Option ReconnectEvent)))
+  let terminalHooks ←
+    (liftIO (Std.Mutex.new ([] : List (IO Unit))) :
+      LeanIn.Task.EAsync ClientError (Std.Mutex (List (IO Unit))))
   let client : Client :=
     (spec).ofImpl
       { owner
@@ -2702,7 +2729,8 @@ private def enterInitialRetry (config : Config) (clock : LeanIn.Runtime.Clock)
         eventSlot
         inboxId := config.inboxId
         terminal
-        cleanupOutcome := cleanup }
+        cleanupOutcome := cleanup
+        terminalHooks }
   let engine : Engine :=
     { session := initialState config false
       config
@@ -3199,6 +3227,18 @@ here before the latch is woken by that terminal path. -/
 def waitClosedDetailed (client : Client) :
     LeanIn.Task.EAsync ClientError (Option ClientError) :=
   LeanIn.Task.EAsync.ofAsync (ReplayCell.await client.terminal)
+
+/-- Register a callback to run once the client's terminal result is latched,
+or immediately if it is already latched. Observation only; it changes no
+delivery behaviour. -/
+def onTerminal (client : Client) (hook : IO Unit) : IO Unit := do
+  let now ← client.terminalHooks.atomically do
+    match ← ReplayCell.peek client.terminal with
+    | some _ => pure true
+    | none =>
+      modify (fun hooks => hook :: hooks)
+      pure false
+  if now then hook
 
 /-- The next recoverable event the session reported, or `none` once the client
 has ended and the events already handed over have been taken.

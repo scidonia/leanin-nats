@@ -9,7 +9,10 @@ One package carries all four NATS carriers — `nats://`, `tls://`, `ws://` and
 `wss://`. LeanIn supplies the pinned TCP carrier, this package's own TLS adapter
 supplies the verified stream over it, and the WebSocket upgrade and message
 layer come from the shared `sc-http-lean` package. There is one channel value
-and one client engine, not four implementations.
+and one client engine, not four implementations. The dispatch episode that
+serves the five service routes uses `tcp` and `tls`; `ws` and `wss` are refused
+there and deferred for the service routes (the public channel and client still
+accept all four).
 
 ## Files
 
@@ -18,13 +21,14 @@ and one client engine, not four implementations.
 | `NatsTransport/LeanIn/Channel.lean` | the one socket value: `Endpoint`, `connect`, `read?`, the cancelable `readCancelable?`, `write` and `close` over the pinned LeanIn TCP client, this package's verified TLS stream and the shared WebSocket layer |
 | `NatsTransport/LeanIn/WebSocket.lean` | the WebSocket session over a LeanIn transport: the shared handshake, response-head parsing, frames, message reassembly and bounds |
 | `NatsTransport/LeanIn/Client.lean` | the public client: `Config`, `start`, the greeting and `CONNECT` handshake, the serialized effect executor, the subscription and event mailboxes, and the caller's commands |
-| `NatsTransportLeanInTest/` | the loopback TCP smoke, the controlled channel and client peers, and the four non-default contract drivers: channel, client, service and JetStream |
-| `tests/` | the channel and client contracts, the service contracts and the JetStream contracts, one file per carrier or lifecycle family where it applies |
+| `NatsTransport/LeanIn/Dispatch.lean` | the dispatch episode: the `ByteTransport` abstraction over `Tcp.PinnedClient` (plain TCP) or `Tls.Stream` (direct TLS), the unified `Task`/`IO` owner loop, owner-only session state, subscription homes, the bounded return channel and read-only subscription observation |
+| `NatsTransportLeanInTest/` | the loopback TCP smoke, the controlled peers and fixtures, and the five non-default contract drivers: channel, client, service, dispatch and JetStream |
+| `tests/` | the channel, client, service, dispatch and JetStream contracts, one file per carrier or lifecycle family where it applies |
 
 The package declares the `NatsTransportLeanIn` library, whose globs compile
 the umbrella root `NatsTransportLeanIn.lean` and everything under
 `NatsTransport/`, and the `NatsTransportLeanInTest` library, whose globs
-compile its umbrella root `NatsTransportLeanInTest.lean` and the ten peer and
+compile its umbrella root `NatsTransportLeanInTest.lean` and the eleven peer and
 fixture modules under `NatsTransportLeanInTest/`. Both libraries set
 `precompileModules := true` because LeanIn's module files carry `@[extern]`
 opaques whose native implementations resolve only through precompilation. The
@@ -33,8 +37,8 @@ loads a library's lib-level dynlib as a plugin and calls its library
 initializer, which exists only when the library has a root module in its module
 set. The default executable is the
 loopback TCP smoke `nats-transport-leanin-smoke`; the channel, client,
-service and JetStream contract drivers are non-default executables built by
-target name, and each compiles its own root module. The executables name
+service, dispatch and JetStream contract drivers are non-default executables
+built by target name, and each compiles its own root module. The executables name
 `-luv`, `-lssl` and
 `-lcrypto`: `-luv` is the libuv that LeanIn's `netuv` extern library wraps, and
 `-lssl -lcrypto` are the OpenSSL libraries the directly required `sc_tls` v0.6.0
@@ -344,16 +348,94 @@ A caller runs the client program with `LeanIn.Runtime.run` on an executor it
 created; this package owns no executor, and every public computation is
 `LeanIn.Task.EAsync` on a typed error channel.
 
-## Service runtime and machine handlers
+## Service runtime, dispatch episodes and machine handlers
 
-A service invocation builds its own responder shell over the `Client` it is
-given: it creates the model mutex, the accepted-entry count, the LeanIn service
-shell and its subscriptions per call, and returns a sealed `Responder` whose
-public surface is `Responder.client`, `Responder.drain` and
-`Responder.nextFault`. The responder subscribes on the supplied client and
-publishes every answer on it; because a LeanIn client negotiates `echo:false`
-with a protocol-1 server, a caller must request on a different client. Several
-invocations may serve one process, each over its own client and shell.
+A service invocation dials its own `Nats.Transport.LeanIn.Dispatch` episode
+from the caller-supplied `Client`'s connection configuration and returns a
+sealed `Responder` whose public surface is `Responder.client`,
+`Responder.drain` and `Responder.nextFault`. The supplied `Client` is the
+caller-side handle and `Responder.client` returns that same value; the
+responder's subscriptions and answer publications live on the episode's own
+connection, not on the supplied client's connection. The episode observes the
+supplied client's terminal state through `Client.waitClosedDetailed`, so an
+abrupt `Client.close` ends the responder; the client's terminal hook waits for
+the episode teardown to finish before the close returns (unless it already runs
+on the responder's thread). Several invocations may serve one process, each
+with its own episode and dedicated carrier loop. Because a LeanIn client
+negotiates `echo:false` with a protocol-1 server, a caller must request on a
+different client.
+
+**The dispatch episode.** One episode is owned by one carrier from birth over a
+`ByteTransport`. Plain TCP dials `LeanIn.Net.Tcp.PinnedClient` and uses
+`PinnedClient.transport`; direct TLS dials the same client, reads the plaintext
+`INFO` preface with `Tls.readPrefaceUntil`, upgrades the same handle with
+`Tls.start`, and uses `Tls.Stream.transport`. The unified `Task`/`IO` owner loop
+on that carrier is the sole reader and sole writer of the connection. The core
+`Nats.Client.Session.State` and the service session state are owner-only values
+advanced only in the owner lane - there is no service model mutex - and control
+items (subscribe, unsubscribe, publish, flush, close, observation) are drained
+by the owner without parking. A persistent reader feeds read outcomes to
+`Session.feed` in arrival order; transport loss or a protocol/feed failure ends
+the episode through the typed retry path and closes all subscription homes with
+it.
+
+The generic subscription surfaces on an episode are:
+
+```lean
+Episode.subscribeWithHandler (episode : Episode) (subject : String)
+  (handler : DeliveryHandler) (affinity : SubscriptionAffinity := .bound)
+  (queueGroup : Option String := none) (options : Nats.Options := {}) :
+  LeanIn.Task.EAsync Error String
+Episode.subscribePull (episode : Episode) (subject : String)
+  (queueGroup : Option String := none) (options : Nats.Options := {}) :
+  LeanIn.Task.EAsync Error PullSubscription
+PullSubscription.take (subscription : PullSubscription) :
+  LeanIn.Task.Async (Option Nats.Msg)
+PullSubscription.ack (subscription : PullSubscription) :
+  LeanIn.Task.Async Unit
+Episode.observeSubscription (episode : Episode) (sid : String) :
+  LeanIn.Task.EAsync Error (Option SubscriptionObservation)
+```
+
+`SubscriptionAffinity` is `.bound` (the default: one dedicated per-home
+blocking worker mailbox per subscription) or `.shared` (the fixed pool of
+bounded worker mailboxes; no per-subscription order promise). A bound home
+accepts at most one unacknowledged delivery at a time. `subscribePull` creates
+a caller-owned pull home with a capacity-one wake channel and a one-slot
+in-flight message cell; `take` parks for the next offered message and `ack`
+releases the home for the next offer. `options` is the subscribe-time
+`Nats.Options` queue policy carried to the core session's interest and applied
+by the core `Queue.receive`: capacity and byte-cap drops are counted by the core
+`dropped` counter with its edge-triggered `slowConsumer` reports, and the core
+subscription queue is the only FIFO/drop store. `block` is a compatibility
+policy only (one pending message outside the queue, later arrivals counted as
+drops), not per-subscription backpressure, and whole-connection read
+withholding is not offered by this transport. Handler results travel on one
+bounded return channel per connection with a single owner receiver; an ack or
+scoped home fault releases the home inline, while a service completion or
+pending-id fault runs as one owner-lane batch that writes queued publications in
+order, then applies the core completion transition and writes the answer. A
+handler computation that fails (on its first step or after an await) reports one
+typed fault scoped to its home/worker; the subscription keeps serving
+(keep-serving, not unsubscribed) while siblings and the connection continue.
+Pull `take`/`ack` failures belong to the caller's computation.
+
+`Episode.observeSubscription` returns an owner-lane read-only snapshot:
+`SubscriptionObservation` has fields `sid`, `queued`, `blocked`, `received`,
+`delivered`, `dropped`, `slowConsumer`, `slowConsumerReports`, `inFlight`,
+`faults` and `lastFault : Option SubscriptionFault`, where `SubscriptionFault`
+has `sid` and `message`. It changes no runtime decision.
+
+**Handler bodies.** A `DeliveryHandler` is
+`Nats.Msg → LeanIn.Task.Async Unit`. Handler bodies execute off the connection
+owner lane: service handlers are spawned through `runHandlerTask` on one of the
+responder's `ServiceHandlerPool` executors, bound push handlers run on their
+subscription home's dedicated blocking `HandlerMailbox` worker, and shared push
+handlers run on the episode's fixed handler pool. Handler bodies must still park
+or await through LeanIn's task awaits and joins rather than block inline; a
+synchronous blocking call occupies only the worker running it (the bound home's
+worker or one handler-pool worker), never the owner lane, so sibling homes and
+the connection keep progressing while that worker is occupied.
 
 The five entry points, all in `Nats.Transport.LeanIn.Service`, are:
 
@@ -374,49 +456,67 @@ Service.startMachineQueueGroup {Env : Type} (client : Client) (env : Env)
   (queueGroup : String) : LeanIn.Task.EAsync ClientError Responder
 ```
 
-`startWildcard` is the third no-group route and takes no queue-group parameter.
-It serves `Nats.Service.Wildcard.Service` through the same executor, model
-mutex, shell and publication path, subscribing one subscription per distinct
-supplied pattern. Each handler whose pattern matches an arriving subject runs
-once per request even when registered patterns overlap: the earliest registered
-matching pattern owns the concrete subject, and the copies delivered to the
-other matching subscriptions are dropped.
+`startWildcard` is the third no-group route and takes no queue-group parameter
+at all. It serves `Nats.Service.Wildcard.Service` through the same dispatch
+episode model, subscribing one subscription per distinct supplied pattern with
+no queue group. Each handler whose pattern matches an arriving subject runs once
+per request even when registered patterns overlap: the earliest registered
+matching pattern (`owningPattern`) owns the concrete subject, and copies
+delivered to the other matching subscriptions are dropped. The five service
+routes serve `tcp://` and `tls://` endpoints; `ws://` and `wss://` return
+`ClientError.unsupportedScheme` and remain deferred for the service routes.
+The supplied client supplies the endpoint, TLS trust configuration, credential,
+signer, inbox id, reconnect policy and timeouts; the responder connection is
+the episode.
 
 The ordinary pair (`start`, `startMachine`) has no queue-group parameter; the
 grouped pair (`startQueueGroup`, `startMachineQueueGroup`) adds
 `queueGroup : String` as its last parameter.
 
-`start` and `startQueueGroup` run `Handler.respondWithPublish`. The handler
-receives `publish(subject, payload)`, which queues that subject and payload
-locally and returns. When the callback returns, the service publishes its queue
-in call order on the responder connection and awaits each publish before
-sending the answer. Each call to the publisher must finish before
-`respondWithPublish` returns; retaining or forking it for post-return use is
-unsupported and has no publication or drain guarantee. There is no queue-close
-or late-call runtime error. A failed queued publish discards later messages,
-retires the request without an answer, and reports the typed publication fault;
-drain waits for queued publishing and its fault callback to finish. The LeanIn
-IO routes `start` and `startQueueGroup` are the only ones that invoke
-`respondWithPublish` (`Service.lean:772-779,1813,1852`); the core
-`Nats.Service.Runtime` (`Nats/Service/Runtime.lean:176-179`) runs `respond`
-alone, so work placed only in `respondWithPublish` is inert there, and a
-handler that defines only `respond` is unaffected because the field defaults
-to it.
+`start` and `startQueueGroup` run `Handler.respondWithPublish` through the
+`exactIoRoute` handler computation. The handler receives
+`publish(subject, payload)`, which queues that subject and payload locally and
+returns; the accepted entry's result carries that ordered list as one typed
+return item. The owner batch writes each queued publication in order and awaits
+its completion before applying the core completion transition
+(`Nats.Service.Session.completeWith` on the exact routes) and writing the
+answer; the peer therefore sees queued publications before the answer. Each
+call to the publisher must finish before `respondWithPublish` returns;
+retaining or forking it for post-return use is unsupported and has no
+publication or drain guarantee. A failed queued publish stops the tail,
+retires the request without an answer, and reports one typed publication fault;
+drain waits asynchronously for queued publishing and its fault callback while
+the owner loop keeps draining controls and return items. The IO routes `start`
+and `startQueueGroup` are the only ones that invoke `respondWithPublish`; the
+core `Nats.Service.Runtime` runs `respond` alone, so work placed only in
+`respondWithPublish` is inert there, and a handler that defines only `respond`
+is unaffected because the field defaults to it.
 
-`startMachine` serves compiled `async def` machines whose `Completion` carries
-the core `Answer`. Both subscribe exact subject keys only and refuse a wildcard
-or malformed key before subscribing. The `machine` selector's topology scenario
-drives `startMachineQueueGroup` with one explicit group over two distinct
-subjects and reads each `SUB`'s group from the broker trace. Admission,
-completion, drain counting and publication use the core's
-`Nats.Service.Session` transitions unchanged.
+`startMachine` serves compiled `async def` machines through
+`Handler.machineHandler` and `LeanIn.Async.Completion`; the machine's
+completion is rewritten along the handler equality and the core `respond` is not
+called on that route. Both exact-key machine routes subscribe exact subject
+keys only and refuse a wildcard or malformed key before subscribing. Admission
+and completion use the core `Nats.Service.Session.step` and `completeWith` (or
+the wildcard session's own completion transition) unchanged. The `machine`
+selector's topology scenario drives `startMachineQueueGroup` with one explicit
+group over two distinct subjects and reads each `SUB`'s group from the broker
+trace.
 
 Handler-publish behavior for the IO `start` and `startQueueGroup` routes is
-covered by `L4-service.contract.md`. This does not verify queue-group
-subscription or delivery topology, or same-subject distribution; those
-outcomes remain open. The existing `service`, `machine`, `drain` and `failure`
-selectors remain package evidence; `service-without-hp4` runs the same service
-relations without HP4.
+covered by `L4-service.contract.md`; wildcard routing and overlap by the
+`wildcard` and `overlap` selectors, and service direct TLS by the slow `tls`
+selector. The service driver's selectors are `service`, `machine`, `drain`,
+`failure`, `wildcard`, `overlap`, `tls`, `c2` and `service-without-hp4`;
+`service-without-hp4` runs the service relations without HP4. The dispatch
+driver's selectors are `ar`, `ha`, `hc`, `hb`, `hw`, `hf`, `hq`, `hd` and `ec`;
+they cover ordered delivery across wake boundaries, handler execution and
+sibling progress, pull-home affinity and bounded-queue observation, per-home
+fault scoping, queue-group distribution, end-to-end per-subscription ordering
+over a real broker, and the distinct connection exit causes. `scripts/check.sh`
+builds all five drivers and runs the dispatch selectors and the service
+`service`, `machine`, `drain` and `failure` selectors by default; `tls` is in
+the slow set.
 
 A JetStream transport adapter is present at
 `NatsTransport/LeanIn/JetStream.lean`: `publishWithAck` publishes one message
@@ -441,9 +541,10 @@ plus the four channel carriers.
 
 ## Contract commands
 
-The channel, client, service and JetStream drivers are non-default targets.
-Build a driver by target name, then run one selector. These are the commands
-from the contracts' own `Focused runs` blocks, run from the repository root:
+The channel, client, service, dispatch and JetStream drivers are non-default
+targets. Build a driver by target name, then run one selector. These are the
+commands from the contracts' own `Focused runs` blocks, run from the repository
+root:
 
 ```bash
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-channel'
@@ -499,11 +600,12 @@ and `reconnect-controls` takes `l6`, `l7` or both. The `tcp` contract's
 `Focused runs` block also unsets the test-only `NATS_LEANIN_C4_TEST_MODE` seam
 before building and running.
 
-The service driver's selectors include `service`, `machine`, `drain`, `failure`,
-`wildcard`, `overlap`, `tls` and `service-without-hp4`. The `tls` selector drives
-public `Service.start`, `Client.request`, `Responder.drain` and `Client.close`
-over verified direct TLS against a run-generated certificate (TLS7). With no
-selector it runs `service`. `Focused runs` commands, from the repository root:
+The service driver's selectors are `service`, `machine`, `drain`, `failure`,
+`wildcard`, `overlap`, `tls`, `c2` and `service-without-hp4`. The `tls` selector
+drives public `Service.start`, `Client.request`, `Responder.drain` and
+`Client.close` over verified direct TLS against a run-generated certificate
+(TLS7). With no selector it runs `service`. `Focused runs` commands, from the
+repository root:
 
 ```bash
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-service'
@@ -512,6 +614,17 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 LEAN_NUM_THREADS=2 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-service drain'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-service failure'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-service tls'
+```
+
+The dispatch driver's selectors are `ar`, `ha`, `hc`, `hb`, `hw`, `hf`, `hq`,
+`hd` and `ec`; all nine run in `scripts/check.sh`'s default transport-leanin
+gate. With no selector it reports the unknown-selector usage error and exits 2;
+every scenario is named. `Focused runs` commands, from the repository root:
+
+```bash
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch ec'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch hd'
 ```
 
 The JetStream driver's `kv` selector runs the key-value contract: the core
@@ -628,28 +741,34 @@ that skips verification.
   emits a `PUB` for `none` and an `HPUB` carrying the block for `some`.
 - The five service entry points are present: `start`, `startMachine` and
   `startWildcard` for the no-group routes, and `startQueueGroup` and
-  `startMachineQueueGroup` for the queue-group routes. `start` and `startMachine`
-  subscribe exact subject keys only, and `startWildcard` subscribes the supplied
-  patterns. Handler publishing on the IO `start` and `startQueueGroup` routes is
-  covered by `L4-service.contract.md`. The queue-group routes' subscription and
-  delivery topology, including same-subject distribution, is not claimed, and
-  the service topology outcomes C1, C2, C3, C5, C6 and C9 remain open. The
-  service driver's selectors include `service`, `machine`, `drain`, `failure`,
-  `wildcard`, `overlap`, `tls` and `service-without-hp4`; the gate runs
-  `service`, `machine`, `drain` and `failure` by default and `tls` in the slow
-  set. The JetStream transport adapter
+  `startMachineQueueGroup` for the queue-group routes. Each route dials a
+  dispatch episode over `tcp` or `tls` from the supplied client's connection
+  configuration; `ws` and `wss` are refused with `.unsupportedScheme` and remain
+  deferred for service routes. `start` and `startMachine` subscribe exact
+  subject keys only, and `startWildcard` subscribes the supplied patterns with
+  no queue-group parameter. Handler publishing on the IO `start` and
+  `startQueueGroup` routes is covered by `L4-service.contract.md`; the
+  per-home fault scoping, queue-group distribution, and end-to-end per
+  subscription ordering contracts are pinned by the dispatch driver's `hf`,
+  `hq` and `hd` selectors. The service driver's selectors are `service`,
+  `machine`, `drain`, `failure`, `wildcard`, `overlap`, `tls`, `c2` and
+  `service-without-hp4`; the gate runs `service`, `machine`, `drain` and
+  `failure` by default and `tls` in the slow set. The dispatch driver's
+  selectors `ar`, `ha`, `hc`, `hb`, `hw`, `hf`, `hq`, `hd` and `ec` run by
+  default. The JetStream transport adapter
   (`NatsTransport/LeanIn/JetStream.lean`) provides `publishWithAck` and
   `submit`. Key-value and object/object-chunk are reached only through the
   test-local hosts and brokers in
   `NatsTransportLeanInTest/ContractJetStream.lean`, not through a package host,
   broker or route. Handler request/reply remains unclaimed on this pin, tracked
   by leanin#73.
-- `scripts/check.sh` builds the four contract drivers and runs the plain TCP
+- `scripts/check.sh` builds the five contract drivers and runs the plain TCP
   and WebSocket channel selectors, the client's `tcp`, `ws`, `lifecycle`,
   `errors`, `cross-call` and `released-loop` selectors plus the `fetch` run, the
-  service `service`, `machine`, `drain` and `failure` selectors, and the
-  broker-backed JetStream driver's selectors (`c1`–`c6`, `c7a`, `c7b`, `c8`,
-  `c9`, `kv`, `object`, `flow`, `try-next`, `pull`, `push`, `broker`); the
+  service `service`, `machine`, `drain` and `failure` selectors, the dispatch
+  driver's `ar`, `ha`, `hc`, `hb`, `hw`, `hf`, `hq`, `hd` and `ec` selectors,
+  and the broker-backed JetStream driver's selectors (`c1`–`c6`, `c7a`, `c7b`,
+  `c8`, `c9`, `kv`, `object`, `flow`, `try-next`, `pull`, `push`, `broker`); the
   channel TLS/`wss://` selectors and `wsf` probe, the client `tls`/`wss`
   selectors and the service `tls` selector are in the slow set
   (`scripts/check-slow.sh` or `NATS_LEAN_SLOW=1`). The client's

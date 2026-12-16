@@ -24,11 +24,11 @@
 #
 # The transport-leanin package's drivers and selectors are listed explicitly
 # rather than derived. The plain TCP and WebSocket channel and client
-# selectors, the service selectors and the broker-backed JetStream selectors
-# are in the default set; the channel and client TLS and `wss://` selectors,
-# the service `tls` selector and the channel `wsf` framing probe are in the
-# slow set. The LeanIn source is the flake's pinned input, and the package's
-# own `.lake` fetches the same revision.
+# selectors, the service and dispatch selectors and the broker-backed JetStream
+# selectors are in the default set; the channel and client TLS and `wss://`
+# selectors, the service `tls` selector and the channel `wsf` framing probe are
+# in the slow set. The LeanIn source is the flake's pinned input, and the
+# package's own `.lake` fetches the same revision.
 #
 # The slow set generates temporary certificates and starts real brokers or
 # test-controlled loopback peers, so it is not part of the default gate. Set
@@ -77,6 +77,7 @@ step "packages/transport-leanin: build and contract drivers"
   && lake build nats-transport-leanin-contract-channel \
        nats-transport-leanin-contract-client \
        nats-transport-leanin-contract-service \
+       nats-transport-leanin-contract-dispatch \
        nats-transport-leanin-contract-jetstream)
 
 if [[ -n "$sandbox" ]]; then
@@ -106,6 +107,13 @@ for selector in service machine drain failure; do
   step "packages/transport-leanin: service $selector"
   (cd packages/transport-leanin \
     && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-service "$selector")
+done
+
+step "packages/transport-leanin: dispatch checks"
+for selector in ar ha hc hb hw hf hq hd ec; do
+  step "packages/transport-leanin: dispatch $selector"
+  (cd packages/transport-leanin \
+    && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch "$selector")
 done
 
 step "packages/transport-leanin: JetStream checks (broker-backed)"

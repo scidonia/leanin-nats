@@ -557,4 +557,107 @@ def drainCoreHandler : Nats.Service.Handler where
 def drainBundle : Nats.Transport.LeanIn.Service.MachineHandler DrainControls :=
   { handler := drainCoreHandler, run := drainMachine.run }
 
+/-! ## Offload fixtures: a synchronously blocking handler and a recording sibling
+
+The public `Service.start` route runs `IO` handler bodies off the responder's
+owner lane. The blocking handler's body announces its entry through a
+driver-supplied push and then busy-waits on a release mutex, so the work is
+deterministic synchronous blocking rather than a sleep; the sibling handler
+records its computed answer before returning it. -/
+
+/-- The exact subject the blocking handler serves. -/
+def offloadBlockingSubject : String := "transport.leanin.service.offload.blocking"
+
+/-- The exact subject the sibling handler serves. -/
+def offloadSiblingSubject : String := "transport.leanin.service.offload.sibling"
+
+/-- The blocking request's payload. -/
+def offloadBlockingPayload : ByteArray := "transport-leanin offload blocking request".toUTF8
+
+/-- The sibling request's payload. -/
+def offloadSiblingPayload : ByteArray := "transport-leanin offload sibling request".toUTF8
+
+/-- The blocking answer's added bytes. -/
+def offloadBlockingSuffix : ByteArray := " | offload blocking".toUTF8
+
+/-- The sibling answer's added bytes. -/
+def offloadSiblingSuffix : ByteArray := " | offload sibling".toUTF8
+
+/-- The answer the blocking request must receive. -/
+def offloadBlockingExpected : ByteArray := offloadBlockingPayload ++ offloadBlockingSuffix
+
+/-- The answer the sibling request must receive. -/
+def offloadSiblingExpected : ByteArray := offloadSiblingPayload ++ offloadSiblingSuffix
+
+/-- A test-controlled blocking gate. `entered` resolves when the handler body
+reaches the gate; `released` is the flag the body busy-waits on until the
+driver sets it. -/
+structure SpinGate where
+  /-- Resolved by the handler body as it enters the blocking work. -/
+  entered : LeanIn.Task.Task Unit
+  /-- Set by the driver to release the busy-waiting handler body. -/
+  released : Std.Mutex Bool
+
+/-- Create an armed blocking gate. -/
+def SpinGate.new : IO SpinGate := do
+  let cell ← LeanIn.Task.Join.new (α := Unit)
+  let token ← LeanIn.Task.Cancel.new
+  let released ← Std.Mutex.new false
+  return { entered := ⟨cell, token⟩, released }
+
+/-- Set the gate's release flag. -/
+def SpinGate.release (gate : SpinGate) : IO Unit :=
+  gate.released.atomically do set true
+
+/-- Read the gate's release flag. -/
+def SpinGate.isReleased (gate : SpinGate) : IO Bool :=
+  gate.released.atomically do return (← get)
+
+/-- The gate's synchronous busy-wait: spin on the release flag without sleeping
+or yielding the carrier. -/
+private partial def SpinGate.spinLoop (gate : SpinGate) : IO Unit := do
+  if ← SpinGate.isReleased gate then pure ()
+  else SpinGate.spinLoop gate
+
+/-- Announce entry through `push` and then perform the gate's blocking
+busy-wait until the driver sets the release flag. -/
+def SpinGate.block (gate : SpinGate) (push : LeanIn.Task.Item → BaseIO Unit) : IO Unit := do
+  let _ ← LeanIn.Task.Join.resolveFirst? gate.entered.cell push ()
+  SpinGate.spinLoop gate
+
+/-- The blocking handler's contract: every payload is taken, and the response is
+that request's bytes plus the blocking suffix. -/
+def offloadBlockingContract : Nats.Service.Contract where
+  accepts := fun _ => true
+  relates := fun request _ response => response = request ++ offloadBlockingSuffix
+
+/-- The sibling handler's contract: every payload is taken, and the response is
+that request's bytes plus the sibling suffix. -/
+def offloadSiblingContract : Nats.Service.Contract where
+  accepts := fun _ => true
+  relates := fun request _ response => response = request ++ offloadSiblingSuffix
+
+/-- The blocking handler: its `IO` callback announces entry on the gate and
+busy-waits there before answering with this request's bytes plus the suffix. -/
+def offloadBlockingHandler (gate : SpinGate)
+    (push : LeanIn.Task.Item → BaseIO Unit) : Nats.Service.Handler where
+  subject := offloadBlockingSubject
+  contract := offloadBlockingContract
+  respond := fun payload _ _ => do
+    SpinGate.block gate push
+    pure ⟨{ headers := none, bytes := payload ++ offloadBlockingSuffix }, by
+      simp [offloadBlockingContract]⟩
+
+/-- The sibling handler: records its computed answer and returns it
+immediately. -/
+def offloadSiblingHandler (answers : Std.Mutex (List ByteArray)) :
+    Nats.Service.Handler where
+  subject := offloadSiblingSubject
+  contract := offloadSiblingContract
+  respond := fun payload _ _ => do
+    let response := payload ++ offloadSiblingSuffix
+    answers.atomically do set ((← get) ++ [response])
+    pure ⟨{ headers := none, bytes := response }, by
+      simp [offloadSiblingContract, response]⟩
+
 end NatsTransportLeanInTest.ServicePeers
