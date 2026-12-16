@@ -1,13 +1,11 @@
-module
+import Http.H1
+import Http.Wire
+import LeanIn.Net.Tcp
+import NatsTransport.LeanIn.Tls
+import LeanIn.Runtime.Net
+import LeanIn.Runtime.Blocking
+import LeanIn.Runtime.Time
 
-public import LeanIn.Http.H1
-public import LeanIn.Net.Tcp
-public import NatsTransport.LeanIn.Tls
-public import LeanIn.Runtime.Net
-public import LeanIn.Runtime.Blocking
-public import LeanIn.Runtime.Time
-
-public section
 /-!
 # The controlled loopback peers of the channel contracts
 
@@ -964,27 +962,70 @@ private partial def readWssUpgradeHead (h : IO.FS.Handle) (fuel : Nat)
         else
           readWssUpgradeHead h fuel (buf ++ raw.toUTF8)
 
-/-- Parse a complete Upgrade head with the pinned HTTP parser. -/
-private def parseWssHead (bytes : ByteArray) : Except String LeanIn.Http.H1.Head :=
-  match LeanIn.Http.H1.parseHead bytes 0 {} with
-  | .ok head _ => .ok head
-  | .incomplete => .error "the upgrade head was incomplete"
-  | .failed error => .error s!"the upgrade head did not parse: {repr error}"
+/-- The request-head limits the peers apply: the old parser's default field-line
+bound, with the shared wire head limit. -/
+private def upgradeRequestHeadLimits : Http.Wire.Limits :=
+  { maxHeaderFields := 100 }
+
+private def hexDigitValue (b : UInt8) : Option Nat :=
+  if 0x30 ≤ b && b ≤ 0x39 then some (b.toNat - 0x30)
+  else if 0x41 ≤ b && b ≤ 0x46 then some (b.toNat - 0x41 + 10)
+  else if 0x61 ≤ b && b ≤ 0x66 then some (b.toNat - 0x61 + 10)
+  else none
+
+/-- Percent-decode a request-target path, `none` on malformed escapes or invalid UTF-8. -/
+private def percentDecodePath (bytes : ByteArray) : Option String := Id.run do
+  let mut out := ByteArray.empty
+  let mut i := 0
+  let mut ok := true
+  while i < bytes.size && ok do
+    let c := bytes.get! i
+    if c == 0x25 then
+      if i + 2 < bytes.size then
+        match hexDigitValue (bytes.get! (i + 1)), hexDigitValue (bytes.get! (i + 2)) with
+        | some hi, some lo =>
+          out := out.push (hi * 16 + lo).toUInt8
+          i := i + 3
+        | _, _ => ok := false
+      else
+        ok := false
+    else
+      out := out.push c
+      i := i + 1
+  if ok then String.fromUTF8? out else none
+
+/-- The request target's path, before any query, percent-decoded. -/
+private def requestTargetPath (head : Http.H1.RequestHead) : String :=
+  let target := head.target.toUTF8
+  let stop := Id.run do
+    let mut i := 0
+    while i < target.size do
+      if target.get! i == 0x3F then return i
+      i := i + 1
+    return target.size
+  (percentDecodePath (target.extract 0 stop)).getD ""
+
+/-- Parse a complete Upgrade head with the shared HTTP parser. -/
+private def parseWssHead (bytes : ByteArray) : Except String Http.H1.RequestHead :=
+  match Http.H1.parseRequestHead upgradeRequestHeadLimits bytes with
+  | .ok (head, _) => .ok head
+  | .error .headIncomplete => .error "the upgrade head was incomplete"
+  | .error error => .error s!"the upgrade head did not parse: {repr error}"
 
 /-- Read a raw Upgrade head from the front socket, one bounded read at a time. -/
 private partial def readFrontUpgrade (hooks : Runtime.Hooks) (front : Runtime.Conn)
-    (buf : ByteArray) : Nat → Task.EAsync IO.Error (Except String LeanIn.Http.H1.Head)
+    (buf : ByteArray) : Nat → Task.EAsync IO.Error (Except String Http.H1.RequestHead)
   | 0 => pure (.error "the front socket did not deliver a complete upgrade head")
   | fuel + 1 => do
-    match LeanIn.Http.H1.parseHead buf 0 {} with
-    | .ok head _ => pure (.ok head)
-    | .incomplete =>
+    match Http.H1.parseRequestHead upgradeRequestHeadLimits buf with
+    | .ok (head, _) => pure (.ok head)
+    | .error .headIncomplete =>
       match (← Runtime.Conn.recv front hooks 65536) with
       | some bytes =>
         if bytes.isEmpty then pure (.error "the front socket delivered an empty read")
         else readFrontUpgrade hooks front (buf ++ bytes) fuel
       | none => pure (.error "the front socket ended before a complete upgrade head")
-    | .failed error =>
+    | .error error =>
       pure (.error s!"the front socket's upgrade head did not parse: {repr error}")
 
 /-- The one valid `101` response for the observed random key, derived with the
@@ -1076,7 +1117,7 @@ private def serveTrustedWss (p : WssPeer) (pool : Runtime.BlockingPool)
         match parseWssHead headBytes with
         | .error message => failWssClose p hooks front .other message
         | .ok head =>
-          match head.headerValue? "sec-websocket-key".toUTF8 with
+          match head.header? "sec-websocket-key" with
           | none =>
             failWssClose p hooks front .other
               "the upgrade request carried no Sec-WebSocket-Key"
@@ -1183,7 +1224,7 @@ connected"
       let _ ← Task.EAsync.ofAsync (Task.Async.ofIO (p.noteFailure .other message))
       wssSettleNow done
     | .ok head =>
-      match head.headerValue? "sec-websocket-key".toUTF8 with
+      match head.header? "sec-websocket-key" with
       | none => do
         closeFront hooks front
         let _ ← Task.EAsync.ofAsync (Task.Async.ofIO
@@ -1231,7 +1272,7 @@ private def WssPeer.serveConnection (p : WssPeer) (hooks : Runtime.Hooks)
       match (← readFrontUpgrade hooks front first 8) with
       | .error message => failWss p .other message
       | .ok head =>
-        match head.headerValue? "sec-websocket-key".toUTF8 with
+        match head.header? "sec-websocket-key" with
         | none => failWss p .other "the raw upgrade request carried no Sec-WebSocket-Key"
         | some key => respondRaw p hooks id front key
     else
@@ -1992,11 +2033,11 @@ private def Ws2Peer.serveControl (p : Ws2Peer) (hooks : Runtime.Hooks) (id : Nat
   | .ok head =>
     Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
       let s ← get
-      set { s with trace := { s.trace with controlTarget := head.path?.getD "" } }))
+      set { s with trace := { s.trace with controlTarget := requestTargetPath head } }))
     Task.EAsync.ofAsync (Task.Async.ofIO
       (p.recordEvent (fun trace event =>
         { trace with controlUpgrade := some event }) id))
-    match head.headerValue? "sec-websocket-key".toUTF8 with
+    match head.header? "sec-websocket-key" with
     | none => p.failSetup "the control upgrade request carried no Sec-WebSocket-Key"
     | some key =>
       match ← (capture (Runtime.Conn.send front hooks (wss101 p.acceptKey key).toUTF8)) with
@@ -2033,7 +2074,7 @@ private def Ws2Peer.serveReject (p : Ws2Peer) (hooks : Runtime.Hooks) (id : Nat)
   | .ok head =>
     Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
       let s ← get
-      set { s with trace := { s.trace with rejectTarget := head.path?.getD "" } }))
+      set { s with trace := { s.trace with rejectTarget := requestTargetPath head } }))
     Task.EAsync.ofAsync (Task.Async.ofIO
       (p.recordEvent (fun trace event =>
         { trace with rejectUpgrade := some event }) id))
@@ -2163,10 +2204,10 @@ The raw bytes are returned whether or not a head completed, so a connection
 that sent nothing is observable as the empty array rather than a setup failure. -/
 private partial def ws3CollectRawBytes (front : Runtime.Conn) (hooks : Runtime.Hooks)
     (buf : ByteArray) (fuel : Nat) :
-    Task.EAsync IO.Error (ByteArray × Option LeanIn.Http.H1.Head) := do
-  match LeanIn.Http.H1.parseHead buf 0 {} with
-  | .ok head _ => pure (buf, some head)
-  | .incomplete =>
+    Task.EAsync IO.Error (ByteArray × Option Http.H1.RequestHead) := do
+  match Http.H1.parseRequestHead upgradeRequestHeadLimits buf with
+  | .ok (head, _) => pure (buf, some head)
+  | .error .headIncomplete =>
     if fuel == 0 then pure (buf, none)
     else
       match ← Runtime.Conn.recv front hooks 65536 with
@@ -2174,7 +2215,7 @@ private partial def ws3CollectRawBytes (front : Runtime.Conn) (hooks : Runtime.H
         if bytes.isEmpty then pure (buf, none)
         else ws3CollectRawBytes front hooks (buf ++ bytes) (fuel - 1)
       | none => pure (buf, none)
-  | .failed _ => pure (buf, none)
+  | .error _ => pure (buf, none)
 
 /-- The control connection: parse the Upgrade, answer with a valid `101`, then
 read one binary message and send the fixed reply as one binary message. -/
@@ -2190,13 +2231,13 @@ complete Upgrade head ({raw.size} raw bytes)"))
       let s ← get
       set { s with trace := { s.trace with
         controlAcceptedId := id,
-        controlTarget := head.path?.getD "",
-        controlMethod := head.methodTokenString?.getD "",
+        controlTarget := requestTargetPath head,
+        controlMethod := head.method.toString,
         controlRawBytes := raw } }))
     Task.EAsync.ofAsync (Task.Async.ofIO
       (p.recordEvent (fun trace event =>
         { trace with controlUpgrade := some event }) id))
-    match head.headerValue? "sec-websocket-key".toUTF8 with
+    match head.header? "sec-websocket-key" with
     | none => Task.EAsync.ofAsync (Task.Async.ofIO
         (p.noteFailure "the control upgrade request carried no Sec-WebSocket-Key"))
     | some key =>
@@ -2249,11 +2290,11 @@ private def Ws3Peer.serveInvalid (p : Ws3Peer) (hooks : Runtime.Hooks) (id : Nat
   | some head => do
     Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
       let s ← get
-      set { s with trace := { s.trace with invalidTarget := head.path?.getD "" } }))
+      set { s with trace := { s.trace with invalidTarget := requestTargetPath head } }))
     Task.EAsync.ofAsync (Task.Async.ofIO
       (p.recordEvent (fun trace event =>
         { trace with invalidUpgrade := some event }) id))
-    match head.headerValue? "sec-websocket-key".toUTF8 with
+    match head.header? "sec-websocket-key" with
     | none => Task.EAsync.ofAsync (Task.Async.ofIO
         (p.noteFailure "the invalid-target upgrade request carried no Sec-WebSocket-Key"))
     | some key =>
@@ -2393,10 +2434,10 @@ private def Ws4Peer.serveConnection (p : Ws4Peer) (hooks : Runtime.Hooks) (id : 
     Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
       let s ← get
       set { s with trace := { s.trace with
-        acceptedId := id, target := head.path?.getD "" } }))
+        acceptedId := id, target := requestTargetPath head } }))
     Task.EAsync.ofAsync (Task.Async.ofIO
       (p.recordEvent (fun trace event => { trace with upgrade := some event }) id))
-    match head.headerValue? "sec-websocket-key".toUTF8 with
+    match head.header? "sec-websocket-key" with
     | none => p.failSetup "the Upgrade request carried no Sec-WebSocket-Key"
     | some key =>
       Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
@@ -2537,10 +2578,10 @@ private def Ws5Peer.serveConnection (p : Ws5Peer) (hooks : Runtime.Hooks) (id : 
     Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
       let s ← get
       set { s with trace := { s.trace with
-        acceptedId := id, target := head.path?.getD "", requestRaw := raw } }))
+        acceptedId := id, target := requestTargetPath head, requestRaw := raw } }))
     Task.EAsync.ofAsync (Task.Async.ofIO
       (p.recordEvent (fun trace event => { trace with requestUpgrade := some event }) id))
-    match head.headerValue? "sec-websocket-key".toUTF8 with
+    match head.header? "sec-websocket-key" with
     | none => p.failSetup "the Upgrade request carried no Sec-WebSocket-Key"
     | some key =>
       let response := ws5Response p.acceptKey key
@@ -2784,16 +2825,16 @@ private def Wss3Peer.completeUpgrade (p : Wss3Peer) (hooks : Runtime.Hooks)
                 p.failSetup message
                 return none
               | some (.ok (headBytes, rest3)) =>
-                match LeanIn.Http.H1.parseHead headBytes 0 {} with
-                | .incomplete => do
+                match Http.H1.parseRequestHead upgradeRequestHeadLimits headBytes with
+                | .error .headIncomplete => do
                   p.failSetup "the decrypted upgrade head was incomplete"
                   return none
-                | .failed error => do
+                | .error error => do
                   p.failSetup s!"the decrypted upgrade head did not parse: {repr error}"
                   return none
-                | .ok head _ => do
+                | .ok (head, _) => do
                   Task.EAsync.ofAsync (Task.Async.ofIO (p.recordEvent .upgradeRequested id))
-                  match head.headerValue? "sec-websocket-key".toUTF8 with
+                  match head.header? "sec-websocket-key" with
                   | none => do
                     p.failSetup "the upgrade request carried no Sec-WebSocket-Key"
                     return none
@@ -3984,7 +4025,7 @@ partial def WsClosePeer.serve (p : WsClosePeer) (hooks : Runtime.Hooks) :
   | .ok head =>
     Task.EAsync.ofAsync (Task.Async.ofIO
       (p.recordEvent (fun trace event => { trace with upgrade := some event }) id))
-    match head.headerValue? "sec-websocket-key".toUTF8 with
+    match head.header? "sec-websocket-key" with
     | none => p.failSetup "the Upgrade request carried no Sec-WebSocket-Key"
     | some key =>
       match (← (capture (Runtime.Conn.send front hooks (wss101 p.acceptKey key).toUTF8) :
@@ -4232,15 +4273,15 @@ partial def WssClosePeer.serve (p : WssClosePeer) (hooks : Runtime.Hooks)
               | none => p.failSetup "the WSS upgrade-head read did not finish within its bound"
               | some (.error message) => p.failSetup message
               | some (.ok (headBytes, rest3)) =>
-                match LeanIn.Http.H1.parseHead headBytes 0 {} with
-                | .incomplete => p.failSetup "the decrypted Upgrade head was incomplete"
-                | .failed error =>
+                match Http.H1.parseRequestHead upgradeRequestHeadLimits headBytes with
+                | .error .headIncomplete => p.failSetup "the decrypted Upgrade head was incomplete"
+                | .error error =>
                   p.failSetup s!"the decrypted Upgrade head did not parse: {repr error}"
-                | .ok head _ =>
+                | .ok (head, _) =>
                   Task.EAsync.ofAsync (Task.Async.ofIO
                     (p.recordEvent (fun trace event =>
                       { trace with upgrade := some event, upgradeBytes := headBytes.size }) id))
-                  match head.headerValue? "sec-websocket-key".toUTF8 with
+                  match head.header? "sec-websocket-key" with
                   | none => p.failSetup "the Upgrade request carried no Sec-WebSocket-Key"
                   | some key =>
                     match ← Task.EAsync.ofAsync (Task.Async.ofIO
@@ -4602,7 +4643,7 @@ private def CancelPeer.serveWs (p : CancelPeer) (hooks : Runtime.Hooks) (id : Na
   | .ok head =>
     Task.EAsync.ofAsync (Task.Async.ofIO
       (p.recordEvent (fun trace event => { trace with upgrade := some event }) id))
-    match head.headerValue? "sec-websocket-key".toUTF8 with
+    match head.header? "sec-websocket-key" with
     | none => throw (IO.userError "the Upgrade request carried no Sec-WebSocket-Key")
     | some key =>
       cancelSend101 p.acceptKey key (fun bytes => Runtime.Conn.send front hooks bytes)
@@ -4636,14 +4677,14 @@ private def CancelPeer.serveWss (p : CancelPeer) (hooks : Runtime.Hooks)
   let rest2 ← cancelHandshake p pool hooks child rest0 id
   let (headBytes, rest3) ← cancelChildStep pool hooks "the decrypted Upgrade head read"
     (c2ReadHeadHandle child.stdout rest2 256)
-  match LeanIn.Http.H1.parseHead headBytes 0 {} with
-  | .incomplete => throw (IO.userError "the decrypted Upgrade head was incomplete")
-  | .failed error =>
+  match Http.H1.parseRequestHead upgradeRequestHeadLimits headBytes with
+  | .error .headIncomplete => throw (IO.userError "the decrypted Upgrade head was incomplete")
+  | .error error =>
     throw (IO.userError s!"the decrypted Upgrade head did not parse: {repr error}")
-  | .ok head _ =>
+  | .ok (head, _) =>
     Task.EAsync.ofAsync (Task.Async.ofIO
       (p.recordEvent (fun trace event => { trace with upgrade := some event }) id))
-    match head.headerValue? "sec-websocket-key".toUTF8 with
+    match head.header? "sec-websocket-key" with
     | none => throw (IO.userError "the Upgrade request carried no Sec-WebSocket-Key")
     | some key =>
       cancelChildSend pool hooks child (wss101 p.acceptKey key).toUTF8
@@ -5132,7 +5173,7 @@ private def AdmissionPeer.serveWs (p : AdmissionPeer) (hooks : Runtime.Hooks) (i
   | .ok head =>
     Task.EAsync.ofAsync (Task.Async.ofIO
       (p.recordEvent (fun trace event => { trace with upgrade := some event }) id))
-    match head.headerValue? "sec-websocket-key".toUTF8 with
+    match head.header? "sec-websocket-key" with
     | none => throw (IO.userError "the Upgrade request carried no Sec-WebSocket-Key")
     | some key =>
       Runtime.Conn.send front hooks (wss101 p.acceptKey key).toUTF8
@@ -5178,14 +5219,14 @@ private def AdmissionPeer.serveWss (p : AdmissionPeer) (hooks : Runtime.Hooks)
   let rest2 ← p.handshake pool hooks child rest0 id
   let (headBytes, _rest3) ← cancelChildStep pool hooks "the decrypted Upgrade head read"
     (c2ReadHeadHandle child.stdout rest2 256)
-  match LeanIn.Http.H1.parseHead headBytes 0 {} with
-  | .incomplete => throw (IO.userError "the decrypted Upgrade head was incomplete")
-  | .failed error =>
+  match Http.H1.parseRequestHead upgradeRequestHeadLimits headBytes with
+  | .error .headIncomplete => throw (IO.userError "the decrypted Upgrade head was incomplete")
+  | .error error =>
     throw (IO.userError s!"the decrypted Upgrade head did not parse: {repr error}")
-  | .ok head _ =>
+  | .ok (head, _) =>
     Task.EAsync.ofAsync (Task.Async.ofIO
       (p.recordEvent (fun trace event => { trace with upgrade := some event }) id))
-    match head.headerValue? "sec-websocket-key".toUTF8 with
+    match head.header? "sec-websocket-key" with
     | none => throw (IO.userError "the decrypted Upgrade carried no Sec-WebSocket-Key")
     | some key =>
       cancelChildSend pool hooks child (wss101 p.acceptKey key).toUTF8
@@ -5321,5 +5362,3 @@ partial def C7Peer.serve (p : C7Peer) (hooks : Runtime.Hooks) :
   c2SettleNow p.settle
 
 end NatsTransportLeanInTest.ChannelPeers
-
-end

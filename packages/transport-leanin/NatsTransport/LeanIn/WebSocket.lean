@@ -356,6 +356,9 @@ private structure State where
   pongPending : Option ByteArray := none
   /-- The one retained pong send, while its native write is in flight. -/
   pongSend : Option (LeanIn.Task.Task (Except WebSocketError Unit)) := none
+  /-- Octets a stream-view read took past its request, retained for the next
+  stream-view read. The message-level reads and writes do not consult it. -/
+  streamUnread : ByteArray := ByteArray.empty
 
 /-- **A WebSocket session over one connected transport value.** -/
 structure Client (α : Type) where
@@ -399,6 +402,41 @@ remains owed. -/
 private def clearPongAnswered (client : Client α) : IO Unit :=
   client.state.atomically do
     set { (← get) with pongPending := none, pongSend := none }
+
+/-- Take up to `request` octets of the stream view's retained suffix. -/
+private def takeStreamBuffered (client : Client α) (request : Nat) :
+    IO (Option ByteArray) :=
+  client.state.atomically do
+    let s ← get
+    if s.streamUnread.isEmpty then
+      return none
+    else
+      let count := min request s.streamUnread.size
+      let taken := s.streamUnread.extract 0 count
+      set { s with streamUnread := s.streamUnread.extract count s.streamUnread.size }
+      return some taken
+
+/-- Take the stream view's whole retained suffix. -/
+private def takeStreamBufferedAll (client : Client α) : IO (Option ByteArray) :=
+  client.state.atomically do
+    let s ← get
+    if s.streamUnread.isEmpty then
+      return none
+    else
+      set { s with streamUnread := ByteArray.empty }
+      return some s.streamUnread
+
+/-- Append one message's octets behind the stream view's retained suffix, take
+up to `request` octets, and retain the rest for the next stream view read. -/
+private def appendStreamMessage (client : Client α) (bytes : ByteArray) (request : Nat) :
+    IO ByteArray :=
+  client.state.atomically do
+    let s ← get
+    let combined := if s.streamUnread.isEmpty then bytes else s.streamUnread ++ bytes
+    let count := min request combined.size
+    let taken := combined.extract 0 count
+    set { s with streamUnread := combined.extract count combined.size }
+    return taken
 
 /-- Whether the caller's stop has already been resolved, read without parking. -/
 private def stopReady (stop : LeanIn.Task.Task Unit) : IO Bool := do
@@ -922,6 +960,92 @@ def sendBinary (client : Client α) (bytes : ByteArray) : Async Unit := do
 answering close, and release the transport. A second call after a successful
 close succeeds without writing another frame. -/
 def close (client : Client α) : Async Unit := closeNow client
+
+/-- Read up to `size` octets through the stream view: retained octets first,
+then complete binary messages in order, retaining any tail a message delivered
+past the request. A zero `size` asks for at most 65,536 octets. An empty binary
+message contributes no octets and is skipped by another receive; a text message
+stays this layer's protocol refusal. -/
+private partial def streamRead (client : Client α) (size : UInt64) :
+    Async (Option ByteArray) := do
+  let request := if size == 0 then 65536 else size.toNat
+  match ← liftIO (takeStreamBuffered client request) with
+  | some bytes => return some bytes
+  | none =>
+      match ← recv client with
+      | none => return none
+      | some bytes =>
+          if bytes.isEmpty then
+            streamRead client size
+          else
+            return some (← liftIO (appendStreamMessage client bytes request))
+
+/-- The stream view's cancelable read: retained octets first without touching
+the carrier, else message-level cancelable receives under the caller's stop and
+the deadline still owed to the whole read, skipping empty messages. -/
+private partial def streamRecvGo (client : Client α) (stop : LeanIn.Task.Task Unit)
+    (deadline : Option Std.Time.Millisecond.Offset) (begun : Option Nat) :
+    Async (Option (Option ByteArray)) := do
+  match ← liftIO (takeStreamBufferedAll client) with
+  | some bytes => return some (some bytes)
+  | none =>
+      match deadline, begun with
+      | some offset, some start => do
+          let now ← liftIO client.clock.now
+          let elapsedMs := (now - start) / 1000000
+          let left := offset.toInt - Int.ofNat elapsedMs
+          if left <= 0 then
+            throw (.transport .deadline)
+          else
+            match ← recv? client stop (some (Std.Time.Millisecond.Offset.ofInt left)) with
+            | some (some bytes) =>
+                if bytes.isEmpty then
+                  streamRecvGo client stop deadline begun
+                else
+                  return some (some bytes)
+            | other => return other
+      | _, _ =>
+          match ← recv? client stop none with
+          | some (some bytes) =>
+              if bytes.isEmpty then
+                streamRecvGo client stop deadline begun
+              else
+                return some (some bytes)
+          | other => return other
+
+private def streamRecv? (client : Client α) (_hooks : LeanIn.Runtime.Hooks)
+    (_clock : LeanIn.Runtime.Clock) (stop : LeanIn.Task.Task Unit)
+    (deadline : Option Std.Time.Millisecond.Offset) :
+    Async (Option (Option ByteArray)) := do
+  let begun ← match deadline with
+    | none => pure none
+    | some _ => do
+        let now ← liftIO client.clock.now
+        pure (some now)
+  streamRecvGo client stop deadline begun
+
+private def streamWrite (client : Client α) (bytes : ByteArray) : Async Nat := do
+  sendBinary client bytes
+  return bytes.size
+
+private def streamFlush (_client : Client α) : Async Unit := pure ()
+
+/-- **The session as a byte `ConnectedStream`**, so LeanIn's `BufReader` and
+`BufWriter` wrap it directly. A `read` returns at most the requested octets in
+stream order across complete binary messages, retaining any unread tail on the
+session; a `write` sends the whole buffer as one masked binary frame and reports
+its length; `flush` completes without native work; `close` is the session's
+close; and the optional cancelable read keeps the caller's stop and deadline,
+skipping empty messages while the deadline still bounds the whole read. The
+message-level `recv`/`recv?` and `sendBinary` stay the channel's pinned surface:
+they still deliver and send one whole message at a time. -/
+def stream {α : Type} : LeanIn.Net.ConnectedStream WebSocketError (Client α) :=
+  { read := fun client size => streamRead client size
+    write := fun client bytes => streamWrite client bytes
+    flush := fun client => streamFlush client
+    close := fun client => close client
+    recv? := some (fun hooks clock client stop deadline =>
+      streamRecv? client hooks clock stop deadline) }
 
 end WebSocket
 

@@ -186,6 +186,11 @@ if [[ -n "$exe_name" ]]; then
   env "${driver_env[@]}" \
     timeout 120 ".lake/build/bin/$exe_name" "$port"
 else
+  leanin_lib=".lake/packages/leanin/.lake/build/lib"
   env "${driver_env[@]}" \
-    timeout 120 lake env lean --run "$driver" "$port"
+    timeout 120 lake env lean \
+      --load-dynlib="$leanin_lib/libnetuv.so" \
+      --load-dynlib="$leanin_lib/libpinned_cell.so" \
+      --load-dynlib="$leanin_lib/libleanin_LeanIn.so" \
+      --run "$driver" "$port"
 fi

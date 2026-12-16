@@ -724,11 +724,40 @@ private def pendingRelation (before : List String) : Relation :=
     detail := s!"after 100 ms with the PONG still withheld the shared sequence was \
 {repr before}" }
 
-/-- The ordered-sequence relation for the observed log and the required order. -/
-private def sequenceRelation (required events : List String) : Relation :=
-  { name := "c2-ordered-sequence", holds := events == required,
-    detail := s!"the observed sequence was {repr events}; the required order is \
-{repr required}" }
+/-- The first position of a token in the peer log, if present. -/
+private def tokenIndex? (events : List String) (token : String) : Option Nat :=
+  let rec go : List String → Nat → Option Nat
+    | [], _ => none
+    | item :: rest, index =>
+      if item == token then some index else go rest (index + 1)
+  go events 0
+
+/-- Whether `first` precedes `second` in the peer log. -/
+private def tokenBefore (events : List String) (first second : String) : Bool :=
+  match tokenIndex? events first, tokenIndex? events second with
+  | some i, some j => i < j
+  | _, _ => false
+
+/-- Whether every adjacent pair in `tokens` appears in that order in `events`. -/
+private def tokenChainBefore (events : List String) : List String → Bool
+  | [] => true
+  | [_] => true
+  | first :: second :: rest =>
+      tokenBefore events first second && tokenChainBefore events (second :: rest)
+
+/-- The gated-handshake relation: the peer log carries exactly the required
+tokens, with the causally ordered peer events before the start return, and no
+order imposed between the peer's post-send PONG append and `start returned`. -/
+private def causalSequenceRelation (required causalTokens : List String)
+    (pongToken : String) (events : List String) : Relation :=
+  let exactTokens :=
+    events.length == required.length &&
+      required.all (fun token => events.contains token) &&
+      events.all (fun token => required.contains token)
+  let causalOrder := tokenChainBefore events causalTokens
+  { name := "c2-ordered-sequence", holds := exactTokens && causalOrder,
+    detail := s!"the observed sequence was {repr events}; the required tokens are \
+{repr required}, with {String.intercalate " before " causalTokens} and {pongToken} present" }
 
 /-- Wait until the peer's ordered log carries `name`, for at most `boundNs`
 nanoseconds on the installed clock. The log read that carried the event is
@@ -750,8 +779,10 @@ recorded `PONG` event, and then the returned client's release before the
 ordered event sequence is read. -/
 private def c2Body (peer : NatsTransportLeanInTest.ClientPeers.PeerView)
     (config : Nats.Transport.LeanIn.Config) (pongEvent : String)
-    (required : List String) :
+    (required causalTokens : List String) :
     Task.EAsync IO.Error (List Relation) := do
+  let orderedRelation : List String → Relation := fun after =>
+    causalSequenceRelation required causalTokens pongEvent after
   let hooks ← Task.EAsync.ofAsync (Task.Async.ofIO Runtime.Hooks.new)
   let clock := Runtime.Clock.live hooks
   let handle ← Task.MonadAsync.spawn (startRecorded peer.log.note config)
@@ -778,7 +809,7 @@ private def c2Body (peer : NatsTransportLeanInTest.ClientPeers.PeerView)
         [ pendingRelation before,
           { name := "c2-start-succeeds",
             holds := false, detail := renderAttempt (.error error) },
-          sequenceRelation required after ]
+          orderedRelation after ]
     | some (.ok (.ok client)) =>
       -- The peer's response may be recorded just after the start returned, so
       -- hold the connection open until it is observed; a marker that never
@@ -804,7 +835,7 @@ after the PONG gate was released: {error.message}")
               { name := "c2-start-succeeds", holds := true,
                 detail := "the public Client.start returned the established client after the \
 PONG gate was released" },
-              sequenceRelation required after ]
+              orderedRelation after ]
 
 /-- Run the plaintext gated-handshake contract. -/
 private def scenarioC2Tcp : IO (List Relation) := do
@@ -817,7 +848,8 @@ private def scenarioC2Tcp : IO (List Relation) := do
       (fun view => c2Body view
         { endpoint := .tcp "127.0.0.1" view.port 65536, connectTimeoutMs := 5000 }
         "PONG send completed"
-        ["CONNECT parsed", "PING parsed", "PONG send completed", "start returned"]) with
+        ["CONNECT parsed", "PING parsed", "PONG send completed", "start returned"]
+        ["CONNECT parsed", "PING parsed", "start returned"]) with
   | .error error => do
     logDiagnostic s!"C2/TCP: {error}"
     throw error
@@ -839,7 +871,8 @@ private def scenarioC2Tls : IO (List Relation) := do
           { endpoint := .tls "127.0.0.1" view.port { caFile := some cert } 65536,
             connectTimeoutMs := 5000 }
           "PONG forwarded"
-          ["TLS complete", "CONNECT parsed", "PING parsed", "PONG forwarded", "start returned"])
+          ["TLS complete", "CONNECT parsed", "PING parsed", "PONG forwarded", "start returned"]
+          ["TLS complete", "CONNECT parsed", "PING parsed", "start returned"])
       match outcome with
       | .error error => do
         logDiagnostic s!"C2/TLS: {error}"

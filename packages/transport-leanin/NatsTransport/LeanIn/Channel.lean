@@ -59,17 +59,17 @@ A text message is a protocol failure rather than converted, because this
 channel carries a byte stream and has no encoding rule for text; it does not
 release the connection, so a later read can receive the next binary message.
 
-**One read size; the channel trims the cancelable read.** `readSize` is the
-largest number of bytes one public byte-stream read returns, and it also bounds
-each chunk of the direct-TLS preface that `read?` returns. The ordinary carrier
-read asks for it; the carrier's cancelable read owns its own read size, so the
-channel trims its result to `readSize` and keeps the suffix for the next read.
-On a WebSocket route a message is returned whole; `readSize` does not bound the
-layer's internal reads and never splits a message. It is recorded on every
-endpoint for a uniform `Endpoint` shape. Apart from the direct-TLS preface
-`connect` must keep and the one suffix the byte-route trim preserves, this
-module adds no read or write queue of its own: each operation is one carrier
-operation, and the carrier keeps its own buffering and ordering.
+**One read size; the carrier bounds it.** `readSize` is the largest number of
+bytes one public byte-stream read returns, and it also bounds each chunk of the
+direct-TLS preface that `read?` returns. The ordinary carrier read asks for it,
+and the cancelable read goes through the carrier's sized cancelable read, which
+returns at most `readSize` bytes and keeps any unreturned suffix in the
+carrier's own buffer for the next read. On a WebSocket route a message is
+returned whole; `readSize` does not bound the layer's internal reads and never
+splits a message. It is recorded on every endpoint for a uniform `Endpoint`
+shape. Apart from the direct-TLS preface `connect` must keep, this module adds
+no read or write queue of its own: each operation is one carrier operation, and
+the carrier keeps its own buffering and ordering.
 
 The one state this module does own is the single read admission. `read?` and
 `readCancelable?` share one per-channel cell, so a second public read started
@@ -87,9 +87,9 @@ nothing.** `readCancelable?` is the public cancelable read. A stop winner is
 deadline is the route's own typed `.deadline` — `.transport` below a byte
 carrier and `.websocket` above the WebSocket layer. A byte route races only the
 carrier's non-consuming readiness wait; a stop or deadline winner leaves every
-byte for the next public read, the channel trims the returned chunk to at most
-`readSize` bytes, and the rest is preserved in the channel's suffix for the next
-read. A direct-TLS preface `connect` already received is delivered before the
+byte for the next public read, the carrier's sized read returns at most
+`readSize` bytes, and the rest stays in the carrier's suffix for the next read.
+A direct-TLS preface `connect` already received is delivered before the
 upgraded stream is consulted. A WebSocket route passes the caller's stop and
 the deadline still owed to the whole read into the layer's cancelable receive,
 which is also where a pending pong write is retained: a stop or deadline that
@@ -213,15 +213,6 @@ private structure Preface where
   /-- How many leading bytes of `bytes` a caller has already received. -/
   delivered : Nat
 
-/-- Bytes a cancelable read received past the channel's `readSize`. The next
-read hands them out before the carrier is asked again, so the chunk bound holds
-and a stop or deadline winner consumes nothing. -/
-private structure Suffix where
-  /-- The buffered bytes, from their first byte. -/
-  bytes : ByteArray
-  /-- How many leading bytes of `bytes` a caller has already received. -/
-  delivered : Nat
-
 /-- The carrier behind a connected channel: a plain TCP client, a direct-TLS
 stream, or a WebSocket session over one of the two. -/
 private inductive Connected where
@@ -255,9 +246,6 @@ structure Channel where
   message-level receive lease; releasing the cell when the guarded read
   settles is what lets a later read proceed after any terminal result. -/
   private readAdmission : Std.Mutex Bool
-  /-- Bytes a cancelable read received past `readSize`, handed to the next read
-  before the carrier is asked again. -/
-  private suffix : Std.Mutex Suffix
 
 /-- Re-expose a computation's failure as its `Except` value on a wider error
 channel, so `connect` can name the stage that failed instead of letting either
@@ -375,18 +363,23 @@ private def admittedRead {α : Type} (channel : Channel)
     else
       k (.error (readRefusal channel)) ctx⟩
 
-/-- Read one chunk through a byte carrier's cancelable read.
+/-- Read one chunk bounded by the channel's `readSize` through a byte carrier's
+sized cancelable read.
 
-The carrier races only its non-consuming readiness wait against the caller's
-stop and deadline, so either winner leaves the buffered outcome and any
-unreturned suffix for the next read. The carrier owns its read size; the
-channel trims the chunk to its own `readSize`. -/
-private def recvCancelable {carrier : Type}
+The carrier's sized read races only its non-consuming readiness wait against
+the caller's stop and deadline, bounds every returned chunk by `readSize`, and
+keeps any unreturned suffix in its own buffer for the next read, so either
+winner leaves the buffered outcome and suffix intact. A carrier that does not
+advertise a sized cancelable read is refused loudly rather than silently
+returning a chunk past the channel's bound. -/
+private def recvCancelableSized {carrier : Type}
     (transport : LeanIn.Net.Transport carrier) (connection : carrier)
-    (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock)
+    (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock) (readSize : UInt64)
     (stop : LeanIn.Task.Task Unit) (deadline : Option Std.Time.Millisecond.Offset) :
     LeanIn.Task.EAsync OperationError (Option (Option ByteArray)) :=
-  fromTransport (transport.recv? hooks clock connection stop deadline)
+  match transport.recvSized? with
+  | some recv => fromTransport (recv hooks clock connection readSize stop deadline)
+  | none => throw (.transport (.io "the carrier offers no sized cancelable read"))
 
 /-- Take the next chunk of a direct-TLS preface, at most `size` bytes.
 
@@ -407,19 +400,6 @@ private def takePreface (preface : Std.Mutex Preface) (size : UInt64) :
       set { state with delivered := state.delivered + count }
       return some (state.bytes.extract state.delivered (state.delivered + count))
 
-/-- Take the next `size`-bounded chunk of carrier bytes stashed past
-`readSize`. -/
-private def takeSuffix (suffix : Std.Mutex Suffix) (size : UInt64) : IO (Option ByteArray) :=
-  suffix.atomically do
-    let state ← get
-    let remaining := state.bytes.size - state.delivered
-    if remaining == 0 then
-      return none
-    else
-      let count := if size == 0 then remaining else min size.toNat remaining
-      set { state with delivered := state.delivered + count }
-      return some (state.bytes.extract state.delivered (state.delivered + count))
-
 namespace Channel
 
 /-- Build a connected channel, creating the one read admission it owns. -/
@@ -428,9 +408,7 @@ private def mkConnected (connected : Connected) (readSize : UInt64)
     LeanIn.Task.EAsync Error Channel := do
   let readAdmission ← (liftIO (Std.Mutex.new false) :
     LeanIn.Task.EAsync Error (Std.Mutex Bool))
-  let suffix ← (liftIO (Std.Mutex.new ({ bytes := .empty, delivered := 0 } : Suffix)) :
-    LeanIn.Task.EAsync Error (Std.Mutex Suffix))
-  return ⟨connected, readSize, hooks, clock, readAdmission, suffix⟩
+  return ⟨connected, readSize, hooks, clock, readAdmission⟩
 
 /-- The transport category a resolution failure keeps. -/
 private def resolveError : LeanIn.Runtime.Io.ResolveFailure → LeanIn.Net.Error
@@ -573,26 +551,6 @@ def connect (endpoint : Endpoint) (prefaceDeadlineMs : Option Nat := none) :
   let clock := LeanIn.Runtime.Clock.live hooks
   connectWith hooks clock none endpoint prefaceDeadlineMs
 
-/-- Stash the carrier bytes past `readSize` for the next read. -/
-private def stashSuffix (channel : Channel) (bytes : ByteArray) : IO Unit :=
-  channel.suffix.atomically do
-    let state ← get
-    let pending := state.bytes.extract state.delivered state.bytes.size
-    set ({ bytes := pending ++ bytes, delivered := 0 } : Suffix)
-
-/-- Trim a byte-route read to the channel's `readSize`, holding the suffix for
-the next read. The carrier's ordinary read may return more than the channel
-asked for when its slot already held a longer buffered outcome, so the channel
-enforces its own bound here as it does for the cancelable read. -/
-private def trimRead (channel : Channel) (bytes : ByteArray) :
-    LeanIn.Task.EAsync OperationError (Option ByteArray) := do
-  if channel.readSize == 0 || bytes.size <= channel.readSize.toNat then
-    return (some bytes)
-  else
-    let count := channel.readSize.toNat
-    liftIO (stashSuffix channel (bytes.extract count bytes.size))
-    return (some (bytes.extract 0 count))
-
 /-- Read the next chunk of the byte stream.
 
 A direct-TLS route first returns the plaintext `INFO` preface `connect` read,
@@ -611,42 +569,18 @@ def read? (channel : Channel) :
     LeanIn.Task.EAsync OperationError (Option ByteArray) :=
   admittedRead channel (match channel.connected with
     | .tcp client => do
-        match ← liftIO (takeSuffix channel.suffix channel.readSize) with
+        match ← fromTransport ((LeanIn.Net.Tcp.PinnedClient.transport).recv client channel.readSize) with
         | some bytes => return some bytes
-        | none =>
-          match ← fromTransport ((LeanIn.Net.Tcp.PinnedClient.transport).recv client channel.readSize) with
-          | some bytes => trimRead channel bytes
-          | none => return none
+        | none => return none
     | .tls stream preface => do
         match ← liftIO (takePreface preface channel.readSize) with
         | some bytes => return some bytes
         | none =>
-          match ← liftIO (takeSuffix channel.suffix channel.readSize) with
+          match ← fromTransport (Tls.recv stream channel.readSize) with
           | some bytes => return some bytes
-          | none =>
-            match ← fromTransport (Tls.recv stream channel.readSize) with
-            | some bytes => trimRead channel bytes
-            | none => return none
+          | none => return none
     | .ws client => fromWebSocket (WebSocket.recv client)
     | .wss client => fromWebSocket (WebSocket.recv client))
-
-/-- Read a byte route's next chunk: the stashed suffix first, then the
-carrier's cancelable read, trimmed to `readSize` with the rest stashed. -/
-private def readCancelableSuffix (channel : Channel)
-    (read : Unit → LeanIn.Task.EAsync OperationError (Option (Option ByteArray))) :
-    LeanIn.Task.EAsync OperationError (Option (Option ByteArray)) := do
-  match ← liftIO (takeSuffix channel.suffix channel.readSize) with
-  | some bytes => return some (some bytes)
-  | none =>
-    match ← read () with
-    | some (some bytes) =>
-        if bytes.size > channel.readSize.toNat then
-          let count := channel.readSize.toNat
-          liftIO (stashSuffix channel (bytes.extract count bytes.size))
-          return some (some (bytes.extract 0 count))
-        else
-          return some (some bytes)
-    | other => return other
 
 /-- Read the next chunk as a stop- or deadline-cancelable operation.
 
@@ -661,9 +595,9 @@ reconstruct the bytes neither consumed.
 
 For a byte route the carrier's cancelable read races only its
 non-consuming readiness wait, so a stop or deadline winner consumes no byte and
-the next read receives the same bytes in the same order; the returned chunk is
-trimmed to at most `readSize` bytes with the rest held on the channel for the
-next read. A direct-TLS preface
+the next read receives the same bytes in the same order; the carrier's sized
+read returns at most `readSize` bytes and keeps any unreturned suffix in its
+own buffer for the next read. A direct-TLS preface
 `connect` already received is delivered first, in `readSize`-bounded chunks,
 because those bytes are the channel's own and arrived before the upgraded
 stream. A WebSocket route receives through the layer's cancelable path with the
@@ -681,16 +615,14 @@ def readCancelable? (channel : Channel) (stop : LeanIn.Task.Task Unit)
     LeanIn.Task.EAsync OperationError (Option (Option ByteArray)) :=
   admittedRead channel (match channel.connected with
     | .tcp client =>
-        readCancelableSuffix channel (fun () =>
-          recvCancelable LeanIn.Net.Tcp.PinnedClient.transport client channel.hooks
-            channel.clock stop deadline)
+        recvCancelableSized LeanIn.Net.Tcp.PinnedClient.transport client
+          channel.hooks channel.clock channel.readSize stop deadline
     | .tls stream preface => do
         match ← liftIO (takePreface preface channel.readSize) with
         | some bytes => return (some (some bytes))
         | none =>
-            readCancelableSuffix channel (fun () =>
-              recvCancelable (Tls.Stream.transport stream) stream
-                channel.hooks channel.clock stop deadline)
+            recvCancelableSized (Tls.Stream.transport stream) stream
+              channel.hooks channel.clock channel.readSize stop deadline
     | .ws client => fromWebSocket (WebSocket.recv? client stop deadline)
     | .wss client => fromWebSocket (WebSocket.recv? client stop deadline))
 

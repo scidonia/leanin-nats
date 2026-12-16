@@ -195,8 +195,8 @@ accepted and left for the caller, not a broker-delivery guarantee. The driver th
 or `wss://` over LeanIn's pinned TCP carrier and the shared `Http.WebSocket`
 codecs, the direct-TLS route reads the server's plaintext `INFO` and upgrades
 that same socket, and `wss://` runs its Upgrade inside the verified session.
-Its TLS decisions are the package's `Tls.lean` over the inherited `sc_tls`
-v0.6.0 session's OpenSSL bridge, and no carrier keeps a second OpenSSL bridge.
+Its TLS decisions are the package's `Tls.lean` over the directly required
+`sc_tls` v0.6.0 session's OpenSSL bridge, and no carrier keeps a second OpenSSL bridge.
 `Config.caFile` adds a PEM trust anchor to the system roots, the caller's host is
 the name the certificate must carry, and no configuration skips verification.
 The core itself speaks no TLS. It records the carrier's verified-TLS fact and
@@ -430,7 +430,7 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 
 | Path | Contents |
 | --- | --- |
-| `flake.nix`, `flake.lock` | Lean 4.35.0 from nixpkgs, a C compiler, OpenSSL for the auth-nkey signer bridge and the shared `sc_tls` v0.6.0 OpenSSL bridge, libuv for LeanIn's `netuv`, `nats-server` and `natscli` for the transport broker checks and the live auth checks, and the three pinned source inputs — `sc-http-lean` v0.15.0, the `sc-tls-lean-v06` source (`sc_tls` v0.6.0 at `de0adf131e4ee262e2ec9777b2f5fe9084857970`) and `leanin` v0.10.1 at `ec6b1f40544c9cc85df16b66decbe06ea97eab35` |
+| `flake.nix`, `flake.lock` | Lean 4.35.0 from nixpkgs, a C compiler, OpenSSL for the auth-nkey signer bridge and the directly required `sc_tls` v0.6.0 OpenSSL bridge, libuv for LeanIn's `netuv`, `nats-server` and `natscli` for the transport broker checks and the live auth checks, and the three pinned source inputs — `sc-http-lean` v0.20.0 at `2f16f23d66283cea27d0a53a0206b89c156cc0bb`, the `sc-tls-lean-v06` source (`sc_tls` v0.6.0 at `de0adf131e4ee262e2ec9777b2f5fe9084857970`) and `leanin` v0.18.0 at `1fabec32967773c64c25278cb3880c9136f84d5d` |
 | `lakefile.toml` | package `nats`: library `Nats`, test library `NatsTest`, executable `nats-test` |
 | `Nats/Wire.lean` | the protocol's byte format: `ClientCommand` encoding, the reference `ServerMessage` decoder, the view decoder and the grown receive buffer |
 | `Nats/Info.lean` | the `INFO` options object: nonce, payload limit, protocol generation, and the flags a client refuses to ignore |
@@ -446,7 +446,7 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 | `Nats/Service/` | the responder side: the contract, the handler whose `respond` work is `IO` and returns its answer with its proof, the pure responder session with its state invariants and total transition, the service gate blocks, and `Micro` — the ADR-32 discovery surface `$SRV.PING`/`INFO`/`STATS` with its endpoint counters, outside `Nats.lean` and with no gated result |
 | `Nats/Service/Runtime.lean` | the transport-neutral responder runtime: the explicit transport operations and serving loops for a transport that supplies them; no package currently imports it, and it is not imported by `Nats.lean` |
 | `NatsTest/` | the checks and their harness; `NatsTest/Main.lean` is the executable's entry point |
-| `packages/` | one Lake package per dependency boundary: `auth` (token/user-password), `auth-nkey` (NKey, seeded JWT and bearer JWT via OpenSSL), and `transport-leanin` — the transport boundary, carrying all four schemes with the `Http.WebSocket` codecs over LeanIn v0.10.1's pinned TCP carrier and the package's own `Tls.lean` over the inherited `sc_tls` v0.6.0 session's OpenSSL bridge as its TLS boundary; see `packages/README.md` |
+| `packages/` | one Lake package per dependency boundary: `auth` (token/user-password), `auth-nkey` (NKey, seeded JWT and bearer JWT via OpenSSL), and `transport-leanin` — the transport boundary, carrying all four schemes with the `Http.WebSocket` codecs over LeanIn v0.18.0's pinned TCP carrier and the package's own `Tls.lean` over the directly required `sc_tls` v0.6.0 session's OpenSSL bridge as its TLS boundary; its two libraries set `precompileModules := true` for LeanIn's `@[extern]` opaques and carry umbrella root modules for the lib-level dynlib plugin initializers precompiled consumers load; see `packages/README.md` |
 | `code_map/` | the module, proof and boundary maps for the code in the tree |
 | `docs/architecture.md` | the layering: pure protocol core, protocol machine, pure client model, one package per dependency boundary |
 | `examples/echo/` | a runnable echo service and client: a complete service — its contract, handler and proof — served over the LeanIn transport |
@@ -699,11 +699,15 @@ the later ones build on the earlier ones.
 4. **Transports beyond plain TCP** — `ws://` and verified `wss://`, each
    supplying only a carrier, plus verified direct `tls://`, are all carried by
    `packages/transport-leanin`. It uses the shared `Http.WebSocket` codecs over
-   LeanIn's TCP carrier, pinned to the `v0.10.1` release
-   (`ec6b1f40544c9cc85df16b66decbe06ea97eab35`), with its own `Tls.lean` over
-   the inherited `sc_tls` v0.6.0 session as its verified TLS boundary; the
-   package's Lake manifest and the root flake's `leanin` input are separate
-   declarations and resolutions, and the earlier release pin is history.
+   LeanIn's TCP carrier, pinned to the `v0.18.0` release
+   (`1fabec32967773c64c25278cb3880c9136f84d5d`), with its own `Tls.lean` over
+   the directly required `sc_tls` v0.6.0 session as its verified TLS boundary;
+   its two libraries set `precompileModules := true` because LeanIn's module
+   files carry `@[extern]` opaques resolved only through precompilation, and
+   their umbrella root modules supply the library initializers precompiled
+   consumers load as lib-level dynlib plugins; the package's Lake manifest and
+   the root flake's `leanin` input are separate declarations and resolutions,
+   and the earlier release pin is history.
    `Config.caFile` adds a PEM trust anchor to the system roots and no
    configuration skips verification. A listener that requires TLS announces
    `tls_required:true` in its `INFO`; the client accepts that greeting because

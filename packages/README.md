@@ -61,13 +61,13 @@ adapter-package broker contract.
 Everything that chooses a runtime, a crypto implementation, or a wire transport
 lives under `packages/` as its own Lake package:
 
-> The LeanIn package targets LeanIn v0.10.1 at `ec6b1f40544c9cc85df16b66decbe06ea97eab35` with the inherited `sc_tls` v0.6.0 at `de0adf131e4ee262e2ec9777b2f5fe9084857970`; its Lake manifest and the root flake inputs are separate declarations and resolutions, and the earlier release pin is historical.
+> The LeanIn package targets LeanIn v0.18.0 at `1fabec32967773c64c25278cb3880c9136f84d5d` and `sc-http-lean` v0.20.0 at `2f16f23d66283cea27d0a53a0206b89c156cc0bb`; `sc_tls` v0.6.0 at `de0adf131e4ee262e2ec9777b2f5fe9084857970` is required directly because LeanIn v0.18.0 declares no `sc_tls` dependency. Its Lake manifest and the root flake inputs are separate declarations and resolutions, and the earlier release pin is historical.
 
 | directory | what it is | depends on |
 |---|---|---|
 | `auth/` | the user/password and token credentials; no crypto | the core |
 | `auth-nkey/` | seed-only NKey, seeded `.creds` JWT and bearer JWT; Ed25519 via OpenSSL | the core, OpenSSL |
-| `transport-leanin/` | the transport boundary: the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, the public client over the core session, bounded JetStream reply-stream fetch, the JetStream runtime adapter over Flow/Pull/Push, and the service responder routes; its TLS decision is the package's own `Tls.lean` over the inherited `sc_tls` v0.6.0 session | the core, LeanIn v0.10.1 (`ec6b1f40544c9cc85df16b66decbe06ea97eab35`; inherited `sc_tls` v0.6.0 at `de0adf131e4ee262e2ec9777b2f5fe9084857970`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.15.0 (`http`) |
+| `transport-leanin/` | the transport boundary: the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, the public client over the core session, bounded JetStream reply-stream fetch, the JetStream runtime adapter over Flow/Pull/Push, and the service responder routes; its TLS decision is the package's own `Tls.lean` over the directly required `sc_tls` v0.6.0 session | the core, LeanIn v0.18.0 (`1fabec32967773c64c25278cb3880c9136f84d5d`; `sc_tls` v0.6.0 required directly at `de0adf131e4ee262e2ec9777b2f5fe9084857970`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.20.0 (`http`, `2f16f23d66283cea27d0a53a0206b89c156cc0bb`) |
 
 All three exist. A package is added when its work starts, not before.
 
@@ -250,8 +250,8 @@ the service `tls` selector. Channel WSS2 passes with the exact TLS refusal
 receives no Upgrade. TLS2/3/5 are kept-as and ported, TLS7 is ported to the
 service driver, and TLS8/9 are ported with the `.transport` nested-cause
 category rename so an abrupt idle verified close remains observed.
-The shared `sc_tls` v0.6.0 session is a dependency of the LeanIn transport,
-along with `http` and `leanin`.
+The shared `sc_tls` v0.6.0 session is a direct dependency of the LeanIn
+transport package, along with `http` and `leanin`.
 `scripts/packages-build.sh` is the separate build-only
 helper: the core build, `nats-test`, and every package and example build.
 `nix flake check` builds the packages, the gate's explicit example builds and

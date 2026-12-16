@@ -22,62 +22,79 @@ and one client engine, not four implementations.
 | `tests/` | the channel and client contracts, the service contracts and the JetStream contracts, one file per carrier or lifecycle family where it applies |
 
 The package declares the `NatsTransportLeanIn` library, whose globs compile
-everything under `NatsTransport/`, and the `NatsTransportLeanInTest` library
-that compiles the smoke and the controlled peers. The default executable is the
+the umbrella root `NatsTransportLeanIn.lean` and everything under
+`NatsTransport/`, and the `NatsTransportLeanInTest` library, whose globs
+compile its umbrella root `NatsTransportLeanInTest.lean` and the ten peer and
+fixture modules under `NatsTransportLeanInTest/`. Both libraries set
+`precompileModules := true` because LeanIn's module files carry `@[extern]`
+opaques whose native implementations resolve only through precompilation. The
+two umbrella root modules are the libraries' roots: a precompiled consumer
+loads a library's lib-level dynlib as a plugin and calls its library
+initializer, which exists only when the library has a root module in its module
+set. The default executable is the
 loopback TCP smoke `nats-transport-leanin-smoke`; the channel, client,
 service and JetStream contract drivers are non-default executables built by
 target name, and each compiles its own root module. The executables name
 `-luv`, `-lssl` and
 `-lcrypto`: `-luv` is the libuv that LeanIn's `netuv` extern library wraps, and
-`-lssl -lcrypto` are the OpenSSL libraries the inherited `sc_tls` v0.6.0
+`-lssl -lcrypto` are the OpenSSL libraries the directly required `sc_tls` v0.6.0
 `openssl` bridge wraps. LeanIn builds the `netuv` archive; `sc_tls` builds the
 `openssl` archive.
 
 ## The pinned LeanIn source
 
-LeanIn is a git pin, not a vendored tree, at the `v0.10.1` release:
+LeanIn is a git pin, not a vendored tree, at the `v0.18.0` release:
 
-`ec6b1f40544c9cc85df16b66decbe06ea97eab35`
+`1fabec32967773c64c25278cb3880c9136f84d5d`
 (`https://github.com/scidonia/leanin`)
 
-The package's Lake `require` names that commit (`lakefile.lean:33`) and
+The package's Lake `require` names that commit (`lakefile.lean:34`) and
 `lake-manifest.json` records the same resolution. Outside Nix, Lake fetches the
 pin into this package's own `.lake/packages` directory.
 
-The root flake's `leanin` source input and its `flake.lock` entry are distinct
-from the package's Lake dependency: the flake pins its own source tree, while
-the package's Lake `require` and manifest resolve the package's dependencies.
-A change to one does not move the other. The sandbox check stages the flake's
-`leanin` source at this package's `.lake/packages/leanin` path and its
-`sc-tls-lean-v06` source (`sc_tls` v0.6.0) at `.lake/packages/sc_tls`, which
-the Lake override uses to resolve the inherited dependency without a network fetch.
-The package's Lake pin and the flake input are separate declarations and
+The root flake's `leanin`, `sc-http-lean` and `sc-tls-lean-v06` source inputs
+and their `flake.lock` entries are distinct from the package's Lake
+dependencies: the flake pins its own source trees, while the package's Lake
+`require` and manifest resolve the package's dependencies. A change to one does
+not move the other. The sandbox check stages the flake's `http`, `leanin` and
+`sc-tls-lean-v06` sources at this package's `.lake/packages/http`,
+`.lake/packages/leanin` and `.lake/packages/sc_tls` paths, which the Lake
+override uses to resolve those dependencies without a network fetch. The
+package's Lake pins and the flake inputs are separate declarations and
 resolutions; the roadmap pages record the earlier release pin as history.
 
-LeanIn v0.10.1 requires `sc_tls` v0.6.0. Lake resolves it as an inherited
-dependency, recorded in `lake-manifest.json` at revision
-`de0adf131e4ee262e2ec9777b2f5fe9084857970`; this package declares no direct
-`sc_tls` require. The verified TLS session is that package's `Tls` library,
-which this package's adapter drives over the pinned connection it keeps.
+LeanIn v0.18.0 declares no `sc_tls` dependency of its own. This package therefore
+requires `sc_tls` v0.6.0 directly, recorded in `lake-manifest.json` at revision
+`de0adf131e4ee262e2ec9777b2f5fe9084857970`. The verified TLS session is that
+package's `Tls` library, which this package's adapter drives over the pinned
+connection it keeps.
 
 LeanIn supplies the native runtime below this package: the pinned TCP client
 `LeanIn.Net.Tcp.PinnedClient` for sockets and `LeanIn.Task`/`LeanIn.Runtime` for
 the async surface. Verified TLS is this package's own
-`NatsTransport/LeanIn/Tls.lean`, which drives the inherited `sc_tls` v0.6.0
-`Tls` library over the connected pinned handle; it neither imports nor
-re-exports LeanIn's `LeanIn.Net.Tls`. This package adds no executor, no `IO`
-client facade and no `Std.Async` socket reactor.
+`NatsTransport/LeanIn/Tls.lean`, which drives the directly required `sc_tls`
+v0.6.0 `Tls` library over the connected pinned handle. Upstream LeanIn
+v0.18.0 removed `LeanIn.Net.Tls` entirely, so this package neither imports nor
+re-exports it. This package adds no executor, no `IO` client facade and no
+`Std.Async` socket reactor.
 
-LeanIn v0.10.1 keeps `LeanIn.Net.Tls` and the optional `LeanIn.Http` library but
-removes its WebSocket client and crypto modules. This package's TLS route is its
-own `sc_tls` adapter over the pinned handle, and its WebSocket routes use the
-downstream `sc-http-lean` layer rather than LeanIn's.
+Upstream LeanIn v0.18.0 moved its `Http.*` modules to `sc-http-lean`. This
+package's TLS route is its own direct `sc_tls` adapter over the pinned handle,
+and its WebSocket routes use the downstream `sc-http-lean` layer.
+The root `Nats` lean_lib carries `globs = ["Nats.*"]`, so its shared library
+holds every core module and exports the initializers a precompiled consumer's
+plugin load names. The WebSocket layer in `NatsTransport/LeanIn/WebSocket.lean`
+exposes a `ConnectedStream` view (`stream`) over the message-level client, and
+the TLS stream exposes `Stream.connectedStream`, with LeanIn's `BufReader`-class
+surfaces wrapping those views where adopted; the channel's byte reads keep
+their own chunk and suffix semantics.
 
 ## The pinned sc-http source
 
 The runtime-free WebSocket and HTTP values are the `sc-http-lean` package's,
-pinned by this package's Lake `require` at the `31f2227` revision and resolved to
-`31f2227d747e97438603d1ab483d6ed71c7bafb6` in `lake-manifest.json`.
+pinned by this package's Lake `require` at the `v0.20.0` release, revision
+`2f16f23`, and resolved to
+`2f16f23d66283cea27d0a53a0206b89c156cc0bb` in `lake-manifest.json`.
 `Http.WebSocket.Handshake` renders and validates the Upgrade,
 `Http.Wire.parseResponseHead` reads the response head,
 and `Http.WebSocket.Frame` and `Http.WebSocket.Message` own frame coding and
@@ -160,9 +177,10 @@ payload. Callers matching that former type should match `WebSocketError`
 instead; the outer `.websocket` category and typed protocol, transport, bounds,
 busy and release-failure causes remain.
 
-`Channel` also no longer re-exports `LeanIn.Net.Tcp`, `LeanIn.Net.Tls`,
-`LeanIn.Net.WebSocket`, or `LeanIn.Runtime.Time`; downstream importers must
-import the modules they use directly.
+`Channel` also no longer re-exports `LeanIn.Net.Tcp` or `LeanIn.Runtime.Time`
+(and LeanIn v0.18.0 no longer provides `LeanIn.Net.Tls` or
+`LeanIn.Net.WebSocket`); downstream importers must import the modules they use
+directly.
 
 ## The client
 
@@ -571,16 +589,16 @@ these selectors.
 The core's proofs are the core's evidence. This package adds no theorem.
 It trusts LeanIn's native layer: libuv and LeanIn's `netuv` shim for socket
 connect, send, receive and shutdown; this package's `Tls.lean` driving the
-inherited `sc_tls` v0.6.0 session and its `openssl` bridge for the verified
-`tls://` and `wss://` routes; and
+directly required `sc_tls` v0.6.0 session and its `openssl` bridge for the
+verified `tls://` and `wss://` routes; and
 `Http.WebSocket.Frame` and `Http.WebSocket.Message` for framing, reassembly and
 the message bounds. OpenSSL makes the trust, chain and host-name decisions, and
 the contracts observe the refusals and the accepted connections rather than
 proving that a peer was verified.
 
 No TLS decision on this path is attributed to the core; the one OpenSSL session
-is the shared `sc_tls` v0.6.0 library's, reached through this package's
-`Tls.lean`. The caller's host is the name the certificate must carry,
+is the directly required `sc_tls` v0.6.0 library's, reached through this
+package's `Tls.lean`. The caller's host is the name the certificate must carry,
 `Tls.Config.caFile` is an additional PEM trust anchor, and there is no setting
 that skips verification.
 
@@ -624,8 +642,8 @@ that skips verification.
   `submit`. Key-value and object/object-chunk are reached only through the
   test-local hosts and brokers in
   `NatsTransportLeanInTest/ContractJetStream.lean`, not through a package host,
-  broker or route. Handler request/reply awaits the LeanIn v0.11.0 pin bump,
-  tracked by leanin#73.
+  broker or route. Handler request/reply remains unclaimed on this pin, tracked
+  by leanin#73.
 - `scripts/check.sh` builds the four contract drivers and runs the plain TCP
   and WebSocket channel selectors, the client's `tcp`, `ws`, `lifecycle`,
   `errors`, `cross-call` and `released-loop` selectors plus the `fetch` run, the
