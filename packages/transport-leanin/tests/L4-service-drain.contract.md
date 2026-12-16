@@ -12,15 +12,17 @@ is closed abruptly instead of drained.
 The drain has two waits that look alike from outside and must not be confused:
 the accepted handler running, and that handler's response publication attempt.
 The handler-and-publication scenario makes the second wait visible through the
-service's own counted publication callback, a test-only in-process gate placed
-immediately before the real publish in `Service.publishAnswer`. The driver
-arms one `NatsTransport.Gate` (from `NatsTransport.S3Gate`) before the service
-starts, and that start consumes the one armed gate; with a gate the callback
-releases `publicationEntered` and then parks on `publicationRelease` under a
-20,000 ms watchdog until the driver releases it, while an ordinary start arms
-no gate and publishes directly. This is the service's publication
-seam, not network backpressure: no byte is withheld by a peer, and the scenario
-never claims that a broker or a socket was slow.
+service's own publication seam, a test-only in-process gate that runs in the
+owner return-batch computation before each publication write. The driver arms
+one `NatsTransport.Gate` (from `NatsTransport.S3Gate`) before the service
+starts, and that start consumes the one armed gate; with a gate the batch
+computation releases `publicationEntered` before each publication attempt and
+parks on `publicationRelease` under a 20,000 ms watchdog until the driver
+supplies a release permit, while an ordinary start arms no gate and publishes
+directly. The held-batch scenario additionally observes the owner lane
+remaining live while the batch computation is parked on that gate. This is the
+service's publication seam, not network backpressure: no byte is withheld by a
+peer, and the scenario never claims that a broker or a socket was slow.
 
 The controlled peer is `NatsTransportLeanInTest.ServicePeers.RecordingPeer`. It
 greets each accepted connection, answers the handshake and the setup flush,
@@ -304,3 +306,61 @@ connection could no longer answer. The close-return relation alone would pass
 for an adapter that left the work outstanding, so the `Then` includes the
 post-close drain settlement; neither an internal cancellation count nor a
 retrospective publication is claimed.
+
+### D5 — the owner loop stays live while an owner-batch publication is held
+
+- **Actor:** a NATS application that starts distinct public TCP clients for a
+  responder and a caller, arms the service's publication hold gate, calls
+  public `Nats.Transport.LeanIn.Service.start` on the responder for one exact
+  subject key whose handler queues two side publications and then returns this
+  request's answer, and issues public `Client.request` on the caller for that
+  key.
+- **Boundary:** two public clients against one real loopback `nats-server`
+  2.15.3: public `Client.start`, public `Service.start`, public `Client.request`
+  and public `Client.flush` at the application's side, audited through the
+  broker's own debug/trace log. The publication gate is the service's in-process
+  test seam in the owner return-batch computation before each publication
+  attempt: the batch computation releases `publicationEntered` and parks on
+  `publicationRelease` under its 20,000 ms watchdog until the driver supplies a
+  release permit. It is a fixture control, not the action boundary; no
+  owner-loop internal is asserted.
+- **Given:** a broker whose listener the OS bound on loopback and whose trace
+  log records each accepted connection and parsed command, including each
+  connection's `PUB`/`HPUB` and its `PING`/`PONG`; both clients started on that
+  endpoint before the service, with `echo:false` negotiated; the handler's
+  contract accepts every payload and its answer is this request's bytes plus
+  ` | batch`; its `respondWithPublish` queues side A with its own payload and
+  then side B with its own payload before returning that answer; the one armed
+  gate is consumed by the service start; the request deadline is 30,000 ms; the
+  driver waits at most 10,000 ms for the gate's hold signal, at most 5,000 ms
+  for the caller's flush and for the request after release, and at most 5,000
+  ms of broker trace polling for the flush and post-release publication rows.
+- **When:** the machine-less public service start returns a responder and the
+  caller spawns the request; once the publication gate signals its hold, while
+  that gate is still held, the application submits public `Client.flush` on the
+  caller client, awaits its result, polls the broker trace for the caller
+  connection's flush `PING`/`PONG`, samples whether the request is still
+  unanswered, and only then releases the gate once per publication attempt
+  (the two queued side publications and the answer); the driver awaits the
+  request and reads the post-release trace.
+- **Then:** the publication gate reported its hold, the caller's public flush
+  completed before the gate was released, the parsed trace binds that flush's
+  `PING` and `PONG` to the caller client's own accepted connection after this
+  request's `PUB`, the held request was still unanswered, and while the gate
+  was held the trace carried no queued or answer publication on the responder
+  (`owner-live-during-held-batch`); after release the request received this
+  handler's answer with no header block, and the parsed trace carried both
+  queued side publications in order before exactly one answer on the request's
+  parsed reply field, all on the responder's accepted connection distinct from
+  the caller's (`queued-before-answer-after-release`).
+
+**Why:** a drain must wait for accepted work without freezing the owner lane
+that keeps draining controls and read events; a batch computation that blocked
+the owner lane would still leave a drain pending, so the existing pending-drain
+relations cannot distinguish it. The caller's flush on its own connection
+completing while the gate is held, bound by the trace to that connection,
+shows the runtime and owner lane stayed live during the hold. Reading the trace
+while held shows no queued side publication or answer reached the wire before
+release, and the post-release order of both queued publications before the
+single answer on the responder's distinct connection shows the held invocation
+completed with queued-before-answer preserved.

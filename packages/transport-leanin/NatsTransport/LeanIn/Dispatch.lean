@@ -57,9 +57,12 @@ skipped.
 item. `.bound` gives the subscription one dedicated per-home blocking worker
 mailbox: an OS thread outside the connection executor runs the handler body
 (`Task.Async` step) under a synthetic `Ctx.unbound` whose push is the owner's
-shared wake route, so a blocking handler never occupies the owner lane; a
-readiness completion posted to the owner's done queue returns the home to ready.
-Each home's worker thread parks on its own condition variable while idle.
+shared wake route, so a blocking handler never occupies the owner lane. A
+handler result returns to the owner as one typed item on the connection's
+bounded return channel (an ack correlated by home sid; a service completion or
+fault item correlated by pending id); the owner drains one item per opportunity
+and updates home/worker readiness. Each home's worker thread parks on its own
+condition variable while idle.
 `.shared` declares the subscription stateless and serves it from the episode's
 fixed pool of bounded worker mailboxes, created by the owner on the first shared
 subscription. The core `Nats.Client.Session` subscription queue is the only
@@ -73,8 +76,22 @@ computation parks on the channel, takes the offered message, and acknowledges it
 A shared subscription has no per-subscription order promise: the owner rotates
 over ready pool mailboxes and withholds the head when no worker is ready.
 
-The wire commands and server frames are the NATS client protocol's:
-<https://docs.nats.io/reference/reference-protocols/nats-protocol>.
+**The bounded return channel.** One bounded `ReturnItem` channel per connection
+is owned by the episode and the owner loop is its sole receiver. A handler
+sends its result with a blocking `Channel.send` (`.closed`/`.full` is visible,
+never a silent drop): the correlation names a home, a shared worker, or an
+accepted pending id; the item carries the handler-issued publication list in
+append order and an ack, a completion transition, or a handler fault. The owner
+drains one item at a time; an ack updates home readiness inline, while a
+completion or fault runs as a separate owner-lane Pinned batch computation so
+the event loop keeps draining controls and read events while the batch awaits a
+publication seam, a socket write, or a failure callback. The batch encodes and
+writes each queued publication in order (using the core session's publish
+validation and policy snapshot), stops at the first refusal dropping the tail,
+then applies the completion transition and writes its answer publications only
+after every queued publication succeeded. Only one batch is active at a time,
+so invocations may interleave at batch boundaries but not within one ordered
+batch.
 
 The module is transport-only: it re-hosts `Nats.Client.Session` and
 `Nats.Client.Recovery` over the pure core modules and does not import or rewire
@@ -196,6 +213,60 @@ home, and emits no answer publication and consumes no service pending entry.
 Service request/reply uses `Nats.Service.Session.step` and `completeWith` on
 top of the accepted entry; the pull form is `PullSubscription.take`/`ack`. -/
 abbrev DeliveryHandler := Nats.Msg → LeanIn.Task.Async Unit
+
+/-- One publication a handler or its completion transition queued for the
+owner to encode and write on the episode connection. The payload is a byte
+string and its length is the protocol's byte count. -/
+structure ReturnPublication where
+  subject : String
+  headers : Option Nats.Headers.HeaderBlock := none
+  payload : Nats.Wire.Bytes
+
+/-- What a return item's correlation names: a subscription home, a shared
+worker, or an accepted service pending entry. -/
+inductive ReturnCorrelation where
+  | home (sid : String)
+  | worker (id : Nat)
+  | pending (id : Nat)
+
+/-- Why one return publication was refused before or during its write. A
+`command` refusal is the core session's typed command refusal (for example the
+server's payload limit or a missing header capability); a `write` refusal is
+the carrier's IO error. -/
+inductive ReturnPublicationFailure where
+  | command (error : Nats.Client.Session.CommandError)
+  | write (error : IO.Error)
+
+/-- Why a return item failed. `handler` carries the handler's own failure
+text; `publication` carries the first queued or answer publication refusal. -/
+inductive ReturnFailure where
+  | handler (text : String)
+  | publication (failure : ReturnPublicationFailure)
+
+/-- What one handler-to-owner result does in the owner's batch path. `ack`
+frees a home/shared worker (or, with publications, writes them first);
+`completion` runs the typed completion/ack transition only after every queued
+publication has been written; `fault` reports the handler's failure without an
+answer. -/
+inductive ReturnOutcome where
+  | ack
+  | completion (complete : IO (Option (List ReturnPublication)))
+  | fault (text : String)
+
+/-- One typed handler-to-owner result on the connection's bounded return
+channel. `publications` is the handler-issued ordered list. The owner is the
+sole receiver: it drains one item at a time and runs the batch in order.
+`beforePublication` runs on the owner's batch computation before each
+publication attempt (the publication test seam); `commit` runs after every
+answer publication succeeds; `fail` runs once for a handler or publication
+failure and receives whether completion had already run. -/
+structure ReturnItem where
+  correlation : ReturnCorrelation
+  publications : List ReturnPublication := []
+  outcome : ReturnOutcome
+  commit : IO Unit := pure ()
+  fail : Bool → ReturnFailure → IO Unit := fun _ _ => pure ()
+  beforePublication : LeanIn.Task.Async Unit := pure ()
 
 /-- One owner-created pull home. The caller's own computation is the single
 receiver: it parks on the wake channel, takes the one in-flight slot message,
@@ -343,7 +414,6 @@ private inductive Control where
   | host (action : IO Unit) (cell : LeanIn.Task.Join (Except Error Unit))
   | homeReady (sid : String)
   | homeDone (sid : String)
-  | sharedReady (workerId : Nat)
 
 /-- One public flush call waiting for the `PONG` that acknowledges its numbered
 `PING`. -/
@@ -419,15 +489,22 @@ private structure Resources where
   /-- Fallback wake route for a home channel sender whose receiver recorded no
   owner route; uses the connection executor's shared wake. -/
   offerPush : LeanIn.Task.Item -> BaseIO Unit := fun _ => pure ()
-  /-- Subscription ids whose push-handler body completed and whose home should
-  return to ready in the owner loop. -/
-  doneHomes : Std.Mutex (List String)
+  /-- One bounded return channel per connection; the owner is its sole receiver. -/
+  returns : LeanIn.Task.Sync.Channel ReturnItem
+  /-- Whether the active owner-lane return batch has finished. Written only by
+  the batch computation and the owner lane. -/
+  batchDone : Std.Mutex Bool
 
-/-- Notify the owner that a push-handler body finished for one home, release
-that home to ready, and wake the owner loop if it is waiting. -/
-private def signalHomeDone (resources : Resources) (sid : String) : IO Unit := do
-  resources.doneHomes.atomically do
-    modify (fun entries => sid :: entries)
+/-- The bounded return-channel capacity. The channel bounds how many
+completed-but-unwritten handler results can queue ahead of the owner's batch
+drain; a sender parks when it is full and observes `.closed` when the episode
+ends. -/
+private def returnChannelCapacity : Nat := 16
+
+/-- Wake the owner loop for a return-channel arrival. Unlike a handler-route
+wake, this always uses the connection executor's shared route so a handler on
+another executor wakes the owner without moving an owner step onto its lane. -/
+private def wakeReturnOwner (resources : Resources) : IO Unit := do
   let cell? ← resources.wake.atomically do
     let current ← get
     set (none : Option (LeanIn.Task.Join Unit))
@@ -437,6 +514,47 @@ private def signalHomeDone (resources : Resources) (sid : String) : IO Unit := d
       let _ ← LeanIn.Task.Join.resolveFirst? cell resources.offerPush ()
       pure ()
   | none => pure ()
+
+/-- Send one typed return item on the bounded channel and wake the owner after
+the send commits. The blocking send parks the handler computation on a full
+channel; the returned result is visible to the caller. -/
+private def sendReturnItem (resources : Resources) (item : ReturnItem) :
+    LeanIn.Task.Async LeanIn.Task.Sync.SendResult := do
+  let result ← LeanIn.Task.Sync.Channel.send resources.returns item
+  match result with
+  | .sent =>
+      LeanIn.Task.Async.ofIO (wakeReturnOwner resources)
+      pure .sent
+  | other => pure other
+
+/-- Send one delivery acknowledgement on the return channel and report whether
+it was accepted. A `.closed`/`.full` result is visible here rather than
+silently dropping the home release. -/
+private def sendReturnAckTask (resources : Resources)
+    (correlation : ReturnCorrelation) : LeanIn.Task.Async Bool := do
+  let item : ReturnItem :=
+    { correlation := correlation, publications := [], outcome := .ack }
+  match ← sendReturnItem resources item with
+  | .sent => pure true
+  | .closed => pure false
+  | .full => pure false
+
+/-- Run one bound-home handler body on its mailbox worker, then send its ack
+result on the connection return channel. The handler body's completion and the
+return send run in the home worker's task context, never on the owner lane. -/
+private def handleBoundDelivery (resources : Resources) (homeSid : String)
+    (handler : DeliveryHandler) (message : Nats.Msg) : LeanIn.Task.Async Unit :=
+  ⟨fun k ctx =>
+    let ack : LeanIn.Task.Async Unit := do
+      let _ ← sendReturnItem resources
+        { correlation := .home homeSid, publications := [], outcome := .ack }
+      pure ()
+    try
+      (handler message).step
+        (fun _ ctx' => ack.step (fun _ _ => k () ctx') ctx')
+        ctx
+    catch _ =>
+      ack.step (fun _ _ => k () ctx) ctx⟩
 
 /-- Everything one connection episode keeps between owner-loop iterations: the
 pure session state carried as a value, the flush calls awaiting their `PONG`,
@@ -457,6 +575,8 @@ private structure Engine where
   sharedPool : Option SharedPool := none
   /-- The live reader task, cancelled when the connection body stops. -/
   readerTask : Option (LeanIn.Runtime.PinnedTask Unit) := none
+  /-- The active owner-lane return-batch computation, cancelled when the body stops. -/
+  batchTask : Option (LeanIn.Runtime.PinnedTask Unit) := none
 
 /-- What survives one connection episode in a replacement.
 
@@ -657,7 +777,7 @@ private partial def sharedWorkerLoop (resources : Resources)
     (homePush : LeanIn.Task.Item → BaseIO Unit) (workerId : Nat)
     (mailbox : LeanIn.Task.Sync.Channel Unit)
     (slot : Std.Mutex (Option SharedOffer)) : LeanIn.Task.Async Unit := do
-  let sent ← sendOwnerEvent resources.control resources.wake (.sharedReady workerId)
+  let sent ← sendReturnAckTask resources (.worker workerId)
   if !sent then pure ()
   else
     match ← LeanIn.Task.Sync.Channel.recv mailbox with
@@ -780,11 +900,9 @@ private def offerOne (resources : Resources) (engine : Engine) (sid : String) :
                       match record.handlerWorker, record.handlerCtx with
                       | some worker, some ctx =>
                           let homeSid := record.sid
+                          let task := handleBoundDelivery resources homeSid handler message
                           worker.submit do
-                            try
-                              (handler message).step (fun _ _ => signalHomeDone resources homeSid) ctx
-                            catch _ =>
-                              signalHomeDone resources homeSid
+                            task.step (fun _ _ => pure ()) ctx
                           let (engine, _) := takeHead engine sid
                           pure (setSubscriptionFlags engine sid false true, true)
                       | _, _ => pure (engine, false)
@@ -924,6 +1042,87 @@ private def sendBytes (pc : LeanIn.Runtime.PinnedConn) (bytes : ByteArray) :
 private def causeText : IO.Error → String
   | .userError message => message
   | other => toString other
+
+/-- The wire bytes a publish transition emitted, if any. -/
+private partial def firstSendEffect : List Nats.Client.Session.Effect → Option ByteArray
+  | [] => none
+  | .send bytes :: _ => some bytes
+  | _ :: rest => firstSendEffect rest
+
+/-- Encode and write one ordered list of return publications on the pinned
+socket, awaiting each write. The first refusal stops immediately; the remaining
+tail is not attempted. `item.beforePublication` runs before each publication
+attempt on the owner's batch computation, so a held test seam parks the batch
+computation rather than the owner event loop. -/
+private partial def writeReturnPublications (pc : LeanIn.Runtime.PinnedConn)
+    (session : Nats.Client.Session.State) (item : ReturnItem)
+    (publications : List ReturnPublication) :
+    LeanIn.Runtime.Pinned (Except ReturnPublicationFailure Unit) := do
+  match publications with
+  | [] => pure (.ok ())
+  | publication :: rest => do
+      let _ ← pinnedAsync item.beforePublication
+      match Nats.Client.Session.publish session publication.subject none
+          publication.payload publication.headers with
+      | .error error => pure (.error (.command error))
+      | .ok outcome =>
+          match firstSendEffect outcome.effects with
+          | none =>
+              pure (.error (.command (.connection "publish produced no wire effect")))
+          | some bytes =>
+              match ← sendBytes pc bytes with
+              | .ok () => writeReturnPublications pc session item rest
+              | .error error => pure (.error (.write error))
+
+/-- The owner-lane batch execution for one drained return item: queued
+publications in list order, then the typed completion/ack transition, then the
+answer publications in order. The first failed write or refused encode stops
+the tail and invokes the item's single failure callback. -/
+private def runReturnBatchBody (pc : LeanIn.Runtime.PinnedConn)
+    (session : Nats.Client.Session.State) (item : ReturnItem) :
+    LeanIn.Runtime.Pinned Unit := do
+  match item.outcome with
+  | .ack =>
+      match ← writeReturnPublications pc session item item.publications with
+      | .ok () => pinnedIO item.commit
+      | .error failure => pinnedIO (item.fail false (.publication failure))
+  | .fault text =>
+      pinnedIO (item.fail false (.handler text))
+  | .completion complete =>
+      match ← writeReturnPublications pc session item item.publications with
+      | .error failure => pinnedIO (item.fail false (.publication failure))
+      | .ok () =>
+          let answers? ← pinnedIO complete
+          match answers? with
+          | none => pure ()
+          | some answers =>
+              match ← writeReturnPublications pc session item answers with
+              | .ok () => pinnedIO item.commit
+              | .error failure => pinnedIO (item.fail true (.publication failure))
+
+/-- Run one return item's owner-lane batch computation and signal the owner
+that the batch is finished. The batch runs as its own Pinned computation on
+the owner lane so a held publication seam or a pending socket write parks that
+computation while the owner event loop keeps draining controls and return
+items. -/
+private def runReturnBatch (pc : LeanIn.Runtime.PinnedConn) (resources : Resources)
+    (session : Nats.Client.Session.State) (item : ReturnItem) :
+    LeanIn.Runtime.Pinned Unit := do
+  let _ ← LeanIn.Runtime.Pinned.handle
+      (show LeanIn.Runtime.Pinned (Except IO.Error Unit) from do
+        runReturnBatchBody pc session item
+        pure (.ok ()))
+      (fun error => do
+        let _ ← LeanIn.Runtime.Pinned.handle
+            (show LeanIn.Runtime.Pinned (Except IO.Error Unit) from do
+              pinnedIO (item.fail false (.handler (causeText error)))
+              pure (.ok ()))
+            (fun inner => pure (.error inner))
+        pure (.error error))
+  pinnedIO do
+    resources.batchDone.atomically do
+      set true
+    wakeReturnOwner resources
 
 /-- The text of a session greeting refusal. -/
 private def connectErrorText : Nats.Client.Session.ConnectError → String
@@ -1109,8 +1308,6 @@ private def applyControl (pc : LeanIn.Runtime.PinnedConn) (resources : Resources
       pure (.live (setSubscriptionFlags engine sid true false))
   | .homeDone sid =>
       pure (.live (setSubscriptionFlags engine sid true false))
-  | .sharedReady workerId =>
-      pure (.live (setWorkerReady engine workerId true))
   | .publish subject replyTo payload headers cell =>
       match Nats.Client.Session.publish engine.session subject replyTo payload headers with
       | .error error =>
@@ -1224,6 +1421,9 @@ private def finishStop (retained : IO.Ref Retained) (engine : Engine) (stop : St
   let _ ← match engine.readerTask with
     | some task => LeanIn.Runtime.Pinned.cancel task LeanIn.Runtime.Pinned.cancelledError
     | none => pure ()
+  let _ ← match engine.batchTask with
+    | some task => LeanIn.Runtime.Pinned.cancel task LeanIn.Runtime.Pinned.cancelledError
+    | none => pure ()
   match stop with
   | .ended =>
       let _ ← pinnedIO engine.hooks.onEnd
@@ -1309,55 +1509,102 @@ private partial def liveReader (pc : LeanIn.Runtime.PinnedConn) (readSize : UInt
   liveReader pc readSize ownerPush resources outcomes
 
 /-- The live owner loop. In one owner-lane step it installs a wake cell, drains
-the first queued control, takes the oldest completed read outcome, and applies
-completed push-handler signals. A plain data frame with no wire effects or due
-flush waiters is fed to the core session and offered to delivery homes in that
-same step, so a sibling delivery is dispatched without another scheduling
-roundtrip. -/
+the first queued control, takes the oldest completed read outcome, drains one
+return item when no control is queued, and applies completed push-handler
+signals. A plain data frame with no wire effects or due flush waiters is fed to
+the core session and offered to delivery homes in that same step, so a sibling
+delivery is dispatched without another scheduling roundtrip.
+
+Return items are typed handler-to-owner results. A home/shared acknowledgement
+returns the home to ready directly in this step; a completion or fault starts
+one owner-lane batch computation (`runReturnBatch`) and the owner loop keeps
+draining controls and read events while that batch awaits its publication
+seam, writes, or failure callback. Only one return batch is active at a time;
+the bounded return channel holds later results until the active batch finishes. -/
 private partial def liveLoop (pc : LeanIn.Runtime.PinnedConn) (readSize : UInt64)
     (resources : Resources) (retained : IO.Ref Retained) (engine : Engine)
     (outcomes : Std.Mutex (List ReadOutcome)) :
     LeanIn.Runtime.Pinned (Except IO.Error BodyExit) := do
-  let (wakeCell, control?, outcome?, engineAfterDone, fastEngine?) ← pinnedIO do
-    let wakeCell ← LeanIn.Task.Join.new
-    resources.wake.atomically do
-      set (some wakeCell)
-    let control? ← LeanIn.Task.Sync.Channel.tryRecv resources.control resources.offerPush
-    let outcome? ← outcomes.atomically do
-      let entries ← get
-      match entries with
-      | [] => pure none
-      | outcome :: rest =>
-          set rest
-          pure (some outcome)
-    let doneSids ← resources.doneHomes.atomically do
-      let entries ← get
-      set ([] : List String)
-      pure entries
-    let engine0 := doneSids.foldl (fun current sid =>
-      setSubscriptionFlags current sid true false) engine
-    let mut outcomeOut := outcome?
-    let mut fastEngine? : Option Engine := none
-    match control?, outcome? with
-    | .empty, some (.data bytes) =>
-        match Nats.Client.Session.feed engine0.session bytes with
-        | .ok result =>
-            if result.effects.isEmpty then
-              let dueWait := engine0.flushWaiters.any (fun waiter =>
-                !(result.state.connection.pendingFlushes.any (fun id => id == waiter.id)))
-              if !dueWait then
-                let engine1 := { engine0 with session := result.state }
-                let engine2 ← offerHeads resources engine1
-                fastEngine? := some engine2
-                outcomeOut := none
-        | .error _ => pure ()
-    | _, _ => pure ()
-    pure (wakeCell, control?, outcomeOut, engine0, fastEngine?)
+  let (wakeCell, control?, outcome?, engineBase, fastEngine?, returnItem?, returnImmediate) ←
+    pinnedIO do
+      let wakeCell ← LeanIn.Task.Join.new
+      resources.wake.atomically do
+        set (some wakeCell)
+      let control? ← LeanIn.Task.Sync.Channel.tryRecv resources.control resources.offerPush
+      let outcome? ← outcomes.atomically do
+        let entries ← get
+        match entries with
+        | [] => pure none
+        | outcome :: rest =>
+            set rest
+            pure (some outcome)
+      let batchFinished ← resources.batchDone.atomically do get
+      let mut engine0 :=
+        match engine.batchTask with
+        | some _ => if batchFinished then { engine with batchTask := none } else engine
+        | none => engine
+      let mut returnItem? : Option ReturnItem := none
+      let mut returnImmediate := false
+      -- Only drain a return item when no batch is active, and only when no
+      -- control is queued; a bounded return channel holds later results until
+      -- the active batch finishes, so invocations cannot overlap inside one
+      -- ordered batch.
+      match control?, engine0.batchTask with
+      | .empty, none =>
+          let returnResult ←
+            LeanIn.Task.Sync.Channel.tryRecv resources.returns resources.offerPush
+          match returnResult with
+          | .value item =>
+              match item.outcome with
+              | .ack =>
+                  if item.publications.isEmpty then
+                    match item.correlation with
+                    | .home sid =>
+                        engine0 := setSubscriptionFlags engine0 sid true false
+                    | .worker id => engine0 := setWorkerReady engine0 id true
+                    | .pending _ => pure ()
+                    returnImmediate := true
+                  else
+                    resources.batchDone.atomically do set false
+                    returnItem? := some item
+              | .completion _ | .fault _ =>
+                  resources.batchDone.atomically do set false
+                  returnItem? := some item
+          | .empty | .closed => pure ()
+      | _, _ => pure ()
+      let mut outcomeOut := outcome?
+      let mut fastEngine? : Option Engine := none
+      match control?, outcome? with
+      | .empty, some (.data bytes) =>
+          match Nats.Client.Session.feed engine0.session bytes with
+          | .ok result =>
+              if result.effects.isEmpty then
+                let dueWait := engine0.flushWaiters.any (fun waiter =>
+                  !(result.state.connection.pendingFlushes.any (fun id => id == waiter.id)))
+                if !dueWait then
+                  let engine1 := { engine0 with session := result.state }
+                  let engine2 ← offerHeads resources engine1
+                  fastEngine? := some engine2
+                  outcomeOut := none
+          | .error _ => pure ()
+      | _, _ => pure ()
+      pure (wakeCell, control?, outcomeOut, engine0, fastEngine?, returnItem?, returnImmediate)
+  let batchTask? ← match returnItem? with
+    | some item =>
+        let session := engineBase.session
+        let task ← LeanIn.Runtime.Pinned.spawn
+          (runReturnBatch pc resources session item)
+        pure (some task)
+    | none => pure none
+  let attachBatch (current : Engine) : Engine :=
+    match batchTask? with
+    | some task => { current with batchTask := some task }
+    | none => current
   match fastEngine? with
   | some engine =>
-      liveLoop pc readSize resources retained engine outcomes
+      liveLoop pc readSize resources retained (attachBatch engine) outcomes
   | none =>
-      let engine := engineAfterDone
+      let engine := attachBatch engineBase
       match control? with
       | .closed => finishStop retained engine .ended
       | .value item =>
@@ -1399,13 +1646,16 @@ private partial def liveLoop (pc : LeanIn.Runtime.PinnedConn) (readSize : UInt64
               | .failed error => finishStop retained engine (.lost error)
           | none =>
               let engine ← pinnedIO (offerHeads resources engine)
-              let resolved? ← pinnedIO (LeanIn.Task.Join.value? wakeCell)
-              match resolved? with
-              | some () =>
-                  liveLoop pc readSize resources retained engine outcomes
-              | none =>
-                  let _ ← pinnedAwaitJoin wakeCell
-                  liveLoop pc readSize resources retained engine outcomes
+              if returnImmediate then
+                liveLoop pc readSize resources retained engine outcomes
+              else
+                let resolved? ← pinnedIO (LeanIn.Task.Join.value? wakeCell)
+                match resolved? with
+                | some () =>
+                    liveLoop pc readSize resources retained engine outcomes
+                | none =>
+                    let _ ← pinnedAwaitJoin wakeCell
+                    liveLoop pc readSize resources retained engine outcomes
 
 /-- Read the greeting, write `CONNECT`, replay retained interests if this is a
 replacement, and wait for the handshake flush's `PONG`. A control item queued
@@ -1539,7 +1789,6 @@ private def failControl (error : Error) (control : Control) : LeanIn.Task.Async 
       pure ()
   | .homeReady _ => pure ()
   | .homeDone _ => pure ()
-  | .sharedReady _ => pure ()
 
 /-- Drain whatever control items are buffered and fail their callers. -/
 private partial def failQueuedControls (resources : Resources) (error : Error) :
@@ -1570,6 +1819,7 @@ private def terminateResources (resources : Resources) (retained : IO.Ref Retain
   failQueuedControls resources error
   let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.close resources.control)
   failQueuedControls resources error
+  let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.close resources.returns)
   closeRetainedDelivery retained
   LeanIn.Task.Async.ofIO (stopHandlerPool resources)
 
@@ -1886,10 +2136,11 @@ def startWithHooks {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Confi
     let _ ← LeanIn.Runtime.spawnShared e task
     pure ()
   let handlers ← liftIO (Std.Mutex.new (none : Option HandlerPool))
-  let doneHomes ← liftIO (Std.Mutex.new ([] : List String))
+  let returns ← liftIO (LeanIn.Task.Sync.Channel.new ReturnItem returnChannelCapacity)
+  let batchDone ← liftIO (Std.Mutex.new true)
   let resources : Resources :=
     { control, wake, ready, closed, hooks := ownerHooks, spawnShared, handlers
-      offerPush := LeanIn.Runtime.sharedPush e, doneHomes }
+      offerPush := LeanIn.Runtime.sharedPush e, returns, batchDone }
   let episode : Episode := (episodeSpec).ofImpl resources
   LeanIn.Task.background
     (show LeanIn.Task.EAsync Error Unit from
@@ -2006,6 +2257,19 @@ def publish (episode : Episode) (subject : String) (payload : ByteArray)
   let cell ← liftIO (LeanIn.Task.Join.new :
     IO (LeanIn.Task.Join (Except Error Unit)))
   submitControl episode (Control.publish subject replyTo payload headers cell) cell
+
+/-- Send one typed handler-to-owner result on the connection's bounded return
+channel. The blocking send parks the handler computation while the channel is
+full; a refused/closed send surfaces as the episode's typed error rather than a
+silent drop. -/
+def sendReturn (episode : Episode) (item : ReturnItem) :
+    LeanIn.Task.EAsync Error Unit := do
+  let result ← LeanIn.Task.EAsync.ofAsync
+    (sendReturnItem (Episode.resources episode) item)
+  match result with
+  | .sent => pure ()
+  | .full => throw (.protocol "the return channel refused a blocking send")
+  | .closed => throw .closed
 
 /-- Issue the connection's next numbered flush `PING` and resolve when the
 matching `PONG` is acknowledged by the core session (or with the connection's

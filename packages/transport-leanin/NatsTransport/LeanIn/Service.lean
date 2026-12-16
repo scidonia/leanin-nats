@@ -32,13 +32,13 @@ sole reader and sole writer. The service session state, the request id counter
 and the subscription registry live in owner-lane state: during service they are
 read or advanced only inside the admission action each subscription home
 submits to the owner through `Episode.runHost`, the other owner-lane control
-actions, and the owner's terminal hook. Handlers never read or mutate that
-state: an accepted entry is admitted in the owner lane and handed to its own
-computation off the owner, and every completion, retirement or settlement
-reaches the owner as a control item. The
-post-episode finalizer clears any accepted entries left when a terminal
-connection loss stopped the owner loop before its terminal hook could run, and
-runs no concurrent owner.
+actions, the owner's return-batch computation, and the owner's terminal hook.
+Handlers never read or mutate that state: an accepted entry is admitted in the
+owner lane and handed to its own computation off the owner, and every
+completion, retirement or settlement reaches the owner as one typed return item
+on the connection's bounded return channel. The post-episode finalizer clears
+any accepted entries left when a terminal connection loss stopped the owner
+loop before its terminal hook could run, and runs no concurrent owner.
 
 **Admission.** Each service subscription is bound to an owner-created push
 home on the episode (`Episode.subscribeWithHandler`); the home's receiving
@@ -55,16 +55,21 @@ computation receives the accepted entry itself, so it carries no route state. A
 request the core session refuses schedules no entry and is dropped without a
 response.
 
-**Completion.** A handler result returns to the owner as a control item; the
-owner applies the route's completion transition — `Session.completeWith` for the
-exact routes — and returns the resulting wire publications to the handler
-computation. The computation writes the queued handler publications (in append
-order, each write awaited) before the completion transition runs, and writes the
-answer's publications afterwards, both on the episode connection, so the peer
-sees queued messages before the answer. A refused or failed write stops the
-tail: the owner retires the entry without an answer and the responder reports
-one publication fault. The per-invocation publication queue stays the handler's
-own ordered list; the owner is the only writer.
+**Completion.** A handler result returns to the owner as one typed item on the
+connection's bounded return channel: the correlation (its accepted pending id),
+the handler-issued publication list in append order, and either the completion
+transition or the handler fault. The owner drains one item at a time and runs
+its batch on the owner lane: it encodes and writes each queued publication in
+order, awaiting completion, then applies the route's completion transition —
+`Session.completeWith` for the exact routes — and writes the answer's
+publications afterwards. The peer therefore sees queued messages before the
+answer, sourced from one ordered list rather than from channel order. A refused
+or failed publication stops the tail immediately: the owner retires the entry
+without an answer (or settles it after a completion transition when the answer
+write fails) and reports exactly one publication fault, while the connection and
+other subscriptions keep serving. The per-invocation publication queue stays
+the handler's own ordered list; the owner's batch computation is the only
+writer.
 
 **Handler routes.** `start` and `startQueueGroup` run an `IO` handler through
 the publisher-aware core action: `respondWithPublish` runs with a publisher that
@@ -79,12 +84,15 @@ own `step` using the accepted `Pending`.
 
 **Faults and drain.** A handler that raises and a response or queued
 publication the connection refuses are reported on the responder's fault queue,
-read with `Responder.nextFault`; a queued publication refusal drops the tail and
-publishes no answer. A drain stops admission in the owner lane, waits asynchronously
-for every accepted entry's handler and publication path, then waits the fault
-fence. The connection stays open and subscribed, so a caller may flush and close
-the client afterwards; a request arriving after the drain is refused by the
-service session's draining phase and produces no answer.
+read with `Responder.nextFault`; the return batch's failure path enters the
+outstanding fence, retires or settles the entry once, drops the tail and
+publishes no answer, and reports one fault without blocking the owner loop. A
+drain stops admission in the owner lane, waits asynchronously for the accepted
+entries' handler, publication and completion units and for the fault fence while
+the owner keeps draining controls and return items. The connection stays open
+and subscribed, so a caller may flush and close the client afterwards; a request
+arriving after the drain is refused by the service session's draining phase and
+produces no answer.
 
 **Abrupt ends.** The caller owns the supplied `Client` handle; `Responder.client`
 returns it. The responder's subscriptions and publications live on its own
@@ -353,36 +361,12 @@ private partial def awaitFaultGateRelease (gate : NatsTransport.Gate)
       IO.sleep 1
       awaitFaultGateRelease gate (remaining - 1)
 
-private def faultEnter (fence : LeanIn.Task.Sync.WaitGroup) : LeanIn.Task.Async Unit :=
-  LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.WaitGroup.add fence)
-
 private def faultLeave (fence : LeanIn.Task.Sync.WaitGroup) : IO Unit :=
   LeanIn.Task.Sync.WaitGroup.done fence
 
 private def faultWaitE (fence : LeanIn.Task.Sync.WaitGroup) :
     LeanIn.Task.EAsync ClientError Unit :=
   LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.WaitGroup.wait fence)
-
-/-- Report one fault and leave its fence, spawning a dedicated reporting task
-when the contract driver armed the fault gate. -/
-private def reportFault (faults : FaultQueue) (text : String)
-    (fence : LeanIn.Task.Sync.WaitGroup)
-    (gate? : Option NatsTransport.Gate)
-    (wakePush : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Task.Async Unit := do
-  match gate? with
-  | some gate =>
-    let _ ← LeanIn.Task.Async.ofIO (IO.asTask (do
-        try
-          FaultQueue.report faults text
-          LeanIn.Task.Sync.Semaphore.release gate.faultEntered wakePush
-          awaitFaultGateRelease gate 20000
-        finally
-          faultLeave fence) _root_.Task.Priority.dedicated)
-    pure ()
-  | none =>
-    LeanIn.Task.Async.ofIO do
-      FaultQueue.report faults text
-      faultLeave fence
 
 /-! ## Small async helpers -/
 
@@ -842,116 +826,111 @@ private def wildcardRoute (service : Nats.Service.Wildcard.Service) :
 
 /-! ## Owner-side actions and handler execution -/
 
-/-- The owner-lane action that completes one accepted entry: the route's
-completion transition runs in the owner lane and the resulting publications go
-back to the handler computation. `none` means the entry was already cancelled. -/
+/-- The owner-lane completion transition: it runs only after every queued
+handler publication has been written, applies the route's completion (which is
+`Nats.Service.Session.completeWith` on the exact routes), and returns the
+answer publications for the same owner batch to write. `none` means the entry
+was already retired by cancellation. -/
 private def completeOwner {σ Req Res : Type} (spec : RouteSpec σ Req Res)
-    (episode : Dispatch.Episode)
     (stateRef : IO.Ref (RouteState σ)) (liveRef : IO.Ref (List Nat))
-    (push : LeanIn.Task.Item → BaseIO Unit)
     (id : Nat) (res : Res) :
-    LeanIn.Task.Async (Option (List Publication)) := do
-  let cell ← LeanIn.Task.Async.ofIO
-    (LeanIn.Task.Join.new :
-      IO (LeanIn.Task.Join (Except Dispatch.Error (Option (List Publication)))))
-  let action : IO Unit := do
-    let live ← liveRef.get
-    if live.contains id then
-      let current ← stateRef.get
-      let (next, publications) := spec.complete current res
-      stateRef.set next
-      let _ ← LeanIn.Task.Join.resolveFirst? cell push (.ok (some publications))
-      pure ()
-    else
-      let _ ← LeanIn.Task.Join.resolveFirst? cell push (.ok none)
-      pure ()
-  match ← captureE (Dispatch.Episode.runHost episode action) with
-  | .error _ => pure none
-  | .ok () =>
-    let result ← awaitJoin cell
-    match result with
-    | .ok publications => pure publications
-    | .error _ => pure none
+    IO (Option (List Publication)) := do
+  let live ← liveRef.get
+  if live.contains id then
+    let current ← stateRef.get
+    let (next, publications) := spec.complete current res
+    stateRef.set next
+    pure (some publications)
+  else pure none
 
 /-- Retire one accepted entry without an answer in the owner lane, settling its
 outstanding unit exactly once. Returns whether this call claimed the entry. -/
 private def retireOwner {σ Req Res : Type} (spec : RouteSpec σ Req Res)
-    (episode : Dispatch.Episode)
     (stateRef : IO.Ref (RouteState σ)) (liveRef : IO.Ref (List Nat))
-    (outstanding : LeanIn.Task.Sync.WaitGroup)
-    (push : LeanIn.Task.Item → BaseIO Unit)
-    (id : Nat) : LeanIn.Task.Async Bool := do
-  let cell ← LeanIn.Task.Async.ofIO
-    (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except Dispatch.Error Bool)))
-  let action : IO Unit := do
-    let live ← liveRef.get
-    if live.contains id then
-      let current ← stateRef.get
-      stateRef.set (spec.retire current id)
-      liveRef.set (live.filter (fun other => other != id))
-      LeanIn.Task.Sync.WaitGroup.done outstanding
-      let _ ← LeanIn.Task.Join.resolveFirst? cell push (.ok true)
-    else
-      let _ ← LeanIn.Task.Join.resolveFirst? cell push (.ok false)
-  match ← captureE (Dispatch.Episode.runHost episode action) with
-  | .error _ => pure false
-  | .ok () =>
-    let result ← awaitJoin cell
-    match result with
-    | .ok claimed => pure claimed
-    | .error _ => pure false
+    (outstanding : LeanIn.Task.Sync.WaitGroup) (id : Nat) : IO Bool := do
+  let live ← liveRef.get
+  if live.contains id then
+    let current ← stateRef.get
+    stateRef.set (spec.retire current id)
+    liveRef.set (live.filter (fun other => other != id))
+    LeanIn.Task.Sync.WaitGroup.done outstanding
+    pure true
+  else pure false
 
 /-- Settle one accepted entry after its answer publication path, removing it
 from the live set and releasing its outstanding unit. Returns whether this call
 claimed the entry. -/
-private def settleOwner (episode : Dispatch.Episode)
-    (liveRef : IO.Ref (List Nat))
-    (outstanding : LeanIn.Task.Sync.WaitGroup)
-    (push : LeanIn.Task.Item → BaseIO Unit)
-    (id : Nat) : LeanIn.Task.Async Bool := do
-  let cell ← LeanIn.Task.Async.ofIO
-    (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except Dispatch.Error Bool)))
-  let action : IO Unit := do
-    let live ← liveRef.get
-    if live.contains id then
-      liveRef.set (live.filter (fun other => other != id))
-      LeanIn.Task.Sync.WaitGroup.done outstanding
-      let _ ← LeanIn.Task.Join.resolveFirst? cell push (.ok true)
-    else
-      let _ ← LeanIn.Task.Join.resolveFirst? cell push (.ok false)
-  match ← captureE (Dispatch.Episode.runHost episode action) with
-  | .error _ => pure false
-  | .ok () =>
-    let result ← awaitJoin cell
-    match result with
-    | .ok claimed => pure claimed
-    | .error _ => pure false
+private def settleOwner (liveRef : IO.Ref (List Nat))
+    (outstanding : LeanIn.Task.Sync.WaitGroup) (id : Nat) : IO Bool := do
+  let live ← liveRef.get
+  if live.contains id then
+    liveRef.set (live.filter (fun other => other != id))
+    LeanIn.Task.Sync.WaitGroup.done outstanding
+    pure true
+  else pure false
 
-/-- Write a list of publications in order, stopping at the first refusal. -/
-private partial def publishEach {α : Type} (items : List α)
-    (attempt : α → LeanIn.Task.Async (Except ClientError Unit)) :
-    LeanIn.Task.Async (Except ClientError Unit) :=
-  match items with
-  | [] => pure (.ok ())
-  | item :: rest => do
-    match ← attempt item with
-    | .error error => pure (.error error)
-    | .ok () => publishEach rest attempt
+/-- Report one fault from the owner batch path without blocking the owner loop:
+the gate-armed form runs the reporting callback and its held fence on a
+dedicated blocking task, and the ordinary form queues the fault and leaves the
+fence in place. -/
+private def reportFaultOwner (faults : FaultQueue) (text : String)
+    (fence : LeanIn.Task.Sync.WaitGroup) (gate? : Option NatsTransport.Gate)
+    (wakePush : LeanIn.Task.Item → BaseIO Unit) : IO Unit := do
+  match gate? with
+  | some gate =>
+      let _ ← IO.asTask (do
+        try
+          FaultQueue.report faults text
+          LeanIn.Task.Sync.Semaphore.release gate.faultEntered wakePush
+          awaitFaultGateRelease gate 20000
+        finally
+          faultLeave fence) _root_.Task.Priority.dedicated
+      pure ()
+  | none =>
+      FaultQueue.report faults text
+      faultLeave fence
 
-private def holdAndPublish (gate? : Option NatsTransport.Gate)
-    (clock : LeanIn.Runtime.Clock)
+/-- The one owner-batch failure path for an accepted entry. The outstanding
+fence is entered before the entry's outstanding unit is released, so a drain
+cannot pass the handler/publication unit while the fault callback is still
+held. `completed` selects the completion-failure settlement (answer write
+refusal after the completion transition ran) versus retirement before an
+answer. -/
+private def failOwner {σ Req Res : Type} (spec : RouteSpec σ Req Res)
+    (stateRef : IO.Ref (RouteState σ)) (liveRef : IO.Ref (List Nat))
+    (outstanding fence : LeanIn.Task.Sync.WaitGroup)
+    (faults : FaultQueue) (gate? : Option NatsTransport.Gate)
     (wakePush : LeanIn.Task.Item → BaseIO Unit)
-    (episode : Dispatch.Episode) (subject : String) (payload : Nats.Wire.Bytes)
-    (headers : Option Nats.Headers.HeaderBlock) :
-    LeanIn.Task.Async (Except ClientError Unit) := do
-  holdPublication gate? clock wakePush
-  match ← captureE (Dispatch.Episode.publish episode subject payload
-      (replyTo := none) (headers := headers)) with
-  | .ok () => pure (.ok ())
-  | .error error => pure (.error (toClientError error))
+    (completed : Bool) (id : Nat) (text : String) : IO Unit := do
+  let live ← liveRef.get
+  if live.contains id then
+    LeanIn.Task.Sync.WaitGroup.add fence
+    let claimed ←
+      if completed then settleOwner liveRef outstanding id
+      else retireOwner spec stateRef liveRef outstanding id
+    if claimed then
+      reportFaultOwner faults text fence gate? wakePush
+    else
+      LeanIn.Task.Sync.WaitGroup.done fence
+  else pure ()
 
-/-- One accepted entry's handler computation. It runs off the owner lane; every
-access to route state goes through an owner-lane control item. -/
+/-- The public fault text for a return-batch publication failure, mapped
+through the same client-error vocabulary the old publication path used. -/
+private def returnFailureText : Dispatch.ReturnFailure → String
+  | .handler text => text
+  | .publication (.command error) => publishFaultText (.command error)
+  | .publication (.write error) =>
+      publishFaultText (.protocol
+        (match error with
+          | .userError message => message
+          | other => toString other))
+
+/-- One accepted entry's handler computation. It runs off the owner lane and
+returns exactly one typed item on the connection's bounded return channel:
+queued handler publications in append order plus the completion transition, or
+the handler failure. The owner batch writes those publications in order, applies
+the completion, writes the answer, and settles the entry; the handler never
+mutates route state or writes the socket. -/
 private def runHandlerTask {σ Req Res : Type} (spec : RouteSpec σ Req Res)
     (episode : Dispatch.Episode)
     (push wakePush : LeanIn.Task.Item → BaseIO Unit)
@@ -962,42 +941,46 @@ private def runHandlerTask {σ Req Res : Type} (spec : RouteSpec σ Req Res)
     LeanIn.Task.Async Unit := do
   let id := spec.idOf req
   holdHandoff handoffHold clock
-  let reportFaultAndRetire (text : String) : LeanIn.Task.Async Unit := do
-    faultEnter fence
-    let claimed ← retireOwner spec episode stateRef liveRef outstanding push id
-    if claimed then
-      reportFault faults text fence gate? wakePush
-    else
-      LeanIn.Task.Async.ofIO (faultLeave fence)
+  let failAction : Bool → Dispatch.ReturnFailure → IO Unit := fun completed failure =>
+    failOwner spec stateRef liveRef outstanding fence faults gate? wakePush
+      completed id (returnFailureText failure)
+  let beforePublication := holdPublication gate? clock wakePush
+  let sendItem (item : Dispatch.ReturnItem) : LeanIn.Task.Async Unit := do
+    match ← captureE (Dispatch.Episode.sendReturn episode item) with
+    | .ok () => pure ()
+    | .error _ => pure ()
   let result ← spec.runHandler push req
   match result with
   | .error error =>
-    reportFaultAndRetire (handlerFaultText error)
+      sendItem
+        { correlation := .pending id
+          publications := []
+          outcome := .fault (handlerFaultText error)
+          fail := failAction
+          beforePublication := beforePublication }
   | .ok res =>
-    let queued ← spec.takeQueued res
-    let queuedResult ← publishEach queued fun message =>
-      holdAndPublish gate? clock wakePush episode message.subject message.payload none
-    match queuedResult with
-    | .error error =>
-      reportFaultAndRetire (publishFaultText error)
-    | .ok () =>
-      match ← completeOwner spec episode stateRef liveRef push id res with
-      | none => pure ()
-      | some publications =>
-        let answerResult ← publishEach publications fun publication =>
-          holdAndPublish gate? clock wakePush episode publication.subject
-            publication.bytes publication.headers
-        match answerResult with
-        | .ok () =>
-          let _ ← settleOwner episode liveRef outstanding push id
-          pure ()
-        | .error error =>
-          faultEnter fence
-          let claimed ← settleOwner episode liveRef outstanding push id
-          if claimed then
-            reportFault faults (publishFaultText error) fence gate? wakePush
-          else
-            LeanIn.Task.Async.ofIO (faultLeave fence)
+      let queued ← spec.takeQueued res
+      let publications := queued.map fun message =>
+        ({ subject := message.subject, headers := none, payload := message.payload } :
+          Dispatch.ReturnPublication)
+      let completeAction : IO (Option (List Dispatch.ReturnPublication)) := do
+        match ← completeOwner spec stateRef liveRef id res with
+        | none => pure none
+        | some pubs =>
+            pure (some (pubs.map fun publication =>
+              ({ subject := publication.subject
+                 headers := publication.headers
+                 payload := publication.bytes } : Dispatch.ReturnPublication)))
+      let commitAction : IO Unit := do
+        let _ ← settleOwner liveRef outstanding id
+        pure ()
+      sendItem
+        { correlation := .pending id
+          publications := publications
+          outcome := .completion completeAction
+          commit := commitAction
+          fail := failAction
+          beforePublication := beforePublication }
 
 /-! ## Subscription setup and rollback -/
 
