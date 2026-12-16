@@ -2,6 +2,7 @@ import LeanIn.Runtime.Net
 import LeanIn.Runtime.Time
 import Std.Sync.Mutex
 import NatsTransport.LeanIn.Dispatch
+import NatsTransport.LeanIn.Client
 import NatsTransportLeanInTest.DispatchPeers
 
 /-!
@@ -2146,6 +2147,555 @@ private def runHf : IO UInt32 := do
   | .error error => hfSetupFailure s!"the scenario computation failed: {error}"
   | .ok relations => reportHf relations
 
+/-! ## `HQ` — queue-group distribution over a real loopback broker -/
+
+/-- The broker version every broker observation is pinned to. -/
+private def hqPinnedBrokerVersion : String := "nats-server: v2.15.3"
+
+/-- Check the broker binary version the harness pins. -/
+private def hqCheckBrokerVersion : IO Bool := do
+  let outcome ← IO.Process.output
+    { cmd := "nats-server", args := #["--version"], stdin := .null }
+  if outcome.exitCode != 0 then
+    IO.eprintln s!"HQ|setup|nats-server --version exited {outcome.exitCode}: \
+{outcome.stderr.trimAscii.toString}"
+    return false
+  let version := outcome.stdout.trimAscii.toString
+  if version == hqPinnedBrokerVersion then return true
+  IO.eprintln s!"HQ|setup|nats-server reports {version}; the scenario is pinned to \
+{hqPinnedBrokerVersion}"
+  return false
+
+/-- A running loopback broker, its debug/trace log and the way to stop it. -/
+private structure HqBroker where
+  /-- The loopback port the listener bound. -/
+  port : UInt16
+  /-- The server's debug/trace log. -/
+  log : IO String
+  /-- Stop the server and reap the child. Idempotent. -/
+  stop : IO Unit
+
+/-- Whether a character is an ASCII digit. -/
+private def hqIsAsciiDigit (char : Char) : Bool :=
+  decide ('0' ≤ char ∧ char ≤ '9')
+
+/-- The port in the first URL that begins with `marker`, from a ports file. -/
+private def hqPortAfter (ports : String) (marker : String) : Option UInt16 :=
+  match ports.splitOn marker with
+  | _ :: after :: _ =>
+    let digits := after.toList.takeWhile hqIsAsciiDigit
+    match (String.ofList digits).toNat? with
+    | some port => if port < 65536 then some port.toUInt16 else none
+    | none => none
+  | _ => none
+
+/-- The server configuration: a loopback wildcard port and the trace log. -/
+private def hqBrokerConfiguration (logFile : System.FilePath) : String :=
+  "host: \"127.0.0.1\"\nport: -1\n" ++
+    "debug: true\ntrace: true\nlog_file: \"" ++ logFile.toString ++ "\"\n"
+
+/-- Wait for the server's ports file, then read the listener's port from it using
+`marker`. -/
+private partial def hqWaitForPort {cfg : IO.Process.StdioConfig}
+    (directory : System.FilePath) (child : IO.Process.Child cfg) (marker : String) :
+    Nat → IO UInt16
+  | 0 => throw (IO.userError "nats-server did not write a ports file within the deadline")
+  | fuel + 1 => do
+    let entries ← directory.readDir
+    match entries.find? (fun entry => entry.fileName.endsWith ".ports") with
+    | some entry =>
+      let ports ← IO.FS.readFile (IO.FS.DirEntry.path entry)
+      match hqPortAfter ports marker with
+      | some port => return port
+      | none =>
+        throw (IO.userError s!"nats-server wrote a ports file with no {marker} URL: {ports}")
+    | none =>
+      match ← child.tryWait with
+      | some code =>
+        throw (IO.userError s!"nats-server exited with status {code} before writing its ports file")
+      | none =>
+        IO.sleep 20
+        hqWaitForPort directory child marker fuel
+
+/-- Run `action` against a freshly started loopback broker and stop the broker
+afterwards however the action ends. -/
+private def withHqBroker {α : Type} (action : HqBroker → IO α) : IO α :=
+  IO.FS.withTempDir fun directory => do
+    let logFile := directory / "nats.log"
+    let configPath := directory / "nats.conf"
+    IO.FS.writeFile configPath (hqBrokerConfiguration logFile)
+    let child ← IO.Process.spawn
+      { cmd := "nats-server"
+        args := #["-c", toString configPath, "--ports_file_dir", toString directory]
+        stdout := .null
+        stderr := .null }
+    let stopped ← IO.mkRef false
+    let stop : IO Unit := do
+      if ← stopped.get then return ()
+      stopped.set true
+      match ← child.tryWait with
+      | some _ => pure ()
+      | none => do
+        child.kill
+        IO.sleep 100
+        match ← child.tryWait with
+        | some _ => pure ()
+        | none => do
+          let _ ← IO.Process.output { cmd := "kill", args := #["-9", toString child.pid] }
+          let _ ← child.wait
+          pure ()
+    let log : IO String := do
+      try
+        IO.FS.readFile logFile
+      catch error =>
+        match error with
+        | .noFileOrDirectory .. => pure ""
+        | _ => throw <| IO.userError s!"cannot read the broker log {logFile}: {error}"
+    try
+      let port ← hqWaitForPort directory child "nats://127.0.0.1:" 500
+      action { port, log, stop }
+    finally
+      stop
+
+/-! ### Broker trace parsing -/
+
+/-- One traced command, with the connection id the server named it by. -/
+private structure HqTraceRow where
+  /-- The accepted connection id. -/
+  cid : Nat
+  /-- The command text after the connection id, client tag removed. -/
+  text : String
+
+/-- Drop the quoted client tag a line carries after the connection id. -/
+private def hqDropClientTag (text : String) : String :=
+  if text.startsWith "\"" then
+    match text.splitOn "\" - " with
+    | _ :: after :: _ => after
+    | _ => text
+  else
+    text
+
+/-- One trace line's accepted-connection id and command text. -/
+private def hqParseTraceRow (line : String) : Option HqTraceRow :=
+  match line.splitOn " - cid:" with
+  | _ :: rest :: _ =>
+    match rest.splitOn " - " with
+    | idText :: tail =>
+      match idText.toNat? with
+      | some cid => some { cid, text := hqDropClientTag (String.intercalate " - " tail) }
+      | none => none
+    | [] => none
+  | _ => none
+
+/-- The server's log lines, each bound to the connection id it names. -/
+private def hqTraceRows (log : String) : List HqTraceRow :=
+  (log.splitOn "\n").filterMap hqParseTraceRow
+
+/-- One parsed `SUB`: the accepted connection it arrived on, the subject it
+names, and its queue group when the frame declares one. -/
+private structure HqSubscribeRow where
+  /-- The accepted connection the server parsed the subscribe on. -/
+  cid : Nat
+  /-- The subject field. -/
+  subject : String
+  /-- The queue-group field, when the frame declares one. -/
+  queueGroup : Option String
+
+/-- Split on spaces, dropping the empty fields a run of spaces would otherwise
+contribute. -/
+private def hqSpaceTokens (text : String) : List String :=
+  (text.splitOn " ").filter fun token => !token.isEmpty
+
+/-- The subject, optional queue group, and sid fields of one subscribe line. -/
+private def hqSubscribeFields (cid : Nat) (tokens : List String) :
+    Option HqSubscribeRow :=
+  match tokens with
+  | [subject, _sid] => some { cid, subject, queueGroup := none }
+  | [subject, queueGroup, _sid] => some { cid, subject, queueGroup := some queueGroup }
+  | _ => none
+
+/-- The subscription a trace line records, when the line is an inbound
+subscribe. -/
+private def hqSubscribeRow (row : HqTraceRow) : Option HqSubscribeRow :=
+  match row.text.dropPrefix? "<<- [SUB " with
+  | some inner =>
+    match inner.dropSuffix? "]" with
+    | some fields => hqSubscribeFields row.cid (hqSpaceTokens fields.toString)
+    | none => none
+  | none => none
+
+/-! ### Scenario configuration -/
+
+/-- The one subject and one queue group both dispatch episodes subscribe. -/
+private def hqSubject : String := "dispatch.hq.subject"
+
+/-- The queue group both episode subscriptions name. -/
+private def hqQueueGroup : String := "dispatch-hq-group"
+
+/-- Member A's per-connection marker subject, used to bind its traced `SUB`. -/
+private def hqMarkerA : String := "dispatch.hq.member.a"
+
+/-- Member B's per-connection marker subject, used to bind its traced `SUB`. -/
+private def hqMarkerB : String := "dispatch.hq.member.b"
+
+/-- The ordered payloads the caller publishes. -/
+private def hqSentPayloads : List String :=
+  (List.range 20).map (fun index => s!"hq-{index + 1}")
+
+/-- The driver's bound on carrier establishment, subscription and close. -/
+private def hqBoundMs : Nat := 15000
+
+/-- The driver's pacing bound on the union of member deliveries. -/
+private def hqDeliveryBoundMs : Nat := 10000
+
+/-! ### Polling helper for promise bounds -/
+
+/-- Poll a promise's result task to an absolute monotone deadline in
+milliseconds. `none` is the deadline winning; the run uses this only as a setup
+bound, never to decide that an event happened. -/
+private partial def hqPollPromise {α : Type} (waiting : _root_.Task (Option α))
+    (deadline : Nat) : IO (Option α) := do
+  if ← IO.hasFinished waiting then
+    IO.wait waiting
+  else if (← IO.monoMsNow) ≥ deadline then
+    pure none
+  else
+    IO.sleep 5
+    hqPollPromise waiting deadline
+
+/-- Wait for a promise's resolution bounded by an absolute deadline. -/
+private def hqAwaitPromiseBefore {α : Type} (deadline : Nat)
+    (promise : IO.Promise α) : IO (Option α) :=
+  hqPollPromise (IO.Promise.result? promise) deadline
+
+/-! ### Member and caller carriers -/
+
+/-- A handle whose cell one side awaits and the other resolves. -/
+private def hqNewTask (α : Type) : IO (LeanIn.Task.Task α) := do
+  let cell ← LeanIn.Task.Join.new (α := α)
+  let token ← LeanIn.Task.Cancel.new
+  pure ⟨cell, token⟩
+
+/-- Reveal a client computation's typed failure as its `Except` value on the
+driver's `IO.Error` channel. -/
+private def hqCaptureClient {α : Type}
+    (a : Task.EAsync Nats.Transport.LeanIn.ClientError α) :
+    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.ClientError α) :=
+  ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+
+/-- Start one member's episode, subscribe it to the shared subject and queue
+group through the public episode surface, subscribe a marker subject on the same
+connection so the broker trace can bind that member's connection, and flush so
+the broker has parsed both `SUB` frames before readiness resolves. -/
+private def hqMemberSetup {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (clock : Runtime.Clock) (port : UInt16) (handler : DeliveryHandler)
+    (sharedSubject markerSubject queueGroup : String) :
+    Task.EAsync IO.Error Episode := do
+  let config : Config :=
+    { address := Runtime.loopback port
+      recovery := { allowReconnect := false } }
+  let episode ← boundedDispatch clock
+    (Nats.Transport.LeanIn.Dispatch.start executor config)
+  let _sharedSid ← boundedDispatch clock
+    (Episode.subscribeWithHandler episode sharedSubject handler SubscriptionAffinity.bound
+      (queueGroup := some queueGroup))
+  let _markerSid ← boundedDispatch clock (Episode.subscribe episode markerSubject)
+  let _ ← boundedDispatch clock (Episode.flush episode)
+  pure episode
+
+/-- Close one member's episode through the public close and waitClosed routes. -/
+private def hqMemberClose (clock : Runtime.Clock) (episode : Episode) :
+    Task.EAsync IO.Error Unit := do
+  let _ ← boundedDispatch clock (Episode.close episode)
+  let _ ← boundedDispatch clock (Episode.waitClosed episode)
+  pure ()
+
+/-- Run one member carrier: start its episode and queue-group subscription on
+its own persistent carrier loop, report readiness, wait for the driver's finish
+signal, then close the episode and report the close outcome. -/
+private def hqMemberRun {cap : Nat} (tag : String) (port : UInt16)
+    (executor : Sched.Executor LeanIn.Task.Item cap)
+    (handler : DeliveryHandler) (sharedSubject markerSubject queueGroup : String)
+    (finish : LeanIn.Task.Task Unit)
+    (ready : IO.Promise (Except String Unit))
+    (closed : IO.Promise (Except String Unit)) : IO Unit := do
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let readySent ← IO.mkRef false
+  let reportReady (result : Except String Unit) : IO Unit := do
+    if !(← readySent.get) then
+      readySent.set true
+      IO.Promise.resolve result ready
+  let outcome : Except String Unit ← try
+      Runtime.withCarrierLoop fun loop => do
+        let setup ← Runtime.runOn loop executor
+          (hqMemberSetup executor clock port handler sharedSubject markerSubject queueGroup)
+        match setup with
+        | .error error => pure (Except.error s!"{tag}: {error}")
+        | .ok episode => do
+          reportReady (.ok ())
+          let _ ← Runtime.runOn loop executor (LeanIn.Task.Async.await finish)
+          let closeResult ← Runtime.runOn loop executor (hqMemberClose clock episode)
+          match closeResult with
+          | .ok () => pure (.ok ())
+          | .error error => pure (.error s!"{tag}: the close step failed: {error}")
+    catch error => pure (Except.error s!"{tag}: the carrier loop failed: {error}")
+  match outcome with
+  | .ok () => IO.Promise.resolve (.ok ()) closed
+  | .error message =>
+    reportReady (.error message)
+    IO.Promise.resolve (.error message) closed
+
+/-- Start the caller's public client on its own carrier loop. -/
+private def hqCallerStart (port : UInt16) :
+    Task.EAsync IO.Error Nats.Transport.LeanIn.Client := do
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000,
+      inboxId := "dispatch-hq-caller", allowReconnect := false }
+  match ← hqCaptureClient (Nats.Transport.LeanIn.Client.start config) with
+  | .error error =>
+    throw (IO.userError s!"the caller client did not start: {error.message}")
+  | .ok client => pure client
+
+/-- Publish the ordered payloads on the caller client in order, flush so the
+broker has parsed every `PUB`, then close the caller client. -/
+private def hqCallerPublish (client : Nats.Transport.LeanIn.Client) (subject : String)
+    (payloads : List String) : Task.EAsync IO.Error Unit := do
+  for payload in payloads do
+    match ← hqCaptureClient
+        (Nats.Transport.LeanIn.Client.publish client subject payload.toUTF8) with
+    | .error error =>
+      throw (IO.userError s!"the caller publish failed: {error.message}")
+    | .ok () => pure ()
+  match ← hqCaptureClient (Nats.Transport.LeanIn.Client.flush client 5000) with
+  | .error error => throw (IO.userError s!"the caller flush failed: {error.message}")
+  | .ok () => pure ()
+  match ← hqCaptureClient (Nats.Transport.LeanIn.Client.close client) with
+  | .error error => throw (IO.userError s!"the caller close failed: {error.message}")
+  | .ok () => pure ()
+
+/-- Run the caller carrier: start the public client, report readiness, publish
+the ordered payloads and flush and close, reporting the outcome to `done`. -/
+private def hqCallerRun {cap : Nat} (port : UInt16)
+    (executor : Sched.Executor LeanIn.Task.Item cap)
+    (subject : String) (payloads : List String)
+    (started : IO.Promise (Except String Unit))
+    (done : IO.Promise (Except String Unit)) : IO Unit := do
+  let startedSent ← IO.mkRef false
+  let reportStarted (result : Except String Unit) : IO Unit := do
+    if !(← startedSent.get) then
+      startedSent.set true
+      IO.Promise.resolve result started
+  let outcome : Except String Unit ← try
+      Runtime.withCarrierLoop fun loop => do
+        let startResult ← Runtime.runOn loop executor (hqCallerStart port)
+        match startResult with
+        | .error error =>
+          let message := s!"the caller carrier failed: {error}"
+          reportStarted (.error message)
+          pure (Except.error message)
+        | .ok client => do
+          reportStarted (.ok ())
+          let publishResult ← Runtime.runOn loop executor
+            (hqCallerPublish client subject payloads)
+          match publishResult with
+          | .ok () => pure (.ok ())
+          | .error error => pure (.error s!"the caller carrier failed: {error}")
+    catch error =>
+      let message := s!"the caller carrier failed: {error}"
+      reportStarted (.error message)
+      pure (Except.error message)
+  match outcome with
+  | .ok () => IO.Promise.resolve (.ok ()) done
+  | .error message => IO.Promise.resolve (.error message) done
+
+/-! ### Relations -/
+
+/-- Whether `delivered` is a subsequence of `sent` in `sent`'s order. -/
+private def hqIsSubsequenceOf (sent : List String) (delivered : List String) : Bool :=
+  match delivered with
+  | [] => true
+  | head :: tail =>
+    match sent.dropWhile (fun item => item != head) with
+    | [] => false
+    | _ :: rest => hqIsSubsequenceOf rest tail
+
+/-- Render one traced subscription. -/
+private def hqRenderSubscribe (row : HqSubscribeRow) : String :=
+  let group := match row.queueGroup with
+    | some name => repr name
+    | none => "none"
+  s!"SUB {repr row.subject} with queue group {group} on connection {row.cid}"
+
+/-- Build the HQ relations from both members' recorded payload sequences and the
+broker's traced subscriptions. -/
+private def hqRelations (deliveredA deliveredB : List String)
+    (subscriptions : List HqSubscribeRow) : List Relation :=
+  let sent := hqSentPayloads
+  let combined := deliveredA ++ deliveredB
+  let missing := sent.filter (fun payload => !combined.contains payload)
+  let duplicated := sent.filter (fun payload =>
+    (combined.filter (fun item => item == payload)).length > 1)
+  let unexpected := combined.filter (fun item => !sent.contains item)
+  let exactOk :=
+    combined.length == sent.length &&
+    sent.all (fun payload => (combined.filter (fun item => item == payload)).length == 1) &&
+    combined.all (fun item => sent.contains item)
+  let orderA := hqIsSubsequenceOf sent deliveredA
+  let orderB := hqIsSubsequenceOf sent deliveredB
+  let orderOk := orderA && orderB
+  let markerCids (marker : String) : List Nat :=
+    (subscriptions.filter (fun row => row.subject == marker)).map (fun row => row.cid)
+  let sharedRows := subscriptions.filter (fun row => row.subject == hqSubject)
+  let cidsA := markerCids hqMarkerA
+  let cidsB := markerCids hqMarkerB
+  let subsOk :=
+    match cidsA, cidsB with
+    | [cidA], [cidB] =>
+      cidA != cidB &&
+        sharedRows.length == 2 &&
+        sharedRows.all (fun row => row.queueGroup == some hqQueueGroup) &&
+        (sharedRows.filter (fun row => row.cid == cidA)).length == 1 &&
+        (sharedRows.filter (fun row => row.cid == cidB)).length == 1
+    | _, _ => false
+  let renderSubs : String :=
+    match subscriptions with
+    | [] => "no traced subscriptions"
+    | _ => String.intercalate "; " (subscriptions.map hqRenderSubscribe)
+  [ { name := "group-distribution-exactly-once",
+      holds := exactOk,
+      detail := s!"sent {sent.length} payloads; member A delivered {deliveredA.length} \
+{repr deliveredA}, member B delivered {deliveredB.length} {repr deliveredB}; union length \
+{combined.length}, missing {repr missing}, duplicated {repr duplicated}, unexpected \
+{repr unexpected}" },
+    { name := "per-member-order-preserved",
+      holds := orderOk,
+      detail := s!"member A delivered {repr deliveredA} (subsequence of sent = {orderA}); \
+member B delivered {repr deliveredB} (subsequence of sent = {orderB}); sent order {repr sent}" },
+    { name := "group-on-both-members-subs",
+      holds := subsOk,
+      detail := s!"traced subscriptions: {renderSubs}; member A marker {repr hqMarkerA} \
+connections {repr cidsA}, member B marker {repr hqMarkerB} connections {repr cidsB}; expected \
+exactly one shared subject {repr hqSubject} SUB per member connection, each carrying queue group \
+{repr hqQueueGroup}, on distinct connections" } ]
+
+/-- Run the HQ scenario against one real loopback broker: two dedicated member
+carriers each start a dispatch episode and subscribe the shared subject and
+queue group through the public episode surface, a third dedicated carrier hosts
+the public caller client that publishes the ordered payloads, and the driver
+waits bounded for the union of member deliveries before reading the broker trace. -/
+private def hqScenario (broker : HqBroker) : IO (List Relation) := do
+  let executorA ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let executorB ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let callerExecutor ← Sched.Executor.new LeanIn.Task.Item 1024 1
+  let logA ← Std.Mutex.new ([] : List String)
+  let logB ← Std.Mutex.new ([] : List String)
+  let total ← Std.Mutex.new (0 : Nat)
+  let complete ← IO.Promise.new (α := Unit)
+  let target := hqSentPayloads.length
+  let handlerA :=
+    NatsTransportLeanInTest.DispatchPeers.recordingGroupHandler logA total target complete
+  let handlerB :=
+    NatsTransportLeanInTest.DispatchPeers.recordingGroupHandler logB total target complete
+  let finishA ← hqNewTask Unit
+  let finishB ← hqNewTask Unit
+  let readyA ← IO.Promise.new (α := Except String Unit)
+  let readyB ← IO.Promise.new (α := Except String Unit)
+  let closedA ← IO.Promise.new (α := Except String Unit)
+  let closedB ← IO.Promise.new (α := Except String Unit)
+  let carrierA ← IO.asTask
+    (hqMemberRun "member A" broker.port executorA handlerA hqSubject hqMarkerA hqQueueGroup
+      finishA readyA closedA)
+    _root_.Task.Priority.dedicated
+  let carrierB ← IO.asTask
+    (hqMemberRun "member B" broker.port executorB handlerB hqSubject hqMarkerB hqQueueGroup
+      finishB readyB closedB)
+    _root_.Task.Priority.dedicated
+  let readyDeadline := (← IO.monoMsNow) + hqBoundMs
+  let readyOutcomeA ← hqAwaitPromiseBefore readyDeadline readyA
+  let readyOutcomeB ← hqAwaitPromiseBefore readyDeadline readyB
+  let requireReady (tag : String) (outcome : Option (Except String Unit)) : IO Unit := do
+    match outcome with
+    | some (.ok ()) => pure ()
+    | some (.error message) => throw (IO.userError s!"{tag}: {message}")
+    | none => throw (IO.userError s!"{tag}: the episode did not subscribe within the bound")
+  requireReady "member A" readyOutcomeA
+  requireReady "member B" readyOutcomeB
+  let callerStarted ← IO.Promise.new (α := Except String Unit)
+  let callerDone ← IO.Promise.new (α := Except String Unit)
+  let callerTask ← IO.asTask
+    (hqCallerRun broker.port callerExecutor hqSubject hqSentPayloads callerStarted callerDone)
+    _root_.Task.Priority.dedicated
+  let startedDeadline := (← IO.monoMsNow) + hqBoundMs
+  let startedOutcome ← hqAwaitPromiseBefore startedDeadline callerStarted
+  match startedOutcome with
+  | some (.ok ()) => pure ()
+  | some (.error message) => throw (IO.userError s!"the caller: {message}")
+  | none => throw (IO.userError "the caller client did not start within the bound")
+  let doneDeadline := (← IO.monoMsNow) + hqBoundMs
+  let doneOutcome ← hqAwaitPromiseBefore doneDeadline callerDone
+  match doneOutcome with
+  | some (.ok ()) => pure ()
+  | some (.error message) => throw (IO.userError s!"the caller: {message}")
+  | none => throw (IO.userError "the caller did not publish within the bound")
+  let deliveryDeadline := (← IO.monoMsNow) + hqDeliveryBoundMs
+  let _completed ← hqAwaitPromiseBefore deliveryDeadline complete
+  let deliveredA ← NatsTransportLeanInTest.DispatchPeers.recordedPayloadTexts logA
+  let deliveredB ← NatsTransportLeanInTest.DispatchPeers.recordedPayloadTexts logB
+  LeanIn.Task.Join.resolve finishA.cell (Runtime.sharedPush executorA) ()
+  LeanIn.Task.Join.resolve finishB.cell (Runtime.sharedPush executorB) ()
+  let closeDeadline := (← IO.monoMsNow) + hqBoundMs
+  let closedOutcomeA ← hqAwaitPromiseBefore closeDeadline closedA
+  let closedOutcomeB ← hqAwaitPromiseBefore closeDeadline closedB
+  let requireClosed (tag : String) (outcome : Option (Except String Unit)) : IO Unit := do
+    match outcome with
+    | some (.ok ()) => pure ()
+    | some (.error message) => throw (IO.userError s!"{tag}: {message}")
+    | none => throw (IO.userError s!"{tag}: the episode did not close within the bound")
+  requireClosed "member A" closedOutcomeA
+  requireClosed "member B" closedOutcomeB
+  match ← IO.wait carrierA with
+  | .error error => throw (IO.userError s!"the member A carrier failed: {error}")
+  | .ok () => pure ()
+  match ← IO.wait carrierB with
+  | .error error => throw (IO.userError s!"the member B carrier failed: {error}")
+  | .ok () => pure ()
+  match ← IO.wait callerTask with
+  | .error error => throw (IO.userError s!"the caller carrier failed: {error}")
+  | .ok () => pure ()
+  let rows := hqTraceRows (← broker.log)
+  let subscriptions := rows.filterMap hqSubscribeRow
+  pure (hqRelations deliveredA deliveredB subscriptions)
+
+/-- Report the HQ relations with `HQ|` lines and the result line. -/
+private def reportHq (relations : List Relation) : IO UInt32 := do
+  for relation in relations do
+    IO.println s!"HQ|{relation.name}|{if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
+  let failed := relations.filter (fun relation => !relation.holds)
+  if failed.isEmpty then
+    IO.println s!"HQ|result|PASS|{relations.length} relations"
+  else
+    IO.println s!"HQ|result|FAIL|{failed.length} of {relations.length} relations failed"
+  (← IO.getStdout).flush
+  return if failed.isEmpty then 0 else 1
+
+/-- Report an HQ setup failure: the run never reached its observations. -/
+private def hqSetupFailure (message : String) : IO UInt32 := do
+  IO.eprintln s!"HQ|setup|{message}"
+  (← IO.getStdout).flush
+  return 2
+
+/-- The `hq` selector. -/
+private def runHq : IO UInt32 := do
+  unless ← hqCheckBrokerVersion do return 2
+  let outcome : Except IO.Error (List Relation) ← try
+      let relations ← withHqBroker fun broker => hqScenario broker
+      pure (Except.ok relations)
+    catch error => pure (Except.error error)
+  match outcome with
+  | .error error => hqSetupFailure s!"hq: {error}"
+  | .ok relations => reportHq relations
+
 end NatsTransportLeanInTest.ContractDispatch
 
 open NatsTransportLeanInTest.ContractDispatch
@@ -2160,6 +2710,7 @@ def main (args : List String) : IO UInt32 :=
   | ["hc"] => runHc
   | ["hw"] => runHw
   | ["hf"] => runHf
+  | ["hq"] => runHq
   | selector => do
     IO.eprintln s!"EC|setup|unknown selector {selector}"
     return 2

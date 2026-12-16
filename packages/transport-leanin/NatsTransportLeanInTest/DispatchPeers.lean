@@ -164,4 +164,31 @@ def recordedMessages (log : Std.Mutex (List Nats.Msg)) : IO (List Nats.Msg) :=
 def recordedPayloads (log : Std.Mutex (List Nats.Msg)) : IO (List ByteArray) :=
   log.atomically do return (← get).map (fun message => message.payload.toByteArray)
 
+/-- A recording queue-group delivery handler: appends each delivered message's
+payload text to the member's test-owned log in delivery order, advances the
+shared combined delivery count, and resolves `complete` once that count reaches
+`target`. The log, count and completion cell belong to the test. -/
+def recordingGroupHandler (log : Std.Mutex (List String))
+    (total : Std.Mutex Nat) (target : Nat) (complete : IO.Promise Unit) :
+    DeliveryHandler :=
+  fun message =>
+    show Task.Async Unit from do
+      let payload := (String.fromUTF8? message.payload.toByteArray).getD ""
+      let reached : Bool ← Task.Async.ofIO do
+        log.atomically do
+          let entries ← get
+          set (entries ++ [payload])
+        total.atomically do
+          let current ← get
+          let next := current + 1
+          set next
+          pure (next >= target)
+      if reached then
+        Task.Async.ofIO (IO.Promise.resolve () complete)
+      else pure ()
+
+/-- Read one member's recorded payload texts in delivery order. -/
+def recordedPayloadTexts (log : Std.Mutex (List String)) : IO (List String) :=
+  log.atomically do return (← get)
+
 end NatsTransportLeanInTest.DispatchPeers

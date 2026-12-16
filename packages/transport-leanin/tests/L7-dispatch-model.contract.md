@@ -590,3 +590,99 @@ the service contract driver's `failure` selector, run on the same bytes, which
 reported 18 relations passing including the exact scoped handler-fault texts
 and publication-fault text, ending `SERVICE|result|PASS|failure` (exit 0). The
 dispatch episode's `hf` relations are pinned green on the final bytes.
+
+### hq — queue-group distribution delivers each message once across the group's members
+
+The `hq` selector prints one `HQ|<relation>|PASS|…` or `HQ|<relation>|FAIL|…`
+line per relation and ends with `HQ|result|PASS|<n> relations` or
+`HQ|result|FAIL|<failed> of <n> relations failed`. It exits `0` when every
+relation holds, `1` when a relation fails, and `2` when the run could not reach
+its observations (a missing or unpinned broker, a temporary directory or
+child-process failure, a member or caller carrier failure, or a carrier
+establishment, subscription, close, or publish failure).
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch hq'
+```
+
+- **Actor:** a test caller starting two dispatch episodes, one per dedicated
+  carrier, each subscribing the same subject and queue group via
+  `Nats.Transport.LeanIn.Dispatch.Episode.subscribeWithHandler episode subject
+  handler SubscriptionAffinity.bound (queueGroup := some "dispatch-hq-group")`
+  with recording handlers from
+  `NatsTransportLeanInTest.DispatchPeers.recordingGroupHandler`, plus a caller
+  client (`Nats.Transport.LeanIn.Client.start`, `publish`, `flush`, `close`)
+  publishing 20 ordered messages, all against a real loopback `nats-server`
+  2.15.3.
+- **Boundary:** the public episode subscribe surface over a real broker; the
+  broker's distribution decision is observed through the delivered payloads and
+  the broker's debug/trace log, never asserted internally. The two members are
+  two episodes with their own connections; no cross-member registry or affinity
+  is asserted.
+- **Given:** one freshly started loopback broker on a `127.0.0.1` wildcard port
+  with its debug/trace log in a temporary directory; member A and member B each
+  start an episode on their own dedicated carrier loop and subscribe the shared
+  subject `dispatch.hq.subject` with the one queue group
+  `dispatch-hq-group` through the public `subscribeWithHandler` route, each also
+  subscribing a distinct marker subject (`dispatch.hq.member.a`,
+  `dispatch.hq.member.b`) on the same connection so the traced `SUB` rows bind
+  to each member's own connection, and flushing so the broker has parsed both
+  subscriptions; the caller client starts on a third dedicated carrier loop;
+  the payload sequence is `["hq-1", …, "hq-20"]`; every episode disables redial
+  on an established loss; watchdogs are setup bounds only.
+- **When:** the caller client publishes the 20 ordered payloads in order and
+  flushes, then closes; the driver waits bounded for the union of the two
+  members' recorded deliveries to cover all 20 payloads, samples both recorded
+  sequences, closes both episodes through public `Episode.close` and awaits
+  `Episode.waitClosed`, then reads the broker's trace log once and parses its
+  `SUB` rows bound to the accepted connection ids.
+- **Then:** the union of the two members' delivered payload sequences covers
+  all 20 sent payloads with no duplicates, omissions, or unexpected payloads
+  (`group-distribution-exactly-once`); each member's own delivered sequence is
+  a subsequence of the sent order, preserving per-member order with no
+  cross-member order claimed (`per-member-order-preserved`); and the broker
+  trace holds exactly one `SUB` for the shared subject on each member's own
+  connection, each carrying the queue group token, on distinct connections
+  bound through the two marker subjects' `SUB` rows
+  (`group-on-both-members-subs`). The exactly-once union is the near-miss
+  control: a duplicate delivery or a lost message fails it. The broker chooses
+  the member per message, so the per-member split may vary from run to run; the
+  relations do not depend on the split. Pacing is publish-gated: the driver
+  publishes the ordered messages and waits bounded for the union to complete,
+  with no sleeps in the delivery pacing, and a bounded delivery wait's expiry
+  leaves the sampled sequences judged by the relation rather than failing
+  setup.
+
+**Why:** two dispatch episodes that subscribe the same subject under one queue
+group ask the broker to distribute each published message to exactly one
+member. A subscription path that dropped the queue-group token, registered a
+member twice, or lost or duplicated a delivery across the two connections would
+break the exactly-once union or per-member order, while a missing group token
+would show on the broker's own traced `SUB` rows. Binding the union and order
+to the members' delivered payload sequences, and the `SUB` rows to both
+members' connections and the group token, makes distribution observable at the
+public episode surface over a real broker without asserting broker internals.
+Both members receive at least one delivery across the repeated runs, so the
+exactly-once union is not satisfied by a single member receiving everything.
+
+**Reachability (`new surface` at `7fd1402`).** The intended external boundary —
+the dispatch episode's subscribe surface with queue-group distribution
+(`Episode.subscribeWithHandler` and `Dispatch.start`) — is absent at `7fd1402`
+under any name, so there is no pre-change observation and no red
+reconstruction. Base confirmation in the archived `7fd1402`
+`packages/transport-leanin` tree found 0 matching lines and 0 files for each of
+`subscribeWithHandler` and `Dispatch.start`, and 0 dispatch module paths; the
+same detector applied to the existing symbol `subscribe` found 27 files and 313
+lines, confirming the search detects an existing route. The equivalent
+boundaries under another name are the `machine` selector's queue-group `SUB`
+topology over the service routes (`Service.startMachineQueueGroup`, whose
+`SERVICE|capability-topology` relation records `SUB <subject> <group>` per
+connection) and the client `tcp` selector's grouped delivery. The affirmative
+control is the service contract driver's `machine` selector, run on the same
+bytes, which reported 13 PASS rows ending `SERVICE|result|PASS|machine` (exit
+0), including `SERVICE|capability-topology|PASS` with two `SUB` rows carrying
+`transport-leanin-capability` on distinct connections 7 and 8. The dispatch
+episode's `hq` relations are pinned green on the final bytes.
