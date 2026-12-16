@@ -686,3 +686,92 @@ bytes, which reported 13 PASS rows ending `SERVICE|result|PASS|machine` (exit
 0), including `SERVICE|capability-topology|PASS` with two `SUB` rows carrying
 `transport-leanin-capability` on distinct connections 7 and 8. The dispatch
 episode's `hq` relations are pinned green on the final bytes.
+
+### hd — an end-to-end pipelined publish stream is delivered in exact publish order
+
+The `hd` selector prints one `HD|<relation>|PASS|…` or `HD|<relation>|FAIL|…`
+line per relation and ends with `HD|result|PASS|<n> relations` or
+`HD|result|FAIL|<failed> of <n> relations failed`. It exits `0` when every
+relation holds, `1` when a relation fails, and `2` when the run could not reach
+its observations (a missing or unpinned broker, a temporary directory or
+child-process failure, a carrier establishment, subscription, flush, publish,
+or close failure).
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch hd'
+```
+
+- **Actor:** a test caller starting one dispatch episode over a real loopback
+  `nats-server` 2.15.3, subscribing one subject (`dispatch.hd.subject`)
+  through `Nats.Transport.LeanIn.Dispatch.Episode.subscribeWithHandler
+  episode subject handler SubscriptionAffinity.bound` with a recording handler
+  from `NatsTransportLeanInTest.DispatchPeers.recordingGroupHandler`, and a
+  caller client (`Nats.Transport.LeanIn.Client.start`, `publish`, `flush`,
+  `close`) publishing N = 50 sequence-numbered payloads (`"hd-1"` through
+  `"hd-50"`) pipelined with no flush between publishes and one final flush.
+- **Boundary:** the public episode subscribe/publish surface over a real
+  broker; the ordering is observed through the subscription's recording
+  handler and never asserted internally. The broker's own dispatch and the
+  episode's read composition are not inspected; the handler's recorded payload
+  sequence is the only delivery observation.
+- **Given:** one freshly started loopback broker on a `127.0.0.1` wildcard port
+  with its debug/trace log in a temporary directory; the episode runs on a
+  dedicated carrier loop and subscribes `dispatch.hd.subject` through the
+  public bound-handler route, then flushes so the broker has parsed the `SUB`
+  before the caller starts; the caller client runs on a second dedicated
+  carrier loop; the episode disables redial on an established loss; watchdogs
+  are setup bounds only.
+- **When:** the caller client submits all 50 publishes in order without an
+  intervening flush and issues one final flush, then closes; the driver waits
+  bounded for the recording to complete (the handler resolves its completion
+  promise once the recorded count reaches 50). After the 50th recording the
+  driver closes the delivery path before sampling: it calls public
+  `Episode.unsubscribe` for the subscription's sid and awaits its completion
+  (the withdrawn home accepts no further delivery), awaits the completing
+  handler's return and acknowledgement, and only then samples the recorded
+  payloads and asserts the relations; the post-unsubscribe
+  `Episode.observeSubscription` result is noted in the relation detail and not
+  asserted on. The driver then closes the episode through public
+  `Episode.close` and awaits `Episode.waitClosed`.
+- **Then:** the delivered sequence equals the sent sequence exactly — the
+  handler's recorded payloads equal `["hd-1", …, "hd-50"]` in publish order,
+  with both operands bound to this subscription's recording
+  (`end-to-end-order-preserved`); and each sent payload appears exactly once
+  across the recording, with no missing, duplicated or unexpected payload
+  (`exactly-once-delivery`). The exact-sequence equality is the near-miss
+  control: any reordering, loss, or duplication fails it. Pacing is
+  publish-gated: the caller pipelines all 50 publishes and flushes once, and
+  the driver's bounded delivery wait only bounds the wait; no sleep paces a
+  frame, and a bounded wait's expiry leaves the recorded sequence judged by the
+  relations rather than failing setup.
+
+**Why:** the ordered path carries every published message through one
+persistent serial reader whose outcomes the owner drains oldest-first,
+`Session.feed` wire-order processing with partial-frame retention, core-queue
+head-only offers, the one-in-flight bound home, and ack/re-offer, with no
+second queue or reordering point. A pipeline of 50 publishes followed by one
+flush puts the whole run of frames through that read composition under broker
+load; comparing the bound handler's recorded sequence with the sent sequence
+makes any reordering, loss, or duplication observable at the public delivery
+surface.
+
+**Reachability (`new surface` at `7fd1402`).** The intended external boundary —
+the dispatch episode's subscribe surface with the bound-handler delivery
+surface (`Episode.subscribeWithHandler` and `Dispatch.start`) — is absent at
+`7fd1402` under any name, so there is no pre-change observation and no red
+reconstruction. Base confirmation in the archived `7fd1402`
+`packages/transport-leanin` tree found 0 matching files and 0 matching lines
+for each of `subscribeWithHandler` and `Dispatch.start`; the same detector
+applied to the existing symbol `subscribe` found 27 files and 313 lines,
+confirming the search detects an existing route. The equivalent boundary under
+another name is the client `tcp` selector's per-subscription delivery
+observations over the shell route (`Client.subscribe`'s own mailbox FIFO and
+broker `MSG` trace rows in `tests/L2-client-tcp.contract.md`); the affirmative
+control is the client contract driver's `tcp` selector, run on the same bytes,
+which exited 0 with 21 `|PASS|` rows (20 relations plus the result row) ending
+`CLIENT|result|PASS|tcp`, including the `c5-own-mailbox-fifo` relation's
+per-subscription delivery order. The dispatch episode's `hd` relations are
+pinned green on the final bytes.

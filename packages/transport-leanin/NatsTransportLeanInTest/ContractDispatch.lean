@@ -2696,6 +2696,273 @@ private def runHq : IO UInt32 := do
   | .error error => hqSetupFailure s!"hq: {error}"
   | .ok relations => reportHq relations
 
+/-! ## `HD` — end-to-end publish/delivery order over a real loopback broker -/
+
+/-- Check the broker binary version the harness pins, tagged for `hd`. -/
+private def hdCheckBrokerVersion : IO Bool := do
+  let outcome ← IO.Process.output
+    { cmd := "nats-server", args := #["--version"], stdin := .null }
+  if outcome.exitCode != 0 then
+    IO.eprintln s!"HD|setup|nats-server --version exited {outcome.exitCode}: \
+{outcome.stderr.trimAscii.toString}"
+    return false
+  let version := outcome.stdout.trimAscii.toString
+  if version == hqPinnedBrokerVersion then return true
+  IO.eprintln s!"HD|setup|nats-server reports {version}; the scenario is pinned to \
+{hqPinnedBrokerVersion}"
+  return false
+
+/-- The one subject the episode subscribes and the caller publishes to. -/
+private def hdSubject : String := "dispatch.hd.subject"
+
+/-- The N = 50 ordered payloads the caller pipelines. -/
+private def hdSentPayloads : List String :=
+  (List.range 50).map (fun index => s!"hd-{index + 1}")
+
+/-- The driver's bound on carrier establishment, subscription and close. -/
+private def hdBoundMs : Nat := 15000
+
+/-- The driver's bounded wait for the recording to complete. -/
+private def hdDeliveryBoundMs : Nat := 10000
+
+/-- Start the episode on its dedicated carrier, subscribe one subject through
+the public bound-handler surface, and flush so the broker has parsed the `SUB`
+before the caller publishes. Returns the episode and the subscription's sid. -/
+private def hdEpisodeSetup {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (clock : Runtime.Clock) (port : UInt16) (handler : DeliveryHandler) :
+    Task.EAsync IO.Error (Episode × String) := do
+  let config : Config :=
+    { address := Runtime.loopback port
+      recovery := { allowReconnect := false } }
+  let episode ← boundedDispatch clock
+    (Nats.Transport.LeanIn.Dispatch.start executor config)
+  let sid ← boundedDispatch clock
+    (Episode.subscribeWithHandler episode hdSubject handler SubscriptionAffinity.bound)
+  let _ ← boundedDispatch clock (Episode.flush episode)
+  pure (episode, sid)
+
+/-- Close the episode through the public close and waitClosed routes. -/
+private def hdEpisodeClose (clock : Runtime.Clock) (episode : Episode) :
+    Task.EAsync IO.Error Unit := do
+  let _ ← boundedDispatch clock (Episode.close episode)
+  let _ ← boundedDispatch clock (Episode.waitClosed episode)
+  pure ()
+
+/-- Render the post-unsubscribe observation for a relation detail. The closed
+state is informational: the relation still judges the recorded sequence. -/
+private def hdRenderObservation : Option SubscriptionObservation → String
+  | none => "none"
+  | some obs =>
+    s!"some(sid={repr obs.sid}, queued={obs.queued}, received={obs.received}, \
+delivered={obs.delivered}, inFlight={obs.inFlight}, faults={obs.faults})"
+
+/-- Withdraw the subscription through the public unsubscribe route and read the
+owner-held observation afterwards. -/
+private def hdWithdraw (clock : Runtime.Clock) (episode : Episode) (sid : String) :
+    Task.EAsync IO.Error String := do
+  let _ ← boundedDispatch clock (Episode.unsubscribe episode sid)
+  let observed ← boundedDispatch clock (Episode.observeSubscription episode sid)
+  pure (hdRenderObservation observed)
+
+/-- Run the episode carrier: establish the bound subscription on its own
+persistent carrier loop, report readiness, wait for the driver's withdraw
+signal, unsubscribe and report the post-unsubscribe observation, wait for the
+driver's finish signal, then close the episode and report the close outcome. -/
+private def hdEpisodeRun {cap : Nat} (tag : String) (port : UInt16)
+    (executor : Sched.Executor LeanIn.Task.Item cap)
+    (handler : DeliveryHandler)
+    (withdraw : LeanIn.Task.Task Unit)
+    (withdrawn : IO.Promise (Except String String))
+    (finish : LeanIn.Task.Task Unit)
+    (ready : IO.Promise (Except String Unit))
+    (closed : IO.Promise (Except String Unit)) : IO Unit := do
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let readySent ← IO.mkRef false
+  let reportReady (result : Except String Unit) : IO Unit := do
+    if !(← readySent.get) then
+      readySent.set true
+      IO.Promise.resolve result ready
+  let outcome : Except String Unit ← try
+      Runtime.withCarrierLoop fun loop => do
+        let setup ← Runtime.runOn loop executor
+          (hdEpisodeSetup executor clock port handler)
+        match setup with
+        | .error error => pure (Except.error s!"{tag}: {error}")
+        | .ok (episode, sid) => do
+          reportReady (.ok ())
+          let _ ← Runtime.runOn loop executor (LeanIn.Task.Async.await withdraw)
+          let withdrawResult ← Runtime.runOn loop executor (hdWithdraw clock episode sid)
+          match withdrawResult with
+          | .error error =>
+              let message := s!"{tag}: the unsubscribe step failed: {error}"
+              IO.Promise.resolve (.error message) withdrawn
+              pure (Except.error message)
+          | .ok observed => do
+              IO.Promise.resolve (.ok observed) withdrawn
+              let _ ← Runtime.runOn loop executor (LeanIn.Task.Async.await finish)
+              let closeResult ← Runtime.runOn loop executor (hdEpisodeClose clock episode)
+              match closeResult with
+              | .ok () => pure (.ok ())
+              | .error error => pure (.error s!"{tag}: the close step failed: {error}")
+    catch error => pure (Except.error s!"{tag}: the carrier loop failed: {error}")
+  match outcome with
+  | .ok () => IO.Promise.resolve (.ok ()) closed
+  | .error message =>
+    reportReady (.error message)
+    IO.Promise.resolve (.error message) closed
+
+/-- Build the HD relations from the subscription's recorded payload sequence
+and the post-unsubscribe observation detail. -/
+private def hdRelations (delivered : List String) (observed : String) : List Relation :=
+  let sent := hdSentPayloads
+  let orderOk := delivered == sent
+  let missing := sent.filter (fun payload => !delivered.contains payload)
+  let duplicated := sent.filter (fun payload =>
+    (delivered.filter (fun item => item == payload)).length > 1)
+  let unexpected := delivered.filter (fun item => !sent.contains item)
+  let perPayloadOnce :=
+    sent.all (fun payload => (delivered.filter (fun item => item == payload)).length == 1)
+  let onceOk :=
+    perPayloadOnce && missing.isEmpty && duplicated.isEmpty && unexpected.isEmpty &&
+      delivered.length == sent.length
+  [ { name := "end-to-end-order-preserved",
+      holds := orderOk,
+      detail := s!"sent sequence {repr sent} ({sent.length} payloads); delivered sequence \
+{repr delivered} ({delivered.length} payloads); delivered equals sent = {orderOk}" },
+    { name := "exactly-once-delivery",
+      holds := onceOk,
+      detail := s!"sent {sent.length} payloads, recorded {delivered.length}; every sent payload \
+recorded exactly once = {perPayloadOnce}; missing {repr missing}, duplicated {repr duplicated}, \
+unexpected {repr unexpected}; observeSubscription after unsubscribe returned {observed}" } ]
+
+/-- Wrap the recording group handler so the completing delivery resolves
+`returned` once the handler body has returned. The resolve fires only after the
+call that reaches `target` returns, so an earlier delivery cannot satisfy the
+wait. -/
+private def hdRecordingHandlerReturned
+    (log : Std.Mutex (List String)) (total : Std.Mutex Nat) (target : Nat)
+    (complete : IO.Promise Unit) (returned : IO.Promise Unit) : DeliveryHandler :=
+  let inner :=
+    NatsTransportLeanInTest.DispatchPeers.recordingGroupHandler log total target complete
+  fun message => do
+    inner message
+    let reached : Bool ← Task.Async.ofIO (total.atomically do
+      let current ← get
+      pure (current >= target))
+    if reached then
+      Task.Async.ofIO (do
+        let _ ← IO.Promise.resolve () returned
+        pure ())
+    else pure ()
+
+/-- Run the HD scenario against one real loopback broker: one dedicated episode
+carrier subscribes a bound recording handler, one dedicated caller carrier
+pipelines the 50 ordered publishes with one final flush, and after the recording
+completes the driver closes the subscription through public `Episode.unsubscribe`,
+awaits the completing handler's return, samples the recorded payloads, and only
+then closes the episode. -/
+private def hdScenario (broker : HqBroker) : IO (List Relation) := do
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let callerExecutor ← Sched.Executor.new LeanIn.Task.Item 1024 1
+  let log ← Std.Mutex.new ([] : List String)
+  let total ← Std.Mutex.new (0 : Nat)
+  let complete ← IO.Promise.new (α := Unit)
+  let returned ← IO.Promise.new (α := Unit)
+  let handler :=
+    hdRecordingHandlerReturned log total hdSentPayloads.length complete returned
+  let withdraw ← hqNewTask Unit
+  let withdrawn ← IO.Promise.new (α := Except String String)
+  let finish ← hqNewTask Unit
+  let ready ← IO.Promise.new (α := Except String Unit)
+  let closed ← IO.Promise.new (α := Except String Unit)
+  let carrier ← IO.asTask
+    (hdEpisodeRun "episode" broker.port executor handler withdraw withdrawn finish ready closed)
+    _root_.Task.Priority.dedicated
+  let readyDeadline := (← IO.monoMsNow) + hdBoundMs
+  let readyOutcome ← hqAwaitPromiseBefore readyDeadline ready
+  match readyOutcome with
+  | some (.ok ()) => pure ()
+  | some (.error message) => throw (IO.userError s!"the episode: {message}")
+  | none => throw (IO.userError "the episode did not subscribe within the bound")
+  let callerStarted ← IO.Promise.new (α := Except String Unit)
+  let callerDone ← IO.Promise.new (α := Except String Unit)
+  let callerTask ← IO.asTask
+    (hqCallerRun broker.port callerExecutor hdSubject hdSentPayloads callerStarted callerDone)
+    _root_.Task.Priority.dedicated
+  let startedDeadline := (← IO.monoMsNow) + hdBoundMs
+  let startedOutcome ← hqAwaitPromiseBefore startedDeadline callerStarted
+  match startedOutcome with
+  | some (.ok ()) => pure ()
+  | some (.error message) => throw (IO.userError s!"the caller: {message}")
+  | none => throw (IO.userError "the caller client did not start within the bound")
+  let doneDeadline := (← IO.monoMsNow) + hdBoundMs
+  let doneOutcome ← hqAwaitPromiseBefore doneDeadline callerDone
+  match doneOutcome with
+  | some (.ok ()) => pure ()
+  | some (.error message) => throw (IO.userError s!"the caller: {message}")
+  | none => throw (IO.userError "the caller did not publish within the bound")
+  let deliveryDeadline := (← IO.monoMsNow) + hdDeliveryBoundMs
+  let completed ← hqAwaitPromiseBefore deliveryDeadline complete
+  LeanIn.Task.Join.resolve withdraw.cell (Runtime.sharedPush executor) ()
+  let withdrawDeadline := (← IO.monoMsNow) + hdBoundMs
+  let withdrawOutcome ← hqAwaitPromiseBefore withdrawDeadline withdrawn
+  let observed ← match withdrawOutcome with
+    | some (.ok observed) => pure observed
+    | some (.error message) => throw (IO.userError s!"the episode: {message}")
+    | none => throw (IO.userError "the unsubscribe did not complete within the bound")
+  if completed.isSome then
+    let returnedDeadline := (← IO.monoMsNow) + hdBoundMs
+    let returnedOutcome ← hqAwaitPromiseBefore returnedDeadline returned
+    match returnedOutcome with
+    | some () => pure ()
+    | none => throw (IO.userError "the completing handler did not return within the bound")
+  else pure ()
+  let delivered ← NatsTransportLeanInTest.DispatchPeers.recordedPayloadTexts log
+  LeanIn.Task.Join.resolve finish.cell (Runtime.sharedPush executor) ()
+  let closeDeadline := (← IO.monoMsNow) + hdBoundMs
+  let closedOutcome ← hqAwaitPromiseBefore closeDeadline closed
+  match closedOutcome with
+  | some (.ok ()) => pure ()
+  | some (.error message) => throw (IO.userError s!"the episode: {message}")
+  | none => throw (IO.userError "the episode did not close within the bound")
+  match ← IO.wait carrier with
+  | .error error => throw (IO.userError s!"the episode carrier failed: {error}")
+  | .ok () => pure ()
+  match ← IO.wait callerTask with
+  | .error error => throw (IO.userError s!"the caller carrier failed: {error}")
+  | .ok () => pure ()
+  pure (hdRelations delivered observed)
+
+/-- Report the HD relations with `HD|` lines and the result line. -/
+private def reportHd (relations : List Relation) : IO UInt32 := do
+  for relation in relations do
+    IO.println s!"HD|{relation.name}|{if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
+  let failed := relations.filter (fun relation => !relation.holds)
+  if failed.isEmpty then
+    IO.println s!"HD|result|PASS|{relations.length} relations"
+  else
+    IO.println s!"HD|result|FAIL|{failed.length} of {relations.length} relations failed"
+  (← IO.getStdout).flush
+  return if failed.isEmpty then 0 else 1
+
+/-- Report an HD setup failure: the run never reached its observations. -/
+private def hdSetupFailure (message : String) : IO UInt32 := do
+  IO.eprintln s!"HD|setup|{message}"
+  (← IO.getStdout).flush
+  return 2
+
+/-- The `hd` selector. -/
+private def runHd : IO UInt32 := do
+  unless ← hdCheckBrokerVersion do return 2
+  let outcome : Except IO.Error (List Relation) ← try
+      let relations ← withHqBroker fun broker => hdScenario broker
+      pure (Except.ok relations)
+    catch error => pure (Except.error error)
+  match outcome with
+  | .error error => hdSetupFailure s!"hd: {error}"
+  | .ok relations => reportHd relations
+
 end NatsTransportLeanInTest.ContractDispatch
 
 open NatsTransportLeanInTest.ContractDispatch
@@ -2711,6 +2978,7 @@ def main (args : List String) : IO UInt32 :=
   | ["hw"] => runHw
   | ["hf"] => runHf
   | ["hq"] => runHq
+  | ["hd"] => runHd
   | selector => do
     IO.eprintln s!"EC|setup|unknown selector {selector}"
     return 2
