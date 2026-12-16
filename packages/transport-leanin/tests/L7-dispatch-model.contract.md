@@ -392,3 +392,106 @@ waiter's continuation on the resolving step's route (`Task/Basic.lean:1444-1445`
 `Join.deliver push w v`; `Task/Basic.lean:1686-1702` `Task.Async.await`; and
 the channel wake routing at `Task/Sync.lean:123-160` and
 `Task/Sync.lean:198-221`).
+
+### hw — the not-yet-scheduled window applies the bounded-with-drop policy
+
+The `hw` selector prints one `HW|<relation>|PASS|…` or `HW|<relation>|FAIL|…`
+line per relation and ends with `HW|result|PASS|<n> relations` or
+`HW|result|FAIL|<failed> of <n> relations failed`. It exits `0` when every
+relation holds, `1` when a relation fails, and `2` when the run could not reach
+its observations (a listener, a watchdog bound, a start, a subscribe, a
+flush, an observation, a first take, an acknowledgement, a close, or a
+runtime-loop failure).
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch hw'
+```
+
+- **Actor:** a test caller driving the public pull delivery surface —
+  `Nats.Transport.LeanIn.Dispatch.start`, then
+  `Episode.subscribePull episode "dispatch.hw.subject" none options` with
+  `options` carrying a bounded-with-drop policy (`queueCapacity := 2`,
+  `queuePolicy := .dropNewest`, no byte cap), and a pull loop of
+  `PullSubscription.take` and `PullSubscription.ack` — against a byte-scripted
+  loopback TCP peer that speaks the NATS handshake and one subscription and
+  delivers N = 5 sequence-numbered payloads (`"hw-1"` through `"hw-5"`) as
+  `MSG` frames for the recorded sid once that `SUB` is observed; no broker and
+  no external system is contacted.
+- **Boundary:** the public pull delivery surface (`Episode.subscribePull`,
+  `PullSubscription.take`, `PullSubscription.ack`) and the read-only
+  `Episode.observeSubscription` snapshot (`SubscriptionObservation` in
+  `Dispatch.lean`). The owner loop, the capacity-one wake channel, the one-slot
+  in-flight message cell, the core queue's internal transitions, and the
+  `slowConsumer` event plumbing are implementation sites and are never asserted
+  directly; the policy's accounting and the delivered sequence are observed at
+  the public surface.
+- **Given:** one controlled loopback listener on an OS-chosen port; the peer
+  greets with one `INFO`, answers the handshake `PING` with `PONG`, records the
+  subscription's `SUB` sid, and once that `SUB` is observed writes all
+  N = 5 `MSG` frames for the sid in one whole buffer before answering any later
+  `PING`; the caller knows this subscription's sid from the peer's recorded
+  `SUB`; the episode's `Config.recovery` disables redial on an established
+  loss; the watchdog is a setup bound only. The pull home has no receiver until
+  the caller's first `PullSubscription.take`, so the messages stay at the core
+  queue head under the subscribe-time policy until that first take.
+- **When:** the caller starts the episode and subscribes the pull home with no
+  receiver under the capacity-k (`k = 2`) `dropNewest` policy; the peer writes
+  the N = 5 sequence-numbered payloads (`"hw-1"` through `"hw-5"`) once it has
+  observed the `SUB`, and the caller awaits public `Episode.flush` so every
+  arrival is applied before sampling; the caller then reads
+  `Episode.observeSubscription episode sid` before its first `take`, runs a
+  take/ack loop for the retained count calling `PullSubscription.take` and
+  `PullSubscription.ack` and recording each payload, and closes the episode.
+- **Then:** before the first take, the subscription observation for this sid
+  reports the retained set bounded by the policy — `queued = k` (bounded by k),
+  nothing delivered (`delivered = 0`, `inFlight` false), no block slot, and the
+  observation bound to the subscribed sid (`retained-set-bounded`); the
+  observation accounts for exactly N arrivals with `received = N = 5`,
+  `dropped = N − k = 3` and the slow-consumer edge reported (`slowConsumer`
+  true with at least one report), with both operands bound to this sid's
+  observation (`drops-counted`); and the take loop's delivered sequence matches
+  the retained sequence — the pulled payloads equal the retained first k
+  (`["hw-1", "hw-2"]`) in wire order, with the dropped suffix (`"hw-3"` through
+  `"hw-5"`) absent (`retained-deliver-in-order-after-start`). The window is
+  deterministic: the caller's first `take` happens only after the observation
+  sampling, so no scheduling decides which arrivals are retained or dropped.
+  The peer's frames are written on the observed `SUB` wire event in one whole
+  batch, never on a sleep or elapsed time; a timeout is a watchdog that turns a
+  hang into a failure, never the `Then`. With N > k the queue capacity is
+  exceeded and the drop path engaged, so a policy that did not apply would
+  report `dropped = 0` and `queued = N` and deliver past the retained set.
+
+**Why (and the subscribe-time policy decision):** `Nats.Options` is carried by
+the subscribe control into the core session's interest. Its default is a
+bounded queue — `queueCapacity := 64`, `queuePolicy := .dropNewest`, no byte
+cap — and this contract pins the bounded-with-drop decision at the subscribe
+site: `queueCapacity` and `queuePolicy` are chosen at subscribe time, kept on
+the core interest, and applied by the core `Queue.receive` on every arriving
+message; capacity and byte-cap drops are counted by the core `dropped` counter
+with its edge-triggered `slowConsumer` signal, and the retained messages stay
+in the core subscription queue (C45–C49 remain the store contract). The
+dispatch owner holds no second queue: it peeks the core head, offers it to a
+ready home, and dequeues through the core `dequeue` transition only after the
+offer is accepted, so messages waiting for a handler stay at the core queue
+head and are re-offered when the home is ready. `block` is a compatibility
+policy only — one pending message outside the queue, later arrivals counted as
+drops — not per-subscription backpressure, and whole-connection read
+withholding is not offered by this transport. The push side's window between
+subscribe and the handler's first run is scheduler-dependent — the handler's
+first run can park after marking entry, so the owner may offer the head while
+later arrivals fill the queue, and the peer's single write does not guarantee a
+single transport read — so its accounting invariants are pinned by the core
+queue proofs and the `ha`/`ar` delivery relations rather than by exact
+retained/drop counts here; this pull variant is that window's deterministic
+pin, with the caller's first `take` controlling when the window closes.
+
+**Reachability (`new surface` at `7fd1402`).** The intended external boundary —
+the dispatch episode's subscribe-time policy surface and
+`Episode.observeSubscription` / `SubscriptionObservation` — is absent at
+`7fd1402` under any name, so there is no pre-change observation and no red
+reconstruction. The base's equivalent boundary is the shell's serving path,
+which holds not-yet-consumed messages in the unbounded `Mailbox` with no
+policy application and no drop counting.

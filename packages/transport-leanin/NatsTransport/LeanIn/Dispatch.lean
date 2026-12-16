@@ -84,6 +84,22 @@ computation parks on the channel, takes the offered message, and acknowledges it
 A shared subscription has no per-subscription order promise: the owner rotates
 over ready pool mailboxes and withholds the head when no worker is ready.
 
+**Backpressure and the not-yet-scheduled window.** The subscribe-time
+`Nats.Options` (`queueCapacity`, optional `queueByteCap`, and `queuePolicy`
+`dropNewest`/`dropOldest`/`block`) is carried by the subscribe control into the
+core session's interest, and every arriving message is admitted through the
+core `Queue.receive` policy: capacity and byte-cap drops are counted by the
+core `dropped` counter with its edge-triggered `slowConsumer` signal, while the
+retained messages stay in the core subscription queue (C45-C49 remain the store
+contract). The dispatch owner holds no second queue: it peeks the core head,
+offers it to a ready home, and dequeues through the core `dequeue` transition
+only after the offer is accepted; messages waiting for a handler therefore stay
+at the core queue head and are re-offered when the home is ready. `block` is a
+compatibility policy only (one pending message outside the queue, later
+arrivals counted as drops), not per-subscription backpressure; whole-connection
+read withholding is not offered by this transport. `Episode.observeSubscription`
+exposes a read-only owner-lane snapshot of these counters and signals.
+
 **The bounded return channel.** One bounded `ReturnItem` channel per connection
 is owned by the episode and the owner loop is its sole receiver. A handler
 sends its result with a blocking `Channel.send` (`.closed`/`.full` is visible,
@@ -285,6 +301,26 @@ structure ReturnItem where
   fail : Bool → ReturnFailure → IO Unit := fun _ _ => pure ()
   beforePublication : LeanIn.Task.Async Unit := pure ()
 
+/-- A read-only snapshot of one subscription's delivery state, taken in the
+owner lane without changing any runtime decision. `queued` is the core
+subscription queue depth (not counting an offer in flight), `blocked` reports
+the `block` policy's single pending message, `received`/`delivered`/`dropped`
+are the core queue's counters, `slowConsumer` records whether a rising-edge
+slow-consumer report has been observed for this subscription on this episode,
+`slowConsumerReports` is that report count, and `inFlight` reports whether the
+subscription's home currently holds one unacknowledged delivery. -/
+structure SubscriptionObservation where
+  sid : String
+  queued : Nat
+  blocked : Bool
+  received : Nat
+  delivered : Nat
+  dropped : Nat
+  slowConsumer : Bool
+  slowConsumerReports : Nat
+  inFlight : Bool
+  deriving Repr, BEq, DecidableEq, Inhabited
+
 /-- One owner-created pull home. The caller's own computation is the single
 receiver: it parks on the wake channel, takes the one in-flight slot message,
 runs its work, and acknowledges. The core subscription queue remains the only
@@ -393,6 +429,9 @@ private structure SubscriptionRecord where
   /-- The synthetic context a push handler runs under; its push routes to the
   connection owner's shared wake route. -/
   handlerCtx : Option LeanIn.Task.Ctx := none
+  /-- How many rising-edge slow-consumer reports this episode observed for the
+  subscription. Observation data only; no runtime decision reads it. -/
+  slowConsumerReports : Nat := 0
 
 /-- One bounded mailbox in the stateless shared pool. `ready` means its single
 receiver has announced that it is about to park and the mailbox is empty. -/
@@ -429,6 +468,8 @@ private inductive Control where
   | flush (cell : LeanIn.Task.Join (Except Error Unit))
   | close (cell : LeanIn.Task.Join (Except Error Unit))
   | host (action : IO Unit) (cell : LeanIn.Task.Join (Except Error Unit))
+  | observe (sid : String)
+      (cell : LeanIn.Task.Join (Except Error (Option SubscriptionObservation)))
   | homeReady (sid : String)
   | homeDone (sid : String)
 
@@ -864,6 +905,25 @@ private def setSubscriptionFlags (engine : Engine) (sid : String)
         if record.sid == sid then
           { record with ready := ready, inFlight := inFlight }
         else record }
+
+/-- Observe one subscription from the owner state without changing it. Returns
+`none` when the sid has no live subscription. -/
+private def observeSubscriptionIn (engine : Engine) (sid : String) :
+    Option SubscriptionObservation := do
+  let record ← engine.subscriptions.find? (fun record => record.sid == sid)
+  let interest ← engine.session.interests.find?
+    (fun interest => interest.subscription.sid == sid)
+  let subscription := interest.subscription
+  pure
+    { sid := sid
+      queued := subscription.queue.length
+      blocked := subscription.blocked.isSome
+      received := subscription.received
+      delivered := subscription.delivered
+      dropped := subscription.dropped
+      slowConsumer := record.slowConsumerReports > 0
+      slowConsumerReports := record.slowConsumerReports
+      inFlight := record.inFlight }
 
 /-- Update one shared worker's readiness in the owner state. -/
 private def setWorkerReady (engine : Engine) (workerId : Nat) (ready : Bool) : Engine :=
@@ -1339,10 +1399,20 @@ private partial def runEffects (pc : ByteTransport) (engine : Engine) :
     | .deliver sid msg =>
         let _ ← pinnedIO (engine.hooks.onDeliver sid msg)
         runEffects pc engine rest
+    | .event (.slowConsumer sid) =>
+        -- Count the core queue's rising-edge report for the read-only
+        -- observation surface; no owner transition is changed.
+        let engine :=
+          { engine with
+              subscriptions := engine.subscriptions.map fun record =>
+                if record.sid == sid then
+                  { record with slowConsumerReports := record.slowConsumerReports + 1 }
+                else record }
+        runEffects pc engine rest
     | .event _ =>
-        -- Recoverable server reports and the queue's slow-consumer/suspended
-        -- signals are not exposed by this slice; the owner never parks on an
-        -- unread report mailbox while it is the sole socket writer.
+        -- Recoverable server reports and the suspended signal are not exposed
+        -- as a mailbox; the owner never parks on an unread report while it is
+        -- the sole socket writer.
         runEffects pc engine rest
     | .settle _ =>
         pure (.stopped engine
@@ -1509,6 +1579,9 @@ private def applyControl (pc : ByteTransport) (resources : Resources)
   | .host action cell =>
       pinnedIO action
       let _ ← pinnedResolve cell (.ok ())
+      pure (.live engine)
+  | .observe sid cell =>
+      let _ ← pinnedResolve cell (.ok (observeSubscriptionIn engine sid))
       pure (.live engine)
 
 /-- Drain every control item already queued in the bounded channel, without
@@ -1950,6 +2023,9 @@ private def failControl (error : Error) (control : Control) : LeanIn.Task.Async 
   | .host _ cell =>
       let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst? cell push (.error error))
       pure ()
+  | .observe _ cell =>
+      let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst? cell push (.error error))
+      pure ()
   | .homeReady _ => pure ()
   | .homeDone _ => pure ()
 
@@ -2373,7 +2449,10 @@ private def subscribeCore (episode : Episode) (subject : String)
 
 /-- Subscribe to a subject and bind its owner-created delivery home to `handler`.
 The returned sid is the session's allocation once the `SUB` is on the wire and
-the home exists. `.bound` gives the subscription one dedicated per-home worker
+the home exists. `options` is the subscribe-time core queue policy stored on the
+session interest and applied by the core `Queue.receive` on every arriving
+message; the owner offers only the core queue head, one unacknowledged delivery
+per bound home. `.bound` gives the subscription one dedicated per-home worker
 thread that runs its handler bodies off the connection owner lane; `.shared`
 declares the subscription stateless and serves it from the episode's fixed
 shared worker pool. A bound home delivers at most one unacknowledged message at
@@ -2437,6 +2516,17 @@ resolves. -/
 def unsubscribe (episode : Episode) (sid : String) :
     LeanIn.Task.EAsync Error Unit :=
   unsubscribeWith episode sid (pure ())
+
+/-- Read-only observation of one subscription's owner-held delivery state:
+its core queue depth, blocked policy slot, received/delivered/dropped counters,
+rising-edge slow-consumer report flag/count, and home in-flight bit. Returns
+`none` for an unknown or withdrawn sid; it submits one owner-lane read and
+changes no runtime decision. -/
+def observeSubscription (episode : Episode) (sid : String) :
+    LeanIn.Task.EAsync Error (Option SubscriptionObservation) := do
+  let cell ← liftIO (LeanIn.Task.Join.new :
+    IO (LeanIn.Task.Join (Except Error (Option SubscriptionObservation))))
+  submitControl episode (Control.observe sid cell) cell
 
 /-- Run one owner-lane action and settle once it has run. The action receives no
 owner state; a serving route uses its private cells to carry results. -/

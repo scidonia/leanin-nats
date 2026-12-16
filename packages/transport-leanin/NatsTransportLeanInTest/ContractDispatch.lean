@@ -1574,6 +1574,241 @@ private def runHc : IO UInt32 := do
   | .error error => hcSetupFailure s!"the scenario computation failed: {error}"
   | .ok relations => reportHc relations
 
+/-! ## `HW` — the not-yet-scheduled window applies the bounded-with-drop policy -/
+
+/-- The subject the HW subscription receives on. -/
+private def hwSubject : String := "dispatch.hw.subject"
+
+/-- The bounded queue capacity carried by the subscription's `Nats.Options`. -/
+private def hwQueueCapacity : Nat := 2
+
+/-- The number of sequence-numbered messages the peer delivers: N > k. -/
+private def hwMessageCount : Nat := 5
+
+/-- The sequence-numbered payloads the peer delivers, in wire order. -/
+private def hwPayloads : List String :=
+  (List.range hwMessageCount).map (fun index => s!"hw-{index + 1}")
+
+/-- One `MSG` frame batch for the delivered payloads, in wire order. -/
+private def hwFrameBatch (subject sid : String) (payloads : List String) : ByteArray :=
+  payloads.foldl (fun acc payload => acc ++ arFrameLine subject sid payload) ByteArray.empty
+
+/-- Resolve the peer's recorded subscription sid from its own read loop. -/
+private def hwResolveSid (cell : Task.Join String) (sid : String) : Task.EAsync IO.Error Unit :=
+  Task.EAsync.ofAsync (show Task.Async Unit from do
+    let push ← Task.Async.push
+    let _ ← Task.Async.ofIO (Task.Join.resolveFirst? cell push sid)
+    pure ())
+
+/-- A controlled loopback peer for the HW scenario: it greets, answers the
+handshake, records the subscription's `SUB` sid, and once that `SUB` is observed
+writes all N `MSG` frames in one whole buffer before answering any later flush
+`PING`. -/
+private structure HwPeer where
+  listener : Runtime.Listener
+  port : UInt16
+  /-- Resolved with the sid the peer read from the subscription's `SUB`. -/
+  sidCell : Task.Join String
+
+/-- Bind a loopback listener on an ephemeral port. Nothing is served until
+`serve` runs on the scenario's carrier loop. -/
+private def HwPeer.start : IO HwPeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ContractDispatch: the HW loopback listener was bound to an IPv6 address")
+  let sidCell ← (Task.Join.new : IO (Task.Join String))
+  return { listener := listener, port := port, sidCell := sidCell }
+
+/-- Read the client's command lines. `PING` is answered with `PONG`; on the
+`SUB` for the HW subject the peer records the sid and writes all N `MSG` frames
+in one buffer. -/
+private partial def HwPeer.readCommands (p : HwPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) (buffer : ByteArray) : Task.EAsync IO.Error Unit := do
+  match splitPeerLine buffer with
+  | some (line, rest) =>
+    if line.startsWith "CONNECT " then
+      HwPeer.readCommands p hooks conn rest
+    else if line == "PING" then do
+      let _ ← Runtime.Conn.send conn hooks peerPongLine
+      HwPeer.readCommands p hooks conn rest
+    else if line.startsWith "SUB " then
+      match arWakeParseSub line with
+      | some (subject, sid) =>
+        if subject == hwSubject then do
+          let _ ← Runtime.Conn.send conn hooks (hwFrameBatch subject sid hwPayloads)
+          hwResolveSid p.sidCell sid
+          HwPeer.readCommands p hooks conn rest
+        else
+          HwPeer.readCommands p hooks conn rest
+      | none => HwPeer.readCommands p hooks conn rest
+    else
+      HwPeer.readCommands p hooks conn rest
+  | none =>
+    match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
+    | .ok none => pure ()
+    | .ok (some bytes) =>
+      HwPeer.readCommands p hooks conn (buffer ++ bytes)
+    | .error _ => pure ()
+
+/-- Serve one accepted connection: greet with `INFO` and read the client's
+commands. -/
+private def HwPeer.serveConnection (p : HwPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  let _ ← Runtime.Conn.send conn hooks peerInfoLine
+  HwPeer.readCommands p hooks conn ByteArray.empty
+
+/-- Accept connections until the runtime stops, serving each on its own task. -/
+private partial def HwPeer.serve (p : HwPeer) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Unit := do
+  let conn ← Runtime.Listener.accept p.listener hooks
+  let _ ← Task.MonadAsync.spawn (HwPeer.serveConnection p hooks conn)
+  HwPeer.serve p hooks
+
+/-- Park the caller's computation in `PullSubscription.take` under the watchdog
+setup bound; the watchdog turns a hang into a setup failure and is never a
+relation. -/
+private def hwTakeBounded (clock : Runtime.Clock) (subscription : PullSubscription) :
+    Task.EAsync IO.Error (Option Nats.Msg) := do
+  let action : Task.EAsync IO.Error (Option Nats.Msg) :=
+    Task.EAsync.ofAsync (PullSubscription.take subscription)
+  match ← withWatchdog clock action with
+  | none =>
+    throw (IO.userError
+      "ContractDispatch: the HW pull take did not complete within the watchdog bound")
+  | some (.ok message?) => pure message?
+  | some (.error error) => throw error
+
+/-- Acknowledge one pulled message under the watchdog setup bound. -/
+private def hwAckBounded (clock : Runtime.Clock) (subscription : PullSubscription) :
+    Task.EAsync IO.Error Unit := do
+  let action : Task.EAsync IO.Error Unit :=
+    Task.EAsync.ofAsync (PullSubscription.ack subscription)
+  match ← withWatchdog clock action with
+  | none =>
+    throw (IO.userError
+      "ContractDispatch: the HW pull ack did not complete within the watchdog bound")
+  | some (.ok ()) => pure ()
+  | some (.error error) => throw error
+
+/-- The caller's take/ack loop for the retained messages: take one message,
+record its payload, and acknowledge it before the next take. A closed home ends
+the loop with the payloads already taken. -/
+private partial def hwPullRetained (clock : Runtime.Clock) (subscription : PullSubscription)
+    (remaining : Nat) (received : List String) :
+    Task.EAsync IO.Error (List String) := do
+  if remaining == 0 then
+    pure received
+  else do
+    let message? ← hwTakeBounded clock subscription
+    match message? with
+    | some message =>
+      let payload := (String.fromUTF8? message.payload.toByteArray).getD ""
+      hwAckBounded clock subscription
+      hwPullRetained clock subscription (remaining - 1) (received ++ [payload])
+    | none => pure received
+
+/-- Build the HW relations from the subscription observation taken before the
+first take and the payloads the take/ack loop delivered. -/
+private def hwRelations (sid : String) (observed : Option SubscriptionObservation)
+    (pulled : List String) : List Relation :=
+  let k := hwQueueCapacity
+  let n := hwMessageCount
+  let retainedExpected := hwPayloads.take k
+  let droppedExpected := hwPayloads.drop k
+  let droppedAbsent := droppedExpected.all (fun payload => !pulled.contains payload)
+  let deliverOk := pulled == retainedExpected && droppedAbsent
+  match observed with
+  | none =>
+    [ { name := "retained-set-bounded", holds := false,
+        detail := s!"observeSubscription {repr sid} returned none" },
+      { name := "drops-counted", holds := false,
+        detail := s!"observeSubscription {repr sid} returned none; expected received={n}, \
+dropped={n - k}, slowConsumer reported" },
+      { name := "retained-deliver-in-order-after-start", holds := deliverOk,
+        detail := s!"take loop delivered {repr pulled}; expected retained sequence \
+{repr retainedExpected}; dropped payloads {repr droppedExpected} absent = {droppedAbsent}" } ]
+  | some obs =>
+    let boundedOk := obs.sid == sid && obs.queued == k && obs.queued <= k &&
+      obs.delivered == 0 && !obs.inFlight && !obs.blocked
+    let dropsOk := obs.sid == sid && obs.received == n && obs.dropped == n - k &&
+      obs.slowConsumer && obs.slowConsumerReports >= 1
+    [ { name := "retained-set-bounded", holds := boundedOk,
+        detail := s!"sid {repr obs.sid} (subscribed {repr sid}): queued={obs.queued}, \
+inFlight={obs.inFlight}, delivered={obs.delivered}, blocked={obs.blocked}; policy capacity k={k}" },
+      { name := "drops-counted", holds := dropsOk,
+        detail := s!"sid {repr obs.sid}: received={obs.received}, dropped={obs.dropped}, \
+expected dropped = N-k = {n - k} with received = N = {n}; slowConsumer={obs.slowConsumer}, \
+slowConsumerReports={obs.slowConsumerReports}" },
+      { name := "retained-deliver-in-order-after-start", holds := deliverOk,
+        detail := s!"take loop delivered {repr pulled}; expected retained sequence \
+{repr retainedExpected}; dropped payloads {repr droppedExpected} absent = {droppedAbsent}" } ]
+
+/-- The HW scenario body: start one episode, subscribe the caller-owned pull
+home under a bounded-with-drop policy (capacity k, `dropNewest`) with no
+receiver, let the peer deliver N > k numbered messages, flush so every arrival
+is applied before sampling, observe the subscription before the first take,
+then take and acknowledge the retained messages in wire order and close. -/
+private def hwBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (peer : HwPeer) (hooks : Runtime.Hooks) (clock : Runtime.Clock) :
+    Task.EAsync IO.Error (List Relation) := do
+  let _ ← Task.MonadAsync.spawn (HwPeer.serve peer hooks)
+  let config : Config :=
+    { address := Runtime.loopback peer.port
+      recovery := { allowReconnect := false } }
+  let episode ← boundedDispatch clock
+    (Nats.Transport.LeanIn.Dispatch.start executor config)
+  let options : Nats.Options :=
+    { queueCapacity := hwQueueCapacity, queuePolicy := .dropNewest }
+  let subscription ← boundedDispatch clock
+    (Episode.subscribePull episode hwSubject none options)
+  let sid ← arAwaitBounded clock peer.sidCell "peer subscription sid"
+  let _ ← boundedDispatch clock (Episode.flush episode)
+  let observed ← boundedDispatch clock (Episode.observeSubscription episode sid)
+  let pulled ← hwPullRetained clock subscription hwQueueCapacity []
+  let _ ← boundedDispatch clock (Episode.close episode)
+  let _ ← boundedDispatch clock (Episode.waitClosed episode)
+  pure (hwRelations sid observed pulled)
+
+/-- Report the HW relations with `HW|` lines and the result line. -/
+private def reportHw (relations : List Relation) : IO UInt32 := do
+  for relation in relations do
+    IO.println s!"HW|{relation.name}|{if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
+  let failed := relations.filter (fun relation => !relation.holds)
+  if failed.isEmpty then
+    IO.println s!"HW|result|PASS|{relations.length} relations"
+  else
+    IO.println s!"HW|result|FAIL|{failed.length} of {relations.length} relations failed"
+  (← IO.getStdout).flush
+  return if failed.isEmpty then 0 else 1
+
+/-- Report an HW setup failure: the run never reached its observations. -/
+private def hwSetupFailure (message : String) : IO UInt32 := do
+  IO.eprintln s!"HW|setup|{message}"
+  (← IO.getStdout).flush
+  return 2
+
+/-- The `hw` selector. -/
+private def runHw : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome : Except IO.Error (List Relation) ←
+    try
+      try
+        Runtime.withCarrierLoop fun loop => do
+          let peer ← HwPeer.start
+          let body : Task.EAsync IO.Error (List Relation) :=
+            hwBody executor peer hooks clock
+          Runtime.runOn loop executor body
+      finally
+        stopRuntime "HW"
+    catch error => pure (Except.error error)
+  match outcome with
+  | .error error => hwSetupFailure s!"the scenario computation failed: {error}"
+  | .ok relations => reportHw relations
+
 end NatsTransportLeanInTest.ContractDispatch
 
 open NatsTransportLeanInTest.ContractDispatch
@@ -1586,6 +1821,7 @@ def main (args : List String) : IO UInt32 :=
   | ["ha"] => runHa
   | ["hb"] => runHb
   | ["hc"] => runHc
+  | ["hw"] => runHw
   | selector => do
     IO.eprintln s!"EC|setup|unknown selector {selector}"
     return 2
