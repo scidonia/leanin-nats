@@ -2,6 +2,7 @@ import Nats.Client.Session
 import Nats.Client.Recovery
 import Nats.Connection
 import Nats.Headers
+import Nats.Msg
 import LeanIn.Runtime.Net
 import LeanIn.Runtime.Time
 import LeanIn.Task.Sync
@@ -162,18 +163,35 @@ instance : ToString Error where
 
 /-! ## Private control vocabulary and owner state -/
 
+/-- Owner-lane hooks one serving route registers with the episode. Both run only
+inside the pinned owner loop; the transport supplies empty hooks when it only
+serves the public episode operations.
+
+`onDeliver` receives each message the session hands over for a subscription;
+`onEnd` runs once in the owner lane when the body reaches a terminal return
+(clean close or protocol failure), before the body settles. -/
+structure OwnerHooks where
+  /-- One message delivered to a subscription, run in the owner lane. -/
+  onDeliver : String → Nats.Msg → IO Unit := fun _ _ => pure ()
+  /-- The episode reached a terminal body return, run in the owner lane. -/
+  onEnd : IO Unit := pure ()
+
 /-- One control item a caller hands to the owner loop. Each carries the reply
 cell its caller waits on; the owner is the only receiver of the control channel
-and the only writer of the session. -/
+and the only writer of the session. The optional hooks run in the owner lane in
+the same step as the transition that precedes them. -/
 private inductive Control where
   | subscribe (subject : String) (queueGroup : Option String) (options : Nats.Options)
+      (onRegistered : String → IO Unit)
       (cell : LeanIn.Task.Join (Except Error String))
-  | unsubscribe (sid : String) (cell : LeanIn.Task.Join (Except Error Unit))
+  | unsubscribe (sid : String) (onForgotten : IO Unit)
+      (cell : LeanIn.Task.Join (Except Error Unit))
   | publish (subject : String) (replyTo : Option String) (payload : ByteArray)
       (headers : Option Nats.Headers.HeaderBlock)
       (cell : LeanIn.Task.Join (Except Error Unit))
   | flush (cell : LeanIn.Task.Join (Except Error Unit))
   | close (cell : LeanIn.Task.Join (Except Error Unit))
+  | host (action : IO Unit) (cell : LeanIn.Task.Join (Except Error Unit))
 
 /-- One public flush call waiting for the `PONG` that acknowledges its numbered
 `PING`. -/
@@ -196,6 +214,8 @@ private structure Resources where
   ready : LeanIn.Task.Join (Except Error Unit)
   /-- Resolved once with the episode's typed exit cause. -/
   closed : LeanIn.Task.Join (Except Error ExitCause)
+  /-- The serving route's owner-lane hooks; empty for a plain episode. -/
+  hooks : OwnerHooks := {}
 
 /-- Everything one connection episode keeps between owner-loop iterations: the
 pure session state carried as a value, the flush calls awaiting their `PONG`,
@@ -207,6 +227,8 @@ private structure Engine where
   flushWaiters : List FlushWaiter := []
   /-- Whether retained interests still need replaying on this connection. -/
   needsReplay : Bool := false
+  /-- Owner-lane hooks, carried through every iteration of the body. -/
+  hooks : OwnerHooks := {}
 
 /-- What survives one connection episode in a replacement.
 
@@ -252,7 +274,7 @@ private def witnessSession : Nats.Client.Session.State :=
 /-- The inert engine used only to witness that the partial owner loops' return
 types are nonempty. -/
 private def witnessEngine : Engine :=
-  { session := witnessSession }
+  { session := witnessSession, hooks := {} }
 
 private instance : Nonempty StepOutcome := ⟨StepOutcome.live witnessEngine⟩
 
@@ -403,9 +425,9 @@ private partial def runEffects (pc : LeanIn.Runtime.PinnedConn) (engine : Engine
         match ← sendBytes pc bytes with
         | .ok () => runEffects pc engine rest
         | .error error => pure (.stopped engine (.lost error))
-    | .deliver sid _ =>
-        pure (.stopped engine
-          (.protocol s!"dispatch: a delivery to subscription {sid} arrived before subscription homes exist"))
+    | .deliver sid msg =>
+        let _ ← pinnedIO (engine.hooks.onDeliver sid msg)
+        runEffects pc engine rest
     | .event _ =>
         -- Recoverable server reports and the queue's slow-consumer/suspended
         -- signals are not exposed by this slice; the owner never parks on an
@@ -431,6 +453,32 @@ private partial def runEffects (pc : LeanIn.Runtime.PinnedConn) (engine : Engine
         | none => pure (.stopped engine .ended)
         | some reason => pure (.stopped engine (.protocol reason))
 
+/-- Drain the queued head of every client interest in order, handing each
+delivered message to the owner hooks. The core subscription queue is the only
+store; the loop repeats until each interest's queue reports no head. -/
+private partial def dequeueInterest (pc : LeanIn.Runtime.PinnedConn) (engine : Engine)
+    (sid : String) : LeanIn.Runtime.Pinned StepOutcome := do
+  let (next, effects) := Nats.Client.Session.stepInput engine.session (.dequeue sid)
+  match effects with
+  | [] => pure (.live engine)
+  | _ =>
+      let engine := { engine with session := next }
+      match ← runEffects pc engine effects with
+      | .live engine => dequeueInterest pc engine sid
+      | .stopped engine stop => pure (.stopped engine stop)
+
+private partial def dequeueInterests (pc : LeanIn.Runtime.PinnedConn) (engine : Engine) :
+    List Nats.Client.Session.Interest → LeanIn.Runtime.Pinned StepOutcome
+  | [] => pure (.live engine)
+  | interest :: rest => do
+    match ← dequeueInterest pc engine interest.subscription.sid with
+    | .live engine => dequeueInterests pc engine rest
+    | .stopped engine stop => pure (.stopped engine stop)
+
+private def dequeueQueues (pc : LeanIn.Runtime.PinnedConn) (engine : Engine) :
+    LeanIn.Runtime.Pinned StepOutcome :=
+  dequeueInterests pc engine engine.session.interests
+
 /-- Feed one read chunk into the owner's session and carry out its effects in
 order. `Session.feed` joins the connection's buffered partial frame across
 reads, so a frame split across two chunks completes once, in wire order. -/
@@ -444,7 +492,10 @@ private def applyFeed (pc : LeanIn.Runtime.PinnedConn) (engine : Engine)
       match ← runEffects pc engine outcome.effects with
       | .live engine =>
           let engine ← settleFlushes engine
-          pure (.live engine)
+          let engine ← dequeueQueues pc engine
+          match engine with
+          | .live engine => pure (.live engine)
+          | .stopped engine stop => pure (.stopped engine stop)
       | .stopped engine stop => pure (.stopped engine stop)
 
 /-- Apply one control item to the owner's session, write its effects in order,
@@ -454,7 +505,7 @@ session's own typed command refusal. -/
 private def applyControl (pc : LeanIn.Runtime.PinnedConn) (engine : Engine)
     (control : Control) : LeanIn.Runtime.Pinned StepOutcome := do
   match control with
-  | .subscribe subject queueGroup options cell =>
+  | .subscribe subject queueGroup options onRegistered cell =>
       match Nats.Client.Session.subscribe engine.session subject queueGroup options with
       | .error error =>
           let _ ← pinnedResolve cell (.error (.command error))
@@ -464,12 +515,13 @@ private def applyControl (pc : LeanIn.Runtime.PinnedConn) (engine : Engine)
           match ← runEffects pc engine outcome.effects with
           | .live engine =>
               let engine ← settleFlushes engine
+              let _ ← pinnedIO (onRegistered sid)
               let _ ← pinnedResolve cell (.ok sid)
               pure (.live engine)
           | .stopped engine stop =>
               let _ ← pinnedResolve cell (.error (stopError stop))
               pure (.stopped engine stop)
-  | .unsubscribe sid cell =>
+  | .unsubscribe sid onForgotten cell =>
       match Nats.Client.Session.unsubscribe engine.session sid with
       | .error error =>
           let _ ← pinnedResolve cell (.error (.command error))
@@ -479,6 +531,7 @@ private def applyControl (pc : LeanIn.Runtime.PinnedConn) (engine : Engine)
           match ← runEffects pc engine outcome.effects with
           | .live engine =>
               let engine ← settleFlushes engine
+              let _ ← pinnedIO onForgotten
               let _ ← pinnedResolve cell (.ok ())
               pure (.live engine)
           | .stopped engine stop =>
@@ -519,6 +572,10 @@ private def applyControl (pc : LeanIn.Runtime.PinnedConn) (engine : Engine)
   | .close cell =>
       let _ ← pinnedResolve cell (.ok ())
       pure (.stopped engine .ended)
+  | .host action cell =>
+      pinnedIO action
+      let _ ← pinnedResolve cell (.ok ())
+      pure (.live engine)
 
 /-- Drain every control item already queued in the bounded channel, without
 parking the owner. -/
@@ -592,9 +649,11 @@ private def finishStop (retained : IO.Ref Retained) (engine : Engine) (stop : St
     LeanIn.Runtime.Pinned (Except IO.Error BodyExit) := do
   match stop with
   | .ended =>
+      let _ ← pinnedIO engine.hooks.onEnd
       let _ ← failWaiters engine .closed
       pure (.ok .ended)
   | .protocol reason =>
+      let _ ← pinnedIO engine.hooks.onEnd
       let _ ← failWaiters engine (.protocol reason)
       pure (.ok (.protocol reason))
   | .lost error =>
@@ -745,7 +804,8 @@ private def episodeBody (config : Config) (resources : Resources)
   let _ ← pinnedIO (retained.set { current with episodeEstablished := false })
   let engine : Engine :=
     { session := current.session
-      needsReplay := current.needsReplay }
+      needsReplay := current.needsReplay
+      hooks := resources.hooks }
   handshakeLoop pc config.readSize resources retained engine none
 
 /-! ## The outer retry loop consuming `PinnedBodyExit` -/
@@ -791,10 +851,10 @@ private def connectRetryEligible : LeanIn.Runtime.Io.ConnectFailure → Bool
 private def failControl (error : Error) (control : Control) : LeanIn.Task.Async Unit := do
   let push ← LeanIn.Task.Async.push
   match control with
-  | .subscribe _ _ _ cell =>
+  | .subscribe _ _ _ _ cell =>
       let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst? cell push (.error error))
       pure ()
-  | .unsubscribe _ cell =>
+  | .unsubscribe _ _ cell =>
       let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst? cell push (.error error))
       pure ()
   | .publish _ _ _ _ cell =>
@@ -804,6 +864,9 @@ private def failControl (error : Error) (control : Control) : LeanIn.Task.Async 
       let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst? cell push (.error error))
       pure ()
   | .close cell =>
+      let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst? cell push (.error error))
+      pure ()
+  | .host _ cell =>
       let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst? cell push (.error error))
       pure ()
 
@@ -1014,8 +1077,8 @@ the replacement replay, when this is a retry) is written, and the handshake
 flush's matching `PONG` is acknowledged — or once establishment fails terminally
 under the core recovery policy. The returned handle stays valid across the
 retry loop's replacement connections until the episode ends. -/
-def start {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Config) :
-    LeanIn.Task.EAsync Error Episode := do
+def startWithHooks {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Config)
+    (ownerHooks : OwnerHooks) : LeanIn.Task.EAsync Error Episode := do
   let hooks ← liftIO LeanIn.Runtime.Hooks.new
   let clock := LeanIn.Runtime.Clock.live hooks
   let control ← liftIO (LeanIn.Task.Sync.Channel.new Control 64)
@@ -1029,7 +1092,7 @@ def start {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Config) :
             carrierTlsEstablished := config.carrierTlsEstablished } }
   let retained ← liftIO (IO.mkRef
     ({ session := initial, needsReplay := false, episodeEstablished := false } : Retained))
-  let resources : Resources := { control, wake, ready, closed }
+  let resources : Resources := { control, wake, ready, closed, hooks := ownerHooks }
   let episode : Episode := (episodeSpec).ofImpl resources
   LeanIn.Task.background
     (show LeanIn.Task.EAsync Error Unit from
@@ -1038,25 +1101,54 @@ def start {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Config) :
   | .ok () => pure episode
   | .error error => throw error
 
+/-- Start one born-pinned dispatch episode on the supplied executor with the
+owner-lane hooks a serving route needs. The public `start` is this with the
+empty hooks. -/
+def start {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Config) :
+    LeanIn.Task.EAsync Error Episode :=
+  startWithHooks e config {}
+
 namespace Episode
 
 /-- Subscribe to a subject. The returned sid is the session's allocation; the
 `SUB` bytes have been written to the socket before this resolves. `payload`
 lengths on this connection are byte counts. -/
-def subscribe (episode : Episode) (subject : String)
-    (queueGroup : Option String := none) (options : Nats.Options := {}) :
+def subscribeWith (episode : Episode) (subject : String)
+    (queueGroup : Option String := none) (options : Nats.Options := {})
+    (onRegistered : String → IO Unit) :
     LeanIn.Task.EAsync Error String := do
   let cell ← liftIO (LeanIn.Task.Join.new :
     IO (LeanIn.Task.Join (Except Error String)))
-  submitControl episode (Control.subscribe subject queueGroup options cell) cell
+  submitControl episode (Control.subscribe subject queueGroup options onRegistered cell) cell
+
+/-- Subscribe to a subject. The returned sid is the session's allocation; the
+`SUB` bytes have been written to the socket before this resolves. -/
+def subscribe (episode : Episode) (subject : String)
+    (queueGroup : Option String := none) (options : Nats.Options := {}) :
+    LeanIn.Task.EAsync Error String :=
+  subscribeWith episode subject queueGroup options (fun _ => pure ())
+
+/-- Withdraw a subscription by sid; its `UNSUB` bytes are written before this
+resolves. -/
+def unsubscribeWith (episode : Episode) (sid : String) (onForgotten : IO Unit) :
+    LeanIn.Task.EAsync Error Unit := do
+  let cell ← liftIO (LeanIn.Task.Join.new :
+    IO (LeanIn.Task.Join (Except Error Unit)))
+  submitControl episode (Control.unsubscribe sid onForgotten cell) cell
 
 /-- Withdraw a subscription by sid; its `UNSUB` bytes are written before this
 resolves. -/
 def unsubscribe (episode : Episode) (sid : String) :
+    LeanIn.Task.EAsync Error Unit :=
+  unsubscribeWith episode sid (pure ())
+
+/-- Run one owner-lane action and settle once it has run. The action receives no
+owner state; a serving route uses its private cells to carry results. -/
+def runHost (episode : Episode) (action : IO Unit) :
     LeanIn.Task.EAsync Error Unit := do
   let cell ← liftIO (LeanIn.Task.Join.new :
     IO (LeanIn.Task.Join (Except Error Unit)))
-  submitControl episode (Control.unsubscribe sid cell) cell
+  submitControl episode (Control.host action cell) cell
 
 /-- Publish one message. `payload` is a byte string and its length is the
 protocol's byte count. `replyTo` is the optional reply subject, and `headers`
@@ -1086,6 +1178,7 @@ def close (episode : Episode) : LeanIn.Task.EAsync Error Unit := do
   let cell ← liftIO (LeanIn.Task.Join.new :
     IO (LeanIn.Task.Join (Except Error Unit)))
   submitControl episode (Control.close cell) cell
+
 
 /-- Wait for the episode's terminal typed cause: a clean body end, a terminal
 connection loss, or a protocol failure. An initial establishment failure that

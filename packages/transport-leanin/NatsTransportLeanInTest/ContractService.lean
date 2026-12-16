@@ -2267,7 +2267,7 @@ private def refusalBody (peer : NatsTransportLeanInTest.ServicePeers.RecordingPe
   let now ← liftIO IO.monoMsNow
   let deadline := now + peerEventBound
   let events ← awaitPeerEvents live peer.events
-    (fun events => hasSubscriptionOn events 2 exactControlSubject) deadline
+    (fun events => hasSubscriptionOn events 5 exactControlSubject) deadline
   return { wildcardStart, malformedStart, controlStart, events }
 
 /-- Whether a public start refused this exact invalid subject before subscribing. -/
@@ -2287,7 +2287,7 @@ private def refusalRelations (observation : RefusalObservation) : List Relation 
   let malformedSubscribed := hasSubscription observation.events malformedSubject
   let connectionCount := (observation.events.filter
     (fun event => event.startsWith "CONNECT|")).length
-  let controlSubscribed := hasSubscriptionOn observation.events 2 exactControlSubject
+  let controlSubscribed := hasSubscriptionOn observation.events 5 exactControlSubject
   let controlOk := match observation.controlStart with
     | some (.ok ()) => true
     | _ => false
@@ -2296,11 +2296,11 @@ private def refusalRelations (observation : RefusalObservation) : List Relation 
     | none => "the start did not settle within the observation bound"
     | some result => renderStart result
   [ { name := "wildcard-refused",
-      holds := wildcardRefused && !wildcardSubscribed && connectionCount == 3,
+      holds := wildcardRefused && !wildcardSubscribed && connectionCount == 6,
       detail := s!"{renderStartOption observation.wildcardStart}; peer connections = \
 {connectionCount}; a SUB for {repr wildcardSubject} = {wildcardSubscribed}" },
     { name := "malformed-refused",
-      holds := malformedRefused && !malformedSubscribed && connectionCount == 3,
+      holds := malformedRefused && !malformedSubscribed && connectionCount == 6,
       detail := s!"{renderStartOption observation.malformedStart}; peer connections = \
 {connectionCount}; a SUB for {repr malformedSubject} = {malformedSubscribed}" },
     { name := "refusal-control-subscribed",
@@ -2354,7 +2354,7 @@ private def rollbackBody (peer : NatsTransportLeanInTest.ServicePeers.RecordingP
     | .ok client => pure client
   let controlResult ← waitBounded live peerStartBound
     (Nats.Transport.LeanIn.Service.start controlClient emptyService [rollbackSubject])
-  liftIO (noteStartReturned peer 0 controlResult)
+  liftIO (noteStartReturned peer 1 controlResult)
   let controlStart := controlResult.map unitStart
   match ← captureClient (Nats.Transport.LeanIn.Client.close controlClient) with
   | .error error =>
@@ -2366,7 +2366,7 @@ private def rollbackBody (peer : NatsTransportLeanInTest.ServicePeers.RecordingP
       throw (IO.userError s!"the setup client did not start: {error.message}")
     | .ok client => pure client
   let (setupStart, setupHeld) ← heldRollbackStart peer live setupClient
-    [rollbackSubject, wildcardSubject] 1
+    [rollbackSubject, wildcardSubject] 3
   match ← captureClient (Nats.Transport.LeanIn.Client.close setupClient) with
   | .error error =>
     throw (IO.userError s!"the setup client did not close: {error.message}")
@@ -2378,7 +2378,7 @@ private def rollbackBody (peer : NatsTransportLeanInTest.ServicePeers.RecordingP
       throw (IO.userError s!"the flush client did not start: {error.message}")
     | .ok client => pure client
   let (flushStart, flushHeld) ← heldRollbackStart peer live flushClient
-    [rollbackSubject] 2
+    [rollbackSubject] 5
   match ← captureClient (Nats.Transport.LeanIn.Client.close flushClient) with
   | .error error =>
     throw (IO.userError s!"the flush client did not close: {error.message}")
@@ -2393,14 +2393,14 @@ private def rollbackBody (peer : NatsTransportLeanInTest.ServicePeers.RecordingP
     | .ok client => pure client
   let precedenceResult ← waitBounded live peerStartBound
     (Nats.Transport.LeanIn.Service.start precedenceClient emptyService [rollbackSubject])
-  liftIO (noteStartReturned peer 3 precedenceResult)
+  liftIO (noteStartReturned peer 7 precedenceResult)
   let precedenceStart := precedenceResult.map unitStart
   let now ← liftIO IO.monoMsNow
   let deadline := now + peerEventBound * 2
   let events ← awaitPeerEvents live peer.events (fun events =>
-    (matchingUnsubscribe events 1 rollbackSubject).isSome &&
-      (matchingUnsubscribe events 2 rollbackSubject).isSome &&
-      hasSubscriptionOn events 3 rollbackSubject && events.contains "FATAL|3") deadline
+    (matchingUnsubscribe events 3 rollbackSubject).isSome &&
+      (matchingUnsubscribe events 5 rollbackSubject).isSome &&
+      hasSubscriptionOn events 7 rollbackSubject && events.contains "FATAL|7") deadline
   return { controlStart, setupStart, setupHeld, flushStart, flushHeld, precedenceStart, events }
 
 /-- The C6 relations: successful control, typed setup/flush failures with each
@@ -2420,14 +2420,14 @@ private def rollbackRelations (observation : RollbackObservation) : List Relatio
     | some (.error (.command (.phase (.closed _)))) => true
     | _ => false
   let wildcardSubscribed := hasSubscription observation.events wildcardSubject
-  let controlSubscribed := hasSubscriptionOn observation.events 0 rollbackSubject
-  let controlBeforeReturn := subscribedBeforeStartReturn observation.events 0 rollbackSubject
-  let setupOrdered := rollbackBeforeStartReturn observation.events 1 rollbackSubject
-  let flushOrdered := rollbackBeforeStartReturn observation.events 2 rollbackSubject
-  let precedenceSubscribed := hasSubscriptionOn observation.events 3 rollbackSubject
-  let fatalSent := observation.events.contains "FATAL|3"
+  let controlSubscribed := hasSubscriptionOn observation.events 1 rollbackSubject
+  let controlBeforeReturn := subscribedBeforeStartReturn observation.events 1 rollbackSubject
+  let setupOrdered := rollbackBeforeStartReturn observation.events 3 rollbackSubject
+  let flushOrdered := rollbackBeforeStartReturn observation.events 5 rollbackSubject
+  let precedenceSubscribed := hasSubscriptionOn observation.events 7 rollbackSubject
+  let fatalSent := observation.events.contains "FATAL|7"
   let precedenceUnsubscribed := observation.events.any
-    (fun event => event.startsWith "UNSUB|3|")
+    (fun event => event.startsWith "UNSUB|7|")
   let renderStartOption :
       Option (Except Nats.Transport.LeanIn.ClientError Unit) → String
     | none => "the start did not settle within the observation bound"
@@ -4888,38 +4888,47 @@ private def queuedPublishRelations (relationPrefix route requestSubject : String
           publication.subject == reply)
       | none => []
     | none => []
-  let responderConnection : Option Nat := answerRows.head?.map
+  let episodeConnection : Option Nat := answerRows.head?.map
     (fun (publication : Publication) => publication.cid)
-  let markerRowsA := match responderConnection with
+  -- The caller-supplied client starts before the requesting client, so its
+  -- accepted connection is the one before the request's on the broker.
+  let markerConnection : Option Nat := match requestRow with
+    | some request => if request.cid > 0 then some (request.cid - 1) else none
+    | none => none
+  let markerDistinct := match markerConnection, episodeConnection, requestRow with
+    | some marker, some episode, some request =>
+      marker != episode && marker != request.cid
+    | _, _, _ => false
+  let markerRowsA := match markerConnection with
     | some cid => rowsOnConnection publications publishSideA publishMarkerPayload.size cid
     | none => []
-  let markerRowsB := match responderConnection with
+  let markerRowsB := match markerConnection with
     | some cid => rowsOnConnection publications publishSideB publishMarkerPayload.size cid
     | none => []
-  let sideRowsA := match responderConnection with
+  let sideRowsA := match episodeConnection with
     | some cid => rowsOnConnection publications publishSideA publishSidePayloadA.size cid
     | none => []
-  let sideRowsB := match responderConnection with
+  let sideRowsB := match episodeConnection with
     | some cid => rowsOnConnection publications publishSideB publishSidePayloadB.size cid
     | none => []
   let requestIndex := publications.findIdx? (fun (publication : Publication) =>
     publication.subject == requestSubject && publication.reply.isSome)
-  let markerIndexA := match responderConnection with
+  let markerIndexA := match markerConnection with
     | some cid => publications.findIdx? (fun (publication : Publication) =>
         publication.subject == publishSideA && publication.reply.isNone &&
           publication.size == publishMarkerPayload.size && publication.cid == cid)
     | none => none
-  let markerIndexB := match responderConnection with
+  let markerIndexB := match markerConnection with
     | some cid => publications.findIdx? (fun (publication : Publication) =>
         publication.subject == publishSideB && publication.reply.isNone &&
           publication.size == publishMarkerPayload.size && publication.cid == cid)
     | none => none
-  let sideIndexA := match responderConnection with
+  let sideIndexA := match episodeConnection with
     | some cid => publications.findIdx? (fun (publication : Publication) =>
         publication.subject == publishSideA && publication.reply.isNone &&
           publication.size == publishSidePayloadA.size && publication.cid == cid)
     | none => none
-  let sideIndexB := match responderConnection with
+  let sideIndexB := match episodeConnection with
     | some cid => publications.findIdx? (fun (publication : Publication) =>
         publication.subject == publishSideB && publication.reply.isNone &&
           publication.size == publishSidePayloadB.size && publication.cid == cid)
@@ -4942,7 +4951,7 @@ private def queuedPublishRelations (relationPrefix route requestSubject : String
     | some request, some answer =>
       answer.reply.isNone && answer.headerSize == 0 &&
         answer.size == publishAnswerBytes.size &&
-        some answer.cid == responderConnection && answer.cid != request.cid
+        some answer.cid == episodeConnection && answer.cid != request.cid
     | _, _ => false
   let answered := requestAnsweredExactly observation.answer publishAnswerBytes
   [ { name := s!"{relationPrefix}-start",
@@ -4951,11 +4960,13 @@ private def queuedPublishRelations (relationPrefix route requestSubject : String
 issued = {observation.requestIssued}" },
     { name := s!"{relationPrefix}-marker",
       holds := observation.markers && markerRowsA.length == 1 &&
-        markerRowsB.length == 1 && markersBeforeRequest,
+        markerRowsB.length == 1 && markerDistinct && markersBeforeRequest,
       detail := s!"the markers were delivered with their exact bytes = \
 {observation.markers}; the parsed trace carries {markerRowsA.length} marker PUB(s) on \
-{repr publishSideA} and {markerRowsB.length} on {repr publishSideB}, before the request \
-PUB = {markersBeforeRequest}" },
+{repr publishSideA} and {markerRowsB.length} on {repr publishSideB} on the \
+caller-supplied client connection {repr markerConnection}, distinct from the request \
+connection and the episode connection {repr episodeConnection} = {markerDistinct}, \
+before the request PUB = {markersBeforeRequest}" },
     { name := s!"{relationPrefix}-side-deliveries",
       holds := observation.readersArmed && observation.sides,
       detail := s!"both side readers registered before the request = \
@@ -4963,17 +4974,18 @@ PUB = {markersBeforeRequest}" },
 queued payload = {observation.sides}" },
     { name := s!"{relationPrefix}-responder-publications",
       holds := sideRowsA.length == 1 && sideRowsB.length == 1,
-      detail := s!"on the responder connection {repr responderConnection} the parsed trace \
-carries {sideRowsA.length} PUB(s) on {repr publishSideA} with the first payload's body size \
-and {sideRowsB.length} on {repr publishSideB} with the second's" },
+      detail := s!"on the episode connection {repr episodeConnection} that published the answer \
+the parsed trace carries {sideRowsA.length} PUB(s) on {repr publishSideA} with the first \
+payload's body size and {sideRowsB.length} on {repr publishSideB} with the second's" },
     { name := s!"{relationPrefix}-fifo-before-answer",
       holds := requestRows.length == 1 && fifo && answerBound && answerRows.length == 1,
       detail := s!"the parsed trace carries {requestRows.length} request PUB(s) on \
 {repr requestSubject} with a reply field; the request PUB index {repr requestIndex} precedes \
 the side PUB indexes {repr sideIndexA}/{repr sideIndexB}, which precede the answer index \
 {repr answerIndex} = {fifo}; exactly one answer publication on the request's parsed reply \
-field with the answer's body size, no header block and on the responder connection = \
-{answerBound}; the reply field carried {answerRows.length} publication(s)" },
+field with the answer's body size, no header block and on the episode connection that \
+carried the handler's queued publications = {answerBound}; the reply field carried \
+{answerRows.length} publication(s)" },
     { name := s!"{relationPrefix}-answer-once",
       holds := answered && answerRows.length == 1,
       detail := s!"{renderFailureRequest observation.answer}; the request's parsed reply \
@@ -5069,20 +5081,31 @@ private def publishFailureRelations (observation : PublishFailureObservation)
     | none => []
   let responderConnection : Option Nat := controlAnswerRows.head?.map
     (fun (publication : Publication) => publication.cid)
-  let oversizeRows := match responderConnection with
+  let markerConnection : Option Nat := match failingRequest with
+    | some request => if request.cid > 0 then some (request.cid - 1) else none
+    | none => none
+  let markerDistinct := match markerConnection, responderConnection, failingRequest with
+    | some marker, some episode, some request =>
+      marker != episode && marker != request.cid
+    | _, _, _ => false
+  let oversizeRows := match markerConnection with
     | some cid => rowsOnConnection publications publishOversizeSide
         publishMarkerPayload.size cid
     | none => []
-  let tailRows := match responderConnection with
+  let tailRows := match markerConnection with
     | some cid => rowsOnConnection publications publishTail
         publishMarkerTailPayload.size cid
     | none => []
-  let oversizePublications := match responderConnection with
-    | some cid => publicationsOnConnection publications publishOversizeSide cid
-    | none => []
-  let tailPublications := match responderConnection with
-    | some cid => publicationsOnConnection publications publishTail cid
-    | none => []
+  let scenarioConnections : List Nat :=
+    (match markerConnection with | some cid => [cid] | none => []) ++
+    (match responderConnection with | some cid => [cid] | none => []) ++
+    (match controlRequest with | some request => [request.cid] | none => []) ++
+    (match failingRequest with | some request => [request.cid] | none => [])
+  let oversizePublications := publications.filter (fun (publication : Publication) =>
+    publication.subject == publishOversizeSide &&
+      scenarioConnections.contains publication.cid)
+  let tailPublications := publications.filter (fun (publication : Publication) =>
+    publication.subject == publishTail && scenarioConnections.contains publication.cid)
   let failingPublished := match failingRequest with
     | some request => publishedOnReply rows request
     | none => false
@@ -5092,12 +5115,12 @@ private def publishFailureRelations (observation : PublishFailureObservation)
       controlAnswerRows.length == 1 && answer.reply.isNone && answer.headerSize == 0 &&
         answer.size == publishControlAnswer.size && answer.cid != request.cid
     | _, _ => false
-  let oversizeIndex := match responderConnection with
+  let oversizeIndex := match markerConnection with
     | some cid => publications.findIdx? (fun (publication : Publication) =>
         publication.subject == publishOversizeSide && publication.reply.isNone &&
           publication.size == publishMarkerPayload.size && publication.cid == cid)
     | none => none
-  let tailIndex := match responderConnection with
+  let tailIndex := match markerConnection with
     | some cid => publications.findIdx? (fun (publication : Publication) =>
         publication.subject == publishTail && publication.reply.isNone &&
           publication.size == publishMarkerTailPayload.size && publication.cid == cid)
@@ -5124,12 +5147,14 @@ private def publishFailureRelations (observation : PublishFailureObservation)
 reply field, on the responder connection and distinct from the caller = {controlBound}" },
     { name := "hp3-markers",
       holds := observation.oversizeMarker && observation.tailMarker &&
-        oversizeRows.length == 1 && tailRows.length == 1 && markersBeforeFailing,
+        oversizeRows.length == 1 && tailRows.length == 1 && markerDistinct &&
+        markersBeforeFailing,
       detail := s!"the markers were delivered with their exact bytes = \
 {observation.oversizeMarker}/{observation.tailMarker}; the parsed trace carries \
 {oversizeRows.length} marker PUB(s) on {repr publishOversizeSide} and {tailRows.length} on \
-{repr publishTail} on the responder connection {repr responderConnection}, before the \
-failing request PUB = {markersBeforeFailing}" },
+{repr publishTail} on the caller-supplied client connection {repr markerConnection}, \
+distinct from the request connection and the episode connection {repr responderConnection} \
+= {markerDistinct}, before the failing request PUB = {markersBeforeFailing}" },
     { name := "hp3-failing-request-unanswered",
       holds := failingTimedOut && failingRequest.isSome && !failingPublished,
       detail := s!"{renderFailureRequest observation.failing}; the failing request PUB was \
@@ -5151,7 +5176,8 @@ the next bounded read returned {repr observation.finalFault} inside its bound = 
 message's subject = {observation.oversizeAfterRequest} and on the tail subject = \
 {observation.tailAfterRequest}; the parsed trace carries \
 {oversizePublications.length} publication(s) on {repr publishOversizeSide} and \
-{tailPublications.length} on {repr publishTail}, so only the markers are there" },
+{tailPublications.length} on {repr publishTail} on this scenario's connections, so only \
+the markers are there" },
     { name := "hp3-drain-returns", holds := drainFinished,
       detail := s!"the drain after the refused publication returned without error = \
 {drainFinished}" } ]
@@ -5330,32 +5356,50 @@ private def publishHeldFailureRelations (observation : PublishHeldFailureObserva
   let failingPublished := match failingRequest with
     | some request => publishedOnReply rows request
     | none => false
-  let markerRowsOversize := match responderConnection with
+  let failingConnection : Option Nat :=
+    ((rows.filterMap TraceRow.subscription).find? (fun (row : SubscribeRow) =>
+      row.subject == publishGateSubject)).map (fun row => row.cid)
+  -- The caller-supplied client starts before the requesting client, so its
+  -- accepted connection is the one before the request's on the broker.
+  let markerConnection : Option Nat := match failingRequest with
+    | some request => if request.cid > 0 then some (request.cid - 1) else none
+    | none => none
+  let markerDistinct := match markerConnection, responderConnection, failingConnection,
+      failingRequest with
+    | some marker, some controlEpisode, some failingEpisode, some request =>
+      marker != controlEpisode && marker != failingEpisode && marker != request.cid
+    | _, _, _, _ => false
+  let markerRowsOversize := match markerConnection with
     | some cid => rowsOnConnection publications publishOversizeSide
         publishMarkerPayload.size cid
     | none => []
-  let markerRowsTail := match responderConnection with
+  let markerRowsTail := match markerConnection with
     | some cid => rowsOnConnection publications publishTail
         publishMarkerTailPayload.size cid
     | none => []
-  let oversizePublications := match responderConnection with
-    | some cid => publicationsOnConnection publications publishOversizeSide cid
-    | none => []
-  let tailPublications := match responderConnection with
-    | some cid => publicationsOnConnection publications publishTail cid
-    | none => []
+  let scenarioConnections : List Nat :=
+    (match markerConnection with | some cid => [cid] | none => []) ++
+    (match responderConnection with | some cid => [cid] | none => []) ++
+    (match failingConnection with | some cid => [cid] | none => []) ++
+    (match controlRequest with | some request => [request.cid] | none => []) ++
+    (match failingRequest with | some request => [request.cid] | none => [])
+  let oversizePublications := publications.filter (fun (publication : Publication) =>
+    publication.subject == publishOversizeSide &&
+      scenarioConnections.contains publication.cid)
+  let tailPublications := publications.filter (fun (publication : Publication) =>
+    publication.subject == publishTail && scenarioConnections.contains publication.cid)
   let controlAnswered := requestAnsweredExactly observation.control publishControlAnswer
   let controlBound := match controlRequest, controlAnswerRows.head? with
     | some request, some answer =>
       controlAnswerRows.length == 1 && answer.reply.isNone && answer.headerSize == 0 &&
         answer.size == publishControlAnswer.size && answer.cid != request.cid
     | _, _ => false
-  let oversizeIndex := match responderConnection with
+  let oversizeIndex := match markerConnection with
     | some cid => publications.findIdx? (fun (publication : Publication) =>
         publication.subject == publishOversizeSide && publication.reply.isNone &&
           publication.size == publishMarkerPayload.size && publication.cid == cid)
     | none => none
-  let tailIndex := match responderConnection with
+  let tailIndex := match markerConnection with
     | some cid => publications.findIdx? (fun (publication : Publication) =>
         publication.subject == publishTail && publication.reply.isNone &&
           publication.size == publishMarkerTailPayload.size && publication.cid == cid)
@@ -5384,12 +5428,15 @@ reply field, on the responder connection and distinct from the caller = {control
     { name := "hp4-markers",
       holds := observation.oversizeMarker && observation.tailMarker &&
         markerRowsOversize.length == 1 && markerRowsTail.length == 1 &&
-        markersBeforeRequest,
+        markerDistinct && markersBeforeRequest,
       detail := s!"the markers were delivered with their exact bytes = \
 {observation.oversizeMarker}/{observation.tailMarker}; the parsed trace carries \
 {markerRowsOversize.length} marker PUB(s) on {repr publishOversizeSide} and \
-{markerRowsTail.length} on {repr publishTail} on the responder connection \
-{repr responderConnection}, before the request PUB = {markersBeforeRequest}" },
+{markerRowsTail.length} on {repr publishTail} on the caller-supplied client connection \
+{repr markerConnection}, distinct from the request connection, the control episode \
+connection {repr responderConnection} and the failing episode connection \
+{repr failingConnection} = {markerDistinct}, before the request PUB = \
+{markersBeforeRequest}" },
     { name := "hp4-flush-held", holds := observation.flushHeld,
       detail := s!"the publication gate reported its entry before release = \
 {observation.flushHeld}" },
@@ -5425,7 +5472,8 @@ caller received a delivery on the refused message's subject = \
 {observation.oversizeAfterRequest} and on the tail subject = \
 {observation.tailAfterRequest}; the parsed trace carries \
 {oversizePublications.length} publication(s) on {repr publishOversizeSide} and \
-{tailPublications.length} on {repr publishTail}, so only the markers are there" },
+{tailPublications.length} on {repr publishTail} on this scenario's connections, so only \
+the markers are there" },
     { name := "hp4-drain-returns", holds := drainFinished,
       detail := s!"the drain returned without error only after the release and the failed \
 flush = {drainFinished}" } ]
@@ -5747,6 +5795,126 @@ private def runTlsSelector : IO UInt32 := do
   catch error =>
     setupFailure s!"tls: {error}"
 
+/-! ## The `c2` selector (C2 source conformance)
+
+The `c2` selector reads the package's own `Handler.lean` and `Service.lean`
+source bytes and checks the source-level conformance relations to the core
+service session: the owner-loop admission and completion sites apply
+`Nats.Service.Session.step` and `Nats.Service.Session.completeWith`, and the
+removed shell leaves no service-state mutex, no `LeanIn.Async.Service`
+occurrence, no shell identifier and no per-subscription serving loop. The type
+identity of `Reply.answer` and the unchanged core session remain anchored
+review readings in the contract text. No runtime or network is reached. -/
+
+/-- Whether `needle` occurs in `text`. -/
+private def c2Contains (text needle : String) : Bool :=
+  !needle.isEmpty && (text.splitOn needle).length > 1
+
+/-- How many times `needle` occurs in `text`. -/
+private def c2Occurrences (text needle : String) : Nat :=
+  if needle.isEmpty then 0 else (text.splitOn needle).length - 1
+
+/-- The patterns from `patterns` that occur in `text`. -/
+private def c2Present (text : String) (patterns : List String) : List String :=
+  patterns.filter (fun pattern => c2Contains text pattern)
+
+/-- Render a list of present patterns for a relation detail. -/
+private def c2RenderList (items : List String) : String :=
+  if items.isEmpty then "none"
+  else String.intercalate ", " (items.map (fun item => s!"{repr item}"))
+
+/-- Render one C2 relation line. -/
+private def renderC2 (relation : Relation) : String :=
+  s!"C2|{relation.name}|{if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
+
+/-- The owner delivery hook's admission call. -/
+private def c2OwnerAdmissionHook : String :=
+  "let (next, admitted) :=\n          spec.admit patternsList current registration message"
+
+/-- The exact admission site applying the core session's step. -/
+private def c2ExactAdmitSite : String :=
+  "  fun _ current _ message =>\n    match Nats.Wire.viewText? message.subject with\n    | none => (current, [])\n    | some subject =>\n      let request := requestFor current message subject\n      let advanced : RouteState Nats.Service.State :=\n        { current with nextId := current.nextId + 1 }\n      let outcome := Nats.Service.Session.step service current.state (.request request)"
+
+/-- The exact completion site applying the core session's completeWith. -/
+private def c2ExactCompleteSite : String :=
+  "  fun current reply =>\n    let completed :=\n      Nats.Service.Session.completeWith service current.state reply.pending reply.answer"
+
+/-- The exact route binding its completion to the shared complete site. -/
+private def c2ExactRouteComplete : String :=
+  "complete := fun current reply =>\n    exactComplete service current { pending := reply.pending, answer := reply.answer }"
+
+/-- Read one source file, turning an IO failure into a setup message. -/
+private def c2ReadSource (path : String) : IO (Except String String) := do
+  try
+    pure (.ok (← IO.FS.readFile path))
+  catch error =>
+    pure (.error s!"cannot read {path}: {error}")
+
+/-- Run the C2 source-conformance relations and print their lines. -/
+private def runC2 : IO UInt32 := do
+  let handlerResult ← c2ReadSource "NatsTransport/LeanIn/Handler.lean"
+  let serviceResult ← c2ReadSource "NatsTransport/LeanIn/Service.lean"
+  match handlerResult, serviceResult with
+  | .ok handler, .ok service => do
+    let hookPresent := c2Contains service c2OwnerAdmissionHook
+    let admitSitePresent := c2Contains service c2ExactAdmitSite
+    let admitRoutePresent := c2Contains service "admit := exactAdmit service"
+    let ownerCompletePresent := c2Contains service "private def completeOwner"
+    let ownerApplyPresent :=
+      c2Contains service "let (next, publications) := spec.complete current res"
+    let completeSitePresent := c2Contains service c2ExactCompleteSite
+    let completeRoutePresent := c2Contains service c2ExactRouteComplete
+    let mutexPatterns :=
+      ["Std.Mutex (Model", "Std.Mutex AcceptedEntries", "model : Std.Mutex", "model.atomically"]
+    let presentMutex := c2Present service mutexPatterns
+    let handlerAsync := c2Occurrences handler "LeanIn.Async.Service"
+    let serviceAsync := c2Occurrences service "LeanIn.Async.Service"
+    let shellIdentifiers :=
+      ["AcceptedEntries", "Entry.cancel", "fencedHandler", "dispatchCapacity"]
+    let handlerShell := c2Present handler shellIdentifiers
+    let serviceShell := c2Present service shellIdentifiers
+    let loopPatterns := ["def serve", "serveGuarded"]
+    let presentLoops := c2Present service loopPatterns
+    let relations : List Relation :=
+      [ { name := "r2-owner-admission",
+          holds := hookPresent && admitSitePresent && admitRoutePresent,
+          detail := s!"the owner delivery hook's `spec.admit` call present = {hookPresent}; \
+the `exactAdmit` site's exact `Nats.Service.Session.step service current.state \
+(.request request)` block present = {admitSitePresent}; the exact route binds \
+`admit := exactAdmit service` = {admitRoutePresent}" },
+        { name := "r2-owner-completion",
+          holds := ownerCompletePresent && ownerApplyPresent && completeSitePresent &&
+            completeRoutePresent,
+          detail := s!"the owner completion site `completeOwner` present = \
+{ownerCompletePresent}; it applies `spec.complete current res` = {ownerApplyPresent}; the \
+exact completion site's `Nats.Service.Session.completeWith service current.state \
+reply.pending reply.answer` block present = {completeSitePresent}; the exact route binds \
+its completion to `exactComplete` = {completeRoutePresent}" },
+        { name := "r3-no-service-mutex", holds := presentMutex.isEmpty,
+          detail := s!"service-state mutex forms present in Service.lean = \
+{c2RenderList presentMutex}; expected none" },
+        { name := "r3-no-async-service", holds := handlerAsync == 0 && serviceAsync == 0,
+          detail := s!"`LeanIn.Async.Service` occurrences in Handler.lean = {handlerAsync}, \
+in Service.lean = {serviceAsync}; expected none" },
+        { name := "r3-shell-identifiers-absent",
+          holds := handlerShell.isEmpty && serviceShell.isEmpty,
+          detail := s!"removed shell identifiers present in Handler.lean = \
+{c2RenderList handlerShell}, in Service.lean = {c2RenderList serviceShell}; expected none" },
+        { name := "r3-no-per-subscription-loops", holds := presentLoops.isEmpty,
+          detail := s!"per-subscription serving loop definitions present in Service.lean = \
+{c2RenderList presentLoops}; expected none" } ]
+    for relation in relations do IO.println (renderC2 relation)
+    let ok := relations.all (fun relation => relation.holds)
+    IO.println s!"C2|result|{if ok then "PASS" else "FAIL"}|c2"
+    (← IO.getStdout).flush
+    return if ok then 0 else 1
+  | .error message, _ => do
+    IO.eprintln s!"C2|setup|{message}"
+    return 2
+  | _, .error message => do
+    IO.eprintln s!"C2|setup|{message}"
+    return 2
+
 end NatsTransportLeanInTest.ContractService
 
 open NatsTransportLeanInTest.ContractService
@@ -5757,7 +5925,8 @@ covers handler and publication fault reporting, `wildcard` covers the
 pattern-aware wildcard route, and `overlap` covers one arrival matching two
 registrations; no argument runs the `service` scenario. `service-without-hp4`
 runs every pre-existing service scenario plus HP1–HP3 and excludes HP4 for the
-driver-only reconstruction. -/
+driver-only reconstruction. `c2` runs the source-level conformance check of
+`Handler.lean` and `Service.lean` to the core service session. -/
 def main (args : List String) : IO UInt32 :=
   match args with
   | [] => runService
@@ -5769,6 +5938,7 @@ def main (args : List String) : IO UInt32 :=
   | ["wildcard"] => runWildcardSelector
   | ["overlap"] => runOverlapSelector
   | ["tls"] => runTlsSelector
+  | ["c2"] => runC2
   | selector => do
     IO.eprintln s!"service-contract|setup|unknown selector {selector}"
     return 2

@@ -22,4 +22,3 @@ import NatsTransportLeanInTest.ContractReconnectReplay
 import NatsTransportLeanInTest.ContractReconnectPolicies
 import NatsTransportLeanInTest.Smoke
 import NatsTransportLeanInTest.SmokePeer
-import NatsTransportLeanInTest.ContractDispatch
