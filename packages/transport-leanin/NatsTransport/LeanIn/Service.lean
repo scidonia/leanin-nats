@@ -40,12 +40,17 @@ post-episode finalizer clears any accepted entries left when a terminal
 connection loss stopped the owner loop before its terminal hook could run, and
 runs no concurrent owner.
 
-**Admission.** Each service subscription is bound to an owner-created home on
-the episode; the home's receiving computation hands one message at a time to
-the route's admission callback, which submits the admission action to the owner
-lane and acknowledges only after the owner ran it. The core service session
-schedules the exact `Pending` entry; the owner counts the entry as outstanding,
-records its id as live, and spawns one computation for it. The handler
+**Admission.** Each service subscription is bound to an owner-created push
+home on the episode (`Episode.subscribeWithHandler`); the home's receiving
+computation hands one message at a time to the route's admission callback,
+which submits the admission action to the owner lane and acknowledges only after
+the owner ran it. Generic subscription delivery is fire-and-forget: the home's
+acknowledgement consumes no pending entry and emits no answer publication. A
+service message becomes a request only through the core session's
+`Session.step`; the owner counts the scheduled `Pending` entry as outstanding,
+records its id as live, and spawns one computation for it. A replyless wildcard
+request is an accepted notification - its completion has no reply publication.
+The handler
 computation receives the accepted entry itself, so it carries no route state. A
 request the core session refuses schedules no entry and is dropped without a
 response.
@@ -804,6 +809,9 @@ private def wildcardRetire (service : Nats.Service.Wildcard.Service)
   let released := Nats.Service.Wildcard.Session.step service current.state (.complete id)
   keepWildcardState current released.state
 
+/-- The wildcard completion transition. A replyless wildcard request is an
+accepted notification: the core emits `.handled` with no `.publish`, so no
+answer publication is produced. -/
 private def wildcardComplete (service : Nats.Service.Wildcard.Service) :
     RouteState Nats.Service.Wildcard.State → Nats.Service.Wildcard.Pending →
       RouteState Nats.Service.Wildcard.State × List Publication :=
@@ -1100,6 +1108,45 @@ end Responder
 
 /-! ## The route start procedure -/
 
+/-- Fixed number of one-worker handler-body executors one responder starts.
+Each executor has its own carrier thread and single worker; handler bodies
+therefore run off the connection owner lane, and a blocking handler occupies
+only one handler worker while a sibling handler can run on another. -/
+private def serviceHandlerPoolWidth : Nat := 2
+
+private structure ServiceHandlerPool where
+  executors : List (LeanIn.Runtime.Executor 1024)
+  stops : List (IO Unit)
+  next : Std.Mutex Nat
+
+private def ServiceHandlerPool.create (width : Nat) : IO ServiceHandlerPool := do
+  let mut executors : List (LeanIn.Runtime.Executor 1024) := []
+  let mut stops : List (IO Unit) := []
+  for _ in List.range width do
+    let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 1024 1
+    let carriers ← LeanIn.Runtime.startCarriers executor 1
+    executors := executor :: executors
+    let stopAction : IO Unit := do
+      LeanIn.Runtime.Carriers.stop carriers
+      LeanIn.Runtime.Carriers.join carriers
+    stops := stopAction :: stops
+  let next ← Std.Mutex.new 0
+  pure { executors := executors.reverse, stops, next }
+
+private def ServiceHandlerPool.pick (pool : ServiceHandlerPool) :
+    IO (LeanIn.Runtime.Executor 1024) := do
+  let index ← pool.next.atomically do
+    let current ← get
+    set (current + 1)
+    pure current
+  match pool.executors[index % pool.executors.length]? with
+  | some executor => pure executor
+  | none => throw (IO.userError "Service.HandlerPool: no handler worker is available")
+
+private def ServiceHandlerPool.stop (pool : ServiceHandlerPool) : IO Unit := do
+  for stop in pool.stops do
+    let _ ← stop
+
 /-- One route's serving program on the dedicated responder loop. -/
 private def runServing {σ Req Res : Type} (spec : RouteSpec σ Req Res)
     (client : Client) (dispatchConfig : Dispatch.Config)
@@ -1108,7 +1155,9 @@ private def runServing {σ Req Res : Type} (spec : RouteSpec σ Req Res)
     (outstanding fence : LeanIn.Task.Sync.WaitGroup)
     (callerPush : LeanIn.Task.Item → BaseIO Unit)
     (ready : LeanIn.Task.Join (Except ClientError (Responder.ResponderImpl × Dispatch.Episode)))
-    (e : LeanIn.Runtime.Executor 1024) (wakePush : LeanIn.Task.Item → BaseIO Unit) :
+    (e : LeanIn.Runtime.Executor 1024)
+    (handlerPool : ServiceHandlerPool)
+    (wakePush : LeanIn.Task.Item → BaseIO Unit) :
     LeanIn.Task.Async Unit := do
   let patterns := uniqueSubjects subjects
   let patternsList := patterns
@@ -1124,10 +1173,11 @@ private def runServing {σ Req Res : Type} (spec : RouteSpec σ Req Res)
   let seamClock := LeanIn.Runtime.Clock.live seamHooks
   let gate? ← LeanIn.Task.Async.ofIO NatsTransport.take
   let ownerPush : LeanIn.Task.Item → BaseIO Unit := LeanIn.Runtime.sharedPush e
-  -- A subscription home's delivery: admit one message in the owner lane and
+  -- Push-form subscription delivery: admit one message in the owner lane and
   -- start one handler computation per accepted entry. The home receiver awaits
-  -- this action, so the delivery is acknowledged only after admission and the
-  -- entry's computation has been started.
+  -- this action, so the fire-and-forget delivery is acknowledged only after
+  -- admission and the entry's computation has been started; the acknowledgement
+  -- itself emits no answer and consumes no service pending entry.
   let admitRegistration (registration : String) (message : Nats.Msg) :
       LeanIn.Task.Async Unit := do
     match ← episodeRef.get with
@@ -1144,9 +1194,12 @@ private def runServing {σ Req Res : Type} (spec : RouteSpec σ Req Res)
           liveRef.modify (fun live => id :: live)
           match ← episodeRef.get with
           | some episode =>
-            let task := runHandlerTask spec episode ownerPush wakePush stateRef liveRef
+            let handlerExecutor ← ServiceHandlerPool.pick handlerPool
+            let handlerPush := LeanIn.Runtime.sharedPush handlerExecutor
+            let task := runHandlerTask spec episode handlerPush wakePush stateRef liveRef
               outstanding fence faults gate? seamClock handoffHold req
-            let _ ← LeanIn.Runtime.spawnShared e task
+            let _ ← LeanIn.Runtime.spawnShared handlerExecutor task
+            LeanIn.Runtime.wakeOwnerLoops
             pure ()
           | none =>
             -- No episode was attached; an admission before subscriptions exist
@@ -1329,10 +1382,14 @@ private def startWithRoute {σ Req Res : Type} (spec : RouteSpec σ Req Res)
       try
         lp.bootstrap
         LeanIn.Runtime.Io.registerCarrierLoop lp
-        let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 1024 1
-        let program := runServing spec client dispatchConfig subjects queueGroup
-          faults outstanding fence callerPush ready e callerPush
-        LeanIn.Runtime.runOn lp e program
+        let handlerPool ← ServiceHandlerPool.create serviceHandlerPoolWidth
+        try
+          let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 1024 1
+          let program := runServing spec client dispatchConfig subjects queueGroup
+            faults outstanding fence callerPush ready e handlerPool callerPush
+          LeanIn.Runtime.runOn lp e program
+        finally
+          handlerPool.stop
       catch error =>
         let _ ← LeanIn.Task.Join.resolveFirst? ready callerPush
           (.error (.protocol s!"the responder carrier loop failed: {error}"))

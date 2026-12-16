@@ -102,6 +102,7 @@ lean_lib NatsTransportLeanInTest where
              .one `NatsTransportLeanInTest.JetStreamPeers,
              .one `NatsTransportLeanInTest.MachineHandler,
              .one `NatsTransportLeanInTest.ServicePeers,
+             .one `NatsTransportLeanInTest.DispatchPeers,
              .one `NatsTransportLeanInTest.ContractJetStream,
              .one `NatsTransportLeanInTest.ContractReconnectReplay,
              .one `NatsTransportLeanInTest.ContractReconnectPolicies,

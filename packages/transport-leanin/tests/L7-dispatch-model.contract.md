@@ -61,12 +61,15 @@ that distinction observable at the public exit surface.
 
 ### ar — the abandoned-read rule keeps a mid-stream delivery stream exact and ordered
 
-The `ar` selector prints one `AR|<relation>|PASS|…` or `AR|<relation>|FAIL|…`
-line per relation and ends with `AR|result|PASS|<n> relations` or
+The `ar` selector runs two cases over the same public delivery surface and
+prints one `AR|<relation>|PASS|…` or `AR|<relation>|FAIL|…` line per relation and
+ends with `AR|result|PASS|<n> relations` or
 `AR|result|FAIL|<failed> of <n> relations failed`. It exits `0` when every
 relation holds, `1` when a relation fails, and `2` when the run could not reach
 its observations (a listener, a watchdog bound, a start, a subscribe, a
-delivery observation, a flush, a close, or a runtime-loop failure).
+delivery observation, a flush, a close, or a runtime-loop failure). Case 1
+gates the tail on the control's own wire event; Case 2 leaves A's second frame
+ungated so it races the control wake.
 
 Focused runs, from the repository root:
 
@@ -120,3 +123,258 @@ loses or repeats sequence numbers across the wake boundary. Comparing the
 handler's delivered sequence with the peer's sent sequence across a control
 event that crosses that boundary makes lost, duplicated or reordered delivery
 observable at the public surface without asserting the internal race state.
+
+- **Case 2 — an ungated frame sent across the wake race is not lost:**
+  - **Actor:** the same test caller driving the public episode delivery surface
+    with two bound subscriptions — A on `dispatch.ar.ungated.a`, whose handler
+    records each delivered payload and parks once on `ParkGate`, and B on
+    `dispatch.ar.ungated.b` with a recording handler — against a byte-scripted
+    loopback TCP peer; no broker and no external system is contacted.
+  - **Boundary:** the same public delivery surface. The parked one-in-flight
+    handoff, the read race, and the owner loop's re-issue are implementation
+    sites and are never asserted directly.
+  - **Given:** one controlled loopback listener on an OS-chosen port; the peer
+    greets with one `INFO`, answers the handshake `PING` with `PONG`, and
+    records both subscriptions' `SUB` lines; once both subscriptions are
+    registered the peer writes A's first two frames (`ar-wake-1`, `ar-wake-2`)
+    back-to-back with no gate, so the second frame is in flight while A's
+    handler is parked on the first; the episode's `Config.recovery` disables
+    redial on an established loss; the watchdog is a setup bound only.
+  - **When:** A's handler records `ar-wake-1` and parks, announcing entry on
+    `ParkGate.entered`; the caller samples A's recorded payloads and submits the
+    public `Episode.flush` control from a separate task; the peer answers that
+    flush's `PING` by writing the trailing frame `ar-wake-end` for A and then
+    `PONG`; the caller awaits the flush completion, releases A with
+    `ParkGate.releaseFromTask`, and awaits A's trailing-frame delivery.
+  - **Then:** while A is parked, one in-flight is held and A's recorded
+    sequence is exactly the first frame (`one-in-flight-held-while-parked`);
+    after release and resumption, A's recorded sequence equals the full sent
+    sequence `["ar-wake-1", "ar-wake-2", "ar-wake-end"]`, with no gap at the
+    ungated second frame (`ungated-frame-not-lost-across-wake`). The peer's
+    second frame is deliberately ungated across the wake race; its trailing
+    frame is written only after the peer observes the flush `PING`, never on a
+    sleep or elapsed time, and a timeout is a watchdog that turns a hang into a
+    failure, never the `Then`.
+
+**Why (Case 2):** a control wake that wins the read race abandons the parked
+`PinnedConn.recv?` arm. Bytes that complete that loser, or that arrive before
+the next iteration issues a fresh read, are consumed at the race boundary and
+must not vanish before `Session.feed`. Sending the next frame for a parked
+subscription ungated across that wake puts bytes inside the wake-to-reissue
+window, so a read loop that discards the losing arm's bytes loses the frame
+while the gated Case 1 pacing stays green; comparing A's recorded sequence with
+the sent sequence after release makes that loss observable at the public
+delivery surface.
+
+### ha — a parked handler releases the connection lane
+
+The `ha` selector prints one `HA|<relation>|PASS|…` or `HA|<relation>|FAIL|…`
+line per relation and ends with `HA|result|PASS|<n> relations` or
+`HA|result|FAIL|<failed> of <n> relations failed`. It exits `0` when every
+relation holds, `1` when a relation fails, and `2` when the run could not reach
+its observations (a listener, a watchdog bound, a start, a subscribe, a parked
+entry, a sibling delivery, a flush, a resumed delivery, a close, or a
+runtime-loop failure).
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch ha'
+```
+
+- **Actor:** a test caller driving the public episode delivery surface —
+  `Nats.Transport.LeanIn.Dispatch.start`, then two
+  `Episode.subscribeWithHandler episode subject handler SubscriptionAffinity.bound`
+  subscriptions (A on `dispatch.ha.a`, B on `dispatch.ha.b`) with handlers built
+  from `NatsTransportLeanInTest.DispatchPeers` (`ParkGate` for A's parked
+  downstream, a recording handler for B, and the `ThreadLog`/`currentThreadId`
+  thread-id recorder on both handlers' delivery steps) — against a byte-scripted
+  loopback TCP peer that speaks the NATS handshake and two subscriptions; no
+  broker and no external system is contacted.
+- **Boundary:** the public delivery surface's handler-execution seam. The owner
+  loop internals (`liveLoop`, `offerHeads`, `race2`) and the home records
+  (capacity-one channel, one-slot handoff cell, one-in-flight flag) are
+  implementation sites and are never asserted directly.
+- **Given:** one controlled loopback listener on an OS-chosen port; the peer
+  greets with one `INFO`, answers the handshake `PING` with `PONG`, records both
+  subscriptions' `SUB` lines, sends A's first frame (`ha-a-1`) once both
+  subscriptions are registered, and on the public flush's `PING` awaits A's
+  `ParkGate.entered` cell and only then writes A's second frame (`ha-a-2`) and
+  B's frames (`ha-b-1`, `ha-b-2`) before its `PONG`; the episode's
+  `Config.recovery` disables redial on an established loss; the driver records
+  the connection owner thread's OS thread id — the thread running the episode
+  body/carrier loop — and each handler delivery step records its own executing
+  thread id in the scenario's `ThreadLog`; the watchdog is a setup bound only.
+- **When:** A's handler records the first delivery and its executing thread id,
+  then enters `ParkGate.park`, announcing entry on the gate's `entered` cell;
+  while A is parked, the driver submits a public `Episode.flush` from a separate
+  task and awaits B's first recorded delivery and the flush completion; the
+  driver then samples both subscriptions' recorded payloads, calls
+  `ParkGate.releaseFromTask` from its own task, and awaits A's second delivery;
+  B's handler likewise records each of its delivery steps and its executing
+  thread id.
+- **Then:** while A is parked, B's handler records at least one delivery from
+  the peer-driven B frames and the public flush completes
+  (`sibling-progress-during-park`); A's second message is not delivered before
+  release — A's recorded set is exactly the first message (`one-in-flight-held`);
+  after release A's second message is delivered with the sequence preserved —
+  A's recorded payloads equal `["ha-a-1", "ha-a-2"]` (`resumed-after-release`);
+  and every recorded A and B handler-step thread id differs from the connection
+  owner thread id (`handler-steps-off-owner-lane`), binding the recorded handler
+  ids to the owner thread the episode body recorded. The peer's B frames are
+  gated on the observed park entry, never on sleeps or elapsed time; a timeout
+  is a watchdog that turns a hang into a failure, never the `Then`. The
+  sibling-progress relation is also the near-miss control: a topology where A's
+  park blocks the owner loop cannot complete B's delivery or the public flush
+  while A is parked.
+
+**Why:** a parked handler's await must release the connection lane so sibling
+subscriptions' deliveries and the owner loop's control traffic continue, while
+the subscription's own one-in-flight discipline keeps its next head queued
+until the handler returns. A topology that runs the handler on the owner lane,
+or that offers the next head while the first delivery is still unacknowledged,
+fails one of the four relations at the public delivery surface.
+
+**What is pinned and what is not (option A).** This contract pins owner-lane
+exclusion via thread identity (every handler delivery step runs on a thread
+whose id differs from the connection owner thread), per-home serialization (the
+one-in-flight-held and resumed-after-release relations), and sibling progress
+during the park. It does not claim per-home resumption affinity for arbitrary
+handler-body awaits: under LeanIn v0.18's documented resolver-push delivery
+rule, a waiting computation's continuation is delivered as an item on the
+resolving step's route — `Task/Basic.lean:1444-1445` (`Join.deliver push w v`)
+and `Task/Basic.lean:1686-1702` (`Task.Async.await`), with channel wakes routed
+the same way at `Task/Sync.lean:123-160` and `Task/Sync.lean:198-221` — so a
+handler body that awaits may resume on the resolver's lane rather than a fixed
+per-home carrier. The relation therefore asserts only that the handler's
+recorded delivery-step threads are not the owner lane, not which non-owner
+thread resumes a handler await. CO1 resumption affinity is pinned instead for
+the pull receiver and home receiver in `hc`.
+
+### hb — a blocking handler releases the connection lane
+
+The `hb` selector prints one `HB|<relation>|PASS|…` or `HB|<relation>|FAIL|…`
+line per relation and ends with `HB|result|PASS|<n> relations` or
+`HB|result|FAIL|<failed> of <n> relations failed`. It exits `0` when every
+relation holds, `1` when a relation fails, and `2` when the run could not reach
+its observations (a listener, a watchdog bound, a start, a subscribe, a blocking
+entry, a peer send, a resumed handler, a close, or a runtime-loop failure).
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch hb'
+```
+
+- **Actor:** a test caller driving the public episode delivery surface —
+  `Nats.Transport.LeanIn.Dispatch.start`, then two
+  `Episode.subscribeWithHandler episode subject handler SubscriptionAffinity.bound`
+  subscriptions (A on `dispatch.hb.a`, B on `dispatch.hb.b`) with handlers built
+  from `NatsTransportLeanInTest.DispatchPeers` (`SpinGate` for A's synchronous
+  blocking work, a recording handler for B) — against a byte-scripted loopback
+  TCP peer that speaks the NATS handshake and two subscriptions; no broker and
+  no external system is contacted.
+- **Boundary:** the public delivery surface's handler-execution seam. The
+  executor worker layout, the owner loop, and `runHandlerTask` are
+  implementation sites and are never asserted directly.
+- **Given:** one controlled loopback listener on an OS-chosen port; the peer
+  greets with one `INFO`, answers the handshake `PING` with `PONG`, records both
+  subscriptions' `SUB` lines, and sends A's first frame (`hb-a-1`) once both
+  subscriptions are registered; the episode runs on its own dedicated carrier
+  thread against the peer's loopback connection with
+  `Config.recovery` disabling redial on an established loss; the watchdog is a
+  setup bound only. The bounded wait for B's first delivery during A's block is
+  a pacing bound: its expiry leaves B's sample empty rather than failing setup,
+  and the sibling-progress relation is judged on that sample.
+- **When:** A's handler records the first delivery, announces entry on the gate's
+  `entered` cell, and performs deterministic blocking synchronous work by
+  busy-waiting on the gate's mutex flag until the test releases it; once
+  `entered` resolves, the peer writes B's frames (`hb-b-1`, `hb-b-2`) and A's
+  second frame (`hb-a-2`) and signals the driver; while A is still blocked, the
+  driver waits bounded on B's first recorded delivery, samples B's recorded
+  deliveries, releases the gate, and then awaits A's handler completion, A's
+  second delivery, and B's delivery.
+- **Then:** while A is blocked, B's handler records at least one delivery from
+  the peer-driven B frames, and every sampled delivery is one of B's own
+  subject payloads (`blocking-handler-sibling-progress`); and after release A's
+  handler completes, having not completed before release, with A's recorded
+  payload sequence equal to the sent sequence `["hb-a-1", "hb-a-2"]`
+  (`blocking-handler-resumes`). The busy-wait is the mock's blocking work, not
+  an elapsed-time or sleep-based wait; the peer's frames are gated on the
+  observed entry, never on sleeps or elapsed time; a timeout is a watchdog that
+  turns a hang into a failure, never the `Then`. The sibling-progress relation
+  is also the near-miss control: a topology where a blocking handler blocks the
+  connection lane cannot deliver B's frames while A is blocked.
+
+**Why:** a handler body that performs synchronous blocking work inline on the
+connection lane holds the owner loop for as long as that work runs, so sibling
+subscriptions' deliveries and the connection's control processing stall until
+the blocking handler returns. Running handler bodies off the connection lane
+(non-owner worker or blocking pool) lets sibling deliveries proceed while a
+blocking handler is still held, and the resumed delivery after release shows
+the held handler was not abandoned.
+
+### hc — a pull receiver resumes on the caller's carrier
+
+The `hc` selector prints one `HC|<relation>|PASS|…` or `HC|<relation>|FAIL|…`
+line per relation and ends with `HC|result|PASS|<n> relations` or
+`HC|result|FAIL|<failed> of <n> relations failed`. It exits `0` when every
+relation holds, `1` when a relation fails, and `2` when the run could not reach
+its observations (a listener, a watchdog bound, a start, a subscribe, a parked
+take, an acknowledgement, a close, or a runtime-loop failure).
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch hc'
+```
+
+- **Actor:** a test caller driving the public pull delivery surface —
+  `Nats.Transport.LeanIn.Dispatch.start`, then
+  `Episode.subscribePull episode "dispatch.hc.subject"` and a pull loop of
+  `PullSubscription.take` and `PullSubscription.ack` — against a byte-scripted
+  loopback TCP peer that speaks the NATS handshake and one subscription; no
+  broker and no external system is contacted.
+- **Boundary:** the public pull delivery surface (`Episode.subscribePull`,
+  `PullSubscription.take`, `PullSubscription.ack`). The owner loop internals,
+  the capacity-one wake channel, the one-slot in-flight message cell, and the
+  home-ready/home-done events are implementation sites and are never asserted
+  directly.
+- **Given:** one controlled loopback listener on an OS-chosen port; the peer
+  greets with one `INFO`, answers the handshake `PING` with `PONG`, records the
+  subscription's `SUB`, and writes two sequence-numbered frames (`"1"`, `"2"`)
+  once that `SUB` is recorded; the episode's `Config.recovery` disables redial
+  on an established loss; the caller records its executing thread id with the
+  `NatsTransportLeanInTest.DispatchPeers.currentThreadId` primitive; the
+  watchdog is a setup bound only.
+- **When:** the caller starts the episode and subscribes the pull home, records
+  its executing thread id before its first `PullSubscription.take`, then for
+  each of the two scripted frames parks in `PullSubscription.take`, records its
+  executing thread id immediately after receiving the message, calls
+  `PullSubscription.ack`, and takes the next frame; after the two frames it
+  closes the episode.
+- **Then:** the thread id recorded before the first parked `take` equals the
+  thread id recorded after receiving each of the two sequence-numbered messages
+  (`pull-resumes-on-caller-carrier`), binding the same caller computation's
+  thread before and after the parked take. The peer's frames are written on the
+  observed `SUB` wire event, never on a sleep or elapsed time; a timeout is a
+  watchdog that turns a hang into a failure, never the `Then`.
+
+**Why:** a pull subscription's single receiver parks on the home's wake channel
+inside `PullSubscription.take`; when the owner offers a message, the channel
+wake must route the parked caller's retry back to the caller's recorded
+carrier (CO1 resumption affinity), so the same caller computation resumes after
+the take on the thread that parked it. Comparing the caller's thread id before
+the first take with the ids recorded after each received message makes a resume
+that drifts to another carrier observable at the public pull surface. What is
+pinned here is CO1 resumption affinity for the pull receiver (and the home
+receiver path), alongside owner-lane exclusion and per-home serialization in
+`ha`; per-home resumption for arbitrary handler-body awaits is not claimed,
+because LeanIn v0.18's documented resolver-push delivery rule delivers a waking
+waiter's continuation on the resolving step's route (`Task/Basic.lean:1444-1445`
+`Join.deliver push w v`; `Task/Basic.lean:1686-1702` `Task.Async.await`; and
+the channel wake routing at `Task/Sync.lean:123-160` and
+`Task/Sync.lean:198-221`).

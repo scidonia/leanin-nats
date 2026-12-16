@@ -2,6 +2,7 @@ import LeanIn.Runtime.Net
 import LeanIn.Runtime.Time
 import Std.Sync.Mutex
 import NatsTransport.LeanIn.Dispatch
+import NatsTransportLeanInTest.DispatchPeers
 
 /-!
 # The `transport-leanin` dispatch contract driver
@@ -313,11 +314,34 @@ private def arFrameLine (subject sid payload : String) : ByteArray :=
   ("MSG " ++ subject ++ " " ++ sid ++ " " ++ toString body.size ++ "\r\n").toUTF8
     ++ body ++ "\r\n".toUTF8
 
-/-- The sid from a `SUB` command line, as the session wrote it. -/
-private def arSubSid (line : String) : String :=
-  match (line.splitOn " ").getLast? with
-  | some sid => sid
-  | none => "1"
+/-- Subscription A's subject for AR Case 2, the ungated wake-race case. -/
+private def arWakeSubjectA : String := "dispatch.ar.ungated.a"
+
+/-- Subscription B's subject for AR Case 2. -/
+private def arWakeSubjectB : String := "dispatch.ar.ungated.b"
+
+/-- The two back-to-back ungated payloads the peer sends for A once both
+subscriptions are registered. -/
+private def arWakeFirstPayloads : List String := ["ar-wake-1", "ar-wake-2"]
+
+/-- The trailing payload the peer writes for A before the flush `PONG`, giving
+the case a delivery event that settles after release in both the delivered and
+the lost outcome. -/
+private def arWakeSentinel : String := "ar-wake-end"
+
+/-- The full sequence the peer sends for A: the ungated pair followed by the
+trailing sentinel written on the flush gate. -/
+private def arWakeSentPayloads : List String :=
+  arWakeFirstPayloads ++ [arWakeSentinel]
+
+/-- Parse a `SUB` command line into its subject and sid. -/
+private def arWakeParseSub (line : String) : Option (String × String) :=
+  match (line.splitOn " ").filter (fun token => !token.isEmpty) with
+  | "SUB" :: subject :: rest =>
+    match rest.getLast? with
+    | some sid => some (subject, sid)
+    | none => none
+  | _ => none
 
 /-- What the peer itself observed while gating the stream: the first batch it
 wrote, whether it observed the client's flush `PING`, and how many tail frames it
@@ -352,27 +376,29 @@ private partial def ArPeer.sendFrames (hooks : Runtime.Hooks) (conn : Runtime.Co
     let _ ← Runtime.Conn.send conn hooks (arFrameLine subject sid payload)
     ArPeer.sendFrames hooks conn subject sid rest
 
-/-- Read the client's command lines. The handshake `PING` is answered with
-`PONG`. Once the `SUB` has been recorded, the peer writes the first frame batch
-and then gates the tail on its own read flow: only a later client `PING` (the
-separate public flush control reaching the wire) releases the tail frames, which
-are followed by the flush's `PONG`. -/
+/-- Read the client's command lines for both AR cases. The handshake `PING` is
+answered with `PONG`. Case 1: once the `SUB` has been recorded, the peer writes
+the first frame batch and gates the tail on a later client `PING` (the separate
+public flush control reaching the wire), writing the tail frames and then the
+flush's `PONG`. Case 2: once both subscriptions are registered the peer writes
+A's first two frames ungated and back-to-back; on the flush `PING` it writes
+A's trailing sentinel frame and then the `PONG`. -/
 private partial def ArPeer.readCommands (p : ArPeer) (hooks : Runtime.Hooks)
     (conn : Runtime.Conn) (sid? : Option String) (gateCrossed : Bool)
+    (uSidA? uSidB? : Option String) (uFirstSent uSentinelSent : Bool)
     (buffer : ByteArray) : Task.EAsync IO.Error Unit := do
   match splitPeerLine buffer with
   | some (line, rest) =>
     if line.startsWith "CONNECT " then
-      ArPeer.readCommands p hooks conn sid? gateCrossed rest
+      ArPeer.readCommands p hooks conn sid? gateCrossed
+        uSidA? uSidB? uFirstSent uSentinelSent rest
     else if line == "PING" then
       match sid? with
-      | none => do
-        let _ ← Runtime.Conn.send conn hooks peerPongLine
-        ArPeer.readCommands p hooks conn none gateCrossed rest
       | some sid =>
         if gateCrossed then do
           let _ ← Runtime.Conn.send conn hooks peerPongLine
-          ArPeer.readCommands p hooks conn (some sid) true rest
+          ArPeer.readCommands p hooks conn (some sid) true
+            uSidA? uSidB? uFirstSent uSentinelSent rest
         else do
           let _ ← peerLiftIO (p.state.atomically do
             let st ← get
@@ -383,25 +409,70 @@ private partial def ArPeer.readCommands (p : ArPeer) (hooks : Runtime.Hooks)
             let st ← get
             set { st with tailFramesSent := st.tailFramesSent + tail.length })
           let _ ← Runtime.Conn.send conn hooks peerPongLine
-          ArPeer.readCommands p hooks conn (some sid) true rest
+          ArPeer.readCommands p hooks conn (some sid) true
+            uSidA? uSidB? uFirstSent uSentinelSent rest
+      | none =>
+        match uSidA?, uSidB? with
+        | some aSid, some _ =>
+          if uFirstSent && !uSentinelSent then do
+            let _ ← Runtime.Conn.send conn hooks
+              (arFrameLine arWakeSubjectA aSid arWakeSentinel)
+            let _ ← Runtime.Conn.send conn hooks peerPongLine
+            ArPeer.readCommands p hooks conn none gateCrossed
+              uSidA? uSidB? uFirstSent true rest
+          else do
+            let _ ← Runtime.Conn.send conn hooks peerPongLine
+            ArPeer.readCommands p hooks conn none gateCrossed
+              uSidA? uSidB? uFirstSent uSentinelSent rest
+        | _, _ => do
+          let _ ← Runtime.Conn.send conn hooks peerPongLine
+          ArPeer.readCommands p hooks conn none gateCrossed
+            uSidA? uSidB? uFirstSent uSentinelSent rest
     else if line.startsWith "SUB " then
-      match sid? with
-      | none => do
-        let sid := arSubSid line
-        let first := arSentPayloads.take arFirstBatch
-        ArPeer.sendFrames hooks conn arSubject sid first
-        let _ ← peerLiftIO (p.state.atomically do
-          let st ← get
-          set { st with firstBatchSent := first.length })
-        ArPeer.readCommands p hooks conn (some sid) false rest
-      | some _ => ArPeer.readCommands p hooks conn sid? gateCrossed rest
+      match sid?, arWakeParseSub line with
+      | some existing, _ =>
+        ArPeer.readCommands p hooks conn (some existing) gateCrossed
+          uSidA? uSidB? uFirstSent uSentinelSent rest
+      | none, some (subject, sid) =>
+        if subject == arSubject then do
+          let first := arSentPayloads.take arFirstBatch
+          ArPeer.sendFrames hooks conn arSubject sid first
+          let _ ← peerLiftIO (p.state.atomically do
+            let st ← get
+            set { st with firstBatchSent := first.length })
+          ArPeer.readCommands p hooks conn (some sid) false
+            uSidA? uSidB? uFirstSent uSentinelSent rest
+        else if subject == arWakeSubjectA then
+          ArPeer.readCommands p hooks conn none gateCrossed
+            (some sid) uSidB? uFirstSent uSentinelSent rest
+        else if subject == arWakeSubjectB then
+          match uSidA? with
+          | some aSid =>
+            if !uFirstSent then do
+              ArPeer.sendFrames hooks conn arWakeSubjectA aSid arWakeFirstPayloads
+              ArPeer.readCommands p hooks conn none gateCrossed
+                uSidA? (some sid) true uSentinelSent rest
+            else
+              ArPeer.readCommands p hooks conn none gateCrossed
+                uSidA? (some sid) uFirstSent uSentinelSent rest
+          | none =>
+            ArPeer.readCommands p hooks conn none gateCrossed
+              uSidA? (some sid) uFirstSent uSentinelSent rest
+        else
+          ArPeer.readCommands p hooks conn none gateCrossed
+            uSidA? uSidB? uFirstSent uSentinelSent rest
+      | none, none =>
+        ArPeer.readCommands p hooks conn none gateCrossed
+          uSidA? uSidB? uFirstSent uSentinelSent rest
     else
-      ArPeer.readCommands p hooks conn sid? gateCrossed rest
+      ArPeer.readCommands p hooks conn sid? gateCrossed
+        uSidA? uSidB? uFirstSent uSentinelSent rest
   | none =>
     match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
     | .ok none => pure ()
     | .ok (some bytes) =>
-      ArPeer.readCommands p hooks conn sid? gateCrossed (buffer ++ bytes)
+      ArPeer.readCommands p hooks conn sid? gateCrossed
+        uSidA? uSidB? uFirstSent uSentinelSent (buffer ++ bytes)
     | .error _ => pure ()
 
 /-- Serve one accepted connection: greet with `INFO` and read the client's
@@ -409,7 +480,7 @@ commands. -/
 private def ArPeer.serveConnection (p : ArPeer) (hooks : Runtime.Hooks)
     (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
   let _ ← Runtime.Conn.send conn hooks peerInfoLine
-  ArPeer.readCommands p hooks conn none false ByteArray.empty
+  ArPeer.readCommands p hooks conn none false none none false false ByteArray.empty
 
 /-- Accept connections until the runtime stops, serving each on its own task. -/
 private partial def ArPeer.serve (p : ArPeer) (hooks : Runtime.Hooks) :
@@ -494,13 +565,13 @@ private def arRelations (delivered : List String) (deliveredBeforeControl : Nat)
 submitted; peer gate opened = {peerState.gateOpened}, tail frames sent after gate = \
 {peerState.tailFramesSent}" } ]
 
-/-- The AR scenario body: subscribe with a bound handler, receive the first
-batch, submit a public flush control from a separate task, receive the gated
-tail, and judge the delivered sequence and the mid-stream control crossing. -/
-private def arBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
-    (peer : ArPeer) (hooks : Runtime.Hooks) (clock : Runtime.Clock) :
+/-- The AR Case-1 scenario body: subscribe with a bound handler, receive the
+first batch, submit a public flush control from a separate task, receive the
+gated tail, and judge the delivered sequence and the mid-stream control
+crossing. -/
+private def arCase1Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (peer : ArPeer) (clock : Runtime.Clock) :
     Task.EAsync IO.Error (List Relation) := do
-  let _ ← Task.MonadAsync.spawn (ArPeer.serve peer hooks)
   let recorder ← arLiftIO ArRecorder.new
   let config : Config :=
     { address := Runtime.loopback peer.port
@@ -536,6 +607,98 @@ private def arBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
   let _ ← boundedDispatch clock (Episode.waitClosed episode)
   pure (arRelations delivered deliveredBeforeControl peerState)
 
+/-! ### AR Case 2 — an ungated frame sent across the wake race -/
+
+/-- Decode recorded payloads as their UTF-8 text for sequence comparison. -/
+private def arWakeDecode (payloads : List ByteArray) : List String :=
+  payloads.map (fun payload => (String.fromUTF8? payload).getD "")
+
+/-- A's handler in the ungated-frame case: records each delivery; on the first
+payload it parks on the gate, and on the trailing sentinel it resolves
+`streamDone` and returns. -/
+private def arWakeParkingHandler (gate : NatsTransportLeanInTest.DispatchPeers.ParkGate)
+    (log : Std.Mutex (List Nats.Msg)) (streamDone : Task.Join Unit) :
+    DeliveryHandler := fun message =>
+  show LeanIn.Task.Async Unit from do
+    let _ ← NatsTransportLeanInTest.DispatchPeers.recordingHandler log message
+    let payload := (String.fromUTF8? message.payload.toByteArray).getD ""
+    if payload == arWakeSentinel then do
+      let push ← LeanIn.Task.Async.push
+      let _ ← LeanIn.Task.Async.ofIO
+        (LeanIn.Task.Join.resolveFirst? streamDone push ())
+      pure ()
+    else if payload == (arWakeFirstPayloads.getD 0 "") then
+      gate.park
+    else pure ()
+
+/-- Build the AR ungated-frame relations: one-in-flight held at park, and the
+recorded sequence after release matching the full sent sequence. -/
+private def arWakeRelations (deliveredBefore : List String)
+    (deliveredAfter : List String) : List Relation :=
+  let sent := arWakeSentPayloads
+  let first := arWakeFirstPayloads.take 1
+  [ { name := "one-in-flight-held-while-parked",
+      holds := deliveredBefore == first,
+      detail := s!"before release A had delivered {repr deliveredBefore}; expected only the \
+first frame {repr first}" },
+    { name := "ungated-frame-not-lost-across-wake",
+      holds := deliveredAfter == sent,
+      detail := s!"after release A delivered {repr deliveredAfter}; sent sequence {repr sent}" } ]
+
+/-- The AR Case-2 scenario body: two bound subscriptions, A's handler parked on
+the first ungated frame, the second ungated frame written back-to-back with it,
+a public flush control racing the parked read, then A released and its recorded
+sequence compared with the full sent sequence. -/
+private def arCase2Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (gate : NatsTransportLeanInTest.DispatchPeers.ParkGate) (peer : ArPeer)
+    (clock : Runtime.Clock) :
+    Task.EAsync IO.Error (List Relation) := do
+  let logA ← arLiftIO (Std.Mutex.new ([] : List Nats.Msg))
+  let logB ← arLiftIO (Std.Mutex.new ([] : List Nats.Msg))
+  let streamDone ← arLiftIO (Task.Join.new : IO (Task.Join Unit))
+  let config : Config :=
+    { address := Runtime.loopback peer.port
+      recovery := { allowReconnect := false } }
+  let episode ← boundedDispatch clock
+    (Nats.Transport.LeanIn.Dispatch.start executor config)
+  let _sidA ← boundedDispatch clock
+    (Episode.subscribeWithHandler episode arWakeSubjectA
+      (arWakeParkingHandler gate logA streamDone) SubscriptionAffinity.bound)
+  let _sidB ← boundedDispatch clock
+    (Episode.subscribeWithHandler episode arWakeSubjectB
+      (NatsTransportLeanInTest.DispatchPeers.recordingHandler logB)
+      SubscriptionAffinity.bound)
+  let _ ← arAwaitBounded clock gate.entered "parked handler entry"
+  let beforeBytes ← arLiftIO
+    (NatsTransportLeanInTest.DispatchPeers.recordedPayloads logA)
+  let flushTask ← Task.MonadAsync.spawn
+    (boundedDispatch clock (Episode.flush episode))
+  match ← withWatchdog clock (Task.Async.await flushTask) with
+  | none =>
+    throw (IO.userError
+      "ContractDispatch: the AR ungated flush control did not complete within the watchdog bound")
+  | some (.ok ()) => pure ()
+  | some (.error error) => throw error
+  let _ ← Task.EAsync.ofAsync
+    (NatsTransportLeanInTest.DispatchPeers.ParkGate.releaseFromTask gate)
+  let _ ← arAwaitBounded clock streamDone "resumed A stream completion"
+  let afterBytes ← arLiftIO
+    (NatsTransportLeanInTest.DispatchPeers.recordedPayloads logA)
+  let _ ← boundedDispatch clock (Episode.close episode)
+  let _ ← boundedDispatch clock (Episode.waitClosed episode)
+  pure (arWakeRelations (arWakeDecode beforeBytes) (arWakeDecode afterBytes))
+
+/-- The AR scenario body: Case 1 then Case 2 against independent episodes and
+peers. -/
+private def arBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (peer : ArPeer) (wakeGate : NatsTransportLeanInTest.DispatchPeers.ParkGate)
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock) :
+    Task.EAsync IO.Error (List Relation) := do
+  let _ ← Task.MonadAsync.spawn (ArPeer.serve peer hooks)
+  let case1 ← arCase1Body executor peer clock
+  let case2 ← arCase2Body executor wakeGate peer clock
+  pure (case1 ++ case2)
+
 /-- Report the AR relations with `AR|` lines and the result line. -/
 private def reportAr (relations : List Relation) : IO UInt32 := do
   for relation in relations do
@@ -564,7 +727,9 @@ private def runAr : IO UInt32 := do
       try
         Runtime.withCarrierLoop fun loop => do
           let peer ← ArPeer.start
-          let body : Task.EAsync IO.Error (List Relation) := arBody executor peer hooks clock
+          let wakeGate ← NatsTransportLeanInTest.DispatchPeers.ParkGate.new
+          let body : Task.EAsync IO.Error (List Relation) :=
+            arBody executor peer wakeGate hooks clock
           Runtime.runOn loop executor body
       finally
         stopRuntime "AR"
@@ -572,6 +737,842 @@ private def runAr : IO UInt32 := do
   match outcome with
   | .error error => arSetupFailure s!"the scenario computation failed: {error}"
   | .ok relations => reportAr relations
+
+/-! ## `HA` — a parked handler releases the connection lane -/
+
+/-- The subject subscription A receives on. -/
+private def haSubjectA : String := "dispatch.ha.a"
+
+/-- The subject subscription B receives on. -/
+private def haSubjectB : String := "dispatch.ha.b"
+
+/-- The sequence-numbered payloads the peer sends for subscription A, in wire
+order. -/
+private def haPayloadsA : List String := ["ha-a-1", "ha-a-2"]
+
+/-- The payloads the peer sends for subscription B after A's handler parks. -/
+private def haPayloadsB : List String := ["ha-b-1", "ha-b-2"]
+
+/-- Parse a `SUB` command line into its subject and sid. -/
+private def haParseSub (line : String) : Option (String × String) :=
+  match (line.splitOn " ").filter (fun token => !token.isEmpty) with
+  | "SUB" :: subject :: rest =>
+    match rest.getLast? with
+    | some sid => some (subject, sid)
+    | none => none
+  | _ => none
+
+/-- A controlled loopback peer for the HA scenario. It answers the handshake,
+sends the two A frames when A's subscription appears, and releases the B frames
+only after A's handler has entered its parked downstream. -/
+private structure HaPeer where
+  listener : Runtime.Listener
+  port : UInt16
+  /-- Resolved by A's handler as it enters `ParkGate.park`. -/
+  entered : Task.Join Unit
+
+/-- Bind a loopback listener on an ephemeral port. Nothing is served until
+`serve` runs on the scenario's carrier loop. -/
+private def HaPeer.start (entered : Task.Join Unit) : IO HaPeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ContractDispatch: the HA loopback listener was bound to an IPv6 address")
+  return { listener, port, entered }
+
+/-- Write each payload's `MSG` frame in order, one whole frame per send. -/
+private partial def HaPeer.sendFrames (hooks : Runtime.Hooks) (conn : Runtime.Conn)
+    (subject sid : String) : List String → Task.EAsync IO.Error Unit
+  | [] => pure ()
+  | payload :: rest => do
+    let _ ← Runtime.Conn.send conn hooks (arFrameLine subject sid payload)
+    HaPeer.sendFrames hooks conn subject sid rest
+
+/-- Read the client's command lines. The handshake `PING` is answered with
+`PONG`. Once both subscriptions are registered the peer writes A's first frame;
+the first `PING` after that (the public flush control) awaits A's `entered` cell
+and only then writes A's second frame and B's frames before its `PONG`, so the
+sibling frames follow the observed park and do not race a control wake. -/
+private partial def HaPeer.readCommands (p : HaPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) (sidA? sidB? : Option String) (aFirstSent tailSent : Bool)
+    (buffer : ByteArray) : Task.EAsync IO.Error Unit := do
+  match splitPeerLine buffer with
+  | some (line, rest) =>
+    if line.startsWith "CONNECT " then
+      HaPeer.readCommands p hooks conn sidA? sidB? aFirstSent tailSent rest
+    else if line == "PING" then
+      match sidA?, sidB? with
+      | some aSid, some bSid =>
+        if !tailSent then do
+          let _ ← awaitCell p.entered
+          HaPeer.sendFrames hooks conn haSubjectA aSid (haPayloadsA.drop 1)
+          HaPeer.sendFrames hooks conn haSubjectB bSid haPayloadsB
+          let _ ← Runtime.Conn.send conn hooks peerPongLine
+          HaPeer.readCommands p hooks conn sidA? sidB? aFirstSent true rest
+        else do
+          let _ ← Runtime.Conn.send conn hooks peerPongLine
+          HaPeer.readCommands p hooks conn sidA? sidB? aFirstSent tailSent rest
+      | _, _ => do
+        let _ ← Runtime.Conn.send conn hooks peerPongLine
+        HaPeer.readCommands p hooks conn sidA? sidB? aFirstSent tailSent rest
+    else if line.startsWith "SUB " then
+      match haParseSub line with
+      | some (subject, sid) =>
+        if subject == haSubjectA then
+          HaPeer.readCommands p hooks conn (some sid) sidB? aFirstSent tailSent rest
+        else if subject == haSubjectB then
+          match sidA? with
+          | some aSid =>
+            if !aFirstSent then do
+              HaPeer.sendFrames hooks conn haSubjectA aSid (haPayloadsA.take 1)
+              HaPeer.readCommands p hooks conn sidA? (some sid) true tailSent rest
+            else
+              HaPeer.readCommands p hooks conn sidA? (some sid) aFirstSent tailSent rest
+          | none =>
+            HaPeer.readCommands p hooks conn sidA? (some sid) aFirstSent tailSent rest
+        else
+          HaPeer.readCommands p hooks conn sidA? sidB? aFirstSent tailSent rest
+      | none => HaPeer.readCommands p hooks conn sidA? sidB? aFirstSent tailSent rest
+    else
+      HaPeer.readCommands p hooks conn sidA? sidB? aFirstSent tailSent rest
+  | none =>
+    match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
+    | .ok none => pure ()
+    | .ok (some bytes) =>
+      HaPeer.readCommands p hooks conn sidA? sidB? aFirstSent tailSent (buffer ++ bytes)
+    | .error _ => pure ()
+
+/-- Serve one accepted connection: greet with `INFO` and read the client's
+commands. -/
+private def HaPeer.serveConnection (p : HaPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  let _ ← Runtime.Conn.send conn hooks peerInfoLine
+  HaPeer.readCommands p hooks conn none none false false ByteArray.empty
+
+/-- Accept connections until the runtime stops, serving each on its own task. -/
+private partial def HaPeer.serve (p : HaPeer) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Unit := do
+  let conn ← Runtime.Listener.accept p.listener hooks
+  let _ ← Task.MonadAsync.spawn (HaPeer.serveConnection p hooks conn)
+  HaPeer.serve p hooks
+
+/-- Subscription A's handler: record the delivery with the shared recording
+handler, record the delivery step's executing thread id, resolve
+`secondDelivered` once the second message is recorded, and park on the gate. The
+parked handler computation suspends without blocking the owner lane. -/
+private def haParkingHandler (gate : NatsTransportLeanInTest.DispatchPeers.ParkGate)
+    (log : Std.Mutex (List Nats.Msg))
+    (threads : NatsTransportLeanInTest.DispatchPeers.ThreadLog)
+    (secondDelivered : Task.Join Unit) :
+    DeliveryHandler := fun message =>
+  show LeanIn.Task.Async Unit from do
+    let _ ← NatsTransportLeanInTest.DispatchPeers.recordingHandler log message
+    let _ ← LeanIn.Task.Async.ofIO
+      (NatsTransportLeanInTest.DispatchPeers.ThreadLog.record threads)
+    let count ← LeanIn.Task.Async.ofIO
+      (log.atomically do
+        let entries ← get
+        pure entries.length)
+    if count >= 2 then
+      let push ← LeanIn.Task.Async.push
+      let _ ← LeanIn.Task.Async.ofIO
+        (LeanIn.Task.Join.resolveFirst? secondDelivered push ())
+      pure ()
+    else pure ()
+    gate.park
+
+/-- Subscription B's handler: record the delivery with the shared recording
+handler, record the delivery step's executing thread id, and resolve `reached`
+once the first delivery is recorded. -/
+private def haSiblingHandler (log : Std.Mutex (List Nats.Msg))
+    (threads : NatsTransportLeanInTest.DispatchPeers.ThreadLog)
+    (reached : Task.Join Unit) : DeliveryHandler := fun message =>
+  show LeanIn.Task.Async Unit from do
+    let _ ← NatsTransportLeanInTest.DispatchPeers.recordingHandler log message
+    let _ ← LeanIn.Task.Async.ofIO
+      (NatsTransportLeanInTest.DispatchPeers.ThreadLog.record threads)
+    let hit : Bool ← LeanIn.Task.Async.ofIO
+      (log.atomically do
+        let entries ← get
+        pure (entries.length >= 1))
+    if hit == true then
+      let push ← LeanIn.Task.Async.push
+      let _ ← LeanIn.Task.Async.ofIO
+        (LeanIn.Task.Join.resolveFirst? reached push ())
+      pure ()
+    else pure ()
+
+/-- Build the HA relations from the deliveries sampled while A was parked, the
+deliveries recorded after the release, and the recorded handler and owner thread
+ids. -/
+private def haRelations (aBefore : List ByteArray) (bBefore : List ByteArray)
+    (flushCompleted : Bool) (aAfter : List ByteArray) (ownerTid : Nat)
+    (handlerTidsA handlerTidsB : List Nat) : List Relation :=
+  let aSent : List ByteArray := haPayloadsA.map (fun payload => payload.toUTF8)
+  let bSent : List ByteArray := haPayloadsB.map (fun payload => payload.toUTF8)
+  let bProgressed := !bBefore.isEmpty && bBefore.all (fun payload => bSent.contains payload)
+  let siblingOk := bProgressed && flushCompleted
+  let oneInFlightOk := aBefore == aSent.take 1
+  let resumedOk := aAfter == aSent
+  let recorded := handlerTidsA ++ handlerTidsB
+  let allOffOwner := recorded.all (fun tid => tid != ownerTid)
+  let offOwnerOk := !handlerTidsA.isEmpty && !handlerTidsB.isEmpty && allOffOwner
+  [ { name := "sibling-progress-during-park",
+      holds := siblingOk,
+      detail := s!"while A was parked, B recorded {bBefore.length} deliveries \
+(payloads in sent set = {bProgressed}) and the public flush completed = {flushCompleted}" },
+    { name := "one-in-flight-held",
+      holds := oneInFlightOk,
+      detail := s!"before release A had recorded {repr aBefore}; expected only the first \
+message {repr (aSent.take 1)}" },
+    { name := "resumed-after-release",
+      holds := resumedOk,
+      detail := s!"after release A recorded {repr aAfter}; expected the sent sequence {repr aSent}" },
+    { name := "handler-steps-off-owner-lane",
+      holds := offOwnerOk,
+      detail := s!"recorded handler step thread ids A = {repr handlerTidsA}, \
+B = {repr handlerTidsB}; connection owner thread id = {ownerTid}; every recorded handler step \
+differs from the owner thread = {allOffOwner}" } ]
+
+/-- The HA scenario body: subscribe A (parking handler) and B (recording
+handler), wait for A's park, run B's deliveries and a public flush while A is
+parked, sample A's deliveries, release A, and observe its second delivery. -/
+private def haBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (gate : NatsTransportLeanInTest.DispatchPeers.ParkGate)
+    (peer : HaPeer) (hooks : Runtime.Hooks) (clock : Runtime.Clock) :
+    Task.EAsync IO.Error (List Relation) := do
+  let _ ← Task.MonadAsync.spawn (HaPeer.serve peer hooks)
+  let logA ← arLiftIO (Std.Mutex.new ([] : List Nats.Msg))
+  let logB ← arLiftIO (Std.Mutex.new ([] : List Nats.Msg))
+  let threadsA ← arLiftIO NatsTransportLeanInTest.DispatchPeers.ThreadLog.new
+  let threadsB ← arLiftIO NatsTransportLeanInTest.DispatchPeers.ThreadLog.new
+  let secondDelivered ← arLiftIO (Task.Join.new : IO (Task.Join Unit))
+  let bDelivered ← arLiftIO (Task.Join.new : IO (Task.Join Unit))
+  let config : Config :=
+    { address := Runtime.loopback peer.port
+      recovery := { allowReconnect := false } }
+  let ownerTid ← arLiftIO NatsTransportLeanInTest.DispatchPeers.currentThreadId
+  let episode ← boundedDispatch clock
+    (Nats.Transport.LeanIn.Dispatch.start executor config)
+  let _sidA ← boundedDispatch clock
+    (Episode.subscribeWithHandler episode haSubjectA
+      (haParkingHandler gate logA threadsA secondDelivered) SubscriptionAffinity.bound)
+  let _sidB ← boundedDispatch clock
+    (Episode.subscribeWithHandler episode haSubjectB
+      (haSiblingHandler logB threadsB bDelivered)
+      SubscriptionAffinity.bound)
+  let _ ← arAwaitBounded clock gate.entered "parked handler entry"
+  let flushTask ← Task.MonadAsync.spawn
+    (boundedDispatch clock (Episode.flush episode))
+  let _ ← arAwaitBounded clock bDelivered "sibling delivery"
+  match ← withWatchdog clock (Task.Async.await flushTask) with
+  | none =>
+    throw (IO.userError
+      "ContractDispatch: the HA flush control did not complete within the watchdog bound")
+  | some (.ok ()) => pure ()
+  | some (.error error) => throw error
+  let aBefore ← arLiftIO (NatsTransportLeanInTest.DispatchPeers.recordedPayloads logA)
+  let bBefore ← arLiftIO (NatsTransportLeanInTest.DispatchPeers.recordedPayloads logB)
+  let _ ← Task.EAsync.ofAsync
+    (NatsTransportLeanInTest.DispatchPeers.ParkGate.releaseFromTask gate)
+  let _ ← arAwaitBounded clock secondDelivered "resumed delivery"
+  let aAfter ← arLiftIO (NatsTransportLeanInTest.DispatchPeers.recordedPayloads logA)
+  let handlerTidsA ← arLiftIO
+    (NatsTransportLeanInTest.DispatchPeers.ThreadLog.recorded threadsA)
+  let handlerTidsB ← arLiftIO
+    (NatsTransportLeanInTest.DispatchPeers.ThreadLog.recorded threadsB)
+  let _ ← boundedDispatch clock (Episode.close episode)
+  let _ ← boundedDispatch clock (Episode.waitClosed episode)
+  pure (haRelations aBefore bBefore true aAfter ownerTid handlerTidsA handlerTidsB)
+
+/-- Report the HA relations with `HA|` lines and the result line. -/
+private def reportHa (relations : List Relation) : IO UInt32 := do
+  for relation in relations do
+    IO.println s!"HA|{relation.name}|{if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
+  let failed := relations.filter (fun relation => !relation.holds)
+  if failed.isEmpty then
+    IO.println s!"HA|result|PASS|{relations.length} relations"
+  else
+    IO.println s!"HA|result|FAIL|{failed.length} of {relations.length} relations failed"
+  (← IO.getStdout).flush
+  return if failed.isEmpty then 0 else 1
+
+/-- Report an HA setup failure: the run never reached its observations. -/
+private def haSetupFailure (message : String) : IO UInt32 := do
+  IO.eprintln s!"HA|setup|{message}"
+  (← IO.getStdout).flush
+  return 2
+
+/-- The `ha` selector. -/
+private def runHa : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome : Except IO.Error (List Relation) ←
+    try
+      try
+        Runtime.withCarrierLoop fun loop => do
+          let gate ← NatsTransportLeanInTest.DispatchPeers.ParkGate.new
+          let peer ← HaPeer.start gate.entered
+          let body : Task.EAsync IO.Error (List Relation) :=
+            haBody executor gate peer hooks clock
+          Runtime.runOn loop executor body
+      finally
+        stopRuntime "HA"
+    catch error => pure (Except.error error)
+  match outcome with
+  | .error error => haSetupFailure s!"the scenario computation failed: {error}"
+  | .ok relations => reportHa relations
+
+/-! ## `HB` — a blocking handler releases the connection lane -/
+
+/-- Subscription A's subject for the blocking-handler scenario. -/
+private def hbSubjectA : String := "dispatch.hb.a"
+
+/-- Subscription B's subject for the blocking-handler scenario. -/
+private def hbSubjectB : String := "dispatch.hb.b"
+
+/-- The payload sequence the peer sends for subscription A: its first frame on
+subscription registration and its second after A's handler enters the gate. -/
+private def hbPayloadsA : List String := ["hb-a-1", "hb-a-2"]
+
+/-- The payload sequence the peer sends for subscription B after A's handler
+enters the gate. -/
+private def hbPayloadsB : List String := ["hb-b-1", "hb-b-2"]
+
+/-- Decode recorded payloads as their UTF-8 text for sequence comparison. -/
+private def hbDecode (payloads : List ByteArray) : List String :=
+  payloads.map (fun payload => (String.fromUTF8? payload).getD "")
+
+/-- The address and recovery policy every HB episode uses. -/
+private def hbConfig (port : UInt16) : Config :=
+  { address := Runtime.loopback port
+    recovery := { allowReconnect := false } }
+
+/-- Lift a public dispatch operation onto the driver's `IO.Error` channel. -/
+private def hbLiftDispatch {α : Type}
+    (a : Task.EAsync Nats.Transport.LeanIn.Dispatch.Error α) :
+    Task.EAsync IO.Error α :=
+  ⟨fun k ctx => a.step (fun result ctx' => k (match result with
+    | .ok value => .ok value
+    | .error error =>
+      .error (IO.userError (Nats.Transport.LeanIn.Dispatch.Error.message error))) ctx') ctx⟩
+
+/-- Resolve a join cell through the supplied route. -/
+private def hbResolveWith {α : Type} (cell : Task.Join α)
+    (push : LeanIn.Task.Item → BaseIO Unit) (value : α) :
+    Task.EAsync IO.Error Unit :=
+  Task.EAsync.ofAsync (show LeanIn.Task.Async Unit from do
+    let _ ← Task.Async.ofIO (Task.Join.resolveFirst? cell push value)
+    pure ())
+
+/-- Latched success/failure of one task-owned gate. -/
+private def hbResolvePlain {α : Type} (cell : Task.Join α)
+    (push : LeanIn.Task.Item → BaseIO Unit) (value : α) : IO Unit := do
+  let _ ← Task.Join.resolveFirst? cell push value
+  pure ()
+
+/-- A controlled loopback peer for the HB scenario. It greets, answers the
+handshake, sends A's first frame once both subscriptions are registered, waits
+for A's handler to enter the blocking gate, then sends B's frames and A's second
+frame and resolves `bFramesSent`. -/
+private structure HbPeer where
+  listener : Runtime.Listener
+  port : UInt16
+  /-- Resolved by A's handler as it enters the blocking gate. -/
+  entered : Task.Join Unit
+  /-- Resolved by the peer after it writes the post-entry frames. -/
+  bFramesSent : Task.Join Unit
+
+/-- Bind a loopback listener on an ephemeral port. Nothing is served until
+`serve` runs on the scenario's carrier loop. -/
+private def HbPeer.start (entered bFramesSent : Task.Join Unit) : IO HbPeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ContractDispatch: the HB loopback listener was bound to an IPv6 address")
+  return { listener, port, entered, bFramesSent }
+
+/-- Read the client's command lines. The handshake `PING` is answered with
+`PONG`; once both HB subscriptions are registered the peer writes A's first
+frame, awaits `entered`, writes B's frames and A's second frame, resolves
+`bFramesSent`, and keeps reading until the client closes. -/
+private partial def HbPeer.readCommands (p : HbPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) (sidA? sidB? : Option String) (aFirstSent : Bool)
+    (buffer : ByteArray) : Task.EAsync IO.Error Unit := do
+  match splitPeerLine buffer with
+  | some (line, rest) =>
+    if line.startsWith "CONNECT " then
+      HbPeer.readCommands p hooks conn sidA? sidB? aFirstSent rest
+    else if line == "PING" then do
+      let _ ← Runtime.Conn.send conn hooks peerPongLine
+      HbPeer.readCommands p hooks conn sidA? sidB? aFirstSent rest
+    else if line.startsWith "SUB " then
+      match haParseSub line with
+      | some (subject, sid) =>
+        if subject == hbSubjectA then
+          HbPeer.readCommands p hooks conn (some sid) sidB? aFirstSent rest
+        else if subject == hbSubjectB then
+          match sidA? with
+          | some aSid =>
+            if !aFirstSent then do
+              HaPeer.sendFrames hooks conn hbSubjectA aSid (hbPayloadsA.take 1)
+              let _ ← awaitCell p.entered
+              HaPeer.sendFrames hooks conn hbSubjectB sid hbPayloadsB
+              HaPeer.sendFrames hooks conn hbSubjectA aSid (hbPayloadsA.drop 1)
+              resolveOnce p.bFramesSent
+              HbPeer.readCommands p hooks conn sidA? (some sid) true rest
+            else
+              HbPeer.readCommands p hooks conn sidA? (some sid) aFirstSent rest
+          | none =>
+            HbPeer.readCommands p hooks conn sidA? (some sid) aFirstSent rest
+        else
+          HbPeer.readCommands p hooks conn sidA? sidB? aFirstSent rest
+      | none =>
+        HbPeer.readCommands p hooks conn sidA? sidB? aFirstSent rest
+    else
+      HbPeer.readCommands p hooks conn sidA? sidB? aFirstSent rest
+  | none =>
+    match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
+    | .ok none => pure ()
+    | .ok (some bytes) =>
+      HbPeer.readCommands p hooks conn sidA? sidB? aFirstSent (buffer ++ bytes)
+    | .error _ => pure ()
+
+/-- Serve one accepted connection: greet with `INFO` and read the client's
+commands. -/
+private def HbPeer.serveConnection (p : HbPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  let _ ← Runtime.Conn.send conn hooks peerInfoLine
+  HbPeer.readCommands p hooks conn none none false ByteArray.empty
+
+/-- Accept connections until the runtime stops, serving each on its own task. -/
+private partial def HbPeer.serve (p : HbPeer) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Unit := do
+  let conn ← Runtime.Listener.accept p.listener hooks
+  let _ ← Task.MonadAsync.spawn (HbPeer.serveConnection p hooks conn)
+  HbPeer.serve p hooks
+
+/-- Subscription A's handler: record each delivered message, announce entry
+through `push` and busy-wait on the blocking gate for the first payload, and
+resolve `resumed` after the wait returns. It also resolves `secondDelivered`
+once both A payloads have been recorded. -/
+private def hbHandlerA (gate : NatsTransportLeanInTest.DispatchPeers.SpinGate)
+    (push : LeanIn.Task.Item → BaseIO Unit) (log : Std.Mutex (List Nats.Msg))
+    (resumed secondDelivered : Task.Join Unit) : DeliveryHandler :=
+  fun message =>
+    show LeanIn.Task.Async Unit from do
+      let _ ← NatsTransportLeanInTest.DispatchPeers.recordingHandler log message
+      let payload := (String.fromUTF8? message.payload.toByteArray).getD ""
+      if payload == (hbPayloadsA.getD 0 "") then do
+        NatsTransportLeanInTest.DispatchPeers.SpinGate.spin gate push
+        let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst? resumed push ())
+        pure ()
+      let count ← LeanIn.Task.Async.ofIO
+        (log.atomically do
+          let entries ← get
+          pure entries.length)
+      if count >= hbPayloadsA.length then
+        let _ ← LeanIn.Task.Async.ofIO
+          (LeanIn.Task.Join.resolveFirst? secondDelivered push ())
+        pure ()
+      else pure ()
+
+/-- The HB host program, driven on the episode executor's worker 0: start one
+episode against the loopback peer, register the two bound subscriptions, signal
+setup, wait for the driver's finish signal, then close the episode. -/
+private def hbHostProgram (executor : Sched.Executor LeanIn.Task.Item 1024)
+    (port : UInt16) (gate : NatsTransportLeanInTest.DispatchPeers.SpinGate)
+    (pushM : LeanIn.Task.Item → BaseIO Unit)
+    (logA logB : Std.Mutex (List Nats.Msg))
+    (aResumed aSecond bDelivered : Task.Join Unit)
+    (setupCell : Task.Join (Except String Unit))
+    (finishCell : Task.Join Unit)
+    (hostDone : Task.Join (Except String Unit)) : Task.EAsync IO.Error Unit := do
+  try
+    let episode ← hbLiftDispatch
+      (Nats.Transport.LeanIn.Dispatch.start executor (hbConfig port))
+    let _sidA ← hbLiftDispatch
+      (Episode.subscribeWithHandler episode hbSubjectA
+        (hbHandlerA gate pushM logA aResumed aSecond)
+        SubscriptionAffinity.bound)
+    let _sidB ← hbLiftDispatch
+      (Episode.subscribeWithHandler episode hbSubjectB
+        (NatsTransportLeanInTest.DispatchPeers.recordingHandlerReachingPush logB 1
+          bDelivered pushM)
+        SubscriptionAffinity.bound)
+    hbResolveWith setupCell pushM (.ok ())
+    let _ ← awaitCell finishCell
+    let _ ← hbLiftDispatch (Episode.close episode)
+    let _ ← hbLiftDispatch (Episode.waitClosed episode)
+    hbResolveWith hostDone pushM (.ok ())
+  catch error =>
+    hbResolveWith setupCell pushM (.error (toString error))
+    hbResolveWith hostDone pushM (.error (toString error))
+
+/-- Run the HB host program on its own dedicated carrier thread and executor. -/
+private def hbHostRun (executor : Sched.Executor LeanIn.Task.Item 1024)
+    (port : UInt16) (gate : NatsTransportLeanInTest.DispatchPeers.SpinGate)
+    (pushM : LeanIn.Task.Item → BaseIO Unit)
+    (logA logB : Std.Mutex (List Nats.Msg))
+    (aResumed aSecond bDelivered : Task.Join Unit)
+    (setupCell : Task.Join (Except String Unit))
+    (finishCell : Task.Join Unit)
+    (hostDone : Task.Join (Except String Unit)) : IO Unit := do
+  let outcome : Except IO.Error Unit ←
+    try
+      Runtime.withCarrierLoop fun loop =>
+        Runtime.runOn loop executor
+          (hbHostProgram executor port gate pushM logA logB aResumed aSecond bDelivered
+            setupCell finishCell hostDone)
+    catch error => pure (.error error)
+  match outcome with
+  | .ok () => pure ()
+  | .error error =>
+    hbResolvePlain setupCell pushM (.error (toString error))
+    hbResolvePlain hostDone pushM (.error (toString error))
+
+/-- Wait bounded on an observation cell, returning whether it resolved within
+the setup bound. Used for the HB pacing wait, where a sibling that never
+delivers while A is blocked is the behavior under observation rather than a
+setup failure. -/
+private def hbAwaitSignal (clock : Runtime.Clock) (cell : Task.Join Unit) :
+    Task.EAsync IO.Error Bool := do
+  match ← withWatchdog clock (awaitCell cell) with
+  | none => pure false
+  | some (.ok ()) => pure true
+  | some (.error error) => throw error
+
+/-- Build the HB relations from the deliveries sampled while A was blocked,
+whether A's handler had completed before release, and A's final delivery
+sequence. -/
+private def hbRelations (sampledB : List String) (aCompletedBeforeRelease : Bool)
+    (finalA : List String) : List Relation :=
+  let bOwn := sampledB.all (fun payload => hbPayloadsB.contains payload)
+  let siblingOk := !sampledB.isEmpty && bOwn
+  let resumesOk := !aCompletedBeforeRelease && finalA == hbPayloadsA
+  [ { name := "blocking-handler-sibling-progress",
+      holds := siblingOk,
+      detail := s!"while A was blocked, B recorded {sampledB.length} deliveries \
+{repr sampledB}; expected at least one of B's own frames {repr hbPayloadsB} \
+(all B-owned = {bOwn})" },
+    { name := "blocking-handler-resumes",
+      holds := resumesOk,
+      detail := s!"A completed before release = {aCompletedBeforeRelease}; A recorded \
+{repr finalA}; expected A to complete after release and record {repr hbPayloadsA}" } ]
+
+/-- The HB scenario body, driven on the peer-and-driver executor: start the
+peer, await setup, await A's blocking entry, await the peer's post-entry frames,
+wait bounded for B's first delivery while A is still blocked, sample B's
+deliveries, release A, await resumption and A's delivery, close, and report. -/
+private def hbBody (peer : HbPeer)
+    (gate : NatsTransportLeanInTest.DispatchPeers.SpinGate)
+    (pushH : LeanIn.Task.Item → BaseIO Unit)
+    (logA logB : Std.Mutex (List Nats.Msg))
+    (aResumed aSecond bDelivered : Task.Join Unit)
+    (setupCell : Task.Join (Except String Unit))
+    (finishCell : Task.Join Unit)
+    (hostDone : Task.Join (Except String Unit))
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock) :
+    Task.EAsync IO.Error (List Relation) := do
+  let _ ← Task.MonadAsync.spawn (HbPeer.serve peer hooks)
+  match ← withWatchdog clock (awaitCell setupCell) with
+  | none => throw (IO.userError
+      "ContractDispatch: the HB episode setup did not complete within the watchdog bound")
+  | some (.ok (.ok ())) => pure ()
+  | some (.ok (.error message)) => throw (IO.userError
+      s!"ContractDispatch: the HB episode setup failed: {message}")
+  | some (.error error) => throw error
+  let _ ← arAwaitBounded clock gate.entered "blocking handler entry"
+  let _ ← arAwaitBounded clock peer.bFramesSent "peer B-frame send"
+  let _ ← hbAwaitSignal clock bDelivered
+  let sampledB ← arLiftIO (NatsTransportLeanInTest.DispatchPeers.recordedPayloads logB)
+  let aCompletedBefore ← arLiftIO (do
+    let value? ← Task.Join.value? aResumed
+    pure value?.isSome)
+  let _ ← arLiftIO (NatsTransportLeanInTest.DispatchPeers.SpinGate.release gate)
+  let _ ← arAwaitBounded clock aResumed "blocking handler resumption"
+  let _ ← arAwaitBounded clock aSecond "A second delivery"
+  let _ ← arAwaitBounded clock bDelivered "B delivery after release"
+  let finalA ← arLiftIO (NatsTransportLeanInTest.DispatchPeers.recordedPayloads logA)
+  hbResolveWith finishCell pushH ()
+  match ← withWatchdog clock (awaitCell hostDone) with
+  | none => throw (IO.userError
+      "ContractDispatch: the HB episode close did not complete within the watchdog bound")
+  | some (.ok (.ok ())) => pure ()
+  | some (.ok (.error message)) => throw (IO.userError
+      s!"ContractDispatch: the HB episode close failed: {message}")
+  | some (.error error) => throw error
+  pure (hbRelations (hbDecode sampledB) aCompletedBefore (hbDecode finalA))
+
+/-- Report the HB relations with `HB|` lines and the result line. -/
+private def reportHb (relations : List Relation) : IO UInt32 := do
+  for relation in relations do
+    IO.println s!"HB|{relation.name}|{if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
+  let failed := relations.filter (fun relation => !relation.holds)
+  if failed.isEmpty then
+    IO.println s!"HB|result|PASS|{relations.length} relations"
+  else
+    IO.println s!"HB|result|FAIL|{failed.length} of {relations.length} relations failed"
+  (← IO.getStdout).flush
+  return if failed.isEmpty then 0 else 1
+
+/-- Report an HB setup failure: the run never reached its observations. -/
+private def hbSetupFailure (message : String) : IO UInt32 := do
+  IO.eprintln s!"HB|setup|{message}"
+  (← IO.getStdout).flush
+  return 2
+
+/-- Wait for a host thread's task, ignoring its reported outcome; setup and
+close outcomes travel through their join cells. -/
+private def hbAwaitHostTask (task : _root_.Task (Except IO.Error Unit)) : IO Unit := do
+  match ← IO.wait task with
+  | .ok () => pure ()
+  | .error _ => pure ()
+
+/-- The `hb` selector. -/
+private def runHb : IO UInt32 := do
+  let executorM ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let executorH ← Sched.Executor.new LeanIn.Task.Item 1024 1
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let gate ← NatsTransportLeanInTest.DispatchPeers.SpinGate.new
+  let logA ← Std.Mutex.new ([] : List Nats.Msg)
+  let logB ← Std.Mutex.new ([] : List Nats.Msg)
+  let aResumed ← (Task.Join.new : IO (Task.Join Unit))
+  let aSecond ← (Task.Join.new : IO (Task.Join Unit))
+  let bDelivered ← (Task.Join.new : IO (Task.Join Unit))
+  let bFramesSent ← (Task.Join.new : IO (Task.Join Unit))
+  let setupCell ← (Task.Join.new : IO (Task.Join (Except String Unit)))
+  let finishCell ← (Task.Join.new : IO (Task.Join Unit))
+  let hostDone ← (Task.Join.new : IO (Task.Join (Except String Unit)))
+  let pushM := Runtime.sharedPush executorM
+  let pushH := Runtime.sharedPush executorH
+  let outcome : Except IO.Error (List Relation) ←
+    try
+      try
+        Runtime.withCarrierLoop fun loopM => do
+          let peer ← HbPeer.start gate.entered bFramesSent
+          let hostTask ← IO.asTask
+            (hbHostRun executorH peer.port gate pushM logA logB aResumed aSecond bDelivered
+              setupCell finishCell hostDone)
+            _root_.Task.Priority.dedicated
+          let relationsOutcome : Except IO.Error (List Relation) ←
+            try
+              let result ← Runtime.runOn loopM executorM
+                (hbBody peer gate pushH logA logB aResumed aSecond bDelivered
+                  setupCell finishCell hostDone hooks clock)
+              hbAwaitHostTask hostTask
+              pure result
+            catch error =>
+              NatsTransportLeanInTest.DispatchPeers.SpinGate.release gate
+              hbResolvePlain finishCell pushH ()
+              hbAwaitHostTask hostTask
+              pure (Except.error error)
+          pure relationsOutcome
+      finally
+        stopRuntime "HB"
+    catch error => pure (Except.error error)
+  match outcome with
+  | .error error => hbSetupFailure s!"the scenario computation failed: {error}"
+  | .ok relations => reportHb relations
+
+/-! ## `HC` — a pull receiver resumes on the caller's carrier -/
+
+/-- The subject the scripted peer delivers the pull frames on. -/
+private def hcSubject : String := "dispatch.hc.subject"
+
+/-- The sequence-numbered payloads the peer sends, in wire order: `"1"` and
+`"2"`. -/
+private def hcSentPayloads : List String := ["1", "2"]
+
+/-- A controlled loopback peer for the HC scenario: it greets, answers the
+handshake, and writes the two sequence-numbered frames once the pull
+subscription's `SUB` is recorded. -/
+private structure HcPeer where
+  listener : Runtime.Listener
+  port : UInt16
+
+/-- Bind a loopback listener on an ephemeral port. Nothing is served until
+`serve` runs on the scenario's carrier loop. -/
+private def HcPeer.start : IO HcPeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ContractDispatch: the HC loopback listener was bound to an IPv6 address")
+  return { listener := listener, port := port }
+
+/-- Write each payload's `MSG` frame in order, one whole frame per send. -/
+private partial def hcSendFrames (hooks : Runtime.Hooks) (conn : Runtime.Conn)
+    (sid : String) : List String → Task.EAsync IO.Error Unit
+  | [] => pure ()
+  | payload :: rest => do
+    let _ ← Runtime.Conn.send conn hooks (arFrameLine hcSubject sid payload)
+    hcSendFrames hooks conn sid rest
+
+/-- Read the client's command lines. The handshake `PING` is answered with
+`PONG`; when the pull subscription's `SUB` is recorded the peer writes both
+scripted frames, and it keeps reading until the client closes. -/
+private partial def hcReadCommands (hooks : Runtime.Hooks) (conn : Runtime.Conn)
+    (sent : Bool) (buffer : ByteArray) : Task.EAsync IO.Error Unit := do
+  match splitPeerLine buffer with
+  | some (line, rest) =>
+    if line.startsWith "CONNECT " then
+      hcReadCommands hooks conn sent rest
+    else if line == "PING" then do
+      let _ ← Runtime.Conn.send conn hooks peerPongLine
+      hcReadCommands hooks conn sent rest
+    else if line.startsWith "SUB " then
+      match arWakeParseSub line with
+      | some (subject, sid) =>
+        if subject == hcSubject && !sent then do
+          hcSendFrames hooks conn sid hcSentPayloads
+          hcReadCommands hooks conn true rest
+        else
+          hcReadCommands hooks conn sent rest
+      | none => hcReadCommands hooks conn sent rest
+    else hcReadCommands hooks conn sent rest
+  | none =>
+    match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
+    | .ok none => pure ()
+    | .ok (some bytes) =>
+      hcReadCommands hooks conn sent (buffer ++ bytes)
+    | .error _ => pure ()
+
+/-- Serve one accepted connection: greet with `INFO` and read the client's
+commands. -/
+private def hcServeConnection (hooks : Runtime.Hooks) (conn : Runtime.Conn) :
+    Task.EAsync IO.Error Unit := do
+  let _ ← Runtime.Conn.send conn hooks peerInfoLine
+  hcReadCommands hooks conn false ByteArray.empty
+
+/-- Accept connections until the runtime stops, serving each on its own task. -/
+private partial def HcPeer.serve (p : HcPeer) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Unit := do
+  let conn ← Runtime.Listener.accept p.listener hooks
+  let _ ← Task.MonadAsync.spawn (hcServeConnection hooks conn)
+  HcPeer.serve p hooks
+
+/-- Park the caller's computation in `PullSubscription.take` under the watchdog
+setup bound; the watchdog turns a hang into a setup failure and is never a
+relation. -/
+private def hcTakeBounded (clock : Runtime.Clock) (subscription : PullSubscription) :
+    Task.EAsync IO.Error (Option Nats.Msg) := do
+  let action : Task.EAsync IO.Error (Option Nats.Msg) :=
+    Task.EAsync.ofAsync (PullSubscription.take subscription)
+  match ← withWatchdog clock action with
+  | none =>
+    throw (IO.userError
+      "ContractDispatch: the HC pull take did not complete within the watchdog bound")
+  | some (.ok message?) => pure message?
+  | some (.error error) => throw error
+
+/-- Acknowledge one pulled message under the watchdog setup bound. -/
+private def hcAckBounded (clock : Runtime.Clock) (subscription : PullSubscription) :
+    Task.EAsync IO.Error Unit := do
+  let action : Task.EAsync IO.Error Unit :=
+    Task.EAsync.ofAsync (PullSubscription.ack subscription)
+  match ← withWatchdog clock action with
+  | none =>
+    throw (IO.userError
+      "ContractDispatch: the HC pull ack did not complete within the watchdog bound")
+  | some (.ok ()) => pure ()
+  | some (.error error) => throw error
+
+/-- The caller's pull loop: take each scripted frame, record the executing thread
+id immediately after the parked take returns, record the payload, and
+acknowledge before the next take. -/
+private partial def hcPullFrames (clock : Runtime.Clock) (subscription : PullSubscription)
+    (remaining : Nat) (afterTids : List Nat) (received : List String) :
+    Task.EAsync IO.Error (List Nat × List String) := do
+  if remaining == 0 then
+    pure (afterTids, received)
+  else do
+    let message? ← hcTakeBounded clock subscription
+    match message? with
+    | some message =>
+      let afterTid ← arLiftIO NatsTransportLeanInTest.DispatchPeers.currentThreadId
+      let payload := (String.fromUTF8? message.payload.toByteArray).getD ""
+      hcAckBounded clock subscription
+      hcPullFrames clock subscription (remaining - 1)
+        (afterTids ++ [afterTid]) (received ++ [payload])
+    | none =>
+      throw (IO.userError
+        "ContractDispatch: the HC pull home closed before delivering the scripted frames")
+
+/-- Build the HC relation: the caller's executing thread id before the first
+parked take equals the thread id recorded after each received message. -/
+private def hcRelations (beforeTid : Nat) (afterTids : List Nat)
+    (received : List String) : List Relation :=
+  let allTids := beforeTid :: afterTids
+  let sameTid := allTids.all (fun tid => tid == beforeTid)
+  let enoughFrames := afterTids.length == hcSentPayloads.length
+  [ { name := "pull-resumes-on-caller-carrier",
+      holds := enoughFrames && sameTid,
+      detail := s!"caller thread id before first take = {beforeTid}; after each received \
+message = {repr afterTids}; delivered payloads = {repr received}" } ]
+
+/-- The HC scenario body: start one episode, subscribe with the public pull
+home, record the caller's thread id before the first take, run the two-frame
+pull loop, and close. -/
+private def hcBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (peer : HcPeer) (hooks : Runtime.Hooks) (clock : Runtime.Clock) :
+    Task.EAsync IO.Error (List Relation) := do
+  let _ ← Task.MonadAsync.spawn (HcPeer.serve peer hooks)
+  let config : Config :=
+    { address := Runtime.loopback peer.port
+      recovery := { allowReconnect := false } }
+  let episode ← boundedDispatch clock
+    (Nats.Transport.LeanIn.Dispatch.start executor config)
+  let subscription ← boundedDispatch clock
+    (Episode.subscribePull episode hcSubject)
+  let beforeTid ← arLiftIO NatsTransportLeanInTest.DispatchPeers.currentThreadId
+  let (afterTids, received) ← hcPullFrames clock subscription
+    hcSentPayloads.length [] []
+  let _ ← boundedDispatch clock (Episode.close episode)
+  let _ ← boundedDispatch clock (Episode.waitClosed episode)
+  pure (hcRelations beforeTid afterTids received)
+
+/-- Report the HC relations with `HC|` lines and the result line. -/
+private def reportHc (relations : List Relation) : IO UInt32 := do
+  for relation in relations do
+    IO.println s!"HC|{relation.name}|{if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
+  let failed := relations.filter (fun relation => !relation.holds)
+  if failed.isEmpty then
+    IO.println s!"HC|result|PASS|{relations.length} relations"
+  else
+    IO.println s!"HC|result|FAIL|{failed.length} of {relations.length} relations failed"
+  (← IO.getStdout).flush
+  return if failed.isEmpty then 0 else 1
+
+/-- Report an HC setup failure: the run never reached its observations. -/
+private def hcSetupFailure (message : String) : IO UInt32 := do
+  IO.eprintln s!"HC|setup|{message}"
+  (← IO.getStdout).flush
+  return 2
+
+/-- The `hc` selector. -/
+private def runHc : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome : Except IO.Error (List Relation) ←
+    try
+      try
+        Runtime.withCarrierLoop fun loop => do
+          let peer ← HcPeer.start
+          let body : Task.EAsync IO.Error (List Relation) :=
+            hcBody executor peer hooks clock
+          Runtime.runOn loop executor body
+      finally
+        stopRuntime "HC"
+    catch error => pure (Except.error error)
+  match outcome with
+  | .error error => hcSetupFailure s!"the scenario computation failed: {error}"
+  | .ok relations => reportHc relations
 
 end NatsTransportLeanInTest.ContractDispatch
 
@@ -582,6 +1583,9 @@ def main (args : List String) : IO UInt32 :=
   match args with
   | ["ec"] => runEc
   | ["ar"] => runAr
+  | ["ha"] => runHa
+  | ["hb"] => runHb
+  | ["hc"] => runHc
   | selector => do
     IO.eprintln s!"EC|setup|unknown selector {selector}"
     return 2

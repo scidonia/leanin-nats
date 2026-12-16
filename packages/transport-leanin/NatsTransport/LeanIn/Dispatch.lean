@@ -3,6 +3,7 @@ import Nats.Client.Recovery
 import Nats.Connection
 import Nats.Headers
 import Nats.Msg
+import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Net
 import LeanIn.Runtime.Time
 import LeanIn.Task.Sync
@@ -36,55 +37,41 @@ order: each read chunk is fed to `Nats.Client.Session.feed`, whose splitter
 keeps partial frames buffered until the rest arrives, so frames are applied in
 the order their bytes arrived.
 
-**The read race and leanin's abandoned-read rule.** The live loop races one
-read arm (`PinnedConn.recv?`) against one wake arm (a one-shot owner wake
-`Task.Join` cell) with `Pinned.race2`. The control channel is never a raced
-receiver: a losing `Channel.recv` arm would stay parked and consume a later
-control item, so senders enqueue a control item and then resolve the owner's
-wake cell. A control wake winning the race leaves the read arm parked. LeanIn
-v0.18's stated loser and read-slot contract then governs what happens next
-(`LeanIn/Runtime/Net.lean:1055-1086` `race2`, and `:1195-1210` `recv?` *the
-abandoned-read caveat*):
+**The live reader and leanin's abandoned-read rule.** The live loop uses one
+persistent reader task (`liveReader`) per connection body instead of racing a
+fresh `PinnedConn.recv?` arm against each control wake. The reader submits one
+stop-raced read at a time, appends the resulting `ReadOutcome` to the owner's
+read-outcome queue under its mutex, resolves the owner wake cell, and only then
+issues the next read. No read is ever abandoned or reticketed: bytes arriving in
+a wake-to-reissue window belong to the one in-flight read, are appended to the
+queue, and are drained by the owner in append order before `Session.feed` sees
+the next outcome. The owner loop installs the wake cell, drains a queued control
+or takes the oldest read outcome, and for a plain data frame with no wire effects
+or due flush waiters feeds the core session and offers delivery heads in the same
+owner-lane step. `finishStop` cancels the reader task when the body stops; the
+connection close settles a pending receive and the cancelled continuation is
+skipped.
 
-* `race2` withdraws no arm and cancels no loser; a parked read loser stays
-  parked with its registration live until the connection closes, and a read
-  arm that completed mid-race has its bytes consumed and dropped by the
-  first-wins claim.
-* The connection's native read slot is ticketed. Admitting a fresh read —
-  another `recv?` or a new race with a fresh connection read arm — retickets
-  the slot to the newer read: bytes, end of stream and socket errors arriving
-  from then on are delivered to the newest read, and the earlier parked read
-  never completes. Without a newer read the loser remains the current ticket
-  and the next bytes complete it and are discarded.
-
-So the live loop **re-issues a fresh `recv?` on the very next iteration after a
-wake arm wins**, which retickets the read slot to that fresh read, and the
-loop never assumes an abandoned read's bytes are consumed: it only takes bytes
-from the outcome of a read that actually won its race. Repeated unwon read
-losers accumulate in LeanIn's per-context ticketed overflow pool (4096
-entries) until the connection closes, exactly as `race2` states.
-
-**Subscription homes.** A subscription created with
+**Subscription homes.** A public push subscription created with
 `Episode.subscribeWithHandler` carries its affinity in the subscribe control
-item: `.bound` captures the registering computation's recorded owner carrier
-(its context and foreign-safe owner-wake route) and creates one capacity-one
-wake channel plus one receiving computation on that carrier; `.shared` declares
-the subscription stateless and serves it from the episode's fixed pool of
-bounded worker mailboxes, created by the owner on the first shared
+item. `.bound` gives the subscription one dedicated per-home blocking worker
+mailbox: an OS thread outside the connection executor runs the handler body
+(`Task.Async` step) under a synthetic `Ctx.unbound` whose push is the owner's
+shared wake route, so a blocking handler never occupies the owner lane; a
+readiness completion posted to the owner's done queue returns the home to ready.
+Each home's worker thread parks on its own condition variable while idle.
+`.shared` declares the subscription stateless and serves it from the episode's
+fixed pool of bounded worker mailboxes, created by the owner on the first shared
 subscription. The core `Nats.Client.Session` subscription queue is the only
 FIFO/drop store: the owner enqueues through the core `Queue.receive` policy,
-peeks a subscription's head, offers one wake token by non-blocking `trySend`
-into an empty ready channel, and dequeues the head through the core `dequeue`
-transition only after the offer is accepted. The wake channel carries no
-message or queue: the single in-flight message sits in the home's one-slot
-handoff cell between the offer and the receiver's take. At most one delivery is
-unacknowledged per bound home; the receiver returns an owner-lane completion
-event after its handler returns, and every owner delivery opportunity (after a
-feed or a control/return event) re-offers the next head. A home that is not yet
-ready, has an unacknowledged delivery, or whose channel is full leaves the
-message at the head of the core queue. A shared subscription has no
-per-subscription order promise: the owner rotates over ready pool mailboxes and
-withholds the head when no worker is ready.
+peeks a subscription's head, submits one handler job or wake token, and dequeues
+the head through the core `dequeue` transition only after the offer is accepted.
+At most one delivery is unacknowledged per bound home. A subscription created
+with `Episode.subscribePull` keeps the caller-owned pull form: the owner creates
+one cap-1 wake channel and one-slot in-flight message cell and the caller's
+computation parks on the channel, takes the offered message, and acknowledges it.
+A shared subscription has no per-subscription order promise: the owner rotates
+over ready pool mailboxes and withholds the head when no worker is ready.
 
 The wire commands and server frames are the NATS client protocol's:
 <https://docs.nats.io/reference/reference-protocols/nats-protocol>.
@@ -199,12 +186,25 @@ inductive SubscriptionAffinity where
   | shared
   deriving Repr, BEq, DecidableEq
 
-/-- The handler a delivery subscription runs for each message.
+/-- The push-form handler a delivery subscription runs for each message.
 
 The handler runs on the subscription's home carrier, never on the connection
 owner lane. Its returned computation may park; returning acknowledges the
-delivery so the owner can offer the subscription's next queued head. -/
+delivery so the owner can offer the subscription's next queued head. Generic
+subscription delivery is fire-and-forget: the return acknowledges and frees the
+home, and emits no answer publication and consumes no service pending entry.
+Service request/reply uses `Nats.Service.Session.step` and `completeWith` on
+top of the accepted entry; the pull form is `PullSubscription.take`/`ack`. -/
 abbrev DeliveryHandler := Nats.Msg → LeanIn.Task.Async Unit
+
+/-- One owner-created pull home. The caller's own computation is the single
+receiver: it parks on the wake channel, takes the one in-flight slot message,
+runs its work, and acknowledges. The core subscription queue remains the only
+FIFO/drop store. -/
+private structure PullHome where
+  sid : String
+  channel : LeanIn.Task.Sync.Channel Unit
+  slot : Std.Mutex (Option Nats.Msg)
 
 /-- Owner-lane hooks one serving route registers with the episode. Both run only
 inside the pinned owner loop; the transport supplies empty hooks when it only
@@ -220,12 +220,10 @@ structure OwnerHooks where
   /-- The episode reached a terminal body return, run in the owner lane. -/
   onEnd : IO Unit := pure ()
 
-/-- Where a new subscription's home runs. `bound` carries the registering
-computation's context and its recorded foreign-safe owner route; `shared` uses
-the episode's fixed worker pool. -/
+/-- Where a new subscription's home runs. `bound` gets one per-home dedicated
+blocking worker; `shared` uses the episode's fixed worker pool. -/
 private inductive Placement where
-  | bound (ctx : LeanIn.Task.Ctx)
-      (wake : LeanIn.Task.Item → BaseIO LeanIn.Sched.Executor.PinnedAdmission)
+  | bound
   | shared
 
 /-- One item offered to a shared worker mailbox. Shared subscriptions carry no
@@ -235,22 +233,78 @@ private structure SharedOffer where
   message : Nats.Msg
   handler : DeliveryHandler
 
+/-- One push-home's dedicated blocking worker: a mailbox of handler-body jobs
+owned by the home, with one OS thread outside the connection executor that runs
+each job (a handler Task.Async step). -/
+private structure HandlerMailboxState where
+  queue : List (IO Unit) := []
+  stopping : Bool := false
+
+private structure HandlerMailbox where
+  state : Std.Mutex HandlerMailboxState
+  cv : Std.Condvar
+
+private partial def handlerMailboxWorkerLoop (mailbox : HandlerMailbox) : IO Unit := do
+  match ← mailbox.state.atomicallyOnce mailbox.cv
+      (pred := do
+        let st ← get
+        return !st.queue.isEmpty || st.stopping)
+      (k := do
+        let st ← get
+        match st.queue with
+        | job :: rest =>
+            set { st with queue := rest }
+            return (some job)
+        | [] => return none) with
+  | some job =>
+      let _ ← job
+      handlerMailboxWorkerLoop mailbox
+  | none => pure ()
+
+private def HandlerMailbox.new : IO HandlerMailbox := do
+  let mailbox : HandlerMailbox :=
+    { state := ← Std.Mutex.new {}, cv := ← Std.Condvar.new }
+  let _ ← IO.asTask (handlerMailboxWorkerLoop mailbox) _root_.Task.Priority.dedicated
+  pure mailbox
+
+private def HandlerMailbox.submit (mailbox : HandlerMailbox) (job : IO Unit) : IO Unit := do
+  mailbox.state.atomically do
+    let st ← get
+    if st.stopping then
+      throw (IO.userError "Dispatch.HandlerMailbox.submit: the home worker is stopping")
+    else
+      set { st with queue := st.queue ++ [job] }
+      mailbox.cv.notifyOne
+
+private def HandlerMailbox.stop (mailbox : HandlerMailbox) : IO Unit := do
+  mailbox.state.atomically do
+    let st ← get
+    set { st with stopping := true }
+    mailbox.cv.notifyAll
+
 /-- A subscription home owned by the episode. A bound record owns its cap-1
 offer channel and the readiness/in-flight flags of its single receiver; a shared
 record has no per-subscription channel and is served by the shared pool. -/
 private structure SubscriptionRecord where
   sid : String
-  handler : DeliveryHandler
+  /-- The push handler when one exists; `none` for a caller-owned pull home. -/
+  handler : Option DeliveryHandler
   affinity : SubscriptionAffinity
   /-- The capacity-one wake channel; it carries a wake token only. -/
   channel : Option (LeanIn.Task.Sync.Channel Unit) := none
-  /-- The single in-flight message of a bound home; the owner writes it before
+  /-- The single in-flight message of a bound pull home; the owner writes it before
   offering the wake token and the receiver takes it after receiving the token.
   It is one in-flight slot, not a queue: the core subscription queue remains
   the only FIFO/drop store. -/
   slot : Option (Std.Mutex (Option Nats.Msg)) := none
   ready : Bool := false
   inFlight : Bool := false
+  /-- One dedicated worker mailbox for this push home, so a blocking handler
+  body never runs on the connection owner lane. -/
+  handlerWorker : Option HandlerMailbox := none
+  /-- The synthetic context a push handler runs under; its push routes to the
+  connection owner's shared wake route. -/
+  handlerCtx : Option LeanIn.Task.Ctx := none
 
 /-- One bounded mailbox in the stateless shared pool. `ready` means its single
 receiver has announced that it is about to park and the mailbox is empty. -/
@@ -277,6 +331,8 @@ private inductive Control where
       (placement : Placement) (handler : DeliveryHandler)
       (onRegistered : String → IO Unit)
       (cell : LeanIn.Task.Join (Except Error String))
+  | subscribePull (subject : String) (queueGroup : Option String) (options : Nats.Options)
+      (cell : LeanIn.Task.Join (Except Error PullHome))
   | unsubscribe (sid : String) (onForgotten : IO Unit)
       (cell : LeanIn.Task.Join (Except Error Unit))
   | publish (subject : String) (replyTo : Option String) (payload : ByteArray)
@@ -294,6 +350,49 @@ private inductive Control where
 private structure FlushWaiter where
   id : Nat
   cell : LeanIn.Task.Join (Except Error Unit)
+
+/-- The fixed number of one-worker handler executors one episode starts on
+demand for delivery-handler bodies. Each executor has its own dedicated carrier
+thread and a single worker, so a synchronous blocking handler body occupies only
+that handler worker (never the connection owner lane); a sibling handler can run
+on another worker. -/
+private def handlerPoolWidth : Nat := 2
+
+/-- A fixed pool of single-worker handler executors. A handler body runs on one
+of these workers with its own task context; completion is delivered back to the
+subscription home by its completion cell, never by running handler work inline
+on the connection owner lane. -/
+private structure HandlerPool where
+  executors : List (LeanIn.Runtime.Executor 1024)
+  stops : List (IO Unit)
+  next : Std.Mutex Nat
+
+private def HandlerPool.create (width : Nat) : IO HandlerPool := do
+  let mut executors : List (LeanIn.Runtime.Executor 1024) := []
+  let mut stops : List (IO Unit) := []
+  for _ in List.range width do
+    let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 1024 1
+    let carriers ← LeanIn.Runtime.startCarriers executor 1
+    executors := executor :: executors
+    let stopAction : IO Unit := do
+      LeanIn.Runtime.Carriers.stop carriers
+      LeanIn.Runtime.Carriers.join carriers
+    stops := stopAction :: stops
+  let next ← Std.Mutex.new 0
+  pure { executors := executors.reverse, stops, next }
+
+private def HandlerPool.pick (pool : HandlerPool) : IO (LeanIn.Runtime.Executor 1024) := do
+  let index ← pool.next.atomically do
+    let current ← get
+    set (current + 1)
+    pure current
+  match pool.executors[index % pool.executors.length]? with
+  | some executor => pure executor
+  | none => throw (IO.userError "Dispatch.HandlerPool: no handler worker is available")
+
+private def HandlerPool.stop (pool : HandlerPool) : IO Unit := do
+  for stop in pool.stops do
+    let _ ← stop
 
 /-- The connection configuration of one dispatch episode, plus the bounded
 control channel, owner wake slot, readiness cell and terminal cell its public
@@ -315,6 +414,29 @@ private structure Resources where
   /-- Spawn a shared-pool worker on the connection executor (plain IO; the task
   parks on its mailbox and wakes on its recorded owner lane). -/
   spawnShared : LeanIn.Task.Async Unit → IO Unit := fun _ => pure ()
+  /-- Shared-delivery handler workers, created lazily on the first shared offer. -/
+  handlers : Std.Mutex (Option HandlerPool)
+  /-- Fallback wake route for a home channel sender whose receiver recorded no
+  owner route; uses the connection executor's shared wake. -/
+  offerPush : LeanIn.Task.Item -> BaseIO Unit := fun _ => pure ()
+  /-- Subscription ids whose push-handler body completed and whose home should
+  return to ready in the owner loop. -/
+  doneHomes : Std.Mutex (List String)
+
+/-- Notify the owner that a push-handler body finished for one home, release
+that home to ready, and wake the owner loop if it is waiting. -/
+private def signalHomeDone (resources : Resources) (sid : String) : IO Unit := do
+  resources.doneHomes.atomically do
+    modify (fun entries => sid :: entries)
+  let cell? ← resources.wake.atomically do
+    let current ← get
+    set (none : Option (LeanIn.Task.Join Unit))
+    pure current
+  match cell? with
+  | some cell =>
+      let _ ← LeanIn.Task.Join.resolveFirst? cell resources.offerPush ()
+      pure ()
+  | none => pure ()
 
 /-- Everything one connection episode keeps between owner-loop iterations: the
 pure session state carried as a value, the flush calls awaiting their `PONG`,
@@ -333,6 +455,8 @@ private structure Engine where
   subscriptions : List SubscriptionRecord := []
   /-- The fixed shared worker pool, created on the first shared subscription. -/
   sharedPool : Option SharedPool := none
+  /-- The live reader task, cancelled when the connection body stops. -/
+  readerTask : Option (LeanIn.Runtime.PinnedTask Unit) := none
 
 /-- What survives one connection episode in a replacement.
 
@@ -475,53 +599,65 @@ private def sendOwnerEvent (control : LeanIn.Task.Sync.Channel Control)
   | .closed => pure false
   | .full => pure false
 
-/-- The single receiving computation of a bound subscription home. It announces
-readiness once, then takes at most one offered message, runs the handler on its
-bound carrier, and returns the home to ready after the handler returns. The
-acknowledgement is one owner-lane event; the channel carries only the single
-in-flight offer, never a queue. -/
-private partial def homeReceiverLoop (control : LeanIn.Task.Sync.Channel Control)
-    (wake : Std.Mutex (Option (LeanIn.Task.Join Unit))) (sid : String)
-    (channel : LeanIn.Task.Sync.Channel Unit) (slot : Std.Mutex (Option Nats.Msg))
-    (handler : DeliveryHandler) : LeanIn.Task.Async Unit := do
-  match ← LeanIn.Task.Sync.Channel.recv channel with
-  | .value () =>
-      let offer? ← LeanIn.Task.Async.ofIO (slot.atomically do
-        let current ← get
-        set (none : Option Nats.Msg)
-        pure current)
-      match offer? with
-      | some message =>
-          let _ ← handler message
-          let sent ← sendOwnerEvent control wake (.homeDone sid)
-          if sent then
-            homeReceiverLoop control wake sid channel slot handler
-          else pure ()
-      | none =>
-          let sent ← sendOwnerEvent control wake (.homeDone sid)
-          if sent then
-            homeReceiverLoop control wake sid channel slot handler
-          else pure ()
-  | .closed => pure ()
-  | .empty => homeReceiverLoop control wake sid channel slot handler
+private def ensureHandlerPool (resources : Resources) : IO HandlerPool :=
+  resources.handlers.atomically do
+    match ← get with
+    | some pool => pure pool
+    | none =>
+        let pool ← HandlerPool.create handlerPoolWidth
+        set (some pool)
+        pure pool
 
-private def homeReceiver (control : LeanIn.Task.Sync.Channel Control)
-    (wake : Std.Mutex (Option (LeanIn.Task.Join Unit))) (sid : String)
-    (channel : LeanIn.Task.Sync.Channel Unit) (slot : Std.Mutex (Option Nats.Msg))
-    (handler : DeliveryHandler) : LeanIn.Task.Async Unit := do
-  let sent ← sendOwnerEvent control wake (.homeReady sid)
-  if sent then
-    homeReceiverLoop control wake sid channel slot handler
-  else pure ()
+private def stopHandlerPool (resources : Resources) : IO Unit := do
+  let pool? ← resources.handlers.atomically do
+    let current ← get
+    set (none : Option HandlerPool)
+    pure current
+  match pool? with
+  | none => pure ()
+  | some pool => pool.stop
+
+private def awaitAsyncJoin {α : Type} (cell : LeanIn.Task.Join α) :
+    LeanIn.Task.Async α :=
+  ⟨fun k ctx => LeanIn.Task.Join.onReady cell ctx k⟩
+
+/-- Run one delivery handler on a non-owner handler worker and wait for its
+completion on the calling home receiver. The handler's own task context is the
+worker's, so its awaits park on that worker and its continuations stay there;
+only the completion is delivered back to the home receiver through `homePush`
+(the home executor's shared route), never by running the handler inline on the
+connection owner lane. -/
+private def invokeDeliveryHandler (resources : Resources)
+    (homePush : LeanIn.Task.Item → BaseIO Unit) (handler : DeliveryHandler)
+    (message : Nats.Msg) : LeanIn.Task.Async Unit := do
+  let completion ← LeanIn.Task.Async.ofIO
+    (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except IO.Error Unit)))
+  let pool ← LeanIn.Task.Async.ofIO (ensureHandlerPool resources)
+  let executor ← LeanIn.Task.Async.ofIO (HandlerPool.pick pool)
+  let wrapped : LeanIn.Task.Async Unit :=
+    ⟨fun k ctx => do
+      try
+        (handler message).step
+          (fun _ _ => do
+            let _ ← LeanIn.Task.Join.resolveFirst? completion homePush (.ok ())
+            k () ctx) ctx
+      catch error =>
+        let _ ← LeanIn.Task.Join.resolveFirst? completion homePush (.error error)
+        k () ctx⟩
+  let _ ← LeanIn.Task.Async.ofIO (LeanIn.Runtime.spawnShared executor wrapped)
+  LeanIn.Task.Async.ofIO LeanIn.Runtime.wakeOwnerLoops
+  match ← awaitAsyncJoin completion with
+  | .ok () => pure ()
+  | .error error => LeanIn.Task.Async.ofIO (throw error)
 
 /-- One shared-pool worker: announce readiness, take the single offered job,
 run its handler, then announce readiness again. It owns no subscription state;
 the handler and message ride the one bounded job in the worker's mailbox. -/
-private partial def sharedWorkerLoop (control : LeanIn.Task.Sync.Channel Control)
-    (wake : Std.Mutex (Option (LeanIn.Task.Join Unit))) (workerId : Nat)
+private partial def sharedWorkerLoop (resources : Resources)
+    (homePush : LeanIn.Task.Item → BaseIO Unit) (workerId : Nat)
     (mailbox : LeanIn.Task.Sync.Channel Unit)
     (slot : Std.Mutex (Option SharedOffer)) : LeanIn.Task.Async Unit := do
-  let sent ← sendOwnerEvent control wake (.sharedReady workerId)
+  let sent ← sendOwnerEvent resources.control resources.wake (.sharedReady workerId)
   if !sent then pure ()
   else
     match ← LeanIn.Task.Sync.Channel.recv mailbox with
@@ -532,28 +668,12 @@ private partial def sharedWorkerLoop (control : LeanIn.Task.Sync.Channel Control
           pure current)
         match offer? with
         | some offer =>
-            let _ ← offer.handler offer.message
-            sharedWorkerLoop control wake workerId mailbox slot
+            let _ ← invokeDeliveryHandler resources homePush offer.handler offer.message
+            sharedWorkerLoop resources homePush workerId mailbox slot
         | none =>
-            sharedWorkerLoop control wake workerId mailbox slot
+            sharedWorkerLoop resources homePush workerId mailbox slot
     | .closed => pure ()
-    | .empty => sharedWorkerLoop control wake workerId mailbox slot
-
-/-- Start one bound home receiver on the registering computation's recorded
-owner carrier through its foreign-safe owner-wake route. The child context is
-the registering context rebound at the firing lane with a fresh cancellation
-token, so its routes and owner identity stay on the carrier that registered the
-subscription. -/
-private def spawnBoundReceiver (ctx : LeanIn.Task.Ctx)
-    (wake : LeanIn.Task.Item → BaseIO LeanIn.Sched.Executor.PinnedAdmission)
-    (task : LeanIn.Task.Async Unit) : LeanIn.Runtime.Pinned Bool := do
-  let cancel ← pinnedIO (LeanIn.Task.Cancel.new : IO LeanIn.Task.Cancel)
-  let item : LeanIn.Task.Item := LeanIn.Task.Item.ofIndexed (some cancel) (fun index =>
-    let childCtx : LeanIn.Task.Ctx := { (ctx.rebind index) with cancel := cancel }
-    task.step (fun _ _ => pure ()) childCtx)
-  match ← pinnedIO (wake item) with
-  | .accepted => pure true
-  | .refused => pure false
+    | .empty => sharedWorkerLoop resources homePush workerId mailbox slot
 
 /-- The fixed number of bounded worker mailboxes the shared stateless route
 creates when its first shared subscription arrives. -/
@@ -565,7 +685,9 @@ private partial def createSharedWorkers (resources : Resources) (id remaining : 
   else
     let mailbox ← pinnedIO (LeanIn.Task.Sync.Channel.new Unit 1)
     let slot ← pinnedIO (Std.Mutex.new (none : Option SharedOffer))
-    let task := sharedWorkerLoop resources.control resources.wake id mailbox slot
+    let homePush ← pinnedAsync (show LeanIn.Task.Async (LeanIn.Task.Item → BaseIO Unit) from
+      LeanIn.Task.Async.resumeShared)
+    let task := sharedWorkerLoop resources homePush id mailbox slot
     pinnedIO (resources.spawnShared task)
     createSharedWorkers resources (id + 1) (remaining - 1)
       ({ id := id, mailbox := mailbox, slot := slot, ready := false } :: acc)
@@ -640,8 +762,8 @@ offer is unacknowledged, or the channel is full, the message stays at the head
 of the core subscription queue. For a shared subscription a ready pool worker is
 selected by rotation; when no worker is ready every bounded mailbox is full, so
 the head stays in the core queue. -/
-private def offerOne (engine : Engine) (sid : String) :
-    LeanIn.Runtime.Pinned (Engine × Bool) := do
+private def offerOne (resources : Resources) (engine : Engine) (sid : String) :
+    IO (Engine × Bool) := do
   if engine.session.phase != .open then pure (engine, false)
   else
     match engine.subscriptions.find? (fun record => record.sid == sid) with
@@ -650,24 +772,35 @@ private def offerOne (engine : Engine) (sid : String) :
         match record.affinity with
         | .bound =>
             if record.ready && !record.inFlight then
-              match record.channel, record.slot, peekHead engine sid with
-              | some channel, some slot, some message =>
-                  let push ← pinnedAsync
-                    (show LeanIn.Task.Async (LeanIn.Task.Item → BaseIO Unit) from
-                      LeanIn.Task.Async.push)
-                  pinnedIO (slot.atomically do set (some message))
-                  match ← pinnedIO
-                      (LeanIn.Task.Sync.Channel.trySend channel () push) with
-                  | .sent =>
-                      let (engine, _) := takeHead engine sid
-                      pure (setSubscriptionFlags engine sid false true, true)
-                  | .full =>
-                      pinnedIO (slot.atomically do set (none : Option Nats.Msg))
-                      pure (engine, false)
-                  | .closed =>
-                      pinnedIO (slot.atomically do set (none : Option Nats.Msg))
-                      pure (engine, false)
-              | _, _, _ => pure (engine, false)
+              match peekHead engine sid with
+              | none => pure (engine, false)
+              | some message =>
+                  match record.handler with
+                  | some handler =>
+                      match record.handlerWorker, record.handlerCtx with
+                      | some worker, some ctx =>
+                          let homeSid := record.sid
+                          worker.submit do
+                            try
+                              (handler message).step (fun _ _ => signalHomeDone resources homeSid) ctx
+                            catch _ =>
+                              signalHomeDone resources homeSid
+                          let (engine, _) := takeHead engine sid
+                          pure (setSubscriptionFlags engine sid false true, true)
+                      | _, _ => pure (engine, false)
+                  | none =>
+                      match record.channel, record.slot with
+                      | some channel, some slot =>
+                          slot.atomically do set (some message)
+                          let outcome ← LeanIn.Task.Sync.Channel.trySend channel ()
+                            resources.offerPush
+                          if outcome != .sent then
+                            slot.atomically do set (none : Option Nats.Msg)
+                            pure (engine, false)
+                          else
+                            let (engine, _) := takeHead engine sid
+                            pure (setSubscriptionFlags engine sid false true, true)
+                      | _, _ => pure (engine, false)
             else pure (engine, false)
         | .shared =>
             match engine.sharedPool with
@@ -678,33 +811,29 @@ private def offerOne (engine : Engine) (sid : String) :
                     match pool.workers[index]? with
                     | none => pure (engine, false)
                     | some worker =>
-                        let push ← pinnedAsync
-                          (show LeanIn.Task.Async (LeanIn.Task.Item → BaseIO Unit) from
-                            LeanIn.Task.Async.push)
-                        let offer : SharedOffer :=
-                          { message := message, handler := record.handler }
-                        pinnedIO (worker.slot.atomically do set (some offer))
-                        match ← pinnedIO
-                            (LeanIn.Task.Sync.Channel.trySend worker.mailbox () push) with
-                        | .sent =>
-                            let (engine, _) := takeHead engine sid
-                            let engine := setWorkerReady engine worker.id false
-                            let engine :=
-                              match engine.sharedPool with
-                              | some current =>
-                                  { engine with
-                                      sharedPool := some { current with
-                                        rotation := (index + 1) % current.workers.length } }
-                              | none => engine
-                            pure (engine, true)
-                        | .full =>
-                            pinnedIO (worker.slot.atomically do
-                              set (none : Option SharedOffer))
-                            pure (engine, false)
-                        | .closed =>
-                            pinnedIO (worker.slot.atomically do
-                              set (none : Option SharedOffer))
-                            pure (engine, false)
+                        match record.handler with
+                        | none => pure (engine, false)
+                        | some handler =>
+                            let offer : SharedOffer :=
+                              { message := message, handler := handler }
+                            worker.slot.atomically do set (some offer)
+                            let outcome ← LeanIn.Task.Sync.Channel.trySend worker.mailbox ()
+                              resources.offerPush
+                            if outcome != .sent then
+                              worker.slot.atomically do set (none : Option SharedOffer)
+                              pure (engine, false)
+                            else
+                              let (engine, _) := takeHead engine sid
+                              let engine := setWorkerReady engine worker.id false
+                              let engine :=
+                                match engine.sharedPool with
+                                | some current =>
+                                    { engine with
+                                        sharedPool := some { current with
+                                          rotation :=
+                                            (index + 1) % current.workers.length } }
+                                | none => engine
+                              pure (engine, true)
                 | _, _ => pure (engine, false)
 
 /-- Re-offer every subscription's core-queue head at a delivery opportunity.
@@ -712,27 +841,28 @@ The loop repeats while any offer was made so a shared subscription can fill
 several ready workers in one opportunity; a bound home accepts at most one
 offer until its receiver returns the acknowledgement. -/
 private partial def offerHeadsInterests (resources : Resources) (engine : Engine)
-    (interests : List Nats.Client.Session.Interest) (progress : Bool) :
-    LeanIn.Runtime.Pinned Engine := do
+    (interests : List Nats.Client.Session.Interest) (progress : Bool) : IO Engine := do
   match interests with
   | [] =>
       if progress then
         offerHeadsInterests resources engine engine.session.interests false
       else pure engine
   | interest :: rest =>
-      let (engine, offered) ← offerOne engine interest.subscription.sid
+      let (engine, offered) ← offerOne resources engine interest.subscription.sid
       offerHeadsInterests resources engine rest (progress || offered)
 
-private def offerHeads (resources : Resources) (engine : Engine) :
-    LeanIn.Runtime.Pinned Engine :=
+private def offerHeads (resources : Resources) (engine : Engine) : IO Engine :=
   offerHeadsInterests resources engine engine.session.interests false
 
 /-- Close a subscription's home channel when its subscription is withdrawn or
 the episode ends. Closing wakes the parked receiver; a buffered single in-flight
 offer is still taken before the receiver observes the close. -/
-private def closeSubscriptionChannel (record : SubscriptionRecord) : IO Unit :=
+private def closeSubscriptionChannel (record : SubscriptionRecord) : IO Unit := do
   match record.channel with
   | some channel => LeanIn.Task.Sync.Channel.close channel
+  | none => pure ()
+  match record.handlerWorker with
+  | some mailbox => mailbox.stop
   | none => pure ()
 
 /-- Close every bound home channel and every shared worker mailbox. Idempotent;
@@ -886,38 +1016,29 @@ private def applyFeed (pc : LeanIn.Runtime.PinnedConn) (resources : Resources)
       match ← runEffects pc engine outcome.effects with
       | .live engine =>
           let engine ← settleFlushes engine
-          let engine ← offerHeads resources engine
+          let engine ← pinnedIO (offerHeads resources engine)
           pure (.live engine)
       | .stopped engine stop => pure (.stopped engine stop)
 
-/-- Create one subscription's home in the owner lane. A bound home gets its own
-capacity-one offer channel and one receiver started on the registering
-computation's recorded owner carrier; a refused or unbound registration falls
-back to the shared pool. The shared pool is created once, by the owner, on the
-first shared subscription. -/
+/-- Create one subscription's home in the owner lane. A bound home gets one
+dedicated blocking worker mailbox; the shared pool is created once, by the
+owner, on the first shared subscription. -/
 private def registerHome (resources : Resources) (engine : Engine) (sid : String)
     (handler : DeliveryHandler) (placement : Placement) : LeanIn.Runtime.Pinned Engine := do
   match placement with
-  | .bound ctx wake =>
-      let channel ← pinnedIO (LeanIn.Task.Sync.Channel.new Unit 1)
-      let slot ← pinnedIO (Std.Mutex.new (none : Option Nats.Msg))
-      let task := homeReceiver resources.control resources.wake sid channel slot handler
-      let accepted ← spawnBoundReceiver ctx wake task
-      if accepted then
-        let record : SubscriptionRecord :=
-          { sid := sid, handler := handler, affinity := .bound
-            channel := some channel, slot := some slot, ready := false, inFlight := false }
-        pure { engine with subscriptions := record :: engine.subscriptions }
-      else
-        pinnedIO (LeanIn.Task.Sync.Channel.close channel)
-        let engine ← ensureSharedPool resources engine
-        let record : SubscriptionRecord :=
-          { sid := sid, handler := handler, affinity := .shared, channel := none, slot := none }
-        pure { engine with subscriptions := record :: engine.subscriptions }
+  | .bound =>
+      let worker ← pinnedIO HandlerMailbox.new
+      let cancel ← pinnedIO (LeanIn.Task.Cancel.new : IO LeanIn.Task.Cancel)
+      let ctx := LeanIn.Task.Ctx.unbound cancel resources.offerPush
+      let record : SubscriptionRecord :=
+        { sid := sid, handler := some handler, affinity := .bound
+          channel := none, slot := none, ready := true, inFlight := false
+          handlerWorker := some worker, handlerCtx := some ctx }
+      pure { engine with subscriptions := record :: engine.subscriptions }
   | .shared =>
       let engine ← ensureSharedPool resources engine
       let record : SubscriptionRecord :=
-        { sid := sid, handler := handler, affinity := .shared, channel := none }
+        { sid := sid, handler := some handler, affinity := .shared, channel := none }
       pure { engine with subscriptions := record :: engine.subscriptions }
 
 /-- Apply one control item to the owner's session, write its effects in order,
@@ -940,6 +1061,29 @@ private def applyControl (pc : LeanIn.Runtime.PinnedConn) (resources : Resources
               let engine ← registerHome resources engine sid handler placement
               let _ ← pinnedIO (onRegistered sid)
               let _ ← pinnedResolve cell (.ok sid)
+              pure (.live engine)
+          | .stopped engine stop =>
+              let _ ← pinnedResolve cell (.error (stopError stop))
+              pure (.stopped engine stop)
+  | .subscribePull subject queueGroup options cell =>
+      match Nats.Client.Session.subscribe engine.session subject queueGroup options with
+      | .error error =>
+          let _ ← pinnedResolve cell (.error (.command error))
+          pure (.live engine)
+      | .ok (sid, outcome) =>
+          let engine := { engine with session := outcome.state }
+          match ← runEffects pc engine outcome.effects with
+          | .live engine =>
+              let engine ← settleFlushes engine
+              let channel ← pinnedIO (LeanIn.Task.Sync.Channel.new Unit 1)
+              let slot ← pinnedIO (Std.Mutex.new (none : Option Nats.Msg))
+              let record : SubscriptionRecord :=
+                { sid := sid, handler := none, affinity := .bound
+                  channel := some channel, slot := some slot
+                  ready := false, inFlight := false }
+              let engine :=
+                { engine with subscriptions := record :: engine.subscriptions }
+              let _ ← pinnedResolve cell (.ok { sid := sid, channel := channel, slot := slot })
               pure (.live engine)
           | .stopped engine stop =>
               let _ ← pinnedResolve cell (.error (stopError stop))
@@ -1077,6 +1221,9 @@ and the disconnect reset, and records the replacement state for the next
 handshake. -/
 private def finishStop (retained : IO.Ref Retained) (engine : Engine) (stop : Stop) :
     LeanIn.Runtime.Pinned (Except IO.Error BodyExit) := do
+  let _ ← match engine.readerTask with
+    | some task => LeanIn.Runtime.Pinned.cancel task LeanIn.Runtime.Pinned.cancelledError
+    | none => pure ()
   match stop with
   | .ended =>
       let _ ← pinnedIO engine.hooks.onEnd
@@ -1138,41 +1285,110 @@ private def handshakePrepare (pc : LeanIn.Runtime.PinnedConn)
           pure (.stopped engine
             (.protocol "the connection left the greeting phase without a usable session"))
 
-/-- The live owner loop: drain queued controls, then race one fresh
-`PinnedConn.recv?` read against the owner wake cell. A wake winner leaves the
-read arm parked, so the next iteration admits a fresh read that retickets
-LeanIn's native read slot; the owner never expects the abandoned read's bytes
-to be consumed. A read winner resolves the wake cell so the race's parked wake
-arm settles, and applies the bytes in wire order. -/
+/-- The connection's single live reader task. It reads one chunk at a time,
+appends the outcome to the owner's read-outcome queue under its mutex, resolves
+the owner wake cell, and immediately reads the next chunk; no read is abandoned
+or reticketed, and the owner drains read outcomes in append order. -/
+private partial def liveReader (pc : LeanIn.Runtime.PinnedConn) (readSize : UInt64)
+    (ownerPush : LeanIn.Task.Item -> BaseIO Unit)
+    (resources : Resources) (outcomes : Std.Mutex (List ReadOutcome)) :
+    LeanIn.Runtime.Pinned Unit := do
+  let outcome ← readOnce pc readSize
+  let _ ← pinnedIO do
+    outcomes.atomically do
+      modify (fun entries => entries ++ [outcome])
+    let cell? ← resources.wake.atomically do
+      let current ← get
+      set (none : Option (LeanIn.Task.Join Unit))
+      pure current
+    match cell? with
+    | some cell =>
+        let _ ← LeanIn.Task.Join.resolveFirst? cell ownerPush ()
+        pure ()
+    | none => pure ()
+  liveReader pc readSize ownerPush resources outcomes
+
+/-- The live owner loop. In one owner-lane step it installs a wake cell, drains
+the first queued control, takes the oldest completed read outcome, and applies
+completed push-handler signals. A plain data frame with no wire effects or due
+flush waiters is fed to the core session and offered to delivery homes in that
+same step, so a sibling delivery is dispatched without another scheduling
+roundtrip. -/
 private partial def liveLoop (pc : LeanIn.Runtime.PinnedConn) (readSize : UInt64)
-    (resources : Resources) (retained : IO.Ref Retained) (engine : Engine) :
+    (resources : Resources) (retained : IO.Ref Retained) (engine : Engine)
+    (outcomes : Std.Mutex (List ReadOutcome)) :
     LeanIn.Runtime.Pinned (Except IO.Error BodyExit) := do
-  let wakeCell ← pinnedIO LeanIn.Task.Join.new
-  let _ ← pinnedIO (resources.wake.atomically do
-    set (some wakeCell))
-  match ← drainControls pc resources engine with
-  | .stopped engine stop => finishStop retained engine stop
-  | .live engine =>
-      let engine ← offerHeads resources engine
-      let resolved? ← pinnedIO (LeanIn.Task.Join.value? wakeCell)
-      match resolved? with
-      | some () =>
-          -- A sender woke the owner while controls/offers were being processed;
-          -- loop to install a fresh wake cell and drain controls again.
-          liveLoop pc readSize resources retained engine
-      | none =>
-          let race ← LeanIn.Runtime.Pinned.race2
-            (readOnce pc readSize) (pinnedAwaitJoin wakeCell)
-          match race with
-          | .inl readOutcome =>
-              -- The wake arm lost and stays parked on its cell; resolve that
-              -- cell so the losing arm settles instead of holding the cell.
-              let _ ← pinnedResolve wakeCell ()
-              match readOutcome with
+  let (wakeCell, control?, outcome?, engineAfterDone, fastEngine?) ← pinnedIO do
+    let wakeCell ← LeanIn.Task.Join.new
+    resources.wake.atomically do
+      set (some wakeCell)
+    let control? ← LeanIn.Task.Sync.Channel.tryRecv resources.control resources.offerPush
+    let outcome? ← outcomes.atomically do
+      let entries ← get
+      match entries with
+      | [] => pure none
+      | outcome :: rest =>
+          set rest
+          pure (some outcome)
+    let doneSids ← resources.doneHomes.atomically do
+      let entries ← get
+      set ([] : List String)
+      pure entries
+    let engine0 := doneSids.foldl (fun current sid =>
+      setSubscriptionFlags current sid true false) engine
+    let mut outcomeOut := outcome?
+    let mut fastEngine? : Option Engine := none
+    match control?, outcome? with
+    | .empty, some (.data bytes) =>
+        match Nats.Client.Session.feed engine0.session bytes with
+        | .ok result =>
+            if result.effects.isEmpty then
+              let dueWait := engine0.flushWaiters.any (fun waiter =>
+                !(result.state.connection.pendingFlushes.any (fun id => id == waiter.id)))
+              if !dueWait then
+                let engine1 := { engine0 with session := result.state }
+                let engine2 ← offerHeads resources engine1
+                fastEngine? := some engine2
+                outcomeOut := none
+        | .error _ => pure ()
+    | _, _ => pure ()
+    pure (wakeCell, control?, outcomeOut, engine0, fastEngine?)
+  match fastEngine? with
+  | some engine =>
+      liveLoop pc readSize resources retained engine outcomes
+  | none =>
+      let engine := engineAfterDone
+      match control? with
+      | .closed => finishStop retained engine .ended
+      | .value item =>
+          match ← applyControl pc resources engine item with
+          | .stopped engine stop => finishStop retained engine stop
+          | .live engine =>
+              match outcome? with
+              | some outcome =>
+                  match outcome with
+                  | .data bytes =>
+                      match ← applyFeed pc resources engine bytes with
+                      | .live engine =>
+                          liveLoop pc readSize resources retained engine outcomes
+                      | .stopped engine stop => finishStop retained engine stop
+                  | .eof =>
+                      finishStop retained engine
+                        (.lost (.userError "the peer closed the connection"))
+                  | .stopped =>
+                      finishStop retained engine
+                        (.lost (.userError "the connection owner's executor closed"))
+                  | .failed error => finishStop retained engine (.lost error)
+              | none =>
+                  liveLoop pc readSize resources retained engine outcomes
+      | .empty =>
+          match outcome? with
+          | some outcome =>
+              match outcome with
               | .data bytes =>
                   match ← applyFeed pc resources engine bytes with
                   | .live engine =>
-                      liveLoop pc readSize resources retained engine
+                      liveLoop pc readSize resources retained engine outcomes
                   | .stopped engine stop => finishStop retained engine stop
               | .eof =>
                   finishStop retained engine
@@ -1181,13 +1397,15 @@ private partial def liveLoop (pc : LeanIn.Runtime.PinnedConn) (readSize : UInt64
                   finishStop retained engine
                     (.lost (.userError "the connection owner's executor closed"))
               | .failed error => finishStop retained engine (.lost error)
-          | .inr () =>
-              -- A control wake won the race while the read was parked. The
-              -- abandoned read stays in flight with its registration live; the
-              -- next iteration issues a fresh `recv?` that retickets the read
-              -- slot per LeanIn v0.18's abandoned-read rule, and never assumes
-              -- the abandoned read's bytes were consumed.
-              liveLoop pc readSize resources retained engine
+          | none =>
+              let engine ← pinnedIO (offerHeads resources engine)
+              let resolved? ← pinnedIO (LeanIn.Task.Join.value? wakeCell)
+              match resolved? with
+              | some () =>
+                  liveLoop pc readSize resources retained engine outcomes
+              | none =>
+                  let _ ← pinnedAwaitJoin wakeCell
+                  liveLoop pc readSize resources retained engine outcomes
 
 /-- Read the greeting, write `CONNECT`, replay retained interests if this is a
 replacement, and wait for the handshake flush's `PONG`. A control item queued
@@ -1198,7 +1416,15 @@ private partial def handshakeLoop (pc : LeanIn.Runtime.PinnedConn) (readSize : U
     (flushId? : Option Nat) : LeanIn.Runtime.Pinned (Except IO.Error BodyExit) := do
   let step ← handshakePrepare pc resources retained engine flushId?
   match step with
-  | .live engine => liveLoop pc readSize resources retained engine
+  | .live engine =>
+      let ownerPush ← pinnedAsync
+        (show LeanIn.Task.Async (LeanIn.Task.Item -> BaseIO Unit) from
+          LeanIn.Task.Async.push)
+      let outcomes ← pinnedIO (Std.Mutex.new ([] : List ReadOutcome))
+      let readerTask ← LeanIn.Runtime.Pinned.spawn
+        (liveReader pc readSize ownerPush resources outcomes)
+      let engine := { engine with readerTask := some readerTask }
+      liveLoop pc readSize resources retained engine outcomes
   | .stopped engine stop => finishStop retained engine stop
   | .read =>
       match ← readOnce pc readSize with
@@ -1293,6 +1519,9 @@ private def failControl (error : Error) (control : Control) : LeanIn.Task.Async 
   | .subscribe _ _ _ _ _ _ cell =>
       let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst? cell push (.error error))
       pure ()
+  | .subscribePull _ _ _ cell =>
+      let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst? cell push (.error error))
+      pure ()
   | .unsubscribe _ _ cell =>
       let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst? cell push (.error error))
       pure ()
@@ -1342,6 +1571,7 @@ private def terminateResources (resources : Resources) (retained : IO.Ref Retain
   let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.close resources.control)
   failQueuedControls resources error
   closeRetainedDelivery retained
+  LeanIn.Task.Async.ofIO (stopHandlerPool resources)
 
 /-- The outer retry loop: call `Runtime.connectPinned` per connection episode
 with the same body closure and consume its typed two-outcome exit under the pure
@@ -1472,6 +1702,115 @@ private def closed (episode : Episode) : LeanIn.Task.Join (Except Error ExitCaus
 
 end Episode
 
+/-- The caller side's readiness and outstanding-ack flags for one pull home. -/
+private structure PullState where
+  announced : Bool := false
+  hasUnacked : Bool := false
+
+/-- Pull-home implementation behind the opaque `PullSubscription` handle. -/
+private structure PullCore where
+  episode : Episode
+  sid : String
+  channel : LeanIn.Task.Sync.Channel Unit
+  slot : Std.Mutex (Option Nats.Msg)
+  state : Std.Mutex PullState
+
+private structure PullSubscriptionSpec where
+  ty : Type
+  ofImpl : PullCore → ty
+  toImpl : ty → PullCore
+
+private def pullSubscriptionSpecImpl : PullSubscriptionSpec where
+  ty := PullCore
+  ofImpl := id
+  toImpl := id
+
+private opaque pullSubscriptionSpec : PullSubscriptionSpec := pullSubscriptionSpecImpl
+
+/-- A caller-owned pull subscription home. Its representation is private: the
+caller can park on the home's wake channel with `take`, take the single offered
+message, run its work, and release the home with `ack`. -/
+def PullSubscription : Type := (pullSubscriptionSpec).ty
+
+namespace PullSubscription
+
+private def core (subscription : PullSubscription) : PullCore :=
+  (pullSubscriptionSpec).toImpl subscription
+
+private partial def takeLoop (core : PullCore) :
+    LeanIn.Task.Async (Option Nats.Msg) := do
+  match ← LeanIn.Task.Sync.Channel.recv core.channel with
+  | .value () =>
+      let message? ← LeanIn.Task.Async.ofIO (core.slot.atomically do
+        let current ← get
+        set (none : Option Nats.Msg)
+        pure current)
+      match message? with
+      | some message => pure (some message)
+      | none => takeLoop core
+  | .closed => pure none
+  | .empty => takeLoop core
+
+/-- Park the caller's computation on the subscription home's wake channel until
+one offered message is available, take that message, and return `some message`.
+The first call announces the home's readiness to the owner; the owner holds at
+most one unacknowledged delivery in flight. Returns `none` once the home is
+closed. The caller runs its work and calls `ack` before calling `take` again.
+
+Generic subscription delivery is fire-and-forget: the message is delivered to
+the caller and the later `ack` only frees the home; no answer publication is
+emitted and no service pending entry is consumed. -/
+def take (subscription : PullSubscription) :
+    LeanIn.Task.Async (Option Nats.Msg) := do
+  let core := core subscription
+  let announce ← LeanIn.Task.Async.ofIO (core.state.atomically do
+    let current ← get
+    if current.announced then pure false
+    else
+      set { current with announced := true }
+      pure true)
+  if announce then
+    let sent ← sendOwnerEvent (Episode.control core.episode) (Episode.wake core.episode)
+      (.homeReady core.sid)
+    if !sent then pure none
+    else do
+      let message? ← takeLoop core
+      match message? with
+      | some message =>
+          LeanIn.Task.Async.ofIO (core.state.atomically do
+            let current ← get
+            set { current with hasUnacked := true })
+          pure (some message)
+      | none => pure none
+  else do
+    let message? ← takeLoop core
+    match message? with
+    | some message =>
+        LeanIn.Task.Async.ofIO (core.state.atomically do
+          let current ← get
+          set { current with hasUnacked := true })
+        pure (some message)
+    | none => pure none
+
+/-- Acknowledge the taken delivery and free the home so the owner may offer its
+next queued head. Generic subscription delivery is fire-and-forget: this sends
+no answer publication and consumes no service pending entry. -/
+def ack (subscription : PullSubscription) : LeanIn.Task.Async Unit := do
+  let core := core subscription
+  let claim ← LeanIn.Task.Async.ofIO (core.state.atomically do
+    let current ← get
+    if current.hasUnacked then
+      set { current with hasUnacked := false }
+      pure true
+    else pure false)
+  if claim then
+    let _ ← sendOwnerEvent (Episode.control core.episode) (Episode.wake core.episode)
+      (.homeDone core.sid)
+    pure ()
+  else pure ()
+
+end PullSubscription
+
 /-! ## Small public-call seams -/
 
 /-- Lift an `IO` action onto the operation error channel. -/
@@ -1546,8 +1885,11 @@ def startWithHooks {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Confi
   let spawnShared : LeanIn.Task.Async Unit → IO Unit := fun task => do
     let _ ← LeanIn.Runtime.spawnShared e task
     pure ()
+  let handlers ← liftIO (Std.Mutex.new (none : Option HandlerPool))
+  let doneHomes ← liftIO (Std.Mutex.new ([] : List String))
   let resources : Resources :=
-    { control, wake, ready, closed, hooks := ownerHooks, spawnShared }
+    { control, wake, ready, closed, hooks := ownerHooks, spawnShared, handlers
+      offerPush := LeanIn.Runtime.sharedPush e, doneHomes }
   let episode : Episode := (episodeSpec).ofImpl resources
   LeanIn.Task.background
     (show LeanIn.Task.EAsync Error Unit from
@@ -1565,30 +1907,14 @@ def start {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Config) :
 
 namespace Episode
 
-/-- The current step's context. Used to capture the registering computation's
-recorded owner route and identity for a bound subscription home. -/
-private def currentCtx : LeanIn.Task.Async LeanIn.Task.Ctx :=
-  ⟨fun k ctx => k ctx ctx⟩
-
-/-- Resolve a subscription affinity to the owner-created placement. A bound
-registration captures the registering step's recorded owner-wake route and
-context; an unbound context falls back to the shared pool. -/
-private def placementFor (affinity : SubscriptionAffinity) :
-    LeanIn.Task.EAsync Error Placement := do
-  match affinity with
-  | .shared => pure .shared
-  | .bound =>
-      let ctx ← LeanIn.Task.EAsync.ofAsync currentCtx
-      match ctx.ownerWake? with
-      | some wake => pure (.bound ctx wake)
-      | none => pure .shared
-
 private def subscribeCore (episode : Episode) (subject : String)
     (queueGroup : Option String) (options : Nats.Options)
     (handler : DeliveryHandler) (onRegistered : String → IO Unit)
     (affinity : SubscriptionAffinity) :
     LeanIn.Task.EAsync Error String := do
-  let placement ← placementFor affinity
+  let placement : Placement := match affinity with
+    | .bound => .bound
+    | .shared => .shared
   let cell ← liftIO (LeanIn.Task.Join.new :
     IO (LeanIn.Task.Join (Except Error String)))
   submitControl episode
@@ -1596,18 +1922,40 @@ private def subscribeCore (episode : Episode) (subject : String)
 
 /-- Subscribe to a subject and bind its owner-created delivery home to `handler`.
 The returned sid is the session's allocation once the `SUB` is on the wire and
-the home exists. `.bound` binds one cap-1 home and its single receiver to the
-registering computation's recorded owner carrier; `.shared` declares the
-subscription stateless and serves it from the episode's fixed shared worker
-pool. A bound home delivers at most one unacknowledged message at a time, in the
-core subscription queue's order; its handler runs on the home's carrier, never
-on the connection owner lane, and returning acknowledges the delivery. -/
+the home exists. `.bound` gives the subscription one dedicated per-home worker
+thread that runs its handler bodies off the connection owner lane; `.shared`
+declares the subscription stateless and serves it from the episode's fixed
+shared worker pool. A bound home delivers at most one unacknowledged message at
+a time, in the core subscription queue's order; returning from the handler
+acknowledges the delivery. -/
 def subscribeWithHandler (episode : Episode) (subject : String)
     (handler : DeliveryHandler)
     (affinity : SubscriptionAffinity := .bound)
     (queueGroup : Option String := none) (options : Nats.Options := {}) :
     LeanIn.Task.EAsync Error String :=
   subscribeCore episode subject queueGroup options handler (fun _ => pure ()) affinity
+
+/-- Subscribe to a subject with a caller-owned pull loop. The owner creates one
+per-subscription home with a capacity-one wake channel and one-slot in-flight
+message cell; the returned opaque `PullSubscription` is the single receiver. A
+caller's computation calls `PullSubscription.take` to park on the wake channel
+and take one offer, runs its work, and calls `PullSubscription.ack` before the
+next `take`. The core subscription queue stays the only FIFO/drop store, and no
+receiver computation is spawned for this home. -/
+def subscribePull (episode : Episode) (subject : String)
+    (queueGroup : Option String := none) (options : Nats.Options := {}) :
+    LeanIn.Task.EAsync Error PullSubscription := do
+  let cell ← liftIO (LeanIn.Task.Join.new :
+    IO (LeanIn.Task.Join (Except Error PullHome)))
+  let home ← submitControl episode
+    (Control.subscribePull subject queueGroup options cell) cell
+  let state ← liftIO (Std.Mutex.new ({} : PullState))
+  pure ((pullSubscriptionSpec).ofImpl
+    { episode := episode
+      sid := home.sid
+      channel := home.channel
+      slot := home.slot
+      state := state })
 
 /-- Subscribe to a subject. The returned sid is the session's allocation; the
 `SUB` bytes have been written to the socket before this resolves. The home runs
@@ -1687,5 +2035,16 @@ def waitClosed (episode : Episode) : LeanIn.Task.EAsync Error ExitCause := do
   | .error error => throw error
 
 end Episode
+
+namespace PullSubscription
+
+/-- Withdraw this pull subscription from the episode; its home channel closes
+and any later `take` returns `none`. -/
+def unsubscribe (subscription : PullSubscription) :
+    LeanIn.Task.EAsync Error Unit :=
+  let core := core subscription
+  Episode.unsubscribe core.episode core.sid
+
+end PullSubscription
 
 end Nats.Transport.LeanIn.Dispatch
