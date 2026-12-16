@@ -357,10 +357,60 @@ retrospective publication is claimed.
 **Why:** a drain must wait for accepted work without freezing the owner lane
 that keeps draining controls and read events; a batch computation that blocked
 the owner lane would still leave a drain pending, so the existing pending-drain
-relations cannot distinguish it. The caller's flush on its own connection
-completing while the gate is held, bound by the trace to that connection,
+relations cannot distinguish it. The caller's flush on its own connection completing while the gate is held, bound by the trace to that connection,
 shows the runtime and owner lane stayed live during the hold. Reading the trace
 while held shows no queued side publication or answer reached the wire before
 release, and the post-release order of both queued publications before the
 single answer on the responder's distinct connection shows the held invocation
 completed with queued-before-answer preserved.
+
+### D6 — a blocking handler body leaves the owner lane live for a sibling
+
+- **Actor:** an application that starts distinct public TCP responder and caller
+  clients, calls public `Nats.Transport.LeanIn.Service.start` on the responder
+  for one service routing two exact subject keys to two `IO` handlers, issues
+  public `Client.request` on the caller for the blocking subject, and then,
+  once that handler body has announced entry, issues public `Client.request` for
+  the sibling subject.
+- **Boundary:** two public clients against one real loopback `nats-server`
+  2.15.3: public `Client.start`, public `Service.start` with its two-subject
+  handler list, and public `Client.request` at the caller's side. The gate's
+  entry cell and release mutex are fixture controls the driver resolves; they
+  are not the action boundary, and the responder's executor or pool
+  internals are never asserted.
+- **Given:** a broker whose listener the OS bound on loopback; both clients
+  started on that endpoint before the service, with `echo:false` negotiated; one
+  handler's contract accepts every payload and answers with that request's bytes
+  plus ` | offload blocking`, and its `IO` callback announces entry through the
+  fixture's gate and then busy-waits synchronously on the gate's release mutex
+  without sleeping or yielding; the sibling handler's contract accepts every
+  payload, records its computed answer bytes, and answers immediately with that
+  request's bytes plus ` | offload sibling`; the driver waits at most 10,000 ms
+  for the blocking handler's entry signal and at most 5,000 ms for each
+  request after its issue or release, with both request deadlines at 30,000 ms;
+  each timeout is a setup bound, never the `Then`.
+- **When:** the service start returns; the caller spawns the blocking request;
+  once the gate's entry cell resolves, the caller spawns the sibling request and
+  the driver awaits the sibling's settlement while the blocking handler is still
+  held; before releasing the gate the driver samples whether the blocking
+  request is still pending, whether the gate is still unreleased, and which
+  answers the sibling handler recorded; the driver then sets the gate's release
+  mutex and awaits the blocking request's settlement.
+- **Then:** while the blocking handler is held, the blocking request is still
+  pending, the gate is unreleased, and the sibling request receives this sibling
+  handler's answer — exactly the bytes the sibling handler recorded and returned
+  (`sibling-progress-during-block`); and after the gate release the blocking
+  request completes with this blocking handler's own answer
+  (`blocked-request-completes-after-release`). The service route's owner thread
+  is internal to the responder, so the offload is pinned through the
+  sibling-progress pair rather than a thread-identity relation.
+
+**Why:** a handler body that performs synchronous blocking work inline on the
+responder's owner lane holds that lane for as long as the work runs, so a
+sibling request is neither admitted nor answered until the blocking handler
+returns. Running handler bodies off the owner lane lets the sibling request
+proceed and answer while the blocking handler is still held, and the blocking
+request's own post-release answer shows the held handler was not abandoned. The
+sibling-progress relation is also the near-miss control: an implementation that
+runs a blocking handler body on the owner lane leaves the sibling unanswered at
+the sample.

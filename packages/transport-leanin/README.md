@@ -427,12 +427,15 @@ Pull `take`/`ack` failures belong to the caller's computation.
 has `sid` and `message`. It changes no runtime decision.
 
 **Handler bodies.** A `DeliveryHandler` is
-`Nats.Msg → LeanIn.Task.Async Unit`. Handler bodies must be parking/await-based
-through LeanIn's task awaits and joins; synchronous blocking IO is not
-offloaded. A blocking synchronous call in a bound handler occupies that
-subscription's dedicated home worker (not the owner lane), and in a shared
-handler occupies one handler-pool worker; sibling homes and the owner lane keep
-progressing only while the handler parks or yields.
+`Nats.Msg → LeanIn.Task.Async Unit`. Handler bodies execute off the connection
+owner lane: service handlers are spawned through `runHandlerTask` on one of the
+responder's `ServiceHandlerPool` executors, bound push handlers run on their
+subscription home's dedicated blocking `HandlerMailbox` worker, and shared push
+handlers run on the episode's fixed handler pool. Handler bodies must still park
+or await through LeanIn's task awaits and joins rather than block inline; a
+synchronous blocking call occupies only the worker running it (the bound home's
+worker or one handler-pool worker), never the owner lane, so sibling homes and
+the connection keep progressing while that worker is occupied.
 
 The five entry points, all in `Nats.Transport.LeanIn.Service`, are:
 

@@ -4029,13 +4029,203 @@ private def runDrainBatch : IO (List Relation) := do
     throw (IO.userError s!"the held-batch drain scenario did not complete: {error}")
   | .ok observation => pure (drainBatchRelations observation)
 
-/-- Run the drain, late-request, cancellation and held-batch scenarios and
-report every relation. -/
+/-! ## D6: a blocking handler body keeps the sibling and owner loop live
+
+The public `Service.start` route runs `IO` handler bodies off the responder's
+owner lane. With two exact subjects on one service, the first request's handler
+body announces entry on a driver-controlled gate and busy-waits there; while it
+is held, the second request is issued and must receive its own sibling answer.
+The driver samples that the first request is still pending and the gate is not
+released, releases the gate, and observes the first request complete with its
+own answer. The service route's owner thread is internal to the responder, so
+the offload is pinned through the sibling-progress pair rather than a
+thread-identity relation. -/
+
+/-- The core service routing the two offload subjects to their handlers. -/
+private def offloadService
+    (gate : NatsTransportLeanInTest.ServicePeers.SpinGate)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (answers : Std.Mutex (List ByteArray)) : Nats.Service.Service where
+  handlerFor := fun key =>
+    if key = NatsTransportLeanInTest.ServicePeers.offloadBlockingSubject then
+      some (NatsTransportLeanInTest.ServicePeers.offloadBlockingHandler gate push)
+    else if key = NatsTransportLeanInTest.ServicePeers.offloadSiblingSubject then
+      some (NatsTransportLeanInTest.ServicePeers.offloadSiblingHandler answers)
+    else none
+  handlerFor_is_keyed := by
+    intro key found h
+    by_cases blocking : key = NatsTransportLeanInTest.ServicePeers.offloadBlockingSubject
+    · simp [blocking] at h
+      cases h
+      rw [blocking]
+      rfl
+    · by_cases sibling : key = NatsTransportLeanInTest.ServicePeers.offloadSiblingSubject
+      · simp [blocking, sibling] at h
+        cases h
+        rw [sibling]
+        rfl
+      · simp [blocking, sibling] at h
+
+/-- What the offload scenario observed through the public service route. -/
+private structure OffloadObservation where
+  /-- The public service `start` result. -/
+  start : Except Nats.Transport.LeanIn.ClientError Unit
+  /-- Whether the first (blocking) request was issued. -/
+  firstIssued : Bool
+  /-- Whether the blocking handler announced entry on the gate. -/
+  entered : Bool
+  /-- Whether the second (sibling) request was issued. -/
+  secondIssued : Bool
+  /-- Whether the first request was still pending when the sibling was sampled. -/
+  firstPendingAtSample : Bool
+  /-- Whether the blocking gate was still unreleased at that sample. -/
+  gateReleasedAtSample : Bool
+  /-- The sibling request's settlement, when it settled within the bound. -/
+  siblingResult : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+  /-- The answers the sibling handler recorded before returning them. -/
+  siblingRecorded : List ByteArray
+  /-- The first request's settlement after the gate release. -/
+  firstResult : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+
+/-- Whether a request settled with exactly the expected answer bytes. -/
+private def offloadResultMatches
+    (result : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult))
+    (expected : ByteArray) : Bool :=
+  match result with
+  | some (.ok (.ok message)) => message.payload.toByteArray == expected
+  | _ => false
+
+/-- Render one request settlement for a relation detail. -/
+private def renderOffloadResult
+    (result : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)) : String :=
+  match result with
+  | some (.ok request) => renderRequest (some request)
+  | some (.error error) => s!"the request client failed: {error.message}"
+  | none => "the request did not settle within the bound"
+
+/-- The offload scenario on the executor: start the two-handler service, issue
+the blocking request, wait for gate entry, issue the sibling request while the
+blocking handler is held, sample the first request and gate before release,
+release the gate, and observe the first request's answer. -/
+private def offloadBody (executor : Runtime.Executor 1024) (live : Runtime.Clock)
+    (gate : NatsTransportLeanInTest.ServicePeers.SpinGate)
+    (siblingAnswers : Std.Mutex (List ByteArray)) (port : UInt16) :
+    Task.EAsync IO.Error OffloadObservation := do
+  let config : Nats.Transport.LeanIn.Config :=
+    { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000, inboxId := "offload" }
+  let responder ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error =>
+      throw (IO.userError s!"the offload responder client did not start: {error.message}")
+    | .ok client => pure client
+  let caller ← match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+    | .error error => do
+      let _ ← captureClient (Nats.Transport.LeanIn.Client.close responder)
+      throw (IO.userError s!"the offload caller client did not start: {error.message}")
+    | .ok client => pure client
+  let push := Runtime.sharedPush executor
+  let service := offloadService gate push siblingAnswers
+  let startResult ← captureClient
+    (Nats.Transport.LeanIn.Service.start responder service
+      [NatsTransportLeanInTest.ServicePeers.offloadBlockingSubject,
+       NatsTransportLeanInTest.ServicePeers.offloadSiblingSubject])
+  match startResult with
+  | .error error =>
+    let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close caller)
+    let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close responder)
+    return { start := .error error, firstIssued := false, entered := false,
+             secondIssued := false, firstPendingAtSample := false,
+             gateReleasedAtSample := false, siblingResult := none,
+             siblingRecorded := [], firstResult := none }
+  | .ok _ =>
+    let firstTask ← spawnClient
+      (Nats.Transport.LeanIn.Client.request caller
+        NatsTransportLeanInTest.ServicePeers.offloadBlockingSubject
+        NatsTransportLeanInTest.ServicePeers.offloadBlockingPayload
+        concurrencySlowRequestTimeoutMs)
+    let entered ← match ← waitBounded live drainHandlerBound
+        (LeanIn.Task.Async.await gate.entered) with
+      | some () => pure true
+      | none => pure false
+    let secondTask ← spawnClient
+      (Nats.Transport.LeanIn.Client.request caller
+        NatsTransportLeanInTest.ServicePeers.offloadSiblingSubject
+        NatsTransportLeanInTest.ServicePeers.offloadSiblingPayload
+        concurrencySlowRequestTimeoutMs)
+    let siblingResult ← waitBounded live drainAbruptBound
+      (LeanIn.Task.Async.await secondTask)
+    let firstPendingAtSample ← taskPending firstTask
+    let gateReleasedAtSample ← liftIO
+      (NatsTransportLeanInTest.ServicePeers.SpinGate.isReleased gate)
+    let siblingRecorded ← liftIO
+      (siblingAnswers.atomically do return (← get))
+    liftIO (NatsTransportLeanInTest.ServicePeers.SpinGate.release gate)
+    let firstResult ← waitBounded live drainAbruptBound
+      (LeanIn.Task.Async.await firstTask)
+    let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close caller)
+    let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close responder)
+    return { start := .ok (), firstIssued := true, entered, secondIssued := true,
+             firstPendingAtSample, gateReleasedAtSample, siblingResult,
+             siblingRecorded, firstResult }
+
+/-- The offload relations: while the blocking handler is held, the sibling
+request receives its own answer; after release the blocking request receives
+its own answer. -/
+private def offloadRelations (observation : OffloadObservation) : List Relation :=
+  let siblingOk :=
+    offloadResultMatches observation.siblingResult
+      NatsTransportLeanInTest.ServicePeers.offloadSiblingExpected
+  let siblingRecordedMatch :=
+    match observation.siblingResult with
+    | some (.ok (.ok message)) =>
+      observation.siblingRecorded.any (fun answer =>
+        answer == message.payload.toByteArray)
+    | _ => false
+  let firstOk :=
+    offloadResultMatches observation.firstResult
+      NatsTransportLeanInTest.ServicePeers.offloadBlockingExpected
+  [ { name := "sibling-progress-during-block",
+      holds := observation.start.isOk && observation.firstIssued &&
+        observation.secondIssued && observation.entered &&
+        observation.firstPendingAtSample && !observation.gateReleasedAtSample &&
+        siblingOk && siblingRecordedMatch,
+      detail := s!"{renderStart observation.start}; the blocking handler entered = \
+{observation.entered}; the first request was still pending at the sample = \
+{observation.firstPendingAtSample}; the gate was released at the sample = \
+{observation.gateReleasedAtSample}; the sibling request received this sibling handler's \
+answer = {siblingOk} and the sibling handler recorded that answer = \
+{siblingRecordedMatch}; recorded sibling answers = {repr observation.siblingRecorded}; \
+sibling result: {renderOffloadResult observation.siblingResult}" },
+    { name := "blocked-request-completes-after-release",
+      holds := observation.start.isOk && observation.firstIssued &&
+        observation.entered && observation.firstPendingAtSample && firstOk,
+      detail := s!"the blocking request was still pending before the gate release = \
+{observation.firstPendingAtSample}; after release it received this blocking handler's \
+answer = {firstOk}; first result: {renderOffloadResult observation.firstResult}" } ]
+
+/-- Run the blocking-handler offload scenario against one real broker. -/
+private def runOffload : IO (List Relation) := do
+  let gate ← NatsTransportLeanInTest.ServicePeers.SpinGate.new
+  let siblingAnswers ← Std.Mutex.new ([] : List ByteArray)
+  let outcome ← withBroker fun broker => do
+    let hooks ← Runtime.Hooks.new
+    let live := Runtime.Clock.live hooks
+    let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+    try Runtime.run executor (offloadBody executor live gate siblingAnswers broker.port)
+    finally
+      NatsTransportLeanInTest.ServicePeers.SpinGate.release gate
+      stopRuntime "SERVICE"
+  match outcome with
+  | .error error =>
+    throw (IO.userError s!"the offload scenario did not complete: {error}")
+  | .ok observation => pure (offloadRelations observation)
+
+/-- Run the drain, late-request, cancellation, held-batch and offload scenarios
+and report every relation. -/
 private def runDrain : IO UInt32 := do
   try
     let allRelations :=
       (← runDrainGate) ++ (← runDrainHandoff) ++ (← runDrainLate) ++ (← runDrainCancel) ++
-        (← runDrainBatch)
+        (← runDrainBatch) ++ (← runOffload)
     for relation in allRelations do IO.println relation.render
     let ok := allRelations.all (fun relation => relation.holds)
     IO.println s!"SERVICE|result|{if ok then "PASS" else "FAIL"}|drain"
