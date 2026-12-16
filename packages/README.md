@@ -67,27 +67,27 @@ lives under `packages/` as its own Lake package:
 |---|---|---|
 | `auth/` | the user/password and token credentials; no crypto | the core |
 | `auth-nkey/` | seed-only NKey, seeded `.creds` JWT and bearer JWT; Ed25519 via OpenSSL | the core, OpenSSL |
-| `transport-leanin/` | the transport boundary: the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, the public client over the core session, bounded JetStream reply-stream fetch, the JetStream runtime adapter over Flow/Pull/Push, and the service responder routes; its TLS decision is the package's own `Tls.lean` over the directly required `sc_tls` v0.6.0 session | the core, LeanIn v0.18.0 (`1fabec32967773c64c25278cb3880c9136f84d5d`; `sc_tls` v0.6.0 required directly at `de0adf131e4ee262e2ec9777b2f5fe9084857970`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.20.0 (`http`, `2f16f23d66283cea27d0a53a0206b89c156cc0bb`) |
+| `transport-leanin/` | the transport boundary: the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, the public client over the core session, bounded JetStream reply-stream fetch, the JetStream runtime adapter over Flow/Pull/Push, and the dispatch episode serving the five service routes over `tcp` and `tls` (`ws`/`wss` deferred for service routes); its TLS decision is the package's own `Tls.lean` over the directly required `sc_tls` v0.6.0 session | the core, LeanIn v0.18.0 (`1fabec32967773c64c25278cb3880c9136f84d5d`; `sc_tls` v0.6.0 required directly at `de0adf131e4ee262e2ec9777b2f5fe9084857970`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.20.0 (`http`, `2f16f23d66283cea27d0a53a0206b89c156cc0bb`) |
 
 All three exist. A package is added when its work starts, not before.
 
 `packages/transport-leanin` is the transport boundary and builds and runs its
 contracts from its directory
 (`nix develop -c bash -c 'cd packages/transport-leanin && lake build'`);
-`scripts/check.sh` builds its four contract drivers and runs a partial
-selector list (full list: `scripts/check.sh:74-117,260-279`), leaving its TLS and
+`scripts/check.sh` builds its five contract drivers and runs a partial selector
+list (full list: `scripts/check.sh:74-124,269-289`), leaving its TLS and
 `wss://` selectors, service `tls` and channel `wsf` in the slow set. The five
 service entry points — `start`,
 `startMachine`, `startWildcard`, `startQueueGroup` and `startMachineQueueGroup`
-— are in this tree: each call builds its own responder shell over the supplied
-client and serves the core responder model. Handler publishing on the IO `start` and
-`startQueueGroup` routes is covered by
+— are in this tree: each call dials its own dispatch episode over `tcp` or
+`tls` from the supplied client's connection configuration and serves the core
+responder model; `ws` and `wss` are refused and deferred for service routes.
+Handler publishing on the IO `start` and `startQueueGroup` routes is covered by
 `packages/transport-leanin/tests/L4-service.contract.md`; queue-group
-subscription and delivery topology, including same-subject distribution, is
-not claimed, and the service topology outcomes C1, C2, C3, C5, C6 and C9
-remain open. `NatsTransport/LeanIn/JetStream.lean` supplies the
-JetStream adapter, and `packages/transport-leanin/README.md` states the current
-interface.
+distribution is pinned by the dispatch `hq` selector, per-home fault scoping
+by `hf`, and end-to-end per-subscription ordering by `hd`.
+`NatsTransport/LeanIn/JetStream.lean` supplies the JetStream adapter, and
+`packages/transport-leanin/README.md` states the current interface.
 
 Runnable examples live in `examples/`, outside the packages: they use the
 packages from outside, the way a caller does, and each is a worked use of a
@@ -234,15 +234,16 @@ redelivery, JS4 pull failure exit), the queue, push-window, service-micro and
 dead-letter examples' builds and their thirteen live steps (JQ1; PW1 and
 PW1-CAP; SM1–SM7; and JDP1–JDP3, selectors `duplicate`, `dead-letter` and
 `eviction`) as separate steps, and the `transport-leanin` contract drivers.
-LeanIn is explicit in the script, which builds the package's four drivers
-(channel, client, service and JetStream) and names their selectors, so its plain
-TCP and WebSocket channel and client selectors, the fetch run, the service,
-machine, drain and failure selectors, and the broker-backed JetStream driver's
-selectors (`c1`–`c6`, `c7a`, `c7b`, `c8`, `c9`, `kv`, `object`, `flow`,
-`try-next`, `pull`, `push`, `broker`) run by default. The slow set —
-`scripts/check-slow.sh` or `NATS_LEAN_SLOW=1` — holds LeanIn's channel and
-client TLS and `wss://` selectors, the service `tls` selector and the channel
-`wsf` framing probe, not the default gate. The LeanIn boundary's observed
+LeanIn is explicit in the script, which builds the package's five drivers
+(channel, client, service, dispatch and JetStream) and names their selectors,
+so its plain TCP and WebSocket channel and client selectors, the fetch run, the
+service `service`, `machine`, `drain` and `failure` selectors, the dispatch `ar`,
+`ha`, `hc`, `hb`, `hw`, `hf`, `hq`, `hd` and `ec` selectors, and the
+broker-backed JetStream driver's selectors (`c1`–`c6`, `c7a`, `c7b`, `c8`,
+`c9`, `kv`, `object`, `flow`, `try-next`, `pull`, `push`, `broker`) run by
+default. The slow set — `scripts/check-slow.sh` or `NATS_LEAN_SLOW=1` — holds
+LeanIn's channel and client TLS and `wss://` selectors, the service `tls`
+selector and the channel `wsf` framing probe, not the default gate. The LeanIn boundary's observed
 coverage is the channel `tls1`–`tls8`, `wss1`–`wss3` and `wsf` selectors, the
 client `tls`/`wss` selectors including the ported TLS2/3/5/8/9 relations, and
 the service `tls` selector. Channel WSS2 passes with the exact TLS refusal

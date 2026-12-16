@@ -368,12 +368,18 @@ The core library does not provide these, and no theorem is about them:
   or service model. Its
   five service entry points — `Nats.Transport.LeanIn.Service.start`,
   `startWildcard`, `startMachine`, `startQueueGroup` and
-  `startMachineQueueGroup` — each build a responder shell over the supplied
-  client, and its JetStream adapter/runtime are in the tree over the core session
-  models. Handler publishing on the IO `start` and `startQueueGroup` routes is
-  covered by `packages/transport-leanin/tests/L4-service.contract.md`;
-  queue-group subscription and delivery topology is not claimed, and the service
-  topology outcomes C1, C2, C3, C5, C6 and C9 remain open.
+  `startMachineQueueGroup` — keep their caller-`Client` signatures and dial a
+  `Nats.Transport.LeanIn.Dispatch` episode from the supplied client's
+  connection configuration, serving the core session transitions through the
+  episode owner loop, owner-created homes and bounded return channel. The
+  episode serves `tcp` and `tls`; `ws` and `wss` are refused with
+  `.unsupportedScheme` and deferred for service routes. `startWildcard` has no
+  queue-group parameter; queue-group distribution is pinned by the dispatch
+  `hq` selector, per-home fault scoping by `hf`, and end-to-end per-subscription
+  ordering by `hd`. Handler publishing on the IO `start` and
+  `startQueueGroup` routes is covered by
+  `packages/transport-leanin/tests/L4-service.contract.md`; its JetStream
+  adapter/runtime are in the tree over the core session models.
 - **Reconnect and replay's runtime.** The core supplies the model, not the loop: the
   machine retains the subscription table and outbound policy as state
   (`Nats/Connection.lean:12-17,80-84`), and the client session supplies the loss,
