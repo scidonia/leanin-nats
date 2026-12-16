@@ -1569,13 +1569,15 @@ runs its listener and its connection body on a carrier loop of its own:
 listener on that program's own loop, reports the bound port, and serves until
 its executor stops. The caller's loops never drive this peer's loop. -/
 
-/-- A loopback peer whose serving program runs on its own `Runtime.run` carrier
-loop, with the bound port handed back once the listener exists. -/
+/-- A loopback peer whose serving program runs on its own carrier loop, with
+the bound port handed back once the listener exists. -/
 structure ReleasedLoopPeer where
   /-- The loopback port the listener accepted on. -/
   port : UInt16
-  /-- The executor whose stop ends the peer's serving loop. -/
+  /-- The executor the peer's serving program is driven on. -/
   executor : Runtime.Executor 1024
+  /-- The release cell whose resolution ends the peer's accept loop. -/
+  stopCell : Task.Join Unit
   /-- The dedicated serving task, so a scenario can await the loop's end. -/
   serving : _root_.Task (Except IO.Error (Except IO.Error Unit))
   /-- The ordered events this peer recorded. -/
@@ -1664,12 +1666,23 @@ private def releasedServeConnection (log : EventLog) (executor : Runtime.Executo
     releasedNote log "INFO sent"
     releasedHandshake log executor clock hooks conn "" false
 
+/-- Accept one connection on the peer's own loop and retain its handler. -/
+private partial def releasedPeerAcceptLoop (log : EventLog)
+    (executor : Runtime.Executor 1024) (clock : Runtime.Clock)
+    (hooks : Runtime.Hooks) (listener : Runtime.Listener)
+    (conns : Task.Registry (Except IO.Error Unit)) : Task.EAsync IO.Error Unit := do
+  let conn ← Runtime.Listener.accept listener hooks
+  let handler ← Task.MonadAsync.spawn
+    (Runtime.Conn.serveBody (releasedServeConnection log executor clock hooks) conn)
+  peerLiftIO (Task.Registry.add conns handler)
+  releasedPeerAcceptLoop log executor clock hooks listener conns
 /-- The peer's serving program: bind its listener on this program's own loop,
-publish the port, and serve until its executor stops. Readiness carries a port
-only after the bind and the address inspection both succeeded; a failure in
+publish the port, and serve until the release cell resolves. Readiness carries a
+port only after the bind and the address inspection both succeeded; a failure in
 either stays on the serving task, which is where the startup wait reads it. -/
 private def releasedServeProgram (log : EventLog) (executor : Runtime.Executor 1024)
-    (ready : IO.Promise (Except IO.Error UInt16)) : Task.EAsync IO.Error Unit := do
+    (ready : IO.Promise (Except IO.Error UInt16)) (stop : Task.Join Unit) :
+    Task.EAsync IO.Error Unit := do
   let listener ← peerLiftIO (Runtime.Listener.bind (Runtime.loopback 0))
   let port ← peerLiftIO do
     match ← Runtime.Listener.sockName listener with
@@ -1680,9 +1693,10 @@ private def releasedServeProgram (log : EventLog) (executor : Runtime.Executor 1
   peerLiftIO (IO.Promise.resolve (.ok port) ready)
   let hooks ← peerLiftIO Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
-  Runtime.serveUntilStopped hooks executor listener
-    (Std.Time.Millisecond.Offset.ofNat 10)
-    (releasedServeConnection log executor clock hooks) []
+  let conns ← (peerLiftIO (Task.Registry.new :
+    IO (Task.Registry (Except IO.Error Unit))) : Task.EAsync IO.Error _)
+  finishPeerServing listener conns []
+    (releasedPeerAcceptLoop log executor clock hooks listener conns) stop
 
 /-- Await the peer's startup and return the port it published. Readiness and the
 serving task race, and whichever ends first decides the result. Readiness
@@ -1720,30 +1734,36 @@ def ReleasedLoopPeer.awaitStartup (executor : Runtime.Executor 1024)
       s!"ClientPeers: the released-loop peer stopped before its port was ready: {cause}")
 
 /-- Start the peer on a dedicated carrier loop and return once its listener is
-bound. The serving task runs on its own thread, so the scenario's caller loops
-never drive the peer's loop and vice versa; a startup failure is the serving
-task's own cause, reported rather than manufactured into a port. -/
+bound. The serving task runs on its own thread and carrier loop, driven through
+`Runtime.runOn`, so the scenario's caller loops never drive the peer's loop and
+vice versa; the root's shared route stays admitted by the driven lane when the
+executor stops. A startup failure is the serving task's own cause, reported
+rather than manufactured into a port. -/
 def ReleasedLoopPeer.start : IO ReleasedLoopPeer := do
   let log ← EventLog.new
   let ready ←
     (IO.Promise.new : IO (IO.Promise (Except IO.Error UInt16)))
+  let stopCell ← (Task.Join.new : IO (Task.Join Unit))
   let executor : Runtime.Executor 1024 ←
     Sched.Executor.new LeanIn.Task.Item 1024 4
   let serving ← IO.asTask
-    (Runtime.run executor (releasedServeProgram log executor ready))
+    (Runtime.withCarrierLoop fun lp =>
+      Runtime.runOn lp executor (releasedServeProgram log executor ready stopCell))
     _root_.Task.Priority.dedicated
   let port ← ReleasedLoopPeer.awaitStartup executor ready serving
-  pure ({ port := port, executor := executor, serving := serving, log := log } :
+  pure ({ port := port, executor := executor, stopCell := stopCell, serving := serving, log := log } :
     ReleasedLoopPeer)
 
 /-- The peer's ordered events so far. -/
 def ReleasedLoopPeer.events (p : ReleasedLoopPeer) : IO (List String) := p.log.read
 
-/-- Stop the peer's serving loop and await its end. The executor's stop ends the
-accept poll, the connection body observes the same flag on its bounded read, and
-the loop drains those bodies before `Runtime.run` returns. -/
+/-- Stop the peer's serving loop and await its end. The release cell ends the
+accept loop on the peer's own route, and `finishPeerServing` aborts the
+listener's accept side, closes the listener, cancels any still-running
+connection handler and drains the handlers inside the serving program before the
+carrier loop is released. -/
 def ReleasedLoopPeer.stop (p : ReleasedLoopPeer) : IO Unit := do
-  p.executor.stop
+  Task.Join.resolve p.stopCell (Runtime.sharedPush p.executor) ()
   match ← IO.wait p.serving with
   | .ok (.ok ()) => pure ()
   | .ok (.error error) =>
@@ -1770,23 +1790,25 @@ refused port behind. The listener is closed rather than the loop being stopped:
 the same runtime loop still serves the scenario's peers and resolves after the
 reservation. -/
 def reserveClosedLoopbackPort : IO UInt16 := do
-  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
-  let port ← match ← Runtime.Listener.sockName listener with
-    | .v4 addr => pure addr.port
-    | .v6 _ =>
-      throw (IO.userError "ClientPeers: the reserved listener was bound to an IPv6 address")
-  Runtime.Listener.close listener
-  -- A carrier loop owns at most one listening handle and applies the queued
-  -- close on the owner's next drive, so pump once here: a caller on the same
-  -- loop must be able to bind again, either for a second reservation or for the
-  -- front listener of the peer it starts. The default-context path retires its
-  -- previous listener on the next bind and needs no pump.
-  if ← Runtime.Io.ownsCarrierLoop then
-    let _ ← Runtime.Io.driveOnce true
-    pure ()
-  else
-    pure ()
-  return port
+  -- A carrier loop's accept side is stopped for the whole loop when a listener
+  -- is closed, so the reservation binds and closes on a fresh carrier loop in a
+  -- dedicated task; the caller's loop keeps its accept side for the peer it
+  -- binds next. The fresh loop applies the queued close with one drive before
+  -- it is released, so the port is retired when this returns.
+  let reservation ← IO.asTask
+    (Runtime.withCarrierLoop fun _ => do
+      let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+      let port ← match ← Runtime.Listener.sockName listener with
+        | .v4 addr => pure addr.port
+        | .v6 _ =>
+          throw (IO.userError "ClientPeers: the reserved listener was bound to an IPv6 address")
+      Runtime.Listener.close listener
+      let _ ← Runtime.Io.driveOnce true
+      pure port)
+    _root_.Task.Priority.dedicated
+  match ← IO.wait reservation with
+  | .ok port => pure port
+  | .error error => throw error
 
 /-- A peer that completes the handshake, reads a PUB header and a bounded prefix
 of its payload, leaves the declared remainder unread, and truncates the

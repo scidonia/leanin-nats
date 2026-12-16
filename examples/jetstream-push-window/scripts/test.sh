@@ -60,7 +60,12 @@ lake build
 if [[ "$mode" == "cap" ]]; then
   # No broker: the fake transport and the scripted deliveries are inside the
   # driver, and this mode never reaches the transport.
-  timeout 180 lake env lean --run "$driver" --cap-only
+  leanin_lib=".lake/packages/leanin/.lake/build/lib"
+  timeout 180 lake env lean \
+    --load-dynlib="$leanin_lib/libnetuv.so" \
+    --load-dynlib="$leanin_lib/libpinned_cell.so" \
+    --load-dynlib="$leanin_lib/libleanin_LeanIn.so" \
+    --run "$driver" --cap-only
   exit $?
 fi
 

@@ -1,4 +1,4 @@
-import LeanIn.Http.H1
+import Http.H1
 import NatsTransport.LeanIn.Tls
 import Http.WebSocket.Handshake
 import Http.Wire
@@ -185,13 +185,18 @@ private def captureWebSocket {α : Type}
 private def wsHeadLimits : Http.Wire.Limits :=
   { maxHeadBytes := 65536, maxHeaderFields := 128 }
 
-/-- Parse a complete Upgrade request head with the pinned HTTP parser. -/
+/-- The limits the request-head parser uses for a controlled Upgrade request: the
+old parser's default field-line bound, with the shared wire head limit. -/
+private def upgradeRequestHeadLimits : Http.Wire.Limits :=
+  { maxHeaderFields := 100 }
+
+/-- Parse a complete Upgrade request head with the shared HTTP parser. -/
 private def parseUpgradeRequest (bytes : ByteArray) :
-    Except String LeanIn.Http.H1.Head :=
-  match LeanIn.Http.H1.parseHead bytes 0 {} with
-  | .ok head _ => .ok head
-  | .incomplete => .error "the Upgrade request head was incomplete"
-  | .failed error => .error s!"the Upgrade request head did not parse: {repr error}"
+    Except String Http.H1.RequestHead :=
+  match Http.H1.parseRequestHead upgradeRequestHeadLimits bytes with
+  | .ok (head, _) => .ok head
+  | .error .headIncomplete => .error "the Upgrade request head was incomplete"
+  | .error error => .error s!"the Upgrade request head did not parse: {repr error}"
 
 /-- Parse a complete Upgrade response head with the pinned HTTP parser. -/
 private def parseUpgradeResponse (bytes : ByteArray) :
@@ -200,19 +205,10 @@ private def parseUpgradeResponse (bytes : ByteArray) :
   | .ok (head, _) => .ok head
   | .error error => .error s!"the Upgrade response head did not parse: {repr error}"
 
-/-- Copy a parsed request head's field lines into the shared header values, so
-the one field extractor reads the request and the response the same way. -/
-private def requestHeaderValues (head : LeanIn.Http.H1.Head) : Array Http.Header := Id.run do
-  let mut headers := #[]
-  for (name, value) in head.headers do
-    match LeanIn.Http.H1.Slice.toString? head.buf name,
-        LeanIn.Http.H1.Slice.toString? head.buf value with
-    | some name, some value =>
-      match Http.Header.of? name value with
-      | .ok header => headers := headers.push header
-      | .error _ => pure ()
-    | _, _ => pure ()
-  return headers
+/-- The parsed request head's fields, in the shared header shape the
+response-side extractor also reads. -/
+private def requestHeaderValues (head : Http.H1.RequestHead) : Array Http.Header :=
+  head.headers
 
 /-- Render `Array String` field values for a relation's detail line. -/
 private def renderFieldValues (values : Array String) : String :=
@@ -2346,13 +2342,13 @@ private def ws6SendAll (state : IO.Ref Ws6State) (_ : Unit) (buffers : Array Byt
   Task.EAsync.ofAsync (Task.Async.ofIO do
     let request := buffers.foldl (fun acc buffer => acc ++ buffer) ByteArray.empty
     state.modify fun s => { s with request := request }
-    match LeanIn.Http.H1.parseHead request 0 {} with
-    | .failed error => state.modify fun s => { s with failure := some s!"the rendered Upgrade \
-request did not parse: {repr error}" }
-    | .incomplete => state.modify fun s => { s with failure := some "the scripted transport saw \
+    match Http.H1.parseRequestHead upgradeRequestHeadLimits request with
+    | .error .headIncomplete => state.modify fun s => { s with failure := some "the scripted transport saw \
 an incomplete Upgrade request" }
-    | .ok head _ =>
-      match head.headerValue? "sec-websocket-key".toUTF8 with
+    | .error error => state.modify fun s => { s with failure := some s!"the rendered Upgrade \
+request did not parse: {repr error}" }
+    | .ok (head, _) =>
+      match head.header? "sec-websocket-key" with
       | none => state.modify fun s => { s with failure := some "the rendered Upgrade request \
 carried no Sec-WebSocket-Key" }
       | some key =>
@@ -2444,7 +2440,7 @@ private def runWs6 : IO UInt32 := do
       && 1 + frameSize <= 65536 && snapshot.payload.size >= 126
     let requestKey :=
       match parseUpgradeRequest snapshot.request with
-      | .ok head => head.headerValue? "sec-websocket-key".toUTF8
+      | .ok head => head.header? "sec-websocket-key"
       | .error _ => none
     let acceptOk :=
       match parseUpgradeResponse snapshot.head with
@@ -2536,13 +2532,13 @@ private def adapterFaultFatalSendAll (state : IO.Ref AdapterFaultState) :
   Task.EAsync.ofAsync (Task.Async.ofIO do
     let request := buffers.foldl (fun acc buffer => acc ++ buffer) ByteArray.empty
     state.modify fun s => { s with request := request }
-    match LeanIn.Http.H1.parseHead request 0 {} with
-    | .failed error => state.modify fun s => { s with failure := some s!"the rendered request \
-did not parse: {repr error}" }
-    | .incomplete => state.modify fun s => { s with failure := some "the rendered request was \
+    match Http.H1.parseRequestHead upgradeRequestHeadLimits request with
+    | .error .headIncomplete => state.modify fun s => { s with failure := some "the rendered request was \
 incomplete" }
-    | .ok head _ =>
-      match head.headerValue? "sec-websocket-key".toUTF8 with
+    | .error error => state.modify fun s => { s with failure := some s!"the rendered request \
+did not parse: {repr error}" }
+    | .ok (head, _) =>
+      match head.header? "sec-websocket-key" with
       | none => state.modify fun s => { s with failure := some "the rendered request carried no \
 Sec-WebSocket-Key" }
       | some key =>
@@ -2881,15 +2877,15 @@ private def wsAdapterSendAll (state : IO.Ref WsAdapterState)
     let snapshot ← state.get
     if !snapshot.upgraded then do
       state.modify fun s => { s with upgraded := true, request := bytes }
-      match LeanIn.Http.H1.parseHead bytes 0 {} with
-      | .failed error =>
-          state.modify fun s => { s with failure := some s!"the rendered Upgrade request did \
-not parse: {repr error}" }
-      | .incomplete =>
+      match Http.H1.parseRequestHead upgradeRequestHeadLimits bytes with
+      | .error .headIncomplete =>
           state.modify fun s => { s with failure := some "the scripted transport saw an \
 incomplete Upgrade request" }
-      | .ok head _ =>
-          match head.headerValue? "sec-websocket-key".toUTF8 with
+      | .error error =>
+          state.modify fun s => { s with failure := some s!"the rendered Upgrade request did \
+not parse: {repr error}" }
+      | .ok (head, _) =>
+          match head.header? "sec-websocket-key" with
           | none =>
               state.modify fun s => { s with failure := some "the rendered Upgrade request \
 carried no Sec-WebSocket-Key" }
@@ -2917,15 +2913,15 @@ private def ws12SendAll (state : IO.Ref WsAdapterState) (suffix : String → Byt
     let snapshot ← state.get
     if !snapshot.upgraded then do
       state.modify fun s => { s with upgraded := true, request := bytes }
-      match LeanIn.Http.H1.parseHead bytes 0 {} with
-      | .failed error =>
-          state.modify fun s => { s with failure := some s!"the rendered Upgrade request did \
-not parse: {repr error}" }
-      | .incomplete =>
+      match Http.H1.parseRequestHead upgradeRequestHeadLimits bytes with
+      | .error .headIncomplete =>
           state.modify fun s => { s with failure := some "the scripted transport saw an \
 incomplete Upgrade request" }
-      | .ok head _ =>
-          match head.headerValue? "sec-websocket-key".toUTF8 with
+      | .error error =>
+          state.modify fun s => { s with failure := some s!"the rendered Upgrade request did \
+not parse: {repr error}" }
+      | .ok (head, _) =>
+          match head.header? "sec-websocket-key" with
           | none =>
               state.modify fun s => { s with failure := some "the rendered Upgrade request \
 carried no Sec-WebSocket-Key" }
@@ -3436,15 +3432,15 @@ private def ws13SendAll (state : IO.Ref Ws13State) (gates : Ws13Gates)
   if !snapshot.upgraded then
     Task.EAsync.ofAsync (Task.Async.ofIO do
       state.modify fun s => { s with upgraded := true, request := bytes }
-      match LeanIn.Http.H1.parseHead bytes 0 {} with
-      | .failed error =>
-          state.modify fun s => { s with failure := some s!"the rendered Upgrade request did \
-not parse: {repr error}" }
-      | .incomplete =>
+      match Http.H1.parseRequestHead upgradeRequestHeadLimits bytes with
+      | .error .headIncomplete =>
           state.modify fun s => { s with failure := some "the scripted transport saw an \
 incomplete Upgrade request" }
-      | .ok head _ =>
-          match head.headerValue? "sec-websocket-key".toUTF8 with
+      | .error error =>
+          state.modify fun s => { s with failure := some s!"the rendered Upgrade request did \
+not parse: {repr error}" }
+      | .ok (head, _) =>
+          match head.header? "sec-websocket-key" with
           | none =>
               state.modify fun s => { s with failure := some "the rendered Upgrade request \
 carried no Sec-WebSocket-Key" }

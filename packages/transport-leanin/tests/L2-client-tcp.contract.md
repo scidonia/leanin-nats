@@ -112,16 +112,27 @@ the suite keeps a plaintext control when it is read on its own.
 - **Then:** throughout the 100 ms with the `PONG` withheld the same start task
   is still pending and neither `start returned` nor `start failed` appears
   (`start-pending-while-pong-held`); the released start returns successfully
-  (`c2-start-succeeds`); and the shared sequence is exactly
-  `CONNECT parsed` before `PING parsed` before `PONG send completed` before
-  `start returned` (`c2-ordered-sequence`).
+  (`c2-start-succeeds`); and the shared log carries exactly the token set
+  `CONNECT parsed`, `PING parsed`, `PONG send completed` and `start returned`,
+  with `CONNECT parsed` before `PING parsed` before `start returned` — the
+  first two recorded on the peer's command-reading thread and `start returned`
+  after them through the pong-receive, `awaitPong` and return chain — and with
+  the peer's `PONG send completed` acknowledgement recorded only after its
+  transport send returned and present within the existing connection-hold wait,
+  with no ordering constraint against the client-side `start returned` because
+  the peer-side record and the client-side start return share no happens-before
+  (`c2-ordered-sequence`).
 
-**Why:** successful establishment means the peer has the handshake, not that
-the bytes were accepted by a socket. Binding the peer's parsed `CONNECT` to the
-return of the same public start task, with the acknowledgement held in between,
-fails if start returns early, if the `CONNECT` was never parsed, or if the
-recorded acknowledgement precedes the bytes actually being sent. The 100 ms
-window is the observation gate, not a deadline the implementation may race.
+**Why:** successful establishment means the peer has the handshake and has
+forwarded the pong before the confirmed start, not that the bytes were accepted
+by a socket. The parsed `CONNECT` and `PING` must precede the return of the same
+public start task, the acknowledgement must be observed before the hold ends
+only after its send completed, and start must not return while the
+acknowledgement is held; the peer's post-send acknowledgement and the client's
+start return run on separate executors with no happens-before, so the relation
+binds their presence and the causal chain rather than asserting an order
+between them. The 100 ms window is the observation gate, not a deadline the
+implementation may race.
 
 ## C3 — a listener that never greets is closed at the connect deadline
 

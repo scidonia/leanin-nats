@@ -1,0 +1,330 @@
+# Dependency pin declarations, package build and selector accounting
+
+The package pins LeanIn v0.18.0 at commit
+`1fabec32967773c64c25278cb3880c9136f84d5d` and `sc-http-lean` v0.20.0 at commit
+`2f16f23d66283cea27d0a53a0206b89c156cc0bb`, and requires the shared `sc_tls`
+v0.6.0 directly because LeanIn v0.18.0 declares no `sc_tls` dependency of its
+own. Six contracts cover those declarations, the package build and driver
+load, the example packages' builds against the pinned declarations, the
+contract drivers' selector accounting, and two client-driver behaviors the
+pinned runtime and HTTP codecs must preserve.
+
+The package's manifest and the root flake inputs and lock are read as files.
+The four non-default contract drivers are `nats-transport-leanin-contract-channel`,
+`nats-transport-leanin-contract-client`, `nats-transport-leanin-contract-service`
+and `nats-transport-leanin-contract-jetstream`, each built by its own target
+name. A named selector prints one observation row per relation and ends with a
+final `result` row naming the selector; a row carries `|PASS|` or `|FAIL|`. The
+drivers exit `0` when every relation holds, `1` when a relation fails, and `2`
+when the run could not reach its observations.
+
+Focused runs, from the repository root, use the repository dev shell:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build'
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-channel'
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-client'
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-service'
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-jetstream'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel <selector>'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-client <selector>'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-service <selector>'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-jetstream <selector>'
+```
+
+## M1 — the manifest and root flake pin LeanIn v0.18.0, sc-http v0.20.0 and a direct sc_tls v0.6.0
+
+- **Actor:** a package maintainer reading the package's dependency declarations.
+- **Boundary:** the package manifest
+  `packages/transport-leanin/lake-manifest.json`, the root `flake.nix` input
+  declarations and the root `flake.lock` nodes, read from the checkout.
+- **Given:** a checkout whose package manifest, root flake inputs and root flake
+  lock are present.
+- **When:** the maintainer runs a read-back over the manifest, root flake inputs
+  and root flake lock:
+
+  ```sh
+  jq -e '
+    ([.packages[] | select(.name == "leanin")] |
+       length == 1 and
+       .[0].rev == "1fabec32967773c64c25278cb3880c9136f84d5d") and
+    ([.packages[] | select(.name == "http")] |
+       length == 1 and
+       .[0].rev == "2f16f23d66283cea27d0a53a0206b89c156cc0bb") and
+    ([.packages[] | select(.name == "sc_tls")] |
+       length == 1 and
+       .[0].rev == "de0adf131e4ee262e2ec9777b2f5fe9084857970" and
+       .[0].inputRev == "v0.6.0" and
+       .[0].inherited == false)
+  ' packages/transport-leanin/lake-manifest.json
+
+  grep -q 'url = "github:scidonia/leanin/1fabec32967773c64c25278cb3880c9136f84d5d";' flake.nix &&
+  grep -q 'url = "github:scidonia/sc-http-lean/2f16f23d66283cea27d0a53a0206b89c156cc0bb";' flake.nix &&
+  grep -q 'url = "github:scidonia/sc-tls-lean/de0adf131e4ee262e2ec9777b2f5fe9084857970";' flake.nix
+
+  jq -e '
+    (.nodes.leanin.original.rev == "1fabec32967773c64c25278cb3880c9136f84d5d") and
+    (.nodes.leanin.locked.rev == "1fabec32967773c64c25278cb3880c9136f84d5d") and
+    (.nodes["sc-http-lean"].original.rev == "2f16f23d66283cea27d0a53a0206b89c156cc0bb") and
+    (.nodes["sc-http-lean"].locked.rev == "2f16f23d66283cea27d0a53a0206b89c156cc0bb") and
+    (.nodes["sc-tls-lean-v06"].original.rev == "de0adf131e4ee262e2ec9777b2f5fe9084857970") and
+    (.nodes["sc-tls-lean-v06"].locked.rev == "de0adf131e4ee262e2ec9777b2f5fe9084857970")
+  ' flake.lock
+  ```
+
+- **Then:** the manifest contains exactly one `leanin` package at rev
+  `1fabec32967773c64c25278cb3880c9136f84d5d` and exactly one `http` package at
+  rev `2f16f23d66283cea27d0a53a0206b89c156cc0bb`; its one `sc_tls` entry sits at
+  rev `de0adf131e4ee262e2ec9777b2f5fe9084857970` with `inputRev` `v0.6.0` and
+  `inherited: false`; the root `flake.nix` input URLs carry the same two new
+  revs and the unchanged `sc-tls-lean-v06` rev
+  `de0adf131e4ee262e2ec9777b2f5fe9084857970`; and the root `flake.lock` entries
+  carry those same original and locked revs for `leanin`, `sc-http-lean` and
+  the unchanged `sc-tls-lean-v06`.
+- **Why:** the manifest is what Lake resolves and the flake inputs and lock are
+  what the dev shell and offline check stage. A manifest that kept a transitive
+  `sc_tls` entry, or a flake input or lock node that lagged one rev behind the
+  manifest, would build against a different LeanIn, HTTP codec or TLS session
+  than the declarations name.
+
+## M2 — the package builds, the four drivers build, and the shared libraries export their initializers
+
+- **Actor:** a package maintainer invoking the repository dev shell's Lake and
+  symbol read-back commands, then one contract-driver execution.
+- **Boundary:** the dev-shell `lake build` invocation for the package and each
+  contract-driver target, the resulting shared libraries under
+  `packages/transport-leanin/.lake/build/lib/` and `.lake/build/lib/`, and one
+  contract-driver process invocation.
+- **Given:** the repository checkout with the pinned LeanIn, `http` and `sc_tls`
+  packages available to the package's Lake workspace, and the dev shell
+  providing the Lean toolchain and system libraries.
+- **When:** the maintainer builds the package and the four contract drivers,
+  reads the exported library initializers from the three shared libraries, and
+  runs one contract selector from M3. The initializer read-back uses:
+
+  ```sh
+  nix develop -c bash -c 'nm -D --defined-only packages/transport-leanin/.lake/build/lib/libtransport_x2dleanin_NatsTransportLeanIn.so | grep -q " initialize_transport_x2dleanin_NatsTransportLeanIn$"'
+  nix develop -c bash -c 'nm -D --defined-only packages/transport-leanin/.lake/build/lib/libtransport_x2dleanin_NatsTransportLeanInTest.so | grep -q " initialize_transport_x2dleanin_NatsTransportLeanInTest$"'
+  nix develop -c bash -c 'nm -D --defined-only .lake/build/lib/libnats_Nats.so | grep -q " initialize_nats_Nats_JetStream_Fetch_Json$"'
+  ```
+
+- **Then:** `nix develop -c bash -c 'cd packages/transport-leanin && lake build'`
+  exits `0`; each of the four contract-driver build commands exits `0` and
+  produces its executable under `packages/transport-leanin/.lake/build/bin/`;
+  `libtransport_x2dleanin_NatsTransportLeanIn.so` exports
+  `initialize_transport_x2dleanin_NatsTransportLeanIn` together with its module
+  initializers under the same prefix; `libtransport_x2dleanin_NatsTransportLeanInTest.so`
+  exports `initialize_transport_x2dleanin_NatsTransportLeanInTest` together with
+  its module initializers; the root `libnats_Nats.so` exports
+  `initialize_nats_Nats_JetStream_Fetch_Json`; and one contract-driver selector
+  execution exits `0`. The root `Nats` `lean_lib` carries `globs = ["Nats.*"]`,
+  so its shared library holds every core module, and the package's libraries
+  have `precompileModules := true` because LeanIn v0.18.0 module files carry
+  `@[extern]` opaques that resolve only through precompilation.
+- **Why:** the package and its drivers load their Lean libraries as native
+  plugins, and a library initializer exists only when the library's module set
+  includes its root module and the library is precompiled. Building all four
+  targets and running one selector confirms the pinned LeanIn and `http`
+  packages elaborate, link and load at runtime rather than only resolving in
+  the manifest.
+
+## M3 — every contract selector exits zero with its reference PASS row count
+
+- **Actor:** a package maintainer invoking one contract-driver selector.
+- **Boundary:** the external process invocation of each contract-driver
+  executable with one named selector, reading its exit status and its stdout
+  observation rows.
+- **Given:** the four contract-driver executables built; every selector's
+  loopback broker, peer or certificate fixture is local to the run, and no
+  selector reaches a network outside loopback.
+- **When:** for each row of the reference table, the maintainer runs
+  `lake build <driver-target>` and then
+  `lake env ./.lake/build/bin/<driver-executable> <selector>` from
+  `packages/transport-leanin` through the repository dev shell:
+
+  ```sh
+  nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-channel'
+  nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel <selector>'
+  nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-client'
+  nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-client <selector>'
+  nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-service'
+  nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-service <selector>'
+  nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-jetstream'
+  nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-jetstream <selector>'
+  ```
+
+- **Then:** every selector exits `0`, prints no row carrying `|FAIL|`, and the
+  number of stdout lines carrying `|PASS|` — including the selector's final
+  `result` row — equals its reference count:
+
+  | Driver | Selector | PASS rows |
+  | --- | --- | --- |
+  | channel | `can5` | 5 |
+  | channel | `l1c1` | 20 |
+  | channel | `l1c2` | 40 |
+  | channel | `l1c3` | 17 |
+  | channel | `l1c4` | 18 |
+  | channel | `lbc1tcp` | 4 |
+  | channel | `lbc1ws` | 4 |
+  | channel | `lbc2tcp` | 4 |
+  | channel | `lbc2ws` | 4 |
+  | channel | `lbc4ws` | 5 |
+  | channel | `tcp1` | 6 |
+  | channel | `tcp2` | 7 |
+  | channel | `ws1` | 6 |
+  | channel | `ws2` | 9 |
+  | client | `tcp` | 21 |
+  | client | `ws` | 26 |
+  | client | `lifecycle` | 22 |
+  | client | `errors` | 57 |
+  | client | `cross-call` | 3 |
+  | client | `released-loop` | 6 |
+  | client | `fetch` | 14 |
+  | service | `service` | 51 |
+  | service | `machine` | 13 |
+  | service | `drain` | 23 |
+  | service | `failure` | 19 |
+  | service | `wildcard` | 9 |
+  | service | `overlap` | 9 |
+  | jetstream | `c1` | 3 |
+  | jetstream | `c2` | 3 |
+  | jetstream | `c3` | 6 |
+  | jetstream | `c4` | 3 |
+  | jetstream | `c5` | 4 |
+  | jetstream | `c6` | 4 |
+  | jetstream | `c7a` | 4 |
+  | jetstream | `c7b` | 5 |
+  | jetstream | `c8` | 5 |
+  | jetstream | `c9` | 6 |
+  | jetstream | `kv` | 5 |
+  | jetstream | `object` | 3 |
+  | jetstream | `flow` | 6 |
+  | jetstream | `try-next` | 4 |
+  | jetstream | `pull` | 4 |
+  | jetstream | `push` | 5 |
+  | jetstream | `broker` | 12 |
+
+- **Why:** the pin changes the LeanIn runtime, the HTTP codecs and the direct
+  `sc_tls` declaration beneath every driver. A selector that silently loses a
+  relation, gains an unaccounted one, or stops a relation from holding would
+  otherwise pass by having no failing row, or fail only by a count mismatch;
+  the fixed per-selector totals pin both the six service selectors'
+  `51`/`13`/`23`/`19`/`9`/`9` accounting and every channel, client and
+  JetStream selector's covered relations.
+
+## M4 — the client driver's released-loop selector reports its six baseline rows
+
+- **Actor:** a package maintainer invoking the
+  `nats-transport-leanin-contract-client` executable with selector
+  `released-loop`.
+- **Boundary:** the external process invocation of the client contract driver
+  with selector `released-loop`, reading its exit status and its stdout
+  `CLIENT|` rows against controlled loopback peers with no broker.
+- **Given:** the client driver built and its released-loop peers bound only to
+  loopback; each peer runs its serving loop on a dedicated carrier loop
+  independent of the caller's loop, and its greeting, handshake and `PONG`
+  complete before the public start returns.
+- **When:** the maintainer runs:
+
+  ```sh
+  nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-client'
+  nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-client released-loop'
+  ```
+
+- **Then:** the process exits `0` and its stdout carries six `|PASS|` rows and
+  no `|FAIL|` row, in exactly this order and byte-identical to the recorded
+  baseline:
+
+  ```text
+  CLIENT|released-publish-closed|PASS|the publish reported the transport's typed closed cause; the peer recorded ["INFO sent", "CONNECT parsed", "PING parsed", "PONG sent", "EOF observed"]
+  CLIENT|released-close-closed|PASS|the close reported the transport's typed closed cause; the peer recorded ["INFO sent", "CONNECT parsed", "PING parsed", "PONG sent", "EOF observed"]
+  CLIENT|released-startup-failure-context|PASS|the startup wait reported ClientPeers: the released-loop peer stopped before its port was ready: released-loop startup sentinel 3f7c1d92
+  CLIENT|released-startup-executor-stopped|PASS|the startup executor was stopping after the failure: true
+  CLIENT|released-startup-task-settled|PASS|the serving task had settled when the failure was reported: true
+  CLIENT|result|PASS|released-loop
+  ```
+
+- **Why:** a released owning carrier loop must end its client handle with the
+  transport's typed closed cause, and the released-loop peer's own serving loop
+  must stop and settle so the startup-failure path still reports its bounded
+  failure context. Six exact rows bind both the publish and close typed causes,
+  the peer's observed EOF, and the startup-failure settlement in one selector
+  run.
+
+## M5 — the client driver's errors selector retains the c15 connect control
+
+- **Actor:** a package maintainer invoking the
+  `nats-transport-leanin-contract-client` executable with selector `errors`.
+- **Boundary:** the external process invocation of the client contract driver
+  with selector `errors`, reading its exit status and its stdout `CLIENT|` rows
+  against controlled loopback peers and temporary certificates.
+- **Given:** the client driver built; each controlled peer, certificate and
+  pinned `openssl` child is local to the invocation, and no scenario reaches a
+  network outside loopback.
+- **When:** the maintainer runs:
+
+  ```sh
+  nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-client'
+  nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-client errors'
+  ```
+
+- **Then:** the process exits `0`, its stdout carries `57` rows with `|PASS|`
+  and no row with `|FAIL|`, and it carries the row
+  `CLIENT|c15-connect-control|PASS|the client started and released`. The c15
+  relation defines release as reset-seen or eof-seen; the exact close semantics
+  belong to the runtime.
+- **Why:** the c15 connect control is the same-run affirmative witness beside
+  the refused connect and the post-open channel-release relations. A healthy
+  start and release must still complete after the pin, and the release
+  observation accepts either a peer-observed reset or endpoint EOF rather than
+  binding one close mechanism.
+
+## M6 — every example package builds against the pinned declarations
+
+- **Actor:** a package maintainer invoking the repository dev shell's Lake for
+  each example package.
+- **Boundary:** the eleven example packages' `examples/<name>/lake-manifest.json`
+  dependency declarations and their `lake build` invocations.
+- **Given:** the repository checkout with the eleven example packages —
+  `auth-nkey`, `echo`, `jetstream-admin`, `jetstream-dlq`, `jetstream-echo`,
+  `jetstream-kv`, `jetstream-object`, `jetstream-push-window`,
+  `jetstream-queue`, `jetstream-service` and `service-micro` — each with its
+  manifest and lakefile, and the dev shell providing the Lean toolchain and
+  system libraries.
+- **When:** for each of the eleven example packages, the maintainer builds the
+  example and reads back its manifest dependency declarations through the
+  repository dev shell:
+
+  ```sh
+  for name in auth-nkey echo jetstream-admin jetstream-dlq jetstream-echo jetstream-kv jetstream-object jetstream-push-window jetstream-queue jetstream-service service-micro; do
+    nix develop -c bash -c "cd examples/$name && lake build"
+  done
+
+  for name in auth-nkey echo jetstream-admin jetstream-dlq jetstream-echo jetstream-kv jetstream-object jetstream-push-window jetstream-queue jetstream-service service-micro; do
+    jq -e '
+      ([.packages[] | select(.name == "leanin")] |
+         length == 1 and
+         .[0].rev == "1fabec32967773c64c25278cb3880c9136f84d5d") and
+      ([.packages[] | select(.name == "http")] |
+         length == 1 and
+         .[0].rev == "2f16f23d66283cea27d0a53a0206b89c156cc0bb") and
+      ([.packages[] | select(.name == "sc_tls")] |
+         length == 1 and
+         .[0].rev == "de0adf131e4ee262e2ec9777b2f5fe9084857970" and
+         .[0].inputRev == "v0.6.0")
+    ' "examples/$name/lake-manifest.json"
+  done
+  ```
+
+- **Then:** for each of the eleven examples — `auth-nkey`, `echo`,
+  `jetstream-admin`, `jetstream-dlq`, `jetstream-echo`, `jetstream-kv`,
+  `jetstream-object`, `jetstream-push-window`, `jetstream-queue`,
+  `jetstream-service` and `service-micro` —
+  `nix develop -c bash -c 'cd examples/<name> && lake build'` exits `0`, and
+  its manifest resolves exactly one `leanin` package at rev
+  `1fabec32967773c64c25278cb3880c9136f84d5d` and exactly one `http` package at
+  rev `2f16f23d66283cea27d0a53a0206b89c156cc0bb`, with its one `sc_tls` entry
+  at rev `de0adf131e4ee262e2ec9777b2f5fe9084857970` and `inputRev` `v0.6.0`.
+- **Why:** the example packages are downstream consumers of the pinned
+  transport, HTTP codec and TLS packages, so their manifests must resolve the
+  new pins and every example must still elaborate and link against them.

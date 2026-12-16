@@ -51,15 +51,22 @@ receives no Upgrade. The TLS mapping is: TLS2/3/5 kept-as and ported, TLS7
 ported to the service driver, and TLS8/9 ported with the `.transport`
 nested-cause category rename (`tcp`'s `.tls (.io _)` has no LeanIn equivalent
 after establishment); TLS9 remains observed rather than retired. Separately,
-`packages/transport-leanin` carries the
-`Http.WebSocket` codecs over LeanIn v0.10.1's pinned TCP carrier, and its own
-`Tls.lean` module drives the inherited `sc_tls` v0.6.0 `Tls` library over that
-connected handle without importing LeanIn's `LeanIn.Net.Tls`. LeanIn v0.10.1
-keeps `LeanIn.Net.Tls` and the optional `LeanIn.Http` library but removes its
-WebSocket client and crypto modules; this package still owns TLS through its
-`sc_tls` adapter and keeps the WebSocket layer downstream in `sc-http-lean`.
-The package's Lake manifest and the root flake's `leanin`
-input are separate declarations and resolutions.
+`packages/transport-leanin` carries the `Http.WebSocket` codecs over LeanIn
+v0.18.0's (`1fabec32967773c64c25278cb3880c9136f84d5d`) pinned TCP carrier, and
+its own `Tls.lean` module drives the directly required `sc_tls` v0.6.0 `Tls`
+library over that connected handle. LeanIn v0.18.0 declares no `sc_tls`
+dependency and removed `LeanIn.Net.Tls` entirely; its `Http.*` modules moved to
+`sc-http-lean` v0.20.0 (`2f16f23d66283cea27d0a53a0206b89c156cc0bb`), which owns
+the WebSocket layer. This package requires `sc_tls` v0.6.0 directly and keeps
+its TLS adapter and WebSocket layer downstream in `sc-http-lean`; its two
+libraries set `precompileModules := true` for LeanIn's `@[extern]` opaques, its
+two umbrella root modules exist for the lib-level dynlib plugin initializers,
+the root `Nats` lean_lib carries `globs = ["Nats.*"]` so its shared library
+holds every core module, and the WebSocket layer exposes a `ConnectedStream`
+view over the message-level client for LeanIn's `BufReader`-class surfaces
+where adopted. The package's Lake manifest and the root flake's `leanin`,
+`sc-http-lean` and `sc-tls-lean-v06` inputs are separate declarations and
+resolutions.
 `scripts/packages-build.sh` is the separate build-only helper (the core build,
 `nats-test`, and every package and example build).
 `packages/README.md` states the boundary and the interfaces a package plugs
@@ -151,9 +158,9 @@ says which instrument produced it.
   direct `tls://` and `wss://` TLS, and the contracts observe the refusals and
   the accepted connections rather than proving that a peer was verified.
   `packages/transport-leanin` drives it through its own `Tls.lean` over the
-  inherited `sc_tls` v0.6.0 session.
+  directly required `sc_tls` v0.6.0 session.
 - `packages/transport-leanin`'s TLS boundary is its own `Tls.lean` adapter over
-  the inherited `sc_tls` v0.6.0 session and its OpenSSL bridge, trusted on the
+  the directly required `sc_tls` v0.6.0 session and its OpenSSL bridge, trusted on the
   same terms. The observed LeanIn boundary coverage is the channel `tls1`–`tls8`
   and `wss1`–`wss3` selectors, the channel `wsf` framing probe, the client
   `tls`/`wss` selectors including the ported TLS2/3/5/8/9 relations, and the

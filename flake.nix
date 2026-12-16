@@ -3,12 +3,12 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    # The `sc-http-lean` v0.15.0 release commit supplies the `http` package
+    # The `sc-http-lean` v0.20.0 release commit supplies the `http` package
     # `transport-leanin` uses for its WebSocket codecs. It is a plain source
     # tree (no flake) so the sandbox check can place each package at the path
     # Lake is told to use, without a network fetch.
     sc-http-lean = {
-      url = "github:scidonia/sc-http-lean/31f2227d747e97438603d1ab483d6ed71c7bafb6";
+      url = "github:scidonia/sc-http-lean/2f16f23d66283cea27d0a53a0206b89c156cc0bb";
       flake = false;
     };
     # The verified TLS session the LeanIn carrier uses: the shared `sc_tls`
@@ -19,14 +19,16 @@
       url = "github:scidonia/sc-tls-lean/de0adf131e4ee262e2ec9777b2f5fe9084857970";
       flake = false;
     };
-    # The LeanIn runtime, pinned to the v0.10.1 release commit, whose `sc_tls`
-    # v0.6.0 dependency is `sc-tls-lean-v06` above. This root-flake input is a
-    # separate declaration from the package's Lake dependency, and its revision
-    # is maintained independently. It is a plain source tree (no flake); Lake
+    # The LeanIn runtime, pinned to the v0.18.0 release commit. LeanIn v0.18.0
+    # declares no `sc_tls` dependency of its own; `packages/transport-leanin`
+    # therefore declares `sc_tls` v0.6.0 directly, at the revision
+    # `sc-tls-lean-v06` above names. This root-flake input is a separate
+    # declaration from the package's Lake dependency, and its revision is
+    # maintained independently. It is a plain source tree (no flake); Lake
     # resolves the package dependency into that package's own `.lake/packages`
     # directory.
     leanin = {
-      url = "github:scidonia/leanin/ec6b1f40544c9cc85df16b66decbe06ea97eab35";
+      url = "github:scidonia/leanin/1fabec32967773c64c25278cb3880c9136f84d5d";
       flake = false;
     };
   };
@@ -168,7 +170,7 @@
                 "scope": "",
                 "configFile": "lakefile.lean",
                 "manifestFile": null,
-                "inherited": true,
+                "inherited": false,
                 "type": "path",
                 "dir": ".lake/packages/sc_tls",
                 "copy": false}]}

@@ -780,6 +780,20 @@ def Stream.transport : Stream → LeanIn.Net.Transport Stream := fun _ => {
   close := fun s => close s
   recvSized? := some (fun hooks clock s size stop deadline => recvSized? s size hooks clock stop deadline) }
 
+/-- The stream as a `ConnectedStream`, so LeanIn's `BufReader` and `BufWriter`
+wrap it directly: `read` is the bounded plaintext read, `write` sends the whole
+buffer and reports its length because the stream's own writes are unbuffered,
+`flush` completes without native work, `close` is the stream's close, and
+`recv?` is the non-consuming cancelable readiness wait. -/
+def Stream.connectedStream : LeanIn.Net.ConnectedStream NetError Stream :=
+  { read := fun s size => recv s size
+    write := fun s bytes => do
+      sendAll s #[bytes]
+      return bytes.size
+    flush := fun _ => pure ()
+    close := fun s => close s
+    recv? := some (fun hooks clock s stop deadline => recv? s hooks clock stop deadline) }
+
 /-! ## Direct-TLS preface -/
 
 /-- **Read a direct-TLS listener's plaintext greeting.** Up to and including the first `\n`.

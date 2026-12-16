@@ -13,6 +13,7 @@ defaultTargets = ["Nats", "NatsTest", "nats-test"]
 
 [[lean_lib]]
 name = "Nats"
+globs = ["Nats.*"]
 
 [[lean_lib]]
 name = "NatsTest"

@@ -11,8 +11,9 @@ open System Lake DSL
   smoke whose subject is `LeanIn.Net.Tcp` driven from a LeanIn executor and
   scheduler, and the channel contract driver is a non-default target.
 
-  LeanIn builds its transitive `netuv` extern library itself and takes its TLS
-  session from the `sc_tls` package.
+  LeanIn builds its transitive `netuv` extern library itself. LeanIn v0.18.0
+  declares no `sc_tls` dependency of its own, so this package requires the
+  shared `sc_tls` v0.6.0 TLS session directly.
   Lake 4.35 links a dependency's transitive extern archives into a downstream
   executable, so the only link arguments named here are the system libraries
   those archives wrap.  LeanIn's own package-relative `-L .lake/build/lib`
@@ -30,27 +31,40 @@ pin, fetched once into this package's own `.lake/packages` directory outside
 Nix. -/
 require nats from "../.."
 
-require leanin from git "https://github.com/scidonia/leanin" @ "ec6b1f40544c9cc85df16b66decbe06ea97eab35"
+require leanin from git "https://github.com/scidonia/leanin" @ "1fabec32967773c64c25278cb3880c9136f84d5d"
 
 /-! `http` is the shared `sc-http-lean` package. The WebSocket routes render and
 validate their Upgrade with `Http.WebSocket.Handshake`, parse the response head
 with `Http.Wire`, and carry frames and messages with `Http.WebSocket.Frame` and
 `Http.WebSocket.Message`. It is a pure library: this package still supplies the
 LeanIn TCP and TLS carriers. -/
-require http from git "https://github.com/scidonia/sc-http-lean.git" @ "31f2227d747e97438603d1ab483d6ed71c7bafb6"
+require http from git "https://github.com/scidonia/sc-http-lean.git" @ "2f16f23d66283cea27d0a53a0206b89c156cc0bb"
+
+/-! `sc_tls` is the shared verified TLS session the LeanIn carrier's TLS paths
+use. LeanIn v0.18.0 declares no `sc_tls` dependency of its own, so this package
+requires it directly. -/
+require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git" @ "v0.6.0"
 
 /-! ## The transport library
 
 `NatsTransportLeanIn` is a default library.  Its modules live under
-`NatsTransport/`, and the globs name that whole tree rather than a single root
-module: this package has no `NatsTransportLeanIn.lean` beside the directory,
-and a root module is built from its source whether or not that file exists.
-A module added under the tree is compiled by the library without a further
-manifest edit.  The library has no native target or link setting of its own. -/
+`NatsTransport/`, and its root module `NatsTransportLeanIn.lean` is the umbrella
+that imports the library's public modules.  The root module belongs to the
+library's module set because a precompiled consumer loads a library's shared
+library as a plugin and calls its library initializer, which exists only when
+the library has a root module; the globs therefore name both the root module
+and the `NatsTransport` subtree.  A module added under the tree is compiled by
+the library without a further manifest edit.  The library has no native target
+or link setting of its own. -/
 
 @[default_target]
 lean_lib NatsTransportLeanIn where
-  globs := #[.submodules `NatsTransport]
+  globs := #[.one `NatsTransportLeanIn, .submodules `NatsTransport]
+  /- LeanIn's module files carry `@[extern]` opaques whose native
+  implementations live in LeanIn's `netuv` and `pinned_cell` extern archives,
+  which a plain olean build cannot resolve: precompiling the modules builds and
+  loads their native archive so a LeanIn import elaborates. -/
+  precompileModules := true
 
 /-! ## The loopback smoke
 
@@ -58,8 +72,13 @@ The smoke's root module imports its loopback peer, and an executable's root
 module is compiled on its own: the modules it imports must be provided by a
 library.  The modules the executable roots import are therefore one library
 target, which is what compiles `NatsTransportLeanInTest.SmokePeer` and puts its
-olean on the search path the executable is elaborated against.  The globs name
-the library's ten modules one by one — `ChannelPeers`, `ClientPeers`,
+olean on the search path the executable is elaborated against.  The library
+root module `NatsTransportLeanInTest.lean` is the umbrella that imports those
+modules: a precompiled consumer outside the library, such as a driver root,
+loads the library's shared library as a plugin and calls its library
+initializer, which exists only when the library has a root module.  The globs
+name the root module and the library's ten modules one by one — `ChannelPeers`,
+`ClientPeers`,
 `JetStreamPeers`, `MachineHandler`, `ServicePeers`, `ContractJetStream`,
 `ContractReconnectReplay`, `ContractReconnectPolicies`, `Smoke` and
 `SmokePeer` — so the default build compiles those,
@@ -77,7 +96,8 @@ archives. -/
 
 @[default_target]
 lean_lib NatsTransportLeanInTest where
-  globs := #[.one `NatsTransportLeanInTest.ChannelPeers,
+  globs := #[.one `NatsTransportLeanInTest,
+             .one `NatsTransportLeanInTest.ChannelPeers,
              .one `NatsTransportLeanInTest.ClientPeers,
              .one `NatsTransportLeanInTest.JetStreamPeers,
              .one `NatsTransportLeanInTest.MachineHandler,
@@ -87,6 +107,9 @@ lean_lib NatsTransportLeanInTest where
              .one `NatsTransportLeanInTest.ContractReconnectPolicies,
              .one `NatsTransportLeanInTest.Smoke,
              .one `NatsTransportLeanInTest.SmokePeer]
+  /- The peers import the same LeanIn surface as the library above, so the
+  same precompilation archive is needed for their `@[extern]` opaques. -/
+  precompileModules := true
 
 @[default_target]
 lean_exe «nats-transport-leanin-smoke» where

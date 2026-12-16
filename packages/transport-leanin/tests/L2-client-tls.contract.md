@@ -107,17 +107,26 @@ are the same-run control for the deadline contract.
 - **Then:** throughout the 100 ms with the `PONG` withheld the same start task
   is still pending and neither `start returned` nor `start failed` appears
   (`start-pending-while-pong-held`); the released start returns successfully
-  (`c2-start-succeeds`); and the shared sequence is exactly `TLS complete`
-  before `CONNECT parsed` before `PING parsed` before `PONG forwarded` before
-  `start returned` (`c2-ordered-sequence`).
+  (`c2-start-succeeds`); and the shared log carries exactly the token set
+  `TLS complete`, `CONNECT parsed`, `PING parsed`, `PONG forwarded` and
+  `start returned`, with `TLS complete` before `CONNECT parsed` before
+  `PING parsed` before `start returned` — the first three recorded on the
+  peer's command-reading thread and `start returned` after them through the
+  `PONG`-write, client-receive and `awaitPong` chain — and with the peer's
+  `PONG forwarded` acknowledgement recorded only after its send completed and
+  present within the existing connection-hold wait, with no ordering constraint
+  against the client-side `start returned` because the peer-side record and the
+  client-side start return share no happens-before (`c2-ordered-sequence`).
 
 **Why:** on a direct-TLS socket the greeting, the verified handshake and the
 caller's commands all belong to one accepted connection, and a successful start
 must mean the peer has the handshake, not merely that the bytes reached the
-relay. Recording the forwarded acknowledgement only after its send completed,
-and comparing it with the same start task's return, fails if start returns while
-the acknowledgement is held, if the handshake is reported after `CONNECT`, or if
-the acknowledgement is recorded before it was sent.
+relay. The handshake and command parse must precede the confirmed start, and the
+forwarded acknowledgement must be observed before the hold ends only after its
+send completed; the peer's post-send acknowledgement and the client's start
+return run on separate executors with no happens-before, so the relation binds
+their presence and the causal chain rather than asserting an order between
+them.
 
 ## C3 — a preface that never arrives is closed at the connect deadline
 
