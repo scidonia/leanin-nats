@@ -1809,6 +1809,343 @@ private def runHw : IO UInt32 := do
   | .error error => hwSetupFailure s!"the scenario computation failed: {error}"
   | .ok relations => reportHw relations
 
+/-! ## `HF` — per-home fault scoping and keep-serving on the public delivery surface -/
+
+/-- Subscription A's subject, the faulting home. -/
+private def hfSubjectA : String := "dispatch.hf.a"
+
+/-- Subscription B's subject, the recording sibling home. -/
+private def hfSubjectB : String := "dispatch.hf.b"
+
+/-- The controlled error A's handler raises on every delivered message. -/
+private def hfFaultText : String := "transport-leanin controlled dispatch fault"
+
+/-- The first message the peer sends for A. -/
+private def hfPayloadsA1 : List String := ["hf-a-1"]
+
+/-- The second message the peer sends for A. -/
+private def hfPayloadsA2 : List String := ["hf-a-2"]
+
+/-- The third message the peer sends for A. -/
+private def hfPayloadsA3 : List String := ["hf-a-3"]
+
+/-- The fourth message the peer sends for A, the final in-flight probe. -/
+private def hfPayloadsA4 : List String := ["hf-a-4"]
+
+/-- The first pair of messages the peer sends for B. -/
+private def hfPayloadsBFirst : List String := ["hf-b-1", "hf-b-2"]
+
+/-- The second pair of messages the peer sends for B. -/
+private def hfPayloadsBSecond : List String := ["hf-b-3", "hf-b-4"]
+
+/-- Every payload the peer sends for B, in wire order. -/
+private def hfPayloadsB : List String := hfPayloadsBFirst ++ hfPayloadsBSecond
+
+/-- A controlled loopback peer for the HF scenario. It sends A's first frame
+once both subscriptions are registered; each later flush `PING` releases the
+next wave (A's second frame, B's first pair, A's third with B's second pair,
+then A's fourth) before its `PONG`. -/
+private structure HfPeer where
+  listener : Runtime.Listener
+  port : UInt16
+
+/-- Bind a loopback listener on an ephemeral port. Nothing is served until
+`serve` runs on the scenario's carrier loop. -/
+private def HfPeer.start : IO HfPeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ContractDispatch: the HF loopback listener was bound to an IPv6 address")
+  return { listener := listener, port := port }
+
+/-- Read the client's command lines. The handshake `PING` is answered with
+`PONG`; once both subscriptions are recorded A's first frame is written; each
+later flush `PING` writes the next peer-gated wave before its `PONG`. -/
+private partial def HfPeer.readCommands (p : HfPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) (sidA? sidB? : Option String) (initialSent : Bool)
+    (flushes : Nat) (buffer : ByteArray) : Task.EAsync IO.Error Unit := do
+  match splitPeerLine buffer with
+  | some (line, rest) =>
+    if line.startsWith "CONNECT " then
+      HfPeer.readCommands p hooks conn sidA? sidB? initialSent flushes rest
+    else if line == "PING" then
+      match sidA?, sidB? with
+      | some aSid, some bSid =>
+        let _ ← match flushes with
+          | 0 =>
+            HaPeer.sendFrames hooks conn hfSubjectA aSid hfPayloadsA2
+          | 1 =>
+            HaPeer.sendFrames hooks conn hfSubjectB bSid hfPayloadsBFirst
+          | 2 => do
+            let _ ← HaPeer.sendFrames hooks conn hfSubjectA aSid hfPayloadsA3
+            HaPeer.sendFrames hooks conn hfSubjectB bSid hfPayloadsBSecond
+          | 3 =>
+            HaPeer.sendFrames hooks conn hfSubjectA aSid hfPayloadsA4
+          | _ => pure ()
+        let _ ← Runtime.Conn.send conn hooks peerPongLine
+        HfPeer.readCommands p hooks conn sidA? sidB? initialSent (flushes + 1) rest
+      | _, _ =>
+        let _ ← Runtime.Conn.send conn hooks peerPongLine
+        HfPeer.readCommands p hooks conn sidA? sidB? initialSent flushes rest
+    else if line.startsWith "SUB " then
+      match haParseSub line with
+      | some (subject, sid) =>
+        if subject == hfSubjectA then
+          if !initialSent then
+            match sidB? with
+            | some _ => do
+              let _ ← HaPeer.sendFrames hooks conn hfSubjectA sid hfPayloadsA1
+              HfPeer.readCommands p hooks conn (some sid) sidB? true flushes rest
+            | none =>
+              HfPeer.readCommands p hooks conn (some sid) sidB? initialSent flushes rest
+          else
+            HfPeer.readCommands p hooks conn (some sid) sidB? initialSent flushes rest
+        else if subject == hfSubjectB then
+          match sidA? with
+          | some aSid =>
+            if !initialSent then do
+              let _ ← HaPeer.sendFrames hooks conn hfSubjectA aSid hfPayloadsA1
+              HfPeer.readCommands p hooks conn sidA? (some sid) true flushes rest
+            else
+              HfPeer.readCommands p hooks conn sidA? (some sid) initialSent flushes rest
+          | none =>
+            HfPeer.readCommands p hooks conn sidA? (some sid) initialSent flushes rest
+        else
+          HfPeer.readCommands p hooks conn sidA? sidB? initialSent flushes rest
+      | none => HfPeer.readCommands p hooks conn sidA? sidB? initialSent flushes rest
+    else
+      HfPeer.readCommands p hooks conn sidA? sidB? initialSent flushes rest
+  | none =>
+    match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
+    | .ok none => pure ()
+    | .ok (some bytes) =>
+      HfPeer.readCommands p hooks conn sidA? sidB? initialSent flushes (buffer ++ bytes)
+    | .error _ => pure ()
+
+/-- Serve one accepted connection: greet with `INFO` and read the client's
+commands. -/
+private def HfPeer.serveConnection (p : HfPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  let _ ← Runtime.Conn.send conn hooks peerInfoLine
+  HfPeer.readCommands p hooks conn none none false 0 ByteArray.empty
+
+/-- Accept connections until the runtime stops, serving each on its own task. -/
+private partial def HfPeer.serve (p : HfPeer) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Unit := do
+  let conn ← Runtime.Listener.accept p.listener hooks
+  let _ ← Task.MonadAsync.spawn (HfPeer.serveConnection p hooks conn)
+  HfPeer.serve p hooks
+
+/-- A's handler: each delivered message takes the next per-delivery gate, parks
+on it (announcing entry), resolves the matching throw signal, then raises the
+controlled fault. A handler therefore faults on every message it is delivered
+and never completes a delivery successfully. -/
+private def hfFaultingHandler (gates : List NatsTransportLeanInTest.DispatchPeers.ParkGate)
+    (signals : List (Task.Join Unit)) (index : IO.Ref Nat) : DeliveryHandler :=
+  fun _message =>
+    show LeanIn.Task.Async Unit from do
+      let i ← LeanIn.Task.Async.ofIO (index.modifyGet fun n => (n, n + 1))
+      match gates[i]?, signals[i]? with
+      | some gate, some signal =>
+        let _ ← gate.park
+        let push ← LeanIn.Task.Async.push
+        let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst? signal push ())
+        LeanIn.Task.Async.ofIO (throw (IO.userError hfFaultText) : IO Unit)
+      | _, _ =>
+        LeanIn.Task.Async.ofIO (throw (IO.userError hfFaultText) : IO Unit)
+
+/-- Resolve each milestone cell whose delivery threshold has been reached. -/
+private def hfResolveMilestones (milestones : List (Nat × Task.Join Unit))
+    (count : Nat) (push : LeanIn.Task.Item → BaseIO Unit) : IO Unit := do
+  for (threshold, cell) in milestones do
+    if count >= threshold then
+      let _ ← LeanIn.Task.Join.resolveFirst? cell push ()
+      pure ()
+
+/-- B's handler: records each delivered message in the test log and resolves
+the delivery-count milestones the sample points await. -/
+private def hfSiblingHandler (log : Std.Mutex (List Nats.Msg))
+    (milestones : List (Nat × Task.Join Unit)) : DeliveryHandler :=
+  fun message =>
+    show LeanIn.Task.Async Unit from do
+      let count ← LeanIn.Task.Async.ofIO (log.atomically do
+        let entries ← get
+        let next := entries ++ [message]
+        set next
+        pure next.length)
+      let push ← LeanIn.Task.Async.push
+      let _ ← LeanIn.Task.Async.ofIO (hfResolveMilestones milestones count push)
+      pure ()
+
+/-- Whether an observation binds the expected fault count and typed fault to
+the subscribed A sid. -/
+private def hfFaultObservationOk (aSid : String)
+    (obs : Option SubscriptionObservation) (expected : Nat) : Bool :=
+  match obs with
+  | none => false
+  | some o =>
+    o.sid == aSid && o.faults == expected &&
+      match o.lastFault with
+      | some fault => fault.sid == aSid && fault.message == hfFaultText
+      | none => false
+
+/-- Render one subscription observation for a relation detail. -/
+private def hfSummarizeObservation (obs : Option SubscriptionObservation) : String :=
+  match obs with
+  | none => "none"
+  | some o =>
+    let faultText := match o.lastFault with
+      | some fault => s!"some(sid={repr fault.sid}, message={repr fault.message})"
+      | none => "none"
+    s!"sid={repr o.sid}, received={o.received}, delivered={o.delivered}, faults={o.faults}, lastFault={faultText}"
+
+/-- Build the HF relations from the successive A observations, the B delivery
+samples taken while A faulted, and the count of completed public flushes. -/
+private def hfRelations (aSid : String)
+    (obs1 obsSib1 obs2 obs3 : Option SubscriptionObservation)
+    (bAt1 bAt2 : List String) (flushesCompleted : Nat) : List Relation :=
+  let faultsOk :=
+    hfFaultObservationOk aSid obs1 1 &&
+    hfFaultObservationOk aSid obs2 2 &&
+    hfFaultObservationOk aSid obs3 3
+  let siblingOk :=
+    bAt1 == hfPayloadsBFirst && bAt2 == hfPayloadsB &&
+    hfFaultObservationOk aSid obsSib1 1 &&
+    hfFaultObservationOk aSid obs2 2
+  let keepServingOk := match obs1, obs2, obs3 with
+    | some o1, some o2, some o3 =>
+      o1.sid == aSid && o2.sid == aSid && o3.sid == aSid &&
+      o1.faults >= 1 && o2.faults > o1.faults && o3.faults > o2.faults &&
+      o1.received == 2 && o2.received == 3 && o3.received == 4 &&
+      o1.delivered == 2 && o2.delivered == 3 && o3.delivered == 4
+    | _, _, _ => false
+  let connectionOk := flushesCompleted == 4 && match obs1, obs2, obs3 with
+    | some _, some _, some _ => faultsOk
+    | _, _, _ => false
+  [ { name := "faults-typed-and-scoped",
+      holds := faultsOk,
+      detail := s!"A sid={repr aSid}; expected faults [1, 2, 3] with lastFault sid={repr aSid} \
+message={repr hfFaultText}; observed: 1) {hfSummarizeObservation obs1}; 2) \
+{hfSummarizeObservation obs2}; 3) {hfSummarizeObservation obs3}" },
+    { name := "sibling-flows-during-faults",
+      holds := siblingOk,
+      detail := s!"B expected {repr hfPayloadsBFirst} then {repr hfPayloadsB}; recorded \
+{repr bAt1} at A fault 1 ({hfSummarizeObservation obsSib1}) and {repr bAt2} at A fault 2 \
+({hfSummarizeObservation obs2})" },
+    { name := "keep-serving-after-faults",
+      holds := keepServingOk,
+      detail := s!"A expected received and delivered [2, 3, 4] across faults [1, 2, 3]; \
+observed 1) {hfSummarizeObservation obs1}; 2) {hfSummarizeObservation obs2}; 3) \
+{hfSummarizeObservation obs3}" },
+    { name := "connection-stays-live",
+      holds := connectionOk,
+      detail := s!"{flushesCompleted} public Episode.flush controls completed while A's handler \
+faulted; observed 1) {hfSummarizeObservation obs1}; 2) {hfSummarizeObservation obs2}; 3) \
+{hfSummarizeObservation obs3}" } ]
+
+/-- The HF scenario body: subscribe A (gate-then-fault handler) and B
+(recording handler), drive peer-gated waves through the public flush control,
+sample A's subscription observation after each recorded fault with the next
+handler parked before it faults, sample B's deliveries while A is faulted, then
+release the final handler and close. -/
+private def hfBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (peer : HfPeer) (hooks : Runtime.Hooks) (clock : Runtime.Clock) :
+    Task.EAsync IO.Error (List Relation) := do
+  let _ ← Task.MonadAsync.spawn (HfPeer.serve peer hooks)
+  let gate1 ← arLiftIO NatsTransportLeanInTest.DispatchPeers.ParkGate.new
+  let gate2 ← arLiftIO NatsTransportLeanInTest.DispatchPeers.ParkGate.new
+  let gate3 ← arLiftIO NatsTransportLeanInTest.DispatchPeers.ParkGate.new
+  let gate4 ← arLiftIO NatsTransportLeanInTest.DispatchPeers.ParkGate.new
+  let signal1 ← arLiftIO (Task.Join.new : IO (Task.Join Unit))
+  let signal2 ← arLiftIO (Task.Join.new : IO (Task.Join Unit))
+  let signal3 ← arLiftIO (Task.Join.new : IO (Task.Join Unit))
+  let signal4 ← arLiftIO (Task.Join.new : IO (Task.Join Unit))
+  let bMilestoneTwo ← arLiftIO (Task.Join.new : IO (Task.Join Unit))
+  let bMilestoneFour ← arLiftIO (Task.Join.new : IO (Task.Join Unit))
+  let logB ← arLiftIO (Std.Mutex.new ([] : List Nats.Msg))
+  let aIndex ← arLiftIO (IO.mkRef (0 : Nat))
+  let handlerA := hfFaultingHandler [gate1, gate2, gate3, gate4]
+    [signal1, signal2, signal3, signal4] aIndex
+  let handlerB := hfSiblingHandler logB [(2, bMilestoneTwo), (4, bMilestoneFour)]
+  let config : Config :=
+    { address := Runtime.loopback peer.port
+      recovery := { allowReconnect := false } }
+  let episode ← boundedDispatch clock
+    (Nats.Transport.LeanIn.Dispatch.start executor config)
+  let aSid ← boundedDispatch clock
+    (Episode.subscribeWithHandler episode hfSubjectA handlerA SubscriptionAffinity.bound)
+  let _bSid ← boundedDispatch clock
+    (Episode.subscribeWithHandler episode hfSubjectB handlerB SubscriptionAffinity.bound)
+  let _ ← arAwaitBounded clock gate1.entered "A first handler entry"
+  let _ ← Task.EAsync.ofAsync
+    (NatsTransportLeanInTest.DispatchPeers.ParkGate.releaseFromTask gate1)
+  let _ ← boundedDispatch clock (Episode.flush episode)
+  let _ ← arAwaitBounded clock gate2.entered "A second handler entry after fault 1"
+  let obs1 ← boundedDispatch clock (Episode.observeSubscription episode aSid)
+  let _ ← boundedDispatch clock (Episode.flush episode)
+  let _ ← arAwaitBounded clock bMilestoneTwo "B deliveries during fault 1"
+  let bBytes1 ← arLiftIO (NatsTransportLeanInTest.DispatchPeers.recordedPayloads logB)
+  let bAt1 := arWakeDecode bBytes1
+  let obsSib1 ← boundedDispatch clock (Episode.observeSubscription episode aSid)
+  let _ ← Task.EAsync.ofAsync
+    (NatsTransportLeanInTest.DispatchPeers.ParkGate.releaseFromTask gate2)
+  let _ ← boundedDispatch clock (Episode.flush episode)
+  let _ ← arAwaitBounded clock gate3.entered "A third handler entry after fault 2"
+  let _ ← arAwaitBounded clock bMilestoneFour "B deliveries during fault 2"
+  let bBytes2 ← arLiftIO (NatsTransportLeanInTest.DispatchPeers.recordedPayloads logB)
+  let bAt2 := arWakeDecode bBytes2
+  let obs2 ← boundedDispatch clock (Episode.observeSubscription episode aSid)
+  let _ ← Task.EAsync.ofAsync
+    (NatsTransportLeanInTest.DispatchPeers.ParkGate.releaseFromTask gate3)
+  let _ ← boundedDispatch clock (Episode.flush episode)
+  let _ ← arAwaitBounded clock gate4.entered "A fourth handler entry after fault 3"
+  let obs3 ← boundedDispatch clock (Episode.observeSubscription episode aSid)
+  let _ ← Task.EAsync.ofAsync
+    (NatsTransportLeanInTest.DispatchPeers.ParkGate.releaseFromTask gate4)
+  let _ ← arAwaitBounded clock signal4 "A fourth handler throw"
+  let _ ← boundedDispatch clock (Episode.close episode)
+  let _ ← boundedDispatch clock (Episode.waitClosed episode)
+  pure (hfRelations aSid obs1 obsSib1 obs2 obs3 bAt1 bAt2 4)
+
+/-- Report the HF relations with `HF|` lines and the result line. -/
+private def reportHf (relations : List Relation) : IO UInt32 := do
+  for relation in relations do
+    IO.println s!"HF|{relation.name}|{if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
+  let failed := relations.filter (fun relation => !relation.holds)
+  if failed.isEmpty then
+    IO.println s!"HF|result|PASS|{relations.length} relations"
+  else
+    IO.println s!"HF|result|FAIL|{failed.length} of {relations.length} relations failed"
+  (← IO.getStdout).flush
+  return if failed.isEmpty then 0 else 1
+
+/-- Report an HF setup failure: the run never reached its observations. -/
+private def hfSetupFailure (message : String) : IO UInt32 := do
+  IO.eprintln s!"HF|setup|{message}"
+  (← IO.getStdout).flush
+  return 2
+
+/-- The `hf` selector. -/
+private def runHf : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome : Except IO.Error (List Relation) ←
+    try
+      try
+        Runtime.withCarrierLoop fun loop => do
+          let peer ← HfPeer.start
+          let body : Task.EAsync IO.Error (List Relation) :=
+            hfBody executor peer hooks clock
+          Runtime.runOn loop executor body
+      finally
+        stopRuntime "HF"
+    catch error => pure (Except.error error)
+  match outcome with
+  | .error error => hfSetupFailure s!"the scenario computation failed: {error}"
+  | .ok relations => reportHf relations
+
 end NatsTransportLeanInTest.ContractDispatch
 
 open NatsTransportLeanInTest.ContractDispatch
@@ -1822,6 +2159,7 @@ def main (args : List String) : IO UInt32 :=
   | ["hb"] => runHb
   | ["hc"] => runHc
   | ["hw"] => runHw
+  | ["hf"] => runHf
   | selector => do
     IO.eprintln s!"EC|setup|unknown selector {selector}"
     return 2

@@ -67,10 +67,10 @@ mailbox: an OS thread outside the connection executor runs the handler body
 (`Task.Async` step) under a synthetic `Ctx.unbound` whose push is the owner's
 shared wake route, so a blocking handler never occupies the owner lane. A
 handler result returns to the owner as one typed item on the connection's
-bounded return channel (an ack correlated by home sid; a service completion or
-fault item correlated by pending id); the owner drains one item per opportunity
-and updates home/worker readiness. Each home's worker thread parks on its own
-condition variable while idle.
+bounded return channel (an ack or scoped fault correlated by home/worker id; a
+service completion or fault item correlated by pending id); the owner drains
+one item per opportunity and updates home/worker readiness. Each home's worker
+thread parks on its own condition variable while idle.
 `.shared` declares the subscription stateless and serves it from the episode's
 fixed pool of bounded worker mailboxes, created by the owner on the first shared
 subscription. The core `Nats.Client.Session` subscription queue is the only
@@ -83,6 +83,21 @@ one cap-1 wake channel and one-slot in-flight message cell and the caller's
 computation parks on the channel, takes the offered message, and acknowledges it.
 A shared subscription has no per-subscription order promise: the owner rotates
 over ready pool mailboxes and withholds the head when no worker is ready.
+
+**Per-home failure scoping.** A bound or shared handler runs each delivery
+under a per-delivery fault token whose step-failure handler catches a failure
+thrown on the first step or on any later continuation. A failing handler
+produces exactly one `.fault` return item correlated to its home or shared
+worker; the owner records one typed `SubscriptionFault` scoped to that
+subscription, frees the home/worker flags exactly once, and keeps the
+subscription registered so its next core-queue head is offered (keep-serving,
+no unsubscribe). Siblings and the connection continue throughout. A faulting
+handler that faults on every message therefore frees and re-offers once per
+delivery without accumulating state beyond the bounded per-subscription fault
+counters. Transport loss and protocol/feed failures remain connection-level:
+`finishStop` closes every home with the episode. The pull form is caller-owned:
+`PullSubscription.take`/`ack` run as the caller's own computation, so a failure
+there is contained by that caller computation and is not an episode home fault.
 
 **Backpressure and the not-yet-scheduled window.** The subscribe-time
 `Nats.Options` (`queueCapacity`, optional `queueByteCap`, and `queuePolicy`
@@ -98,7 +113,8 @@ at the core queue head and are re-offered when the home is ready. `block` is a
 compatibility policy only (one pending message outside the queue, later
 arrivals counted as drops), not per-subscription backpressure; whole-connection
 read withholding is not offered by this transport. `Episode.observeSubscription`
-exposes a read-only owner-lane snapshot of these counters and signals.
+exposes a read-only owner-lane snapshot of these counters, signals, and the
+home's `faults`/`lastFault` scoped-fault observation.
 
 **The bounded return channel.** One bounded `ReturnItem` channel per connection
 is owned by the episode and the owner loop is its sole receiver. A handler
@@ -106,9 +122,10 @@ sends its result with a blocking `Channel.send` (`.closed`/`.full` is visible,
 never a silent drop): the correlation names a home, a shared worker, or an
 accepted pending id; the item carries the handler-issued publication list in
 append order and an ack, a completion transition, or a handler fault. The owner
-drains one item at a time; an ack updates home readiness inline, while a
-completion or fault runs as a separate owner-lane Task batch computation so
-the event loop keeps draining controls and read events while the batch awaits a
+drains one item at a time; an ack or a home/worker-scoped fault updates home or
+worker readiness and fault observation inline, while a service completion or
+pending-id fault runs as a separate owner-lane Task batch computation so the
+event loop keeps draining controls and read events while the batch awaits a
 publication seam, a socket write, or a failure callback. The batch encodes and
 writes each queued publication in order (using the core session's publish
 validation and policy snapshot), stops at the first refusal dropping the tail,
@@ -301,25 +318,36 @@ structure ReturnItem where
   fail : Bool → ReturnFailure → IO Unit := fun _ _ => pure ()
   beforePublication : LeanIn.Task.Async Unit := pure ()
 
+/-- One typed fault scoped to a subscription home. A handler computation that
+fails is reported as one of these for the delivery it was running; the
+subscription stays registered and keeps receiving. -/
+structure SubscriptionFault where
+ sid : String
+ message : String
+ deriving Repr, BEq, DecidableEq, Inhabited
+
 /-- A read-only snapshot of one subscription's delivery state, taken in the
 owner lane without changing any runtime decision. `queued` is the core
 subscription queue depth (not counting an offer in flight), `blocked` reports
 the `block` policy's single pending message, `received`/`delivered`/`dropped`
 are the core queue's counters, `slowConsumer` records whether a rising-edge
 slow-consumer report has been observed for this subscription on this episode,
-`slowConsumerReports` is that report count, and `inFlight` reports whether the
-subscription's home currently holds one unacknowledged delivery. -/
+`slowConsumerReports` is that report count, `inFlight` reports whether the
+subscription's home currently holds one unacknowledged delivery, and `faults`/
+`lastFault` count and name the typed faults scoped to this subscription's home. -/
 structure SubscriptionObservation where
-  sid : String
-  queued : Nat
-  blocked : Bool
-  received : Nat
-  delivered : Nat
-  dropped : Nat
-  slowConsumer : Bool
-  slowConsumerReports : Nat
-  inFlight : Bool
-  deriving Repr, BEq, DecidableEq, Inhabited
+ sid : String
+ queued : Nat
+ blocked : Bool
+ received : Nat
+ delivered : Nat
+ dropped : Nat
+ slowConsumer : Bool
+ slowConsumerReports : Nat
+ inFlight : Bool
+ faults : Nat
+ lastFault : Option SubscriptionFault
+ deriving Repr, BEq, DecidableEq, Inhabited
 
 /-- One owner-created pull home. The caller's own computation is the single
 receiver: it parks on the wake channel, takes the one in-flight slot message,
@@ -432,6 +460,11 @@ private structure SubscriptionRecord where
   /-- How many rising-edge slow-consumer reports this episode observed for the
   subscription. Observation data only; no runtime decision reads it. -/
   slowConsumerReports : Nat := 0
+  /-- How many handler-computation faults were scoped to this subscription's
+  home. Observation data only; the semantics are keep-serving. -/
+  faults : Nat := 0
+  /-- The most recent typed fault scoped to this subscription's home. -/
+  lastFault : Option SubscriptionFault := none
 
 /-- One bounded mailbox in the stateless shared pool. `ready` means its single
 receiver has announced that it is about to park and the mailbox is empty. -/
@@ -443,6 +476,9 @@ private structure SharedWorker where
   wake token and taken by the worker after receiving it. -/
   slot : Std.Mutex (Option SharedOffer)
   ready : Bool := false
+  /-- The subscription whose delivery this shared worker is currently running;
+  cleared when the worker returns its ack or scoped fault. -/
+  currentSid : Option String := none
 
 /-- The fixed pool of bounded shared worker mailboxes owned by one episode. -/
 private structure SharedPool where
@@ -606,22 +642,40 @@ private def sendReturnAckTask (resources : Resources)
   | .closed => pure false
   | .full => pure false
 
-/-- Run one bound-home handler body on its mailbox worker, then send its ack
-result on the connection return channel. The handler body's completion and the
-return send run in the home worker's task context, never on the owner lane. -/
+private def handlerFaultText : IO.Error → String
+  | .userError message => message
+  | other => toString other
+
+/-- Run one bound-home handler body on its mailbox worker, then send its ack or
+one scoped fault item on the connection return channel. The handler runs under
+a per-delivery fault token whose step-failure handler catches failures thrown
+after an await as well as the synchronous catch below; in either case the owner
+receives exactly one item for the delivery and the home keeps serving. -/
 private def handleBoundDelivery (resources : Resources) (homeSid : String)
     (handler : DeliveryHandler) (message : Nats.Msg) : LeanIn.Task.Async Unit :=
-  ⟨fun k ctx =>
-    let ack : LeanIn.Task.Async Unit := do
-      let _ ← sendReturnItem resources
-        { correlation := .home homeSid, publications := [], outcome := .ack }
-      pure ()
+  ⟨fun k ctx => do
+    let outcomeCell ← (LeanIn.Task.Join.new :
+      IO (LeanIn.Task.Join (Except IO.Error Unit)))
+    let faultCancel ← LeanIn.Task.Cancel.freshCleanup (fun error => do
+      let _ ← LeanIn.Task.Join.resolveFirst? outcomeCell resources.offerPush (.error error)
+      pure ())
+    let handlerCtx := LeanIn.Task.Ctx.unbound faultCancel resources.offerPush
     try
       (handler message).step
-        (fun _ ctx' => ack.step (fun _ _ => k () ctx') ctx')
-        ctx
-    catch _ =>
-      ack.step (fun _ _ => k () ctx) ctx⟩
+        (fun _ _ => do
+          let _ ← LeanIn.Task.Join.resolveFirst? outcomeCell resources.offerPush (.ok ()))
+        handlerCtx
+    catch error =>
+      let _ ← LeanIn.Task.Join.resolveFirst? outcomeCell resources.offerPush (.error error)
+    LeanIn.Task.Join.onReady outcomeCell ctx (fun outcome _ => do
+      let item : ReturnItem :=
+        match outcome with
+        | .ok () =>
+            { correlation := .home homeSid, publications := [], outcome := .ack }
+        | .error error =>
+            { correlation := .home homeSid, publications := [],
+              outcome := .fault (handlerFaultText error) }
+      (sendReturnItem resources item).step (fun _ _ => k () ctx) ctx)⟩
 
 /-- Everything one connection episode keeps between owner-loop iterations: the
 pure session state carried as a value, the flush calls awaiting their `PONG`,
@@ -815,59 +869,72 @@ private def awaitAsyncJoin {α : Type} (cell : LeanIn.Task.Join α) :
     LeanIn.Task.Async α :=
   ⟨fun k ctx => LeanIn.Task.Join.onReady cell ctx k⟩
 
-/-- Run one delivery handler on a non-owner handler worker and wait for its
-completion on the calling home receiver. The handler's own task context is the
-worker's, so its awaits park on that worker and its continuations stay there;
-only the completion is delivered back to the home receiver through `homePush`
-(the home executor's shared route), never by running the handler inline on the
-connection owner lane. -/
+/-- Run one shared-pool handler body on a handler executor and report its
+completion or handler fault as one value; a failure never escapes the executor
+carrier or kills the shared worker loop. -/
 private def invokeDeliveryHandler (resources : Resources)
     (homePush : LeanIn.Task.Item → BaseIO Unit) (handler : DeliveryHandler)
-    (message : Nats.Msg) : LeanIn.Task.Async Unit := do
+    (message : Nats.Msg) : LeanIn.Task.Async (Except IO.Error Unit) := do
   let completion ← LeanIn.Task.Async.ofIO
     (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except IO.Error Unit)))
   let pool ← LeanIn.Task.Async.ofIO (ensureHandlerPool resources)
   let executor ← LeanIn.Task.Async.ofIO (HandlerPool.pick pool)
   let wrapped : LeanIn.Task.Async Unit :=
     ⟨fun k ctx => do
+      let faultCancel ← LeanIn.Task.Cancel.freshCleanup (fun error => do
+        let _ ← LeanIn.Task.Join.resolveFirst? completion homePush (.error error)
+        k () ctx)
+      let handlerCtx := { ctx with cancel := faultCancel }
       try
         (handler message).step
           (fun _ _ => do
             let _ ← LeanIn.Task.Join.resolveFirst? completion homePush (.ok ())
-            k () ctx) ctx
+            k () ctx) handlerCtx
       catch error =>
         let _ ← LeanIn.Task.Join.resolveFirst? completion homePush (.error error)
         k () ctx⟩
   let _ ← LeanIn.Task.Async.ofIO (LeanIn.Runtime.spawnShared executor wrapped)
   LeanIn.Task.Async.ofIO LeanIn.Runtime.wakeOwnerLoops
-  match ← awaitAsyncJoin completion with
-  | .ok () => pure ()
-  | .error error => LeanIn.Task.Async.ofIO (throw error)
+  awaitAsyncJoin completion
 
 /-- One shared-pool worker: announce readiness, take the single offered job,
 run its handler, then announce readiness again. It owns no subscription state;
 the handler and message ride the one bounded job in the worker's mailbox. -/
+private partial def sharedWorkerLoopNext (resources : Resources)
+    (homePush : LeanIn.Task.Item → BaseIO Unit) (workerId : Nat)
+    (mailbox : LeanIn.Task.Sync.Channel Unit)
+    (slot : Std.Mutex (Option SharedOffer)) : LeanIn.Task.Async Unit := do
+  match ← LeanIn.Task.Sync.Channel.recv mailbox with
+  | .value () =>
+      let offer? ← LeanIn.Task.Async.ofIO (slot.atomically do
+        let current ← get
+        set (none : Option SharedOffer)
+        pure current)
+      match offer? with
+      | some offer =>
+          let outcome ← invokeDeliveryHandler resources homePush offer.handler offer.message
+          let item : ReturnItem :=
+            match outcome with
+            | .ok () =>
+                { correlation := .worker workerId, publications := [], outcome := .ack }
+            | .error error =>
+                { correlation := .worker workerId, publications := [],
+                  outcome := .fault (handlerFaultText error) }
+          match ← sendReturnItem resources item with
+          | .sent => sharedWorkerLoopNext resources homePush workerId mailbox slot
+          | .closed => pure ()
+          | .full => pure ()
+      | none => sharedWorkerLoopNext resources homePush workerId mailbox slot
+  | .closed => pure ()
+  | .empty => sharedWorkerLoopNext resources homePush workerId mailbox slot
+
 private partial def sharedWorkerLoop (resources : Resources)
     (homePush : LeanIn.Task.Item → BaseIO Unit) (workerId : Nat)
     (mailbox : LeanIn.Task.Sync.Channel Unit)
     (slot : Std.Mutex (Option SharedOffer)) : LeanIn.Task.Async Unit := do
   let sent ← sendReturnAckTask resources (.worker workerId)
   if !sent then pure ()
-  else
-    match ← LeanIn.Task.Sync.Channel.recv mailbox with
-    | .value () =>
-        let offer? ← LeanIn.Task.Async.ofIO (slot.atomically do
-          let current ← get
-          set (none : Option SharedOffer)
-          pure current)
-        match offer? with
-        | some offer =>
-            let _ ← invokeDeliveryHandler resources homePush offer.handler offer.message
-            sharedWorkerLoop resources homePush workerId mailbox slot
-        | none =>
-            sharedWorkerLoop resources homePush workerId mailbox slot
-    | .closed => pure ()
-    | .empty => sharedWorkerLoop resources homePush workerId mailbox slot
+  else sharedWorkerLoopNext resources homePush workerId mailbox slot
 
 /-- The fixed number of bounded worker mailboxes the shared stateless route
 creates when its first shared subscription arrives. -/
@@ -923,7 +990,9 @@ private def observeSubscriptionIn (engine : Engine) (sid : String) :
       dropped := subscription.dropped
       slowConsumer := record.slowConsumerReports > 0
       slowConsumerReports := record.slowConsumerReports
-      inFlight := record.inFlight }
+      inFlight := record.inFlight
+      faults := record.faults
+      lastFault := record.lastFault }
 
 /-- Update one shared worker's readiness in the owner state. -/
 private def setWorkerReady (engine : Engine) (workerId : Nat) (ready : Bool) : Engine :=
@@ -933,7 +1002,42 @@ private def setWorkerReady (engine : Engine) (workerId : Nat) (ready : Bool) : E
       { engine with
           sharedPool := some { pool with
             workers := pool.workers.map fun worker =>
-              if worker.id == workerId then { worker with ready := ready } else worker } }
+              if worker.id == workerId then
+                { worker with
+                  ready := ready
+                  currentSid := if ready then none else worker.currentSid }
+              else worker } }
+
+/-- Record one typed fault scoped to a subscription home and release its home
+so the subscription keeps serving. Observation-only counters; readiness and
+in-flight flags are the ordinary home release. -/
+private def recordSubscriptionFault (engine : Engine) (sid : String)
+    (message : String) : Engine :=
+  { engine with
+      subscriptions := engine.subscriptions.map fun record =>
+        if record.sid == sid then
+          { record with
+              ready := true
+              inFlight := false
+              faults := record.faults + 1
+              lastFault := some { sid := sid, message := message } }
+        else record }
+
+/-- Record one typed fault for the subscription a shared worker was running and
+return the worker to ready. -/
+private def recordWorkerFault (engine : Engine) (workerId : Nat)
+    (message : String) : Engine :=
+  match engine.sharedPool with
+  | none => engine
+  | some pool =>
+      match pool.workers.find? (fun worker => worker.id == workerId) with
+      | none => setWorkerReady engine workerId true
+      | some worker =>
+          let engine :=
+            match worker.currentSid with
+            | some sid => recordSubscriptionFault engine sid message
+            | none => engine
+          setWorkerReady engine workerId true
 
 /-- The first ready shared worker at or after the pool's rotation cursor. -/
 private def readyWorkerIndex (pool : SharedPool) : Option Nat :=
@@ -1035,14 +1139,17 @@ private def offerOne (resources : Resources) (engine : Engine) (sid : String) :
                               pure (engine, false)
                             else
                               let (engine, _) := takeHead engine sid
-                              let engine := setWorkerReady engine worker.id false
                               let engine :=
                                 match engine.sharedPool with
                                 | some current =>
                                     { engine with
                                         sharedPool := some { current with
                                           rotation :=
-                                            (index + 1) % current.workers.length } }
+                                            (index + 1) % current.workers.length
+                                          workers := current.workers.map fun candidate =>
+                                            if candidate.id == worker.id then
+                                              { candidate with ready := false, currentSid := some sid }
+                                            else candidate } }
                                 | none => engine
                               pure (engine, true)
                 | _, _ => pure (engine, false)
@@ -1803,9 +1910,20 @@ private partial def liveLoop (pc : ByteTransport) (readSize : UInt64)
                   else
                     resources.batchDone.atomically do set false
                     returnItem? := some item
-              | .completion _ | .fault _ =>
+              | .completion _ =>
                   resources.batchDone.atomically do set false
                   returnItem? := some item
+              | .fault text =>
+                  match item.correlation with
+                  | .home sid =>
+                      engine0 := recordSubscriptionFault engine0 sid text
+                      returnImmediate := true
+                  | .worker id =>
+                      engine0 := recordWorkerFault engine0 id text
+                      returnImmediate := true
+                  | .pending _ =>
+                      resources.batchDone.atomically do set false
+                      returnItem? := some item
           | .empty | .closed => pure ()
       | _, _ => pure ()
       let mut outcomeOut := outcome?

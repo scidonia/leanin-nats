@@ -495,3 +495,98 @@ the dispatch episode's subscribe-time policy surface and
 reconstruction. The base's equivalent boundary is the shell's serving path,
 which holds not-yet-consumed messages in the unbounded `Mailbox` with no
 policy application and no drop counting.
+
+### hf — a faulting bound handler stays scoped and keeps serving while siblings flow
+
+The `hf` selector prints one `HF|<relation>|PASS|…` or `HF|<relation>|FAIL|…`
+line per relation and ends with `HF|result|PASS|<n> relations` or
+`HF|result|FAIL|<failed> of <n> relations failed`. It exits `0` when every
+relation holds, `1` when a relation fails, and `2` when the run could not reach
+its observations (a listener, a watchdog bound, a start, a subscribe, a handler
+entry, a delivery observation, a flush, a close, or a runtime-loop failure).
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch hf'
+```
+
+- **Actor:** a test caller driving the public episode delivery surface —
+  `Nats.Transport.LeanIn.Dispatch.start`, then two
+  `Episode.subscribeWithHandler episode subject handler SubscriptionAffinity.bound`
+  subscriptions (A on `dispatch.hf.a`, B on `dispatch.hf.b`) against a
+  byte-scripted loopback TCP peer that speaks the NATS handshake and two
+  subscriptions; no broker and no external system is contacted.
+- **Boundary:** the episode's per-home fault-scoping surface: the public
+  subscribe/deliver path plus `Episode.observeSubscription`'s `faults` and
+  `lastFault` observation (`SubscriptionObservation` in `Dispatch.lean`), and
+  the public `Episode.flush` connection-liveness control.
+- **Given:** one controlled loopback listener on an OS-chosen port; the peer
+  greets with one `INFO`, answers the handshake `PING` with `PONG`, records
+  both subscriptions' `SUB` lines, and sends A's first frame once both
+  subscriptions are registered; A's handler is a test seam that parks on a
+  per-delivery `ParkGate` and then raises the fixed
+  `IO.userError "transport-leanin controlled dispatch fault"` on every message
+  it receives; B's handler records every delivered payload in a test-owned log
+  and resolves delivery-count milestone cells; each later flush `PING` releases
+  the next peer-gated wave (A's second frame, B's first pair, A's third with
+  B's second pair, then A's fourth) before its `PONG`; the episode's
+  `Config.recovery` disables redial on an established loss; the watchdog is a
+  setup bound only.
+- **When:** the caller starts the episode and subscribes both bound homes; A's
+  first handler enters its gate, the caller releases it to raise the first
+  fault and runs public `Episode.flush`; A's second handler entering its gate
+  proves the first fault was recorded and the home re-offered, and the caller
+  samples `Episode.observeSubscription episode aSid`; a second public flush
+  carries B's first two frames while A's second handler is parked before it
+  faults, the caller awaits B's two-delivery milestone and samples the A
+  observation again; the caller releases A's second gate to raise the second
+  fault and runs a third flush carrying A's third frame and B's second pair,
+  awaits A's third handler entry and B's four-delivery milestone, and samples
+  A's observation; it releases A's third gate to raise the third fault and runs
+  a fourth flush carrying A's fourth frame, awaits A's fourth handler entry,
+  and samples A's observation; it then releases A's fourth handler, awaits its
+  throw, and closes the episode. No frame is written on a sleep or elapsed
+  time, and no observation depends on the next handler's fault returning.
+- **Then:** each successive observation of A's subscription binds `lastFault` to
+  the subscribed A sid with the exact typed fault message and advances the
+  fault count one per delivered fault (`faults-typed-and-scoped`); B's recorded
+  payloads grow from its first pair to its full four-payload sequence while A's
+  observations report the advancing scoped faults (`sibling-flows-during-faults`);
+  A's `received` and `delivered` counters advance through `2, 3, 4` across the
+  observed faults `1, 2, 3`, showing the home keeps serving after every fault
+  (`keep-serving-after-faults`); and all four public `Episode.flush` controls
+  complete while A is faulting and its faults keep being recorded, so the
+  connection stays live (`connection-stays-live`).
+
+**Why:** a bound handler that faults on every message must report each failure
+as one typed fault scoped to its own subscription and home, release that home
+once per delivery, and keep serving its next queued message while sibling
+subscriptions and the connection's control traffic continue. A handler failure
+that stayed unscoped, stranded the home after the first fault, or stalled the
+connection would stop A's next delivery (the next observation's `received` or
+`delivered` would not advance) or prevent B's deliveries and the public flush
+from completing. Sustaining the fault across multiple gated deliveries, with
+the next handler parked before it faults, binds each observation to a completed
+prior fault and makes a single-fault or stranded-home implementation
+observable at the public surface.
+
+**Reachability (`new surface` at `7fd1402`).** The intended external boundary —
+the dispatch episode's delivery surface and its per-home fault-scoping paths
+(`Episode.subscribeWithHandler`, `Episode.observeSubscription`,
+`SubscriptionFault`, and the episode's fault recording) — is absent at
+`7fd1402` under any name, so there is no pre-change observation and no red
+reconstruction. Base confirmation in the archived `7fd1402`
+`packages/transport-leanin` tree found 0 matching lines and 0 files for each of
+`observeSubscription`, `SubscriptionFault`, and `subscribeWithHandler`; the
+same detector applied to the existing symbol `subscribe` found 27 files and 313
+lines, confirming the search detects an existing route. The equivalent boundary
+under another name is the preserved shell route's fault reporting: HP3 in
+`tests/L4-service.contract.md` records the shell route's fault-once,
+drop-tail, and no-answer behavior for a refused queued publication through
+`Service.start`, observed via `Responder.nextFault`; the affirmative control is
+the service contract driver's `failure` selector, run on the same bytes, which
+reported 18 relations passing including the exact scoped handler-fault texts
+and publication-fault text, ending `SERVICE|result|PASS|failure` (exit 0). The
+dispatch episode's `hf` relations are pinned green on the final bytes.
