@@ -25,7 +25,7 @@ member; and discovery answers exact keys only, with no wildcard subscription.
 | `scripts/test.sh` | the harness that builds the package, starts an isolated broker where a scenario needs one, and runs one selected driver |
 
 The example's Lake package is `examples-service-micro`. Its default targets are
-the two executables, and it requires the core and `transport-leanin` by path,
+the two executables, and it requires the core and `leanin-nats-transport` by path,
 so nothing needs installing. It imports only published modules.
 
 ## Run it

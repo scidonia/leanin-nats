@@ -2,7 +2,7 @@
 # Build the core and every optional package, and run the core's checks.
 #
 # This is the build-only helper. The full gate, which also runs the
-# transport-leanin package's contract drivers and selectors, the auth and
+# leanin-nats-transport package's contract drivers and selectors, the auth and
 # auth-nkey checks, and every example package's build and live scenarios, is
 # `scripts/check.sh`; `nix flake check` runs that script in a sandbox. The
 # auth-nkey live script runs inside the workspace gate.

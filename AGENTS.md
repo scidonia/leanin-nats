@@ -11,7 +11,7 @@ nix develop -c bash scripts/check.sh
 nix flake check
 ```
 
-The core is the repository root, the Lake package `nats`, and has no Lake
+The core is the repository root, the Lake package `leanin-nats`, and has no Lake
 dependencies: every module elaborates from Lean's own library, so the core
 builds without a network beyond the flake's own inputs. Optional packages under
 `packages/` declare their own dependencies — a runtime, a crypto library, an
@@ -32,7 +32,7 @@ JQ1; PW1 and PW1-CAP; SM1–SM7; and JDP1–JDP3, whose selectors are `duplicate
 its sandboxed run performs the gate's explicit build steps and the pure checks,
 and prints `skipped` for each live step; a live step whose script builds its
 example is skipped whole, and the workspace gate runs those steps. The
-`transport-leanin` package is listed explicitly: the script builds its five
+`leanin-nats-transport` package is listed explicitly: the script builds its five
 contract drivers (channel, client, service, dispatch and JetStream) and names
 their selectors, so its tcp/ws/lifecycle/errors/fetch/cross-call/released-loop
 client selectors, the service `service`, `machine`, `drain` and `failure`
@@ -143,7 +143,7 @@ says which instrument produced it.
   flow contract and live script, the echo and JetStream example builds and their
   contract steps — including the service example's JS1–JS4 and the queue,
   push-window, service-micro and dead-letter examples' JQ1, PW1/PW1-CAP, SM1–SM7
-  and JDP1–JDP3 — are run by `scripts/check.sh`, as is the `transport-leanin`
+  and JDP1–JDP3 — are run by `scripts/check.sh`, as is the `leanin-nats-transport`
   package: its five contract drivers are explicit in the script rather than
   derived, and its plain TCP/WebSocket channel and client selectors, fetch run,
   service selectors, dispatch selectors (`ar`, `ha`, `hc`, `hb`, `hw`, `hf`,

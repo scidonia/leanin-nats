@@ -2,7 +2,7 @@ import Lake
 open System Lake DSL
 
 /-!
-  The `nats-auth-nkey` package.
+  The `leanin-nats-auth-nkey` package.
 
   Lake's TOML configuration has no key for registering a C source, so this
   package uses the Lean DSL's native targets: an object file compiled from
@@ -15,11 +15,11 @@ open System Lake DSL
   (`cc`), and OpenSSL's headers and library come from the same environment.
 -/
 
-package «nats-auth-nkey» where
+package «leanin-nats-auth-nkey» where
   license := "Apache-2.0"
   licenseFiles := #["../../LICENSE"]
 
-require nats from "../.."
+require «leanin-nats» from "../.."
 
 /-! ## The OpenSSL bridge -/
 

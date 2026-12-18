@@ -2812,7 +2812,7 @@ no Close frame or close handshake), a refused Upgrade, or an Upgrade whose
 greeting is withheld. The plaintext peers bind a loopback `Runtime.Listener` and
 speak RFC 6455 themselves; the secure peers relay the accepted socket to one
 pinned `openssl s_server` child, whose decrypted stream carries the same frames.
-The peers are fixtures: nats-lean's production client still delegates framing to
+The peers are fixtures: leanin-nats's production client still delegates framing to
 LeanIn and owns no RFC 6455 code.
 
 **A peer records only what it parsed.** Every event is appended to the peer's

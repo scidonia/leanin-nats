@@ -1,4 +1,4 @@
-# transport-leanin
+# leanin-nats-transport
 
 The LeanIn-backed transport for the core's pure client. The core is the
 repository root; this package owns the socket, the LeanIn runtime surface, and

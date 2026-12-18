@@ -286,7 +286,7 @@ check whose assertion fails is reported only by `nats-test`, the run
 elaborate fails `lake build`.
 
 `scripts/check.sh` is the workspace gate: it runs the core suite, the
-`transport-leanin` package's five contract drivers and their default selectors,
+`leanin-nats-transport` package's five contract drivers and their default selectors,
 `packages/auth/scripts/test.sh` (pure and live), the auth-nkey pure checks, flow
 contract and live script, the echo and JetStream echo builds, the JetStream
 echo's three live scenarios (the round trip, terminal malformed work, and a
@@ -299,7 +299,7 @@ failed-handler redelivery, JS4 pull failure exit), and the queue, push-window,
 service-micro and dead-letter examples' builds and their thirteen live steps
 (JQ1; PW1 and PW1-CAP; SM1–SM7; and JDP1–JDP3, selectors `duplicate`,
 `dead-letter` and `eviction`) as separate steps (`scripts/check.sh:145-259`).
-The `transport-leanin` contract drivers are listed explicitly: a partial selector
+The `leanin-nats-transport` contract drivers are listed explicitly: a partial selector
 list (full list: `scripts/check.sh:74-124,269-289`) — the plain tcp and ws
 channel and client selectors, the fetch run, the service `service`, `machine`,
 `drain` and `failure` selectors, the dispatch `ar`, `ha`, `hc`, `hb`, `hw`, `hf`,

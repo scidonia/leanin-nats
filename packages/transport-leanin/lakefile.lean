@@ -2,7 +2,7 @@ import Lake
 open System Lake DSL
 
 /-!
-  The `transport-leanin` package.
+  The `leanin-nats-transport` package.
 
   The package builds against the LeanIn concurrency runtime, pinned to the
   revision this Lake dependency names.
@@ -21,7 +21,7 @@ open System Lake DSL
   build, not this package's.
 -/
 
-package «transport-leanin» where
+package «leanin-nats-transport» where
   version := v!"0.2.0"
   license := "Apache-2.0"
   licenseFiles := #["../../LICENSE"]
@@ -29,7 +29,7 @@ package «transport-leanin» where
 /-! The core is a path dependency, elaborated from this checkout; LeanIn is a git
 pin, fetched once into this package's own `.lake/packages` directory outside
 Nix. -/
-require nats from "../.."
+require «leanin-nats» from "../.."
 
 require leanin from git "https://github.com/scidonia/leanin" @ "cc6a4c3987580e1473dd51e3fe70974e92933d1b"
 

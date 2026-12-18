@@ -15,15 +15,15 @@ srcDir = "NatsAuthNKeyTest"
 # credentials and signer, and the LeanIn transport for the actual client start.
 # It depends on no broker; its peer is a literal local socket in FakeBroker.
 [[require]]
-name = "nats"
+name = "leanin-nats"
 path = "../.."
 
 [[require]]
-name = "nats-auth-nkey"
+name = "leanin-nats-auth-nkey"
 path = "../../packages/auth-nkey"
 
 [[require]]
-name = "transport-leanin"
+name = "leanin-nats-transport"
 path = "../../packages/transport-leanin"
 
 [[lean_lib]]

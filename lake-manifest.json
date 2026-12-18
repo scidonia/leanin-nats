@@ -1,6 +1,6 @@
 {"version": "1.3.0",
  "packagesDir": ".lake/packages",
  "packages": [],
- "name": "nats",
+ "name": "«leanin-nats»",
  "lakeDir": ".lake",
  "fixedToolchain": false}

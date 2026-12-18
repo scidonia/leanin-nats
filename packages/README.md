@@ -1,6 +1,6 @@
 # Optional packages
 
-The core is the repository root: the Lake package `nats` holds the pure
+The core is the repository root: the Lake package `leanin-nats` holds the pure
 protocol, the client model, the service model — a contract, a handler whose
 `respond` is `IO` and returns its typed `Response` (an optional header block and
 the bytes) together with the proof that it keeps the contract, and the pure
@@ -206,13 +206,13 @@ a block `parseHeaders` could not have produced before writing any byte.
 
 ## Adding a package
 
-1. Create `packages/<name>/lakefile.toml` with `[[require]] name = "nats"` and a
+1. Create `packages/<name>/lakefile.toml` with `[[require]] name = "leanin-nats"` and a
    relative `path` back to the root; keep the package's own dependencies there.
    The exception is a native C target: Lake 4.35's TOML has no key for a C
    source, so `auth-nkey` uses `lakefile.lean` with its C target, archive and
    link libraries (`-lcrypto` for the signer). A package that only links a
    dependency's bridge names the system libraries at package level instead, as
-   `transport-leanin` names the LeanIn, OpenSSL and libuv link libraries its
+   `leanin-nats-transport` names the LeanIn, OpenSSL and libuv link libraries its
    native drivers need. OpenSSL is in the flake's shell and check inputs.
 2. Build it with `lake build` from its directory, and add its build and checks
    to `scripts/check.sh` so the workspace gate runs them.
@@ -233,7 +233,7 @@ completion and acknowledgement, JS2 pull bounded window, JS3 failed-handler
 redelivery, JS4 pull failure exit), the queue, push-window, service-micro and
 dead-letter examples' builds and their thirteen live steps (JQ1; PW1 and
 PW1-CAP; SM1–SM7; and JDP1–JDP3, selectors `duplicate`, `dead-letter` and
-`eviction`) as separate steps, and the `transport-leanin` contract drivers.
+`eviction`) as separate steps, and the `leanin-nats-transport` contract drivers.
 LeanIn is explicit in the script, which builds the package's five drivers
 (channel, client, service, dispatch and JetStream) and names their selectors,
 so its plain TCP and WebSocket channel and client selectors, the fetch run, the

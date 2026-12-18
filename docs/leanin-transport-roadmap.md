@@ -1,4 +1,4 @@
-# LeanIn transport for nats-lean
+# LeanIn transport for leanin-nats
 
 > **Historical record.** This page records the package's roadmap and decisions
 > as they were written; it is not a current-state description. The repository

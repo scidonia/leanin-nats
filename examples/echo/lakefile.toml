@@ -7,11 +7,11 @@ defaultTargets = ["echo-server", "echo-client"]
 # The examples use the packages from outside: the core for the service model,
 # the LeanIn transport for the socket.  They import only published modules.
 [[require]]
-name = "nats"
+name = "leanin-nats"
 path = "../.."
 
 [[require]]
-name = "transport-leanin"
+name = "leanin-nats-transport"
 path = "../../packages/transport-leanin"
 
 [[lean_lib]]

@@ -1,5 +1,5 @@
 {
-  description = "nats-lean — a NATS client written in Lean 4";
+  description = "leanin-nats — a NATS client and service library written in Lean 4";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -89,7 +89,7 @@
       # `nix flake check` sets `NATS_LEAN_SANDBOX=1`, builds the core and the
       # packages under test, and runs the pure checks in a sandbox: the core
       # suite, the auth and auth-nkey package suites and checks, the auth-nkey
-      # pure checks and flow contract, the transport-leanin package and its
+      # pure checks and flow contract, the leanin-nats-transport package and its
       # contract drivers, and every example package's build. The live example
       # scenarios (echo, JetStream echo, KV, object, admin, service,
       # jetstream-queue, jetstream-push-window, service-micro and jetstream-dlq)
@@ -106,7 +106,7 @@
       # rather than waiting for someone to run the gate by hand.
       check =
         pkgs:
-        pkgs.runCommand "nats-lean-check"
+        pkgs.runCommand "leanin-nats-check"
           {
             nativeBuildInputs = with pkgs; [
               leanPackages.lean4
@@ -240,7 +240,7 @@
     {
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
-          name = "nats-lean";
+          name = "leanin-nats";
 
           packages = shellPackages pkgs;
 
@@ -250,7 +250,7 @@
             # every module from source, which is what makes a build here
             # reproducible from the flake alone.
             export LAKE_NO_CACHE=1
-            printf 'nats-lean: %s\n' "$(lean --version)"
+            printf 'leanin-nats: %s\n' "$(lean --version)"
           '';
         };
       });

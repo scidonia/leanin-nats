@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The workspace gate: build the core and run its checks, then build and run
-# the optional packages' checks, the transport-leanin package's drivers and
+# the optional packages' checks, the leanin-nats-transport package's drivers and
 # selectors, the auth-nkey pure, flow and live checks, and every example
 # package's build and live scenarios: echo; jetstream-echo (JE1–JE3); the ten
 # JetStream KV scenarios (KV1–KV10); the eight JetStream object scenarios
@@ -22,7 +22,7 @@
 # requires the selected driver, so an absent driver fails the step rather than
 # passing as a build-only success.
 #
-# The transport-leanin package's drivers and selectors are listed explicitly
+# The leanin-nats-transport package's drivers and selectors are listed explicitly
 # rather than derived. The plain TCP and WebSocket channel and client
 # selectors, the service and dispatch selectors and the broker-backed JetStream
 # selectors are in the default set; the channel and client TLS and `wss://`

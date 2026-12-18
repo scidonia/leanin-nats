@@ -3,13 +3,13 @@
 The optional package that implements the core's `Nats.Auth.Signer` seam with
 OpenSSL's Ed25519 and supplies the NKey, seeded-JWT and bearer-JWT credentials.
 
-- **Lake package:** `nats-auth-nkey`
+- **Lake package:** `leanin-nats-auth-nkey`
 - **Lean namespace:** `NatsAuthNKey`
 - **Directory:** `packages/auth-nkey`
-- **Depends on:** the core `nats` by path; OpenSSL only at the native link
+- **Depends on:** the core `leanin-nats` by path; OpenSSL only at the native link
   boundary.
 
-It is not the `nats-auth` package: `packages/auth` keeps token and
+It is not the `leanin-nats-auth` package: `packages/auth` keeps token and
 user/password credentials and has no cryptography. This package is the one that
 signs.
 

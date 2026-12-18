@@ -1,4 +1,4 @@
-# nats-lean
+# leanin-nats
 
 A NATS client written in Lean 4.
 
@@ -308,9 +308,9 @@ cluster. A `publish` effect from `Nats.Service.Session` remains the
 responder asking for one response to be carried to a reply subject; the transport
 that carries it is the package's business. See [Roadmap](#roadmap).
 
-The optional auth packages split by dependency: `packages/auth` (`nats-auth`)
+The optional auth packages split by dependency: `packages/auth` (`leanin-nats-auth`)
 supplies token and user/password and no cryptography; `packages/auth-nkey`
-(`nats-auth-nkey`) supplies the OpenSSL Ed25519 signer and the seed-only NKey,
+(`leanin-nats-auth-nkey`) supplies the OpenSSL Ed25519 signer and the seed-only NKey,
 seeded `.creds` JWT and bearer JWT constructors. `CONNECT` carries `nkey` and
 `sig` for an NKey, `jwt` and `sig` for a seeded JWT (no `nkey`), or `jwt` alone
 for a bearer JWT. The live observations of those styles are the six results
@@ -396,7 +396,7 @@ check` sets `NATS_LEAN_SANDBOX=1`: its sandboxed run performs the gate's
 explicit build steps and the pure checks and prints `skipped` for each live
 step, while the workspace gate runs those steps. A live step whose script
 builds its example is therefore skipped whole.
-The `transport-leanin` package is explicit in the script: it builds its five
+The `leanin-nats-transport` package is explicit in the script: it builds its five
 contract drivers and names their selectors, so its channel selectors, its client
 selectors (including `fetch`, `cross-call` and `released-loop`), the service
 `service`, `machine`, `drain` and `failure` selectors, the dispatch `ar`, `ha`,
@@ -434,7 +434,7 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 | Path | Contents |
 | --- | --- |
 | `flake.nix`, `flake.lock` | Lean 4.35.0 from nixpkgs, a C compiler, OpenSSL for the auth-nkey signer bridge and the directly required `sc_tls` v0.7.0 OpenSSL bridge, libuv for LeanIn's `netuv`, `nats-server` and `natscli` for the transport broker checks and the live auth checks, and the three pinned source inputs — `sc-http-lean` v0.23.0 at `84b2c855746914d58543e95ca89f1c6f6847e543`, the `sc-tls-lean-v07` source (`sc_tls` v0.7.0 at `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`) and `leanin` v0.22.1 at `cc6a4c3987580e1473dd51e3fe70974e92933d1b` |
-| `lakefile.toml` | package `nats`: library `Nats`, test library `NatsTest`, executable `nats-test` |
+| `lakefile.toml` | package `leanin-nats`: library `Nats`, test library `NatsTest`, executable `nats-test` |
 | `Nats/Wire.lean` | the protocol's byte format: `ClientCommand` encoding, the reference `ServerMessage` decoder, the view decoder and the grown receive buffer |
 | `Nats/Info.lean` | the `INFO` options object: nonce, payload limit, protocol generation, and the flags a client refuses to ignore |
 | `Nats/Auth.lean` | a credentials file: the JWT, the user NKey seed, their validation, the canonical user public NKey encoding, and the `CONNECT` authentication fields (token, user/password, nkey+sig, seeded jwt+sig, bearer jwt) |
@@ -449,7 +449,7 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 | `Nats/Service/` | the responder side: the contract, the handler whose `respond` work is `IO` and returns its answer with its proof, the pure responder session with its state invariants and total transition, the service gate blocks, and `Micro` — the ADR-32 discovery surface `$SRV.PING`/`INFO`/`STATS` with its endpoint counters, outside `Nats.lean` and with no gated result |
 | `Nats/Service/Runtime.lean` | the transport-neutral responder runtime: the explicit transport operations and serving loops for a transport that supplies them; no package currently imports it, and it is not imported by `Nats.lean` |
 | `NatsTest/` | the checks and their harness; `NatsTest/Main.lean` is the executable's entry point |
-| `packages/` | one Lake package per dependency boundary: `auth` (token/user-password), `auth-nkey` (NKey, seeded JWT and bearer JWT via OpenSSL), and `transport-leanin` — the transport boundary, carrying all four schemes with the `Http.WebSocket` codecs over LeanIn v0.22.1's pinned TCP carrier and the package's own `Tls.lean` over the directly required `sc_tls` v0.7.0 session's OpenSSL bridge as its TLS boundary; its two libraries set `precompileModules := true` for LeanIn's `@[extern]` opaques and carry umbrella root modules for the lib-level dynlib plugin initializers precompiled consumers load; see `packages/README.md` |
+| `packages/` | one Lake package per dependency boundary: `auth` (token/user-password), `auth-nkey` (NKey, seeded JWT and bearer JWT via OpenSSL), and `leanin-nats-transport` — the transport boundary, carrying all four schemes with the `Http.WebSocket` codecs over LeanIn v0.22.1's pinned TCP carrier and the package's own `Tls.lean` over the directly required `sc_tls` v0.7.0 session's OpenSSL bridge as its TLS boundary; its two libraries set `precompileModules := true` for LeanIn's `@[extern]` opaques and carry umbrella root modules for the lib-level dynlib plugin initializers precompiled consumers load; see `packages/README.md` |
 | `code_map/` | the module, proof and boundary maps for the code in the tree |
 | `docs/architecture.md` | the layering: pure protocol core, protocol machine, pure client model, one package per dependency boundary |
 | `examples/echo/` | a runnable echo service and client: a complete service — its contract, handler and proof — served over the LeanIn transport |
@@ -689,8 +689,8 @@ the later ones build on the earlier ones.
    `Authorization Violation` refusals, but they do not cover the broader
    phase-2b closure scenarios: queue-group delivery, request/reply,
    reconnect/replay, or a generic protocol-error path. This phase remains open.
-3. **Authentication** — complete. `packages/auth` (`nats-auth`) supplies token
-   and user/password; `packages/auth-nkey` (`nats-auth-nkey`) supplies the
+3. **Authentication** — complete. `packages/auth` (`leanin-nats-auth`) supplies token
+   and user/password; `packages/auth-nkey` (`leanin-nats-auth-nkey`) supplies the
    OpenSSL Ed25519 signer and the seed-only NKey, seeded `.creds` JWT and
    bearer JWT constructors behind the existing `Nats.Auth.Signer` seam. The
    client routes are covered by the core and package checks and the fake-peer
