@@ -24,7 +24,7 @@ connection. `readPreface` is the matching direct-TLS preface reader: it reads th
 handle and refuses bytes that arrived after it on the same read, before any TLS byte is produced. That keeps the
 direct-TLS sequence on one connection — the greeting is read from the handle the handshake then uses.
 
-This module is the package's whole TLS boundary. It drives `sc_tls` v0.6.0 directly; nothing here imports or
+This module is the package's whole TLS boundary. It drives `sc_tls` v0.7.0 directly; nothing here imports or
 re-exports the LeanIn TLS adapter.
 
 **The session is shared trusted native code.** The pinned `sc-tls-lean` package owns the OpenSSL session over a
@@ -371,7 +371,7 @@ private partial def awaitCloseState (i : Impl) : Nat → LeanIn.Task.EAsync NetE
       match (← liftIO (i.closing.atomically do return (← get)) : CloseState) with
       | CloseState.closed failure => return some failure
       | _ =>
-          LeanIn.Task.EAsync.ofAsync (LeanIn.Runtime.sleep i.clock (Std.Time.Millisecond.Offset.ofNat 10))
+          LeanIn.Task.EAsync.ofAsync (LeanIn.Runtime.Time.sleep i.clock (Std.Time.Millisecond.Offset.ofNat 10))
           awaitCloseState i fuel
 
 /-- Publish one slot outcome, ignoring a refusal: a closed slot is the normal way a stopping pump's publication
@@ -623,7 +623,7 @@ private partial def awaitQuiet (i : Impl) : Nat → LeanIn.Task.EAsync NetError 
   | 0 => return false
   | fuel + 1 => do
       if (← liftIO (pumpFinished i)) && (← liftIO (writerFree i)) then return true
-      LeanIn.Task.EAsync.ofAsync (LeanIn.Runtime.sleep i.clock (Std.Time.Millisecond.Offset.ofNat 10))
+      LeanIn.Task.EAsync.ofAsync (LeanIn.Runtime.Time.sleep i.clock (Std.Time.Millisecond.Offset.ofNat 10))
       awaitQuiet i fuel
 
 /-- Release the session and the TCP socket, once, without a `close_notify`. Used by a failed establishment. -/
@@ -739,7 +739,7 @@ def close (t : Stream) : LeanIn.Task.EAsync NetError Unit := do
         -- first close parked. A timed-out write is cancelled; the socket close below cancels its native request,
         -- and nothing touches the session after that.
         let notified ← LeanIn.Task.EAsync.ofAsync
-          (LeanIn.Runtime.withTimeout i.clock (Std.Time.Millisecond.Offset.ofNat 1000) notify)
+          (LeanIn.Runtime.Time.withTimeout i.clock (Std.Time.Millisecond.Offset.ofNat 1000) notify)
         match notified with
         | none =>
             let cut ← capture (i.transport.close i.client)
@@ -1024,11 +1024,11 @@ def detachedLiveClock : LeanIn.Runtime.Clock :=
       let retireNow : IO Unit := do
         let retire ← retireRef.atomically do get
         retire
-      match ← LeanIn.Runtime.watchCancel ctx.cancel retireNow with
+      match ← LeanIn.Runtime.Leaf.watchCancel ctx.cancel retireNow with
       | none =>
           pure ()
       | some registration =>
-          let unwatch : IO Unit := LeanIn.Runtime.unwatchCancel ctx.cancel registration
+          let unwatch : IO Unit := LeanIn.Runtime.Leaf.unwatchCancel ctx.cancel registration
           let fire : IO Unit := do
             unwatch
             unless ← LeanIn.Task.Cancel.isSet ctx.cancel do

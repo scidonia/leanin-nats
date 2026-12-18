@@ -644,7 +644,7 @@ private def wss2Scenario (peer : ChannelPeers.WssPeer) (clock : Runtime.Clock)
           | .error (.tls (.connect message)) => return .observed trace (.refusedTls message)
           | .error other => return .observed trace (.refusedOther (renderChannelError other))
       match (← Task.EAsync.ofAsync
-          (Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 30000) phase)) with
+          (Runtime.Time.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 30000) phase)) with
       | none =>
         return .setup "the untrusted .wss phase did not finish within its setup bound"
       | some (.ok observation) => return observation
@@ -772,7 +772,7 @@ private def awaitC2Peer (tag : String) (clock : Runtime.Clock)
     (cell : Task.Task Unit) : Task.EAsync IO.Error Unit := do
   let wait : Task.EAsync IO.Error Unit := Task.EAsync.ofAsync (Task.Async.await cell)
   match (← Task.EAsync.ofAsync
-      (Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 30000) wait)) with
+      (Runtime.Time.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 30000) wait)) with
   | none => throw (IO.userError s!"{tag} did not settle within its setup bound")
   | some (.ok ()) => pure ()
   | some (.error error) => throw error
@@ -1698,7 +1698,7 @@ private def tcp3Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap
   let wait : Task.EAsync IO.Error Tcp3Step := Task.Async.await foreignTask
   let foreign ←
     match ← Task.EAsync.ofAsync
-        (Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 30000) wait) with
+        (Runtime.Time.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 30000) wait) with
     | none =>
       throw (IO.userError "the foreign-carrier step did not run within the driver's setup bound")
     | some (.ok step) => pure step
@@ -1710,7 +1710,7 @@ private def tcp3Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap
   let closeTask ← tcp3SpawnOn executor 0 (closeQuietly "TCP3" channel)
   let closeWait : Task.EAsync IO.Error Unit := Task.Async.await closeTask
   match ← Task.EAsync.ofAsync
-      (Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 30000) closeWait) with
+      (Runtime.Time.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 30000) closeWait) with
   | none =>
     throw (IO.userError "the owning-carrier close did not run within the driver's setup bound")
   | some (.ok ()) => pure ()
@@ -3914,7 +3914,7 @@ private def tlsStalledOutcome (tag : String) (clock : Runtime.Clock)
     awaitC2Peer tag clock cell
     return fault
   let bounded ← Task.EAsync.ofAsync
-    (Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 20000) phase)
+    (Runtime.Time.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 20000) phase)
   let fault ←
     match bounded with
     | none =>
@@ -4134,7 +4134,7 @@ channel ({renderChannelError error})")
     let faultRead ← captureOperation (Nats.Transport.LeanIn.Channel.read? fault)
     return (trace, controlChunks, controlRead, faultRead)
   let bounded ← Task.EAsync.ofAsync
-    (Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 20000) phase)
+    (Runtime.Time.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 20000) phase)
   -- The truncation leaves the fault's TLS session unable to finish its own
   -- shutdown, so its close is suppressed only when the captured fault read
   -- already reported the typed truncation; the control's close and every other
@@ -5219,7 +5219,7 @@ private def l1cRunBounded {Peer : Type} (tag : String)
     (runVirtualOnOwnerLoop harness executor start fun peer => do
       let bounded : Task.EAsync IO.Error (Except IO.Error (List C2Relation)) := do
         match ← Task.EAsync.ofAsync
-            (Runtime.withTimeout setupClock
+            (Runtime.Time.withTimeout setupClock
               (Std.Time.Millisecond.Offset.ofNat 120000)
               (body peer setupClock harness (Runtime.sharedPush executor))) with
         | none =>
@@ -5261,7 +5261,7 @@ private def l1cAwaitSpawnBounded {α : Type} (tag : String) (setupClock : Runtim
   let wait : Task.EAsync IO.Error α :=
     ⟨fun k ctx => (Task.Async.await handle).step k ctx⟩
   match ← Task.EAsync.ofAsync
-      (Runtime.withTimeout setupClock
+      (Runtime.Time.withTimeout setupClock
         (Std.Time.Millisecond.Offset.ofNat 30000) wait) with
   | none =>
     throw (IO.userError s!"{tag}: a public operation did not settle within its setup bound")
@@ -5316,7 +5316,7 @@ private def l1cCloseBounded (tag : String) (setupClock : Runtime.Clock)
   let close : Task.EAsync IO.Error (Except Nats.Transport.LeanIn.OperationError Unit) :=
     captureOperation (Nats.Transport.LeanIn.Channel.close channel)
   match ← Task.EAsync.ofAsync
-      (Runtime.withTimeout setupClock
+      (Runtime.Time.withTimeout setupClock
         (Std.Time.Millisecond.Offset.ofNat 30000) close) with
   | none =>
     throw (IO.userError s!"{tag}: the channel close did not settle within its setup bound")

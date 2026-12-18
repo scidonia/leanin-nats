@@ -157,7 +157,7 @@ private def ops {cap : Nat} (handle : Runtime.Handle LeanIn.Task.Item cap)
     runClient handle (Client.publish client subject ByteArray.empty)
   nextWithin := fun subscription timeoutMs => do
     let bounded : LeanIn.Task.Async (Option (Except ClientError (Option Nats.Msg))) :=
-      Runtime.withTimeout clock
+      Runtime.Time.withTimeout clock
         (Std.Time.Millisecond.Offset.ofNat timeoutMs)
         (Subscription.next subscription)
     match ← runClient handle bounded with

@@ -402,7 +402,7 @@ private def boundedBlocking {α : Type} (pool : Runtime.BlockingPool) (hooks : R
     (clock : Runtime.Clock) (milliseconds : Nat) (operation : String) (act : IO α) :
     Task.EAsync IO.Error (Option α) := do
   let job := Runtime.spawnBlockingE pool hooks act
-  let bounded := Runtime.withTimeout clock
+  let bounded := Runtime.Time.withTimeout clock
     (Std.Time.Millisecond.Offset.ofNat milliseconds) job
   match (← Task.EAsync.ofAsync bounded) with
   | none => pure none
@@ -1177,7 +1177,7 @@ from the two sockets, so a resolved cell is the expected refusal's teardown; a
 bound that expires with the caller still connected is not. -/
 private def awaitCallerEnd (clock : Runtime.Clock) (awaitDone : Task.Task Unit) :
     Task.EAsync IO.Error (Option Unit) :=
-  Task.EAsync.ofAsync (Runtime.withTimeout clock
+  Task.EAsync.ofAsync (Runtime.Time.withTimeout clock
     (Std.Time.Millisecond.Offset.ofNat 5000) (Task.Async.await awaitDone))
 
 /-- The untrusted connection's Upgrade detector. If the client refused the

@@ -2099,7 +2099,7 @@ private def sleepRetry (clock : LeanIn.Runtime.Clock)
   let target := Nats.Client.Recovery.retryDeadline policy now jitter
   let wait := if target ≤ now then 0 else target - now
   if wait == 0 then pure ()
-  else LeanIn.Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat wait)
+  else LeanIn.Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat wait)
 
 /-- The text an initial dial failure carries as an IO cause when the episode
 never established a connection. -/

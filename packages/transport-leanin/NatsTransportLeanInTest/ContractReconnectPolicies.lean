@@ -129,7 +129,7 @@ bound only keeps a missing event from hanging the run. -/
 private def awaitHandle {α : Type} (clock : Runtime.Clock) (milliseconds : Nat)
     (handle : Task.Task α) : Task.EAsync IO.Error (Option α) := do
   match ← Task.EAsync.ofAsync
-      (Runtime.withTimeout clock
+      (Runtime.Time.withTimeout clock
         (Std.Time.Millisecond.Offset.ofNat milliseconds) (Task.Async.await handle)) with
   | none => pure none
   | some value => pure (some value)
@@ -261,7 +261,7 @@ private partial def awaitArmUntil (clock : Runtime.Clock) (policy : PolicyClock)
     if now ≥ deadline then pure false
     else do
       Task.EAsync.ofAsync
-        (Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat 5))
+        (Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat 5))
       awaitArmUntil clock policy push kind ordinal deadline
 
 /-- Release the arm of `kind` with `ordinal`; `false` means it was never armed
@@ -290,7 +290,7 @@ private partial def awaitEventUntil (clock : Runtime.Clock)
     if now ≥ deadline then pure none
     else do
       Task.EAsync.ofAsync
-        (Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat 5))
+        (Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat 5))
       awaitEventUntil clock client deadline
 
 private def awaitEvent (clock : Runtime.Clock)
@@ -310,7 +310,7 @@ private partial def awaitAcceptsUntil (clock : Runtime.Clock) (peer : PolicyPeer
     if now ≥ deadline then pure false
     else do
       Task.EAsync.ofAsync
-        (Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat 5))
+        (Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat 5))
       awaitAcceptsUntil clock peer atLeast deadline
 
 private def awaitAccepts (clock : Runtime.Clock) (peer : PolicyPeer) (atLeast : Nat)

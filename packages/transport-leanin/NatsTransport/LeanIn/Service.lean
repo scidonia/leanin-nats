@@ -306,7 +306,7 @@ private partial def awaitSeamReleaseE (clock : LeanIn.Runtime.Clock) (name : Str
     | some "released" => pure ()
     | _ =>
       LeanIn.Task.EAsync.ofAsync
-        (LeanIn.Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat 1))
+        (LeanIn.Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat 1))
       awaitSeamReleaseE clock name deadlineMs
 
 private partial def awaitSeamReleaseA (clock : LeanIn.Runtime.Clock) (name : String)
@@ -317,7 +317,7 @@ private partial def awaitSeamReleaseA (clock : LeanIn.Runtime.Clock) (name : Str
     match value with
     | some "released" => pure ()
     | _ =>
-      let _ ← LeanIn.Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat 1)
+      let _ ← LeanIn.Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat 1)
       awaitSeamReleaseA clock name (remaining - 1)
 
 private def holdHandoff (handoffHold : Bool) (clock : LeanIn.Runtime.Clock) :
@@ -352,7 +352,7 @@ private def holdPublication (gate? : Option NatsTransport.Gate)
   | some gate => do
     LeanIn.Task.Async.ofIO
       (LeanIn.Task.Sync.Semaphore.release gate.publicationEntered wakePush)
-    let _ ← LeanIn.Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 20000)
+    let _ ← LeanIn.Runtime.Time.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 20000)
       (LeanIn.Task.Sync.Semaphore.acquire gate.publicationRelease)
     pure ()
 
@@ -395,7 +395,7 @@ private def withTimeoutE {ε α : Type} (clock : LeanIn.Runtime.Clock)
     (ms : Std.Time.Millisecond.Offset) (a : LeanIn.Task.EAsync ε α) :
     LeanIn.Task.EAsync ε (Option α) :=
   ⟨fun k ctx =>
-    (LeanIn.Runtime.withTimeout clock ms (show LeanIn.Task.Async (Except ε α) from a)).step
+    (LeanIn.Runtime.Time.withTimeout clock ms (show LeanIn.Task.Async (Except ε α) from a)).step
       (fun r ctx' =>
         match r with
         | none => k (.ok none) ctx'

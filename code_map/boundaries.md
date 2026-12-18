@@ -363,7 +363,7 @@ The core library does not provide these, and no theorem is about them:
   established loss and replays retained state using the shared pure
   `Nats.Client.Recovery` decisions. None of that is in the core, which has no
   socket, timer or retry loop. Its `tls://` and `wss://` routes are verified by
-  the package's own `Tls.lean` over the directly required `sc_tls` v0.6.0
+  the package's own `Tls.lean` over the directly required `sc_tls` v0.7.0
   session's OpenSSL bridge; the package supplies the carrier and adds no second protocol
   or service model. Its
   five service entry points — `Nats.Transport.LeanIn.Service.start`,
@@ -406,7 +406,7 @@ The core library does not provide these, and no theorem is about them:
   the same greeting, and `CONNECT` then declares `tls_required:true`. A plaintext
   carrier declares `tls_required:false`, and the core itself holds no certificate, key
   or cipher. The LeanIn `tls://` and `wss://` routes use the package's own
-  `Tls.lean` over the directly required `sc_tls` v0.6.0 session's OpenSSL
+  `Tls.lean` over the directly required `sc_tls` v0.7.0 session's OpenSSL
   bridge; its trust, chain and host-name decisions are OpenSSL's, so no theorem here covers
   them. The LeanIn channel contracts observed on the current pin are `tls1`–`tls8`,
   `wss1`–`wss3` and `wsf`; the client `tls` selector includes the ported
@@ -526,9 +526,9 @@ The phases that own these are phase 2b (the carrier boundary in
 `packages/transport-leanin`, whose client retries an established loss and
 replays retained state), phase 3 (the auth packages with the real signer and the
 observed server modes) and phase 4 (`packages/transport-leanin` carries all four
-schemes with the shared `Http.WebSocket` codecs over LeanIn v0.18.0's pinned TCP
+schemes with the shared `Http.WebSocket` codecs over LeanIn v0.22.1's pinned TCP
 carrier, with the package's own `Tls.lean` over the directly required `sc_tls`
-v0.6.0 session's OpenSSL bridge for its verified routes; the LeanIn client retries an
+v0.7.0 session's OpenSSL bridge for its verified routes; the LeanIn client retries an
 established loss and replays retained state through the shared
 `Nats.Client.Recovery` decisions, while client-certificate authentication is not
 in the tree)

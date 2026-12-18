@@ -474,8 +474,8 @@ private def awaitPeerPromise (hooks : Runtime.Hooks) (clock : Runtime.Clock)
     (milliseconds : Nat) (event : IO.Promise (Except IO.Error Unit)) :
     Task.EAsync IO.Error (Option Unit) := do
   match ← Task.EAsync.ofAsync
-      (Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat milliseconds)
-        (Runtime.awaitPromiseE hooks event)) with
+      (Runtime.Time.withTimeout clock (Std.Time.Millisecond.Offset.ofNat milliseconds)
+        (Runtime.Leaf.awaitPromiseE hooks event)) with
   | none => pure none
   | some (.ok ()) => pure (some ())
   | some (.error error) => throw error
@@ -593,7 +593,7 @@ private def runWithPeerLoop {Peer View α : Type} {cap : Nat} (tag : String)
 private def awaitHandle {α : Type} (clock : Runtime.Clock) (milliseconds : Nat)
     (handle : Task.Task α) : Task.EAsync IO.Error (Option α) := do
   match ← Task.EAsync.ofAsync
-      (Runtime.withTimeout clock
+      (Runtime.Time.withTimeout clock
         (Std.Time.Millisecond.Offset.ofNat milliseconds) (Task.Async.await handle)) with
   | none => pure none
   | some value => pure (some value)
@@ -601,7 +601,7 @@ private def awaitHandle {α : Type} (clock : Runtime.Clock) (milliseconds : Nat)
 /-- Sleep on the installed clock. -/
 private def sleepMs (clock : Runtime.Clock) (milliseconds : Nat) :
     Task.EAsync IO.Error Unit :=
-  Task.EAsync.ofAsync (Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat milliseconds))
+  Task.EAsync.ofAsync (Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat milliseconds))
 
 /-- The result of one public `Client.start` attempt: the client it handed back is
 closed again, so `ok` means the handshake completed and the release succeeded. -/

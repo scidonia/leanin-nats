@@ -137,8 +137,8 @@ attempted after that end is refused with the client's typed `Phase.closed`
 refusal before it can write.
 
 The runtime surface is LeanIn-native: the computations are `LeanIn.Task.EAsync`
-on typed error channels, the deadlines are `LeanIn.Runtime.withTimeout` and
-`LeanIn.Runtime.sleep` over the installed clock, the owner's queue, the command
+on typed error channels, the deadlines are `LeanIn.Runtime.Time.withTimeout` and
+`LeanIn.Runtime.Time.sleep` over the installed clock, the owner's queue, the command
 results and the mailboxes' wakeups are `LeanIn.Task.Sync` values, and no
 executor is owned here.
 -/
@@ -343,7 +343,7 @@ structure RecoveryClock where
 with a jitter sample derived from the same monotone source. -/
 def RecoveryClock.ofClock (clock : LeanIn.Runtime.Clock) : RecoveryClock :=
   { nowMs := do return (← clock.now) / 1000000
-    sleep := fun duration => LeanIn.Runtime.sleep clock duration }
+    sleep := fun duration => LeanIn.Runtime.Time.sleep clock duration }
 
 end Client.Testing
 
@@ -1037,7 +1037,7 @@ private def within {α : Type} (clock : LeanIn.Runtime.Clock) (milliseconds : Na
     (computation : LeanIn.Task.EAsync ClientError α) :
     LeanIn.Task.EAsync ClientError (Option α) := do
   let raced := LeanIn.Task.EAsync.ofAsync
-    (LeanIn.Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat milliseconds)
+    (LeanIn.Runtime.Time.withTimeout clock (Std.Time.Millisecond.Offset.ofNat milliseconds)
       computation)
   match ← raced with
   | none => pure none
@@ -1297,7 +1297,7 @@ private partial def awaitReleased (clock : LeanIn.Runtime.Clock) (remaining : Na
     | some "released" => pure ()
     | _ => do
       LeanIn.Task.EAsync.ofAsync
-        (LeanIn.Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat 1))
+        (LeanIn.Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat 1))
       awaitReleased clock (remaining - 1)
 
 /-- Perform the one real channel release, reporting its typed failure. A client
@@ -1474,7 +1474,7 @@ private partial def holdLoop (clock : LeanIn.Runtime.Clock) (remaining : Nat) :
   if remaining == 0 then pure ()
   else if ← released then pure ()
   else do
-    LeanIn.Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat 1)
+    LeanIn.Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat 1)
     holdLoop clock (remaining - 1)
 
 /-- Pause until the driver's `release`. The wait sleeps on the live LeanIn clock
@@ -2949,7 +2949,7 @@ def request (client : Client) (subject : String) (payload : ByteArray)
         | .ok .done => pure (next, .ok handle)
   LeanIn.Task.background do
     LeanIn.Task.EAsync.ofAsync
-      (LeanIn.Runtime.sleep client.clock (Std.Time.Millisecond.Offset.ofNat timeoutMs))
+      (LeanIn.Runtime.Time.sleep client.clock (Std.Time.Millisecond.Offset.ofNat timeoutMs))
     submitTransition client (applyRequestTimeout client · handle)
   LeanIn.Task.EAsync.ofAsync (ResultCell.await cell)
 
@@ -3006,7 +3006,7 @@ def flush (client : Client) (timeoutMs : Nat := 5000) :
         | .ok .done => pure (next, .ok id)
   LeanIn.Task.background do
     LeanIn.Task.EAsync.ofAsync
-      (LeanIn.Runtime.sleep client.clock (Std.Time.Millisecond.Offset.ofNat timeoutMs))
+      (LeanIn.Runtime.Time.sleep client.clock (Std.Time.Millisecond.Offset.ofNat timeoutMs))
     submitTransition client (fun engine => applyFlushTimeout engine id timeoutMs)
   match ← LeanIn.Task.EAsync.ofAsync (ResultCell.await cell) with
   | .ok () => pure ()
@@ -3084,7 +3084,7 @@ def drain (client : Client) (timeoutMs : Nat := 5000) :
   let remaining := if now ≥ deadline then 0 else deadline - now
   LeanIn.Task.background do
     LeanIn.Task.EAsync.ofAsync
-      (LeanIn.Runtime.sleep client.clock (Std.Time.Millisecond.Offset.ofNat remaining))
+      (LeanIn.Runtime.Time.sleep client.clock (Std.Time.Millisecond.Offset.ofNat remaining))
     submitTransition client (applyDrainDeadline client)
   match ← LeanIn.Task.EAsync.ofAsync (ResultCell.await cell) with
   | .ok () => pure ()
@@ -3301,7 +3301,7 @@ sleeps, and the sleep never outlives the remaining budget. -/
 private def fetchPollQuantumMs : Nat := 5
 
 /-- The number of nanoseconds in one millisecond, the unit a clock's `now` reads
-in and a `Runtime.sleep` offset is stated in. -/
+in and a `Runtime.Time.sleep` offset is stated in. -/
 private def nanosecondsPerMillisecond : Nat := 1_000_000
 
 /-- Finish a fetch at its local deadline: take every reply the mailbox has
@@ -3366,7 +3366,7 @@ private partial def fetchReceive (client : Client) (subscription : Subscription)
         else
           throw (← fetchEndedError client)
       | .empty =>
-        -- The remaining budget is nanoseconds; `Runtime.sleep` takes whole
+        -- The remaining budget is nanoseconds; `Runtime.Time.sleep` takes whole
         -- milliseconds. Rounding up sleeps at most one millisecond past the
         -- deadline and never zero, so an idle receive does not busy-spin.
         let remaining := deadline - now
@@ -3376,7 +3376,7 @@ private partial def fetchReceive (client : Client) (subscription : Subscription)
         let quantum :=
           if roundedUp < fetchPollQuantumMs then roundedUp else fetchPollQuantumMs
         (LeanIn.Task.EAsync.ofAsync
-          (LeanIn.Runtime.sleep client.fetchClock
+          (LeanIn.Runtime.Time.sleep client.fetchClock
             (Std.Time.Millisecond.Offset.ofNat quantum)) :
           LeanIn.Task.EAsync ClientError Unit)
         fetchReceive client subscription deadline state

@@ -576,7 +576,7 @@ private def settlePong (client : Client α) (stop : LeanIn.Task.Task Unit)
       let mut index := 1
       for watcher in watchers do
         if winner != index then
-          liftIO (LeanIn.Runtime.cancel client.hooks watcher push (.ok ()))
+          liftIO (LeanIn.Runtime.Leaf.cancel client.hooks watcher push (.ok ()))
         index := index + 1
       if winner == 0 then
         liftIO (clearPongSend client)
