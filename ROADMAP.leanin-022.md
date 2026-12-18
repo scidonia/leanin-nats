@@ -14,22 +14,39 @@ v0.23.0 adds the `WebSocketLeanin.Socket` byte-stream view and its contracts.
 
 This roadmap converges `packages/transport-leanin` onto those primitives:
 - the dispatch model's handoffs move onto the lane-handoff family (proper
-  multiplexing);
-- the runtime has one long-lived connection: a `Connection` owns one socket,
-  one `Nats.Client.Session`, one reconnect policy and one owner loop, serving
-  both client work and durable handler registrations; the separate client live
-  engine is retired in favour of the dispatch episode engine;
-- that one connection engine's owner loop is compiled `async def` machines
-  (machine-compiled defunctionalization);
-- client and service work are short-lived non-owning handles over the
-  connection: a `Client` handle carries deterministic defaults (checked default
-  headers, request timeout, subscription options, optional subject prefix) and
-  a `Service` handle registers durable handler subscriptions with its own
-  defaults; closing either releases only its own work, never the connection;
+  multiplexing) - retained as a reusable primitive, not the default service
+  dispatch path under the per-worker connection model below;
+- **one born-pinned connection per NATS-using worker** (N connections for N
+  workers, typically cores; a localhost leaf node): each worker's connection is
+  owned by a long-lived pinned body dialled through `Runtime.connectPinned`
+  and carries both that worker's client work and its durable service
+  registrations, with its own session, reconnect policy and owner-lane loop;
+  the single-owner dispatch engine and the separate client live engine are
+  retired in favour of this per-worker connection engine;
+- ordinary messages need no cross-worker handoff: read, protocol parse,
+  session state, pending request/reply state, subscription queues and handler
+  execution run on the connection's worker; worker identity is read at the
+  use site from `Ctx.currentOwnerLane?` (a downstream `Task.Async` accessor
+  over the public `Ctx` until LeanIn exports a public machine-awaitable
+  accessor) and a program-owned table keyed by it selects the worker's
+  connection;
+- services across workers are per-worker subscription instances in a shared
+  NATS queue group (the server load-balances deliveries), with separate
+  subscriptions for fan-out and one connection for ordered/stateful services;
+  JetStream consumers are server-side and shared across connections;
+- each worker's connection engine loop is compiled `async def` machines
+  (machine-compiled defunctionalization), inside the `connectPinned` body on
+  its worker;
+- client and service work are short-lived non-owning, worker-bound handles
+  over that worker's connection: a `Client` handle carries defaults (checked
+  default headers, request timeout, subscription options, optional subject
+  prefix) and a `Service` handle registers durable handler subscriptions with
+  its own defaults; closing either releases only its own work, never the
+  connection;
 - the WebSocket layer adopts the Socket-pattern view on our own carrier, and
   the service handles gain `ws`/`wss` carriers;
 - handler machines gain true-during publish and awaited NATS/HTTP capabilities
-  through the same connection's `Client` handle.
+  through its worker's `Client` handle.
 
 ## 2. Items
 
@@ -37,12 +54,12 @@ This roadmap converges `packages/transport-leanin` onto those primitives:
 | --- | --- | --- | --- |
 | B1 | Pin bump | Standard | LeanIn v0.22.1, sc-http-lean v0.23.0 and sc_tls v0.7.0 are pinned in every flake, lakefile, manifest and example, the toolchain pairing is consistent, and the gate is green on the migrated API. |
 | H1 | Dispatch handoffs on the lane-handoff primitives | Assurance | The dispatch episode's handoffs run on `LaneHandoff.Mpsc`/`SharedWake`/`ParkedLane` with the hand-built mutex/condvar/Channel scaffolding deleted; dispatch and service selector unions stay green. |
-| U1 | One connection engine: client and service work over one connection | Assurance | A long-lived `Connection` owns one socket, session, reconnect policy and owner loop; client operations and durable service registrations run over it; service routes register on the connection instead of dialing their own; the separate client live engine is retired. |
-| M1 | Compiled-machine connection engine loop | Assurance | The unified connection engine's owner loop, reader and handshake walk are compiled `async def` machines over `PinnedConn`/machine-await; the typed two-outcome exit feeds the existing retry loop; selectors stay green. |
-| F1 | Connection, Client and Service handles | Assurance | The owning handle is `Connection` (long-lived, reconnects under the same handle); short-lived `Client` and `Service` handles over it carry checked default headers, request timeout, subscription options, subject prefix and service-registration defaults; defaults merge per exact header name and apply to handler-issued operations; closing a handle releases only its own work. |
-| S1 | Machine handler capabilities | Assurance | A service handler machine can publish true-during, await a NATS request/reply and an HTTP exchange on its own carrier through a capability environment; delivery failures are typed and scoped. |
+| U1 | One connection engine per worker: client and service work on the worker's connection | Assurance | Each NATS-using worker owns one born-pinned connection (`Runtime.connectPinned`, long-lived body, per-episode retry) carrying both its client operations and durable service registrations; service instances across workers register in shared queue groups; worker identity is read at use from `Ctx.currentOwnerLane?`; the single-owner dispatch engine and the separate client live engine are retired. |
+| M1 | Compiled-machine per-worker connection engine loop | Assurance | The per-worker connection engine's owner/connection loop and local dispatch run as compiled `async def` machines inside the `connectPinned` body over `PinnedConn`/machine-await; the typed two-outcome exit feeds the retry loop; selectors stay green. |
+| F1 | Worker-bound Connection, Client and Service handles | Assurance | `Connection` is the worker-bound long-lived connection owner (one per NATS-using worker, with a program-level registry for lifecycle); short-lived worker-bound `Client` and `Service` handles over it carry checked default headers, request timeout, subscription options, subject prefix and service-registration defaults; defaults merge per exact header name and apply to handler-issued operations; closing a handle releases only its own work and a handle used off its worker is refused. |
+| S1 | Machine handler capabilities | Assurance | A service handler machine can publish true-during, await a NATS request/reply on its worker's connection and an HTTP exchange on its own carrier through a capability environment; delivery failures are typed and scoped. |
 | W1 | WebSocket socket view on our carrier | Standard | The WebSocket layer exposes the sc-http Socket-pattern view over our own carrier, with retained suffix, close codes, stop/deadline composition and typed write-after-close; WS/WSS selectors stay green. |
-| W2 | `ws`/`wss` service carriers | Assurance | All five service routes serve over `ws://` and `wss://` through the socket view and the unified connection engine; the scheme-refusal contract is re-derived red-first. |
+| W2 | `ws`/`wss` service carriers | Assurance | All five service routes serve over `ws://` and `wss://` through the socket view and the per-worker connection engine; the scheme-refusal contract is re-derived red-first. |
 
 Dependency shape: B1 is the root. After B1, H1 and W1 run concurrently. U1
 follows H1. After U1, F1 and M1 run concurrently. W2 follows W1 and M1; S1
@@ -50,17 +67,23 @@ follows M1 and F1. S1 and W2 both touch the service files and serialize (S1
 before W2), with F1 ordered before both; all other overlap is advisory
 (reader pages).
 
+H1 predates the per-worker connection decision: its lane-handoff result is
+retained as a reusable primitive (for any shared-connection or offload
+boundary), but under the per-worker model the core service path no longer
+needs the cross-lane dispatch it was built for; U1 reshapes the engine around
+per-worker connections and records what remains of H1's surface.
+
 ## 3. Interfaces
 
 - `PINS` (owner B1): the LeanIn v0.22.1 / sc-http-lean v0.23.0 / sc_tls
   v0.7.0 pin set. Every other item consumes it.
 - `HOFF` (owner H1): the dispatch handoff surface on the LeanIn lane-handoff
   primitives (`Dispatch.lean`). Consumed by U1, S1, W2.
-- `ENGINE` (owner U1): the one connection engine surface - connection, client
-  operations and durable registrations (`Client.lean`, `Dispatch.lean`).
-  Consumed by M1, F1, S1, W2.
-- `COMPILED` (owner M1): the compiled-machine connection engine loop
-  (`Dispatch.lean`). Consumed by S1, W2.
+- `ENGINE` (owner U1): the per-worker connection engine surface - the
+  worker-bound connection, client operations and durable registrations
+  (`Client.lean`, `Dispatch.lean`). Consumed by M1, F1, S1, W2.
+- `COMPILED` (owner M1): the compiled-machine per-worker connection engine
+  loop (`Dispatch.lean`). Consumed by S1, W2.
 - `SOCKET` (owner W1): the WebSocket socket-pattern byte-stream view over our
   carrier (`WebSocket.lean`). Consumed by W2.
 
@@ -69,21 +92,62 @@ before W2), with F1 ordered before both; all other overlap is advisory
 - The gate is `nix flake check`. The workspace gate `scripts/check.sh` (with
   `scripts/check-slow.sh` for the slow selectors) and the item selectors are
   the runtime evidence; every item's final bytes carry both.
-- Terminology and model: `Connection` is the long-lived owning handle (opened
-  once, reconnects under the same handle for the program's lifetime); `Client`
-  and `Service` are short-lived, cheap, non-owning handles over it for client
-  work and durable handler work. Today the connection-level handle is named
-  `Client` (with `Service.start*` taking it only as a config/lifetime source
-  and dialing a second episode connection); U1 removes the second connection
-  and F1 renames the owner to `Connection`, frees `Client` for the short-lived
-  handle, adds `Service` (`Connection.client` / `Connection.service`), and
-  settles the shared error type's name (`ClientError` today). Defaults live on
-  the Client/Service handles and apply to handler-issued operations through the
-  Service's Client.
-- `WebSocketLeanin` (the sc-http-leanin package) stays undepended: its package
-  name collides with ours, its carrier is not injectable, and it would pull its
-  own sc_tls. W1 adopts the Socket-pattern surface on our own carrier instead.
-- LeanIn's `LeanIn.Async.Service` shell stays out; we keep the dispatch model.
+- Repository/project name: the repository is `scidonia/leanin-nats` and the
+  Lake packages are `leanin-nats`, `leanin-nats-auth`, `leanin-nats-auth-nkey`
+  and `leanin-nats-transport` (directories and Lean namespaces unchanged).
+- Per-worker connection model (decided after discussion with sc-http-lean and
+  the LeanIn agent): NATS server is connection-agnostic, so the server is the
+  multiplexer. Each NATS-using worker owns one born-pinned connection
+  (`Runtime.connectPinned`, one long-lived pinned body per worker, an outer
+  retry loop re-dialing per episode and consuming the typed `.done`/`.lost`
+  `PinnedBodyExit`); `connectPinned` is called from a pinned task/body after
+  carriers are running, never from `startCarriersWith`'s `onStart` hook (which
+  runs before loop registration and has no owner-lane identity). Handlers are
+  non-blocking, so a parked handler yields its worker and the connection loop
+  keeps reading. A worker's table of connections is keyed by
+  `Ctx.currentOwnerLane?` (executor token + normalized worker; a plain
+  worker-index array suffices for a single executor), read at the step where
+  the connection is selected, never captured across awaits/rebinds; an unbound
+  context fails loudly; request/reply and subscribed tasks are pinned to their
+  worker, while fire-and-forget publish may use the current worker's
+  connection. `Ctx.worker?` is scheduling metadata only; `connectPinned` and
+  owner-lane guards compare `currentOwnerLane?`. LeanIn has no per-worker
+  ambient environment slot today; the LeanIn agent offered a small follow-up
+  for public `Async.worker?`/`Async.currentOwnerLane?` accessors (not in 0.25;
+  a downstream `Task.Async` accessor over the public `Ctx` works now).
+- Upstream LeanIn prerequisite: the public machine-awaitable
+  current-worker/current-lane accessor pair (`Async.worker?`,
+  `Async.currentOwnerLane?`) is LeanIn work still to land, not in 0.25. U1/F1
+  use the downstream `Task.Async` accessor over the public `Ctx` until it
+  exists; if we require the supported LeanIn surface instead, U1/F1 wait on
+  that follow-up. It is an external dependency, not an item in this DAG.
+- Service topology under per-worker connections: a logical service across
+  workers is one local registration per worker's connection sharing a NATS
+  queue group (the server picks exactly one worker per message; no per-subject
+  ordering across group members); separate subscriptions give fan-out to every
+  worker; ordered/stateful services stay on one worker's connection or
+  partition by subject; JetStream durable consumer state is server-side and
+  shared across worker connections (ack/redelivery per connection audited).
+- Terminology and model: `Connection` is the worker-bound owning handle for one
+  born-pinned connection (reconnects under the same handle for its worker's
+  lifetime; a program-level set/registry drains/closes all worker connections);
+  `Client` and `Service` are short-lived, cheap, non-owning, worker-bound
+  handles over that worker's Connection for client work and durable handler
+  work. Today the connection-level handle is named `Client` (with
+  `Service.start*` taking it only as a config/lifetime source and dialing a
+  second episode connection); U1 replaces the single-owner engine with the
+  per-worker connection engine, and F1 renames the owner to `Connection`,
+  frees `Client` for the short-lived handle, adds `Service`
+  (`Connection.client` / `Connection.service`), and settles the shared error
+  type's name (`ClientError` today). Defaults live on the Client/Service
+  handles and apply to handler-issued operations through the Service's Client.
+- `WebSocketLeanin` (the sc-http-leanin package) stays undepended: the
+  package-name collision was removed by the `leanin-nats-transport` rename,
+  but its carrier is the sc-http-leanin `transport-leanin` package (not
+  injectable) and would pull its own sc_tls. W1 adopts the Socket-pattern
+  surface on our own carrier instead.
+- LeanIn's `LeanIn.Async.Service` shell stays out; we keep our own service
+  model over the per-worker connections.
 - `Pinned.race2` is retired in LeanIn v0.20.0; B1 migrates any consumer and
   the next-wave items use the machine-await composition / `Runtime.select`.
 - The proof-adoption issues (#112, #113, #114) and h2 remain outside this
@@ -122,7 +186,7 @@ before W2), with F1 ordered before both; all other overlap is advisory
     },
     {
       "id": "ENGINE",
-      "name": "one connection engine surface: connection, client operations and durable registrations",
+      "name": "per-worker connection engine surface: worker-bound connection, client operations and durable registrations",
       "owner": "U1",
       "surface": [
         "packages/transport-leanin/NatsTransport/LeanIn/Client.lean",
@@ -131,7 +195,7 @@ before W2), with F1 ordered before both; all other overlap is advisory
     },
     {
       "id": "COMPILED",
-      "name": "compiled-machine connection engine loop",
+      "name": "compiled-machine per-worker connection engine loop",
       "owner": "M1",
       "surface": [
         "packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean"
@@ -220,8 +284,8 @@ before W2), with F1 ordered before both; all other overlap is advisory
     },
     {
       "id": "U1",
-      "title": "One connection engine: client and service work over one connection",
-      "outcome": "A long-lived Connection owns one connection episode and serves both the general client operations (publish, request/reply, pull subscriptions, fetch, JetStream, flush, events/reconnect) and durable handler registrations on that same connection: the service routes register their subscriptions on the connection's engine instead of dialing a separate connection from the caller's config, one Nats.Client.Session and one reconnect policy cover everything, closing the Connection ends every registration, and draining a responder leaves the Connection serving. The separate Client.lean live engine is retired in favour of the dispatch episode engine.",
+      "title": "One connection engine per worker: client and service work on the worker's connection",
+      "outcome": "Each NATS-using worker owns one born-pinned connection with its own Nats.Client.Session, reconnect policy and owner-lane loop, dialled by a long-lived pinned body on that worker through Runtime.connectPinned (an outer retry loop re-dials per episode and consumes the typed .done/.lost PinnedBodyExit). The worker's connection serves both client operations (publish, request/reply, pull subscriptions, fetch, JetStream, flush, events) and durable handler registrations; service registrations are per-worker instances, load-balanced across worker connections by NATS queue groups (separate subscriptions for fan-out), with ordered/stateful services on one worker's connection. Ordinary messages need no cross-worker handoff: read, protocol parse, session state, pending request/reply state, subscription queues and handler execution run on the connection's worker; worker identity is read at the use site from Ctx.currentOwnerLane? (executor token + normalized worker; a downstream Task.Async accessor over the public Ctx until LeanIn exports a public machine-awaitable accessor), a program-owned table keyed by it selects the worker's connection, unbound contexts fail loudly, request/subscription tasks are pinned to their worker, and fire-and-forget publish may use the current worker's connection. The single-owner dispatch engine (Dispatch.lean homes/return channel/blocking pools) and the separate Client.lean live engine are retired in favour of this per-worker connection engine; worker/executor stop surfaces as .lost/closed on that worker's connection, and reconnect is per worker connection.",
       "dependsOn": [
         "H1"
       ],
@@ -276,19 +340,19 @@ before W2), with F1 ordered before both; all other overlap is advisory
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
-        "one server connection: a program opens one Connection and both a client request and a started service route run over it, holding exactly one nats-server connection (server log/trace audit), where the base holds two (the client connection plus the responder episode)",
-        "the client, service and dispatch selector unions stay green on the single engine: service 51, machine 13, drain 27, failure 21, wildcard 9, overlap 9; client tcp/ws/lifecycle/errors/cross-call/released-loop/fetch and slow tls/wss; reconnect-replay/reconnect-controls; dispatch ar/ha/hc/hb/hw/hf/hq/hd/ec",
-        "a handler-issued request on the service's own Connection completes while the handler is off the owner lane, and a handler's request/reply does not hold the connection's dispatch loop",
-        "Responder.drain stops only that registration while the Connection keeps serving requests, and Connection.close ends the connection and all its registrations",
-        "no per-responder dedicated executor/carrier loop remains in Service.lean's route start",
+        "N connections for N NATS-using workers: each worker dials its own born-pinned connection from a long-lived Runtime.connectPinned body started on that worker after carriers run (server connection audit shows one connection per worker, owned by it), where the base dials a separate responder episode connection from the client's config",
+        "worker-local client and service work runs on the worker's connection: a request/reply's inbox and pending state live on the requester's connection and a handler on the same worker serves without a cross-worker handoff; worker identity is read at the use site from Ctx.currentOwnerLane? (a downstream Task.Async accessor over the public Ctx until LeanIn exports a public machine-awaitable accessor), an unbound context fails loudly, and a handle used off its worker is refused",
+        "services across workers are per-worker subscriptions on each worker's connection in one NATS queue group, and the server distributes one delivery per message; separate subscriptions fan out to every worker; an ordered/stateful service stays on one worker's connection; reconnect is per worker connection through the typed .done/.lost exit and a stopped worker closes its connection",
+        "the client, service and dispatch selector unions stay green on the per-worker engine: service 51, machine 13, drain 27, failure 21, wildcard 9, overlap 9; client tcp/ws/lifecycle/errors/cross-call/released-loop/fetch and slow tls/wss; reconnect-replay/reconnect-controls; dispatch ar/ha/hc/hb/hw/hf/hq/hd/ec",
+        "no single-owner dispatch homes/return-channel or per-responder dedicated executor/carrier loop remains in Service.lean's route start; the old Client.lean live engine is retired",
         "nix flake check, scripts/check.sh (env -u CI) and scripts/check-slow.sh exit 0"
       ],
-      "commit": "transport-leanin: one connection engine for client work and services"
+      "commit": "transport-leanin: one connection engine per worker"
     },
     {
       "id": "M1",
-      "title": "Compiled-machine connection engine loop",
-      "outcome": "The unified connection engine's owner loop, live reader and handshake walk in Dispatch.lean are compiled async def machines (per-function state type, step and run, awaited through the machine-await forms) instead of hand-written CPS partial def chains; the plain-TCP carrier dials through Runtime.connectPinned and runs the owner loop as a PinnedConn-carried pinned-body machine whose typed two-outcome exit feeds the existing retry loop, while the TLS carrier runs the same compiled loop over its verified stream adapter; the client, service and dispatch selector unions stay green.",
+      "title": "Compiled-machine per-worker connection engine loop",
+      "outcome": "Each worker's connection engine runs its owner/connection loop and local dispatch as compiled async def machines (per-function state type, step and run, awaited through the machine-await forms) instead of hand-written CPS partial def chains: the long-lived Runtime.connectPinned body is a PinnedConn-carried pinned-body machine that owns the worker's connection for its lifetime and drives session reads, subscriptions, pending request/reply state and local handler dispatch; an outer retry loop consumes the typed .done/.lost PinnedBodyExit and re-dials per episode; the TLS carrier runs the same compiled loop over its verified stream adapter; the client, service and dispatch selector unions stay green.",
       "dependsOn": [
         "U1"
       ],
@@ -310,17 +374,17 @@ before W2), with F1 ordered before both; all other overlap is advisory
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
-        "the engine's owner loop, live reader and handshake walk are async def declarations whose emitted state type, step and run exist in Dispatch.lean, and no hand-written CPS partial def loop remains on the owner path",
+        "the per-worker connection engine's owner/connection loop and local dispatch are async def declarations whose emitted state type, step and run exist in Dispatch.lean, and no hand-written CPS partial def loop remains on the owner path",
         "the client selectors (tcp, ws, lifecycle, errors, cross-call, released-loop, fetch, slow tls/wss, reconnect-replay, reconnect-controls), the dispatch driver's ar/ha/hc/hb/hw/hf/hq/hd/ec and the service driver's service, machine, drain, failure, wildcard and overlap selectors stay green at rows 51/13/27/21/9/9 on the final bytes",
-        "the plain-TCP episode dials through Runtime.connectPinned with the owner loop as a PinnedConn-carried body, and its typed exit reaches the retry loop; the TLS episode runs the same compiled loop over its verified stream adapter",
+        "each worker's long-lived Runtime.connectPinned body is a PinnedConn-carried machine, and its typed exit reaches the retry loop; the TLS carrier runs the same compiled loop over its verified stream adapter",
         "nix flake check, scripts/check.sh (env -u CI) and scripts/check-slow.sh exit 0"
       ],
-      "commit": "transport-leanin: compile the connection engine loop as machines"
+      "commit": "transport-leanin: compile the per-worker connection engine loop as machines"
     },
     {
       "id": "F1",
-      "title": "Connection, Client and Service handles",
-      "outcome": "A Connection remains the long-lived sealed connection owner (today's Client, renamed): it is opened once for the program's lifetime, carries the endpoint, credential, signer, inbox id, connect deadline and reconnect configuration, and reconnects under the same handle. Connection.client : Connection -> Client.Config -> Client returns a cheap short-lived Client handle whose defaults - checked default headers, default request timeout, default subscription Nats.Options and an optional subject prefix - layer over per-call arguments and are independent per Client; Connection.service : Connection -> Service.Config -> Service returns a cheap short-lived Service handle registering durable handler subscriptions (exact, wildcard, queue-group, IO or machine route) on the same Connection with its defaults (subscription options, queue group, and the Client defaults its handlers' outbound operations use). Client handles publish/request/subscribe/fetch/JetStream; Service handles serve and drain their registrations; closing a Client or Service releases only its own subscriptions, registrations and in-flight work and never closes the Connection, while Connection.close ends everything; default headers merge per exact byte name (the call's entries win; remaining defaults keep declared order; duplicates preserved) and apply to messages published through that Client, including a service handler's queued respondWithPublish publications. A checked header-block from-pairs builder (keyValid/valueValid, duplicates kept) lives in the new core module Nats/Headers/Builder.lean.",
+      "title": "Worker-bound Connection, Client and Service handles",
+      "outcome": "A Connection is the worker-bound long-lived connection owner for one born-pinned connection (today's Client, renamed): it is created on its worker from that worker's Runtime.connectPinned body, carries the endpoint, credential, signer, inbox id, connect deadline and reconnect configuration, reconnects under the same handle, and is selected at the use site by Ctx.currentOwnerLane? (a downstream Task.Async accessor over the public Ctx until LeanIn exports a public machine-awaitable accessor); a program-owned registry of worker connections provides program-level drain/close across all worker connections. Connection.client : Connection -> Client.Config -> Client returns a cheap short-lived worker-bound Client handle whose defaults - checked default headers, default request timeout, default subscription Nats.Options and an optional subject prefix - layer over per-call arguments and are independent per Client; Connection.service : Connection -> Service.Config -> Service returns a cheap short-lived worker-bound Service handle registering durable handler subscriptions (exact, wildcard, queue-group, IO or machine route) on the same worker connection with its defaults (subscription options, queue group, and the Client defaults its handlers' outbound operations use). Client handles publish/request/subscribe/fetch/JetStream; Service handles serve and drain their registrations; passing a Client or Service handle to another worker is refused, closing a Client or Service releases only its own subscriptions, registrations and in-flight work and never closes the Connection, while Connection.close ends that worker connection and its registrations and a program-level close/drain ends all worker connections; default headers merge per exact byte name (the call's entries win; remaining defaults keep declared order; duplicates preserved) and apply to messages published through that Client, including a service handler's queued respondWithPublish publications. A checked header-block from-pairs builder (keyValid/valueValid, duplicates kept) lives in the new core module Nats/Headers/Builder.lean.",
       "dependsOn": [
         "U1"
       ],
@@ -375,17 +439,17 @@ before W2), with F1 ordered before both; all other overlap is advisory
       "workflow": "build-first",
       "evidence": [
         "a published message carries the Client handle's default headers merged with the call's headers: an exact-name entry in the call wins, other default names survive in declared order, duplicates are preserved; a request and a handler's queued respondWithPublish publication use the same merge",
-        "two Client handles over one Connection keep independent defaults; passing a Client or Service handle to another task carries its defaults; neither handle can close or drain the Connection, and closing one releases only its own subscriptions, registrations and in-flight work while the Connection keeps serving",
-        "a program opens one Connection; a Client handle issues a request and a Service handle serves on the same server connection; reconnect-replay and reconnect-controls stay green under the same Connection handle",
+        "two Client handles over one worker-bound Connection keep independent defaults; a Client or Service handle used on another worker (including a rebound task) is refused and an unbound context has no connection; neither handle can close or drain the Connection, and closing one releases only its own subscriptions, registrations and in-flight work while the worker's Connection keeps serving",
+        "a program opens one Connection per NATS-using worker on that worker; a Client handle issues a request and a Service handle serves on the same worker's connection; reconnect-replay and reconnect-controls stay green under the same Connection handle",
         "the core checked header builder accepts valid pairs and refuses invalid key/value bytes with the existing validation rules, preserving duplicates and order",
         "the client, service and JetStream selector unions stay green on the final bytes; nix flake check, scripts/check.sh (env -u CI) and scripts/check-slow.sh exit 0"
       ],
-      "commit": "transport-leanin: Connection, Client and Service handles"
+      "commit": "transport-leanin: worker-bound Connection, Client and Service handles"
     },
     {
       "id": "S1",
       "title": "Machine handler capabilities: true-during publish and awaited operations",
-      "outcome": "A service handler is an async def compiled machine that can await NATS operations on its own carrier while it runs: it can publish during execution so a peer observes the bytes before the reply (a local submit failure is visible to the handler and can condition its answer), await a NATS request/reply, and await a real HTTP exchange through a supplied capability environment carrying the NATS Client handle (the Service's client), HTTP pool, clock and handler-local push; the handler's continuation resumes on its carrier, a per-delivery failure is typed to the handler and the connection keeps serving; the deferred FIFO contract remains a compatibility fallback.",
+      "outcome": "A service handler is an async def compiled machine that can await NATS operations on its worker's connection while it runs: it can publish during execution so a peer observes the bytes before the reply (a local submit failure is visible to the handler and can condition its answer), await a NATS request/reply on its worker's connection (no cross-worker hop), and await a real HTTP exchange through a supplied capability environment carrying the worker-bound NATS Client handle (the Service's client), HTTP pool, clock and handler-local push; the handler's continuation resumes on its worker, a per-delivery failure is typed to the handler and the worker's connection keeps serving; the deferred FIFO contract remains a compatibility fallback.",
       "dependsOn": [
         "M1",
         "F1"
@@ -419,7 +483,7 @@ before W2), with F1 ordered before both; all other overlap is advisory
       "workflow": "build-first",
       "evidence": [
         "a handler machine publishes during execution and a peer observes the published bytes before the reply in the handler's own interleaving; a local submit failure is visible to the handler and can condition its answer",
-        "a handler machine awaits a NATS request/reply and a real sc-http-lean HTTP exchange on its own carrier and its continuation resumes on that carrier; two carriers' handlers both complete and drain settles",
+        "a handler machine awaits a NATS request/reply on its worker's connection and a real sc-http-lean HTTP exchange on its own carrier and its continuation resumes on its worker/that carrier; two workers' handlers both complete and drain settles",
         "the service, machine, drain, failure, wildcard and overlap selectors and the dispatch selector suite stay green on the final bytes",
         "nix flake check, scripts/check.sh (env -u CI) and scripts/check-slow.sh exit 0"
       ],
@@ -473,7 +537,7 @@ before W2), with F1 ordered before both; all other overlap is advisory
     {
       "id": "W2",
       "title": "ws and wss service carriers",
-      "outcome": "All five service routes start and serve over ws:// and wss:// endpoints as well as tcp:// and tls://: the typed unsupportedScheme refusal is replaced by a dispatched service registration through the socket view and the unified connection engine, with the scheme-refusal contract re-derived red-first and the dispatch and service selector unions plus new ws/wss route contracts green.",
+      "outcome": "All five service routes start and serve over ws:// and wss:// endpoints as well as tcp:// and tls://: the typed unsupportedScheme refusal is replaced by a service registration on the worker's connection through the socket view and the per-worker connection engine, with the scheme-refusal contract re-derived red-first and the dispatch and service selector unions plus new ws/wss route contracts green.",
       "dependsOn": [
         "W1",
         "M1"
