@@ -19,7 +19,7 @@ accept all four).
 | file | what it is |
 |---|---|
 | `NatsTransport/LeanIn/Channel.lean` | the one socket value: `Endpoint`, `connect`, `read?`, the cancelable `readCancelable?`, `write` and `close` over the pinned LeanIn TCP client, this package's verified TLS stream and the shared WebSocket layer |
-| `NatsTransport/LeanIn/WebSocket.lean` | the WebSocket session over a LeanIn transport: the shared handshake, response-head parsing, frames, message reassembly and bounds |
+| `NatsTransport/LeanIn/WebSocket.lean` | the WebSocket session over a LeanIn transport: the shared handshake, response-head parsing, frames, message reassembly and bounds, and the Socket-pattern byte-stream view (`read?`, `readWith?`, `write`, `flush`, `peerCloseInfo?`, `stream`) over the same client |
 | `NatsTransport/LeanIn/Client.lean` | the public client: `Config`, `start`, the greeting and `CONNECT` handshake, the serialized effect executor, the subscription and event mailboxes, and the caller's commands |
 | `NatsTransport/LeanIn/Dispatch.lean` | the dispatch episode: the `ByteTransport` abstraction over `Tcp.PinnedClient` (plain TCP) or `Tls.Stream` (direct TLS), the unified `Task`/`IO` owner loop, owner-only session state, subscription homes, the bounded return channel and read-only subscription observation |
 | `NatsTransportLeanInTest/` | the loopback TCP smoke, the controlled peers and fixtures, and the five non-default contract drivers: channel, client, service, dispatch and JetStream |
@@ -88,10 +88,23 @@ and its WebSocket routes use the downstream `sc-http-lean` layer.
 The root `Nats` lean_lib carries `globs = ["Nats.*"]`, so its shared library
 holds every core module and exports the initializers a precompiled consumer's
 plugin load names. The WebSocket layer in `NatsTransport/LeanIn/WebSocket.lean`
-exposes a `ConnectedStream` view (`stream`) over the message-level client, and
-the TLS stream exposes `Stream.connectedStream`, with LeanIn's `BufReader`-class
-surfaces wrapping those views where adopted; the channel's byte reads keep
-their own chunk and suffix semantics.
+exposes the Socket-pattern byte-stream view on the same `WebSocket.Client` that
+carries the message-level surface: `read?` and `readWith?` (stop and deadline
+controls, draining the retained suffix first and leaving message boundaries
+invisible; a zero size asks for at most 65,536 octets), `write` (splitting at
+`writeFrameBytes`, 1 MiB, into complete masked binary messages in order; an
+empty write sends no frame), `flush` (no native work on an open session),
+`close`, `peerCloseInfo?` (the peer's validated close code and reason once the
+session has observed it), and `stream : ConnectedStream` delegating to them. An
+observed peer close is ordinary, sticky end of stream for view reads, while view
+writes and flushes after it fail with `.transport .closed`; a local close or a
+closed session that did not observe the peer's close refuses view reads with
+`.transport .closed`, and the message-level `recv?`/`recv`/`sendBinary` keep
+whole-message behavior and refuse after an observed peer close with
+`.transport .closed`. The channel's `ws`/`wss` writes run on that view while its
+reads stay message-level. The TLS stream exposes `Stream.connectedStream`, with
+LeanIn's `BufReader`-class surfaces wrapping those views where adopted; the
+channel's byte routes keep their own chunk and suffix semantics.
 
 ## The pinned sc-http source
 
@@ -149,8 +162,13 @@ The public operations are:
   deadline consumes no byte; on a WebSocket route the message stays whole and a
   pending pong write stays with the layer.
 - `write : Channel → ByteArray → Task.EAsync OperationError Unit` — one whole
-  buffer, completed after the carrier accepted it; one binary message on a
-  WebSocket route.
+  buffer. A plain or TLS route completes after the carrier accepted it; on a
+  WebSocket route it runs on the layer's byte-stream view: an empty buffer sends
+  no frame and completes without carrier work, a nonempty buffer is sent as
+  consecutive complete masked binary messages of at most
+  `WebSocket.writeFrameBytes` (1 MiB) in order and completes after the last one
+  was accepted, and a write after the peer's close was observed or after the
+  channel closed is refused with `.websocket (.transport .closed)`.
 - `close : Channel → Task.EAsync OperationError Unit` — releases the
   connection. A second close after a successful one succeeds without closing
   again, so the peer observes one close exchange on every route.
@@ -565,6 +583,8 @@ The channel driver's selectors, each from a contract's `Focused runs` block:
 | `ws6`–`ws8` | adapter head-suffix acceptance, failed-Upgrade release-failure reporting and fatal-session release-failure reporting |
 | `ws9`–`ws11` | a closing adapter session fences overlapping closes, receives and writes |
 | `ws12`, `ws13` | a cancelled WebSocket receive retains its pending pong, before the write and during an in-flight send |
+| `ws14`, `ws16` | the adapter's byte-stream view: mixed message-level and view reads deliver contiguous non-duplicated octets with the retained suffix bounded by the request, and view writes fragment into ordered complete masked binary messages at `writeFrameBytes` with an empty write adding no frame |
+| `ws15`, `ws17` | the adapter's byte-stream view close: an observed peer Close is ordinary sticky end of stream while post-close view writes and flushes fail `.transport .closed` without emitting a frame, and `peerCloseInfo?` reports the validated peer close code and reason |
 | `wsf` | raw WebSocket framing tolerance against a plaintext broker listener: a PUB protocol header or payload split across two binary WebSocket messages stays one MSG, and a batched PUB plus PING answers MSG before PONG |
 | `wss1`, `wss2`, `wss3` | verified WebSocket delivery, untrusted chain, nested failure after TLS and Upgrade |
 | `can5` | two sequential closes succeed with one peer close exchange |
@@ -678,7 +698,7 @@ child (OpenSSL 3.5.9) and record the greeting, handshake and application
 exchange against the same connection id. The `wss://` fixtures generate a
 run-local authority and peer certificates the same way.
 
-The package's thirty-three contract files under `tests/` are observations of that
+The package's thirty-five contract files under `tests/` are observations of that
 broker build, those peer behaviors, the test-defined transports and those
 fixture certificates — not a promise about another server version, a proxy or a
 trust store this repository does not run.

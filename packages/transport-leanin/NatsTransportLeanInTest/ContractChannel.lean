@@ -3639,6 +3639,600 @@ expected exactly one accepted Pong with that payload" } ],
     return 2
   | .ok observation => reportC5 "WS13" observation
 
+/-! ### `WS14`–`WS17` — the Socket-pattern stream view on the exported adapter
+
+The shared scripted transport below is a fake over the exported adapter's own
+`LeanIn.Net.Transport` interface, in the same shape as the `WS9`–`WS13`
+fixtures. It captures the rendered Upgrade request, derives the `101` accept
+from that request's own `Sec-WebSocket-Key`, serves scripted server frames
+through the cancelable read while counting every carrier read, parses every
+masked client frame the adapter writes into `(opcode, payload)` records, and
+counts releases. No scenario reaches a network or a real clock. -/
+
+/-- The scripted view transport's state for `WS14`–`WS17`. -/
+private structure WsViewState where
+  /-- The rendered Upgrade request bytes. -/
+  request : ByteArray := ByteArray.empty
+  /-- The caller's `Sec-WebSocket-Key`. -/
+  key : String := ""
+  /-- The Upgrade request was captured; later writes are frames. -/
+  upgraded : Bool := false
+  /-- The bytes the transport answers the Upgrade head read with. -/
+  response : ByteArray := ByteArray.empty
+  /-- Scripted server frames the cancelable read delivers, in order. -/
+  chunks : Array ByteArray := #[]
+  /-- How many scripted chunks the cancelable read delivered. -/
+  delivered : Nat := 0
+  /-- How many cancelable carrier reads the adapter issued. -/
+  carrierReads : Nat := 0
+  /-- Parsed client frames written after the Upgrade. -/
+  frames : Array (UInt8 × ByteArray) := #[]
+  /-- How many transport releases the adapter invoked. -/
+  closeInvoked : Nat := 0
+  /-- The scripted transport's own failure, if it produced one. -/
+  failure : Option String := none
+
+/-- A deterministic payload of `size` bytes, byte `i` equal to `i % 251`. -/
+private def wsViewPattern (size : Nat) : ByteArray :=
+  ByteArray.mk ((Array.range size).map (fun i => UInt8.ofNat (i % 251)))
+
+/-- A close frame payload: the big-endian status code followed by the UTF-8
+reason. -/
+private def wsViewClosePayload (code : Nat) (reason : String) : ByteArray :=
+  ((ByteArray.empty.push (UInt8.ofNat (code / 256))).push (UInt8.ofNat code))
+    ++ reason.toUTF8
+
+/-- Read the scripted Upgrade response once. -/
+private def wsViewRecv (state : IO.Ref WsViewState) (_ : Unit) (_ : UInt64) :
+    Task.EAsync LeanIn.Net.Error (Option ByteArray) := do
+  let snapshot ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+  if snapshot.response.isEmpty then return none
+  else
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (state.modify fun s => { s with response := ByteArray.empty }))
+    return some snapshot.response
+
+/-- Serve the next scripted server frame, counting this carrier read. -/
+private def wsViewRecv? (state : IO.Ref WsViewState)
+    (_ : Runtime.Hooks) (_ : Runtime.Clock) (_ : Unit) (_ : Task.Task Unit)
+    (_ : Option Std.Time.Millisecond.Offset) :
+    Task.EAsync LeanIn.Net.Error (Option (Option ByteArray)) := do
+  Task.EAsync.ofAsync (Task.Async.ofIO
+    (state.modify fun s => { s with carrierReads := s.carrierReads + 1 }))
+  let snapshot ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+  if snapshot.delivered >= snapshot.chunks.size then return some none
+  else
+    let chunk := snapshot.chunks[snapshot.delivered]!
+    Task.EAsync.ofAsync (Task.Async.ofIO
+      (state.modify fun s => { s with delivered := s.delivered + 1 }))
+    return some (some chunk)
+
+/-- Capture the Upgrade request, derive the `101` from its own key, then record
+every parsed masked client frame the adapter writes. -/
+private def wsViewSendAll (state : IO.Ref WsViewState) (suffix : String → ByteArray) :
+    Unit → Array ByteArray → Task.EAsync LeanIn.Net.Error Unit := fun _ buffers =>
+  ⟨fun k ctx => do
+    let bytes := buffers.foldl (fun acc buffer => acc ++ buffer) ByteArray.empty
+    let snapshot ← state.get
+    if !snapshot.upgraded then do
+      state.modify fun s => { s with upgraded := true, request := bytes }
+      match Http.H1.parseRequestHead upgradeRequestHeadLimits bytes with
+      | .error .headIncomplete =>
+          state.modify fun s => { s with failure := some "the scripted transport saw an \
+incomplete Upgrade request" }
+      | .error error =>
+          state.modify fun s => { s with failure := some s!"the rendered Upgrade request did \
+not parse: {repr error}" }
+      | .ok (head, _) =>
+          match head.header? "sec-websocket-key" with
+          | none =>
+              state.modify fun s => { s with failure := some "the rendered Upgrade request \
+carried no Sec-WebSocket-Key" }
+          | some key =>
+              let headBytes := ws6ResponseHead key
+              state.modify fun s => { s with key := key, response := headBytes ++ suffix key }
+    else
+      match wsParseClientFrames bytes #[] 16 with
+      | .error message => state.modify fun s => { s with failure := some message }
+      | .ok frames =>
+          state.modify fun s => { s with frames := s.frames ++ frames }
+    k (.ok ()) ctx⟩
+
+/-- The scripted transport over the exported adapter's own interface. -/
+private def wsViewTransport (state : IO.Ref WsViewState) (suffix : String → ByteArray) :
+    LeanIn.Net.Transport Unit :=
+  { recv := wsViewRecv state
+    sendAll := wsViewSendAll state suffix
+    recv? := wsViewRecv? state
+    close := fun _ => Task.EAsync.ofAsync (Task.Async.ofIO
+      (state.modify fun s => { s with closeInvoked := s.closeInvoked + 1 })) }
+
+/-- The stream view's cancelable-read function over one client. -/
+private abbrev WsViewRecv? :=
+  Runtime.Hooks → Runtime.Clock → Nats.Transport.LeanIn.WebSocket.Client Unit →
+    Task.Task Unit → Option Std.Time.Millisecond.Offset →
+    Task.EAsync Nats.Transport.LeanIn.WebSocketError (Option (Option ByteArray))
+
+/-- Render a view read of the stream record, showing length for large reads. -/
+private def renderStreamViewRead :
+    Except Nats.Transport.LeanIn.WebSocketError (Option (Option ByteArray)) → String
+  | .ok none => "the caller's stop (outer none)"
+  | .ok (some none) => "the end of the stream"
+  | .ok (some (some bytes)) =>
+      if bytes.size ≤ 80 then s!"the message {renderBytes bytes}" else s!"{bytes.size} octets"
+  | .error error => Nats.Transport.LeanIn.WebSocketError.describe error
+
+/-- Render a stream-record read, showing length for large reads. -/
+private def renderStreamRecordRead :
+    Except Nats.Transport.LeanIn.WebSocketError (Option ByteArray) → String
+  | .ok none => "the end of the stream"
+  | .ok (some bytes) =>
+      if bytes.size ≤ 80 then renderBytes bytes else s!"{bytes.size} octets"
+  | .error error => Nats.Transport.LeanIn.WebSocketError.describe error
+
+/-- Render a stream-record write result. -/
+private def renderStreamWrite :
+    Except Nats.Transport.LeanIn.WebSocketError Nat → String
+  | .ok count => s!"{count} bytes written"
+  | .error error => Nats.Transport.LeanIn.WebSocketError.describe error
+
+/-- Extract the bytes of one stream-record read that completed with data. -/
+private def streamReadBytes?
+    (result : Except Nats.Transport.LeanIn.WebSocketError (Option ByteArray)) :
+    Option ByteArray :=
+  match result with
+  | .ok (some bytes) => some bytes
+  | _ => none
+
+/-- Extract the bytes of one view read that completed with data. -/
+private def streamViewReadBytes?
+    (result : Except Nats.Transport.LeanIn.WebSocketError (Option (Option ByteArray))) :
+    Option ByteArray :=
+  match result with
+  | .ok (some (some bytes)) => some bytes
+  | _ => none
+
+/-- `WS14`: mixed message-level and view reads deliver contiguous, non-duplicated
+octets across a message boundary, retaining the unread suffix without another
+carrier read. -/
+private def runWs14 : IO UInt32 := do
+  let host := "127.0.0.1"
+  let port : UInt16 := 80
+  let target := "/"
+  let messageA := "L1/WS14/A".toUTF8
+  let messageB := wsViewPattern 70000
+  let messageC := "L1/WS14/C".toUTF8
+  let state ← IO.mkRef ({ chunks :=
+    #[wsServerFrame 0x2 messageB, wsServerFrame 0x2 messageC] } : WsViewState)
+  let suffix : String → ByteArray := fun _ => wsServerFrame 0x2 messageA
+  let hooks ← Runtime.Hooks.new
+  let harnessClock ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock harnessClock
+  let pool ← Runtime.BlockingPool.new 4
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 1
+  let body : Task.EAsync IO.Error C5Outcome := do
+    let stream : LeanIn.Net.ConnectedStream Nats.Transport.LeanIn.WebSocketError
+        (Nats.Transport.LeanIn.WebSocket.Client Unit) :=
+      Nats.Transport.LeanIn.WebSocket.stream (α := Unit)
+    let viewRecv : WsViewRecv? ←
+      match stream.recv? with
+      | some f => pure f
+      | none => throw (IO.userError "the stream view advertised no cancelable read")
+    let transport := wsViewTransport state suffix
+    let connect ← captureWebSocket
+      (Nats.Transport.LeanIn.WebSocket.connect transport hooks clock () host port target)
+    match connect with
+    | .error error =>
+        throw (IO.userError s!"the scripted 101 did not establish a session \
+({Nats.Transport.LeanIn.WebSocketError.describe error})")
+    | .ok client =>
+        let stopA ← Task.EAsync.ofAsync (Task.Async.ofIO wsUnresolvedStop)
+        let messageARead ← captureWebSocket
+          (Nats.Transport.LeanIn.WebSocket.recv? client stopA none)
+        let afterA ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+        let viewStop ← Task.EAsync.ofAsync (Task.Async.ofIO wsUnresolvedStop)
+        let firstView ← captureWebSocket (viewRecv hooks clock client viewStop none)
+        let beforeSuffix ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+        let suffixRead ← captureWebSocket (stream.read client 0)
+        let afterSuffix ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+        let stopC ← Task.EAsync.ofAsync (Task.Async.ofIO wsUnresolvedStop)
+        let messageCRead ← captureWebSocket
+          (Nats.Transport.LeanIn.WebSocket.recv? client stopC none)
+        let afterC ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+        let messageAOk :=
+          match messageARead with
+          | .ok (some (some bytes)) => bytes == messageA
+          | _ => false
+        let firstBytes? := streamViewReadBytes? firstView
+        let firstOk :=
+          match firstBytes? with
+          | some bytes =>
+              bytes.size == 65536 && bytes == messageB.extract 0 65536
+          | none => false
+        let suffixBytes? := streamReadBytes? suffixRead
+        let suffixOk :=
+          match suffixBytes? with
+          | some bytes =>
+              bytes.size == messageB.size - 65536
+                && bytes == messageB.extract 65536 messageB.size
+          | none => false
+        let messageCBytes? := streamViewReadBytes? messageCRead
+        let messageCOk :=
+          match messageCBytes? with
+          | some bytes => bytes == messageC
+          | none => false
+        let aBytes? := streamViewReadBytes? messageARead
+        let contiguous :=
+          match aBytes?, firstBytes?, suffixBytes?, messageCBytes? with
+          | some a, some first, some suffixBytes, some c =>
+              (a ++ first ++ suffixBytes ++ c) == (messageA ++ messageB ++ messageC)
+          | _, _, _, _ => false
+        let suffixCountOk := beforeSuffix.carrierReads == afterSuffix.carrierReads
+        let pullCountOk := afterA.carrierReads == 0
+          && beforeSuffix.carrierReads == 1
+          && afterC.carrierReads == afterSuffix.carrierReads + 1
+        let snapshot ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+        return {
+          relations := [
+            { name := "message-level-a", holds := messageAOk,
+              detail := s!"the message-level recv? reported \
+{renderStreamViewRead messageARead}; the scripted message A carried {renderBytes messageA}" },
+            { name := "first-view-read", holds := firstOk,
+              detail := s!"the stream.recv? read reported {renderStreamViewRead firstView}; \
+expected the first 65536 octets of the 70000-octet scripted message B, never all 70000" },
+            { name := "retained-suffix-read", holds := suffixOk && suffixCountOk,
+              detail := s!"the next stream.read 0 reported {renderStreamRecordRead suffixRead}; \
+expected the exact 4464-octet suffix of message B; the transport's cancelable-read count was \
+{beforeSuffix.carrierReads} before and {afterSuffix.carrierReads} after the suffix read and \
+must be equal" },
+            { name := "message-level-c", holds := messageCOk,
+              detail := s!"the next message-level recv? reported \
+{renderStreamViewRead messageCRead}; the scripted message C carried {renderBytes messageC}" },
+            { name := "contiguous-octets", holds := contiguous,
+              detail := s!"the delivered A ++ Bfirst ++ Bsuffix ++ C equals the full \
+A ++ B ++ C ({renderBytes messageA} ++ 70000 octets ++ {renderBytes messageC})" },
+            { name := "carrier-pulls-on-demand", holds := pullCountOk,
+              detail := s!"the transport's cancelable-read count was {afterA.carrierReads} after \
+message A, {beforeSuffix.carrierReads} after the first view read, \
+{afterSuffix.carrierReads} after the suffix read and {afterC.carrierReads} after message C; \
+each new message is pulled by exactly one carrier read and neither the upgrade suffix nor the \
+retained suffix consults the carrier" } ],
+          setup := snapshot.failure }
+  let outcome ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "WS14"]
+    (Runtime.run executor body)
+  cleanUpSteps [Runtime.BlockingPool.shutdown pool, stopRuntime "WS14"]
+  match outcome with
+  | .error error =>
+    IO.eprintln s!"WS14|setup|the scenario computation failed: {error}"
+    (← IO.getStdout).flush
+    return 2
+  | .ok observation => reportC5 "WS14" observation
+
+/-- `WS15`: an observed peer close is ordinary, sticky end of the stream view;
+write and flush after it fail typed and settle promptly without emitting a
+binary frame. -/
+private def runWs15 : IO UInt32 := do
+  let host := "127.0.0.1"
+  let port : UInt16 := 80
+  let target := "/"
+  let controlPayload := "L1/WS15/control".toUTF8
+  let messageM := "L1/WS15/M".toUTF8
+  let latePayload := "late".toUTF8
+  let closeCode : Nat := 1008
+  let closeReason := "policy"
+  let closePayload := wsViewClosePayload closeCode closeReason
+  let state ← IO.mkRef ({} : WsViewState)
+  let suffix : String → ByteArray := fun _ => wsServerFrame 0x2 messageM
+  let hooks ← Runtime.Hooks.new
+  let harnessClock ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock harnessClock
+  let pool ← Runtime.BlockingPool.new 4
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 1
+  let body : Task.EAsync IO.Error C5Outcome := do
+    let stream : LeanIn.Net.ConnectedStream Nats.Transport.LeanIn.WebSocketError
+        (Nats.Transport.LeanIn.WebSocket.Client Unit) :=
+      Nats.Transport.LeanIn.WebSocket.stream (α := Unit)
+    let transport := wsViewTransport state suffix
+    let connect ← captureWebSocket
+      (Nats.Transport.LeanIn.WebSocket.connect transport hooks clock () host port target)
+    match connect with
+    | .error error =>
+        throw (IO.userError s!"the scripted 101 did not establish a session \
+({Nats.Transport.LeanIn.WebSocketError.describe error})")
+    | .ok client =>
+        Task.EAsync.ofAsync (Task.Async.ofIO
+          (state.modify fun s => { s with chunks := #[wsServerFrame 0x8 closePayload] }))
+        let controlWrite ← captureWebSocket (stream.write client controlPayload)
+        let afterControl ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+        let messageRead ← captureWebSocket (stream.read client 0)
+        let closeRead ← captureWebSocket (stream.read client 0)
+        let repeatedRead ← captureWebSocket (stream.read client 0)
+        let controlHandle ← Task.MonadAsync.spawn (pure ())
+        let _ ← Task.MonadAwait.await controlHandle
+        let controlSettled ← Task.EAsync.ofAsync
+          (Task.Async.ofIO (wsJoinSettled controlHandle))
+        let flushProbe : Task.Join Unit ←
+          Task.EAsync.ofAsync (Task.Async.ofIO Task.Join.new)
+        let _ ← Task.MonadAsync.spawn (wsSignal flushProbe)
+        let flushHandle ← Task.MonadAsync.spawn
+          (captureWebSocket (stream.flush client))
+        wsAwaitCell flushProbe
+        let flushSettled ← Task.EAsync.ofAsync
+          (Task.Async.ofIO (wsJoinSettled flushHandle))
+        let flushOutcome : Option (Except Nats.Transport.LeanIn.WebSocketError Unit) ←
+          if flushSettled then
+            let result ← Task.MonadAwait.await flushHandle
+            pure (some result)
+          else
+            pure none
+        let writeProbe : Task.Join Unit ←
+          Task.EAsync.ofAsync (Task.Async.ofIO Task.Join.new)
+        let _ ← Task.MonadAsync.spawn (wsSignal writeProbe)
+        let writeHandle ← Task.MonadAsync.spawn
+          (captureWebSocket (stream.write client latePayload))
+        wsAwaitCell writeProbe
+        let writeSettled ← Task.EAsync.ofAsync
+          (Task.Async.ofIO (wsJoinSettled writeHandle))
+        let writeOutcome : Option (Except Nats.Transport.LeanIn.WebSocketError Nat) ←
+          if writeSettled then
+            let result ← Task.MonadAwait.await writeHandle
+            pure (some result)
+          else
+            pure none
+        let snapshot ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+        let controlOk :=
+          match controlWrite with
+          | .ok count => count == controlPayload.size
+          | _ => false
+        let controlFrames : List (UInt8 × ByteArray) := [(0x2, controlPayload)]
+        let controlFrameOk := afterControl.frames.toList == controlFrames
+        let messageOk :=
+          match messageRead with
+          | .ok (some bytes) => bytes == messageM
+          | _ => false
+        let closeOk :=
+          match closeRead with
+          | .ok none => true
+          | _ => false
+        let repeatedOk :=
+          match repeatedRead with
+          | .ok none => true
+          | _ => false
+        let flushOk :=
+          match flushOutcome with
+          | some (.error (.transport .closed)) => true
+          | _ => false
+        let writeOk :=
+          match writeOutcome with
+          | some (.error (.transport .closed)) => true
+          | _ => false
+        let expectedFrames : List (UInt8 × ByteArray) :=
+          [(0x2, controlPayload), (0x8, closePayload)]
+        let framesOk := snapshot.frames.toList == expectedFrames
+        let renderedFrames := String.intercalate ", "
+          (snapshot.frames.toList.map (fun frame => s!"opcode {frame.1}: {frame.2.size} bytes"))
+        let flushRendered :=
+          match flushOutcome with
+          | some result => renderSendResult result
+          | none => "pending (not settled)"
+        let writeRendered :=
+          match writeOutcome with
+          | some result => renderStreamWrite result
+          | none => "pending (not settled)"
+        return {
+          relations := [
+            { name := "control-write", holds := controlOk && controlFrameOk,
+              detail := s!"the pre-close control stream.write reported \
+{renderStreamWrite controlWrite}; the transport parsed [{String.intercalate ", "
+(afterControl.frames.toList.map (fun frame => s!"opcode {frame.1}: {renderBytes frame.2}"))}], \
+expected one binary frame carrying {renderBytes controlPayload}" },
+            { name := "message-read", holds := messageOk,
+              detail := s!"the first stream.read 0 reported \
+{renderStreamRecordRead messageRead}; expected {renderBytes messageM}" },
+            { name := "close-read", holds := closeOk,
+              detail := s!"the stream.read 0 that observed the peer Close reported \
+{renderStreamRecordRead closeRead}; expected the end of the stream (some none)" },
+            { name := "repeated-read-eof", holds := repeatedOk,
+              detail := s!"the next stream.read 0 reported {renderStreamRecordRead repeatedRead}; \
+expected ordinary end (none), not a refusal" },
+            { name := "flush-after-close", holds := flushSettled && flushOk,
+              detail := s!"stream.flush after peer close reported {flushRendered}; expected \
+.transport .closed" },
+            { name := "write-after-close", holds := writeSettled && writeOk,
+              detail := s!"stream.write after peer close reported {writeRendered}; expected \
+.transport .closed" },
+            { name := "post-close-completion", holds :=
+                controlSettled && flushSettled && writeSettled,
+              detail := s!"the completion detector reported the settled control handle as \
+{if controlSettled then "settled" else "pending"}, the post-close flush as \
+{if flushSettled then "settled" else "pending"} and the post-close write as \
+{if writeSettled then "settled" else "pending"}" },
+            { name := "recorded-frames", holds := framesOk,
+              detail := s!"the scripted transport parsed [{renderedFrames}]; expected exactly \
+opcode 2 with the control payload and opcode 8 with the peer's close payload, and no binary \
+frame from the post-close write" } ],
+          setup := snapshot.failure }
+  let outcome ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "WS15"]
+    (Runtime.run executor body)
+  cleanUpSteps [Runtime.BlockingPool.shutdown pool, stopRuntime "WS15"]
+  match outcome with
+  | .error error =>
+    IO.eprintln s!"WS15|setup|the scenario computation failed: {error}"
+    (← IO.getStdout).flush
+    return 2
+  | .ok observation => reportC5 "WS15" observation
+
+/-- `WS16`: a view write fragments at `writeFrameBytes` into ordered complete
+masked binary frames, returns the buffer length, and an empty write sends no
+frame. -/
+private def runWs16 : IO UInt32 := do
+  let host := "127.0.0.1"
+  let port : UInt16 := 80
+  let target := "/"
+  let buffer := wsViewPattern 1048577
+  let state ← IO.mkRef ({} : WsViewState)
+  let suffix : String → ByteArray := fun _ => ByteArray.empty
+  let hooks ← Runtime.Hooks.new
+  let harnessClock ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock harnessClock
+  let pool ← Runtime.BlockingPool.new 4
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 1
+  let body : Task.EAsync IO.Error C5Outcome := do
+    let stream : LeanIn.Net.ConnectedStream Nats.Transport.LeanIn.WebSocketError
+        (Nats.Transport.LeanIn.WebSocket.Client Unit) :=
+      Nats.Transport.LeanIn.WebSocket.stream (α := Unit)
+    let transport := wsViewTransport state suffix
+    let connect ← captureWebSocket
+      (Nats.Transport.LeanIn.WebSocket.connect transport hooks clock () host port target)
+    match connect with
+    | .error error =>
+        throw (IO.userError s!"the scripted 101 did not establish a session \
+({Nats.Transport.LeanIn.WebSocketError.describe error})")
+    | .ok client =>
+        let firstWrite ← captureWebSocket (stream.write client buffer)
+        let afterFirst ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+        let emptyWrite ← captureWebSocket (stream.write client ByteArray.empty)
+        let snapshot ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+        let firstOk :=
+          match firstWrite with
+          | .ok count => count == buffer.size
+          | _ => false
+        let expectedFirstChunk := buffer.extract 0 1048576
+        let expectedSecondChunk := buffer.extract 1048576 buffer.size
+        let framesMatch :=
+          match snapshot.frames.toList with
+          | [frame0, frame1] =>
+              frame0.1 == 0x2 && frame1.1 == 0x2
+                && frame0.2.size == 1048576 && frame0.2 == expectedFirstChunk
+                && frame1.2.size == 1 && frame1.2 == expectedSecondChunk
+          | _ => false
+        let emptyOk :=
+          match emptyWrite with
+          | .ok count => count == 0
+          | _ => false
+        let noExtraFrames := afterFirst.frames.size == 2
+          && snapshot.frames.toList == afterFirst.frames.toList
+          && snapshot.frames.size == 2
+        let sizes := String.intercalate ", "
+          (snapshot.frames.toList.map (fun frame => s!"opcode {frame.1}: {frame.2.size} bytes"))
+        return {
+          relations := [
+            { name := "write-length", holds := firstOk,
+              detail := s!"the 1048577-byte stream.write reported \
+{renderStreamWrite firstWrite}; expected {buffer.size} bytes written" },
+            { name := "fragment-frames", holds := framesMatch,
+              detail := s!"the scripted transport parsed [{sizes}]; expected exactly two fin \
+binary frames, the first 1048576 octets and the second the final octet of the input" },
+            { name := "empty-write", holds := emptyOk && noExtraFrames,
+              detail := s!"the empty stream.write reported {renderStreamWrite emptyWrite}; the \
+transport parsed {afterFirst.frames.size} frames after the first write and \
+{snapshot.frames.size} after the empty write, expected 2 both times with no added frame" } ],
+          setup := snapshot.failure }
+  let outcome ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "WS16"]
+    (Runtime.run executor body)
+  cleanUpSteps [Runtime.BlockingPool.shutdown pool, stopRuntime "WS16"]
+  match outcome with
+  | .error error =>
+    IO.eprintln s!"WS16|setup|the scenario computation failed: {error}"
+    (← IO.getStdout).flush
+    return 2
+  | .ok observation => reportC5 "WS16" observation
+
+/-- `WS17`: `peerCloseInfo?` is `none` before any read delivered the peer close
+and surfaces the observed close code and reason afterwards, with the stream
+remaining ended. -/
+private def runWs17 : IO UInt32 := do
+  let host := "127.0.0.1"
+  let port : UInt16 := 80
+  let target := "/"
+  let messageM := "L1/WS17/M".toUTF8
+  let closeCode : Nat := 1008
+  let closeReason := "close-reason-1008"
+  let closePayload := wsViewClosePayload closeCode closeReason
+  let state ← IO.mkRef ({ chunks := #[wsServerFrame 0x8 closePayload] } : WsViewState)
+  let suffix : String → ByteArray := fun _ => wsServerFrame 0x2 messageM
+  let hooks ← Runtime.Hooks.new
+  let harnessClock ← Runtime.HarnessClock.new
+  let clock := Runtime.HarnessClock.clock harnessClock
+  let pool ← Runtime.BlockingPool.new 4
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 1
+  let body : Task.EAsync IO.Error C5Outcome := do
+    let stream : LeanIn.Net.ConnectedStream Nats.Transport.LeanIn.WebSocketError
+        (Nats.Transport.LeanIn.WebSocket.Client Unit) :=
+      Nats.Transport.LeanIn.WebSocket.stream (α := Unit)
+    let transport := wsViewTransport state suffix
+    let connect ← captureWebSocket
+      (Nats.Transport.LeanIn.WebSocket.connect transport hooks clock () host port target)
+    match connect with
+    | .error error =>
+        throw (IO.userError s!"the scripted 101 did not establish a session \
+({Nats.Transport.LeanIn.WebSocketError.describe error})")
+    | .ok client =>
+        let beforeInfo ← Task.EAsync.ofAsync (Task.Async.ofIO
+          (Nats.Transport.LeanIn.WebSocket.peerCloseInfo? client))
+        let messageRead ← captureWebSocket (stream.read client 0)
+        let closeRead ← captureWebSocket (stream.read client 0)
+        let afterInfo ← Task.EAsync.ofAsync (Task.Async.ofIO
+          (Nats.Transport.LeanIn.WebSocket.peerCloseInfo? client))
+        let finalRead ← captureWebSocket (stream.read client 0)
+        let snapshot ← Task.EAsync.ofAsync (Task.Async.ofIO state.get)
+        let beforeOk := beforeInfo == none
+        let messageOk :=
+          match messageRead with
+          | .ok (some bytes) => bytes == messageM
+          | _ => false
+        let closeOk :=
+          match closeRead with
+          | .ok none => true
+          | _ => false
+        let infoOk :=
+          match afterInfo with
+          | some info => info.code == some closeCode && info.reason == closeReason
+          | none => false
+        let finalOk :=
+          match finalRead with
+          | .ok none => true
+          | _ => false
+        let beforeRendered :=
+          match beforeInfo with
+          | some info => s!"some (code {repr info.code}, reason {repr info.reason})"
+          | none => "none"
+        let infoRendered :=
+          match afterInfo with
+          | some info => s!"some (code {repr info.code}, reason {repr info.reason})"
+          | none => "none"
+        return {
+          relations := [
+            { name := "info-before-close", holds := beforeOk,
+              detail := s!"peerCloseInfo? before the peer close reported {beforeRendered}; \
+expected none" },
+            { name := "message-read", holds := messageOk,
+              detail := s!"the first stream.read 0 reported \
+{renderStreamRecordRead messageRead}; expected {renderBytes messageM}" },
+            { name := "close-read", holds := closeOk,
+              detail := s!"the stream.read 0 that observed the peer Close reported \
+{renderStreamRecordRead closeRead}; expected the end of the stream" },
+            { name := "peer-close-info", holds := infoOk,
+              detail := s!"peerCloseInfo? after the peer Close reported {infoRendered}; \
+expected code some {closeCode} and reason {repr closeReason}" },
+            { name := "stream-remains-ended", holds := finalOk,
+              detail := s!"a later stream.read 0 reported {renderStreamRecordRead finalRead}; \
+expected the end of the stream" } ],
+          setup := snapshot.failure }
+  let outcome ← runOrCleanUp
+    [Runtime.BlockingPool.shutdown pool, stopRuntime "WS17"]
+    (Runtime.run executor body)
+  cleanUpSteps [Runtime.BlockingPool.shutdown pool, stopRuntime "WS17"]
+  match outcome with
+  | .error error =>
+    IO.eprintln s!"WS17|setup|the scenario computation failed: {error}"
+    (← IO.getStdout).flush
+    return 2
+  | .ok observation => reportC5 "WS17" observation
+
 /-- `WSS3`: the trusted control's exact binary reply, then an abrupt transport
 truncation on an established fault connection, reported as
 `OperationError.websocket (.transport (.io _))`. -/
@@ -6432,6 +7026,10 @@ def main (args : List String) : IO UInt32 :=
   | ["ws11"] => runWs11
   | ["ws12"] => runWs12
   | ["ws13"] => runWs13
+  | ["ws14"] => runWs14
+  | ["ws15"] => runWs15
+  | ["ws16"] => runWs16
+  | ["ws17"] => runWs17
   | ["wss1"] => runWss1
   | ["wss2"] => runWss2
   | ["wss3"] => runWss3

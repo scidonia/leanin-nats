@@ -1,17 +1,19 @@
 # A closing WebSocket session fences overlapping closes, receives and writes
 
-Three contracts drive the exported WebSocket adapter,
+Five contracts drive the exported WebSocket adapter,
 `Nats.Transport.LeanIn.WebSocket.connect`, `Nats.Transport.LeanIn.WebSocket.close`,
-`Nats.Transport.LeanIn.WebSocket.recv?` and
-`Nats.Transport.LeanIn.WebSocket.sendBinary`, over a test-defined
+`Nats.Transport.LeanIn.WebSocket.recv?`, `Nats.Transport.LeanIn.WebSocket.sendBinary`,
+`Nats.Transport.LeanIn.WebSocket.stream` and
+`Nats.Transport.LeanIn.WebSocket.peerCloseInfo?`, over a test-defined
 `LeanIn.Net.Transport`. The transport is the existing carrier interface the
 adapter is written against, not a hook added for the test. Each scripted
-transport captures the rendered Upgrade request, derives
-`Sec-WebSocket-Accept` from that request's own `Sec-WebSocket-Key`, and holds
-the first close's peer wait on a gate. The caller's overlapping operation runs
-while that gate is held; the scenario then answers the close and reads what the
-transport recorded. The overlap is therefore ordered by the fixture, not by
-which scheduled task happens to run first.
+transport captures the rendered Upgrade request and derives
+`Sec-WebSocket-Accept` from that request's own `Sec-WebSocket-Key`; the close
+contracts hold the first close's peer wait on a gate, and the view contracts
+serve scripted server frames while recording parsed client frames. The caller's
+operation runs while the fixture is in its scripted state, and the scenario
+then reads what the transport recorded. The ordering is therefore fixed by the
+fixture, not by which scheduled task happens to run first.
 
 **Scope.** These contracts are adapter-boundary evidence for the exported
 `WebSocket` entrypoints over `LeanIn.Net.Transport`. They are not independent
@@ -20,11 +22,11 @@ the public `Channel` close integration.
 
 The driver is `NatsTransportLeanInTest.ContractChannel`, built as the
 non-default `nats-transport-leanin-contract-channel` target. The selectors are
-`ws9`, `ws10` and `ws11`. Each prints one `WS<n>|<relation>|PASS|…` or
-`WS<n>|<relation>|FAIL|…` line per relation and then `WS<n>|result|…`, and
-exits `0` when every relation holds, `1` when a relation fails, and `2` when
-the scripted transport could not establish the session or scripted its
-frames.
+`ws9`, `ws10`, `ws11`, `ws15` and `ws17`. Each prints one
+`WS<n>|<relation>|PASS|…` or `WS<n>|<relation>|FAIL|…` line per relation and
+then `WS<n>|result|…`, and exits `0` when every relation holds, `1` when a
+relation fails, and `2` when the scripted transport could not establish the
+session or scripted its frames.
 
 Focused runs, from the repository root:
 
@@ -33,6 +35,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel ws9'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel ws10'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel ws11'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel ws15'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel ws17'
 ```
 
 ## WS9 — overlapping closes settle from one close exchange
@@ -124,3 +128,58 @@ a caller stop.
 a stream the peer is closing, and a caller that receives success for it cannot
 tell that its bytes were never part of a live session. The closed cause is the
 same typed transport refusal a write after an ended session reports.
+
+## WS15 — peer close is ordinary sticky view EOF and post-close write and flush fail typed
+
+- **Actor:** a package caller of the exported `Nats.Transport.LeanIn.WebSocket.connect`
+  and `Nats.Transport.LeanIn.WebSocket.stream`.
+- **Boundary:** the exported `WebSocket` adapter over a test-defined
+  `LeanIn.Net.Transport` whose Upgrade response carries binary message M
+  appended to the `101` response head, and whose next scripted cancelable
+  carrier read serves the unmasked server Close frame with code 1008 and
+  reason `"policy"`; its `sendAll` parses every masked client frame into
+  `(opcode, payload)` records in order.
+- **Given:** `connect` returned a client; a pre-close control `stream.write`
+  completed and its single binary frame was recorded with the caller's exact
+  payload; `stream.read 0` returned M.
+- **When:** the caller invokes `stream.read 0` to observe the peer Close, then
+  `stream.read 0` again, then `stream.flush`, then `stream.write "late".toUTF8`.
+- **Then:** the read observing the Close returns `none` (ordinary end); the next
+  `stream.read 0` also returns `none` (sticky end, not a refusal); `stream.flush`
+  and `stream.write` each fail `WebSocketError.transport .closed`; both
+  post-close operations settle promptly under a completion detector whose
+  positive control — a spawned trivial computation awaited to completion in the
+  same run — is reported settled by that same detector, and the post-close
+  write and flush handles are observed settled (no park, no elapsed-time red);
+  the parsed frame list is exactly the pre-close binary control frame followed
+  by the adapter's close echo frame, with no binary application frame after the
+  peer Close and no frame at all from the post-close write or flush.
+
+**Why:** an observed peer close ends the byte stream for a view caller rather
+than presenting a refusal on a later read, while output after that close must
+fail with the typed closed cause instead of parking or emitting a frame the
+peer can no longer receive.
+
+## WS17 — peerCloseInfo? surfaces the observed close code and reason
+
+- **Actor:** a package caller of the exported `Nats.Transport.LeanIn.WebSocket.connect`
+  and `Nats.Transport.LeanIn.WebSocket.peerCloseInfo?`.
+- **Boundary:** the exported `WebSocket` adapter over a test-defined
+  `LeanIn.Net.Transport` whose Upgrade response carries binary message M
+  appended to the `101` response head, and whose next scripted cancelable
+  carrier read serves the unmasked server Close frame with code 1008 and the
+  fixed reason `"close-reason-1008"`.
+- **Given:** `connect` returned a client.
+- **When:** the caller reads `peerCloseInfo?` before any read delivered the
+  close, then invokes `stream.read 0` to deliver M, then `stream.read 0` to
+  observe the Close frame, then reads `peerCloseInfo?` again.
+- **Then:** the first `peerCloseInfo?` is `none`; the first `stream.read 0`
+  returns M (driver asserts message-read); the next `stream.read 0`, observing
+  the Close, returns `none` (ordinary end); the second `peerCloseInfo?` is
+  `some info` with `info.code = some 1008` and `info.reason =
+  "close-reason-1008"`, compared against the scripted close code and reason; a
+  later `stream.read 0` returns `none`, so the stream remains ended.
+
+**Why:** a peer's close status and reason are the peer's own statement of why
+it ended the stream, and a caller that needs to act on them must be able to
+read them from the session after the view reports ordinary end of stream.
