@@ -371,14 +371,25 @@ The core library does not provide these, and no theorem is about them:
   `startMachineQueueGroup` — keep their caller-`Client` signatures and dial a
   `Nats.Transport.LeanIn.Dispatch` episode from the supplied client's
   connection configuration, serving the core session transitions through the
-  episode owner loop, owner-created homes and bounded return channel. The
+  episode owner loop, owner-created homes, bounded lane-handoff control and
+  return queues (`Handoff` over `LeanIn.Runtime.LaneHandoff.Mpsc`) and
+  owner-lane completion batches. Live bound-worker cleanup failures flow
+  through `Episode.observeSubscription`; failures arising after the control
+  lane closes or still undrained at terminal close are retained for
+  `Episode.takeWorkerCleanupFaults`, while `Episode.waitClosed` stays
+  non-blocking and surfaces only already-completed terminal-scan failures. The
   episode serves `tcp` and `tls`; `ws` and `wss` are refused with
   `.unsupportedScheme` and deferred for service routes. `startWildcard` has no
   queue-group parameter; queue-group distribution is pinned by the dispatch
   `hq` selector, per-home fault scoping by `hf`, and end-to-end per-subscription
-  ordering by `hd`. Handler publishing on the IO `start` and
-  `startQueueGroup` routes is covered by
-  `packages/transport-leanin/tests/L4-service.contract.md`; its JetStream
+  ordering by `hd`. The public bounded `Handoff` surface, shared-affinity
+  delivery, absence of the replaced handoff scaffolding, retained cleanup-fault
+  route, pull close and queued return are pinned by the dispatch driver's
+  focused `hoff`, `shared`, `hoff-source`, `cleanup-fault`, `hoff-owner`,
+  `hoff-destroy`, `pull-close` and `return-queued` selectors, which are
+  available by name and not in `scripts/check.sh`'s default selector list.
+  Handler publishing on the IO `start` and `startQueueGroup` routes is covered
+  by `packages/transport-leanin/tests/L4-service.contract.md`; its JetStream
   adapter/runtime are in the tree over the core session models.
 - **Reconnect and replay's runtime.** The core supplies the model, not the loop: the
   machine retains the subscription table and outbound policy as state

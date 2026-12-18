@@ -38,7 +38,7 @@ actions, the owner's return-batch computation, and the owner's terminal hook.
 Handlers never read or mutate that state: an accepted entry is admitted in the
 owner lane and handed to its own computation off the owner, and every
 completion, retirement or settlement reaches the owner as one typed return item
-on the connection's bounded return channel. The post-episode finalizer clears
+on the connection's bounded returns handoff. The post-episode finalizer clears
 any accepted entries left when a terminal connection loss stopped the owner
 loop before its terminal hook could run, and runs no concurrent owner.
 
@@ -58,7 +58,7 @@ request the core session refuses schedules no entry and is dropped without a
 response.
 
 **Completion.** A handler result returns to the owner as one typed item on the
-connection's bounded return channel: the correlation (its accepted pending id),
+connection's bounded returns handoff: the correlation (its accepted pending id),
 the handler-issued publication list in append order, and either the completion
 transition or the handler fault. The owner drains one item at a time and runs
 its batch on the owner lane: it encodes and writes each queued publication in
@@ -931,7 +931,7 @@ private def returnFailureText : Dispatch.ReturnFailure → String
           | other => toString other))
 
 /-- One accepted entry's handler computation. It runs off the owner lane and
-returns exactly one typed item on the connection's bounded return channel:
+returns exactly one typed item on the connection's bounded returns handoff:
 queued handler publications in append order plus the completion transition, or
 the handler failure. The owner batch writes those publications in order, applies
 the completion, writes the answer, and settles the entry; the handler never
