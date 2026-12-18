@@ -112,15 +112,17 @@ per-worker connections and records what remains of H1's surface.
   worker, while fire-and-forget publish may use the current worker's
   connection. `Ctx.worker?` is scheduling metadata only; `connectPinned` and
   owner-lane guards compare `currentOwnerLane?`. LeanIn has no per-worker
-  ambient environment slot today; the LeanIn agent offered a small follow-up
-  for public `Async.worker?`/`Async.currentOwnerLane?` accessors (not in 0.25;
-  a downstream `Task.Async` accessor over the public `Ctx` works now).
+  ambient environment slot today; the public machine-awaitable accessor pair
+  `Async.worker?`/`Async.currentOwnerLane?` is filed as `leanin#249` (adopted
+  into LeanIn's 0.25 track as O249, PR #245, in progress; not released yet; a
+  downstream `Task.Async` accessor over the public `Ctx` works now).
 - Upstream LeanIn prerequisite: the public machine-awaitable
   current-worker/current-lane accessor pair (`Async.worker?`,
-  `Async.currentOwnerLane?`) is LeanIn work still to land, not in 0.25. U1/F1
-  use the downstream `Task.Async` accessor over the public `Ctx` until it
-  exists; if we require the supported LeanIn surface instead, U1/F1 wait on
-  that follow-up. It is an external dependency, not an item in this DAG.
+  `Async.currentOwnerLane?`) is `leanin#249` (O249, adopted into the 0.25
+  track, PR #245, running). U1/F1 use the downstream `Task.Async` accessor
+  over the public `Ctx` until it exists; if we require the supported LeanIn
+  surface instead, U1/F1 wait on that follow-up. It is an external
+  dependency, not an item in this DAG.
 - Service topology under per-worker connections: a logical service across
   workers is one local registration per worker's connection sharing a NATS
   queue group (the server picks exactly one worker per message; no per-subject
