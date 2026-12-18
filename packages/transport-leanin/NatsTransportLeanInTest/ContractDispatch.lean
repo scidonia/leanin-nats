@@ -3,6 +3,7 @@ import LeanIn.Runtime.Time
 import Std.Sync.Mutex
 import NatsTransport.LeanIn.Dispatch
 import NatsTransport.LeanIn.Client
+import NatsTransport.S3Gate
 import NatsTransportLeanInTest.DispatchPeers
 
 /-!
@@ -2963,6 +2964,1862 @@ private def runHd : IO UInt32 := do
   | .error error => hdSetupFailure s!"hd: {error}"
   | .ok relations => reportHd relations
 
+/-! ## `HOFF` — the public bounded data/control handoff surface -/
+
+/-- A test-owned strict owner wake route: records each incoming wake item in the
+test cell and accepts it; the shared fallback is a no-op. -/
+private def hoffWakeTarget (recorded : Std.Mutex (List LeanIn.Task.Item)) :
+    LeanIn.Runtime.LaneHandoff.WakeTarget :=
+  { ownerPush := some (fun item => do
+      recorded.atomically do
+        modify fun items => items ++ [item]
+      pure .accepted)
+    fallback := fun _ => pure () }
+
+/-- Lift an `IO` action into the driver's failing layer. -/
+private def hoffIO {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
+  Task.EAsync.ofAsync (Task.Async.ofIO act)
+
+/-- Lift a `BaseIO` action into the driver's failing layer. -/
+private def hoffBase {α : Type} (act : BaseIO α) : Task.EAsync IO.Error α :=
+  Task.EAsync.ofAsync (Task.Async.ofIO (liftM act))
+
+/-- A fresh string handoff of the given capacities with the test owner wake
+target attached once. -/
+private def hoffHandoff (dataCapacity controlCapacity : Nat) :
+    Task.EAsync IO.Error (Handoff String String) := do
+  let recorded ← hoffBase (Std.Mutex.new ([] : List LeanIn.Task.Item))
+  let handoff ← hoffIO
+    (Handoff.new dataCapacity controlCapacity : IO (Handoff String String))
+  let target := hoffWakeTarget recorded
+  hoffIO (Handoff.attachOwner handoff target)
+  pure handoff
+
+/-- Run an already-built `Task.Async` computation in the driver's failing layer. -/
+private def hoffAsync {α : Type} (a : Task.Async α) : Task.EAsync IO.Error α :=
+  Task.EAsync.ofAsync a
+
+/-- Await a spawned task handle in the driver's failing layer. -/
+private def hoffAwaitTask {α : Type} (handle : Task.Task α) : Task.EAsync IO.Error α :=
+  Task.EAsync.ofAsync (Task.Async.await handle)
+
+/-- Run `a`'s step and resolve `started` only after that step has been submitted
+(entered; parked or returned), so a waiter observes the submission already made. -/
+private def hoffSignalAfterSubmit {α : Type} (started : Task.Join Unit)
+    (a : Task.Async α) : Task.Async α :=
+  ⟨fun k ctx => do
+    a.step k ctx
+    let _ ← Task.Join.resolveFirst? started ctx.resume ()
+    pure ()⟩
+
+/-- Render an offer outcome by constructor. -/
+private def hoffOfferTag : LeanIn.Runtime.LaneHandoff.OfferOutcome → String
+  | .accepted => "accepted"
+  | .full => "full"
+  | .closed => "closed"
+
+/-- Render a finish outcome by constructor. -/
+private def hoffFinishTag : LeanIn.Runtime.LaneHandoff.FinishOutcome → String
+  | .settled => "settled"
+  | .notSealed => "notSealed"
+  | .blocked => "blocked"
+
+/-- Render a close phase by constructor. -/
+private def hoffPhaseTag : LeanIn.Runtime.LaneHandoff.ClosePhase → String
+  | .open => "open"
+  | .closing => "closing"
+  | .closed => "closed"
+
+/-- Bind a data-batch take outcome to the exact item sequence it carries. -/
+private def hoffBatchIs (expected : List String)
+    (outcome : LeanIn.Runtime.LaneHandoff.BatchOutcome String) : Bool :=
+  match outcome with
+  | .batch items => items == expected
+  | _ => false
+
+/-- Render a data-batch take outcome by constructor. -/
+private def hoffBatchTag
+    (outcome : LeanIn.Runtime.LaneHandoff.BatchOutcome String) : String :=
+  match outcome with
+  | .batch items => s!"batch {repr items}"
+  | .empty => "empty"
+  | .closed => "closed"
+
+/-- Bind a control take outcome to the exact item it carries. -/
+private def hoffTakeIsItem (expected : String)
+    (outcome : LeanIn.Runtime.LaneHandoff.TakeOutcome String) : Bool :=
+  match outcome with
+  | .item value => value == expected
+  | _ => false
+
+/-- Render a control take outcome by constructor. -/
+private def hoffTakeTag
+    (outcome : LeanIn.Runtime.LaneHandoff.TakeOutcome String) : String :=
+  match outcome with
+  | .item value => s!"item {repr value}"
+  | .empty => "empty"
+  | .closed => "closed"
+
+/-- Scenario `hoff-offer`: full and sealed offers refuse or park with their
+typed outcome. -/
+private def hoffOfferBody : Task.EAsync IO.Error (List Relation) := do
+  let h ← hoffHandoff 1 1
+  let d1 : String := "d1"
+  let d2 : String := "d2"
+  let c1 : String := "c1"
+  let c2 : String := "c2"
+  let dataAccepted ← hoffBase (Handoff.tryOffer h d1)
+  let dataFull ← hoffBase (Handoff.tryOffer h d2)
+  let controlAccepted ← hoffBase (Handoff.tryOfferControl h c1)
+  let controlFull ← hoffBase (Handoff.tryOfferControl h c2)
+  hoffIO (Handoff.sealData h)
+  let d3 : String := "d3"
+  let dataSealed ← hoffBase (Handoff.tryOffer h d3)
+  hoffIO (Handoff.sealControl h)
+  let c3 : String := "c3"
+  let controlSealed ← hoffBase (Handoff.tryOfferControl h c3)
+  let hBlock ← hoffHandoff 1 1
+  let bd1 : String := "d1"
+  let bd2 : String := "d2"
+  let blockSeed ← hoffBase (Handoff.tryOffer hBlock bd1)
+  let started ← hoffIO (Task.Join.new : IO (Task.Join Unit))
+  let blockedOffer : Task.Async LeanIn.Runtime.LaneHandoff.OfferOutcome :=
+    Handoff.offer hBlock bd2
+  let blockedTask ← Task.MonadAsync.spawn
+    (hoffAsync (hoffSignalAfterSubmit started blockedOffer))
+  let _ ← awaitCell started
+  let pendingBeforeTake ← hoffIO (Task.Join.value? blockedTask.cell)
+  let firstTake ← hoffIO (Handoff.takeDataBatch hBlock 1)
+  let blockedRaw : Except IO.Error LeanIn.Runtime.LaneHandoff.OfferOutcome ←
+    hoffAwaitTask blockedTask
+  let blockedOutcome ← match blockedRaw with
+    | .ok outcome => pure outcome
+    | .error error => throw error
+  let secondTake ← hoffIO (Handoff.takeDataBatch hBlock 1)
+  let hSealed ← hoffHandoff 1 1
+  hoffIO (Handoff.sealData hSealed)
+  hoffIO (Handoff.sealControl hSealed)
+  let sd : String := "d4"
+  let sc : String := "c4"
+  let sealedBlocking ← hoffAsync (Handoff.offer hSealed sd)
+  let sealedBlockingControl ← hoffAsync (Handoff.offerControl hSealed sc)
+  let sealedDataCount ← hoffBase (Handoff.dataCount hSealed)
+  let sealedControlCount ← hoffBase (Handoff.controlCount hSealed)
+  pure [
+    { name := "offer-data-accepted",
+      holds := dataAccepted == .accepted,
+      detail := s!"tryOffer {repr d1} returned {hoffOfferTag dataAccepted}" },
+    { name := "offer-data-full-refused",
+      holds := dataFull == .full,
+      detail := s!"tryOffer {repr d2} into the full data ring returned {hoffOfferTag dataFull}" },
+    { name := "offer-control-accepted",
+      holds := controlAccepted == .accepted,
+      detail := s!"tryOfferControl {repr c1} returned {hoffOfferTag controlAccepted}" },
+    { name := "offer-control-full-refused",
+      holds := controlFull == .full,
+      detail := s!"tryOfferControl {repr c2} into the full control ring returned \
+{hoffOfferTag controlFull}" },
+    { name := "sealed-data-offer-closed",
+      holds := dataSealed == .closed,
+      detail := s!"tryOffer {repr d3} after sealData returned {hoffOfferTag dataSealed}" },
+    { name := "sealed-control-offer-closed",
+      holds := controlSealed == .closed,
+      detail := s!"tryOfferControl {repr c3} after sealControl returned \
+{hoffOfferTag controlSealed}" },
+    { name := "blocking-offer-parked-until-take",
+      holds := blockSeed == .accepted && pendingBeforeTake.isNone &&
+        hoffBatchIs [bd1] firstTake,
+      detail := s!"seed tryOffer {repr bd1} returned {hoffOfferTag blockSeed}; \
+blocking offer pending before take = {pendingBeforeTake.isNone}; first take = \
+{hoffBatchTag firstTake}" },
+    { name := "blocking-offer-resumes-accepted",
+      holds := blockedOutcome == .accepted,
+      detail := s!"blocking offer {repr bd2} settled {hoffOfferTag blockedOutcome}" },
+    { name := "blocking-offer-queues-taken-item",
+      holds := hoffBatchIs [bd2] secondTake,
+      detail := s!"take after the blocking offer returned {hoffBatchTag secondTake}; \
+expected batch [{repr bd2}]" },
+    { name := "sealed-blocking-offer-closed",
+      holds := sealedBlocking == .closed,
+      detail := s!"blocking offer on the sealed handoff returned \
+{hoffOfferTag sealedBlocking}" },
+    { name := "sealed-blocking-control-offer-closed",
+      holds := sealedBlockingControl == .closed,
+      detail := s!"blocking control offer on the sealed handoff returned \
+{hoffOfferTag sealedBlockingControl}" },
+    { name := "sealed-blocking-offers-enqueue-nothing",
+      holds := sealedDataCount == 0 && sealedControlCount == 0,
+      detail := s!"sealed handoff counts data = {sealedDataCount}, control = \
+{sealedControlCount}" } ]
+
+/-- Scenario `hoff-inflight`: owner takes charge in-flight and settling
+restores the accounting. -/
+private def hoffInflightBody : Task.EAsync IO.Error (List Relation) := do
+  let h ← hoffHandoff 2 2
+  let d1 : String := "d1"
+  let c1 : String := "c1"
+  let dataOffer ← hoffBase (Handoff.tryOffer h d1)
+  let controlOffer ← hoffBase (Handoff.tryOfferControl h c1)
+  let inFlightBefore ← hoffBase (Handoff.inFlight h)
+  let dataBefore ← hoffBase (Handoff.dataCount h)
+  let controlBefore ← hoffBase (Handoff.controlCount h)
+  let dataTake ← hoffIO (Handoff.takeDataBatch h 1)
+  let controlTake ← hoffIO (Handoff.takeControl h)
+  let inFlightAfterTakes ← hoffBase (Handoff.inFlight h)
+  let dataAfterTakes ← hoffBase (Handoff.dataCount h)
+  let controlAfterTakes ← hoffBase (Handoff.controlCount h)
+  let settledOne ← hoffBase (Handoff.settleInFlight h 1)
+  let inFlightOne ← hoffBase (Handoff.inFlight h)
+  let settledTwo ← hoffBase (Handoff.settleInFlight h 1)
+  let inFlightTwo ← hoffBase (Handoff.inFlight h)
+  let settledThree ← hoffBase (Handoff.settleInFlight h 1)
+  let inFlightThree ← hoffBase (Handoff.inFlight h)
+  let dataFinal ← hoffBase (Handoff.dataCount h)
+  let controlFinal ← hoffBase (Handoff.controlCount h)
+  pure [
+    { name := "inflight-takes-return-items",
+      holds := dataOffer == .accepted && controlOffer == .accepted &&
+        hoffBatchIs [d1] dataTake && hoffTakeIsItem c1 controlTake,
+      detail := s!"offers data {hoffOfferTag dataOffer} / control \
+{hoffOfferTag controlOffer}; data take = {hoffBatchTag dataTake}; control take = \
+{hoffTakeTag controlTake}" },
+    { name := "inflight-takes-charge-two",
+      holds := inFlightBefore == 0 && dataBefore == 1 && controlBefore == 1 &&
+        inFlightAfterTakes == 2 && dataAfterTakes == 0 && controlAfterTakes == 0,
+      detail := s!"before: inFlight = {inFlightBefore}, data = {dataBefore}, control = \
+{controlBefore}; after takes: inFlight = {inFlightAfterTakes}, data = {dataAfterTakes}, \
+control = {controlAfterTakes}" },
+    { name := "inflight-first-settle-returns-one",
+      holds := settledOne == 1 && inFlightOne == settledOne,
+      detail := s!"settleInFlight 1 returned {settledOne}; inFlight after = {inFlightOne}" },
+    { name := "inflight-second-settle-returns-zero",
+      holds := settledTwo == 0 && inFlightTwo == settledTwo,
+      detail := s!"settleInFlight 1 returned {settledTwo}; inFlight after = {inFlightTwo}" },
+    { name := "inflight-extra-settle-stays-zero",
+      holds := settledThree == 0 && inFlightThree == 0,
+      detail := s!"extra settleInFlight 1 returned {settledThree}; inFlight after = \
+{inFlightThree}" },
+    { name := "inflight-settled-state-empty",
+      holds := dataFinal == 0 && controlFinal == 0 && inFlightThree == 0,
+      detail := s!"settled state: inFlight = {inFlightThree}, data = {dataFinal}, control = \
+{controlFinal}" } ]
+
+/-- Whether a data-batch take observed a closed handoff. -/
+private def hoffBatchIsClosed
+    (outcome : LeanIn.Runtime.LaneHandoff.BatchOutcome String) : Bool :=
+  match outcome with
+  | .closed => true
+  | _ => false
+
+/-- Whether a control take observed a closed handoff. -/
+private def hoffTakeIsClosed
+    (outcome : LeanIn.Runtime.LaneHandoff.TakeOutcome String) : Bool :=
+  match outcome with
+  | .closed => true
+  | _ => false
+
+/-- Render an owner-ready outcome by constructor. -/
+private def hoffOwnerReadyTag : LeanIn.Runtime.LaneHandoff.OwnerReady → String
+  | .work => "work"
+  | .sealed => "sealed"
+  | .closed => "closed"
+
+/-- Run one `IO` action and report whether it completed without throwing. -/
+private def hoffIOOk (act : IO Unit) : Task.EAsync IO.Error Bool :=
+  hoffIO (do
+    try
+      act
+      pure true
+    catch _ => pure false)
+
+/-- Read a test-owned counter cell in the driver's failing layer. -/
+private def hoffReadCount (cell : Std.Mutex Nat) : Task.EAsync IO.Error Nat :=
+  hoffBase (cell.atomically do
+    let count ← get
+    pure count)
+
+/-- A strict test owner route that records and executes each wake item with
+`fireWith 0` and accepts it; its fallback increments a counter that must stay
+zero. -/
+private def hoffOwnerWakeTarget (pushCount fallbackCount : Std.Mutex Nat) :
+    LeanIn.Runtime.LaneHandoff.WakeTarget :=
+  { ownerPush := some (fun item => do
+      pushCount.atomically do
+        modify fun count => count + 1
+      let _ ← EIO.toBaseIO (item.fireWith 0)
+      pure .accepted)
+    fallback := fun _ =>
+      fallbackCount.atomically do
+        modify fun count => count + 1 }
+
+/-- Scenario `hoff-drain`: each `drainSettled` dependency is the sole blocker
+on a fresh handoff. -/
+private def hoffDrainBody : Task.EAsync IO.Error (List Relation) := do
+  -- (a) data cut open only
+  let hDataCut ← hoffHandoff 1 1
+  hoffIO (Handoff.sealControl hDataCut)
+  let aControl : String := "c1"
+  let aControlTry ← hoffBase (Handoff.tryOfferControl hDataCut aControl)
+  let aDrain ← hoffBase (Handoff.drainSettled hDataCut)
+  let aFinish ← hoffBase (Handoff.finish hDataCut)
+  let aDataCount ← hoffBase (Handoff.dataCount hDataCut)
+  let aControlCount ← hoffBase (Handoff.controlCount hDataCut)
+  let aInFlight ← hoffBase (Handoff.inFlight hDataCut)
+  -- (b) control cut open only
+  let hControlCut ← hoffHandoff 1 1
+  hoffIO (Handoff.sealData hControlCut)
+  let bData : String := "d1"
+  let bDataTry ← hoffBase (Handoff.tryOffer hControlCut bData)
+  let bDrain ← hoffBase (Handoff.drainSettled hControlCut)
+  let bFinish ← hoffBase (Handoff.finish hControlCut)
+  let bDataCount ← hoffBase (Handoff.dataCount hControlCut)
+  let bControlCount ← hoffBase (Handoff.controlCount hControlCut)
+  let bInFlight ← hoffBase (Handoff.inFlight hControlCut)
+  -- (c) data count 1 sole blocker
+  let hDataCount ← hoffHandoff 1 1
+  let cData : String := "d1"
+  let cOffer ← hoffBase (Handoff.tryOffer hDataCount cData)
+  hoffIO (Handoff.sealData hDataCount)
+  hoffIO (Handoff.sealControl hDataCount)
+  let cExtraData : String := "d2"
+  let cExtraControl : String := "c2"
+  let cDataSealed ← hoffBase (Handoff.tryOffer hDataCount cExtraData)
+  let cControlSealed ← hoffBase (Handoff.tryOfferControl hDataCount cExtraControl)
+  let cDrain ← hoffBase (Handoff.drainSettled hDataCount)
+  let cFinish ← hoffBase (Handoff.finish hDataCount)
+  let cDataAfter ← hoffBase (Handoff.dataCount hDataCount)
+  let cControlAfter ← hoffBase (Handoff.controlCount hDataCount)
+  let cInFlight ← hoffBase (Handoff.inFlight hDataCount)
+  -- (d) control count 1 sole blocker
+  let hControlCount ← hoffHandoff 1 1
+  let dControl : String := "c1"
+  let dOffer ← hoffBase (Handoff.tryOfferControl hControlCount dControl)
+  hoffIO (Handoff.sealData hControlCount)
+  hoffIO (Handoff.sealControl hControlCount)
+  let dExtraData : String := "d1"
+  let dExtraControl : String := "c2"
+  let dDataSealed ← hoffBase (Handoff.tryOffer hControlCount dExtraData)
+  let dControlSealed ← hoffBase (Handoff.tryOfferControl hControlCount dExtraControl)
+  let dDrain ← hoffBase (Handoff.drainSettled hControlCount)
+  let dFinish ← hoffBase (Handoff.finish hControlCount)
+  let dDataAfter ← hoffBase (Handoff.dataCount hControlCount)
+  let dControlAfter ← hoffBase (Handoff.controlCount hControlCount)
+  let dInFlight ← hoffBase (Handoff.inFlight hControlCount)
+  -- (e) inFlight 1 sole blocker
+  let hInFlight ← hoffHandoff 1 1
+  let eData : String := "d1"
+  let eOffer ← hoffBase (Handoff.tryOffer hInFlight eData)
+  hoffIO (Handoff.sealData hInFlight)
+  hoffIO (Handoff.sealControl hInFlight)
+  let eExtraData : String := "d2"
+  let eExtraControl : String := "c1"
+  let eDataSealed ← hoffBase (Handoff.tryOffer hInFlight eExtraData)
+  let eControlSealed ← hoffBase (Handoff.tryOfferControl hInFlight eExtraControl)
+  let eTake ← hoffIO (Handoff.takeDataBatch hInFlight 1)
+  let eDrain ← hoffBase (Handoff.drainSettled hInFlight)
+  let eFinish ← hoffBase (Handoff.finish hInFlight)
+  let eDataAfter ← hoffBase (Handoff.dataCount hInFlight)
+  let eControlAfter ← hoffBase (Handoff.controlCount hInFlight)
+  let eInFlight ← hoffBase (Handoff.inFlight hInFlight)
+  -- (f) all satisfied: settled predicate holds in closing phase; finish closes
+  let hSettled ← hoffHandoff 1 1
+  let fData : String := "d1"
+  let fControl : String := "c1"
+  let fOffer ← hoffBase (Handoff.tryOffer hSettled fData)
+  hoffIO (Handoff.sealData hSettled)
+  hoffIO (Handoff.sealControl hSettled)
+  let fDataSealed ← hoffBase (Handoff.tryOffer hSettled fData)
+  let fControlSealed ← hoffBase (Handoff.tryOfferControl hSettled fControl)
+  let fTake ← hoffIO (Handoff.takeDataBatch hSettled 1)
+  let fSettle ← hoffBase (Handoff.settleInFlight hSettled 1)
+  let fDrain ← hoffBase (Handoff.drainSettled hSettled)
+  let fPhase ← hoffBase (Handoff.phase hSettled)
+  let fDataAfter ← hoffBase (Handoff.dataCount hSettled)
+  let fControlAfter ← hoffBase (Handoff.controlCount hSettled)
+  let fInFlight ← hoffBase (Handoff.inFlight hSettled)
+  let fFinish ← hoffBase (Handoff.finish hSettled)
+  let fPhaseAfter ← hoffBase (Handoff.phase hSettled)
+  let fDrainRepeat ← hoffBase (Handoff.drainSettled hSettled)
+  let fDataFinal ← hoffBase (Handoff.dataCount hSettled)
+  let fControlFinal ← hoffBase (Handoff.controlCount hSettled)
+  let fInFlightFinal ← hoffBase (Handoff.inFlight hSettled)
+  pure [
+    { name := "drain-data-cut-open-sole-blocker",
+      holds := aControlTry == .closed && !aDrain && aFinish == .notSealed &&
+        aDataCount == 0 && aControlCount == 0 && aInFlight == 0,
+      detail := s!"control sealed probe = {hoffOfferTag aControlTry}; drainSettled = {aDrain}, \
+finish = {hoffFinishTag aFinish}, data = {aDataCount}, control = {aControlCount}, inFlight = \
+{aInFlight}" },
+    { name := "drain-control-cut-open-sole-blocker",
+      holds := bDataTry == .closed && !bDrain && bFinish == .notSealed &&
+        bDataCount == 0 && bControlCount == 0 && bInFlight == 0,
+      detail := s!"data sealed probe = {hoffOfferTag bDataTry}; drainSettled = {bDrain}, finish \
+= {hoffFinishTag bFinish}, data = {bDataCount}, control = {bControlCount}, inFlight = \
+{bInFlight}" },
+    { name := "drain-data-count-sole-blocker",
+      holds := cOffer == .accepted && cDataSealed == .closed && cControlSealed == .closed &&
+        !cDrain && cFinish == .blocked &&
+        cDataAfter == 1 && cControlAfter == 0 && cInFlight == 0,
+      detail := s!"data offer = {hoffOfferTag cOffer}; sealed probes data = \
+{hoffOfferTag cDataSealed}, control = {hoffOfferTag cControlSealed}; drainSettled = {cDrain}, \
+finish = {hoffFinishTag cFinish}, data = {cDataAfter}, control = {cControlAfter}, inFlight = \
+{cInFlight}" },
+    { name := "drain-control-count-sole-blocker",
+      holds := dOffer == .accepted && dDataSealed == .closed && dControlSealed == .closed &&
+        !dDrain && dFinish == .blocked &&
+        dDataAfter == 0 && dControlAfter == 1 && dInFlight == 0,
+      detail := s!"control offer = {hoffOfferTag dOffer}; sealed probes data = \
+{hoffOfferTag dDataSealed}, control = {hoffOfferTag dControlSealed}; drainSettled = {dDrain}, \
+finish = {hoffFinishTag dFinish}, data = {dDataAfter}, control = {dControlAfter}, inFlight = \
+{dInFlight}" },
+    { name := "drain-inflight-sole-blocker",
+      holds := eOffer == .accepted && eDataSealed == .closed && eControlSealed == .closed &&
+        hoffBatchIs [eData] eTake && !eDrain && eFinish == .blocked &&
+        eDataAfter == 0 && eControlAfter == 0 && eInFlight == 1,
+      detail := s!"data offer = {hoffOfferTag eOffer}; sealed probes data = \
+{hoffOfferTag eDataSealed}, control = {hoffOfferTag eControlSealed}; take = \
+{hoffBatchTag eTake}; drainSettled = {eDrain}, finish = {hoffFinishTag eFinish}, data = \
+{eDataAfter}, control = {eControlAfter}, inFlight = {eInFlight}" },
+    { name := "drain-settled-phase-closing",
+      holds := fOffer == .accepted && fDataSealed == .closed && fControlSealed == .closed &&
+        hoffBatchIs [fData] fTake && fSettle == 0 && fDrain && fPhase == .closing &&
+        fDataAfter == 0 && fControlAfter == 0 && fInFlight == 0,
+      detail := s!"data offer = {hoffOfferTag fOffer}; sealed probes data = \
+{hoffOfferTag fDataSealed}, control = {hoffOfferTag fControlSealed}; take = \
+{hoffBatchTag fTake}; settle = {fSettle}; drainSettled = {fDrain}, phase = \
+{hoffPhaseTag fPhase}, data = {fDataAfter}, control = {fControlAfter}, inFlight = {fInFlight}" },
+    { name := "drain-finish-settled-closes-phase",
+      holds := fFinish == .settled && fPhaseAfter == .closed &&
+        fDataFinal == 0 && fControlFinal == 0 && fInFlightFinal == 0,
+      detail := s!"finish = {hoffFinishTag fFinish}, phase after finish = \
+{hoffPhaseTag fPhaseAfter}, data = {fDataFinal}, control = {fControlFinal}, inFlight = \
+{fInFlightFinal}" },
+    { name := "drain-settled-repeat-read",
+      holds := fDrainRepeat,
+      detail := s!"repeat drainSettled returned {fDrainRepeat}" } ]
+
+/-- Scenario `hoff-owner`: strict owner attachment and typed owner wake. -/
+private def hoffOwnerBody : Task.EAsync IO.Error (List Relation) := do
+  let hInvalid ← hoffIO (Handoff.new 1 1 : IO (Handoff String String))
+  let noOwner : LeanIn.Runtime.LaneHandoff.WakeTarget :=
+    LeanIn.Runtime.LaneHandoff.WakeTarget.shared (fun _ => pure ())
+  let invalidAttachOk ← hoffIOOk (Handoff.attachOwner hInvalid noOwner)
+  let invalidItem : String := "x"
+  let invalidOffer ← hoffBase (Handoff.tryOffer hInvalid invalidItem)
+  let invalidTake ← hoffIO (Handoff.takeDataBatch hInvalid 1)
+  let hOwner ← hoffIO (Handoff.new 1 1 : IO (Handoff String String))
+  let pushCount ← hoffBase (Std.Mutex.new (0 : Nat))
+  let fallbackCount ← hoffBase (Std.Mutex.new (0 : Nat))
+  let secondPushCount ← hoffBase (Std.Mutex.new (0 : Nat))
+  let secondFallbackCount ← hoffBase (Std.Mutex.new (0 : Nat))
+  let validTarget := hoffOwnerWakeTarget pushCount fallbackCount
+  let secondTarget := hoffOwnerWakeTarget secondPushCount secondFallbackCount
+  let firstAttachOk ← hoffIOOk (Handoff.attachOwner hOwner validTarget)
+  let secondAttachOk ← hoffIOOk (Handoff.attachOwner hOwner secondTarget)
+  let pushesAfterAttach ← hoffReadCount pushCount
+  let fallbackAfterAttach ← hoffReadCount fallbackCount
+  let secondPushesAfterAttach ← hoffReadCount secondPushCount
+  let secondFallbackAfterAttach ← hoffReadCount secondFallbackCount
+  let started ← hoffIO (Task.Join.new : IO (Task.Join Unit))
+  let awaitTask ← Task.MonadAsync.spawn
+    (hoffAsync (hoffSignalAfterSubmit started (Handoff.awaitOwner hOwner)))
+  let _ ← awaitCell started
+  let wakeItem : String := "w1"
+  let wakeOffer ← hoffBase (Handoff.tryOffer hOwner wakeItem)
+  let workRaw : Except IO.Error LeanIn.Runtime.LaneHandoff.OwnerReady ←
+    hoffAwaitTask awaitTask
+  let workOutcome ← match workRaw with
+    | .ok outcome => pure outcome
+    | .error error => throw error
+  let pushesAfterWake ← hoffReadCount pushCount
+  let fallbackAfterWake ← hoffReadCount fallbackCount
+  let secondPushesAfterWake ← hoffReadCount secondPushCount
+  let secondFallbackAfterWake ← hoffReadCount secondFallbackCount
+  let takenWake ← hoffIO (Handoff.takeDataBatch hOwner 1)
+  let settledWake ← hoffBase (Handoff.settleInFlight hOwner 1)
+  hoffIO (Handoff.sealData hOwner)
+  hoffIO (Handoff.sealControl hOwner)
+  let sealedOutcome ← hoffAsync (Handoff.awaitOwner hOwner)
+  let fallbackAfterSeal ← hoffReadCount fallbackCount
+  let secondPushesAfterSeal ← hoffReadCount secondPushCount
+  let secondFallbackAfterSeal ← hoffReadCount secondFallbackCount
+  hoffIO (Handoff.destroy hOwner)
+  let closedOutcome ← hoffAsync (Handoff.awaitOwner hOwner)
+  let closedPhase ← hoffBase (Handoff.phase hOwner)
+  let fallbackFinal ← hoffReadCount fallbackCount
+  let secondPushesFinal ← hoffReadCount secondPushCount
+  let secondFallbackFinal ← hoffReadCount secondFallbackCount
+  pure [
+    { name := "attach-refuses-missing-owner-route",
+      holds := !invalidAttachOk && invalidOffer == .accepted &&
+        hoffBatchIs [invalidItem] invalidTake,
+      detail := s!"attachOwner with ownerPush = none threw = {!invalidAttachOk}; handoff \
+remained usable: tryOffer = {hoffOfferTag invalidOffer}, take = {hoffBatchTag invalidTake}" },
+    { name := "attach-refuses-second-target",
+      holds := firstAttachOk && !secondAttachOk && pushesAfterAttach == 0 &&
+        fallbackAfterAttach == 0 && secondPushesAfterAttach == 0 &&
+        secondFallbackAfterAttach == 0,
+      detail := s!"first attach succeeded = {firstAttachOk}; second distinct attach threw = \
+{!secondAttachOk}; first ownerPush = {pushesAfterAttach}, second ownerPush = \
+{secondPushesAfterAttach}; first fallback = {fallbackAfterAttach}, second fallback = \
+{secondFallbackAfterAttach}" },
+    { name := "owner-wake-resumes-work-strict",
+      holds := wakeOffer == .accepted && workOutcome == .work &&
+        pushesAfterWake == 1 && secondPushesAfterWake == 0 &&
+        fallbackAfterWake == 0 && secondFallbackAfterWake == 0,
+      detail := s!"tryOffer = {hoffOfferTag wakeOffer}; awaitOwner returned \
+{hoffOwnerReadyTag workOutcome}; first ownerPush = {pushesAfterWake}, second ownerPush = \
+{secondPushesAfterWake}; first fallback = {fallbackAfterWake}, second fallback = \
+{secondFallbackAfterWake}" },
+    { name := "owner-await-sealed-after-drain",
+      holds := hoffBatchIs [wakeItem] takenWake && settledWake == 0 &&
+        sealedOutcome == .sealed && fallbackAfterSeal == 0 &&
+        secondPushesAfterSeal == 0 && secondFallbackAfterSeal == 0,
+      detail := s!"take = {hoffBatchTag takenWake}; settle = {settledWake}; awaitOwner after \
+seal returned {hoffOwnerReadyTag sealedOutcome}; second ownerPush = {secondPushesAfterSeal}; \
+first fallback = {fallbackAfterSeal}, second fallback = {secondFallbackAfterSeal}" },
+    { name := "owner-await-closed-after-destroy",
+      holds := closedOutcome == .closed && closedPhase == .closed &&
+        fallbackFinal == 0 && secondPushesFinal == 0 && secondFallbackFinal == 0,
+      detail := s!"destroy then awaitOwner returned {hoffOwnerReadyTag closedOutcome}; phase = \
+{hoffPhaseTag closedPhase}; second ownerPush = {secondPushesFinal}; first fallback = \
+{fallbackFinal}, second fallback = {secondFallbackFinal}" } ]
+
+/-- Scenario `hoff-destroy`: destroying a populated handoff closes it, releases
+residual payloads, refuses new offers, and wakes a parked producer `.closed`. -/
+private def hoffDestroyBody : Task.EAsync IO.Error (List Relation) := do
+  let h ← hoffHandoff 1 1
+  let d1 : String := "d1"
+  let d2 : String := "d2"
+  let c1 : String := "c1"
+  let residualData ← hoffBase (Handoff.tryOffer h d1)
+  let residualControl ← hoffBase (Handoff.tryOfferControl h c1)
+  let started ← hoffIO (Task.Join.new : IO (Task.Join Unit))
+  let blockedOffer : Task.Async LeanIn.Runtime.LaneHandoff.OfferOutcome :=
+    Handoff.offer h d2
+  let blockedTask ← Task.MonadAsync.spawn
+    (hoffAsync (hoffSignalAfterSubmit started blockedOffer))
+  let _ ← awaitCell started
+  let pendingBefore ← hoffIO (Task.Join.value? blockedTask.cell)
+  let countsBeforeData ← hoffBase (Handoff.dataCount h)
+  let countsBeforeControl ← hoffBase (Handoff.controlCount h)
+  hoffIO (Handoff.destroy h)
+  let phaseAfterDestroy ← hoffBase (Handoff.phase h)
+  let countsAfterData ← hoffBase (Handoff.dataCount h)
+  let countsAfterControl ← hoffBase (Handoff.controlCount h)
+  let d3 : String := "d3"
+  let c2 : String := "c2"
+  let offerAfter ← hoffBase (Handoff.tryOffer h d3)
+  let controlOfferAfter ← hoffBase (Handoff.tryOfferControl h c2)
+  let countsAfterOfferData ← hoffBase (Handoff.dataCount h)
+  let countsAfterOfferControl ← hoffBase (Handoff.controlCount h)
+  let takeDataAfter ← hoffIO (Handoff.takeDataBatch h 1)
+  let takeControlAfter ← hoffIO (Handoff.takeControl h)
+  let blockedRaw : Except IO.Error LeanIn.Runtime.LaneHandoff.OfferOutcome ←
+    hoffAwaitTask blockedTask
+  let blockedOutcome ← match blockedRaw with
+    | .ok outcome => pure outcome
+    | .error error => throw error
+  let repeatDestroyOk ← hoffIOOk (Handoff.destroy h)
+  let phaseAfterRepeat ← hoffBase (Handoff.phase h)
+  let countsRepeatData ← hoffBase (Handoff.dataCount h)
+  let countsRepeatControl ← hoffBase (Handoff.controlCount h)
+  pure [
+    { name := "destroy-refuses-new-offers-and-empty-counts",
+      holds := residualData == .accepted && residualControl == .accepted &&
+        phaseAfterDestroy == .closed &&
+        offerAfter == .closed && controlOfferAfter == .closed &&
+        countsAfterOfferData == 0 && countsAfterOfferControl == 0,
+      detail := s!"residual offers data = {hoffOfferTag residualData}, control = \
+{hoffOfferTag residualControl}; destroy phase = {hoffPhaseTag phaseAfterDestroy}; post-destroy \
+offers data = {hoffOfferTag offerAfter}, control = {hoffOfferTag controlOfferAfter}; counts \
+data = {countsAfterOfferData}, control = {countsAfterOfferControl}" },
+    { name := "destroy-takes-observe-closed",
+      holds := hoffBatchIsClosed takeDataAfter && hoffTakeIsClosed takeControlAfter &&
+        countsAfterData == 0 && countsAfterControl == 0,
+      detail := s!"post-destroy data take = {hoffBatchTag takeDataAfter}, control take = \
+{hoffTakeTag takeControlAfter}; counts data = {countsAfterData}, control = \
+{countsAfterControl}" },
+    { name := "destroy-settles-parked-offer-closed",
+      holds := pendingBefore.isNone && blockedOutcome == .closed &&
+        countsBeforeData == 1 && countsBeforeControl == 1,
+      detail := s!"before destroy: data = {countsBeforeData}, control = \
+{countsBeforeControl}, parked offer pending = {pendingBefore.isNone}; parked offer settled \
+{hoffOfferTag blockedOutcome}" },
+    { name := "destroy-idempotent-closed",
+      holds := repeatDestroyOk && phaseAfterRepeat == .closed &&
+        countsRepeatData == 0 && countsRepeatControl == 0,
+      detail := s!"repeat destroy succeeded = {repeatDestroyOk}; phase = \
+{hoffPhaseTag phaseAfterRepeat}; counts data = {countsRepeatData}, control = \
+{countsRepeatControl}" } ]
+
+/-- Run the handoff scenarios sequentially on the same runtime. -/
+private def hoffBody : Task.EAsync IO.Error (List Relation) := do
+  let offerRelations ← hoffOfferBody
+  let inflightRelations ← hoffInflightBody
+  let drainRelations ← hoffDrainBody
+  let ownerRelations ← hoffOwnerBody
+  let destroyRelations ← hoffDestroyBody
+  pure (offerRelations ++ inflightRelations ++ drainRelations ++ ownerRelations ++
+    destroyRelations)
+
+/-- Report the HOFF relations with `HOFF|` lines and the result line. -/
+private def reportHoff (relations : List Relation) : IO UInt32 := do
+  for relation in relations do
+    IO.println s!"HOFF|{relation.name}|{if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
+  let failed := relations.filter (fun relation => !relation.holds)
+  if failed.isEmpty then
+    IO.println s!"HOFF|result|PASS|{relations.length} relations"
+  else
+    IO.println s!"HOFF|result|FAIL|{failed.length} of {relations.length} relations failed"
+  (← IO.getStdout).flush
+  return if failed.isEmpty then 0 else 1
+
+/-- Report a HOFF setup failure: the run never reached its observations. -/
+private def hoffSetupFailure (message : String) : IO UInt32 := do
+  IO.eprintln s!"HOFF|setup|{message}"
+  (← IO.getStdout).flush
+  return 2
+
+/-- Run one HOFF scenario body on a single-worker executor and report its
+relations. -/
+private def runHoffSelector (tag : String) (body : Task.EAsync IO.Error (List Relation)) :
+    IO UInt32 := do
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 1
+  let outcome : Except IO.Error (List Relation) ←
+    try
+      try
+        Runtime.withCarrierLoop fun loop => do
+          Runtime.runOn loop executor body
+      finally
+        stopRuntime tag
+    catch error => pure (Except.error error)
+  match outcome with
+  | .error error => hoffSetupFailure s!"the scenario computation failed: {error}"
+  | .ok relations => reportHoff relations
+
+/-- The `hoff` selector. -/
+private def runHoff : IO UInt32 :=
+  runHoffSelector "HOFF" hoffBody
+
+/-- The `hoff-owner` selector. -/
+private def runHoffOwner : IO UInt32 :=
+  runHoffSelector "HOFF-OWNER" hoffOwnerBody
+
+/-- The `hoff-destroy` selector. -/
+private def runHoffDestroy : IO UInt32 :=
+  runHoffSelector "HOFF-DESTROY" hoffDestroyBody
+
+/-! ## `SHARED` — shared-affinity delivery over the public episode surface -/
+
+/-- The one subject the shared subscription names. -/
+private def sharedSubject : String := "dispatch.shared.subject"
+
+/-- The number of sequence-numbered frames the peer sends. -/
+private def sharedFrameCount : Nat := 6
+
+/-- The sequence payloads the peer sends for the shared subscription. -/
+private def sharedSentPayloads : List String :=
+  (List.range sharedFrameCount).map (fun index => s!"shared-{index + 1}")
+
+/-- The bounded wait for the six deliveries to be recorded. -/
+private def sharedDeliveryBoundMs : Nat := 10000
+
+/-- The bounded re-read interval for the post-delivery observation. -/
+private def sharedObserveRetryMs : Nat := 5
+
+/-- The number of bounded observation re-read attempts. -/
+private def sharedObserveAttempts : Nat := 100
+
+/-- A controlled loopback peer for the SHARED scenario: handshakes, and on the
+observed shared-subject `SUB` event writes all N frames for that sid. -/
+private structure SharedPeer where
+  listener : Runtime.Listener
+  port : UInt16
+
+/-- Bind a loopback listener on an ephemeral port. Nothing is served until
+`serve` runs on the scenario's carrier loop. -/
+private def SharedPeer.start : IO SharedPeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ContractDispatch: the SHARED loopback listener was bound to an IPv6 address")
+  pure { listener, port }
+
+/-- Read the client's command lines: answer the handshake `PING` with `PONG`
+and, on the first shared-subject `SUB`, write all N frames for its sid. -/
+private partial def SharedPeer.readCommands (p : SharedPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) (sent : Bool) (buffer : ByteArray) :
+    Task.EAsync IO.Error Unit := do
+  match splitPeerLine buffer with
+  | some (line, rest) =>
+    if line.startsWith "CONNECT " then
+      SharedPeer.readCommands p hooks conn sent rest
+    else if line == "PING" then do
+      let _ ← Runtime.Conn.send conn hooks peerPongLine
+      SharedPeer.readCommands p hooks conn sent rest
+    else if line.startsWith "SUB " then
+      match haParseSub line with
+      | some (subject, sid) =>
+        if subject == sharedSubject && !sent then do
+          let _ ← HaPeer.sendFrames hooks conn sharedSubject sid sharedSentPayloads
+          SharedPeer.readCommands p hooks conn true rest
+        else
+          SharedPeer.readCommands p hooks conn sent rest
+      | none => SharedPeer.readCommands p hooks conn sent rest
+    else
+      SharedPeer.readCommands p hooks conn sent rest
+  | none =>
+    match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
+    | .ok none => pure ()
+    | .ok (some bytes) =>
+      SharedPeer.readCommands p hooks conn sent (buffer ++ bytes)
+    | .error _ => pure ()
+
+/-- Serve one accepted connection: greet with `INFO` and read commands. -/
+private def SharedPeer.serveConnection (p : SharedPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  let _ ← Runtime.Conn.send conn hooks peerInfoLine
+  SharedPeer.readCommands p hooks conn false ByteArray.empty
+
+/-- Accept connections until the runtime stops, serving each on its own task. -/
+private partial def SharedPeer.serve (p : SharedPeer) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Unit := do
+  let conn ← Runtime.Listener.accept p.listener hooks
+  let _ ← Task.MonadAsync.spawn (SharedPeer.serveConnection p hooks conn)
+  SharedPeer.serve p hooks
+
+/-- The test-owned delivery recorder: each delivered payload's text appended
+under this mutex, plus the completion cell the driver awaits at N. -/
+private structure SharedRecorder where
+  mutex : Std.Mutex (List String)
+  complete : Task.Join Unit
+
+/-- Create the delivery recorder. -/
+private def SharedRecorder.new : IO SharedRecorder := do
+  let mutex ← Std.Mutex.new ([] : List String)
+  let complete ← (Task.Join.new : IO (Task.Join Unit))
+  pure { mutex, complete }
+
+/-- The shared subscription's delivery handler: append each delivered payload
+under the test-owned mutex and resolve `complete` once the recorded count
+reaches `target`. -/
+private def sharedHandler (recorder : SharedRecorder) (target : Nat) : DeliveryHandler :=
+  fun message =>
+    show LeanIn.Task.Async Unit from do
+      let payload := (String.fromUTF8? message.payload.toByteArray).getD ""
+      let completeNow ← LeanIn.Task.Async.ofIO
+        (recorder.mutex.atomically do
+          let entries ← get
+          let entries := entries ++ [payload]
+          set entries
+          pure (entries.length == target))
+      if completeNow then do
+        let push ← LeanIn.Task.Async.push
+        let _ ← LeanIn.Task.Async.ofIO
+          (LeanIn.Task.Join.resolveFirst? recorder.complete push ())
+        pure ()
+      else pure ()
+
+/-- Lift an `IO` action into the driver's failing layer. -/
+private def sharedLiftIO {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
+  Task.EAsync.ofAsync (Task.Async.ofIO act)
+
+/-- Await the handler completion cell under a bounded wait; expiry reports
+`false` and leaves the recorded sample to be judged by the relation. -/
+private def sharedAwaitCompletionBounded (clock : Runtime.Clock)
+    (cell : Task.Join Unit) : Task.EAsync IO.Error Bool := do
+  let action : Task.EAsync IO.Error Unit := awaitCell cell
+  let raced : Task.EAsync IO.Error (Option (Except IO.Error Unit)) :=
+    Task.EAsync.ofAsync
+      (Runtime.Time.withTimeout clock
+        (Std.Time.Millisecond.Offset.ofNat sharedDeliveryBoundMs) action)
+  match ← raced with
+  | none => pure false
+  | some (.ok ()) => pure true
+  | some (.error error) => throw error
+
+/-- Run one public dispatch operation under the watchdog bound, capturing a
+typed failure or expiry as an assertion outcome rather than a setup error. -/
+private def sharedRunBounded {α : Type} (clock : Runtime.Clock)
+    (a : Task.EAsync Nats.Transport.LeanIn.Dispatch.Error α) (label : String) :
+    Task.EAsync IO.Error (Except String α) := do
+  match ← withWatchdog clock a with
+  | none => pure (.error s!"the {label} did not complete within the watchdog bound")
+  | some (.ok value) => pure (.ok value)
+  | some (.error error) =>
+    pure (.error s!"the {label} failed: {Nats.Transport.LeanIn.Dispatch.Error.message error}")
+
+/-- Re-read the public subscription observation boundedly until its counts
+settle at the full delivery set; expiry leaves the last sample judged by the
+relation. -/
+private partial def sharedObserveUntilBounded (clock : Runtime.Clock) (episode : Episode)
+    (sid : String) (remaining : Nat) :
+    Task.EAsync IO.Error (Except String (Option SubscriptionObservation)) := do
+  let outcome ← sharedRunBounded clock (Episode.observeSubscription episode sid)
+    "subscription observation"
+  match outcome with
+  | .ok (some obs) =>
+    if obs.sid == sid && obs.received == sharedFrameCount &&
+        obs.delivered == sharedFrameCount && obs.dropped == 0 && obs.queued == 0 then
+      pure outcome
+    else if remaining == 0 then
+      pure outcome
+    else do
+      let pause : Task.EAsync IO.Error Unit := Task.EAsync.ofAsync
+        (Runtime.Time.sleep clock
+          (Std.Time.Millisecond.Offset.ofNat sharedObserveRetryMs))
+      pause
+      sharedObserveUntilBounded clock episode sid (remaining - 1)
+  | _ => pure outcome
+
+/-- Build the SHARED relations from the final recorded deliveries, the public
+flush outcome, the subscription observation and the public close/waitClosed
+outcome. -/
+private def sharedRelations (sid : String) (delivered : List String)
+    (flushOutcome : Except String Unit)
+    (observedOutcome : Except String (Option SubscriptionObservation))
+    (closeOutcome : Except String Unit)
+    (closedOutcome : Except String ExitCause) : List Relation :=
+  let sent := sharedSentPayloads
+  let n := sharedFrameCount
+  let countInDelivered (payload : String) : Nat :=
+    (delivered.filter (fun item => item == payload)).length
+  let perPayloadOnce := sent.all (fun payload => countInDelivered payload == 1)
+  let missing := sent.filter (fun payload => countInDelivered payload == 0)
+  let duplicated := sent.filter (fun payload => countInDelivered payload > 1)
+  let unexpected := delivered.filter (fun item => !sent.contains item)
+  let multisetOk := perPayloadOnce && missing.isEmpty && duplicated.isEmpty &&
+    unexpected.isEmpty && delivered.length == sent.length
+  let observationOk := match observedOutcome with
+    | .ok (some obs) =>
+      obs.sid == sid && obs.received == n && obs.delivered == n &&
+        obs.dropped == 0 && obs.queued == 0
+    | _ => false
+  let observationDetail := match observedOutcome with
+    | .ok (some obs) =>
+      s!"sid {repr obs.sid} (subscribed {repr sid}), received={obs.received}, \
+delivered={obs.delivered}, dropped={obs.dropped}, queued={obs.queued}, inFlight={obs.inFlight}"
+    | .ok none => s!"observeSubscription {repr sid} returned none"
+    | .error message => message
+  let flushOk := match flushOutcome with
+    | .ok () => true
+    | .error _ => false
+  let flushDetail := match flushOutcome with
+    | .ok () => "the public episode flush completed"
+    | .error message => message
+  let bodyEnded := match closedOutcome with
+    | .ok cause => match exitShape cause with | .bodyEnded => true | _ => false
+    | .error _ => false
+  let closeOk := match closeOutcome with
+    | .ok () => bodyEnded
+    | .error _ => false
+  let closeDetail := match closeOutcome, closedOutcome with
+    | .ok (), .ok cause =>
+      s!"close completed; waitClosed returned {(exitShape cause).render}"
+    | .error message, _ => message
+    | .ok (), .error message => message
+  [ { name := "shared-delivery-multiset-equals-sent",
+      holds := multisetOk,
+      detail := s!"sent {sent.length} payloads {repr sent}; final recorded {delivered.length} \
+{repr delivered}; every sent payload recorded exactly once = \
+{perPayloadOnce}; missing {repr missing}, duplicated {repr duplicated}, unexpected {repr unexpected}" },
+    { name := "shared-observation-counts",
+      holds := observationOk,
+      detail := s!"expected sid {repr sid}, received={n}, delivered={n}, dropped=0, queued=0; \
+observed: {observationDetail}" },
+    { name := "shared-flush-completes",
+      holds := flushOk,
+      detail := flushDetail },
+    { name := "shared-close-body-ended",
+      holds := closeOk,
+      detail := closeDetail } ]
+
+/-- The SHARED scenario body: start one episode, subscribe one subject with the
+shared affinity, wait boundedly for the initial completion and a public flush,
+boundedly observe the quiescent counts, close, and only then take the final
+recorded payload multiset. -/
+private def sharedBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (peer : SharedPeer) (hooks : Runtime.Hooks) (clock : Runtime.Clock) :
+    Task.EAsync IO.Error (List Relation) := do
+  let _ ← Task.MonadAsync.spawn (SharedPeer.serve peer hooks)
+  let recorder ← sharedLiftIO SharedRecorder.new
+  let handler := sharedHandler recorder sharedFrameCount
+  let config : Config :=
+    { address := Runtime.loopback peer.port
+      recovery := { allowReconnect := false } }
+  let episode ← boundedDispatch clock
+    (Nats.Transport.LeanIn.Dispatch.start executor config)
+  let sid ← boundedDispatch clock
+    (Episode.subscribeWithHandler episode sharedSubject handler SubscriptionAffinity.shared)
+  let _ ← sharedAwaitCompletionBounded clock recorder.complete
+  let flushOutcome ← sharedRunBounded clock (Episode.flush episode)
+    "public episode flush"
+  let observedOutcome ← sharedObserveUntilBounded clock episode sid sharedObserveAttempts
+  let closeOutcome ← sharedRunBounded clock (Episode.close episode) "episode close"
+  let closedOutcome ← match closeOutcome with
+    | .ok () => sharedRunBounded clock (Episode.waitClosed episode) "episode waitClosed"
+    | .error message => pure (.error message)
+  let delivered ← sharedLiftIO (recorder.mutex.atomically do
+    let entries ← get
+    pure entries)
+  pure (sharedRelations sid delivered flushOutcome observedOutcome closeOutcome
+    closedOutcome)
+
+/-- Report the SHARED relations with `SHARED|` lines and the result line. -/
+private def reportShared (relations : List Relation) : IO UInt32 := do
+  for relation in relations do
+    IO.println s!"SHARED|{relation.name}|{if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
+  let failed := relations.filter (fun relation => !relation.holds)
+  if failed.isEmpty then
+    IO.println s!"SHARED|result|PASS|{relations.length} relations"
+  else
+    IO.println s!"SHARED|result|FAIL|{failed.length} of {relations.length} relations failed"
+  (← IO.getStdout).flush
+  return if failed.isEmpty then 0 else 1
+
+/-- Report a SHARED setup failure: the run never reached its observations. -/
+private def sharedSetupFailure (message : String) : IO UInt32 := do
+  IO.eprintln s!"SHARED|setup|{message}"
+  (← IO.getStdout).flush
+  return 2
+
+/-- The `shared` selector. -/
+private def runShared : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome : Except IO.Error (List Relation) ←
+    try
+      try
+        Runtime.withCarrierLoop fun loop => do
+          let peer ← SharedPeer.start
+          let body : Task.EAsync IO.Error (List Relation) :=
+            sharedBody executor peer hooks clock
+          Runtime.runOn loop executor body
+      finally
+        stopRuntime "SHARED"
+    catch error => pure (Except.error error)
+  match outcome with
+  | .error error => sharedSetupFailure s!"the scenario computation failed: {error}"
+  | .ok relations => reportShared relations
+
+/-! ## `HOFF-SOURCE` — source-conformance absence of the replaced handoff scaffolding -/
+
+/-- The two owned source files the detector reads relative to the package root. -/
+private def hoffSourceDispatchPath : String := "NatsTransport/LeanIn/Dispatch.lean"
+private def hoffSourceServicePath : String := "NatsTransport/LeanIn/Service.lean"
+
+/-- Read one source file, turning an IO failure into a setup message. -/
+private def hoffSourceReadSource (path : String) : IO (Except String String) := do
+  try
+    pure (.ok (← IO.FS.readFile path))
+  catch error =>
+    pure (.error s!"cannot read {path}: {error}")
+
+/-- Count literal occurrences of `needle` in `text`. -/
+private def hoffSourceOccurrences (text needle : String) : Nat :=
+  if needle.isEmpty then 0 else (text.splitOn needle).length - 1
+
+/-- Whether every pattern occurs zero times in both source files. -/
+private def hoffSourceAbsentBoth (dispatch service : String) (patterns : List String) : Bool :=
+  patterns.all (fun pattern =>
+    hoffSourceOccurrences dispatch pattern == 0 &&
+      hoffSourceOccurrences service pattern == 0)
+
+/-- Render per-file occurrence counts for one pattern set. -/
+private def hoffSourceRenderBoth (dispatch service : String) (patterns : List String) : String :=
+  String.intercalate ", " (patterns.map fun pattern =>
+    s!"{repr pattern}: Dispatch.lean={hoffSourceOccurrences dispatch pattern}, \
+Service.lean={hoffSourceOccurrences service pattern}")
+
+/-- Render occurrence counts for retained anchor tokens. -/
+private def hoffSourceRenderPresence (text : String) (anchors : List String) : String :=
+  String.intercalate ", " (anchors.map fun anchor =>
+    s!"{repr anchor}={hoffSourceOccurrences text anchor}")
+
+/-- Render one HOFF-SOURCE relation line. -/
+private def hoffSourceRenderRelation (relation : Relation) : String :=
+  s!"HOFF-SOURCE|{relation.name}|{if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
+
+/-- The `hoff-source` selector: reads the two owned source files and checks the
+replaced hand-built scaffolding tokens are absent while retained public anchors
+are present on the same literal detector. -/
+private def runHoffSource : IO UInt32 := do
+  let dispatchResult ← hoffSourceReadSource hoffSourceDispatchPath
+  let serviceResult ← hoffSourceReadSource hoffSourceServicePath
+  match dispatchResult, serviceResult with
+  | .ok dispatch, .ok service => do
+    let mailboxPatterns :=
+      ["HandlerMailbox", "HandlerMailboxState", "handlerMailboxWorkerLoop"]
+    let channelPatterns := ["Task.Sync.Channel"]
+    let wakePatterns :=
+      ["Std.Mutex (Option (LeanIn.Task.Join Unit))", "wakeOwnerSlot", "wakeReturnOwner"]
+    let slotPatterns :=
+      ["slot : Std.Mutex (Option Nats.Msg)", "slot : Std.Mutex (Option SharedOffer)"]
+    let dispatchAnchors :=
+      ["namespace Nats.Transport.LeanIn.Dispatch", "namespace Episode",
+        "def waitClosed (episode : Episode)"]
+    let serviceAnchors :=
+      ["namespace Nats.Transport.LeanIn.Service", "Service.start",
+        "Nats.Service.Session.step"]
+    let condvarCount := hoffSourceOccurrences dispatch "Std.Condvar"
+    let serviceCondvarCount := hoffSourceOccurrences service "Std.Condvar"
+    let anchorsPresent :=
+      dispatchAnchors.all (fun anchor => hoffSourceOccurrences dispatch anchor > 0) &&
+        serviceAnchors.all (fun anchor => hoffSourceOccurrences service anchor > 0)
+    let relations : List Relation :=
+      [ { name := "mailbox-declarations-absent",
+          holds := hoffSourceAbsentBoth dispatch service mailboxPatterns,
+          detail := s!"per-home mailbox declarations present (expected none): \
+{hoffSourceRenderBoth dispatch service mailboxPatterns}" },
+        { name := "dispatch-condvar-absent",
+          holds := condvarCount == 0,
+          detail := s!"`Std.Condvar` in Dispatch.lean = {condvarCount}; expected none \
+(Service.lean non-handoff occurrences = {serviceCondvarCount}, out of scope)" },
+        { name := "task-sync-channel-absent",
+          holds := hoffSourceAbsentBoth dispatch service channelPatterns,
+          detail := s!"`Task.Sync.Channel` occurrences present (expected none): \
+{hoffSourceRenderBoth dispatch service channelPatterns}" },
+        { name := "wake-join-slot-absent",
+          holds := hoffSourceAbsentBoth dispatch service wakePatterns,
+          detail := s!"wake Join slot occurrences present (expected none): \
+{hoffSourceRenderBoth dispatch service wakePatterns}" },
+        { name := "shared-pull-slot-cells-absent",
+          holds := hoffSourceAbsentBoth dispatch service slotPatterns,
+          detail := s!"paired shared/pull slot cells present (expected none): \
+{hoffSourceRenderBoth dispatch service slotPatterns}" },
+        { name := "retained-anchors-present",
+          holds := anchorsPresent,
+          detail := s!"retained Dispatch anchors: \
+{hoffSourceRenderPresence dispatch dispatchAnchors}; retained Service anchors: \
+{hoffSourceRenderPresence service serviceAnchors}" } ]
+    for relation in relations do
+      IO.println (hoffSourceRenderRelation relation)
+    let failed := relations.filter (fun relation => !relation.holds)
+    if failed.isEmpty then
+      IO.println s!"HOFF-SOURCE|result|PASS|{relations.length} relations"
+    else
+      IO.println s!"HOFF-SOURCE|result|FAIL|{failed.length} of {relations.length} relations failed"
+    (← IO.getStdout).flush
+    return if failed.isEmpty then 0 else 1
+  | .error message, _ => do
+    IO.eprintln s!"HOFF-SOURCE|setup|{message}"
+    (← IO.getStdout).flush
+    return 2
+  | _, .error message => do
+    IO.eprintln s!"HOFF-SOURCE|setup|{message}"
+    (← IO.getStdout).flush
+    return 2
+
+/-! ## `CLEANUP-FAULT` — retained post-close bound-worker cleanup fault -/
+
+/-- The one subject the bound subscription names. -/
+private def cleanupFaultSubject : String := "dispatch.cleanup-fault.subject"
+
+/-- The fixed worker-cleanup failure message armed through the S3Gate fixture. -/
+private def cleanupFaultMessage : String := "transport-leanin controlled worker cleanup failure"
+
+/-- The bounded poll attempts for the retained cleanup-fault drain. -/
+private def cleanupFaultPollAttempts : Nat := 1000
+
+/-- The bounded poll interval for the retained cleanup-fault drain. -/
+private def cleanupFaultPollMs : Nat := 5
+
+/-- A controlled loopback peer for the CLEANUP-FAULT scenario: completes the
+handshake and keeps the connection open until the episode closes. -/
+private structure CleanupFaultPeer where
+  listener : Runtime.Listener
+  port : UInt16
+
+/-- Bind a loopback listener on an ephemeral port. Nothing is served until
+`serve` runs on the scenario's carrier loop. -/
+private def CleanupFaultPeer.start : IO CleanupFaultPeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError
+        "ContractDispatch: the CLEANUP-FAULT loopback listener was bound to an IPv6 address")
+  pure { listener, port }
+
+/-- Read the client's command lines: answer the handshake `PING` with `PONG`
+and keep reading until the client closes. -/
+private partial def CleanupFaultPeer.readCommands (p : CleanupFaultPeer)
+    (hooks : Runtime.Hooks) (conn : Runtime.Conn) (buffer : ByteArray) :
+    Task.EAsync IO.Error Unit := do
+  match splitPeerLine buffer with
+  | some (line, rest) =>
+    if line == "PING" then do
+      let _ ← Runtime.Conn.send conn hooks peerPongLine
+      CleanupFaultPeer.readCommands p hooks conn rest
+    else
+      CleanupFaultPeer.readCommands p hooks conn rest
+  | none =>
+    match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
+    | .ok none => pure ()
+    | .ok (some bytes) =>
+      CleanupFaultPeer.readCommands p hooks conn (buffer ++ bytes)
+    | .error _ => pure ()
+
+/-- Serve one accepted connection: greet with `INFO` and read commands. -/
+private def CleanupFaultPeer.serveConnection (p : CleanupFaultPeer)
+    (hooks : Runtime.Hooks) (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  let _ ← Runtime.Conn.send conn hooks peerInfoLine
+  CleanupFaultPeer.readCommands p hooks conn ByteArray.empty
+
+/-- Accept connections until the runtime stops, serving each on its own task. -/
+private partial def CleanupFaultPeer.serve (p : CleanupFaultPeer)
+    (hooks : Runtime.Hooks) : Task.EAsync IO.Error Unit := do
+  let conn ← Runtime.Listener.accept p.listener hooks
+  let _ ← Task.MonadAsync.spawn (CleanupFaultPeer.serveConnection p hooks conn)
+  CleanupFaultPeer.serve p hooks
+
+/-- Run one public dispatch operation under the watchdog bound, capturing a
+typed failure or expiry as an assertion outcome rather than a setup error. -/
+private def cleanupFaultRunBounded {α : Type} (clock : Runtime.Clock)
+    (a : Task.EAsync Nats.Transport.LeanIn.Dispatch.Error α) (label : String) :
+    Task.EAsync IO.Error (Except String α) := do
+  match ← withWatchdog clock a with
+  | none => pure (.error s!"the {label} did not complete within the watchdog bound")
+  | some (.ok value) => pure (.ok value)
+  | some (.error error) =>
+    pure (.error s!"the {label} failed: {Nats.Transport.LeanIn.Dispatch.Error.message error}")
+
+/-- Drain the public post-close cleanup-fault ledger in the driver's failing
+layer. -/
+private def cleanupFaultTake (episode : Episode) :
+    Task.EAsync IO.Error (List SubscriptionFault) :=
+  Task.EAsync.ofAsync (Episode.takeWorkerCleanupFaults episode)
+
+/-- Poll the public cleanup-fault drain boundedly until it returns a nonempty
+list; expiry leaves the empty sample judged by the relation. -/
+private partial def cleanupFaultPoll (clock : Runtime.Clock) (episode : Episode)
+    (remaining : Nat) : Task.EAsync IO.Error (List SubscriptionFault) := do
+  let faults ← cleanupFaultTake episode
+  if !faults.isEmpty then pure faults
+  else if remaining == 0 then pure faults
+  else do
+    let pause : Task.EAsync IO.Error Unit := Task.EAsync.ofAsync
+      (Runtime.Time.sleep clock
+        (Std.Time.Millisecond.Offset.ofNat cleanupFaultPollMs))
+    pause
+    cleanupFaultPoll clock episode (remaining - 1)
+
+/-- Build the CLEANUP-FAULT relations from the pre-release drain, close and
+waitClosed outcomes, and the first and immediate second post-release drains. -/
+private def cleanupFaultRelations (sid : String)
+    (beforeRelease : List SubscriptionFault)
+    (closeOutcome : Except String Unit)
+    (closedOutcome : Except String ExitCause)
+    (firstDrain secondDrain : List SubscriptionFault) : List Relation :=
+  let faultMatch := match firstDrain with
+    | [fault] => fault.sid == sid && fault.message == cleanupFaultMessage
+    | _ => false
+  let closedBodyEnded := match closedOutcome with
+    | .ok cause => match exitShape cause with
+      | .bodyEnded => true
+      | _ => false
+    | .error _ => false
+  let closeOk := match closeOutcome with
+    | .ok () => closedBodyEnded && beforeRelease.isEmpty
+    | .error _ => false
+  let closeDetail := match closeOutcome, closedOutcome with
+    | .ok (), .ok cause =>
+      s!"Episode.close completed; Episode.waitClosed returned {(exitShape cause).render} before \
+release; takeWorkerCleanupFaults before release returned {repr beforeRelease}"
+    | .error message, _ =>
+      s!"Episode.close failed before release: {message}; before-release drain returned \
+{repr beforeRelease}"
+    | .ok (), .error message =>
+      s!"Episode.waitClosed failed before release: {message}; before-release drain returned \
+{repr beforeRelease}"
+  [ { name := "fault-retained-after-close",
+      holds := faultMatch,
+      detail := s!"first drain = {repr firstDrain}; expected exactly one SubscriptionFault with \
+sid {repr sid} and message {repr cleanupFaultMessage}" },
+    { name := "second-drain-empty",
+      holds := secondDrain.isEmpty,
+      detail := s!"immediate second drain = {repr secondDrain}; expected []" },
+    { name := "close-nonblocking",
+      holds := closeOk,
+      detail := closeDetail } ]
+
+/-- The CLEANUP-FAULT scenario body: start one episode, subscribe a bound
+subject, arm one S3Gate worker-cleanup failure, close nonblockingly, sample the
+pre-release drain, release the armed promise, poll the post-close drain until
+nonempty, and immediately drain once more. -/
+private def cleanupFaultBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (peer : CleanupFaultPeer) (hooks : Runtime.Hooks) (clock : Runtime.Clock) :
+    Task.EAsync IO.Error (List Relation) := do
+  let _ ← Task.MonadAsync.spawn (CleanupFaultPeer.serve peer hooks)
+  let config : Config :=
+    { address := Runtime.loopback peer.port
+      recovery := { allowReconnect := false } }
+  let episode ← boundedDispatch clock
+    (Nats.Transport.LeanIn.Dispatch.start executor config)
+  let handler : DeliveryHandler := fun _ => pure ()
+  let sid ← boundedDispatch clock
+    (Episode.subscribeWithHandler episode cleanupFaultSubject handler SubscriptionAffinity.bound)
+  let release ← arLiftIO (NatsTransport.armWorkerCleanupFailure cleanupFaultMessage)
+  let closeOutcome ← cleanupFaultRunBounded clock (Episode.close episode) "episode close"
+  let closedOutcome ← match closeOutcome with
+    | .ok () => cleanupFaultRunBounded clock (Episode.waitClosed episode) "episode waitClosed"
+    | .error message => pure (.error message)
+  let beforeRelease ← cleanupFaultTake episode
+  let _ ← arLiftIO (IO.Promise.resolve () release)
+  let firstDrain ← cleanupFaultPoll clock episode cleanupFaultPollAttempts
+  let secondDrain ← cleanupFaultTake episode
+  pure (cleanupFaultRelations sid beforeRelease closeOutcome closedOutcome firstDrain secondDrain)
+
+/-- Report the CLEANUP-FAULT relations with `CLEANUP-FAULT|` lines and the
+result line. -/
+private def reportCleanupFault (relations : List Relation) : IO UInt32 := do
+  for relation in relations do
+    IO.println s!"CLEANUP-FAULT|{relation.name}|{if relation.holds then "PASS" else "FAIL"}|\
+{relation.detail}"
+  let failed := relations.filter (fun relation => !relation.holds)
+  if failed.isEmpty then
+    IO.println s!"CLEANUP-FAULT|result|PASS|{relations.length} relations"
+  else
+    IO.println s!"CLEANUP-FAULT|result|FAIL|{failed.length} of {relations.length} relations failed"
+  (← IO.getStdout).flush
+  return if failed.isEmpty then 0 else 1
+
+/-- Report a CLEANUP-FAULT setup failure: the run never reached its
+observations. -/
+private def cleanupFaultSetupFailure (message : String) : IO UInt32 := do
+  IO.eprintln s!"CLEANUP-FAULT|setup|{message}"
+  (← IO.getStdout).flush
+  return 2
+
+/-- The `cleanup-fault` selector. -/
+private def runCleanupFault : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome : Except IO.Error (List Relation) ←
+    try
+      try
+        Runtime.withCarrierLoop fun loop => do
+          let peer ← CleanupFaultPeer.start
+          let body : Task.EAsync IO.Error (List Relation) :=
+            cleanupFaultBody executor peer hooks clock
+          Runtime.runOn loop executor body
+      finally
+        stopRuntime "CLEANUP-FAULT"
+    catch error => pure (Except.error error)
+  match outcome with
+  | .error error => cleanupFaultSetupFailure s!"the scenario computation failed: {error}"
+  | .ok relations => reportCleanupFault relations
+
+/-! ## `PULL-CLOSE` — accepted pull delivery remains readable after unsubscribe or close -/
+
+private def pullCloseSubject : String := "dispatch.pull-close.subject"
+private def pullClosePayload : String := "pull-close-accepted-payload"
+private def pullCloseObserveAttempts : Nat := 1000
+private def pullCloseObserveRetryMs : Nat := 5
+
+private def pullCloseLiftAsync {α : Type} (a : Task.Async α) : Task.EAsync IO.Error α :=
+  Task.EAsync.ofAsync a
+
+private def pullCloseLiftIO {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
+  Task.EAsync.ofAsync (Task.Async.ofIO act)
+
+private def pullCloseAwait {α : Type} (cell : Task.Join α) : Task.EAsync IO.Error α :=
+  Task.EAsync.ofAsync (show Task.Async α from
+    ⟨fun k ctx => Task.Join.onReady cell ctx k⟩)
+
+private structure PullClosePeer where
+  listener : Runtime.Listener
+  port : UInt16
+  payload : String
+  sidCells : Std.Mutex (List (Task.Join String))
+  sendGates : Std.Mutex (List (Task.Join Unit))
+
+private def pullCloseFrameLine (subject sid payload : String) : ByteArray :=
+  let body := payload.toUTF8
+  ("MSG " ++ subject ++ " " ++ sid ++ " " ++ toString body.size ++ "\r\n").toUTF8
+    ++ body ++ "\r\n".toUTF8
+
+private def pullCloseResolveSid (cell : Task.Join String) (sid : String) :
+    Task.Async Unit :=
+  show Task.Async Unit from do
+    let push ← Task.Async.push
+    let _ ← Task.Async.ofIO (Task.Join.resolveFirst? cell push sid)
+    pure ()
+
+private def PullClosePeer.start (payload : String) : IO PullClosePeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ContractDispatch: the PULL-CLOSE loopback listener was bound to an IPv6 address")
+  let sidCells ← Std.Mutex.new ([] : List (Task.Join String))
+  let sendGates ← Std.Mutex.new ([] : List (Task.Join Unit))
+  pure { listener, port, payload, sidCells, sendGates }
+
+private def PullClosePeer.registerCells (p : PullClosePeer) :
+    IO (Task.Join String × Task.Join Unit) := do
+  let sidCell ← (Task.Join.new : IO (Task.Join String))
+  let sendGate ← (Task.Join.new : IO (Task.Join Unit))
+  p.sidCells.atomically do
+    modify fun cells => cells ++ [sidCell]
+  p.sendGates.atomically do
+    modify fun gates => gates ++ [sendGate]
+  pure (sidCell, sendGate)
+
+private def PullClosePeer.takeSidCell (p : PullClosePeer) : IO (Option (Task.Join String)) :=
+  p.sidCells.atomically do
+    let cells ← get
+    match cells with
+    | [] => pure none
+    | cell :: rest =>
+      set rest
+      pure (some cell)
+
+private def PullClosePeer.takeSendGate (p : PullClosePeer) : IO (Option (Task.Join Unit)) :=
+  p.sendGates.atomically do
+    let gates ← get
+    match gates with
+    | [] => pure none
+    | gate :: rest =>
+      set rest
+      pure (some gate)
+
+private partial def PullClosePeer.readCommands (p : PullClosePeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) (sent : Bool) (buffer : ByteArray) :
+    Task.EAsync IO.Error Unit := do
+  match splitPeerLine buffer with
+  | some (line, rest) =>
+    if line.startsWith "CONNECT " then
+      PullClosePeer.readCommands p hooks conn sent rest
+    else if line == "PING" then do
+      let _ ← Runtime.Conn.send conn hooks peerPongLine
+      PullClosePeer.readCommands p hooks conn sent rest
+    else if line.startsWith "SUB " then
+      match arWakeParseSub line with
+      | some (subject, sid) =>
+        if subject == pullCloseSubject && !sent then do
+          let cell? ← pullCloseLiftIO (PullClosePeer.takeSidCell p)
+          let gate? ← pullCloseLiftIO (PullClosePeer.takeSendGate p)
+          match cell?, gate? with
+          | some cell, some gate => do
+            let _ ← pullCloseLiftAsync (pullCloseResolveSid cell sid)
+            let _ ← pullCloseAwait gate
+            let _ ← Runtime.Conn.send conn hooks (pullCloseFrameLine subject sid p.payload)
+            PullClosePeer.readCommands p hooks conn true rest
+          | _, _ => PullClosePeer.readCommands p hooks conn true rest
+        else
+          PullClosePeer.readCommands p hooks conn sent rest
+      | none => PullClosePeer.readCommands p hooks conn sent rest
+    else
+      PullClosePeer.readCommands p hooks conn sent rest
+  | none =>
+    match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
+    | .ok none => pure ()
+    | .ok (some bytes) =>
+      PullClosePeer.readCommands p hooks conn sent (buffer ++ bytes)
+    | .error _ => pure ()
+
+private def PullClosePeer.serveConnection (p : PullClosePeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  let _ ← Runtime.Conn.send conn hooks peerInfoLine
+  PullClosePeer.readCommands p hooks conn false ByteArray.empty
+
+private partial def PullClosePeer.serve (p : PullClosePeer) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Unit := do
+  let conn ← Runtime.Listener.accept p.listener hooks
+  let _ ← Task.MonadAsync.spawn (PullClosePeer.serveConnection p hooks conn)
+  PullClosePeer.serve p hooks
+
+/-- Prime the public pull take's readiness: its first step announces readiness
+and parks, then signals `started`; the caller cancels this parked task while
+delivery is still gated so the owner later buffers the accepted message. -/
+private def pullClosePrimeTake (subscription : PullSubscription) (started : Task.Join Unit) :
+    Task.Async Unit :=
+  ⟨fun _ ctx => do
+      (PullSubscription.take subscription).step (fun _ _ => pure ()) ctx
+      let _ ← Task.Join.resolveFirst? started ctx.resume ()
+      pure ()⟩
+
+private def pullCloseRunBounded {α : Type} (clock : Runtime.Clock)
+    (a : Task.EAsync Nats.Transport.LeanIn.Dispatch.Error α) (label : String) :
+    Task.EAsync IO.Error (Except String α) := do
+  match ← withWatchdog clock a with
+  | none => pure (.error s!"the {label} did not complete within the watchdog bound")
+  | some (.ok value) => pure (.ok value)
+  | some (.error error) =>
+    pure (.error s!"the {label} failed: {Nats.Transport.LeanIn.Dispatch.Error.message error}")
+
+private partial def pullCloseObserveUntilBounded (clock : Runtime.Clock) (episode : Episode)
+    (sid : String) (remaining : Nat) :
+    Task.EAsync IO.Error (Except String (Option SubscriptionObservation)) := do
+  let outcome ← pullCloseRunBounded clock (Episode.observeSubscription episode sid)
+    "subscription observation"
+  match outcome with
+  | .ok (some obs) =>
+    if obs.sid == sid && obs.received == 1 && obs.delivered == 1 &&
+        obs.queued == 0 && obs.inFlight then
+      pure outcome
+    else if remaining == 0 then
+      pure outcome
+    else do
+      let pause : Task.EAsync IO.Error Unit := pullCloseLiftAsync
+        (Runtime.Time.sleep clock
+          (Std.Time.Millisecond.Offset.ofNat pullCloseObserveRetryMs))
+      pause
+      pullCloseObserveUntilBounded clock episode sid (remaining - 1)
+  | _ => pure outcome
+
+private def pullCloseTakeBounded (clock : Runtime.Clock) (subscription : PullSubscription) :
+    Task.EAsync IO.Error (Except String (Option Nats.Msg)) := do
+  let action : Task.EAsync IO.Error (Option Nats.Msg) :=
+    pullCloseLiftAsync (PullSubscription.take subscription)
+  match ← withWatchdog clock action with
+  | none => pure (.error "the pull take did not complete within the watchdog bound")
+  | some (.ok message?) => pure (.ok message?)
+  | some (.error error) => pure (.error s!"the pull take failed: {error}")
+
+private def pullCloseAckBounded (clock : Runtime.Clock) (subscription : PullSubscription) :
+    Task.EAsync IO.Error (Except String Unit) := do
+  let action : Task.EAsync IO.Error Unit :=
+    pullCloseLiftAsync (PullSubscription.ack subscription)
+  match ← withWatchdog clock action with
+  | none => pure (.error "the pull ack did not complete within the watchdog bound")
+  | some (.ok ()) => pure (.ok ())
+  | some (.error error) => pure (.error s!"the pull ack failed: {error}")
+
+private def pullCloseAckOk (outcome : Except String Unit) : Bool :=
+  match outcome with
+  | .ok () => true
+  | .error _ => false
+
+private def pullCloseAckDetail (outcome : Except String Unit) : String :=
+  match outcome with
+  | .ok () => "ack completed"
+  | .error message => message
+
+private def pullCloseObservedOk (sid : String) (flushOutcome : Except String Unit)
+    (observedOutcome : Except String (Option SubscriptionObservation)) : Bool :=
+  let flushOk := match flushOutcome with
+    | .ok () => true
+    | .error _ => false
+  let obsOk := match observedOutcome with
+    | .ok (some obs) =>
+      obs.sid == sid && obs.received == 1 && obs.delivered == 1 &&
+        obs.queued == 0 && obs.inFlight
+    | _ => false
+  flushOk && obsOk
+
+private def pullCloseObservedDetail (sid : String) (flushOutcome : Except String Unit)
+    (observedOutcome : Except String (Option SubscriptionObservation)) : String :=
+  let flushDetail := match flushOutcome with
+    | .ok () => "flush completed"
+    | .error message => message
+  let obsDetail := match observedOutcome with
+    | .ok (some obs) =>
+      s!"sid {repr obs.sid} (subscribed {repr sid}), received={obs.received}, \
+delivered={obs.delivered}, queued={obs.queued}, inFlight={obs.inFlight}"
+    | .ok none => s!"observeSubscription {repr sid} returned none"
+    | .error message => message
+  s!"{flushDetail}; observation: {obsDetail}"
+
+private def pullClosePayloadOk (payload : String)
+    (outcome : Except String (Option Nats.Msg)) : Bool :=
+  match outcome with
+  | .ok (some message) => message.payload.toByteArray == payload.toUTF8
+  | _ => false
+
+private def pullClosePayloadDetail (payload : String)
+    (outcome : Except String (Option Nats.Msg)) : String :=
+  match outcome with
+  | .ok (some message) =>
+    s!"take returned some message with payload bytes {repr message.payload.toByteArray} \
+(expected {repr payload.toUTF8})"
+  | .ok none => "take returned none"
+  | .error message => message
+
+private def pullCloseNoneOk (outcome : Except String (Option Nats.Msg)) : Bool :=
+  match outcome with
+  | .ok none => true
+  | _ => false
+
+private def pullCloseNoneDetail (outcome : Except String (Option Nats.Msg)) : String :=
+  match outcome with
+  | .ok none => "following take returned none"
+  | .ok (some _) => "following take returned some message"
+  | .error message => message
+
+private def pullCloseTakeThenAck (clock : Runtime.Clock) (subscription : PullSubscription) :
+    Task.EAsync IO.Error ((Except String (Option Nats.Msg)) × (Except String Unit)) := do
+  let firstTake ← pullCloseTakeBounded clock subscription
+  let ackOutcome ← match firstTake with
+    | .ok (some _) => pullCloseAckBounded clock subscription
+    | _ => pure (.error "ack skipped because the first take did not return a payload")
+  pure (firstTake, ackOutcome)
+
+private def pullCloseFollowingTake (clock : Runtime.Clock) (subscription : PullSubscription)
+    (ackOutcome : Except String Unit) :
+    Task.EAsync IO.Error (Except String (Option Nats.Msg)) := do
+  if pullCloseAckOk ackOutcome then
+    pullCloseTakeBounded clock subscription
+  else
+    pure (.error "following take skipped because ack did not complete")
+
+private def pullCloseObserveAccepted (clock : Runtime.Clock) (episode : Episode)
+    (subscription : PullSubscription) (sid : String) (sendGate : Task.Join Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit) :
+    Task.EAsync IO.Error (Except String Unit × Except String (Option SubscriptionObservation)) := do
+  let started ← pullCloseLiftIO (Task.Join.new : IO (Task.Join Unit))
+  let primeTask ← Task.MonadAsync.spawn
+    (pullCloseLiftAsync (pullClosePrimeTake subscription started))
+  let _ ← pullCloseAwait started
+  let _ ← pullCloseLiftIO
+    (LeanIn.Task.Task.cancel primeTask (fun _ => pure ()) (.ok ()))
+  let _ ← pullCloseLiftIO (Task.Join.resolveFirst? sendGate push ())
+  let flushOutcome ← pullCloseRunBounded clock (Episode.flush episode) "public episode flush"
+  let observedOutcome ← pullCloseObserveUntilBounded clock episode sid pullCloseObserveAttempts
+  pure (flushOutcome, observedOutcome)
+
+private def pullCloseCaseA {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (peer : PullClosePeer) (clock : Runtime.Clock) :
+    Task.EAsync IO.Error (List Relation) := do
+  let config : Config :=
+    { address := Runtime.loopback peer.port
+      recovery := { allowReconnect := false } }
+  let (sidCell, sendGate) ← pullCloseLiftIO (PullClosePeer.registerCells peer)
+  let episode ← boundedDispatch clock
+    (Nats.Transport.LeanIn.Dispatch.start executor config)
+  let subscription ← boundedDispatch clock
+    (Episode.subscribePull episode pullCloseSubject)
+  let sid ← pullCloseAwait sidCell
+  let (flushOutcome, observedOutcome) ←
+    pullCloseObserveAccepted clock episode subscription sid sendGate
+      (Runtime.sharedPush executor)
+  let acceptedOk := pullCloseObservedOk sid flushOutcome observedOutcome
+  let acceptedDetail := pullCloseObservedDetail sid flushOutcome observedOutcome
+  let _ ← boundedDispatch clock (PullSubscription.unsubscribe subscription)
+  let (firstTake, ackOutcome) ← pullCloseTakeThenAck clock subscription
+  let secondTake ← pullCloseFollowingTake clock subscription ackOutcome
+  let _ ← boundedDispatch clock (Episode.close episode)
+  let _ ← boundedDispatch clock (Episode.waitClosed episode)
+  pure [
+    { name := "unsubscribe-delivery-accepted",
+      holds := acceptedOk,
+      detail := acceptedDetail },
+    { name := "unsubscribe-take-returns-payload",
+      holds := pullClosePayloadOk pullClosePayload firstTake,
+      detail := pullClosePayloadDetail pullClosePayload firstTake },
+    { name := "unsubscribe-ack-completes",
+      holds := pullCloseAckOk ackOutcome,
+      detail := pullCloseAckDetail ackOutcome },
+    { name := "unsubscribe-next-take-none",
+      holds := pullCloseAckOk ackOutcome && pullCloseNoneOk secondTake,
+      detail := s!"{pullCloseAckDetail ackOutcome}; {pullCloseNoneDetail secondTake}" } ]
+
+private def pullCloseCaseB {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (peer : PullClosePeer) (clock : Runtime.Clock) :
+    Task.EAsync IO.Error (List Relation) := do
+  let config : Config :=
+    { address := Runtime.loopback peer.port
+      recovery := { allowReconnect := false } }
+  let (sidCell, sendGate) ← pullCloseLiftIO (PullClosePeer.registerCells peer)
+  let episode ← boundedDispatch clock
+    (Nats.Transport.LeanIn.Dispatch.start executor config)
+  let subscription ← boundedDispatch clock
+    (Episode.subscribePull episode pullCloseSubject)
+  let sid ← pullCloseAwait sidCell
+  let (flushOutcome, observedOutcome) ←
+    pullCloseObserveAccepted clock episode subscription sid sendGate
+      (Runtime.sharedPush executor)
+  let acceptedOk := pullCloseObservedOk sid flushOutcome observedOutcome
+  let acceptedDetail := pullCloseObservedDetail sid flushOutcome observedOutcome
+  let closeOutcome ← pullCloseRunBounded clock (Episode.close episode) "episode close"
+  let closedOutcome ← match closeOutcome with
+    | .ok () => pullCloseRunBounded clock (Episode.waitClosed episode) "episode waitClosed"
+    | .error message => pure (.error message)
+  let closedOk := match closeOutcome, closedOutcome with
+    | .ok (), .ok cause => match exitShape cause with | .bodyEnded => true | _ => false
+    | _, _ => false
+  let closedDetail := match closeOutcome, closedOutcome with
+    | .ok (), .ok cause =>
+      s!"close completed; waitClosed returned {(exitShape cause).render}"
+    | .error message, _ => message
+    | .ok (), .error message => message
+  let (firstTake, ackOutcome) ← pullCloseTakeThenAck clock subscription
+  let secondTake ← pullCloseFollowingTake clock subscription ackOutcome
+  pure [
+    { name := "episode-close-delivery-accepted",
+      holds := acceptedOk && closedOk,
+      detail := s!"{acceptedDetail}; {closedDetail}" },
+    { name := "episode-close-take-returns-payload",
+      holds := pullClosePayloadOk pullClosePayload firstTake,
+      detail := pullClosePayloadDetail pullClosePayload firstTake },
+    { name := "episode-close-ack-completes",
+      holds := pullCloseAckOk ackOutcome,
+      detail := pullCloseAckDetail ackOutcome },
+    { name := "episode-close-next-take-none",
+      holds := pullCloseAckOk ackOutcome && pullCloseNoneOk secondTake,
+      detail := s!"{pullCloseAckDetail ackOutcome}; {pullCloseNoneDetail secondTake}" } ]
+
+private def pullCloseBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (peer : PullClosePeer) (hooks : Runtime.Hooks) (clock : Runtime.Clock) :
+    Task.EAsync IO.Error (List Relation) := do
+  let _ ← Task.MonadAsync.spawn (PullClosePeer.serve peer hooks)
+  let relationsA ← pullCloseCaseA executor peer clock
+  let relationsB ← pullCloseCaseB executor peer clock
+  pure (relationsA ++ relationsB)
+
+private def reportPullClose (relations : List Relation) : IO UInt32 := do
+  for relation in relations do
+    IO.println s!"PULL-CLOSE|{relation.name}|{if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
+  let failed := relations.filter (fun relation => !relation.holds)
+  if failed.isEmpty then
+    IO.println s!"PULL-CLOSE|result|PASS|{relations.length} relations"
+  else
+    IO.println s!"PULL-CLOSE|result|FAIL|{failed.length} of {relations.length} relations failed"
+  (← IO.getStdout).flush
+  return if failed.isEmpty then 0 else 1
+
+private def pullCloseSetupFailure (message : String) : IO UInt32 := do
+  IO.eprintln s!"PULL-CLOSE|setup|{message}"
+  (← IO.getStdout).flush
+  return 2
+
+private def runPullClose : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 1
+  let outcome : Except IO.Error (List Relation) ←
+    try
+      try
+        Runtime.withCarrierLoop fun loop => do
+          let peer ← PullClosePeer.start pullClosePayload
+          let body : Task.EAsync IO.Error (List Relation) :=
+            pullCloseBody executor peer hooks clock
+          Runtime.runOn loop executor body
+      finally
+        stopRuntime "PULL-CLOSE"
+    catch error => pure (Except.error error)
+  match outcome with
+    | .error error => pullCloseSetupFailure s!"the scenario computation failed: {error}"
+    | .ok relations => reportPullClose relations
+
+/-! ## `RETURN-QUEUED` - public return admission and control liveness while a batch is held -/
+
+private def returnQueuedSubject : String := "dispatch.return-queued.publication"
+private def returnQueuedPayload : String := "return-queued-payload"
+private def returnQueuedBoundMs : Nat := 5000
+
+private def returnQueuedLiftAsync {α : Type} (a : Task.Async α) : Task.EAsync IO.Error α :=
+  Task.EAsync.ofAsync a
+
+private def returnQueuedLiftIO {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
+  Task.EAsync.ofAsync (Task.Async.ofIO act)
+
+private def returnQueuedOnReady {α : Type} (cell : Task.Join α) : Task.Async α :=
+  show Task.Async α from
+    ⟨fun k ctx => Task.Join.onReady cell ctx k⟩
+
+private def returnQueuedWaitBounded {α : Type} (clock : Runtime.Clock) (boundMs : Nat)
+    (cell : Task.Join α) : Task.EAsync IO.Error (Option α) := do
+  let action : Task.EAsync IO.Error α :=
+    Task.EAsync.ofAsync (returnQueuedOnReady cell)
+  let raced : Task.EAsync IO.Error (Option (Except IO.Error α)) :=
+    Task.EAsync.ofAsync
+      (Runtime.Time.withTimeout clock
+        (Std.Time.Millisecond.Offset.ofNat boundMs) action)
+  match ← raced with
+  | none => pure none
+  | some (.ok value) => pure (some value)
+  | some (.error _) => pure none
+
+private inductive ReturnQueuedOpResult (α : Type) where
+  | completed (value : α)
+  | timedOut
+  | typedError (message : String)
+
+private def returnQueuedOpBounded {α : Type} (clock : Runtime.Clock) (boundMs : Nat)
+    (a : Task.EAsync Nats.Transport.LeanIn.Dispatch.Error α) (label : String) :
+    Task.EAsync IO.Error (ReturnQueuedOpResult α) := do
+  let raced : Task.EAsync IO.Error
+      (Option (Except Nats.Transport.LeanIn.Dispatch.Error α)) :=
+    Task.EAsync.ofAsync
+      (Runtime.Time.withTimeout clock
+        (Std.Time.Millisecond.Offset.ofNat boundMs) a)
+  match ← raced with
+  | none => pure .timedOut
+  | some (.ok value) => pure (.completed value)
+  | some (.error error) =>
+      pure (.typedError
+        s!"{label}: {Nats.Transport.LeanIn.Dispatch.Error.message error}")
+
+private def returnQueuedOpResultTag {α : Type} :
+    ReturnQueuedOpResult α -> String
+  | .completed _ => "ok"
+  | .timedOut => "bound-expiry"
+  | .typedError message => s!"typed-error({message})"
+
+private def returnQueuedUnitTag {α : Type} : ReturnQueuedOpResult α -> String :=
+  returnQueuedOpResultTag
+
+private def returnQueuedCellTag {α : Type} (value? : Option α) : String :=
+  match value? with
+  | some _ => "resolved"
+  | none => "unresolved"
+
+private def returnQueuedResolve (cell : Task.Join Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit) : IO Unit := do
+  let _ ← Task.Join.resolveFirst? cell push ()
+
+private def returnQueuedAppend (mutex : Std.Mutex (List String)) (entry : String) : IO Unit := do
+  mutex.atomically do
+    let entries ← get
+    set (entries ++ [entry])
+    pure ()
+
+private def returnQueuedCompletion (secondDone : Task.Join Unit)
+    (orderMutex : Std.Mutex (List String))
+    (push : LeanIn.Task.Item → BaseIO Unit) :
+    IO (Option (List ReturnPublication)) := do
+  returnQueuedResolve secondDone push
+  returnQueuedAppend orderMutex "second"
+  pure none
+
+private def returnQueuedCleanup (clock : Runtime.Clock) (episode : Episode) :
+    Task.EAsync IO.Error Unit := do
+  let _ ← returnQueuedOpBounded clock returnQueuedBoundMs
+    (Episode.close episode) "cleanup episode close"
+  let _ ← returnQueuedOpBounded clock returnQueuedBoundMs
+    (Episode.waitClosed episode) "cleanup episode waitClosed"
+  pure ()
+
+private def returnQueuedBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (peer : CleanupFaultPeer) (hooks : Runtime.Hooks) (clock : Runtime.Clock) :
+    Task.EAsync IO.Error (List Relation) := do
+  let _ ← Task.MonadAsync.spawn (CleanupFaultPeer.serve peer hooks)
+  let config : Config :=
+    { address := Runtime.loopback peer.port
+      recovery := { allowReconnect := false } }
+  let episode ← boundedDispatch clock
+    (Nats.Transport.LeanIn.Dispatch.start executor config)
+  let push : LeanIn.Task.Item → BaseIO Unit := Runtime.sharedPush executor
+  let batchEntered ← returnQueuedLiftIO (Task.Join.new : IO (Task.Join Unit))
+  let releaseGate ← returnQueuedLiftIO (Task.Join.new : IO (Task.Join Unit))
+  let firstCommit ← returnQueuedLiftIO (Task.Join.new : IO (Task.Join Unit))
+  let secondDone ← returnQueuedLiftIO (Task.Join.new : IO (Task.Join Unit))
+  let orderMutex ← returnQueuedLiftIO (Std.Mutex.new ([] : List String))
+  let firstPublication : ReturnPublication :=
+    { subject := returnQueuedSubject, payload := returnQueuedPayload.toUTF8 }
+  let beforePublication : Task.Async Unit :=
+    show Task.Async Unit from
+      ⟨fun k ctx => do
+        let _ ← Task.Join.resolveFirst? batchEntered push ()
+        Task.Join.onReady releaseGate ctx k⟩
+  let firstItem : ReturnItem :=
+    { correlation := .pending 1,
+      publications := [firstPublication],
+      outcome := .ack,
+      commit := (do
+        returnQueuedResolve firstCommit push
+        returnQueuedAppend orderMutex "first"),
+      beforePublication := beforePublication }
+  let secondItem : ReturnItem :=
+    { correlation := .pending 2,
+      publications := [],
+      outcome := .completion (returnQueuedCompletion secondDone orderMutex push) }
+  let _ ← boundedDispatch clock (Episode.sendReturn episode firstItem)
+  match ← returnQueuedWaitBounded clock returnQueuedBoundMs batchEntered with
+  | some () => pure ()
+  | none =>
+      throw (IO.userError
+        "RETURN-QUEUED: the first return batch did not enter while waiting for release")
+  let secondSendOutcome ← returnQueuedOpBounded clock returnQueuedBoundMs
+    (Episode.sendReturn episode secondItem) "second Episode.sendReturn"
+  let flushOutcome ← returnQueuedOpBounded clock returnQueuedBoundMs
+    (Episode.flush episode) "Episode.flush before release"
+  let secondDoneBefore ← returnQueuedLiftIO (Task.Join.value? secondDone)
+  let firstCommitBefore ← returnQueuedLiftIO (Task.Join.value? firstCommit)
+  let _ ← returnQueuedLiftIO (Task.Join.resolveFirst? releaseGate push ())
+  let controlsLive := match flushOutcome with
+    | .completed () => true
+    | _ => false
+  let firstCommitAfter ← if controlsLive then
+      returnQueuedWaitBounded clock returnQueuedBoundMs firstCommit
+    else
+      returnQueuedLiftIO (Task.Join.value? firstCommit)
+  let secondDoneAfter ← if controlsLive then
+      returnQueuedWaitBounded clock returnQueuedBoundMs secondDone
+    else
+      returnQueuedLiftIO (Task.Join.value? secondDone)
+  let order ← returnQueuedLiftIO
+    (orderMutex.atomically do
+      let entries ← get
+      pure entries)
+  returnQueuedCleanup clock episode
+  let secondAdmitted := match secondSendOutcome with
+    | .completed () => true
+    | _ => false
+  let notProcessedBefore := secondDoneBefore.isNone && firstCommitBefore.isNone
+  let processedAfter := firstCommitBefore.isNone && secondDoneBefore.isNone &&
+    firstCommitAfter.isSome && secondDoneAfter.isSome && order == ["first", "second"]
+  pure [
+    { name := "second-return-admitted-before-release",
+      holds := secondAdmitted,
+      detail := s!"second Episode.sendReturn while held = \
+{returnQueuedUnitTag secondSendOutcome}" },
+    { name := "episode-controls-live-with-queued-return",
+      holds := controlsLive,
+      detail := s!"public Episode.flush while held and a second return was offered = \
+{returnQueuedUnitTag flushOutcome}" },
+    { name := "second-return-not-processed-before-release",
+      holds := notProcessedBefore,
+      detail := s!"before release: second completion cell = \
+{returnQueuedCellTag secondDoneBefore}, first commit cell = {returnQueuedCellTag firstCommitBefore}" },
+    { name := "queued-return-processed-after-release",
+      holds := processedAfter,
+      detail := s!"after release: first commit = {returnQueuedCellTag firstCommitAfter}, \
+second completion = {returnQueuedCellTag secondDoneAfter}, observed order = {repr order}; \
+before release they were {returnQueuedCellTag firstCommitBefore} and \
+{returnQueuedCellTag secondDoneBefore}" } ]
+
+private def reportReturnQueued (relations : List Relation) : IO UInt32 := do
+  for relation in relations do
+    IO.println s!"RETURN-QUEUED|{relation.name}|{if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
+  let failed := relations.filter (fun relation => !relation.holds)
+  if failed.isEmpty then
+    IO.println s!"RETURN-QUEUED|result|PASS|{relations.length} relations"
+  else
+    IO.println s!"RETURN-QUEUED|result|FAIL|{failed.length} of {relations.length} relations failed"
+  (← IO.getStdout).flush
+  return if failed.isEmpty then 0 else 1
+
+private def returnQueuedSetupFailure (message : String) : IO UInt32 := do
+  IO.eprintln s!"RETURN-QUEUED|setup|{message}"
+  (← IO.getStdout).flush
+  return 2
+
+private def runReturnQueued : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome : Except IO.Error (List Relation) ←
+    try
+      try
+        Runtime.withCarrierLoop fun loop => do
+          let peer ← CleanupFaultPeer.start
+          let body : Task.EAsync IO.Error (List Relation) :=
+            returnQueuedBody executor peer hooks clock
+          Runtime.runOn loop executor body
+      finally
+        stopRuntime "RETURN-QUEUED"
+    catch error => pure (Except.error error)
+  match outcome with
+  | .error error => returnQueuedSetupFailure s!"the scenario computation failed: {error}"
+  | .ok relations => reportReturnQueued relations
+
 end NatsTransportLeanInTest.ContractDispatch
 
 open NatsTransportLeanInTest.ContractDispatch
@@ -2979,6 +4836,14 @@ def main (args : List String) : IO UInt32 :=
   | ["hf"] => runHf
   | ["hq"] => runHq
   | ["hd"] => runHd
+  | ["hoff"] => runHoff
+  | ["shared"] => runShared
+  | ["hoff-source"] => runHoffSource
+  | ["cleanup-fault"] => runCleanupFault
+  | ["hoff-owner"] => runHoffOwner
+  | ["hoff-destroy"] => runHoffDestroy
+  | ["pull-close"] => runPullClose
+  | ["return-queued"] => runReturnQueued
   | selector => do
     IO.eprintln s!"EC|setup|unknown selector {selector}"
     return 2

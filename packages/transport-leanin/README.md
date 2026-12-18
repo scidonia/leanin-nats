@@ -21,7 +21,7 @@ accept all four).
 | `NatsTransport/LeanIn/Channel.lean` | the one socket value: `Endpoint`, `connect`, `read?`, the cancelable `readCancelable?`, `write` and `close` over the pinned LeanIn TCP client, this package's verified TLS stream and the shared WebSocket layer |
 | `NatsTransport/LeanIn/WebSocket.lean` | the WebSocket session over a LeanIn transport: the shared handshake, response-head parsing, frames, message reassembly and bounds, and the Socket-pattern byte-stream view (`read?`, `readWith?`, `write`, `flush`, `peerCloseInfo?`, `stream`) over the same client |
 | `NatsTransport/LeanIn/Client.lean` | the public client: `Config`, `start`, the greeting and `CONNECT` handshake, the serialized effect executor, the subscription and event mailboxes, and the caller's commands |
-| `NatsTransport/LeanIn/Dispatch.lean` | the dispatch episode: the `ByteTransport` abstraction over `Tcp.PinnedClient` (plain TCP) or `Tls.Stream` (direct TLS), the unified `Task`/`IO` owner loop, owner-only session state, subscription homes, the bounded return channel and read-only subscription observation |
+| `NatsTransport/LeanIn/Dispatch.lean` | the dispatch episode: the `ByteTransport` abstraction over `Tcp.PinnedClient` (plain TCP) or `Tls.Stream` (direct TLS), the unified `Task`/`IO` owner loop, owner-only session state, subscription homes, the bounded lane-handoff control and return queues (`Handoff`) and read-only subscription observation |
 | `NatsTransportLeanInTest/` | the loopback TCP smoke, the controlled peers and fixtures, and the five non-default contract drivers: channel, client, service, dispatch and JetStream |
 | `tests/` | the channel, client, service, dispatch and JetStream contracts, one file per carrier or lifecycle family where it applies |
 
@@ -391,11 +391,41 @@ different client.
 on that carrier is the sole reader and sole writer of the connection. The core
 `Nats.Client.Session.State` and the service session state are owner-only values
 advanced only in the owner lane - there is no service model mutex - and control
-items (subscribe, unsubscribe, publish, flush, close, observation) are drained
-by the owner without parking. A persistent reader feeds read outcomes to
-`Session.feed` in arrival order; transport loss or a protocol/feed failure ends
-the episode through the typed retry path and closes all subscription homes with
-it.
+items (subscribe, unsubscribe, publish, flush, close, observation), home ready
+and done events, read-outcome wakes, return-item wakes and batch-completion
+signals ride the control ring of a bounded `Handoff Unit Control` (data ring
+capacity one, control ring capacity 64), drained in a bounded prefix per owner
+turn without parking and with each taken item charged to its in-flight count
+until settled. A persistent reader feeds read outcomes to `Session.feed` in
+arrival order; transport loss or a protocol/feed failure ends the episode
+through the typed retry path and closes all subscription homes with it.
+
+**The bounded handoff surface.** The episode's queues are built on the public
+opaque `Nats.Transport.LeanIn.Dispatch.Handoff (α γ : Type)`, a bounded
+data/control handoff over `LeanIn.Runtime.LaneHandoff.Mpsc` with operations
+`new`, `attachOwner`, `tryOffer`, `offer`, `tryOfferControl`, `offerControl`,
+`awaitOwner`, `takeDataBatch`, `takeControl`, `settleInFlight`, `sealData`,
+`sealControl`, `finish`, `drainSettled`, `destroy`, `phase`, `dataCount`,
+`controlCount` and `inFlight`. Its representation is private, and its owner wake
+route is strict: `attachOwner` accepts only a target carrying an owner push,
+refuses a duplicate attach or a missing route, and never stores or invokes a
+shared fallback; `awaitOwner` reports `.work`, `.sealed` or `.closed`. A take
+charges the taken data batch or control item to the in-flight count until
+`settleInFlight` accounts for it; sealing a cut refuses later offers on that
+cut as `.closed` while accepted items remain drainable; `drainSettled` holds
+only when both cuts are sealed and the data, control and in-flight counts are
+all zero, and `destroy` closes admission, releases residual ready payloads and
+settles parked producers as `.closed`.
+
+The two episode handoffs are `controls : Handoff Unit Control` (data capacity
+one, control capacity 64) and `returns : Handoff ReturnItem Unit` (data capacity
+16, unused control capacity one). The owner attaches its strict `SharedWake`
+owner wake route to `controls` with `attachOwner`/`awaitOwner`; `returns` has no
+owner wake route, and an accepted return offers `Control.wake` on the controls
+lane so the owner sees it. Terminal teardown seals both admission cuts, fails
+queued control callers, discards residual return items, settles every taken
+in-flight count, destroys both handoffs and closes the `SharedWake` owner
+registration last.
 
 The generic subscription surfaces on an episode are:
 
@@ -413,47 +443,69 @@ PullSubscription.ack (subscription : PullSubscription) :
   LeanIn.Task.Async Unit
 Episode.observeSubscription (episode : Episode) (sid : String) :
   LeanIn.Task.EAsync Error (Option SubscriptionObservation)
+Episode.takeWorkerCleanupFaults (episode : Episode) :
+  LeanIn.Task.Async (List SubscriptionFault)
 ```
 
-`SubscriptionAffinity` is `.bound` (the default: one dedicated per-home
-blocking worker mailbox per subscription) or `.shared` (the fixed pool of
-bounded worker mailboxes; no per-subscription order promise). A bound home
-accepts at most one unacknowledged delivery at a time. `subscribePull` creates
-a caller-owned pull home with a capacity-one wake channel and a one-slot
-in-flight message cell; `take` parks for the next offered message and `ack`
-releases the home for the next offer. `options` is the subscribe-time
+`SubscriptionAffinity` is `.bound` (the default: one owner-created per-home
+`ExternalWorker` running handler bodies off the connection owner lane) or
+`.shared` (the fixed pool of four capacity-one `ParkedLane.Home` handler lane
+homes, each attached to its own fixed single-worker handler executor lane; no
+per-subscription order promise). A bound home accepts at most one unacknowledged
+delivery at a time, and each bound or shared delivery runs under a fresh
+per-delivery fault token. `subscribePull` creates a caller-owned pull home over
+one capacity-one `Handoff Nats.Msg Unit`: the caller's first `take` attaches a
+strict owner wake route built from its calling context, announces home
+readiness, awaits owner work on the handoff and takes one data batch of one
+message, and `ack` announces home completion and settles the taken item's
+in-flight count. Unsubscribe and episode teardown seal both admission cuts so an
+already accepted message remains readable by `take` before a later `take`
+observes closure and returns `none`. `options` is the subscribe-time
 `Nats.Options` queue policy carried to the core session's interest and applied
 by the core `Queue.receive`: capacity and byte-cap drops are counted by the core
 `dropped` counter with its edge-triggered `slowConsumer` reports, and the core
 subscription queue is the only FIFO/drop store. `block` is a compatibility
 policy only (one pending message outside the queue, later arrivals counted as
 drops), not per-subscription backpressure, and whole-connection read
-withholding is not offered by this transport. Handler results travel on one
-bounded return channel per connection with a single owner receiver; an ack or
-scoped home fault releases the home inline, while a service completion or
-pending-id fault runs as one owner-lane batch that writes queued publications in
-order, then applies the core completion transition and writes the answer. A
-handler computation that fails (on its first step or after an await) reports one
-typed fault scoped to its home/worker; the subscription keeps serving
-(keep-serving, not unsubscribed) while siblings and the connection continue.
-Pull `take`/`ack` failures belong to the caller's computation.
+withholding is not offered by this transport. Handler results travel on the
+data ring of the episode's bounded `Handoff ReturnItem Unit` with a single owner
+receiver; an accepted return signals `Control.wake` on the controls lane, and
+the owner takes one return item with `takeDataBatch 1` only when no control is
+queued and no batch is active, settling the taken item's in-flight count once it
+is applied or handed to the batch. An ack or scoped home/worker fault releases
+the home or worker inline, while a service completion or pending-id fault runs
+as one owner-lane batch that writes queued publications in order, then applies
+the core completion transition and writes the answer. A handler computation that
+fails (on its first step or after an await) reports one typed fault scoped to its
+home/worker; the subscription keeps serving (keep-serving, not unsubscribed)
+while siblings and the connection continue. Pull `take`/`ack` failures belong to
+the caller's computation.
 
 `Episode.observeSubscription` returns an owner-lane read-only snapshot:
 `SubscriptionObservation` has fields `sid`, `queued`, `blocked`, `received`,
 `delivered`, `dropped`, `slowConsumer`, `slowConsumerReports`, `inFlight`,
 `faults` and `lastFault : Option SubscriptionFault`, where `SubscriptionFault`
-has `sid` and `message`. It changes no runtime decision.
+has `sid` and `message`. Live bound-worker cleanup failures reach this
+observation; a failure that arrives after the control lane closes, or that is
+still undrained at terminal close, is retained and drained once by
+`Episode.takeWorkerCleanupFaults`, whose read-only ledger survives close and
+returns only new faults per call. `Episode.waitClosed` stays non-blocking: it
+does not wait for pending background bound-worker shutdown tasks and surfaces
+only an already-completed terminal-scan failure (as `Error.protocol` with the
+`worker cleanup failed` text); late failures remain retrievable through
+`takeWorkerCleanupFaults`. Observation changes no runtime decision.
 
 **Handler bodies.** A `DeliveryHandler` is
 `Nats.Msg → LeanIn.Task.Async Unit`. Handler bodies execute off the connection
 owner lane: service handlers are spawned through `runHandlerTask` on one of the
 responder's `ServiceHandlerPool` executors, bound push handlers run on their
-subscription home's dedicated blocking `HandlerMailbox` worker, and shared push
-handlers run on the episode's fixed handler pool. Handler bodies must still park
-or await through LeanIn's task awaits and joins rather than block inline; a
-synchronous blocking call occupies only the worker running it (the bound home's
-worker or one handler-pool worker), never the owner lane, so sibling homes and
-the connection keep progressing while that worker is occupied.
+subscription home's dedicated `ExternalWorker` thread, and shared push handlers
+run on the episode's fixed pool of four `ParkedLane.Home` handler lanes, each
+on its own single-worker executor. Handler bodies must still park or await
+through LeanIn's task awaits and joins rather than block inline; a synchronous
+blocking call occupies only the worker running it (the bound home's worker or
+one shared handler-lane worker), never the owner lane, so sibling homes and the
+connection keep progressing while that worker is occupied.
 
 The five entry points, all in `Nats.Transport.LeanIn.Service`, are:
 
@@ -531,10 +583,18 @@ driver's selectors are `ar`, `ha`, `hc`, `hb`, `hw`, `hf`, `hq`, `hd` and `ec`;
 they cover ordered delivery across wake boundaries, handler execution and
 sibling progress, pull-home affinity and bounded-queue observation, per-home
 fault scoping, queue-group distribution, end-to-end per-subscription ordering
-over a real broker, and the distinct connection exit causes. `scripts/check.sh`
-builds all five drivers and runs the dispatch selectors and the service
-`service`, `machine`, `drain` and `failure` selectors by default; `tls` is in
-the slow set.
+over a real broker, and the distinct connection exit causes. The dispatch
+driver's focused additional selectors are `hoff`, `shared`, `hoff-source`,
+`cleanup-fault`, `hoff-owner`, `hoff-destroy`, `pull-close` and `return-queued`:
+they cover the public bounded `Handoff` surface, shared-affinity delivery, the
+source-level absence of the replaced handoff scaffolding, retained bound-worker
+cleanup-fault observation, pull-home readability after close, and queued return
+processing while an owner batch is held. `scripts/check.sh` builds all five
+drivers and runs the dispatch selectors `ar`, `ha`, `hc`, `hb`, `hw`, `hf`,
+`hq`, `hd` and `ec` and the service `service`, `machine`, `drain` and `failure`
+selectors by default; `tls` is in the slow set. The eight focused dispatch
+selectors above are available as named commands on the dispatch driver and are
+not wired into that default selector list.
 
 A JetStream transport adapter is present at
 `NatsTransport/LeanIn/JetStream.lean`: `publishWithAck` publishes one message
@@ -637,9 +697,14 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 ```
 
 The dispatch driver's selectors are `ar`, `ha`, `hc`, `hb`, `hw`, `hf`, `hq`,
-`hd` and `ec`; all nine run in `scripts/check.sh`'s default transport-leanin
-gate. With no selector it reports the unknown-selector usage error and exits 2;
-every scenario is named. `Focused runs` commands, from the repository root:
+`hd` and `ec`; all nine run in `scripts/check.sh`'s default
+`leanin-nats-transport` gate. Its focused additions are `hoff`, `shared`,
+`hoff-source`, `cleanup-fault`, `hoff-owner`, `hoff-destroy`, `pull-close` and
+`return-queued`; they are named commands on the same driver, are not wired into
+`scripts/check.sh`, and have their focused commands in
+`tests/L7-dispatch-model.contract.md`. With no selector it reports the
+unknown-selector usage error and exits 2; every scenario is named. `Focused
+runs` commands, from the repository root:
 
 ```bash
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
@@ -770,12 +835,16 @@ that skips verification.
   `startQueueGroup` routes is covered by `L4-service.contract.md`; the
   per-home fault scoping, queue-group distribution, and end-to-end per
   subscription ordering contracts are pinned by the dispatch driver's `hf`,
-  `hq` and `hd` selectors. The service driver's selectors are `service`,
-  `machine`, `drain`, `failure`, `wildcard`, `overlap`, `tls`, `c2` and
-  `service-without-hp4`; the gate runs `service`, `machine`, `drain` and
-  `failure` by default and `tls` in the slow set. The dispatch driver's
-  selectors `ar`, `ha`, `hc`, `hb`, `hw`, `hf`, `hq`, `hd` and `ec` run by
-  default. The JetStream transport adapter
+  `hq` and `hd` selectors, and the lane-handoff queues, shared delivery,
+  replaced-scaffolding absence, retained cleanup-fault route, pull close and
+  queued return by its focused `hoff`, `shared`, `hoff-source`, `cleanup-fault`,
+  `hoff-owner`, `hoff-destroy`, `pull-close` and `return-queued` selectors. The
+  service driver's selectors are `service`, `machine`, `drain`, `failure`,
+  `wildcard`, `overlap`, `tls`, `c2` and `service-without-hp4`; the gate runs
+  `service`, `machine`, `drain` and `failure` by default and `tls` in the slow
+  set. The dispatch driver's selectors `ar`, `ha`, `hc`, `hb`, `hw`, `hf`, `hq`,
+  `hd` and `ec` run by default; the eight focused additions above are not wired
+  into that default list. The JetStream transport adapter
   (`NatsTransport/LeanIn/JetStream.lean`) provides `publishWithAck` and
   `submit`. Key-value and object/object-chunk are reached only through the
   test-local hosts and brokers in
@@ -796,7 +865,11 @@ that skips verification.
   the gate does not run the recovery or the retry-control contracts; their
   focused `Running` commands are in
   `tests/L5-client-reconnect-replay.contract.md` and
-  `tests/L6-client-reconnect-controls.contract.md`.
+  `tests/L6-client-reconnect-controls.contract.md`. The dispatch driver's
+  focused `hoff`, `shared`, `hoff-source`, `cleanup-fault`, `hoff-owner`,
+  `hoff-destroy`, `pull-close` and `return-queued` selectors are also focused
+  additions not in that default list, with focused commands in
+  `tests/L7-dispatch-model.contract.md`.
 - The test-only `Client.Testing.startWithFetchClock` and
   `Client.Testing.startWithRecoveryClock` constructors take a clock; neither is a
   second production configuration, and `Client.start` takes no clock argument.
