@@ -29,6 +29,20 @@ ping is answered with the same payload as a pong; a pong is consumed. A pong
 that could not be written before a stop or deadline stays recorded here and the
 next read resumes that send before it reads another frame.
 
+The same session exposes a Socket-pattern byte-stream view: `read?` and
+`readWith?` deliver contiguous octets in stream order with message boundaries
+invisible, draining the retained suffix first and keeping any octets past the
+request for the next view read; `write` splits at `writeFrameBytes` into
+complete binary messages in order and an empty write sends nothing; `flush` has
+no native work on an open session; `peerCloseInfo?` surfaces the peer's
+validated close frame; and `stream` publishes the `ConnectedStream` view. An
+observed peer close is ordinary end of stream for view reads and stays end on
+later view reads, while application writes and flushes after peer close fail
+with `.transport .closed` instead of parking. The message-level
+`recv?`/`recv`/`sendBinary` keep their whole-message behavior and refuse after
+an observed peer close with `.transport .closed`; a local close or fatal end
+also refuses view reads with `.transport .closed`.
+
 The upgrade's failure is this layer's `.protocol` when the peer refuses or
 misdescribes the handshake, and `.transport` when the carrier itself fails.
 TCP and TLS establishment happen before this module is called, so their
@@ -344,6 +358,9 @@ private structure State where
   closed : Bool := false
   /-- The peer's close frame was observed. -/
   peerClosed : Bool := false
+  /-- The peer's validated close frame, recorded with `peerClosed` at
+  observation. -/
+  peerCloseInfo : Option Http.WebSocket.CloseInfo := none
   /-- A close frame has been written. -/
   closeSent : Bool := false
   /-- The close exchange has been claimed. New receives and application writes
@@ -403,6 +420,15 @@ private def clearPongAnswered (client : Client α) : IO Unit :=
   client.state.atomically do
     set { (← get) with pongPending := none, pongSend := none }
 
+/-- Split `bytes` at `count`, returning the leading octets and the retained
+suffix without copying when the request covers the whole buffer. -/
+private def splitAt (bytes : ByteArray) (count : Nat) : ByteArray × ByteArray :=
+  let n := min count bytes.size
+  if n == bytes.size then
+    (bytes, ByteArray.empty)
+  else
+    (bytes.extract 0 n, bytes.extract n bytes.size)
+
 /-- Take up to `request` octets of the stream view's retained suffix. -/
 private def takeStreamBuffered (client : Client α) (request : Nat) :
     IO (Option ByteArray) :=
@@ -411,20 +437,9 @@ private def takeStreamBuffered (client : Client α) (request : Nat) :
     if s.streamUnread.isEmpty then
       return none
     else
-      let count := min request s.streamUnread.size
-      let taken := s.streamUnread.extract 0 count
-      set { s with streamUnread := s.streamUnread.extract count s.streamUnread.size }
+      let (taken, rest) := splitAt s.streamUnread request
+      set { s with streamUnread := rest }
       return some taken
-
-/-- Take the stream view's whole retained suffix. -/
-private def takeStreamBufferedAll (client : Client α) : IO (Option ByteArray) :=
-  client.state.atomically do
-    let s ← get
-    if s.streamUnread.isEmpty then
-      return none
-    else
-      set { s with streamUnread := ByteArray.empty }
-      return some s.streamUnread
 
 /-- Append one message's octets behind the stream view's retained suffix, take
 up to `request` octets, and retain the rest for the next stream view read. -/
@@ -433,9 +448,8 @@ private def appendStreamMessage (client : Client α) (bytes : ByteArray) (reques
   client.state.atomically do
     let s ← get
     let combined := if s.streamUnread.isEmpty then bytes else s.streamUnread ++ bytes
-    let count := min request combined.size
-    let taken := combined.extract 0 count
-    set { s with streamUnread := combined.extract count combined.size }
+    let (taken, rest) := splitAt combined request
+    set { s with streamUnread := rest }
     return taken
 
 /-- Whether the caller's stop has already been resolved, read without parking. -/
@@ -446,8 +460,9 @@ private def stopReady (stop : LeanIn.Task.Task Unit) : IO Bool := do
 private def markCloseSent (client : Client α) : IO Unit :=
   client.state.atomically do set { (← get) with closeSent := true }
 
-private def markPeerClosed (client : Client α) : IO Unit :=
-  client.state.atomically do set { (← get) with closed := true, peerClosed := true }
+private def markPeerClosed (client : Client α) (info : Http.WebSocket.CloseInfo) : IO Unit :=
+  client.state.atomically do
+    set { (← get) with closed := true, peerClosed := true, peerCloseInfo := some info }
 
 private def markClosed (client : Client α) : IO Unit :=
   client.state.atomically do set { (← get) with closed := true }
@@ -468,7 +483,7 @@ private def failFatal {β : Type} (client : Client α) (error : WebSocketError) 
 private def acquireRead (client : Client α) : IO (Except WebSocketError Unit) :=
   client.state.atomically do
     let s ← get
-    if s.closed || s.closing then return .error (.transport .closed)
+    if s.closed || s.closing || s.peerClosed then return .error (.transport .closed)
     if s.reading then return .error .busy
     set { s with reading := true }
     return .ok ()
@@ -653,14 +668,14 @@ private def refusalError : Http.WebSocket.Message.Refusal → WebSocketError
 
 /-- Echo a received close frame once, then release the transport. -/
 private def finishPeerClose (client : Client α) (frame : Http.WebSocket.Frame) : Async Unit := do
-  let _ ← match Http.WebSocket.closeInfo frame with
+  let info ← match Http.WebSocket.closeInfo frame with
     | .ok info => pure info
     | .error error => failFatal client (.protocol (reprStr error))
+  liftIO (markPeerClosed client info)
   let s ← liftIO (readState client)
   unless s.closeSent do
     sendFrame client { fin := true, opcode := .close, payload := frame.payload }
     liftIO (markCloseSent client)
-  liftIO (markPeerClosed client)
   mapTransport (client.transport.close client.conn)
 
 /-- Apply one data frame through the shared message layer. `none` means the
@@ -725,9 +740,10 @@ private partial def awaitPeerClose (client : Client α) (begun : Nat) (fuel : Na
       match frame.opcode with
       | .close => do
           let _ ← match Http.WebSocket.closeInfo frame with
-            | .ok info => pure info
+            | .ok info => do
+                liftIO (markPeerClosed client info)
+                pure info
             | .error error => failFatal client (.protocol (reprStr error))
-          liftIO (markPeerClosed client)
           return ()
       | .ping => do
           liftIO (setPong client frame.payload)
@@ -917,7 +933,10 @@ transport chunks that carried it. The deadline bounds the whole read, measured
 from this call. A stop or deadline that wins consumes nothing: the transport
 keeps its buffered outcome and this layer keeps every byte and fragment it had
 already taken, including a pong write left to resume. A text message is the
-route's protocol refusal and does not release the connection. -/
+route's protocol refusal and does not release the connection. This is the
+message-level surface: after a local or fatal close, or an observed peer close,
+it refuses with `.transport .closed`, while the stream view treats an observed
+peer close as ordinary end of stream. -/
 def recv? (client : Client α) (stop : LeanIn.Task.Task Unit)
     (deadline : Option Std.Time.Millisecond.Offset) :
     Async (Option (Option ByteArray)) := do
@@ -941,7 +960,9 @@ def recv? (client : Client α) (stop : LeanIn.Task.Task Unit)
           liftIO (releaseRead client)
           throw error)
 
-/-- Read one binary message, ending the stream on the peer's close. -/
+/-- Read one binary message, ending the stream on the peer's close. Like
+`recv?`, this message-level read refuses with `.transport .closed` after close
+or an observed peer close. -/
 def recv (client : Client α) : Async (Option ByteArray) := do
   let stop ← liftIO neverStop
   match ← recv? client stop none with
@@ -950,10 +971,11 @@ def recv (client : Client α) : Async (Option ByteArray) := do
   | some (some bytes) => return (some bytes)
 
 /-- Send one binary message as one masked binary frame, completed after the
-carrier accepted it. -/
+carrier accepted it. Refuses with `.transport .closed` when the session is
+closed, closing, or the peer's close has been observed. -/
 def sendBinary (client : Client α) (bytes : ByteArray) : Async Unit := do
   let s ← liftIO (readState client)
-  if s.closed || s.closing then throw (.transport .closed)
+  if s.closed || s.closing || s.peerClosed then throw (.transport .closed)
   sendFrame client { fin := true, opcode := .binary, payload := bytes }
 
 /-- Send a normal close frame, wait within the close bound for the peer's
@@ -961,91 +983,180 @@ answering close, and release the transport. A second call after a successful
 close succeeds without writing another frame. -/
 def close (client : Client α) : Async Unit := closeNow client
 
-/-- Read up to `size` octets through the stream view: retained octets first,
-then complete binary messages in order, retaining any tail a message delivered
-past the request. A zero `size` asks for at most 65,536 octets. An empty binary
-message contributes no octets and is skipped by another receive; a text message
-stays this layer's protocol refusal. -/
-private partial def streamRead (client : Client α) (size : UInt64) :
-    Async (Option ByteArray) := do
-  let request := if size == 0 then 65536 else size.toNat
-  match ← liftIO (takeStreamBuffered client request) with
-  | some bytes => return some bytes
-  | none =>
-      match ← recv client with
-      | none => return none
-      | some bytes =>
-          if bytes.isEmpty then
-            streamRead client size
-          else
-            return some (← liftIO (appendStreamMessage client bytes request))
+/-- The largest payload one stream-view write puts in one complete binary data
+message. A longer buffer is split into consecutive messages at this bound, in
+order. -/
+def writeFrameBytes : Nat := 1048576
 
-/-- The stream view's cancelable read: retained octets first without touching
-the carrier, else message-level cancelable receives under the caller's stop and
-the deadline still owed to the whole read, skipping empty messages. -/
-private partial def streamRecvGo (client : Client α) (stop : LeanIn.Task.Task Unit)
-    (deadline : Option Std.Time.Millisecond.Offset) (begun : Option Nat) :
+/-- The requested octet count for one stream-view read: a zero `size` asks for
+at most 65,536 octets, and a nonzero `size` is taken as written. -/
+private def viewRequest (size : UInt64) : Nat :=
+  if size == 0 then 65536 else size.toNat
+
+/-- Refuse a view read after a local close or a fatal end; an observed peer
+close is ordinary end of stream and is not refused here. -/
+private def refuseViewReadClosed (client : Client α) : Async Unit := do
+  let s ← liftIO (readState client)
+  if s.closing || (s.closeSent && !s.peerClosed) || (s.closed && !s.peerClosed) then
+    throw (.transport .closed)
+
+/-- Refuse a view write or flush once the session is closed to application
+output: this side closed or began closing, the peer's close was observed, or a
+failure ended the session. -/
+private def refuseWriteClosed (client : Client α) : Async Unit := do
+  let s ← liftIO (readState client)
+  if s.closed || s.closing || s.peerClosed then throw (.transport .closed)
+
+/-- Map a message-level receive failure during a view read: a race that
+observed the peer's close while this read owned admission is ordinary end of
+stream; every other failure stays typed as it was. -/
+private def mapViewReceiveError (client : Client α) (error : WebSocketError) :
     Async (Option (Option ByteArray)) := do
-  match ← liftIO (takeStreamBufferedAll client) with
-  | some bytes => return some (some bytes)
-  | none =>
-      match deadline, begun with
-      | some offset, some start => do
-          let now ← liftIO client.clock.now
-          let elapsedMs := (now - start) / 1000000
-          let left := offset.toInt - Int.ofNat elapsedMs
-          if left <= 0 then
-            throw (.transport .deadline)
-          else
-            match ← recv? client stop (some (Std.Time.Millisecond.Offset.ofInt left)) with
-            | some (some bytes) =>
-                if bytes.isEmpty then
-                  streamRecvGo client stop deadline begun
-                else
-                  return some (some bytes)
-            | other => return other
-      | _, _ =>
-          match ← recv? client stop none with
-          | some (some bytes) =>
-              if bytes.isEmpty then
-                streamRecvGo client stop deadline begun
-              else
-                return some (some bytes)
-          | other => return other
+  match error with
+  | .transport .closed => do
+      let s ← liftIO (readState client)
+      if s.peerClosed then return (some none)
+      else throw error
+  | _ => throw error
 
-private def streamRecv? (client : Client α) (_hooks : LeanIn.Runtime.Hooks)
-    (_clock : LeanIn.Runtime.Clock) (stop : LeanIn.Task.Task Unit)
-    (deadline : Option Std.Time.Millisecond.Offset) :
+/-- Read through the view under the caller's stop and the deadline still owed
+to the whole call: retained octets first, then complete binary messages in
+order, skipping empty binary messages and retaining octets past the request. -/
+private partial def viewReadGo (client : Client α) (stop : LeanIn.Task.Task Unit)
+    (deadline : Option Std.Time.Millisecond.Offset) (begun : Option Nat)
+    (request : Nat) : Async (Option (Option ByteArray)) := do
+  match ← liftIO (takeStreamBuffered client request) with
+  | some bytes => return (some (some bytes))
+  | none =>
+      let s ← liftIO (readState client)
+      if s.peerClosed then return (some none)
+      else
+        let outcome ←
+          match deadline, begun with
+          | some offset, some start => do
+              let now ← liftIO client.clock.now
+              let elapsedMs := (now - start) / 1000000
+              let left := offset.toInt - Int.ofNat elapsedMs
+              if left <= 0 then throw (.transport .deadline)
+              else
+                catchE (recv? client stop (some (Std.Time.Millisecond.Offset.ofInt left)))
+                  (mapViewReceiveError client)
+          | _, _ =>
+              catchE (recv? client stop none) (mapViewReceiveError client)
+        match outcome with
+        | none => return none
+        | some none => return (some none)
+        | some (some bytes) =>
+            if bytes.isEmpty then
+              viewReadGo client stop deadline begun request
+            else
+              return (some (some (← liftIO (appendStreamMessage client bytes request))))
+
+/-- Start a view read: refuse a local or fatal close first, then drain the
+retained suffix, peer end, or one message under the caller's controls. -/
+private def viewRead (client : Client α) (stop : LeanIn.Task.Task Unit)
+    (deadline : Option Std.Time.Millisecond.Offset) (begun : Option Nat)
+    (size : UInt64) : Async (Option (Option ByteArray)) := do
+  refuseViewReadClosed client
+  viewReadGo client stop deadline begun (viewRequest size)
+
+/-- Read up to `size` octets of the stream view, or `none` at end of stream.
+
+Octets are delivered in stream order with message boundaries invisible. A read
+drains the retained suffix first without touching the carrier, bounded by the
+request; a zero `size` asks for at most 65,536 octets and a nonzero `size` is
+taken as written. Octets one read took past its request are retained for the
+next view read. Complete binary messages are read in order through the
+message-level receive, skipping empty messages and answering interleaved
+control frames. An observed peer close is ordinary end of stream and stays end
+on later view reads; a local close or a closed session that did not observe the
+peer's close refuses with `.transport .closed`. -/
+def read? (client : Client α) (size : UInt64) : Async (Option ByteArray) := do
+  let stop ← liftIO neverStop
+  match ← viewRead client stop none none size with
+  | none => return none
+  | some none => return none
+  | some (some bytes) => return (some bytes)
+
+/-- Read up to `size` octets of the stream view cancelably.
+
+The result shape is the carrier's cancelable read: outer `none` is the caller's
+stop, `some none` is end of stream, and `some (some bytes)` is data. The
+deadline is measured from this call's start across skipped empty messages; an
+expired deadline throws `.transport .deadline`. A stop or deadline leaves
+retained bytes and a pending pong untouched. An observed peer close is ordinary
+end of stream; a local close or a closed session that did not observe the
+peer's close refuses with `.transport .closed`. -/
+def readWith? (client : Client α) (stop : LeanIn.Task.Task Unit)
+    (deadline : Option Std.Time.Millisecond.Offset) (size : UInt64) :
     Async (Option (Option ByteArray)) := do
   let begun ← match deadline with
     | none => pure none
     | some _ => do
         let now ← liftIO client.clock.now
         pure (some now)
-  streamRecvGo client stop deadline begun
+  viewRead client stop deadline begun size
 
-private def streamWrite (client : Client α) (bytes : ByteArray) : Async Nat := do
-  sendBinary client bytes
-  return bytes.size
+/-- Send `bytes` as consecutive complete binary messages in order, the last
+chunk possibly shorter than `writeFrameBytes`. -/
+private partial def sendViewChunks (client : Client α) (bytes : ByteArray)
+    (offset total : Nat) : Async Unit := do
+  if offset < total then
+    let count := min writeFrameBytes (total - offset)
+    let chunk :=
+      if offset == 0 && count == bytes.size then bytes
+      else bytes.extract offset (offset + count)
+    sendBinary client chunk
+    sendViewChunks client bytes (offset + count) total
+  else
+    pure ()
 
-private def streamFlush (_client : Client α) : Async Unit := pure ()
+/-- Write `bytes` to the stream view, returning its length on success.
+
+A session that is closed, closing, or has observed the peer's close refuses
+with the typed `.transport .closed` before any work, so a write after peer
+close never parks; each chunk's send also carries that guard. An empty buffer
+writes no message and returns `0`. Otherwise the buffer is split into
+consecutive chunks of at most `writeFrameBytes` octets, each sent as one
+complete binary message through `sendBinary` in order, and the count is the
+whole buffer's length; any chunk failure is thrown typed. -/
+def write (client : Client α) (bytes : ByteArray) : Async Nat := do
+  refuseWriteClosed client
+  if bytes.isEmpty then return 0
+  else
+    sendViewChunks client bytes 0 bytes.size
+    return bytes.size
+
+/-- Complete the stream view's write path.
+
+A view write completes when its carrier write completes, so `flush` performs no
+native work on an open stream. A closed, closing, or peer-closed session refuses
+with the typed `.transport .closed`. -/
+def flush (client : Client α) : Async Unit := do
+  refuseWriteClosed client
+
+/-- The peer's validated close frame, with its code and reason, once a read has
+observed it; `none` before any peer close was observed. -/
+def peerCloseInfo? (client : Client α) : IO (Option Http.WebSocket.CloseInfo) := do
+  let s ← readState client
+  return s.peerCloseInfo
 
 /-- **The session as a byte `ConnectedStream`**, so LeanIn's `BufReader` and
-`BufWriter` wrap it directly. A `read` returns at most the requested octets in
-stream order across complete binary messages, retaining any unread tail on the
-session; a `write` sends the whole buffer as one masked binary frame and reports
-its length; `flush` completes without native work; `close` is the session's
-close; and the optional cancelable read keeps the caller's stop and deadline,
-skipping empty messages while the deadline still bounds the whole read. The
-message-level `recv`/`recv?` and `sendBinary` stay the channel's pinned surface:
-they still deliver and send one whole message at a time. -/
+`BufWriter` wrap it directly. `read` delegates to `read?`, `write` to `write`,
+`flush` to `flush`, `close` to `close`, and the optional cancelable read to
+`readWith?` with a zero size, which asks for at most 65,536 octets. Message
+boundaries are invisible on the view, a write fragments at `writeFrameBytes`,
+an observed peer close is ordinary end of stream with `peerCloseInfo?` naming
+its code and reason, and application output after close fails typed. The
+message-level `recv`/`recv?` and `sendBinary` stay the channel's whole-message
+surface. -/
 def stream {α : Type} : LeanIn.Net.ConnectedStream WebSocketError (Client α) :=
-  { read := fun client size => streamRead client size
-    write := fun client bytes => streamWrite client bytes
-    flush := fun client => streamFlush client
+  { read := fun client size => read? client size
+    write := fun client bytes => write client bytes
+    flush := fun client => flush client
     close := fun client => close client
-    recv? := some (fun hooks clock client stop deadline =>
-      streamRecv? client hooks clock stop deadline) }
+    recv? := some (fun _hooks _clock client stop deadline =>
+      readWith? client stop deadline 0) }
 
 end WebSocket
 

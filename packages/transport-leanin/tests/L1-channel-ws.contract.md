@@ -4,7 +4,12 @@ Two contracts drive `Nats.Transport.LeanIn.Channel` over `Endpoint.ws`: one
 round-trips a fixed binary body through the loopback WebSocket listener of a
 real `nats-server` 2.15.3, and one asks a controlled loopback peer for a typed
 Upgrade refusal. The caller is a package user; every action is a public
-`Channel` operation.
+`Channel` operation. Two further contracts drive the exported
+`Nats.Transport.LeanIn.WebSocket.stream` view over a scripted
+`LeanIn.Net.Transport`: the scripted transport serves binary message A in the
+Upgrade response and messages B and C on subsequent cancelable carrier reads,
+while client writes are parsed into frame records, with no network or real
+clock.
 
 The driver is `NatsTransportLeanInTest.ContractChannel`, built as the
 non-default `nats-transport-leanin-contract-channel` target. It prints one
@@ -19,6 +24,8 @@ Focused runs, from the repository root:
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-channel'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel ws1'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel ws2'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel ws14'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-channel ws16'
 ```
 
 ## WS1 — the parsed broker message body is the body the caller published
@@ -76,3 +83,54 @@ a WebSocket, and the caller must be able to see that as a protocol refusal
 rather than a transport error. The same-run `101` control proves the boundary's
 successful upgrade and byte exchange are intact, so the refusal relation
 depends on the rejection alone.
+
+## WS14 — mixed message and view reads deliver contiguous, non-duplicated octets
+
+- **Actor:** a package caller of the exported `Nats.Transport.LeanIn.WebSocket.connect`
+  and `Nats.Transport.LeanIn.WebSocket.stream`.
+- **Boundary:** the exported `WebSocket` adapter over a test-defined
+  `LeanIn.Net.Transport` whose Upgrade response carries binary message A
+  appended to the `101` response head, and whose subsequent scripted
+  cancelable carrier reads serve a 70,000-byte binary message B (byte at
+  index `i` is `i % 251`) and then binary message C, each as a whole server
+  frame with no interleaved control frames; the transport counts every
+  cancelable carrier read it serves.
+- **Given:** `connect` returned a client; the message-level
+  `Nats.Transport.LeanIn.WebSocket.recv?` returned exactly A.
+- **When:** the caller invokes the stream view's cancelable read
+  (`stream.recv?`, whose zero-size delegation asks for at most 65,536 octets)
+  with an unresolved stop and no deadline, then `stream.read 0`, then the
+  message-level `WebSocket.recv?`.
+- **Then:** the view read returns the first 65,536 octets of B — exact length
+  and byte equality, never all 70,000; the next `stream.read 0` returns B's
+  exact 4,464-octet suffix at offset 65,536; the next message-level `recv?`
+  returns C; the concatenation A ++ Bfirst ++ Bsuffix ++ C equals the full
+  A ++ B ++ C; the carrier's cancelable-read count is unchanged across the
+  suffix read and rises only when each new message is actually pulled.
+
+**Why:** a view read that returns a whole message or loses the retained suffix
+would duplicate or drop octets across a message boundary, and a suffix already
+taken from the session must be delivered without consulting the carrier again.
+
+## WS16 — view writes fragment at writeFrameBytes and empty writes send nothing
+
+- **Actor:** a package caller of the exported `Nats.Transport.LeanIn.WebSocket.connect`
+  and `Nats.Transport.LeanIn.WebSocket.stream`.
+- **Boundary:** the exported `WebSocket` adapter over a test-defined
+  `LeanIn.Net.Transport` whose `sendAll` parses every masked client frame the
+  adapter writes after the Upgrade into `(opcode, payload)` records in order.
+- **Given:** `connect` returned a client.
+- **When:** the caller invokes `stream.write` on a deterministic
+  1,048,577-byte buffer (byte at index `i` is `i % 251`), then invokes
+  `stream.write` on `ByteArray.empty`.
+- **Then:** the first write returns `1_048_577`; the transport recorded exactly
+  two client frames, both FIN-set masked binary frames (`opcode 0x2`); frame 0's
+  unmasked payload has size 1,048,576 and equals input bytes `[0..1,048,576)`;
+  frame 1's unmasked payload has size 1 and equals input byte `[1,048,576]`; no
+  frames exist beyond those two after the empty write, and the empty write
+  returns `0` without adding a frame (the parsed frame count remains 2).
+
+**Why:** one oversized frame exceeds a peer's message bound, and a zero-length
+data frame is an unnecessary message; splitting at the stated bound into
+ordered complete binary messages keeps each write's octets and order visible
+to the peer while an empty write contributes nothing.
