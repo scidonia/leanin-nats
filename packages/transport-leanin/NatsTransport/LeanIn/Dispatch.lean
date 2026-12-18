@@ -496,15 +496,6 @@ structure SubscriptionObservation where
  lastFault : Option SubscriptionFault
  deriving Repr, BEq, DecidableEq, Inhabited
 
-/-- One owner-created pull home. The caller's own computation is the single
-receiver: it parks on the wake channel, takes the one in-flight slot message,
-runs its work, and acknowledges. The core subscription queue remains the only
-FIFO/drop store. -/
-private structure PullHome where
-  sid : String
-  channel : LeanIn.Task.Sync.Channel Unit
-  slot : Std.Mutex (Option Nats.Msg)
-
 /-- Owner-lane hooks one serving route registers with the episode. Both run only
 inside the pinned owner loop; the transport supplies empty hooks when it only
 serves the public episode operations.
@@ -532,21 +523,18 @@ private structure SharedOffer where
   message : Nats.Msg
   handler : DeliveryHandler
 
-/-- A subscription home owned by the episode. A bound record owns its cap-1
-offer channel and the readiness/in-flight flags of its single receiver; a shared
-record has no per-subscription channel and is served by the shared pool. -/
+/-- A subscription home owned by the episode. A pull record owns the
+capacity-one handoff its caller receives from; a bound push home owns its
+external worker; a shared record is served by the shared pool. -/
 private structure SubscriptionRecord where
   sid : String
   /-- The push handler when one exists; `none` for a caller-owned pull home. -/
   handler : Option DeliveryHandler
   affinity : SubscriptionAffinity
-  /-- The capacity-one wake channel; it carries a wake token only. -/
-  channel : Option (LeanIn.Task.Sync.Channel Unit) := none
-  /-- The single in-flight message of a bound pull home; the owner writes it before
-  offering the wake token and the receiver takes it after receiving the token.
-  It is one in-flight slot, not a queue: the core subscription queue remains
-  the only FIFO/drop store. -/
-  slot : Option (Std.Mutex (Option Nats.Msg)) := none
+  /-- The capacity-one pull handoff; its data ring carries the single in-flight
+  offered message. The core subscription queue remains the only FIFO/drop
+  store. -/
+  pull : Option (Handoff Nats.Msg Unit) := none
   ready : Bool := false
   inFlight : Bool := false
   /-- The external worker of a bound push home, so a blocking handler body
@@ -595,7 +583,7 @@ private inductive Control where
       (onRegistered : String → IO Unit)
       (cell : LeanIn.Task.Join (Except Error String))
   | subscribePull (subject : String) (queueGroup : Option String) (options : Nats.Options)
-      (cell : LeanIn.Task.Join (Except Error PullHome))
+      (cell : LeanIn.Task.Join (Except Error (String × Handoff Nats.Msg Unit)))
   | unsubscribe (sid : String) (onForgotten : IO Unit)
       (cell : LeanIn.Task.Join (Except Error Unit))
   | publish (subject : String) (replyTo : Option String) (payload : ByteArray)
@@ -1093,18 +1081,15 @@ private def offerOne (resources : Resources) (engine : Engine) (sid : String) :
                             pure (setSubscriptionFlags engine sid false true, true)
                       | none => pure (engine, false)
                   | none =>
-                      match record.channel, record.slot with
-                      | some channel, some slot =>
-                          slot.atomically do set (some message)
-                          let outcome ← LeanIn.Task.Sync.Channel.trySend channel ()
-                            resources.offerPush
-                          if outcome != .sent then
-                            slot.atomically do set (none : Option Nats.Msg)
-                            pure (engine, false)
-                          else
-                            let (engine, _) := takeHead engine sid
-                            pure (setSubscriptionFlags engine sid false true, true)
-                      | _, _ => pure (engine, false)
+                      match record.pull with
+                      | some handoff =>
+                          match ← Handoff.tryOffer handoff message with
+                          | .accepted =>
+                              let (engine, _) := takeHead engine sid
+                              pure (setSubscriptionFlags engine sid false true, true)
+                          | .full => pure (engine, false)
+                          | .closed => pure (engine, false)
+                      | none => pure (engine, false)
             else pure (engine, false)
         | .shared =>
             match engine.sharedPool with
@@ -1161,13 +1146,13 @@ private def offerHeads (resources : Resources) (engine : Engine) : IO Engine :=
   offerHeadsInterests resources engine engine.session.interests false
 
 /-- Close a subscription's home when its subscription is withdrawn or the
-episode ends. A pull home's wake channel closes so the parked receiver observes
-`none`; a bound push home schedules its external worker's shutdown off the owner
-lane, so a held handler never blocks the owner and spawns after shutdown are
-refused. -/
+episode ends. A pull home's handoff is destroyed so a parked `take` wakes with
+`.closed` and returns `none`; a bound push home schedules its external worker's
+shutdown off the owner lane, so a held handler never blocks the owner and spawns
+after shutdown are refused. -/
 private def closeSubscriptionChannel (record : SubscriptionRecord) : IO Unit := do
-  match record.channel with
-  | some channel => LeanIn.Task.Sync.Channel.close channel
+  match record.pull with
+  | some handoff => Handoff.destroy handoff
   | none => pure ()
   match record.handlerWorker with
   | some worker =>
@@ -1561,13 +1546,12 @@ private def registerHome (resources : Resources) (engine : Engine) (sid : String
       let worker ← pinnedIO LeanIn.Runtime.ExternalWorker.new
       let record : SubscriptionRecord :=
         { sid := sid, handler := some handler, affinity := .bound
-          channel := none, slot := none, ready := true, inFlight := false
-          handlerWorker := some worker }
+          ready := true, inFlight := false, handlerWorker := some worker }
       pure { engine with subscriptions := record :: engine.subscriptions }
   | .shared =>
       let engine ← ensureSharedPool resources engine
       let record : SubscriptionRecord :=
-        { sid := sid, handler := some handler, affinity := .shared, channel := none }
+        { sid := sid, handler := some handler, affinity := .shared }
       pure { engine with subscriptions := record :: engine.subscriptions }
 
 /-- Apply one control item to the owner's session, write its effects in order,
@@ -1604,15 +1588,14 @@ private def applyControl (pc : ByteTransport) (resources : Resources)
           match ← runEffects pc engine outcome.effects with
           | .live engine =>
               let engine ← settleFlushes engine
-              let channel ← pinnedIO (LeanIn.Task.Sync.Channel.new Unit 1)
-              let slot ← pinnedIO (Std.Mutex.new (none : Option Nats.Msg))
+              let handoff ← pinnedIO
+                (Handoff.new (α := Nats.Msg) (γ := Unit) 1 1)
               let record : SubscriptionRecord :=
                 { sid := sid, handler := none, affinity := .bound
-                  channel := some channel, slot := some slot
-                  ready := false, inFlight := false }
+                  pull := some handoff, ready := false, inFlight := false }
               let engine :=
                 { engine with subscriptions := record :: engine.subscriptions }
-              let _ ← pinnedResolve cell (.ok { sid := sid, channel := channel, slot := slot })
+              let _ ← pinnedResolve cell (.ok (sid, handoff))
               pure (.live engine)
           | .stopped engine stop =>
               let _ ← pinnedResolve cell (.error (stopError stop))
@@ -2384,12 +2367,26 @@ private structure PullState where
   announced : Bool := false
   hasUnacked : Bool := false
 
+/-- The strict owner wake target a pull caller attaches on first `take`: the
+calling step's recorded owner route when there is one, or a strict wrapper that
+enqueues on the caller's shared route when the context records no owner lane. -/
+private def pullWakeTarget (ctx : LeanIn.Task.Ctx) :
+    LeanIn.Runtime.LaneHandoff.WakeTarget :=
+  let sharedPush : LeanIn.Task.Item → BaseIO LeanIn.Sched.Executor.PinnedAdmission :=
+    fun item => do
+      ctx.resumeShared item
+      pure .accepted
+  match ctx.ownerWake? with
+  | some push =>
+      { ownerPush := some push, fallback := ctx.resumeShared }
+  | none =>
+      { ownerPush := some sharedPush, fallback := ctx.resumeShared }
+
 /-- Pull-home implementation behind the opaque `PullSubscription` handle. -/
 private structure PullCore where
   episode : Episode
   sid : String
-  channel : LeanIn.Task.Sync.Channel Unit
-  slot : Std.Mutex (Option Nats.Msg)
+  handoff : Handoff Nats.Msg Unit
   state : Std.Mutex PullState
 
 private structure PullSubscriptionSpec where
@@ -2405,8 +2402,8 @@ private def pullSubscriptionSpecImpl : PullSubscriptionSpec where
 private opaque pullSubscriptionSpec : PullSubscriptionSpec := pullSubscriptionSpecImpl
 
 /-- A caller-owned pull subscription home. Its representation is private: the
-caller can park on the home's wake channel with `take`, take the single offered
-message, run its work, and release the home with `ack`. -/
+caller can park on the home's owner wake route with `take`, take the single
+offered message, run its work, and release the home with `ack`. -/
 def PullSubscription : Type := (pullSubscriptionSpec).ty
 
 namespace PullSubscription
@@ -2416,20 +2413,21 @@ private def core (subscription : PullSubscription) : PullCore :=
 
 private partial def takeLoop (core : PullCore) :
     LeanIn.Task.Async (Option Nats.Msg) := do
-  match ← LeanIn.Task.Sync.Channel.recv core.channel with
-  | .value () =>
-      let message? ← LeanIn.Task.Async.ofIO (core.slot.atomically do
-        let current ← get
-        set (none : Option Nats.Msg)
-        pure current)
-      match message? with
-      | some message => pure (some message)
-      | none => takeLoop core
+  match ← Handoff.awaitOwner core.handoff with
+  | .work =>
+      match ← LeanIn.Task.Async.ofIO (Handoff.takeDataBatch core.handoff 1) with
+      | .batch items =>
+          match items with
+          | message :: _ => pure (some message)
+          | [] => pure none
+      | .empty => pure none
+      | .closed => pure none
+  | .sealed => pure none
   | .closed => pure none
-  | .empty => takeLoop core
 
-/-- Park the caller's computation on the subscription home's wake channel until
-one offered message is available, take that message, and return `some message`.
+/-- Park the caller's computation on the subscription home's handoff owner wake
+until one offered message is available, take that message, and return
+`some message`.
 The first call announces the home's readiness to the owner; the owner holds at
 most one unacknowledged delivery in flight. Returns `none` once the home is
 closed. The caller runs its work and calls `ack` before calling `take` again.
@@ -2438,35 +2436,40 @@ Generic subscription delivery is fire-and-forget: the message is delivered to
 the caller and the later `ack` only frees the home; no answer publication is
 emitted and no service pending entry is consumed. -/
 def take (subscription : PullSubscription) :
-    LeanIn.Task.Async (Option Nats.Msg) := do
-  let core := core subscription
-  let announce ← LeanIn.Task.Async.ofIO (core.state.atomically do
-    let current ← get
-    if current.announced then pure false
-    else
-      set { current with announced := true }
-      pure true)
-  if announce then
-    let sent ← sendOwnerEvent (Episode.controls core.episode) (.homeReady core.sid)
-    if !sent then pure none
-    else do
-      let message? ← takeLoop core
-      match message? with
-      | some message =>
-          LeanIn.Task.Async.ofIO (core.state.atomically do
-            let current ← get
-            set { current with hasUnacked := true })
-          pure (some message)
-      | none => pure none
-  else do
-    let message? ← takeLoop core
-    match message? with
-    | some message =>
-        LeanIn.Task.Async.ofIO (core.state.atomically do
-          let current ← get
-          set { current with hasUnacked := true })
-        pure (some message)
-    | none => pure none
+    LeanIn.Task.Async (Option Nats.Msg) :=
+  ⟨fun k ctx => do
+    let core := core subscription
+    let announce ← core.state.atomically do
+      let current ← get
+      if current.announced then pure false
+      else
+        set { current with announced := true }
+        pure true
+    let action : LeanIn.Task.Async (Option Nats.Msg) := do
+      if announce then
+        let target := pullWakeTarget ctx
+        let _ ← LeanIn.Task.Async.ofIO (Handoff.attachOwner core.handoff target)
+        let sent ← sendOwnerEvent (Episode.controls core.episode) (.homeReady core.sid)
+        if !sent then pure none
+        else do
+          let message? ← takeLoop core
+          match message? with
+          | some message =>
+              LeanIn.Task.Async.ofIO (core.state.atomically do
+                let current ← get
+                set { current with hasUnacked := true })
+              pure (some message)
+          | none => pure none
+      else do
+        let message? ← takeLoop core
+        match message? with
+        | some message =>
+            LeanIn.Task.Async.ofIO (core.state.atomically do
+              let current ← get
+              set { current with hasUnacked := true })
+            pure (some message)
+        | none => pure none
+    action.step k ctx⟩
 
 /-- Acknowledge the taken delivery and free the home so the owner may offer its
 next queued head. Generic subscription delivery is fire-and-forget: this sends
@@ -2481,6 +2484,7 @@ def ack (subscription : PullSubscription) : LeanIn.Task.Async Unit := do
     else pure false)
   if claim then
     let _ ← sendOwnerEvent (Episode.controls core.episode) (.homeDone core.sid)
+    let _ ← LeanIn.Task.Async.ofIO (Handoff.settleInFlight core.handoff 1)
     pure ()
   else pure ()
 
@@ -2613,25 +2617,24 @@ def subscribeWithHandler (episode : Episode) (subject : String)
   subscribeCore episode subject queueGroup options handler (fun _ => pure ()) affinity
 
 /-- Subscribe to a subject with a caller-owned pull loop. The owner creates one
-per-subscription home with a capacity-one wake channel and one-slot in-flight
-message cell; the returned opaque `PullSubscription` is the single receiver. A
-caller's computation calls `PullSubscription.take` to park on the wake channel
-and take one offer, runs its work, and calls `PullSubscription.ack` before the
-next `take`. The core subscription queue stays the only FIFO/drop store, and no
-receiver computation is spawned for this home. -/
+per-subscription capacity-one handoff; the returned opaque `PullSubscription` is
+the single receiver. A caller's computation calls `PullSubscription.take` to
+attach its recorded owner wake route on first use, park on the handoff owner
+wake, and take one offered message; it runs its work and calls
+`PullSubscription.ack` before the next `take`. The core subscription queue stays
+the only FIFO/drop store, and no receiver computation is spawned for this home. -/
 def subscribePull (episode : Episode) (subject : String)
     (queueGroup : Option String := none) (options : Nats.Options := {}) :
     LeanIn.Task.EAsync Error PullSubscription := do
   let cell ← liftIO (LeanIn.Task.Join.new :
-    IO (LeanIn.Task.Join (Except Error PullHome)))
+    IO (LeanIn.Task.Join (Except Error (String × Handoff Nats.Msg Unit))))
   let home ← submitControl episode
     (Control.subscribePull subject queueGroup options cell) cell
   let state ← liftIO (Std.Mutex.new ({} : PullState))
   pure ((pullSubscriptionSpec).ofImpl
     { episode := episode
-      sid := home.sid
-      channel := home.channel
-      slot := home.slot
+      sid := home.1
+      handoff := home.2
       state := state })
 
 /-- Subscribe to a subject. The returned sid is the session's allocation; the
@@ -2738,8 +2741,8 @@ end Episode
 
 namespace PullSubscription
 
-/-- Withdraw this pull subscription from the episode; its home channel closes
-and any later `take` returns `none`. -/
+/-- Withdraw this pull subscription from the episode; its home handoff closes
+and any parked or later `take` returns `none`. -/
 def unsubscribe (subscription : PullSubscription) :
     LeanIn.Task.EAsync Error Unit :=
   let core := core subscription
