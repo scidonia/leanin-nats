@@ -29,9 +29,15 @@ body error combined with a close error is also lost.
 Inside the owner loop one Task computation holds every connection value: the
 `Nats.Client.Session.State` is carried through the loop and advanced only there,
 the owner is the sole socket reader and sole socket writer, and its effects run
-in order. Control items (subscribe, unsubscribe, publish, flush, close) arrive
-on one bounded control channel and are applied only by that owner loop; the
-owner drains them with `tryRecv` and never parks on an item.
+in order. Control items (subscribe, unsubscribe, publish, flush, close), home
+events, read-outcome wakes, return-item wakes and batch-completion signals ride
+the bounded control handoff `controls : Handoff Unit Control` (capacity one on
+its data ring and `controlChannelCapacity` on its control ring), whose strict
+owner wake route is the retained `SharedWake` registration for worker 0. The
+owner takes a bounded control prefix per turn without parking on an item and
+settles each taken item's in-flight count; when no control, read outcome,
+takeable return or immediate work is available it parks on `controls`' owner
+wake, whose unused data ring keeps it from waking for a queued return item.
 
 The handshake is the protocol's own: the server's `INFO` is fed to the session,
 its `CONNECT` effect is written, and a numbered flush `PING` follows; the
@@ -45,45 +51,57 @@ the order their bytes arrived.
 **The live reader and the no-loss read discipline.** The live loop uses one
 persistent reader task (`liveReader`) per connection body. The reader calls the
 transport's size-aware selectable read (`Transport.recvSized?`) once at a time,
-appends the resulting `ReadOutcome` to the owner's read-outcome queue under its
-mutex, resolves the owner wake cell, and only then issues the next read. The
-stop task passed to the carrier is never resolved while the episode is live, so
-no read is stopped or reissued across a control wake: bytes arriving in a
-wake-to-reissue window remain in the carrier's `ReadSlot` and are drained by the
-persistent reader in order before `Session.feed` sees the next outcome. The
-owner loop installs the wake cell, drains a queued control or takes the oldest
-read outcome, and for a plain data frame with no wire effects or due flush
-waiters feeds the core session and offers delivery heads in the same owner-lane
-step. `finishStop` cancels the reader task when the body stops; the transport
-close settles the parked read and the cancelled continuation is skipped. The
-underlying `PinnedClient` and `Tls.Stream` read-slot stop/deadline contract is
-the `lbc1tcp`/`lbc2tcp`/`lbc1tls`/`lbc2tls` family (a stop or deadline ends the
+appends the resulting `ReadOutcome` to the owner's ordered read-outcome buffer
+under its mutex, offers a private `Control.wake` on `controls` through the
+blocking control lane, and only then issues the next read. The stop task passed
+to the carrier is never resolved while the episode is live, so no read is
+stopped or reissued across a control wake: bytes arriving in a wake-to-reissue
+window remain in the carrier's `ReadSlot` and are drained by the persistent
+reader in order before `Session.feed` sees the next outcome. The owner loop
+drains a bounded control prefix, takes the oldest read outcome, and for a plain
+data frame with no wire effects or due flush waiters feeds the core session and
+offers delivery heads in the same owner-lane step. `finishStop` cancels the
+reader task when the body stops; the transport close settles the parked read
+and the cancelled continuation is skipped. The underlying `PinnedClient` and
+`Tls.Stream` read-slot stop/deadline contract is the
+`lbc1tcp`/`lbc2tcp`/`lbc1tls`/`lbc2tls` family (a stop or deadline ends the
 pending read without consuming a byte, and any retained suffix stays for the
 next read).
 
 **Subscription homes.** A public push subscription created with
 `Episode.subscribeWithHandler` carries its affinity in the subscribe control
-item. `.bound` gives the subscription one dedicated per-home blocking worker
-mailbox: an OS thread outside the connection executor runs the handler body
-(`Task.Async` step) under a synthetic `Ctx.unbound` whose push is the owner's
-shared wake route, so a blocking handler never occupies the owner lane. A
-handler result returns to the owner as one typed item on the connection's
-bounded return channel (an ack or scoped fault correlated by home/worker id; a
-service completion or fault item correlated by pending id); the owner drains
-one item per opportunity and updates home/worker readiness. Each home's worker
-thread parks on its own condition variable while idle.
+item. `.bound` gives the subscription one owner-created per-home
+`ExternalWorker`: a dedicated OS thread outside the connection executor runs
+each handler body (`Task.Async` step) under the ExternalWorker task context with
+a fresh per-delivery fault token, so a blocking handler never occupies the owner
+lane. A handler result returns to the owner as one typed item on the `returns`
+handoff's data lane (an ack or scoped fault correlated by home/worker id; a
+service completion or fault item correlated by pending id); accepting a return
+item signals the owner with `Control.wake` on `controls`, and the owner updates
+home/worker readiness. Closing a bound home shuts its ExternalWorker on a
+background task rather than blocking the owner, and spawns after shutdown are
+treated as the closed home.
 `.shared` declares the subscription stateless and serves it from the episode's
-fixed pool of bounded worker mailboxes, created by the owner on the first shared
-subscription. The core `Nats.Client.Session` subscription queue is the only
-FIFO/drop store: the owner enqueues through the core `Queue.receive` policy,
-peeks a subscription's head, submits one handler job or wake token, and dequeues
-the head through the core `dequeue` transition only after the offer is accepted.
-At most one delivery is unacknowledged per bound home. A subscription created
-with `Episode.subscribePull` keeps the caller-owned pull form: the owner creates
-one cap-1 wake channel and one-slot in-flight message cell and the caller's
-computation parks on the channel, takes the offered message, and acknowledges it.
-A shared subscription has no per-subscription order promise: the owner rotates
-over ready pool mailboxes and withholds the head when no worker is ready.
+fixed pool of `sharedWorkerCount` capacity-one `ParkedLane.Home` homes carrying
+`SharedOffer`, each attached to its own fixed single-worker handler executor lane
+and created by the owner on the first shared subscription. The core
+`Nats.Client.Session` subscription queue is the only FIFO/drop store: the owner
+enqueues through the core `Queue.receive` policy, peeks a subscription's head,
+offers it to a ready lane home with `ParkedLane.Home.tryOffer` (`.offered
+ticket` dequeues the core head and marks the lane busy; `.full` and `.closed`
+leave the head in the core queue), and dequeues the head through the core
+`dequeue` transition only after the offer is accepted. At most one delivery is
+unacknowledged per bound home. A subscription created with
+`Episode.subscribePull` keeps the caller-owned pull form: the owner creates one
+capacity-one `Handoff Nats.Msg Unit`, and the caller's first `take` attaches a
+strict owner wake target built from the calling step's recorded owner route (or
+a strict wrapper over its shared route), announces home readiness, awaits owner
+work on the handoff, takes one data batch, and returns the message; `ack`
+announces home completion and settles the taken item's in-flight count, while
+unsubscribe and episode teardown destroy the handoff so a parked or later `take`
+returns `none`. A shared subscription has no per-subscription order promise:
+the owner rotates over ready lane homes and withholds the head when no worker is
+ready.
 
 **Per-home failure scoping.** A bound or shared handler runs each delivery
 under a per-delivery fault token whose step-failure handler catches a failure
@@ -117,23 +135,35 @@ read withholding is not offered by this transport. `Episode.observeSubscription`
 exposes a read-only owner-lane snapshot of these counters, signals, and the
 home's `faults`/`lastFault` scoped-fault observation.
 
-**The bounded return channel.** One bounded `ReturnItem` channel per connection
-is owned by the episode and the owner loop is its sole receiver. A handler
-sends its result with a blocking `Channel.send` (`.closed`/`.full` is visible,
+**The return handoff and owner batch path.** Handler and home results ride the
+data ring of the bounded `returns : Handoff ReturnItem Unit` (capacity 16, with
+an unused capacity-one control ring). A handler sends its result with a
+blocking `Handoff.offer` on `returns`; on acceptance it signals the owner with a
+blocking `Control.wake` offer on `controls` (a `.closed` result is visible,
 never a silent drop): the correlation names a home, a shared worker, or an
-accepted pending id; the item carries the handler-issued publication list in
+accepted pending id, and the item carries the handler-issued publication list in
 append order and an ack, a completion transition, or a handler fault. The owner
-drains one item at a time; an ack or a home/worker-scoped fault updates home or
-worker readiness and fault observation inline, while a service completion or
-pending-id fault runs as a separate owner-lane Task batch computation so the
-event loop keeps draining controls and read events while the batch awaits a
-publication seam, a socket write, or a failure callback. The batch encodes and
-writes each queued publication in order (using the core session's publish
-validation and policy snapshot), stops at the first refusal dropping the tail,
-then applies the completion transition and writes its answer publications only
-after every queued publication succeeded. Only one batch is active at a time,
-so invocations may interleave at batch boundaries but not within one ordered
-batch.
+takes one return item with `Handoff.takeDataBatch 1` only when no control is
+queued and no batch is active, settling the taken item's in-flight count once
+it is applied or handed to the batch computation; an ack or a home/worker-scoped
+fault updates home or worker readiness and fault observation inline, while a
+service completion or pending-id fault runs as a separate owner-lane Task batch
+computation so the event loop keeps draining controls and read events while the
+batch awaits a publication seam, a socket write, or a failure callback. The
+batch encodes and writes each queued publication in order (using the core
+session's publish validation and policy snapshot), stops at the first refusal
+dropping the tail, then applies the completion transition and writes its answer
+publications only after every queued publication succeeded. Only one batch is
+active at a time, so invocations may interleave at batch boundaries but not
+within one ordered batch; a finished batch signals `Control.batchDone` on
+`controls` so the owner clears its active batch.
+
+**Teardown.** Terminal teardown seals both handoffs' admission cuts (waking
+parked producers with `.closed`), fails queued control callers, discards
+residual return items, settles all taken in-flight counts, destroys both
+handoffs, closes and drains retained delivery homes and shared handler lanes
+(awaiting their typed exits and stopping their executors), and closes the
+strict `SharedWake` owner registration last.
 
 The module is transport-only: it re-hosts `Nats.Client.Session` and
 `Nats.Client.Recovery` over the pure core modules and does not import or rewire
@@ -386,17 +416,18 @@ end Handoff
 
 /-! ## Private control vocabulary and owner state -/
 
-/-- Which carrier runs a subscription's home receiver.
+/-- Which handler home serves a subscription.
 
-`.bound` creates the home for the registering computation's recorded owner
-carrier; an unbound registration falls back to the shared pool. `.shared`
-declares the subscription stateless and serves it from the episode's fixed pool
-of bounded worker mailboxes; shared subscriptions carry no per-subscription
-delivery-order promise. -/
+`.bound` binds the subscription to an owner-created per-subscription home off
+the connection owner lane: a bound push home on its own `ExternalWorker`, or a
+caller-owned pull home on a capacity-one handoff. `.shared` declares the
+subscription stateless and serves it from the episode's fixed pool of
+capacity-one `ParkedLane.Home` handler lane homes; shared subscriptions carry
+no per-subscription delivery-order promise. -/
 inductive SubscriptionAffinity where
-  /-- Serve each delivery on the registering computation's recorded owner carrier. -/
+  /-- Serve each delivery from an owner-created per-subscription home off the owner lane. -/
   | bound
-  /-- Serve deliveries from the episode's fixed shared worker pool. -/
+  /-- Serve deliveries from the episode's fixed shared handler lane pool. -/
   | shared
   deriving Repr, BEq, DecidableEq
 
@@ -451,8 +482,8 @@ inductive ReturnOutcome where
   | fault (text : String)
 
 /-- One typed handler-to-owner result on the connection's bounded return
-channel. `publications` is the handler-issued ordered list. The owner is the
-sole receiver: it drains one item at a time and runs the batch in order.
+handoff data lane. `publications` is the handler-issued ordered list. The owner
+is the sole receiver: it drains one item at a time and runs the batch in order.
 `beforePublication` runs on the owner's batch computation before each
 publication attempt (the publication test seam); `commit` runs after every
 answer publication succeeds; `fail` runs once for a handler or publication
@@ -510,8 +541,8 @@ structure OwnerHooks where
   /-- The episode reached a terminal body return, run in the owner lane. -/
   onEnd : IO Unit := pure ()
 
-/-- Where a new subscription's home runs. `bound` gets one per-home dedicated
-blocking worker; `shared` uses the episode's fixed worker pool. -/
+/-- Where a new subscription's home runs. `bound` gets one owner-created
+per-home `ExternalWorker`; `shared` uses the episode's fixed `ParkedLane` pool. -/
 private inductive Placement where
   | bound
   | shared
@@ -635,8 +666,8 @@ private structure Resources where
   first shared subscription and cleared on terminal pool teardown. -/
   sharedTeardown : Std.Mutex (Option SharedPool)
   /-- Foreign-safe push onto the owner worker derived from the retained strict
-  owner wake route; used by home receivers whose continuation has its own
-  channel wake. -/
+  owner wake route; used to deliver owner-lane continuation cells from handler
+  lanes before terminal teardown closes the registration. -/
   offerPush : LeanIn.Task.Item -> BaseIO Unit := fun _ => pure ()
 
 /-- The bounded return-lane capacity. The data ring bounds how many
@@ -737,7 +768,7 @@ private structure Engine where
   hooks : OwnerHooks := {}
   /-- Subscription homes and their readiness/in-flight state. -/
   subscriptions : List SubscriptionRecord := []
-  /-- The fixed shared worker pool, created on the first shared subscription. -/
+  /-- The fixed shared handler lane pool, created on the first shared subscription. -/
   sharedPool : Option SharedPool := none
   /-- The live reader task, cancelled when the connection body stops. -/
   readerTask : Option (LeanIn.Task.Task (Except IO.Error Unit)) := none
@@ -750,8 +781,8 @@ The session state retains its interests and request bookkeeping through
 `Nats.Client.Session.onLoss`; `needsReplay` drives the pure core's replay order
 on the replacement; `episodeEstablished` lets the retry loop tell a replacement
 attempt that failed before establishment from an established loss. The homes and
-the shared pool survive a replacement so their receivers and mailboxes stay live
-across a reconnect. -/
+the shared pool survive a replacement so their external workers, pull handoffs
+and lane homes stay live across a reconnect. -/
 private structure Retained where
   session : Nats.Client.Session.State
   needsReplay : Bool := false
@@ -1024,7 +1055,7 @@ private def readyWorkerIndex (pool : SharedPool) : Option Nat :=
       | none => false
 
 /-- The head of one subscription's core queue, without removing it. Used to
-offer only when the home channel has room; the core queue remains the store
+offer only when its home can accept the offer; the core queue remains the store
 until the offer is accepted. -/
 private def peekHead (engine : Engine) (sid : String) : Option Nats.Msg :=
   match engine.session.interests.find? (fun interest => interest.subscription.sid == sid) with
@@ -1045,13 +1076,14 @@ private def takeHead (engine : Engine) (sid : String) : Engine × Option Nats.Ms
     | _ => none
   ({ engine with session := next }, delivered)
 
-/-- Offer one subscription's head when its home has room. The head is read
-without removing it, offered by non-blocking `trySend`, and dequeued from the
-core session only after the offer was accepted. When the home is not ready, one
-offer is unacknowledged, or the channel is full, the message stays at the head
-of the core subscription queue. For a shared subscription a ready pool worker is
-selected by rotation; when no worker is ready every bounded mailbox is full, so
-the head stays in the core queue. -/
+/-- Offer one subscription's core-queue head when its home can accept it. The
+head is read without removing it and offered non-blockingly: a bound push home
+through its `ExternalWorker.spawn`, a pull home through `Handoff.tryOffer`, and
+a shared subscription through `ParkedLane.Home.tryOffer` on a ready lane home
+selected by rotation. The head is dequeued from the core session only after the
+offer is accepted; a full pull handoff, an unready or busy bound home, or a
+full or closed shared lane home leaves the message at the head of the core
+subscription queue. -/
 private def offerOne (resources : Resources) (engine : Engine) (sid : String) :
     IO (Engine × Bool) := do
   if engine.session.phase != .open then pure (engine, false)
@@ -1150,7 +1182,7 @@ episode ends. A pull home's handoff is destroyed so a parked `take` wakes with
 `.closed` and returns `none`; a bound push home schedules its external worker's
 shutdown off the owner lane, so a held handler never blocks the owner and spawns
 after shutdown are refused. -/
-private def closeSubscriptionChannel (record : SubscriptionRecord) : IO Unit := do
+private def closeSubscriptionHome (record : SubscriptionRecord) : IO Unit := do
   match record.pull with
   | some handoff => Handoff.destroy handoff
   | none => pure ()
@@ -1166,19 +1198,19 @@ on subscription withdrawal and terminal episode end. -/
 private def closeDelivery (subscriptions : List SubscriptionRecord)
     (pool : Option SharedPool) : IO Unit := do
   for record in subscriptions do
-    closeSubscriptionChannel record
+    closeSubscriptionHome record
   match pool with
   | none => pure ()
   | some shared =>
       for worker in shared.workers do
         LeanIn.Runtime.ParkedLane.Home.close worker.home
 
-/-- Drop one subscription's home record and close its channel, keeping the
+/-- Drop one subscription's home record and close its home, keeping the
 owner-only state advanced in one place. -/
 private def dropSubscription (engine : Engine) (sid : String) :
     Owner Engine := do
   match engine.subscriptions.find? (fun record => record.sid == sid) with
-  | some record => pinnedIO (closeSubscriptionChannel record)
+  | some record => pinnedIO (closeSubscriptionHome record)
   | none => pure ()
   pure { engine with
     subscriptions := engine.subscriptions.filter (fun record => record.sid != sid) }
@@ -1495,8 +1527,8 @@ private partial def runEffects (pc : ByteTransport) (engine : Engine) :
         runEffects pc engine rest
     | .event _ =>
         -- Recoverable server reports and the suspended signal are not exposed
-        -- as a mailbox; the owner never parks on an unread report while it is
-        -- the sole socket writer.
+        -- as a handoff item; the owner never parks on an unread report while it
+        -- is the sole socket writer.
         runEffects pc engine rest
     | .settle _ =>
         pure (.stopped engine
@@ -2150,7 +2182,7 @@ private def settleResidualInFlight {α γ : Type} (queue : @& Handoff α γ) :
     pure ()
   else pure ()
 
-/-- Close every subscription home channel and shared mailbox a terminal end
+/-- Close every subscription home and shared handler lane home a terminal end
 leaves behind, from the retained state. Idempotent with the owner-lane cleanup
 `finishStop` already performed for a clean or protocol end. -/
 private def closeRetainedDelivery (retained : IO.Ref Retained) : LeanIn.Task.Async Unit := do
@@ -2428,9 +2460,10 @@ private partial def takeLoop (core : PullCore) :
 /-- Park the caller's computation on the subscription home's handoff owner wake
 until one offered message is available, take that message, and return
 `some message`.
-The first call announces the home's readiness to the owner; the owner holds at
-most one unacknowledged delivery in flight. Returns `none` once the home is
-closed. The caller runs its work and calls `ack` before calling `take` again.
+The first call attaches the caller's strict owner wake target to the handoff
+and announces the home's readiness to the owner; the owner holds at most one
+unacknowledged delivery in flight. Returns `none` once the home is closed. The
+caller runs its work and calls `ack` before calling `take` again.
 
 Generic subscription delivery is fire-and-forget: the message is delivered to
 the caller and the later `ack` only frees the home; no answer publication is
@@ -2603,10 +2636,11 @@ The returned sid is the session's allocation once the `SUB` is on the wire and
 the home exists. `options` is the subscribe-time core queue policy stored on the
 session interest and applied by the core `Queue.receive` on every arriving
 message; the owner offers only the core queue head, one unacknowledged delivery
-per bound home. `.bound` gives the subscription one dedicated per-home worker
-thread that runs its handler bodies off the connection owner lane; `.shared`
-declares the subscription stateless and serves it from the episode's fixed
-shared worker pool. A bound home delivers at most one unacknowledged message at
+per bound home. `.bound` gives the subscription one owner-created per-home
+`ExternalWorker` that runs each handler body off the connection owner lane under
+a fresh per-delivery fault token; `.shared` declares the subscription stateless
+and serves it from the episode's fixed pool of capacity-one `ParkedLane.Home`
+handler lane homes. A bound home delivers at most one unacknowledged message at
 a time, in the core subscription queue's order; returning from the handler
 acknowledges the delivery. -/
 def subscribeWithHandler (episode : Episode) (subject : String)

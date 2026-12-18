@@ -1132,3 +1132,95 @@ relations passing. The service selectors ran `service`, `service-without-hp4`,
 `machine`, `drain`, `failure`, `wildcard`, `overlap` at printed row counts
 `51`, `40`, `13`, `27`, `21`, `9`, `9`, and `c2` reported 7 relations
 passing. The `shared` relations are pinned green on the final bytes.
+
+### hoff-source — the replaced handoff scaffolding is absent from the dispatch and service sources
+
+The `hoff-source` selector reads the package-relative source files
+`NatsTransport/LeanIn/Dispatch.lean` and `NatsTransport/LeanIn/Service.lean`
+as text and checks literal occurrence counts; it contacts no broker, network or
+runtime state. It prints one `HOFF-SOURCE|<relation>|PASS|…` or
+`HOFF-SOURCE|<relation>|FAIL|…` line per relation and ends with
+`HOFF-SOURCE|result|PASS|<n> relations` or
+`HOFF-SOURCE|result|FAIL|<failed> of <n> relations failed`. It exits `0` when
+every relation holds, `1` when a relation fails, and `2` when a source file
+cannot be read.
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch hoff-source'
+```
+
+- **Actor:** a source-conformance reader/test verifying the owned source files
+  no longer contain the replaced hand-built scaffolding.
+- **Boundary:** the two owned source files `NatsTransport/LeanIn/Dispatch.lean`
+  and `NatsTransport/LeanIn/Service.lean` as read from the package root; no
+  runtime state is asserted.
+- **Given:** the two source files read as UTF-8 text from the package root and
+  one literal-occurrence detector applied to both files in the same run.
+- **When:** the selector reads both files and counts each required absence
+  pattern in each file, together with the retained anchor tokens for the
+  affirmative control.
+- **Then:** per-home mutex/condvar mailbox declarations (`HandlerMailbox`,
+  `HandlerMailboxState`, `handlerMailboxWorkerLoop`) occur zero times in both
+  files (`mailbox-declarations-absent`); `Std.Condvar` occurs zero times in
+  `Dispatch.lean`, while `Service.lean`'s non-handoff occurrences are reported
+  as out of scope (`dispatch-condvar-absent`); `Task.Sync.Channel` occurs zero
+  times in both files (`task-sync-channel-absent`); the wake Join slot forms
+  (`Std.Mutex (Option (LeanIn.Task.Join Unit))`, `wakeOwnerSlot`,
+  `wakeReturnOwner`) occur zero times in both files
+  (`wake-join-slot-absent`); the paired shared/pull slot cells
+  (`slot : Std.Mutex (Option Nats.Msg)`,
+  `slot : Std.Mutex (Option SharedOffer)`) occur zero times in both files
+  (`shared-pull-slot-cells-absent`); and the same literal detector finds the
+  retained public anchors in the same run — `namespace
+  Nats.Transport.LeanIn.Dispatch`, `namespace Episode` and
+  `def waitClosed (episode : Episode)` in `Dispatch.lean`, and
+  `namespace Nats.Transport.LeanIn.Service`, `Service.start` and
+  `Nats.Service.Session.step` in `Service.lean`
+  (`retained-anchors-present`). Each absence relation holds only when every
+  named pattern's count is zero in the named file(s), and the control holds
+  only when every anchor's count is positive.
+
+**Why:** the migration replaces the per-home mutex/condvar mailboxes, the
+`Task.Sync.Channel` control/return/shared/pull channels, the wake `Join` slot
+and its helpers, and the paired shared/pull slot cells with the lane-handoff
+primitives in `Dispatch.lean`, while `Service.lean` keeps only its non-handoff
+synchronization. Checking literal absence in both owned source files, with
+retained public anchors found by the same detector in the same run, makes
+residual replaced machinery observable while proving the reader sees present
+code; `Service.lean`'s non-handoff `Std.Condvar` occurrences are excluded from
+the Dispatch-only condvar assertion.
+
+**Reachability (`red` at `9741d244888c7fb2ca4c12dcf5a937243497279c`).** The
+scenario's own `Then` absence assertions fail at the item base because the base
+`Dispatch.lean` contains the replaced machinery, while the affirmative control
+passes on the same base bytes. The new selector additions use only the existing
+contract-driver helpers; an isolated `git archive` copy of that revision with
+the base `ContractDispatch.lean` plus only the new `hoff-source` selector block
+and `| ["hoff-source"] => runHoffSource` arm compiled and ran in a temporary
+directory outside the repository.
+
+Base observation commands (from the isolated archive copy, reusing the pinned
+package dependencies and the repository dev shell):
+
+```sh
+nix develop -c bash -c 'cd "$RECON/packages/transport-leanin" && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd "$RECON/packages/transport-leanin" && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch hoff-source'
+```
+
+The build exited `0`; the `hoff-source` selector exited `1` with the five
+absence relations failing and the affirmative control passing:
+
+```text
+HOFF-SOURCE|mailbox-declarations-absent|FAIL|per-home mailbox declarations present (expected none): "HandlerMailbox": Dispatch.lean=14, Service.lean=0, "HandlerMailboxState": Dispatch.lean=2, Service.lean=0, "handlerMailboxWorkerLoop": Dispatch.lean=3, Service.lean=0
+HOFF-SOURCE|dispatch-condvar-absent|FAIL|`Std.Condvar` in Dispatch.lean = 2; expected none (Service.lean non-handoff occurrences = 2, out of scope)
+HOFF-SOURCE|task-sync-channel-absent|FAIL|`Task.Sync.Channel` occurrences present (expected none): "Task.Sync.Channel": Dispatch.lean=31, Service.lean=0
+HOFF-SOURCE|wake-join-slot-absent|FAIL|wake Join slot occurrences present (expected none): "Std.Mutex (Option (LeanIn.Task.Join Unit))": Dispatch.lean=5, Service.lean=0, "wakeOwnerSlot": Dispatch.lean=2, Service.lean=0, "wakeReturnOwner": Dispatch.lean=3, Service.lean=0
+HOFF-SOURCE|shared-pull-slot-cells-absent|FAIL|paired shared/pull slot cells present (expected none): "slot : Std.Mutex (Option Nats.Msg)": Dispatch.lean=2, Service.lean=0, "slot : Std.Mutex (Option SharedOffer)": Dispatch.lean=3, Service.lean=0
+HOFF-SOURCE|retained-anchors-present|PASS|retained Dispatch anchors: "namespace Nats.Transport.LeanIn.Dispatch"=1, "namespace Episode"=2, "def waitClosed (episode : Episode)"=1; retained Service anchors: "namespace Nats.Transport.LeanIn.Service"=1, "Service.start"=1, "Nats.Service.Session.step"=6
+HOFF-SOURCE|result|FAIL|5 of 6 relations failed
+```
+
+The `hoff-source` relations are pinned green on the final bytes.

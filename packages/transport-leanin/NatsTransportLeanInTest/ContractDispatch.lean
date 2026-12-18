@@ -3624,6 +3624,114 @@ private def runShared : IO UInt32 := do
   | .error error => sharedSetupFailure s!"the scenario computation failed: {error}"
   | .ok relations => reportShared relations
 
+/-! ## `HOFF-SOURCE` — source-conformance absence of the replaced handoff scaffolding -/
+
+/-- The two owned source files the detector reads relative to the package root. -/
+private def hoffSourceDispatchPath : String := "NatsTransport/LeanIn/Dispatch.lean"
+private def hoffSourceServicePath : String := "NatsTransport/LeanIn/Service.lean"
+
+/-- Read one source file, turning an IO failure into a setup message. -/
+private def hoffSourceReadSource (path : String) : IO (Except String String) := do
+  try
+    pure (.ok (← IO.FS.readFile path))
+  catch error =>
+    pure (.error s!"cannot read {path}: {error}")
+
+/-- Count literal occurrences of `needle` in `text`. -/
+private def hoffSourceOccurrences (text needle : String) : Nat :=
+  if needle.isEmpty then 0 else (text.splitOn needle).length - 1
+
+/-- Whether every pattern occurs zero times in both source files. -/
+private def hoffSourceAbsentBoth (dispatch service : String) (patterns : List String) : Bool :=
+  patterns.all (fun pattern =>
+    hoffSourceOccurrences dispatch pattern == 0 &&
+      hoffSourceOccurrences service pattern == 0)
+
+/-- Render per-file occurrence counts for one pattern set. -/
+private def hoffSourceRenderBoth (dispatch service : String) (patterns : List String) : String :=
+  String.intercalate ", " (patterns.map fun pattern =>
+    s!"{repr pattern}: Dispatch.lean={hoffSourceOccurrences dispatch pattern}, \
+Service.lean={hoffSourceOccurrences service pattern}")
+
+/-- Render occurrence counts for retained anchor tokens. -/
+private def hoffSourceRenderPresence (text : String) (anchors : List String) : String :=
+  String.intercalate ", " (anchors.map fun anchor =>
+    s!"{repr anchor}={hoffSourceOccurrences text anchor}")
+
+/-- Render one HOFF-SOURCE relation line. -/
+private def hoffSourceRenderRelation (relation : Relation) : String :=
+  s!"HOFF-SOURCE|{relation.name}|{if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
+
+/-- The `hoff-source` selector: reads the two owned source files and checks the
+replaced hand-built scaffolding tokens are absent while retained public anchors
+are present on the same literal detector. -/
+private def runHoffSource : IO UInt32 := do
+  let dispatchResult ← hoffSourceReadSource hoffSourceDispatchPath
+  let serviceResult ← hoffSourceReadSource hoffSourceServicePath
+  match dispatchResult, serviceResult with
+  | .ok dispatch, .ok service => do
+    let mailboxPatterns :=
+      ["HandlerMailbox", "HandlerMailboxState", "handlerMailboxWorkerLoop"]
+    let channelPatterns := ["Task.Sync.Channel"]
+    let wakePatterns :=
+      ["Std.Mutex (Option (LeanIn.Task.Join Unit))", "wakeOwnerSlot", "wakeReturnOwner"]
+    let slotPatterns :=
+      ["slot : Std.Mutex (Option Nats.Msg)", "slot : Std.Mutex (Option SharedOffer)"]
+    let dispatchAnchors :=
+      ["namespace Nats.Transport.LeanIn.Dispatch", "namespace Episode",
+        "def waitClosed (episode : Episode)"]
+    let serviceAnchors :=
+      ["namespace Nats.Transport.LeanIn.Service", "Service.start",
+        "Nats.Service.Session.step"]
+    let condvarCount := hoffSourceOccurrences dispatch "Std.Condvar"
+    let serviceCondvarCount := hoffSourceOccurrences service "Std.Condvar"
+    let anchorsPresent :=
+      dispatchAnchors.all (fun anchor => hoffSourceOccurrences dispatch anchor > 0) &&
+        serviceAnchors.all (fun anchor => hoffSourceOccurrences service anchor > 0)
+    let relations : List Relation :=
+      [ { name := "mailbox-declarations-absent",
+          holds := hoffSourceAbsentBoth dispatch service mailboxPatterns,
+          detail := s!"per-home mailbox declarations present (expected none): \
+{hoffSourceRenderBoth dispatch service mailboxPatterns}" },
+        { name := "dispatch-condvar-absent",
+          holds := condvarCount == 0,
+          detail := s!"`Std.Condvar` in Dispatch.lean = {condvarCount}; expected none \
+(Service.lean non-handoff occurrences = {serviceCondvarCount}, out of scope)" },
+        { name := "task-sync-channel-absent",
+          holds := hoffSourceAbsentBoth dispatch service channelPatterns,
+          detail := s!"`Task.Sync.Channel` occurrences present (expected none): \
+{hoffSourceRenderBoth dispatch service channelPatterns}" },
+        { name := "wake-join-slot-absent",
+          holds := hoffSourceAbsentBoth dispatch service wakePatterns,
+          detail := s!"wake Join slot occurrences present (expected none): \
+{hoffSourceRenderBoth dispatch service wakePatterns}" },
+        { name := "shared-pull-slot-cells-absent",
+          holds := hoffSourceAbsentBoth dispatch service slotPatterns,
+          detail := s!"paired shared/pull slot cells present (expected none): \
+{hoffSourceRenderBoth dispatch service slotPatterns}" },
+        { name := "retained-anchors-present",
+          holds := anchorsPresent,
+          detail := s!"retained Dispatch anchors: \
+{hoffSourceRenderPresence dispatch dispatchAnchors}; retained Service anchors: \
+{hoffSourceRenderPresence service serviceAnchors}" } ]
+    for relation in relations do
+      IO.println (hoffSourceRenderRelation relation)
+    let failed := relations.filter (fun relation => !relation.holds)
+    if failed.isEmpty then
+      IO.println s!"HOFF-SOURCE|result|PASS|{relations.length} relations"
+    else
+      IO.println s!"HOFF-SOURCE|result|FAIL|{failed.length} of {relations.length} relations failed"
+    (← IO.getStdout).flush
+    return if failed.isEmpty then 0 else 1
+  | .error message, _ => do
+    IO.eprintln s!"HOFF-SOURCE|setup|{message}"
+    (← IO.getStdout).flush
+    return 2
+  | _, .error message => do
+    IO.eprintln s!"HOFF-SOURCE|setup|{message}"
+    (← IO.getStdout).flush
+    return 2
+
 end NatsTransportLeanInTest.ContractDispatch
 
 open NatsTransportLeanInTest.ContractDispatch
@@ -3642,6 +3750,7 @@ def main (args : List String) : IO UInt32 :=
   | ["hd"] => runHd
   | ["hoff"] => runHoff
   | ["shared"] => runShared
+  | ["hoff-source"] => runHoffSource
   | selector => do
     IO.eprintln s!"EC|setup|unknown selector {selector}"
     return 2
