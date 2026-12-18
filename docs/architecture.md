@@ -83,7 +83,16 @@ underneath; the one carrier fact the machine consults — whether verified TLS w
 established — changes only whether a server's TLS demand is answerable and what
 `CONNECT` declares. The transport boundary is `packages/transport-leanin`, over
 the shared `Http.WebSocket` codecs, LeanIn's pinned TCP carrier and the
-package's verified TLS stream. The responder runtime `Nats.Service.Runtime`
+package's verified TLS stream. Its WebSocket layer exposes the Socket-pattern
+byte-stream view (`read?`, `readWith?`, `write`, `flush`, `peerCloseInfo?`,
+`stream : ConnectedStream`) over the same WebSocket session: message boundaries
+are invisible to view reads, the retained suffix is drained first, writes
+fragment at `writeFrameBytes` (1 MiB) into complete binary messages in order,
+and an observed peer close is ordinary sticky end of stream with
+`peerCloseInfo?` surfacing its validated code and reason while later
+application writes and flushes refuse `.transport .closed`; the `ws`/`wss`
+channel writes run on that view while its reads stay message-level. The
+responder runtime `Nats.Service.Runtime`
 (`Nats/Service/Runtime.lean:1-459`) is where that handler work and a
 transport's `IO` meet; `Nats.lean` does not import it. The package carries all
 four schemes, and its own `Tls.lean` over the directly required `sc_tls` v0.7.0
@@ -104,7 +113,7 @@ the unit that decides what a consumer pulls in.
 | `nats` (root) | `Wire`, `Info`, `Auth` parsing and encoding, `Connection`, the pure client model — `Headers`, `Msg`, `Subject`, `Subscription`, `Request`, `Client` — the responder side, `Service`, the transport-neutral responder runtime `Nats/Service/Runtime.lean`, and the JetStream layer `Nats/JetStream/` with its pure delivery and submit models, message-get, key-value and object-store models, transport-neutral KV, object and administration clients, the transport-neutral `Runtime/Push`, `Runtime/Flow` and `Runtime/Pull` loops, the JetStream service binding `Service` and its delivery policy `Service.Policy`, and the micro discovery surface `Service.Micro` | none | the part every consumer wants, and it builds in a sandbox with nothing fetched |
 | `nats-auth` | the user/password and token credentials; no crypto | the core | these styles need no cryptography, so they stay independent of the crypto package |
 | `nats-auth-nkey` | seed-only NKey, seeded `.creds` JWT and bearer JWT; Ed25519 via OpenSSL | the core, OpenSSL | crypto is a native dependency the pure core must not carry |
-| `transport-leanin` | the transport boundary: the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, with shared `Http.WebSocket` codecs over LeanIn's pinned TCP carrier, this package's TLS adapter over directly required `sc_tls`, the public client over the core session, and the dispatch episode serving the five service routes over `tcp` and `tls` | the core, LeanIn v0.22.1 (`cc6a4c3987580e1473dd51e3fe70974e92933d1b`; `sc_tls` v0.7.0 required directly at `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.23.0 (`http`, `84b2c855746914d58543e95ca89f1c6f6847e543`) | LeanIn supplies TCP and runtime; this package owns the TLS adapter over directly required `sc_tls`; `sc-http-lean` supplies the shared WebSocket codecs. The package's dispatch-served service entry points, dispatch episode and JetStream runtime remain outside the pure core. |
+| `leanin-nats-transport` | the transport boundary: the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, with shared `Http.WebSocket` codecs and a Socket-pattern WebSocket byte-stream view over LeanIn's pinned TCP carrier, this package's TLS adapter over directly required `sc_tls`, the public client over the core session, and the dispatch episode serving the five service routes over `tcp` and `tls` | the core, LeanIn v0.22.1 (`cc6a4c3987580e1473dd51e3fe70974e92933d1b`; `sc_tls` v0.7.0 required directly at `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.23.0 (`http`, `84b2c855746914d58543e95ca89f1c6f6847e543`) | LeanIn supplies TCP and runtime; this package owns the TLS adapter over directly required `sc_tls`; `sc-http-lean` supplies the shared WebSocket codecs. The package's dispatch-served service entry points, dispatch episode and JetStream runtime remain outside the pure core. |
 
 The carrier's TLS is in the tree, and it does not change the boundary. The
 LeanIn direct-TLS route reads the server's plaintext `INFO` first, upgrades the
