@@ -214,7 +214,7 @@ setup failure; the watchdog is never a relation. -/
 private def withWatchdog {ε α : Type} (clock : Runtime.Clock)
     (a : Task.EAsync ε α) : Task.EAsync IO.Error (Option (Except ε α)) :=
   Task.EAsync.ofAsync
-    (Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 30000) a)
+    (Runtime.Time.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 30000) a)
 
 /-- Run one public dispatch operation, reporting a watchdog expiry or a typed
 `Dispatch.Error` as a setup failure. -/

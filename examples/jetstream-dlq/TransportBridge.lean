@@ -18,7 +18,6 @@ import NatsTransport.LeanIn.Client
 import NatsTransport.LeanIn.Service
 import NatsTransport.LeanIn.JetStream
 import Nats.Service.Session
-import LeanIn.Async
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Leaf
 import LeanIn.Runtime.Blocking
@@ -104,7 +103,7 @@ private def ensureBridge : IO RuntimeHandle :=
       let thread ← IO.asTask
         (do
           match ← LeanIn.Runtime.run executor
-              (LeanIn.Runtime.awaitPromiseE hooks keep) with
+              (LeanIn.Runtime.Leaf.awaitPromiseE hooks keep) with
           | .ok () => pure ()
           | .error error =>
             throw (IO.userError s!"the transport runtime ended: {error}"))
@@ -132,6 +131,12 @@ private def shutdownBridge : IO Unit := do
 def runMain {α : Type} (action : IO α) : IO α := do
   let result ← try action finally shutdownBridge
   pure result
+
+/-- Await one computation directly on the supplied item push route. -/
+private def awaitOperation {α : Type} (push : LeanIn.Task.Item → BaseIO Unit)
+    (computation : LeanIn.Task.Async α) (resume : α → IO Unit) : IO Unit := do
+  let cancel ← LeanIn.Task.Cancel.new
+  computation.step (fun value _ => resume value) (LeanIn.Task.Ctx.unbound cancel push)
 
 /-- Start one computation on the process runtime and return its handle. -/
 private def spawnAsync {α : Type} (computation : LeanIn.Task.Async α) :
@@ -311,7 +316,7 @@ private def blockingMachine (pool : Runtime.BlockingPool) (hooks : Runtime.Hooks
           (Nats.Service.Answer handler.contract payload) :=
         Runtime.spawnBlockingE pool hooks
           (handler.respond payload headers accepted)
-      LeanIn.Async.awaitOp push job fun result =>
+      awaitOperation push job fun result =>
         match result with
         | .ok answer => completion.done answer
         | .error error => completion.fail error }

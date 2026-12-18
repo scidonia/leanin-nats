@@ -782,7 +782,7 @@ private def machineBound : Std.Time.Millisecond.Offset := 15000
 private def waitBounded {α : Type} (live : Runtime.Clock)
     (deadline : Std.Time.Millisecond.Offset) (a : LeanIn.Task.Async α) :
     Task.EAsync IO.Error (Option α) :=
-  LeanIn.Task.EAsync.ofAsync (LeanIn.Runtime.withTimeout live deadline a)
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Runtime.Time.withTimeout live deadline a)
 
 /-- What the machine scenario observed through the public routes. -/
 private structure MachineObservation where

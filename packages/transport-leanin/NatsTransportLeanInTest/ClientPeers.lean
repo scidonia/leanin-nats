@@ -368,7 +368,7 @@ private partial def PongPeer.handleLines (p : PongPeer) (hooks : Runtime.Hooks)
     else if line == "PING" then do
       peerLiftIO (p.log.note "PING parsed")
       p.pinged.resolve
-      Runtime.awaitPromiseE hooks p.gate
+      Runtime.Leaf.awaitPromiseE hooks p.gate
       match ← captureAs (Runtime.Conn.send conn hooks peerPongLine) with
       | .ok () => peerLiftIO (p.log.note "PONG send completed")
       | .error _ => pure ()
@@ -542,7 +542,7 @@ private def TlsPongPeer.bounded (p : TlsPongPeer) (hooks : Runtime.Hooks)
     (clock : Runtime.Clock) (milliseconds : Nat) (operation : String) (act : IO α) :
     Task.EAsync IO.Error (Option α) := do
   let job := Runtime.spawnBlockingE p.pool hooks act
-  match ← Task.EAsync.ofAsync (Runtime.withTimeout clock
+  match ← Task.EAsync.ofAsync (Runtime.Time.withTimeout clock
       (Std.Time.Millisecond.Offset.ofNat milliseconds) job) with
   | none => pure none
   | some (.ok value) => pure (some value)
@@ -762,7 +762,7 @@ private partial def TlsPongPeer.scanChild (p : TlsPongPeer) (hooks : Runtime.Hoo
     else if line == "PING" then do
       peerLiftIO (p.log.note "PING parsed")
       p.pinged.resolve
-      Runtime.awaitPromiseE hooks p.gate
+      Runtime.Leaf.awaitPromiseE hooks p.gate
       peerLiftIO (p.pongPending.set true)
       TlsPongPeer.writePong p hooks clock child
     else
@@ -1593,7 +1593,7 @@ body's stop watchdog, never an observation the scenario's `Then` reads. -/
 private def releasedBoundedRecv (clock : Runtime.Clock) (hooks : Runtime.Hooks)
     (conn : Runtime.Conn) : Task.EAsync IO.Error (Option (Option ByteArray)) := do
   match ← Task.EAsync.ofAsync
-      (Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 20)
+      (Runtime.Time.withTimeout clock (Std.Time.Millisecond.Offset.ofNat 20)
         (Runtime.Conn.recv conn hooks 4096)) with
   | none => pure none
   | some (.ok bytes) => pure (some bytes)
@@ -2020,7 +2020,7 @@ private def TlsPeer.bounded (p : TlsPeer) (hooks : Runtime.Hooks)
     (clock : Runtime.Clock) (milliseconds : Nat) (operation : String) (act : IO α) :
     Task.EAsync IO.Error (Option α) := do
   let job := Runtime.spawnBlockingE p.pool hooks act
-  match ← Task.EAsync.ofAsync (Runtime.withTimeout clock
+  match ← Task.EAsync.ofAsync (Runtime.Time.withTimeout clock
       (Std.Time.Millisecond.Offset.ofNat milliseconds) job) with
   | none => pure none
   | some (.ok value) => pure (some value)
@@ -2280,7 +2280,7 @@ private partial def ProtocolPeer.readLoop (p : ProtocolPeer) (hooks : Runtime.Ho
 completed. -/
 private def ProtocolPeer.sendBogusWhenAsked (p : ProtocolPeer) (hooks : Runtime.Hooks)
     (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
-  Runtime.awaitPromiseE hooks p.bogus
+  Runtime.Leaf.awaitPromiseE hooks p.bogus
   match ← captureAs (Runtime.Conn.send conn hooks bogusFrame) with
   | .ok () => peerLiftIO (p.log.note "BOGUS sent")
   | .error _ => peerLiftIO (p.log.note "BOGUS send failed")
@@ -2390,7 +2390,7 @@ private partial def HalfClosePeer.collect (p : HalfClosePeer) (hooks : Runtime.H
 /-- Shut the write side down, arm the read, and collect until the client ends. -/
 private def HalfClosePeer.finishAndArm (p : HalfClosePeer) (hooks : Runtime.Hooks)
     (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
-  Runtime.awaitPromiseE hooks p.finish
+  Runtime.Leaf.awaitPromiseE hooks p.finish
   match ← captureAs (Runtime.Conn.shutdown conn hooks) with
   | .ok () => peerLiftIO (p.log.note "FIN completed")
   | .error _ => peerLiftIO (p.log.note "FIN failed")
@@ -3388,7 +3388,7 @@ private def WssPeer.bounded (p : WssPeer) (hooks : Runtime.Hooks)
     (clock : Runtime.Clock) (milliseconds : Nat) (operation : String) (act : IO α) :
     Task.EAsync IO.Error (Option α) := do
   let job := Runtime.spawnBlockingE p.pool hooks act
-  match ← Task.EAsync.ofAsync (Runtime.withTimeout clock
+  match ← Task.EAsync.ofAsync (Runtime.Time.withTimeout clock
       (Std.Time.Millisecond.Offset.ofNat milliseconds) job) with
   | none => pure none
   | some (.ok value) => pure (some value)
@@ -3492,7 +3492,7 @@ private partial def WssPeer.dialChild (p : WssPeer) (hooks : Runtime.Hooks)
         (LeanIn.Net.Tcp.connectHost "127.0.0.1" p.childPort)) with
     | .error _ => do
       Task.EAsync.ofAsync
-        (Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat 10))
+        (Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat 10))
       WssPeer.dialChild p hooks clock (attempts - 1)
     | .ok client =>
       match ← captureAs (peerLiftTransport (LeanIn.Net.Tcp.claim client)) with
@@ -3524,7 +3524,7 @@ private partial def wsPacedSend (hooks : Runtime.Hooks) (clock : Runtime.Clock)
     | .error error => throw error
     | .ok () => do
       Task.EAsync.ofAsync
-        (Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat wssPaceMs))
+        (Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat wssPaceMs))
       wsPacedSend hooks clock sink rest
 
 /-- Forward the caller's ciphertext to the child, one record at a time. -/
@@ -3947,7 +3947,7 @@ private def ReconnectPeer.boundedIO (p : ReconnectPeer) (hooks : Runtime.Hooks)
     (clock : Runtime.Clock) (milliseconds : Nat) (operation : String) (act : IO α) :
     Task.EAsync IO.Error (Option α) := do
   let job := Runtime.spawnBlockingE p.pool hooks act
-  match ← Task.EAsync.ofAsync (Runtime.withTimeout clock
+  match ← Task.EAsync.ofAsync (Runtime.Time.withTimeout clock
       (Std.Time.Millisecond.Offset.ofNat milliseconds) job) with
   | none => pure none
   | some (.ok value) => pure (some value)
@@ -3990,7 +3990,7 @@ private partial def reconnectDialChild (hooks : Runtime.Hooks) (clock : Runtime.
         (LeanIn.Net.Tcp.connectHost "127.0.0.1" port)) with
     | .error _ => do
       Task.EAsync.ofAsync
-        (Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat 10))
+        (Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat 10))
       reconnectDialChild hooks clock port (attempts - 1)
     | .ok client =>
       match ← captureAs (peerLiftTransport (LeanIn.Net.Tcp.claim client)) with

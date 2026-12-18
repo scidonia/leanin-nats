@@ -121,7 +121,7 @@ private def runPeerOnOwnerLoop {P α : Type} {cap : Nat} (tag : String)
 private def awaitTask {α : Type} (clock : Runtime.Clock) (milliseconds : Nat)
     (task : Task.Task α) : Task.EAsync IO.Error (Option α) := do
   match ← Task.EAsync.ofAsync
-      (Runtime.withTimeout clock
+      (Runtime.Time.withTimeout clock
         (Std.Time.Millisecond.Offset.ofNat milliseconds) (Task.Async.await task)) with
   | none => pure none
   | some value => pure (some value)
@@ -129,7 +129,7 @@ private def awaitTask {α : Type} (clock : Runtime.Clock) (milliseconds : Nat)
 /-- Sleep on the installed clock. -/
 private def sleepMs (clock : Runtime.Clock) (milliseconds : Nat) :
     Task.EAsync IO.Error Unit :=
-  Task.EAsync.ofAsync (Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat milliseconds))
+  Task.EAsync.ofAsync (Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat milliseconds))
 
 /-- Run one client operation from a plain `IO` callback: start it as a step on
 the executor's shared route and block the calling (core-runtime) thread until

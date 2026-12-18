@@ -158,7 +158,7 @@ private partial def awaitApplicationResult (clock : Runtime.Clock) (client : Cli
   if deadline ≤ now then
     return Nats.JetStream.Submit.Route.step route .resultDeadline
   let bounded ← liftAsync
-    (Runtime.withTimeout clock
+    (Runtime.Time.withTimeout clock
       (Std.Time.Millisecond.Offset.ofNat (deadline - now))
       (Subscription.next subscription))
   match bounded with
@@ -258,7 +258,7 @@ private def awaitAcknowledgement (clock : Runtime.Clock)
       suppliedSettlement handle
     else
       let waited ← liftAsync
-        (Runtime.withTimeout clock (Std.Time.Millisecond.Offset.ofNat budget)
+        (Runtime.Time.withTimeout clock (Std.Time.Millisecond.Offset.ofNat budget)
           (Task.Async.await handle))
       match waited with
       | none =>

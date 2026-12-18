@@ -92,7 +92,7 @@ private def runClientWithHandle {α : Type} (tag : String)
 private def awaitHandle {α : Type} (clock : Runtime.Clock) (milliseconds : Nat)
     (handle : Task.Task α) : Task.EAsync IO.Error (Option α) := do
   match ← Task.EAsync.ofAsync
-      (Runtime.withTimeout clock
+      (Runtime.Time.withTimeout clock
         (Std.Time.Millisecond.Offset.ofNat milliseconds) (Task.Async.await handle)) with
   | none => pure none
   | some value => pure (some value)
@@ -100,7 +100,7 @@ private def awaitHandle {α : Type} (clock : Runtime.Clock) (milliseconds : Nat)
 /-- Sleep on the installed clock. -/
 private def sleepMs (clock : Runtime.Clock) (milliseconds : Nat) :
     Task.EAsync IO.Error Unit :=
-  Task.EAsync.ofAsync (Runtime.sleep clock (Std.Time.Millisecond.Offset.ofNat milliseconds))
+  Task.EAsync.ofAsync (Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat milliseconds))
 
 /-- The driver's own event cell for a responder milestone. -/
 private structure Signal where
@@ -1891,7 +1891,7 @@ private def kvBody (broker : Broker) (bridge : KvBridge) :
   let stock ← liftIOAsync
     (IO.asTask (kvRun kvClient kvConfig kvBucket kvKey kvPayload)
       _root_.Task.Priority.dedicated)
-  let exercise ← LeanIn.Runtime.awaitTaskE hooks stock
+  let exercise ← LeanIn.Runtime.Leaf.awaitTaskE hooks stock
   closeClient client
   let rows ← liftIOAsync (pollTrace broker
     (fun rows =>
@@ -2084,7 +2084,7 @@ private def objectBody (broker : Broker) (bridge : KvBridge) :
   | .ok objectClient =>
     let stock ← liftIOAsync
       (IO.asTask (objectRun objectClient) _root_.Task.Priority.dedicated)
-    let exercise ← LeanIn.Runtime.awaitTaskE hooks stock
+    let exercise ← LeanIn.Runtime.Leaf.awaitTaskE hooks stock
     closeClient client
     let expectedChunks : Nat := 3
     let readData : Option ByteArray :=

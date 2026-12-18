@@ -255,11 +255,11 @@ exclusion via thread identity (every handler delivery step runs on a thread
 whose id differs from the connection owner thread), per-home serialization (the
 one-in-flight-held and resumed-after-release relations), and sibling progress
 during the park. It does not claim per-home resumption affinity for arbitrary
-handler-body awaits: under LeanIn v0.18's documented resolver-push delivery
+handler-body awaits: under LeanIn v0.22.1's documented resolver-push delivery
 rule, a waiting computation's continuation is delivered as an item on the
-resolving step's route — `Task/Basic.lean:1444-1445` (`Join.deliver push w v`)
-and `Task/Basic.lean:1686-1702` (`Task.Async.await`), with channel wakes routed
-the same way at `Task/Sync.lean:123-160` and `Task/Sync.lean:198-221` — so a
+resolving step's route — `Task/Basic.lean:1564-1565` (`Join.deliver push w v`)
+and `Task/Basic.lean:1869-1887` (`Task.Async.await`), with channel wakes routed
+the same way at `Task/Sync.lean:360-379` and `Task/Sync.lean:381-404` — so a
 handler body that awaits may resume on the resolver's lane rather than a fixed
 per-home carrier. The relation therefore asserts only that the handler's
 recorded delivery-step threads are not the owner lane, not which non-owner
@@ -387,11 +387,11 @@ that drifts to another carrier observable at the public pull surface. What is
 pinned here is CO1 resumption affinity for the pull receiver (and the home
 receiver path), alongside owner-lane exclusion and per-home serialization in
 `ha`; per-home resumption for arbitrary handler-body awaits is not claimed,
-because LeanIn v0.18's documented resolver-push delivery rule delivers a waking
-waiter's continuation on the resolving step's route (`Task/Basic.lean:1444-1445`
-`Join.deliver push w v`; `Task/Basic.lean:1686-1702` `Task.Async.await`; and
-the channel wake routing at `Task/Sync.lean:123-160` and
-`Task/Sync.lean:198-221`).
+because LeanIn v0.22.1's documented resolver-push delivery rule delivers a waking
+waiter's continuation on the resolving step's route (`Task/Basic.lean:1564-1565`
+`Join.deliver push w v`; `Task/Basic.lean:1869-1887` `Task.Async.await`; and
+the channel wake routing at `Task/Sync.lean:360-379` and
+`Task/Sync.lean:381-404`).
 
 ### hw — the not-yet-scheduled window applies the bounded-with-drop policy
 

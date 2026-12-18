@@ -61,13 +61,13 @@ adapter-package broker contract.
 Everything that chooses a runtime, a crypto implementation, or a wire transport
 lives under `packages/` as its own Lake package:
 
-> The LeanIn package targets LeanIn v0.18.0 at `1fabec32967773c64c25278cb3880c9136f84d5d` and `sc-http-lean` v0.20.0 at `2f16f23d66283cea27d0a53a0206b89c156cc0bb`; `sc_tls` v0.6.0 at `de0adf131e4ee262e2ec9777b2f5fe9084857970` is required directly because LeanIn v0.18.0 declares no `sc_tls` dependency. Its Lake manifest and the root flake inputs are separate declarations and resolutions, and the earlier release pin is historical.
+> The LeanIn package targets LeanIn v0.22.1 at `cc6a4c3987580e1473dd51e3fe70974e92933d1b` and `sc-http-lean` v0.23.0 at `84b2c855746914d58543e95ca89f1c6f6847e543`; `sc_tls` v0.7.0 at `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472` is required directly because LeanIn v0.22.1 declares no `sc_tls` dependency. Its Lake manifest and the root flake inputs are separate declarations and resolutions, and the earlier release pin is historical.
 
 | directory | what it is | depends on |
 |---|---|---|
 | `auth/` | the user/password and token credentials; no crypto | the core |
 | `auth-nkey/` | seed-only NKey, seeded `.creds` JWT and bearer JWT; Ed25519 via OpenSSL | the core, OpenSSL |
-| `transport-leanin/` | the transport boundary: the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, the public client over the core session, bounded JetStream reply-stream fetch, the JetStream runtime adapter over Flow/Pull/Push, and the dispatch episode serving the five service routes over `tcp` and `tls` (`ws`/`wss` deferred for service routes); its TLS decision is the package's own `Tls.lean` over the directly required `sc_tls` v0.6.0 session | the core, LeanIn v0.18.0 (`1fabec32967773c64c25278cb3880c9136f84d5d`; `sc_tls` v0.6.0 required directly at `de0adf131e4ee262e2ec9777b2f5fe9084857970`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.20.0 (`http`, `2f16f23d66283cea27d0a53a0206b89c156cc0bb`) |
+| `transport-leanin/` | the transport boundary: the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, the public client over the core session, bounded JetStream reply-stream fetch, the JetStream runtime adapter over Flow/Pull/Push, and the dispatch episode serving the five service routes over `tcp` and `tls` (`ws`/`wss` deferred for service routes); its TLS decision is the package's own `Tls.lean` over the directly required `sc_tls` v0.7.0 session | the core, LeanIn v0.22.1 (`cc6a4c3987580e1473dd51e3fe70974e92933d1b`; `sc_tls` v0.7.0 required directly at `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.23.0 (`http`, `84b2c855746914d58543e95ca89f1c6f6847e543`) |
 
 All three exist. A package is added when its work starts, not before.
 
@@ -251,7 +251,7 @@ the service `tls` selector. Channel WSS2 passes with the exact TLS refusal
 receives no Upgrade. TLS2/3/5 are kept-as and ported, TLS7 is ported to the
 service driver, and TLS8/9 are ported with the `.transport` nested-cause
 category rename so an abrupt idle verified close remains observed.
-The shared `sc_tls` v0.6.0 session is a direct dependency of the LeanIn
+The shared `sc_tls` v0.7.0 session is a direct dependency of the LeanIn
 transport package, along with `http` and `leanin`.
 `scripts/packages-build.sh` is the separate build-only
 helper: the core build, `nats-test`, and every package and example build.
@@ -271,7 +271,7 @@ this repository did not prove is not a signature this repository proved. The
 and moves raw Ed25519 signature and public-key bytes, while the base64url and
 NKey spellings are Lean code covered by checks. Its live evidence is limited to
 the server version and configuration named in `packages/auth-nkey/README.md`.
-The shared `sc_tls` v0.6.0 OpenSSL session is trusted native code as well:
+The shared `sc_tls` v0.7.0 OpenSSL session is trusted native code as well:
 OpenSSL makes the trust, chain and host-name decisions for the LeanIn
 transport's direct `tls://` and `wss://` TLS peers reached through it, and the
 contracts observe the refusals and the accepted connections rather than proving
