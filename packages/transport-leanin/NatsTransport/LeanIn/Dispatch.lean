@@ -238,6 +238,152 @@ end Error
 instance : ToString Error where
   toString := Error.message
 
+/-! ## The bounded data/control handoff -/
+
+private structure HandoffSpec (α γ : Type) where
+  ty : Type
+  ofImpl : LeanIn.Runtime.LaneHandoff.Mpsc → ty
+  toImpl : ty → LeanIn.Runtime.LaneHandoff.Mpsc
+
+private def handoffSpecImpl (α γ : Type) : HandoffSpec α γ where
+  ty := LeanIn.Runtime.LaneHandoff.Mpsc
+  ofImpl := id
+  toImpl := id
+
+private opaque handoffSpec (α γ : Type) : HandoffSpec α γ := handoffSpecImpl α γ
+
+/-- A bounded handoff from many producer computations to one owner consumer, with an
+independent control lane and a strict owner wake route. Its representation is private:
+a caller drives the data and control lanes and observes the typed outcomes and counts,
+but cannot reach the underlying queue or its wake route. -/
+def Handoff (α γ : Type) : Type := (handoffSpec α γ).ty
+
+namespace Handoff
+
+private def ofImpl {α γ : Type}
+    (queue : LeanIn.Runtime.LaneHandoff.Mpsc) : Handoff α γ :=
+  (handoffSpec α γ).ofImpl queue
+
+private def toImpl {α γ : Type}
+    (handoff : Handoff α γ) : LeanIn.Runtime.LaneHandoff.Mpsc :=
+  (handoffSpec α γ).toImpl handoff
+
+/-- Allocate a handoff whose data and control rings have the given capacities. Both
+capacities must be positive; a zero or out-of-range capacity is refused with a typed
+`IO.Error` naming it. -/
+def new {α γ : Type} (dataCapacity controlCapacity : Nat) : IO (Handoff α γ) := do
+  pure (ofImpl (← LeanIn.Runtime.LaneHandoff.Mpsc.new dataCapacity controlCapacity))
+
+/-- Attach the strict owner wake route. Only a target carrying an owner push is accepted;
+a target with no owner route, or a second attach, is refused with a typed `IO.Error`.
+A shared fallback is never stored or invoked. -/
+def attachOwner {α γ : Type} (handoff : @& Handoff α γ)
+    (target : LeanIn.Runtime.LaneHandoff.WakeTarget) : IO Unit :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.attachOwner (toImpl handoff) target
+
+/-- Borrow `item` into the data ring without consuming the caller's reference: `.accepted`
+on admission, `.full` when the ring is full, `.closed` when the data cut is sealed or the
+handoff is destroyed. An accepted offer that consumes the owner arm bit pushes one wake
+item through the attached strict owner route. -/
+def tryOffer {α γ : Type} (handoff : @& Handoff α γ) (item : @& α) :
+    BaseIO LeanIn.Runtime.LaneHandoff.OfferOutcome :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.tryOffer (toImpl handoff) item
+
+/-- Offer `item` to the data ring, parking the producer computation while the ring is
+full. A sealed or destroyed data lane settles `.closed` and enqueues nothing. -/
+def offer {α γ : Type} (handoff : @& Handoff α γ) (item : α) :
+    LeanIn.Task.Async LeanIn.Runtime.LaneHandoff.OfferOutcome :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.offer (toImpl handoff) item
+
+/-- Borrow `item` into the independent control ring with the same ownership, refusal and
+owner-wake rules as `tryOffer`. -/
+def tryOfferControl {α γ : Type} (handoff : @& Handoff α γ) (item : @& γ) :
+    BaseIO LeanIn.Runtime.LaneHandoff.OfferOutcome :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.tryOfferControl (toImpl handoff) item
+
+/-- Offer `item` to the independent control ring, parking the producer computation while
+the control ring is full. A sealed or destroyed control lane settles `.closed` and
+enqueues nothing; the data ring is unaffected. -/
+def offerControl {α γ : Type} (handoff : @& Handoff α γ) (item : γ) :
+    LeanIn.Task.Async LeanIn.Runtime.LaneHandoff.OfferOutcome :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.offerControl (toImpl handoff) item
+
+/-- Wait on the attached owner lane for visible work, a sealed admission cut, or close. An
+owner await requires an attached owner wake route. -/
+def awaitOwner {α γ : Type} (handoff : @& Handoff α γ) :
+    LeanIn.Task.Async LeanIn.Runtime.LaneHandoff.OwnerReady :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.awaitOwner (toImpl handoff)
+
+/-- Move up to `max` queued data items out in FIFO order as one batch, or report
+`.empty`/`.closed`. A taken batch is charged to the in-flight count until
+`settleInFlight` accounts for it. -/
+def takeDataBatch {α γ : Type} (handoff : @& Handoff α γ) (max : Nat) :
+    IO (LeanIn.Runtime.LaneHandoff.BatchOutcome α) :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.takeDataBatch (toImpl handoff) max
+
+/-- Move one queued control item out in FIFO order, or report `.empty`/`.closed`. A
+taken item is charged to the in-flight count until `settleInFlight` accounts for it. -/
+def takeControl {α γ : Type} (handoff : @& Handoff α γ) :
+    IO (LeanIn.Runtime.LaneHandoff.TakeOutcome γ) :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.takeControl (toImpl handoff)
+
+/-- Account for `count` settled owner-taken items: subtract `min count inFlight` and
+return the remaining in-flight count. No payload is dropped. -/
+def settleInFlight {α γ : Type} (handoff : @& Handoff α γ) (count : Nat) : BaseIO UInt64 :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.settleInFlight (toImpl handoff) count
+
+/-- Seal data admission: later data offers settle `.closed` while accepted data remains
+drainable, parked data producers wake with `.closed`, and a parked owner observes the
+seal. Idempotent; the control ring stays open. -/
+def sealData {α γ : Type} (handoff : @& Handoff α γ) : IO Unit :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.sealData (toImpl handoff)
+
+/-- Seal control admission: later control offers settle `.closed` while accepted control
+items remain drainable, parked control producers wake with `.closed`, and a parked owner
+observes the seal. Idempotent; the data ring is unaffected. -/
+def sealControl {α γ : Type} (handoff : @& Handoff α γ) : IO Unit :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.sealControl (toImpl handoff)
+
+/-- Finish the handoff: `.settled` and the move to `.closed` only when both admission
+cuts are sealed and the data count, control count and in-flight count are all zero;
+`.notSealed` while any cut is open and `.blocked` while accepted items or in-flight work
+remain. -/
+def finish {α γ : Type} (handoff : @& Handoff α γ) :
+    BaseIO LeanIn.Runtime.LaneHandoff.FinishOutcome :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.finish (toImpl handoff)
+
+/-- Whether both admission cuts are sealed and the data count, control count and
+in-flight count are all zero: the same predicate as a settled `finish`, without closing
+the handoff. -/
+def drainSettled {α γ : Type} (handoff : @& Handoff α γ) : BaseIO Bool :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.drainSettled (toImpl handoff)
+
+/-- Close admission and release residual ready payloads exactly once; parked producers
+wake with `.closed` and enqueue nothing. Repeated destroy is idempotent. -/
+def destroy {α γ : Type} (handoff : @& Handoff α γ) : IO Unit :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.destroy (toImpl handoff)
+
+/-- The current close phase: `.open` before either cut is sealed, `.closing` once either
+cut is sealed and the handoff is not finished, and `.closed` after a settled `finish` or
+`destroy`. -/
+def phase {α γ : Type} (handoff : @& Handoff α γ) :
+    BaseIO LeanIn.Runtime.LaneHandoff.ClosePhase :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.phase (toImpl handoff)
+
+/-- The number of items currently queued in the data ring. -/
+def dataCount {α γ : Type} (handoff : @& Handoff α γ) : BaseIO UInt64 :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.dataCount (toImpl handoff)
+
+/-- The number of items currently queued in the control ring. -/
+def controlCount {α γ : Type} (handoff : @& Handoff α γ) : BaseIO UInt64 :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.controlCount (toImpl handoff)
+
+/-- The number of owner-taken items not yet settled with `settleInFlight`. -/
+def inFlight {α γ : Type} (handoff : @& Handoff α γ) : BaseIO UInt64 :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.inFlight (toImpl handoff)
+
+end Handoff
+
 /-! ## Private control vocabulary and owner state -/
 
 /-- Which carrier runs a subscription's home receiver.
@@ -487,9 +633,11 @@ private structure SharedPool where
   rotation : Nat := 0
 
 /-- One control item a caller hands to the owner loop. Each carries the reply
-cell its caller waits on; the owner is the only receiver of the control channel
-and the only writer of the session. Delivery-home events carry no reply cell:
-the home receiver only announces readiness and completion to the owner. -/
+cell its caller waits on; the owner is the only receiver of the control lane
+and the only writer of the session. Delivery-home events and internal signals
+carry no reply cell: a home receiver only announces readiness and completion to
+the owner, the live reader signals a new read outcome, and a finished return
+batch signals that the owner may clear its active batch. -/
 private inductive Control where
   | subscribe (subject : String) (queueGroup : Option String) (options : Nats.Options)
       (placement : Placement) (handler : DeliveryHandler)
@@ -509,6 +657,10 @@ private inductive Control where
       (cell : LeanIn.Task.Join (Except Error (Option SubscriptionObservation)))
   | homeReady (sid : String)
   | homeDone (sid : String)
+  /-- The live reader appended a read outcome or a return item was accepted. -/
+  | wake
+  /-- The active owner-lane return batch has finished. -/
+  | batchDone
 
 /-- One public flush call waiting for the `PONG` that acknowledges its numbered
 `PING`. -/
@@ -560,15 +712,21 @@ private def HandlerPool.stop (pool : HandlerPool) : IO Unit := do
     let _ ← stop
 
 /-- The connection configuration of one dispatch episode, plus the bounded
-control channel, owner wake slot, readiness cell and terminal cell its public
-operations share. -/
+control and return handoffs, retained strict owner wake registration, readiness
+cell and terminal cell its public operations share. -/
 private structure Resources where
-  /-- The bounded control channel every public operation sends its typed item
-  on; the owner loop is its only receiver. -/
-  control : LeanIn.Task.Sync.Channel Control
-  /-- The one-shot owner wake cell that lets a control arrival win the read
-  race without racing a `Channel.recv` receiver. -/
-  wake : Std.Mutex (Option (LeanIn.Task.Join Unit))
+  /-- The bounded control handoff: caller commands, home events, read-outcome
+  wakes, return-item wakes and batch-completion signals ride its control ring.
+  Its unused data ring keeps it at capacity one, so the owner's await on this
+  handoff wakes only for an actionable control, seal or close, never for a
+  queued return item the owner must hold while a batch is active. -/
+  controls : Handoff Unit Control
+  /-- The bounded return handoff: handler and home results ride its data ring
+  and its unused control ring keeps it at capacity one. -/
+  returns : Handoff ReturnItem Unit
+  /-- The retained strict owner wake route registration for worker 0; closed on
+  terminal teardown. -/
+  wakeRegistration : LeanIn.Runtime.WakeRegistration
   /-- Resolved once with the first establishment, or with the terminal start
   failure when the initial establishment never happened. -/
   ready : LeanIn.Task.Join (Except Error Unit)
@@ -581,65 +739,59 @@ private structure Resources where
   spawnShared : LeanIn.Task.Async Unit → IO Unit := fun _ => pure ()
   /-- Shared-delivery handler workers, created lazily on the first shared offer. -/
   handlers : Std.Mutex (Option HandlerPool)
-  /-- Fallback wake route for a home channel sender whose receiver recorded no
-  owner route; uses the connection executor's shared wake. -/
+  /-- Foreign-safe push onto the owner worker derived from the retained strict
+  owner wake route; used by home receivers whose continuation has its own
+  channel wake. -/
   offerPush : LeanIn.Task.Item -> BaseIO Unit := fun _ => pure ()
-  /-- One bounded return channel per connection; the owner is its sole receiver. -/
-  returns : LeanIn.Task.Sync.Channel ReturnItem
-  /-- Whether the active owner-lane return batch has finished. Written only by
-  the batch computation and the owner lane. -/
-  batchDone : Std.Mutex Bool
 
-/-- The bounded return-channel capacity. The channel bounds how many
+/-- The bounded return-lane capacity. The data ring bounds how many
 completed-but-unwritten handler results can queue ahead of the owner's batch
 drain; a sender parks when it is full and observes `.closed` when the episode
 ends. -/
 private def returnChannelCapacity : Nat := 16
 
-/-- Wake the owner loop for a return-channel arrival. Unlike a handler-route
-wake, this always uses the connection executor's shared route so a handler on
-another executor wakes the owner without moving an owner step onto its lane. -/
-private def wakeReturnOwner (resources : Resources) : IO Unit := do
-  let cell? ← resources.wake.atomically do
-    let current ← get
-    set (none : Option (LeanIn.Task.Join Unit))
-    pure current
-  match cell? with
-  | some cell =>
-      let _ ← LeanIn.Task.Join.resolveFirst? cell resources.offerPush ()
-      pure ()
-  | none => pure ()
+/-- The bounded control-lane capacity. The control ring bounds queued caller
+commands and owner events ahead of the owner's drain; a sender parks when it is
+full and observes `.closed` when the episode ends. -/
+private def controlChannelCapacity : Nat := 64
 
-/-- Foreign-safe push onto the owner executor's worker-0 pinned lane. Used for
-owner wakes and handler-context pushes so continuations stay on the owner lane
-required by `Tcp.PinnedClient`/`Tls.Stream` owner checks. -/
-private def ownerPinnedPush {cap : Nat} (e : LeanIn.Runtime.Executor cap) :
-    LeanIn.Task.Item -> BaseIO Unit := fun item => do
-  match ← LeanIn.Sched.Executor.tryPushPinnedRaw e 0 item with
-  | .accepted => LeanIn.Runtime.wakeOwnerLoops
-  | .refused => pure ()
+/-- The maximum number of control items the owner applies in one turn before it
+gives a queued read outcome or return item a turn. -/
+private def controlDrainCap : Nat := 8
 
-/-- Send one typed return item on the bounded channel and wake the owner after
-the send commits. The blocking send parks the handler computation on a full
-channel; the returned result is visible to the caller. -/
-private def sendReturnItem (resources : Resources) (item : ReturnItem) :
-    LeanIn.Task.Async LeanIn.Task.Sync.SendResult := do
-  let result ← LeanIn.Task.Sync.Channel.send resources.returns item
-  match result with
-  | .sent =>
-      LeanIn.Task.Async.ofIO (wakeReturnOwner resources)
-      pure .sent
-  | other => pure other
+/-- A wake-attach refusal in words, for the typed setup error. -/
+private def wakeRefusalText : LeanIn.Runtime.WakeRefusal → String
+  | .wrongOwner => "the wake target names a different owner"
+  | .alreadyAttached => "an owner wake registration is already attached"
+  | .stopped => "the owner executor has stopped"
+  | .invalidWorker => "the owner worker index is out of range"
+  | .closed => "the wake registration slot is closed"
 
-/-- Send one delivery acknowledgement on the return channel and report whether
-it was accepted. A `.closed`/`.full` result is visible here rather than
-silently dropping the home release. -/
+/-- Send one typed return item on the bounded return lane and signal the owner
+through the control lane once the data offer is accepted. The blocking data
+offer parks the handler computation on a full ring; the returned outcome is
+visible to the caller (`.accepted` or `.closed`). The wake is offered after the
+item is visible in the data ring, so the owner cannot miss the item; its own
+outcome does not change the return item's accepted result. -/
+private def sendReturnItem (controls : @& Handoff Unit Control)
+    (returns : @& Handoff ReturnItem Unit) (item : ReturnItem) :
+    LeanIn.Task.Async LeanIn.Runtime.LaneHandoff.OfferOutcome := do
+  match ← Handoff.offer returns item with
+  | .accepted =>
+      let _ ← Handoff.offerControl controls .wake
+      pure .accepted
+  | .closed => pure .closed
+  | .full => pure .full
+
+/-- Send one delivery acknowledgement on the return lane and report whether it
+was accepted. A `.closed` result is visible here rather than silently dropping
+the home release. -/
 private def sendReturnAckTask (resources : Resources)
     (correlation : ReturnCorrelation) : LeanIn.Task.Async Bool := do
   let item : ReturnItem :=
     { correlation := correlation, publications := [], outcome := .ack }
-  match ← sendReturnItem resources item with
-  | .sent => pure true
+  match ← sendReturnItem resources.controls resources.returns item with
+  | .accepted => pure true
   | .closed => pure false
   | .full => pure false
 
@@ -676,7 +828,8 @@ private def handleBoundDelivery (resources : Resources) (homeSid : String)
         | .error error =>
             { correlation := .home homeSid, publications := [],
               outcome := .fault (handlerFaultText error) }
-      (sendReturnItem resources item).step (fun _ _ => k () ctx) ctx)⟩
+      (sendReturnItem resources.controls resources.returns item).step
+        (fun _ _ => k () ctx) ctx)⟩
 
 /-- Everything one connection episode keeps between owner-loop iterations: the
 pure session state carried as a value, the flush calls awaiting their `PONG`,
@@ -784,11 +937,6 @@ private def pinnedAsync {α : Type} (a : LeanIn.Task.Async α) : Owner α :=
 private def pinnedIO {α : Type} (act : IO α) : Owner α :=
   pinnedAsync (LeanIn.Task.Async.ofIO act)
 
-/-- Await a one-shot `Join` cell on the owner lane. -/
-private def pinnedAwaitJoin {α : Type} (cell : LeanIn.Task.Join α) : Owner α :=
-  pinnedAsync (show LeanIn.Task.Async α from
-    ⟨fun k ctx => LeanIn.Task.Join.onReady cell ctx k⟩)
-
 /-- Resolve a `Join` cell from the owner lane, first-writer-wins so an owner
 that stopped is never reported a second time. -/
 private def pinnedResolve {α : Type} (cell : LeanIn.Task.Join α) (value : α) :
@@ -798,15 +946,6 @@ private def pinnedResolve {α : Type} (cell : LeanIn.Task.Join α) (value : α) 
       let _ ← LeanIn.Task.Join.resolveFirst? cell ctx.resume value
       k true ctx⟩)
   pure ()
-
-/-- Take one queued control item from the bounded channel without parking the
-owner. -/
-private def pinnedTryRecv {α : Type} (channel : LeanIn.Task.Sync.Channel α) :
-    Owner (LeanIn.Task.Sync.RecvResult α) :=
-  pinnedAsync (show LeanIn.Task.Async (LeanIn.Task.Sync.RecvResult α) from
-    ⟨fun k ctx => do
-      let result ← LeanIn.Task.Sync.Channel.tryRecv channel ctx.resume
-      k result ctx⟩)
 
 /-- Spawn a child computation on the current owner lane and return its handle. -/
 private def ownerSpawn (task : Owner Unit) :
@@ -820,31 +959,15 @@ private def ownerCancel (task : LeanIn.Task.Task (Except IO.Error Unit)) : Owner
     (.error (.userError "the owner task was cancelled")))
   pure ()
 
-/-- Wake the owner slot from any computation through the owner's foreign-safe
-pinned-lane push, so the woken owner continuation runs on the owner lane. -/
-private def wakeOwnerSlot (wake : Std.Mutex (Option (LeanIn.Task.Join Unit)))
-    (push : LeanIn.Task.Item -> BaseIO Unit) : LeanIn.Task.Async Unit := do
-  let cell? ← LeanIn.Task.Async.ofIO (wake.atomically do
-    let current ← get
-    set (none : Option (LeanIn.Task.Join Unit))
-    pure current)
-  match cell? with
-  | none => pure ()
-  | some cell =>
-      let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolveFirst? cell push ())
-      pure ()
-
-/-- Send one owner event from a home receiver or shared worker and wake the
-owner loop. Delivery-home events carry no reply cell; a closed control channel
-means the episode is ending and the receiver returns `false` to stop. -/
-private def sendOwnerEvent (control : LeanIn.Task.Sync.Channel Control)
-    (wake : Std.Mutex (Option (LeanIn.Task.Join Unit)))
-    (push : LeanIn.Task.Item -> BaseIO Unit) (item : Control) :
+/-- Send one owner event from a home receiver or shared worker through the
+blocking control lane. Delivery-home events carry no reply cell; a sealed or
+destroyed control lane means the episode is ending and the receiver returns
+`false` to stop. The blocking offer parks on a full ring rather than dropping
+the item. -/
+private def sendOwnerEvent (queue : @& Handoff Unit Control) (item : Control) :
     LeanIn.Task.Async Bool := do
-  match ← LeanIn.Task.Sync.Channel.send control item with
-  | .sent =>
-      wakeOwnerSlot wake push
-      pure true
+  match ← Handoff.offerControl queue item with
+  | .accepted => pure true
   | .closed => pure false
   | .full => pure false
 
@@ -921,8 +1044,8 @@ private partial def sharedWorkerLoopNext (resources : Resources)
             | .error error =>
                 { correlation := .worker workerId, publications := [],
                   outcome := .fault (handlerFaultText error) }
-          match ← sendReturnItem resources item with
-          | .sent => sharedWorkerLoopNext resources homePush workerId mailbox slot
+          match ← sendReturnItem resources.controls resources.returns item with
+          | .accepted => sharedWorkerLoopNext resources homePush workerId mailbox slot
           | .closed => pure ()
           | .full => pure ()
       | none => sharedWorkerLoopNext resources homePush workerId mailbox slot
@@ -1438,9 +1561,10 @@ private def runReturnBatchBody (transport : ByteTransport)
               | .error failure => pinnedIO (item.fail true (.publication failure))
 
 /-- Run one return item's owner-lane batch computation and signal the owner
-that the batch is finished. The batch is its own owner-lane computation, so a
-held publication seam or a pending socket write parks that computation while
-the owner event loop keeps draining controls and return items. -/
+that the batch is finished by offering `Control.batchDone` on the control lane.
+The batch is its own owner-lane computation, so a held publication seam or a
+pending socket write parks that computation while the owner event loop keeps
+draining controls and return items. -/
 private def runReturnBatch (transport : ByteTransport) (resources : Resources)
     (session : Nats.Client.Session.State) (item : ReturnItem) :
     Owner Unit := do
@@ -1450,10 +1574,8 @@ private def runReturnBatch (transport : ByteTransport) (resources : Resources)
     try
       pinnedIO (item.fail false (.handler (causeText error)))
     catch _ => pure ()
-  pinnedIO do
-    resources.batchDone.atomically do
-      set true
-    wakeReturnOwner resources
+  let _ ← pinnedAsync (Handoff.offerControl resources.controls .batchDone)
+  pure ()
 
 /-- The text of a session greeting refusal. -/
 private def connectErrorText : Nats.Client.Session.ConnectError → String
@@ -1691,19 +1813,10 @@ private def applyControl (pc : ByteTransport) (resources : Resources)
   | .observe sid cell =>
       let _ ← pinnedResolve cell (.ok (observeSubscriptionIn engine sid))
       pure (.live engine)
-
-/-- Drain every control item already queued in the bounded channel, without
-parking the owner. -/
-private partial def drainControls (pc : ByteTransport)
-    (resources : Resources) (engine : Engine) :
-    Owner StepOutcome := do
-  match ← pinnedTryRecv resources.control with
-  | .value item =>
-      match ← applyControl pc resources engine item with
-      | .live engine => drainControls pc resources engine
-      | .stopped engine stop => pure (.stopped engine stop)
-  | .empty => pure (.live engine)
-  | .closed => pure (.stopped engine .ended)
+  | .wake =>
+      pure (.live engine)
+  | .batchDone =>
+      pure (.live { engine with batchTask := none })
 
 /-- The replay a replacement connection performs, in the order the pure
 `Nats.Client.Recovery.replayPlan` names. Retained subscriptions are written
@@ -1830,51 +1943,83 @@ private def handshakePrepare (pc : ByteTransport)
             (.protocol "the connection left the greeting phase without a usable session"))
 
 /-- The connection's single live reader task. It reads one chunk at a time,
-appends the outcome to the owner's read-outcome queue under its mutex, resolves
-the owner wake cell, and immediately reads the next chunk; no read is abandoned
-or reticketed, and the owner drains read outcomes in append order. -/
+appends the outcome to the owner's read-outcome queue under its mutex, offers a
+private `Control.wake` through the control lane, and immediately reads the next
+chunk; no read is abandoned or reticketed, and the owner drains read outcomes
+in append order. A sealed control lane ends the reader. -/
 private partial def liveReader (pc : ByteTransport) (readSize : UInt64)
-    (ownerPush : LeanIn.Task.Item -> BaseIO Unit)
     (resources : Resources) (outcomes : Std.Mutex (List ReadOutcome)) :
     Owner Unit := do
   let outcome ← readOnce pc readSize
   let _ ← pinnedIO do
     outcomes.atomically do
       modify (fun entries => entries ++ [outcome])
-    let cell? ← resources.wake.atomically do
-      let current ← get
-      set (none : Option (LeanIn.Task.Join Unit))
-      pure current
-    match cell? with
-    | some cell =>
-        let _ ← LeanIn.Task.Join.resolveFirst? cell ownerPush ()
-        pure ()
-    | none => pure ()
-  liveReader pc readSize ownerPush resources outcomes
+  match ← pinnedAsync (Handoff.offerControl resources.controls .wake) with
+  | .closed => pure ()
+  | .accepted => liveReader pc readSize resources outcomes
+  | .full => liveReader pc readSize resources outcomes
 
-/-- The live owner loop. In one owner-lane step it installs a wake cell, drains
-the first queued control, takes the oldest completed read outcome, drains one
-return item when no control is queued, and applies completed push-handler
-signals. A plain data frame with no wire effects or due flush waiters is fed to
-the core session and offered to delivery homes in that same step, so a sibling
-delivery is dispatched without another scheduling roundtrip.
+/-- What one bounded control-drain turn reached. `drained` means the control
+lane reported no queued item this turn; `capped` means the turn's budget ran
+out with the last take still returning an item, so more controls may remain. -/
+private inductive ControlPrefix where
+  | drained (engine : Engine)
+  | capped (engine : Engine)
+  | closed (engine : Engine)
+  | stopped (engine : Engine) (stop : Stop)
 
-Return items are typed handler-to-owner results. A home/shared acknowledgement
-returns the home to ready directly in this step; a completion or fault starts
-one owner-lane batch computation (`runReturnBatch`) and the owner loop keeps
-draining controls and read events while that batch awaits its publication
-seam, writes, or failure callback. Only one return batch is active at a time;
-the bounded return channel holds later results until the active batch finishes. -/
+/-- Take and apply up to `limit` control items on the owner lane, charging one
+in-flight unit per taken item and settling it after the item is applied. -/
+private partial def drainControlPrefix (pc : ByteTransport)
+    (resources : Resources) (limit : Nat) (engine : Engine) :
+    Owner ControlPrefix := do
+  if limit == 0 then pure (.capped engine)
+  else
+    match ← pinnedIO (Handoff.takeControl resources.controls) with
+    | .item item =>
+        let outcome ← applyControl pc resources engine item
+        let _ ← pinnedIO (Handoff.settleInFlight resources.controls 1)
+        match outcome with
+        | .stopped engine stop => pure (.stopped engine stop)
+        | .live engine => drainControlPrefix pc resources (limit - 1) engine
+    | .empty => pure (.drained engine)
+    | .closed => pure (.closed engine)
+
+/-- The live owner loop. Each turn takes a bounded control prefix from the
+control lane and applies its items, takes the oldest completed read outcome,
+drains one return item only when no control remains queued and no batch is
+active, and applies completed push-handler signals. A plain data frame with no
+wire effects or due flush waiters is fed to the core session and offered to
+delivery homes in that same step, so a sibling delivery is dispatched without
+another scheduling roundtrip.
+
+Takes and offers are settled through the handoff's in-flight accounting: each
+control item is settled after it is applied, and a return item is settled once
+it is applied directly or handed to `runReturnBatch`. A home/shared
+acknowledgement returns the home to ready directly in this step; a completion or
+fault starts one owner-lane batch computation (`runReturnBatch`) and the owner
+loop keeps draining controls and read events while that batch awaits its
+publication seam, writes, or failure callback. Only one return batch is active
+at a time; the bounded data ring holds later results until the active batch
+finishes and its `Control.batchDone` clears it. When no control, read outcome,
+return item or immediate work is available, the owner parks on
+`Handoff.awaitOwner`. -/
 private partial def liveLoop (pc : ByteTransport) (readSize : UInt64)
     (resources : Resources) (retained : IO.Ref Retained) (engine : Engine)
     (outcomes : Std.Mutex (List ReadOutcome)) :
     Owner BodyExit := do
-  let (wakeCell, control?, outcome?, engineBase, fastEngine?, returnItem?, returnImmediate) ←
-    pinnedIO do
-      let wakeCell ← LeanIn.Task.Join.new
-      resources.wake.atomically do
-        set (some wakeCell)
-      let control? ← LeanIn.Task.Sync.Channel.tryRecv resources.control resources.offerPush
+  let drained ← drainControlPrefix pc resources controlDrainCap engine
+  let (engine, controlEmpty) ←
+    match drained with
+    | .stopped engine stop =>
+        let exit ← finishStop retained engine stop
+        return exit
+    | .closed engine =>
+        let exit ← finishStop retained engine .ended
+        return exit
+    | .drained engine => pure (engine, true)
+    | .capped engine => pure (engine, false)
+  let (outcome?, engine0, returnItem?, returnImmediate) ← pinnedIO do
       let outcome? ← outcomes.atomically do
         let entries ← get
         match entries with
@@ -1882,139 +2027,108 @@ private partial def liveLoop (pc : ByteTransport) (readSize : UInt64)
         | outcome :: rest =>
             set rest
             pure (some outcome)
-      let batchFinished ← resources.batchDone.atomically do get
-      let mut engine0 :=
-        match engine.batchTask with
-        | some _ => if batchFinished then { engine with batchTask := none } else engine
-        | none => engine
-      let mut returnItem? : Option ReturnItem := none
-      let mut returnImmediate := false
-      -- Only drain a return item when no batch is active, and only when no
-      -- control is queued; a bounded return channel holds later results until
-      -- the active batch finishes, so invocations cannot overlap inside one
-      -- ordered batch.
-      match control?, engine0.batchTask with
-      | .empty, none =>
-          let returnResult ←
-            LeanIn.Task.Sync.Channel.tryRecv resources.returns resources.offerPush
+      match controlEmpty, engine.batchTask with
+      | true, none =>
+          let returnResult ← Handoff.takeDataBatch resources.returns 1
           match returnResult with
-          | .value item =>
-              match item.outcome with
-              | .ack =>
-                  if item.publications.isEmpty then
-                    match item.correlation with
-                    | .home sid =>
-                        engine0 := setSubscriptionFlags engine0 sid true false
-                    | .worker id => engine0 := setWorkerReady engine0 id true
-                    | .pending _ => pure ()
-                    returnImmediate := true
-                  else
-                    resources.batchDone.atomically do set false
-                    returnItem? := some item
-              | .completion _ =>
-                  resources.batchDone.atomically do set false
-                  returnItem? := some item
-              | .fault text =>
-                  match item.correlation with
-                  | .home sid =>
-                      engine0 := recordSubscriptionFault engine0 sid text
-                      returnImmediate := true
-                  | .worker id =>
-                      engine0 := recordWorkerFault engine0 id text
-                      returnImmediate := true
-                  | .pending _ =>
-                      resources.batchDone.atomically do set false
-                      returnItem? := some item
-          | .empty | .closed => pure ()
-      | _, _ => pure ()
-      let mut outcomeOut := outcome?
-      let mut fastEngine? : Option Engine := none
-      match control?, outcome? with
-      | .empty, some (.data bytes) =>
+          | .batch items =>
+              match items with
+              | [] => pure (outcome?, engine, none, false)
+              | item :: _ =>
+                  match item.outcome with
+                  | .ack =>
+                      if item.publications.isEmpty then
+                        let engine' :=
+                          match item.correlation with
+                          | .home sid =>
+                              setSubscriptionFlags engine sid true false
+                          | .worker id => setWorkerReady engine id true
+                          | .pending _ => engine
+                        let _ ← Handoff.settleInFlight resources.returns 1
+                        pure (outcome?, engine', none, true)
+                      else
+                        pure (outcome?, engine, some item, false)
+                  | .completion _ =>
+                      pure (outcome?, engine, some item, false)
+                  | .fault text =>
+                      match item.correlation with
+                      | .home sid =>
+                          let engine' := recordSubscriptionFault engine sid text
+                          let _ ← Handoff.settleInFlight resources.returns 1
+                          pure (outcome?, engine', none, true)
+                      | .worker id =>
+                          let engine' := recordWorkerFault engine id text
+                          let _ ← Handoff.settleInFlight resources.returns 1
+                          pure (outcome?, engine', none, true)
+                      | .pending _ =>
+                          pure (outcome?, engine, some item, false)
+          | .empty => pure (outcome?, engine, none, false)
+          | .closed => pure (outcome?, engine, none, false)
+      | _, _ => pure (outcome?, engine, none, false)
+    let batchTask? ← match returnItem? with
+      | some item =>
+          let task ← ownerSpawn
+            (runReturnBatch pc resources engine0.session item)
+          let _ ← pinnedIO (Handoff.settleInFlight resources.returns 1)
+          pure (some task)
+      | none => pure none
+    let attachBatch (current : Engine) : Engine :=
+      match batchTask? with
+      | some task => { current with batchTask := some task }
+      | none => current
+    let (fastEngine?, outcomeOut) ←
+      match outcome?, controlEmpty with
+      | some (.data bytes), true =>
           match Nats.Client.Session.feed engine0.session bytes with
           | .ok result =>
-              if result.effects.isEmpty then
-                let dueWait := engine0.flushWaiters.any (fun waiter =>
-                  !(result.state.connection.pendingFlushes.any (fun id => id == waiter.id)))
-                if !dueWait then
-                  let engine1 := { engine0 with session := result.state }
-                  let engine2 ← offerHeads resources engine1
-                  fastEngine? := some engine2
-                  outcomeOut := none
-          | .error _ => pure ()
-      | _, _ => pure ()
-      pure (wakeCell, control?, outcomeOut, engine0, fastEngine?, returnItem?, returnImmediate)
-  let batchTask? ← match returnItem? with
-    | some item =>
-        let session := engineBase.session
-        let task ← ownerSpawn
-          (runReturnBatch pc resources session item)
-        pure (some task)
-    | none => pure none
-  let attachBatch (current : Engine) : Engine :=
-    match batchTask? with
-    | some task => { current with batchTask := some task }
-    | none => current
-  match fastEngine? with
-  | some engine =>
-      liveLoop pc readSize resources retained (attachBatch engine) outcomes
-  | none =>
-      let engine := attachBatch engineBase
-      match control? with
-      | .closed => finishStop retained engine .ended
-      | .value item =>
-          match ← applyControl pc resources engine item with
-          | .stopped engine stop => finishStop retained engine stop
-          | .live engine =>
-              match outcome? with
-              | some outcome =>
-                  match outcome with
-                  | .data bytes =>
-                      match ← applyFeed pc resources engine bytes with
-                      | .live engine =>
-                          liveLoop pc readSize resources retained engine outcomes
-                      | .stopped engine stop => finishStop retained engine stop
-                  | .eof =>
-                      finishStop retained engine
-                        (.lost (.userError "the peer closed the connection"))
-                  | .stopped =>
-                      finishStop retained engine
-                        (.lost (.userError "the connection owner's executor closed"))
-                  | .failed error => finishStop retained engine (.lost error)
-              | none =>
-                  liveLoop pc readSize resources retained engine outcomes
-      | .empty =>
-          match outcome? with
-          | some outcome =>
-              match outcome with
-              | .data bytes =>
-                  match ← applyFeed pc resources engine bytes with
-                  | .live engine =>
-                      liveLoop pc readSize resources retained engine outcomes
-                  | .stopped engine stop => finishStop retained engine stop
-              | .eof =>
-                  finishStop retained engine
-                    (.lost (.userError "the peer closed the connection"))
-              | .stopped =>
-                  finishStop retained engine
-                    (.lost (.userError "the connection owner's executor closed"))
-              | .failed error => finishStop retained engine (.lost error)
-          | none =>
+              if result.effects.isEmpty &&
+                  !(engine0.flushWaiters.any (fun waiter =>
+                    !(result.state.connection.pendingFlushes.any
+                      (fun id => id == waiter.id)))) then
+                let engine1 := { engine0 with session := result.state }
+                let engine2 ← pinnedIO (offerHeads resources engine1)
+                pure (some engine2, (none : Option ReadOutcome))
+              else
+                pure (none, outcome?)
+          | .error _ => pure (none, outcome?)
+      | _, _ => pure (none, outcome?)
+    match fastEngine? with
+    | some fastEngine =>
+        liveLoop pc readSize resources retained (attachBatch fastEngine) outcomes
+    | none =>
+        let engine := attachBatch engine0
+        match outcomeOut with
+        | some outcome =>
+            match outcome with
+            | .data bytes =>
+                match ← applyFeed pc resources engine bytes with
+                | .live engine =>
+                    liveLoop pc readSize resources retained engine outcomes
+                | .stopped engine stop => finishStop retained engine stop
+            | .eof =>
+                finishStop retained engine
+                  (.lost (.userError "the peer closed the connection"))
+            | .stopped =>
+                finishStop retained engine
+                  (.lost (.userError "the connection owner's executor closed"))
+            | .failed error => finishStop retained engine (.lost error)
+        | none =>
+            if !controlEmpty then
+              liveLoop pc readSize resources retained engine outcomes
+            else
               let engine ← pinnedIO (offerHeads resources engine)
               if returnImmediate then
                 liveLoop pc readSize resources retained engine outcomes
               else
-                let resolved? ← pinnedIO (LeanIn.Task.Join.value? wakeCell)
-                match resolved? with
-                | some () =>
+                match ← pinnedAsync (Handoff.awaitOwner resources.controls) with
+                | .work =>
                     liveLoop pc readSize resources retained engine outcomes
-                | none =>
-                    let _ ← pinnedAwaitJoin wakeCell
-                    liveLoop pc readSize resources retained engine outcomes
+                | .sealed => finishStop retained engine .ended
+                | .closed => finishStop retained engine .ended
 
 /-- Read the greeting, write `CONNECT`, replay retained interests if this is a
 replacement, and wait for the handshake flush's `PONG`. A control item queued
-during this phase stays in the bounded control channel until the live loop
+during this phase stays queued in the bounded control lane until the live loop
 drains it; the owner does not park on controls before it is established. -/
 private partial def handshakeLoop (pc : ByteTransport) (readSize : UInt64)
     (resources : Resources) (retained : IO.Ref Retained) (engine : Engine)
@@ -2022,12 +2136,9 @@ private partial def handshakeLoop (pc : ByteTransport) (readSize : UInt64)
   let step ← handshakePrepare pc resources retained engine flushId?
   match step with
   | .live engine =>
-      let ownerPush ← pinnedAsync
-        (show LeanIn.Task.Async (LeanIn.Task.Item -> BaseIO Unit) from
-          LeanIn.Task.Async.push)
       let outcomes ← pinnedIO (Std.Mutex.new ([] : List ReadOutcome))
       let readerTask ← ownerSpawn
-        (liveReader pc readSize ownerPush resources outcomes)
+        (liveReader pc readSize resources outcomes)
       let engine := { engine with readerTask := some readerTask }
       liveLoop pc readSize resources retained engine outcomes
   | .stopped engine stop => finishStop retained engine stop
@@ -2147,19 +2258,47 @@ private def failControl (error : Error) (control : Control) : LeanIn.Task.Async 
       pure ()
   | .homeReady _ => pure ()
   | .homeDone _ => pure ()
+  | .wake => pure ()
+  | .batchDone => pure ()
 
-/-- Drain whatever control items are buffered and fail their callers. -/
+/-- Drain whatever control items are buffered in the control lane and fail
+their callers, settling each taken item. -/
 private partial def failQueuedControls (resources : Resources) (error : Error) :
     LeanIn.Task.Async Unit := do
-  let push ← LeanIn.Task.Async.push
-  let result ← LeanIn.Task.Async.ofIO
-    (LeanIn.Task.Sync.Channel.tryRecv resources.control push)
+  let result ← LeanIn.Task.Async.ofIO (Handoff.takeControl resources.controls)
   match result with
-  | .value control =>
+  | .item control =>
       failControl error control
+      let _ ← LeanIn.Task.Async.ofIO
+        (Handoff.settleInFlight resources.controls 1)
       failQueuedControls resources error
   | .empty => pure ()
   | .closed => pure ()
+
+/-- Drain and discard residual return items from the data lane, settling each
+taken item. -/
+private partial def discardQueuedReturns (resources : Resources) :
+    LeanIn.Task.Async Unit := do
+  let result ← LeanIn.Task.Async.ofIO
+    (Handoff.takeDataBatch resources.returns 1)
+  match result with
+  | .batch items =>
+      let _ ← LeanIn.Task.Async.ofIO
+        (Handoff.settleInFlight resources.returns items.length)
+      discardQueuedReturns resources
+  | .empty => pure ()
+  | .closed => pure ()
+
+/-- Settle any owner-taken item still counted in-flight on one queue so terminal
+teardown leaves it with zero in-flight work. -/
+private def settleResidualInFlight {α γ : Type} (queue : @& Handoff α γ) :
+    LeanIn.Task.Async Unit := do
+  let remaining ← LeanIn.Task.Async.ofIO (Handoff.inFlight queue)
+  if remaining != 0 then
+    let _ ← LeanIn.Task.Async.ofIO
+      (Handoff.settleInFlight queue remaining.toNat)
+    pure ()
+  else pure ()
 
 /-- Close every subscription home channel and shared mailbox a terminal end
 leaves behind, from the retained state. Idempotent with the owner-lane cleanup
@@ -2168,16 +2307,25 @@ private def closeRetainedDelivery (retained : IO.Ref Retained) : LeanIn.Task.Asy
   let current ← LeanIn.Task.Async.ofIO retained.get
   LeanIn.Task.Async.ofIO (closeDelivery current.subscriptions current.sharedPool)
 
-/-- Close the control channel and fail every queued control caller: close first
-so a later send is refused, then drain any value a racing sender committed
-before the close. Every home receiver and shared worker is woken off its
-channel here on a terminal end. -/
+/-- Seal both admission cuts so parked and later producers observe `.closed`,
+fail every queued control caller, discard residual return items, settle all
+taken in-flight work, destroy the handoff, close the strict owner wake
+registration, and release the delivery homes and handler pool. The seals wake
+parked producers; no offer is silently retained past the destroy. -/
 private def terminateResources (resources : Resources) (retained : IO.Ref Retained)
     (error : Error) : LeanIn.Task.Async Unit := do
+  let _ ← LeanIn.Task.Async.ofIO (Handoff.sealControl resources.controls)
+  let _ ← LeanIn.Task.Async.ofIO (Handoff.sealData resources.controls)
+  let _ ← LeanIn.Task.Async.ofIO (Handoff.sealData resources.returns)
+  let _ ← LeanIn.Task.Async.ofIO (Handoff.sealControl resources.returns)
   failQueuedControls resources error
-  let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.close resources.control)
-  failQueuedControls resources error
-  let _ ← LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.close resources.returns)
+  discardQueuedReturns resources
+  settleResidualInFlight resources.controls
+  settleResidualInFlight resources.returns
+  let _ ← LeanIn.Task.Async.ofIO (Handoff.destroy resources.controls)
+  let _ ← LeanIn.Task.Async.ofIO (Handoff.destroy resources.returns)
+  LeanIn.Task.Async.ofIO
+    (LeanIn.Runtime.WakeRegistration.close resources.wakeRegistration)
   closeRetainedDelivery retained
   LeanIn.Task.Async.ofIO (stopHandlerPool resources)
 
@@ -2310,8 +2458,8 @@ private structure EpisodeSpec where
   ty : Type
   ofImpl : Resources → ty
   toImpl : ty → Resources
-  control : ty → LeanIn.Task.Sync.Channel Control
-  wake : ty → Std.Mutex (Option (LeanIn.Task.Join Unit))
+  controls : ty → Handoff Unit Control
+  returns : ty → Handoff ReturnItem Unit
   ready : ty → LeanIn.Task.Join (Except Error Unit)
   closed : ty → LeanIn.Task.Join (Except Error ExitCause)
 
@@ -2319,8 +2467,8 @@ private def episodeSpecImpl : EpisodeSpec where
   ty := Resources
   ofImpl := id
   toImpl := id
-  control := fun resources => resources.control
-  wake := fun resources => resources.wake
+  controls := fun resources => resources.controls
+  returns := fun resources => resources.returns
   ready := fun resources => resources.ready
   closed := fun resources => resources.closed
 
@@ -2333,13 +2481,10 @@ def Episode : Type := (episodeSpec).ty
 
 namespace Episode
 
-private def resources (episode : Episode) : Resources := (episodeSpec).toImpl episode
-private def control (episode : Episode) : LeanIn.Task.Sync.Channel Control :=
-  (episodeSpec).control episode
-private def wake (episode : Episode) : Std.Mutex (Option (LeanIn.Task.Join Unit)) :=
-  (episodeSpec).wake episode
-private def push (episode : Episode) : LeanIn.Task.Item -> BaseIO Unit :=
-  ((episodeSpec).toImpl episode).offerPush
+private def controls (episode : Episode) : Handoff Unit Control :=
+  (episodeSpec).controls episode
+private def returns (episode : Episode) : Handoff ReturnItem Unit :=
+  (episodeSpec).returns episode
 private def ready (episode : Episode) : LeanIn.Task.Join (Except Error Unit) :=
   (episodeSpec).ready episode
 private def closed (episode : Episode) : LeanIn.Task.Join (Except Error ExitCause) :=
@@ -2415,8 +2560,7 @@ def take (subscription : PullSubscription) :
       set { current with announced := true }
       pure true)
   if announce then
-    let sent ← sendOwnerEvent (Episode.control core.episode) (Episode.wake core.episode)
-      (Episode.push core.episode) (.homeReady core.sid)
+    let sent ← sendOwnerEvent (Episode.controls core.episode) (.homeReady core.sid)
     if !sent then pure none
     else do
       let message? ← takeLoop core
@@ -2449,158 +2593,11 @@ def ack (subscription : PullSubscription) : LeanIn.Task.Async Unit := do
       pure true
     else pure false)
   if claim then
-    let _ ← sendOwnerEvent (Episode.control core.episode) (Episode.wake core.episode)
-      (Episode.push core.episode) (.homeDone core.sid)
+    let _ ← sendOwnerEvent (Episode.controls core.episode) (.homeDone core.sid)
     pure ()
   else pure ()
 
 end PullSubscription
-
-/-! ## The bounded data/control handoff -/
-
-private structure HandoffSpec (α γ : Type) where
-  ty : Type
-  ofImpl : LeanIn.Runtime.LaneHandoff.Mpsc → ty
-  toImpl : ty → LeanIn.Runtime.LaneHandoff.Mpsc
-
-private def handoffSpecImpl (α γ : Type) : HandoffSpec α γ where
-  ty := LeanIn.Runtime.LaneHandoff.Mpsc
-  ofImpl := id
-  toImpl := id
-
-private opaque handoffSpec (α γ : Type) : HandoffSpec α γ := handoffSpecImpl α γ
-
-/-- A bounded handoff from many producer computations to one owner consumer, with an
-independent control lane and a strict owner wake route. Its representation is private:
-a caller drives the data and control lanes and observes the typed outcomes and counts,
-but cannot reach the underlying queue or its wake route. -/
-def Handoff (α γ : Type) : Type := (handoffSpec α γ).ty
-
-namespace Handoff
-
-private def ofImpl {α γ : Type}
-    (queue : LeanIn.Runtime.LaneHandoff.Mpsc) : Handoff α γ :=
-  (handoffSpec α γ).ofImpl queue
-
-private def toImpl {α γ : Type}
-    (handoff : Handoff α γ) : LeanIn.Runtime.LaneHandoff.Mpsc :=
-  (handoffSpec α γ).toImpl handoff
-
-/-- Allocate a handoff whose data and control rings have the given capacities. Both
-capacities must be positive; a zero or out-of-range capacity is refused with a typed
-`IO.Error` naming it. -/
-def new {α γ : Type} (dataCapacity controlCapacity : Nat) : IO (Handoff α γ) := do
-  pure (ofImpl (← LeanIn.Runtime.LaneHandoff.Mpsc.new dataCapacity controlCapacity))
-
-/-- Attach the strict owner wake route. Only a target carrying an owner push is accepted;
-a target with no owner route, or a second attach, is refused with a typed `IO.Error`.
-A shared fallback is never stored or invoked. -/
-def attachOwner {α γ : Type} (handoff : @& Handoff α γ)
-    (target : LeanIn.Runtime.LaneHandoff.WakeTarget) : IO Unit :=
-  LeanIn.Runtime.LaneHandoff.Mpsc.attachOwner (toImpl handoff) target
-
-/-- Borrow `item` into the data ring without consuming the caller's reference: `.accepted`
-on admission, `.full` when the ring is full, `.closed` when the data cut is sealed or the
-handoff is destroyed. An accepted offer that consumes the owner arm bit pushes one wake
-item through the attached strict owner route. -/
-def tryOffer {α γ : Type} (handoff : @& Handoff α γ) (item : @& α) :
-    BaseIO LeanIn.Runtime.LaneHandoff.OfferOutcome :=
-  LeanIn.Runtime.LaneHandoff.Mpsc.tryOffer (toImpl handoff) item
-
-/-- Offer `item` to the data ring, parking the producer computation while the ring is
-full. A sealed or destroyed data lane settles `.closed` and enqueues nothing. -/
-def offer {α γ : Type} (handoff : @& Handoff α γ) (item : α) :
-    LeanIn.Task.Async LeanIn.Runtime.LaneHandoff.OfferOutcome :=
-  LeanIn.Runtime.LaneHandoff.Mpsc.offer (toImpl handoff) item
-
-/-- Borrow `item` into the independent control ring with the same ownership, refusal and
-owner-wake rules as `tryOffer`. -/
-def tryOfferControl {α γ : Type} (handoff : @& Handoff α γ) (item : @& γ) :
-    BaseIO LeanIn.Runtime.LaneHandoff.OfferOutcome :=
-  LeanIn.Runtime.LaneHandoff.Mpsc.tryOfferControl (toImpl handoff) item
-
-/-- Offer `item` to the independent control ring, parking the producer computation while
-the control ring is full. A sealed or destroyed control lane settles `.closed` and
-enqueues nothing; the data ring is unaffected. -/
-def offerControl {α γ : Type} (handoff : @& Handoff α γ) (item : γ) :
-    LeanIn.Task.Async LeanIn.Runtime.LaneHandoff.OfferOutcome :=
-  LeanIn.Runtime.LaneHandoff.Mpsc.offerControl (toImpl handoff) item
-
-/-- Wait on the attached owner lane for visible work, a sealed admission cut, or close. An
-owner await requires an attached owner wake route. -/
-def awaitOwner {α γ : Type} (handoff : @& Handoff α γ) :
-    LeanIn.Task.Async LeanIn.Runtime.LaneHandoff.OwnerReady :=
-  LeanIn.Runtime.LaneHandoff.Mpsc.awaitOwner (toImpl handoff)
-
-/-- Move up to `max` queued data items out in FIFO order as one batch, or report
-`.empty`/`.closed`. A taken batch is charged to the in-flight count until
-`settleInFlight` accounts for it. -/
-def takeDataBatch {α γ : Type} (handoff : @& Handoff α γ) (max : Nat) :
-    IO (LeanIn.Runtime.LaneHandoff.BatchOutcome α) :=
-  LeanIn.Runtime.LaneHandoff.Mpsc.takeDataBatch (toImpl handoff) max
-
-/-- Move one queued control item out in FIFO order, or report `.empty`/`.closed`. A
-taken item is charged to the in-flight count until `settleInFlight` accounts for it. -/
-def takeControl {α γ : Type} (handoff : @& Handoff α γ) :
-    IO (LeanIn.Runtime.LaneHandoff.TakeOutcome γ) :=
-  LeanIn.Runtime.LaneHandoff.Mpsc.takeControl (toImpl handoff)
-
-/-- Account for `count` settled owner-taken items: subtract `min count inFlight` and
-return the remaining in-flight count. No payload is dropped. -/
-def settleInFlight {α γ : Type} (handoff : @& Handoff α γ) (count : Nat) : BaseIO UInt64 :=
-  LeanIn.Runtime.LaneHandoff.Mpsc.settleInFlight (toImpl handoff) count
-
-/-- Seal data admission: later data offers settle `.closed` while accepted data remains
-drainable, parked data producers wake with `.closed`, and a parked owner observes the
-seal. Idempotent; the control ring stays open. -/
-def sealData {α γ : Type} (handoff : @& Handoff α γ) : IO Unit :=
-  LeanIn.Runtime.LaneHandoff.Mpsc.sealData (toImpl handoff)
-
-/-- Seal control admission: later control offers settle `.closed` while accepted control
-items remain drainable, parked control producers wake with `.closed`, and a parked owner
-observes the seal. Idempotent; the data ring is unaffected. -/
-def sealControl {α γ : Type} (handoff : @& Handoff α γ) : IO Unit :=
-  LeanIn.Runtime.LaneHandoff.Mpsc.sealControl (toImpl handoff)
-
-/-- Finish the handoff: `.settled` and the move to `.closed` only when both admission
-cuts are sealed and the data count, control count and in-flight count are all zero;
-`.notSealed` while any cut is open and `.blocked` while accepted items or in-flight work
-remain. -/
-def finish {α γ : Type} (handoff : @& Handoff α γ) :
-    BaseIO LeanIn.Runtime.LaneHandoff.FinishOutcome :=
-  LeanIn.Runtime.LaneHandoff.Mpsc.finish (toImpl handoff)
-
-/-- Whether both admission cuts are sealed and the data count, control count and
-in-flight count are all zero: the same predicate as a settled `finish`, without closing
-the handoff. -/
-def drainSettled {α γ : Type} (handoff : @& Handoff α γ) : BaseIO Bool :=
-  LeanIn.Runtime.LaneHandoff.Mpsc.drainSettled (toImpl handoff)
-
-/-- Close admission and release residual ready payloads exactly once; parked producers
-wake with `.closed` and enqueue nothing. Repeated destroy is idempotent. -/
-def destroy {α γ : Type} (handoff : @& Handoff α γ) : IO Unit :=
-  LeanIn.Runtime.LaneHandoff.Mpsc.destroy (toImpl handoff)
-
-/-- The current close phase: `.open` before either cut is sealed, `.closing` once either
-cut is sealed and the handoff is not finished, and `.closed` after a settled `finish` or
-`destroy`. -/
-def phase {α γ : Type} (handoff : @& Handoff α γ) :
-    BaseIO LeanIn.Runtime.LaneHandoff.ClosePhase :=
-  LeanIn.Runtime.LaneHandoff.Mpsc.phase (toImpl handoff)
-
-/-- The number of items currently queued in the data ring. -/
-def dataCount {α γ : Type} (handoff : @& Handoff α γ) : BaseIO UInt64 :=
-  LeanIn.Runtime.LaneHandoff.Mpsc.dataCount (toImpl handoff)
-
-/-- The number of items currently queued in the control ring. -/
-def controlCount {α γ : Type} (handoff : @& Handoff α γ) : BaseIO UInt64 :=
-  LeanIn.Runtime.LaneHandoff.Mpsc.controlCount (toImpl handoff)
-
-/-- The number of owner-taken items not yet settled with `settleInFlight`. -/
-def inFlight {α γ : Type} (handoff : @& Handoff α γ) : BaseIO UInt64 :=
-  LeanIn.Runtime.LaneHandoff.Mpsc.inFlight (toImpl handoff)
-
-end Handoff
 
 /-! ## Small public-call seams -/
 
@@ -2615,33 +2612,16 @@ private def awaitCell {α : Type} (cell : LeanIn.Task.Join α) :
   LeanIn.Task.EAsync.ofAsync (show LeanIn.Task.Async α from
     ⟨fun k ctx => LeanIn.Task.Join.onReady cell ctx k⟩)
 
-/-- Wake the owner after a control item was enqueued: take the current wake cell
-(the slot is one-shot; the owner installs a fresh one each wait) and resolve it
-first-wins. A resolved wake cell whose race the read arm won still leaves the
-control item in the bounded channel, and the owner drains the channel before it
-parks in a fresh read. -/
-private def wakeOwner (episode : Episode) : LeanIn.Task.EAsync Error Unit := do
-  let cell? ← liftIO ((Episode.wake episode).atomically do
-    let current ← get
-    set (none : Option (LeanIn.Task.Join Unit))
-    return current)
-  match cell? with
-  | none => pure ()
-  | some cell => do
-      let push := Episode.push episode
-      let _ ← liftIO (LeanIn.Task.Join.resolveFirst? cell push ())
-      pure ()
-
-/-- Send one control item to the owner and wait for its reply cell. -/
+/-- Send one control item through the blocking control lane and wait for its
+reply cell. -/
 private def submitControl {α : Type} (episode : Episode) (control : Control)
     (cell : LeanIn.Task.Join (Except Error α)) : LeanIn.Task.EAsync Error α := do
   match ← LeanIn.Task.EAsync.ofAsync
-      (LeanIn.Task.Sync.Channel.send (Episode.control episode) control) with
-  | .sent => pure ()
+      (Handoff.offerControl (Episode.controls episode) control) with
+  | .accepted => pure ()
   | .closed => throw .closed
   | .full =>
-      throw (.protocol "dispatch: a blocking control send reported a full channel")
-  wakeOwner episode
+      throw (.protocol "dispatch: a blocking control offer reported a full lane")
   match ← awaitCell cell with
   | .ok value => pure value
   | .error error => throw error
@@ -2663,8 +2643,28 @@ def startWithHooks {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Confi
     (ownerHooks : OwnerHooks) : LeanIn.Task.EAsync Error Episode := do
   let hooks ← liftIO LeanIn.Runtime.Hooks.new
   let clock := LeanIn.Runtime.Clock.live hooks
-  let control ← liftIO (LeanIn.Task.Sync.Channel.new Control 64)
-  let wake ← liftIO (Std.Mutex.new (none : Option (LeanIn.Task.Join Unit)))
+  let wakeHandle ← liftIO (LeanIn.Runtime.SharedWake.new e 0)
+  let registration ←
+    match ← liftIO (LeanIn.Runtime.SharedWake.attach wakeHandle) with
+    | .attached registration => pure registration
+    | .refused reason =>
+        throw (.connect (.local
+          s!"the owner wake registration for worker 0 was refused: {wakeRefusalText reason}"))
+  let controls ← liftIO
+    (Handoff.new (α := Unit) (γ := Control) 1 controlChannelCapacity)
+  let returns ← liftIO
+    (Handoff.new (α := ReturnItem) (γ := Unit) returnChannelCapacity 1)
+  let target := LeanIn.Runtime.WakeRegistration.target registration
+  let _ ← liftIO (Handoff.attachOwner controls target)
+  let ownerPush : LeanIn.Task.Item → BaseIO LeanIn.Sched.Executor.PinnedAdmission ←
+    match target.ownerPush with
+    | some push => pure push
+    | none =>
+        throw (.connect (.local
+          "the retained owner wake registration has no strict owner push"))
+  let offerPush : LeanIn.Task.Item -> BaseIO Unit := fun item => do
+    let _ ← ownerPush item
+    pure ()
   let ready ← liftIO (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except Error Unit)))
   let closed ← liftIO
     (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except Error ExitCause)))
@@ -2678,11 +2678,9 @@ def startWithHooks {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Confi
     let _ ← LeanIn.Runtime.spawnShared e task
     pure ()
   let handlers ← liftIO (Std.Mutex.new (none : Option HandlerPool))
-  let returns ← liftIO (LeanIn.Task.Sync.Channel.new ReturnItem returnChannelCapacity)
-  let batchDone ← liftIO (Std.Mutex.new true)
   let resources : Resources :=
-    { control, wake, ready, closed, hooks := ownerHooks, spawnShared, handlers
-      offerPush := ownerPinnedPush e, returns, batchDone }
+    { controls, returns, wakeRegistration := registration, ready, closed,
+      hooks := ownerHooks, spawnShared, handlers, offerPush }
   let episode : Episode := (episodeSpec).ofImpl resources
   LeanIn.Task.background
     (show LeanIn.Task.EAsync Error Unit from
@@ -2814,16 +2812,16 @@ def publish (episode : Episode) (subject : String) (payload : ByteArray)
   submitControl episode (Control.publish subject replyTo payload headers cell) cell
 
 /-- Send one typed handler-to-owner result on the connection's bounded return
-channel. The blocking send parks the handler computation while the channel is
-full; a refused/closed send surfaces as the episode's typed error rather than a
-silent drop. -/
+lane. The blocking offer parks the handler computation while the data ring is
+full; a closed send surfaces as the episode's typed error rather than a silent
+drop. -/
 def sendReturn (episode : Episode) (item : ReturnItem) :
     LeanIn.Task.EAsync Error Unit := do
   let result ← LeanIn.Task.EAsync.ofAsync
-    (sendReturnItem (Episode.resources episode) item)
+    (sendReturnItem (Episode.controls episode) (Episode.returns episode) item)
   match result with
-  | .sent => pure ()
-  | .full => throw (.protocol "the return channel refused a blocking send")
+  | .accepted => pure ()
+  | .full => throw (.protocol "the return lane refused a blocking offer")
   | .closed => throw .closed
 
 /-- Issue the connection's next numbered flush `PING` and resolve when the
