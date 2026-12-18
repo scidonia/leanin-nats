@@ -3331,6 +3331,299 @@ private def runHoff : IO UInt32 := do
   | .error error => hoffSetupFailure s!"the scenario computation failed: {error}"
   | .ok relations => reportHoff relations
 
+/-! ## `SHARED` — shared-affinity delivery over the public episode surface -/
+
+/-- The one subject the shared subscription names. -/
+private def sharedSubject : String := "dispatch.shared.subject"
+
+/-- The number of sequence-numbered frames the peer sends. -/
+private def sharedFrameCount : Nat := 6
+
+/-- The sequence payloads the peer sends for the shared subscription. -/
+private def sharedSentPayloads : List String :=
+  (List.range sharedFrameCount).map (fun index => s!"shared-{index + 1}")
+
+/-- The bounded wait for the six deliveries to be recorded. -/
+private def sharedDeliveryBoundMs : Nat := 10000
+
+/-- The bounded re-read interval for the post-delivery observation. -/
+private def sharedObserveRetryMs : Nat := 5
+
+/-- The number of bounded observation re-read attempts. -/
+private def sharedObserveAttempts : Nat := 100
+
+/-- A controlled loopback peer for the SHARED scenario: handshakes, and on the
+observed shared-subject `SUB` event writes all N frames for that sid. -/
+private structure SharedPeer where
+  listener : Runtime.Listener
+  port : UInt16
+
+/-- Bind a loopback listener on an ephemeral port. Nothing is served until
+`serve` runs on the scenario's carrier loop. -/
+private def SharedPeer.start : IO SharedPeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ContractDispatch: the SHARED loopback listener was bound to an IPv6 address")
+  pure { listener, port }
+
+/-- Read the client's command lines: answer the handshake `PING` with `PONG`
+and, on the first shared-subject `SUB`, write all N frames for its sid. -/
+private partial def SharedPeer.readCommands (p : SharedPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) (sent : Bool) (buffer : ByteArray) :
+    Task.EAsync IO.Error Unit := do
+  match splitPeerLine buffer with
+  | some (line, rest) =>
+    if line.startsWith "CONNECT " then
+      SharedPeer.readCommands p hooks conn sent rest
+    else if line == "PING" then do
+      let _ ← Runtime.Conn.send conn hooks peerPongLine
+      SharedPeer.readCommands p hooks conn sent rest
+    else if line.startsWith "SUB " then
+      match haParseSub line with
+      | some (subject, sid) =>
+        if subject == sharedSubject && !sent then do
+          let _ ← HaPeer.sendFrames hooks conn sharedSubject sid sharedSentPayloads
+          SharedPeer.readCommands p hooks conn true rest
+        else
+          SharedPeer.readCommands p hooks conn sent rest
+      | none => SharedPeer.readCommands p hooks conn sent rest
+    else
+      SharedPeer.readCommands p hooks conn sent rest
+  | none =>
+    match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
+    | .ok none => pure ()
+    | .ok (some bytes) =>
+      SharedPeer.readCommands p hooks conn sent (buffer ++ bytes)
+    | .error _ => pure ()
+
+/-- Serve one accepted connection: greet with `INFO` and read commands. -/
+private def SharedPeer.serveConnection (p : SharedPeer) (hooks : Runtime.Hooks)
+    (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  let _ ← Runtime.Conn.send conn hooks peerInfoLine
+  SharedPeer.readCommands p hooks conn false ByteArray.empty
+
+/-- Accept connections until the runtime stops, serving each on its own task. -/
+private partial def SharedPeer.serve (p : SharedPeer) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Unit := do
+  let conn ← Runtime.Listener.accept p.listener hooks
+  let _ ← Task.MonadAsync.spawn (SharedPeer.serveConnection p hooks conn)
+  SharedPeer.serve p hooks
+
+/-- The test-owned delivery recorder: each delivered payload's text appended
+under this mutex, plus the completion cell the driver awaits at N. -/
+private structure SharedRecorder where
+  mutex : Std.Mutex (List String)
+  complete : Task.Join Unit
+
+/-- Create the delivery recorder. -/
+private def SharedRecorder.new : IO SharedRecorder := do
+  let mutex ← Std.Mutex.new ([] : List String)
+  let complete ← (Task.Join.new : IO (Task.Join Unit))
+  pure { mutex, complete }
+
+/-- The shared subscription's delivery handler: append each delivered payload
+under the test-owned mutex and resolve `complete` once the recorded count
+reaches `target`. -/
+private def sharedHandler (recorder : SharedRecorder) (target : Nat) : DeliveryHandler :=
+  fun message =>
+    show LeanIn.Task.Async Unit from do
+      let payload := (String.fromUTF8? message.payload.toByteArray).getD ""
+      let completeNow ← LeanIn.Task.Async.ofIO
+        (recorder.mutex.atomically do
+          let entries ← get
+          let entries := entries ++ [payload]
+          set entries
+          pure (entries.length == target))
+      if completeNow then do
+        let push ← LeanIn.Task.Async.push
+        let _ ← LeanIn.Task.Async.ofIO
+          (LeanIn.Task.Join.resolveFirst? recorder.complete push ())
+        pure ()
+      else pure ()
+
+/-- Lift an `IO` action into the driver's failing layer. -/
+private def sharedLiftIO {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
+  Task.EAsync.ofAsync (Task.Async.ofIO act)
+
+/-- Await the handler completion cell under a bounded wait; expiry reports
+`false` and leaves the recorded sample to be judged by the relation. -/
+private def sharedAwaitCompletionBounded (clock : Runtime.Clock)
+    (cell : Task.Join Unit) : Task.EAsync IO.Error Bool := do
+  let action : Task.EAsync IO.Error Unit := awaitCell cell
+  let raced : Task.EAsync IO.Error (Option (Except IO.Error Unit)) :=
+    Task.EAsync.ofAsync
+      (Runtime.Time.withTimeout clock
+        (Std.Time.Millisecond.Offset.ofNat sharedDeliveryBoundMs) action)
+  match ← raced with
+  | none => pure false
+  | some (.ok ()) => pure true
+  | some (.error error) => throw error
+
+/-- Run one public dispatch operation under the watchdog bound, capturing a
+typed failure or expiry as an assertion outcome rather than a setup error. -/
+private def sharedRunBounded {α : Type} (clock : Runtime.Clock)
+    (a : Task.EAsync Nats.Transport.LeanIn.Dispatch.Error α) (label : String) :
+    Task.EAsync IO.Error (Except String α) := do
+  match ← withWatchdog clock a with
+  | none => pure (.error s!"the {label} did not complete within the watchdog bound")
+  | some (.ok value) => pure (.ok value)
+  | some (.error error) =>
+    pure (.error s!"the {label} failed: {Nats.Transport.LeanIn.Dispatch.Error.message error}")
+
+/-- Re-read the public subscription observation boundedly until its counts
+settle at the full delivery set; expiry leaves the last sample judged by the
+relation. -/
+private partial def sharedObserveUntilBounded (clock : Runtime.Clock) (episode : Episode)
+    (sid : String) (remaining : Nat) :
+    Task.EAsync IO.Error (Except String (Option SubscriptionObservation)) := do
+  let outcome ← sharedRunBounded clock (Episode.observeSubscription episode sid)
+    "subscription observation"
+  match outcome with
+  | .ok (some obs) =>
+    if obs.sid == sid && obs.received == sharedFrameCount &&
+        obs.delivered == sharedFrameCount && obs.dropped == 0 then
+      pure outcome
+    else if remaining == 0 then
+      pure outcome
+    else do
+      let pause : Task.EAsync IO.Error Unit := Task.EAsync.ofAsync
+        (Runtime.Time.sleep clock
+          (Std.Time.Millisecond.Offset.ofNat sharedObserveRetryMs))
+      pause
+      sharedObserveUntilBounded clock episode sid (remaining - 1)
+  | _ => pure outcome
+
+/-- Build the SHARED relations from the recorded deliveries, the completion
+cell observation, the public flush outcome, the subscription observation and
+the public close/waitClosed outcome. -/
+private def sharedRelations (sid : String) (delivered : List String) (completed : Bool)
+    (flushOutcome : Except String Unit)
+    (observedOutcome : Except String (Option SubscriptionObservation))
+    (closeOutcome : Except String Unit)
+    (closedOutcome : Except String ExitCause) : List Relation :=
+  let sent := sharedSentPayloads
+  let n := sharedFrameCount
+  let countInDelivered (payload : String) : Nat :=
+    (delivered.filter (fun item => item == payload)).length
+  let perPayloadOnce := sent.all (fun payload => countInDelivered payload == 1)
+  let missing := sent.filter (fun payload => countInDelivered payload == 0)
+  let duplicated := sent.filter (fun payload => countInDelivered payload > 1)
+  let unexpected := delivered.filter (fun item => !sent.contains item)
+  let multisetOk := perPayloadOnce && missing.isEmpty && duplicated.isEmpty &&
+    unexpected.isEmpty && delivered.length == sent.length
+  let observationOk := match observedOutcome with
+    | .ok (some obs) =>
+      obs.sid == sid && obs.received == n && obs.delivered == n && obs.dropped == 0
+    | _ => false
+  let observationDetail := match observedOutcome with
+    | .ok (some obs) =>
+      s!"sid {repr obs.sid} (subscribed {repr sid}), received={obs.received}, \
+delivered={obs.delivered}, dropped={obs.dropped}, queued={obs.queued}, inFlight={obs.inFlight}"
+    | .ok none => s!"observeSubscription {repr sid} returned none"
+    | .error message => message
+  let flushOk := match flushOutcome with
+    | .ok () => true
+    | .error _ => false
+  let flushDetail := match flushOutcome with
+    | .ok () => "the public episode flush completed"
+    | .error message => message
+  let bodyEnded := match closedOutcome with
+    | .ok cause => match exitShape cause with | .bodyEnded => true | _ => false
+    | .error _ => false
+  let closeOk := match closeOutcome with
+    | .ok () => bodyEnded
+    | .error _ => false
+  let closeDetail := match closeOutcome, closedOutcome with
+    | .ok (), .ok cause =>
+      s!"close completed; waitClosed returned {(exitShape cause).render}"
+    | .error message, _ => message
+    | .ok (), .error message => message
+  [ { name := "shared-delivery-multiset-equals-sent",
+      holds := multisetOk,
+      detail := s!"sent {sent.length} payloads {repr sent}; recorded {delivered.length} \
+{repr delivered}; completion cell observed = {completed}; every sent payload recorded exactly once = \
+{perPayloadOnce}; missing {repr missing}, duplicated {repr duplicated}, unexpected {repr unexpected}" },
+    { name := "shared-observation-counts",
+      holds := observationOk,
+      detail := s!"expected sid {repr sid}, received={n}, delivered={n}, dropped=0; observed: \
+{observationDetail}" },
+    { name := "shared-flush-completes",
+      holds := flushOk,
+      detail := flushDetail },
+    { name := "shared-close-body-ended",
+      holds := closeOk,
+      detail := closeDetail } ]
+
+/-- The SHARED scenario body: start one episode, subscribe one subject with the
+shared affinity, wait boundedly for the six recorded deliveries and judge the
+multiset, sample the subscription observation after a public flush, and close. -/
+private def sharedBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (peer : SharedPeer) (hooks : Runtime.Hooks) (clock : Runtime.Clock) :
+    Task.EAsync IO.Error (List Relation) := do
+  let _ ← Task.MonadAsync.spawn (SharedPeer.serve peer hooks)
+  let recorder ← sharedLiftIO SharedRecorder.new
+  let handler := sharedHandler recorder sharedFrameCount
+  let config : Config :=
+    { address := Runtime.loopback peer.port
+      recovery := { allowReconnect := false } }
+  let episode ← boundedDispatch clock
+    (Nats.Transport.LeanIn.Dispatch.start executor config)
+  let sid ← boundedDispatch clock
+    (Episode.subscribeWithHandler episode sharedSubject handler SubscriptionAffinity.shared)
+  let completed ← sharedAwaitCompletionBounded clock recorder.complete
+  let delivered ← sharedLiftIO (recorder.mutex.atomically do
+    let entries ← get
+    pure entries)
+  let flushOutcome ← sharedRunBounded clock (Episode.flush episode)
+    "public episode flush"
+  let observedOutcome ← sharedObserveUntilBounded clock episode sid sharedObserveAttempts
+  let closeOutcome ← sharedRunBounded clock (Episode.close episode) "episode close"
+  let closedOutcome ← match closeOutcome with
+    | .ok () => sharedRunBounded clock (Episode.waitClosed episode) "episode waitClosed"
+    | .error message => pure (.error message)
+  pure (sharedRelations sid delivered completed flushOutcome observedOutcome closeOutcome
+    closedOutcome)
+
+/-- Report the SHARED relations with `SHARED|` lines and the result line. -/
+private def reportShared (relations : List Relation) : IO UInt32 := do
+  for relation in relations do
+    IO.println s!"SHARED|{relation.name}|{if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
+  let failed := relations.filter (fun relation => !relation.holds)
+  if failed.isEmpty then
+    IO.println s!"SHARED|result|PASS|{relations.length} relations"
+  else
+    IO.println s!"SHARED|result|FAIL|{failed.length} of {relations.length} relations failed"
+  (← IO.getStdout).flush
+  return if failed.isEmpty then 0 else 1
+
+/-- Report a SHARED setup failure: the run never reached its observations. -/
+private def sharedSetupFailure (message : String) : IO UInt32 := do
+  IO.eprintln s!"SHARED|setup|{message}"
+  (← IO.getStdout).flush
+  return 2
+
+/-- The `shared` selector. -/
+private def runShared : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome : Except IO.Error (List Relation) ←
+    try
+      try
+        Runtime.withCarrierLoop fun loop => do
+          let peer ← SharedPeer.start
+          let body : Task.EAsync IO.Error (List Relation) :=
+            sharedBody executor peer hooks clock
+          Runtime.runOn loop executor body
+      finally
+        stopRuntime "SHARED"
+    catch error => pure (Except.error error)
+  match outcome with
+  | .error error => sharedSetupFailure s!"the scenario computation failed: {error}"
+  | .ok relations => reportShared relations
+
 end NatsTransportLeanInTest.ContractDispatch
 
 open NatsTransportLeanInTest.ContractDispatch
@@ -3348,6 +3641,7 @@ def main (args : List String) : IO UInt32 :=
   | ["hq"] => runHq
   | ["hd"] => runHd
   | ["hoff"] => runHoff
+  | ["shared"] => runShared
   | selector => do
     IO.eprintln s!"EC|setup|unknown selector {selector}"
     return 2

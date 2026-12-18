@@ -1013,3 +1013,122 @@ predicate; the base `Task.Sync.Channel` and mutex machinery is private, not a
 public boundary. LeanIn v0.22.1's `LaneHandoff.Mpsc` exists in the pinned
 dependency at base, but it is the upstream primitive rather than this dispatch
 surface. The `hoff` relations are pinned green on the final bytes.
+
+### shared — a shared subscription delivers every sent message once and stays live through flush and close
+
+The `shared` selector prints one `SHARED|<relation>|PASS|…` or
+`SHARED|<relation>|FAIL|…` line per relation and ends with
+`SHARED|result|PASS|<n> relations` or
+`SHARED|result|FAIL|<failed> of <n> relations failed`. It exits `0` when every
+relation holds, `1` when a relation fails, and `2` when the run could not reach
+its observations (a setup failure before the scenario operations run). No
+broker or external network is contacted: the driver pairs one dedicated
+carrier-loop episode with an in-process scripted loopback TCP peer that greets
+with `INFO`, answers the handshake `PING` with `PONG`, and on the observed
+`SUB` line for the shared subject writes the six sequence-numbered `MSG`
+frames for that sid.
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch shared'
+```
+
+- **Actor:** a dispatch library consumer using
+  `Episode.subscribeWithHandler` with `SubscriptionAffinity.shared` against a
+  controlled scripted loopback TCP peer.
+- **Boundary:** the public `Nats.Transport.LeanIn.Dispatch` startup and
+  episode surface (`Dispatch.start`, `Episode.subscribeWithHandler` with
+  `.shared`, `Episode.flush`, `Episode.observeSubscription`,
+  `Episode.close`, `Episode.waitClosed`) and the handler invocation; never the
+  private shared pool, `ParkedLane` internals or `Mpsc` state.
+- **Given:** a controlled in-process loopback TCP peer that records the shared
+  subject's `SUB` sid and on that observed `SUB` event writes N = 6
+  sequence-numbered `MSG` frames (`"shared-1"` through `"shared-6"`) for the
+  sid; the caller starts one episode with `Config.recovery` disabling redial on
+  an established loss, subscribes one subject with
+  `SubscriptionAffinity.shared` and default `Nats.Options` using a test-owned
+  recording handler that appends each delivered payload under a test-owned
+  `Std.Mutex (List String)` and resolves a test-owned `Task.Join` completion
+  cell at N; no broker or external system is contacted; the bounded delivery
+  wait and observation re-read expiry leave the recorded and observed samples
+  to be judged by the relations, never by a setup-only failure.
+- **When:** the caller subscribes the shared subject with the recording
+  handler, waits boundedly for the completion cell, samples the recorded
+  payloads, issues a public `Episode.flush` and awaits it, re-reads
+  `Episode.observeSubscription episode sid` boundedly for the subscribed sid,
+  then calls public `Episode.close` and `Episode.waitClosed`.
+- **Then:** the recorded payloads equal the sent six payloads as an exact
+  multiset — every sent payload occurs exactly once, with no duplicate, lost or
+  unexpected payload, while delivery order is not promised for `.shared` and
+  is not asserted (`shared-delivery-multiset-equals-sent`);
+  `Episode.observeSubscription` for the subscribed sid reports
+  `received = 6`, `delivered = 6`, `dropped = 0` with the observation bound to
+  that sid (`shared-observation-counts`); the public `Episode.flush` completes
+  (`shared-flush-completes`); and public `Episode.close` followed by
+  `Episode.waitClosed` returns `ExitCause.bodyEnded`
+  (`shared-close-body-ended`). Relations bind the recorded payloads and
+  observation fields to the sent set and the subscribed sid by value equality,
+  not printed text.
+
+**Why:** a shared-affinity subscription is stateless and served by the
+episode's fixed shared handler pool, which promises neither per-subscription
+order nor a per-subscription mailbox; it must still deliver every message once
+without loss or duplication, keep the connection live for flush, report its
+delivered accounting under the subscribed sid, and close with the clean body
+end. A shared delivery path that drops the head, duplicates a delivery, leaves
+the delivery unacknowledged so the observation's delivered count stays short,
+or breaks the connection would fail one of the four relations at the public
+episode surface.
+
+**Reachability (`red` via case-scoped reconstruction at
+`bc9f8811d00932cc0d1dc45e64dbbb6d1a9b9ac3`).** The public `.shared` affinity
+and the old shared mailbox delivery path both exist at
+`bc9f8811d00932cc0d1dc45e64dbbb6d1a9b9ac3`, so an uncut run of the same
+contract bytes at that revision passes and is vacuous rather than a red. The
+red is taken from an isolated `git archive` copy of that revision in a
+temporary directory outside the repository. Only the old `.shared` offer
+branch in `offerOne` was cut — replacing the branch that offered through
+`worker.slot` and `worker.mailbox` and dequeued the shared head with:
+
+```lean
+| .shared => pure (engine, false)
+```
+
+leaving every other mechanism intact. The reconstructed copy is evidence for
+the red only and is not a live regression guard; no reconstructed cut exists in
+the repository.
+
+Uncut run at `bc9f8811d00932cc0d1dc45e64dbbb6d1a9b9ac3` (vacuous pass): the
+new `shared` selector bytes compiled and ran with exit `0`, printing
+`SHARED|result|PASS|4 relations`.
+
+Cut reconstruction build and run (the copy reused the repository's pinned
+package dependencies and dev shell):
+
+```sh
+nix develop -c bash -c 'cd "$RECON/packages/transport-leanin" && lake build nats-transport-leanin-contract-dispatch nats-transport-leanin-contract-service'
+nix develop -c bash -c 'cd "$RECON/packages/transport-leanin" && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch shared'
+```
+
+The build exited `0`. The `shared` selector's own `Then` failed deterministically with exit `1`
+(recorded set empty, observation delivered count 0, completion cell not observed; no setup
+or watchdog failure line):
+
+```text
+SHARED|shared-delivery-multiset-equals-sent|FAIL|sent 6 payloads ["shared-1", "shared-2", "shared-3", "shared-4", "shared-5", "shared-6"]; recorded 0 []; completion cell observed = false; every sent payload recorded exactly once = false; missing ["shared-1", "shared-2", "shared-3", "shared-4", "shared-5", "shared-6"], duplicated [], unexpected []
+SHARED|shared-observation-counts|FAIL|expected sid "s1", received=6, delivered=6, dropped=0; observed: sid "s1" (subscribed "s1"), received=6, delivered=0, dropped=0, queued=6, inFlight=false
+SHARED|shared-flush-completes|PASS|the public episode flush completed
+SHARED|shared-close-body-ended|PASS|close completed; waitClosed returned bodyEnded
+SHARED|result|FAIL|2 of 4 relations failed
+```
+
+Inertness on the cut copy: every existing dispatch and service selector exited
+`0` with no `FAIL` row (no existing selector uses `.shared`). The dispatch
+selectors ran `ar`, `ha`, `hc`, `hb`, `hw`, `hf`, `hq`, `hd`, `ec` at relation
+counts `5`, `4`, `1`, `2`, `3`, `4`, `3`, `2`, `3`; `hoff` reported 26
+relations passing. The service selectors ran `service`, `service-without-hp4`,
+`machine`, `drain`, `failure`, `wildcard`, `overlap` at printed row counts
+`51`, `40`, `13`, `27`, `21`, `9`, `9`, and `c2` reported 7 relations
+passing. The `shared` relations are pinned green on the final bytes.
