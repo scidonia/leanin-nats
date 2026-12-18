@@ -45,28 +45,40 @@ the WebSocket session that upgrade established.
 WebSocket upgrade over the connected `Tcp.PinnedClient`; there is no TLS stage
 on that route.
 
-**WebSocket routes are message-framed.** The upgrade renders its request with
-`Http.WebSocket.Handshake.renderRequest`, parses the response head with
-`Http.Wire.parseResponseHead`, and requires `Handshake.validateResponse` to
-pass; the endpoint's `target` is the origin-form path and its `host:port` is the
-`Host` field. After the `101`, `write` sends the whole buffer as one masked
-binary frame, and `read?` returns one complete binary message payload, in order.
-Frames are decoded with `Http.WebSocket.Frame`, and data frames are reassembled
-with `Http.WebSocket.Message`, which also enforces the message and fragment
-bounds. Ping is answered with the same payload as a pong and pong is consumed;
-a close frame is validated, echoed once and reported as the end of the stream.
-A text message is a protocol failure rather than converted, because this
-channel carries a byte stream and has no encoding rule for text; it does not
-release the connection, so a later read can receive the next binary message.
+**WebSocket routes are message-framed reads and view-backed writes.** The
+upgrade renders its request with `Http.WebSocket.Handshake.renderRequest`,
+parses the response head with `Http.Wire.parseResponseHead`, and requires
+`Handshake.validateResponse` to pass; the endpoint's `target` is the
+origin-form path and its `host:port` is the `Host` field. The connected channel
+holds the one `WebSocket.Client` that upgrade established, and the layer's
+message-level receive and its Socket-pattern byte-stream view run on that same
+client. `read?` and `readCancelable?` stay on the message-level receive, so
+each returns one complete binary message payload, in order, whatever `readSize`
+says; a read that observes the peer's close returns `none`, and a later read
+refuses at once with `.websocket (.transport .closed)`. `write` runs on the
+view's `write`: a nonempty buffer is split into consecutive complete masked
+binary messages in order at `WebSocket.writeFrameBytes` (1 MiB), an empty
+buffer sends no frame, and a write after the peer's close was observed or after
+the channel closed is refused with `.websocket (.transport .closed)` instead of
+waiting on the closed session. Frames are decoded with `Http.WebSocket.Frame`,
+and data frames are reassembled with `Http.WebSocket.Message`, which also
+enforces the message and fragment bounds. Ping is answered with the same
+payload as a pong and pong is consumed; a close frame is validated, echoed once
+and reported as the end of the stream. A text message is a protocol failure
+rather than converted, because this channel carries a byte stream and has no
+encoding rule for text; it does not release the connection, so a later read can
+receive the next binary message.
 
 **One read size; the carrier bounds it.** `readSize` is the largest number of
 bytes one public byte-stream read returns, and it also bounds each chunk of the
 direct-TLS preface that `read?` returns. The ordinary carrier read asks for it,
 and the cancelable read goes through the carrier's sized cancelable read, which
 returns at most `readSize` bytes and keeps any unreturned suffix in the
-carrier's own buffer for the next read. On a WebSocket route a message is
-returned whole; `readSize` does not bound the layer's internal reads and never
-splits a message. It is recorded on every endpoint for a uniform `Endpoint`
+carrier's own buffer for the next read. On a WebSocket route a read returns a
+message whole; `readSize` does not bound the layer's internal reads and never
+splits a message. A WebSocket write runs on the layer's byte-stream view, which
+fragments at `WebSocket.writeFrameBytes` (1 MiB), and an empty write sends no
+frame. `readSize` is recorded on every endpoint for a uniform `Endpoint`
 shape. Apart from the direct-TLS preface `connect` must keep, this module adds
 no read or write queue of its own: each operation is one carrier operation, and
 the carrier keeps its own buffering and ordering.
@@ -156,13 +168,14 @@ inductive Endpoint where
       (readSize : UInt64 := 65536)
   /-- A `ws://` server: connect TCP, then upgrade that client to a WebSocket
   with `target` as the request path and `readSize` for the uniform endpoint
-  shape; a WebSocket route delivers whole messages. -/
+  shape; a WebSocket route reads whole messages and writes on the layer's
+  byte-stream view. -/
   | ws (host : String) (port : UInt16) (target : String := "/")
       (readSize : UInt64 := 65536)
   /-- A `wss://` server: connect TCP, complete verified TLS on that client, then
   upgrade the verified stream to a WebSocket with `target` as the request path
-  and `readSize` for the uniform endpoint shape; a WebSocket route delivers
-  whole messages. -/
+  and `readSize` for the uniform endpoint shape; a WebSocket route reads whole
+  messages and writes on the layer's byte-stream view. -/
   | wss (host : String) (port : UInt16) (config : Tls.Config)
       (target : String := "/") (readSize : UInt64 := 65536)
 
@@ -230,8 +243,9 @@ structure Channel where
   /-- The carrier the connected socket became. -/
   private connected : Connected
   /-- The largest number of bytes one byte-stream read hands back. A WebSocket
-  route delivers one message payload per read, so the value does not split a
-  message there. -/
+  route reads one message payload per read, so the value does not split a
+  message there; writes run on the layer's view and fragment at its own bound.
+  -/
   private readSize : UInt64
   /-- The runtime registration bookkeeping a cancelable read's readiness race
   runs on. Created with the connection, so the public read does not take it
@@ -557,8 +571,11 @@ A direct-TLS route first returns the plaintext `INFO` preface `connect` read,
 in byte order and at most the endpoint's `readSize` bytes per call; once that
 preface is drained, a read continues on the upgraded stream. A plain route
 returns at most the endpoint's `readSize` bytes from the carrier either way. A
-WebSocket route returns one binary message's payload, whatever its size. `none`
-is the end of the stream. The preface was received before the upgrade, so it is
+WebSocket route reads through the message-level receive on the same client that
+carries the layer's byte-stream view, returning one binary message's payload,
+whatever its size; a read that observes the peer's close returns `none`, and a
+later read refuses with `.websocket (.transport .closed)`. `none` is the end of
+the stream. The preface was received before the upgrade, so it is
 returned even if the stream is closed while it is still being drained. A
 second public read started while one is outstanding is refused at once with
 this route's typed `.busy`, and the admission is released as soon as this read
@@ -600,10 +617,13 @@ read returns at most `readSize` bytes and keeps any unreturned suffix in its
 own buffer for the next read. A direct-TLS preface
 `connect` already received is delivered first, in `readSize`-bounded chunks,
 because those bytes are the channel's own and arrived before the upgraded
-stream. A WebSocket route receives through the layer's cancelable path with the
-same stop and the deadline still owed to the whole read, so a message is
-returned whole and a pong write left pending by a cancellation stays with the
-layer, which owns that send and resumes it on the next read. The channel
+stream. A WebSocket route receives through the layer's message-level cancelable
+path on the same client that carries its byte-stream view, with the same stop
+and the deadline still owed to the whole read, so a message is returned whole,
+a later read after an observed peer close refuses with
+`.websocket (.transport .closed)`, and a pong write left pending by a
+cancellation stays with the layer, which owns that send and resumes it on the
+next read. The channel
 neither races nor cancels that retained sender, and a `none` deadline leaves
 the wait indefinite: no default timeout is added. The deadline is a duration
 measured from this call. The connection keeps the runtime's registration
@@ -629,9 +649,14 @@ def readCancelable? (channel : Channel) (stop : LeanIn.Task.Task Unit)
 /-- Write one whole buffer.
 
 A plain or TLS route hands the complete buffer to the carrier and completes only
-after the carrier accepted it. A WebSocket route sends it as one binary message.
-A failure is the carrier's or the WebSocket layer's typed cause on
-`OperationError`.
+after the carrier accepted it. A WebSocket route runs on the layer's
+byte-stream view: an empty buffer sends no frame and completes without carrier
+work, while a nonempty buffer is sent as consecutive complete masked binary
+messages of at most `WebSocket.writeFrameBytes` octets (1 MiB) in order,
+completing after the last one was accepted. A write after the peer's close was
+observed or after this channel closed is refused with `.websocket (.transport
+.closed)` rather than waiting on the closed session. A failure is the carrier's
+or the WebSocket layer's typed cause on `OperationError`.
 -/
 def write (channel : Channel) (bytes : ByteArray) :
     LeanIn.Task.EAsync OperationError Unit :=
@@ -640,10 +665,12 @@ def write (channel : Channel) (bytes : ByteArray) :
       fromTransport ((LeanIn.Net.Tcp.PinnedClient.transport).sendAll client #[bytes])
   | .tls stream _ =>
       fromTransport (Tls.sendAll stream #[bytes])
-  | .ws client =>
-      fromWebSocket (WebSocket.sendBinary client bytes)
-  | .wss client =>
-      fromWebSocket (WebSocket.sendBinary client bytes)
+  | .ws client => do
+      let _ ← fromWebSocket (WebSocket.write client bytes)
+      return ()
+  | .wss client => do
+      let _ ← fromWebSocket (WebSocket.write client bytes)
+      return ()
 
 /-- Release the connection.
 
