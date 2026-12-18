@@ -62,10 +62,12 @@ This roadmap converges `packages/transport-leanin` onto those primitives:
 | W2 | `ws`/`wss` service carriers | Assurance | All five service routes serve over `ws://` and `wss://` through the socket view and the per-worker connection engine; the scheme-refusal contract is re-derived red-first. |
 
 Dependency shape: B1 is the root. After B1, H1 and W1 run concurrently. U1
-follows H1. After U1, F1 and M1 run concurrently. W2 follows W1 and M1; S1
-follows M1 and F1. S1 and W2 both touch the service files and serialize (S1
-before W2), with F1 ordered before both; all other overlap is advisory
-(reader pages).
+consumes H1's HOFF surface and follows it. After U1, F1 and M1 run
+concurrently. W2 consumes W1's SOCKET and M1's COMPILED surfaces; S1 consumes
+M1's COMPILED and F1's ENGINE surfaces. F1, S1 and W2 share the service source
+and contract files and serialize as one component (F1 order 0, S1 order 20,
+W2 order 21), with W1 in that component only through its shared reader pages;
+all other overlap is advisory (distinct reader-page edits).
 
 H1 predates the per-worker connection decision: its lane-handoff result is
 retained as a reusable primitive (for any shared-connection or offload
@@ -78,7 +80,8 @@ per-worker connections and records what remains of H1's surface.
 - `PINS` (owner B1): the LeanIn v0.22.1 / sc-http-lean v0.23.0 / sc_tls
   v0.7.0 pin set. Every other item consumes it.
 - `HOFF` (owner H1): the dispatch handoff surface on the LeanIn lane-handoff
-  primitives (`Dispatch.lean`). Consumed by U1, S1, W2.
+  primitives (`Dispatch.lean`). Consumed by U1 and S1 (U1 depends on H1 via
+  this interface; S1 inherits it transitively).
 - `ENGINE` (owner U1): the per-worker connection engine surface - the
   worker-bound connection, client operations and durable registrations
   (`Client.lean`, `Dispatch.lean`). Consumed by M1, F1, S1, W2.
@@ -273,7 +276,7 @@ per-worker connections and records what remains of H1's surface.
         "code_map/boundaries.md"
       ],
       "overlap": "advisory",
-      "overlapNote": "packages/transport-leanin/README.md and the docs pages are shared with the other items as advisory reader-page edits",
+      "overlapNote": "packages/transport-leanin/README.md, docs/architecture.md and code_map/boundaries.md are shared with W1, M1, F1 and S1 as distinct reader-page edits (advisory: no shared construct); Dispatch.lean and Service.lean are shared with U1, which consumes HOFF via dependsOn H1 and runs after H1",
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
@@ -338,7 +341,7 @@ per-worker connections and records what remains of H1's surface.
         "examples"
       ],
       "overlap": "advisory",
-      "overlapNote": "reader pages, docs and examples are shared with the other items as advisory edits",
+      "overlapNote": "packages/transport-leanin/README.md, docs/architecture.md, code_map/boundaries.md, README.md, AGENTS.md, packages/README.md and examples are shared with W1, M1, F1 and S1 as distinct reader-page/example edits (advisory where the peer is advisory); U1's shared Dispatch.lean/Service.lean changes are ordered after H1 because U1 consumes HOFF, and M1/F1 depend on U1",
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
@@ -372,7 +375,7 @@ per-worker connections and records what remains of H1's surface.
         "code_map/boundaries.md"
       ],
       "overlap": "advisory",
-      "overlapNote": "packages/transport-leanin/README.md and the docs pages are shared as advisory reader-page edits",
+      "overlapNote": "packages/transport-leanin/README.md, docs/architecture.md and code_map/boundaries.md are shared with F1 and W1 as distinct reader-page edits (advisory: no shared construct and different paragraphs); Dispatch.lean is shared only with U1 (dependsOn U1) and S1/W2 (which depend on M1), so no serialize class is needed",
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
@@ -436,7 +439,7 @@ per-worker connections and records what remains of H1's surface.
         "examples"
       ],
       "overlap": "advisory",
-      "overlapNote": "reader pages, docs and examples are shared with the other items as advisory edits",
+      "overlapNote": "F1 shares Service.lean, ContractService.lean, ServicePeers.lean, L4-service.contract.md, README.md, AGENTS.md, packages/transport-leanin/README.md, docs/architecture.md and examples with W2; F1 lands before W2 (order 0 vs 21). The service route files cannot be split while both items rewrite the same handler/route registration construct, and concurrent landing would collide semantically (W2 routes ws/wss through F1's worker-bound handles), so serialize rather than split or land concurrently",
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
@@ -480,7 +483,7 @@ per-worker connections and records what remains of H1's surface.
       ],
       "overlap": "serialize",
       "order": 20,
-      "overlapNote": "Service.lean, Dispatch.lean, ContractService.lean and the service contract pages are shared with W2; S1 lands before W2",
+      "overlapNote": "S1 shares Service.lean, Dispatch.lean, ContractService.lean, ServicePeers.lean, L4-service*.contract.md, packages/transport-leanin/README.md, AGENTS.md and docs/architecture.md with W2, and README/architecture with W1; S1 lands before W2 (order 20 vs 21). The service route and dispatch files hold the same handler-execution and route-dispatch constructs, so they cannot be split without duplicating that wiring, and concurrent landing with W2 would collide semantically (W2's ws/wss path uses S1's handler capability path), so serialize rather than split or land concurrently",
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
@@ -524,7 +527,7 @@ per-worker connections and records what remains of H1's surface.
         "docs/architecture.md"
       ],
       "overlap": "advisory",
-      "overlapNote": "packages/transport-leanin/README.md and docs/architecture.md are shared as advisory reader-page edits",
+      "overlapNote": "packages/transport-leanin/README.md and docs/architecture.md are shared with H1, U1, M1, F1 and S1 as distinct reader-page edits; W1's own class is advisory (no shared construct), but its pair with S1 takes serialize from S1's service-file overlap, and the component orders W1 (order 0) before S1 (20). No source file is shared; no further split is useful, and W1 landed first so concurrent landing is not at issue",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
@@ -567,7 +570,7 @@ per-worker connections and records what remains of H1's surface.
       ],
       "overlap": "serialize",
       "order": 21,
-      "overlapNote": "Service.lean, Dispatch.lean, ContractService.lean and the service contract pages are shared with F1 and S1; W2 lands after F1 and S1",
+      "overlapNote": "W2 shares Service.lean, Dispatch.lean, ContractService.lean, ServicePeers.lean, ContractDispatch.lean, DispatchPeers.lean, L4-service*.contract.md, L7-dispatch-model.contract.md, packages/transport-leanin/README.md, README.md, AGENTS.md and docs/architecture.md with F1 and S1; W2 lands after F1 (order 0) and S1 (order 20), at order 21. The scheme-refusal and dispatch-route sections are the same lines F1's worker-bound handles and S1's handler capabilities rewrite; splitting out the ws/wss glue would strand the scheme code, and concurrent landing would collide semantically (W2 depends on F1's handles and S1's handler path), so serialize rather than split or land concurrently",
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
