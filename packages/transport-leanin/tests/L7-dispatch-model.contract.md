@@ -353,10 +353,10 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   loopback TCP peer that speaks the NATS handshake and one subscription; no
   broker and no external system is contacted.
 - **Boundary:** the public pull delivery surface (`Episode.subscribePull`,
-  `PullSubscription.take`, `PullSubscription.ack`). The owner loop internals,
-  the capacity-one wake channel, the one-slot in-flight message cell, and the
-  home-ready/home-done events are implementation sites and are never asserted
-  directly.
+  `PullSubscription.take`, `PullSubscription.ack`). The owner loop internals and
+  the caller-owned capacity-one `Mpsc` pull handoff with caller-side
+  announced/unacked bookkeeping and the home-ready/home-done events are
+  implementation sites and are never asserted directly.
 - **Given:** one controlled loopback listener on an OS-chosen port; the peer
   greets with one `INFO`, answers the handshake `PING` with `PONG`, records the
   subscription's `SUB`, and writes two sequence-numbered frames (`"1"`, `"2"`)
@@ -377,21 +377,21 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   observed `SUB` wire event, never on a sleep or elapsed time; a timeout is a
   watchdog that turns a hang into a failure, never the `Then`.
 
-**Why:** a pull subscription's single receiver parks on the home's wake channel
-inside `PullSubscription.take`; when the owner offers a message, the channel
-wake must route the parked caller's retry back to the caller's recorded
-carrier (CO1 resumption affinity), so the same caller computation resumes after
-the take on the thread that parked it. Comparing the caller's thread id before
-the first take with the ids recorded after each received message makes a resume
-that drifts to another carrier observable at the public pull surface. What is
-pinned here is CO1 resumption affinity for the pull receiver (and the home
-receiver path), alongside owner-lane exclusion and per-home serialization in
-`ha`; per-home resumption for arbitrary handler-body awaits is not claimed,
-because LeanIn v0.22.1's documented resolver-push delivery rule delivers a waking
-waiter's continuation on the resolving step's route (`Task/Basic.lean:1564-1565`
-`Join.deliver push w v`; `Task/Basic.lean:1869-1887` `Task.Async.await`; and
-the channel wake routing at `Task/Sync.lean:360-379` and
-`Task/Sync.lean:381-404`).
+**Why:** a pull subscription's single receiver parks on the caller-owned
+capacity-one `Mpsc` pull handoff's strict owner wake inside
+`PullSubscription.take`; when the owner offers a message, the strict owner wake
+push routes the parked caller's continuation back to its recorded carrier
+(resolver-push via LeanIn's task/Join route), so the same caller computation
+resumes after the take on the thread that parked it. Comparing the caller's
+thread id before the first take with the ids recorded after each received
+message makes a resume that drifts to another carrier observable at the public
+pull surface. What is pinned here is CO1 resumption affinity for the pull
+receiver (and the home receiver path), alongside owner-lane exclusion and
+per-home serialization in `ha`; per-home resumption for arbitrary handler-body
+awaits is not claimed, because LeanIn v0.22.1's documented resolver-push
+delivery rule delivers a waking waiter's continuation on the resolving step's
+route (`Task/Basic.lean:1564-1565` `Join.deliver push w v`;
+`Task/Basic.lean:1869-1887` `Task.Async.await`).
 
 ### hw — the not-yet-scheduled window applies the bounded-with-drop policy
 
@@ -423,11 +423,11 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 - **Boundary:** the public pull delivery surface (`Episode.subscribePull`,
   `PullSubscription.take`, `PullSubscription.ack`) and the read-only
   `Episode.observeSubscription` snapshot (`SubscriptionObservation` in
-  `Dispatch.lean`). The owner loop, the capacity-one wake channel, the one-slot
-  in-flight message cell, the core queue's internal transitions, and the
-  `slowConsumer` event plumbing are implementation sites and are never asserted
-  directly; the policy's accounting and the delivered sequence are observed at
-  the public surface.
+  `Dispatch.lean`). The owner loop internals, the caller-owned capacity-one
+  `Mpsc` pull handoff with caller-side announced/unacked bookkeeping, the core
+  queue's internal transitions, and the `slowConsumer` event plumbing are
+  implementation sites and are never asserted directly; the policy's accounting
+  and the delivered sequence are observed at the public surface.
 - **Given:** one controlled loopback listener on an OS-chosen port; the peer
   greets with one `INFO`, answers the handshake `PING` with `PONG`, records the
   subscription's `SUB` sid, and once that `SUB` is observed writes all
@@ -778,18 +778,20 @@ pinned green on the final bytes.
 
 ### hoff — the bounded data/control handoff refuses full and sealed offers, charges takes in-flight, and settles its drain predicate
 
-The `hoff` selector prints one `HOFF|<relation>|PASS|…` or
+The `hoff` selector runs the offer, in-flight, drain, owner-route and destroy
+scenarios and prints one `HOFF|<relation>|PASS|…` or
 `HOFF|<relation>|FAIL|…` line per relation and ends with
-`HOFF|result|PASS|<n> relations` or
-`HOFF|result|FAIL|<failed> of <n> relations failed`. It exits `0` when every
-relation holds, `1` when a relation fails, and `2` when the run could not reach
-its observations (a setup failure before the scenario operations run). The
-driver contacts no network, broker, external service, filesystem or real
+`HOFF|result|PASS|<n> relations` or `HOFF|result|FAIL|<failed> of <n> relations
+failed`; the `hoff-owner` and `hoff-destroy` selectors run their single
+corresponding scenario with the same `HOFF|` report format. Each exits `0` when
+every relation holds, `1` when a relation fails, and `2` when the run could not
+reach its observations (a setup failure before the scenario operations run).
+The driver contacts no network, broker, external service, filesystem or real
 clock: it runs its scenario body on an in-process single-worker LeanIn
-`Sched.Executor` under `Runtime.withCarrierLoop` and `Runtime.runOn`, attaches
-a test-owned `LeanIn.Runtime.LaneHandoff.WakeTarget` whose `ownerPush` records
-incoming wake items in a test cell and answers `.accepted`, with a no-op
-`fallback`, and drives only the public
+`Sched.Executor` under `Runtime.withCarrierLoop` and `Runtime.runOn`, supplies
+test-owned `LeanIn.Runtime.LaneHandoff.WakeTarget` routes (recording owner
+pushes with no-op fallbacks; the owner-wake target records and executes each
+wake item with `Task.Item.fireWith 0`), and drives only the public
 `Nats.Transport.LeanIn.Dispatch.Handoff (α γ)` operations and their typed
 `LeanIn.Runtime.LaneHandoff` results and read-only counts.
 
@@ -798,6 +800,8 @@ Focused runs, from the repository root:
 ```sh
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch hoff'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch hoff-owner'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch hoff-destroy'
 ```
 
 ### hoff-offer — full and sealed offers refuse or park with their typed outcome
@@ -899,46 +903,133 @@ snapshot, all visible at the public handoff surface.
 - **Actor:** a dispatch library consumer acting as the handoff's owner.
 - **Boundary:** the public `Handoff` surface (`Handoff.drainSettled`,
   `Handoff.finish`, `Handoff.phase`, `Handoff.sealData`,
-  `Handoff.sealControl`, `Handoff.takeDataBatch`, `Handoff.takeControl`,
-  `Handoff.settleInFlight`, `Handoff.dataCount`, `Handoff.controlCount`,
-  `Handoff.inFlight`). The driver observes the typed finish outcome, close
-  phase, drain predicate and public read-only counts; it never reads the
-  underlying queue or private state.
+  `Handoff.sealControl`, `Handoff.tryOffer`, `Handoff.tryOfferControl`,
+  `Handoff.takeDataBatch`, `Handoff.settleInFlight`, `Handoff.dataCount`,
+  `Handoff.controlCount`, `Handoff.inFlight`). The driver observes the typed
+  finish outcome, close phase, drain predicate and public read-only counts; it
+  never reads the underlying queue or private state.
 - **Given:** a fresh `Handoff String String` with data capacity 1 and control
-  capacity 1, with the test owner wake target attached once.
-- **When/Then, one held condition at a time, with each sampling result bound
-  to the observed state in the same run:** (a) immediately after enqueueing
-  data `"d1"` and control `"c1"` with both cuts open, `drainSettled` is
-  `false` and `finish` is `.notSealed` with data and control counts 1
-  (`drain-open-cuts-with-items-not-settled`); (b) after `sealData` only,
-  `drainSettled` is `false` and `finish` is `.notSealed` with both items still
-  queued (`drain-data-sealed-only-not-settled`); (c) after `sealControl` with
-  both items still queued, `drainSettled` is `false`, `dataCount` and
-  `controlCount` are both 1, and `finish` is `.blocked`
-  (`drain-sealed-with-queued-items-blocked`); (d) after `takeDataBatch 1`
-  returns `.batch ["d1"]` with control still queued and in-flight 1,
-  `drainSettled` is `false` (`drain-control-queued-after-data-take-not-settled`);
-  (e) after `takeControl` returns `.item "c1"` with both rings empty, both
-  cuts sealed and `inFlight` 2, `drainSettled` is `false` and `finish` is
-  `.blocked` (`drain-empty-rings-with-inflight-blocked`); (f) after
-  `settleInFlight 1` returns 1, `drainSettled` is `false` with `inFlight` 1
-  (`drain-one-inflight-not-settled`); (g) after the final `settleInFlight 1`
-  returns 0, `drainSettled` is `true`, `finish` is `.settled`, `phase` is
-  `.closed`, and the counts and in-flight are 0
-  (`drain-settled-after-final-settle`), and a repeat `drainSettled` read
-  remains `true` (`drain-settled-repeat-read`). Each `false` is tied to the
-  named non-empty condition — open cut, queued data or control, or in-flight
-  work — and the final `true` occurs only with both cuts sealed and all three
-  counts zero.
+  capacity 1 and its test owner wake target attached once for each isolated
+  sole-blocker condition, plus a fresh handoff for the all-satisfied path.
+- **When/Then, each case on its own fresh handoff with every observed count,
+  seal probe, drain predicate and finish/phase constructor bound in the same
+  run:** (a) with only `sealControl` called, `tryOfferControl` returns
+  `.closed`, both counts and in-flight are 0, `drainSettled` is `false` and
+  `finish` is `.notSealed` — the data cut is the sole blocker
+  (`drain-data-cut-open-sole-blocker`); (b) with only `sealData` called,
+  `tryOffer` returns `.closed`, both counts and in-flight are 0,
+  `drainSettled` is `false` and `finish` is `.notSealed` — the control cut is
+  the sole blocker (`drain-control-cut-open-sole-blocker`); (c) with data
+  `"d1"` queued before both seals, both sealed probes return `.closed`,
+  `dataCount` is 1, `controlCount` 0, `inFlight` 0, `drainSettled` is `false`
+  and `finish` is `.blocked` — the queued data item is the sole blocker
+  (`drain-data-count-sole-blocker`); (d) with control `"c1"` queued before both
+  seals, both sealed probes return `.closed`, `dataCount` is 0,
+  `controlCount` 1, `inFlight` 0, `drainSettled` is `false` and `finish` is
+  `.blocked` — the queued control item is the sole blocker
+  (`drain-control-count-sole-blocker`); (e) with data `"d1"` queued, both cuts
+  sealed and `takeDataBatch 1` returning `.batch ["d1"]`, both counts are 0,
+  `inFlight` is 1, `drainSettled` is `false` and `finish` is `.blocked` — the
+  single in-flight item is the sole blocker (`drain-inflight-sole-blocker`).
+  (f) On the fresh all-satisfied handoff, after queueing data, sealing both
+  cuts and settling the taken item, `drainSettled` is `true` with `phase`
+  `.closing` and all counts and in-flight 0
+  (`drain-settled-phase-closing`), `finish` returns `.settled` and `phase`
+  becomes `.closed` with all counts 0 (`drain-finish-settled-closes-phase`),
+  and a repeat `drainSettled` read remains `true`
+  (`drain-settled-repeat-read`). `drainSettled` alone does not close the
+  handoff; `finish` is the closing operation.
 
 **Why:** `drainSettled` and `finish` decide whether the handoff may close:
 both admission cuts must be sealed, both rings must be empty, and every
-owner-taken item must be settled. A predicate that ignored an open cut, a
-queued item or in-flight work would let a caller observe completion and drop
-accepted or taken payloads; a `finish` that reported `.settled` while blocked
-would close admission prematurely. Sampling one held condition at a time binds
-each `false` to its named outstanding condition and the final `true` to the
-fully drained closed state.
+owner-taken item must be settled. Isolating each condition as the sole blocker
+on a fresh handoff ties every `false` to that exact condition and proves the
+seals by public offer probes; a predicate that ignored an open cut, a queued
+item or in-flight work, a `finish` that reported `.settled` while blocked, or a
+drain predicate that closed the handoff prematurely would fail one of the
+isolated relations.
+
+### hoff-owner — attach refuses a missing route and owner readiness is typed
+
+- **Actor:** a dispatch library consumer acting as the handoff owner with a
+  test-owned `WakeTarget`.
+- **Boundary:** the public `Handoff` surface (`Handoff.new`,
+  `Handoff.attachOwner`, `Handoff.tryOffer`, `Handoff.takeDataBatch`,
+  `Handoff.settleInFlight`, `Handoff.sealData`, `Handoff.sealControl`,
+  `Handoff.awaitOwner`, `Handoff.destroy`, `Handoff.phase`) and the
+  `LeanIn.Runtime.LaneHandoff.WakeTarget` route the owner supplies; no private
+  queue or `Mpsc` state is read.
+- **Given:** one fresh capacity-1 handoff for the invalid-route probe and one
+  fresh capacity-1 handoff for the valid route; the invalid target has
+  `ownerPush = none`; the valid target's `ownerPush` records the wake, executes
+  its item with `Task.Item.fireWith 0` and returns `.accepted`, while its
+  fallback increments a counter that must stay zero; a distinct second valid
+  target has its own push and fallback counters; the owner-await task runs on
+  the carrier loop and signals after its step has armed and parked.
+- **When:** attach the invalid target; probe the handoff with `tryOffer` and
+  `takeDataBatch 1`; attach the first valid target once and then attempt to
+  attach the distinct second target; start `awaitOwner`, wait for its
+  post-submission signal, offer one data item, await `.work`, take and settle
+  that item, seal both cuts, await `awaitOwner` again, call `destroy`, and
+  await `awaitOwner` once more.
+- **Then:** the invalid attach is refused with a typed `IO.Error` and the
+  handoff remains usable, accepting and taking the probe item
+  (`attach-refuses-missing-owner-route`); the first valid attach succeeds,
+  the distinct second attach is refused with a typed `IO.Error`, and neither
+  target's push nor fallback has run yet (`attach-refuses-second-target`); the
+  offer is `.accepted`, `awaitOwner` returns `.work`, the first target's strict
+  `ownerPush` was invoked exactly once, the second target's push count is zero,
+  and both fallback counters are zero (`owner-wake-resumes-work-strict`); after
+  the taken item is settled and both cuts are sealed, `awaitOwner` returns
+  `.sealed` with the second target's push count and both fallback counters
+  still zero (`owner-await-sealed-after-drain`); after `destroy`, `awaitOwner`
+  returns `.closed` with `phase` `.closed`, the second target's push count and
+  both fallback counters still zero (`owner-await-closed-after-destroy`).
+  Constructors and both targets' route counters are bound by equality, never
+  printed text.
+
+**Why:** the handoff's owner wake route is strict: it refuses a target without
+an owner push and a duplicate attach, accepts only the first recorded route
+without swapping in the rejected second target or falling back, and reports
+owner readiness as the typed `.work`, `.sealed` or `.closed` outcome matching
+queue state and phase. Distinct second-target push and fallback counters show
+the rejected route is never installed: a target without a push being accepted,
+a duplicate attach that swapped the second target before refusing, a fallback
+wake, or an owner wake that reported the wrong readiness would fail one of the
+typed returns and route counters at the public handoff surface.
+
+### hoff-destroy — destroy closes admission, releases residual payloads, and settles parked producers
+
+- **Actor:** a dispatch library consumer acting as the handoff owner.
+- **Boundary:** the public `Handoff` surface (`Handoff.new`,
+  `Handoff.tryOffer`, `Handoff.tryOfferControl`, `Handoff.offer`,
+  `Handoff.takeDataBatch`, `Handoff.takeControl`, `Handoff.destroy`,
+  `Handoff.phase`, `Handoff.dataCount`, `Handoff.controlCount`) with a
+  test-owned owner wake target attached once; no private queue state is read.
+- **Given:** a fresh capacity-1 data/control handoff with a queued data item
+  and a queued control item, and a blocking `Handoff.offer` spawned on the
+  full data ring with a post-submission signal confirming the offer is parked,
+  with data and control counts both 1 before destroy.
+- **When:** call `destroy`; read `phase`, `dataCount` and `controlCount`; call
+  `tryOffer` and `tryOfferControl` again and read the counts; call
+  `takeDataBatch 1` and `takeControl`; await the parked producer; call
+  `destroy` a second time and read `phase` and the counts.
+- **Then:** `destroy` moves `phase` to `.closed` and subsequent data and
+  control offers return `.closed` while both counts remain 0
+  (`destroy-refuses-new-offers-and-empty-counts`); the residual counts are 0
+  and both takes observe `.closed` (`destroy-takes-observe-closed`); the
+  producer was pending before destroy and settles `.closed`
+  (`destroy-settles-parked-offer-closed`); and the second `destroy` succeeds
+  idempotently with `phase` `.closed` and both counts 0
+  (`destroy-idempotent-closed`). Every constructor and count is bound by value
+  equality, never printed text.
+
+**Why:** `destroy` is the terminal close that releases residual accepted items
+and wakes parked producers with `.closed`, after which offers and takes must
+observe closure and repeated destruction must be harmless. A destroy that left
+queued counts, admitted a later offer, left a parked producer parked, or failed
+on repetition would strand accepted payloads or producers; the typed outcomes
+and public counts expose each outcome.
 
 **Reachability (`new surface` at
 `9741d244888c7fb2ca4c12dcf5a937243497279c`).** The intended external boundary
@@ -954,23 +1045,14 @@ Absence evidence (search detector over the extracted base package source):
 ```sh
 BASE=$(mktemp -d)
 git archive 9741d244888c7fb2ca4c12dcf5a937243497279c packages/transport-leanin/NatsTransport | tar -x -C "$BASE"
-for term in 'def Handoff' 'namespace Handoff' 'structure Handoff' 'Handoff.new' 'def tryOffer' 'def takeDataBatch' 'def takeControl' 'def settleInFlight' 'def drainSettled' 'LaneHandoff'; do printf '%s=' "$term"; grep -RIn -- "$term" "$BASE/packages/transport-leanin/NatsTransport" | wc -l; done
+for term in 'def Handoff' 'namespace Handoff' 'structure Handoff' 'Handoff.new' 'def tryOffer' 'def takeDataBatch' 'def takeControl' 'def settleInFlight' 'def drainSettled' 'LaneHandoff' 'attachOwner' 'awaitOwner' 'destroy'; do printf '%s=' "$term"; grep -RIn -- "$term" "$BASE/packages/transport-leanin/NatsTransport" | wc -l; done
 ```
 
-Observed output (the extraction and loop each exit `0`; every count is zero):
-
-```text
-def Handoff=0
-namespace Handoff=0
-structure Handoff=0
-Handoff.new=0
-def tryOffer=0
-def takeDataBatch=0
-def takeControl=0
-def settleInFlight=0
-def drainSettled=0
-LaneHandoff=0
-```
+The extraction and loop exit `0`, and every listed count is required to be
+zero at this base: the handoff surface including the `hoff-owner` and
+`hoff-destroy` operations (`attachOwner`, `awaitOwner`, `destroy`) is absent
+under any name, so their extension scenarios carry the same `new surface`
+classification with no cut.
 
 Detector-validity control (same search detector and same base tree, finding
 retained public declarations):
@@ -979,14 +1061,9 @@ retained public declarations):
 grep -RInE 'def Episode|def startWithHooks|def subscribeWithHandler|def waitClosed' "$BASE/packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean"
 ```
 
-Observed output (exit `0`):
-
-```text
-$BASE/packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean:2331:def Episode : Type := (episodeSpec).ty
-$BASE/packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean:2515:def startWithHooks {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Config)
-$BASE/packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean:2579:def subscribeWithHandler (episode : Episode) (subject : String)
-$BASE/packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean:2703:def waitClosed (episode : Episode) : LeanIn.Task.EAsync Error ExitCause := do
-```
+The control exits `0` and must find `def Episode`, `def startWithHooks`,
+`def subscribeWithHandler` and `def waitClosed` in `Dispatch.lean`, proving the
+same detector sees retained code.
 
 Equivalent-exposure check (same search detector and same base tree, over the
 handoff names and verbs):
@@ -995,24 +1072,18 @@ handoff names and verbs):
 grep -RInE 'Handoff|takeDataBatch|takeControl|settleInFlight|drainSettled' "$BASE/packages/transport-leanin/NatsTransport" || true
 ```
 
-Observed output (exit `0`; the only matches are two substring hits on the
-private `holdHandoff` in `Service.lean`, not a handoff declaration or one of
-the handoff verbs):
-
-```text
-$BASE/packages/transport-leanin/NatsTransport/LeanIn/Service.lean:323:private def holdHandoff (handoffHold : Bool) (clock : LeanIn.Runtime.Clock) :
-$BASE/packages/transport-leanin/NatsTransport/LeanIn/Service.lean:948:  holdHandoff handoffHold clock
-```
-
-The base public surface (`Episode`, `PullSubscription`) exposes
+The equivalent-exposure search must find no handoff declaration or handoff
+verb; the only permitted substring hits are on the private `holdHandoff` helper
+in `Service.lean`, which is not a public handoff route. The base public surface
+(`Episode`, `PullSubscription`) exposes
 subscribe/publish/flush/close/waitClosed/take/ack/observe and subscription-home
 observation, but no typed full/closed offer outcome, no handoff in-flight
 accounting (`SubscriptionObservation.inFlight` is the subscription home's
-one-in-flight flag, not an owner-taken lane count) and no drain-settled
-predicate; the base `Task.Sync.Channel` and mutex machinery is private, not a
-public boundary. LeanIn v0.22.1's `LaneHandoff.Mpsc` exists in the pinned
-dependency at base, but it is the upstream primitive rather than this dispatch
-surface. The `hoff` relations are pinned green on the final bytes.
+one-in-flight flag, not an owner-taken lane count), no drain-settled predicate
+and no owner-route or destroy operation; the base `Task.Sync.Channel` and mutex
+machinery is private, not a public boundary. LeanIn v0.22.1's
+`LaneHandoff.Mpsc` exists in the pinned dependency at base, but it is the
+upstream primitive rather than this dispatch surface.
 
 ### shared — a shared subscription delivers every sent message once and stays live through flush and close
 
@@ -1055,20 +1126,24 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   wait and observation re-read expiry leave the recorded and observed samples
   to be judged by the relations, never by a setup-only failure.
 - **When:** the caller subscribes the shared subject with the recording
-  handler, waits boundedly for the completion cell, samples the recorded
-  payloads, issues a public `Episode.flush` and awaits it, re-reads
-  `Episode.observeSubscription episode sid` boundedly for the subscribed sid,
-  then calls public `Episode.close` and `Episode.waitClosed`.
-- **Then:** the recorded payloads equal the sent six payloads as an exact
-  multiset — every sent payload occurs exactly once, with no duplicate, lost or
-  unexpected payload, while delivery order is not promised for `.shared` and
-  is not asserted (`shared-delivery-multiset-equals-sent`);
-  `Episode.observeSubscription` for the subscribed sid reports
-  `received = 6`, `delivered = 6`, `dropped = 0` with the observation bound to
-  that sid (`shared-observation-counts`); the public `Episode.flush` completes
+  handler, waits boundedly for the completion cell (expiry leaves the later
+  final sample judged by the relation), issues a public `Episode.flush` and
+  awaits it, re-reads `Episode.observeSubscription episode sid` boundedly for
+  the subscribed sid until the observation shows
+  `received = 6`, `delivered = 6`, `dropped = 0`, `queued = 0`, calls public
+  `Episode.close` and `Episode.waitClosed`, and only after close reads the
+  final recorded payload multiset.
+- **Then:** the final recorded payload snapshot, taken after close and
+  quiescence, equals the sent six payloads as an exact multiset — every sent
+  payload occurs exactly once, with no duplicate, lost or unexpected payload,
+  while delivery order is not promised for `.shared` and is not asserted
+  (`shared-delivery-multiset-equals-sent`); `Episode.observeSubscription` for
+  the subscribed sid reports `received = 6`, `delivered = 6`, `dropped = 0`,
+  `queued = 0` with the observation bound to that sid
+  (`shared-observation-counts`); the public `Episode.flush` completes
   (`shared-flush-completes`); and public `Episode.close` followed by
   `Episode.waitClosed` returns `ExitCause.bodyEnded`
-  (`shared-close-body-ended`). Relations bind the recorded payloads and
+  (`shared-close-body-ended`). Relations bind the final recorded payloads and
   observation fields to the sent set and the subscribed sid by value equality,
   not printed text.
 
@@ -1077,10 +1152,12 @@ episode's fixed shared handler pool, which promises neither per-subscription
 order nor a per-subscription mailbox; it must still deliver every message once
 without loss or duplication, keep the connection live for flush, report its
 delivered accounting under the subscribed sid, and close with the clean body
-end. A shared delivery path that drops the head, duplicates a delivery, leaves
-the delivery unacknowledged so the observation's delivered count stays short,
-or breaks the connection would fail one of the four relations at the public
-episode surface.
+end. Taking the final recorder snapshot only after flush, quiescent counts and
+close binds the exact-once claim to the final delivered set rather than an
+early sixth-entry sample; a shared delivery path that drops the head,
+duplicates a delivery, leaves the delivery unacknowledged so the observation's
+delivered count stays short, or breaks the connection would fail one of the
+four relations at the public episode surface.
 
 **Reachability (`red` via case-scoped reconstruction at
 `bc9f8811d00932cc0d1dc45e64dbbb6d1a9b9ac3`).** The public `.shared` affinity
@@ -1100,18 +1177,18 @@ leaving every other mechanism intact. The reconstructed copy is evidence for
 the red only and is not a live regression guard; no reconstructed cut exists in
 the repository.
 
-Uncut run at `bc9f8811d00932cc0d1dc45e64dbbb6d1a9b9ac3` (vacuous pass): the
-new `shared` selector bytes compiled and ran with exit `0`, printing
+At `bc9f8811d00932cc0d1dc45e64dbbb6d1a9b9ac3` the uncut revision must pass
+vacuously: the same `shared` selector bytes build and exit `0` with
 `SHARED|result|PASS|4 relations`.
 
-On the reconstructed copy the build exited `0`, and the `shared` selector's
-own `Then` failed deterministically with exit `1` (`2 of 4 relations failed`:
-the recorded set was empty and the observation's delivered count was 0, with
-the flush and close relations still passing; no setup or watchdog failure
-line). On that reconstructed copy every existing dispatch and service selector
-exited `0` with no `FAIL` row (no existing selector uses `.shared`), so the cut
-is inert on the existing contracts. The `shared` relations are pinned green on
-the final bytes.
+On the reconstructed cut copy the build must exit `0` and the `shared`
+selector's own `Then` must fail deterministically with exit `1` (`2 of 4
+relations failed`: the final recorded multiset snapshot after close is empty
+and the observation's delivered count is 0 with queued 6, while the flush and
+close relations still pass; no setup or watchdog failure line). On that
+reconstructed copy every existing dispatch and service selector must exit `0`
+with no `FAIL` row (no existing selector uses `.shared`), so the cut is inert
+on the existing contracts.
 
 ### hoff-source — the replaced handoff scaffolding is absent from the dispatch and service sources
 
@@ -1174,19 +1251,16 @@ code; `Service.lean`'s non-handoff `Std.Condvar` occurrences are excluded from
 the Dispatch-only condvar assertion.
 
 **Reachability (`red` at `9741d244888c7fb2ca4c12dcf5a937243497279c`).** The
-scenario's own `Then` absence assertions fail at the item base because the base
-`Dispatch.lean` contains the replaced machinery, while the affirmative control
-passes on the same base bytes. The new selector additions use only the existing
-contract-driver helpers; an isolated `git archive` copy of that revision with
-the base `ContractDispatch.lean` plus only the new `hoff-source` selector block
-and `| ["hoff-source"] => runHoffSource` arm compiled and ran in a temporary
-directory outside the repository.
-
-At `9741d244888c7fb2ca4c12dcf5a937243497279c`, that isolated copy built with
-exit `0`; running `hoff-source` exited `1` with the five absence relations
-failing because the base `Dispatch.lean` contains the replaced tokens, while
-`retained-anchors-present` passed (`5 of 6 relations failed`). The
-`hoff-source` relations are pinned green on the final bytes.
+scenario's own `Then` absence assertions must fail at the item base because the
+base `Dispatch.lean` contains the replaced machinery, while the affirmative
+control must pass on the same base bytes. The new selector additions use only
+the existing contract-driver helpers; an isolated `git archive` copy of that
+revision with the base `ContractDispatch.lean` plus only the new `hoff-source`
+selector block and `| ["hoff-source"] => runHoffSource` arm must compile with
+exit `0` and run `hoff-source` with exit `1`: the five absence relations fail
+on the base `Dispatch.lean` tokens while `retained-anchors-present` passes
+(`5 of 6 relations failed`). No staged cut is required because the item base
+is the unfixed state.
 
 ### cleanup-fault — a bound-worker cleanup failure is retained for post-close observation and drained once
 
@@ -1264,24 +1338,166 @@ grep -RInE 'def Episode|def waitClosed|Service\.start|def arm' "$BASE/packages/t
 grep -RInE 'takeWorkerCleanup|cleanupFault|CleanupFault|workerCleanup|postClose|post-close' "$BASE/packages/transport-leanin/NatsTransport" || true
 ```
 
-Observed output (the extraction, absence loop, control search and
-equivalent-exposure check each exit `0`; all three absence counts are zero and
-the control finds retained declarations):
+The extraction, absence loop, control search and equivalent-exposure check must
+each exit `0`; all three absence counts must be zero, and the control search
+must find retained declarations including `Episode`, `waitClosed`,
+`Service.start` and the S3Gate `arm` route (along with any substring matches
+for related retained declarations). The equivalent-exposure search must print
+no lines: base `Episode`, `PullSubscription` and `S3Gate` expose no public
+post-close worker-cleanup fault accessor (`observeSubscription` requires the
+live owner control lane and `waitClosed` observes the terminal `ExitCause`, not
+cleanup-fault records), and `S3Gate` exposes only `arm` and `take`.
 
-```text
-takeWorkerCleanupFaults=0
-armWorkerCleanupFailure=0
-takeWorkerCleanupFailure=0
-$BASE/packages/transport-leanin/NatsTransport/LeanIn/Client.lean:3227:def waitClosedDetailed (client : Client) :
-$BASE/packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean:2331:def Episode : Type := (episodeSpec).ty
-$BASE/packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean:2703:def waitClosed (episode : Episode) : LeanIn.Task.EAsync Error ExitCause := do
-$BASE/packages/transport-leanin/NatsTransport/LeanIn/Service.lean:15:`Nats.Transport.LeanIn.Service.start` serves the core's responder model over a
-$BASE/packages/transport-leanin/NatsTransport/LeanIn/Tls.lean:999:private def armOffLoop (deadline : Nat) (cancel : LeanIn.Task.Cancel) (fire onCancel : IO Unit) :
-$BASE/packages/transport-leanin/NatsTransport/S3Gate.lean:62:def arm : IO Gate := do
+### pull-close — an accepted pull delivery remains readable after unsubscribe or episode close
+
+The `pull-close` selector prints one `PULL-CLOSE|<relation>|PASS|…` or
+`PULL-CLOSE|<relation>|FAIL|…` line per relation and ends with
+`PULL-CLOSE|result|PASS|<n> relations` or
+`PULL-CLOSE|result|FAIL|<failed> of <n> relations failed`. It exits `0` when
+every relation holds, `1` when a relation fails, and `2` when the run could not
+reach its observations (a setup failure before the scenario operations run). No
+broker or external network is contacted: each case pairs one dedicated
+carrier-loop episode with an in-process scripted loopback TCP peer that greets
+with `INFO`, answers handshake and flush `PING` with `PONG`, records the pull
+subscription's `SUB` sid and delivers one exact payload for that sid.
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch pull-close'
 ```
 
-The equivalent-exposure search printed no lines: base `Episode`,
-`PullSubscription` and `S3Gate` expose no public post-close worker-cleanup
-fault accessor (`observeSubscription` requires the live owner control lane and
-`waitClosed` is one-shot), and `S3Gate` exposes only `arm` and `take`. The
-`cleanup-fault` relations are pinned green on the final bytes.
+- **Actor:** a dispatch library consumer driving the public pull subscription
+  and episode surface.
+- **Boundary:** public `Episode.subscribePull`,
+  `Episode.observeSubscription`, `Episode.flush`, `PullSubscription.unsubscribe`,
+  `PullSubscription.take`, `PullSubscription.ack`, `Episode.close`, and
+  `Episode.waitClosed`, with an in-process scripted loopback TCP peer. No
+  private dispatch queue or handoff internals are observed.
+- **Given:** in each case a fresh episode and scripted loopback peer; the peer
+  delivers one exact payload for the subscribed sid once the pull home is ready
+  for owner delivery (without a take having consumed it), and public
+  `Episode.flush` plus bounded `Episode.observeSubscription` re-reads confirm
+  the accepted delivery as `received = 1`, `delivered = 1`, `queued = 0`,
+  `inFlight = true` bound to the subscribed sid; bounded wait expiry leaves the
+  sampled observation and take outcomes judged by the relations, never as a
+  setup-only failure.
+- **When:** Case A calls public `PullSubscription.unsubscribe`, then public
+  `PullSubscription.take`; after a successful take returning a payload it calls
+  public `PullSubscription.ack` boundedly and, only after ack completes, calls
+  `PullSubscription.take` once more. Case B on a fresh episode calls public
+  `Episode.close` and `Episode.waitClosed`, then performs the same `take` ->
+  `ack` -> `take` sequence.
+- **Then:** Case A's accepted-delivery observation holds with flush completed
+  and observation counts bound to the subscribed sid
+  (`unsubscribe-delivery-accepted`), its first take returns `some` with payload
+  bytes equal to the delivered payload
+  (`unsubscribe-take-returns-payload`), the public `ack` call completes before
+  the second take (`unsubscribe-ack-completes`), and the following take returns
+  `none` (`unsubscribe-next-take-none`); Case B's accepted-delivery observation
+  holds with close completed and `waitClosed` returning `ExitCause.bodyEnded`
+  (`episode-close-delivery-accepted`), its first take returns `some` with the
+  exact payload bytes (`episode-close-take-returns-payload`), the public `ack`
+  call completes before the second take (`episode-close-ack-completes`), and the
+  following take returns `none` (`episode-close-next-take-none`). Pulled
+  payload bytes, `ack` completion and `Option` constructors are compared by
+  value, never printed text.
+
+**Why:** the supported pull protocol is `take` -> `ack` -> `take`: closing or
+unsubscribing a pull home must seal admission so no new head is accepted, an
+already accepted in-flight delivery must remain readable by `take` before
+closure is observed, and the public `ack` call must complete before the next
+`take` may observe `none`. `ack` updates the caller-side unacked bookkeeping
+and sends a best-effort owner event when possible; ack completion proves only
+that the public `ack` call completed before the next take, not that a closed
+owner processed `.homeDone`. A close that destroys residual data, drops the
+accepted item, refuses the acknowledged close, or returns the item twice would
+strand or duplicate an accepted payload; the two cases distinguish unsubscribe
+from terminal episode close at the public pull surface.
+
+**Reachability (`red` from isolated reconstruction).** The pull boundary
+exists at the item base `9741d244888c7fb2ca4c12dcf5a937243497279c`, where the old
+channel/slot pull path keeps an accepted buffered delivery readable after
+unsubscribe or close, so an uncut item-base run is vacuous behavior
+preservation rather than the red. The red classification comes from an
+isolated reconstruction where close and unsubscribe destroy the pull handoff
+and the first take returns `none` instead of the payload (so the payload and
+dependent ack/following-take relations fail at their own `Then`); that
+reconstruction observation is recorded externally, and no reconstructed cut
+exists in the repository.
+
+### return-queued — a second return is admitted while a batch is held and processed after release
+
+The `return-queued` selector prints one `RETURN-QUEUED|<relation>|PASS|…` or
+`RETURN-QUEUED|<relation>|FAIL|…` line per relation and ends with
+`RETURN-QUEUED|result|PASS|<n> relations` or
+`RETURN-QUEUED|result|FAIL|<failed> of <n> relations failed`. It exits `0` when
+every relation holds, `1` when a relation fails, and `2` when the run could not
+reach its observations (a setup failure before the scenario operations run). No
+broker or external network is contacted: the driver pairs one dedicated
+carrier-loop episode with an in-process scripted loopback TCP peer that
+completes the handshake, answers flush `PING` with `PONG`, and ignores return
+publications.
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch return-queued'
+```
+
+- **Actor:** a dispatch library consumer driving the public `Episode` surface.
+- **Boundary:** public `Nats.Transport.LeanIn.Dispatch.start`,
+  `Episode.sendReturn`, `Episode.flush`, `Episode.close`, and
+  `Episode.waitClosed`; the public `ReturnItem` fields (`correlation`,
+  `publications`, `outcome` including the completion callback, `commit`,
+  `fail`, `beforePublication`); no private Mpsc or queue access.
+- **Given:** an in-process scripted loopback peer completes the handshake,
+  answers flush `PING` with `PONG` and ignores return publications; the first
+  `ReturnItem` has one publication, an `.ack` outcome, a `commit` callback that
+  resolves a test-owned first-commit cell and records `first`, and a
+  `beforePublication` that resolves a test-owned `batchEntered` cell and then
+  awaits a test-owned `releaseGate`; the driver admits it via public
+  `Episode.sendReturn` and waits boundedly for `batchEntered`, so the active
+  batch is held.
+- **When:** while `releaseGate` is unresolved, the driver calls public
+  `Episode.sendReturn` for a second `ReturnItem` whose `.completion` callback
+  resolves a test-owned `secondDone` cell, records `second` and returns `none`;
+  it checks the bounded second `sendReturn` call returns `.ok` before release,
+  calls public `Episode.flush` boundedly and checks it completes before
+  release, and samples the `secondDone` and first-commit cells as unresolved.
+  The driver then resolves `releaseGate`, awaits the first-commit and
+  second-completion cells boundedly, and reads the recorded callback order.
+- **Then:** `second-return-admitted-before-release` holds when the public
+  `Episode.sendReturn` for the second item completed `.ok` before release;
+  `episode-controls-live-with-queued-return` holds when public `Episode.flush`
+  completed `.ok` before release with the second return offered;
+  `second-return-not-processed-before-release` holds when both the second
+  completion cell and first commit cell were unresolved while releaseGate was
+  held; and `queued-return-processed-after-release` holds when both were
+  unresolved before release, both cells resolve after release, and the recorded
+  callback order is `["first", "second"]`. Public outcomes, Join states and the
+  recorded order are compared by value, never printed text.
+
+**Why:** the return lane accepts another return item while the owner's active
+batch is held, and the owner must keep draining controls and read events so a
+public flush completes and the connection stays live; the active batch must
+still be the only processed batch, so the queued second completion cannot run
+before the gate is released, and release processes the first commit before the
+second completion. The public-operation outcome distinguishes a typed
+`Dispatch.Error` refusal from a bound-expiry watchdog result; a typed refusal
+is a wrong result, not a timeout, and fails the liveness relation. A return
+lane that refused admission while held, an owner loop that blocked on the held
+publication seam, a premature second completion, or a release that processed
+the queued return before the active batch would fail one of the four relations
+at the public episode surface.
+
+**Reachability (behavior preservation at item base; assertion red via staged
+cut).** The public Episode return boundary exists at the item base
+`9741d244888c7fb2ca4c12dcf5a937243497279c`, and the base also admitted a second
+return while a held batch ran, so the uncut base is a vacuous behavior
+preservation point rather than the red. The assertion-level red classification
+comes from an isolated staged-cut reconstruction that removes owner-liveness
+for controls and reads while an active batch is held; its cut and observations
+are recorded externally, and no reconstructed cut exists in the repository.

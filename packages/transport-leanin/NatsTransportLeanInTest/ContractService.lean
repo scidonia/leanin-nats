@@ -3746,17 +3746,38 @@ private def runDrainCancel : IO (List Relation) := do
   | .error error => throw (IO.userError s!"the cancellation scenario did not complete: {error}")
   | .ok observation => pure (drainCancelRelations observation)
 
-/-! ## D5: owner-loop liveness during a held owner-batch publication
+/-! ## D5: same-Episode progress during a held owner-batch publication
 
-The handler serves one exact subject and queues two side publications before
-returning its answer. With the publication gate armed, the owner return-batch
-computation parks before its first queued publication; the driver observes a
-public flush on the caller's own connection completing while that gate is held,
-then releases the gate for the three publication attempts and checks that the
-queued publications precede the answer on the responder connection. -/
+The responder serves two exact subjects on one `Service.start` responder
+episode. The first request's handler queues two side publications and returns
+its answer; with the publication gate armed, the owner return-batch computation
+parks before the first queued publication. While that gate is held, the driver
+issues a second request on the caller to the same responder episode. The second
+handler signals a test-owned entry and completion cell and returns an immediate
+distinct answer. Before the second request the driver arms public
+`Responder.nextFault` with one step on its own context, requiring that step to
+park on the open empty fault queue and retaining its exact handle, then races
+the second handler's entry cell against that same handle's completion: on a
+live owner the entry cell wins while the armed read remains parked; a
+connection stopped by the owner closes the fault queue and resolves the same
+handle `none` first, which fails the relation deterministically. After handler
+completion and held trace polling the driver samples the same handle's
+`Task.Join.value?` at the release checkpoint immediately before releasing the
+publication gate, requiring it still unresolved; it also samples that the
+second request remains unanswered and that no responder publication appears
+while held, then releases one permit per publication attempt and observes both
+answers in wire order on the responder connection. This scenario claims same-Episode read and owner-lane
+handler-admission progress while the batch is held, not that the second
+handler's return submission had already queued before release; queued-return
+admission is pinned by the `return-queued` contract. -/
 
 /-- The exact subject the held-batch handler serves. -/
 private def drainBatchSubject : String := "transport.leanin.service.drain.batch"
+
+/-- The second subject served by the same responder episode for the held-batch
+case. -/
+private def drainBatchSecondSubject : String :=
+  "transport.leanin.service.drain.batch.second"
 
 /-- The first queued side publication's subject. -/
 private def drainBatchSideA : String := "transport.leanin.service.drain.batch.side.a"
@@ -3767,8 +3788,15 @@ private def drainBatchSideB : String := "transport.leanin.service.drain.batch.si
 /-- The held-batch request's payload. -/
 private def drainBatchPayload : ByteArray := "transport-leanin held batch request".toUTF8
 
+/-- The second request's payload. -/
+private def drainBatchSecondPayload : ByteArray :=
+  "transport-leanin held batch second request".toUTF8
+
 /-- The answer's added bytes. -/
 private def drainBatchSuffix : ByteArray := " | batch".toUTF8
+
+/-- The second answer's added bytes. -/
+private def drainBatchSecondSuffix : ByteArray := " | batch second".toUTF8
 
 /-- The first queued side publication's bytes. -/
 private def drainBatchSidePayloadA : ByteArray := "transport-leanin held batch side a".toUTF8
@@ -3782,6 +3810,12 @@ private def drainBatchContract : Nats.Service.Contract where
   accepts := fun _ => true
   relates := fun request _ response => response = request ++ drainBatchSuffix
 
+/-- The second handler's contract: every payload is taken and the answer is this
+request's bytes plus the second suffix. -/
+private def drainBatchSecondContract : Nats.Service.Contract where
+  accepts := fun _ => true
+  relates := fun request _ response => response = request ++ drainBatchSecondSuffix
+
 /-- The held-batch handler: queue two side publications, then answer. -/
 private def drainBatchHandler : Nats.Service.Handler where
   subject := drainBatchSubject
@@ -3793,73 +3827,86 @@ private def drainBatchHandler : Nats.Service.Handler where
     publish drainBatchSideB drainBatchSidePayloadB
     pure ⟨{ headers := none, bytes := payload ++ drainBatchSuffix }, rfl⟩
 
-/-- The service routing the held-batch subject to its handler. -/
-private def drainBatchService : Nats.Service.Service where
+/-- The second handler on the same responder episode: signal entry and
+completion cells, then return an immediate distinct answer. -/
+private def drainBatchSecondHandler
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (entered completed : LeanIn.Task.Join Unit) :
+    Nats.Service.Handler where
+  subject := drainBatchSecondSubject
+  contract := drainBatchSecondContract
+  respond := fun payload _ _ => do
+    let _ ← LeanIn.Task.Join.resolveFirst? entered push ()
+    let response := payload ++ drainBatchSecondSuffix
+    let _ ← LeanIn.Task.Join.resolveFirst? completed push ()
+    pure ⟨{ headers := none, bytes := response }, by
+      simp [drainBatchSecondContract, response]⟩
+
+/-- The service routing the two held-batch subjects to their handlers on one
+responder episode. -/
+private def drainBatchService
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (secondEntered secondCompleted : LeanIn.Task.Join Unit) :
+    Nats.Service.Service where
   handlerFor := fun key =>
-    if key = drainBatchSubject then some drainBatchHandler else none
+    if key = drainBatchSubject then some drainBatchHandler
+    else if key = drainBatchSecondSubject then
+      some (drainBatchSecondHandler push secondEntered secondCompleted)
+    else none
   handlerFor_is_keyed := by
     intro key found h
-    by_cases hs : key = drainBatchSubject
-    · simp [hs] at h
+    by_cases h1 : key = drainBatchSubject
+    · simp [h1] at h
       cases h
-      rw [hs]
+      rw [h1]
       rfl
-    · simp [hs] at h
+    · by_cases h2 : key = drainBatchSecondSubject
+      · simp [h2] at h
+        cases h
+        rw [h2]
+        rfl
+      · simp [h1, h2] at h
 
-/-- Whether the parsed trace carries the caller's request `PUB` and, after it on
-that same accepted connection, the flush's `<<- [PING]` answered by
-`->> [PONG]`. -/
-private def callerFlushOnRequestConnection (rows : List TraceRow) (subject : String) :
-    Bool :=
-  let indexed := rows.zipIdx
-  match indexed.find? (fun (row, _) =>
-      match row.publication with
-      | some publication => publication.subject == subject && publication.reply.isSome
-      | none => false) with
-  | none => false
-  | some (requestRow, requestIndex) =>
-    let cid := requestRow.cid
-    match indexed.find? (fun (row, index) =>
-        index > requestIndex && row.cid == cid && row.text == "<<- [PING]") with
-    | none => false
-    | some (_, pingIndex) =>
-      indexed.any (fun (row, index) =>
-        index > pingIndex && row.cid == cid && row.text == "->> [PONG]")
-
-/-- Whether the trace read while the gate was held carries this request's `PUB`
-with a parsed reply field and no publication on the queued side subjects or on
-that reply field. -/
-private def drainBatchHeldAbsent (rows : List TraceRow) : Bool :=
+/-- The two caller request rows when the held trace carries both requests on the
+same accepted connection and no responder publication. -/
+private def drainBatchHeldRequests (rows : List TraceRow) :
+    Option (Publication × Publication) :=
   let publications := rows.filterMap TraceRow.publication
   match publications.find? (fun publication =>
       publication.subject == drainBatchSubject && publication.reply.isSome) with
-  | none => false
-  | some request =>
-    match request.reply with
-    | none => false
-    | some reply =>
-      publications.all fun publication =>
-        publication.subject != drainBatchSideA &&
-          publication.subject != drainBatchSideB &&
-          publication.subject != reply
+  | none => none
+  | some first =>
+    match publications.find? (fun publication =>
+        publication.subject == drainBatchSecondSubject && publication.reply.isSome) with
+    | none => none
+    | some second =>
+      let callerCid := first.cid
+      let onlyRequests := publications.all fun publication =>
+        publication.cid == callerCid && publication.reply.isSome &&
+          ((publication.subject == drainBatchSubject &&
+              publication.reply == first.reply) ||
+            (publication.subject == drainBatchSecondSubject &&
+              publication.reply == second.reply))
+      if first.cid == second.cid && onlyRequests then some (first, second) else none
 
 /-- Whether the post-release trace carries the two queued side publications in
-order before exactly one answer on the request's parsed reply field, all on the
+order before the first answer, and the second answer afterwards, all on the
 responder's distinct episode connection. -/
-private def drainBatchOrdered (rows : List TraceRow) : Bool :=
-  let publications := rows.filterMap TraceRow.publication
-  let requestRows := publications.filter (fun publication =>
-    publication.subject == drainBatchSubject && publication.reply.isSome)
-  match requestRows with
-  | [request] =>
-    match request.reply with
-    | none => false
-    | some reply =>
-      let answerRows := publications.filter (fun publication =>
-        publication.subject == reply)
-      match answerRows with
-      | [answer] =>
-        let episodeConnection := answer.cid
+private def drainBatchOrdered (heldRows rows : List TraceRow) : Bool :=
+  match drainBatchHeldRequests heldRows with
+  | none => false
+  | some (firstReq, secondReq) =>
+    match firstReq.reply, secondReq.reply with
+    | some reply1, some reply2 =>
+      let heldPubs := heldRows.filterMap TraceRow.publication
+      let publications := rows.filterMap TraceRow.publication
+      let answerRows1 := publications.filter (fun publication =>
+        publication.subject == reply1)
+      let answerRows2 := publications.filter (fun publication =>
+        publication.subject == reply2)
+      match answerRows1, answerRows2 with
+      | [answer1], [answer2] =>
+        let episodeConnection := answer1.cid
         let sideRowsA := publications.filter (fun publication =>
           publication.subject == drainBatchSideA && publication.reply.isNone &&
             publication.size == drainBatchSidePayloadA.size &&
@@ -3868,9 +3915,17 @@ private def drainBatchOrdered (rows : List TraceRow) : Bool :=
           publication.subject == drainBatchSideB && publication.reply.isNone &&
             publication.size == drainBatchSidePayloadB.size &&
             publication.cid == episodeConnection)
-        let requestIndex := publications.findIdx? (fun publication =>
-          publication.subject == drainBatchSubject && publication.reply.isSome &&
-            publication.cid == request.cid)
+        let firstAnswerOk := answer1.reply.isNone && answer1.headerSize == 0 &&
+          answer1.size == (drainBatchPayload ++ drainBatchSuffix).size &&
+          episodeConnection != firstReq.cid
+        let secondAnswerOk := answer2.reply.isNone && answer2.headerSize == 0 &&
+          answer2.size == (drainBatchSecondPayload ++ drainBatchSecondSuffix).size &&
+          answer2.cid == episodeConnection
+        let request1Index := publications.findIdx? (fun publication =>
+          publication.subject == drainBatchSubject && publication.reply == some reply1)
+        let request2Index := publications.findIdx? (fun publication =>
+          publication.subject == drainBatchSecondSubject &&
+            publication.reply == some reply2)
         let sideIndexA := publications.findIdx? (fun publication =>
           publication.subject == drainBatchSideA && publication.reply.isNone &&
             publication.size == drainBatchSidePayloadA.size &&
@@ -3879,44 +3934,86 @@ private def drainBatchOrdered (rows : List TraceRow) : Bool :=
           publication.subject == drainBatchSideB && publication.reply.isNone &&
             publication.size == drainBatchSidePayloadB.size &&
             publication.cid == episodeConnection)
-        let answerIndex := publications.findIdx? (fun publication =>
-          publication.subject == reply)
-        let answerBound := answer.reply.isNone && answer.headerSize == 0 &&
-          answer.size == (drainBatchPayload ++ drainBatchSuffix).size &&
-          episodeConnection != request.cid
-        let ordered := match requestIndex, sideIndexA, sideIndexB, answerIndex with
-          | some requestAt, some firstAt, some secondAt, some answerAt =>
-            requestAt < firstAt && firstAt < secondAt && secondAt < answerAt
-          | _, _, _, _ => false
-        sideRowsA.length == 1 && sideRowsB.length == 1 && answerRows.length == 1 &&
-          episodeConnection != request.cid && answerBound && ordered
-      | _ => false
-  | _ => false
+        let answerIndex1 := publications.findIdx? (fun publication =>
+          publication.subject == reply1)
+        let answerIndex2 := publications.findIdx? (fun publication =>
+          publication.subject == reply2)
+        let secondAnswerAbsentWhileHeld :=
+          !(heldPubs.any fun publication => publication.subject == reply2)
+        let ordered := match request1Index, request2Index, sideIndexA, sideIndexB,
+            answerIndex1, answerIndex2 with
+          | some request1At, some request2At, some firstAt, some secondAt,
+              some answer1At, some answer2At =>
+            request1At < request2At && request2At < firstAt && firstAt < secondAt &&
+              secondAt < answer1At && answer1At < answer2At
+          | _, _, _, _, _, _ => false
+        sideRowsA.length == 1 && sideRowsB.length == 1 &&
+          answerRows1.length == 1 && answerRows2.length == 1 &&
+          episodeConnection != firstReq.cid && firstAnswerOk && secondAnswerOk &&
+          secondAnswerAbsentWhileHeld && ordered
+      | _, _ => false
+    | _, _ => false
+
+/-- Start a real `Responder.nextFault` read and execute exactly one of its steps
+on the driver's own context, returning the handle its continuation resolves and
+whether that step parked.
+
+`nextFault` calls its continuation only when it has a fault or the queue's end,
+so a step that returns without delivering inspected the queue, found it open and
+empty, and registered the reader as a waiter. No producer exists at this point
+(the failing requests are issued only afterwards), so the registration is
+observed by the step's return alone, with no sleep and no scheduler assumption.
+
+The reader registers under the driver's own cancellation token and the returned
+handle carries that same token, so the parked reader stays live until the
+driver's run ends while the earlier bounded read's waiter, dead once its
+deadline fired, is pruned by the queue before any later fault is scheduled. -/
+private def parkFaultRead
+    (responder : Nats.Transport.LeanIn.Service.Responder) :
+    LeanIn.Task.Async (LeanIn.Task.Task (Option String) × Bool) :=
+  ⟨fun k ctx => do
+    let cell ← LeanIn.Task.Join.new
+    let delivered ← IO.mkRef false
+    (Nats.Transport.LeanIn.Service.Responder.nextFault responder).step
+      (fun result ctx' => do
+        delivered.set true
+        LeanIn.Task.Join.resolve cell ctx'.resume result)
+      ctx
+    let ran ← delivered.get
+    k (⟨cell, ctx.cancel⟩, !ran) ctx⟩
 
 /-- What the held-batch scenario observed through the public routes. -/
 private structure DrainBatchObservation where
   /-- The public service start result. -/
   start : Except Nats.Transport.LeanIn.ClientError Unit
-  /-- Whether the public request was issued. -/
-  requestIssued : Bool
   /-- Whether the publication gate reported its hold. -/
   gateEntered : Bool
-  /-- The caller's public flush settlement, awaited while the gate was held. -/
-  flushResult : Option (Except Nats.Transport.LeanIn.ClientError Unit)
-  /-- Whether the request was still unanswered while the gate was held. -/
-  requestPendingWhileHeld : Bool
+  /-- Which side of the entry/nextFault liveness race resolved first while held:
+  `"entered"`, `"none"` from `Responder.nextFault`, or `"fault"`. -/
+  raceWinner : String
+  /-- Whether the armed `nextFault` read handle was still unresolved at the
+  release checkpoint after handler completion and held trace polling. -/
+  nextFaultPendingWhileHeld : Bool
+  /-- Whether the second handler entered while the gate was held. -/
+  secondEnteredWhileHeld : Bool
+  /-- Whether the second handler completed while the gate was held. -/
+  secondCompletedWhileHeld : Bool
+  /-- Whether the second request was still unanswered while the gate was held. -/
+  secondPendingWhileHeld : Bool
   /-- The broker trace read while the gate was still held. -/
   heldRows : List TraceRow
-  /-- The request's settlement after the gate was released. -/
-  requestResult : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
-  /-- The broker trace read after the release and answer. -/
+  /-- The first request's settlement after the gate was released. -/
+  firstResult : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+  /-- The second request's settlement after the gate was released. -/
+  secondResult : Option (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+  /-- The broker trace read after the release and both answers. -/
   rows : List TraceRow
 
-/-- The held-batch scenario on the executor: the public `Service.start`
-handler route with the armed publication gate holding the first queued
-publication in the owner return batch; the caller flushes its own connection
-while the gate is held, then the gate releases the three publication attempts
-and the request settles with the queued-before-answer order preserved. -/
+/-- The held-batch scenario on the executor: one responder episode serves two
+subjects; the first request's owner-batch publication gate is held while the
+second request is admitted on the same episode, signals entry/completion and
+returns its distinct answer; then the gate releases one permit per publication
+attempt and both answers preserve the queued-before-answer order. -/
 private def drainBatchBody (executor : Runtime.Executor 1024) (live : Runtime.Clock)
     (gateHolder : IO.Ref (Option NatsTransport.Gate)) (broker : Broker) :
     Task.EAsync IO.Error DrainBatchObservation := do
@@ -3934,88 +4031,141 @@ private def drainBatchBody (executor : Runtime.Executor 1024) (live : Runtime.Cl
     | .ok client => pure client
   let gate ← liftIO NatsTransport.arm
   liftIO (gateHolder.set (some gate))
+  let secondEntered ← liftIO (LeanIn.Task.Join.new (α := Unit))
+  let secondCompleted ← liftIO (LeanIn.Task.Join.new (α := Unit))
+  let push := Runtime.sharedPush executor
   let startResult ← captureClient
-    (Nats.Transport.LeanIn.Service.start responder drainBatchService [drainBatchSubject])
+    (Nats.Transport.LeanIn.Service.start responder
+      (drainBatchService push secondEntered secondCompleted)
+      [drainBatchSubject, drainBatchSecondSubject])
   match startResult with
   | .error error =>
     let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close caller)
     let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close responder)
-    return { start := .error error, requestIssued := false, gateEntered := false,
-             flushResult := none, requestPendingWhileHeld := false, heldRows := [],
-             requestResult := none, rows := [] }
-  | .ok _running =>
-    let requestTask ← spawnClient
+    return { start := .error error, gateEntered := false, raceWinner := "",
+             nextFaultPendingWhileHeld := false,
+             secondEnteredWhileHeld := false, secondCompletedWhileHeld := false,
+             secondPendingWhileHeld := false, heldRows := [], firstResult := none,
+             secondResult := none, rows := [] }
+  | .ok running =>
+    let firstTask ← spawnClient
       (Nats.Transport.LeanIn.Client.request caller drainBatchSubject drainBatchPayload
         concurrencySlowRequestTimeoutMs)
     let holdEntered ← gateEntered live drainHandlerBound gate.publicationEntered
     unless holdEntered do
       throw (IO.userError "the publication gate did not report entry")
-    let flushTask ← spawnClient (Nats.Transport.LeanIn.Client.flush caller)
-    let flushResult ← waitBounded live drainIoBound (LeanIn.Task.Async.await flushTask)
+    let raceWinner ← liftIO (LeanIn.Task.Join.new (α := String))
+    let (nextFaultTask, nextFaultParked) ← liftA (parkFaultRead running)
+    unless nextFaultParked do
+      throw (IO.userError
+        "the armed nextFault read did not park on the open fault queue")
+    let enteredWatcher : LeanIn.Task.Async Unit :=
+      show LeanIn.Task.Async Unit from
+        ⟨fun k ctx => LeanIn.Task.Join.onReady secondEntered ctx fun _ ctx' => do
+          let _ ← LeanIn.Task.Join.resolveFirst? raceWinner push "entered"
+          k () ctx'⟩
+    let nextFaultWatcher : LeanIn.Task.Async Unit :=
+      show LeanIn.Task.Async Unit from
+        ⟨fun k ctx => LeanIn.Task.Join.onReady nextFaultTask.cell ctx fun outcome ctx' => do
+          let tag := match outcome with
+            | some _ => "fault"
+            | none => "none"
+          let _ ← LeanIn.Task.Join.resolveFirst? raceWinner push tag
+          k () ctx'⟩
+    let _ ← liftA (LeanIn.Task.Async.spawn enteredWatcher)
+    let _ ← liftA (LeanIn.Task.Async.spawn nextFaultWatcher)
+    let secondTask ← spawnClient
+      (Nats.Transport.LeanIn.Client.request caller drainBatchSecondSubject
+        drainBatchSecondPayload concurrencySlowRequestTimeoutMs)
+    let raceWinnerValue ← liftA
+      (show LeanIn.Task.Async String from
+        ⟨fun k ctx => LeanIn.Task.Join.onReady raceWinner ctx k⟩)
+    let secondEnteredWhileHeld := raceWinnerValue == "entered"
+    let secondCompletedWhileHeld ← if secondEnteredWhileHeld then do
+        let _ ← liftA
+          (show LeanIn.Task.Async Unit from
+            ⟨fun k ctx => LeanIn.Task.Join.onReady secondCompleted ctx k⟩)
+        pure true
+      else pure false
     let heldRows ← liftIO do
       pollTraceUntil broker ((← IO.monoMsNow) + drainEventBound)
-        (fun rows => callerFlushOnRequestConnection rows drainBatchSubject)
-    let requestPendingWhileHeld ← taskPending requestTask
+        (fun rows => (drainBatchHeldRequests rows).isSome)
+    let nextFaultValueAtRelease ← liftIO
+      (LeanIn.Task.Join.value? nextFaultTask.cell)
+    let nextFaultPendingWhileHeld := nextFaultValueAtRelease.isNone
+    let secondPendingWhileHeld ← taskPending secondTask
     -- One permit per publication attempt: the two queued side publications and
-    -- the answer. The gate is still fully held until this point.
+    -- the first answer for the held batch, then the second answer.
     liftIO (LeanIn.Task.Sync.Semaphore.release gate.publicationRelease
       (Runtime.sharedPush executor))
     liftIO (LeanIn.Task.Sync.Semaphore.release gate.publicationRelease
       (Runtime.sharedPush executor))
     liftIO (LeanIn.Task.Sync.Semaphore.release gate.publicationRelease
       (Runtime.sharedPush executor))
-    let requestResult ← waitBounded live drainAbruptBound (LeanIn.Task.Async.await requestTask)
+    liftIO (LeanIn.Task.Sync.Semaphore.release gate.publicationRelease
+      (Runtime.sharedPush executor))
+    let firstResult ← waitBounded live drainAbruptBound (LeanIn.Task.Async.await firstTask)
+    let secondResult ← waitBounded live drainAbruptBound (LeanIn.Task.Async.await secondTask)
     let rows ← liftIO do
-      match (heldRows.filterMap TraceRow.publication).find? (fun publication =>
-          publication.subject == drainBatchSubject && publication.reply.isSome) with
-      | some request =>
-        match request.reply with
-        | some reply =>
+      match drainBatchHeldRequests heldRows with
+      | none => pure heldRows
+      | some (firstReq, secondReq) =>
+        match firstReq.reply, secondReq.reply with
+        | some reply1, some reply2 =>
           pollTraceUntil broker ((← IO.monoMsNow) + drainEventBound * 2)
             (fun rows =>
               let publications := rows.filterMap TraceRow.publication
               publications.any (fun publication => publication.subject == drainBatchSideA) &&
               publications.any (fun publication => publication.subject == drainBatchSideB) &&
-              publications.any (fun publication => publication.subject == reply))
-        | none => pure []
-      | none => pure []
+              publications.any (fun publication => publication.subject == reply1) &&
+              publications.any (fun publication => publication.subject == reply2))
+        | _, _ => pure heldRows
     let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close caller)
     let _ ← waitBounded live drainIoBound (Nats.Transport.LeanIn.Client.close responder)
-    return { start := .ok (), requestIssued := true, gateEntered := holdEntered,
-             flushResult, requestPendingWhileHeld, heldRows, requestResult, rows }
+    return { start := .ok (), gateEntered := holdEntered, raceWinner := raceWinnerValue,
+             nextFaultPendingWhileHeld, secondEnteredWhileHeld, secondCompletedWhileHeld,
+             secondPendingWhileHeld, heldRows, firstResult, secondResult, rows }
 
-/-- The held-batch relations: the caller's flush completed while the gate still
-held the batch, and after release the held invocation answered only with its
-queued publications in order. -/
+/-- The held-batch relations: same-episode read and owner-lane handler-admission
+progress while the batch is held, and queued-before-answer followed by the
+second answer after release. -/
 private def drainBatchRelations (observation : DrainBatchObservation) :
     List Relation :=
-  let flushOk := match observation.flushResult with
-    | some (.ok ()) => true
-    | _ => false
-  let flushBound := callerFlushOnRequestConnection observation.heldRows drainBatchSubject
-  let heldAbsent := drainBatchHeldAbsent observation.heldRows
-  let ordered := drainBatchOrdered observation.rows
-  let answered := match observation.requestResult with
+  let heldAbsent := (drainBatchHeldRequests observation.heldRows).isSome
+  let ordered := drainBatchOrdered observation.heldRows observation.rows
+  let firstAnswered := match observation.firstResult with
     | some (.ok (.ok message)) =>
       message.payload.toByteArray == drainBatchPayload ++ drainBatchSuffix &&
         message.headers == none
     | _ => false
-  [ { name := "owner-live-during-held-batch",
-      holds := observation.gateEntered && flushOk && flushBound &&
-        observation.requestPendingWhileHeld && heldAbsent,
-      detail := s!"{renderStart observation.start}; the publication gate reported its \
-hold = {observation.gateEntered}; the caller's public flush completed before the gate was \
-released = {flushOk}; the parsed trace binds the flush's PING and PONG to the caller \
-client's own connection after this request's PUB = {flushBound}; the held request was \
-still unanswered = {observation.requestPendingWhileHeld}; while held the trace carried no \
-queued or answer publication on the responder = {heldAbsent}" },
+  let secondAnswered := match observation.secondResult with
+    | some (.ok (.ok message)) =>
+      message.payload.toByteArray == drainBatchSecondPayload ++ drainBatchSecondSuffix &&
+        message.headers == none
+    | _ => false
+  [ { name := "same-episode-progress-while-batch-held",
+      holds := observation.gateEntered && observation.raceWinner == "entered" &&
+        observation.nextFaultPendingWhileHeld && observation.secondEnteredWhileHeld &&
+        observation.secondCompletedWhileHeld && observation.secondPendingWhileHeld &&
+        heldAbsent,
+      detail := s!"{renderStart observation.start}; the publication gate held = \
+{observation.gateEntered}; liveness race winner = {repr observation.raceWinner} (expected \
+\"entered\"), armed nextFault read unresolved at release checkpoint = \
+{observation.nextFaultPendingWhileHeld}; while held \
+the second handler entered = {observation.secondEnteredWhileHeld} and completed = \
+{observation.secondCompletedWhileHeld}; the second request remained unanswered = \
+{observation.secondPendingWhileHeld}; the held trace carried both caller requests and no \
+responder publication = {heldAbsent}" },
     { name := "queued-before-answer-after-release",
-      holds := observation.gateEntered && observation.requestPendingWhileHeld &&
-        heldAbsent && answered && ordered,
-      detail := s!"the held invocation was still unanswered before release = \
-{observation.requestPendingWhileHeld} with no queued or answer publication on the wire = \
-{heldAbsent}; after release the request received this handler's answer = {answered}; the \
-parsed trace carried both queued publications in order before the answer on the \
+      holds := observation.gateEntered && observation.secondEnteredWhileHeld &&
+        observation.secondPendingWhileHeld && heldAbsent && firstAnswered &&
+        secondAnswered && ordered,
+      detail := s!"the second handler entered while held = \
+{observation.secondEnteredWhileHeld} and its request remained unanswered = \
+{observation.secondPendingWhileHeld} with no held responder publication = {heldAbsent}; after \
+release the first request received this handler's answer = {firstAnswered}, the second request \
+received its distinct answer = {secondAnswered}; the parsed trace carried both queued side \
+publications in order before the first answer and the second answer after release on the \
 responder's distinct connection = {ordered}" } ]
 
 /-- Run the held-batch scenario against one real broker. -/
@@ -4434,34 +4584,6 @@ private def nextFaultWithin (live : Runtime.Clock)
   match read with
   | some fault => pure (fault, true)
   | none => pure (none, false)
-
-/-- Start a real `Responder.nextFault` read and execute exactly one of its steps
-on the driver's own context, returning the handle its continuation resolves and
-whether that step parked.
-
-`nextFault` calls its continuation only when it has a fault or the queue's end,
-so a step that returns without delivering inspected the queue, found it open and
-empty, and registered the reader as a waiter. No producer exists at this point
-(the failing requests are issued only afterwards), so the registration is
-observed by the step's return alone, with no sleep and no scheduler assumption.
-
-The reader registers under the driver's own cancellation token and the returned
-handle carries that same token, so the parked reader stays live until the
-driver's run ends while the earlier bounded read's waiter, dead once its
-deadline fired, is pruned by the queue before any later fault is scheduled. -/
-private def parkFaultRead
-    (responder : Nats.Transport.LeanIn.Service.Responder) :
-    LeanIn.Task.Async (LeanIn.Task.Task (Option String) × Bool) :=
-  ⟨fun k ctx => do
-    let cell ← LeanIn.Task.Join.new
-    let delivered ← IO.mkRef false
-    (Nats.Transport.LeanIn.Service.Responder.nextFault responder).step
-      (fun result ctx' => do
-        delivered.set true
-        LeanIn.Task.Join.resolve cell ctx'.resume result)
-      ctx
-    let ran ← delivered.get
-    k (⟨cell, ctx.cancel⟩, !ran) ctx⟩
 
 /-- What the publication-failure scenario observed through the public routes. -/
 private structure PublicationFailureObservation where

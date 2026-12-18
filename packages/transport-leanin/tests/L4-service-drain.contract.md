@@ -307,62 +307,103 @@ for an adapter that left the work outstanding, so the `Then` includes the
 post-close drain settlement; neither an internal cancellation count nor a
 retrospective publication is claimed.
 
-### D5 — the owner loop stays live while an owner-batch publication is held
+### D5 — same-Episode progress while an owner-batch publication is held
 
 - **Actor:** a NATS application that starts distinct public TCP clients for a
   responder and a caller, arms the service's publication hold gate, calls
-  public `Nats.Transport.LeanIn.Service.start` on the responder for one exact
-  subject key whose handler queues two side publications and then returns this
-  request's answer, and issues public `Client.request` on the caller for that
-  key.
+  public `Nats.Transport.LeanIn.Service.start` on the responder for two exact
+  subject keys, arms public `Responder.nextFault` as a liveness probe after the
+  gate is held, issues a public `Client.request` for the first key whose
+  handler queues two side publications and then returns this request's answer,
+  and then, while that owner-batch publication is held, issues a public
+  `Client.request` for the second key on the same caller.
 - **Boundary:** two public clients against one real loopback `nats-server`
-  2.15.3: public `Client.start`, public `Service.start`, public `Client.request`
-  and public `Client.flush` at the application's side, audited through the
-  broker's own debug/trace log. The publication gate is the service's in-process
-  test seam in the owner return-batch computation before each publication
-  attempt: the batch computation releases `publicationEntered` and parks on
-  `publicationRelease` under its 20,000 ms watchdog until the driver supplies a
-  release permit. It is a fixture control, not the action boundary; no
-  owner-loop internal is asserted.
+  2.15.3: public `Client.start`, public `Service.start` with the two-subject
+  handler list, public `Responder.nextFault`, and public `Client.request` at
+  the caller's side, audited through the broker's own debug/trace log. The
+  publication gate is the
+  service's in-process test seam in the owner return-batch computation before
+  each publication attempt: the batch computation releases
+  `publicationEntered` and parks on `publicationRelease` under its 20,000 ms
+  watchdog until the driver supplies a release permit. It is a fixture control,
+  not the action boundary; no owner-loop internal is asserted.
 - **Given:** a broker whose listener the OS bound on loopback and whose trace
   log records each accepted connection and parsed command, including each
   connection's `PUB`/`HPUB` and its `PING`/`PONG`; both clients started on that
-  endpoint before the service, with `echo:false` negotiated; the handler's
+  endpoint before the service, with `echo:false` negotiated; the first handler's
   contract accepts every payload and its answer is this request's bytes plus
-  ` | batch`; its `respondWithPublish` queues side A with its own payload and
-  then side B with its own payload before returning that answer; the one armed
-  gate is consumed by the service start; the request deadline is 30,000 ms; the
-  driver waits at most 10,000 ms for the gate's hold signal, at most 5,000 ms
-  for the caller's flush and for the request after release, and at most 5,000
-  ms of broker trace polling for the flush and post-release publication rows.
-- **When:** the machine-less public service start returns a responder and the
-  caller spawns the request; once the publication gate signals its hold, while
-  that gate is still held, the application submits public `Client.flush` on the
-  caller client, awaits its result, polls the broker trace for the caller
-  connection's flush `PING`/`PONG`, samples whether the request is still
-  unanswered, and only then releases the gate once per publication attempt
-  (the two queued side publications and the answer); the driver awaits the
-  request and reads the post-release trace.
-- **Then:** the publication gate reported its hold, the caller's public flush
-  completed before the gate was released, the parsed trace binds that flush's
-  `PING` and `PONG` to the caller client's own accepted connection after this
-  request's `PUB`, the held request was still unanswered, and while the gate
-  was held the trace carried no queued or answer publication on the responder
-  (`owner-live-during-held-batch`); after release the request received this
-  handler's answer with no header block, and the parsed trace carried both
-  queued side publications in order before exactly one answer on the request's
-  parsed reply field, all on the responder's accepted connection distinct from
-  the caller's (`queued-before-answer-after-release`).
+  ` | batch`, while its `respondWithPublish` queues side A with its own payload
+  and then side B with its own payload before returning that answer; the second
+  subject's handler signals test-owned entry and completion cells and returns an
+  immediate distinct answer (its request's bytes plus ` | batch second`);
+  `Responder.nextFault` parks while the responder's fault queue is live and
+  resolves `none` when that queue closes; the one armed gate is consumed by the
+  service start; the request deadline is 30,000 ms; the driver arms
+  `Responder.nextFault` by executing one step on its own context and requires
+  that step to report parked on the open empty fault queue, retaining that same
+  read's `Task.Task (Option String)` handle for both the race and the release
+  checkpoint (no unarmed spawn); the driver waits at most 10,000 ms for the
+  gate's hold signal, the entry-cell vs same-handle completion race is awaited
+  without a per-event timeout assertion (a whole-run watchdog only guards the
+  run, never supplies a relation failure), and broker trace polling is bounded
+  with its sample judged by the relation.
+- **When:** the public service start returns a responder and the caller spawns
+  the first request; once the publication gate signals its hold, while that
+  gate is still held and before issuing the second request, the driver arms
+  public `Responder.nextFault` with a single step on its own context, requires
+  that step to park on the open empty fault queue, retains the exact returned
+  handle, issues the second request on the caller to the same responder
+  episode, and races the second handler's entry cell against that same handle's
+  completion. On the correct implementation the handler entry wins while the
+  armed read remains parked; after the second handler's completion cell and
+  after the broker trace has recorded both request `PUB` rows on the caller
+  connection, the driver samples that same handle's `Task.Join.value?` at the
+  release checkpoint immediately before releasing the gate and requires it
+  unresolved; it also samples whether the second request is still unanswered
+  and that the held trace carries no responder publication, and only then
+  releases the gate once per publication attempt (the two queued side
+  publications and answer for the first batch, plus the second answer); the
+  driver awaits both requests and reads the post-release trace.
+- **Then:** the publication gate reported its hold, the armed `nextFault` read
+  handle was still unresolved at the release checkpoint after handler
+  completion and held trace polling (and its completion lost the race to the
+  second handler entry), proving the responder stayed live throughout the held
+  interval while accepted work was held; the second handler entered and
+  completed while the gate was held, the second request was still unanswered,
+  and the trace bound to the caller connection carried both requests and no
+  responder side, queued or answer publication
+  (`same-episode-progress-while-batch-held`); after release the first request
+  received this handler's answer with no header block, the second request
+  received its distinct answer with no header block, and the parsed trace
+  carried both queued side publications in order before exactly one first
+  answer and the second answer after release on the responder's accepted
+  connection distinct from the caller's (`queued-before-answer-after-release`).
+  Each request, answer and publication row is bound to its parsed connection,
+  reply field and subject by value equality.
 
 **Why:** a drain must wait for accepted work without freezing the owner lane
-that keeps draining controls and read events; a batch computation that blocked
-the owner lane would still leave a drain pending, so the existing pending-drain
-relations cannot distinguish it. The caller's flush on its own connection completing while the gate is held, bound by the trace to that connection,
-shows the runtime and owner lane stayed live during the hold. Reading the trace
-while held shows no queued side publication or answer reached the wire before
-release, and the post-release order of both queued publications before the
-single answer on the responder's distinct connection shows the held invocation
-completed with queued-before-answer preserved.
+that keeps draining controls and read events on the same responder episode.
+`Responder.nextFault` is a deterministic public liveness witness: the armed
+read is stepped once and must park on the open empty fault queue, and the same
+handle is raced against the second handler's entry and sampled unresolved at
+the release checkpoint after handler completion and held trace polling. While
+the owner processes the same episode's read/control path the second handler
+enters before the fault queue closes and the same armed read stays pending at
+that release checkpoint, whereas an owner that stopped on the held active batch
+closes the fault queue and resolves the same handle `none` first, so the race
+resolves on a wrong typed public result without relying on a watchdog expiry.
+Admitting the second request through the same episode's owner-lane handler
+admission and completing its handler while the first return-batch publication
+seam is held shows the owner lane made progress on the same episode. This
+scenario does not claim that the second handler's return was queued before
+release: handler completion precedes the service's return submission, and
+queued-return admission while the batch is held is pinned by the companion
+`return-queued` contract at the public `Episode.sendReturn` boundary. The held
+trace carrying both requests and no responder publication shows the first batch
+did not publish while held and the second answer did not escape early; the
+post-release order of both queued publications before the first answer and the
+second answer after release shows the held invocation completed with
+queued-before-answer preserved.
 
 ### D6 — a blocking handler body leaves the owner lane live for a sibling
 
