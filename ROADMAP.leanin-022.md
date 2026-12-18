@@ -119,10 +119,10 @@ per-worker connections and records what remains of H1's surface.
 - Upstream LeanIn prerequisite: the public machine-awaitable
   current-worker/current-lane accessor pair (`Async.worker?`,
   `Async.currentOwnerLane?`) is `leanin#249` (O249, adopted into the 0.25
-  track, PR #245, running). U1/F1 use the downstream `Task.Async` accessor
-  over the public `Ctx` until it exists; if we require the supported LeanIn
-  surface instead, U1/F1 wait on that follow-up. It is an external
-  dependency, not an item in this DAG.
+  track, PR #245, running). Decision: U1/F1 do not wait for it - they use a
+  downstream `Task.Async` accessor over the public `Ctx` (isolated in one
+  small module) and backfill to the public accessors when #249 lands in a
+  later LeanIn bump. It is an external dependency, not an item in this DAG.
 - Service topology under per-worker connections: a logical service across
   workers is one local registration per worker's connection sharing a NATS
   queue group (the server picks exactly one worker per message; no per-subject
