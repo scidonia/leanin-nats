@@ -62,26 +62,26 @@ This roadmap converges `packages/transport-leanin` onto those primitives:
 | W2 | `ws`/`wss` service carriers | Assurance | All five service routes serve over `ws://` and `wss://` through the socket view and the per-worker connection engine; the scheme-refusal contract is re-derived red-first. |
 
 Dependency shape: B1 is the root. After B1, H1 and W1 run concurrently. U1
-consumes H1's HOFF surface and follows it. After U1, F1 and M1 run
-concurrently. W2 consumes W1's SOCKET and M1's COMPILED surfaces; S1 consumes
-M1's COMPILED and F1's ENGINE surfaces. F1, S1 and W2 share the service source
-and contract files and serialize as one component (F1 order 0, S1 order 20,
-W2 order 21), with W1 in that component only through its shared reader pages;
-all other overlap is advisory (distinct reader-page edits).
+shares the dispatch/service source and contract files with H1 and serializes
+after it (H1 order 10, U1 order 11). After U1, F1 and M1 run concurrently.
+W2 consumes W1's SOCKET and M1's COMPILED surfaces; S1 consumes M1's COMPILED
+and F1's ENGINE surfaces; F1 consumes U1's ENGINE surface. H1, U1, F1, S1 and
+W2 serialize as one component (orders 10, 11, 12, 20, 21), with W1 in that
+component only through its shared reader pages; all other overlap is advisory
+(distinct reader-page edits).
 
 H1 predates the per-worker connection decision: its lane-handoff result is
 retained as a reusable primitive (for any shared-connection or offload
 boundary), but under the per-worker model the core service path no longer
 needs the cross-lane dispatch it was built for; U1 reshapes the engine around
-per-worker connections and records what remains of H1's surface.
+per-worker connections and records what remains of H1's surface; H1 and U1
+share the same Dispatch/Service files and serialize, H1 first (not a
+consumption edge).
 
 ## 3. Interfaces
 
 - `PINS` (owner B1): the LeanIn v0.22.1 / sc-http-lean v0.23.0 / sc_tls
   v0.7.0 pin set. Every other item consumes it.
-- `HOFF` (owner H1): the dispatch handoff surface on the LeanIn lane-handoff
-  primitives (`Dispatch.lean`). Consumed by U1 and S1 (U1 depends on H1 via
-  this interface; S1 inherits it transitively).
 - `ENGINE` (owner U1): the per-worker connection engine surface - the
   worker-bound connection, client operations and durable registrations
   (`Client.lean`, `Dispatch.lean`). Consumed by M1, F1, S1, W2.
@@ -182,14 +182,6 @@ per-worker connections and records what remains of H1's surface.
       ]
     },
     {
-      "id": "HOFF",
-      "name": "dispatch handoff surface on the LeanIn lane-handoff primitives",
-      "owner": "H1",
-      "surface": [
-        "packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean"
-      ]
-    },
-    {
       "id": "ENGINE",
       "name": "per-worker connection engine surface: worker-bound connection, client operations and durable registrations",
       "owner": "U1",
@@ -275,8 +267,9 @@ per-worker connections and records what remains of H1's surface.
         "docs/architecture.md",
         "code_map/boundaries.md"
       ],
-      "overlap": "advisory",
-      "overlapNote": "packages/transport-leanin/README.md, docs/architecture.md and code_map/boundaries.md are shared with W1, M1, F1 and S1 as distinct reader-page edits (advisory: no shared construct); Dispatch.lean and Service.lean are shared with U1, which consumes HOFF via dependsOn H1 and runs after H1",
+      "overlap": "serialize",
+      "order": 10,
+      "overlapNote": "H1 shares Dispatch.lean, Service.lean, S3Gate.lean, ContractDispatch.lean, DispatchPeers.lean, ContractService.lean, ServicePeers.lean, L7-dispatch-model.contract.md, L4-service*.contract.md, packages/transport-leanin/README.md, docs/architecture.md and code_map/boundaries.md with U1, F1, S1 and W2 (and the two reader pages with W1); H1 lands first (order 10; U1 11, F1 12, S1 20, W2 21). The same Dispatch/Service handoff and route constructs are rewritten by U1, F1, S1 and W2 and cannot be split without stranding the existing single-module dispatch code; concurrent landing would collide semantically, so serialize rather than split or land concurrently",
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
@@ -292,11 +285,10 @@ per-worker connections and records what remains of H1's surface.
       "title": "One connection engine per worker: client and service work on the worker's connection",
       "outcome": "Each NATS-using worker owns one born-pinned connection with its own Nats.Client.Session, reconnect policy and owner-lane loop, dialled by a long-lived pinned body on that worker through Runtime.connectPinned (an outer retry loop re-dials per episode and consumes the typed .done/.lost PinnedBodyExit). The worker's connection serves both client operations (publish, request/reply, pull subscriptions, fetch, JetStream, flush, events) and durable handler registrations; service registrations are per-worker instances, load-balanced across worker connections by NATS queue groups (separate subscriptions for fan-out), with ordered/stateful services on one worker's connection. Ordinary messages need no cross-worker handoff: read, protocol parse, session state, pending request/reply state, subscription queues and handler execution run on the connection's worker; worker identity is read at the use site from Ctx.currentOwnerLane? (executor token + normalized worker; a downstream Task.Async accessor over the public Ctx until LeanIn exports a public machine-awaitable accessor), a program-owned table keyed by it selects the worker's connection, unbound contexts fail loudly, request/subscription tasks are pinned to their worker, and fire-and-forget publish may use the current worker's connection. The single-owner dispatch engine (Dispatch.lean homes/return channel/blocking pools) and the separate Client.lean live engine are retired in favour of this per-worker connection engine; worker/executor stop surfaces as .lost/closed on that worker's connection, and reconnect is per worker connection.",
       "dependsOn": [
-        "H1"
+        "B1"
       ],
       "consumes": [
-        "PINS",
-        "HOFF"
+        "PINS"
       ],
       "ownedPaths": [
         "packages/transport-leanin/NatsTransport/LeanIn/Client.lean",
@@ -340,8 +332,9 @@ per-worker connections and records what remains of H1's surface.
         "code_map/boundaries.md",
         "examples"
       ],
-      "overlap": "advisory",
-      "overlapNote": "packages/transport-leanin/README.md, docs/architecture.md, code_map/boundaries.md, README.md, AGENTS.md, packages/README.md and examples are shared with W1, M1, F1 and S1 as distinct reader-page/example edits (advisory where the peer is advisory); U1's shared Dispatch.lean/Service.lean changes are ordered after H1 because U1 consumes HOFF, and M1/F1 depend on U1",
+      "overlap": "serialize",
+      "order": 11,
+      "overlapNote": "U1 shares Dispatch.lean, Service.lean, S3Gate.lean, ContractDispatch.lean, DispatchPeers.lean, ContractService.lean, ServicePeers.lean, L7-dispatch-model.contract.md, L4-service*.contract.md, packages/transport-leanin/README.md, docs/architecture.md, code_map/boundaries.md, README.md, AGENTS.md, packages/README.md and examples with H1, F1, S1 and W2 (and reader pages with W1/M1); U1 lands after H1 (order 10 -> 11) and before F1 (12), S1 (20), W2 (21). The per-worker engine replaces the same Dispatch/Service constructs H1/F1/S1/W2 rewrite; those files cannot be split while both changes are in flight and concurrent landing would collide semantically, so serialize rather than split or land concurrently",
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
@@ -438,8 +431,9 @@ per-worker connections and records what remains of H1's surface.
         "scripts/check.sh",
         "examples"
       ],
-      "overlap": "advisory",
-      "overlapNote": "F1 shares Service.lean, ContractService.lean, ServicePeers.lean, L4-service.contract.md, README.md, AGENTS.md, packages/transport-leanin/README.md, docs/architecture.md and examples with W2; F1 lands before W2 (order 0 vs 21). The service route files cannot be split while both items rewrite the same handler/route registration construct, and concurrent landing would collide semantically (W2 routes ws/wss through F1's worker-bound handles), so serialize rather than split or land concurrently",
+      "overlap": "serialize",
+      "order": 12,
+      "overlapNote": "F1 shares Service.lean, ContractService.lean, ServicePeers.lean, L4-service*.contract.md, packages/transport-leanin/README.md, README.md, AGENTS.md, docs/architecture.md, code_map/overview.md, code_map/boundaries.md and examples with H1, U1, S1 and W2; F1 lands after U1 (order 12) and before S1 (20) and W2 (21). The service route and handle-registration constructs cannot be split while those changes are in flight and concurrent landing would collide semantically (S1's handler capabilities and W2's ws/wss routes use F1's worker-bound handles), so serialize rather than split or land concurrently",
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
@@ -461,7 +455,6 @@ per-worker connections and records what remains of H1's surface.
       ],
       "consumes": [
         "PINS",
-        "HOFF",
         "ENGINE",
         "COMPILED"
       ],
@@ -483,7 +476,7 @@ per-worker connections and records what remains of H1's surface.
       ],
       "overlap": "serialize",
       "order": 20,
-      "overlapNote": "S1 shares Service.lean, Dispatch.lean, ContractService.lean, ServicePeers.lean, L4-service*.contract.md, packages/transport-leanin/README.md, AGENTS.md and docs/architecture.md with W2, and README/architecture with W1; S1 lands before W2 (order 20 vs 21). The service route and dispatch files hold the same handler-execution and route-dispatch constructs, so they cannot be split without duplicating that wiring, and concurrent landing with W2 would collide semantically (W2's ws/wss path uses S1's handler capability path), so serialize rather than split or land concurrently",
+      "overlapNote": "S1 shares Service.lean, Dispatch.lean, ContractService.lean, ServicePeers.lean, L4-service*.contract.md, packages/transport-leanin/README.md, AGENTS.md and docs/architecture.md with H1, U1, F1 and W2, and README/architecture with W1; S1 lands at order 20 after H1 (10), U1 (11) and F1 (12), and before W2 (21). The service route and dispatch files hold the same handler-execution and route-dispatch constructs, so they cannot be split without duplicating that wiring, and concurrent landing with W2 would collide semantically (W2's ws/wss path uses S1's handler capability path), so serialize rather than split or land concurrently",
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
@@ -570,7 +563,7 @@ per-worker connections and records what remains of H1's surface.
       ],
       "overlap": "serialize",
       "order": 21,
-      "overlapNote": "W2 shares Service.lean, Dispatch.lean, ContractService.lean, ServicePeers.lean, ContractDispatch.lean, DispatchPeers.lean, L4-service*.contract.md, L7-dispatch-model.contract.md, packages/transport-leanin/README.md, README.md, AGENTS.md and docs/architecture.md with F1 and S1; W2 lands after F1 (order 0) and S1 (order 20), at order 21. The scheme-refusal and dispatch-route sections are the same lines F1's worker-bound handles and S1's handler capabilities rewrite; splitting out the ws/wss glue would strand the scheme code, and concurrent landing would collide semantically (W2 depends on F1's handles and S1's handler path), so serialize rather than split or land concurrently",
+      "overlapNote": "W2 shares Service.lean, Dispatch.lean, ContractService.lean, ServicePeers.lean, ContractDispatch.lean, DispatchPeers.lean, L4-service*.contract.md, L7-dispatch-model.contract.md, packages/transport-leanin/README.md, README.md, AGENTS.md and docs/architecture.md with H1, U1, F1 and S1; W2 lands at order 21 after H1 (10), U1 (11), F1 (12) and S1 (20). The scheme-refusal and dispatch-route sections are the same lines F1's worker-bound handles and S1's handler capabilities rewrite; splitting out the ws/wss glue would strand the scheme code, and concurrent landing would collide semantically (W2 depends on F1's handles and S1's handler path), so serialize rather than split or land concurrently",
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
