@@ -4,6 +4,7 @@ import Nats.Connection
 import Nats.Headers
 import Nats.Msg
 import NatsTransport.LeanIn.Tls
+import NatsTransport.S3Gate
 import LeanIn.Net.Tcp
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Net
@@ -98,8 +99,9 @@ strict owner wake target built from the calling step's recorded owner route (or
 a strict wrapper over its shared route), announces home readiness, awaits owner
 work on the handoff, takes one data batch, and returns the message; `ack`
 announces home completion and settles the taken item's in-flight count, while
-unsubscribe and episode teardown destroy the handoff so a parked or later `take`
-returns `none`. A shared subscription has no per-subscription order promise:
+unsubscribe and episode teardown seal both admission cuts so a parked or later
+`take` drains any already accepted message before observing closure and
+returning `none`. A shared subscription has no per-subscription order promise:
 the owner rotates over ready lane homes and withholds the head when no worker is
 ready.
 
@@ -161,9 +163,16 @@ within one ordered batch; a finished batch signals `Control.batchDone` on
 **Teardown.** Terminal teardown seals both handoffs' admission cuts (waking
 parked producers with `.closed`), fails queued control callers, discards
 residual return items, settles all taken in-flight counts, destroys both
-handoffs, closes and drains retained delivery homes and shared handler lanes
-(awaiting their typed exits and stopping their executors), and closes the
-strict `SharedWake` owner registration last.
+handoffs, closes and drains retained delivery homes and cancels active shared
+handler lane steps (awaiting their typed exits and stopping their executors),
+collects already-completed bound-worker shutdown failures without waiting for
+pending background shutdown tasks, and closes the strict `SharedWake` owner
+registration last. Live bound-worker cleanup failures are queued for the
+owner-lane `observeSubscription` fault observation; failures arriving after the
+control lane closes, or still undrained at terminal close, are retained and
+returned by `Episode.takeWorkerCleanupFaults`, the post-close read-only
+observation path. A synchronously blocking handler that never returns remains
+the base executor-stop limit.
 
 The module is transport-only: it re-hosts `Nats.Client.Session` and
 `Nats.Client.Recovery` over the pure core modules and does not import or rewire
@@ -498,7 +507,9 @@ structure ReturnItem where
 
 /-- One typed fault scoped to a subscription home. A handler computation that
 fails is reported as one of these for the delivery it was running; the
-subscription stays registered and keeps receiving. -/
+subscription stays registered and keeps receiving. Bound-worker cleanup
+failures use the same shape: live ones reach `observeSubscription`, and
+retained ones are returned by `Episode.takeWorkerCleanupFaults` after close. -/
 structure SubscriptionFault where
  sid : String
  message : String
@@ -554,9 +565,16 @@ private structure SharedOffer where
   message : Nats.Msg
   handler : DeliveryHandler
 
+/-- A bound home's shared shutdown ownership claim: the worker handle and the
+one-shot claim bit survive every copied subscription record so repeatedly
+closing/unsubscribing/terminating the same home schedules shutdown once. -/
+private structure BoundWorkerClaim where
+  worker : LeanIn.Runtime.ExternalWorker
+  claimed : Std.Mutex Bool
+
 /-- A subscription home owned by the episode. A pull record owns the
 capacity-one handoff its caller receives from; a bound push home owns its
-external worker; a shared record is served by the shared pool. -/
+external worker claim; a shared record is served by the shared pool. -/
 private structure SubscriptionRecord where
   sid : String
   /-- The push handler when one exists; `none` for a caller-owned pull home. -/
@@ -568,9 +586,10 @@ private structure SubscriptionRecord where
   pull : Option (Handoff Nats.Msg Unit) := none
   ready : Bool := false
   inFlight : Bool := false
-  /-- The external worker of a bound push home, so a blocking handler body
-  runs on its own dedicated OS thread, never on the connection owner lane. -/
-  handlerWorker : Option LeanIn.Runtime.ExternalWorker := none
+  /-- The shared claim handle of a bound push home's external worker, so a
+  blocking handler body runs on its own dedicated OS thread off the owner lane
+  and repeated close paths transfer that worker to cleanup exactly once. -/
+  handlerWorker : Option BoundWorkerClaim := none
   /-- How many rising-edge slow-consumer reports this episode observed for the
   subscription. Observation data only; no runtime decision reads it. -/
   slowConsumerReports : Nat := 0
@@ -589,6 +608,9 @@ private structure SharedWorker where
   home : LeanIn.Runtime.ParkedLane.Home SharedOffer Unit
   /-- The attached lane loop handle, observed and awaited on pool teardown. -/
   lane : LeanIn.Runtime.ParkedLane.Lane Unit
+  /-- Durable signal resolved by the carrier exit hook after this worker's
+  carrier shift ends, including post-attachment exits. -/
+  carrierExit : LeanIn.Task.Join Unit
   /-- Stop and join this worker's fixed single-worker handler executor. -/
   stop : IO Unit
   ready : Bool := false
@@ -665,6 +687,20 @@ private structure Resources where
   /-- Teardown handles for the fixed shared handler pool, created lazily on the
   first shared subscription and cleared on terminal pool teardown. -/
   sharedTeardown : Std.Mutex (Option SharedPool)
+  /-- Background `ExternalWorker.shutdownAndWait` tasks of closed or retired
+  bound homes, each tagged with its sid. Pending tasks and completed failures
+  are retained only while live; completed `.ok ()` tasks are reaped during live
+  operation. The terminal scan consumes and clears all handles without waiting,
+  surfacing completed failures once; detached pending tasks report late faults
+  independently through the retained ledger. -/
+  boundShutdowns : Std.Mutex (List (String × _root_.Task (Except IO.Error Unit)))
+  /-- Actual `ExternalWorker.shutdownAndWait` failures queued by background
+  cleanup tasks for owner-lane delivery into the live subscription fault
+  observation (`observeSubscription` faults/lastFault). -/
+  boundWorkerFaults : Std.Mutex (List SubscriptionFault)
+  /-- Retained typed bound-worker cleanup faults that survive episode close;
+  drained by `Episode.takeWorkerCleanupFaults`. -/
+  workerCleanupFaults : Std.Mutex (List SubscriptionFault)
   /-- Foreign-safe push onto the owner worker derived from the retained strict
   owner wake route; used to deliver owner-lane continuation cells from handler
   lanes before terminal teardown closes the registration. -/
@@ -736,7 +772,7 @@ private def runDeliveryHandler (resources : Resources)
         handlerCtx
     catch error =>
       let _ ← LeanIn.Task.Join.resolveFirst? outcomeCell ctx.resume (.error error)
-    LeanIn.Task.Join.onReady outcomeCell ctx (fun outcome _ => do
+    let finish (outcome : Except IO.Error Unit) : IO Unit := do
       let item : ReturnItem :=
         match outcome with
         | .ok () =>
@@ -744,8 +780,23 @@ private def runDeliveryHandler (resources : Resources)
         | .error error =>
             { correlation := correlation, publications := [],
               outcome := .fault (handlerFaultText error) }
-      (sendReturnItem resources.controls resources.returns item).step
-        (fun _ _ => k () ctx) ctx)⟩
+      try
+        (sendReturnItem resources.controls resources.returns item).step
+          (fun _ _ => k () ctx) ctx
+      catch error =>
+        -- A failure while sending the normal ack/fault is converted into the
+        -- normal scoped fault item; only a failure to report that fault reaches
+        -- the worker's infrastructure failure path (which teardown surfaces).
+        let faultItem : ReturnItem :=
+          { correlation := correlation, publications := [],
+            outcome := .fault (handlerFaultText error) }
+        try
+          (sendReturnItem resources.controls resources.returns faultItem).step
+            (fun _ _ => k () ctx) ctx
+        catch fallbackError =>
+          throw (IO.userError
+            s!"{handlerFaultText error}; scoped fault return failed: {handlerFaultText fallbackError}")
+    LeanIn.Task.Join.onReady outcomeCell ctx (fun outcome _ => finish outcome)⟩
 
 /-- Run one bound-home handler body on its dedicated external-worker thread,
 then send its ack or scoped fault on the return lane. -/
@@ -859,6 +910,11 @@ private def pinnedAsync {α : Type} (a : LeanIn.Task.Async α) : Owner α :=
 private def pinnedIO {α : Type} (act : IO α) : Owner α :=
   pinnedAsync (LeanIn.Task.Async.ofIO act)
 
+/-- Run a fallible `IO` action on the owner lane, carrying its `IO.Error` as a
+value so the owner control path can resolve a typed reply and roll back. -/
+private def pinnedIOCatch {α : Type} (act : IO α) : Owner (Except IO.Error α) :=
+  pinnedIO (try pure (.ok (← act)) catch error => pure (.error error))
+
 /-- Resolve a `Join` cell from the owner lane, first-writer-wins so an owner
 that stopped is never reported a second time. -/
 private def pinnedResolve {α : Type} (cell : LeanIn.Task.Join α) (value : α) :
@@ -909,13 +965,71 @@ private def sendOwnerEvent (queue : @& Handoff Unit Control) (item : Control) :
 route creates when its first shared subscription arrives. -/
 private def sharedWorkerCount : Nat := 4
 
+/-- Unwind one partially created shared worker, preserving the originating
+setup error alongside any cleanup failure. -/
+private def unwindSharedSetup
+    (home : LeanIn.Runtime.ParkedLane.Home SharedOffer Unit)
+    (stop : Option (IO Unit)) (cause : IO.Error) : IO IO.Error := do
+  let mut result := cause
+  try
+    LeanIn.Runtime.ParkedLane.Home.cancel home
+      (.userError "dispatch: shared handler pool setup failed")
+  catch error =>
+    result := .userError
+      s!"{handlerFaultText result}; shared home cancel failed: {handlerFaultText error}"
+  match stop with
+  | some stopAction =>
+      try stopAction
+      catch error =>
+        result := .userError
+          s!"{handlerFaultText result}; shared executor stop failed: {handlerFaultText error}"
+  | none => pure ()
+  pure result
+
 /-- Create one fixed handler lane: a capacity-one `ParkedLane.Home` attached
-from a runtime step on its own single-worker handler executor lane. -/
+from a runtime step on its own single-worker handler executor lane. Any partial
+acquisition is unwound before the originating error is rethrown. -/
 private def createSharedWorker (resources : Resources) (id : Nat) : Owner SharedWorker := do
-  let home ← pinnedIO
+  let homeResult ← pinnedIOCatch
     (LeanIn.Runtime.ParkedLane.Home.new (α := SharedOffer) (β := Unit) 1)
-  let executor ← pinnedIO (LeanIn.Sched.Executor.new LeanIn.Task.Item 1024 1)
-  let carriers ← pinnedIO (LeanIn.Runtime.startCarriers executor 1)
+  let home ← match homeResult with
+    | .ok home => pure home
+    | .error error => throw error
+  let executorResult ← pinnedIOCatch
+    (LeanIn.Sched.Executor.new LeanIn.Task.Item 1024 1)
+  let executor ← match executorResult with
+    | .ok executor => pure executor
+    | .error error =>
+        let final ← pinnedIO (unwindSharedSetup home none error)
+        throw final
+  let readyResult ← pinnedIOCatch
+    (LeanIn.Task.Join.new :
+      IO (LeanIn.Task.Join (Except IO.Error (LeanIn.Runtime.ParkedLane.Lane Unit))))
+  let readyCell ← match readyResult with
+    | .ok cell => pure cell
+    | .error error =>
+        let final ← pinnedIO (unwindSharedSetup home none error)
+        throw final
+  let carrierExitResult ← pinnedIOCatch
+    (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let carrierExitCell ← match carrierExitResult with
+    | .ok cell => pure cell
+    | .error error =>
+        let final ← pinnedIO (unwindSharedSetup home none error)
+        throw final
+  let carrierExit : Nat → IO Unit := fun _ => do
+    let _ ← LeanIn.Task.Join.resolveFirst? readyCell resources.offerPush
+      (.error (.userError
+        "dispatch: shared handler carrier exited before handler lane attachment"))
+    let _ ← LeanIn.Task.Join.resolveFirst? carrierExitCell resources.offerPush ()
+    pure ()
+  let carriersResult ← pinnedIOCatch
+    (LeanIn.Runtime.startCarriersFromOnExit executor 0 1 carrierExit)
+  let carriers ← match carriersResult with
+    | .ok carriers => pure carriers
+    | .error error =>
+        let final ← pinnedIO (unwindSharedSetup home none error)
+        throw final
   let stop : IO Unit := do
     LeanIn.Runtime.Carriers.stop carriers
     LeanIn.Runtime.Carriers.join carriers
@@ -925,33 +1039,126 @@ private def createSharedWorker (resources : Resources) (id : Nat) : Owner Shared
       let _ ← LeanIn.Task.EAsync.ofAsync
         (runDeliveryHandler resources (.worker id) offer.handler offer.message)
       pure (.continue ())
-  let readyCell ← pinnedIO (LeanIn.Task.Join.new :
-    IO (LeanIn.Task.Join (Except IO.Error (LeanIn.Runtime.ParkedLane.Lane Unit))))
   let attachTask : LeanIn.Task.Async Unit :=
-    ⟨fun k ctx =>
-      (LeanIn.Runtime.ParkedLane.attach home step).step
-        (fun result _ => do
-          let _ ← LeanIn.Task.Join.resolveFirst? readyCell resources.offerPush result
-          k () ctx) ctx⟩
-  let _ ← pinnedIO (LeanIn.Runtime.spawnShared executor attachTask)
-  let _ ← pinnedIO LeanIn.Runtime.wakeOwnerLoops
-  let attached ← pinnedAsync
-    (show LeanIn.Task.Async (Except IO.Error (LeanIn.Runtime.ParkedLane.Lane Unit)) from
-      ⟨fun k ctx => LeanIn.Task.Join.onReady readyCell ctx k⟩)
-  match attached with
-  | .ok lane =>
-      pure { id := id, home := home, lane := lane, stop := stop,
-             ready := true, currentSid := none }
-  | .error error => do
-      let _ ← pinnedIO (try stop catch _ => pure ())
-      throw error
+    ⟨fun k ctx => do
+      try
+        (LeanIn.Runtime.ParkedLane.attach home step).step
+          (fun result _ => do
+            let _ ← LeanIn.Task.Join.resolveFirst? readyCell resources.offerPush result
+            k () ctx) ctx
+      catch error => do
+        let _ ← LeanIn.Task.Join.resolveFirst? readyCell resources.offerPush (.error error)
+        k () ctx⟩
+  let spawnResult ← pinnedIOCatch do
+    let _ ← LeanIn.Runtime.spawnShared executor attachTask
+    LeanIn.Runtime.wakeOwnerLoops
+  match spawnResult with
+  | .error error =>
+      let final ← pinnedIO (unwindSharedSetup home (some stop) error)
+      throw final
+  | .ok () =>
+      let attached ← pinnedAsync
+        (show LeanIn.Task.Async (Except IO.Error (LeanIn.Runtime.ParkedLane.Lane Unit)) from
+          ⟨fun k ctx => LeanIn.Task.Join.onReady readyCell ctx k⟩)
+      match attached with
+      | .ok lane =>
+          pure { id := id, home := home, lane := lane,
+                 carrierExit := carrierExitCell, stop := stop,
+                 ready := true, currentSid := none }
+      | .error error =>
+          let final ← pinnedIO (unwindSharedSetup home (some stop) error)
+          throw final
+
+private def mergeIOFailures : Option IO.Error → Option IO.Error → Option IO.Error
+  | none, second => second
+  | first, none => first
+  | some first, some second =>
+      some (.userError s!"{handlerFaultText first}; {handlerFaultText second}")
+
+/-- Race the attached lane's typed exit against the carrier exit signal. A lane
+exit wins first-wins when it settles; `.failed` becomes a worker failure while
+`.cancelled`/`.closed` are accepted teardown exits. If the carrier exits first,
+the sole carrier died before the lane child could publish its exit, so that
+failure is reported explicitly instead of waiting forever. -/
+private def awaitSharedWorkerExit (resources : Resources) (worker : SharedWorker) :
+    LeanIn.Task.Async (Option String) :=
+  ⟨fun k ctx => do
+      try
+        let resultCell ← (LeanIn.Task.Join.new :
+          IO (LeanIn.Task.Join (Option (LeanIn.Runtime.ParkedLane.Exit Unit))))
+        (awaitViaOwner resources
+          (LeanIn.Runtime.ParkedLane.Lane.awaitExit worker.lane)).step
+          (fun exit _ => do
+            let _ ← LeanIn.Task.Join.resolveFirst? resultCell resources.offerPush
+              (some exit)
+            pure ()) ctx
+        LeanIn.Task.Join.onReady worker.carrierExit ctx (fun () _ => do
+          let _ ← LeanIn.Task.Join.resolveFirst? resultCell resources.offerPush
+            (none : Option (LeanIn.Runtime.ParkedLane.Exit Unit))
+          pure ())
+        LeanIn.Task.Join.onReady resultCell ctx (fun outcome ctx' =>
+          match outcome with
+          | none =>
+              k (some s!"shared worker {worker.id} carrier exited before lane exit completed") ctx'
+          | some (.failed cause) =>
+              k (some s!"shared worker {worker.id} lane failed: {handlerFaultText cause}") ctx'
+          | some _ => k none ctx')
+      catch error =>
+        k (some s!"shared worker {worker.id} lane exit: {handlerFaultText error}") ctx⟩
+
+/-- Unwind one fully created shared worker during a later worker's setup
+failure: cancel its home, race its lane exit against carrier exit, then stop and
+join its executor. -/
+private def unwindSharedWorker (resources : Resources) (worker : SharedWorker) :
+    Owner (Option IO.Error) := do
+  let cancelResult ← pinnedIOCatch
+    (LeanIn.Runtime.ParkedLane.Home.cancel worker.home
+      (.userError "dispatch: shared handler pool setup failed"))
+  let exitFailure? ← pinnedAsync (awaitSharedWorkerExit resources worker)
+  let stopResult ← pinnedIOCatch worker.stop
+  let cancelError? := match cancelResult with
+    | .ok () => none
+    | .error error => some error
+  let exitError? := match exitFailure? with
+    | some message => some (.userError message)
+    | none => none
+  let stopError? := match stopResult with
+    | .ok () => none
+    | .error error => some error
+  pure (mergeIOFailures (mergeIOFailures cancelError? exitError?) stopError?)
+
+private partial def unwindSharedWorkers (resources : Resources)
+    (workers : List SharedWorker) : Owner (Option IO.Error) := do
+  match workers with
+  | [] => pure none
+  | worker :: rest =>
+      let first? ← unwindSharedWorker resources worker
+      let rest? ← unwindSharedWorkers resources rest
+      pure (match first?, rest? with
+        | some first, some second =>
+            some (.userError s!"{handlerFaultText first}; {handlerFaultText second}")
+        | some first, none => some first
+        | none, rest => rest)
 
 private partial def createSharedWorkers (resources : Resources) (id remaining : Nat)
     (acc : List SharedWorker) : Owner (List SharedWorker) := do
   if remaining == 0 then pure acc.reverse
   else
-    let worker ← createSharedWorker resources id
-    createSharedWorkers resources (id + 1) (remaining - 1) (worker :: acc)
+    let created ← try
+        let worker ← createSharedWorker resources id
+        pure (.ok worker : Except IO.Error SharedWorker)
+      catch error => pure (.error error)
+    match created with
+    | .ok worker =>
+        createSharedWorkers resources (id + 1) (remaining - 1) (worker :: acc)
+    | .error error => do
+        let cleanupResult? ← unwindSharedWorkers resources acc
+        let final := match cleanupResult? with
+          | some cleanupError =>
+              .userError
+                s!"{handlerFaultText error}; shared worker unwind failed: {handlerFaultText cleanupError}"
+          | none => error
+        throw final
 
 /-- Create the episode's fixed shared handler pool once, on the first shared
 subscription. Every worker is a capacity-one lane home attached to its own
@@ -975,6 +1182,110 @@ private def setSubscriptionFlags (engine : Engine) (sid : String)
       subscriptions := engine.subscriptions.map fun record =>
         if record.sid == sid then
           { record with ready := ready, inFlight := inFlight }
+        else record }
+
+/-- Reap successfully completed background bound-worker shutdown tasks; pending
+tasks and completed failure tasks stay in the tracker for later reporting. -/
+private partial def reapBoundShutdownList :
+    List (String × _root_.Task (Except IO.Error Unit)) →
+    IO (List (String × _root_.Task (Except IO.Error Unit)))
+  | [] => pure []
+  | entry :: rest => do
+      let keptRest ← reapBoundShutdownList rest
+      if ← IO.hasFinished entry.2 then
+        match ← IO.wait entry.2 with
+        | .ok () => pure keptRest
+        | .error _ => pure (entry :: keptRest)
+      else pure (entry :: keptRest)
+
+private def reapCompletedBoundShutdowns (resources : Resources) : IO Unit := do
+  let entries? ← resources.boundShutdowns.atomically do
+    let current ← get
+    if current.isEmpty then pure (none : Option (List (String × _root_.Task (Except IO.Error Unit))))
+    else
+      set ([] : List (String × _root_.Task (Except IO.Error Unit)))
+      pure (some current)
+  match entries? with
+  | none => pure ()
+  | some entries =>
+      let kept ← reapBoundShutdownList entries
+      if !kept.isEmpty then
+        resources.boundShutdowns.atomically do
+          modify (fun current => kept ++ current)
+      pure ()
+
+private def claimBoundWorkerShutdown (claim : BoundWorkerClaim) : IO Bool :=
+  claim.claimed.atomically do
+    let current ← get
+    if current then pure false
+    else
+      set true
+      pure true
+
+/-- Move any undrained live bound-worker fault events into the retained ledger
+that survives episode close. Atomic swap prevents loss or duplication. -/
+private def transferPendingWorkerFaults (resources : Resources) : IO Unit := do
+  let pending ← resources.boundWorkerFaults.atomically do
+    let current ← get
+    set ([] : List SubscriptionFault)
+    pure current
+  if !pending.isEmpty then
+    resources.workerCleanupFaults.atomically do
+      modify (fun retained => pending ++ retained)
+  pure ()
+
+/-- Run one bound home worker's shutdown off the owner lane exactly once for
+its shared claim handle and keep it in the cleanup tracker. A shutdown failure
+records one typed `SubscriptionFault` for live owner-lane observation
+(transferred to the retained ledger when the control lane is closed or the
+episode ends) and is rethrown in the background task so completed failures can
+be collected without waiting at terminal teardown. A one-shot S3Gate cleanup
+failure fixture, when armed, is consumed after a successful shutdown wait and
+released on this dedicated background thread before raising its message.
+Successful completed tasks are reaped during live operation. -/
+private def scheduleBoundWorkerShutdown (resources : Resources) (sid : String)
+    (claim : BoundWorkerClaim) : IO Unit := do
+  reapCompletedBoundShutdowns resources
+  if ← claimBoundWorkerShutdown claim then
+    let handle ← IO.asTask (do
+        try
+          LeanIn.Runtime.ExternalWorker.shutdownAndWait claim.worker
+          match ← NatsTransport.takeWorkerCleanupFailure? with
+          | some (message, release) =>
+              let _ ← IO.wait (IO.Promise.result? release)
+              throw (IO.userError message)
+          | none => pure ()
+        catch error =>
+          let fault : SubscriptionFault :=
+            { sid := sid, message := handlerFaultText error }
+          resources.boundWorkerFaults.atomically do
+            modify (fun entries => fault :: entries)
+          let wakeOutcome ← Handoff.tryOfferControl resources.controls .wake
+          match wakeOutcome with
+          | .closed => transferPendingWorkerFaults resources
+          | _ => pure ()
+          throw error) _root_.Task.Priority.dedicated
+    resources.boundShutdowns.atomically do
+      modify (fun entries => (sid, handle) :: entries)
+    pure ()
+  else pure ()
+
+/-- Retire a bound home after its external worker refuses admission: record one
+typed scoped fault for its sid, stop offering it, and leave the core queue head
+in place. The acquired worker handle has been transferred to the cleanup
+tracker, so the record clears it and repeated paths cannot reuse it. -/
+private def retireSubscriptionHome (engine : Engine) (sid : String)
+    (message : String) : Engine :=
+  { engine with
+      subscriptions := engine.subscriptions.map fun record =>
+        if record.sid == sid then
+          { record with
+              handler := none
+              handlerWorker := none
+              ready := false
+              inFlight := false
+              faults := record.faults + 1
+              lastFault := some { sid := sid, message := message } }
         else record }
 
 /-- Observe one subscription from the owner state without changing it. Returns
@@ -1026,6 +1337,40 @@ private def recordSubscriptionFault (engine : Engine) (sid : String)
               faults := record.faults + 1
               lastFault := some { sid := sid, message := message } }
         else record }
+
+/-- Record one asynchronously reported bound-worker cleanup/shutdown fault
+without reclaiming a retired home's readiness. Observation data only. -/
+private def recordWorkerShutdownFault (engine : Engine) (sid : String)
+    (message : String) : Engine :=
+  { engine with
+      subscriptions := engine.subscriptions.map fun record =>
+        if record.sid == sid then
+          { record with
+              faults := record.faults + 1
+              lastFault := some { sid := sid, message := message } }
+        else record }
+
+/-- Drain background bound-worker cleanup failures queued through the owner
+lane control event, reap successful completed shutdown tasks, and record the
+typed faults in the live subscription observation. -/
+private def drainBoundWorkerFaults (resources : Resources) (engine : Engine) :
+    IO Engine := do
+  reapCompletedBoundShutdowns resources
+  let entries ← resources.boundWorkerFaults.atomically do
+    let current ← get
+    set ([] : List SubscriptionFault)
+    pure current
+  let belongs (fault : SubscriptionFault) : Bool :=
+    engine.subscriptions.any (fun record => record.sid == fault.sid)
+  let liveFaults := entries.filter belongs
+  let orphaned := entries.filter (fun fault => !belongs fault)
+  if !orphaned.isEmpty then
+    resources.workerCleanupFaults.atomically do
+      modify (fun retained => orphaned ++ retained)
+  pure ((liveFaults.reverse).foldl
+    (fun engine fault =>
+      recordWorkerShutdownFault engine fault.sid fault.message)
+    engine)
 
 /-- Record one typed fault for the subscription a shared worker was running and
 return the worker to ready. -/
@@ -1100,17 +1445,22 @@ private def offerOne (resources : Resources) (engine : Engine) (sid : String) :
                   match record.handler with
                   | some handler =>
                       match record.handlerWorker with
-                      | some worker =>
+                      | some claim =>
                           let homeSid := record.sid
                           let task := handleBoundDelivery resources homeSid handler message
-                          let spawned ← try
-                              let _ ← LeanIn.Runtime.ExternalWorker.spawn worker task
-                              pure true
-                            catch _ => pure false
-                          if !spawned then pure (engine, false)
-                          else
-                            let (engine, _) := takeHead engine sid
-                            pure (setSubscriptionFlags engine sid false true, true)
+                          let spawned : Except IO.Error Unit ← try
+                              let _ ← LeanIn.Runtime.ExternalWorker.spawn claim.worker task
+                              pure (.ok ())
+                            catch error => pure (.error error)
+                          match spawned with
+                          | .ok () =>
+                              let (engine, _) := takeHead engine sid
+                              pure (setSubscriptionFlags engine sid false true, true)
+                          | .error error =>
+                              scheduleBoundWorkerShutdown resources sid claim
+                              let engine := retireSubscriptionHome engine sid
+                                (handlerFaultText error)
+                              pure (engine, false)
                       | none => pure (engine, false)
                   | none =>
                       match record.pull with
@@ -1178,27 +1528,30 @@ private def offerHeads (resources : Resources) (engine : Engine) : IO Engine :=
   offerHeadsInterests resources engine engine.session.interests false
 
 /-- Close a subscription's home when its subscription is withdrawn or the
-episode ends. A pull home's handoff is destroyed so a parked `take` wakes with
-`.closed` and returns `none`; a bound push home schedules its external worker's
-shutdown off the owner lane, so a held handler never blocks the owner and spawns
-after shutdown are refused. -/
-private def closeSubscriptionHome (record : SubscriptionRecord) : IO Unit := do
+episode ends. A pull home seals both admission cuts so an accepted message stays
+readable by `take`; a subsequent `take` observes closure and returns `none`, and
+the handoff is never destroyed here. A bound push home schedules its external
+worker's shutdown off the owner lane and tracks the background task; a shutdown
+failure is queued for live owner-lane `observeSubscription` faults, completed
+failures are collected without waiting at terminal teardown, and a pending task
+never holds close. -/
+private def closeSubscriptionHome (resources : Resources)
+    (record : SubscriptionRecord) : IO Unit := do
   match record.pull with
-  | some handoff => Handoff.destroy handoff
+  | some handoff =>
+      Handoff.sealData handoff
+      Handoff.sealControl handoff
   | none => pure ()
   match record.handlerWorker with
-  | some worker =>
-      let _ ← IO.asTask (LeanIn.Runtime.ExternalWorker.shutdownAndWait worker)
-        _root_.Task.Priority.dedicated
-      pure ()
+  | some claim => scheduleBoundWorkerShutdown resources record.sid claim
   | none => pure ()
 
 /-- Close every bound home and every shared handler lane home. Idempotent; used
 on subscription withdrawal and terminal episode end. -/
-private def closeDelivery (subscriptions : List SubscriptionRecord)
+private def closeDelivery (resources : Resources) (subscriptions : List SubscriptionRecord)
     (pool : Option SharedPool) : IO Unit := do
   for record in subscriptions do
-    closeSubscriptionHome record
+    closeSubscriptionHome resources record
   match pool with
   | none => pure ()
   | some shared =>
@@ -1207,10 +1560,10 @@ private def closeDelivery (subscriptions : List SubscriptionRecord)
 
 /-- Drop one subscription's home record and close its home, keeping the
 owner-only state advanced in one place. -/
-private def dropSubscription (engine : Engine) (sid : String) :
+private def dropSubscription (resources : Resources) (engine : Engine) (sid : String) :
     Owner Engine := do
   match engine.subscriptions.find? (fun record => record.sid == sid) with
-  | some record => pinnedIO (closeSubscriptionHome record)
+  | some record => pinnedIO (closeSubscriptionHome resources record)
   | none => pure ()
   pure { engine with
     subscriptions := engine.subscriptions.filter (fun record => record.sid != sid) }
@@ -1569,22 +1922,44 @@ private def applyFeed (pc : ByteTransport) (resources : Resources)
       | .stopped engine stop => pure (.stopped engine stop)
 
 /-- Create one subscription's home in the owner lane. A bound home gets one
-dedicated external worker; the shared pool is created once, by the owner, on
-the first shared subscription. -/
-private def registerHome (resources : Resources) (engine : Engine) (sid : String)
+dedicated external worker; the shared pool is created by the owner before the
+first shared subscription's wire effects. -/
+private def registerHome (_resources : Resources) (engine : Engine) (sid : String)
     (handler : DeliveryHandler) (placement : Placement) : Owner Engine := do
   match placement with
   | .bound =>
-      let worker ← pinnedIO LeanIn.Runtime.ExternalWorker.new
+      let claimedResult ← pinnedIOCatch (Std.Mutex.new false)
+      let claimed ← match claimedResult with
+        | .ok claimed => pure claimed
+        | .error error => throw error
+      let workerResult ← pinnedIOCatch LeanIn.Runtime.ExternalWorker.new
+      let worker ← match workerResult with
+        | .ok worker => pure worker
+        | .error error => throw error
+      let claim : BoundWorkerClaim := { worker := worker, claimed := claimed }
       let record : SubscriptionRecord :=
         { sid := sid, handler := some handler, affinity := .bound
-          ready := true, inFlight := false, handlerWorker := some worker }
+          ready := true, inFlight := false, handlerWorker := some claim }
       pure { engine with subscriptions := record :: engine.subscriptions }
   | .shared =>
-      let engine ← ensureSharedPool resources engine
       let record : SubscriptionRecord :=
         { sid := sid, handler := some handler, affinity := .shared }
       pure { engine with subscriptions := record :: engine.subscriptions }
+
+/-- Undo a session subscription whose home registration failed: remove its
+installed session interest and write the unsubscribe effects so no orphaned
+`SUB` or interest remains. -/
+private def rollbackSubscription (pc : ByteTransport) (engine : Engine)
+    (sid : String) : Owner StepOutcome := do
+  match Nats.Client.Session.unsubscribe engine.session sid with
+  | .error _ => pure (.live engine)
+  | .ok outcome =>
+      let engine := { engine with session := outcome.state }
+      match ← runEffects pc engine outcome.effects with
+      | .live engine =>
+          let engine ← settleFlushes engine
+          pure (.live engine)
+      | .stopped engine stop => pure (.stopped engine stop)
 
 /-- Apply one control item to the owner's session, write its effects in order,
 and resolve its caller only after those effects have run. The control item's
@@ -1594,22 +1969,58 @@ private def applyControl (pc : ByteTransport) (resources : Resources)
     (engine : Engine) (control : Control) : Owner StepOutcome := do
   match control with
   | .subscribe subject queueGroup options placement handler onRegistered cell =>
-      match Nats.Client.Session.subscribe engine.session subject queueGroup options with
+      let poolResult : Owner (Except Error Engine) := do
+        match placement with
+        | .bound => pure (.ok engine)
+        | .shared =>
+            match engine.sharedPool with
+            | some _ => pure (.ok engine)
+            | none =>
+                try
+                  let engine ← ensureSharedPool resources engine
+                  pure (.ok engine)
+                catch error =>
+                  pure (.error
+                    (.protocol s!"shared handler pool setup failed: {handlerFaultText error}"))
+      match ← poolResult with
       | .error error =>
-          let _ ← pinnedResolve cell (.error (.command error))
+          let _ ← pinnedResolve cell (.error error)
           pure (.live engine)
-      | .ok (sid, outcome) =>
-          let engine := { engine with session := outcome.state }
-          match ← runEffects pc engine outcome.effects with
-          | .live engine =>
-              let engine ← settleFlushes engine
-              let engine ← registerHome resources engine sid handler placement
-              let _ ← pinnedIO (onRegistered sid)
-              let _ ← pinnedResolve cell (.ok sid)
+      | .ok engine =>
+          match Nats.Client.Session.subscribe engine.session subject queueGroup options with
+          | .error error =>
+              let _ ← pinnedResolve cell (.error (.command error))
               pure (.live engine)
-          | .stopped engine stop =>
-              let _ ← pinnedResolve cell (.error (stopError stop))
-              pure (.stopped engine stop)
+          | .ok (sid, outcome) =>
+              let engine := { engine with session := outcome.state }
+              match ← runEffects pc engine outcome.effects with
+              | .live engine =>
+                  let engine ← settleFlushes engine
+                  let registered : Except IO.Error Engine ← try
+                      let engine ← registerHome resources engine sid handler placement
+                      pure (.ok engine)
+                    catch error => pure (.error error)
+                  match registered with
+                  | .error error =>
+                      let engine ← dropSubscription resources engine sid
+                      let rollback ← rollbackSubscription pc engine sid
+                      let _ ← pinnedResolve cell (.error
+                        (.protocol s!"subscription home registration failed: {handlerFaultText error}"))
+                      pure rollback
+                  | .ok engine =>
+                      match ← pinnedIOCatch (onRegistered sid) with
+                      | .ok () =>
+                          let _ ← pinnedResolve cell (.ok sid)
+                          pure (.live engine)
+                      | .error error =>
+                          let engine ← dropSubscription resources engine sid
+                          let rollback ← rollbackSubscription pc engine sid
+                          let _ ← pinnedResolve cell (.error
+                            (.protocol s!"subscription home registration failed: {handlerFaultText error}"))
+                          pure rollback
+              | .stopped engine stop =>
+                  let _ ← pinnedResolve cell (.error (stopError stop))
+                  pure (.stopped engine stop)
   | .subscribePull subject queueGroup options cell =>
       match Nats.Client.Session.subscribe engine.session subject queueGroup options with
       | .error error =>
@@ -1642,7 +2053,7 @@ private def applyControl (pc : ByteTransport) (resources : Resources)
           match ← runEffects pc engine outcome.effects with
           | .live engine =>
               let engine ← settleFlushes engine
-              let engine ← dropSubscription engine sid
+              let engine ← dropSubscription resources engine sid
               let _ ← pinnedIO onForgotten
               let _ ← pinnedResolve cell (.ok ())
               pure (.live engine)
@@ -1755,8 +2166,8 @@ reconcile the session on a loss, and return the body's typed outcome. A loss
 runs `Session.onLoss` so the next episode's session state retains its interests
 and the disconnect reset, and records the replacement state for the next
 handshake. -/
-private def finishStop (retained : IO.Ref Retained) (engine : Engine) (stop : Stop) :
-    Owner BodyExit := do
+private def finishStop (resources : Resources) (retained : IO.Ref Retained)
+    (engine : Engine) (stop : Stop) : Owner BodyExit := do
   let _ ← match engine.readerTask with
     | some task => ownerCancel task
     | none => pure ()
@@ -1766,12 +2177,12 @@ private def finishStop (retained : IO.Ref Retained) (engine : Engine) (stop : St
   match stop with
   | .ended =>
       let _ ← pinnedIO engine.hooks.onEnd
-      let _ ← pinnedIO (closeDelivery engine.subscriptions engine.sharedPool)
+      let _ ← pinnedIO (closeDelivery resources engine.subscriptions engine.sharedPool)
       let _ ← failWaiters engine .closed
       pure .ended
   | .protocol reason =>
       let _ ← pinnedIO engine.hooks.onEnd
-      let _ ← pinnedIO (closeDelivery engine.subscriptions engine.sharedPool)
+      let _ ← pinnedIO (closeDelivery resources engine.subscriptions engine.sharedPool)
       let _ ← failWaiters engine (.protocol reason)
       pure (.protocol reason)
   | .lost error =>
@@ -1890,14 +2301,15 @@ private partial def liveLoop (pc : ByteTransport) (readSize : UInt64)
     (resources : Resources) (retained : IO.Ref Retained) (engine : Engine)
     (outcomes : Std.Mutex (List ReadOutcome)) :
     Owner BodyExit := do
+  let engine ← pinnedIO (drainBoundWorkerFaults resources engine)
   let drained ← drainControlPrefix pc resources controlDrainCap engine
   let (engine, controlEmpty) ←
     match drained with
     | .stopped engine stop =>
-        let exit ← finishStop retained engine stop
+        let exit ← finishStop resources retained engine stop
         return exit
     | .closed engine =>
-        let exit ← finishStop retained engine .ended
+        let exit ← finishStop resources retained engine .ended
         return exit
     | .drained engine => pure (engine, true)
     | .capped engine => pure (engine, false)
@@ -1986,14 +2398,14 @@ private partial def liveLoop (pc : ByteTransport) (readSize : UInt64)
                 match ← applyFeed pc resources engine bytes with
                 | .live engine =>
                     liveLoop pc readSize resources retained engine outcomes
-                | .stopped engine stop => finishStop retained engine stop
+                | .stopped engine stop => finishStop resources retained engine stop
             | .eof =>
-                finishStop retained engine
+                finishStop resources retained engine
                   (.lost (.userError "the peer closed the connection"))
             | .stopped =>
-                finishStop retained engine
+                finishStop resources retained engine
                   (.lost (.userError "the connection owner's executor closed"))
-            | .failed error => finishStop retained engine (.lost error)
+            | .failed error => finishStop resources retained engine (.lost error)
         | none =>
             if !controlEmpty then
               liveLoop pc readSize resources retained engine outcomes
@@ -2005,8 +2417,8 @@ private partial def liveLoop (pc : ByteTransport) (readSize : UInt64)
                 match ← pinnedAsync (Handoff.awaitOwner resources.controls) with
                 | .work =>
                     liveLoop pc readSize resources retained engine outcomes
-                | .sealed => finishStop retained engine .ended
-                | .closed => finishStop retained engine .ended
+                | .sealed => finishStop resources retained engine .ended
+                | .closed => finishStop resources retained engine .ended
 
 /-- Read the greeting, write `CONNECT`, replay retained interests if this is a
 replacement, and wait for the handshake flush's `PONG`. A control item queued
@@ -2023,35 +2435,35 @@ private partial def handshakeLoop (pc : ByteTransport) (readSize : UInt64)
         (liveReader pc readSize resources outcomes)
       let engine := { engine with readerTask := some readerTask }
       liveLoop pc readSize resources retained engine outcomes
-  | .stopped engine stop => finishStop retained engine stop
+  | .stopped engine stop => finishStop resources retained engine stop
   | .read =>
       match ← readOnce pc readSize with
       | .data bytes =>
           match ← applyFeed pc resources engine bytes with
           | .live engine =>
               handshakeLoop pc readSize resources retained engine flushId?
-          | .stopped engine stop => finishStop retained engine stop
+          | .stopped engine stop => finishStop resources retained engine stop
       | .eof =>
-          finishStop retained engine
+          finishStop resources retained engine
             (.lost (.userError "the peer closed the connection during the handshake"))
       | .stopped =>
-          finishStop retained engine
+          finishStop resources retained engine
             (.lost (.userError "the connection owner's executor closed"))
-      | .failed error => finishStop retained engine (.lost error)
+      | .failed error => finishStop resources retained engine (.lost error)
   | .waitFlush engine id =>
       match ← readOnce pc readSize with
       | .data bytes =>
           match ← applyFeed pc resources engine bytes with
           | .live engine =>
               handshakeLoop pc readSize resources retained engine (some id)
-          | .stopped engine stop => finishStop retained engine stop
+          | .stopped engine stop => finishStop resources retained engine stop
       | .eof =>
-          finishStop retained engine
+          finishStop resources retained engine
             (.lost (.userError "the peer closed the connection during the handshake"))
       | .stopped =>
-          finishStop retained engine
+          finishStop resources retained engine
             (.lost (.userError "the connection owner's executor closed"))
-      | .failed error => finishStop retained engine (.lost error)
+      | .failed error => finishStop resources retained engine (.lost error)
 
 /-- One body for one connection episode over the selected byte transport. The
 body starts from the retained session state, completes the handshake (with
@@ -2182,54 +2594,188 @@ private def settleResidualInFlight {α γ : Type} (queue : @& Handoff α γ) :
     pure ()
   else pure ()
 
+private def renderCleanupFailures : List String → String
+  | [] => ""
+  | [one] => one
+  | one :: rest => s!"{one}; {renderCleanupFailures rest}"
+
+private def mergeCleanupFailures (parts : List (Option String)) : Option String :=
+  match parts.filterMap id with
+  | [] => none
+  | failures => some (renderCleanupFailures failures)
+
+private def ioCleanupCaught (label : String) (act : IO Unit) :
+    LeanIn.Task.Async (Option String) :=
+  LeanIn.Task.Async.ofIO (try
+      act
+      pure (none : Option String)
+    catch error =>
+      pure (some s!"{label}: {handlerFaultText error}"))
+
+private def asyncCleanupCaught (label : String) (act : LeanIn.Task.Async Unit) :
+    LeanIn.Task.Async (Option String) :=
+  ⟨fun k ctx => do
+      try
+        act.step (fun _ ctx' => k none ctx') ctx
+      catch error =>
+        k (some s!"{label}: {handlerFaultText error}") ctx⟩
+
+private def asyncOptionCleanupCaught (label : String)
+    (act : LeanIn.Task.Async (Option String)) : LeanIn.Task.Async (Option String) :=
+  ⟨fun k ctx => do
+      try
+        act.step
+          (fun result ctx' =>
+            k (match result with
+              | some failure => some s!"{label}: {failure}"
+              | none => none) ctx') ctx
+      catch error =>
+        k (some s!"{label}: {handlerFaultText error}") ctx⟩
+
 /-- Close every subscription home and shared handler lane home a terminal end
 leaves behind, from the retained state. Idempotent with the owner-lane cleanup
 `finishStop` already performed for a clean or protocol end. -/
-private def closeRetainedDelivery (retained : IO.Ref Retained) : LeanIn.Task.Async Unit := do
+private def closeRetainedDelivery (resources : Resources) (retained : IO.Ref Retained) :
+    LeanIn.Task.Async (Option String) := do
   let current ← LeanIn.Task.Async.ofIO retained.get
-  LeanIn.Task.Async.ofIO (closeDelivery current.subscriptions current.sharedPool)
+  LeanIn.Task.Async.ofIO (try
+      closeDelivery resources current.subscriptions current.sharedPool
+      pure (none : Option String)
+    catch error =>
+      pure (some s!"retained delivery close: {handlerFaultText error}"))
 
-/-- Close and drain every shared handler lane home, observe and await each
-lane's typed exit, then stop and join its dedicated single-worker handler
-executor. The teardown cell is cleared so repeated teardown is harmless. -/
-private def stopSharedPool (resources : Resources) : LeanIn.Task.Async Unit := do
+private partial def collectSharedCancelFailures :
+    List SharedWorker → LeanIn.Task.Async (List String)
+  | [] => pure []
+  | worker :: rest => do
+      let failure? ← LeanIn.Task.Async.ofIO (try
+          LeanIn.Runtime.ParkedLane.Home.cancel worker.home
+            (.userError "dispatch: shared handler lane closed at episode teardown")
+          pure (none : Option String)
+        catch error =>
+          pure (some s!"shared worker {worker.id} cancel: {handlerFaultText error}"))
+      let restFailures ← collectSharedCancelFailures rest
+      pure (match failure? with
+        | some failure => failure :: restFailures
+        | none => restFailures)
+
+private partial def collectSharedExitFailures (resources : Resources) :
+    List SharedWorker → LeanIn.Task.Async (List String)
+  | [] => pure []
+  | worker :: rest => do
+      let failure? ← awaitSharedWorkerExit resources worker
+      let restFailures ← collectSharedExitFailures resources rest
+      pure (match failure? with
+        | some failure => failure :: restFailures
+        | none => restFailures)
+
+private partial def collectSharedStopFailures :
+    List SharedWorker → LeanIn.Task.Async (List String)
+  | [] => pure []
+  | worker :: rest => do
+      let failure? ← LeanIn.Task.Async.ofIO (try
+          worker.stop
+          pure (none : Option String)
+        catch error =>
+          pure (some s!"shared worker {worker.id} executor stop: {handlerFaultText error}"))
+      let restFailures ← collectSharedStopFailures rest
+      pure (match failure? with
+        | some failure => failure :: restFailures
+        | none => restFailures)
+
+/-- Close shared handler lane homes for admission and cancel their active lane
+steps, then observe and await each lane's typed exit and stop/join its dedicated
+single-worker handler executor. Every worker's cancel, exit and stop phases are
+attempted even after an error, collecting failures instead of aborting; a
+synchronously blocking handler that never returns remains the base executor-stop
+limit. The teardown cell is cleared so repeated teardown is harmless. -/
+private def stopSharedPool (resources : Resources) : LeanIn.Task.Async (Option String) := do
   let pool? ← LeanIn.Task.Async.ofIO (resources.sharedTeardown.atomically do
     let current ← get
     set (none : Option SharedPool)
     pure current)
   match pool? with
-  | none => pure ()
-  | some pool =>
-      let _ ← pool.workers.forM fun worker =>
-        LeanIn.Task.Async.ofIO (LeanIn.Runtime.ParkedLane.Home.close worker.home)
-      let _ ← pool.workers.forM fun worker => do
-        let _ ← awaitViaOwner resources (LeanIn.Runtime.ParkedLane.Lane.awaitExit worker.lane)
-        pure ()
-      let _ ← pool.workers.forM fun worker =>
-        LeanIn.Task.Async.ofIO worker.stop
-      pure ()
+  | none => pure none
+  | some pool => do
+      let cancelFailures ← collectSharedCancelFailures pool.workers
+      let exitFailures ← collectSharedExitFailures resources pool.workers
+      let stopFailures ← collectSharedStopFailures pool.workers
+      match cancelFailures ++ exitFailures ++ stopFailures with
+      | [] => pure none
+      | failures => pure (some (renderCleanupFailures failures))
+
+private partial def inspectBoundShutdowns :
+    List (String × _root_.Task (Except IO.Error Unit)) → IO (List String)
+  | [] => pure []
+  | entry :: rest => do
+      let failures ← inspectBoundShutdowns rest
+      if ← IO.hasFinished entry.2 then
+        match ← IO.wait entry.2 with
+        | .ok () => pure failures
+        | .error error =>
+            pure (s!"{entry.1}: {handlerFaultText error}" :: failures)
+      else pure failures
+
+/-- Collect already-completed background bound-worker shutdown failures without
+waiting on pending tasks, consuming and clearing every retained shutdown handle.
+Pending tasks are detached: they never hold terminal close or `waitClosed`, and
+their late failures still reach the retained ledger independently. Live
+failures are reported through the owner-lane `observeSubscription` fault path
+and the retained ledger. -/
+private def collectCompletedBoundShutdownFailures (resources : Resources) :
+    LeanIn.Task.Async (Option String) := do
+  let entries ← LeanIn.Task.Async.ofIO (resources.boundShutdowns.atomically do
+    let current ← get
+    set ([] : List (String × _root_.Task (Except IO.Error Unit)))
+    pure current)
+  let failures ← LeanIn.Task.Async.ofIO (inspectBoundShutdowns entries)
+  match failures with
+  | [] => pure none
+  | failures => pure (some (renderCleanupFailures failures))
 
 /-- Seal both admission cuts so parked and later producers observe `.closed`,
 fail every queued control caller, discard residual return items, settle all
-taken in-flight work, destroy the handoff, close the strict owner wake
-registration, and release the delivery homes and handler pool. The seals wake
-parked producers; no offer is silently retained past the destroy. -/
+taken in-flight work, destroy the handoff, release the delivery homes and
+shared handler pool, move leftover live cleanup faults to the retained ledger,
+close the strict owner wake registration last, and report collected cleanup
+failure for the caller's teardown result. Every cleanup phase is attempted and
+collected so no cleanup exception prevents `closed` from being resolved. -/
 private def terminateResources (resources : Resources) (retained : IO.Ref Retained)
-    (error : Error) : LeanIn.Task.Async Unit := do
-  let _ ← LeanIn.Task.Async.ofIO (Handoff.sealControl resources.controls)
-  let _ ← LeanIn.Task.Async.ofIO (Handoff.sealData resources.controls)
-  let _ ← LeanIn.Task.Async.ofIO (Handoff.sealData resources.returns)
-  let _ ← LeanIn.Task.Async.ofIO (Handoff.sealControl resources.returns)
-  failQueuedControls resources error
-  discardQueuedReturns resources
-  settleResidualInFlight resources.controls
-  settleResidualInFlight resources.returns
-  let _ ← LeanIn.Task.Async.ofIO (Handoff.destroy resources.controls)
-  let _ ← LeanIn.Task.Async.ofIO (Handoff.destroy resources.returns)
-  closeRetainedDelivery retained
-  stopSharedPool resources
-  LeanIn.Task.Async.ofIO
+    (error : Error) : LeanIn.Task.Async (Option String) := do
+  let controlSealFailure? ← ioCleanupCaught "control seal"
+    (Handoff.sealControl resources.controls)
+  let controlDataSealFailure? ← ioCleanupCaught "control data seal"
+    (Handoff.sealData resources.controls)
+  let returnDataSealFailure? ← ioCleanupCaught "return data seal"
+    (Handoff.sealData resources.returns)
+  let returnControlSealFailure? ← ioCleanupCaught "return control seal"
+    (Handoff.sealControl resources.returns)
+  let queuedControlFailure? ← asyncCleanupCaught "queued control drain"
+    (failQueuedControls resources error)
+  let queuedReturnFailure? ← asyncCleanupCaught "queued return discard"
+    (discardQueuedReturns resources)
+  let controlSettleFailure? ← asyncCleanupCaught "control in-flight settle"
+    (settleResidualInFlight resources.controls)
+  let returnSettleFailure? ← asyncCleanupCaught "return in-flight settle"
+    (settleResidualInFlight resources.returns)
+  let controlDestroyFailure? ← ioCleanupCaught "control destroy"
+    (Handoff.destroy resources.controls)
+  let returnDestroyFailure? ← ioCleanupCaught "return destroy"
+    (Handoff.destroy resources.returns)
+  let retainedFailure? ← closeRetainedDelivery resources retained
+  let sharedFailure? ← stopSharedPool resources
+  let boundFailure? ← asyncOptionCleanupCaught "bound cleanup collection"
+    (collectCompletedBoundShutdownFailures resources)
+  let faultTransferFailure? ← ioCleanupCaught "cleanup fault transfer"
+    (transferPendingWorkerFaults resources)
+  let wakeFailure? ← ioCleanupCaught "wake registration close"
     (LeanIn.Runtime.WakeRegistration.close resources.wakeRegistration)
+  pure (mergeCleanupFailures
+    [controlSealFailure?, controlDataSealFailure?, returnDataSealFailure?,
+     returnControlSealFailure?, queuedControlFailure?, queuedReturnFailure?,
+     controlSettleFailure?, returnSettleFailure?, controlDestroyFailure?,
+     returnDestroyFailure?, retainedFailure?, sharedFailure?, boundFailure?,
+     faultTransferFailure?, wakeFailure?])
 
 private inductive AttemptResult where
   | dialFailure (failure : DialFailure)
@@ -2245,6 +2791,17 @@ private def flattenOwner {α : Type} : Except IO.Error (Except IO.Error α) -> E
 private def dialFailureCause : DialFailure -> IO.Error
   | .connect failure => connectFailureCause failure
   | .tls error => .userError (Error.message (.tls error))
+
+/-- Surface a worker-cleanup failure collected by terminal resource teardown
+as the episode's terminal typed error, keeping an already-failed terminal
+result unchanged. -/
+private def surfaceShutdownFailure (shutdownFailure? : Option String)
+    (outcome : Except Error ExitCause) : Except Error ExitCause :=
+  match outcome, shutdownFailure? with
+  | .error error, _ => .error error
+  | .ok _, some message =>
+      .error (.protocol s!"worker cleanup failed: {message}")
+  | .ok _, none => outcome
 
 /-- Run one connection attempt over the scheme-selected byte transport: dial,
 run the shared episode body, then close the carrier and classify the attempt's
@@ -2288,30 +2845,34 @@ private partial def retryLoop {cap : Nat} (_e : LeanIn.Runtime.Executor cap)
         if initial then
           match Nats.Client.Recovery.initialFailure policy (dialRetryEligible failure) with
           | .reportFailure =>
-              terminateResources resources retained error
+              let shutdownFailure? ← terminateResources resources retained error
               resolveOnce resources.ready (.error error)
-              resolveOnce resources.closed (.error error)
+              resolveOnce resources.closed
+                (surfaceShutdownFailure shutdownFailure? (.error error))
           | .retryInitial =>
               sleepRetry clock policy
               loop false 1
         else
           match Nats.Client.Recovery.attemptFailed policy attempt with
           | .exhausted =>
-              terminateResources resources retained error
+              let shutdownFailure? ← terminateResources resources retained error
               resolveOnce resources.ready (.error error)
               resolveOnce resources.closed
-                (.ok (.connectionLost (dialFailureCause failure)))
+                (surfaceShutdownFailure shutdownFailure?
+                  (.ok (.connectionLost (dialFailureCause failure))))
           | .retry next =>
               sleepRetry clock policy
               loop false next
     | .ended =>
-        terminateResources resources retained .closed
+        let shutdownFailure? ← terminateResources resources retained .closed
         resolveOnce resources.ready (.error .closed)
-        resolveOnce resources.closed (.ok .bodyEnded)
+        resolveOnce resources.closed
+          (surfaceShutdownFailure shutdownFailure? (.ok .bodyEnded))
     | .protocol reason =>
-        terminateResources resources retained (.protocol reason)
+        let shutdownFailure? ← terminateResources resources retained (.protocol reason)
         resolveOnce resources.ready (.error (.protocol reason))
-        resolveOnce resources.closed (.ok (.protocolFailure reason))
+        resolveOnce resources.closed
+          (surfaceShutdownFailure shutdownFailure? (.ok (.protocolFailure reason)))
     | .lost cause =>
         let current ← LeanIn.Task.Async.ofIO retained.get
         if current.episodeEstablished then
@@ -2319,36 +2880,43 @@ private partial def retryLoop {cap : Nat} (_e : LeanIn.Runtime.Executor cap)
               (current.session.phase == .draining) with
           | .closeDraining =>
               let error := Error.connectionLost (.userError "nats: connection reconnecting")
-              terminateResources resources retained error
+              let shutdownFailure? ← terminateResources resources retained error
               resolveOnce resources.closed
-                (.ok (.connectionLost (.userError "nats: connection reconnecting")))
+                (surfaceShutdownFailure shutdownFailure?
+                  (.ok (.connectionLost (.userError "nats: connection reconnecting"))))
           | .closeTerminal =>
-              terminateResources resources retained (.connectionLost cause)
-              resolveOnce resources.closed (.ok (.connectionLost cause))
+              let shutdownFailure? ← terminateResources resources retained (.connectionLost cause)
+              resolveOnce resources.closed
+                (surfaceShutdownFailure shutdownFailure? (.ok (.connectionLost cause)))
           | .closeNoServers =>
               let error := Error.connectionLost
                 (.userError "nats: no servers available for connection")
-              terminateResources resources retained error
+              let shutdownFailure? ← terminateResources resources retained error
               resolveOnce resources.closed
-                (.ok (.connectionLost (.userError "nats: no servers available for connection")))
+                (surfaceShutdownFailure shutdownFailure?
+                  (.ok (.connectionLost (.userError "nats: no servers available for connection"))))
           | .reconnect =>
               sleepRetry clock policy
               loop false 1
         else if initial then
           match Nats.Client.Recovery.initialFailure policy true with
           | .reportFailure =>
-              terminateResources resources retained (.connectionLost cause)
+              let shutdownFailure? ← terminateResources resources retained
+                (.connectionLost cause)
               resolveOnce resources.ready (.error (.connectionLost cause))
-              resolveOnce resources.closed (.error (.connectionLost cause))
+              resolveOnce resources.closed
+                (surfaceShutdownFailure shutdownFailure? (.error (.connectionLost cause)))
           | .retryInitial =>
               sleepRetry clock policy
               loop false 1
         else
           match Nats.Client.Recovery.attemptFailed policy attempt with
           | .exhausted =>
-              terminateResources resources retained (.connectionLost cause)
+              let shutdownFailure? ← terminateResources resources retained
+                (.connectionLost cause)
               resolveOnce resources.ready (.error (.connectionLost cause))
-              resolveOnce resources.closed (.ok (.connectionLost cause))
+              resolveOnce resources.closed
+                (surfaceShutdownFailure shutdownFailure? (.ok (.connectionLost cause)))
           | .retry next =>
               sleepRetry clock policy
               loop false next
@@ -2364,6 +2932,7 @@ private structure EpisodeSpec where
   returns : ty → Handoff ReturnItem Unit
   ready : ty → LeanIn.Task.Join (Except Error Unit)
   closed : ty → LeanIn.Task.Join (Except Error ExitCause)
+  workerCleanupFaults : ty → Std.Mutex (List SubscriptionFault)
 
 private def episodeSpecImpl : EpisodeSpec where
   ty := Resources
@@ -2373,6 +2942,7 @@ private def episodeSpecImpl : EpisodeSpec where
   returns := fun resources => resources.returns
   ready := fun resources => resources.ready
   closed := fun resources => resources.closed
+  workerCleanupFaults := fun resources => resources.workerCleanupFaults
 
 private opaque episodeSpec : EpisodeSpec := episodeSpecImpl
 
@@ -2391,6 +2961,9 @@ private def ready (episode : Episode) : LeanIn.Task.Join (Except Error Unit) :=
   (episodeSpec).ready episode
 private def closed (episode : Episode) : LeanIn.Task.Join (Except Error ExitCause) :=
   (episodeSpec).closed episode
+private def workerCleanupFaults (episode : Episode) :
+    Std.Mutex (List SubscriptionFault) :=
+  (episodeSpec).workerCleanupFaults episode
 
 end Episode
 
@@ -2462,8 +3035,10 @@ until one offered message is available, take that message, and return
 `some message`.
 The first call attaches the caller's strict owner wake target to the handoff
 and announces the home's readiness to the owner; the owner holds at most one
-unacknowledged delivery in flight. Returns `none` once the home is closed. The
-caller runs its work and calls `ack` before calling `take` again.
+unacknowledged delivery in flight. An accepted message remains readable by
+`take` before closure is observed; a subsequent `take` after the home closes
+returns `none`. The caller runs its work and calls `ack` before calling `take`
+again.
 
 Generic subscription delivery is fire-and-forget: the message is delivered to
 the caller and the later `ack` only frees the home; no answer publication is
@@ -2483,16 +3058,23 @@ def take (subscription : PullSubscription) :
         let target := pullWakeTarget ctx
         let _ ← LeanIn.Task.Async.ofIO (Handoff.attachOwner core.handoff target)
         let sent ← sendOwnerEvent (Episode.controls core.episode) (.homeReady core.sid)
-        if !sent then pure none
-        else do
-          let message? ← takeLoop core
-          match message? with
-          | some message =>
-              LeanIn.Task.Async.ofIO (core.state.atomically do
-                let current ← get
-                set { current with hasUnacked := true })
-              pure (some message)
-          | none => pure none
+        let message? ←
+          if sent then takeLoop core
+          else
+            match ← LeanIn.Task.Async.ofIO (Handoff.takeDataBatch core.handoff 1) with
+            | .batch items =>
+                match items with
+                | message :: _ => pure (some message)
+                | [] => pure none
+            | .empty => pure none
+            | .closed => pure none
+        match message? with
+        | some message =>
+            LeanIn.Task.Async.ofIO (core.state.atomically do
+              let current ← get
+              set { current with hasUnacked := true })
+            pure (some message)
+        | none => pure none
       else do
         let message? ← takeLoop core
         match message? with
@@ -2599,9 +3181,16 @@ def startWithHooks {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Confi
   let retained ← liftIO (IO.mkRef
     ({ session := initial, needsReplay := false, episodeEstablished := false } : Retained))
   let sharedTeardown ← liftIO (Std.Mutex.new (none : Option SharedPool))
+  let boundShutdowns ← liftIO
+    (Std.Mutex.new ([] : List (String × _root_.Task (Except IO.Error Unit))))
+  let boundWorkerFaults ← liftIO
+    (Std.Mutex.new ([] : List SubscriptionFault))
+  let workerCleanupFaults ← liftIO
+    (Std.Mutex.new ([] : List SubscriptionFault))
   let resources : Resources :=
     { controls, returns, wakeRegistration := registration, ready, closed,
-      hooks := ownerHooks, sharedTeardown, offerPush }
+      hooks := ownerHooks, sharedTeardown, boundShutdowns,
+      boundWorkerFaults, workerCleanupFaults, offerPush }
   let episode : Episode := (episodeSpec).ofImpl resources
   LeanIn.Task.background
     (show LeanIn.Task.EAsync Error Unit from
@@ -2771,12 +3360,26 @@ def waitClosed (episode : Episode) : LeanIn.Task.EAsync Error ExitCause := do
   | .ok cause => pure cause
   | .error error => throw error
 
+/-- Drain the typed bound-worker cleanup faults retained for observation after
+or during the episode. This read-only ledger survives episode close; it returns
+only faults reported since the previous call, and later calls return only new
+ones. It changes no runtime decision. -/
+def takeWorkerCleanupFaults (episode : Episode) :
+    LeanIn.Task.Async (List SubscriptionFault) := do
+  let entries ← LeanIn.Task.Async.ofIO
+    ((Episode.workerCleanupFaults episode).atomically do
+      let current ← get
+      set ([] : List SubscriptionFault)
+      pure current)
+  pure entries.reverse
+
 end Episode
 
 namespace PullSubscription
 
-/-- Withdraw this pull subscription from the episode; its home handoff closes
-and any parked or later `take` returns `none`. -/
+/-- Withdraw this pull subscription from the episode; its home handoff seals
+admission so an already accepted message remains readable by `take` before a
+subsequent `take` observes closure and returns `none`. -/
 def unsubscribe (subscription : PullSubscription) :
     LeanIn.Task.EAsync Error Unit :=
   let core := core subscription

@@ -3,6 +3,7 @@ import LeanIn.Runtime.Time
 import Std.Sync.Mutex
 import NatsTransport.LeanIn.Dispatch
 import NatsTransport.LeanIn.Client
+import NatsTransport.S3Gate
 import NatsTransportLeanInTest.DispatchPeers
 
 /-!
@@ -3732,6 +3733,207 @@ private def runHoffSource : IO UInt32 := do
     (← IO.getStdout).flush
     return 2
 
+/-! ## `CLEANUP-FAULT` — retained post-close bound-worker cleanup fault -/
+
+/-- The one subject the bound subscription names. -/
+private def cleanupFaultSubject : String := "dispatch.cleanup-fault.subject"
+
+/-- The fixed worker-cleanup failure message armed through the S3Gate fixture. -/
+private def cleanupFaultMessage : String := "transport-leanin controlled worker cleanup failure"
+
+/-- The bounded poll attempts for the retained cleanup-fault drain. -/
+private def cleanupFaultPollAttempts : Nat := 1000
+
+/-- The bounded poll interval for the retained cleanup-fault drain. -/
+private def cleanupFaultPollMs : Nat := 5
+
+/-- A controlled loopback peer for the CLEANUP-FAULT scenario: completes the
+handshake and keeps the connection open until the episode closes. -/
+private structure CleanupFaultPeer where
+  listener : Runtime.Listener
+  port : UInt16
+
+/-- Bind a loopback listener on an ephemeral port. Nothing is served until
+`serve` runs on the scenario's carrier loop. -/
+private def CleanupFaultPeer.start : IO CleanupFaultPeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError
+        "ContractDispatch: the CLEANUP-FAULT loopback listener was bound to an IPv6 address")
+  pure { listener, port }
+
+/-- Read the client's command lines: answer the handshake `PING` with `PONG`
+and keep reading until the client closes. -/
+private partial def CleanupFaultPeer.readCommands (p : CleanupFaultPeer)
+    (hooks : Runtime.Hooks) (conn : Runtime.Conn) (buffer : ByteArray) :
+    Task.EAsync IO.Error Unit := do
+  match splitPeerLine buffer with
+  | some (line, rest) =>
+    if line == "PING" then do
+      let _ ← Runtime.Conn.send conn hooks peerPongLine
+      CleanupFaultPeer.readCommands p hooks conn rest
+    else
+      CleanupFaultPeer.readCommands p hooks conn rest
+  | none =>
+    match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
+    | .ok none => pure ()
+    | .ok (some bytes) =>
+      CleanupFaultPeer.readCommands p hooks conn (buffer ++ bytes)
+    | .error _ => pure ()
+
+/-- Serve one accepted connection: greet with `INFO` and read commands. -/
+private def CleanupFaultPeer.serveConnection (p : CleanupFaultPeer)
+    (hooks : Runtime.Hooks) (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  let _ ← Runtime.Conn.send conn hooks peerInfoLine
+  CleanupFaultPeer.readCommands p hooks conn ByteArray.empty
+
+/-- Accept connections until the runtime stops, serving each on its own task. -/
+private partial def CleanupFaultPeer.serve (p : CleanupFaultPeer)
+    (hooks : Runtime.Hooks) : Task.EAsync IO.Error Unit := do
+  let conn ← Runtime.Listener.accept p.listener hooks
+  let _ ← Task.MonadAsync.spawn (CleanupFaultPeer.serveConnection p hooks conn)
+  CleanupFaultPeer.serve p hooks
+
+/-- Run one public dispatch operation under the watchdog bound, capturing a
+typed failure or expiry as an assertion outcome rather than a setup error. -/
+private def cleanupFaultRunBounded {α : Type} (clock : Runtime.Clock)
+    (a : Task.EAsync Nats.Transport.LeanIn.Dispatch.Error α) (label : String) :
+    Task.EAsync IO.Error (Except String α) := do
+  match ← withWatchdog clock a with
+  | none => pure (.error s!"the {label} did not complete within the watchdog bound")
+  | some (.ok value) => pure (.ok value)
+  | some (.error error) =>
+    pure (.error s!"the {label} failed: {Nats.Transport.LeanIn.Dispatch.Error.message error}")
+
+/-- Drain the public post-close cleanup-fault ledger in the driver's failing
+layer. -/
+private def cleanupFaultTake (episode : Episode) :
+    Task.EAsync IO.Error (List SubscriptionFault) :=
+  Task.EAsync.ofAsync (Episode.takeWorkerCleanupFaults episode)
+
+/-- Poll the public cleanup-fault drain boundedly until it returns a nonempty
+list; expiry leaves the empty sample judged by the relation. -/
+private partial def cleanupFaultPoll (clock : Runtime.Clock) (episode : Episode)
+    (remaining : Nat) : Task.EAsync IO.Error (List SubscriptionFault) := do
+  let faults ← cleanupFaultTake episode
+  if !faults.isEmpty then pure faults
+  else if remaining == 0 then pure faults
+  else do
+    let pause : Task.EAsync IO.Error Unit := Task.EAsync.ofAsync
+      (Runtime.Time.sleep clock
+        (Std.Time.Millisecond.Offset.ofNat cleanupFaultPollMs))
+    pause
+    cleanupFaultPoll clock episode (remaining - 1)
+
+/-- Build the CLEANUP-FAULT relations from the pre-release drain, close and
+waitClosed outcomes, and the first and immediate second post-release drains. -/
+private def cleanupFaultRelations (sid : String)
+    (beforeRelease : List SubscriptionFault)
+    (closeOutcome : Except String Unit)
+    (closedOutcome : Except String ExitCause)
+    (firstDrain secondDrain : List SubscriptionFault) : List Relation :=
+  let faultMatch := match firstDrain with
+    | [fault] => fault.sid == sid && fault.message == cleanupFaultMessage
+    | _ => false
+  let closedBodyEnded := match closedOutcome with
+    | .ok cause => match exitShape cause with
+      | .bodyEnded => true
+      | _ => false
+    | .error _ => false
+  let closeOk := match closeOutcome with
+    | .ok () => closedBodyEnded && beforeRelease.isEmpty
+    | .error _ => false
+  let closeDetail := match closeOutcome, closedOutcome with
+    | .ok (), .ok cause =>
+      s!"Episode.close completed; Episode.waitClosed returned {(exitShape cause).render} before \
+release; takeWorkerCleanupFaults before release returned {repr beforeRelease}"
+    | .error message, _ =>
+      s!"Episode.close failed before release: {message}; before-release drain returned \
+{repr beforeRelease}"
+    | .ok (), .error message =>
+      s!"Episode.waitClosed failed before release: {message}; before-release drain returned \
+{repr beforeRelease}"
+  [ { name := "fault-retained-after-close",
+      holds := faultMatch,
+      detail := s!"first drain = {repr firstDrain}; expected exactly one SubscriptionFault with \
+sid {repr sid} and message {repr cleanupFaultMessage}" },
+    { name := "second-drain-empty",
+      holds := secondDrain.isEmpty,
+      detail := s!"immediate second drain = {repr secondDrain}; expected []" },
+    { name := "close-nonblocking",
+      holds := closeOk,
+      detail := closeDetail } ]
+
+/-- The CLEANUP-FAULT scenario body: start one episode, subscribe a bound
+subject, arm one S3Gate worker-cleanup failure, close nonblockingly, sample the
+pre-release drain, release the armed promise, poll the post-close drain until
+nonempty, and immediately drain once more. -/
+private def cleanupFaultBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (peer : CleanupFaultPeer) (hooks : Runtime.Hooks) (clock : Runtime.Clock) :
+    Task.EAsync IO.Error (List Relation) := do
+  let _ ← Task.MonadAsync.spawn (CleanupFaultPeer.serve peer hooks)
+  let config : Config :=
+    { address := Runtime.loopback peer.port
+      recovery := { allowReconnect := false } }
+  let episode ← boundedDispatch clock
+    (Nats.Transport.LeanIn.Dispatch.start executor config)
+  let handler : DeliveryHandler := fun _ => pure ()
+  let sid ← boundedDispatch clock
+    (Episode.subscribeWithHandler episode cleanupFaultSubject handler SubscriptionAffinity.bound)
+  let release ← arLiftIO (NatsTransport.armWorkerCleanupFailure cleanupFaultMessage)
+  let closeOutcome ← cleanupFaultRunBounded clock (Episode.close episode) "episode close"
+  let closedOutcome ← match closeOutcome with
+    | .ok () => cleanupFaultRunBounded clock (Episode.waitClosed episode) "episode waitClosed"
+    | .error message => pure (.error message)
+  let beforeRelease ← cleanupFaultTake episode
+  let _ ← arLiftIO (IO.Promise.resolve () release)
+  let firstDrain ← cleanupFaultPoll clock episode cleanupFaultPollAttempts
+  let secondDrain ← cleanupFaultTake episode
+  pure (cleanupFaultRelations sid beforeRelease closeOutcome closedOutcome firstDrain secondDrain)
+
+/-- Report the CLEANUP-FAULT relations with `CLEANUP-FAULT|` lines and the
+result line. -/
+private def reportCleanupFault (relations : List Relation) : IO UInt32 := do
+  for relation in relations do
+    IO.println s!"CLEANUP-FAULT|{relation.name}|{if relation.holds then "PASS" else "FAIL"}|\
+{relation.detail}"
+  let failed := relations.filter (fun relation => !relation.holds)
+  if failed.isEmpty then
+    IO.println s!"CLEANUP-FAULT|result|PASS|{relations.length} relations"
+  else
+    IO.println s!"CLEANUP-FAULT|result|FAIL|{failed.length} of {relations.length} relations failed"
+  (← IO.getStdout).flush
+  return if failed.isEmpty then 0 else 1
+
+/-- Report a CLEANUP-FAULT setup failure: the run never reached its
+observations. -/
+private def cleanupFaultSetupFailure (message : String) : IO UInt32 := do
+  IO.eprintln s!"CLEANUP-FAULT|setup|{message}"
+  (← IO.getStdout).flush
+  return 2
+
+/-- The `cleanup-fault` selector. -/
+private def runCleanupFault : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let outcome : Except IO.Error (List Relation) ←
+    try
+      try
+        Runtime.withCarrierLoop fun loop => do
+          let peer ← CleanupFaultPeer.start
+          let body : Task.EAsync IO.Error (List Relation) :=
+            cleanupFaultBody executor peer hooks clock
+          Runtime.runOn loop executor body
+      finally
+        stopRuntime "CLEANUP-FAULT"
+    catch error => pure (Except.error error)
+  match outcome with
+  | .error error => cleanupFaultSetupFailure s!"the scenario computation failed: {error}"
+  | .ok relations => reportCleanupFault relations
+
 end NatsTransportLeanInTest.ContractDispatch
 
 open NatsTransportLeanInTest.ContractDispatch
@@ -3751,6 +3953,7 @@ def main (args : List String) : IO UInt32 :=
   | ["hoff"] => runHoff
   | ["shared"] => runShared
   | ["hoff-source"] => runHoffSource
+  | ["cleanup-fault"] => runCleanupFault
   | selector => do
     IO.eprintln s!"EC|setup|unknown selector {selector}"
     return 2

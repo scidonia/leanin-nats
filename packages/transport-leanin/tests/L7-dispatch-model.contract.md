@@ -952,8 +952,8 @@ equivalent-exposure check named separately.
 Absence evidence (search detector over the extracted base package source):
 
 ```sh
-BASE=$(mktemp -d /tmp/h1-base.XXXXXX)
-git -C /home/maren/.omp/wt/leanin-022-H1 archive 9741d244888c7fb2ca4c12dcf5a937243497279c packages/transport-leanin/NatsTransport | tar -x -C "$BASE"
+BASE=$(mktemp -d)
+git archive 9741d244888c7fb2ca4c12dcf5a937243497279c packages/transport-leanin/NatsTransport | tar -x -C "$BASE"
 for term in 'def Handoff' 'namespace Handoff' 'structure Handoff' 'Handoff.new' 'def tryOffer' 'def takeDataBatch' 'def takeControl' 'def settleInFlight' 'def drainSettled' 'LaneHandoff'; do printf '%s=' "$term"; grep -RIn -- "$term" "$BASE/packages/transport-leanin/NatsTransport" | wc -l; done
 ```
 
@@ -1104,34 +1104,14 @@ Uncut run at `bc9f8811d00932cc0d1dc45e64dbbb6d1a9b9ac3` (vacuous pass): the
 new `shared` selector bytes compiled and ran with exit `0`, printing
 `SHARED|result|PASS|4 relations`.
 
-Cut reconstruction build and run (the copy reused the repository's pinned
-package dependencies and dev shell):
-
-```sh
-nix develop -c bash -c 'cd "$RECON/packages/transport-leanin" && lake build nats-transport-leanin-contract-dispatch nats-transport-leanin-contract-service'
-nix develop -c bash -c 'cd "$RECON/packages/transport-leanin" && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch shared'
-```
-
-The build exited `0`. The `shared` selector's own `Then` failed deterministically with exit `1`
-(recorded set empty, observation delivered count 0, completion cell not observed; no setup
-or watchdog failure line):
-
-```text
-SHARED|shared-delivery-multiset-equals-sent|FAIL|sent 6 payloads ["shared-1", "shared-2", "shared-3", "shared-4", "shared-5", "shared-6"]; recorded 0 []; completion cell observed = false; every sent payload recorded exactly once = false; missing ["shared-1", "shared-2", "shared-3", "shared-4", "shared-5", "shared-6"], duplicated [], unexpected []
-SHARED|shared-observation-counts|FAIL|expected sid "s1", received=6, delivered=6, dropped=0; observed: sid "s1" (subscribed "s1"), received=6, delivered=0, dropped=0, queued=6, inFlight=false
-SHARED|shared-flush-completes|PASS|the public episode flush completed
-SHARED|shared-close-body-ended|PASS|close completed; waitClosed returned bodyEnded
-SHARED|result|FAIL|2 of 4 relations failed
-```
-
-Inertness on the cut copy: every existing dispatch and service selector exited
-`0` with no `FAIL` row (no existing selector uses `.shared`). The dispatch
-selectors ran `ar`, `ha`, `hc`, `hb`, `hw`, `hf`, `hq`, `hd`, `ec` at relation
-counts `5`, `4`, `1`, `2`, `3`, `4`, `3`, `2`, `3`; `hoff` reported 26
-relations passing. The service selectors ran `service`, `service-without-hp4`,
-`machine`, `drain`, `failure`, `wildcard`, `overlap` at printed row counts
-`51`, `40`, `13`, `27`, `21`, `9`, `9`, and `c2` reported 7 relations
-passing. The `shared` relations are pinned green on the final bytes.
+On the reconstructed copy the build exited `0`, and the `shared` selector's
+own `Then` failed deterministically with exit `1` (`2 of 4 relations failed`:
+the recorded set was empty and the observation's delivered count was 0, with
+the flush and close relations still passing; no setup or watchdog failure
+line). On that reconstructed copy every existing dispatch and service selector
+exited `0` with no `FAIL` row (no existing selector uses `.shared`), so the cut
+is inert on the existing contracts. The `shared` relations are pinned green on
+the final bytes.
 
 ### hoff-source — the replaced handoff scaffolding is absent from the dispatch and service sources
 
@@ -1202,25 +1182,106 @@ the base `ContractDispatch.lean` plus only the new `hoff-source` selector block
 and `| ["hoff-source"] => runHoffSource` arm compiled and ran in a temporary
 directory outside the repository.
 
-Base observation commands (from the isolated archive copy, reusing the pinned
-package dependencies and the repository dev shell):
+At `9741d244888c7fb2ca4c12dcf5a937243497279c`, that isolated copy built with
+exit `0`; running `hoff-source` exited `1` with the five absence relations
+failing because the base `Dispatch.lean` contains the replaced tokens, while
+`retained-anchors-present` passed (`5 of 6 relations failed`). The
+`hoff-source` relations are pinned green on the final bytes.
+
+### cleanup-fault — a bound-worker cleanup failure is retained for post-close observation and drained once
+
+The `cleanup-fault` selector prints one `CLEANUP-FAULT|<relation>|PASS|…` or
+`CLEANUP-FAULT|<relation>|FAIL|…` line per relation and ends with
+`CLEANUP-FAULT|result|PASS|<n> relations` or
+`CLEANUP-FAULT|result|FAIL|<failed> of <n> relations failed`. It exits `0` when
+every relation holds, `1` when a relation fails, and `2` when the run could not
+reach its observations (a setup failure before the scenario operations run).
+No broker or external network is contacted: the driver pairs one dedicated
+carrier-loop episode with an in-process scripted loopback TCP peer that
+completes the handshake and keeps the connection open until the episode
+closes, and uses the internal `NatsTransport.S3Gate` cleanup-failure test
+fixture to place a controlled bound-worker cleanup failure after close.
+
+Focused runs, from the repository root:
 
 ```sh
-nix develop -c bash -c 'cd "$RECON/packages/transport-leanin" && lake build nats-transport-leanin-contract-dispatch'
-nix develop -c bash -c 'cd "$RECON/packages/transport-leanin" && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch hoff-source'
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch cleanup-fault'
 ```
 
-The build exited `0`; the `hoff-source` selector exited `1` with the five
-absence relations failing and the affirmative control passing:
+- **Actor:** a dispatch library consumer using the public `Episode` surface,
+  with the internal S3Gate test fixture arming a controlled cleanup failure.
+- **Boundary:** public `Nats.Transport.LeanIn.Dispatch.start`,
+  `Episode.subscribeWithHandler` (`.bound`), `Episode.close`,
+  `Episode.waitClosed`, and `Episode.takeWorkerCleanupFaults`; the S3Gate seam
+  is internal test support, not a documented supported interface; no private
+  `Dispatch` state or Mpsc internals are observed.
+- **Given:** an in-process scripted loopback TCP peer completes the handshake
+  and keeps the connection open; the driver starts one episode, subscribes a
+  bound subject (recording its returned sid), arms one S3Gate worker-cleanup
+  failure with the fixed message
+  `transport-leanin controlled worker cleanup failure` and holds its release
+  promise, calls public `Episode.close`, observes public `Episode.waitClosed`
+  returning `ExitCause.bodyEnded` while the cleanup task is still pending, and
+  calls `Episode.takeWorkerCleanupFaults` before release, receiving `[]`.
+- **When:** the driver resolves the armed release promise, then polls
+  `Episode.takeWorkerCleanupFaults` with bounded retries (expiry leaves the
+  sampled drain judged by the relation, never a setup-only failure) until it
+  returns a nonempty list, and immediately calls
+  `Episode.takeWorkerCleanupFaults` once more.
+- **Then:** the first nonempty drain returns exactly one `SubscriptionFault`
+  whose `sid` equals the subscribed sid and whose `message` equals the armed
+  failure message (`fault-retained-after-close`); the immediately following
+  second drain returns `[]` (`second-drain-empty`); and `Episode.close` completed
+  with `Episode.waitClosed` returning `ExitCause.bodyEnded` before the release
+  was resolved, with the pre-release drain empty (`close-nonblocking`).
+  Relation operands are bound by the public struct fields and sid/message value
+  equality, never printed text.
+
+**Why:** a bound handler worker's shutdown runs on a background task so a
+pending cleanup failure does not block terminal close or `waitClosed`; the
+failure must remain observable after close through the public retained ledger,
+scoped to the subscription's sid with its typed message, and a drain must
+return each retained fault exactly once without replay. Comparing the drained
+fault struct's sid and message with the subscribed sid and armed message, the
+following drain with the empty list, and the pre-release drain with the
+already-returned body-ended `waitClosed` makes a blocking close, a lost or
+misfiled cleanup fault, or a replaying drain observable at the public episode
+surface.
+
+**Reachability (`new surface` at
+`9741d244888c7fb2ca4c12dcf5a937243497279c`).** The intended external boundary —
+`Episode.takeWorkerCleanupFaults` and the S3Gate cleanup-failure fixture — is
+genuinely absent at that base under any name, so there is no pre-change
+observation and no reconstructed cut. Base observation with portable
+repo-root commands:
+
+```sh
+BASE=$(mktemp -d)
+git archive 9741d244888c7fb2ca4c12dcf5a937243497279c packages/transport-leanin/NatsTransport | tar -x -C "$BASE"
+for term in 'takeWorkerCleanupFaults' 'armWorkerCleanupFailure' 'takeWorkerCleanupFailure'; do printf '%s=' "$term"; grep -RIn -- "$term" "$BASE/packages/transport-leanin/NatsTransport" | wc -l; done
+grep -RInE 'def Episode|def waitClosed|Service\.start|def arm' "$BASE/packages/transport-leanin/NatsTransport"
+grep -RInE 'takeWorkerCleanup|cleanupFault|CleanupFault|workerCleanup|postClose|post-close' "$BASE/packages/transport-leanin/NatsTransport" || true
+```
+
+Observed output (the extraction, absence loop, control search and
+equivalent-exposure check each exit `0`; all three absence counts are zero and
+the control finds retained declarations):
 
 ```text
-HOFF-SOURCE|mailbox-declarations-absent|FAIL|per-home mailbox declarations present (expected none): "HandlerMailbox": Dispatch.lean=14, Service.lean=0, "HandlerMailboxState": Dispatch.lean=2, Service.lean=0, "handlerMailboxWorkerLoop": Dispatch.lean=3, Service.lean=0
-HOFF-SOURCE|dispatch-condvar-absent|FAIL|`Std.Condvar` in Dispatch.lean = 2; expected none (Service.lean non-handoff occurrences = 2, out of scope)
-HOFF-SOURCE|task-sync-channel-absent|FAIL|`Task.Sync.Channel` occurrences present (expected none): "Task.Sync.Channel": Dispatch.lean=31, Service.lean=0
-HOFF-SOURCE|wake-join-slot-absent|FAIL|wake Join slot occurrences present (expected none): "Std.Mutex (Option (LeanIn.Task.Join Unit))": Dispatch.lean=5, Service.lean=0, "wakeOwnerSlot": Dispatch.lean=2, Service.lean=0, "wakeReturnOwner": Dispatch.lean=3, Service.lean=0
-HOFF-SOURCE|shared-pull-slot-cells-absent|FAIL|paired shared/pull slot cells present (expected none): "slot : Std.Mutex (Option Nats.Msg)": Dispatch.lean=2, Service.lean=0, "slot : Std.Mutex (Option SharedOffer)": Dispatch.lean=3, Service.lean=0
-HOFF-SOURCE|retained-anchors-present|PASS|retained Dispatch anchors: "namespace Nats.Transport.LeanIn.Dispatch"=1, "namespace Episode"=2, "def waitClosed (episode : Episode)"=1; retained Service anchors: "namespace Nats.Transport.LeanIn.Service"=1, "Service.start"=1, "Nats.Service.Session.step"=6
-HOFF-SOURCE|result|FAIL|5 of 6 relations failed
+takeWorkerCleanupFaults=0
+armWorkerCleanupFailure=0
+takeWorkerCleanupFailure=0
+$BASE/packages/transport-leanin/NatsTransport/LeanIn/Client.lean:3227:def waitClosedDetailed (client : Client) :
+$BASE/packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean:2331:def Episode : Type := (episodeSpec).ty
+$BASE/packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean:2703:def waitClosed (episode : Episode) : LeanIn.Task.EAsync Error ExitCause := do
+$BASE/packages/transport-leanin/NatsTransport/LeanIn/Service.lean:15:`Nats.Transport.LeanIn.Service.start` serves the core's responder model over a
+$BASE/packages/transport-leanin/NatsTransport/LeanIn/Tls.lean:999:private def armOffLoop (deadline : Nat) (cancel : LeanIn.Task.Cancel) (fire onCancel : IO Unit) :
+$BASE/packages/transport-leanin/NatsTransport/S3Gate.lean:62:def arm : IO Gate := do
 ```
 
-The `hoff-source` relations are pinned green on the final bytes.
+The equivalent-exposure search printed no lines: base `Episode`,
+`PullSubscription` and `S3Gate` expose no public post-close worker-cleanup
+fault accessor (`observeSubscription` requires the live owner control lane and
+`waitClosed` is one-shot), and `S3Gate` exposes only `arm` and `take`. The
+`cleanup-fault` relations are pinned green on the final bytes.
