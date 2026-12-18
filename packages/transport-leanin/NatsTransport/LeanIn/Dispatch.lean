@@ -6,6 +6,7 @@ import Nats.Msg
 import NatsTransport.LeanIn.Tls
 import LeanIn.Net.Tcp
 import LeanIn.Runtime.Basic
+import LeanIn.Runtime.Net
 import LeanIn.Runtime.Time
 import LeanIn.Task.Sync
 
@@ -2454,6 +2455,152 @@ def ack (subscription : PullSubscription) : LeanIn.Task.Async Unit := do
   else pure ()
 
 end PullSubscription
+
+/-! ## The bounded data/control handoff -/
+
+private structure HandoffSpec (α γ : Type) where
+  ty : Type
+  ofImpl : LeanIn.Runtime.LaneHandoff.Mpsc → ty
+  toImpl : ty → LeanIn.Runtime.LaneHandoff.Mpsc
+
+private def handoffSpecImpl (α γ : Type) : HandoffSpec α γ where
+  ty := LeanIn.Runtime.LaneHandoff.Mpsc
+  ofImpl := id
+  toImpl := id
+
+private opaque handoffSpec (α γ : Type) : HandoffSpec α γ := handoffSpecImpl α γ
+
+/-- A bounded handoff from many producer computations to one owner consumer, with an
+independent control lane and a strict owner wake route. Its representation is private:
+a caller drives the data and control lanes and observes the typed outcomes and counts,
+but cannot reach the underlying queue or its wake route. -/
+def Handoff (α γ : Type) : Type := (handoffSpec α γ).ty
+
+namespace Handoff
+
+private def ofImpl {α γ : Type}
+    (queue : LeanIn.Runtime.LaneHandoff.Mpsc) : Handoff α γ :=
+  (handoffSpec α γ).ofImpl queue
+
+private def toImpl {α γ : Type}
+    (handoff : Handoff α γ) : LeanIn.Runtime.LaneHandoff.Mpsc :=
+  (handoffSpec α γ).toImpl handoff
+
+/-- Allocate a handoff whose data and control rings have the given capacities. Both
+capacities must be positive; a zero or out-of-range capacity is refused with a typed
+`IO.Error` naming it. -/
+def new {α γ : Type} (dataCapacity controlCapacity : Nat) : IO (Handoff α γ) := do
+  pure (ofImpl (← LeanIn.Runtime.LaneHandoff.Mpsc.new dataCapacity controlCapacity))
+
+/-- Attach the strict owner wake route. Only a target carrying an owner push is accepted;
+a target with no owner route, or a second attach, is refused with a typed `IO.Error`.
+A shared fallback is never stored or invoked. -/
+def attachOwner {α γ : Type} (handoff : @& Handoff α γ)
+    (target : LeanIn.Runtime.LaneHandoff.WakeTarget) : IO Unit :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.attachOwner (toImpl handoff) target
+
+/-- Borrow `item` into the data ring without consuming the caller's reference: `.accepted`
+on admission, `.full` when the ring is full, `.closed` when the data cut is sealed or the
+handoff is destroyed. An accepted offer that consumes the owner arm bit pushes one wake
+item through the attached strict owner route. -/
+def tryOffer {α γ : Type} (handoff : @& Handoff α γ) (item : @& α) :
+    BaseIO LeanIn.Runtime.LaneHandoff.OfferOutcome :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.tryOffer (toImpl handoff) item
+
+/-- Offer `item` to the data ring, parking the producer computation while the ring is
+full. A sealed or destroyed data lane settles `.closed` and enqueues nothing. -/
+def offer {α γ : Type} (handoff : @& Handoff α γ) (item : α) :
+    LeanIn.Task.Async LeanIn.Runtime.LaneHandoff.OfferOutcome :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.offer (toImpl handoff) item
+
+/-- Borrow `item` into the independent control ring with the same ownership, refusal and
+owner-wake rules as `tryOffer`. -/
+def tryOfferControl {α γ : Type} (handoff : @& Handoff α γ) (item : @& γ) :
+    BaseIO LeanIn.Runtime.LaneHandoff.OfferOutcome :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.tryOfferControl (toImpl handoff) item
+
+/-- Offer `item` to the independent control ring, parking the producer computation while
+the control ring is full. A sealed or destroyed control lane settles `.closed` and
+enqueues nothing; the data ring is unaffected. -/
+def offerControl {α γ : Type} (handoff : @& Handoff α γ) (item : γ) :
+    LeanIn.Task.Async LeanIn.Runtime.LaneHandoff.OfferOutcome :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.offerControl (toImpl handoff) item
+
+/-- Wait on the attached owner lane for visible work, a sealed admission cut, or close. An
+owner await requires an attached owner wake route. -/
+def awaitOwner {α γ : Type} (handoff : @& Handoff α γ) :
+    LeanIn.Task.Async LeanIn.Runtime.LaneHandoff.OwnerReady :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.awaitOwner (toImpl handoff)
+
+/-- Move up to `max` queued data items out in FIFO order as one batch, or report
+`.empty`/`.closed`. A taken batch is charged to the in-flight count until
+`settleInFlight` accounts for it. -/
+def takeDataBatch {α γ : Type} (handoff : @& Handoff α γ) (max : Nat) :
+    IO (LeanIn.Runtime.LaneHandoff.BatchOutcome α) :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.takeDataBatch (toImpl handoff) max
+
+/-- Move one queued control item out in FIFO order, or report `.empty`/`.closed`. A
+taken item is charged to the in-flight count until `settleInFlight` accounts for it. -/
+def takeControl {α γ : Type} (handoff : @& Handoff α γ) :
+    IO (LeanIn.Runtime.LaneHandoff.TakeOutcome γ) :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.takeControl (toImpl handoff)
+
+/-- Account for `count` settled owner-taken items: subtract `min count inFlight` and
+return the remaining in-flight count. No payload is dropped. -/
+def settleInFlight {α γ : Type} (handoff : @& Handoff α γ) (count : Nat) : BaseIO UInt64 :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.settleInFlight (toImpl handoff) count
+
+/-- Seal data admission: later data offers settle `.closed` while accepted data remains
+drainable, parked data producers wake with `.closed`, and a parked owner observes the
+seal. Idempotent; the control ring stays open. -/
+def sealData {α γ : Type} (handoff : @& Handoff α γ) : IO Unit :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.sealData (toImpl handoff)
+
+/-- Seal control admission: later control offers settle `.closed` while accepted control
+items remain drainable, parked control producers wake with `.closed`, and a parked owner
+observes the seal. Idempotent; the data ring is unaffected. -/
+def sealControl {α γ : Type} (handoff : @& Handoff α γ) : IO Unit :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.sealControl (toImpl handoff)
+
+/-- Finish the handoff: `.settled` and the move to `.closed` only when both admission
+cuts are sealed and the data count, control count and in-flight count are all zero;
+`.notSealed` while any cut is open and `.blocked` while accepted items or in-flight work
+remain. -/
+def finish {α γ : Type} (handoff : @& Handoff α γ) :
+    BaseIO LeanIn.Runtime.LaneHandoff.FinishOutcome :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.finish (toImpl handoff)
+
+/-- Whether both admission cuts are sealed and the data count, control count and
+in-flight count are all zero: the same predicate as a settled `finish`, without closing
+the handoff. -/
+def drainSettled {α γ : Type} (handoff : @& Handoff α γ) : BaseIO Bool :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.drainSettled (toImpl handoff)
+
+/-- Close admission and release residual ready payloads exactly once; parked producers
+wake with `.closed` and enqueue nothing. Repeated destroy is idempotent. -/
+def destroy {α γ : Type} (handoff : @& Handoff α γ) : IO Unit :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.destroy (toImpl handoff)
+
+/-- The current close phase: `.open` before either cut is sealed, `.closing` once either
+cut is sealed and the handoff is not finished, and `.closed` after a settled `finish` or
+`destroy`. -/
+def phase {α γ : Type} (handoff : @& Handoff α γ) :
+    BaseIO LeanIn.Runtime.LaneHandoff.ClosePhase :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.phase (toImpl handoff)
+
+/-- The number of items currently queued in the data ring. -/
+def dataCount {α γ : Type} (handoff : @& Handoff α γ) : BaseIO UInt64 :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.dataCount (toImpl handoff)
+
+/-- The number of items currently queued in the control ring. -/
+def controlCount {α γ : Type} (handoff : @& Handoff α γ) : BaseIO UInt64 :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.controlCount (toImpl handoff)
+
+/-- The number of owner-taken items not yet settled with `settleInFlight`. -/
+def inFlight {α γ : Type} (handoff : @& Handoff α γ) : BaseIO UInt64 :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.inFlight (toImpl handoff)
+
+end Handoff
 
 /-! ## Small public-call seams -/
 

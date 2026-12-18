@@ -2963,6 +2963,374 @@ private def runHd : IO UInt32 := do
   | .error error => hdSetupFailure s!"hd: {error}"
   | .ok relations => reportHd relations
 
+/-! ## `HOFF` — the public bounded data/control handoff surface -/
+
+/-- A test-owned strict owner wake route: records each incoming wake item in the
+test cell and accepts it; the shared fallback is a no-op. -/
+private def hoffWakeTarget (recorded : Std.Mutex (List LeanIn.Task.Item)) :
+    LeanIn.Runtime.LaneHandoff.WakeTarget :=
+  { ownerPush := some (fun item => do
+      recorded.atomically do
+        modify fun items => items ++ [item]
+      pure .accepted)
+    fallback := fun _ => pure () }
+
+/-- Lift an `IO` action into the driver's failing layer. -/
+private def hoffIO {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
+  Task.EAsync.ofAsync (Task.Async.ofIO act)
+
+/-- Lift a `BaseIO` action into the driver's failing layer. -/
+private def hoffBase {α : Type} (act : BaseIO α) : Task.EAsync IO.Error α :=
+  Task.EAsync.ofAsync (Task.Async.ofIO (liftM act))
+
+/-- A fresh string handoff of the given capacities with the test owner wake
+target attached once. -/
+private def hoffHandoff (dataCapacity controlCapacity : Nat) :
+    Task.EAsync IO.Error (Handoff String String) := do
+  let recorded ← hoffBase (Std.Mutex.new ([] : List LeanIn.Task.Item))
+  let handoff ← hoffIO
+    (Handoff.new dataCapacity controlCapacity : IO (Handoff String String))
+  let target := hoffWakeTarget recorded
+  hoffIO (Handoff.attachOwner handoff target)
+  pure handoff
+
+/-- Run an already-built `Task.Async` computation in the driver's failing layer. -/
+private def hoffAsync {α : Type} (a : Task.Async α) : Task.EAsync IO.Error α :=
+  Task.EAsync.ofAsync a
+
+/-- Await a spawned task handle in the driver's failing layer. -/
+private def hoffAwaitTask {α : Type} (handle : Task.Task α) : Task.EAsync IO.Error α :=
+  Task.EAsync.ofAsync (Task.Async.await handle)
+
+/-- Run `a`'s step and resolve `started` only after that step has been submitted
+(entered; parked or returned), so a waiter observes the submission already made. -/
+private def hoffSignalAfterSubmit {α : Type} (started : Task.Join Unit)
+    (a : Task.Async α) : Task.Async α :=
+  ⟨fun k ctx => do
+    a.step k ctx
+    let _ ← Task.Join.resolveFirst? started ctx.resume ()
+    pure ()⟩
+
+/-- Render an offer outcome by constructor. -/
+private def hoffOfferTag : LeanIn.Runtime.LaneHandoff.OfferOutcome → String
+  | .accepted => "accepted"
+  | .full => "full"
+  | .closed => "closed"
+
+/-- Render a finish outcome by constructor. -/
+private def hoffFinishTag : LeanIn.Runtime.LaneHandoff.FinishOutcome → String
+  | .settled => "settled"
+  | .notSealed => "notSealed"
+  | .blocked => "blocked"
+
+/-- Render a close phase by constructor. -/
+private def hoffPhaseTag : LeanIn.Runtime.LaneHandoff.ClosePhase → String
+  | .open => "open"
+  | .closing => "closing"
+  | .closed => "closed"
+
+/-- Bind a data-batch take outcome to the exact item sequence it carries. -/
+private def hoffBatchIs (expected : List String)
+    (outcome : LeanIn.Runtime.LaneHandoff.BatchOutcome String) : Bool :=
+  match outcome with
+  | .batch items => items == expected
+  | _ => false
+
+/-- Render a data-batch take outcome by constructor. -/
+private def hoffBatchTag
+    (outcome : LeanIn.Runtime.LaneHandoff.BatchOutcome String) : String :=
+  match outcome with
+  | .batch items => s!"batch {repr items}"
+  | .empty => "empty"
+  | .closed => "closed"
+
+/-- Bind a control take outcome to the exact item it carries. -/
+private def hoffTakeIsItem (expected : String)
+    (outcome : LeanIn.Runtime.LaneHandoff.TakeOutcome String) : Bool :=
+  match outcome with
+  | .item value => value == expected
+  | _ => false
+
+/-- Render a control take outcome by constructor. -/
+private def hoffTakeTag
+    (outcome : LeanIn.Runtime.LaneHandoff.TakeOutcome String) : String :=
+  match outcome with
+  | .item value => s!"item {repr value}"
+  | .empty => "empty"
+  | .closed => "closed"
+
+/-- Scenario `hoff-offer`: full and sealed offers refuse or park with their
+typed outcome. -/
+private def hoffOfferBody : Task.EAsync IO.Error (List Relation) := do
+  let h ← hoffHandoff 1 1
+  let d1 : String := "d1"
+  let d2 : String := "d2"
+  let c1 : String := "c1"
+  let c2 : String := "c2"
+  let dataAccepted ← hoffBase (Handoff.tryOffer h d1)
+  let dataFull ← hoffBase (Handoff.tryOffer h d2)
+  let controlAccepted ← hoffBase (Handoff.tryOfferControl h c1)
+  let controlFull ← hoffBase (Handoff.tryOfferControl h c2)
+  hoffIO (Handoff.sealData h)
+  let d3 : String := "d3"
+  let dataSealed ← hoffBase (Handoff.tryOffer h d3)
+  hoffIO (Handoff.sealControl h)
+  let c3 : String := "c3"
+  let controlSealed ← hoffBase (Handoff.tryOfferControl h c3)
+  let hBlock ← hoffHandoff 1 1
+  let bd1 : String := "d1"
+  let bd2 : String := "d2"
+  let blockSeed ← hoffBase (Handoff.tryOffer hBlock bd1)
+  let started ← hoffIO (Task.Join.new : IO (Task.Join Unit))
+  let blockedOffer : Task.Async LeanIn.Runtime.LaneHandoff.OfferOutcome :=
+    Handoff.offer hBlock bd2
+  let blockedTask ← Task.MonadAsync.spawn
+    (hoffAsync (hoffSignalAfterSubmit started blockedOffer))
+  let _ ← awaitCell started
+  let pendingBeforeTake ← hoffIO (Task.Join.value? blockedTask.cell)
+  let firstTake ← hoffIO (Handoff.takeDataBatch hBlock 1)
+  let blockedRaw : Except IO.Error LeanIn.Runtime.LaneHandoff.OfferOutcome ←
+    hoffAwaitTask blockedTask
+  let blockedOutcome ← match blockedRaw with
+    | .ok outcome => pure outcome
+    | .error error => throw error
+  let secondTake ← hoffIO (Handoff.takeDataBatch hBlock 1)
+  let hSealed ← hoffHandoff 1 1
+  hoffIO (Handoff.sealData hSealed)
+  hoffIO (Handoff.sealControl hSealed)
+  let sd : String := "d4"
+  let sc : String := "c4"
+  let sealedBlocking ← hoffAsync (Handoff.offer hSealed sd)
+  let sealedBlockingControl ← hoffAsync (Handoff.offerControl hSealed sc)
+  let sealedDataCount ← hoffBase (Handoff.dataCount hSealed)
+  let sealedControlCount ← hoffBase (Handoff.controlCount hSealed)
+  pure [
+    { name := "offer-data-accepted",
+      holds := dataAccepted == .accepted,
+      detail := s!"tryOffer {repr d1} returned {hoffOfferTag dataAccepted}" },
+    { name := "offer-data-full-refused",
+      holds := dataFull == .full,
+      detail := s!"tryOffer {repr d2} into the full data ring returned {hoffOfferTag dataFull}" },
+    { name := "offer-control-accepted",
+      holds := controlAccepted == .accepted,
+      detail := s!"tryOfferControl {repr c1} returned {hoffOfferTag controlAccepted}" },
+    { name := "offer-control-full-refused",
+      holds := controlFull == .full,
+      detail := s!"tryOfferControl {repr c2} into the full control ring returned \
+{hoffOfferTag controlFull}" },
+    { name := "sealed-data-offer-closed",
+      holds := dataSealed == .closed,
+      detail := s!"tryOffer {repr d3} after sealData returned {hoffOfferTag dataSealed}" },
+    { name := "sealed-control-offer-closed",
+      holds := controlSealed == .closed,
+      detail := s!"tryOfferControl {repr c3} after sealControl returned \
+{hoffOfferTag controlSealed}" },
+    { name := "blocking-offer-parked-until-take",
+      holds := blockSeed == .accepted && pendingBeforeTake.isNone &&
+        hoffBatchIs [bd1] firstTake,
+      detail := s!"seed tryOffer {repr bd1} returned {hoffOfferTag blockSeed}; \
+blocking offer pending before take = {pendingBeforeTake.isNone}; first take = \
+{hoffBatchTag firstTake}" },
+    { name := "blocking-offer-resumes-accepted",
+      holds := blockedOutcome == .accepted,
+      detail := s!"blocking offer {repr bd2} settled {hoffOfferTag blockedOutcome}" },
+    { name := "blocking-offer-queues-taken-item",
+      holds := hoffBatchIs [bd2] secondTake,
+      detail := s!"take after the blocking offer returned {hoffBatchTag secondTake}; \
+expected batch [{repr bd2}]" },
+    { name := "sealed-blocking-offer-closed",
+      holds := sealedBlocking == .closed,
+      detail := s!"blocking offer on the sealed handoff returned \
+{hoffOfferTag sealedBlocking}" },
+    { name := "sealed-blocking-control-offer-closed",
+      holds := sealedBlockingControl == .closed,
+      detail := s!"blocking control offer on the sealed handoff returned \
+{hoffOfferTag sealedBlockingControl}" },
+    { name := "sealed-blocking-offers-enqueue-nothing",
+      holds := sealedDataCount == 0 && sealedControlCount == 0,
+      detail := s!"sealed handoff counts data = {sealedDataCount}, control = \
+{sealedControlCount}" } ]
+
+/-- Scenario `hoff-inflight`: owner takes charge in-flight and settling
+restores the accounting. -/
+private def hoffInflightBody : Task.EAsync IO.Error (List Relation) := do
+  let h ← hoffHandoff 2 2
+  let d1 : String := "d1"
+  let c1 : String := "c1"
+  let dataOffer ← hoffBase (Handoff.tryOffer h d1)
+  let controlOffer ← hoffBase (Handoff.tryOfferControl h c1)
+  let inFlightBefore ← hoffBase (Handoff.inFlight h)
+  let dataBefore ← hoffBase (Handoff.dataCount h)
+  let controlBefore ← hoffBase (Handoff.controlCount h)
+  let dataTake ← hoffIO (Handoff.takeDataBatch h 1)
+  let controlTake ← hoffIO (Handoff.takeControl h)
+  let inFlightAfterTakes ← hoffBase (Handoff.inFlight h)
+  let dataAfterTakes ← hoffBase (Handoff.dataCount h)
+  let controlAfterTakes ← hoffBase (Handoff.controlCount h)
+  let settledOne ← hoffBase (Handoff.settleInFlight h 1)
+  let inFlightOne ← hoffBase (Handoff.inFlight h)
+  let settledTwo ← hoffBase (Handoff.settleInFlight h 1)
+  let inFlightTwo ← hoffBase (Handoff.inFlight h)
+  let settledThree ← hoffBase (Handoff.settleInFlight h 1)
+  let inFlightThree ← hoffBase (Handoff.inFlight h)
+  let dataFinal ← hoffBase (Handoff.dataCount h)
+  let controlFinal ← hoffBase (Handoff.controlCount h)
+  pure [
+    { name := "inflight-takes-return-items",
+      holds := dataOffer == .accepted && controlOffer == .accepted &&
+        hoffBatchIs [d1] dataTake && hoffTakeIsItem c1 controlTake,
+      detail := s!"offers data {hoffOfferTag dataOffer} / control \
+{hoffOfferTag controlOffer}; data take = {hoffBatchTag dataTake}; control take = \
+{hoffTakeTag controlTake}" },
+    { name := "inflight-takes-charge-two",
+      holds := inFlightBefore == 0 && dataBefore == 1 && controlBefore == 1 &&
+        inFlightAfterTakes == 2 && dataAfterTakes == 0 && controlAfterTakes == 0,
+      detail := s!"before: inFlight = {inFlightBefore}, data = {dataBefore}, control = \
+{controlBefore}; after takes: inFlight = {inFlightAfterTakes}, data = {dataAfterTakes}, \
+control = {controlAfterTakes}" },
+    { name := "inflight-first-settle-returns-one",
+      holds := settledOne == 1 && inFlightOne == settledOne,
+      detail := s!"settleInFlight 1 returned {settledOne}; inFlight after = {inFlightOne}" },
+    { name := "inflight-second-settle-returns-zero",
+      holds := settledTwo == 0 && inFlightTwo == settledTwo,
+      detail := s!"settleInFlight 1 returned {settledTwo}; inFlight after = {inFlightTwo}" },
+    { name := "inflight-extra-settle-stays-zero",
+      holds := settledThree == 0 && inFlightThree == 0,
+      detail := s!"extra settleInFlight 1 returned {settledThree}; inFlight after = \
+{inFlightThree}" },
+    { name := "inflight-settled-state-empty",
+      holds := dataFinal == 0 && controlFinal == 0 && inFlightThree == 0,
+      detail := s!"settled state: inFlight = {inFlightThree}, data = {dataFinal}, control = \
+{controlFinal}" } ]
+
+/-- Scenario `hoff-drain`: `drainSettled` holds only with both cuts sealed and
+data, control and in-flight all empty. -/
+private def hoffDrainBody : Task.EAsync IO.Error (List Relation) := do
+  let h ← hoffHandoff 1 1
+  let d1 : String := "d1"
+  let c1 : String := "c1"
+  let dataOffer ← hoffBase (Handoff.tryOffer h d1)
+  let controlOffer ← hoffBase (Handoff.tryOfferControl h c1)
+  let drainA ← hoffBase (Handoff.drainSettled h)
+  let finishA ← hoffBase (Handoff.finish h)
+  let dataA ← hoffBase (Handoff.dataCount h)
+  let controlA ← hoffBase (Handoff.controlCount h)
+  let inFlightA ← hoffBase (Handoff.inFlight h)
+  hoffIO (Handoff.sealData h)
+  let drainB ← hoffBase (Handoff.drainSettled h)
+  let finishB ← hoffBase (Handoff.finish h)
+  let dataB ← hoffBase (Handoff.dataCount h)
+  let controlB ← hoffBase (Handoff.controlCount h)
+  let inFlightB ← hoffBase (Handoff.inFlight h)
+  hoffIO (Handoff.sealControl h)
+  let drainC ← hoffBase (Handoff.drainSettled h)
+  let finishC ← hoffBase (Handoff.finish h)
+  let dataC ← hoffBase (Handoff.dataCount h)
+  let controlC ← hoffBase (Handoff.controlCount h)
+  let inFlightC ← hoffBase (Handoff.inFlight h)
+  let takeData ← hoffIO (Handoff.takeDataBatch h 1)
+  let drainD ← hoffBase (Handoff.drainSettled h)
+  let dataD ← hoffBase (Handoff.dataCount h)
+  let controlD ← hoffBase (Handoff.controlCount h)
+  let inFlightD ← hoffBase (Handoff.inFlight h)
+  let takeControl ← hoffIO (Handoff.takeControl h)
+  let drainE ← hoffBase (Handoff.drainSettled h)
+  let finishE ← hoffBase (Handoff.finish h)
+  let dataE ← hoffBase (Handoff.dataCount h)
+  let controlE ← hoffBase (Handoff.controlCount h)
+  let inFlightE ← hoffBase (Handoff.inFlight h)
+  let settleF ← hoffBase (Handoff.settleInFlight h 1)
+  let drainF ← hoffBase (Handoff.drainSettled h)
+  let inFlightF ← hoffBase (Handoff.inFlight h)
+  let settleG ← hoffBase (Handoff.settleInFlight h 1)
+  let drainG ← hoffBase (Handoff.drainSettled h)
+  let finishG ← hoffBase (Handoff.finish h)
+  let phaseG ← hoffBase (Handoff.phase h)
+  let drainGRepeat ← hoffBase (Handoff.drainSettled h)
+  let dataG ← hoffBase (Handoff.dataCount h)
+  let controlG ← hoffBase (Handoff.controlCount h)
+  let inFlightG ← hoffBase (Handoff.inFlight h)
+  pure [
+    { name := "drain-open-cuts-with-items-not-settled",
+      holds := dataOffer == .accepted && controlOffer == .accepted &&
+        !drainA && finishA == .notSealed &&
+        dataA == 1 && controlA == 1 && inFlightA == 0,
+      detail := s!"open cuts: drainSettled = {drainA}, finish = {hoffFinishTag finishA}, \
+data = {dataA}, control = {controlA}, inFlight = {inFlightA}" },
+    { name := "drain-data-sealed-only-not-settled",
+      holds := !drainB && finishB == .notSealed &&
+        dataB == 1 && controlB == 1 && inFlightB == 0,
+      detail := s!"after sealData only: drainSettled = {drainB}, finish = \
+{hoffFinishTag finishB}, data = {dataB}, control = {controlB}, inFlight = {inFlightB}" },
+    { name := "drain-sealed-with-queued-items-blocked",
+      holds := !drainC && finishC == .blocked &&
+        dataC == 1 && controlC == 1 && inFlightC == 0,
+      detail := s!"both cuts sealed with items queued: drainSettled = {drainC}, finish = \
+{hoffFinishTag finishC}, data = {dataC}, control = {controlC}, inFlight = {inFlightC}" },
+    { name := "drain-control-queued-after-data-take-not-settled",
+      holds := hoffBatchIs [d1] takeData && !drainD &&
+        dataD == 0 && controlD == 1 && inFlightD == 1,
+      detail := s!"data take = {hoffBatchTag takeData}; drainSettled = {drainD}, data = \
+{dataD}, control = {controlD}, inFlight = {inFlightD}" },
+    { name := "drain-empty-rings-with-inflight-blocked",
+      holds := hoffTakeIsItem c1 takeControl && !drainE && finishE == .blocked &&
+        dataE == 0 && controlE == 0 && inFlightE == 2,
+      detail := s!"control take = {hoffTakeTag takeControl}; drainSettled = {drainE}, finish \
+= {hoffFinishTag finishE}, data = {dataE}, control = {controlE}, inFlight = {inFlightE}" },
+    { name := "drain-one-inflight-not-settled",
+      holds := settleF == 1 && !drainF && inFlightF == 1,
+      detail := s!"first settle returned {settleF}; drainSettled = {drainF}, inFlight = \
+{inFlightF}" },
+    { name := "drain-settled-after-final-settle",
+      holds := settleG == 0 && drainG && finishG == .settled && phaseG == .closed &&
+        dataG == 0 && controlG == 0 && inFlightG == 0,
+      detail := s!"final settle returned {settleG}; drainSettled = {drainG}, finish = \
+{hoffFinishTag finishG}, phase = {hoffPhaseTag phaseG}, data = {dataG}, control = \
+{controlG}, inFlight = {inFlightG}" },
+    { name := "drain-settled-repeat-read",
+      holds := drainGRepeat,
+      detail := s!"repeat drainSettled returned {drainGRepeat}" } ]
+
+/-- Run the three handoff scenarios sequentially on the same runtime. -/
+private def hoffBody : Task.EAsync IO.Error (List Relation) := do
+  let offerRelations ← hoffOfferBody
+  let inflightRelations ← hoffInflightBody
+  let drainRelations ← hoffDrainBody
+  pure (offerRelations ++ inflightRelations ++ drainRelations)
+
+/-- Report the HOFF relations with `HOFF|` lines and the result line. -/
+private def reportHoff (relations : List Relation) : IO UInt32 := do
+  for relation in relations do
+    IO.println s!"HOFF|{relation.name}|{if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
+  let failed := relations.filter (fun relation => !relation.holds)
+  if failed.isEmpty then
+    IO.println s!"HOFF|result|PASS|{relations.length} relations"
+  else
+    IO.println s!"HOFF|result|FAIL|{failed.length} of {relations.length} relations failed"
+  (← IO.getStdout).flush
+  return if failed.isEmpty then 0 else 1
+
+/-- Report a HOFF setup failure: the run never reached its observations. -/
+private def hoffSetupFailure (message : String) : IO UInt32 := do
+  IO.eprintln s!"HOFF|setup|{message}"
+  (← IO.getStdout).flush
+  return 2
+
+/-- The `hoff` selector. -/
+private def runHoff : IO UInt32 := do
+  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 1
+  let outcome : Except IO.Error (List Relation) ←
+    try
+      try
+        Runtime.withCarrierLoop fun loop => do
+          Runtime.runOn loop executor hoffBody
+      finally
+        stopRuntime "HOFF"
+    catch error => pure (Except.error error)
+  match outcome with
+  | .error error => hoffSetupFailure s!"the scenario computation failed: {error}"
+  | .ok relations => reportHoff relations
+
 end NatsTransportLeanInTest.ContractDispatch
 
 open NatsTransportLeanInTest.ContractDispatch
@@ -2979,6 +3347,7 @@ def main (args : List String) : IO UInt32 :=
   | ["hf"] => runHf
   | ["hq"] => runHq
   | ["hd"] => runHd
+  | ["hoff"] => runHoff
   | selector => do
     IO.eprintln s!"EC|setup|unknown selector {selector}"
     return 2

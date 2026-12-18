@@ -775,3 +775,241 @@ which exited 0 with 21 `|PASS|` rows (20 relations plus the result row) ending
 `CLIENT|result|PASS|tcp`, including the `c5-own-mailbox-fifo` relation's
 per-subscription delivery order. The dispatch episode's `hd` relations are
 pinned green on the final bytes.
+
+### hoff — the bounded data/control handoff refuses full and sealed offers, charges takes in-flight, and settles its drain predicate
+
+The `hoff` selector prints one `HOFF|<relation>|PASS|…` or
+`HOFF|<relation>|FAIL|…` line per relation and ends with
+`HOFF|result|PASS|<n> relations` or
+`HOFF|result|FAIL|<failed> of <n> relations failed`. It exits `0` when every
+relation holds, `1` when a relation fails, and `2` when the run could not reach
+its observations (a setup failure before the scenario operations run). The
+driver contacts no network, broker, external service, filesystem or real
+clock: it runs its scenario body on an in-process single-worker LeanIn
+`Sched.Executor` under `Runtime.withCarrierLoop` and `Runtime.runOn`, attaches
+a test-owned `LeanIn.Runtime.LaneHandoff.WakeTarget` whose `ownerPush` records
+incoming wake items in a test cell and answers `.accepted`, with a no-op
+`fallback`, and drives only the public
+`Nats.Transport.LeanIn.Dispatch.Handoff (α γ)` operations and their typed
+`LeanIn.Runtime.LaneHandoff` results and read-only counts.
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch hoff'
+```
+
+### hoff-offer — full and sealed offers refuse or park with their typed outcome
+
+- **Actor:** a dispatch library consumer calling the public
+  `Nats.Transport.LeanIn.Dispatch.Handoff` offer operations.
+- **Boundary:** the public `Handoff` surface (`Handoff.new`,
+  `Handoff.attachOwner`, `Handoff.tryOffer`, `Handoff.offer`,
+  `Handoff.tryOfferControl`, `Handoff.offerControl`,
+  `Handoff.takeDataBatch`, `Handoff.sealData`, `Handoff.sealControl`). The
+  driver observes the typed `OfferOutcome` and `BatchOutcome` constructors and
+  the public read-only counts; it never reads the underlying queue, its private
+  state, a source search, or printed error text.
+- **Given:** a fresh `Handoff String String` with data capacity 1 and control
+  capacity 1, with the test owner wake target attached once; for the blocking
+  offer a fresh capacity-1 data handoff with its owner target attached; for
+  the sealed blocking offers a fresh capacity-1 handoff with both admission
+  cuts sealed and its owner target attached.
+- **When:** offer `"d1"` with `tryOffer`; try `"d2"` into the full data ring;
+  offer `"c1"` with `tryOfferControl`; try `"c2"` into the full control ring;
+  call `sealData` and then try `"d3"`; call `sealControl` and then try `"c3"`;
+  on the fresh handoff seed `"d1"` with `tryOffer`, start a blocking
+  `Handoff.offer` of `"d2"` as a spawned task on the runtime, wait for the
+  post-submission signal that fires only after the offer step has entered and
+  parked or returned, confirm the blocking offer is still pending, free room with
+  `Handoff.takeDataBatch 1`, await the blocking offer outcome and take the
+  queued `"d2"` with another `Handoff.takeDataBatch 1`; on the sealed fresh
+  handoff call blocking `Handoff.offer` and `Handoff.offerControl` and await
+  their outcomes.
+- **Then:** the typed `OfferOutcome` for the full data and full control calls
+  is `.full` (`offer-data-full-refused`, `offer-control-full-refused`), and the
+  initial offers are `.accepted` (`offer-data-accepted`,
+  `offer-control-accepted`); the calls after `sealData` and `sealControl` are
+  `.closed` (`sealed-data-offer-closed`, `sealed-control-offer-closed`). The
+  blocking data offer is pending before the take, the first take returns
+  `.batch ["d1"]`, and the blocking offer settles `.accepted` (never `.full`)
+  only after that take (`blocking-offer-parked-until-take`,
+  `blocking-offer-resumes-accepted`), with `"d2"` returned by the next
+  `takeDataBatch 1` as `.batch ["d2"]` (`blocking-offer-queues-taken-item`).
+  Blocking `offer` and `offerControl` on the sealed lane return `.closed` and
+  enqueue nothing, with data and control counts remaining 0
+  (`sealed-blocking-offer-closed`, `sealed-blocking-control-offer-closed`,
+  `sealed-blocking-offers-enqueue-nothing`). Every relation binds the observed
+  constructor and payload to the lane and inputs it was driven with by
+  constructor equality, never printed text.
+
+**Why:** the handoff's admission result distinguishes an accepted borrow, a
+full ring that refuses a non-blocking offer, and a sealed cut that refuses
+both offer forms; a blocking producer must park on the full ring and settle
+only when a take frees a slot, while a sealed lane must settle `.closed`
+without retaining the item. Binding the constructor to the driven lane and
+item makes a refusal reported as acceptance, a blocking offer that returns
+early, or a sealed offer that enqueues observable at the public handoff
+surface.
+
+### hoff-inflight — takes charge in-flight and `settleInFlight` restores the accounting
+
+- **Actor:** a dispatch library consumer acting as the handoff's owner.
+- **Boundary:** the public `Handoff` surface (`Handoff.tryOffer`,
+  `Handoff.tryOfferControl`, `Handoff.takeDataBatch`, `Handoff.takeControl`,
+  `Handoff.settleInFlight`, `Handoff.inFlight`, `Handoff.dataCount`,
+  `Handoff.controlCount`). The driver observes the typed take outcomes and the
+  public read-only counts; it never reads the underlying queue or private
+  state.
+- **Given:** a fresh `Handoff String String` with data capacity 2 and control
+  capacity 2, with the test owner wake target attached once.
+- **When:** offer data `"d1"` and control `"c1"` with `tryOffer` and
+  `tryOfferControl` (no further offers are issued after enqueueing); read
+  `inFlight`, `dataCount` and `controlCount`; call `takeDataBatch 1` and
+  `takeControl`; read `inFlight`, `dataCount` and `controlCount`; call
+  `settleInFlight 1`, then `settleInFlight 1`, then `settleInFlight 1` again,
+  reading `inFlight` after each; read final `dataCount` and `controlCount`.
+- **Then:** the offers are `.accepted`, `takeDataBatch 1` returns
+  `.batch ["d1"]` and `takeControl` returns `.item "c1"`
+  (`inflight-takes-return-items`); after the takes `inFlight` equals 2 with
+  data and control counts 0, from before-take counts 1 and 1 and in-flight 0
+  (`inflight-takes-charge-two`); the first `settleInFlight 1` returns 1 with
+  the observed `inFlight` equal to that remaining count
+  (`inflight-first-settle-returns-one`), the second returns 0 with `inFlight`
+  0 (`inflight-second-settle-returns-zero`), and the third returns 0 with
+  `inFlight` remaining 0 and no negative or leaked count
+  (`inflight-extra-settle-stays-zero`); the settled state has data and control
+  counts 0 and in-flight 0 (`inflight-settled-state-empty`). Each
+  `settleInFlight` return is bound to the `inFlight` snapshot observed before
+  and after it. Capacity restoration is observed by `hoff-offer`'s
+  blocked-offer-then-take relation; no assertion claims `settleInFlight`
+  changes a ring's admission cut or capacity.
+
+**Why:** an owner take charges the taken data batch or control item to the
+handoff's in-flight count so those items remain accounted until the owner
+settles them; settling restores the accounting without dropping payloads or
+going negative. A take that failed to charge, a settlement that miscounted or
+underflowed, or a leaked in-flight count would leave the drain predicate
+unreachable or report a remaining count inconsistent with the observed
+snapshot, all visible at the public handoff surface.
+
+### hoff-drain — `drainSettled` holds only with both cuts sealed and all counts empty
+
+- **Actor:** a dispatch library consumer acting as the handoff's owner.
+- **Boundary:** the public `Handoff` surface (`Handoff.drainSettled`,
+  `Handoff.finish`, `Handoff.phase`, `Handoff.sealData`,
+  `Handoff.sealControl`, `Handoff.takeDataBatch`, `Handoff.takeControl`,
+  `Handoff.settleInFlight`, `Handoff.dataCount`, `Handoff.controlCount`,
+  `Handoff.inFlight`). The driver observes the typed finish outcome, close
+  phase, drain predicate and public read-only counts; it never reads the
+  underlying queue or private state.
+- **Given:** a fresh `Handoff String String` with data capacity 1 and control
+  capacity 1, with the test owner wake target attached once.
+- **When/Then, one held condition at a time, with each sampling result bound
+  to the observed state in the same run:** (a) immediately after enqueueing
+  data `"d1"` and control `"c1"` with both cuts open, `drainSettled` is
+  `false` and `finish` is `.notSealed` with data and control counts 1
+  (`drain-open-cuts-with-items-not-settled`); (b) after `sealData` only,
+  `drainSettled` is `false` and `finish` is `.notSealed` with both items still
+  queued (`drain-data-sealed-only-not-settled`); (c) after `sealControl` with
+  both items still queued, `drainSettled` is `false`, `dataCount` and
+  `controlCount` are both 1, and `finish` is `.blocked`
+  (`drain-sealed-with-queued-items-blocked`); (d) after `takeDataBatch 1`
+  returns `.batch ["d1"]` with control still queued and in-flight 1,
+  `drainSettled` is `false` (`drain-control-queued-after-data-take-not-settled`);
+  (e) after `takeControl` returns `.item "c1"` with both rings empty, both
+  cuts sealed and `inFlight` 2, `drainSettled` is `false` and `finish` is
+  `.blocked` (`drain-empty-rings-with-inflight-blocked`); (f) after
+  `settleInFlight 1` returns 1, `drainSettled` is `false` with `inFlight` 1
+  (`drain-one-inflight-not-settled`); (g) after the final `settleInFlight 1`
+  returns 0, `drainSettled` is `true`, `finish` is `.settled`, `phase` is
+  `.closed`, and the counts and in-flight are 0
+  (`drain-settled-after-final-settle`), and a repeat `drainSettled` read
+  remains `true` (`drain-settled-repeat-read`). Each `false` is tied to the
+  named non-empty condition — open cut, queued data or control, or in-flight
+  work — and the final `true` occurs only with both cuts sealed and all three
+  counts zero.
+
+**Why:** `drainSettled` and `finish` decide whether the handoff may close:
+both admission cuts must be sealed, both rings must be empty, and every
+owner-taken item must be settled. A predicate that ignored an open cut, a
+queued item or in-flight work would let a caller observe completion and drop
+accepted or taken payloads; a `finish` that reported `.settled` while blocked
+would close admission prematurely. Sampling one held condition at a time binds
+each `false` to its named outstanding condition and the final `true` to the
+fully drained closed state.
+
+**Reachability (`new surface` at
+`9741d244888c7fb2ca4c12dcf5a937243497279c`).** The intended external boundary
+— the public `Nats.Transport.LeanIn.Dispatch.Handoff (α γ)` surface and its
+operations — is genuinely absent at that base under any name, so there is no
+pre-change observation and no reconstructed cut. The base observation uses one
+detector, a literal declaration search over the isolated base package source
+tree, with the absence evidence, the detector-validity control and the
+equivalent-exposure check named separately.
+
+Absence evidence (search detector over the extracted base package source):
+
+```sh
+BASE=$(mktemp -d /tmp/h1-base.XXXXXX)
+git -C /home/maren/.omp/wt/leanin-022-H1 archive 9741d244888c7fb2ca4c12dcf5a937243497279c packages/transport-leanin/NatsTransport | tar -x -C "$BASE"
+for term in 'def Handoff' 'namespace Handoff' 'structure Handoff' 'Handoff.new' 'def tryOffer' 'def takeDataBatch' 'def takeControl' 'def settleInFlight' 'def drainSettled' 'LaneHandoff'; do printf '%s=' "$term"; grep -RIn -- "$term" "$BASE/packages/transport-leanin/NatsTransport" | wc -l; done
+```
+
+Observed output (the extraction and loop each exit `0`; every count is zero):
+
+```text
+def Handoff=0
+namespace Handoff=0
+structure Handoff=0
+Handoff.new=0
+def tryOffer=0
+def takeDataBatch=0
+def takeControl=0
+def settleInFlight=0
+def drainSettled=0
+LaneHandoff=0
+```
+
+Detector-validity control (same search detector and same base tree, finding
+retained public declarations):
+
+```sh
+grep -RInE 'def Episode|def startWithHooks|def subscribeWithHandler|def waitClosed' "$BASE/packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean"
+```
+
+Observed output (exit `0`):
+
+```text
+$BASE/packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean:2331:def Episode : Type := (episodeSpec).ty
+$BASE/packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean:2515:def startWithHooks {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Config)
+$BASE/packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean:2579:def subscribeWithHandler (episode : Episode) (subject : String)
+$BASE/packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean:2703:def waitClosed (episode : Episode) : LeanIn.Task.EAsync Error ExitCause := do
+```
+
+Equivalent-exposure check (same search detector and same base tree, over the
+handoff names and verbs):
+
+```sh
+grep -RInE 'Handoff|takeDataBatch|takeControl|settleInFlight|drainSettled' "$BASE/packages/transport-leanin/NatsTransport" || true
+```
+
+Observed output (exit `0`; the only matches are two substring hits on the
+private `holdHandoff` in `Service.lean`, not a handoff declaration or one of
+the handoff verbs):
+
+```text
+$BASE/packages/transport-leanin/NatsTransport/LeanIn/Service.lean:323:private def holdHandoff (handoffHold : Bool) (clock : LeanIn.Runtime.Clock) :
+$BASE/packages/transport-leanin/NatsTransport/LeanIn/Service.lean:948:  holdHandoff handoffHold clock
+```
+
+The base public surface (`Episode`, `PullSubscription`) exposes
+subscribe/publish/flush/close/waitClosed/take/ack/observe and subscription-home
+observation, but no typed full/closed offer outcome, no handoff in-flight
+accounting (`SubscriptionObservation.inFlight` is the subscription home's
+one-in-flight flag, not an owner-taken lane count) and no drain-settled
+predicate; the base `Task.Sync.Channel` and mutex machinery is private, not a
+public boundary. LeanIn v0.22.1's `LaneHandoff.Mpsc` exists in the pinned
+dependency at base, but it is the upstream primitive rather than this dispatch
+surface. The `hoff` relations are pinned green on the final bytes.
