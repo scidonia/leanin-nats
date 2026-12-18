@@ -221,7 +221,8 @@ private def watchTerminal (client : Client) : IO Unit := do
 
 /-- Connect to the configured endpoint and return the client, or its refusal. -/
 def start (config : Config) : IO (Except ClientError Client) := do
-  match ← runClient (Nats.Transport.LeanIn.Client.start config.toLeanIn) with
+  let handle ← ensureBridge
+  match ← runClient (Nats.Transport.LeanIn.Client.startOn handle.e config.toLeanIn) with
   | .error error => pure (.error error)
   | .ok inner => do
     let terminal ← Std.Mutex.new (none : Option (Option ClientError))

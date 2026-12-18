@@ -2448,12 +2448,13 @@ private def hqMemberRun {cap : Nat} (tag : String) (port : UInt16)
     IO.Promise.resolve (.error message) closed
 
 /-- Start the caller's public client on its own carrier loop. -/
-private def hqCallerStart (port : UInt16) :
+private def hqCallerStart {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (port : UInt16) :
     Task.EAsync IO.Error Nats.Transport.LeanIn.Client := do
   let config : Nats.Transport.LeanIn.Config :=
     { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000,
       inboxId := "dispatch-hq-caller", allowReconnect := false }
-  match ← hqCaptureClient (Nats.Transport.LeanIn.Client.start config) with
+  match ← hqCaptureClient (Nats.Transport.LeanIn.Client.startOn executor config) with
   | .error error =>
     throw (IO.userError s!"the caller client did not start: {error.message}")
   | .ok client => pure client
@@ -2489,7 +2490,7 @@ private def hqCallerRun {cap : Nat} (port : UInt16)
       IO.Promise.resolve result started
   let outcome : Except String Unit ← try
       Runtime.withCarrierLoop fun loop => do
-        let startResult ← Runtime.runOn loop executor (hqCallerStart port)
+        let startResult ← Runtime.runOn loop executor (hqCallerStart executor port)
         match startResult with
         | .error error =>
           let message := s!"the caller carrier failed: {error}"

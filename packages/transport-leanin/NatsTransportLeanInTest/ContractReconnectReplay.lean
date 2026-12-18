@@ -7,7 +7,9 @@ import Http.WebSocket.Handshake
 
 The `L5` contract drives one public client through an established loss and a
 replacement on each of the four carriers the package builds: `tcp`, `tls`,
-`ws` and `wss`. Each case establishes a retained subscription, completes the
+`ws` and `wss`. Each case starts the client on its worker's executor through
+`Client.Testing.startWithRecoveryClock e config recovery`, establishes a
+retained subscription, completes the
 initial flush, starts a second public flush, lets the peer observe that flush's
 `PING`, withholds the `PONG` and drops the carrier, and awaits the second
 flush's error as the loss barrier. The next public action is `Client.publish`
@@ -185,16 +187,18 @@ private def renderPayload (payload : Option ByteArray) : String :=
 
 /-- One case's body: establish, lose, publish, recover, and read the peer's
 connection-tagged trace. -/
-private def caseBody (tag : String) (subject : String) (payload : ByteArray)
+private def caseBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (tag : String) (subject : String) (payload : ByteArray)
     (peer : ReconnectPeer) (gates : Gates) (config : Nats.Transport.LeanIn.Config) :
     Task.EAsync IO.Error (List Relation) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let _ ← Task.MonadAsync.spawn (peer.serve hooks clock)
   match ← captureClient
-      (Nats.Transport.LeanIn.Client.Testing.startWithRecoveryClock config gates.clock) with
+      (Nats.Transport.LeanIn.Client.Testing.startWithRecoveryClock
+        executor config gates.clock) with
   | .error error =>
-    throw (IO.userError s!"the public Client.start failed: {error.message}")
+    throw (IO.userError s!"the public Client.startOn failed: {error.message}")
   | .ok client => do
     match ← captureClient (Nats.Transport.LeanIn.Client.subscribe client subject) with
     | .error error =>
@@ -348,7 +352,7 @@ private def runCase (c : Case) : IO UInt32 := do
           { endpoint := endpoint, connectTimeoutMs := liveConnectTimeoutMs }
         try
           let outcome ← Runtime.runOn loop executor
-            (caseBody c.tag c.subject c.payload peer gates config)
+            (caseBody executor c.tag c.subject c.payload peer gates config)
           pure (peer, outcome)
         finally
           peer.shutdown

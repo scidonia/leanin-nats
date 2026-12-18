@@ -33,8 +33,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-client ws'
 ```
 
-The greeting-deadline contract passes `HarnessClock` as `Client.start`'s
-optional clock. The client uses that clock for the greeting budget that begins
+The greeting-deadline contract passes `HarnessClock` as
+`Client.startOn e config`'s optional greeting clock. The client uses that clock for the greeting budget that begins
 after `Channel.connect`; the WebSocket Upgrade keeps its own live clock below
 the client, so no claim is made here that establishment or the Upgrade runs on
 virtual time. While the Upgrade is held the driver advances that clock past the
@@ -54,9 +54,9 @@ part of the close contract.
 
 ## WS1 — publication and flush through a WebSocket broker
 
-- **Actor:** an application caller using public `Client.start`, `Client.publish`,
+- **Actor:** an application caller using public `Client.startOn e config`, `Client.publish`,
   `Client.flush` and `Client.close`.
-- **Boundary:** public `Client.start` with
+- **Boundary:** public `Client.startOn e config` with
   `endpoint = .ws "127.0.0.1" <port>` and `connectTimeoutMs = 5000`, then the
   same client's publish, flush and release, audited through the broker's own
   debug/trace log.
@@ -66,7 +66,7 @@ part of the close contract.
 - **When:** the caller starts the client, publishes the fixed subject
   `l3.ws1.payload` with the bytes `ws1-payload-2f7c`, flushes with a 2000 ms
   timeout, and closes the client.
-- **Then:** `Client.start` returns a client (`ws-start-succeeds`); the publish
+- **Then:** `Client.startOn e config` returns a client (`ws-start-succeeds`); the publish
   and the flush both succeed (`ws-publish-and-flush`); the release succeeds
   (`ws-release-succeeds`); and on the connection the broker names for the
   caller's `PUB`, the trace carries exactly that subject with the published byte
@@ -81,7 +81,7 @@ value, or one whose payload differs by a byte, fails.
 
 ## WS2 — a binary message preserves the NATS payload bytes
 
-- **Actor:** an application subscriber using public `Client.start`,
+- **Actor:** an application subscriber using public `Client.startOn e config`,
   `Client.subscribe` and the returned handle's `Subscription.next`.
 - **Boundary:** that one public subscription against a controlled loopback
   WebSocket peer after the peer has completed the Upgrade and the NATS
@@ -93,7 +93,7 @@ value, or one whose payload differs by a byte, fails.
   payload it sent.
 - **When:** the caller subscribes to `l3.ws.frame` and reads `Subscription.next`
   under a 5000 ms observation bound.
-- **Then:** `Client.start` returns a client (`ws-start-succeeds`), and the
+- **Then:** `Client.startOn e config` returns a client (`ws-start-succeeds`), and the
   delivered message's subject and payload bytes equal the subject and payload
   the peer's `MSG` named (`ws-binary-binds-peer-msg`).
 
@@ -104,7 +104,7 @@ frame.
 
 ## WS3 — a text frame is refused, not parsed as NATS
 
-- **Actor:** an application subscriber using public `Client.start`,
+- **Actor:** an application subscriber using public `Client.startOn e config`,
   `Client.subscribe`, `Subscription.next` and `Client.waitClosedDetailed`.
 - **Boundary:** the same public subscription against a controlled loopback peer
   that sends a valid binary `MSG` control followed by one text frame after the
@@ -130,7 +130,7 @@ WebSocket protocol refusal.
 
 ## WS4 — a fragmented message reaches the NATS parser intact
 
-- **Actor:** an application subscriber using public `Client.start`,
+- **Actor:** an application subscriber using public `Client.startOn e config`,
   `Client.subscribe` and the returned handle's `Subscription.next`.
 - **Boundary:** that one public subscription against a controlled loopback
   WebSocket peer after the peer has completed the Upgrade and the NATS
@@ -142,7 +142,7 @@ WebSocket protocol refusal.
   records the subject, sid and payload it sent, and both fragment writes.
 - **When:** the caller subscribes to `l3.ws.fragmented` and reads
   `Subscription.next` under a 5000 ms observation bound.
-- **Then:** `Client.start` returns a client (`ws-start-succeeds`); the delivered
+- **Then:** `Client.startOn e config` returns a client (`ws-start-succeeds`); the delivered
   message's subject and payload bytes equal the subject and payload bytes the
   peer's fragmented `MSG` named (`ws-fragmented-msg-binds-peer-msg`); and the
   peer recorded that it wrote that `MSG` as a first binary fragment and a
@@ -157,7 +157,7 @@ when the peer never actually fragmented the message.
 
 ## WS5 — a WebSocket ping is answered with its payload
 
-- **Actor:** an application caller using public `Client.start` and
+- **Actor:** an application caller using public `Client.startOn e config` and
   `Client.publish`.
 - **Boundary:** the established public WebSocket client against a controlled
   loopback peer that sends one WebSocket ping control frame.
@@ -178,7 +178,7 @@ did not disturb the application stream.
 
 ## WS6 — public close releases the socket within the observed bound
 
-- **Actor:** an application caller using public `Client.start` and
+- **Actor:** an application caller using public `Client.startOn e config` and
   `Client.close`.
 - **Boundary:** the established public client against a controlled loopback
   peer.
@@ -200,8 +200,8 @@ not the bound the contract asserts.
 
 ## WS7 — a refused Upgrade is a connect error
 
-- **Actor:** an application caller using public `Client.start`.
-- **Boundary:** public `Client.start` with `.ws "127.0.0.1" <port>` against a
+- **Actor:** an application caller using public `Client.startOn e config`.
+- **Boundary:** public `Client.startOn e config` with `.ws "127.0.0.1" <port>` against a
   controlled loopback peer.
 - **Given:** the peer reads the HTTP Upgrade request and answers the
   deterministic refusal `HTTP/1.1 403 Forbidden`, then shuts its write side
@@ -219,9 +219,9 @@ cause carries the layer that refused.
 
 ## WS8 — the greeting timeout begins after the Upgrade
 
-- **Actor:** an application caller using public `Client.start` with an injected
+- **Actor:** an application caller using public `Client.startOn e config` with an injected
   `HarnessClock`.
-- **Boundary:** public `Client.start` with `.ws "127.0.0.1" <port>` and
+- **Boundary:** public `Client.startOn e config` with `.ws "127.0.0.1" <port>` and
   `connectTimeoutMs = 5000`, against a controlled loopback peer.
 - **Given:** the peer parses the HTTP Upgrade request and withholds its
   `101 Switching Protocols` response until the driver releases it; it records

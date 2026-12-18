@@ -2,7 +2,7 @@
 
 These contracts drive the public client through controlled loopback peers and
 temporary certificates, and they observe only public results: the value
-`Client.start` returns, the value `Client.publish` returns, the value
+`Client.startOn e config` returns, the value `Client.publish` returns, the value
 `Client.waitClosedDetailed` returns, and the public close/drain outcomes. A
 refused TCP connection must stay a `.connect`; an established read or write that
 fails must stay a `.transport (.transport (.io _))`; a direct-TLS establishment
@@ -70,8 +70,8 @@ behavior observation.
 
 ## C15 — transport failures retain their typed layer
 
-- **Actor:** an application caller that observes public `Client.start` at a
-  refused endpoint, public `Client.start` on a healthy control endpoint, a
+- **Actor:** an application caller that observes public `Client.startOn e config` at a
+  refused endpoint, public `Client.startOn e config` on a healthy control endpoint, a
   public `Client.publish`, and the public terminal result from
   `Client.waitClosedDetailed`.
 - **Boundary:** the public client operations against loopback peers: a
@@ -108,7 +108,7 @@ behavior observation.
 - **Given (TLS truncation):** a direct-TLS peer completes the plaintext
   `INFO` preface, relays the socket to the pinned child, answers the handshake,
   and retains the accepted front socket.
-- **When (TLS truncation):** only after public `Client.start` succeeded, the peer
+- **When (TLS truncation):** only after public `Client.startOn e config` succeeded, the peer
   closes the front socket with `Runtime.Io.closeWait` and no TLS
   `close_notify`.
 - **Then (TLS truncation):** `Client.waitClosedDetailed` returns
@@ -159,7 +159,7 @@ behavior observation.
   the failed start's release (`c15-start-tls-pong-channel-released`).
 
 **Why (start release):** once `Channel.connect` returns, the channel belongs to
-`Client.start` until a public client is handed back. A greeting end, a handshake
+`Client.startOn e config` until a public client is handed back. A greeting end, a handshake
 `PONG` end, a truncated TLS handshake and a setup failure all leave the socket
 open unless every post-open error path releases it, and the peer's own read is
 where that release is observed. The natural start-error cases bind the typed
@@ -177,11 +177,11 @@ the handshake and the publish that preceded the reset.
 
 ## C16 — TLS establishment refusal remains a TLS error
 
-- **Actor:** an application caller that invokes public `Client.start` on the
+- **Actor:** an application caller that invokes public `Client.startOn e config` on the
   same direct-TLS endpoint twice, once trusting the peer's certificate and once
   trusting an unrelated self-signed certificate, and once on a plain TCP
   endpoint in the same run.
-- **Boundary:** public `Client.start` against one loopback endpoint served by
+- **Boundary:** public `Client.startOn e config` against one loopback endpoint served by
   sequential controlled listener passes: a direct-TLS peer for the trusted and
   untrusted TLS starts (the same host and port for both) and a plain TCP peer
   for the raw-detector control. Both record any plaintext `CONNECT` on their raw
@@ -223,8 +223,8 @@ detectors.
 ## C17 — malformed NATS input is a typed protocol terminal
 
 - **Actor:** an application caller that waits on public
-  `Client.waitClosedDetailed` after public `Client.start` succeeded.
-- **Boundary:** public `Client.start` and `Client.waitClosedDetailed` against a
+  `Client.waitClosedDetailed` after public `Client.startOn e config` succeeded.
+- **Boundary:** public `Client.startOn e config` and `Client.waitClosedDetailed` against a
   controlled loopback peer that completes `INFO`/`CONNECT`/`PING`/`PONG` and
   then sends `BOGUS\r\n`.
 - **Given:** the public start returned the established client; the peer has
@@ -247,7 +247,7 @@ released.
 
 - **Actor:** an application caller that publishes a valid control subject, then
   publishes subject `bad.>`, then calls public `Client.flush`.
-- **Boundary:** public `Client.start`, `Client.publish` and `Client.flush`
+- **Boundary:** public `Client.startOn e config`, `Client.publish` and `Client.flush`
   against a controlled loopback peer that parses PUB frames and the numbered
   `PING`s, and answers the flush's `PONG` when released.
 - **Given:** the peer has parsed the control PUB exactly; no later command has
@@ -403,7 +403,7 @@ binds it to the mailbox end.
 
 - **Actor:** an application caller that publishes a valid control subject and
   later invokes public `Client.publish` after the client has ended.
-- **Boundary:** public `Client.start`, `Client.publish` and
+- **Boundary:** public `Client.startOn e config`, `Client.publish` and
   `Client.waitClosedDetailed` against controlled loopback peers that record the
   caller's parsed PUBs, any raw post-terminal bytes and the client's true EOF.
   A separate `HalfClosePeer` control connection runs the same `collect`

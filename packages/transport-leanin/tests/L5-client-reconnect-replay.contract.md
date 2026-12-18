@@ -11,9 +11,10 @@ After recovery the caller's final flush must complete, and the peer's parsed,
 connection-tagged trace must show the retained subscription and the buffered
 publication replayed on the later replacement.
 
-Every action is a public `Client` operation: `start`, `subscribe`, `flush`,
+Every action is a public `Client` operation: `startOn`, `subscribe`, `flush`,
 `publish` and `close`, plus the test-only
-`Client.Testing.startWithRecoveryClock` for the recovery clock. The boundary is
+`Client.Testing.startWithRecoveryClock e config recovery` for the recovery
+clock. The boundary is
 those results together with the loopback peer's parsed per-connection NATS
 commands. The peer of each case is one listener in
 `NatsTransportLeanInTest.ClientPeers` that dispatches three scripted sessions on
@@ -61,7 +62,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 - **Actor:** a LeanIn application caller that starts one public plaintext TCP
   client, subscribes a retained subject, flushes, and loses the carrier with a
   second flush in flight.
-- **Boundary:** public `Client.start` with `endpoint = .tcp "127.0.0.1" <port>`
+- **Boundary:** public `Client.startOn e config` with `endpoint = .tcp "127.0.0.1" <port>`
   and `connectTimeoutMs` set to the non-firing establishment guard, then `Client.subscribe`, `Client.flush`,
   `Client.publish` and `Client.close`; the peer's parsed, connection-tagged
   commands.
@@ -92,7 +93,7 @@ after a transient failure or as a subscription the server no longer routes.
 ## L5b — `tls` loss, retry and replay
 
 - **Actor:** the same application caller over a direct-TLS client.
-- **Boundary:** public `Client.start` with
+- **Boundary:** public `Client.startOn e config` with
   `endpoint = .tls "127.0.0.1" <port> { caFile := some <run certificate> }` and
   `connectTimeoutMs` set to the non-firing establishment guard, then the same public subscribe, flush, publish and
   close calls; the peer's parsed, connection-tagged commands.
@@ -122,7 +123,7 @@ handshake and the replay each complete.
 ## L5c — `ws` loss, retry and replay
 
 - **Actor:** the same application caller over a plaintext WebSocket client.
-- **Boundary:** public `Client.start` with `endpoint = .ws "127.0.0.1" <port>`
+- **Boundary:** public `Client.startOn e config` with `endpoint = .ws "127.0.0.1" <port>`
   and `connectTimeoutMs` set to the non-firing establishment guard, then the same public subscribe, flush, publish
   and close calls; the peer's parsed commands carried in WebSocket messages.
 - **Given:** one loopback listener that answers the Upgrade, sends the greeting
@@ -147,7 +148,7 @@ the same order as the byte carriers rather than ending the client.
 ## L5d — `wss` loss, retry and replay
 
 - **Actor:** the same application caller over a verified WebSocket client.
-- **Boundary:** public `Client.start` with
+- **Boundary:** public `Client.startOn e config` with
   `endpoint = .wss "127.0.0.1" <port> { caFile := some <run certificate> }` and
   `connectTimeoutMs` set to the non-firing establishment guard, then the same public subscribe, flush, publish and
   close calls; the peer's parsed commands from the decrypted stream.
