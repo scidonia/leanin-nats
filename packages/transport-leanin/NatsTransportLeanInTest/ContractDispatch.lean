@@ -1,3 +1,4 @@
+import Lean
 import LeanIn.Runtime.Net
 import LeanIn.Runtime.Time
 import Std.Sync.Mutex
@@ -33,6 +34,987 @@ namespace NatsTransportLeanInTest.ContractDispatch
 
 open LeanIn
 open Nats.Transport.LeanIn.Dispatch
+
+/-! ## `COMPILED-LOOP` compile-time artifact inspection
+
+The `compiled-loop` selector reports what the elaborated
+`NatsTransport.LeanIn.Dispatch` module declares and references, not what its
+source text says. A compile-time command inspects the elaborated environment,
+runs the ten relation checks over module constants, declaration kinds, types
+and expression references, and emits private literal data consumed by the
+runtime selector. Comments and string literals are not constants or
+expression references, so they cannot satisfy a declaration or reference
+check. -/
+
+/-! Test-only control declarations for the artifact detector's validity
+relation: a real value-bearing declaration and a real value-bearing reference
+to a pinned LeanIn constant, surrounded by comments and a string literal that
+carry duplicate declaration text and a decoy-only declaration and reference
+name. -/
+namespace CompiledLoopControl
+
+private def compiledLoopControlDeclaration : String :=
+  "compiled-loop-control-declaration"
+
+private def compiledLoopControlReference (pc : LeanIn.Runtime.PinnedConn) :
+    LeanIn.Task.EAsync LeanIn.Net.Error (Option ByteArray) :=
+  LeanIn.Runtime.PinnedConn.recvAsync pc
+
+-- Decoy comment text carrying the real declaration and reference names and
+-- the decoy-only declaration and reference names:
+-- private def compiledLoopControlDeclaration : String := "compiled-loop-control-declaration"
+-- private def compiledLoopDecoyDeclaration : String := "decoy"
+-- LeanIn.Runtime.PinnedConn.awaitLeaf LeanIn.Runtime.PinnedConn.recvAsync
+private def compiledLoopControlNote : String :=
+  "private def compiledLoopControlDeclaration : String := \"compiled-loop-control-declaration\" ; \
+   private def compiledLoopDecoyDeclaration : String := \"decoy\" ; \
+   LeanIn.Runtime.PinnedConn.awaitLeaf LeanIn.Runtime.PinnedConn.recvAsync"
+
+end CompiledLoopControl
+
+namespace CompiledLoopInspection
+
+open Lean
+open Lean.Elab.Command
+
+private def kindTag (info : ConstantInfo) : String :=
+  match info with
+  | .axiomInfo _ => "axiom"
+  | .defnInfo _ => "defn"
+  | .thmInfo _ => "thm"
+  | .opaqueInfo _ => "opaque"
+  | .quotInfo _ => "quot"
+  | .inductInfo _ => "induct"
+  | .ctorInfo _ => "ctor"
+  | .recInfo _ => "rec"
+
+private def userName (n : Name) : Name := (privateToUserName? n).getD n
+
+private def userComponents (n : Name) : List String :=
+  (userName n).components.map toString
+
+private def componentsPrefix (prefixComps suffixComps : List String) : Bool :=
+  match prefixComps, suffixComps with
+  | [], _ => true
+  | p :: ps, s :: ss => p == s && componentsPrefix ps ss
+  | _, [] => false
+
+private def listHasSuffix (suffix input : List String) : Bool :=
+  if suffix.length > input.length then false
+  else input.drop (input.length - suffix.length) == suffix
+
+private def constantTypeRefs (info : ConstantInfo) : List Name :=
+  (info.type.getUsedConstants.toList).map userName |>.eraseDups
+
+private def constantValueRefs (info : ConstantInfo) : List Name :=
+  match info.value? true with
+  | some value => (value.getUsedConstants.toList.map userName).eraseDups
+  | none => []
+
+private def entriesTypeRefs (entries : List (Name × ConstantInfo)) : List Name :=
+  (entries.flatMap fun (_, info) => constantTypeRefs info).eraseDups
+
+private def entriesValueRefs (entries : List (Name × ConstantInfo)) : List Name :=
+  (entries.flatMap fun (_, info) => constantValueRefs info).eraseDups
+
+private def moduleEntries (env : Environment) (moduleName : Name) :
+    List (Name × ConstantInfo) :=
+  match env.getModuleIdx? moduleName with
+  | none => []
+  | some idx => env.constants.toList.filter fun (n, _) =>
+      env.getModuleIdxFor? n == some idx
+
+private def memberInfo? (entries : List (Name × ConstantInfo)) (root : Name)
+    (suffix : List String) : Option (Name × ConstantInfo) :=
+  let targetComps := userComponents root ++ suffix
+  entries.find? fun (n, _) => userComponents n == targetComps
+
+private def userNamePath (n : Name) : String :=
+  String.intercalate "." (userComponents n)
+
+private def dispName (n : Name) : String :=
+  let comps := userComponents n
+  let comps :=
+    match comps with
+    | "Nats" :: "Transport" :: "LeanIn" :: "WorkerEngine" :: "Client" :: rest => rest
+    | "Nats" :: "Transport" :: "LeanIn" :: "WorkerEngine" :: rest => rest
+    | "Nats" :: "Transport" :: "LeanIn" :: rest => rest
+    | "LeanIn" :: "Runtime" :: rest => rest
+    | _ => comps
+  String.intercalate "." comps
+
+private def shortName (n : Name) : String :=
+  match (userComponents n).reverse with
+  | x :: _ => x
+  | [] => toString n
+
+private def relation (name : String) (checks : List (Bool × String)) :
+    String × Bool × String :=
+  (name, checks.all fun check => check.1,
+    String.intercalate ", " (checks.map fun check => check.2))
+
+private def memberKindValueCheck (label : String) (entries : List (Name × ConstantInfo))
+    (root : Name) (suffix : List String) (allowedKinds : List String)
+    (requireValue : Bool) : Bool × String :=
+  match memberInfo? entries root suffix with
+  | none => (false, s!"{label}=missing")
+  | some (_, info) =>
+    let kind := kindTag info
+    let hasValue := (info.value? true).isSome
+    if !allowedKinds.contains kind then
+      (false, s!"{label}=kind-mismatch({kind},value={hasValue})")
+    else if requireValue && !hasValue then
+      (false, s!"{label}=no-value(kind={kind})")
+    else
+      let status := if requireValue then s!"present({kind},value)"
+        else s!"present({kind})"
+      (true, s!"{label}={status}")
+
+private def memberInductCheck (label : String) (entries : List (Name × ConstantInfo))
+    (root : Name) (suffix : List String) (requireCtorsUnder : Bool) : Bool × String :=
+  match memberInfo? entries root suffix with
+  | none => (false, s!"{label}=missing")
+  | some (_, info) =>
+    match info with
+    | .inductInfo iv =>
+      let ctors := iv.ctors.map userName
+      if ctors.isEmpty then
+        (false, s!"{label}=no-constructors(induct)")
+      else if requireCtorsUnder then
+        let stPrefix := userComponents (root ++ `St)
+        let ctorsOk := ctors.all fun c => componentsPrefix stPrefix (userComponents c)
+        if ctorsOk then (true, s!"{label}=present(induct,ctors={ctors.length})")
+        else (false, s!"{label}=ctor-scope-mismatch(induct,ctors={ctors.length})")
+      else
+        (true, s!"{label}=present(induct,ctors={ctors.length})")
+    | _ =>
+      (false, s!"{label}=kind-mismatch({kindTag info},value={(info.value? true).isSome})")
+
+private partial def stripMData : Expr → Expr
+  | .mdata _ e => stripMData e
+  | e => e
+
+private partial def flattenGo (e : Expr) (args : List Expr) : Option (Expr × List Expr) :=
+  match stripMData e with
+  | .app f a => flattenGo f (a :: args)
+  | h => some (h, args)
+
+private def nameOfHead? (env : Environment) (h : Expr) : Option Name :=
+  match stripMData h with
+  | .const n _ => some (userName n)
+  | .proj s i _ =>
+    match Lean.getStructureInfo? env s with
+    | some si => (si.fieldNames[i]?).map fun f => userName (s ++ f)
+    | none => none
+  | _ => none
+
+private def flattenApp? (env : Environment) (e : Expr) : Option (Name × List Expr) :=
+  match flattenGo e [] with
+  | some (h, args) => (nameOfHead? env h).map fun n => (n, args)
+  | none => none
+
+private structure AppOcc where
+  head : Name
+  args : List Expr
+  ctx : List (Option Expr)
+
+private partial def appOccs (env : Environment) (e : Expr)
+    (ctx : List (Option Expr)) : List AppOcc :=
+  let e := stripMData e
+  match e with
+  | .app _ _ =>
+    match flattenGo e [] with
+    | none => []
+    | some (h, args) =>
+      let here := match nameOfHead? env h with
+        | some n => [{ head := n, args := args, ctx := ctx }]
+        | none => []
+      let headOcc := match stripMData h with
+        | .const _ _ => []
+        | .proj _ _ x => appOccs env x ctx
+        | other => appOccs env other ctx
+      here ++ headOcc ++ args.flatMap fun a => appOccs env a ctx
+  | .lam _ t b _ => appOccs env t ctx ++ appOccs env b (none :: ctx)
+  | .forallE _ t b _ => appOccs env t ctx ++ appOccs env b (none :: ctx)
+  | .letE _ t v b _ =>
+    appOccs env t ctx ++ appOccs env v ctx ++ appOccs env b (some v :: ctx)
+  | .proj _ _ x => appOccs env x ctx
+  | _ => []
+
+private def resolveLetArg (ctx : List (Option Expr)) (a : Expr) : Expr :=
+  match stripMData a with
+  | .bvar k =>
+    match ctx[k]? with
+    | some (some v) => v
+    | _ => a
+  | _ => a
+
+private def flatName? (env : Environment) (e : Expr) : Option Name :=
+  match flattenApp? env e with
+  | some (h, _) => some h
+  | none => none
+
+private def hasApp (env : Environment) (head : Name) (e : Expr) : Bool :=
+  (appOccs env e []).any fun o => o.head == head
+
+private def hasAppWithArgHeadIndex (env : Environment) (head : Name)
+    (argIndex : Nat) (argHead : Name) (e : Expr) : Bool :=
+  (appOccs env e []).any fun o =>
+    o.head == head &&
+    match o.args[argIndex]? with
+    | some a => flatName? env (resolveLetArg o.ctx a) == some argHead
+    | none => false
+
+private def hasAppWithArgHead (env : Environment) (head argHead : Name)
+    (e : Expr) : Bool :=
+  (appOccs env e []).any fun o =>
+    o.head == head && o.args.any fun a =>
+      flatName? env (resolveLetArg o.ctx a) == some argHead
+
+private def hasAppInBranch (env : Environment) (head : Name) (branchIndex : Nat)
+    (innerHead : Name) (e : Expr) : Bool :=
+  (appOccs env e []).any fun o =>
+    o.head == head &&
+    match o.args[branchIndex]? with
+    | some a => hasApp env innerHead (resolveLetArg o.ctx a)
+    | none => false
+
+private def hasBranchArgHeadValue (env : Environment) (head : Name)
+    (branchIndex : Nat) (innerHead argHead : Name) (e : Expr) : Bool :=
+  (appOccs env e []).any fun o =>
+    o.head == head &&
+    match o.args[branchIndex]? with
+    | some a => hasAppWithArgHead env innerHead argHead (resolveLetArg o.ctx a)
+    | none => false
+
+private def hasTransportFieldLink (env : Environment) (fieldIndex : Nat)
+    (innerHead : Name) (e : Expr) : Bool :=
+  (appOccs env e []).any fun o =>
+    o.head == `LeanIn.Net.Transport.mk &&
+    match o.args[fieldIndex]? with
+    | some a => hasApp env innerHead (resolveLetArg o.ctx a)
+    | none => false
+
+private def hasRouteRunToConnectionBody (env : Environment) (connectionBody : Name)
+    (e : Expr) : Bool :=
+  (appOccs env e []).any fun o =>
+    o.head == `LeanIn.Runtime.PinnedConnRoute.run &&
+    o.args.any (fun x =>
+      flatName? env (resolveLetArg o.ctx x) == some `LeanIn.Runtime.PinnedConn.route) &&
+    o.args.any (fun x =>
+      match stripMData (resolveLetArg o.ctx x) with
+      | .lam _ _ b _ => hasApp env connectionBody b
+      | other => hasApp env connectionBody other)
+
+private def hasConnectPinnedRunBody (env : Environment) (connectionBody : Name)
+    (e : Expr) : Bool :=
+  (appOccs env e []).any fun o =>
+    o.head == `LeanIn.Runtime.connectPinned &&
+    o.args.any fun a =>
+      hasRouteRunToConnectionBody env connectionBody (resolveLetArg o.ctx a)
+
+private def inductCtors (env : Environment) (entries : List (Name × ConstantInfo))
+    (name : Name) : List Name :=
+  match memberInfo? entries name [] with
+  | some (_, .inductInfo iv) => iv.ctors.map userName
+  | _ =>
+    match env.find? name with
+    | some (.inductInfo iv) => iv.ctors.map userName
+    | _ => []
+
+private def isBranchTerm (a : Expr) : Bool :=
+  match stripMData a with
+  | .lam _ _ _ _ => true
+  | _ => false
+
+private def branchArgsDistinct (opts : List (Option Expr)) : Bool :=
+  match opts with
+  | [] => false
+  | some a :: rest =>
+    let restOk := rest.all fun x => match x with
+      | some b => a != b
+      | none => false
+    let tailOk := rest.all fun
+      | some b => match stripMData b with
+        | .lam _ _ _ _ => true
+        | _ => false
+      | none => false
+    restOk && tailOk && match rest with
+      | [] => true
+      | _ =>
+        let rec check (xs : List (Option Expr)) : Bool :=
+          match xs with
+          | [] => true
+          | some b :: ys =>
+            let ysOk := ys.all fun y => match y with
+              | some c => b != c
+              | none => false
+            check ys && ysOk
+          | none :: _ => false
+        check rest
+  | none :: _ => false
+
+private def eliminatorBranchesCheck (env : Environment) (label : String)
+    (value? : Option Expr) (elimHead : Name) (ctorOrder : List Name)
+    (branchIndices : List Nat) : Bool × String :=
+  let elimDisp := dispName elimHead
+  match value? with
+  | none => (false, s!"{label}(value-elim)->{elimDisp}=missing-member-or-value")
+  | some v =>
+    let occs := (appOccs env v []).filter fun o => o.head == elimHead
+    let branchDetail (o : AppOcc) : List (Bool × String) :=
+      (ctorOrder.zip branchIndices).zipIdx.map fun ((ctor, idx), k) =>
+        let present := match o.args[idx]? with
+          | some a => isBranchTerm a
+          | none => false
+        (present,
+          s!"ctor{k}({shortName ctor})->branch{idx}=" ++
+            (if present then "found" else "missing"))
+    let occResult (o : AppOcc) : Bool × String :=
+      let details := branchDetail o
+      let opts := branchIndices.map fun idx => o.args[idx]?
+      let presentOk := details.all fun d => d.1
+      let distinctOk := branchArgsDistinct opts
+      let ok := presentOk && distinctOk
+      (ok,
+        s!"{label}(value-elim)->{elimDisp}[" ++
+          String.intercalate "," (details.map fun d => d.2) ++
+          s!";distinct={distinctOk}]")
+    match occs.find? (fun o => (occResult o).1) with
+    | some o => occResult o
+    | none =>
+      match occs.head? with
+      | some o => occResult o
+      | none =>
+        (false, s!"{label}(value-elim)->{elimDisp}=missing-app")
+
+private def stepBodyMember? (entries : List (Name × ConstantInfo)) (root : Name) :
+    Option (Expr × String) :=
+  match memberInfo? entries root ["step"] with
+  | none => none
+  | some (_, info) =>
+    if kindTag info == "opaque" then
+      match memberInfo? entries root ["step", "_unsafe_rec"] with
+      | some (_, recInfo) =>
+        match recInfo.value? true with
+        | some v => some (v, s!"{dispName root}.step._unsafe_rec")
+        | none => none
+      | none => none
+    else
+      match info.value? true with
+      | some v => some (v, s!"{dispName root}.step")
+      | none => none
+
+private def valueAppCheck (label : String) (env : Environment) (value? : Option Expr)
+    (target : Name) : Bool × String :=
+  match value? with
+  | none => (false, s!"{label}(value-app)->{dispName target}=missing-body")
+  | some v =>
+    let ok := hasApp env target v
+    (ok, s!"{label}(value-app)->{dispName target}=" ++ (if ok then "found" else "missing"))
+
+private def memberTypeRefCheck (label : String) (entries : List (Name × ConstantInfo))
+    (root : Name) (ref : Name) : Bool × String :=
+  match memberInfo? entries root [] with
+  | none => (false, s!"{label}(type-ref)->{dispName ref}=missing-declaration")
+  | some (_, info) =>
+    let found := (constantTypeRefs info).contains ref
+    (found, s!"{label}(type-ref)->{dispName ref}=" ++ (if found then "found" else "missing"))
+
+private def asyncFamilyDeclChecks (entries : List (Name × ConstantInfo))
+    (root : Name) (label : String) : List (Bool × String) :=
+  let step := memberKindValueCheck s!"{label}.step" entries root ["step"]
+    ["defn", "opaque"] true
+  let stepUnsafe :=
+    match memberInfo? entries root ["step"] with
+    | some (_, info) =>
+      if kindTag info == "opaque" then
+        [ memberKindValueCheck s!"{label}.step._unsafe_rec" entries root
+            ["step", "_unsafe_rec"] ["defn"] true ]
+      else []
+    | none => []
+  [ memberKindValueCheck label entries root [] ["defn"] true,
+    memberInductCheck s!"{label}.St" entries root ["St"] true,
+    step ]
+  ++ stepUnsafe
+  ++ [ memberKindValueCheck s!"{label}.run" entries root ["run"] ["defn"] true ]
+
+private def retiredComponents : List String :=
+  ["bridgeWriter", "WriterQueue", "BridgeCommand", "ownerIO", "pinnedAsync",
+    "pinnedIO", "bridgeEpisodeBody", "ownerLoop", "readLoop"]
+
+private def distinct (xs : List String) : List String :=
+  xs.foldl (fun acc x => if acc.contains x then acc else acc ++ [x]) []
+
+private def kindBreakdown (entries : List (Name × ConstantInfo)) : String :=
+  let kinds := ["defn", "opaque", "induct", "ctor", "rec", "thm", "axiom", "quot"]
+  let parts := kinds.filterMap fun k =>
+    let n := (entries.filter fun (_, info) => kindTag info == k).length
+    if n == 0 then none else some s!"{k}={n}"
+  if parts.isEmpty then "none" else String.intercalate "," parts
+
+private def familyDirectCheck (entries : List (Name × ConstantInfo))
+    (root : Name) (expectedSuffixes : List String) : Bool × String :=
+  let rootComps := userComponents root
+  let rootPath := userNamePath root
+  let directEntries := entries.filter fun (n, _) =>
+    let cs := userComponents n
+    (cs == rootComps) ||
+      (cs.length == rootComps.length + 1 && componentsPrefix rootComps cs)
+  let deepEntries := entries.filter fun (n, _) =>
+    let cs := userComponents n
+    componentsPrefix rootComps cs && cs.length > rootComps.length + 1
+  let directPaths := directEntries.map fun (n, _) => userNamePath n
+  let expectedPaths := rootPath :: expectedSuffixes.map fun s => s!"{rootPath}.{s}"
+  let unexpected := directPaths.filter fun p => !expectedPaths.contains p
+  let missing := expectedPaths.filter fun p => !directPaths.contains p
+  let deepDesc := s!"deep={deepEntries.length}" ++
+    (if deepEntries.isEmpty then "" else s!"({kindBreakdown deepEntries})")
+  if unexpected.isEmpty && missing.isEmpty then
+    (true, s!"{rootPath}.direct-members=exact({expectedPaths.length},{deepDesc})")
+  else
+    let parts :=
+      (unexpected.map fun p => s!"unexpected-direct-member={p}") ++
+      (missing.map fun p => s!"missing-direct-member={p}") ++
+      [deepDesc]
+    (false, s!"{rootPath}.direct-members=" ++ String.intercalate "," parts)
+
+private def relationRows (env : Environment) :
+    String × List (String × Bool × String) :=
+  match env.getModuleIdx? `NatsTransport.LeanIn.Dispatch with
+  | none =>
+    ("module NatsTransport.LeanIn.Dispatch is not present in the elaborated environment", [])
+  | some _ =>
+    let entries := moduleEntries env `NatsTransport.LeanIn.Dispatch
+    if entries.isEmpty then
+      ("module NatsTransport.LeanIn.Dispatch has no elaborated constants", [])
+    else
+      let wholeTypeRefs := entriesTypeRefs entries
+      let wholeValueRefs := entriesValueRefs entries
+
+      let connectionBody := `Nats.Transport.LeanIn.WorkerEngine.Client.connectionBody
+      let connectionReader := `Nats.Transport.LeanIn.WorkerEngine.Client.connectionReader
+      let carrierRecv := `Nats.Transport.LeanIn.WorkerEngine.carrierRecv
+      let carrierSend := `Nats.Transport.LeanIn.WorkerEngine.carrierSend
+      let bridgeTransport := `Nats.Transport.LeanIn.WorkerEngine.bridgeTransport
+      let bridgeSendAll := `Nats.Transport.LeanIn.WorkerEngine.bridgeSendAll
+      let carrierRecvOp := `Nats.Transport.LeanIn.WorkerEngine.carrierRecvOp
+      let carrierSendOp := `Nats.Transport.LeanIn.WorkerEngine.carrierSendOp
+      let runEpisode := `Nats.Transport.LeanIn.WorkerEngine.Client.runEpisode
+      let runReplacementEpisode :=
+        `Nats.Transport.LeanIn.WorkerEngine.Client.runReplacementEpisode
+      let clientDriverLoop := `Nats.Transport.LeanIn.WorkerEngine.Client.clientDriverLoop
+      let setupEpisodeChannel :=
+        `Nats.Transport.LeanIn.WorkerEngine.Channel.setupEpisodeChannel
+      let readTlsPreface := `Nats.Transport.LeanIn.WorkerEngine.Channel.readTlsPreface
+      let channelRead? := `Nats.Transport.LeanIn.WorkerEngine.Channel.read?
+      let channelWrite := `Nats.Transport.LeanIn.WorkerEngine.Channel.write
+      let channelClose := `Nats.Transport.LeanIn.WorkerEngine.Channel.close
+      let channelMkTls := `Nats.Transport.LeanIn.WorkerEngine.Channel.mkTls
+      let channelMkWss := `Nats.Transport.LeanIn.WorkerEngine.Channel.mkWss
+      let bridge := `Nats.Transport.LeanIn.WorkerEngine.Bridge
+      let recoveryDriver := `Nats.Transport.LeanIn.WorkerEngine.recoveryDriver
+      let completeReplacement := `Nats.Transport.LeanIn.WorkerEngine.completeReplacement
+      let attemptFailedNow := `Nats.Transport.LeanIn.WorkerEngine.attemptFailedNow
+      let completeTerminal := `Nats.Transport.LeanIn.WorkerEngine.completeTerminal
+      let episodeRunBodyCompleted :=
+        `Nats.Transport.LeanIn.WorkerEngine.Client.EpisodeRun.bodyCompleted
+      let episodeRunSetupFailed :=
+        `Nats.Transport.LeanIn.WorkerEngine.Client.EpisodeRun.setupFailed
+      let episodeRunCases :=
+        `Nats.Transport.LeanIn.WorkerEngine.Client.EpisodeRun.casesOn
+      let spawnWithAbort :=
+        `Nats.Transport.LeanIn.WorkerEngine.Client.connectionReader.spawnWithAbort
+      let runEpisodeMatch9 :=
+        `Nats.Transport.LeanIn.WorkerEngine.Client.runEpisode.match_9
+      let runReplacementMatch6 :=
+        `Nats.Transport.LeanIn.WorkerEngine.Client.runReplacementEpisode.match_6
+      let driverUnsafeRec :=
+        `Nats.Transport.LeanIn.WorkerEngine.Client.clientDriverLoop._unsafe_rec
+      let recvAsync := `LeanIn.Runtime.PinnedConn.recvAsync
+      let sendAsync := `LeanIn.Runtime.PinnedConn.sendAsync
+      let awaitLeaf := `LeanIn.Runtime.PinnedConn.awaitLeaf
+      let sendAll := `LeanIn.Runtime.PinnedConn.sendAll
+      let routeAwaitOp := `LeanIn.Runtime.PinnedConnRoute.awaitOp
+      let connectPinned := `LeanIn.Runtime.connectPinned
+      let pinnedBodyExit := `LeanIn.Runtime.PinnedBodyExit
+      let pinnedBodyExitCases := `LeanIn.Runtime.PinnedBodyExit.casesOn
+      let readPrefaceOn := `Nats.Transport.LeanIn.Tls.readPrefaceOn
+      let tlsStartOn := `Nats.Transport.LeanIn.Tls.startOn
+      let streamTransport := `Nats.Transport.LeanIn.Tls.Stream.transport
+      let websocketConnect := `Nats.Transport.LeanIn.WebSocket.connect
+      let channelConnect := `Nats.Transport.LeanIn.Channel.connect
+      let pinnedClientTransport := `LeanIn.Net.Tcp.PinnedClient.transport
+      let executor := `LeanIn.Runtime.Executor
+      let taskAsync := `LeanIn.Task.Async
+      let episodeRun := `Nats.Transport.LeanIn.WorkerEngine.Client.EpisodeRun
+      let optionNone := `Option.none
+      let optionSome := `Option.some
+
+      let connectionBodyBody := stepBodyMember? entries connectionBody
+      let carrierRecvBody := stepBodyMember? entries carrierRecv
+      let carrierSendBody := stepBodyMember? entries carrierSend
+
+      let r1Checks : List (Bool × String) :=
+        let decls := asyncFamilyDeclChecks entries connectionBody "connectionBody"
+          ++ asyncFamilyDeclChecks entries connectionReader "connectionReader"
+          ++ [ memberKindValueCheck "runEpisode" entries runEpisode [] ["defn"] true,
+               memberTypeRefCheck "runEpisode" entries runEpisode executor,
+               memberTypeRefCheck "runEpisode" entries runEpisode taskAsync,
+               memberTypeRefCheck "runEpisode" entries runEpisode episodeRun ]
+        let bodyCheck :=
+          match connectionBodyBody with
+          | some (v, name) =>
+            let ok := hasApp env spawnWithAbort v
+            (ok, s!"{name}(value-app)->{dispName spawnWithAbort}=" ++
+              (if ok then "found" else "missing"))
+          | none => (false, "connectionBody.step(value-app)->connectionReader.spawnWithAbort=missing-body")
+        let runCheck :=
+          match memberInfo? entries runEpisode [] with
+          | some (_, info) =>
+            match info.value? true with
+            | some v =>
+              let ok := hasConnectPinnedRunBody env connectionBody v
+              (ok, "runEpisode(value)->connectPinned(body=run(route,fun->connectionBody))=" ++
+                (if ok then "found" else "missing"))
+            | none => (false, "runEpisode(value)->connectPinned(body=run(route,fun->connectionBody))=missing-value")
+          | none => (false, "runEpisode(value)->connectPinned(body=run(route,fun->connectionBody))=missing-declaration")
+        decls ++ [ bodyCheck, runCheck ]
+
+      let r2Checks : List (Bool × String) :=
+        let decls := asyncFamilyDeclChecks entries carrierRecv "carrierRecv"
+          ++ asyncFamilyDeclChecks entries carrierSend "carrierSend"
+        let recvCheck :=
+          match carrierRecvBody with
+          | some (v, name) =>
+            let ok := hasAppWithArgHeadIndex env routeAwaitOp 3 recvAsync v
+            (ok, s!"{name}(value-app)->{dispName routeAwaitOp}(op-arg={dispName recvAsync})=" ++
+              (if ok then "found" else "missing"))
+          | none => (false, s!"carrierRecv.step(value-app)->{dispName routeAwaitOp}(op-arg={dispName recvAsync})=missing-body")
+        let sendCheck :=
+          match carrierSendBody with
+          | some (v, name) =>
+            let ok := hasAppWithArgHeadIndex env routeAwaitOp 3 sendAsync v
+            (ok, s!"{name}(value-app)->{dispName routeAwaitOp}(op-arg={dispName sendAsync})=" ++
+              (if ok then "found" else "missing"))
+          | none => (false, s!"carrierSend.step._unsafe_rec(value-app)->{dispName routeAwaitOp}(op-arg={dispName sendAsync})=missing-body")
+        decls ++ [ recvCheck, sendCheck ]
+
+      let r3Checks : List (Bool × String) :=
+        let decls :=
+          [ memberKindValueCheck "bridgeTransport" entries bridgeTransport [] ["defn"] true,
+            memberKindValueCheck "bridgeSendAll" entries bridgeSendAll [] ["defn"] true,
+            memberKindValueCheck "carrierRecvOp" entries carrierRecvOp [] ["defn"] true,
+            memberKindValueCheck "carrierSendOp" entries carrierSendOp [] ["defn"] true ]
+        let bridgeChecks :=
+          match memberInfo? entries bridgeTransport [] with
+          | some (_, info) =>
+            match info.value? true with
+            | some v =>
+              let recvOk := hasTransportFieldLink env 1 carrierRecvOp v
+              let sendOk := hasTransportFieldLink env 2 bridgeSendAll v
+              [ (recvOk, "bridgeTransport(value-field:recv)->" ++ dispName carrierRecvOp ++ "=" ++
+                  (if recvOk then "found" else "missing")),
+                (sendOk, "bridgeTransport(value-field:sendAll)->" ++ dispName bridgeSendAll ++ "=" ++
+                  (if sendOk then "found" else "missing")) ]
+            | none =>
+              [ (false, s!"bridgeTransport(value-field:recv)->{dispName carrierRecvOp}=missing-value"),
+                (false, s!"bridgeTransport(value-field:sendAll)->{dispName bridgeSendAll}=missing-value") ]
+          | none =>
+            [ (false, s!"bridgeTransport(value-field:recv)->{dispName carrierRecvOp}=missing-declaration"),
+              (false, s!"bridgeTransport(value-field:sendAll)->{dispName bridgeSendAll}=missing-declaration") ]
+        let sendAllCheck :=
+          match memberInfo? entries bridgeSendAll [] with
+          | some (_, info) =>
+            match info.value? true with
+            | some v =>
+              let ok := hasApp env carrierSendOp v
+              (ok, s!"bridgeSendAll(value-app)->{dispName carrierSendOp}=" ++
+                (if ok then "found" else "missing"))
+            | none => (false, s!"bridgeSendAll(value-app)->{dispName carrierSendOp}=missing-value")
+          | none => (false, s!"bridgeSendAll(value-app)->{dispName carrierSendOp}=missing-declaration")
+        let recvOpCheck :=
+          match memberInfo? entries carrierRecvOp [] with
+          | some (_, info) =>
+            match info.value? true with
+            | some v =>
+              let ok := hasApp env carrierRecv v
+              (ok, s!"carrierRecvOp(value-app)->{dispName carrierRecv}=" ++
+                (if ok then "found" else "missing"))
+            | none => (false, s!"carrierRecvOp(value-app)->{dispName carrierRecv}=missing-value")
+          | none => (false, s!"carrierRecvOp(value-app)->{dispName carrierRecv}=missing-declaration")
+        let sendOpCheck :=
+          match memberInfo? entries carrierSendOp [] with
+          | some (_, info) =>
+            match info.value? true with
+            | some v =>
+              let ok := hasApp env carrierSend v
+              (ok, s!"carrierSendOp(value-app)->{dispName carrierSend}=" ++
+                (if ok then "found" else "missing"))
+            | none => (false, s!"carrierSendOp(value-app)->{dispName carrierSend}=missing-value")
+          | none => (false, s!"carrierSendOp(value-app)->{dispName carrierSend}=missing-declaration")
+        decls ++ bridgeChecks ++ [ sendAllCheck, recvOpCheck, sendOpCheck ]
+
+      let retiredDeclHits : List String :=
+        entries.foldl (fun acc (n, _) =>
+          let cs := userComponents n
+          match retiredComponents.find? (fun r => cs.contains r) with
+          | some r => acc ++ [r]
+          | none => acc) []
+      let retiredTypeHits : List Name :=
+        wholeTypeRefs.filter fun r =>
+          let cs := userComponents r
+          retiredComponents.any fun rc => cs.contains rc
+      let retiredValueHits : List Name :=
+        wholeValueRefs.filter fun r =>
+          let cs := userComponents r
+          retiredComponents.any fun rc => cs.contains rc
+      let extTypeCount (t : Name) :=
+        (entries.filter fun (_, info) => (constantTypeRefs info).contains t).length
+      let extValueCount (t : Name) :=
+        (entries.filter fun (_, info) => (constantValueRefs info).contains t).length
+      let retiredTypeComponents := distinct (retiredTypeHits.map fun r =>
+        let cs := userComponents r
+        retiredComponents.find? (fun rc => cs.contains rc) |>.getD "")
+      let retiredValueComponents := distinct (retiredValueHits.map fun r =>
+        let cs := userComponents r
+        retiredComponents.find? (fun rc => cs.contains rc) |>.getD "")
+      let r4Checks : List (Bool × String) :=
+        let declNames := distinct retiredDeclHits
+        [ (retiredDeclHits.isEmpty,
+            s!"retired-declarations={retiredDeclHits.length}" ++
+              (if retiredDeclHits.isEmpty then ""
+               else s!"(components={declNames})")),
+          (extTypeCount awaitLeaf == 0,
+            s!"awaitLeaf(type-refs)={extTypeCount awaitLeaf}"),
+          (extValueCount awaitLeaf == 0,
+            s!"awaitLeaf(value-refs)={extValueCount awaitLeaf}"),
+          (extTypeCount sendAll == 0,
+            s!"sendAll(type-refs)={extTypeCount sendAll}"),
+          (extValueCount sendAll == 0,
+            s!"sendAll(value-refs)={extValueCount sendAll}"),
+          (retiredTypeHits.isEmpty,
+            s!"retired-local-type-refs={retiredTypeHits.length}" ++
+              (if retiredTypeHits.isEmpty then ""
+               else s!"(components={retiredTypeComponents})")),
+          (retiredValueHits.isEmpty,
+            s!"retired-local-value-refs={retiredValueHits.length}" ++
+              (if retiredValueHits.isEmpty then ""
+               else s!"(components={retiredValueComponents})")) ]
+
+      let r5Checks : List (Bool × String) :=
+        let refCheck (target : Name) : Bool × String :=
+          let found := wholeValueRefs.contains target
+          (found, s!"whole-module(value-ref)->{dispName target}=" ++
+            (if found then "found" else "missing"))
+        [ memberInductCheck "Bridge" entries bridge [] false,
+          memberKindValueCheck "bridgeTransport" entries bridgeTransport [] ["defn", "opaque"] true,
+          memberKindValueCheck "recoveryDriver" entries recoveryDriver [] ["defn", "opaque"] true,
+          memberKindValueCheck "completeReplacement" entries completeReplacement [] ["defn", "opaque"] true,
+          refCheck connectPinned,
+          refCheck readPrefaceOn,
+          refCheck tlsStartOn,
+          refCheck websocketConnect,
+          refCheck streamTransport ]
+
+      let r6Checks : List (Bool × String) :=
+        let decls :=
+          [ memberKindValueCheck "runEpisode" entries runEpisode [] ["defn"] true,
+            memberKindValueCheck "runReplacementEpisode" entries runReplacementEpisode [] ["defn"] true,
+            memberKindValueCheck "clientDriverLoop" entries clientDriverLoop [] ["defn", "opaque"] true,
+            memberKindValueCheck "clientDriverLoop._unsafe_rec" entries clientDriverLoop
+              ["_unsafe_rec"] ["defn"] true ]
+        let runEpisodeValue := (memberInfo? entries runEpisode []).bind fun (_, info) => info.value? true
+        let runEpisodeChecks : List (Bool × String) :=
+          let connectCheck := valueAppCheck "runEpisode" env runEpisodeValue connectPinned
+          let match9Check :=
+            match runEpisodeValue with
+            | none => (false, "runEpisode(value-app)->runEpisode.match_9[error->EpisodeRun.setupFailed=missing,done->EpisodeRun.bodyCompleted(none)=missing,lost->EpisodeRun.bodyCompleted(some)=missing]")
+            | some v =>
+              let occs := (appOccs env v []).filter fun o => o.head == runEpisodeMatch9
+              let branchCheck (o : AppOcc) (idx : Nat) (desc : String)
+                  (pred : Expr → Bool) : Bool × String :=
+                let ok := match o.args[idx]? with
+                  | some a => pred a
+                  | none => false
+                (ok, s!"{desc}=" ++ (if ok then "found" else "missing"))
+              let branchResults (o : AppOcc) : List (Bool × String) :=
+                [ branchCheck o 2 s!"error->{dispName episodeRunSetupFailed}"
+                    fun a => hasApp env episodeRunSetupFailed a,
+                  branchCheck o 3 s!"done->{dispName episodeRunBodyCompleted}(none)"
+                    fun a => hasAppWithArgHead env episodeRunBodyCompleted optionNone a,
+                  branchCheck o 4 s!"lost->{dispName episodeRunBodyCompleted}(some)"
+                    fun a => hasAppWithArgHead env episodeRunBodyCompleted optionSome a ]
+              let occResult (o : AppOcc) : Bool × String :=
+                let rs := branchResults o
+                (rs.all fun r => r.1,
+                  "runEpisode(value-app)->runEpisode.match_9[" ++
+                    String.intercalate "," (rs.map fun r => r.2) ++ "]")
+              match occs.find? (fun o => (occResult o).1) with
+              | some o => occResult o
+              | none =>
+                match occs.head? with
+                | some o => occResult o
+                | none => (false, "runEpisode(value-app)->runEpisode.match_9=missing-app")
+          [ connectCheck, match9Check ]
+        let match9Value :=
+          (memberInfo? entries runEpisode ["match_9"]).bind fun (_, info) => info.value? true
+        let pinnedCtorOrder := inductCtors env entries pinnedBodyExit
+        let match9Elim :=
+          eliminatorBranchesCheck env "runEpisode.match_9" match9Value
+            pinnedBodyExitCases pinnedCtorOrder [3, 4]
+        let runReplacementValue :=
+          (memberInfo? entries runReplacementEpisode []).bind fun (_, info) => info.value? true
+        let runReplacementChecks : List (Bool × String) :=
+          let callChecks :=
+            [ valueAppCheck "runReplacementEpisode" env runReplacementValue runEpisode,
+              valueAppCheck "runReplacementEpisode" env runReplacementValue recoveryDriver ]
+          let match6Check :=
+            match runReplacementValue with
+            | none => (false, "runReplacementEpisode(value-app)->runReplacementEpisode.match_6[setupFailed->attemptFailedNow=missing,bodyCompleted->completeTerminal=missing]")
+            | some v =>
+              let occs := (appOccs env v []).filter fun o => o.head == runReplacementMatch6
+              let branchCheck (o : AppOcc) (idx : Nat) (desc : String)
+                  (pred : Expr → Bool) : Bool × String :=
+                let ok := match o.args[idx]? with
+                  | some a => pred a
+                  | none => false
+                (ok, s!"{desc}=" ++ (if ok then "found" else "missing"))
+              let branchResults (o : AppOcc) : List (Bool × String) :=
+                [ branchCheck o 2 s!"setupFailed->{dispName attemptFailedNow}"
+                    fun a => hasApp env attemptFailedNow a,
+                  branchCheck o 3 s!"bodyCompleted->{dispName completeTerminal}"
+                    fun a => hasApp env completeTerminal a ]
+              let occResult (o : AppOcc) : Bool × String :=
+                let rs := branchResults o
+                (rs.all fun r => r.1,
+                  "runReplacementEpisode(value-app)->runReplacementEpisode.match_6[" ++
+                    String.intercalate "," (rs.map fun r => r.2) ++ "]")
+              match occs.find? (fun o => (occResult o).1) with
+              | some o => occResult o
+              | none =>
+                match occs.head? with
+                | some o => occResult o
+                | none => (false, "runReplacementEpisode(value-app)->runReplacementEpisode.match_6=missing-app")
+          callChecks ++ [ match6Check ]
+        let match6Value :=
+          (memberInfo? entries runReplacementEpisode ["match_6"]).bind fun (_, info) =>
+            info.value? true
+        let episodeCtorOrder := inductCtors env entries episodeRun
+        let match6Elim :=
+          eliminatorBranchesCheck env "runReplacementEpisode.match_6" match6Value
+            episodeRunCases episodeCtorOrder [2, 3]
+        let driverValue :=
+          (memberInfo? entries clientDriverLoop ["_unsafe_rec"]).bind fun (_, info) =>
+            info.value? true
+        let driverChecks : List (Bool × String) :=
+          [ valueAppCheck "clientDriverLoop._unsafe_rec" env driverValue runReplacementEpisode,
+            valueAppCheck "clientDriverLoop._unsafe_rec" env driverValue driverUnsafeRec ]
+        decls ++ runEpisodeChecks ++ [ match9Elim ] ++
+          runReplacementChecks ++ [ match6Elim ] ++ driverChecks
+
+      let r7Checks : List (Bool × String) :=
+        let decls :=
+          [ memberKindValueCheck "setupEpisodeChannel" entries setupEpisodeChannel [] ["defn"] true,
+            memberKindValueCheck "readTlsPreface" entries readTlsPreface [] ["defn"] true,
+            memberKindValueCheck "Channel.read?" entries channelRead? [] ["defn"] true,
+            memberKindValueCheck "Channel.write" entries channelWrite [] ["defn"] true,
+            memberKindValueCheck "Channel.close" entries channelClose [] ["defn"] true,
+            memberKindValueCheck "Channel.mkTls" entries channelMkTls [] ["defn"] true,
+            memberKindValueCheck "Channel.mkWss" entries channelMkWss [] ["defn"] true ]
+        let bodyCheck :=
+          match connectionBodyBody with
+          | some (v, name) =>
+            let ok := hasApp env setupEpisodeChannel v
+            (ok, s!"{name}(value-app)->{dispName setupEpisodeChannel}=" ++
+              (if ok then "found" else "missing"))
+          | none => (false, s!"connectionBody.step._unsafe_rec(value-app)->{dispName setupEpisodeChannel}=missing-body")
+        let setupCheckParts (v : Expr) : List (Bool × String) :=
+          let startOk := hasAppWithArgHeadIndex env tlsStartOn 1 bridgeTransport v
+          let wsBridgeOk := hasAppWithArgHeadIndex env websocketConnect 1 bridgeTransport v
+          let wsStreamOk := hasAppWithArgHeadIndex env websocketConnect 1 streamTransport v
+          let streamOk := hasApp env streamTransport v
+          let prefaceOk := hasApp env readTlsPreface v
+          let mkTlsOk := hasApp env channelMkTls v
+          let mkWssOk := hasApp env channelMkWss v
+          [ (startOk, s!"setupEpisodeChannel(value-app)->{dispName tlsStartOn}(arg1={dispName bridgeTransport})=" ++ (if startOk then "found" else "missing")),
+            (wsBridgeOk, s!"setupEpisodeChannel(value-app)->{dispName websocketConnect}(arg1={dispName bridgeTransport})=" ++ (if wsBridgeOk then "found" else "missing")),
+            (wsStreamOk, s!"setupEpisodeChannel(value-app)->{dispName websocketConnect}(arg1={dispName streamTransport})=" ++ (if wsStreamOk then "found" else "missing")),
+            (streamOk, s!"setupEpisodeChannel(value-app)->{dispName streamTransport}=" ++ (if streamOk then "found" else "missing")),
+            (prefaceOk, s!"setupEpisodeChannel(value-app)->{dispName readTlsPreface}=" ++ (if prefaceOk then "found" else "missing")),
+            (mkTlsOk, s!"setupEpisodeChannel(value-app)->{dispName channelMkTls}=" ++ (if mkTlsOk then "found" else "missing")),
+            (mkWssOk, s!"setupEpisodeChannel(value-app)->{dispName channelMkWss}=" ++ (if mkWssOk then "found" else "missing")) ]
+        let setupChecks :=
+          match memberInfo? entries setupEpisodeChannel [] with
+          | some (_, info) =>
+            match info.value? true with
+            | some v => setupCheckParts v
+            | none => setupCheckParts (mkConst `Unit)
+          | none => setupCheckParts (mkConst `Unit)
+        let prefaceCheck :=
+          match memberInfo? entries readTlsPreface [] with
+          | some (_, info) =>
+            match info.value? true with
+            | some v =>
+              let ok := hasAppWithArgHeadIndex env readPrefaceOn 1 bridgeTransport v
+              (ok, s!"readTlsPreface(value-app)->{dispName readPrefaceOn}(arg1={dispName bridgeTransport})=" ++
+                (if ok then "found" else "missing"))
+            | none => (false, s!"readTlsPreface(value-app)->{dispName readPrefaceOn}(arg1={dispName bridgeTransport})=missing-value")
+          | none => (false, s!"readTlsPreface(value-app)->{dispName readPrefaceOn}(arg1={dispName bridgeTransport})=missing-declaration")
+        let channelCheck (root : Name) (label : String) : Bool × String :=
+          match memberInfo? entries root [] with
+          | some (_, info) =>
+            match info.value? true with
+            | some v =>
+              let ok := hasApp env streamTransport v
+              (ok, s!"{label}(value)->{dispName streamTransport}=" ++ (if ok then "found" else "missing"))
+            | none => (false, s!"{label}(value)->{dispName streamTransport}=missing-value")
+          | none => (false, s!"{label}(value)->{dispName streamTransport}=missing-declaration")
+        decls ++ [ bodyCheck ] ++
+          (if (memberInfo? entries setupEpisodeChannel []).isSome then setupChecks
+           else setupChecks.map fun (_, d) => (false, d)) ++
+          [ prefaceCheck,
+            channelCheck channelRead? "Channel.read?",
+            channelCheck channelWrite "Channel.write",
+            channelCheck channelClose "Channel.close" ]
+
+      let channelConnectDecls : List String :=
+        entries.foldl (fun acc (n, _) =>
+          if listHasSuffix ["Channel", "connect"] (userComponents n)
+          then acc ++ [userNamePath n] else acc) []
+      let channelConnectTypeCount := extTypeCount channelConnect
+      let channelConnectValueCount := extValueCount channelConnect
+      let pinnedClientTypeCount := extTypeCount pinnedClientTransport
+      let pinnedClientValueCount := extValueCount pinnedClientTransport
+      let r8Checks : List (Bool × String) :=
+        [ (channelConnectDecls.isEmpty,
+            s!"channel-connect-declarations={channelConnectDecls.length}" ++
+              (if channelConnectDecls.isEmpty then ""
+               else s!"(names={channelConnectDecls})")),
+          (channelConnectTypeCount == 0 && channelConnectValueCount == 0,
+            s!"channel-connect(type-refs={channelConnectTypeCount},value-refs={channelConnectValueCount})"),
+          (pinnedClientTypeCount == 0 && pinnedClientValueCount == 0,
+            s!"pinned-client-transport(type-refs={pinnedClientTypeCount},value-refs={pinnedClientValueCount})") ]
+
+      let expectedDirectSuffixes : List String :=
+        ["St", "step", "run", "runWithAbort", "spawnWithAbort",
+          "spawnAwaitWithAbort", "spawn", "spawnAwait"]
+
+      let asyncFamilyFullChecks (root : Name) (label : String) : List (Bool × String) :=
+        let decls := asyncFamilyDeclChecks entries root label
+        let siblings :=
+          [ memberKindValueCheck s!"{label}.runWithAbort" entries root ["runWithAbort"] ["defn"] true,
+            memberKindValueCheck s!"{label}.spawnWithAbort" entries root ["spawnWithAbort"] ["defn"] true,
+            memberKindValueCheck s!"{label}.spawnAwaitWithAbort" entries root ["spawnAwaitWithAbort"] ["defn"] true,
+            memberKindValueCheck s!"{label}.spawn" entries root ["spawn"] ["defn"] true,
+            memberKindValueCheck s!"{label}.spawnAwait" entries root ["spawnAwait"] ["defn"] true ]
+        let valueOfSuffix (suffix : List String) : Option Expr :=
+          (memberInfo? entries root suffix).bind fun (_, info) => info.value? true
+        let headCheck (memberLabel : String) (suffix : List String) (head : Name) : Bool × String :=
+          let ok := match valueOfSuffix suffix with
+            | some v => hasApp env head v
+            | none => false
+          (ok, s!"{memberLabel}(value-app)->{dispName head}=" ++
+            (if ok then "found" else "missing"))
+        let stepHead := root ++ `step
+        let chain :=
+          [ headCheck s!"{label}.run" ["run"] stepHead,
+            headCheck s!"{label}.runWithAbort" ["runWithAbort"] stepHead,
+            headCheck s!"{label}.spawnWithAbort" ["spawnWithAbort"] (root ++ `runWithAbort),
+            headCheck s!"{label}.spawn" ["spawn"] (root ++ `spawnWithAbort),
+            headCheck s!"{label}.spawnAwait" ["spawnAwait"] (root ++ `spawnAwaitWithAbort),
+            headCheck label [] (root ++ `run) ]
+        let direct := familyDirectCheck entries root expectedDirectSuffixes
+        decls ++ siblings ++ chain ++ [ direct ]
+
+      let r9Checks : List (Bool × String) :=
+        asyncFamilyFullChecks carrierRecv "carrierRecv"
+        ++ asyncFamilyFullChecks carrierSend "carrierSend"
+        ++ asyncFamilyFullChecks connectionReader "connectionReader"
+        ++ asyncFamilyFullChecks connectionBody "connectionBody"
+
+      let controlNs : Name :=
+        `NatsTransportLeanInTest.ContractDispatch.CompiledLoopControl
+      let nsComps := userComponents controlNs
+      let allEntries := env.constants.toList
+      let controlEntries := allEntries.filter fun (n, _) =>
+        componentsPrefix nsComps (userComponents n)
+      let realDeclComps := nsComps ++ ["compiledLoopControlDeclaration"]
+      let decoyDeclComps := nsComps ++ ["compiledLoopDecoyDeclaration"]
+      let realDeclCount := (controlEntries.filter fun (n, _) =>
+        userComponents n == realDeclComps).length
+      let decoyDeclCount := (controlEntries.filter fun (n, _) =>
+        userComponents n == decoyDeclComps).length
+      let controlValueRefs := entriesValueRefs controlEntries
+      let realReference := controlValueRefs.contains recvAsync
+      let decoyTypeRefCount := (controlEntries.filter fun (_, info) =>
+        (constantTypeRefs info).contains awaitLeaf).length
+      let decoyValueRefCount := (controlEntries.filter fun (_, info) =>
+        (constantValueRefs info).contains awaitLeaf).length
+      let realDeclOk := realDeclCount == 1
+      let decoyDeclOk := decoyDeclCount == 0
+      let decoyRefOk := decoyTypeRefCount == 0 && decoyValueRefCount == 0
+      let r10Checks : List (Bool × String) :=
+        [ (realDeclOk,
+            "real-declaration=" ++
+              (if realDeclOk then "present" else s!"missing(count={realDeclCount})")),
+          (decoyDeclOk,
+            "decoy-declaration=" ++
+              (if decoyDeclOk then "rejected" else s!"leaked(count={decoyDeclCount})")),
+          (realReference,
+            "real-reference(value-ref)=" ++ (if realReference then "present" else "missing")),
+          (decoyRefOk,
+            s!"decoy-reference(type-refs={decoyTypeRefCount},value-refs={decoyValueRefCount})"),
+          (realDeclCount == 1,
+            s!"duplicate-text-declaration-count={realDeclCount}") ]
+
+      let rows :=
+        [ relation "compiled-body-and-reader-present" r1Checks,
+          relation "pinned-recv-send-compiled-await-present" r2Checks,
+          relation "bridge-transport-uses-compiled-carriers-present" r3Checks,
+          relation "writer-child-and-owner-awaitable-absent" r4Checks,
+          relation "retained-artifact-controls-present" r5Checks,
+          relation "typed-pinned-body-exit-consumed-by-retry-loop" r6Checks,
+          relation "tls-compiled-loop-adapter-present" r7Checks,
+          relation "channel-connect-and-pinned-client-transport-absent" r8Checks,
+          relation "compiled-async-def-declarations-present" r9Checks,
+          relation "decoy-controls-reject-comments-and-strings-present" r10Checks ]
+      ("", rows)
+private def stringLiteral (text : String) : String :=
+  "\"" ++ String.join (text.toList.map fun char =>
+    match char with
+    | '"' => "\\\""
+    | '\\' => "\\\\"
+    | '\n' => "\\n"
+    | '\r' => "\\r"
+    | '\t' => "\\t"
+    | other => String.singleton other) ++ "\""
+
+private def dataDeclSources (setup : String)
+    (relations : List (String × Bool × String)) : List String :=
+  let rows := relations.map fun (name, holds, detail) =>
+    "(" ++ stringLiteral name ++ ", " ++ (if holds then "true" else "false") ++ ", " ++
+      stringLiteral detail ++ ")"
+  [ "private def compiledLoopSetup : String := " ++ stringLiteral setup,
+    "private def compiledLoopRelations : List (String × Bool × String) :=\n  [" ++
+      String.intercalate ",\n   " rows ++ "]" ]
+
+private def elabGeneratedDeclaration (source : String) : CommandElabM Unit := do
+  let env ← getEnv
+  match Parser.runParserCategory env `command source with
+  | .error message =>
+    throwError s!"compiled-loop literal data declaration could not be parsed: {message}"
+  | .ok stx => elabCommand stx
+
+elab "#compiledLoopArtifactData" : command => do
+  let env ← getEnv
+  let (setup, relations) := relationRows env
+  for source in dataDeclSources setup relations do
+    elabGeneratedDeclaration source
+
+end CompiledLoopInspection
+
+#compiledLoopArtifactData
 
 /-- The public dispatch error channel the pull take and ack operations return. -/
 private abbrev PullError := Nats.Transport.LeanIn.Dispatch.Error
@@ -4185,90 +5167,152 @@ private def runWorkerSource : IO UInt32 := do
     (← IO.getStdout).flush
     return 2
 
-/-! ## `COMPILED-LOOP` — compiled connection machines over `Dispatch.lean` source -/
+/-! ## `COMPILED-LOOP` — elaborated `NatsTransport.LeanIn.Dispatch` artifact -/
 
-/-- The `compiled-loop` selector: reads `NatsTransport/LeanIn/Dispatch.lean` and
-checks that the compiled pinned-body connection body and reader, the compiled
-pinned receive/send awaits and the typed exit into the retry loop are present,
-that the retired writer-child and custom owner-route awaitable tokens are
-absent, and that the TLS stream adapter runs the same compiled loop, all on the
-same literal detector with retained-source affirmative controls. -/
+/-- The compiled-loop relation names in reporting order. -/
+private def compiledLoopRelationNames : List String :=
+  [ "compiled-body-and-reader-present",
+    "pinned-recv-send-compiled-await-present",
+    "bridge-transport-uses-compiled-carriers-present",
+    "writer-child-and-owner-awaitable-absent",
+    "retained-artifact-controls-present",
+    "typed-pinned-body-exit-consumed-by-retry-loop",
+    "tls-compiled-loop-adapter-present",
+    "channel-connect-and-pinned-client-transport-absent",
+    "compiled-async-def-declarations-present",
+    "decoy-controls-reject-comments-and-strings-present" ]
+
+/-- The `compiled-loop` selector: consumes the literal relation records the
+compile-time inspection of the elaborated `NatsTransport.LeanIn.Dispatch`
+environment produced, reports one line per relation and the result line, and
+exits `0` when all relations hold, `1` when one fails, or `2` when the
+compile-time inspection produced a setup error or malformed data. -/
 private def runCompiledLoop : IO UInt32 := do
+  if !compiledLoopSetup.isEmpty then
+    IO.eprintln s!"COMPILED-LOOP|setup|{compiledLoopSetup}"
+    (← IO.getStdout).flush
+    return 2
+  let relationData := compiledLoopRelations
+  if relationData.map (fun row => row.1) != compiledLoopRelationNames then
+    IO.eprintln "COMPILED-LOOP|setup|compiled-loop literal relation data is absent or malformed"
+    (← IO.getStdout).flush
+    return 2
+  let relations : List Relation :=
+    relationData.map fun (name, holds, detail) =>
+      { name := name, holds := holds, detail := detail }
+  for relation in relations do
+    IO.println s!"COMPILED-LOOP|{relation.name}|\
+{if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
+  let failed := relations.filter fun relation => !relation.holds
+  if failed.isEmpty then
+    IO.println s!"COMPILED-LOOP|result|PASS|{relations.length} relations"
+  else
+    IO.println s!"COMPILED-LOOP|result|FAIL|{failed.length} of {relations.length} relations failed"
+  (← IO.getStdout).flush
+  return if failed.isEmpty then 0 else 1
+
+/-! ## `COMPILED-LOCAL` — compiled local-dispatch machines over `Dispatch.lean` source -/
+
+/-- The `compiled-local` selector: reads `NatsTransport/LeanIn/Dispatch.lean` and
+checks that the compiled establishment, effect-walk, finish, waiter, handler,
+fetch and pull dispatch machines and their call bindings are present, that the
+retired owner-path CPS partial-def loops are absent, and that retained
+local-dispatch controls are present, all on the same literal detector. -/
+private def runCompiledLocal : IO UInt32 := do
   match ← workerSourceReadSource workerSourceDispatchPath with
   | .error message => do
-    IO.eprintln s!"COMPILED-LOOP|setup|{message}"
+    IO.eprintln s!"COMPILED-LOCAL|setup|{message}"
     (← IO.getStdout).flush
     return 2
   | .ok dispatch => do
     let relations : List Relation :=
-      [ workerSourcePresentRelation "compiled-body-and-reader-present" "Dispatch.lean"
-          dispatch
-          ["private async def connectionBody (c : LeanIn.Runtime.PinnedConn)",
-            "private async def connectionReader (c : LeanIn.Runtime.PinnedConn)",
-            "(LeanIn.Runtime.PinnedConn.route pc).run",
-            "(fun c => connectionBody c push client engineCell setup record)",
-            "await (connectionReader.spawn push c push client epoch channel)"],
-        workerSourcePresentRelation "pinned-recv-send-compiled-await-present"
+      [ workerSourcePresentRelation "compiled-establishment-effect-finish-machines-present"
           "Dispatch.lean" dispatch
-          ["private async def carrierRecv (c : LeanIn.Runtime.PinnedConn)",
-            "await (LeanIn.Async.Machine.awaitOp push (LeanIn.Runtime.PinnedConn.recvAsync c size))",
-            "private async def carrierSend (c : LeanIn.Runtime.PinnedConn)",
-            "await (LeanIn.Async.Machine.awaitOp push (LeanIn.Runtime.PinnedConn.sendAsync c chunk))"],
-        workerSourcePresentRelation "bridge-transport-uses-compiled-carriers-present"
+          ["private async def executeEffectsWith (c : Unit)",
+            "private async def awaitGreeting (channel : Channel)",
+            "private async def awaitPong (channel : Channel)",
+            "private async def replayReplacement (client : Client)",
+            "private async def finishOwner (client : Client)",
+            "private async def failRequestWaiters (c : Unit)",
+            "private async def failFlushWaiters (c : Unit)",
+            "private async def resolveFlushWaiters (c : Unit)",
+            "private async def closePullMailboxes (c : Unit)"],
+        workerSourcePresentRelation "compiled-handler-dispatch-machines-present"
           "Dispatch.lean" dispatch
-          ["recv := fun bridge size => carrierRecvOp bridge.pc bridge.push size",
-            "sendAll := fun bridge chunks => bridgeSendAll bridge chunks",
-            "captureAs (carrierSendOp bridge.pc bridge.push chunks)"],
-        workerSourceAbsentRelation "writer-child-and-owner-awaitable-absent"
+          ["private async def writeHandlerPublications (client : Client)",
+            "private async def runHandlerDispatcher (client : Client)"],
+        workerSourcePresentRelation "compiled-fetch-pull-dispatch-machines-present"
           "Dispatch.lean" dispatch
-          ["bridgeWriter", "WriterQueue", "BridgeCommand", "ownerIO",
-            "PinnedConn.awaitLeaf", "pinnedAsync", "pinnedIO",
-            "PinnedConn.sendAll", "bridgeEpisodeBody",
-            "private partial def readLoop", "private partial def ownerLoop"],
-        workerSourcePresentRelation "retained-source-controls-present"
+          ["private async def fetchDrain (subscription : Subscription)",
+            "private async def fetchReceive (client : Client)",
+            "private async def drainSid (client : Client)",
+            "private async def drainInterestsFrom (client : Client)",
+            "private async def pumpPullsFrom (client : Client)"],
+        workerSourcePresentRelation "compiled-local-machine-calls-present"
           "Dispatch.lean" dispatch
-          ["namespace Nats.Transport.LeanIn.WorkerEngine",
-            "private structure Bridge", "private def bridgeTransport",
-            "private def recoveryDriver", "private def completeReplacement",
-            "LeanIn.Runtime.connectPinned",
+          ["unwrapTask (failRequestWaiters () push causeText settle.requests)",
+            "unwrapTask (failFlushWaiters () push failure settle.flushes)",
+            "unwrapTask (resolveFlushWaiters () push",
+            "unwrapTask (closePullMailboxes () push state.pulls)",
+            "await (executeEffectsWith.run () push .flushConnectionClosed (some client)",
+            "unwrapTyped (awaitGreeting channel push events state)",
+            "unwrapTyped (awaitPong channel push events state)",
+            "unwrapTask (replayReplacement client push channel engine plan)",
+            "await (drainSid.run client push engine interest.subscription.sid)",
+            "unwrapTask (drainInterestsFrom client push engine engine.session.interests)",
+            "unwrapTask (pumpPullsFrom client push engine engine.pulls)",
+            "unwrapTask (finishOwner client push engine)",
+            "await (fetchDrain.run subscription push state)",
+            "unwrapTask (fetchReceive client push subscription deadline state)",
+            "unwrapTask (writeHandlerPublications client route batch batch.publications)",
+            "unwrapTask (runHandlerDispatcher client push mailbox stopped handler)"],
+        workerSourceAbsentRelation "owner-path-cps-partial-defs-absent"
+          "Dispatch.lean" dispatch
+          ["private partial def executeEffectsWith",
+            "private partial def awaitGreeting",
+            "private partial def awaitPong",
+            "private partial def drainSid",
+            "private partial def drainInterestsFrom",
+            "private partial def pumpPullsFrom",
+            "private partial def finishOwner",
+            "private partial def fetchDrain",
+            "private partial def fetchReceive",
+            "private partial def writeHandlerPublications",
+            "private partial def runHandlerDispatcher",
+            "private partial def failRequestWaiters",
+            "private partial def failFlushWaiters",
+            "private partial def resolveFlushWaiters",
+            "private partial def closePullMailboxes",
+            "private partial def bridgeWriter",
+            "private partial def readLoop",
+            "private partial def ownerLoop",
+            "let rec replay"],
+        workerSourcePresentRelation "retained-local-dispatch-controls-present"
+          "Dispatch.lean" dispatch
+          ["private partial def Mailbox.take {α : Type} (mailbox : Mailbox α)",
+            "private partial def ResultCell.await {α : Type} (cell : ResultCell α)",
+            "private partial def ReplayCell.await {α : Type} (cell : ReplayCell α)",
+            "private partial def recv {α : Type} (queue : OwnerQueue α)",
+            "private partial def releasePermits (ready : LeanIn.Task.Sync.Semaphore)",
+            "private partial def unresolvedRequests : List RequestWaiter → IO (List RequestWaiter)",
+            "private partial def countPingsFrom (bytes : ByteArray) (index count : Nat) : Nat",
+            "private partial def awaitReleased (clock : LeanIn.Runtime.Clock) (remaining : Nat)",
+            "private partial def holdLoop (clock : LeanIn.Runtime.Clock) (remaining : Nat)",
+            "private def recoveryDriver (client : Client) (attempt : Nat)",
+            "private def completeReplacement (client : Client) (engine : Engine)",
             "Tls.readPrefaceOn bridgeTransport bridge",
             "Tls.startOn bridgeTransport bridge",
-            "WebSocket.connect (Tls.Stream.transport stream)"],
-        workerSourcePresentRelation "typed-pinned-body-exit-consumed-by-retry-loop"
-          "Dispatch.lean" dispatch
-          ["private def runEpisode {cap : Nat} (e : LeanIn.Runtime.Executor cap)",
-            "LeanIn.Runtime.connectPinned e address setup.timeoutMs.toUInt32 body",
-            "| .ok (.done _) => pure (.bodyCompleted none)",
-            "| .ok (.lost cause) => pure (.bodyCompleted (some cause))",
-            "private def runReplacementEpisode {cap : Nat} (e : LeanIn.Runtime.Executor cap)",
-            "let finished ← runReplacementEpisode e client engineCell attempt",
-            "| .retryDue attempt =>",
-            "if finished then pure () else clientDriverLoop e client engineCell"],
-        workerSourcePresentRelation "tls-compiled-loop-adapter-present"
-          "Dispatch.lean" dispatch
-          ["await (LeanIn.Async.Machine.awaitOp push (Channel.setupEpisodeChannel setup bridge))",
-            "(Tls.Stream.transport stream).recv stream impl.readSize",
-            "(Tls.Stream.transport stream).sendAll stream #[bytes]",
-            "(Tls.Stream.transport stream).close stream",
-            "Tls.readPrefaceOn bridgeTransport bridge",
-            "Tls.startOn bridgeTransport bridge",
-            "WebSocket.connect (Tls.Stream.transport stream)"],
-        workerSourceAbsentRelation "channel-connect-and-pinned-client-transport-absent"
-          "Dispatch.lean" dispatch ["Channel.connect", "PinnedClient.transport"],
-        workerSourcePresentRelation "compiled-async-def-declarations-present"
-          "Dispatch.lean" dispatch
-          ["private async def carrierRecv (c : LeanIn.Runtime.PinnedConn)",
-            "private async def carrierSend (c : LeanIn.Runtime.PinnedConn)",
-            "private async def connectionReader (c : LeanIn.Runtime.PinnedConn)",
-            "private async def connectionBody (c : LeanIn.Runtime.PinnedConn)"] ]
+            "WebSocket.connect (Tls.Stream.transport stream)",
+            "namespace Nats.Transport.LeanIn.WorkerEngine",
+            "def Episode"] ]
     for relation in relations do
-      IO.println s!"COMPILED-LOOP|{relation.name}|\
+      IO.println s!"COMPILED-LOCAL|{relation.name}|\
 {if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
     let failed := relations.filter (fun relation => !relation.holds)
     if failed.isEmpty then
-      IO.println s!"COMPILED-LOOP|result|PASS|{relations.length} relations"
+      IO.println s!"COMPILED-LOCAL|result|PASS|{relations.length} relations"
     else
-      IO.println s!"COMPILED-LOOP|result|FAIL|{failed.length} of {relations.length} relations failed"
+      IO.println s!"COMPILED-LOCAL|result|FAIL|{failed.length} of {relations.length} relations failed"
     (← IO.getStdout).flush
     return if failed.isEmpty then 0 else 1
 
@@ -5446,6 +6490,7 @@ def main (args : List String) : IO UInt32 :=
   | ["shared"] => runShared
   | ["worker-source"] => runWorkerSource
   | ["compiled-loop"] => runCompiledLoop
+  | ["compiled-local"] => runCompiledLocal
   | ["hoff-owner"] => runHoffOwner
   | ["hoff-destroy"] => runHoffDestroy
   | ["pull-close"] => runPullClose

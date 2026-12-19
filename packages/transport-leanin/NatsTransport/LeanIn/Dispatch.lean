@@ -17,10 +17,14 @@ import LeanIn.Runtime.Net
 import LeanIn.Runtime.Time
 import LeanIn.Task.Sync
 
-/-! `LeanIn.Async` declares a `finally doSeq` do-element parser that absorbs a
-same-line `try ... finally ...` form ahead of the term parser. Restore the
-same-line term form (and only that form, leaving the multiline do-element
-grammar to Lean) for this module and its importers. -/
+/-! `LeanIn.Async` declares a high-priority `finally doSeq : doElem` parser.
+It absorbs a same-line `try ... finally ...` form ahead of the term parser,
+and in an indented `try` block it consumes a `finally` that belongs to the
+enclosing `try` as a body item, hiding the core `doTry` finalizer from the
+parser and its importers. Restore the core `try` grammar (also the term-level
+`try`) for this module and its importers: a `try` body stops at a `finally`
+token, so the core `doTry` finalizer is parsed as in base Lean. The same-line
+term form is restored as a do-element as well. -/
 namespace Nats.Transport.LeanIn.Dispatch
 open Lean Parser in
 def dispatchTryFinallySameLine : Parser := leading_parser:leadPrec
@@ -29,6 +33,33 @@ attribute [doElem_parser high] dispatchTryFinallySameLine
 macro_rules
   | `(dispatchTryFinallySameLine| try $t:term finally $f:term) =>
     `(doElem| tryFinally $t $f)
+open Lean Parser in
+private def dispatchTryBodySeqIndent : Parser :=
+  withAntiquot (mkAntiquot "doSeqIndent" ``Lean.Parser.Term.doSeqIndent) <|
+    leadingNode ``Lean.Parser.Term.doSeqIndent Parser.maxPrec <|
+      withPosition <|
+        many1 (checkColGe "irrelevant" >>
+          (notFollowedBy (symbol "finally") "token at 'do' element" >> Lean.Parser.Term.doSeqItem))
+open Lean Parser in
+private def dispatchTryBody : Parser :=
+  Lean.Parser.Term.doSeqBracketed <|> dispatchTryBodySeqIndent
+open Lean Parser in
+private def dispatchDoTry : Parser :=
+  withAntiquot (mkAntiquot "doTry" ``Lean.Parser.Term.doTry) <|
+    leadingNode ``Lean.Parser.Term.doTry Parser.maxPrec <|
+      symbol "try " >> dispatchTryBody >>
+        many (Lean.Parser.Term.doCatch <|> Lean.Parser.Term.doCatchMatch) >>
+        optional Lean.Parser.Term.doFinally
+-- Above the core `doTry` parser (default priority), below the same-line shim (`high`).
+attribute [doElem_parser 9000] dispatchDoTry
+open Lean Parser in
+private def dispatchTermTry : Parser :=
+  withAntiquot (mkAntiquot "termTry" ``Lean.Parser.Term.termTry) <|
+    leadingNode ``Lean.Parser.Term.termTry Parser.maxPrec <|
+      symbol "try " >> dispatchTryBody >>
+        many (Lean.Parser.Term.doCatch <|> Lean.Parser.Term.doCatchMatch) >>
+        optional Lean.Parser.Term.doFinally
+attribute [term_parser high] dispatchTermTry
 end Nats.Transport.LeanIn.Dispatch
 
 /-!
@@ -1190,6 +1221,50 @@ private def captureOutcome {ε : Type} {α : Type} (computation : LeanIn.Task.EA
     LeanIn.Task.Async (Except ε α) :=
   ⟨fun k ctx => computation.step (fun result ctx' => k result ctx') ctx⟩
 
+/-- Run a compiled machine entry on the plain task channel, re-raising its
+failure channel. -/
+private def unwrapTask {α : Type} (computation : LeanIn.Task.EAsync IO.Error α) :
+    LeanIn.Task.Async α :=
+  ⟨fun k ctx => computation.step (fun result ctx' =>
+    match result with
+    | .ok value => k value ctx'
+    | .error error => throw error) ctx⟩
+
+/-- Run a compiled machine entry whose result is a typed outcome, moving its
+outer failure channel back to the caller's error channel and its typed outcome
+to that caller's own value. -/
+private def unwrapTyped {ε : Type} {α : Type}
+    (computation : LeanIn.Task.EAsync IO.Error (Except ε α)) :
+    LeanIn.Task.EAsync ε α :=
+  ⟨fun k ctx => computation.step (fun result ctx' =>
+    match result with
+    | .ok (.ok value) => k (.ok value) ctx'
+    | .ok (.error error) => k (.error error) ctx'
+    | .error error => throw error) ctx⟩
+
+/-- The firing context a local-dispatch machine awaits under: a slot holding
+the latest context the computation runs with, so each awaited operation sees
+the caller's worker identity and routes and the slot advances with its
+completion. -/
+private structure DispatchRoute where
+  cell : IO.Ref LeanIn.Task.Ctx
+
+/-- Capture the current firing context as a machine route. -/
+private def DispatchRoute.capture : LeanIn.Task.Async DispatchRoute :=
+  ⟨fun k ctx => do
+    let cell ← IO.mkRef ctx
+    k { cell } ctx⟩
+
+/-- Await a computation under the dispatch route's current context, updating
+the route with the context the computation completes under. -/
+private instance {α : Type} :
+    LeanIn.Async.Machine.Awaitable DispatchRoute (LeanIn.Task.Async α) α where
+  await := fun route op resume _fail => do
+    let ctx ← route.cell.get
+    op.step (fun value ctx' => do
+      route.cell.set ctx'
+      resume value) ctx
+
 private def stoppedLoopText : String :=
   match LeanIn.Runtime.Io.stoppedLoopError with
   | .userError message => message
@@ -1201,10 +1276,41 @@ closed handle, so this refusal is the transport's typed closed cause. -/
 private def closeRefusedText : String :=
   "Io.close: the shim refused to close the connection"
 
+/-- The pinned-body refusal reported when the connection owner's executor closed
+before an awaited operation could settle. The text is read from the runtime's
+exported `LeanIn.Runtime.pinnedClosedMessage` so both sides move together. -/
+private def pinnedClosedText : String :=
+  LeanIn.Runtime.pinnedClosedMessage
+
+/-- The runtime's raw-registration refusal, which is how a compiled pinned send
+reports a connection whose owning carrier loop has been released: the context's
+ticketed registry is gone, so the write cannot be registered. The runtime keeps
+its wording in the refusal sites rather than an exported sentinel, so the fixed
+frame is matched in both emitted forms (with and without the owning context). -/
+private def rawRegistrationRefusalHead : String :=
+  "Io: raw registration refused for connection "
+
+private def rawRegistrationRefusalTail : String :=
+  " (registry uninitialised or index out of range)"
+
+/-- Whether a runtime refusal describes a handle whose owning carrier loop or
+executor is gone, so the transport reports its typed closed cause instead of a
+raw io detail. A combined pinned-body cause (`body; closing the connection also
+failed: close`) is judged by the body cause its message begins with. -/
+private def closedHandleMessage (message : String) : Bool :=
+  let primary :=
+    match message.splitOn "; closing the connection also failed: " with
+    | head :: _ => head
+    | [] => message
+  primary == stoppedLoopText || primary == closeRefusedText ||
+    primary == pinnedClosedText ||
+    (primary.startsWith rawRegistrationRefusalHead &&
+      primary.endsWith rawRegistrationRefusalTail)
+
 private def ioToNetError (error : IO.Error) : LeanIn.Net.Error :=
   match error with
   | .userError message =>
-      if message == stoppedLoopText || message == closeRefusedText then .closed
+      if closedHandleMessage message then .closed
       else .io message
   | other => .io (toString other)
 
@@ -2336,16 +2442,26 @@ had already ended is answered by `closedWith`, which reads the client's latched
 result instead of a transition. -/
 private def submitCommand {α : Type} (client : Client)
     (run : Engine → LeanIn.Task.Async (Engine × Except ClientError α))
-    (closedWith : LeanIn.Task.EAsync ClientError α := refusalFromClient client) :
+    (closedWith : LeanIn.Task.EAsync ClientError α := refusalFromClient client)
+    (callerResultRoute : Bool := false) :
     LeanIn.Task.EAsync ClientError α := do
   ensureLane client
+  let replyRoute? : Option (LeanIn.Task.Item → BaseIO Unit) ←
+    if callerResultRoute then do
+      let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+      pure (some push)
+    else pure none
   let cell ← (liftIO (LeanIn.Task.Join.new (α := Except ClientError α)) :
     LeanIn.Task.EAsync ClientError (LeanIn.Task.Join (Except ClientError α)))
   let command : OwnerCommand :=
     ⟨fun engine => do
       let (keeper, result) ← run engine
-      let push ← LeanIn.Task.Async.push
-      LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve cell push result)
+      match replyRoute? with
+      | some replyPush =>
+        LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve cell replyPush result)
+      | none =>
+        let push ← LeanIn.Task.Async.push
+        LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve cell push result)
       pure keeper⟩
   match ← LeanIn.Task.EAsync.ofAsync (sendOwnerEvent client (.command command)) with
   | .sent => awaitJoin cell
@@ -2397,20 +2513,42 @@ private def terminalRefusal (engine : Engine) : ClientError :=
 /-- Settle every request still waiting for its handle with this close cause. A
 request the session already settled through its own effect keeps that result:
 the cell keeps the first outcome. -/
-private partial def failRequestWaiters (cause : Option String) :
-    List RequestWaiter → LeanIn.Task.Async Unit
-  | [] => pure ()
-  | waiter :: rest => do
-    ResultCell.offer waiter.cell (.error (.closed cause))
-    failRequestWaiters cause rest
+private async def failRequestWaiters (c : Unit)
+    (route : DispatchRoute) (cause : Option String)
+    (waiters : List RequestWaiter) : Unit := do
+  let push : DispatchRoute := route
+  let pending : List RequestWaiter := waiters
+  let running : Bool := true
+  while running do
+    match pending with
+    | [] =>
+      let running := false
+    | rawWaiter :: rest =>
+      let pending := rest
+      let waiter : RequestWaiter := rawWaiter
+      let offered : Unit :=
+        await (LeanIn.Async.Machine.awaitOp push
+          (ResultCell.offer waiter.cell (.error (.closed cause))))
+  return ()
 
 /-- Fail every flush waiter whose acknowledgement can no longer arrive. -/
-private partial def failFlushWaiters (error : ClientError) :
-    List FlushWaiter → LeanIn.Task.Async Unit
-  | [] => pure ()
-  | waiter :: rest => do
-    ResultCell.offer waiter.cell (.error error)
-    failFlushWaiters error rest
+private async def failFlushWaiters (c : Unit)
+    (route : DispatchRoute) (error : ClientError)
+    (waiters : List FlushWaiter) : Unit := do
+  let push : DispatchRoute := route
+  let pending : List FlushWaiter := waiters
+  let running : Bool := true
+  while running do
+    match pending with
+    | [] =>
+      let running := false
+    | rawWaiter :: rest =>
+      let pending := rest
+      let waiter : FlushWaiter := rawWaiter
+      let offered : Unit :=
+        await (LeanIn.Async.Machine.awaitOp push
+          (ResultCell.offer waiter.cell (.error error)))
+  return ()
 
 /-- Resolve the drain waiter once the channel release's outcome is known: the
 release's typed failure takes precedence, because it is the later failure the
@@ -2435,13 +2573,24 @@ private def finishDrainWaiter (drain : Option (ResultCell (Except ClientError Un
 and keep the ones still waiting. A flush ID leaves that set only by its own
 acknowledgement while the session is live, so `ok` here means that exact
 `PONG`. -/
-private partial def resolveFlushWaiters (pending : List Nat) :
-    List FlushWaiter → LeanIn.Task.Async Unit
-  | [] => pure ()
-  | waiter :: rest => do
-    if !pending.contains waiter.id then
-      ResultCell.offer waiter.cell (.ok ())
-    resolveFlushWaiters pending rest
+private async def resolveFlushWaiters (c : Unit)
+    (route : DispatchRoute) (pending : List Nat)
+    (waiters : List FlushWaiter) : Unit := do
+  let push : DispatchRoute := route
+  let remaining : List FlushWaiter := waiters
+  let running : Bool := true
+  while running do
+    match remaining with
+    | [] =>
+      let running := false
+    | rawWaiter :: rest =>
+      let remaining := rest
+      let waiter : FlushWaiter := rawWaiter
+      if !pending.contains waiter.id then
+        let offered : Unit :=
+          await (LeanIn.Async.Machine.awaitOp push
+            (ResultCell.offer waiter.cell (.ok ())))
+  return ()
 
 /-- Keep the request waiters whose cell has no outcome yet. -/
 private partial def unresolvedRequests : List RequestWaiter → IO (List RequestWaiter)
@@ -2569,15 +2718,25 @@ EOF, and a detailed waiter must not lose that race. The release's typed failure
 is kept apart from the first cause: it resolves the cleanup cell and the drain
 waiter, which is how an initiating close or drain reports it, while
 `waitClosedDetailed` keeps the cause recorded first. -/
-private partial def closePullMailboxes : List PullEntry → LeanIn.Task.Async Unit
-  | [] => pure ()
-  | pull :: rest => do
-    LeanIn.Task.Async.ofIO
-      (pull.state.atomically do
-        let current ← get
-        set { current with closed := true })
-    Mailbox.close pull.mailbox
-    closePullMailboxes rest
+private async def closePullMailboxes (c : Unit)
+    (route : DispatchRoute) (pulls : List PullEntry) : Unit := do
+  let push : DispatchRoute := route
+  let pending : List PullEntry := pulls
+  let running : Bool := true
+  while running do
+    match pending with
+    | [] =>
+      let running := false
+    | rawPull :: rest =>
+      let pending := rest
+      let pull : PullEntry := rawPull
+      await (LeanIn.Async.Machine.awaitOp push
+        (LeanIn.Task.Async.ofIO
+          (pull.state.atomically do
+            let current ← get
+            set { current with closed := true })))
+      await (LeanIn.Async.Machine.awaitOp push (Mailbox.close pull.mailbox))
+  return ()
 
 private def finishTerminal (client : Client) (state : Engine) (settle : Engine)
     (cause : Option ClientError) (mailboxes : List MailboxEntry) :
@@ -2585,14 +2744,15 @@ private def finishTerminal (client : Client) (state : Engine) (settle : Engine)
   if state.closed then pure (state, false)
   else do
     let keeper := { state with closed := true, terminal := cause }
+    let push ← DispatchRoute.capture
     let causeText := cause.map endCauseText
     let failure := match cause with
       | some error => error
       | none => terminalFailure none
-    failRequestWaiters causeText settle.requests
-    failFlushWaiters failure settle.flushes
+    unwrapTask (failRequestWaiters () push causeText settle.requests)
+    unwrapTask (failFlushWaiters () push failure settle.flushes)
     closeMailboxes client mailboxes
-    closePullMailboxes state.pulls
+    unwrapTask (closePullMailboxes () push state.pulls)
     pushEvent client (.closed cause state.attempt)
     ReplayCell.offer client.terminal cause
     let hooks ← LeanIn.Task.Async.ofIO
@@ -2635,6 +2795,22 @@ private def completeTerminal (client : Client) (engine : Engine)
   LeanIn.Task.Async.ofIO (releaseLane (Client.clientTableId client))
   ReplayCell.offer client.finished ()
 
+/-- Latch the terminal cause for an episode body that ended without recording
+its own outcome, which is how a stopped owner executor ends the connection: the
+pinned body aborts with the runtime's closed refusal and the connect route
+returns it as the episode's close failure. The engine is returned as the closed
+keeper to store, unchanged when a terminal path already latched it. -/
+private def latchUnrecordedBodyEnd (client : Client) (engine : Engine)
+    (closeError? : Option IO.Error) : LeanIn.Task.Async Engine := do
+  if engine.closed then pure engine
+  else do
+    let cause : ClientError :=
+      match closeError? with
+      | some error => .transport (.transport (ioToNetError error))
+      | none => .transport (.transport .closed)
+    let (keeper, _) ← finishTerminal client engine engine (some cause) engine.mailboxes
+    pure keeper
+
 /-- Resolve every waiter a state change answers. A live session answers a flush
 only from its exact numbered `PONG`. A session that reached its terminal phase
 without a terminal effect is handed to the shared finalizer, so its close cause
@@ -2647,7 +2823,9 @@ private def settleWaiters (client : Client) (engine : Engine) :
       (cause.map ClientError.protocol) engine.mailboxes
     pure keeper
   | _ => do
-    resolveFlushWaiters engine.session.connection.pendingFlushes engine.flushes
+    let push ← DispatchRoute.capture
+    unwrapTask (resolveFlushWaiters () push
+      engine.session.connection.pendingFlushes engine.flushes)
     LeanIn.Task.Async.ofIO
       (pruneWaiters engine engine.session.connection.pendingFlushes)
 
@@ -2825,31 +3003,19 @@ private inductive EffectStop where
   /-- The connection was lost. -/
   | lost (loss : Loss)
 
-/-- The runtime's own description of a loop that stopped before an operation
-could be parked.
-
-The pinned client's data path reports this refusal for a connection whose owning
-carrier loop is gone — released, or already stopping before the write could park
-— so the text is read from the runtime's exported
-`LeanIn.Runtime.Io.stoppedLoopError` rather than restated here: if the runtime
-changes its wording, both sides move together. -/
-private def stoppedLoopRefusal : String :=
-  match LeanIn.Runtime.Io.stoppedLoopError with
-  | .userError message => message
-  | error => toString error
-
-/-- The cause a session's write effect reports, with the pinned client's released
-owning loop read as the transport's typed closed cause.
+/-- The cause a session's write effect reports, with a released or gone owning
+loop read as the transport's typed closed cause.
 
 The pinned data path refuses a write on a connection whose owned loop is gone
-with the runtime's stopped-loop refusal, while the same handle's close reports
-that condition as its canonical loop-gone cause. So exactly that sentinel becomes
-`.transport .closed`; every ordinary `.io` description and every WebSocket cause
-is returned unchanged. -/
+with the runtime's stopped-loop refusal, while the compiled pinned send path
+reports the runtime's raw-registration refusal once the loop's context has been
+released. Both name the same closed handle, so exactly those refusals (and the
+pinned closed refusal) become `.transport .closed`; every ordinary `.io`
+description and every WebSocket cause is returned unchanged. -/
 private def writeFailureCause (error : OperationError) : OperationError :=
   match error with
   | .transport (.io message) =>
-    if message == stoppedLoopRefusal then .transport .closed else error
+    if closedHandleMessage message then .transport .closed else error
   | _ => error
 
 /-- Carry out one transition's effects in order, settling a `flushClosed` with
@@ -2874,81 +3040,132 @@ The flush cause belongs to the caller because the same session effect reaches
 two decisions: a connection loss this client recovers from fails the flush with
 the connection's own close, while a session-level request for a replacement —
 which this client answers terminally — fails it with the end's cause. -/
-private partial def executeEffectsWith (flushClose : ClientError)
+private async def executeEffectsWith (c : Unit)
+    (route : DispatchRoute)
+    (flushClose : ClientError) (client? : Option Client) (pulls : List PullEntry)
+    (connection : Option Channel)
+    (mailboxes : List MailboxEntry) (events : Mailbox Nats.Event)
+    (requests : List RequestWaiter) (flushes : List FlushWaiter)
+    (effects : List Nats.Client.Session.Effect) :
+    Except ClientError EffectStop := do
+  let push : DispatchRoute := route
+  let pending : List Nats.Client.Session.Effect := effects
+  let outcome : Except ClientError EffectStop := .ok .done
+  let running : Bool := true
+  while running do
+    match pending with
+    | [] =>
+      let running := false
+    | rawEffect :: rest =>
+      let pending : List Nats.Client.Session.Effect := rest
+      let remainingEffects : List Nats.Client.Session.Effect := rest
+      let effect : Nats.Client.Session.Effect := rawEffect
+      match effect with
+      | .send rawBytes =>
+        let bytes : ByteArray := rawBytes
+        match connection with
+        | none =>
+          let outcome : Except ClientError EffectStop :=
+            .error (.protocol
+              "the session asked to write to a server, but the client has no connection")
+          let running := false
+        | some rawChannel =>
+          let channel : Channel := rawChannel
+          let written : Except OperationError Unit :=
+            await (LeanIn.Async.Machine.awaitOp push (Channel.write channel bytes))
+          match written with
+          | .error error =>
+            let outcome : Except ClientError EffectStop :=
+              .ok (.lost (.carrier (.transport (writeFailureCause error))))
+            let running := false
+          | .ok () =>
+            let hold : Bool :=
+              await (LeanIn.Async.Machine.awaitOp push
+                (C4Seam.holdAfterSend remainingEffects))
+            if hold then
+              await (LeanIn.Async.Machine.awaitOp push C4Seam.holdUntilReleased)
+      | .deliver rawSid rawMsg =>
+        let sid : String := rawSid
+        let msg : Nats.Msg := rawMsg
+        match mailboxes.find? (fun entry => entry.sid == sid) with
+        | some rawEntry =>
+          let entry : MailboxEntry := rawEntry
+          await (LeanIn.Async.Machine.awaitOp push (Mailbox.push entry.mailbox msg))
+        | none =>
+          if !(pulls.any (fun pull => pull.sid == sid)) then
+            let outcome : Except ClientError EffectStop :=
+              .error (.protocol
+                s!"the session delivered to subscription {sid}, which has no mailbox")
+            let running := false
+      | .event rawEvent =>
+        let event : Nats.Event := rawEvent
+        await (LeanIn.Async.Machine.awaitOp push (Mailbox.push events event))
+        match client? with
+        | some rawClient =>
+          let client : Client := rawClient
+          match event with
+          | .slowConsumer rawSid =>
+            let sid : String := rawSid
+            await (LeanIn.Async.Machine.awaitOp push (LeanIn.Task.Async.ofIO
+              (Client.slowConsumerReports client |>.atomically do
+                let current ← get
+                let next :=
+                  if current.any (fun entry => entry.1 == sid) then
+                    current.map fun entry =>
+                      if entry.1 == sid then (entry.1, entry.2 + 1) else entry
+                  else current ++ [(sid, 1)]
+                set next)))
+          | _ => pure ()
+        | none => pure ()
+      | .settle rawSettlement =>
+        let settlement : Nats.Client.Request.Settlement := rawSettlement
+        match requests.find? (fun waiter => waiter.handle == settlement.handle) with
+        | some rawWaiter =>
+          let waiter : RequestWaiter := rawWaiter
+          await (LeanIn.Async.Machine.awaitOp push
+            (ResultCell.offer waiter.cell settlement.result))
+        | none =>
+          let outcome : Except ClientError EffectStop :=
+            .error (.protocol
+              s!"the session settled request handle {settlement.handle}, which nobody waits on")
+          let running := false
+      | .buffer _ =>
+        let pending := []
+        let outcome : Except ClientError EffectStop :=
+          .error (.protocol
+            "the session asked to buffer a publication while a connection was attached")
+        let running := false
+      | .flushClosed rawId =>
+        let id : Nat := rawId
+        match flushes.find? (fun waiter => waiter.id == id) with
+        | none => pure ()
+        | some rawWaiter =>
+          let waiter : FlushWaiter := rawWaiter
+          await (LeanIn.Async.Machine.awaitOp push
+            (ResultCell.offer waiter.cell (.error flushClose)))
+          let flushes : List FlushWaiter :=
+            flushes.filter (fun other => other.id != id)
+      | .reconnect cause =>
+        let pending := []
+        let outcome : Except ClientError EffectStop := .ok (.lost (.session cause))
+        let running := false
+      | .closed cause =>
+        let pending := []
+        let outcome : Except ClientError EffectStop := .ok (.ended cause)
+        let running := false
+  return outcome
+
+/-- Carry out one transition's effects on the client's error channel. -/
+private def executeEffectWalk (flushClose : ClientError)
     (client? : Option Client) (pulls : List PullEntry)
     (connection : Option Channel)
     (mailboxes : List MailboxEntry) (events : Mailbox Nats.Event)
-    (requests : List RequestWaiter) (flushes : List FlushWaiter) :
-    List Nats.Client.Session.Effect → LeanIn.Task.EAsync ClientError EffectStop
-  | [] => pure .done
-  | .send bytes :: rest => do
-    match connection with
-    | none =>
-      throw (.protocol
-        "the session asked to write to a server, but the client has no connection")
-    | some channel =>
-      match ← captureAs (Channel.write channel bytes) with
-      | .error error =>
-        pure (.lost (.carrier (.transport (writeFailureCause error))))
-      | .ok () => do
-        if ← LeanIn.Task.EAsync.ofAsync (C4Seam.holdAfterSend rest) then
-          LeanIn.Task.EAsync.ofAsync C4Seam.holdUntilReleased
-        else pure ()
-        executeEffectsWith flushClose client? pulls connection mailboxes events requests
-          flushes rest
-  | .deliver sid msg :: rest =>
-    match mailboxes.find? (fun entry => entry.sid == sid) with
-    | some entry => do
-      LeanIn.Task.EAsync.ofAsync (Mailbox.push entry.mailbox msg)
-      executeEffectsWith flushClose client? pulls connection mailboxes events requests
-        flushes rest
-    | none =>
-      if pulls.any (fun pull => pull.sid == sid) then
-        executeEffectsWith flushClose client? pulls connection mailboxes events requests
-          flushes rest
-      else
-        throw (.protocol
-          s!"the session delivered to subscription {sid}, which has no mailbox")
-  | .event event :: rest => do
-    LeanIn.Task.EAsync.ofAsync (Mailbox.push events event)
-    match client?, event with
-    | some client, .slowConsumer sid =>
-      LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
-        (Client.slowConsumerReports client |>.atomically do
-          let current ← get
-          let next :=
-            if current.any (fun entry => entry.1 == sid) then
-              current.map fun entry =>
-                if entry.1 == sid then (entry.1, entry.2 + 1) else entry
-            else current ++ [(sid, 1)]
-          set next))
-    | _, _ => pure ()
-    executeEffectsWith flushClose client? pulls connection mailboxes events requests
-      flushes rest
-  | .settle settlement :: rest =>
-    match requests.find? (fun waiter => waiter.handle == settlement.handle) with
-    | some waiter => do
-      LeanIn.Task.EAsync.ofAsync (ResultCell.offer waiter.cell settlement.result)
-      executeEffectsWith flushClose client? pulls connection mailboxes events requests
-        flushes rest
-    | none =>
-      throw (.protocol
-        s!"the session settled request handle {settlement.handle}, which nobody waits on")
-  | .buffer _ :: _ =>
-    throw (.protocol
-      "the session asked to buffer a publication while a connection was attached")
-  | .flushClosed id :: rest =>
-    match flushes.find? (fun waiter => waiter.id == id) with
-    | none =>
-      executeEffectsWith flushClose client? pulls connection mailboxes events requests
-        flushes rest
-    | some waiter => do
-      LeanIn.Task.EAsync.ofAsync
-        (ResultCell.offer waiter.cell (.error flushClose))
-      executeEffectsWith flushClose client? pulls connection mailboxes events requests
-        (flushes.filter (fun other => other.id != id)) rest
-  | .reconnect cause :: _ => pure (.lost (.session cause))
-  | .closed cause :: _ => pure (.ended cause)
+    (requests : List RequestWaiter) (flushes : List FlushWaiter)
+    (effects : List Nats.Client.Session.Effect) :
+    LeanIn.Task.EAsync ClientError EffectStop := do
+  let push ← LeanIn.Task.EAsync.ofAsync DispatchRoute.capture
+  unwrapTyped (executeEffectsWith () push flushClose client? pulls connection mailboxes
+    events requests flushes effects)
 
 /-- Carry out one transition's effects, failing a flush the connection closed
 with that connection's own typed failure. -/
@@ -2957,7 +3174,7 @@ private def executeEffects (client? : Option Client) (pulls : List PullEntry)
     (mailboxes : List MailboxEntry) (events : Mailbox Nats.Event)
     (requests : List RequestWaiter) (flushes : List FlushWaiter) :
     List Nats.Client.Session.Effect → LeanIn.Task.EAsync ClientError EffectStop :=
-  executeEffectsWith .flushConnectionClosed client? pulls connection mailboxes events
+  executeEffectWalk .flushConnectionClosed client? pulls connection mailboxes events
     requests flushes
 
 /-- Apply an offline command's buffered effects in order.
@@ -3003,18 +3220,34 @@ The session buffers a frame split across reads, so a read boundary never becomes
 a frame boundary; the loop ends as soon as the connection leaves `awaitingInfo`.
 The greeting's own effect is `CONNECT`, which the effect walk writes before this
 returns. -/
-private partial def awaitGreeting (channel : Channel) (events : Mailbox Nats.Event)
-    (state : Nats.Client.Session.State) :
-    LeanIn.Task.EAsync ClientError Nats.Client.Session.State := do
-  match ← readChannel channel with
-  | none => throw .peerClosed
-  | some bytes =>
-    match ← applyBytes channel events state bytes with
-    | .error error => throw error
-    | .ok state =>
-      match state.connection.phase with
-      | .awaitingInfo => awaitGreeting channel events state
-      | _ => pure state
+private async def awaitGreeting (channel : Channel)
+    (route : DispatchRoute) (events : Mailbox Nats.Event)
+    (state0 : Nats.Client.Session.State) :
+    Except ClientError Nats.Client.Session.State := do
+  let push : DispatchRoute := route
+  let state : Nats.Client.Session.State := state0
+  let running : Bool := true
+  while running do
+    let read : Except ClientError (Option ByteArray) :=
+      await (LeanIn.Async.Machine.awaitOp push (readChannel channel))
+    match read with
+    | .error error => return .error error
+    | .ok none => return .error .peerClosed
+    | .ok (some rawBytes) =>
+      let bytes : ByteArray := rawBytes
+      let appliedOuter : Except ClientError (Except ClientError Nats.Client.Session.State) :=
+        await (LeanIn.Async.Machine.awaitOp push (applyBytes channel events state bytes))
+      match appliedOuter with
+      | .error error => return .error error
+      | .ok applied =>
+        match applied with
+        | .error error => return .error error
+        | .ok next =>
+          let state := next
+          match next.connection.phase with
+          | .awaitingInfo => pure ()
+          | _ => let running := false
+  return .ok state
 
 /-- Read until the flush issued for the handshake is acknowledged.
 
@@ -3023,17 +3256,46 @@ has parsed `CONNECT`, so the acknowledgement is the event that says the peer has
 the handshake. A `PONG` settles the oldest outstanding flush, and the handshake
 issues exactly one, so the pending list becoming empty is that acknowledgement.
 -/
-private partial def awaitPong (channel : Channel) (events : Mailbox Nats.Event)
+private async def awaitPong (channel : Channel)
+    (route : DispatchRoute) (events : Mailbox Nats.Event)
+    (state0 : Nats.Client.Session.State) :
+    Except ClientError Nats.Client.Session.State := do
+  let push : DispatchRoute := route
+  let state : Nats.Client.Session.State := state0
+  let running : Bool := !state.connection.pendingFlushes.isEmpty
+  while running do
+    let read : Except ClientError (Option ByteArray) :=
+      await (LeanIn.Async.Machine.awaitOp push (readChannel channel))
+    match read with
+    | .error error => return .error error
+    | .ok none => return .error .peerClosed
+    | .ok (some rawBytes) =>
+      let bytes : ByteArray := rawBytes
+      let appliedOuter : Except ClientError (Except ClientError Nats.Client.Session.State) :=
+        await (LeanIn.Async.Machine.awaitOp push (applyBytes channel events state bytes))
+      match appliedOuter with
+      | .error error => return .error error
+      | .ok applied =>
+        match applied with
+        | .error error => return .error error
+        | .ok next =>
+          let state := next
+          let running := !next.connection.pendingFlushes.isEmpty
+  return .ok state
+
+/-- Run the compiled greeting loop on the client's error channel. -/
+private def awaitGreetingOp (channel : Channel) (events : Mailbox Nats.Event)
     (state : Nats.Client.Session.State) :
     LeanIn.Task.EAsync ClientError Nats.Client.Session.State := do
-  if state.connection.pendingFlushes.isEmpty then return state
-  else
-    match ← readChannel channel with
-    | none => throw .peerClosed
-    | some bytes =>
-      match ← applyBytes channel events state bytes with
-      | .error error => throw error
-      | .ok state => awaitPong channel events state
+  let push ← LeanIn.Task.EAsync.ofAsync DispatchRoute.capture
+  unwrapTyped (awaitGreeting channel push events state)
+
+/-- Run the compiled handshake acknowledgement loop on the client's error channel. -/
+private def awaitPongOp (channel : Channel) (events : Mailbox Nats.Event)
+    (state : Nats.Client.Session.State) :
+    LeanIn.Task.EAsync ClientError Nats.Client.Session.State := do
+  let push ← LeanIn.Task.EAsync.ofAsync DispatchRoute.capture
+  unwrapTyped (awaitPong channel push events state)
 
 /-! ## Connection and cleanup -/
 
@@ -3369,6 +3631,85 @@ private inductive ReplayFailure where
   /-- The client must end with this cause. -/
   | terminal (error : ClientError)
 
+/-- Replay the retained state walk on a replacement connection: process the
+shared policy's steps in order over the compiled effect walk, stopping at the
+first terminal or loss outcome. -/
+private async def replayReplacement (client : Client)
+    (route : DispatchRoute) (channel : Channel)
+    (engine0 : Engine) (plan0 : List Nats.Client.Recovery.ReplayStep) :
+    Except ReplayFailure Engine := do
+  let push : DispatchRoute := route
+  let engine : Engine := engine0
+  let plan : List Nats.Client.Recovery.ReplayStep := plan0
+  let outcome : Except ReplayFailure Engine := .ok engine
+  let running : Bool := true
+  while running do
+    match plan with
+    | [] =>
+      let outcome := .ok engine
+      let running := false
+    | step :: rest =>
+      let plan := rest
+      match step with
+      | .replaySubscriptions =>
+        match Nats.Client.Session.replayOnRecovery engine.session with
+        | .error reason =>
+          let outcome : Except ReplayFailure Engine :=
+            .error (.terminal (.protocol reason))
+          let running := false
+        | .ok rawReplayOutcome =>
+          let replayOutcome : Nats.Client.Session.Outcome := rawReplayOutcome
+          let stop : Except ClientError EffectStop :=
+            await (executeEffectsWith.run () push .flushConnectionClosed (some client)
+              engine.pulls (some channel) engine.mailboxes client.events
+              engine.requests engine.flushes replayOutcome.effects)
+          match stop with
+          | .error error =>
+            let outcome : Except ReplayFailure Engine := .error (.terminal error)
+            let running := false
+          | .ok .done =>
+            let engine := { engine with session := replayOutcome.state }
+          | .ok (.ended cause) =>
+            let outcome : Except ReplayFailure Engine :=
+              .error (.terminal (terminalFailure cause))
+            let running := false
+          | .ok (.lost loss) =>
+            let outcome : Except ReplayFailure Engine := .error (.loss loss)
+            let running := false
+      | .writePendingPublishes =>
+        if engine.pending.isEmpty then pure ()
+        else
+          let written : Except OperationError Unit :=
+            await (LeanIn.Async.Machine.awaitOp push (Channel.write channel engine.pending))
+          match written with
+          | .error error =>
+            let outcome : Except ReplayFailure Engine :=
+              .error (.loss (.carrier (.transport error)))
+            let running := false
+          | .ok () =>
+            let engine := { engine with pending := ByteArray.empty }
+      | .resendQueuedFlushes =>
+        let resent : Nats.Client.Session.Outcome :=
+          Nats.Client.Session.resendFlushesOnRecovery engine.session
+        let stop : Except ClientError EffectStop :=
+          await (executeEffectsWith.run () push .flushConnectionClosed (some client)
+            engine.pulls (some channel) engine.mailboxes client.events
+            engine.requests engine.flushes resent.effects)
+        match stop with
+        | .error error =>
+          let outcome : Except ReplayFailure Engine := .error (.terminal error)
+          let running := false
+        | .ok .done =>
+          let engine := { engine with session := resent.state }
+        | .ok (.ended cause) =>
+          let outcome : Except ReplayFailure Engine :=
+            .error (.terminal (terminalFailure cause))
+          let running := false
+        | .ok (.lost loss) =>
+          let outcome : Except ReplayFailure Engine := .error (.loss loss)
+          let running := false
+  return outcome
+
 /-- Replay the retained state on a replacement connection, in the shared
 policy's order: retained subscriptions, then buffered publications, then the
 flushes queued while offline.
@@ -3385,39 +3726,11 @@ private def completeReplacement (client : Client) (engine : Engine) :
       engine.mailboxes
     pure keeper
   | some channel =>
+    let push ← DispatchRoute.capture
     let plan := Nats.Client.Recovery.replayPlan
       (!engine.pending.isEmpty)
       (!engine.session.connection.pendingPings.isEmpty)
-    let rec replay (engine : Engine) : List Nats.Client.Recovery.ReplayStep →
-        LeanIn.Task.Async (Except ReplayFailure Engine)
-      | [] => pure (.ok engine)
-      | .replaySubscriptions :: rest => do
-        match Nats.Client.Session.replayOnRecovery engine.session with
-        | .error reason => pure (.error (.terminal (.protocol reason)))
-        | .ok outcome =>
-          match ← captureOutcome (executeEffects (some client) engine.pulls (some channel)
-              engine.mailboxes client.events engine.requests engine.flushes
-              outcome.effects) with
-          | .error error => pure (.error (.terminal error))
-          | .ok .done => replay { engine with session := outcome.state } rest
-          | .ok (.ended cause) => pure (.error (.terminal (terminalFailure cause)))
-          | .ok (.lost loss) => pure (.error (.loss loss))
-      | .writePendingPublishes :: rest => do
-        if engine.pending.isEmpty then replay engine rest
-        else
-          match ← captureOutcome (Channel.write channel engine.pending) with
-          | .error error => pure (.error (.loss (.carrier (.transport error))))
-          | .ok () => replay { engine with pending := ByteArray.empty } rest
-      | .resendQueuedFlushes :: rest => do
-        let resent := Nats.Client.Session.resendFlushesOnRecovery engine.session
-        match ← captureOutcome (executeEffects (some client) engine.pulls (some channel)
-            engine.mailboxes client.events engine.requests engine.flushes
-            resent.effects) with
-        | .error error => pure (.error (.terminal error))
-        | .ok .done => replay { engine with session := resent.state } rest
-        | .ok (.ended cause) => pure (.error (.terminal (terminalFailure cause)))
-        | .ok (.lost loss) => pure (.error (.loss loss))
-    match ← replay engine plan with
+    match ← unwrapTask (replayReplacement client push channel engine plan) with
     | .ok engine => do
       let engine := { engine with reconnecting := false, attempt := 0 }
       pushEvent client .reconnected
@@ -3453,93 +3766,161 @@ the subscription's queue bounds apply to what one read enqueued, while the
 mailbox holds what has left the queue. The drain stops at the first terminal
 effect, since nothing more may be delivered after one. The result is the engine
 to keep and, on the left, the failure that ended the client. -/
-private partial def drainSid (client : Client) (engine : Engine) (sid : String) :
-    LeanIn.Task.Async (Engine × Except ClientError Bool) := do
-  if engine.closed || engine.session.phase != .open then pure (engine, .ok false)
-  else
-    let (session, effects) := Nats.Client.Session.dequeueInto engine.session sid
-    if effects.isEmpty then pure (engine, .ok false)
+private async def drainSid (client : Client)
+    (route : DispatchRoute) (engine0 : Engine) (sid : String) :
+    Engine × Except ClientError Bool := do
+  let push : DispatchRoute := route
+  let engine : Engine := engine0
+  let outcome : Except ClientError Bool := .ok false
+  let running : Bool := true
+  while running do
+    if engine.closed || engine.session.phase != .open then
+      let outcome := .ok false
+      let running := false
     else
-      let advanced := { engine with session := session }
-      match ← captureOutcome (executeEffects (some client) advanced.pulls
-          advanced.channel advanced.mailboxes client.events advanced.requests
-          advanced.flushes effects) with
-      | .error error => do
-        let (keeper, _) ← finishTerminal client advanced advanced (some error)
-          advanced.mailboxes
-        pure (keeper, .error error)
-      | .ok .done => drainSid client advanced sid
-      | .ok (.lost loss) => do
-        let cause :=
-          match loss with
-          | .carrier error => error
-          | .session reason => .protocol reason
-        let (keeper, _) ← finishTerminal client advanced advanced (some cause)
-          advanced.mailboxes
-        pure (keeper, .error cause)
-      | .ok (.ended cause) => do
-        let (keeper, _) ← finishTerminal client advanced advanced
-          (cause.map ClientError.protocol) advanced.mailboxes
-        pure (keeper, .ok true)
+      let dequeued := Nats.Client.Session.dequeueInto engine.session sid
+      let session : Nats.Client.Session.State := dequeued.1
+      let effects : List Nats.Client.Session.Effect := dequeued.2
+      if effects.isEmpty then
+        let outcome := .ok false
+        let running := false
+      else
+        let advanced : Engine := { engine with session := session }
+        let stop : Except ClientError EffectStop :=
+          await (executeEffectsWith.run () push .flushConnectionClosed (some client)
+            advanced.pulls advanced.channel advanced.mailboxes client.events
+            advanced.requests advanced.flushes effects)
+        match stop with
+        | .error rawError =>
+          let error : ClientError := rawError
+          let finished : Engine × Bool :=
+            await (LeanIn.Async.Machine.awaitOp push
+              (finishTerminal client advanced advanced (some error) advanced.mailboxes))
+          let keeper := finished.1
+          return (keeper, .error error)
+        | .ok .done =>
+          let engine := advanced
+        | .ok (.lost loss) =>
+          let cause : ClientError :=
+            match loss with
+            | .carrier error => error
+            | .session reason => .protocol reason
+          let finished : Engine × Bool :=
+            await (LeanIn.Async.Machine.awaitOp push
+              (finishTerminal client advanced advanced (some cause) advanced.mailboxes))
+          let keeper := finished.1
+          return (keeper, .error cause)
+        | .ok (.ended rawCause) =>
+          let cause : Option String := rawCause
+          let finished : Engine × Bool :=
+            await (LeanIn.Async.Machine.awaitOp push
+              (finishTerminal client advanced advanced
+                (cause.map ClientError.protocol) advanced.mailboxes))
+          let keeper := finished.1
+          return (keeper, .ok true)
+  return (engine, outcome)
 
 /-- Drain every client subscription's queue, in subscription order. The walk is
 over the interests themselves, so no sid list is built for it. -/
-private partial def drainInterestsFrom (client : Client) (engine : Engine) :
-    List Nats.Client.Session.Interest →
-      LeanIn.Task.Async (Engine × Except ClientError Bool)
-  | [] => pure (engine, .ok false)
-  | interest :: rest => do
-    if engine.pulls.any (fun pull => pull.sid == interest.subscription.sid) then
-      drainInterestsFrom client engine rest
-    else
-      match ← drainSid client engine interest.subscription.sid with
-      | (engine, .ok false) => drainInterestsFrom client engine rest
-      | (engine, .ok true) => pure (engine, .ok true)
-      | (engine, .error error) => pure (engine, .error error)
+private async def drainInterestsFrom (client : Client)
+    (route : DispatchRoute) (engine0 : Engine)
+    (interests0 : List Nats.Client.Session.Interest) :
+    Engine × Except ClientError Bool := do
+  let push : DispatchRoute := route
+  let engine : Engine := engine0
+  let pending : List Nats.Client.Session.Interest := interests0
+  let outcome : Except ClientError Bool := .ok false
+  let running : Bool := true
+  while running do
+    match pending with
+    | [] =>
+      let outcome := .ok false
+      let running := false
+    | rawInterest :: rest =>
+      let pending : List Nats.Client.Session.Interest := rest
+      let interest : Nats.Client.Session.Interest := rawInterest
+      if engine.pulls.any (fun pull => pull.sid == interest.subscription.sid) then
+        pure ()
+      else
+        let drained : Engine × Except ClientError Bool :=
+          await (drainSid.run client push engine interest.subscription.sid)
+        let nextEngine : Engine := drained.1
+        let nextOutcome : Except ClientError Bool := drained.2
+        let engine := nextEngine
+        match nextOutcome with
+        | .ok false => pure ()
+        | .ok true =>
+          let outcome := nextOutcome
+          let running := false
+        | .error error =>
+          let outcome := nextOutcome
+          let running := false
+  return (engine, outcome)
 
 /-- Drain every non-pull subscription's queue the engine's session currently
 holds. -/
 private def drainInterests (client : Client) (engine : Engine) :
-    LeanIn.Task.Async (Engine × Except ClientError Bool) :=
-  drainInterestsFrom client engine engine.session.interests
+    LeanIn.Task.Async (Engine × Except ClientError Bool) := do
+  let push ← DispatchRoute.capture
+  unwrapTask (drainInterestsFrom client push engine engine.session.interests)
 
 /-- Offer one queued head to each ready pull subscription that has no delivery
 in flight, at most one message per subscription per pump. The core session's
 dequeue transition removes the head and advances the queue counters; the
 accepted message stays in the pull mailbox until the caller takes it. -/
-private partial def pumpPullsFrom (client : Client) (engine : Engine) :
-    List PullEntry → LeanIn.Task.Async Engine
-  | [] => pure engine
-  | pull :: rest => do
-    if engine.closed || engine.session.phase != .open then pure engine
-    else do
-      let ready ← LeanIn.Task.Async.ofIO
-        (pull.state.atomically do
-          let current ← get
-          pure (!current.closed && current.announced && !current.inFlight))
-      if !ready then pumpPullsFrom client engine rest
+private async def pumpPullsFrom (client : Client)
+    (route : DispatchRoute) (engine0 : Engine)
+    (pulls0 : List PullEntry) : Engine := do
+  let push : DispatchRoute := route
+  let engine : Engine := engine0
+  let pending : List PullEntry := pulls0
+  let running : Bool := true
+  while running do
+    match pending with
+    | [] =>
+      let running := false
+    | rawPull :: rest =>
+      let pull : PullEntry := rawPull
+      if engine.closed || engine.session.phase != .open then
+        let running := false
       else
-        let (session, effects) :=
-          Nats.Client.Session.dequeueInto engine.session pull.sid
-        let delivered := effects.findSome? fun effect =>
-          match effect with
-          | .deliver sid msg => if sid == pull.sid then some msg else none
-          | _ => none
-        match delivered with
-        | some msg => do
-          LeanIn.Task.Async.ofIO
-            (pull.state.atomically do
-              let current ← get
-              set { current with inFlight := true })
-          let advanced := { engine with session := session }
-          Mailbox.push pull.mailbox msg
-          pumpPullsFrom client advanced rest
-        | none => pumpPullsFrom client engine rest
+        let pending : List PullEntry := rest
+        let ready : Bool :=
+          await (LeanIn.Async.Machine.awaitOp push
+            (LeanIn.Task.Async.ofIO
+              (pull.state.atomically do
+                let current ← get
+                pure (!current.closed && current.announced && !current.inFlight))))
+        if !ready then
+          pure ()
+        else
+          let dequeued := Nats.Client.Session.dequeueInto engine.session pull.sid
+          let session : Nats.Client.Session.State := dequeued.1
+          let effects : List Nats.Client.Session.Effect := dequeued.2
+          let delivered := effects.findSome? fun effect =>
+            match effect with
+            | .deliver sid msg => if sid == pull.sid then some msg else none
+            | _ => none
+          match delivered with
+          | some rawMsg =>
+            let msg : Nats.Msg := rawMsg
+            let _marked : Unit :=
+              await (LeanIn.Async.Machine.awaitOp push
+                (LeanIn.Task.Async.ofIO
+                  (pull.state.atomically do
+                    let current ← get
+                    set { current with inFlight := true })))
+            let advanced : Engine := { engine with session := session }
+            await (LeanIn.Async.Machine.awaitOp push (Mailbox.push pull.mailbox msg))
+            let engine := advanced
+          | none => pure ()
+  return engine
 
 /-- Drive every ready pull subscription once. -/
 private def pumpPulls (client : Client) (engine : Engine) :
-    LeanIn.Task.Async Engine :=
-  pumpPullsFrom client engine engine.pulls
+    LeanIn.Task.Async Engine := do
+  let push ← DispatchRoute.capture
+  unwrapTask (pumpPullsFrom client push engine engine.pulls)
 
 /-- Feed one read to the owned session and carry out what it produced. The
 result is the engine to keep and whether the client has ended.
@@ -3589,7 +3970,7 @@ private def pumpStep (client : Client) (engine : Engine) (bytes : ByteArray) :
         match refusal? with
         | some reason => .protocol reason
         | none => .flushConnectionClosed
-      match ← captureOutcome (executeEffectsWith flushClose (some client) engine.pulls
+      match ← captureOutcome (executeEffectWalk flushClose (some client) engine.pulls
           engine.channel engine.mailboxes client.events engine.requests engine.flushes
           outcome.effects) with
       | .error error => do
@@ -3598,7 +3979,8 @@ private def pumpStep (client : Client) (engine : Engine) (bytes : ByteArray) :
       | .ok (.lost loss) => do
         let advanced := { engine with session := outcome.state }
         if refusal?.isSome then
-          resolveFlushWaiters unacknowledged advanced.flushes
+          let push ← DispatchRoute.capture
+          unwrapTask (resolveFlushWaiters () push unacknowledged advanced.flushes)
         else pure ()
         let keeper ← handleLost client advanced loss
         pure (keeper, keeper.closed)
@@ -3615,7 +3997,8 @@ private def pumpStep (client : Client) (engine : Engine) (bytes : ByteArray) :
           | .error _ => none
         match pending? with
         | some pending => do
-          resolveFlushWaiters pending advanced.flushes
+          let push ← DispatchRoute.capture
+          unwrapTask (resolveFlushWaiters () push pending advanced.flushes)
           let pruned ← LeanIn.Task.Async.ofIO (pruneWaiters advanced pending)
           let (keeper, _) ← finishTerminal client pruned pruned
             (cause.map ClientError.protocol) pruned.mailboxes
@@ -3651,24 +4034,40 @@ closed engine turns every transition into the terminal refusal (or, for `close`,
 into the recorded release outcome), so nothing writes to the wire and nothing
 outlives the end. The owner then stops, so an ended client keeps no carrier task
 and no session state alive behind its queue. -/
-private partial def finishOwner (client : Client) (engine : Engine) :
-    LeanIn.Task.Async Unit := do
-  OwnerChannel.close client.owner
-  match ← OwnerChannel.recv client.owner with
-  | .closed => pure ()
-  | .empty =>
-    LeanIn.Task.Async.ofIO
-      (throw (IO.userError
-        "Client.finishOwner: a blocking receive reported an empty closed queue"))
-  | .value event =>
-    let keeper ←
+private async def finishOwner (client : Client)
+    (route : DispatchRoute) (engine0 : Engine) : Unit := do
+  let push : DispatchRoute := route
+  let engine : Engine := engine0
+  let running : Bool := true
+  while running do
+    await (LeanIn.Async.Machine.awaitOp push (OwnerChannel.close client.owner))
+    let received : LeanIn.Task.Sync.RecvResult OwnerEvent :=
+      await (LeanIn.Async.Machine.awaitOp push (OwnerChannel.recv client.owner))
+    match received with
+    | .closed =>
+      let running := false
+    | .empty =>
+      throw (IO.userError
+        "Client.finishOwner: a blocking receive reported an empty closed queue")
+    | .value rawEvent =>
+      let event : OwnerEvent := rawEvent
       match event with
-      | .command command => command.run engine
-      | .bytes _ _ => pure engine
-      | .lost _ _ => pure engine
-      | .retryDue _ => pure engine
-      | .greetingDeadline _ => pure engine
-    finishOwner client keeper
+      | .command rawCommand =>
+        let command : OwnerCommand := rawCommand
+        let keeper : Engine :=
+          await (LeanIn.Async.Machine.awaitOp push (command.run engine))
+        let engine := keeper
+      | .bytes _ _ => pure ()
+      | .lost _ _ => pure ()
+      | .retryDue _ => pure ()
+      | .greetingDeadline _ => pure ()
+  return ()
+
+/-- Run the compiled owner-queue drain on the plain task channel. -/
+private def finishOwnerTask (client : Client) (engine : Engine) :
+    LeanIn.Task.Async Unit := do
+  let push ← DispatchRoute.capture
+  unwrapTask (finishOwner client push engine)
 
 /-- Run one caller transition against the owned engine.
 
@@ -3813,7 +4212,7 @@ private def awaitWebSocketGreeting (config : Config) (clock : LeanIn.Runtime.Clo
     (channel : Channel) (events : Mailbox Nats.Event)
     (initial : Nats.Client.Session.State) :
     LeanIn.Task.EAsync ClientError Nats.Client.Session.State := do
-  match ← within clock config.connectTimeoutMs (awaitGreeting channel events initial) with
+  match ← within clock config.connectTimeoutMs (awaitGreetingOp channel events initial) with
   | none => throw (.connectTimeout config.connectTimeoutMs)
   | some state => pure state
 
@@ -3832,14 +4231,14 @@ private def establishInitialSession (client : Client) (setup : EpisodeSetup)
     match setup.endpoint with
     | .tcp _ _ _ =>
       match ← within setup.clock (← remainingMs setup.deadline)
-          (awaitGreeting channel events initial) with
+          (awaitGreetingOp channel events initial) with
       | none => throw (.connectTimeout config.connectTimeoutMs)
       | some state => pure state
     | .ws _ _ _ _ =>
       awaitWebSocketGreeting config setup.greetingClock channel events initial
     | .wss _ _ _ _ _ =>
       awaitWebSocketGreeting config setup.greetingClock channel events initial
-    | .tls _ _ _ _ => awaitGreeting channel events initial
+    | .tls _ _ _ _ => awaitGreetingOp channel events initial
   match Nats.Connection.flush state.connection with
   | .error reason => throw (.command (.connection reason))
   | .ok flushed =>
@@ -3852,7 +4251,7 @@ private def establishInitialSession (client : Client) (setup : EpisodeSetup)
     | .ok (.lost (.session reason)) => throw (.protocol reason)
     | .ok .done =>
       match ← within setup.clock config.connectTimeoutMs
-          (awaitPong channel events absorbed.state) with
+          (awaitPongOp channel events absorbed.state) with
       | none => throw (.connectTimeout config.connectTimeoutMs)
       | some state => pure state
 
@@ -3933,6 +4332,35 @@ pinned body's `.lost` arm to request a redial. -/
 private def connectionRedialMarker : String :=
   "Nats transport: connection episode ended for redial"
 
+/-- One reader turn: the outcome of checking the terminal latch, reading one
+carrier chunk and handling it through the seams. -/
+private inductive ReaderTurn where
+  | stop
+  | more (carried : ByteArray)
+
+private def readerTurn (client : Client) (epoch : Nat) (channel : Channel)
+    (carried : ByteArray) : LeanIn.Task.Async ReaderTurn := do
+  if ← terminalLatched client then pure .stop
+  else
+    match ← readChannelChunk channel with
+    | .error error =>
+      let _sent ← sendOwnerEvent client (.lost epoch (.carrier (.transport error)))
+      pure .stop
+    | .ok none =>
+      let _sent ← sendOwnerEvent client (.lost epoch (.carrier .peerClosed))
+      pure .stop
+    | .ok (some bytes) =>
+      let next ← readerProcessChunk client epoch carried bytes
+      pure (.more next)
+
+/-- One reader turn driven through the captured dispatch route. -/
+private async def readerTurnMachine (route : DispatchRoute) (client : Client)
+    (epoch : Nat) (channel : Channel) (carried : ByteArray) : ReaderTurn := do
+  let push : DispatchRoute := route
+  let turn : ReaderTurn :=
+    await (LeanIn.Async.Machine.awaitOp push (readerTurn client epoch channel carried))
+  return turn
+
 /-- The compiled pinned-body reader machine of one connection episode: it reads
 one carrier chunk at a time through the owner-lane machine awaits, hands it to
 the owning carrier through the C4/C11 seams, and reports end of stream or a
@@ -3940,33 +4368,41 @@ carrier failure as a loss tagged with its epoch. -/
 private async def connectionReader (c : LeanIn.Runtime.PinnedConn)
     (push : LeanIn.Task.Item → BaseIO Unit) (client : Client) (epoch : Nat)
     (channel : Channel) : Unit := do
+  let route : DispatchRoute :=
+    await (LeanIn.Async.Machine.awaitOp push (DispatchRoute.capture))
   let carried : ByteArray := ByteArray.empty
   let running : Bool := true
   while running do
-    let terminal? : Bool :=
-      await (LeanIn.Async.Machine.awaitOp push (terminalLatched client))
-    if terminal? then
-      let running := false
-    else
-      let readResult : Except OperationError (Option ByteArray) :=
-        await (LeanIn.Async.Machine.awaitOp push (readChannelChunk channel))
-      match readResult with
-      | .error error =>
-        let _sent : LeanIn.Task.Sync.SendResult :=
-          await (LeanIn.Async.Machine.awaitOp push
-            (sendOwnerEvent client (.lost epoch (.carrier (.transport error)))))
-        let running := false
-      | .ok none =>
-        let _sent : LeanIn.Task.Sync.SendResult :=
-          await (LeanIn.Async.Machine.awaitOp push
-            (sendOwnerEvent client (.lost epoch (.carrier .peerClosed))))
-        let running := false
-      | .ok (some bytes) =>
-        let next : ByteArray :=
-          await (LeanIn.Async.Machine.awaitOp push
-            (readerProcessChunk client epoch carried bytes))
-        let carried := next
+    let turn : ReaderTurn :=
+      await (readerTurnMachine.run route client epoch channel carried)
+    match turn with
+    | .stop => let running := false
+    | .more next => let carried := next
   return ()
+
+/-- One owner turn: the wait on the owner queue together with the event's
+transition, or the queue's end or impossible empty report. -/
+private inductive OwnerTurn where
+  | closed
+  | empty
+  | step (step : EpisodeStep)
+
+private def ownerTurn (client : Client) (engineCell : EngineCell) :
+    LeanIn.Task.Async OwnerTurn := do
+  match ← OwnerChannel.recv client.owner with
+  | .closed => pure .closed
+  | .empty => pure .empty
+  | .value event => do
+    let step ← processEpisodeEvent client engineCell event
+    pure (.step step)
+
+/-- One owner turn driven through the captured dispatch route. -/
+private async def ownerTurnMachine (route : DispatchRoute) (client : Client)
+    (engineCell : EngineCell) : OwnerTurn := do
+  let push : DispatchRoute := route
+  let turn : OwnerTurn :=
+    await (LeanIn.Async.Machine.awaitOp push (ownerTurn client engineCell))
+  return turn
 
 /-- The compiled pinned-body connection machine run as the long-lived
 `Runtime.connectPinned` body for one connection episode. It sets up the carrier
@@ -3979,6 +4415,8 @@ private async def connectionBody (c : LeanIn.Runtime.PinnedConn)
     (push : LeanIn.Task.Item → BaseIO Unit) (client : Client)
     (engineCell : EngineCell) (setup : EpisodeSetup) (record : EpisodeRecord) :
     Unit := do
+  let route : DispatchRoute :=
+    await (LeanIn.Async.Machine.awaitOp push (DispatchRoute.capture))
   let bridge : Bridge :=
     await (LeanIn.Async.Machine.awaitOp push
       (LeanIn.Task.Async.ofIO (Bridge.new c push)))
@@ -4017,9 +4455,9 @@ private async def connectionBody (c : LeanIn.Runtime.PinnedConn)
           (startGreetingDeadlineOp setup client epoch))
       let running : Bool := true
       while running do
-        let ev : LeanIn.Task.Sync.RecvResult OwnerEvent :=
-          await (LeanIn.Async.Machine.awaitOp push (OwnerChannel.recv client.owner))
-        match ev with
+        let turn : OwnerTurn :=
+          await (ownerTurnMachine.run route client engineCell)
+        match turn with
         | .closed =>
           let _set : Unit :=
             await (LeanIn.Async.Machine.awaitOp push
@@ -4028,11 +4466,8 @@ private async def connectionBody (c : LeanIn.Runtime.PinnedConn)
         | .empty =>
           throw (IO.userError
             "Client.connectionBody: a blocking receive reported an empty open queue")
-        | .value event0 =>
-          let event : OwnerEvent := event0
-          let step : EpisodeStep :=
-            await (LeanIn.Async.Machine.awaitOp push
-              (processEpisodeEvent client engineCell event))
+        | .step step0 =>
+          let step : EpisodeStep := step0
           match step with
           | .proceed => pure ()
           | .finished =>
@@ -4147,7 +4582,7 @@ private def runReplacementEpisode {cap : Nat} (e : LeanIn.Runtime.Executor cap)
     LeanIn.Task.Async.ofIO (engineCell.write keeper)
     if keeper.closed then do
       completeTerminal client keeper none
-      finishOwner client keeper
+      finishOwnerTask client keeper
       pure true
     else do
       LeanIn.Task.Async.ofIO (clearRedialRequest client)
@@ -4163,7 +4598,7 @@ private def runReplacementEpisode {cap : Nat} (e : LeanIn.Runtime.Executor cap)
       LeanIn.Task.Async.ofIO (engineCell.write keeper)
       if keeper.closed then do
         completeTerminal client keeper none
-        finishOwner client keeper
+        finishOwnerTask client keeper
         pure true
       else do
         LeanIn.Task.Async.ofIO (clearRedialRequest client)
@@ -4171,7 +4606,7 @@ private def runReplacementEpisode {cap : Nat} (e : LeanIn.Runtime.Executor cap)
         pure false
     | some .terminalClosed =>
       completeTerminal client engine closeError?
-      finishOwner client engine
+      finishOwnerTask client engine
       pure true
     | some .redial =>
       LeanIn.Task.Async.ofIO (clearRedialRequest client)
@@ -4179,11 +4614,13 @@ private def runReplacementEpisode {cap : Nat} (e : LeanIn.Runtime.Executor cap)
       pure false
     | some (.initialHandshakeFailed _) =>
       completeTerminal client engine closeError?
-      finishOwner client engine
+      finishOwnerTask client engine
       pure true
     | none =>
+      let engine ← latchUnrecordedBodyEnd client engine closeError?
+      LeanIn.Task.Async.ofIO (engineCell.write engine)
       completeTerminal client engine closeError?
-      finishOwner client engine
+      finishOwnerTask client engine
       pure true
 
 /-- The outer connection loop on the worker lane: with no episode active it
@@ -4207,7 +4644,7 @@ private partial def clientDriverLoop {cap : Nat} (e : LeanIn.Runtime.Executor ca
       LeanIn.Task.Async.ofIO (engineCell.write keeper)
       if keeper.closed then do
         completeTerminal client keeper none
-        finishOwner client keeper
+        finishOwnerTask client keeper
         pure ()
       else do
         let redial ← LeanIn.Task.Async.ofIO (takeRedialRequest client)
@@ -4230,7 +4667,7 @@ private partial def clientDriverLoop {cap : Nat} (e : LeanIn.Runtime.Executor ca
         LeanIn.Task.Async.ofIO (engineCell.write keeper)
         if keeper.closed then do
           completeTerminal client keeper none
-          finishOwner client keeper
+          finishOwnerTask client keeper
           pure ()
         else do
           let redial ← LeanIn.Task.Async.ofIO (takeRedialRequest client)
@@ -4315,7 +4752,7 @@ private def clientDriverStart {cap : Nat} (e : LeanIn.Runtime.Executor cap)
     | some .terminalClosed =>
       let engine ← LeanIn.Task.Async.ofIO (engineCell.read)
       completeTerminal client engine closeError?
-      finishOwner client engine
+      finishOwnerTask client engine
       pure ()
     | some .redial =>
       let engine ← LeanIn.Task.Async.ofIO (engineCell.read)
@@ -4324,8 +4761,10 @@ private def clientDriverStart {cap : Nat} (e : LeanIn.Runtime.Executor cap)
       clientDriverLoop e client engineCell
     | none =>
       let engine ← LeanIn.Task.Async.ofIO (engineCell.read)
+      let engine ← latchUnrecordedBodyEnd client engine closeError?
+      LeanIn.Task.Async.ofIO (engineCell.write engine)
       completeTerminal client engine closeError?
-      finishOwner client engine
+      finishOwnerTask client engine
       pure ()
 
 /-- Build one client's shared state: mailboxes, clocks, the owner queue, the
@@ -4832,9 +5271,10 @@ already handed over stays takeable before the end, so `next` returns the queued
 prefix in order and then `none`. A delivery the server still had in flight for
 the withdrawn interest is the core's protocol rule to apply — this client
 neither invents a second filter nor re-orders the frames. -/
-def unsubscribe (client : Client) (subscription : Subscription) :
+private def unsubscribeCommand (client : Client) (subscription : Subscription)
+    (callerResultRoute : Bool) :
     LeanIn.Task.EAsync ClientError Unit :=
-  submitCommand client fun engine =>
+  submitCommand (callerResultRoute := callerResultRoute) client fun engine =>
     if !engine.closed && engine.reconnecting then
       -- The interest leaves the replay table without writing on the lost
       -- connection, and its mailbox is ended in this same owner step.
@@ -4860,6 +5300,10 @@ def unsubscribe (client : Client) (subscription : Subscription) :
                            (fun entry => entry.sid != subscription.sid) },
                  outcome.effects))
         (fun _ => Mailbox.close subscription.mailbox)
+
+def unsubscribe (client : Client) (subscription : Subscription) :
+    LeanIn.Task.EAsync ClientError Unit :=
+  unsubscribeCommand client subscription false
 
 /-- Wait for the client's terminal end and report its typed cause.
 
@@ -4931,7 +5375,8 @@ terminal refusal every other public command reads after the client has ended,
 carrying the first terminal cause's text (or `none` for a clean end). -/
 private def fetchEndedError (client : Client) :
     LeanIn.Task.EAsync ClientError ClientError :=
-  submitCommand client fun engine => pure (engine, .ok (terminalRefusal engine))
+  submitCommand (callerResultRoute := true) client fun engine =>
+    pure (engine, .ok (terminalRefusal engine))
 
 /-- Withdraw a fetch's reply inbox, treating the client's own end as benign.
 
@@ -4941,7 +5386,7 @@ end's consequence rather than a second failure; any other refusal is returned
 so the caller reads it beside the batch it was already returning. -/
 private def withdrawFetchInbox (client : Client) (subscription : Subscription) :
     LeanIn.Task.EAsync ClientError Unit := do
-  match ← captureAs (Client.unsubscribe client subscription) with
+  match ← captureAs (unsubscribeCommand client subscription true) with
   | .ok () => pure ()
   | .error error =>
     match error with
@@ -4968,18 +5413,35 @@ The read does not wait, so a message already available is never discarded by
 the deadline, and a mailbox that ended at the same moment yields the batch
 rather than the end's failure: the deadline wins a tie, as the TCP fetch's
 return does. -/
-private partial def fetchDrain (subscription : Subscription)
-    (state : Nats.JetStream.Fetch.Receive.State) :
-    LeanIn.Task.EAsync ClientError Nats.JetStream.Fetch.Batch := do
-  if state.finished || !state.hasRoom then
-    pure state.toBatch
-  else
-    match ← (liftIO (Mailbox.tryTake subscription.mailbox) :
-        LeanIn.Task.EAsync ClientError (MailboxTake Nats.Msg)) with
-    | .value message =>
-      fetchDrain subscription (Nats.JetStream.Fetch.Receive.stepMessage state message)
-    | .ended => pure state.toBatch
-    | .empty => pure state.toBatch
+private async def fetchDrain (subscription : Subscription)
+    (route : DispatchRoute)
+    (state0 : Nats.JetStream.Fetch.Receive.State) :
+    Nats.JetStream.Fetch.Batch := do
+  let push : DispatchRoute := route
+  let state : Nats.JetStream.Fetch.Receive.State := state0
+  let running : Bool := true
+  while running do
+    if state.finished || !state.hasRoom then
+      let running := false
+    else
+      let taken : MailboxTake Nats.Msg :=
+        await (LeanIn.Async.Machine.awaitOp push
+          (LeanIn.Task.Async.ofIO (Mailbox.tryTake subscription.mailbox)))
+      match taken with
+      | .value rawMessage =>
+        let message : Nats.Msg := rawMessage
+        let state := Nats.JetStream.Fetch.Receive.stepMessage state message
+      | .ended =>
+        let running := false
+      | .empty =>
+        let running := false
+  return state.toBatch
+
+/-- How one fetch receive ended: the batch it accumulated, or the client ending
+under it before the local deadline. -/
+private inductive FetchReceiveOutcome where
+  | batch (batch : Nats.JetStream.Fetch.Batch)
+  | ended
 
 /-- Receive on a fetch's reply inbox until the batch is complete or its local
 deadline passes.
@@ -4997,46 +5459,146 @@ first typed cause. The ended observation re-reads that clock before it decides:
 an end observed at or past the deadline is a tie the deadline wins, so the
 already handed-over prefix is drained and returned rather than replaced by the
 end's failure. -/
-private partial def fetchReceive (client : Client) (subscription : Subscription)
+private async def fetchReceive (client : Client)
+    (route : DispatchRoute) (subscription : Subscription)
+    (deadline : Nat) (state0 : Nats.JetStream.Fetch.Receive.State) :
+    FetchReceiveOutcome := do
+  let push : DispatchRoute := route
+  let state : Nats.JetStream.Fetch.Receive.State := state0
+  let outcome : FetchReceiveOutcome := .batch state.toBatch
+  let running : Bool := true
+  while running do
+    if state.finished || !state.hasRoom then
+      let outcome := .batch state.toBatch
+      let running := false
+    else
+      let now : Nat :=
+        await (LeanIn.Async.Machine.awaitOp push
+          (LeanIn.Task.Async.ofIO client.fetchClock.now))
+      if now ≥ deadline then
+        let drained : Nats.JetStream.Fetch.Batch :=
+          await (fetchDrain.run subscription push state)
+        let outcome := .batch drained
+        let running := false
+      else
+        let taken : MailboxTake Nats.Msg :=
+          await (LeanIn.Async.Machine.awaitOp push
+            (LeanIn.Task.Async.ofIO (Mailbox.tryTake subscription.mailbox)))
+        match taken with
+        | .value rawMessage =>
+          let message : Nats.Msg := rawMessage
+          let state := Nats.JetStream.Fetch.Receive.stepMessage state message
+        | .ended =>
+          -- The end and the local deadline can be reached by the same poll.
+          -- Re-read the fetch clock after observing the end: at or past the
+          -- deadline the deadline wins and drains the prefix already handed
+          -- over, exactly as the deadline branch above; only an earlier end is
+          -- the client's failure.
+          let endedAt : Nat :=
+            await (LeanIn.Async.Machine.awaitOp push
+              (LeanIn.Task.Async.ofIO client.fetchClock.now))
+          if endedAt ≥ deadline then
+            let drained : Nats.JetStream.Fetch.Batch :=
+              await (fetchDrain.run subscription push state)
+            let outcome := .batch drained
+            let running := false
+          else
+            let outcome := .ended
+            let running := false
+        | .empty =>
+          -- The remaining budget is nanoseconds; `Runtime.Time.sleep` takes
+          -- whole milliseconds. Rounding up sleeps at most one millisecond past
+          -- the deadline and never zero, so an idle receive does not busy-spin.
+          let remaining := deadline - now
+          let whole := remaining / nanosecondsPerMillisecond
+          let roundedUp :=
+            if remaining % nanosecondsPerMillisecond == 0 then whole else whole + 1
+          let quantum :=
+            if roundedUp < fetchPollQuantumMs then roundedUp else fetchPollQuantumMs
+          await (LeanIn.Async.Machine.awaitOp push
+            (LeanIn.Runtime.Time.sleep client.fetchClock
+              (Std.Time.Millisecond.Offset.ofNat quantum)))
+  return outcome
+
+/-- Run the compiled fetch receive loop on the client's error channel, reading
+the terminal refusal on the owner when the client ended before the deadline. -/
+private def fetchReceiveBatch (client : Client) (subscription : Subscription)
     (deadline : Nat) (state : Nats.JetStream.Fetch.Receive.State) :
     LeanIn.Task.EAsync ClientError Nats.JetStream.Fetch.Batch := do
-  if state.finished || !state.hasRoom then
-    pure state.toBatch
+  let push ← LeanIn.Task.EAsync.ofAsync DispatchRoute.capture
+  let received ← LeanIn.Task.EAsync.ofAsync
+    (unwrapTask (fetchReceive client push subscription deadline state))
+  match received with
+  | .batch batch => pure batch
+  | .ended => throw (← fetchEndedError client)
+
+/-- How one fetch request transition opened its inbox and published its request. -/
+private inductive FetchOpenOutcome where
+  | subscribeFailed (error : ClientError)
+  | subscribed (inbox : String) (subscription : Subscription)
+      (publishError? : Option ClientError)
+
+/-- Join the subscription and request effects in wire order, merging adjacent
+single sends into one write unless the C4 seam requires a hold between sends. -/
+private def combineFetchEffects (coalesce : Bool)
+    (first second : List Nats.Client.Session.Effect) :
+    List Nats.Client.Session.Effect :=
+  match first, second with
+  | [.send init], [.send request] =>
+    if coalesce then [.send (init ++ request)]
+    else [.send init, .send request]
+  | _, _ => first ++ second
+
+/-- Allocate the next fetch inbox counter, subscribe its reply inbox and publish
+the fetch request in one owner transition. -/
+private def fetchOpenTransition (client : Client) (stream consumer : String)
+    (mailbox : Mailbox Nats.Msg) (payload : ByteArray) (coalesce : Bool)
+    (engine : Engine) :
+    Except Nats.Client.Session.CommandError
+      (FetchOpenOutcome × Engine × List Nats.Client.Session.Effect) :=
+  let inbox := s!"FETCH.{client.inboxId}.{engine.fetchCounter}"
+  let advanced := { engine with fetchCounter := engine.fetchCounter + 1 }
+  let requestSubject := s!"$JS.API.CONSUMER.MSG.NEXT.{stream}.{consumer}"
+  if !advanced.closed && advanced.reconnecting then
+    match Nats.Client.Session.subscribeWhileReconnecting advanced.session inbox none {} with
+    | .error error => .ok (.subscribeFailed (commandError error), advanced, [])
+    | .ok (sid, replay) =>
+      let subscription : Subscription :=
+        (Subscription.spec).ofImpl
+          { subject := inbox, sid := sid, mailbox := mailbox,
+            lane := clientLane client }
+      let nextEngine :=
+        { advanced with
+            session := replay.state,
+            mailboxes := { sid := sid, mailbox := mailbox } :: advanced.mailboxes }
+      match Nats.Client.Session.publish nextEngine.session requestSubject
+          (some inbox) payload with
+      | .error error =>
+        .ok (.subscribed inbox subscription (some (.command error)), nextEngine, [])
+      | .ok pubOutcome =>
+        .ok (.subscribed inbox subscription none,
+          { nextEngine with session := pubOutcome.state }, pubOutcome.effects)
   else
-    let now ← (liftIO client.fetchClock.now : LeanIn.Task.EAsync ClientError Nat)
-    if now ≥ deadline then
-      fetchDrain subscription state
-    else
-      match ← (liftIO (Mailbox.tryTake subscription.mailbox) :
-          LeanIn.Task.EAsync ClientError (MailboxTake Nats.Msg)) with
-      | .value message =>
-        fetchReceive client subscription deadline
-          (Nats.JetStream.Fetch.Receive.stepMessage state message)
-      | .ended =>
-        -- The end and the local deadline can be reached by the same poll. Re-read
-        -- the fetch clock after observing the end: at or past the deadline the
-        -- deadline wins and drains the prefix already handed over, exactly as the
-        -- deadline branch above; only an earlier end is the client's failure.
-        let endedAt ← (liftIO client.fetchClock.now : LeanIn.Task.EAsync ClientError Nat)
-        if endedAt ≥ deadline then
-          fetchDrain subscription state
-        else
-          throw (← fetchEndedError client)
-      | .empty =>
-        -- The remaining budget is nanoseconds; `Runtime.Time.sleep` takes whole
-        -- milliseconds. Rounding up sleeps at most one millisecond past the
-        -- deadline and never zero, so an idle receive does not busy-spin.
-        let remaining := deadline - now
-        let whole := remaining / nanosecondsPerMillisecond
-        let roundedUp :=
-          if remaining % nanosecondsPerMillisecond == 0 then whole else whole + 1
-        let quantum :=
-          if roundedUp < fetchPollQuantumMs then roundedUp else fetchPollQuantumMs
-        (LeanIn.Task.EAsync.ofAsync
-          (LeanIn.Runtime.Time.sleep client.fetchClock
-            (Std.Time.Millisecond.Offset.ofNat quantum)) :
-          LeanIn.Task.EAsync ClientError Unit)
-        fetchReceive client subscription deadline state
+    match Nats.Client.Session.subscribe advanced.session inbox none {} with
+    | .error error => .ok (.subscribeFailed (.command error), advanced, [])
+    | .ok (sid, subOutcome) =>
+      let subscription : Subscription :=
+        (Subscription.spec).ofImpl
+          { subject := inbox, sid := sid, mailbox := mailbox,
+            lane := clientLane client }
+      let nextEngine :=
+        { advanced with
+            session := subOutcome.state,
+            mailboxes := { sid := sid, mailbox := mailbox } :: advanced.mailboxes }
+      match Nats.Client.Session.publish nextEngine.session requestSubject
+          (some inbox) payload with
+      | .error error =>
+        .ok (.subscribed inbox subscription (some (.command error)),
+          nextEngine, subOutcome.effects)
+      | .ok pubOutcome =>
+        .ok (.subscribed inbox subscription none,
+          { nextEngine with session := pubOutcome.state },
+          combineFetchEffects coalesce subOutcome.effects pubOutcome.effects)
 
 /-- Fetch one batch of messages from one pull consumer.
 
@@ -5101,39 +5663,34 @@ def fetch (client : Client) (stream consumer : String)
     match Nats.JetStream.Fetch.FetchRequest.toJson? request with
     | .ok json => pure json.compress.toUTF8
     | .error message => throw (.fetchRequest message)
-  let inbox ← submitCommand client fun engine =>
-    if engine.closed then pure (engine, .error (terminalRefusal engine))
-    else
-      pure ({ engine with fetchCounter := engine.fetchCounter + 1 },
-        .ok s!"FETCH.{client.inboxId}.{engine.fetchCounter}")
-  let subscription ← subscribe client inbox
-  let published ← captureAs
-    (submitCommand client fun engine =>
-      applyTransition client engine fun base =>
-        match Nats.Client.Session.publish base.session
-            s!"$JS.API.CONSUMER.MSG.NEXT.{stream}.{consumer}" (some inbox) payload with
-        | .error error => .error error
-        | .ok outcome =>
-          .ok ((), { base with session := outcome.state }, outcome.effects))
-  match published with
-  | .error error => do
-    let _ ← captureAs (withdrawFetchInbox client subscription)
-    throw error
-  | .ok () =>
-    -- One monotone source: the starting instant and every later poll read the
-    -- client's fetch clock, which is the live clock for a production client.
-    let started ← (liftIO client.fetchClock.now : LeanIn.Task.EAsync ClientError Nat)
-    let received ← captureAs
-      (fetchReceive client subscription
-        (started + timeoutMs * nanosecondsPerMillisecond)
-        (Nats.JetStream.Fetch.Receive.State.initial request))
-    let cleanup ← captureAs (withdrawFetchInbox client subscription)
-    match received with
-    | .error error => throw error
-    | .ok batch =>
-      match cleanup with
+  let mailbox ← (liftIO (Mailbox.new Nats.Msg) :
+    LeanIn.Task.EAsync ClientError (Mailbox Nats.Msg))
+  let opened ← submitCommand (callerResultRoute := true) client fun engine => do
+    let batching ← C4Seam.batching
+    applyTransition client engine
+      (fetchOpenTransition client stream consumer mailbox payload !batching)
+  match opened with
+  | .subscribeFailed error => throw error
+  | .subscribed inbox subscription publishError? =>
+    match publishError? with
+    | some error => do
+      let _ ← captureAs (withdrawFetchInbox client subscription)
+      throw error
+    | none =>
+      -- One monotone source: the starting instant and every later poll read the
+      -- client's fetch clock, which is the live clock for a production client.
+      let started ← (liftIO client.fetchClock.now : LeanIn.Task.EAsync ClientError Nat)
+      let received ← captureAs
+        (fetchReceiveBatch client subscription
+          (started + timeoutMs * nanosecondsPerMillisecond)
+          (Nats.JetStream.Fetch.Receive.State.initial request))
+      let cleanup ← captureAs (withdrawFetchInbox client subscription)
+      match received with
       | .error error => throw error
-      | .ok () => pure batch
+      | .ok batch =>
+        match cleanup with
+        | .error error => throw error
+        | .ok () => pure batch
 
 /-! ## Durable handler registrations on the worker connection -/
 
@@ -5236,15 +5793,33 @@ private inductive HandlerWriteOutcome where
 
 /-- Write one ordered batch of handler publications, awaiting the test gate
 before each attempt. The first refusal or failure stops the tail. -/
-private partial def writeHandlerPublications (client : Client)
-    (batch : HandlerBatch) : List HandlerPublication → LeanIn.Task.Async HandlerWriteOutcome
-  | [] => pure .ok
-  | publication :: rest => do
-    let _ ← batch.beforePublication
-    match ← submitHandlerPublication client publication with
-    | .sent => writeHandlerPublications client batch rest
-    | .closed => pure .closed
-    | .failure failure => pure (.failed failure)
+private async def writeHandlerPublications (client : Client)
+    (route : DispatchRoute) (batch : HandlerBatch)
+    (publications : List HandlerPublication) : HandlerWriteOutcome := do
+  let push : DispatchRoute := route
+  let pending : List HandlerPublication := publications
+  let outcome : HandlerWriteOutcome := .ok
+  let running : Bool := true
+  while running do
+    match pending with
+    | [] =>
+      let running := false
+    | rawPublication :: rest =>
+      let pending : List HandlerPublication := rest
+      let publication : HandlerPublication := rawPublication
+      await (LeanIn.Async.Machine.awaitOp push batch.beforePublication)
+      let published : HandlerPublishOutcome :=
+        await (LeanIn.Async.Machine.awaitOp push
+          (submitHandlerPublication client publication))
+      match published with
+      | .sent => pure ()
+      | .closed =>
+        let outcome := .closed
+        let running := false
+      | .failure failure =>
+        let outcome := .failed failure
+        let running := false
+  return outcome
 
 /-- Run one handler invocation's ordered batch on the connection: queued
 publications in order, the completion transition, then the answer publications,
@@ -5253,6 +5828,7 @@ commit or fault; a failure reports exactly once through the batch's callback. -/
 private def runHandlerBatch (client : Client) (batch : HandlerBatch) :
     LeanIn.Task.Async Unit := do
   let push ← LeanIn.Task.Async.push
+  let route ← DispatchRoute.capture
   let _ ← LeanIn.Task.Sync.Semaphore.acquire (batchSlot client)
   let closed? ← LeanIn.Task.Async.ofIO do
     match ← ReplayCell.peek client.terminal with
@@ -5261,7 +5837,7 @@ private def runHandlerBatch (client : Client) (batch : HandlerBatch) :
   if !closed? then do
     let failBatch (completed : Bool) (failure : HandlerFailure) : LeanIn.Task.Async Unit :=
       batch.fail completed failure
-    match ← writeHandlerPublications client batch batch.publications with
+    match ← unwrapTask (writeHandlerPublications client route batch batch.publications) with
     | .closed => pure ()
     | .failed failure => failBatch false failure
     | .ok =>
@@ -5280,7 +5856,7 @@ private def runHandlerBatch (client : Client) (batch : HandlerBatch) :
         | none => pure ()
         | some error => failBatch false (.handler (ioCauseText error))
       | .ok (some answers) =>
-        match ← writeHandlerPublications client batch answers with
+        match ← unwrapTask (writeHandlerPublications client route batch answers) with
         | .closed => pure ()
         | .failed failure => failBatch true failure
         | .ok =>
@@ -5313,34 +5889,62 @@ callback as a non-blocking child of this worker, apply its completions in
 order, and then take the next message. The loop ends when the registration is
 withdrawn or the client reaches its terminal latch, discarding any queued
 messages beyond the accepted work. -/
-private partial def runHandlerDispatcher (client : Client) (mailbox : Mailbox Nats.Msg)
-    (stopped : IO.Ref Bool) (handler : HandlerCallback) :
-    LeanIn.Task.Async Unit := do
-  let stoppedNow ← LeanIn.Task.Async.ofIO do
-    if ← stopped.get then pure true
+private async def runHandlerDispatcher (client : Client)
+    (route : DispatchRoute) (mailbox : Mailbox Nats.Msg)
+    (stopped : IO.Ref Bool) (handler : HandlerCallback) : Unit := do
+  let push : DispatchRoute := route
+  let running : Bool := true
+  while running do
+    let stoppedNow : Bool :=
+      await (LeanIn.Async.Machine.awaitOp push
+        (LeanIn.Task.Async.ofIO do
+          if ← stopped.get then pure true
+          else
+            match ← ReplayCell.peek client.terminal with
+            | some _ => pure true
+            | none => pure false))
+    if stoppedNow then
+      let running := false
     else
-      match ← ReplayCell.peek client.terminal with
-      | some _ => pure true
-      | none => pure false
-  if stoppedNow then pure ()
-  else
-    match ← Mailbox.take mailbox with
-    | none => pure ()
-    | some message => do
-      let stoppedAfter ← LeanIn.Task.Async.ofIO do
-        if ← stopped.get then pure true
+      let taken : Option Nats.Msg :=
+        await (LeanIn.Async.Machine.awaitOp push (Mailbox.take mailbox))
+      match taken with
+      | none =>
+        let running := false
+      | some rawMessage =>
+        let message : Nats.Msg := rawMessage
+        let stoppedAfter : Bool :=
+          await (LeanIn.Async.Machine.awaitOp push
+            (LeanIn.Task.Async.ofIO do
+              if ← stopped.get then pure true
+              else
+                match ← ReplayCell.peek client.terminal with
+                | some _ => pure true
+                | none => pure false))
+        if stoppedAfter then
+          let running := false
         else
-          match ← ReplayCell.peek client.terminal with
-          | some _ => pure true
-          | none => pure false
-      if stoppedAfter then pure ()
-      else do
-        let completions ← handler message
-        for completion in completions do
-          match completion with
-          | .batch batch => runHandlerBatch client batch
-          | .fault text fail => runHandlerFault client text fail
-        runHandlerDispatcher client mailbox stopped handler
+          let completions : List HandlerCompletion :=
+            await (LeanIn.Async.Machine.awaitOp push (handler message))
+          let pendingCompletions : List HandlerCompletion := completions
+          let processing : Bool := true
+          while processing do
+            match pendingCompletions with
+            | [] =>
+              let processing := false
+            | rawCompletion :: rest =>
+              let pendingCompletions : List HandlerCompletion := rest
+              let completion : HandlerCompletion := rawCompletion
+              match completion with
+              | .batch rawBatch =>
+                let batch : HandlerBatch := rawBatch
+                await (LeanIn.Async.Machine.awaitOp push (runHandlerBatch client batch))
+              | .fault rawText rawFail =>
+                let text : String := rawText
+                let fail : Bool → HandlerFailure → LeanIn.Task.Async Unit := rawFail
+                await (LeanIn.Async.Machine.awaitOp push
+                  (runHandlerFault client text fail))
+  return ()
 
 /-- Register a durable handler on the calling worker's connection: subscribe
 the subject on the session, create its mailbox and worker-local dispatcher, and
@@ -5378,9 +5982,10 @@ def registerHandler (client : Client) (subject : String) (handler : HandlerCallb
             outcome.effects)
   let _ ← (liftIO (onRegistered sid) :
     LeanIn.Task.EAsync ClientError Unit)
-  LeanIn.Task.background
-    (LeanIn.Task.EAsync.ofAsync
-      (runHandlerDispatcher client mailbox stopped handler))
+  let dispatcher : LeanIn.Task.Async Unit := do
+    let push ← DispatchRoute.capture
+    unwrapTask (runHandlerDispatcher client push mailbox stopped handler)
+  LeanIn.Task.background (LeanIn.Task.EAsync.ofAsync dispatcher)
   pure ((handlerRegistrationSpec).ofImpl
     { sid := sid, lane := clientLane client, mailbox := mailbox, stopped := stopped })
 
