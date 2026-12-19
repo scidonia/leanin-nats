@@ -1429,6 +1429,20 @@ end Channel
 /-- A connected worker carrier. -/
 def Channel : Type := (Channel.channelSpec).ty
 
+/-- Render a channel-establishment error for cleanup failure context. -/
+private def channelErrorText : Channel.Error → String
+  | .connect error =>
+    match error with
+    | .connect message => s!"connect: {message}"
+    | .dns message => s!"dns: {message}"
+    | .deadline => "deadline"
+    | .cancelled => "cancelled"
+    | .busy => "busy"
+    | .closed => "closed"
+    | .io message => s!"io: {message}"
+  | .tls error => s!"tls: {reprStr error}"
+  | .websocket error => s!"websocket: {WebSocketError.describe error}"
+
 /-- The bridge episode body: create the writer child, run the carrier setup that
 builds the connected channel, publish it through the open cell, and hold the
 episode until the engine resolves the end cell. -/
@@ -1460,52 +1474,120 @@ private def bridgeEpisodeBody {cap : Nat}
         set true
         pure true
     if first then WriterQueue.push commands .stop else pure ()
+  -- Run one cleanup action, recording its failure instead of stopping the rest
+  -- of the cleanup pass.
+  let cleanupStep (label : String) (act : LeanIn.Runtime.Pinned Unit) :
+      LeanIn.Runtime.Pinned (List String) := do
+    try
+      act
+      pure []
+    catch error =>
+      pure [s!"{label}: {error}"]
   -- Cancel the lifetime child waiting on the end cell and join it, so no setup
   -- or exception path leaves it parked on an unresolved cell. Cancellation wins
   -- over the end-cell waiter's watch, so this works whether or not the owner
-  -- lane has stopped.
-  let settleLifetime : LeanIn.Runtime.Pinned Unit := do
-    let _ ← LeanIn.Runtime.Pinned.cancel lifetime
-      (.userError LeanIn.Runtime.pinnedClosedMessage)
-    try
-      let _ ← LeanIn.Runtime.Pinned.await lifetime
+  -- lane has stopped. If cancellation fails, resolve the end cell first-wins
+  -- through the owner lane so the child can still settle, and always await it.
+  let settleLifetime : LeanIn.Runtime.Pinned (List String) := do
+    let cancelFailures ← cleanupStep "lifetime cancel" do
+      let _ ← LeanIn.Runtime.Pinned.cancel lifetime
+        (.userError LeanIn.Runtime.pinnedClosedMessage)
       pure ()
-    catch error =>
-      if isPinnedClosedError error then pure ()
-      else throw error
-  let haltWriter : LeanIn.Runtime.Pinned Unit := do
-    ownerIO pc (do
-      closed.atomically do set true
-      requestStop)
-    let _ ← LeanIn.Runtime.Pinned.await writer
-    pure ()
-  try
-    let setupResult ← setup bridge
-    pinnedIO (setupDone.atomically do set true)
-    match setupResult with
-    | .error error =>
-        settleLifetime
-        ownerIO pc (ResultCell.offerFrom pushOwnerItem openCell (.error error))
-        haltWriter
-        pure (.ok ())
-    | .ok channel =>
-        ownerIO pc (ResultCell.offerFrom pushOwnerItem openCell (.ok channel))
+    let fallbackFailures ←
+      if cancelFailures.isEmpty then pure []
+      else
+        cleanupStep "lifetime end-cell resolution" do
+          ownerIO pc (do
+            let _ ← LeanIn.Task.Join.resolveFirst? endCell pushOwnerItem ()
+            pure ())
+    let joinFailures ← cleanupStep "lifetime join" do
+      try
         let _ ← LeanIn.Runtime.Pinned.await lifetime
-        haltWriter
-        pure (.ok ())
-  catch error =>
+        pure ()
+      catch error =>
+        if isPinnedClosedError error then pure ()
+        else throw error
+    pure (cancelFailures ++ fallbackFailures ++ joinFailures)
+  let haltWriter : LeanIn.Runtime.Pinned (List String) := do
+    let stopFailures ← cleanupStep "writer stop" do
+      ownerIO pc (do
+        closed.atomically do set true
+        requestStop)
+    let joinFailures ← cleanupStep "writer join" do
+      let _ ← LeanIn.Runtime.Pinned.await writer
+      pure ()
+    pure (stopFailures ++ joinFailures)
+  let raiseCleanup (primary? : Option IO.Error) (failures : List String) :
+      LeanIn.Runtime.Pinned (Except IO.Error Unit) := do
+    match primary?, failures with
+    | none, [] => pure (.ok ())
+    | some primary, [] => throw primary
+    | none, fragments =>
+      throw (.userError s!"cleanup also failed: {String.intercalate "; " fragments}")
+    | some primary, fragments =>
+      throw (.userError
+        s!"{primary}; cleanup also failed: {String.intercalate "; " fragments}")
+  let setupOutcome ←
+    try
+      let setupResult ← setup bridge
+      pinnedIO (setupDone.atomically do set true)
+      pure (Except.ok setupResult : Except IO.Error (Except Channel.Error Channel))
+    catch error =>
+      pure (Except.error error : Except IO.Error (Except Channel.Error Channel))
+  match setupOutcome with
+  | .error error =>
     if isPinnedClosedError error then
-      settleLifetime
-      haltWriter
-      pure (.ok ())
+      let lifetimeFailures ← settleLifetime
+      let writerFailures ← haltWriter
+      raiseCleanup none (lifetimeFailures ++ writerFailures)
     else
-      try
-        settleLifetime
-      catch _ => pure ()
-      try
-        haltWriter
-      catch _ => pure ()
-      throw error
+      let lifetimeFailures ← settleLifetime
+      let writerFailures ← haltWriter
+      raiseCleanup (some error) (lifetimeFailures ++ writerFailures)
+  | .ok (.error error) =>
+    let lifetimeFailures ← settleLifetime
+    let offerFailure? ← try
+        ownerIO pc (ResultCell.offerFrom pushOwnerItem openCell (.error error))
+        pure (none : Option IO.Error)
+      catch offerError => pure (some offerError)
+    let writerFailures ← haltWriter
+    match offerFailure? with
+    | some offerError =>
+      raiseCleanup (some offerError) (lifetimeFailures ++ writerFailures)
+    | none =>
+      match lifetimeFailures ++ writerFailures with
+      | [] => pure (.ok ())
+      | fragments =>
+        throw (.userError
+          s!"{channelErrorText error}; cleanup also failed: {String.intercalate "; " fragments}")
+  | .ok (.ok channel) =>
+    let offerFailure? ← try
+        ownerIO pc (ResultCell.offerFrom pushOwnerItem openCell (.ok channel))
+        pure (none : Option IO.Error)
+      catch offerError => pure (some offerError)
+    match offerFailure? with
+    | some offerError =>
+      let lifetimeFailures ← settleLifetime
+      let writerFailures ← haltWriter
+      raiseCleanup (some offerError) (lifetimeFailures ++ writerFailures)
+    | none =>
+      let joinFailure? ← try
+          let _ ← LeanIn.Runtime.Pinned.await lifetime
+          pure (none : Option IO.Error)
+        catch error => pure (some error)
+      match joinFailure? with
+      | some error =>
+        if isPinnedClosedError error then
+          let lifetimeFailures ← settleLifetime
+          let writerFailures ← haltWriter
+          raiseCleanup none (lifetimeFailures ++ writerFailures)
+        else
+          let lifetimeFailures ← settleLifetime
+          let writerFailures ← haltWriter
+          raiseCleanup (some error) (lifetimeFailures ++ writerFailures)
+      | none =>
+        let writerFailures ← haltWriter
+        raiseCleanup none writerFailures
 
 namespace Channel
 
