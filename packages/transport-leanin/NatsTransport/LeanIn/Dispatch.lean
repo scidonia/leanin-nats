@@ -1007,30 +1007,6 @@ private def currentLane? : LeanIn.Task.Async (Option Lane) :=
     | some (token, worker) => some { token, worker }
     | none => none) ctx⟩
 
-private structure LaneEntry where
-  lane : Lane
-  id : Nat
-
-private initialize laneTable : Std.Mutex (List LaneEntry) ← Std.Mutex.new []
-private initialize laneNextId : Std.Mutex Nat ← Std.Mutex.new 1
-
-private def claimLane (lane : Lane) : IO (Option Nat) := do
-  let id ← laneNextId.atomically do
-    let next ← get
-    set (next + 1)
-    pure next
-  laneTable.atomically do
-    let entries ← get
-    if entries.any (fun entry => laneSame entry.lane lane) then pure none
-    else do
-      set (entries ++ [({ lane := lane, id := id } : LaneEntry)])
-      pure (some id)
-
-private def releaseLane (id : Nat) : IO Unit := do
-  laneTable.atomically do
-    let entries ← get
-    set (entries.filter (fun entry => entry.id != id))
-
 private def workerUnboundError : ClientError := .workerUnbound
 private def wrongWorkerError : ClientError := .wrongWorker
 private def connectionExistsError : ClientError := .connectionExists
@@ -2126,13 +2102,76 @@ private def slowConsumerReports (client : Client) : Std.Mutex (List (String × N
 private def finished (client : Client) : ReplayCell Unit :=
   (spec).finished client
 
-private def ensureLane (client : Client) : LeanIn.Task.EAsync ClientError Unit :=
-  requireLane (clientLane client)
-
 end Client
 
-private def ensureLane (client : Client) : LeanIn.Task.EAsync ClientError Unit :=
-  requireLane (Client.clientLane client)
+/-- One worker's entry in the program-owned lane table: the key read from
+`Ctx.currentOwnerLane?`, the claim id that identifies this connection, and the
+live connection handle the table selects at use. The entry is inserted when the
+connection starts, holds its handle once the client is constructed, and is
+removed by `releaseLane` when the connection ends. -/
+private structure LaneEntry where
+  lane : Lane
+  id : Nat
+  connection : Option Client := none
+
+private initialize laneTable : Std.Mutex (List LaneEntry) ← Std.Mutex.new []
+private initialize laneNextId : Std.Mutex Nat ← Std.Mutex.new 1
+
+private def claimLane (lane : Lane) : IO (Option Nat) := do
+  let id ← laneNextId.atomically do
+    let next ← get
+    set (next + 1)
+    pure next
+  laneTable.atomically do
+    let entries ← get
+    if entries.any (fun entry => laneSame entry.lane lane) then pure none
+    else do
+      set (entries ++ [({ lane := lane, id := id } : LaneEntry)])
+      pure (some id)
+
+private def releaseLane (id : Nat) : IO Unit := do
+  laneTable.atomically do
+    let entries ← get
+    set (entries.filter (fun entry => entry.id != id))
+
+/-- Store the constructed connection handle on the lane-table entry whose claim
+id is `tableId`, so the table selects this worker's connection for its lane. -/
+private def registerLaneConnection (tableId : Nat) (connection : Client) : IO Unit := do
+  laneTable.atomically do
+    let entries ← get
+    set (entries.map (fun entry =>
+      if entry.id == tableId then { entry with connection := some connection }
+      else entry))
+
+/-- Select the live connection handle stored for the current worker lane in the
+program-owned lane table, or `none` when no live connection is registered for it. -/
+private def selectLaneConnection (lane : Lane) : IO (Option Client) := do
+  laneTable.atomically do
+    let entries ← get
+    pure (match entries.find? (fun entry => laneSame entry.lane lane) with
+      | some entry => entry.connection
+      | none => none)
+
+/-- Resolve the calling step's worker lane through the program-owned lane table:
+an unbound step is refused with `workerUnbound`; when a live connection is
+selected for the current lane, the supplied handle must be that selected
+connection, and a different or stale handle is refused with `wrongWorker`. When
+no live connection is registered for the current lane, a handle owned by the
+current lane proceeds to its existing terminal/closed handling and a handle from
+another worker is refused. -/
+private def ensureLane (client : Client) : LeanIn.Task.EAsync ClientError Unit := do
+  let current? ← LeanIn.Task.EAsync.ofAsync currentLane?
+  match current? with
+  | none => throw workerUnboundError
+  | some current =>
+    let selected? ← bridgeIO (selectLaneConnection current)
+    match selected? with
+    | some selected =>
+      if Client.clientTableId selected == Client.clientTableId client then pure ()
+      else throw wrongWorkerError
+    | none =>
+      if laneSame current (Client.clientLane client) then pure ()
+      else throw wrongWorkerError
 
 /-- Publish one lifecycle observation into the single latest-event slot,
 folding the observation it replaces into the coalescing count. The owner is the
@@ -3920,6 +3959,7 @@ private def completeStart (dialer : Dialer) (lane : Lane) (tableId : Nat)
               batchSlot
               slowConsumerReports
               finished }
+        liftIO (registerLaneConnection tableId client)
         let engine : Engine :=
           { session := state, config, channel := some channel, epoch := 1 }
         LeanIn.Task.background
@@ -3996,6 +4036,7 @@ private def enterInitialRetry (dialer : Dialer) (lane : Lane) (tableId : Nat)
         batchSlot
         slowConsumerReports
         finished }
+  liftIO (registerLaneConnection tableId client)
   let engine : Engine :=
     { session := initialState config false
       config

@@ -1276,7 +1276,12 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   positively in `Client.lean`, `namespace Nats.Transport.LeanIn.WorkerEngine`,
   `def startOn {cap : Nat} (e : LeanIn.Runtime.Executor cap)`,
   `Runtime.connectPinned` and `currentOwnerLane?` occur positively in
-  `Dispatch.lean`, and `Client.registerHandler` and `Client.unregisterHandler`
+  `Dispatch.lean`, together with `private structure LaneEntry`,
+  `connection : Option Client`, `private def registerLaneConnection`,
+  `private def selectLaneConnection`, `selectLaneConnection current` and
+  `registerLaneConnection tableId client` — the lane table's stored connection
+  handle, its current-lane selection lookup and both registration call sites —
+  and `Client.registerHandler` and `Client.unregisterHandler`
   occur positively in `Service.lean` (`engine-entry-anchors-present`). Each
   absence relation holds only when every named literal's count is zero in its
   named file; each retained-anchor relation holds only when every named

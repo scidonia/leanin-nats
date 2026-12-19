@@ -4122,7 +4122,10 @@ private def runWorkerSource : IO UInt32 := do
     let dispatchEntryAnchors :=
       ["namespace Nats.Transport.LeanIn.WorkerEngine",
         "def startOn {cap : Nat} (e : LeanIn.Runtime.Executor cap)",
-        "Runtime.connectPinned", "currentOwnerLane?"]
+        "Runtime.connectPinned", "currentOwnerLane?",
+        "private structure LaneEntry", "connection : Option Client",
+        "private def registerLaneConnection", "private def selectLaneConnection",
+        "selectLaneConnection current", "registerLaneConnection tableId client"]
     let serviceEntryAnchors := ["Client.registerHandler", "Client.unregisterHandler"]
     let (clientEntryOk, clientEntryDetail) :=
       workerSourcePresentCheck "Client.lean" client clientEngineAnchors
