@@ -209,7 +209,7 @@ reported emptiness after the end.
 - **Boundary:** that public adapter call, its public `Client.fetch`
   operations, and the parsed request, delivery, result and settlement events on
   one controlled-peer connection.
-- **Given:** the handshake is complete; `Client.start` uses
+- **Given:** the handshake is complete; `Client.startOn e config` uses
   `inboxId := "l6pull"`; `Pull.Config` has explicit acknowledgements,
   `window := 1`, and an absolute deadline 5000 ms in the future; the adapter
   arguments are stream `SERVICE` and consumer `pull-worker`. The peer has two

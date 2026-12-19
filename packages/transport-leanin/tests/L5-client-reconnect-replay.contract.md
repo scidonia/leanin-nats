@@ -11,9 +11,10 @@ After recovery the caller's final flush must complete, and the peer's parsed,
 connection-tagged trace must show the retained subscription and the buffered
 publication replayed on the later replacement.
 
-Every action is a public `Client` operation: `start`, `subscribe`, `flush`,
+Every action is a public `Client` operation: `startOn`, `subscribe`, `flush`,
 `publish` and `close`, plus the test-only
-`Client.Testing.startWithRecoveryClock` for the recovery clock. The boundary is
+`Client.Testing.startWithRecoveryClock e config recovery` for the recovery
+clock. The boundary is
 those results together with the loopback peer's parsed per-connection NATS
 commands. The peer of each case is one listener in
 `NatsTransportLeanInTest.ClientPeers` that dispatches three scripted sessions on
@@ -47,6 +48,17 @@ case holds, `1` when a relation fails, and `2` when a case could not reach its
 observations — a refused `start`, a missing loss barrier, a certificate
 fixture, or a peer bound that expired.
 
+The client driver `NatsTransportLeanInTest.ContractClient` carries the
+non-default `worker-reconnect` selector for the WC4 contracts below. Each WC4
+relation prints one
+`CLIENT|<relation>|PASS|…` or `CLIENT|<relation>|FAIL|…` line and the selector
+ends with `CLIENT|result|PASS|worker-reconnect` or
+`CLIENT|result|FAIL|worker-reconnect`. Its controlled peer is one loopback
+listener in `NatsTransportLeanInTest.ClientPeers` that greets each accepted
+connection, parses connection-tagged `CONNECT`, `PING`, `SUB`, `PUB` and
+`UNSUB`, answers `PING` with `PONG`, drops the initial connection on its third
+`PING`, and records the client end of an accepted connection.
+
 ## Running
 
 The focused route builds the client driver and runs only the reconnect
@@ -56,12 +68,19 @@ selector, from the repository root:
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-client && lake env ./.lake/build/bin/nats-transport-leanin-contract-client reconnect-replay'
 ```
 
+The focused route for WC4 builds the same driver and runs only its
+`worker-reconnect` selector:
+
+```sh
+nix develop -c bash -c 'unset NATS_LEANIN_C4_TEST_MODE; cd packages/transport-leanin && lake build nats-transport-leanin-contract-client && lake env ./.lake/build/bin/nats-transport-leanin-contract-client worker-reconnect'
+```
+
 ## L5a — `tcp` loss, retry and replay
 
 - **Actor:** a LeanIn application caller that starts one public plaintext TCP
   client, subscribes a retained subject, flushes, and loses the carrier with a
   second flush in flight.
-- **Boundary:** public `Client.start` with `endpoint = .tcp "127.0.0.1" <port>`
+- **Boundary:** public `Client.startOn e config` with `endpoint = .tcp "127.0.0.1" <port>`
   and `connectTimeoutMs` set to the non-firing establishment guard, then `Client.subscribe`, `Client.flush`,
   `Client.publish` and `Client.close`; the peer's parsed, connection-tagged
   commands.
@@ -92,7 +111,7 @@ after a transient failure or as a subscription the server no longer routes.
 ## L5b — `tls` loss, retry and replay
 
 - **Actor:** the same application caller over a direct-TLS client.
-- **Boundary:** public `Client.start` with
+- **Boundary:** public `Client.startOn e config` with
   `endpoint = .tls "127.0.0.1" <port> { caFile := some <run certificate> }` and
   `connectTimeoutMs` set to the non-firing establishment guard, then the same public subscribe, flush, publish and
   close calls; the peer's parsed, connection-tagged commands.
@@ -122,7 +141,7 @@ handshake and the replay each complete.
 ## L5c — `ws` loss, retry and replay
 
 - **Actor:** the same application caller over a plaintext WebSocket client.
-- **Boundary:** public `Client.start` with `endpoint = .ws "127.0.0.1" <port>`
+- **Boundary:** public `Client.startOn e config` with `endpoint = .ws "127.0.0.1" <port>`
   and `connectTimeoutMs` set to the non-firing establishment guard, then the same public subscribe, flush, publish
   and close calls; the peer's parsed commands carried in WebSocket messages.
 - **Given:** one loopback listener that answers the Upgrade, sends the greeting
@@ -147,7 +166,7 @@ the same order as the byte carriers rather than ending the client.
 ## L5d — `wss` loss, retry and replay
 
 - **Actor:** the same application caller over a verified WebSocket client.
-- **Boundary:** public `Client.start` with
+- **Boundary:** public `Client.startOn e config` with
   `endpoint = .wss "127.0.0.1" <port> { caFile := some <run certificate> }` and
   `connectTimeoutMs` set to the non-firing establishment guard, then the same public subscribe, flush, publish and
   close calls; the peer's parsed commands from the decrypted stream.
@@ -171,3 +190,100 @@ the same order as the byte carriers rather than ending the client.
 **Why:** the verified route carries the same reconnect policy as the plaintext
 one, and its replacement must recover from a carrier abort that leaves no TLS
 `close_notify` rather than treating it as a protocol refusal.
+
+## WC4 — per-worker connection reconnect through the typed episode exit
+
+The `worker-reconnect` selector runs the two WC4 sub-scenarios on one worker
+lane with its own executor and carrier loop on its own dedicated OS thread,
+against a controlled loopback TCP peer. The actor applies one public client on
+that worker; the boundary is public `Client.startOn e config`,
+`Client.Testing.startWithRecoveryClock e config recovery`, `Client.subscribe`,
+`Client.publish`, `Client.flush`, `Client.close`, `Client.waitClosedDetailed`,
+the peer's connection-tagged parsed command log and its client-end record, and
+the owned production source text of `Dispatch.lean` and `Client.lean`. The
+recovery clock's `nowMs` is a fixture virtual instant, its retry waits park on
+a driver semaphore, its jitter sample is zero, and `connectTimeoutMs` is the
+non-firing transport guard (`10^12` ms).
+
+### WC4a — reconnect keeps one worker connection and replays retained state
+
+- **Actor:** an application on one worker lane W that starts its public client
+  with `Client.Testing.startWithRecoveryClock eW config recovery` against the
+  controlled loopback peer.
+- **Boundary:** public `Client.startOn`/`Client.Testing.startWithRecoveryClock`
+  with the worker's executor, public `Client.subscribe`, `Client.publish`,
+  `Client.flush`, `Client.close` and `Client.waitClosedDetailed`, and the
+  peer's accepted-connection count, connection-tagged parsed command log and
+  `EOF observed` record.
+- **Given:** W's client completed the initial `INFO`/`CONNECT`/`PING`/`PONG`
+  handshake, holds a retained subscription on `wc4.retained` (peer sid S), and
+  completed the initial public flush; the peer parsed the retained `SUB` with
+  sid S and the second flush's `PING`.
+- **When:** the peer withholds that flush's `PONG` and drops the established
+  connection; W's flush returns an error as the loss barrier; W publishes the
+  buffered offline publication `wc4.replay` with payload `wc4-replay-payload`
+  while the recovery retry wait is parked; W calls `Client.startOn` again on
+  the same worker W while reconnecting; the driver starts the final public
+  flush and releases the retry wait; the peer accepts the replacement, greets,
+  parses its replay and answers the final flush; W closes its client, awaits
+  the peer's `EOF observed`, reads `waitClosedDetailed`, and starts a new
+  client with `Client.startOn` on the same worker W after the close.
+- **Then:** W's second start while reconnecting returns `.error .connectionExists`
+  and the peer accepted no extra connection while reconnecting
+  (`wc4-second-start-refused` — the accepted count remains one after the second
+  start); the peer accepted exactly two connections for the initial and
+  replacement episodes, both greeting and carrying `CONNECT`
+  (`wc4-one-connection-per-episode`); on the replacement connection the
+  retained `SUB` names the initial exact subject and sid and precedes the
+  buffered `PUB` of the exact `wc4.replay` subject and `wc4-replay-payload`
+  payload, with the trace carrying exactly one `PUB` for that subject
+  (`wc4-retained-replay-order`); the final public `Client.flush` completes
+  after the replay (`wc4-final-flush`); `Client.close` returns `ok`, the peer
+  records `EOF observed`, and `waitClosedDetailed` returns `ok none`
+  (`wc4-close-observed`); the post-close start on the same worker succeeds and
+  the peer accepts that new connection with a `CONNECT`
+  (`wc4-lane-released`). The initial subscription/flush and the replacement
+  replay are the same-run affirmative controls bound in the relation details.
+  If the second start is not `.connectionExists`, the refusal relation is
+  recorded false from that result and the pre-release accepted count, and the
+  scenario stops and cleans up instead of awaiting a second live client.
+- **Base and reachability:** at base `3f69edd758174f200203a3a1977a2c51feb79821`
+  the existing start-on-worker boundary is `Client.start` with no executor,
+  worker table or duplicate-start refusal: the second base start is accepted and
+  the peer accepts a second concurrent connection while the initial connection
+  is reconnecting, so `wc4-second-start-refused` and
+  `wc4-one-connection-per-episode` fail at their own assertion (observed
+  accepted count 2, second start `ok`). The relation is therefore red at base.
+
+**Why:** one live connection per worker must survive an episode loss without
+becoming two connections, and the retained subscription and offline publication
+must replay on the replacement in the recorded order before the queued flush;
+refusing the second start while reconnecting and releasing the lane only after
+a clean close bind the worker connection lifetime to the worker table.
+
+### WC4b — reconnect episode source path and retired client engine absence
+
+- **Actor:** a reader of the owned production source text
+  `NatsTransport/LeanIn/Dispatch.lean` and `NatsTransport/LeanIn/Client.lean`.
+- **Boundary:** those two source files read relative to the package directory;
+  no runtime state is asserted.
+- **Given:** the dispatch source and client source as they stand in the tree.
+- **When:** the selector scans them for the reconnect episode anchors and the
+  retired per-client engine absence.
+- **Then:** `Dispatch.lean` contains `LeanIn.Runtime.connectPinned`, both
+  `.ok (.done _)` and `.ok (.lost` handling in the `openEpisode` region, and the
+  `recoveryDriver` and `completeReplacement` anchors (`wc4-connectpinned-redial`);
+  `Client.lean` contains no `Channel.connect` (`wc4-no-old-client-engine`).
+  Same-detector affirmative controls find `namespace Nats.Transport.LeanIn` and
+  `def publish` in `Client.lean` and `namespace Nats.Transport.LeanIn.Dispatch`
+  and `structure Config` in `Dispatch.lean` on both base and final source.
+- **Base and reachability:** at base `3f69edd758174f200203a3a1977a2c51feb79821`
+  `Dispatch.lean` has no `LeanIn.Runtime.connectPinned`, `.done`/`.lost` episode
+  handling, `recoveryDriver` or `completeReplacement` anchor, and
+  `Client.lean` contains `Channel.connect` (base `Client.lean:1787`); both
+  relations fail at their own assertion while the controls hold. Both
+  relations are red at base.
+
+**Why:** pinning the episode redial path and the absence of the old per-client
+`Channel.connect` dial keeps the reconnect behavior anchored on the worker
+connection source rather than only on the public replay trace.

@@ -10,7 +10,7 @@ keeps the application's result and the stream's acknowledgement in their own
 delivery cannot settle the outcome and a late acknowledgement cannot replace
 the deadline.
 
-Every action is a public operation: `Client.start`, `Client.subscribe`,
+Every action is a public operation: `Client.startOn e config`, `Client.subscribe`,
 `Client.publish`, `Client.request`, `Client.flush`, `Client.close`,
 `Subscription.next`, `JetStream.publishWithAck` and `JetStream.submit`. The
 broker-backed contracts (`c1`, `c2`, `c4`, `c6`, `c8`) use one
@@ -70,7 +70,7 @@ identity.
 
 ## C2 — a successful broker acknowledgement is classified as the stored receipt
 
-- **Actor:** an application caller using public `Client.start`,
+- **Actor:** an application caller using public `Client.startOn e config`,
   `JetStream.publishWithAck` and `Client.close`.
 - **Boundary:** the adapter's public result and the real loopback JetStream
   broker that stores the publish.
@@ -151,7 +151,8 @@ real acknowledgement, so a scenario that refused everything could not pass it.
   `Client.close` while the publish task is still waiting.
 - **Then:** the outer task is not a typed `ClientError`; the inner result is
   exactly `.ok (.closed _)` (`c5-close-outcome`), and the peer records that the
-  client ended without an acknowledgement (`c5-connection-ended`). The caller's
+  client ended without an acknowledgement (`c5-connection-ended`), observed
+  under a bounded peer-log wait after `Client.close` returns. The caller's
   public close is the only close trigger.
 
 **Why:** a close that reports a deadline or an outer failure tells the caller

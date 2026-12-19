@@ -23,12 +23,12 @@ the core runtime's decisions, not a second model.
 
 **How a callback reaches the client.**  The core loop runs on a blocking-pool
 thread, because its callbacks are synchronous `IO`.  A client operation is a
-`LeanIn.Task.EAsync`: it has to be started as a step on the executor, and its
-completion arrives through the runtime's shared route.  `runClient` starts the
-operation with `LeanIn.Async.awaitOp` on `Runtime.sharedPush handle.e` and
-waits on an `IO.Promise` the operation's continuation resolves; the core-side
-thread is the only waiter.  The executor is never driven from a callback, and
-no callback creates or shuts down the handle, the pool or the client.
+`LeanIn.Task.EAsync`: it has to run on the worker lane that owns the client's
+connection, so `runClient` spawns the operation through `Runtime.Spawn.spawn`
+on the handle executor's worker lane and waits on an `IO.Promise` the
+operation's continuation resolves; the core-side thread is the only waiter.
+The executor is never driven from a callback, and no callback creates or shuts
+down the handle, the pool or the client.
 
 **Ownership.**  Each entrypoint takes the caller's `Runtime.Handle` and
 `Runtime.BlockingPool`, and the caller-owned `Client`.  The core loop's
@@ -65,20 +65,22 @@ private def capture {ε : Type} {α : Type}
     LeanIn.Task.EAsync ε (Except ε α) :=
   ⟨fun k ctx => computation.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
-/-- Start one client computation on the executor and block the calling (core
-loop) thread until its continuation delivers the result.
+/-- Start one client computation on the handle executor's worker lane and block
+the calling (core loop) thread until its continuation delivers the result.
 
-`awaitOp` runs the computation under a fresh cancellation token on the shared
-route, so every step it leaves is delivered to a carrier; the continuation
-resolves the promise, and the calling thread is the only reader of that
-promise.  Nothing here drives the executor or waits on the client from inside a
-callback. -/
+The computation runs with the worker lane's context, so a client operation
+started on that executor's worker lane satisfies its owner-lane check; the
+continuation resolves the promise, and the calling thread is the only reader of
+that promise.  Nothing here drives the executor or waits on the client from
+inside a callback. -/
 private def runClient {α : Type} {cap : Nat}
     (handle : Runtime.Handle LeanIn.Task.Item cap)
     (op : LeanIn.Task.Async α) : IO α := do
   let promise ← (IO.Promise.new (α := Option α) : IO (IO.Promise (Option α)))
-  Async.awaitOp (Runtime.sharedPush handle.e) op
-    (fun value => IO.Promise.resolve (some value) promise)
+  let computation : LeanIn.Task.Async Unit := do
+    let value ← op
+    LeanIn.Task.Async.ofIO (IO.Promise.resolve (some value) promise)
+  let _ ← Runtime.Spawn.spawn handle.e .normal computation
   match ← IO.wait (IO.Promise.result? promise) with
   | some (some value) => pure value
   | _ =>

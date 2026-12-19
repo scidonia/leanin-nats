@@ -5,8 +5,13 @@ This contract covers failure reporting from the public `IO` `start` route:
 `publishingHandler`/`Handler.respondWithPublish`; failures are observed through `Responder.nextFault` and
 `Responder.drain`, and the route's refusal of a `ws://` or `wss://` client
 configuration is observed as the typed `ClientError.unsupportedScheme` return.
-The handler and publication scenarios run against a real loopback `nats-server`
-2.15.3 with distinct responder and caller clients: a handler that raises, and a
+Each handler and publication scenario starts its responder and caller clients on
+distinct worker lanes with `Client.startOn` and each lane's executor, so the
+service registration, handler execution and answer publication live on the
+responder worker's single connection, with accepted connection count two and no
+dedicated responder episode connection. The handler and publication scenarios
+run against a real loopback `nats-server` 2.15.3 with distinct responder and
+caller clients: a handler that raises, and a
 handler whose answer exceeds the broker's advertised payload limit so the
 LeanIn client session refuses to publish it. The scheme-refusal scenario runs no
 broker or peer: the service routes serve `tcp://` and `tls://` endpoints, and a
@@ -76,8 +81,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && timeout 60 lake env ./.l
   subject and the two failing subjects, then issues both public
   `Client.request` calls on the caller and reads public `Responder.nextFault`,
   public `Responder.drain` and public `Client.close` on that same responder.
-- **Boundary:** two public clients against one real loopback `nats-server`
-  2.15.3: public `Client.start`, public `Service.start` on the `IO`
+- **Boundary:** two public worker clients against one real loopback `nats-server`
+  2.15.3: public `Client.startOn`, public `Service.start` on the `IO`
   compatibility route, public `Client.request`, public `Responder.nextFault`,
   public `Responder.drain` and public `Client.close`, audited through the
   server's own debug/trace log.
@@ -169,8 +174,8 @@ run.
   advertises `max_payload=128`, then issues both public `Client.request` calls
   on the caller and reads public `Responder.nextFault` and `Responder.drain` on
   that same responder.
-- **Boundary:** two public clients against one real loopback `nats-server`
-  2.15.3 whose greeting advertises `max_payload: 128`: public `Client.start`,
+- **Boundary:** two public worker clients against one real loopback `nats-server`
+  2.15.3 whose greeting advertises `max_payload: 128`: public `Client.startOn`,
   public `Service.start` on the `IO` compatibility route, public
   `Client.request`, public `Responder.nextFault` and public `Responder.drain`,
   audited through the server's own debug/trace log. The refusal is the LeanIn
@@ -227,14 +232,15 @@ the greeting advertised, so the scenario claims no broker-side rejection.
 - **Actor:** a NATS application that starts a public client configured for a
   `ws://` endpoint (first sub-run) and then a second public client configured
   for a `wss://` endpoint (second sub-run) through public
-  `Nats.Transport.LeanIn.Client.start` against a reserved closed loopback port
+  `Nats.Transport.LeanIn.Client.startOn` on a worker lane against a reserved
+  closed loopback port
   with `retryOnFailedConnect := true`, calls public
   `Nats.Transport.LeanIn.Service.start` on that client for one exact subject
   key with the route's empty service, and closes that client through public
   `Client.close`.
 - **Boundary:** the public service route's scheme dispatch at
   `Nats.Transport.LeanIn.Service.start`, taking the endpoint from the client
-  configuration supplied to that client's public `Client.start`. No broker or
+  configuration supplied to that client's public `Client.startOn`. No broker or
   loopback peer runs in either sub-run: the reserved port has no listener, and
   the retry-enabled client returns in its reconnecting state with no
   established connection, so the service route has no connection to make

@@ -95,24 +95,35 @@ Its contracts live in its own `tests/`; the channel driver's other selectors
 (`tcp2`, `tcp3`, `tls1`–`tls8`, `ws1`–`ws13`, `wsf`, `wss1`–`wss3`, `can5`, the
 `lbc*` set and `l1c1`–`l1c4`)
 and the client's `tcp`, `tls`, `lifecycle`, `errors`, `ws`, `wss`, `fetch`,
-`cross-call`, `released-loop` and `reconnect-replay` selectors are listed in
+`cross-call`, `released-loop`, `reconnect-replay`, `reconnect-controls`,
+`worker-local`, `worker-reconnect` and `worker-carriers` selectors are listed in
 `packages/transport-leanin/README.md`, where the focused, non-default
 `reconnect-replay` covers one established loss on each of the four carriers and
 `reconnect-controls` the initial-retry controls and exhausted replacement
-deadlines on plaintext `tcp`; the `tcp` client contract also drives
-grouped delivery through `Client.subscribe`'s optional queue group. The package
-has a service driver: the five service entry points (`start`, `startMachine`,
-`startWildcard`, `startQueueGroup`, `startMachineQueueGroup`) are present, with
-the `service`, `machine`, `drain`, `failure`, `wildcard`, `overlap`, `tls`,
-`c2` and `service-without-hp4` selectors. The `service` selector covers handler
-publishing for the IO `start` and `startQueueGroup` routes via
-`packages/transport-leanin/tests/L4-service.contract.md`. The five service
-routes dial a dispatch episode over `tcp` or `tls` from the supplied client's
-connection configuration (`ws`/`wss` refused and deferred for service routes),
-and the package's dispatch driver pins its own surface with selectors `ar`,
-`ha`, `hc`, `hb`, `hw`, `hf`, `hq`, `hd` and `ec`; queue-group distribution is
-pinned by `hq`, per-home fault scoping by `hf`, and end-to-end per-subscription
-ordering by `hd`.
+deadlines on plaintext `tcp`, and the focused `worker-local`, `worker-reconnect`
+and `worker-carriers` cover one connection per worker with worker identity and
+refusals, per-worker reconnect and the worker's own `tls://`/`wss://` carriers;
+the `tcp` client contract also drives grouped delivery through
+`Client.subscribe`'s optional queue group. The package has a service driver: the
+five service entry points (`start`, `startMachine`, `startWildcard`,
+`startQueueGroup`, `startMachineQueueGroup`) are present, with the `service`,
+`machine`, `drain`, `failure`, `wildcard`, `overlap`, `tls`, `c2`,
+`service-without-hp4`, `wconn` and `topology` selectors. The `service` selector
+covers handler publishing for the IO `start` and `startQueueGroup` routes via
+`packages/transport-leanin/tests/L4-service.contract.md`. Each route registers
+durable subscriptions on the supplied client's worker connection over `tcp` or
+`tls`, and `ws` and `wss` are refused with `ClientError.unsupportedScheme` and
+deferred for service routes. The package's dispatch driver pins its own surface
+with default selectors `ar`, `ha`, `hc`, `hb`, `hw`, `hf`, `hq`, `hd` and `ec`;
+queue-group distribution is pinned by `hq`, per-subscription fault scoping on
+the connection worker by `hf`, one connection per worker by `wconn`, service
+topology by `topology`, worker-bound pull take/ack refusal by `pull-worker`, and
+end-to-end per-subscription ordering by `hd`. The focused, non-default
+`worker-source`, `pull-worker`, `hoff`, `shared`, `hoff-owner`, `hoff-destroy`,
+`pull-close` and `return-queued` selectors and the service `wildcard`, `overlap`,
+`c2`, `service-without-hp4`, `wconn` and `topology` selectors live in the
+package README and contracts; the former `hoff-source` and `cleanup-fault`
+dispatch selectors are not part of the driver.
 
 `lean-toolchain` and the flake's `leanPackages.lean4` are one unit: moving one
 without the other gives a `lake` that tries to fetch a toolchain of its own, and

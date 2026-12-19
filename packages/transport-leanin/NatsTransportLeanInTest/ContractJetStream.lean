@@ -36,6 +36,210 @@ namespace NatsTransportLeanInTest.ContractJetStream
 open Lean
 open LeanIn
 
+/-! ## Dedicated worker lanes
+
+Each concurrently live public client runs on its own worker lane: a distinct
+executor and carrier loop driven on a dedicated OS thread. Operations on a
+client are submitted to the lane that started it, so every public call on the
+handle runs on the worker lane that owns its connection.
+
+-/
+
+structure JetWorkerJob where
+  run : Runtime.Executor 1024 → Task.EAsync IO.Error Unit
+  fail : IO.Error → IO Unit
+
+structure JetWorkerState where
+  jobs : List JetWorkerJob := []
+  waiters : List (IO.Promise Unit) := []
+  stopping : Bool := false
+
+structure JetWorkerLane where
+  state : Std.Mutex JetWorkerState
+  task : _root_.Task (Except IO.Error Unit)
+
+private def captureWorker {α : Type} (a : Task.EAsync IO.Error α) :
+    Task.EAsync IO.Error (Except IO.Error α) :=
+  ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+
+private partial def jetWorkerWaitJob (state : Std.Mutex JetWorkerState) :
+    IO (Option JetWorkerJob) := do
+  let outcome ← state.atomically do
+    let s ← get
+    match s.jobs with
+    | job :: rest =>
+      set { s with jobs := rest }
+      pure (Except.ok (some job))
+    | [] =>
+      if s.stopping then pure (Except.ok none)
+      else pure (Except.error s.waiters)
+  match outcome with
+  | .ok job? => pure job?
+  | .error _ =>
+    let promise ← IO.Promise.new (α := Unit)
+    let after ← state.atomically do
+      let s ← get
+      match s.jobs with
+      | job :: rest =>
+        set { s with jobs := rest }
+        pure (Except.ok (some job))
+      | [] =>
+        if s.stopping then pure (Except.ok none)
+        else
+          set { s with waiters := s.waiters ++ [promise] }
+          pure (Except.error ())
+    match after with
+    | .ok job? => pure job?
+    | .error _ => do
+      let _ ← IO.wait promise.result?
+      jetWorkerWaitJob state
+
+private partial def jetWorkerLaneProgram (state : Std.Mutex JetWorkerState)
+    (ready : IO.Promise (Except IO.Error Unit)) : IO Unit := do
+  try
+    let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+    Runtime.withCarrierLoop fun loop => do
+      IO.Promise.resolve (.ok ()) ready
+      let rec runJobs : IO Unit := do
+        match ← jetWorkerWaitJob state with
+        | none => pure ()
+        | some job => do
+          let result ← try Runtime.runOn loop executor (job.run executor)
+            catch error => pure (.error error)
+          match result with
+          | .ok () => pure ()
+          | .error error => job.fail error
+          runJobs
+      runJobs
+  catch error => do
+    let wrapped := IO.Error.userError s!"worker lane failed: {error}"
+    IO.Promise.resolve (Except.error wrapped : Except IO.Error Unit) ready
+    let pending ← state.atomically do
+      let s ← get
+      set { s with stopping := true, waiters := [] }
+      pure s.jobs
+    for job in pending do
+      job.fail wrapped
+
+namespace JetWorkerLane
+
+def start (tag : String) : IO JetWorkerLane := do
+  let state ← Std.Mutex.new ({} : JetWorkerState)
+  let ready ← IO.Promise.new (α := Except IO.Error Unit)
+  let task ← IO.asTask (jetWorkerLaneProgram state ready) _root_.Task.Priority.dedicated
+  match ← IO.wait ready.result? with
+  | some (.ok ()) => pure { state, task }
+  | some (.error error) =>
+    throw (IO.userError s!"{tag}: the worker lane could not start: {error}")
+  | none => throw (IO.userError s!"{tag}: the worker lane published no readiness")
+
+def submit {α : Type} (lane : JetWorkerLane)
+    (action : Runtime.Executor 1024 → Task.EAsync IO.Error α) :
+    IO (Except IO.Error α) := do
+  let promise ← IO.Promise.new (α := Except IO.Error α)
+  let job : JetWorkerJob :=
+    { run := fun executor => do
+        let result ← captureWorker (action executor)
+        Task.EAsync.ofAsync (Task.Async.ofIO (IO.Promise.resolve result promise)),
+      fail := fun error => IO.Promise.resolve (.error error) promise }
+  let waiters ← lane.state.atomically do
+    let s ← get
+    set { s with jobs := s.jobs ++ [job], waiters := [] }
+    pure s.waiters
+  for waiter in waiters do
+    IO.Promise.resolve () waiter
+  match ← IO.wait promise.result? with
+  | some result => pure result
+  | none => pure (.error (IO.userError "a worker lane job completed without a result"))
+
+def run {α : Type} (lane : JetWorkerLane) (tag : String)
+    (action : Runtime.Executor 1024 → Task.EAsync IO.Error α) : IO α := do
+  match ← lane.submit action with
+  | .ok value => pure value
+  | .error error => throw (IO.userError s!"{tag}: {error}")
+
+def launch {α : Type} (lane : JetWorkerLane) (_tag : String)
+    (action : Runtime.Executor 1024 → Task.EAsync IO.Error α) :
+    IO (IO.Promise (Except IO.Error α)) := do
+  let promise ← IO.Promise.new (α := Except IO.Error α)
+  let _ ← IO.asTask (do
+      let result ← try lane.submit action
+        catch error => pure (.error error)
+      IO.Promise.resolve result promise) _root_.Task.Priority.dedicated
+  pure promise
+
+def stop (lane : JetWorkerLane) : IO Unit := do
+  let waiters ← lane.state.atomically do
+    let s ← get
+    set { s with stopping := true, waiters := [] }
+    pure s.waiters
+  for waiter in waiters do
+    IO.Promise.resolve () waiter
+  match ← IO.wait lane.task with
+  | .ok () => pure ()
+  | .error error => throw error
+
+end JetWorkerLane
+
+private partial def awaitPromiseUntil {α : Type} (tag : String) (deadline : Nat)
+    (promise : IO.Promise α) : IO (Option α) := do
+  if ← IO.Promise.isResolved promise then
+    match ← IO.wait promise.result? with
+    | some value => pure (some value)
+    | none => throw (IO.userError s!"{tag}: the promise completed without a value")
+  else
+    if (← IO.monoMsNow) ≥ deadline then pure none
+    else do
+      IO.sleep 5
+      awaitPromiseUntil tag deadline promise
+
+def awaitPromiseWithin {α : Type} (tag : String) (milliseconds : Nat)
+    (promise : IO.Promise α) : IO (Option α) := do
+  awaitPromiseUntil tag ((← IO.monoMsNow) + milliseconds) promise
+
+private partial def awaitJoinUntil (cell : Task.Join Unit) (deadline : Nat) : IO Bool := do
+  match ← Task.Join.value? cell with
+  | some _ => pure true
+  | none =>
+    if (← IO.monoMsNow) ≥ deadline then pure false
+    else do
+      IO.sleep 5
+      awaitJoinUntil cell deadline
+
+def awaitJoinWithin (milliseconds : Nat) (cell : Task.Join Unit) : IO Bool := do
+  awaitJoinUntil cell ((← IO.monoMsNow) + milliseconds)
+
+def withJetWorker {α : Type} (tag : String)
+    (body : JetWorkerLane → IO α) : IO α := do
+  let lane ← JetWorkerLane.start tag
+  try
+    let result ← body lane
+    lane.stop
+    pure result
+  catch error => do
+    let _ := try lane.stop catch stopError =>
+      IO.eprintln s!"{tag}: stopping the worker lane failed: {stopError}"
+    throw error
+
+def withJetWorkerPair {α : Type} (tag : String)
+    (body : JetWorkerLane → JetWorkerLane → IO α) : IO α := do
+  let laneA ← JetWorkerLane.start s!"{tag} worker A"
+  let laneB ← try JetWorkerLane.start s!"{tag} worker B"
+    catch error => do
+      let _ := try laneA.stop catch _ => pure ()
+      throw error
+  try
+    let result ← body laneA laneB
+    laneA.stop
+    laneB.stop
+    pure result
+  catch error => do
+    let _ := try laneA.stop catch stopError =>
+      IO.eprintln s!"{tag}: stopping worker A failed: {stopError}"
+    let _ := try laneB.stop catch stopError =>
+      IO.eprintln s!"{tag}: stopping worker B failed: {stopError}"
+    throw error
+
 /-! ## Observation lines -/
 
 /-- One relation of a scenario's `Then`, as the driver observed it. -/
@@ -69,10 +273,11 @@ private def stopRuntime (tag : String) : IO Unit := do
 
 /-- Run one scenario on a fresh executor and stop its loop afterwards on every
 path. -/
-private def runClient {α : Type} (tag : String) (body : Task.EAsync IO.Error α) :
+private def runClient {α : Type} (tag : String)
+    (body : (executor : Runtime.Executor 1024) → Task.EAsync IO.Error α) :
     IO (Except IO.Error α) := do
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let outcome ← try Runtime.run executor body finally stopRuntime tag
+  let outcome ← try Runtime.run executor (body executor) finally stopRuntime tag
   pure outcome
 
 /-- Run one scenario on a fresh executor, handing the body the runtime's
@@ -80,12 +285,13 @@ off-carrier spawn capability. A non-carrier thread uses that capability to
 start a public client operation on this executor, which is how the key-value
 host bridges the core client's plain `IO` callbacks into the one runtime. -/
 private def runClientWithHandle {α : Type} (tag : String)
-    (body : LeanIn.Runtime.Handle LeanIn.Task.Item 1024 → Task.EAsync IO.Error α) :
+    (body : (executor : Runtime.Executor 1024) →
+      LeanIn.Runtime.Handle LeanIn.Task.Item 1024 → Task.EAsync IO.Error α) :
     IO (Except IO.Error α) := do
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
   let bridge : LeanIn.Runtime.Handle LeanIn.Task.Item 1024 :=
     LeanIn.Runtime.handle executor
-  let outcome ← try Runtime.run executor (body bridge) finally stopRuntime tag
+  let outcome ← try Runtime.run executor (body executor bridge) finally stopRuntime tag
   pure outcome
 
 /-- Await a handle with a bound. `none` is the bound winning, never a value. -/
@@ -610,12 +816,13 @@ private def c2AckTraced (rows : List TraceRow) : Bool :=
 /-! ## Public client helpers -/
 
 /-- Start one public client, reporting a refused start as a scenario failure. -/
-private def startClient (config : Nats.Transport.LeanIn.Config) :
+private def startClient {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (config : Nats.Transport.LeanIn.Config) :
     Task.EAsync IO.Error Nats.Transport.LeanIn.Client := do
-  match ← captureClient (Nats.Transport.LeanIn.Client.start config) with
+  match ← captureClient (Nats.Transport.LeanIn.Client.startOn executor config) with
   | .ok client => pure client
   | .error error =>
-    throw (IO.userError s!"the public Client.start failed: {error.message}")
+    throw (IO.userError s!"the public Client.startOn failed: {error.message}")
 
 /-- Subscribe through the public boundary. -/
 private def subscribeClient (client : Nats.Transport.LeanIn.Client)
@@ -789,8 +996,9 @@ private def c1WorkSubject : String := "l6a.c1.work"
 private def c1Body : String := "c1-distinctive-payload"
 private def c1MessageId : String := "l6a-c1-message-id"
 
-private def c1BodyRun (broker : Broker) : Task.EAsync IO.Error (List Relation) := do
-  let client ← startClient (brokerConfig broker "c1")
+private def c1BodyRun {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (broker : Broker) : Task.EAsync IO.Error (List Relation) := do
+  let client ← startClient executor (brokerConfig broker "c1")
   createStream client "L6A_C1" c1WorkSubject
   let published ← captureClient
     (Nats.Transport.LeanIn.JetStream.publishWithAck client c1WorkSubject c1Body.toUTF8
@@ -814,7 +1022,7 @@ private def c1BodyRun (broker : Broker) : Task.EAsync IO.Error (List Relation) :
 
 private def scenarioC1 : IO (List Relation) :=
   withBroker fun broker => do
-    match ← runClient "C1" (c1BodyRun broker) with
+    match ← runClient "C1" fun executor => c1BodyRun executor broker with
     | .error error => throw (IO.userError s!"C1: {error}")
     | .ok relations => pure relations
 
@@ -822,8 +1030,9 @@ private def scenarioC1 : IO (List Relation) :=
 
 private def c2WorkSubject : String := "l6a.c2.work"
 
-private def c2BodyRun (broker : Broker) : Task.EAsync IO.Error (List Relation) := do
-  let client ← startClient (brokerConfig broker "c2")
+private def c2BodyRun {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (broker : Broker) : Task.EAsync IO.Error (List Relation) := do
+  let client ← startClient executor (brokerConfig broker "c2")
   createStream client "L6A_C2" c2WorkSubject
   let result ← captureClient
     (Nats.Transport.LeanIn.JetStream.publishWithAck client c2WorkSubject
@@ -842,7 +1051,7 @@ private def c2BodyRun (broker : Broker) : Task.EAsync IO.Error (List Relation) :
 
 private def scenarioC2 : IO (List Relation) :=
   withBroker fun broker => do
-    match ← runClient "C2" (c2BodyRun broker) with
+    match ← runClient "C2" fun executor => c2BodyRun executor broker with
     | .error error => throw (IO.userError s!"C2: {error}")
     | .ok relations => pure relations
 
@@ -887,12 +1096,13 @@ private def acknowledgedOn (log : List String) (inbox : String) : Bool :=
     | ["ack", "sent", _stream, _seq, parsedInbox, _sid] => parsedInbox == inbox
     | _ => false
 
-private def c3Body : Task.EAsync IO.Error (List Relation) := do
+private def c3Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap) :
+    Task.EAsync IO.Error (List Relation) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let peer ← liftIOAsync NatsTransportLeanInTest.JetStreamPeers.JetStreamPeer.start
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
-  let client ← startClient (peerConfig peer "c3")
+  let client ← startClient executor (peerConfig peer "c3")
   -- The answered control: the peer parses the request, the run answers it on
   -- that request's exact generated reply inbox, and the caller awaits it.
   let controlHandle ← Task.MonadAsync.spawn
@@ -973,8 +1183,9 @@ private def scenarioC3 : IO (List Relation) := do
 private def c4ControlSubject : String := "l6a.c4.control"
 private def c4TargetSubject : String := "l6a.c4.unserved"
 
-private def c4BodyRun (broker : Broker) : Task.EAsync IO.Error (List Relation) := do
-  let client ← startClient (brokerConfig broker "c4")
+private def c4BodyRun {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (broker : Broker) : Task.EAsync IO.Error (List Relation) := do
+  let client ← startClient executor (brokerConfig broker "c4")
   createStream client "L6A_C4" c4ControlSubject
   let control ← captureClient
     (Nats.Transport.LeanIn.JetStream.publishWithAck client c4ControlSubject
@@ -997,24 +1208,26 @@ private def c4BodyRun (broker : Broker) : Task.EAsync IO.Error (List Relation) :
 
 private def scenarioC4 : IO (List Relation) :=
   withBroker fun broker => do
-    match ← runClient "C4" (c4BodyRun broker) with
+    match ← runClient "C4" fun executor => c4BodyRun executor broker with
     | .error error => throw (IO.userError s!"C4: {error}")
     | .ok relations => pure relations
 
 /-! ## `C5` — closing while the acknowledgement is pending is the typed close -/
 
-private def c5Body : Task.EAsync IO.Error (List Relation) := do
+private def c5Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap) :
+    Task.EAsync IO.Error (List Relation) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let peer ← liftIOAsync NatsTransportLeanInTest.JetStreamPeers.JetStreamPeer.start
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
-  let client ← startClient (peerConfig peer "c5")
+  let client ← startClient executor (peerConfig peer "c5")
   let handle ← Task.MonadAsync.spawn
     (captureClient (Nats.Transport.LeanIn.JetStream.publishWithAck client "l6a.c5.work"
       "c5-request".toUTF8 "l6a-c5-message" 5000))
   let parsed ← awaitPeerEvent clock peer.events "request parsed" 3000
   let closeResult ← captureClient (Nats.Transport.LeanIn.Client.close client)
   let outcome ← awaitHandle clock 3000 handle
+  let _ ← awaitPeerEvent clock peer.events "EOF observed" 3000
   let log ← liftIOAsync peer.events
   let outerOk :=
     match outcome with
@@ -1070,55 +1283,57 @@ private def c6Responder (client : Nats.Transport.LeanIn.Client)
     throw (IO.userError s!"C6: the responder did not read the work item: {renderNext other}")
   done.fire
 
-private def c6BodyRun (broker : Broker) : Task.EAsync IO.Error (List Relation) := do
-  let hooks ← liftIOAsync Runtime.Hooks.new
-  let clock := Runtime.Clock.live hooks
-  let submitter ← startClient (brokerConfig broker "c6-submitter")
-  createStream submitter "L6A_C6" c6WorkSubject
-  let responder ← startClient (brokerConfig broker "c6-responder")
-  let workSub ← subscribeClient responder c6WorkSubject
-  let ready ← liftIOAsync Signal.new
-  let done ← liftIOAsync Signal.new
-  let _ ← Task.MonadAsync.spawn (c6Responder responder workSub ready done)
-  let handshake ← awaitHandle clock 5000 (Signal.handle ready)
-  unless handshake.isSome do
-    throw (IO.userError "C6: the responder subscription was not ready")
-  let work := (c6ApplicationInbox ++ "|" ++ c6WorkBody).toUTF8
-  let submission : Nats.JetStream.Submit.Submission :=
-    { subject := c6WorkSubject, payload := work, messageId := "l6a-c6-message" }
-  let result ← captureClient
-    (Nats.Transport.LeanIn.JetStream.submit submitter submission c6ApplicationInbox 5000)
-  let doneEvent ← awaitHandle clock 3000 (Signal.handle done)
-  closeClient responder
-  closeClient submitter
-  let expected : Nats.JetStream.Submit.SubmitResult :=
-    { outcome := .replied
-        { subject := Nats.Wire.viewOfString c6ApplicationInbox
-          payload := Nats.Wire.viewOfString c6ResultBody }
-      acknowledgement := .acknowledged (.stored "L6A_C6" 1) }
-  pure
-    [ { name := "c6-application-result",
-        holds := match result with
-          | .ok (.ok settled) => settled.outcome == expected.outcome
-          | _ => false,
-        detail := s!"the public submit result was {renderSubmitResult result}" },
-      { name := "c6-acknowledgement-field",
-        holds := match result with
-          | .ok (.ok settled) => settled.acknowledgement == expected.acknowledgement
-          | _ => false,
-        detail := s!"the public submit result was {renderSubmitResult result}" },
-      { name := "c6-joined-structure",
-        holds := match result with
-          | .ok (.ok settled) => settled == expected
-          | _ => false,
-        detail := s!"the public submit result was {renderSubmitResult result}; the expected \
-structure is {repr expected}; the responder completed {doneEvent.isSome}" } ]
+private def c6BodyRun (broker : Broker) : IO (List Relation) :=
+  withJetWorkerPair "C6" fun submitterLane responderLane => do
+    let submitter ← JetWorkerLane.run submitterLane "C6 submitter start" fun executor =>
+      startClient executor (brokerConfig broker "c6-submitter")
+    JetWorkerLane.run submitterLane "C6 stream" fun _ =>
+      createStream submitter "L6A_C6" c6WorkSubject
+    let responder ← JetWorkerLane.run responderLane "C6 responder start" fun executor =>
+      startClient executor (brokerConfig broker "c6-responder")
+    let workSub ← JetWorkerLane.run responderLane "C6 responder subscribe" fun _ =>
+      subscribeClient responder c6WorkSubject
+    let ready ← Signal.new
+    let done ← Signal.new
+    let _ ← JetWorkerLane.launch responderLane "C6 responder" fun _ =>
+      c6Responder responder workSub ready done
+    let handshake ← awaitJoinWithin 5000 ready.cell
+    unless handshake do
+      throw (IO.userError "C6: the responder subscription was not ready")
+    let work := (c6ApplicationInbox ++ "|" ++ c6WorkBody).toUTF8
+    let submission : Nats.JetStream.Submit.Submission :=
+      { subject := c6WorkSubject, payload := work, messageId := "l6a-c6-message" }
+    let result ← JetWorkerLane.run submitterLane "C6 submit" fun _ =>
+      captureClient
+        (Nats.Transport.LeanIn.JetStream.submit submitter submission c6ApplicationInbox 5000)
+    let doneObserved ← awaitJoinWithin 3000 done.cell
+    JetWorkerLane.run responderLane "C6 responder close" fun _ => closeClient responder
+    JetWorkerLane.run submitterLane "C6 submitter close" fun _ => closeClient submitter
+    let expected : Nats.JetStream.Submit.SubmitResult :=
+      { outcome := .replied
+          { subject := Nats.Wire.viewOfString c6ApplicationInbox
+            payload := Nats.Wire.viewOfString c6ResultBody }
+        acknowledgement := .acknowledged (.stored "L6A_C6" 1) }
+    pure
+      [ { name := "c6-application-result",
+          holds := match result with
+            | .ok (.ok settled) => settled.outcome == expected.outcome
+            | _ => false,
+          detail := s!"the public submit result was {renderSubmitResult result}" },
+        { name := "c6-acknowledgement-field",
+          holds := match result with
+            | .ok (.ok settled) => settled.acknowledgement == expected.acknowledgement
+            | _ => false,
+          detail := s!"the public submit result was {renderSubmitResult result}" },
+        { name := "c6-joined-structure",
+          holds := match result with
+            | .ok (.ok settled) => settled == expected
+            | _ => false,
+          detail := s!"the public submit result was {renderSubmitResult result}; the expected \
+structure is {repr expected}; the responder completed {doneObserved}" } ]
 
 private def scenarioC6 : IO (List Relation) :=
-  withBroker fun broker => do
-    match ← runClient "C6" (c6BodyRun broker) with
-    | .error error => throw (IO.userError s!"C6: {error}")
-    | .ok relations => pure relations
+  withBroker fun broker => c6BodyRun broker
 
 /-! ## `C7a` and `C7b` — one absolute deadline for both answers -/
 
@@ -1197,12 +1412,13 @@ private def ackCompletedBefore (log : List String) (subject stream : String)
       sent.inbox == inbox && sent.sid == sid &&
       sent.completedAt < sampledStart + boundMs
 
-private def c7aBody : Task.EAsync IO.Error (List Relation) := do
+private def c7aBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap) :
+    Task.EAsync IO.Error (List Relation) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let peer ← liftIOAsync NatsTransportLeanInTest.JetStreamPeers.JetStreamPeer.start
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
-  let client ← startClient (peerConfig peer "c7a")
+  let client ← startClient executor (peerConfig peer "c7a")
   let submission : Nats.JetStream.Submit.Submission :=
     { subject := "l6a.c7a.work", payload := "c7a-work".toUTF8,
       messageId := "l6a-c7a-message" }
@@ -1252,12 +1468,13 @@ its ordered log was {repr log}" },
           | none => false,
         detail := s!"the public submit observation was {renderSubmitObservation result}" } ]
 
-private def c7bBody : Task.EAsync IO.Error (List Relation) := do
+private def c7bBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap) :
+    Task.EAsync IO.Error (List Relation) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let peer ← liftIOAsync NatsTransportLeanInTest.JetStreamPeers.JetStreamPeer.start
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
-  let client ← startClient (peerConfig peer "c7b")
+  let client ← startClient executor (peerConfig peer "c7b")
   let controlSubmission : Nats.JetStream.Submit.Submission :=
     { subject := "l6a.c7b.control", payload := "c7b-control".toUTF8,
       messageId := "l6a-c7b-control" }
@@ -1373,73 +1590,75 @@ private def c8Responder (client : Nats.Transport.LeanIn.Client)
   | other =>
     throw (IO.userError s!"C8: the responder did not read the late work: {renderNext other}")
 
-private def c8BodyRun (broker : Broker) : Task.EAsync IO.Error (List Relation) := do
-  let hooks ← liftIOAsync Runtime.Hooks.new
-  let clock := Runtime.Clock.live hooks
-  let submitter ← startClient (brokerConfig broker "c8-submitter")
-  createStream submitter "L6A_C8" c8WorkSubject
-  let responder ← startClient (brokerConfig broker "c8-responder")
-  let workSub ← subscribeClient responder c8WorkSubject
-  let ready ← liftIOAsync Signal.new
-  let lateDone ← liftIOAsync Signal.new
-  let latePublished ← liftIOAsync (IO.mkRef (0 : Nat))
-  let _ ← Task.MonadAsync.spawn
-    (c8Responder responder workSub ready lateDone latePublished)
-  let handshake ← awaitHandle clock 5000 (Signal.handle ready)
-  unless handshake.isSome do
-    throw (IO.userError "C8: the responder subscription was not ready")
-  let controlSubmission : Nats.JetStream.Submit.Submission :=
-    { subject := c8WorkSubject
-      payload := (c8ControlInbox ++ "|" ++ c8ControlBody).toUTF8
-      messageId := "l6a-c8-control" }
-  let control ← captureClient
-    (Nats.Transport.LeanIn.JetStream.submit submitter controlSubmission c8ControlInbox 2000)
-  let lateStart ← liftIOAsync IO.monoMsNow
-  let lateSubmission : Nats.JetStream.Submit.Submission :=
-    { subject := c8WorkSubject
-      payload := (c8LateInbox ++ "|" ++ c8LateBody).toUTF8
-      messageId := "l6a-c8-late" }
-  let late ← captureClient
-    (Nats.Transport.LeanIn.JetStream.submit submitter lateSubmission c8LateInbox 120)
-  let lateDoneEvent ← awaitHandle clock 4000 (Signal.handle lateDone)
-  let publishedAt ← liftIOAsync latePublished.get
-  closeClient responder
-  closeClient submitter
-  let controlExpected : Nats.JetStream.Submit.SubmitResult :=
-    { outcome := .replied
-        { subject := Nats.Wire.viewOfString c8ControlInbox
-          payload := Nats.Wire.viewOfString c8ControlResult }
-      acknowledgement := .acknowledged (.stored "L6A_C8" 1) }
-  let latePostCutoff := lateDoneEvent.isSome && publishedAt ≥ lateStart + 300
-  pure
-    [ { name := "c8-control-on-time-result",
-        holds := match control with
-          | .ok (.ok settled) => settled == controlExpected
-          | _ => false,
-        detail := s!"the control submit was {renderSubmitResult control}" },
-      { name := "c8-late-delivery-is-deadline",
-        holds := match late with
-          | .ok (.ok settled) => settled.outcome == .deadline
-          | _ => false,
-        detail := s!"the late submit was {renderSubmitResult late}" },
-      { name := "c8-late-delivery-post-cutoff",
-        holds := latePostCutoff,
-        detail := s!"the late result publish completed at {publishedAt} ms against a submit \
-start of {lateStart} ms (signal: {lateDoneEvent.isSome})" },
-      { name := "c8-acknowledgement-separate",
-        holds := match late with
-          | .ok (.ok settled) =>
-            match settled.acknowledgement with
-            | .acknowledged (.stored "L6A_C8" _) => true
-            | _ => false
-          | _ => false,
-        detail := s!"the late submit was {renderSubmitResult late}" } ]
+private def c8BodyRun (broker : Broker) : IO (List Relation) :=
+  withJetWorkerPair "C8" fun submitterLane responderLane => do
+    let submitter ← JetWorkerLane.run submitterLane "C8 submitter start" fun executor =>
+      startClient executor (brokerConfig broker "c8-submitter")
+    JetWorkerLane.run submitterLane "C8 stream" fun _ =>
+      createStream submitter "L6A_C8" c8WorkSubject
+    let responder ← JetWorkerLane.run responderLane "C8 responder start" fun executor =>
+      startClient executor (brokerConfig broker "c8-responder")
+    let workSub ← JetWorkerLane.run responderLane "C8 responder subscribe" fun _ =>
+      subscribeClient responder c8WorkSubject
+    let ready ← Signal.new
+    let lateDone ← Signal.new
+    let latePublished ← IO.mkRef (0 : Nat)
+    let _ ← JetWorkerLane.launch responderLane "C8 responder" fun _ =>
+      c8Responder responder workSub ready lateDone latePublished
+    let handshake ← awaitJoinWithin 5000 ready.cell
+    unless handshake do
+      throw (IO.userError "C8: the responder subscription was not ready")
+    let controlSubmission : Nats.JetStream.Submit.Submission :=
+      { subject := c8WorkSubject
+        payload := (c8ControlInbox ++ "|" ++ c8ControlBody).toUTF8
+        messageId := "l6a-c8-control" }
+    let control ← JetWorkerLane.run submitterLane "C8 control submit" fun _ =>
+      captureClient
+        (Nats.Transport.LeanIn.JetStream.submit submitter controlSubmission c8ControlInbox 2000)
+    let lateStart ← IO.monoMsNow
+    let lateSubmission : Nats.JetStream.Submit.Submission :=
+      { subject := c8WorkSubject
+        payload := (c8LateInbox ++ "|" ++ c8LateBody).toUTF8
+        messageId := "l6a-c8-late" }
+    let late ← JetWorkerLane.run submitterLane "C8 late submit" fun _ =>
+      captureClient
+        (Nats.Transport.LeanIn.JetStream.submit submitter lateSubmission c8LateInbox 120)
+    let lateDoneObserved ← awaitJoinWithin 4000 lateDone.cell
+    let publishedAt ← latePublished.get
+    JetWorkerLane.run responderLane "C8 responder close" fun _ => closeClient responder
+    JetWorkerLane.run submitterLane "C8 submitter close" fun _ => closeClient submitter
+    let controlExpected : Nats.JetStream.Submit.SubmitResult :=
+      { outcome := .replied
+          { subject := Nats.Wire.viewOfString c8ControlInbox
+            payload := Nats.Wire.viewOfString c8ControlResult }
+        acknowledgement := .acknowledged (.stored "L6A_C8" 1) }
+    let latePostCutoff := lateDoneObserved && publishedAt ≥ lateStart + 300
+    pure
+      [ { name := "c8-control-on-time-result",
+          holds := match control with
+            | .ok (.ok settled) => settled == controlExpected
+            | _ => false,
+          detail := s!"the control submit was {renderSubmitResult control}" },
+        { name := "c8-late-delivery-is-deadline",
+          holds := match late with
+            | .ok (.ok settled) => settled.outcome == .deadline
+            | _ => false,
+          detail := s!"the late submit was {renderSubmitResult late}" },
+        { name := "c8-late-delivery-post-cutoff",
+          holds := latePostCutoff,
+          detail := s!"the late result publish completed at {publishedAt} ms against a submit \
+start of {lateStart} ms (signal: {lateDoneObserved})" },
+        { name := "c8-acknowledgement-separate",
+          holds := match late with
+            | .ok (.ok settled) =>
+              match settled.acknowledgement with
+              | .acknowledged (.stored "L6A_C8" _) => true
+              | _ => false
+            | _ => false,
+          detail := s!"the late submit was {renderSubmitResult late}" } ]
 
 private def scenarioC8 : IO (List Relation) :=
-  withBroker fun broker => do
-    match ← runClient "C8" (c8BodyRun broker) with
-    | .error error => throw (IO.userError s!"C8: {error}")
-    | .ok relations => pure relations
+  withBroker fun broker => c8BodyRun broker
 
 /-! ## `C9` — the public adapter result is the unchanged core route -/
 
@@ -1528,12 +1747,13 @@ private def c9RouteEvents (log : List String) :
       | none => none
     | _ => none
 
-private def c9Body : Task.EAsync IO.Error (List Relation) := do
+private def c9Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap) :
+    Task.EAsync IO.Error (List Relation) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let peer ← liftIOAsync NatsTransportLeanInTest.JetStreamPeers.JetStreamPeer.start
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
-  let client ← startClient (peerConfig peer "c9")
+  let client ← startClient executor (peerConfig peer "c9")
   let submission : Nats.JetStream.Submit.Submission :=
     { subject := c9WorkSubject, payload := "c9-work".toUTF8,
       messageId := "l6a-c9-message" }
@@ -1868,10 +2088,11 @@ private def kvSubjectFilter : String :=
 
 private def kvSubjectFilterArray : Array String := #[kvSubjectFilter]
 
-private def kvBody (broker : Broker) (bridge : KvBridge) :
+private def kvBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (broker : Broker) (bridge : KvBridge) :
     Task.EAsync IO.Error (List Relation) := do
   let hooks ← liftIOAsync LeanIn.Runtime.Hooks.new
-  let client ← startClient (brokerConfig broker "c3-kv")
+  let client ← startClient executor (brokerConfig broker "c3-kv")
   let kvClient : KvClient := { host := kvHost bridge client, timeoutMs := 5000 }
   let keySubject ←
     match Nats.JetStream.Kv.Key.subject? kvBucket kvKey with
@@ -1992,7 +2213,7 @@ caller's get was {renderKvGetResult exercise.read}; the prior put acknowledgemen
 
 private def scenarioKv : IO (List Relation) :=
   withBroker fun broker => do
-    match ← runClientWithHandle "C3/kv" (kvBody broker) with
+    match ← runClientWithHandle "C3/kv" fun executor bridge => kvBody executor broker bridge with
     | .error error => throw (IO.userError s!"C3/kv: {error}")
     | .ok relations => pure relations
 
@@ -2073,10 +2294,12 @@ private def objectRun (client : Nats.JetStream.Object.Client) : IO ObjectExercis
 /-- The object-store body: create the bucket over a public client, run the put
 and the get off the carrier, and bind the stored metadata and the assembled
 content to the payload the scenario supplied. -/
-private def objectBody (broker : Broker) (bridge : KvBridge) :
+private def objectBody {cap : Nat}
+    (executor : LeanIn.Sched.Executor LeanIn.Task.Item cap)
+    (broker : Broker) (bridge : KvBridge) :
     LeanIn.Task.EAsync IO.Error (List Relation) := do
   let hooks ← liftIOAsync LeanIn.Runtime.Hooks.new
-  let client ← startClient (brokerConfig broker "c4-object")
+  let client ← startClient executor (brokerConfig broker "c4-object")
   match ← liftIOAsync (Nats.JetStream.Object.Client.create
       (objectHost bridge client) objectBucket 5000) with
   | .error error =>
@@ -2113,7 +2336,7 @@ the expected payload is {objectPayload.size} bytes" } ]
 /-- Run the object-store selector against one real loopback broker. -/
 private def scenarioObject : IO (List Relation) :=
   withBroker fun broker => do
-    match ← runClientWithHandle "C4/object" (objectBody broker) with
+    match ← runClientWithHandle "C4/object" fun executor bridge => objectBody executor broker bridge with
     | .error error => throw (IO.userError s!"C4/object: {error}")
     | .ok relations => pure relations
 

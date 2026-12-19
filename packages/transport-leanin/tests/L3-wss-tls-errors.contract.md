@@ -1,13 +1,13 @@
 # Typed establishment failures on the verified WebSocket route
 
-Four contracts drive `Nats.Transport.LeanIn.Client.start` over `Endpoint.wss`
+Four contracts drive `Nats.Transport.LeanIn.Client.startOn e config` over `Endpoint.wss`
 and require each establishment fault to keep its typed layer: an untrusted
 certificate chain, a certificate that does not name the configured address, an
 invalid TLS handshake, and a WebSocket Upgrade refusal after a valid TLS
 handshake. Each fault is read at the public boundary, and each is paired with a
 same-run accepted control on the same listener or on a fresh listener.
 
-Every action is a public `Client.start`, `Client.publish`, `Client.flush` and
+Every action is a public `Client.startOn e config`, `Client.publish`, `Client.flush` and
 `Client.close`. The local fixtures are a loopback `nats-server` 2.15.3 TLS
 WebSocket listener with a certificate signed by a run-generated authority and
 carrying only `IP:127.0.0.1`, an unrelated run-generated authority, a
@@ -33,7 +33,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 
 ## WSS2 — an untrusted chain is a TLS establishment failure
 
-- **Actor:** an application caller using public `Client.start` with `.wss`
+- **Actor:** an application caller using public `Client.startOn e config` with `.wss`
   `{ caFile := some <unrelated CA> }`, and a second caller using the authority
   that signed the listener's certificate.
 - **Boundary:** two public starts against the same loopback TLS WebSocket
@@ -56,7 +56,7 @@ refusal is the trust decision rather than a dead endpoint.
 
 ## WSS3 — a certificate that does not name the address is a TLS failure
 
-- **Actor:** an application caller using public `Client.start` with `.wss` at
+- **Actor:** an application caller using public `Client.startOn e config` with `.wss` at
   address `0.0.0.0`, and a second caller using the same authority at
   `127.0.0.1`.
 - **Boundary:** two public starts against the same loopback TLS WebSocket
@@ -79,9 +79,9 @@ machine.
 
 ## WSS4 — an invalid TLS handshake is an immediate typed failure
 
-- **Actor:** an application caller using public `Client.start` with `.wss`
+- **Actor:** an application caller using public `Client.startOn e config` with `.wss`
   against a controlled loopback peer.
-- **Boundary:** public `Client.start` against a peer that accepts one TCP
+- **Boundary:** public `Client.startOn e config` against a peer that accepts one TCP
   connection, reads the client's TLS record header, and answers one fatal
   alert.
 - **Given:** the peer starts with no certificate and records the TLS record
@@ -105,9 +105,9 @@ serves the public route.
 
 ## WSS5 — a refused Upgrade after TLS is a TLS establishment failure
 
-- **Actor:** an application caller using public `Client.start` with `.wss`
+- **Actor:** an application caller using public `Client.startOn e config` with `.wss`
   `{ caFile := some <run CA> }`.
-- **Boundary:** public `Client.start` against a controlled secure peer that
+- **Boundary:** public `Client.startOn e config` against a controlled secure peer that
   completes TLS with the run-generated certificate and then answers the
   decrypted WebSocket Upgrade with a deterministic non-101 status.
 - **Given:** the peer relays its accepted socket to a pinned `openssl s_server`

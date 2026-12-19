@@ -32,7 +32,11 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-client wss'
 ```
 
-The greeting-deadline contract passes `HarnessClock` as `Client.start`'s
+The `wss://` carrier's worker-connection behavior is covered by WC8b in
+`L2-client-tls.contract.md`, run through that document's `worker-carriers`
+selector.
+
+The greeting-deadline contract passes `HarnessClock` as `Client.startOn`'s
 optional clock. The client uses that clock only for the greeting budget that
 begins after `Channel.connect`; the TLS handshake and the WebSocket Upgrade run
 on their own live clocks below the client. The peer completes TLS and parses
@@ -46,9 +50,9 @@ that clock; no WebSocket Close-frame response or close handshake is promised.
 
 ## WSS1 — publication and flush through a verified listener
 
-- **Actor:** an application caller using public `Client.start`, `Client.publish`,
+- **Actor:** an application caller using public `Client.startOn e config`, `Client.publish`,
   `Client.flush` and `Client.close`.
-- **Boundary:** public `Client.start` with
+- **Boundary:** public `Client.startOn e config` with
   `endpoint = .wss "127.0.0.1" <port> { caFile := some <run CA> }` and
   `connectTimeoutMs = 5000`, then the same client's publish, flush and release,
   audited through the broker's own debug/trace log.
@@ -58,7 +62,7 @@ that clock; no WebSocket Close-frame response or close handshake is promised.
   connection and every command it parsed.
 - **When:** the caller starts the client, publishes `l3.wss1.payload` with the
   bytes `wss1-payload-8b3d`, flushes with a 2000 ms timeout, and closes.
-- **Then:** `Client.start` returns a client (`wss-start-succeeds`); the publish
+- **Then:** `Client.startOn e config` returns a client (`wss-start-succeeds`); the publish
   and the flush both succeed (`wss-publish-and-flush`); the release succeeds
   (`wss-release-succeeds`); and on the one connection the broker names for the
   caller's `PUB`, the trace carries the `CONNECT` it parsed on that same
@@ -74,7 +78,7 @@ application data crossed the verified connection the start established.
 
 ## WSS6 — post-handshake truncation keeps the nested transport cause
 
-- **Actor:** an application caller using public `Client.start` and
+- **Actor:** an application caller using public `Client.startOn e config` and
   `Client.waitClosedDetailed`.
 - **Boundary:** the established public `.wss` client against a controlled
   loopback peer that relays the accepted socket to a pinned TLS child.
@@ -85,7 +89,7 @@ application data crossed the verified connection the start established.
 - **When:** after the start returned, the run asks the peer to cut the accepted
   socket without a TLS `close_notify`, and the caller reads the client's
   terminal result.
-- **Then:** `Client.start` returned a client (`wss-start-succeeds`); the
+- **Then:** `Client.startOn e config` returned a client (`wss-start-succeeds`); the
   terminal result is
   `.some (.transport (.websocket (.transport (.io message))))`
   (`wss-truncation-keeps-nested-transport`); and the peer recorded the cut it
@@ -99,9 +103,9 @@ that the peer was trusted and established before the cut.
 
 ## WSS7 — the greeting timeout begins after the Upgrade
 
-- **Actor:** an application caller using public `Client.start` with an injected
+- **Actor:** an application caller using public `Client.startOn e config` with an injected
   `HarnessClock`.
-- **Boundary:** public `Client.start` with
+- **Boundary:** public `Client.startOn e config` with
   `endpoint = .wss "127.0.0.1" <port> { caFile := some <run CA> }` and
   `connectTimeoutMs = 5000`, against the controlled secure peer.
 - **Given:** the peer completes TLS and parses the HTTP Upgrade request, then

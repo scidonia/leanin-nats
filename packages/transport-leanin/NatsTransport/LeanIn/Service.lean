@@ -10,121 +10,96 @@ import NatsTransport.LeanIn.Dispatch
 import NatsTransport.S3Gate
 
 /-!
-# The service responder over the dispatch episode
+# The service responder on the worker connection
 
-`Nats.Transport.LeanIn.Service.start` serves the core's responder model over a
-dispatch episode, whose byte transport is plain TCP or direct TLS selected from
-the caller client's endpoint. The transport supplies only what the model
-deliberately lacks: subscriptions and the service connection installed on the
-episode's single carried connection, the publication of the session's response
-effects on that same connection, and one handler computation per accepted
-entry. Every admission and every answer is the core's own transition —
+`Nats.Transport.LeanIn.Service.start` serves the core's responder model over the
+supplied client's worker connection. The five routes (`start`,
+`startMachine`, `startQueueGroup`, `startMachineQueueGroup`, `startWildcard`)
+keep their public signatures and register durable handler subscriptions on that
+connection; no route dials a connection, starts an executor or carrier loop, or
+creates a handler pool. Plain `tcp` and direct `tls` routes are served on the
+worker's own established carrier; `ws` and `wss` remain refused with the typed
+`ClientError.unsupportedScheme` until a later service carrier milestone.
+
+Every admission and every answer is the core's own transition —
 `Nats.Service.Session.step` for a request and
 `Nats.Service.Session.completeWith` (or the wildcard session's own completion)
 for the accepted entry's typed `Answer` — so this module adds no second service
 model.
 
-**One owner lane, no service mutex.** Each route owns a dispatch episode
-(`NatsTransport.LeanIn.Dispatch`) on a dedicated one-carrier executor and
-carrier loop, because the public route signatures take a caller `Client` rather
-than an executor and the episode's owner lane must stay bound to the carrier
-that dials its transport (`PinnedClient` or `Tls.Stream`). That dedicated loop
-is the responder connection's sole reader and sole writer. The service session
-state, the request id counter
-and the subscription registry live in owner-lane state: during service they are
-read or advanced only inside the admission action each subscription home
-submits to the owner through `Episode.runHost`, the other owner-lane control
-actions, the owner's return-batch computation, and the owner's terminal hook.
-Handlers never read or mutate that state: an accepted entry is admitted in the
-owner lane and handed to its own computation off the owner, and every
-completion, retirement or settlement reaches the owner as one typed return item
-on the connection's bounded returns handoff. The post-episode finalizer clears
-any accepted entries left when a terminal connection loss stopped the owner
-loop before its terminal hook could run, and runs no concurrent owner.
+**One worker, no service mutex.** The connection's worker is the responder's
+sole owner lane. The route state, request id counter and live accepted ids are
+read or advanced only on that worker: each registration's delivery callback runs
+on the connection's worker, its admitted entries are recorded there, and each
+entry's ordered publication batch and completion transition run through the
+engine's connection-ordered batch path on the same worker. The callback runs as
+a non-blocking task child of the worker, so a machine handler's awaited
+continuation stays on its own worker; a synchronously blocking handler body
+occupies that worker and its same-worker siblings while another worker's
+connection keeps serving. No per-responder executor, carrier loop, external
+worker home or handler pool exists.
 
-**Admission.** Each service subscription is bound to an owner-created push
-home on the episode (`Episode.subscribeWithHandler`); the home's receiving
-computation hands one message at a time to the route's admission callback,
-which submits the admission action to the owner lane and acknowledges only after
-the owner ran it. Generic subscription delivery is fire-and-forget: the home's
-acknowledgement consumes no pending entry and emits no answer publication. A
-service message becomes a request only through the core session's
-`Session.step`; the owner counts the scheduled `Pending` entry as outstanding,
-records its id as live, and spawns one computation for it. A replyless wildcard
-request is an accepted notification - its completion has no reply publication.
-The handler
-computation receives the accepted entry itself, so it carries no route state. A
-request the core session refuses schedules no entry and is dropped without a
-response.
+**Admission.** Each route subject becomes an engine durable handler
+registration on the supplied client's connection; the registration's mailbox
+hands one message at a time to the route's admission callback, which applies
+the route's admission transition on the worker and records each accepted entry
+as live and outstanding. A request the core session refuses schedules no entry
+and is dropped without a response. A replyless wildcard request is an accepted
+notification whose completion has no reply publication.
 
-**Completion.** A handler result returns to the owner as one typed item on the
-connection's bounded returns handoff: the correlation (its accepted pending id),
-the handler-issued publication list in append order, and either the completion
-transition or the handler fault. The owner drains one item at a time and runs
-its batch on the owner lane: it encodes and writes each queued publication in
-order, awaiting completion, then applies the route's completion transition —
-`Session.completeWith` for the exact routes — and writes the answer's
-publications afterwards. The peer therefore sees queued messages before the
-answer, sourced from one ordered list rather than from channel order. A refused
-or failed publication stops the tail immediately: the owner retires the entry
-without an answer (or settles it after a completion transition when the answer
-write fails) and reports exactly one publication fault, while the connection and
-other subscriptions keep serving. The per-invocation publication queue stays
-the handler's own ordered list; the owner's batch computation is the only
+**Completion.** Each accepted entry's handler computation returns an ordered
+batch: the handler-issued queued publications in append order, then the route's
+completion transition (`Session.completeWith` for the exact routes) whose
+answer publications follow, or its handler fault. The connection's engine runs
+one batch at a time: it encodes and writes each queued publication in order on
+the same connection, awaits each write, then applies the completion transition
+and writes the answer publications afterwards. The peer therefore sees queued
+messages before the answer, from one ordered list. A refused or failed
+publication stops the tail immediately: the entry is retired without an answer
+(or settled after the completion transition when the answer write fails) and
+one publication fault is reported, while the connection and other
+subscriptions keep serving. Handler publications are never written by a second
 writer.
 
 **Handler routes.** `start` and `startQueueGroup` run an `IO` handler through
 the publisher-aware core action: `respondWithPublish` runs with a publisher that
 appends to a per-invocation FIFO, and those queued messages are written before
 the entry is completed. `startMachine` builds the core service from the bound
-`Handler.machineHandler` bundles and serves it through the same episode: the
-machine's `Completion` at `handler.contract` is rewritten along the real
-`handler_eq` equality before the shared completion transition, and the core
-`respond` is not called on that route. `startWildcard` serves the wildcard
-service's matching handlers; its completion transition is the wildcard session's
-own `step` using the accepted `Pending`.
+`Handler.machineHandler` bundles and serves it through the same registration
+path: the machine's `Completion` at `handler.contract` is rewritten along the
+real `handler_eq` equality before the shared completion transition, and the
+core `respond` is not called on that route. `startWildcard` serves the wildcard
+service's matching handlers; its completion transition is the wildcard
+session's own `step` using the accepted `Pending`.
 
 **Faults and drain.** A handler that raises and a response or queued
 publication the connection refuses are reported on the responder's fault queue,
-read with `Responder.nextFault`; the return batch's failure path enters the
-outstanding fence, retires or settles the entry once, drops the tail and
-publishes no answer, and reports one fault without blocking the owner loop. A
-drain stops admission in the owner lane, waits asynchronously for the accepted
-entries' handler, publication and completion units and for the fault fence while
-the owner keeps draining controls and return items. The connection stays open
-and subscribed, so a caller may flush and close the client afterwards; a request
-arriving after the drain is refused by the service session's draining phase and
-produces no answer.
+read with `Responder.nextFault`; a handler fault retires its entry once and
+reports one fault, while the subscription stays registered and the connection
+keeps serving. A drain stops admission in the route state, waits asynchronously
+for the accepted entries' handler, publication and completion units and for the
+fault fence while the connection stays open and subscribed, so a caller may
+flush and close the client afterwards; a request arriving after the drain is
+refused by the draining phase and produces no answer.
 
-**Abrupt ends.** The caller owns the supplied `Client` handle; `Responder.client`
-returns it. The responder's subscriptions and publications live on its own
-dispatch episode, but the episode observes the supplied client's terminal state
-through `Client.waitClosedDetailed` and ends itself when that client ends, so an
-abrupt `Client.close` still ends the responder: the owner cancels every live
-accepted entry, the fault queue closes after the fault fence settles, and a
-later `Responder.drain` returns without waiting for a held handler. The
-dedicated carrier loop is shut down when the episode ends.
+**Abrupt ends.** The caller owns the supplied `Client` handle;
+`Responder.client` returns it. The responder's registrations and publications
+live on that same worker connection, so an abrupt `Client.close` ends them: the
+client's terminal hook retires every live accepted entry and settles its
+outstanding unit, the fault queue closes once the fault fence settles, and a
+later `Responder.drain` returns without waiting for a held handler. A handler
+that finishes after the client ended finds its entry no longer live and writes
+no answer.
 
-The no-group routes, `start`, `startMachine`, and `startWildcard`, use the
-episode connection as the responder connection, built from the supplied client's
-configuration. The supplied client is the caller-side handle and is never
-closed by the responder.
-
-**The dedicated-loop decision.** `Dispatch.start` requires the executor lane it
-was called on (`Tcp.PinnedClient.connect` binds the carrier that dials it as the
-transport owner), while every public route keeps its `Client`-taking signature.
-Each responder therefore creates one single-worker executor and one carrier loop
-on a dedicated thread, runs the episode and the service's completions/reads on
-that loop, and releases the loop when the episode ends. The extra thread and
-loop are the per-responder cost of the owner-bound transport without changing
-the public route signatures. The responder client's terminal hook waits for
-the episode teardown to finish (unless the hook already runs on the responder
-thread), so a public close does not outrun the carrier loop's own close work.
+The no-group routes, `start`, `startMachine`, and `startWildcard`, register on
+the supplied client's worker connection; the supplied client is never closed by
+the responder.
 -/
 
 namespace Nats.Transport.LeanIn.Service
 
 open Nats
+open Nats.Transport.LeanIn.WorkerEngine
 
 /-! ## Publications and handler results -/
 
@@ -357,13 +332,14 @@ private def holdPublication (gate? : Option NatsTransport.Gate)
     pure ()
 
 private partial def awaitFaultGateRelease (gate : NatsTransport.Gate)
-    (remaining : Nat) : IO Unit := do
+    (clock : LeanIn.Runtime.Clock) (remaining : Nat) : LeanIn.Task.Async Unit := do
   if remaining == 0 then pure ()
   else
-    if ← LeanIn.Task.Sync.Semaphore.tryAcquire gate.faultRelease then pure ()
+    if ← LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Semaphore.tryAcquire gate.faultRelease) then
+      pure ()
     else do
-      IO.sleep 1
-      awaitFaultGateRelease gate (remaining - 1)
+      LeanIn.Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat 1)
+      awaitFaultGateRelease gate clock (remaining - 1)
 
 private def faultLeave (fence : LeanIn.Task.Sync.WaitGroup) : IO Unit :=
   LeanIn.Task.Sync.WaitGroup.done fence
@@ -379,55 +355,21 @@ private def captureE {ε α : Type} (a : LeanIn.Task.EAsync ε α) :
     LeanIn.Task.Async (Except ε α) :=
   ⟨fun k ctx => a.step (fun r ctx' => k r ctx') ctx⟩
 
-private def runDispatchE {α : Type} (a : LeanIn.Task.EAsync Dispatch.Error α) :
-    LeanIn.Task.EAsync ClientError (Except Dispatch.Error α) :=
-  LeanIn.Task.EAsync.ofAsync (captureE a)
-
-private def runIOE {α : Type} (a : LeanIn.Task.EAsync IO.Error α) :
-    LeanIn.Task.EAsync ClientError (Except IO.Error α) :=
+/-- Re-expose a client computation's failure as its `Except` value inside the
+route's own error channel, so a scan can inspect the failure without losing the
+route's error type. -/
+private def captureClientE {α : Type} (a : LeanIn.Task.EAsync ClientError α) :
+    LeanIn.Task.EAsync ClientError (Except ClientError α) :=
   LeanIn.Task.EAsync.ofAsync (captureE a)
 
 private def awaitJoin {α : Type} (cell : LeanIn.Task.Join α) :
     LeanIn.Task.Async α :=
   ⟨fun k ctx => LeanIn.Task.Join.onReady cell ctx k⟩
 
-private def withTimeoutE {ε α : Type} (clock : LeanIn.Runtime.Clock)
-    (ms : Std.Time.Millisecond.Offset) (a : LeanIn.Task.EAsync ε α) :
-    LeanIn.Task.EAsync ε (Option α) :=
-  ⟨fun k ctx =>
-    (LeanIn.Runtime.Time.withTimeout clock ms (show LeanIn.Task.Async (Except ε α) from a)).step
-      (fun r ctx' =>
-        match r with
-        | none => k (.ok none) ctx'
-        | some (.ok v) => k (.ok (some v)) ctx'
-        | some (.error e) => k (.error e) ctx') ctx⟩
-
-private def runHostIgnoring (episode : Dispatch.Episode) (action : IO Unit) :
-    LeanIn.Task.EAsync ClientError Unit :=
-  ⟨fun k ctx =>
-    (Dispatch.Episode.runHost episode action).step
-      (fun _ ctx' => k (.ok ()) ctx') ctx⟩
-
-/-- Map a dispatch episode failure onto the route's public error vocabulary. -/
-private def toClientError : Dispatch.Error → ClientError
-  | .tls error => .tls error
-  | .command error => .command error
-  | .protocol reason => .protocol reason
-  | .closed => .command (.phase (.closed none))
-  | .connect failure =>
-    match failure with
-    | .timedOut => .connect .deadline
-    | .failed message => .connect (.io message)
-    | .local message => .connect (.io message)
-  | .connectionLost error =>
-    match error with
-    | .userError message => .protocol message
-    | other => .protocol (toString other)
-
 /-! ## Route state and transitions -/
 
-/-- The owner-lane service state: the core session state and the next request
-id. Only the owner loop reads or advances it. -/
+/-- The worker-local service state: the core session state and the next request
+id. Only the connection's worker reads or advances it. -/
 private structure RouteState (σ : Type) where
   state : σ
   nextId : Nat := 0
@@ -454,7 +396,7 @@ private structure RouteSpec (σ Req Res : Type) where
   idOfRes : Res → Nat
   /-- Whether a subject may be subscribed on this route. -/
   subjectValid : String → Bool
-  /-- Run one accepted request's handler body off the owner. -/
+  /-- Run one accepted request's handler body on the connection's worker. -/
   runHandler : (LeanIn.Task.Item → BaseIO Unit) → Req → LeanIn.Task.Async (Except IO.Error Res)
   /-- Drain the handler's queued publications, in append order. -/
   takeQueued : Res → LeanIn.Task.Async (List QueuedPublish)
@@ -874,118 +816,105 @@ private def settleOwner (liveRef : IO.Ref (List Nat))
     pure true
   else pure false
 
-/-- Report one fault from the owner batch path without blocking the owner loop:
-the gate-armed form runs the reporting callback and its held fence on a
-dedicated blocking task, and the ordinary form queues the fault and leaves the
-fence in place. -/
+/-- Report one fault from the batch path without blocking the connection's
+worker: the gate-armed form spawns the reporting callback and its held fence as
+a non-blocking child task on the same worker, and the ordinary form queues the
+fault and releases the fence in place. -/
 private def reportFaultOwner (faults : FaultQueue) (text : String)
     (fence : LeanIn.Task.Sync.WaitGroup) (gate? : Option NatsTransport.Gate)
-    (wakePush : LeanIn.Task.Item → BaseIO Unit) : IO Unit := do
+    (wakePush : LeanIn.Task.Item → BaseIO Unit) (clock : LeanIn.Runtime.Clock) :
+    LeanIn.Task.Async Unit := do
   match gate? with
   | some gate =>
-      let _ ← IO.asTask (do
-        try
-          FaultQueue.report faults text
-          LeanIn.Task.Sync.Semaphore.release gate.faultEntered wakePush
-          awaitFaultGateRelease gate 20000
-        finally
-          faultLeave fence) _root_.Task.Priority.dedicated
+      let _ ← LeanIn.Task.Async.spawn (do
+        LeanIn.Task.Async.ofIO (FaultQueue.report faults text)
+        LeanIn.Task.Async.ofIO
+          (LeanIn.Task.Sync.Semaphore.release gate.faultEntered wakePush)
+        awaitFaultGateRelease gate clock 20000
+        LeanIn.Task.Async.ofIO (faultLeave fence))
       pure ()
   | none =>
-      FaultQueue.report faults text
-      faultLeave fence
+      LeanIn.Task.Async.ofIO (FaultQueue.report faults text)
+      LeanIn.Task.Async.ofIO (faultLeave fence)
 
-/-- The one owner-batch failure path for an accepted entry. The outstanding
-fence is entered before the entry's outstanding unit is released, so a drain
-cannot pass the handler/publication unit while the fault callback is still
-held. `completed` selects the completion-failure settlement (answer write
-refusal after the completion transition ran) versus retirement before an
-answer. -/
+/-- The one batch failure path for an accepted entry. The outstanding fence is
+entered before the entry's outstanding unit is released, so a drain cannot pass
+the handler/publication unit while the fault callback is still held.
+`completed` selects the completion-failure settlement (answer write refusal
+after the completion transition ran) versus retirement before an answer. -/
 private def failOwner {σ Req Res : Type} (spec : RouteSpec σ Req Res)
     (stateRef : IO.Ref (RouteState σ)) (liveRef : IO.Ref (List Nat))
     (outstanding fence : LeanIn.Task.Sync.WaitGroup)
     (faults : FaultQueue) (gate? : Option NatsTransport.Gate)
-    (wakePush : LeanIn.Task.Item → BaseIO Unit)
-    (completed : Bool) (id : Nat) (text : String) : IO Unit := do
-  let live ← liveRef.get
+    (wakePush : LeanIn.Task.Item → BaseIO Unit) (clock : LeanIn.Runtime.Clock)
+    (completed : Bool) (id : Nat) (text : String) : LeanIn.Task.Async Unit := do
+  let live ← LeanIn.Task.Async.ofIO liveRef.get
   if live.contains id then
-    LeanIn.Task.Sync.WaitGroup.add fence
-    let claimed ←
-      if completed then settleOwner liveRef outstanding id
-      else retireOwner spec stateRef liveRef outstanding id
+    LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.WaitGroup.add fence)
+    let claimed ← LeanIn.Task.Async.ofIO
+      (if completed then settleOwner liveRef outstanding id
+       else retireOwner spec stateRef liveRef outstanding id)
     if claimed then
-      reportFaultOwner faults text fence gate? wakePush
+      reportFaultOwner faults text fence gate? wakePush clock
     else
-      LeanIn.Task.Sync.WaitGroup.done fence
+      LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.WaitGroup.done fence)
   else pure ()
 
-/-- The public fault text for a return-batch publication failure, mapped
-through the same client-error vocabulary the old publication path used. -/
-private def returnFailureText : Dispatch.ReturnFailure → String
+/-- The public fault text for a batch publication failure, mapped through the
+same client-error vocabulary the old publication path used. -/
+private def returnFailureText : HandlerFailure → String
   | .handler text => text
-  | .publication (.command error) => publishFaultText (.command error)
-  | .publication (.write error) =>
-      publishFaultText (.protocol
-        (match error with
-          | .userError message => message
-          | other => toString other))
+  | .publicationCommand error => publishFaultText (.command error)
+  | .publicationWrite error => publishFaultText (.transport error)
+  | .publicationRefused error =>
+      s!"the service publication failed: {WorkerEngine.ClientError.message error}"
 
-/-- One accepted entry's handler computation. It runs off the owner lane and
-returns exactly one typed item on the connection's bounded returns handoff:
-queued handler publications in append order plus the completion transition, or
-the handler failure. The owner batch writes those publications in order, applies
-the completion, writes the answer, and settles the entry; the handler never
-mutates route state or writes the socket. -/
+/-- One accepted entry's handler computation. It runs on the connection's
+worker as a non-blocking task child and returns its ordered batch: queued
+handler publications in append order plus the completion transition, or the
+handler failure. The connection's batch path writes those publications in
+order, applies the completion, writes the answer, and settles the entry; the
+handler never mutates route state or writes the socket. -/
 private def runHandlerTask {σ Req Res : Type} (spec : RouteSpec σ Req Res)
-    (episode : Dispatch.Episode)
     (push wakePush : LeanIn.Task.Item → BaseIO Unit)
     (stateRef : IO.Ref (RouteState σ)) (liveRef : IO.Ref (List Nat))
     (outstanding fence : LeanIn.Task.Sync.WaitGroup)
     (faults : FaultQueue) (gate? : Option NatsTransport.Gate)
     (clock : LeanIn.Runtime.Clock) (handoffHold : Bool) (req : Req) :
-    LeanIn.Task.Async Unit := do
+    LeanIn.Task.Async HandlerCompletion := do
   let id := spec.idOf req
   holdHandoff handoffHold clock
-  let failAction : Bool → Dispatch.ReturnFailure → IO Unit := fun completed failure =>
-    failOwner spec stateRef liveRef outstanding fence faults gate? wakePush
-      completed id (returnFailureText failure)
+  let failAction : Bool → HandlerFailure → LeanIn.Task.Async Unit :=
+    fun completed failure =>
+      failOwner spec stateRef liveRef outstanding fence faults gate? wakePush clock
+        completed id (returnFailureText failure)
   let beforePublication := holdPublication gate? clock wakePush
-  let sendItem (item : Dispatch.ReturnItem) : LeanIn.Task.Async Unit := do
-    match ← captureE (Dispatch.Episode.sendReturn episode item) with
-    | .ok () => pure ()
-    | .error _ => pure ()
   let result ← spec.runHandler push req
   match result with
   | .error error =>
-      sendItem
-        { correlation := .pending id
-          publications := []
-          outcome := .fault (handlerFaultText error)
-          fail := failAction
-          beforePublication := beforePublication }
+      pure (.fault (handlerFaultText error) failAction)
   | .ok res =>
       let queued ← spec.takeQueued res
       let publications := queued.map fun message =>
         ({ subject := message.subject, headers := none, payload := message.payload } :
-          Dispatch.ReturnPublication)
-      let completeAction : IO (Option (List Dispatch.ReturnPublication)) := do
+          HandlerPublication)
+      let completeAction : IO (Option (List HandlerPublication)) := do
         match ← completeOwner spec stateRef liveRef id res with
         | none => pure none
         | some pubs =>
             pure (some (pubs.map fun publication =>
               ({ subject := publication.subject
                  headers := publication.headers
-                 payload := publication.bytes } : Dispatch.ReturnPublication)))
+                 payload := publication.bytes } : HandlerPublication)))
       let commitAction : IO Unit := do
         let _ ← settleOwner liveRef outstanding id
         pure ()
-      sendItem
-        { correlation := .pending id
-          publications := publications
-          outcome := .completion completeAction
+      pure (.batch
+        { publications := publications
+          complete := completeAction
           commit := commitAction
           fail := failAction
-          beforePublication := beforePublication }
+          beforePublication := beforePublication })
 
 /-! ## Subscription setup and rollback -/
 
@@ -996,51 +925,51 @@ private def uniqueSubjects (subjects : List String) : List String :=
     else (subject :: kept, subject :: seen)) ([], ([] : List String))
   kept.reverse
 
-/-- Withdraw every subscription already made, keeping the first withdrawal that
+/-- Withdraw every registration already made, keeping the first withdrawal that
 failed. Each successful withdrawal passes the route's withdrawal seam. -/
-private partial def withdrawAllEpisode (episode : Dispatch.Episode)
-    (claimed : List (String × String))
+private partial def withdrawAllRegistrations (client : Client)
+    (claimed : List (String × HandlerRegistration))
     (firstFailure : Option ClientError) :
     LeanIn.Task.EAsync ClientError (Option ClientError) := do
   match claimed with
   | [] => pure firstFailure
-  | (_, sid) :: rest =>
-    match ← runDispatchE (Dispatch.Episode.unsubscribe episode sid) with
+  | (_, registration) :: rest =>
+    match ← captureClientE (Nats.Transport.LeanIn.Client.unregisterHandler client registration) with
     | .ok () => do
       holdWithdrawal
-      withdrawAllEpisode episode rest firstFailure
+      withdrawAllRegistrations client rest firstFailure
     | .error error =>
       let kept := match firstFailure with
         | some _ => firstFailure
-        | none => some (toClientError error)
-      withdrawAllEpisode episode rest kept
+        | none => some error
+      withdrawAllRegistrations client rest kept
 
-/-- Subscribe to each subject, binding its owner-created home to the route's
-delivery handler, and withdrawing the claims already made if one is refused or
-the route's grammar does not accept it. -/
-private partial def subscribeAllEpisode (episode : Dispatch.Episode)
+/-- Register each subject as a durable handler on the client's worker
+connection, withdrawing the claims already made if one is refused or the route's
+grammar does not accept it. -/
+private partial def subscribeAllRegistrations (client : Client)
     (valid : String → Bool)
-    (handlerFor : String → Dispatch.DeliveryHandler)
+    (callbackFor : String → HandlerCallback)
     (subjects : List String) (queueGroup : Option String)
-    (claimed : List (String × String)) :
-    LeanIn.Task.EAsync ClientError (List (String × String)) := do
+    (claimed : List (String × HandlerRegistration)) :
+    LeanIn.Task.EAsync ClientError (List (String × HandlerRegistration)) := do
   match subjects with
   | [] => pure claimed.reverse
   | subject :: rest =>
     if valid subject then
       let pattern := subject
-      match ← runDispatchE
-          (Dispatch.Episode.subscribeWithHandler episode subject (handlerFor pattern)
-            (affinity := .bound) queueGroup {}) with
-      | .ok sid =>
-        subscribeAllEpisode episode valid handlerFor rest queueGroup
-          ((pattern, sid) :: claimed)
+      match ← captureClientE
+          (Nats.Transport.LeanIn.Client.registerHandler client subject
+            (callbackFor pattern) queueGroup {}) with
+      | .ok registration =>
+        subscribeAllRegistrations client valid callbackFor rest queueGroup
+          ((pattern, registration) :: claimed)
       | .error error =>
-        match ← withdrawAllEpisode episode claimed none with
+        match ← withdrawAllRegistrations client claimed none with
         | some cleanup => throw cleanup
-        | none => throw (toClientError error)
+        | none => throw error
     else
-      match ← withdrawAllEpisode episode claimed none with
+      match ← withdrawAllRegistrations client claimed none with
       | some cleanup => throw cleanup
       | none => throw (.command (.subscribeSubject subject))
 
@@ -1094,302 +1023,89 @@ def nextFault (responder : Responder) : LeanIn.Task.Async (Option String) :=
 
 end Responder
 
-/-! ## The route start procedure -/
+/-! ## Route delivery, cancellation, and start -/
 
-/-- Fixed number of one-worker handler-body executors one responder starts.
-Each executor has its own carrier thread and single worker; handler bodies
-therefore run off the connection owner lane, and a blocking handler occupies
-only one handler worker while a sibling handler can run on another. -/
-private def serviceHandlerPoolWidth : Nat := 2
-
-private structure ServiceHandlerPool where
-  executors : List (LeanIn.Runtime.Executor 1024)
-  stops : List (IO Unit)
-  next : Std.Mutex Nat
-
-private def ServiceHandlerPool.create (width : Nat) : IO ServiceHandlerPool := do
-  let mut executors : List (LeanIn.Runtime.Executor 1024) := []
-  let mut stops : List (IO Unit) := []
-  for _ in List.range width do
-    let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 1024 1
-    let carriers ← LeanIn.Runtime.startCarriers executor 1
-    executors := executor :: executors
-    let stopAction : IO Unit := do
-      LeanIn.Runtime.Carriers.stop carriers
-      LeanIn.Runtime.Carriers.join carriers
-    stops := stopAction :: stops
-  let next ← Std.Mutex.new 0
-  pure { executors := executors.reverse, stops, next }
-
-private def ServiceHandlerPool.pick (pool : ServiceHandlerPool) :
-    IO (LeanIn.Runtime.Executor 1024) := do
-  let index ← pool.next.atomically do
-    let current ← get
-    set (current + 1)
-    pure current
-  match pool.executors[index % pool.executors.length]? with
-  | some executor => pure executor
-  | none => throw (IO.userError "Service.HandlerPool: no handler worker is available")
-
-private def ServiceHandlerPool.stop (pool : ServiceHandlerPool) : IO Unit := do
-  for stop in pool.stops do
-    let _ ← stop
-
-/-- The signal that the responder's serving program has finished its episode
-teardown. The supplied client's terminal hook resolves the responder's stop
-cell and then waits for this signal unless it is already running on the
-responder's own dedicated thread; so a public close of that client does not
-return while the episode is still closing a TLS stream on its carrier loop. -/
-private structure ResponderTeardown where
-  finished : Std.Mutex Bool
-  cv : Std.Condvar
-  ownerTid : Std.Mutex (Option Nat)
-
-private def ResponderTeardown.new : IO ResponderTeardown := do
-  let finished <- Std.Mutex.new false
-  let cv <- Std.Condvar.new
-  let ownerTid <- Std.Mutex.new (none : Option Nat)
-  pure { finished, cv, ownerTid }
-
-private def ResponderTeardown.setOwner (teardown : ResponderTeardown) : IO Unit :=
-  teardown.ownerTid.atomically do
-    set (some (← IO.getTID).toNat)
-
-private def ResponderTeardown.finish (teardown : ResponderTeardown) : IO Unit := do
-  teardown.finished.atomically do set true
-  teardown.cv.notifyAll
-
-private def ResponderTeardown.waitUnlessOwner (teardown : ResponderTeardown) : IO Unit := do
-  let tid := (← IO.getTID).toNat
-  let owner <- teardown.ownerTid.atomically do get
-  if owner == some tid then pure ()
-  else
-    teardown.finished.atomicallyOnce teardown.cv
-      (pred := do
-        let done <- get
-        return done)
-      (k := do pure ())
-
-/-- One route's serving program on the dedicated responder loop. -/
-private def runServing {σ Req Res : Type} (spec : RouteSpec σ Req Res)
-    (client : Client) (dispatchConfig : Dispatch.Config)
-    (subjects : List String) (queueGroup : Option String)
-    (faults : FaultQueue)
+/-- One registration's delivery callback: admit the delivered message in the
+route state on the connection's worker, record every accepted entry as live and
+outstanding, and run each accepted entry's handler to its completion. A message
+that admits no entry returns an empty completion list. -/
+private def deliverRegistration {σ Req Res : Type} (spec : RouteSpec σ Req Res)
+    (patternsList : List String) (stateRef : IO.Ref (RouteState σ))
+    (liveRef : IO.Ref (List Nat))
     (outstanding fence : LeanIn.Task.Sync.WaitGroup)
-    (callerPush : LeanIn.Task.Item → BaseIO Unit)
-    (ready : LeanIn.Task.Join (Except ClientError (Responder.ResponderImpl × Dispatch.Episode)))
-    (e : LeanIn.Runtime.Executor 1024)
-    (handlerPool : ServiceHandlerPool)
-    (wakePush : LeanIn.Task.Item → BaseIO Unit)
-    (teardown : ResponderTeardown) :
-    LeanIn.Task.Async Unit := do
-  let patterns := uniqueSubjects subjects
-  let patternsList := patterns
-  let stateRef ← LeanIn.Task.Async.ofIO
-    (IO.mkRef (spec.initial : RouteState σ))
-  let liveRef ← LeanIn.Task.Async.ofIO (IO.mkRef ([] : List Nat))
-  let episodeRef ← LeanIn.Task.Async.ofIO
-    (IO.mkRef (none : Option Dispatch.Episode))
-  let handoffHold ← LeanIn.Task.Async.ofIO do
-    let value ← IO.getEnv "NATS_LEANIN_SERVICE_HANDOFF_TEST_MODE"
-    pure (value == some "hold")
-  let seamHooks ← LeanIn.Task.Async.ofIO LeanIn.Runtime.Hooks.new
-  let seamClock := LeanIn.Runtime.Clock.live seamHooks
-  let gate? ← LeanIn.Task.Async.ofIO NatsTransport.take
-  let ownerPush : LeanIn.Task.Item → BaseIO Unit := LeanIn.Runtime.sharedPush e
-  -- Push-form subscription delivery: admit one message in the owner lane and
-  -- start one handler computation per accepted entry. The home receiver awaits
-  -- this action, so the fire-and-forget delivery is acknowledged only after
-  -- admission and the entry's computation has been started; the acknowledgement
-  -- itself emits no answer and consumes no service pending entry.
-  let admitRegistration (registration : String) (message : Nats.Msg) :
-      LeanIn.Task.Async Unit := do
-    match ← episodeRef.get with
-    | none => pure ()
-    | some episode =>
-      let action : IO Unit := do
-        let current ← stateRef.get
-        let (next, admitted) :=
+    (faults : FaultQueue) (gate? : Option NatsTransport.Gate)
+    (clock : LeanIn.Runtime.Clock) (handoffHold : Bool)
+    (registration : String) (message : Nats.Msg) :
+    LeanIn.Task.Async (List HandlerCompletion) := do
+  let admittedRef ← LeanIn.Task.Async.ofIO (IO.mkRef ([] : List Req))
+  LeanIn.Task.Async.ofIO do
+    let current ← stateRef.get
+    let (next, admitted) :=
           spec.admit patternsList current registration message
-        stateRef.set next
-        for req in admitted do
-          let id := spec.idOf req
-          LeanIn.Task.Sync.WaitGroup.add outstanding
-          liveRef.modify (fun live => id :: live)
-          match ← episodeRef.get with
-          | some episode =>
-            let handlerExecutor ← ServiceHandlerPool.pick handlerPool
-            let handlerPush := LeanIn.Runtime.sharedPush handlerExecutor
-            let task := runHandlerTask spec episode handlerPush wakePush stateRef liveRef
-              outstanding fence faults gate? seamClock handoffHold req
-            let _ ← LeanIn.Runtime.spawnShared handlerExecutor task
-            LeanIn.Runtime.wakeOwnerLoops
-            pure ()
-          | none =>
-            -- No episode was attached; an admission before subscriptions exist
-            -- is impossible, but keep the accounting loud rather than stranded.
-            stateRef.modify (fun current => spec.retire current id)
-            liveRef.modify (fun live => live.filter (fun other => other != id))
-            LeanIn.Task.Sync.WaitGroup.done outstanding
-      match ← captureE (Dispatch.Episode.runHost episode action) with
-      | _ => pure ()
-  let ownerHooks : Dispatch.OwnerHooks :=
-    { onEnd := do
-        let live ← liveRef.get
-        if !live.isEmpty then
-          liveRef.set []
-          let mut current ← stateRef.get
-          for id in live do
-            current := spec.retire current id
-          stateRef.set current
-          for _ in live do
-            LeanIn.Task.Sync.WaitGroup.done outstanding
-    }
-  let resolveReady (result : Except ClientError (Responder.ResponderImpl × Dispatch.Episode)) :
-      LeanIn.Task.Async Unit :=
-    LeanIn.Task.Async.ofIO do
-      let _ ← LeanIn.Task.Join.resolveFirst? ready callerPush result
-      pure ()
-  let cancelLive (stRef : IO.Ref (RouteState σ)) (lRef : IO.Ref (List Nat))
-      (outstanding : LeanIn.Task.Sync.WaitGroup) : IO Unit := do
-    let live ← lRef.get
-    if !live.isEmpty then
-      lRef.set []
-      let mut current ← stRef.get
-      for id in live do
-        current := spec.retire current id
-      stRef.set current
-      for _ in live do
-        LeanIn.Task.Sync.WaitGroup.done outstanding
-  let started ← captureE
-    (Dispatch.startWithHooks e dispatchConfig ownerHooks : LeanIn.Task.EAsync Dispatch.Error Dispatch.Episode)
-  match started with
-  | .error error =>
-    resolveReady (.error (toClientError error))
-    pure ()
-  | .ok episode =>
-    episodeRef.set (some episode)
-    let handlerFor : String → Dispatch.DeliveryHandler :=
-      fun pattern message => admitRegistration pattern message
-    let setup : LeanIn.Task.Async (Except ClientError (List (String × String))) := do
-      match ← captureE
-          (subscribeAllEpisode episode spec.subjectValid handlerFor
-            patterns queueGroup []) with
-      | .error error => pure (.error error)
-      | .ok claimed =>
-        match ← captureE (withTimeoutE seamClock (Std.Time.Millisecond.Offset.ofNat 5000)
-            (Dispatch.Episode.flush episode)) with
-        | .ok none =>
-          match ← captureE (withdrawAllEpisode episode claimed none) with
-          | .error error => pure (.error error)
-          | .ok cleanup => pure (.error (cleanup.getD (.flushTimeout 5000)))
-        | .ok (some ()) => pure (.ok claimed)
-        | .error error =>
-          -- A protocol failure ended the session: wait for the episode's terminal
-          -- state so the withdrawal observes the closed connection as the cleanup
-          -- error, as the client route does.
-          match error with
-          | .protocol _ => discard (captureE (Dispatch.Episode.waitClosed episode))
-          | _ => pure ()
-          match ← captureE (withdrawAllEpisode episode claimed none) with
-          | .error err => pure (.error err)
-          | .ok cleanup => pure (.error (cleanup.getD (toClientError error)))
-    let setupResult ← setup
-    match setupResult with
-    | .error error =>
-      let _ ← captureE (Dispatch.Episode.close episode)
-      let _ ← captureE (Dispatch.Episode.waitClosed episode)
-      LeanIn.Task.Async.ofIO (cancelLive stateRef liveRef outstanding)
-      let _ ← LeanIn.Task.Sync.WaitGroup.wait outstanding
-      let _ ← LeanIn.Task.Sync.WaitGroup.wait fence
-      LeanIn.Task.Async.ofIO (FaultQueue.close faults)
-      resolveReady (.error error)
-    | .ok _ =>
-      let drainAction : LeanIn.Task.EAsync ClientError Unit := do
-        let action : IO Unit := do
-          let current ← stateRef.get
-          stateRef.set (spec.drain current)
-        runHostIgnoring episode action
-        LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.WaitGroup.wait outstanding)
-        faultWaitE fence
-      let impl : Responder.ResponderImpl :=
-        { client := client, faults := faults, drainAction := drainAction }
-      resolveReady (.ok (impl, episode))
-      let stopCell ← LeanIn.Task.Async.ofIO
-        (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
-      LeanIn.Task.Async.ofIO
-        (Nats.Transport.LeanIn.Client.onTerminal client
-          (do
-            let _ ← LeanIn.Task.Join.resolveFirst? stopCell ownerPush ()
-            teardown.waitUnlessOwner))
-      let endWatcher : LeanIn.Task.Async Unit := do
-        let _ ← captureE (Dispatch.Episode.waitClosed episode)
-        LeanIn.Task.Async.ofIO do
-          let _ ← LeanIn.Task.Join.resolveFirst? stopCell ownerPush ()
-          pure ()
-      let _ ← LeanIn.Task.Async.ofIO (LeanIn.Runtime.spawnShared e endWatcher)
-      let _ ← awaitJoin stopCell
-      let _ ← captureE (Dispatch.Episode.close episode)
-      let _ ← captureE (Dispatch.Episode.waitClosed episode)
-      LeanIn.Task.Async.ofIO (cancelLive stateRef liveRef outstanding)
-      let _ ← LeanIn.Task.Sync.WaitGroup.wait outstanding
-      let _ ← LeanIn.Task.Sync.WaitGroup.wait fence
-      LeanIn.Task.Async.ofIO (FaultQueue.close faults)
-      LeanIn.Task.Async.ofIO teardown.finish
-      pure ()
+    stateRef.set next
+    for req in admitted do
+      let id := spec.idOf req
+      LeanIn.Task.Sync.WaitGroup.add outstanding
+      liveRef.modify (fun live => id :: live)
+    admittedRef.set admitted
+  let admitted ← LeanIn.Task.Async.ofIO admittedRef.get
+  let push ← LeanIn.Task.Async.push
+  let wakePush ← LeanIn.Task.Async.resumeShared
+  let rec run : List Req → LeanIn.Task.Async (List HandlerCompletion)
+    | [] => pure []
+    | req :: rest => do
+      let completion ← runHandlerTask spec push wakePush stateRef liveRef
+        outstanding fence faults gate? clock handoffHold req
+      let tail ← run rest
+      pure (completion :: tail)
+  run admitted
 
-/-! ## The public route start -/
+/-- Retire every live accepted entry in the route state and settle its
+outstanding unit, so an abrupt client end or a failed setup leaves no entry
+waiting. Idempotent. -/
+private def cancelLive {σ Req Res : Type} (spec : RouteSpec σ Req Res)
+    (stateRef : IO.Ref (RouteState σ)) (liveRef : IO.Ref (List Nat))
+    (outstanding : LeanIn.Task.Sync.WaitGroup) : IO Unit := do
+  let live ← liveRef.get
+  if !live.isEmpty then
+    liveRef.set []
+    let mut current ← stateRef.get
+    for id in live do
+      current := spec.retire current id
+    stateRef.set current
+    for _ in live do
+      LeanIn.Task.Sync.WaitGroup.done outstanding
 
-/-- Read the connection addressing and TLS parameters a route's episode uses
-from the caller client's configuration. `tls` carries the direct-TLS trust
-configuration for a `tls://` endpoint; `ws`/`wss` remain outside the carrier. -/
-private def endpointOf (config : Nats.Transport.LeanIn.Config) :
-    Except ClientError (String × UInt16 × UInt64 × Option Nats.Transport.LeanIn.Tls.Config) :=
+/-- Whether a route may serve the client's endpoint: plain TCP and direct TLS
+are served on the worker's connection; `ws` and `wss` are refused with the
+typed scheme name. -/
+private def checkEndpointScheme (config : Nats.Transport.LeanIn.Config) :
+    Except ClientError Unit :=
   match config.endpoint with
-  | .tcp host port readSize => .ok (host, port, readSize, none)
-  | .tls host port tlsConfig readSize => .ok (host, port, readSize, some tlsConfig)
+  | .tcp _ _ _ => .ok ()
+  | .tls _ _ _ _ => .ok ()
   | .ws _ _ _ _ => .error (.unsupportedScheme "ws")
   | .wss _ _ _ _ _ => .error (.unsupportedScheme "wss")
 
-/-- Start a route on a dedicated one-carrier executor and loop, wait for the
-episode and its subscriptions, and return the responder. The caller's client is
-the handle the responder reports and whose terminal state ends the episode. -/
+/-- Register a route's subscriptions on the supplied client's worker connection,
+flush them before returning so the server sees them before the caller's first
+request, and return the responder over the live route state. A refused scheme,
+an unbound or foreign worker, or a refused subscription/flush rolls the route
+back without closing the caller's client. -/
 private def startWithRoute {σ Req Res : Type} (spec : RouteSpec σ Req Res)
     (client : Client) (subjects : List String) (queueGroup : Option String) :
     LeanIn.Task.EAsync ClientError Responder := do
   let config := Nats.Transport.LeanIn.Client.config client
-  let (host, port, readSize, tlsConfig?) ←
-    match endpointOf config with
-    | .ok values => pure values
-    | .error error => throw error
-  let addresses ←
-    match ← runIOE (LeanIn.Runtime.Io.resolveHost host port) with
-    | .ok values => pure values
-    | .error error =>
-      throw (.protocol s!"the responder address could not be resolved: {error}")
-  let address ←
-    match addresses[0]? with
-    | some address => pure address
-    | none => throw (.protocol s!"the responder address {host} resolved to no record")
-  let dispatchConfig : Dispatch.Config :=
-    { address
-      tls := tlsConfig?.map (fun tlsConfig => (host, tlsConfig))
-      connectTimeoutMs := config.connectTimeoutMs.toUInt32
-      credential := config.credential
-      signer := config.signer
-      inboxId := config.inboxId
-      carrierTlsEstablished := tlsConfig?.isSome
-      recovery :=
-        { allowReconnect := config.allowReconnect
-          retryOnFailedConnect := config.retryOnFailedConnect
-          maxReconnect := config.maxReconnect
-          reconnectWaitMs := config.reconnectWaitMs
-          reconnectJitterMs := config.reconnectJitterMs
-          reconnectJitterTlsMs := config.reconnectJitterTlsMs
-          reconnectBufferBytes := config.reconnectBufferBytes }
-      readSize }
+  match checkEndpointScheme config with
+  | .error error => throw error
+  | .ok () => pure ()
+  Nats.Transport.LeanIn.Client.verifyWorker client
+  let patternsList := uniqueSubjects subjects
+  let stateRef ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (IO.mkRef (spec.initial : RouteState σ)))
+  let liveRef ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (IO.mkRef ([] : List Nat)))
   let faultPush ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.resumeShared
-  let callerPush ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.resumeShared
   let faults ← LeanIn.Task.EAsync.ofAsync
     (LeanIn.Task.Async.ofIO (FaultQueue.new faultPush))
   let outstanding ← LeanIn.Task.EAsync.ofAsync
@@ -1398,35 +1114,67 @@ private def startWithRoute {σ Req Res : Type} (spec : RouteSpec σ Req Res)
   let fence ← LeanIn.Task.EAsync.ofAsync
     (LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.WaitGroup.new :
       IO LeanIn.Task.Sync.WaitGroup))
-  let ready ← LeanIn.Task.EAsync.ofAsync
-    (LeanIn.Task.Async.ofIO (LeanIn.Task.Join.new :
-      IO (LeanIn.Task.Join
-        (Except ClientError (Responder.ResponderImpl × Dispatch.Episode)))))
-  let teardown <- LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO ResponderTeardown.new)
-  let _thread ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
-    IO.asTask (do
-      teardown.setOwner
-      let lp ← LeanIn.Runtime.Io.CarrierLoop.new
-      try
-        lp.bootstrap
-        LeanIn.Runtime.Io.registerCarrierLoop lp
-        let handlerPool ← ServiceHandlerPool.create serviceHandlerPoolWidth
-        try
-          let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 1024 1
-          let program := runServing spec client dispatchConfig subjects queueGroup
-            faults outstanding fence callerPush ready e handlerPool callerPush teardown
-          LeanIn.Runtime.runOn lp e program
-        finally
-          handlerPool.stop
-      catch error =>
-        let _ ← LeanIn.Task.Join.resolveFirst? ready callerPush
-          (.error (.protocol s!"the responder carrier loop failed: {error}"))
+  let handoffHold ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
+    let value ← IO.getEnv "NATS_LEANIN_SERVICE_HANDOFF_TEST_MODE"
+    pure (value == some "hold"))
+  let seamHooks ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO LeanIn.Runtime.Hooks.new)
+  let seamClock := LeanIn.Runtime.Clock.live seamHooks
+  let gate? ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO NatsTransport.take)
+  let cleanupFailure {α : Type} (error : ClientError) :
+      LeanIn.Task.EAsync ClientError α := do
+    LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
+      (cancelLive spec stateRef liveRef outstanding))
+    LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.WaitGroup.wait outstanding)
+    faultWaitE fence
+    LeanIn.Task.EAsync.ofAsync
+      (LeanIn.Task.Async.ofIO (FaultQueue.close faults))
+    throw error
+  let callbackFor : String → HandlerCallback := fun pattern message =>
+    deliverRegistration spec patternsList stateRef liveRef outstanding fence faults
+      gate? seamClock handoffHold pattern message
+  match ← captureClientE
+      (subscribeAllRegistrations client spec.subjectValid callbackFor patternsList
+        queueGroup []) with
+  | .error error => cleanupFailure error
+  | .ok claimed =>
+    match ← captureClientE (Nats.Transport.LeanIn.Client.flush client 5000) with
+    | .ok () => pure ()
+    | .error error =>
+      if match error with
+        | .protocol _ => true
+        | _ => false then
+        let _ ← captureClientE
+          (Nats.Transport.LeanIn.Client.waitClosedDetailed client)
         pure ()
-      finally
-        teardown.finish
-        lp.shutdownAndFree) _root_.Task.Priority.dedicated)
-  let (impl, _) ← awaitJoin ready
-  pure ((Responder.spec).ofImpl impl)
+      else pure ()
+      let failure ←
+        match ← captureClientE (withdrawAllRegistrations client claimed none) with
+        | .error err => pure err
+        | .ok cleanup => pure (cleanup.getD error)
+      cleanupFailure failure
+    let drainAction : LeanIn.Task.EAsync ClientError Unit := do
+      Nats.Transport.LeanIn.Client.verifyWorker client
+      let action : IO Unit := do
+        let current ← stateRef.get
+        stateRef.set (spec.drain current)
+      LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO action)
+      LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.WaitGroup.wait outstanding)
+      faultWaitE fence
+    let impl : Responder.ResponderImpl :=
+      { client := client, faults := faults, drainAction := drainAction }
+    LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
+      (Nats.Transport.LeanIn.Client.onTerminal client
+        (cancelLive spec stateRef liveRef outstanding)))
+    let watcher : LeanIn.Task.Async Unit := do
+      let _ ← captureE
+        (Nats.Transport.LeanIn.Client.waitClosedDetailed client)
+      LeanIn.Task.Async.ofIO (cancelLive spec stateRef liveRef outstanding)
+      let _ ← LeanIn.Task.Sync.WaitGroup.wait outstanding
+      let _ ← LeanIn.Task.Sync.WaitGroup.wait fence
+      LeanIn.Task.Async.ofIO (FaultQueue.close faults)
+    LeanIn.Task.background (LeanIn.Task.EAsync.ofAsync watcher)
+    pure ((Responder.spec).ofImpl impl)
 
 /-- Start serving a core service over a client: subscribe to each exact subject
 key once and answer every request with the core session's response. -/

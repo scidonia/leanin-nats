@@ -3,7 +3,6 @@ import LeanIn.Runtime.Time
 import Std.Sync.Mutex
 import NatsTransport.LeanIn.Dispatch
 import NatsTransport.LeanIn.Client
-import NatsTransport.S3Gate
 import NatsTransportLeanInTest.DispatchPeers
 
 /-!
@@ -34,6 +33,19 @@ namespace NatsTransportLeanInTest.ContractDispatch
 
 open LeanIn
 open Nats.Transport.LeanIn.Dispatch
+
+/-- The public dispatch error channel the pull take and ack operations return. -/
+private abbrev PullError := Nats.Transport.LeanIn.Dispatch.Error
+
+/-- The public pull take on the dispatch error channel. -/
+private def pullTakeEAsync (subscription : PullSubscription) :
+    Task.EAsync PullError (Option Nats.Msg) :=
+  PullSubscription.take subscription
+
+/-- The public pull ack on the dispatch error channel. -/
+private def pullAckEAsync (subscription : PullSubscription) :
+    Task.EAsync PullError Unit :=
+  PullSubscription.ack subscription
 
 /-! ## Observation lines -/
 
@@ -918,8 +930,8 @@ private def haRelations (aBefore : List ByteArray) (bBefore : List ByteArray)
   let oneInFlightOk := aBefore == aSent.take 1
   let resumedOk := aAfter == aSent
   let recorded := handlerTidsA ++ handlerTidsB
-  let allOffOwner := recorded.all (fun tid => tid != ownerTid)
-  let offOwnerOk := !handlerTidsA.isEmpty && !handlerTidsB.isEmpty && allOffOwner
+  let allOnWorker := recorded.all (fun tid => tid == ownerTid)
+  let onWorkerOk := !handlerTidsA.isEmpty && !handlerTidsB.isEmpty && allOnWorker
   [ { name := "sibling-progress-during-park",
       holds := siblingOk,
       detail := s!"while A was parked, B recorded {bBefore.length} deliveries \
@@ -931,11 +943,11 @@ message {repr (aSent.take 1)}" },
     { name := "resumed-after-release",
       holds := resumedOk,
       detail := s!"after release A recorded {repr aAfter}; expected the sent sequence {repr aSent}" },
-    { name := "handler-steps-off-owner-lane",
-      holds := offOwnerOk,
+    { name := "handler-steps-on-connection-worker",
+      holds := onWorkerOk,
       detail := s!"recorded handler step thread ids A = {repr handlerTidsA}, \
-B = {repr handlerTidsB}; connection owner thread id = {ownerTid}; every recorded handler step \
-differs from the owner thread = {allOffOwner}" } ]
+B = {repr handlerTidsB}; connection worker thread id = {ownerTid}; every recorded handler step \
+equals the connection worker thread = {allOnWorker}" } ]
 
 /-- The HA scenario body: subscribe A (parking handler) and B (recording
 handler), wait for A's park, run B's deliveries and a public flush while A is
@@ -1027,21 +1039,29 @@ private def runHa : IO UInt32 := do
   | .error error => haSetupFailure s!"the scenario computation failed: {error}"
   | .ok relations => reportHa relations
 
-/-! ## `HB` — a blocking handler releases the connection lane -/
+/-! ## `HB` — a blocking handler occupies its own connection worker -/
 
 /-- Subscription A's subject for the blocking-handler scenario. -/
 private def hbSubjectA : String := "dispatch.hb.a"
 
-/-- Subscription B's subject for the blocking-handler scenario. -/
+/-- Subscription B's subject on the same worker connection as A. -/
 private def hbSubjectB : String := "dispatch.hb.b"
 
-/-- The payload sequence the peer sends for subscription A: its first frame on
-subscription registration and its second after A's handler enters the gate. -/
+/-- Subscription C's subject on the separate control worker's connection. -/
+private def hbControlSubject : String := "dispatch.hb.control"
+
+/-- The payload sequence the peer sends for subscription A. -/
 private def hbPayloadsA : List String := ["hb-a-1", "hb-a-2"]
 
-/-- The payload sequence the peer sends for subscription B after A's handler
-enters the gate. -/
+/-- The payload sequence the peer sends for subscription B. -/
 private def hbPayloadsB : List String := ["hb-b-1", "hb-b-2"]
+
+/-- The payload the peer sends for the control subscription C. -/
+private def hbControlPayloads : List String := ["hb-c-1"]
+
+/-- The paced bound for the sibling and control samples taken while A is
+blocked; expiry leaves the sampled values to the relations. -/
+private def hbPacingBoundMs : Nat := 3000
 
 /-- Decode recorded payloads as their UTF-8 text for sequence comparison. -/
 private def hbDecode (payloads : List ByteArray) : List String :=
@@ -1075,72 +1095,103 @@ private def hbResolvePlain {α : Type} (cell : Task.Join α)
   let _ ← Task.Join.resolveFirst? cell push value
   pure ()
 
-/-- A controlled loopback peer for the HB scenario. It greets, answers the
-handshake, sends A's first frame once both subscriptions are registered, waits
-for A's handler to enter the blocking gate, then sends B's frames and A's second
-frame and resolves `bFramesSent`. -/
+/-- A controlled loopback peer for the HB scenario. It serves two connections:
+connection A carries subscriptions A and B, and connection C carries the
+control subscription. It greets each connection, answers the handshake, sends
+A's first frame once both A-subject subscriptions are recorded, awaits A's
+blocking entry, then writes B's frames and A's second frame on connection A
+and the control frame on connection C and resolves `framesSent`. -/
 private structure HbPeer where
   listener : Runtime.Listener
   port : UInt16
   /-- Resolved by A's handler as it enters the blocking gate. -/
   entered : Task.Join Unit
   /-- Resolved by the peer after it writes the post-entry frames. -/
-  bFramesSent : Task.Join Unit
+  framesSent : Task.Join Unit
+  /-- Resolved by the control connection after it writes its frame. -/
+  controlFrameSent : Task.Join Unit
 
 /-- Bind a loopback listener on an ephemeral port. Nothing is served until
 `serve` runs on the scenario's carrier loop. -/
-private def HbPeer.start (entered bFramesSent : Task.Join Unit) : IO HbPeer := do
+private def HbPeer.start (entered framesSent : Task.Join Unit) : IO HbPeer := do
   let listener ← Runtime.Listener.bind (Runtime.loopback 0)
   let port ← match ← Runtime.Listener.sockName listener with
     | .v4 addr => pure addr.port
     | .v6 _ =>
       throw (IO.userError "ContractDispatch: the HB loopback listener was bound to an IPv6 address")
-  return { listener, port, entered, bFramesSent }
+  let controlFrameSent ← (Task.Join.new : IO (Task.Join Unit))
+  return { listener, port, entered, framesSent, controlFrameSent }
 
-/-- Read the client's command lines. The handshake `PING` is answered with
-`PONG`; once both HB subscriptions are registered the peer writes A's first
-frame, awaits `entered`, writes B's frames and A's second frame, resolves
-`bFramesSent`, and keeps reading until the client closes. -/
+/-- Read the client's command lines on one accepted connection. The A
+connection records the A and B subscription ids, sends A's first frame once
+both are present, awaits A's blocking entry, writes B's frames and A's second
+frame, awaits the control connection's frame, and resolves `framesSent`. The
+control connection waits for A's blocking entry, writes the control frame, and
+resolves `controlFrameSent`. -/
 private partial def HbPeer.readCommands (p : HbPeer) (hooks : Runtime.Hooks)
-    (conn : Runtime.Conn) (sidA? sidB? : Option String) (aFirstSent : Bool)
-    (buffer : ByteArray) : Task.EAsync IO.Error Unit := do
+    (conn : Runtime.Conn) (sidA? sidB? sidC? : Option String)
+    (aFirstSent tailSent cSent : Bool) (buffer : ByteArray) :
+    Task.EAsync IO.Error Unit := do
   match splitPeerLine buffer with
   | some (line, rest) =>
     if line.startsWith "CONNECT " then
-      HbPeer.readCommands p hooks conn sidA? sidB? aFirstSent rest
+      HbPeer.readCommands p hooks conn sidA? sidB? sidC? aFirstSent tailSent cSent rest
     else if line == "PING" then do
       let _ ← Runtime.Conn.send conn hooks peerPongLine
-      HbPeer.readCommands p hooks conn sidA? sidB? aFirstSent rest
+      HbPeer.readCommands p hooks conn sidA? sidB? sidC? aFirstSent tailSent cSent rest
     else if line.startsWith "SUB " then
       match haParseSub line with
       | some (subject, sid) =>
         if subject == hbSubjectA then
-          HbPeer.readCommands p hooks conn (some sid) sidB? aFirstSent rest
-        else if subject == hbSubjectB then
-          match sidA? with
-          | some aSid =>
-            if !aFirstSent then do
-              HaPeer.sendFrames hooks conn hbSubjectA aSid (hbPayloadsA.take 1)
+          if tailSent then
+            HbPeer.readCommands p hooks conn (some sid) sidB? sidC? aFirstSent tailSent cSent rest
+          else
+            match sidB? with
+            | some bSid => do
+              let _ ← HaPeer.sendFrames hooks conn hbSubjectA sid (hbPayloadsA.take 1)
               let _ ← awaitCell p.entered
-              HaPeer.sendFrames hooks conn hbSubjectB sid hbPayloadsB
-              HaPeer.sendFrames hooks conn hbSubjectA aSid (hbPayloadsA.drop 1)
-              resolveOnce p.bFramesSent
-              HbPeer.readCommands p hooks conn sidA? (some sid) true rest
-            else
-              HbPeer.readCommands p hooks conn sidA? (some sid) aFirstSent rest
-          | none =>
-            HbPeer.readCommands p hooks conn sidA? (some sid) aFirstSent rest
+              let _ ← HaPeer.sendFrames hooks conn hbSubjectB bSid hbPayloadsB
+              let _ ← HaPeer.sendFrames hooks conn hbSubjectA sid (hbPayloadsA.drop 1)
+              let _ ← awaitCell p.controlFrameSent
+              let _ ← resolveOnce p.framesSent
+              HbPeer.readCommands p hooks conn (some sid) sidB? sidC? true true cSent rest
+            | none =>
+              HbPeer.readCommands p hooks conn (some sid) sidB? sidC? aFirstSent tailSent cSent rest
+        else if subject == hbSubjectB then
+          if tailSent then
+            HbPeer.readCommands p hooks conn sidA? (some sid) sidC? aFirstSent tailSent cSent rest
+          else
+            match sidA? with
+            | some aSid => do
+              let _ ← HaPeer.sendFrames hooks conn hbSubjectA aSid (hbPayloadsA.take 1)
+              let _ ← awaitCell p.entered
+              let _ ← HaPeer.sendFrames hooks conn hbSubjectB sid hbPayloadsB
+              let _ ← HaPeer.sendFrames hooks conn hbSubjectA aSid (hbPayloadsA.drop 1)
+              let _ ← awaitCell p.controlFrameSent
+              let _ ← resolveOnce p.framesSent
+              HbPeer.readCommands p hooks conn sidA? (some sid) sidC? true true cSent rest
+            | none =>
+              HbPeer.readCommands p hooks conn sidA? (some sid) sidC? aFirstSent tailSent cSent rest
+        else if subject == hbControlSubject then
+          if cSent then
+            HbPeer.readCommands p hooks conn sidA? sidB? (some sid) aFirstSent tailSent cSent rest
+          else do
+            let _ ← awaitCell p.entered
+            let _ ← HaPeer.sendFrames hooks conn hbControlSubject sid hbControlPayloads
+            let _ ← resolveOnce p.controlFrameSent
+            HbPeer.readCommands p hooks conn sidA? sidB? (some sid) aFirstSent tailSent true rest
         else
-          HbPeer.readCommands p hooks conn sidA? sidB? aFirstSent rest
+          HbPeer.readCommands p hooks conn sidA? sidB? sidC? aFirstSent tailSent cSent rest
       | none =>
-        HbPeer.readCommands p hooks conn sidA? sidB? aFirstSent rest
+        HbPeer.readCommands p hooks conn sidA? sidB? sidC? aFirstSent tailSent cSent rest
     else
-      HbPeer.readCommands p hooks conn sidA? sidB? aFirstSent rest
+      HbPeer.readCommands p hooks conn sidA? sidB? sidC? aFirstSent tailSent cSent rest
   | none =>
     match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
     | .ok none => pure ()
     | .ok (some bytes) =>
-      HbPeer.readCommands p hooks conn sidA? sidB? aFirstSent (buffer ++ bytes)
+      HbPeer.readCommands p hooks conn sidA? sidB? sidC? aFirstSent tailSent cSent
+        (buffer ++ bytes)
     | .error _ => pure ()
 
 /-- Serve one accepted connection: greet with `INFO` and read the client's
@@ -1148,7 +1199,7 @@ commands. -/
 private def HbPeer.serveConnection (p : HbPeer) (hooks : Runtime.Hooks)
     (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
   let _ ← Runtime.Conn.send conn hooks peerInfoLine
-  HbPeer.readCommands p hooks conn none none false ByteArray.empty
+  HbPeer.readCommands p hooks conn none none none false false false ByteArray.empty
 
 /-- Accept connections until the runtime stops, serving each on its own task. -/
 private partial def HbPeer.serve (p : HbPeer) (hooks : Runtime.Hooks) :
@@ -1182,10 +1233,10 @@ private def hbHandlerA (gate : NatsTransportLeanInTest.DispatchPeers.SpinGate)
         pure ()
       else pure ()
 
-/-- The HB host program, driven on the episode executor's worker 0: start one
-episode against the loopback peer, register the two bound subscriptions, signal
-setup, wait for the driver's finish signal, then close the episode. -/
-private def hbHostProgram (executor : Sched.Executor LeanIn.Task.Item 1024)
+/-- Worker A's program: start one episode on the worker's executor, register
+the blocking subscription A and the sibling subscription B on that same
+connection, signal setup, wait for the driver's finish signal, then close. -/
+private def hbWorkerAProgram (executor : Sched.Executor LeanIn.Task.Item 1024)
     (port : UInt16) (gate : NatsTransportLeanInTest.DispatchPeers.SpinGate)
     (pushM : LeanIn.Task.Item → BaseIO Unit)
     (logA logB : Std.Mutex (List Nats.Msg))
@@ -1202,7 +1253,7 @@ private def hbHostProgram (executor : Sched.Executor LeanIn.Task.Item 1024)
         SubscriptionAffinity.bound)
     let _sidB ← hbLiftDispatch
       (Episode.subscribeWithHandler episode hbSubjectB
-        (NatsTransportLeanInTest.DispatchPeers.recordingHandlerReachingPush logB 1
+        (NatsTransportLeanInTest.DispatchPeers.recordingHandlerReachingPush logB 2
           bDelivered pushM)
         SubscriptionAffinity.bound)
     hbResolveWith setupCell pushM (.ok ())
@@ -1214,100 +1265,181 @@ private def hbHostProgram (executor : Sched.Executor LeanIn.Task.Item 1024)
     hbResolveWith setupCell pushM (.error (toString error))
     hbResolveWith hostDone pushM (.error (toString error))
 
-/-- Run the HB host program on its own dedicated carrier thread and executor. -/
-private def hbHostRun (executor : Sched.Executor LeanIn.Task.Item 1024)
-    (port : UInt16) (gate : NatsTransportLeanInTest.DispatchPeers.SpinGate)
+/-- Worker C's program: start one episode on the control worker's executor,
+register the control subscription C, signal setup, wait for the driver's
+finish signal, then close. -/
+private def hbWorkerCProgram (executor : Sched.Executor LeanIn.Task.Item 1024)
+    (port : UInt16)
     (pushM : LeanIn.Task.Item → BaseIO Unit)
-    (logA logB : Std.Mutex (List Nats.Msg))
-    (aResumed aSecond bDelivered : Task.Join Unit)
+    (logC : Std.Mutex (List Nats.Msg))
+    (cDelivered : Task.Join Unit)
     (setupCell : Task.Join (Except String Unit))
     (finishCell : Task.Join Unit)
-    (hostDone : Task.Join (Except String Unit)) : IO Unit := do
+    (hostDone : Task.Join (Except String Unit)) : Task.EAsync IO.Error Unit := do
+  try
+    let episode ← hbLiftDispatch
+      (Nats.Transport.LeanIn.Dispatch.start executor (hbConfig port))
+    let _sidC ← hbLiftDispatch
+      (Episode.subscribeWithHandler episode hbControlSubject
+        (NatsTransportLeanInTest.DispatchPeers.recordingHandlerReachingPush logC 1
+          cDelivered pushM)
+        SubscriptionAffinity.bound)
+    hbResolveWith setupCell pushM (.ok ())
+    let _ ← awaitCell finishCell
+    let _ ← hbLiftDispatch (Episode.close episode)
+    let _ ← hbLiftDispatch (Episode.waitClosed episode)
+    hbResolveWith hostDone pushM (.ok ())
+  catch error =>
+    hbResolveWith setupCell pushM (.error (toString error))
+    hbResolveWith hostDone pushM (.error (toString error))
+
+/-- Run one worker host program on its own dedicated carrier thread and
+executor, resolving the setup and host-done cells with the error when the
+carrier loop fails. -/
+private def hbHostEntry (executor : Sched.Executor LeanIn.Task.Item 1024)
+    (setupCell hostDone : Task.Join (Except String Unit))
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (program : Task.EAsync IO.Error Unit) : IO Unit := do
   let outcome : Except IO.Error Unit ←
     try
       Runtime.withCarrierLoop fun loop =>
-        Runtime.runOn loop executor
-          (hbHostProgram executor port gate pushM logA logB aResumed aSecond bDelivered
-            setupCell finishCell hostDone)
+        Runtime.runOn loop executor program
     catch error => pure (.error error)
   match outcome with
   | .ok () => pure ()
   | .error error =>
-    hbResolvePlain setupCell pushM (.error (toString error))
-    hbResolvePlain hostDone pushM (.error (toString error))
+    hbResolvePlain setupCell push (.error (toString error))
+    hbResolvePlain hostDone push (.error (toString error))
 
 /-- Wait bounded on an observation cell, returning whether it resolved within
-the setup bound. Used for the HB pacing wait, where a sibling that never
-delivers while A is blocked is the behavior under observation rather than a
-setup failure. -/
-private def hbAwaitSignal (clock : Runtime.Clock) (cell : Task.Join Unit) :
+the pacing bound. Used for the sibling and control samples taken while A is
+blocked, where an unresolved cell is the behavior under observation rather
+than a setup failure. -/
+private def hbWaitPaced {α : Type} (clock : Runtime.Clock) (cell : Task.Join α) :
     Task.EAsync IO.Error Bool := do
-  match ← withWatchdog clock (awaitCell cell) with
+  let action : Task.EAsync IO.Error α := awaitCell cell
+  let raced : Task.EAsync IO.Error (Option (Except IO.Error α)) :=
+    Task.EAsync.ofAsync
+      (Runtime.Time.withTimeout clock
+        (Std.Time.Millisecond.Offset.ofNat hbPacingBoundMs) action)
+  match ← raced with
   | none => pure false
-  | some (.ok ()) => pure true
+  | some (.ok _) => pure true
   | some (.error error) => throw error
 
-/-- Build the HB relations from the deliveries sampled while A was blocked,
-whether A's handler had completed before release, and A's final delivery
-sequence. -/
-private def hbRelations (sampledB : List String) (aCompletedBeforeRelease : Bool)
-    (finalA : List String) : List Relation :=
-  let bOwn := sampledB.all (fun payload => hbPayloadsB.contains payload)
-  let siblingOk := !sampledB.isEmpty && bOwn
-  let resumesOk := !aCompletedBeforeRelease && finalA == hbPayloadsA
-  [ { name := "blocking-handler-sibling-progress",
-      holds := siblingOk,
-      detail := s!"while A was blocked, B recorded {sampledB.length} deliveries \
-{repr sampledB}; expected at least one of B's own frames {repr hbPayloadsB} \
-(all B-owned = {bOwn})" },
-    { name := "blocking-handler-resumes",
-      holds := resumesOk,
-      detail := s!"A completed before release = {aCompletedBeforeRelease}; A recorded \
-{repr finalA}; expected A to complete after release and record {repr hbPayloadsA}" } ]
+/-- Await one worker host's setup cell under the watchdog bound. -/
+private def hbAwaitSetup (clock : Runtime.Clock)
+    (cell : Task.Join (Except String Unit)) (label : String) :
+    Task.EAsync IO.Error Unit := do
+  match ← withWatchdog clock (awaitCell cell) with
+  | none => throw (IO.userError
+      s!"ContractDispatch: the HB {label} episode setup did not complete within the watchdog bound")
+  | some (.ok (.ok ())) => pure ()
+  | some (.ok (.error message)) => throw (IO.userError
+      s!"ContractDispatch: the HB {label} episode setup failed: {message}")
+  | some (.error error) => throw error
+
+/-- Await one worker host's close completion under the watchdog bound. -/
+private def hbAwaitHostClose (clock : Runtime.Clock)
+    (cell : Task.Join (Except String Unit)) (label : String) :
+    Task.EAsync IO.Error Unit := do
+  match ← withWatchdog clock (awaitCell cell) with
+  | none => throw (IO.userError
+      s!"ContractDispatch: the HB {label} episode close did not complete within the watchdog bound")
+  | some (.ok (.ok ())) => pure ()
+  | some (.ok (.error message)) => throw (IO.userError
+      s!"ContractDispatch: the HB {label} episode close failed: {message}")
+  | some (.error error) => throw error
+
+/-- Build the HB relations from the samples taken while A's blocking handler
+was held and the delivery state after release. -/
+private def hbRelations (sampledB sampledC : List String)
+    (aResumedBefore aSecondBefore cCompletedBefore : Bool)
+    (bPaced cPaced : Bool)
+    (finalA finalB finalC : List String)
+    (aResumedAfter aSecondAfter cCompletedAfter : Bool) : List Relation :=
+  let aHeld := !aResumedBefore && !aSecondBefore
+  let siblingBlocked := sampledB.isEmpty && aHeld
+  let aAndBAfter := aResumedAfter && aSecondAfter &&
+    finalA == hbPayloadsA && finalB == hbPayloadsB
+  let workerLocalOk := siblingBlocked && aAndBAfter
+  let controlDuringBlock := sampledC == hbControlPayloads && cCompletedBefore && aHeld
+  let controlAfter := finalC == sampledC && aResumedAfter && aSecondAfter &&
+    cCompletedAfter
+  let crossWorkerOk := controlDuringBlock && controlAfter
+  [ { name := "worker-local-sibling-blocked-during-block",
+      holds := workerLocalOk,
+      detail := s!"while A was blocked: B recorded {repr sampledB} (pacing wait resolved = \
+{bPaced}), A resumed = {aResumedBefore}, A second delivery = {aSecondBefore}; after release: \
+A resumed = {aResumedAfter}, A second delivery = {aSecondAfter}, A recorded {repr finalA}, \
+B recorded {repr finalB}; expected B empty and A incomplete while blocked, then A \
+{repr hbPayloadsA} and B {repr hbPayloadsB}" },
+    { name := "cross-worker-progress-during-block",
+      holds := crossWorkerOk,
+      detail := s!"while A was blocked: C recorded {repr sampledC} (pacing wait resolved = \
+{cPaced}), C completion cell resolved = {cCompletedBefore}, A resumed = {aResumedBefore}, \
+A second delivery = {aSecondBefore}; after release: C recorded {repr finalC}, C completion \
+cell resolved = {cCompletedAfter}, A resumed = {aResumedAfter}, A second delivery = \
+{aSecondAfter}; expected C {repr hbControlPayloads} while A is incomplete and the same C \
+delivery after A completes" } ]
 
 /-- The HB scenario body, driven on the peer-and-driver executor: start the
-peer, await setup, await A's blocking entry, await the peer's post-entry frames,
-wait bounded for B's first delivery while A is still blocked, sample B's
-deliveries, release A, await resumption and A's delivery, close, and report. -/
+peer, await both worker setups and A's blocking entry, sample B's deliveries
+and C's delivery while A is held, release A, await resumption, A's second
+delivery, B's deliveries and C's delivery, close both workers, and report. -/
 private def hbBody (peer : HbPeer)
     (gate : NatsTransportLeanInTest.DispatchPeers.SpinGate)
-    (pushH : LeanIn.Task.Item → BaseIO Unit)
-    (logA logB : Std.Mutex (List Nats.Msg))
-    (aResumed aSecond bDelivered : Task.Join Unit)
-    (setupCell : Task.Join (Except String Unit))
-    (finishCell : Task.Join Unit)
-    (hostDone : Task.Join (Except String Unit))
+    (pushA pushC : LeanIn.Task.Item → BaseIO Unit)
+    (logA logB logC : Std.Mutex (List Nats.Msg))
+    (aResumed aSecond bDelivered cDelivered : Task.Join Unit)
+    (setupA setupC : Task.Join (Except String Unit))
+    (finishA finishC : Task.Join Unit)
+    (hostDoneA hostDoneC : Task.Join (Except String Unit))
     (hooks : Runtime.Hooks) (clock : Runtime.Clock) :
     Task.EAsync IO.Error (List Relation) := do
   let _ ← Task.MonadAsync.spawn (HbPeer.serve peer hooks)
-  match ← withWatchdog clock (awaitCell setupCell) with
-  | none => throw (IO.userError
-      "ContractDispatch: the HB episode setup did not complete within the watchdog bound")
-  | some (.ok (.ok ())) => pure ()
-  | some (.ok (.error message)) => throw (IO.userError
-      s!"ContractDispatch: the HB episode setup failed: {message}")
-  | some (.error error) => throw error
+  let _ ← hbAwaitSetup clock setupA "worker A"
+  let _ ← hbAwaitSetup clock setupC "worker C"
   let _ ← arAwaitBounded clock gate.entered "blocking handler entry"
-  let _ ← arAwaitBounded clock peer.bFramesSent "peer B-frame send"
-  let _ ← hbAwaitSignal clock bDelivered
+  let _ ← arAwaitBounded clock peer.framesSent "peer frame send"
+  let bPaced ← hbWaitPaced clock bDelivered
+  let cPaced ← hbWaitPaced clock cDelivered
   let sampledB ← arLiftIO (NatsTransportLeanInTest.DispatchPeers.recordedPayloads logB)
-  let aCompletedBefore ← arLiftIO (do
+  let sampledC ← arLiftIO (NatsTransportLeanInTest.DispatchPeers.recordedPayloads logC)
+  let aResumedBefore ← arLiftIO (do
     let value? ← Task.Join.value? aResumed
+    pure value?.isSome)
+  let aSecondBefore ← arLiftIO (do
+    let value? ← Task.Join.value? aSecond
+    pure value?.isSome)
+  let cCompletedBefore ← arLiftIO (do
+    let value? ← Task.Join.value? cDelivered
     pure value?.isSome)
   let _ ← arLiftIO (NatsTransportLeanInTest.DispatchPeers.SpinGate.release gate)
   let _ ← arAwaitBounded clock aResumed "blocking handler resumption"
   let _ ← arAwaitBounded clock aSecond "A second delivery"
   let _ ← arAwaitBounded clock bDelivered "B delivery after release"
+  let _ ← arAwaitBounded clock cDelivered "C delivery after release"
   let finalA ← arLiftIO (NatsTransportLeanInTest.DispatchPeers.recordedPayloads logA)
-  hbResolveWith finishCell pushH ()
-  match ← withWatchdog clock (awaitCell hostDone) with
-  | none => throw (IO.userError
-      "ContractDispatch: the HB episode close did not complete within the watchdog bound")
-  | some (.ok (.ok ())) => pure ()
-  | some (.ok (.error message)) => throw (IO.userError
-      s!"ContractDispatch: the HB episode close failed: {message}")
-  | some (.error error) => throw error
-  pure (hbRelations (hbDecode sampledB) aCompletedBefore (hbDecode finalA))
+  let finalB ← arLiftIO (NatsTransportLeanInTest.DispatchPeers.recordedPayloads logB)
+  let finalC ← arLiftIO (NatsTransportLeanInTest.DispatchPeers.recordedPayloads logC)
+  let aResumedAfter ← arLiftIO (do
+    let value? ← Task.Join.value? aResumed
+    pure value?.isSome)
+  let aSecondAfter ← arLiftIO (do
+    let value? ← Task.Join.value? aSecond
+    pure value?.isSome)
+  let cCompletedAfter ← arLiftIO (do
+    let value? ← Task.Join.value? cDelivered
+    pure value?.isSome)
+  let _ ← hbResolveWith finishA pushA ()
+  let _ ← hbResolveWith finishC pushC ()
+  let _ ← hbAwaitHostClose clock hostDoneA "worker A"
+  let _ ← hbAwaitHostClose clock hostDoneC "worker C"
+  pure (hbRelations (hbDecode sampledB) (hbDecode sampledC)
+    aResumedBefore aSecondBefore cCompletedBefore bPaced cPaced
+    (hbDecode finalA) (hbDecode finalB) (hbDecode finalC)
+    aResumedAfter aSecondAfter cCompletedAfter)
 
 /-- Report the HB relations with `HB|` lines and the result line. -/
 private def reportHb (relations : List Relation) : IO UInt32 := do
@@ -1337,41 +1469,58 @@ private def hbAwaitHostTask (task : _root_.Task (Except IO.Error Unit)) : IO Uni
 /-- The `hb` selector. -/
 private def runHb : IO UInt32 := do
   let executorM ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let executorH ← Sched.Executor.new LeanIn.Task.Item 1024 1
+  let executorA ← Sched.Executor.new LeanIn.Task.Item 1024 1
+  let executorC ← Sched.Executor.new LeanIn.Task.Item 1024 1
   let hooks ← Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let gate ← NatsTransportLeanInTest.DispatchPeers.SpinGate.new
   let logA ← Std.Mutex.new ([] : List Nats.Msg)
   let logB ← Std.Mutex.new ([] : List Nats.Msg)
+  let logC ← Std.Mutex.new ([] : List Nats.Msg)
   let aResumed ← (Task.Join.new : IO (Task.Join Unit))
   let aSecond ← (Task.Join.new : IO (Task.Join Unit))
   let bDelivered ← (Task.Join.new : IO (Task.Join Unit))
-  let bFramesSent ← (Task.Join.new : IO (Task.Join Unit))
-  let setupCell ← (Task.Join.new : IO (Task.Join (Except String Unit)))
-  let finishCell ← (Task.Join.new : IO (Task.Join Unit))
-  let hostDone ← (Task.Join.new : IO (Task.Join (Except String Unit)))
+  let cDelivered ← (Task.Join.new : IO (Task.Join Unit))
+  let framesSent ← (Task.Join.new : IO (Task.Join Unit))
+  let setupA ← (Task.Join.new : IO (Task.Join (Except String Unit)))
+  let setupC ← (Task.Join.new : IO (Task.Join (Except String Unit)))
+  let finishA ← (Task.Join.new : IO (Task.Join Unit))
+  let finishC ← (Task.Join.new : IO (Task.Join Unit))
+  let hostDoneA ← (Task.Join.new : IO (Task.Join (Except String Unit)))
+  let hostDoneC ← (Task.Join.new : IO (Task.Join (Except String Unit)))
   let pushM := Runtime.sharedPush executorM
-  let pushH := Runtime.sharedPush executorH
+  let pushA := Runtime.sharedPush executorA
+  let pushC := Runtime.sharedPush executorC
   let outcome : Except IO.Error (List Relation) ←
     try
       try
         Runtime.withCarrierLoop fun loopM => do
-          let peer ← HbPeer.start gate.entered bFramesSent
-          let hostTask ← IO.asTask
-            (hbHostRun executorH peer.port gate pushM logA logB aResumed aSecond bDelivered
-              setupCell finishCell hostDone)
+          let peer ← HbPeer.start gate.entered framesSent
+          let hostTaskA ← IO.asTask
+            (hbHostEntry executorA setupA hostDoneA pushM
+              (hbWorkerAProgram executorA peer.port gate pushM logA logB
+                aResumed aSecond bDelivered setupA finishA hostDoneA))
+            _root_.Task.Priority.dedicated
+          let hostTaskC ← IO.asTask
+            (hbHostEntry executorC setupC hostDoneC pushM
+              (hbWorkerCProgram executorC peer.port pushM logC cDelivered
+                setupC finishC hostDoneC))
             _root_.Task.Priority.dedicated
           let relationsOutcome : Except IO.Error (List Relation) ←
             try
               let result ← Runtime.runOn loopM executorM
-                (hbBody peer gate pushH logA logB aResumed aSecond bDelivered
-                  setupCell finishCell hostDone hooks clock)
-              hbAwaitHostTask hostTask
+                (hbBody peer gate pushA pushC logA logB logC
+                  aResumed aSecond bDelivered cDelivered
+                  setupA setupC finishA finishC hostDoneA hostDoneC hooks clock)
+              hbAwaitHostTask hostTaskA
+              hbAwaitHostTask hostTaskC
               pure result
             catch error =>
               NatsTransportLeanInTest.DispatchPeers.SpinGate.release gate
-              hbResolvePlain finishCell pushH ()
-              hbAwaitHostTask hostTask
+              hbResolvePlain finishA pushA ()
+              hbResolvePlain finishC pushC ()
+              hbAwaitHostTask hostTaskA
+              hbAwaitHostTask hostTaskC
               pure (Except.error error)
           pure relationsOutcome
       finally
@@ -1464,7 +1613,7 @@ relation. -/
 private def hcTakeBounded (clock : Runtime.Clock) (subscription : PullSubscription) :
     Task.EAsync IO.Error (Option Nats.Msg) := do
   let action : Task.EAsync IO.Error (Option Nats.Msg) :=
-    Task.EAsync.ofAsync (PullSubscription.take subscription)
+    hbLiftDispatch (pullTakeEAsync subscription)
   match ← withWatchdog clock action with
   | none =>
     throw (IO.userError
@@ -1476,7 +1625,7 @@ private def hcTakeBounded (clock : Runtime.Clock) (subscription : PullSubscripti
 private def hcAckBounded (clock : Runtime.Clock) (subscription : PullSubscription) :
     Task.EAsync IO.Error Unit := do
   let action : Task.EAsync IO.Error Unit :=
-    Task.EAsync.ofAsync (PullSubscription.ack subscription)
+    hbLiftDispatch (pullAckEAsync subscription)
   match ← withWatchdog clock action with
   | none =>
     throw (IO.userError
@@ -1674,7 +1823,7 @@ relation. -/
 private def hwTakeBounded (clock : Runtime.Clock) (subscription : PullSubscription) :
     Task.EAsync IO.Error (Option Nats.Msg) := do
   let action : Task.EAsync IO.Error (Option Nats.Msg) :=
-    Task.EAsync.ofAsync (PullSubscription.take subscription)
+    hbLiftDispatch (pullTakeEAsync subscription)
   match ← withWatchdog clock action with
   | none =>
     throw (IO.userError
@@ -1686,7 +1835,7 @@ private def hwTakeBounded (clock : Runtime.Clock) (subscription : PullSubscripti
 private def hwAckBounded (clock : Runtime.Clock) (subscription : PullSubscription) :
     Task.EAsync IO.Error Unit := do
   let action : Task.EAsync IO.Error Unit :=
-    Task.EAsync.ofAsync (PullSubscription.ack subscription)
+    hbLiftDispatch (pullAckEAsync subscription)
   match ← withWatchdog clock action with
   | none =>
     throw (IO.userError
@@ -2448,12 +2597,13 @@ private def hqMemberRun {cap : Nat} (tag : String) (port : UInt16)
     IO.Promise.resolve (.error message) closed
 
 /-- Start the caller's public client on its own carrier loop. -/
-private def hqCallerStart (port : UInt16) :
+private def hqCallerStart {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (port : UInt16) :
     Task.EAsync IO.Error Nats.Transport.LeanIn.Client := do
   let config : Nats.Transport.LeanIn.Config :=
     { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000,
       inboxId := "dispatch-hq-caller", allowReconnect := false }
-  match ← hqCaptureClient (Nats.Transport.LeanIn.Client.start config) with
+  match ← hqCaptureClient (Nats.Transport.LeanIn.Client.startOn executor config) with
   | .error error =>
     throw (IO.userError s!"the caller client did not start: {error.message}")
   | .ok client => pure client
@@ -2489,7 +2639,7 @@ private def hqCallerRun {cap : Nat} (port : UInt16)
       IO.Promise.resolve result started
   let outcome : Except String Unit ← try
       Runtime.withCarrierLoop fun loop => do
-        let startResult ← Runtime.runOn loop executor (hqCallerStart port)
+        let startResult ← Runtime.runOn loop executor (hqCallerStart executor port)
         match startResult with
         | .error error =>
           let message := s!"the caller carrier failed: {error}"
@@ -3905,314 +4055,186 @@ private def runShared : IO UInt32 := do
   | .error error => sharedSetupFailure s!"the scenario computation failed: {error}"
   | .ok relations => reportShared relations
 
-/-! ## `HOFF-SOURCE` — source-conformance absence of the replaced handoff scaffolding -/
+/-! ## `WORKER-SOURCE` — retirement/source conformance over the owned sources -/
 
-/-- The two owned source files the detector reads relative to the package root. -/
-private def hoffSourceDispatchPath : String := "NatsTransport/LeanIn/Dispatch.lean"
-private def hoffSourceServicePath : String := "NatsTransport/LeanIn/Service.lean"
+/-- The three owned source files the detector reads relative to the package
+root. -/
+private def workerSourceServicePath : String := "NatsTransport/LeanIn/Service.lean"
+private def workerSourceClientPath : String := "NatsTransport/LeanIn/Client.lean"
+private def workerSourceDispatchPath : String := "NatsTransport/LeanIn/Dispatch.lean"
 
 /-- Read one source file, turning an IO failure into a setup message. -/
-private def hoffSourceReadSource (path : String) : IO (Except String String) := do
+private def workerSourceReadSource (path : String) : IO (Except String String) := do
   try
     pure (.ok (← IO.FS.readFile path))
   catch error =>
     pure (.error s!"cannot read {path}: {error}")
 
 /-- Count literal occurrences of `needle` in `text`. -/
-private def hoffSourceOccurrences (text needle : String) : Nat :=
+private def workerSourceOccurrences (text needle : String) : Nat :=
   if needle.isEmpty then 0 else (text.splitOn needle).length - 1
 
-/-- Whether every pattern occurs zero times in both source files. -/
-private def hoffSourceAbsentBoth (dispatch service : String) (patterns : List String) : Bool :=
-  patterns.all (fun pattern =>
-    hoffSourceOccurrences dispatch pattern == 0 &&
-      hoffSourceOccurrences service pattern == 0)
+/-- Literal occurrence counts for one token set. -/
+private def workerSourceCounts (text : String) (needles : List String) :
+    List (String × Nat) :=
+  needles.map (fun needle => (needle, workerSourceOccurrences text needle))
 
-/-- Render per-file occurrence counts for one pattern set. -/
-private def hoffSourceRenderBoth (dispatch service : String) (patterns : List String) : String :=
-  String.intercalate ", " (patterns.map fun pattern =>
-    s!"{repr pattern}: Dispatch.lean={hoffSourceOccurrences dispatch pattern}, \
-Service.lean={hoffSourceOccurrences service pattern}")
+/-- Render per-literal counts for one token set. -/
+private def workerSourceRenderCounts (counts : List (String × Nat)) : String :=
+  String.intercalate ", " (counts.map fun entry => s!"{repr entry.1}={entry.2}")
 
-/-- Render occurrence counts for retained anchor tokens. -/
-private def hoffSourceRenderPresence (text : String) (anchors : List String) : String :=
-  String.intercalate ", " (anchors.map fun anchor =>
-    s!"{repr anchor}={hoffSourceOccurrences text anchor}")
+/-- Build an absence relation from one file's literal counts. -/
+private def workerSourceAbsentRelation (name file : String) (text : String)
+    (needles : List String) : Relation :=
+  let counts := workerSourceCounts text needles
+  { name := name,
+    holds := counts.all (fun entry => entry.2 == 0),
+    detail := s!"{file}: {workerSourceRenderCounts counts}" }
 
-/-- Render one HOFF-SOURCE relation line. -/
-private def hoffSourceRenderRelation (relation : Relation) : String :=
-  s!"HOFF-SOURCE|{relation.name}|{if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
+/-- Check one file's retained anchors and render the counts. -/
+private def workerSourcePresentCheck (file : String) (text : String)
+    (anchors : List String) : Bool × String :=
+  let counts := workerSourceCounts text anchors
+  (counts.all (fun entry => entry.2 > 0),
+   s!"{file}: {workerSourceRenderCounts counts}")
 
-/-- The `hoff-source` selector: reads the two owned source files and checks the
-replaced hand-built scaffolding tokens are absent while retained public anchors
-are present on the same literal detector. -/
-private def runHoffSource : IO UInt32 := do
-  let dispatchResult ← hoffSourceReadSource hoffSourceDispatchPath
-  let serviceResult ← hoffSourceReadSource hoffSourceServicePath
-  match dispatchResult, serviceResult with
-  | .ok dispatch, .ok service => do
-    let mailboxPatterns :=
-      ["HandlerMailbox", "HandlerMailboxState", "handlerMailboxWorkerLoop"]
-    let channelPatterns := ["Task.Sync.Channel"]
-    let wakePatterns :=
-      ["Std.Mutex (Option (LeanIn.Task.Join Unit))", "wakeOwnerSlot", "wakeReturnOwner"]
-    let slotPatterns :=
-      ["slot : Std.Mutex (Option Nats.Msg)", "slot : Std.Mutex (Option SharedOffer)"]
-    let dispatchAnchors :=
-      ["namespace Nats.Transport.LeanIn.Dispatch", "namespace Episode",
-        "def waitClosed (episode : Episode)"]
-    let serviceAnchors :=
-      ["namespace Nats.Transport.LeanIn.Service", "Service.start",
-        "Nats.Service.Session.step"]
-    let condvarCount := hoffSourceOccurrences dispatch "Std.Condvar"
-    let serviceCondvarCount := hoffSourceOccurrences service "Std.Condvar"
-    let anchorsPresent :=
-      dispatchAnchors.all (fun anchor => hoffSourceOccurrences dispatch anchor > 0) &&
-        serviceAnchors.all (fun anchor => hoffSourceOccurrences service anchor > 0)
+/-- Build a retained-anchor relation from one file's literal counts. -/
+private def workerSourcePresentRelation (name file : String) (text : String)
+    (anchors : List String) : Relation :=
+  let (holds, detail) := workerSourcePresentCheck file text anchors
+  { name := name, holds := holds, detail := detail }
+
+/-- The `worker-source` selector: reads the three owned source files and checks
+that the retired scaffolding is absent while the retained facades, routes,
+public client operations and worker-connection entry anchors are present on the
+same literal detector. -/
+private def runWorkerSource : IO UInt32 := do
+  let serviceResult ← workerSourceReadSource workerSourceServicePath
+  let clientResult ← workerSourceReadSource workerSourceClientPath
+  let dispatchResult ← workerSourceReadSource workerSourceDispatchPath
+  match serviceResult, clientResult, dispatchResult with
+  | .ok service, .ok client, .ok dispatch => do
+    let clientEngineAnchors :=
+      ["def startOn {cap : Nat} (e : LeanIn.Runtime.Executor cap)", "namespace Testing",
+        "def startWithFetchClock {cap : Nat} (e : LeanIn.Runtime.Executor cap)",
+        "def startWithRecoveryClock {cap : Nat} (e : LeanIn.Runtime.Executor cap)",
+        "def verifyWorker", "def registerHandler", "def unregisterHandler"]
+    let dispatchEntryAnchors :=
+      ["namespace Nats.Transport.LeanIn.WorkerEngine",
+        "def startOn {cap : Nat} (e : LeanIn.Runtime.Executor cap)",
+        "Runtime.connectPinned", "currentOwnerLane?",
+        "private structure LaneEntry", "connection : Option Client",
+        "private def registerLaneConnection", "private def selectLaneConnection",
+        "selectLaneConnection current", "registerLaneConnection tableId client"]
+    let serviceEntryAnchors := ["Client.registerHandler", "Client.unregisterHandler"]
+    let (clientEntryOk, clientEntryDetail) :=
+      workerSourcePresentCheck "Client.lean" client clientEngineAnchors
+    let (dispatchEntryOk, dispatchEntryDetail) :=
+      workerSourcePresentCheck "Dispatch.lean" dispatch dispatchEntryAnchors
+    let (serviceEntryOk, serviceEntryDetail) :=
+      workerSourcePresentCheck "Service.lean" service serviceEntryAnchors
     let relations : List Relation :=
-      [ { name := "mailbox-declarations-absent",
-          holds := hoffSourceAbsentBoth dispatch service mailboxPatterns,
-          detail := s!"per-home mailbox declarations present (expected none): \
-{hoffSourceRenderBoth dispatch service mailboxPatterns}" },
-        { name := "dispatch-condvar-absent",
-          holds := condvarCount == 0,
-          detail := s!"`Std.Condvar` in Dispatch.lean = {condvarCount}; expected none \
-(Service.lean non-handoff occurrences = {serviceCondvarCount}, out of scope)" },
-        { name := "task-sync-channel-absent",
-          holds := hoffSourceAbsentBoth dispatch service channelPatterns,
-          detail := s!"`Task.Sync.Channel` occurrences present (expected none): \
-{hoffSourceRenderBoth dispatch service channelPatterns}" },
-        { name := "wake-join-slot-absent",
-          holds := hoffSourceAbsentBoth dispatch service wakePatterns,
-          detail := s!"wake Join slot occurrences present (expected none): \
-{hoffSourceRenderBoth dispatch service wakePatterns}" },
-        { name := "shared-pull-slot-cells-absent",
-          holds := hoffSourceAbsentBoth dispatch service slotPatterns,
-          detail := s!"paired shared/pull slot cells present (expected none): \
-{hoffSourceRenderBoth dispatch service slotPatterns}" },
-        { name := "retained-anchors-present",
-          holds := anchorsPresent,
-          detail := s!"retained Dispatch anchors: \
-{hoffSourceRenderPresence dispatch dispatchAnchors}; retained Service anchors: \
-{hoffSourceRenderPresence service serviceAnchors}" } ]
+      [ workerSourceAbsentRelation "service-route-scaffolding-absent" "Service.lean"
+          service ["Sched.Executor.new", "CarrierLoop.new", "ServiceHandlerPool",
+            "ResponderTeardown", "Dispatch.startWithHooks", "Episode"],
+        workerSourceAbsentRelation "client-old-engine-absent" "Client.lean" client
+          ["Channel.connect", "Mailbox", "OwnerCommand", "OwnerEvent", "ReplayCell",
+            "private structure Engine"],
+        workerSourceAbsentRelation "client-start-retired" "Client.lean" client
+          ["def start (", "def startWithFetchClock (config",
+            "def startWithRecoveryClock (config"],
+        workerSourceAbsentRelation "dispatch-worker-pool-absent" "Dispatch.lean" dispatch
+          ["ExternalWorker", "ParkedLane", "SharedPool", "ensureSharedPool", "stopSharedPool",
+            "readyWorkerIndex", "sharedTeardown", "takeWorkerCleanupFailure",
+            "takeWorkerCleanupFaults", "armWorkerCleanupFailure"],
+        workerSourceAbsentRelation "dispatch-channel-mailbox-dial-absent" "Dispatch.lean"
+          dispatch ["HandlerMailbox", "HandlerMailboxState", "handlerMailboxWorkerLoop",
+            "Task.Sync.Channel", "Std.Condvar", "wakeOwnerSlot", "wakeReturnOwner",
+            "slot : Std.Mutex (Option Nats.Msg)", "slot : Std.Mutex (Option SharedOffer)",
+            "PinnedClient.transport", "Channel.connect"],
+        workerSourcePresentRelation "retained-dispatch-facade-anchors-present" "Dispatch.lean"
+          dispatch ["namespace Nats.Transport.LeanIn.Dispatch", "def Handoff", "def Episode",
+            "namespace Episode", "def waitClosed (episode : Episode)", "def PullSubscription",
+            "namespace PullSubscription"],
+        workerSourcePresentRelation "retained-service-route-anchors-present" "Service.lean"
+          service ["namespace Nats.Transport.LeanIn.Service", "Service.start",
+            "Nats.Service.Session.step"],
+        workerSourcePresentRelation "retained-client-public-anchors-present" "Client.lean"
+          client ["namespace Nats.Transport.LeanIn", "def close (client : Client)",
+            "def request (client : Client)"],
+        { name := "engine-entry-anchors-present",
+          holds := clientEntryOk && dispatchEntryOk && serviceEntryOk,
+          detail := s!"{clientEntryDetail}; {dispatchEntryDetail}; {serviceEntryDetail}" } ]
     for relation in relations do
-      IO.println (hoffSourceRenderRelation relation)
+      IO.println s!"WORKER-SOURCE|{relation.name}|\
+{if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
     let failed := relations.filter (fun relation => !relation.holds)
     if failed.isEmpty then
-      IO.println s!"HOFF-SOURCE|result|PASS|{relations.length} relations"
+      IO.println s!"WORKER-SOURCE|result|PASS|{relations.length} relations"
     else
-      IO.println s!"HOFF-SOURCE|result|FAIL|{failed.length} of {relations.length} relations failed"
+      IO.println s!"WORKER-SOURCE|result|FAIL|{failed.length} of {relations.length} relations failed"
     (← IO.getStdout).flush
     return if failed.isEmpty then 0 else 1
-  | .error message, _ => do
-    IO.eprintln s!"HOFF-SOURCE|setup|{message}"
+  | _, _, _ => do
+    let message := match serviceResult, clientResult, dispatchResult with
+      | .error message, _, _ => message
+      | _, .error message, _ => message
+      | _, _, .error message => message
+      | _, _, _ => "cannot read the owned source files"
+    IO.eprintln s!"WORKER-SOURCE|setup|{message}"
     (← IO.getStdout).flush
     return 2
-  | _, .error message => do
-    IO.eprintln s!"HOFF-SOURCE|setup|{message}"
-    (← IO.getStdout).flush
-    return 2
 
-/-! ## `CLEANUP-FAULT` — retained post-close bound-worker cleanup fault -/
+/-! ## Handshake peer fixture for the return-queued scenario -/
 
-/-- The one subject the bound subscription names. -/
-private def cleanupFaultSubject : String := "dispatch.cleanup-fault.subject"
-
-/-- The fixed worker-cleanup failure message armed through the S3Gate fixture. -/
-private def cleanupFaultMessage : String := "transport-leanin controlled worker cleanup failure"
-
-/-- The bounded poll attempts for the retained cleanup-fault drain. -/
-private def cleanupFaultPollAttempts : Nat := 1000
-
-/-- The bounded poll interval for the retained cleanup-fault drain. -/
-private def cleanupFaultPollMs : Nat := 5
-
-/-- A controlled loopback peer for the CLEANUP-FAULT scenario: completes the
+/-- A controlled loopback peer for the RETURN-QUEUED scenario: completes the
 handshake and keeps the connection open until the episode closes. -/
-private structure CleanupFaultPeer where
+private structure HandshakePeer where
   listener : Runtime.Listener
   port : UInt16
 
 /-- Bind a loopback listener on an ephemeral port. Nothing is served until
 `serve` runs on the scenario's carrier loop. -/
-private def CleanupFaultPeer.start : IO CleanupFaultPeer := do
+private def HandshakePeer.start : IO HandshakePeer := do
   let listener ← Runtime.Listener.bind (Runtime.loopback 0)
   let port ← match ← Runtime.Listener.sockName listener with
     | .v4 addr => pure addr.port
     | .v6 _ =>
       throw (IO.userError
-        "ContractDispatch: the CLEANUP-FAULT loopback listener was bound to an IPv6 address")
+        "ContractDispatch: the handshake peer loopback listener was bound to an IPv6 address")
   pure { listener, port }
 
 /-- Read the client's command lines: answer the handshake `PING` with `PONG`
 and keep reading until the client closes. -/
-private partial def CleanupFaultPeer.readCommands (p : CleanupFaultPeer)
+private partial def HandshakePeer.readCommands (p : HandshakePeer)
     (hooks : Runtime.Hooks) (conn : Runtime.Conn) (buffer : ByteArray) :
     Task.EAsync IO.Error Unit := do
   match splitPeerLine buffer with
   | some (line, rest) =>
     if line == "PING" then do
       let _ ← Runtime.Conn.send conn hooks peerPongLine
-      CleanupFaultPeer.readCommands p hooks conn rest
+      HandshakePeer.readCommands p hooks conn rest
     else
-      CleanupFaultPeer.readCommands p hooks conn rest
+      HandshakePeer.readCommands p hooks conn rest
   | none =>
     match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
     | .ok none => pure ()
     | .ok (some bytes) =>
-      CleanupFaultPeer.readCommands p hooks conn (buffer ++ bytes)
+      HandshakePeer.readCommands p hooks conn (buffer ++ bytes)
     | .error _ => pure ()
 
 /-- Serve one accepted connection: greet with `INFO` and read commands. -/
-private def CleanupFaultPeer.serveConnection (p : CleanupFaultPeer)
+private def HandshakePeer.serveConnection (p : HandshakePeer)
     (hooks : Runtime.Hooks) (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
   let _ ← Runtime.Conn.send conn hooks peerInfoLine
-  CleanupFaultPeer.readCommands p hooks conn ByteArray.empty
+  HandshakePeer.readCommands p hooks conn ByteArray.empty
 
 /-- Accept connections until the runtime stops, serving each on its own task. -/
-private partial def CleanupFaultPeer.serve (p : CleanupFaultPeer)
+private partial def HandshakePeer.serve (p : HandshakePeer)
     (hooks : Runtime.Hooks) : Task.EAsync IO.Error Unit := do
   let conn ← Runtime.Listener.accept p.listener hooks
-  let _ ← Task.MonadAsync.spawn (CleanupFaultPeer.serveConnection p hooks conn)
-  CleanupFaultPeer.serve p hooks
-
-/-- Run one public dispatch operation under the watchdog bound, capturing a
-typed failure or expiry as an assertion outcome rather than a setup error. -/
-private def cleanupFaultRunBounded {α : Type} (clock : Runtime.Clock)
-    (a : Task.EAsync Nats.Transport.LeanIn.Dispatch.Error α) (label : String) :
-    Task.EAsync IO.Error (Except String α) := do
-  match ← withWatchdog clock a with
-  | none => pure (.error s!"the {label} did not complete within the watchdog bound")
-  | some (.ok value) => pure (.ok value)
-  | some (.error error) =>
-    pure (.error s!"the {label} failed: {Nats.Transport.LeanIn.Dispatch.Error.message error}")
-
-/-- Drain the public post-close cleanup-fault ledger in the driver's failing
-layer. -/
-private def cleanupFaultTake (episode : Episode) :
-    Task.EAsync IO.Error (List SubscriptionFault) :=
-  Task.EAsync.ofAsync (Episode.takeWorkerCleanupFaults episode)
-
-/-- Poll the public cleanup-fault drain boundedly until it returns a nonempty
-list; expiry leaves the empty sample judged by the relation. -/
-private partial def cleanupFaultPoll (clock : Runtime.Clock) (episode : Episode)
-    (remaining : Nat) : Task.EAsync IO.Error (List SubscriptionFault) := do
-  let faults ← cleanupFaultTake episode
-  if !faults.isEmpty then pure faults
-  else if remaining == 0 then pure faults
-  else do
-    let pause : Task.EAsync IO.Error Unit := Task.EAsync.ofAsync
-      (Runtime.Time.sleep clock
-        (Std.Time.Millisecond.Offset.ofNat cleanupFaultPollMs))
-    pause
-    cleanupFaultPoll clock episode (remaining - 1)
-
-/-- Build the CLEANUP-FAULT relations from the pre-release drain, close and
-waitClosed outcomes, and the first and immediate second post-release drains. -/
-private def cleanupFaultRelations (sid : String)
-    (beforeRelease : List SubscriptionFault)
-    (closeOutcome : Except String Unit)
-    (closedOutcome : Except String ExitCause)
-    (firstDrain secondDrain : List SubscriptionFault) : List Relation :=
-  let faultMatch := match firstDrain with
-    | [fault] => fault.sid == sid && fault.message == cleanupFaultMessage
-    | _ => false
-  let closedBodyEnded := match closedOutcome with
-    | .ok cause => match exitShape cause with
-      | .bodyEnded => true
-      | _ => false
-    | .error _ => false
-  let closeOk := match closeOutcome with
-    | .ok () => closedBodyEnded && beforeRelease.isEmpty
-    | .error _ => false
-  let closeDetail := match closeOutcome, closedOutcome with
-    | .ok (), .ok cause =>
-      s!"Episode.close completed; Episode.waitClosed returned {(exitShape cause).render} before \
-release; takeWorkerCleanupFaults before release returned {repr beforeRelease}"
-    | .error message, _ =>
-      s!"Episode.close failed before release: {message}; before-release drain returned \
-{repr beforeRelease}"
-    | .ok (), .error message =>
-      s!"Episode.waitClosed failed before release: {message}; before-release drain returned \
-{repr beforeRelease}"
-  [ { name := "fault-retained-after-close",
-      holds := faultMatch,
-      detail := s!"first drain = {repr firstDrain}; expected exactly one SubscriptionFault with \
-sid {repr sid} and message {repr cleanupFaultMessage}" },
-    { name := "second-drain-empty",
-      holds := secondDrain.isEmpty,
-      detail := s!"immediate second drain = {repr secondDrain}; expected []" },
-    { name := "close-nonblocking",
-      holds := closeOk,
-      detail := closeDetail } ]
-
-/-- The CLEANUP-FAULT scenario body: start one episode, subscribe a bound
-subject, arm one S3Gate worker-cleanup failure, close nonblockingly, sample the
-pre-release drain, release the armed promise, poll the post-close drain until
-nonempty, and immediately drain once more. -/
-private def cleanupFaultBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
-    (peer : CleanupFaultPeer) (hooks : Runtime.Hooks) (clock : Runtime.Clock) :
-    Task.EAsync IO.Error (List Relation) := do
-  let _ ← Task.MonadAsync.spawn (CleanupFaultPeer.serve peer hooks)
-  let config : Config :=
-    { address := Runtime.loopback peer.port
-      recovery := { allowReconnect := false } }
-  let episode ← boundedDispatch clock
-    (Nats.Transport.LeanIn.Dispatch.start executor config)
-  let handler : DeliveryHandler := fun _ => pure ()
-  let sid ← boundedDispatch clock
-    (Episode.subscribeWithHandler episode cleanupFaultSubject handler SubscriptionAffinity.bound)
-  let release ← arLiftIO (NatsTransport.armWorkerCleanupFailure cleanupFaultMessage)
-  let closeOutcome ← cleanupFaultRunBounded clock (Episode.close episode) "episode close"
-  let closedOutcome ← match closeOutcome with
-    | .ok () => cleanupFaultRunBounded clock (Episode.waitClosed episode) "episode waitClosed"
-    | .error message => pure (.error message)
-  let beforeRelease ← cleanupFaultTake episode
-  let _ ← arLiftIO (IO.Promise.resolve () release)
-  let firstDrain ← cleanupFaultPoll clock episode cleanupFaultPollAttempts
-  let secondDrain ← cleanupFaultTake episode
-  pure (cleanupFaultRelations sid beforeRelease closeOutcome closedOutcome firstDrain secondDrain)
-
-/-- Report the CLEANUP-FAULT relations with `CLEANUP-FAULT|` lines and the
-result line. -/
-private def reportCleanupFault (relations : List Relation) : IO UInt32 := do
-  for relation in relations do
-    IO.println s!"CLEANUP-FAULT|{relation.name}|{if relation.holds then "PASS" else "FAIL"}|\
-{relation.detail}"
-  let failed := relations.filter (fun relation => !relation.holds)
-  if failed.isEmpty then
-    IO.println s!"CLEANUP-FAULT|result|PASS|{relations.length} relations"
-  else
-    IO.println s!"CLEANUP-FAULT|result|FAIL|{failed.length} of {relations.length} relations failed"
-  (← IO.getStdout).flush
-  return if failed.isEmpty then 0 else 1
-
-/-- Report a CLEANUP-FAULT setup failure: the run never reached its
-observations. -/
-private def cleanupFaultSetupFailure (message : String) : IO UInt32 := do
-  IO.eprintln s!"CLEANUP-FAULT|setup|{message}"
-  (← IO.getStdout).flush
-  return 2
-
-/-- The `cleanup-fault` selector. -/
-private def runCleanupFault : IO UInt32 := do
-  let hooks ← Runtime.Hooks.new
-  let clock := Runtime.Clock.live hooks
-  let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
-  let outcome : Except IO.Error (List Relation) ←
-    try
-      try
-        Runtime.withCarrierLoop fun loop => do
-          let peer ← CleanupFaultPeer.start
-          let body : Task.EAsync IO.Error (List Relation) :=
-            cleanupFaultBody executor peer hooks clock
-          Runtime.runOn loop executor body
-      finally
-        stopRuntime "CLEANUP-FAULT"
-    catch error => pure (Except.error error)
-  match outcome with
-  | .error error => cleanupFaultSetupFailure s!"the scenario computation failed: {error}"
-  | .ok relations => reportCleanupFault relations
+  let _ ← Task.MonadAsync.spawn (HandshakePeer.serveConnection p hooks conn)
+  HandshakePeer.serve p hooks
 
 /-! ## `PULL-CLOSE` — accepted pull delivery remains readable after unsubscribe or close -/
 
@@ -4375,21 +4397,25 @@ private partial def pullCloseObserveUntilBounded (clock : Runtime.Clock) (episod
 
 private def pullCloseTakeBounded (clock : Runtime.Clock) (subscription : PullSubscription) :
     Task.EAsync IO.Error (Except String (Option Nats.Msg)) := do
-  let action : Task.EAsync IO.Error (Option Nats.Msg) :=
-    pullCloseLiftAsync (PullSubscription.take subscription)
+  let action : Task.EAsync PullError (Option Nats.Msg) :=
+    pullTakeEAsync subscription
   match ← withWatchdog clock action with
   | none => pure (.error "the pull take did not complete within the watchdog bound")
   | some (.ok message?) => pure (.ok message?)
-  | some (.error error) => pure (.error s!"the pull take failed: {error}")
+  | some (.error error) =>
+    pure (.error s!"the pull take failed: \
+{Nats.Transport.LeanIn.Dispatch.Error.message error}")
 
 private def pullCloseAckBounded (clock : Runtime.Clock) (subscription : PullSubscription) :
     Task.EAsync IO.Error (Except String Unit) := do
-  let action : Task.EAsync IO.Error Unit :=
-    pullCloseLiftAsync (PullSubscription.ack subscription)
+  let action : Task.EAsync PullError Unit :=
+    pullAckEAsync subscription
   match ← withWatchdog clock action with
   | none => pure (.error "the pull ack did not complete within the watchdog bound")
   | some (.ok ()) => pure (.ok ())
-  | some (.error error) => pure (.error s!"the pull ack failed: {error}")
+  | some (.error error) =>
+    pure (.error s!"the pull ack failed: \
+{Nats.Transport.LeanIn.Dispatch.Error.message error}")
 
 private def pullCloseAckOk (outcome : Except String Unit) : Bool :=
   match outcome with
@@ -4607,6 +4633,499 @@ private def runPullClose : IO UInt32 := do
     | .error error => pullCloseSetupFailure s!"the scenario computation failed: {error}"
     | .ok relations => reportPullClose relations
 
+/-! ## `PULL-WORKER` - pull take/ack are worker-bound and refuse off-worker or unbound callers -/
+
+/-- The exact payload the scripted loopback peer delivers for the pull-worker
+relations. The fixture listens on the existing pull peer subject. -/
+private def pullWorkerPayload : String := "pull-worker-accepted-payload"
+
+/-- The per-operation watchdog bound; a bound expiry leaves its value to the
+relation and is never an elapsed assertion. -/
+private def pullWorkerWatchdogMs : Nat := 5000
+
+/-- The bounded polling steps used while waiting for the peer to record the
+subscription sid. -/
+private def pullWorkerSidWaitSteps : Nat := 5000
+
+/-- The units of drive used while stepping an operation under a synthetic
+unbound context. -/
+private def pullWorkerUnboundFuel : Nat := 500
+
+/-- Lift an IO action into the driver's `IO.Error` channel. -/
+private def pullWorkerLiftIO {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
+  Task.EAsync.ofAsync (Task.Async.ofIO act)
+
+/-- A worker lane with its own single-worker executor and persistent carrier
+loop, driven on a dedicated OS thread. Submitted actions run as tasks on that
+lane, so every public operation fired from a job carries that worker's lane
+identity. -/
+private structure PullWorkerJob where
+  run : Runtime.Executor 1024 → Task.EAsync IO.Error Unit
+
+private structure PullWorkerLaneState where
+  jobs : List PullWorkerJob := []
+  stopping : Bool := false
+
+private structure PullWorkerLane where
+  state : Std.Mutex PullWorkerLaneState
+  wake : LeanIn.Task.Sync.Semaphore
+  task : _root_.Task (Except IO.Error Unit)
+  executor : Runtime.Executor 1024
+
+private partial def pullWorkerLaneServer (state : Std.Mutex PullWorkerLaneState)
+    (wake : LeanIn.Task.Sync.Semaphore)
+    (executor : Runtime.Executor 1024) : Task.Async Unit := do
+  let _ ← LeanIn.Task.Sync.Semaphore.acquire wake
+  let (jobs, stopping) ← Task.Async.ofIO (state.atomically do
+    let current ← get
+    set { current with jobs := [] }
+    pure (current.jobs, current.stopping))
+  for job in jobs do
+    let _ ← LeanIn.Task.Async.spawn (job.run executor)
+    pure ()
+  if stopping then pure ()
+  else pullWorkerLaneServer state wake executor
+
+private def pullWorkerLaneProgram (state : Std.Mutex PullWorkerLaneState)
+    (wake : LeanIn.Task.Sync.Semaphore)
+    (ready : IO.Promise (Except IO.Error (Runtime.Executor 1024))) : IO Unit := do
+  try
+    Runtime.withCarrierLoop fun loop => do
+      let executor ← Sched.Executor.new LeanIn.Task.Item 1024 1
+      IO.Promise.resolve (.ok executor) ready
+      Runtime.runOn loop executor (pullWorkerLaneServer state wake executor)
+  catch error =>
+    IO.Promise.resolve (.error error) ready
+    pure ()
+
+private def PullWorkerLane.start (tag : String) : IO PullWorkerLane := do
+  let state ← Std.Mutex.new ({} : PullWorkerLaneState)
+  let wake ← LeanIn.Task.Sync.Semaphore.new 0
+  let ready ← IO.Promise.new (α := Except IO.Error (Runtime.Executor 1024))
+  let task ← IO.asTask (pullWorkerLaneProgram state wake ready) _root_.Task.Priority.dedicated
+  match ← IO.wait ready.result? with
+  | some (.ok executor) => pure { state, wake, task, executor }
+  | some (.error error) =>
+    throw (IO.userError s!"{tag}: the worker lane could not start: {error}")
+  | none => throw (IO.userError s!"{tag}: the worker lane published no readiness")
+
+private def pullWorkerCaptureLane {ε α : Type} (a : Task.EAsync ε α) :
+    Task.EAsync ε (Except ε α) :=
+  ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+
+private def PullWorkerLane.submit {α : Type} (lane : PullWorkerLane)
+    (action : Runtime.Executor 1024 → Task.EAsync IO.Error α) :
+    IO (Except IO.Error α) := do
+  let promise ← IO.Promise.new (α := Except IO.Error α)
+  let job : PullWorkerJob :=
+    { run := fun executor => do
+        let result ← pullWorkerCaptureLane (action executor)
+        pullWorkerLiftIO (IO.Promise.resolve result promise) }
+  lane.state.atomically do
+    let current ← get
+    set { current with jobs := current.jobs ++ [job] }
+  LeanIn.Task.Sync.Semaphore.release lane.wake (Runtime.sharedPush lane.executor)
+  match ← IO.wait promise.result? with
+  | some result => pure result
+  | none => pure (.error (IO.userError "a pull-worker lane job completed without a result"))
+
+private def PullWorkerLane.stop (lane : PullWorkerLane) : IO Unit := do
+  lane.state.atomically do
+    let current ← get
+    set { current with stopping := true }
+  LeanIn.Task.Sync.Semaphore.release lane.wake (Runtime.sharedPush lane.executor)
+  match ← IO.wait lane.task with
+  | .ok () => pure ()
+  | .error error => throw error
+
+private def pullWorkerLaneRun {α : Type} (lane : PullWorkerLane) (tag : String)
+    (action : Runtime.Executor 1024 → Task.EAsync IO.Error α) : IO α := do
+  match ← lane.submit action with
+  | .ok value => pure value
+  | .error error => throw (IO.userError s!"{tag}: {error}")
+
+/-- Run one scenario body with the requested number of independent worker lanes
+and stop every lane afterwards. -/
+private def withPullWorkerLanes {α : Type} (tag : String) (count : Nat)
+    (body : List PullWorkerLane → IO α) : IO α := do
+  let rec startLanes : Nat → List PullWorkerLane → IO (List PullWorkerLane)
+    | 0, lanes => pure lanes.reverse
+    | n + 1, lanes => do
+      let lane ← PullWorkerLane.start s!"{tag} worker {n + 1}"
+      startLanes n (lane :: lanes)
+  let lanes ← startLanes count []
+  try
+    body lanes
+  finally
+    for lane in lanes do
+      let _ ← try PullWorkerLane.stop lane catch _ => pure ()
+
+/-- The outcome of one bounded pull operation: `none` is a watchdog bound
+expiry, `some (.ok value)` a returned value, and `some (.error error)` the
+operation's typed refusal. -/
+private abbrev PullWorkerOutcome (α : Type) :=
+  Option (Except PullError α)
+
+/-- Run one public pull operation under a bounded watchdog. -/
+private def pullWorkerBounded {α : Type} (clock : Runtime.Clock)
+    (action : Task.EAsync PullError α) :
+    Task.EAsync IO.Error (PullWorkerOutcome α) :=
+  Task.EAsync.ofAsync
+    (Runtime.Time.withTimeout clock
+      (Std.Time.Millisecond.Offset.ofNat pullWorkerWatchdogMs) action)
+
+private def pullWorkerWrongWorker {α : Type}
+    (outcome : PullWorkerOutcome α) : Bool :=
+  match outcome with
+  | some (.error .wrongWorker) => true
+  | _ => false
+
+private def pullWorkerUnbound {α : Type}
+    (outcome : PullWorkerOutcome α) : Bool :=
+  match outcome with
+  | some (.error .workerUnbound) => true
+  | _ => false
+
+private def pullWorkerTakeOk (payload : String)
+    (outcome : PullWorkerOutcome (Option Nats.Msg)) : Bool :=
+  match outcome with
+  | some (.ok (some message)) =>
+    message.payload.toByteArray == payload.toUTF8
+  | _ => false
+
+private def pullWorkerTakeNoneOk
+    (outcome : PullWorkerOutcome (Option Nats.Msg)) : Bool :=
+  match outcome with
+  | some (.ok none) => true
+  | _ => false
+
+private def pullWorkerAckOk (outcome : PullWorkerOutcome Unit) : Bool :=
+  match outcome with
+  | some (.ok ()) => true
+  | _ => false
+
+private def pullWorkerRenderMessage? (value : Option Nats.Msg) : String :=
+  match value with
+  | none => "none"
+  | some message => s!"some payload bytes {repr message.payload.toByteArray}"
+
+private def pullWorkerRenderOutcome {α : Type} (render : α → String)
+    (outcome : PullWorkerOutcome α) : String :=
+  match outcome with
+  | none => "no result within the watchdog bound"
+  | some (.ok value) => s!"ok {render value}"
+  | some (.error error) =>
+    s!"error ({Nats.Transport.LeanIn.Dispatch.Error.message error})"
+
+private def pullWorkerObservedOk (expectedSid : String)
+    (outcome : Except String (Option SubscriptionObservation)) : Bool :=
+  match outcome with
+  | .ok (some obs) =>
+    obs.sid == expectedSid && obs.received == 1 && obs.delivered == 1 &&
+      obs.queued == 0 && obs.inFlight
+  | _ => false
+
+private def pullWorkerObservedDetail (expectedSid : String)
+    (outcome : Except String (Option SubscriptionObservation)) : String :=
+  match outcome with
+  | .ok (some obs) =>
+    s!"sid {repr obs.sid} (subscribed {repr expectedSid}), received={obs.received}, \
+delivered={obs.delivered}, queued={obs.queued}, inFlight={obs.inFlight}"
+  | .ok none => s!"observeSubscription {repr expectedSid} returned none"
+  | .error message => message
+
+/-- Poll a Join cell until it holds a value or the bounded steps expire. -/
+private partial def pullWorkerAwaitJoin {α : Type} (tag : String) (cell : Task.Join α)
+    (remaining : Nat) : IO α := do
+  match ← Task.Join.value? cell with
+  | some value => pure value
+  | none =>
+    if remaining == 0 then
+      throw (IO.userError
+        s!"{tag}: the pull peer did not record the subscription sid within the bound")
+    else do
+      IO.sleep 2
+      pullWorkerAwaitJoin tag cell (remaining - 1)
+
+/-- Drive the items a synthetic unbound context's push route holds until the
+operation reports its value or the bounded fuel expires. -/
+private partial def pullWorkerDriveUnbound {α : Type}
+    (pending : Std.Mutex (List Task.Item))
+    (result : Std.Mutex (Option (Except PullError α)))
+    (fuel : Nat) :
+    IO (Option (Except PullError α)) := do
+  match ← result.atomically do return (← get) with
+  | some value => pure (some value)
+  | none =>
+    if fuel == 0 then pure none
+    else do
+      let items ← pending.atomically do
+        let items ← get
+        set ([] : List Task.Item)
+        pure items
+      if items.isEmpty then do
+        IO.sleep 1
+        pullWorkerDriveUnbound pending result (fuel - 1)
+      else do
+        for item in items do
+          try item.fire catch _ => pure ()
+        pullWorkerDriveUnbound pending result fuel
+
+/-- Step one public pull operation under a public `Task.Ctx.unbound` context
+carrying no worker lane identity, using a harness-local push route to drive any
+resumed steps. -/
+private def pullWorkerRunUnbound {α : Type}
+    (action : Task.EAsync PullError α) : IO (PullWorkerOutcome α) := do
+  let cancel ← Task.Cancel.new
+  let pending ← Std.Mutex.new ([] : List Task.Item)
+  let result ← Std.Mutex.new (none : Option (Except PullError α))
+  let push : Task.Item → BaseIO Unit := fun item => do
+    pending.atomically do
+      let items ← get
+      set (items ++ [item])
+  let ctx := Task.Ctx.unbound cancel push
+  let record : Except PullError α → Task.Ctx → IO Unit :=
+    fun value _ => result.atomically do set (some value)
+  try
+    action.step record ctx
+  catch error =>
+    throw (IO.userError s!"the unbound pull operation raised {error}")
+  pullWorkerDriveUnbound pending result pullWorkerUnboundFuel
+
+/-- One fresh episode, scripted peer and accepted pull delivery on worker A. -/
+private structure PullWorkerSession where
+  episode : Episode
+  subscription : PullSubscription
+  sid : String
+  acceptedOk : Bool
+  acceptedDetail : String
+
+/-- Start one fresh scripted loopback peer on its host lane, start one episode
+and pull subscription on worker A, confirm the accepted delivery through public
+flush and observation, and return the session. -/
+private def pullWorkerOpen (laneA host : PullWorkerLane)
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock) (tag : String) :
+    IO PullWorkerSession := do
+  let peer ← pullWorkerLaneRun host s!"{tag} peer start" (fun _ =>
+    pullWorkerLiftIO (PullClosePeer.start pullWorkerPayload))
+  let (sidCell, sendGate) ← PullClosePeer.registerCells peer
+  let _ ← pullWorkerLaneRun host s!"{tag} peer serve" (fun _ =>
+    Task.MonadAsync.spawn (PullClosePeer.serve peer hooks))
+  let config : Config :=
+    { address := Runtime.loopback peer.port
+      recovery := { allowReconnect := false } }
+  let episode ← pullWorkerLaneRun laneA s!"{tag} episode start" (fun executor =>
+    boundedDispatch clock (Nats.Transport.LeanIn.Dispatch.start executor config))
+  let subscription ← pullWorkerLaneRun laneA s!"{tag} subscribe pull" (fun _ =>
+    boundedDispatch clock (Episode.subscribePull episode pullCloseSubject))
+  let sid ← pullWorkerAwaitJoin s!"{tag} peer sid" sidCell pullWorkerSidWaitSteps
+  let (flushOutcome, observedOutcome) ←
+    pullWorkerLaneRun laneA s!"{tag} accepted delivery" (fun _ =>
+      pullCloseObserveAccepted clock episode subscription sid sendGate
+        (Runtime.sharedPush host.executor))
+  let acceptedOk := pullCloseObservedOk sid flushOutcome observedOutcome
+  let acceptedDetail := pullCloseObservedDetail sid flushOutcome observedOutcome
+  pure { episode, subscription, sid, acceptedOk, acceptedDetail }
+
+private def pullWorkerClose (laneA : PullWorkerLane) (clock : Runtime.Clock)
+    (tag : String) (episode : Episode) : IO Unit := do
+  let _ ← pullWorkerLaneRun laneA s!"{tag} episode close" (fun _ =>
+    boundedDispatch clock (Episode.close episode))
+  let _ ← pullWorkerLaneRun laneA s!"{tag} episode waitClosed" (fun _ =>
+    boundedDispatch clock (Episode.waitClosed episode))
+  pure ()
+
+private def pullWorkerObserve (laneA : PullWorkerLane) (clock : Runtime.Clock)
+    (tag : String) (episode : Episode) (sid : String) :
+    IO (Except String (Option SubscriptionObservation)) :=
+  pullWorkerLaneRun laneA tag (fun _ =>
+    pullCloseRunBounded clock (Episode.observeSubscription episode sid)
+      "subscription observation")
+
+private def pullWorkerRelation1 (laneA laneB host : PullWorkerLane)
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock) : IO Relation := do
+  let tag := "PULL-WORKER"
+  let session ← pullWorkerOpen laneA host hooks clock tag
+  let offTake ← pullWorkerLaneRun laneB tag (fun _ =>
+    pullWorkerBounded clock (pullTakeEAsync session.subscription))
+  let onTake ← pullWorkerLaneRun laneA tag (fun _ =>
+    pullWorkerBounded clock (pullTakeEAsync session.subscription))
+  pullWorkerClose laneA clock tag session.episode
+  let offRefused := pullWorkerWrongWorker offTake
+  let onOk := pullWorkerTakeOk pullWorkerPayload onTake
+  pure
+    { name := "pull-off-worker-take-refused",
+      holds := session.acceptedOk && offRefused && onOk,
+      detail := s!"accepted: {session.acceptedDetail}; take on worker B returned \
+{pullWorkerRenderOutcome pullWorkerRenderMessage? offTake}; take on worker A returned \
+{pullWorkerRenderOutcome pullWorkerRenderMessage? onTake} (expected wrongWorker refusal on B \
+and the accepted payload on A)" }
+
+private def pullWorkerRelation2 (laneA laneB host : PullWorkerLane)
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock) : IO Relation := do
+  let tag := "PULL-WORKER"
+  let session ← pullWorkerOpen laneA host hooks clock tag
+  let takeOnA ← pullWorkerLaneRun laneA tag (fun _ =>
+    pullWorkerBounded clock (pullTakeEAsync session.subscription))
+  let offAck ← pullWorkerLaneRun laneB tag (fun _ =>
+    pullWorkerBounded clock (pullAckEAsync session.subscription))
+  let observed ← pullWorkerObserve laneA clock tag session.episode session.sid
+  let ackOnA ← pullWorkerLaneRun laneA tag (fun _ =>
+    pullWorkerBounded clock (pullAckEAsync session.subscription))
+  let unsub ← pullWorkerLaneRun laneA tag (fun _ =>
+    pullWorkerBounded clock (PullSubscription.unsubscribe session.subscription))
+  let nextTake ← pullWorkerLaneRun laneA tag (fun _ =>
+    pullWorkerBounded clock (pullTakeEAsync session.subscription))
+  pullWorkerClose laneA clock tag session.episode
+  let takeOk := pullWorkerTakeOk pullWorkerPayload takeOnA
+  let offRefused := pullWorkerWrongWorker offAck
+  let observedOk := pullWorkerObservedOk session.sid observed
+  let ackOk := pullWorkerAckOk ackOnA
+  let unsubOk := pullWorkerAckOk unsub
+  let nextNone := pullWorkerTakeNoneOk nextTake
+  pure
+    { name := "pull-off-worker-ack-refused",
+      holds := session.acceptedOk && takeOk && offRefused && observedOk &&
+        ackOk && unsubOk && nextNone,
+      detail := s!"accepted: {session.acceptedDetail}; take on A returned \
+{pullWorkerRenderOutcome pullWorkerRenderMessage? takeOnA}; ack on worker B returned \
+{pullWorkerRenderOutcome (fun (_ : Unit) => "()") offAck} (expected wrongWorker refusal); \
+observation after the off-worker ack: {pullWorkerObservedDetail session.sid observed}; \
+ack on A returned {pullWorkerRenderOutcome (fun (_ : Unit) => "()") ackOnA}; \
+unsubscribe returned {pullWorkerRenderOutcome (fun (_ : Unit) => "()") unsub}; \
+following take returned {pullWorkerRenderOutcome pullWorkerRenderMessage? nextTake}" }
+
+private def pullWorkerRelation3 (laneA laneB host : PullWorkerLane)
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock) : IO Relation := do
+  let tag := "PULL-WORKER"
+  let _ := laneB
+  let session ← pullWorkerOpen laneA host hooks clock tag
+  let unboundTake ← pullWorkerRunUnbound (pullTakeEAsync session.subscription)
+  let onTake ← pullWorkerLaneRun laneA tag (fun _ =>
+    pullWorkerBounded clock (pullTakeEAsync session.subscription))
+  pullWorkerClose laneA clock tag session.episode
+  let refused := pullWorkerUnbound unboundTake
+  let onOk := pullWorkerTakeOk pullWorkerPayload onTake
+  pure
+    { name := "pull-unbound-take-refused",
+      holds := session.acceptedOk && refused && onOk,
+      detail := s!"accepted: {session.acceptedDetail}; unbound take returned \
+{pullWorkerRenderOutcome pullWorkerRenderMessage? unboundTake} (expected error workerUnbound); \
+take on worker A returned {pullWorkerRenderOutcome pullWorkerRenderMessage? onTake}" }
+
+private def pullWorkerRelation4 (laneA laneB host : PullWorkerLane)
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock) : IO Relation := do
+  let tag := "PULL-WORKER"
+  let _ := laneB
+  let session ← pullWorkerOpen laneA host hooks clock tag
+  let takeOnA ← pullWorkerLaneRun laneA tag (fun _ =>
+    pullWorkerBounded clock (pullTakeEAsync session.subscription))
+  let unboundAck ← pullWorkerRunUnbound (pullAckEAsync session.subscription)
+  let observed ← pullWorkerObserve laneA clock tag session.episode session.sid
+  let ackOnA ← pullWorkerLaneRun laneA tag (fun _ =>
+    pullWorkerBounded clock (pullAckEAsync session.subscription))
+  let unsub ← pullWorkerLaneRun laneA tag (fun _ =>
+    pullWorkerBounded clock (PullSubscription.unsubscribe session.subscription))
+  let nextTake ← pullWorkerLaneRun laneA tag (fun _ =>
+    pullWorkerBounded clock (pullTakeEAsync session.subscription))
+  pullWorkerClose laneA clock tag session.episode
+  let takeOk := pullWorkerTakeOk pullWorkerPayload takeOnA
+  let refused := pullWorkerUnbound unboundAck
+  let observedOk := pullWorkerObservedOk session.sid observed
+  let ackOk := pullWorkerAckOk ackOnA
+  let unsubOk := pullWorkerAckOk unsub
+  let nextNone := pullWorkerTakeNoneOk nextTake
+  pure
+    { name := "pull-unbound-ack-refused",
+      holds := session.acceptedOk && takeOk && refused && observedOk &&
+        ackOk && unsubOk && nextNone,
+      detail := s!"accepted: {session.acceptedDetail}; take on A returned \
+{pullWorkerRenderOutcome pullWorkerRenderMessage? takeOnA}; unbound ack returned \
+{pullWorkerRenderOutcome (fun (_ : Unit) => "()") unboundAck} (expected error workerUnbound); \
+observation after the unbound ack: {pullWorkerObservedDetail session.sid observed}; \
+ack on A returned {pullWorkerRenderOutcome (fun (_ : Unit) => "()") ackOnA}; \
+unsubscribe returned {pullWorkerRenderOutcome (fun (_ : Unit) => "()") unsub}; \
+following take returned {pullWorkerRenderOutcome pullWorkerRenderMessage? nextTake}" }
+
+private def pullWorkerRelation5 (laneA laneB host : PullWorkerLane)
+    (hooks : Runtime.Hooks) (clock : Runtime.Clock) : IO Relation := do
+  let tag := "PULL-WORKER"
+  let _ := laneB
+  let session ← pullWorkerOpen laneA host hooks clock tag
+  let takeOnA ← pullWorkerLaneRun laneA tag (fun _ =>
+    pullWorkerBounded clock (pullTakeEAsync session.subscription))
+  let ackOnA ← pullWorkerLaneRun laneA tag (fun _ =>
+    pullWorkerBounded clock (pullAckEAsync session.subscription))
+  let unsub ← pullWorkerLaneRun laneA tag (fun _ =>
+    pullWorkerBounded clock (PullSubscription.unsubscribe session.subscription))
+  let nextTake ← pullWorkerLaneRun laneA tag (fun _ =>
+    pullWorkerBounded clock (pullTakeEAsync session.subscription))
+  pullWorkerClose laneA clock tag session.episode
+  let takeOk := pullWorkerTakeOk pullWorkerPayload takeOnA
+  let ackOk := pullWorkerAckOk ackOnA
+  let unsubOk := pullWorkerAckOk unsub
+  let nextNone := pullWorkerTakeNoneOk nextTake
+  pure
+    { name := "pull-on-worker-take-ack-preserved",
+      holds := session.acceptedOk && takeOk && ackOk && unsubOk && nextNone,
+      detail := s!"accepted: {session.acceptedDetail}; take on A returned \
+{pullWorkerRenderOutcome pullWorkerRenderMessage? takeOnA}; ack on A returned \
+{pullWorkerRenderOutcome (fun (_ : Unit) => "()") ackOnA}; unsubscribe returned \
+{pullWorkerRenderOutcome (fun (_ : Unit) => "()") unsub}; following take returned \
+{pullWorkerRenderOutcome pullWorkerRenderMessage? nextTake}" }
+
+private def reportPullWorker (relations : List Relation) : IO UInt32 := do
+  for relation in relations do
+    IO.println s!"PULL-WORKER|{relation.name}|{if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
+  let failed := relations.filter (fun relation => !relation.holds)
+  if failed.isEmpty then
+    IO.println s!"PULL-WORKER|result|PASS|{relations.length} relations"
+  else
+    IO.println s!"PULL-WORKER|result|FAIL|{failed.length} of {relations.length} relations failed"
+  (← IO.getStdout).flush
+  return if failed.isEmpty then 0 else 1
+
+private def pullWorkerSetupFailure (message : String) : IO UInt32 := do
+  IO.eprintln s!"PULL-WORKER|setup|{message}"
+  (← IO.getStdout).flush
+  return 2
+
+/-- Run one relation with a fresh peer-host lane, so its scripted loopback
+peer binds its own listener on a fresh carrier loop. -/
+private def withPullWorkerHost {α : Type} (tag : String)
+    (body : PullWorkerLane → IO α) : IO α := do
+  let host ← PullWorkerLane.start s!"{tag} peer host"
+  try
+    body host
+  finally
+    let _ ← try PullWorkerLane.stop host catch _ => pure ()
+
+private def runPullWorker : IO UInt32 := do
+  let hooks ← Runtime.Hooks.new
+  let clock := Runtime.Clock.live hooks
+  let outcome : Except IO.Error (List Relation) ←
+    try
+      let relations ← withPullWorkerLanes "PULL-WORKER" 2 fun lanes =>
+        match lanes with
+        | [laneA, laneB] => do
+          let r1 ← withPullWorkerHost "PULL-WORKER" fun host =>
+            pullWorkerRelation1 laneA laneB host hooks clock
+          let r2 ← withPullWorkerHost "PULL-WORKER" fun host =>
+            pullWorkerRelation2 laneA laneB host hooks clock
+          let r3 ← withPullWorkerHost "PULL-WORKER" fun host =>
+            pullWorkerRelation3 laneA laneB host hooks clock
+          let r4 ← withPullWorkerHost "PULL-WORKER" fun host =>
+            pullWorkerRelation4 laneA laneB host hooks clock
+          let r5 ← withPullWorkerHost "PULL-WORKER" fun host =>
+            pullWorkerRelation5 laneA laneB host hooks clock
+          pure [r1, r2, r3, r4, r5]
+        | _ => throw (IO.userError "PULL-WORKER: expected two worker lanes")
+      pure (Except.ok relations)
+    catch error => pure (Except.error error)
+  match outcome with
+    | .error error => pullWorkerSetupFailure s!"the scenario computation failed: {error}"
+    | .ok relations => reportPullWorker relations
+
 /-! ## `RETURN-QUEUED` - public return admission and control liveness while a batch is held -/
 
 private def returnQueuedSubject : String := "dispatch.return-queued.publication"
@@ -4697,9 +5216,9 @@ private def returnQueuedCleanup (clock : Runtime.Clock) (episode : Episode) :
   pure ()
 
 private def returnQueuedBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
-    (peer : CleanupFaultPeer) (hooks : Runtime.Hooks) (clock : Runtime.Clock) :
+    (peer : HandshakePeer) (hooks : Runtime.Hooks) (clock : Runtime.Clock) :
     Task.EAsync IO.Error (List Relation) := do
-  let _ ← Task.MonadAsync.spawn (CleanupFaultPeer.serve peer hooks)
+  let _ ← Task.MonadAsync.spawn (HandshakePeer.serve peer hooks)
   let config : Config :=
     { address := Runtime.loopback peer.port
       recovery := { allowReconnect := false } }
@@ -4809,7 +5328,7 @@ private def runReturnQueued : IO UInt32 := do
     try
       try
         Runtime.withCarrierLoop fun loop => do
-          let peer ← CleanupFaultPeer.start
+          let peer ← HandshakePeer.start
           let body : Task.EAsync IO.Error (List Relation) :=
             returnQueuedBody executor peer hooks clock
           Runtime.runOn loop executor body
@@ -4838,11 +5357,11 @@ def main (args : List String) : IO UInt32 :=
   | ["hd"] => runHd
   | ["hoff"] => runHoff
   | ["shared"] => runShared
-  | ["hoff-source"] => runHoffSource
-  | ["cleanup-fault"] => runCleanupFault
+  | ["worker-source"] => runWorkerSource
   | ["hoff-owner"] => runHoffOwner
   | ["hoff-destroy"] => runHoffDestroy
   | ["pull-close"] => runPullClose
+  | ["pull-worker"] => runPullWorker
   | ["return-queued"] => runReturnQueued
   | selector => do
     IO.eprintln s!"EC|setup|unknown selector {selector}"

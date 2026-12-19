@@ -16,7 +16,7 @@ requires a recoverable server report and the
 core's queue-pressure event to arrive through the public `Client.nextEvent`
 with their values intact.
 
-Every action is a public `Client` or `Subscription` operation: `start`,
+Every action is a public `Client` or `Subscription` operation: `startOn`,
 `subscribe`, `unsubscribe`, `request`, `flush`, `drain`, `nextEvent`, `close`
 and `Subscription.next`. The controlled peers are loopback listeners in
 `NatsTransportLeanInTest.ClientPeers` that serve only this process and record
@@ -101,8 +101,8 @@ the core did not hand the message over or the connection's state.
 ## C14 — recoverable and queue-pressure events arrive through `nextEvent`
 
 - **Actor:** an application event consumer that has started public
-  `Client.start` over `Endpoint.tcp` and calls public `Client.nextEvent`.
-- **Boundary:** public `Client.start`, `Client.subscribe` and `Client.nextEvent`
+  `Client.startOn e config` over `Endpoint.tcp` and calls public `Client.nextEvent`.
+- **Boundary:** public `Client.startOn e config`, `Client.subscribe` and `Client.nextEvent`
   against a controlled loopback peer that completes the handshake, sends the
   recoverable report, and sends one message for the subscription the caller
   makes.
