@@ -4185,6 +4185,93 @@ private def runWorkerSource : IO UInt32 := do
     (← IO.getStdout).flush
     return 2
 
+/-! ## `COMPILED-LOOP` — compiled connection machines over `Dispatch.lean` source -/
+
+/-- The `compiled-loop` selector: reads `NatsTransport/LeanIn/Dispatch.lean` and
+checks that the compiled pinned-body connection body and reader, the compiled
+pinned receive/send awaits and the typed exit into the retry loop are present,
+that the retired writer-child and custom owner-route awaitable tokens are
+absent, and that the TLS stream adapter runs the same compiled loop, all on the
+same literal detector with retained-source affirmative controls. -/
+private def runCompiledLoop : IO UInt32 := do
+  match ← workerSourceReadSource workerSourceDispatchPath with
+  | .error message => do
+    IO.eprintln s!"COMPILED-LOOP|setup|{message}"
+    (← IO.getStdout).flush
+    return 2
+  | .ok dispatch => do
+    let relations : List Relation :=
+      [ workerSourcePresentRelation "compiled-body-and-reader-present" "Dispatch.lean"
+          dispatch
+          ["private async def connectionBody (c : LeanIn.Runtime.PinnedConn)",
+            "private async def connectionReader (c : LeanIn.Runtime.PinnedConn)",
+            "(LeanIn.Runtime.PinnedConn.route pc).run",
+            "(fun c => connectionBody c push client engineCell setup record)",
+            "await (connectionReader.spawn push c push client epoch channel)"],
+        workerSourcePresentRelation "pinned-recv-send-compiled-await-present"
+          "Dispatch.lean" dispatch
+          ["private async def carrierRecv (c : LeanIn.Runtime.PinnedConn)",
+            "await (LeanIn.Async.Machine.awaitOp push (LeanIn.Runtime.PinnedConn.recvAsync c size))",
+            "private async def carrierSend (c : LeanIn.Runtime.PinnedConn)",
+            "await (LeanIn.Async.Machine.awaitOp push (LeanIn.Runtime.PinnedConn.sendAsync c chunk))"],
+        workerSourcePresentRelation "bridge-transport-uses-compiled-carriers-present"
+          "Dispatch.lean" dispatch
+          ["recv := fun bridge size => carrierRecvOp bridge.pc bridge.push size",
+            "sendAll := fun bridge chunks => bridgeSendAll bridge chunks",
+            "captureAs (carrierSendOp bridge.pc bridge.push chunks)"],
+        workerSourceAbsentRelation "writer-child-and-owner-awaitable-absent"
+          "Dispatch.lean" dispatch
+          ["bridgeWriter", "WriterQueue", "BridgeCommand", "ownerIO",
+            "PinnedConn.awaitLeaf", "pinnedAsync", "pinnedIO",
+            "PinnedConn.sendAll", "bridgeEpisodeBody",
+            "private partial def readLoop", "private partial def ownerLoop"],
+        workerSourcePresentRelation "retained-source-controls-present"
+          "Dispatch.lean" dispatch
+          ["namespace Nats.Transport.LeanIn.WorkerEngine",
+            "private structure Bridge", "private def bridgeTransport",
+            "private def recoveryDriver", "private def completeReplacement",
+            "LeanIn.Runtime.connectPinned",
+            "Tls.readPrefaceOn bridgeTransport bridge",
+            "Tls.startOn bridgeTransport bridge",
+            "WebSocket.connect (Tls.Stream.transport stream)"],
+        workerSourcePresentRelation "typed-pinned-body-exit-consumed-by-retry-loop"
+          "Dispatch.lean" dispatch
+          ["private def runEpisode {cap : Nat} (e : LeanIn.Runtime.Executor cap)",
+            "LeanIn.Runtime.connectPinned e address setup.timeoutMs.toUInt32 body",
+            "| .ok (.done _) => pure (.bodyCompleted none)",
+            "| .ok (.lost cause) => pure (.bodyCompleted (some cause))",
+            "private def runReplacementEpisode {cap : Nat} (e : LeanIn.Runtime.Executor cap)",
+            "let finished ← runReplacementEpisode e client engineCell attempt",
+            "| .retryDue attempt =>",
+            "if finished then pure () else clientDriverLoop e client engineCell"],
+        workerSourcePresentRelation "tls-compiled-loop-adapter-present"
+          "Dispatch.lean" dispatch
+          ["await (LeanIn.Async.Machine.awaitOp push (Channel.setupEpisodeChannel setup bridge))",
+            "(Tls.Stream.transport stream).recv stream impl.readSize",
+            "(Tls.Stream.transport stream).sendAll stream #[bytes]",
+            "(Tls.Stream.transport stream).close stream",
+            "Tls.readPrefaceOn bridgeTransport bridge",
+            "Tls.startOn bridgeTransport bridge",
+            "WebSocket.connect (Tls.Stream.transport stream)"],
+        workerSourceAbsentRelation "channel-connect-and-pinned-client-transport-absent"
+          "Dispatch.lean" dispatch ["Channel.connect", "PinnedClient.transport"],
+        workerSourcePresentRelation "compiled-async-def-declarations-present"
+          "Dispatch.lean" dispatch
+          ["private async def carrierRecv (c : LeanIn.Runtime.PinnedConn)",
+            "private async def carrierSend (c : LeanIn.Runtime.PinnedConn)",
+            "private async def connectionReader (c : LeanIn.Runtime.PinnedConn)",
+            "private async def connectionBody (c : LeanIn.Runtime.PinnedConn)"] ]
+    for relation in relations do
+      IO.println s!"COMPILED-LOOP|{relation.name}|\
+{if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
+    let failed := relations.filter (fun relation => !relation.holds)
+    if failed.isEmpty then
+      IO.println s!"COMPILED-LOOP|result|PASS|{relations.length} relations"
+    else
+      IO.println s!"COMPILED-LOOP|result|FAIL|{failed.length} of {relations.length} relations failed"
+    (← IO.getStdout).flush
+    return if failed.isEmpty then 0 else 1
+
 /-! ## Handshake peer fixture for the return-queued scenario -/
 
 /-- A controlled loopback peer for the RETURN-QUEUED scenario: completes the
@@ -5358,6 +5445,7 @@ def main (args : List String) : IO UInt32 :=
   | ["hoff"] => runHoff
   | ["shared"] => runShared
   | ["worker-source"] => runWorkerSource
+  | ["compiled-loop"] => runCompiledLoop
   | ["hoff-owner"] => runHoffOwner
   | ["hoff-destroy"] => runHoffDestroy
   | ["pull-close"] => runPullClose

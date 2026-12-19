@@ -9,12 +9,27 @@ import Nats.JetStream.Fetch.Receive
 import NatsTransport.LeanIn.Tls
 import NatsTransport.LeanIn.Channel
 import NatsTransport.LeanIn.WebSocket
+import LeanIn.Async
 import LeanIn.Net.Tcp
 import LeanIn.Net.Transport
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Net
 import LeanIn.Runtime.Time
 import LeanIn.Task.Sync
+
+/-! `LeanIn.Async` declares a `finally doSeq` do-element parser that absorbs a
+same-line `try ... finally ...` form ahead of the term parser. Restore the
+same-line term form (and only that form, leaving the multiline do-element
+grammar to Lean) for this module and its importers. -/
+namespace Nats.Transport.LeanIn.Dispatch
+open Lean Parser in
+def dispatchTryFinallySameLine : Parser := leading_parser:leadPrec
+  withPosition ("try " >> termParser >> " finally " >> checkLineEq >> termParser)
+attribute [doElem_parser high] dispatchTryFinallySameLine
+macro_rules
+  | `(dispatchTryFinallySameLine| try $t:term finally $f:term) =>
+    `(doElem| tryFinally $t $f)
+end Nats.Transport.LeanIn.Dispatch
 
 /-!
 # The dispatch connection facade and the bounded handoff
@@ -1160,27 +1175,20 @@ private def captureEAs {ε outer : Type} {α : Type}
     LeanIn.Task.EAsync outer (Except ε α) :=
   ⟨fun k ctx => computation.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
-/-- Wait on a join cell from an async step. -/
-private def awaitJoinAsync {α : Type} (cell : LeanIn.Task.Join α) :
-    LeanIn.Task.Async α :=
-  ⟨fun k ctx => LeanIn.Task.Join.onReady cell ctx k⟩
+/-- Re-expose a computation's failure as its `Except` value, so a failure can be
+handed to a cleanup path without its type being lost. -/
+private def captureAs {ε outer : Type} {α : Type}
+    (computation : LeanIn.Task.EAsync ε α) :
+    LeanIn.Task.EAsync outer (Except ε α) :=
+  ⟨fun k ctx => computation.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
-/-- Resolve a join cell from an async step, first writer wins. -/
-private def resolveJoinAsync {α : Type} (cell : LeanIn.Task.Join α) (value : α) :
-    LeanIn.Task.Async Unit :=
-  ⟨fun k ctx => do
-    let _ ← LeanIn.Task.Join.resolveFirst? cell ctx.resume value
-    k () ctx⟩
-
-/-- Run an async computation inside a pinned body. -/
-private def pinnedAsync {α : Type} (computation : LeanIn.Task.Async α) :
-    LeanIn.Runtime.Pinned α :=
-  LeanIn.Runtime.Pinned.awaitShared
-    (LeanIn.Runtime.Shared.ofEAsync (LeanIn.Task.EAsync.ofAsync computation))
-
-/-- Run one IO action inside a pinned body. -/
-private def pinnedIO {α : Type} (act : IO α) : LeanIn.Runtime.Pinned α :=
-  pinnedAsync (LeanIn.Task.Async.ofIO act)
+/-- A computation's outcome as its `Except` value on the plain task channel, so a
+transition running in the owner's `Async` step branches on it directly. Unlike
+`captureAs`, which re-exposes the failure on a wider error channel, this keeps the
+computation's own error type as the value. -/
+private def captureOutcome {ε : Type} {α : Type} (computation : LeanIn.Task.EAsync ε α) :
+    LeanIn.Task.Async (Except ε α) :=
+  ⟨fun k ctx => computation.step (fun result ctx' => k result ctx') ctx⟩
 
 private def stoppedLoopText : String :=
   match LeanIn.Runtime.Io.stoppedLoopError with
@@ -1209,153 +1217,104 @@ private def resolveFailureToNet : LeanIn.Runtime.Io.ResolveFailure → LeanIn.Ne
   | .failed message => .dns message
   | .local message => .io message
 
-/-- Whether a failure is the connection owner's closed settlement. -/
-private def isPinnedClosedError (error : IO.Error) : Bool :=
-  match error with
-  | .userError message => message == LeanIn.Runtime.pinnedClosedMessage
-  | _ => false
+/-- **One compiled machine-awaitable pinned receive.** A pinned-body machine
+awaiting a `PinnedConn.recvAsync` through `Machine.awaitOp` keeps the owner-lane
+context bound into the connection and resumes on the owner lane; the failure
+stays the pinned transport's typed cause. -/
+private async def carrierRecv (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (size : UInt64) :
+    Except LeanIn.Net.Error (Option ByteArray) := do
+  let result : Except LeanIn.Net.Error (Option ByteArray) :=
+    await (LeanIn.Async.Machine.awaitOp push (LeanIn.Runtime.PinnedConn.recvAsync c size))
+  return result
 
-/-- Run one IO action on the connection's owner lane through the public
-`PinnedConn.awaitLeaf` surface. The continuation commits through the owner's
-stop registration, so an owner-lane cleanup after `Sched.Executor.stop` does not
-depend on a foreign push that the stopped admission refuses. -/
-private def ownerIO {α : Type} (pc : LeanIn.Runtime.PinnedConn) (act : IO α) :
-    LeanIn.Runtime.Pinned α := do
-  match ← LeanIn.Runtime.PinnedConn.awaitLeaf pc (fun resume => do
-      let outcome ← try
-          pure (Except.ok (← act))
-        catch error => pure (Except.error error)
-      resume (match outcome with
-        | .ok value => .value value
-        | .error error => .error error)) with
-  | .value value => pure value
-  | .error error => throw error
-  | .abort error => throw error
+/-- One pinned receive as the transport's own error channel. -/
+private def carrierRecvOp (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (size : UInt64) :
+    LeanIn.Task.EAsync LeanIn.Net.Error (Option ByteArray) := do
+  match ← captureAs (carrierRecv c push size) with
+  | .ok result =>
+    match result with
+    | .ok bytes => pure bytes
+    | .error error => throw error
+  | .error error => throw (.io (toString error))
 
-/-- One command the engine sends to a connection's pinned writer child. -/
-private inductive BridgeCommand where
-  | sendAll (chunks : Array ByteArray) (done : ResultCell (Except IO.Error Unit))
-  | stop
+/-- **One compiled machine-awaitable pinned send.** Each chunk is sent whole in
+order through `PinnedConn.sendAsync` as a machine await; a failure ends the
+sequence with its typed cause. -/
+private async def carrierSend (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (chunks : Array ByteArray) :
+    Except LeanIn.Net.Error Unit := do
+  for chunk in chunks do
+    let result : Except LeanIn.Net.Error Unit :=
+      await (LeanIn.Async.Machine.awaitOp push (LeanIn.Runtime.PinnedConn.sendAsync c chunk))
+    match result with
+    | .ok () => pure ()
+    | .error error => return .error error
+  return .ok ()
 
-private abbrev WriterWaiter := LeanIn.Runtime.PinnedConn.LeafResult BridgeCommand → IO Unit
+/-- One whole-buffer sequence send as the transport's own error channel. -/
+private def carrierSendOp (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (chunks : Array ByteArray) :
+    LeanIn.Task.EAsync LeanIn.Net.Error Unit := do
+  match ← captureAs (carrierSend c push chunks) with
+  | .ok result =>
+    match result with
+    | .ok () => pure ()
+    | .error error => throw error
+  | .error error => throw (.io (toString error))
 
-/-- The pinned writer's command queue: one pending command list and, when the
-writer is parked, the completion callback `PinnedConn.awaitLeaf` registered.
-Completing through that callback commits on the owner's stop registration, so a
-stop settles the wait closed instead of stranding it on a refused foreign push. -/
-private structure WriterQueue where
-  state : Std.Mutex (List BridgeCommand × Option WriterWaiter)
-
-private def WriterQueue.new : IO WriterQueue := do
-  let state ← Std.Mutex.new (([], none) : List BridgeCommand × Option WriterWaiter)
-  return { state }
-
-private def WriterQueue.push (queue : WriterQueue) (command : BridgeCommand) : IO Unit := do
-  let waiter ← queue.state.atomically do
-    let (pending, waiter) ← get
-    match waiter with
-    | some resume =>
-        set (pending, (none : Option WriterWaiter))
-        pure (some resume)
-    | none =>
-        set (command :: pending, (none : Option WriterWaiter))
-        pure (none : Option WriterWaiter)
-  match waiter with
-  | some resume => resume (.value command)
-  | none => pure ()
-
-private def WriterQueue.take (pc : LeanIn.Runtime.PinnedConn) (queue : WriterQueue) :
-    LeanIn.Runtime.Pinned (Option BridgeCommand) := do
-  match ← LeanIn.Runtime.PinnedConn.awaitLeaf pc (fun resume => do
-      let ready ← queue.state.atomically do
-        let (pending, _) ← get
-        match pending with
-        | command :: rest =>
-            set (rest, (none : Option WriterWaiter))
-            pure (some command)
-        | [] =>
-            set (([] : List BridgeCommand), some resume)
-            pure (none : Option BridgeCommand)
-      match ready with
-      | some command => resume (.value command)
-      | none => pure ()) with
-  | .value command => pure command
-  | .error error => throw error
-  | .abort error => throw error
-
-/-- Record an outcome from an owner-lane IO action, waking the waiter through
-the given route. -/
-private def ResultCell.offerFrom {α : Type} (push : LeanIn.Task.Item → BaseIO Unit)
-    (cell : ResultCell α) (outcome : α) : IO Unit := do
-  let first ← cell.value.atomically do
-    let current ← get
-    if current.isNone then
-      set (some outcome)
-      pure true
-    else pure false
-  if first then LeanIn.Task.Sync.Semaphore.release cell.ready push
-
-/-- The byte bridge over the episode's one `PinnedConn`. Reads go directly through
-`PinnedConn.recvAsync`/`recvWith?`; sends are serviced by the pinned writer child
-on the same worker lane and close ends the episode so `connectPinned` releases
-the connection through its own guarded close. -/
+/-- The byte bridge over the episode's one `PinnedConn`. Reads go through the
+compiled `carrierRecv` machine and `PinnedConn.recvWith?`; writes go through the
+compiled `carrierSend` machine over `PinnedConn.sendAsync`, serialized by one
+per-connection send lock; closing marks the bridge closed so later writes refuse
+and the connect route closes the socket when the episode body returns. -/
 private structure Bridge where
   pc : LeanIn.Runtime.PinnedConn
-  commands : WriterQueue
-  endCell : LeanIn.Task.Join Unit
-  /-- The episode's final close outcome, resolved by the episode task once
-  `connectPinned` returns. -/
-  closeOutcome : ResultCell (Except LeanIn.Net.Error Unit)
+  push : LeanIn.Task.Item → BaseIO Unit
   closed : Std.Mutex Bool
-  /-- Whether carrier setup has returned. A close issued from inside setup (the
-  carrier closing a failed upgrade) ends the episode without waiting for a
-  close outcome only setup's own return can produce. -/
-  setupDone : Std.Mutex Bool
-  readSize : UInt64
+  sendLock : LeanIn.Task.Sync.Mutex
+
+private def Bridge.new (pc : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) : IO Bridge := do
+  let closed ← Std.Mutex.new false
+  let sendLock ← LeanIn.Task.Sync.Mutex.new
+  pure { pc, push, closed, sendLock }
 
 namespace Bridge
 
-private def writeAll (bridge : Bridge) (chunks : Array ByteArray) :
+private def isClosed (bridge : Bridge) : IO Bool :=
+  bridge.closed.atomically do pure (← get)
+
+private def close (bridge : Bridge) :
+    LeanIn.Task.EAsync LeanIn.Net.Error Unit := do
+  bridgeIO (bridge.closed.atomically do set true)
+
+end Bridge
+
+/-- Send one whole buffer sequence over the bridge: refuse a closed bridge,
+serialize concurrent writers, and send every chunk through the compiled pinned
+send machine. -/
+private def bridgeSendAll (bridge : Bridge) (chunks : Array ByteArray) :
     LeanIn.Task.EAsync LeanIn.Net.Error Unit := do
   if chunks.size == 0 then pure ()
   else
-    let closed ← bridgeIO (bridge.closed.atomically do pure (← get))
+    let closed ← bridgeIO (Bridge.isClosed bridge)
     if closed then throw .closed
     else do
-      let cell ← (bridgeIO (ResultCell.new (Except IO.Error Unit)) :
-        LeanIn.Task.EAsync LeanIn.Net.Error (ResultCell (Except IO.Error Unit)))
-      let _ ← (bridgeIO (WriterQueue.push bridge.commands (.sendAll chunks cell)) :
-        LeanIn.Task.EAsync LeanIn.Net.Error Unit)
-      let outcome ← LeanIn.Task.EAsync.ofAsync (ResultCell.await cell)
-      match outcome with
-      | .ok () => pure ()
-      | .error error => throw (ioToNetError error)
-
-private def closeConnection (bridge : Bridge) :
-    LeanIn.Task.EAsync LeanIn.Net.Error Unit := do
-  let already ← bridgeIO (bridge.closed.atomically do
-    let closed ← get
-    if closed then pure true
-    else do
-      set true
-      pure false)
-  if already then pure ()
-  else
-    let setupDone ← bridgeIO (bridge.setupDone.atomically do pure (← get))
-    let _ ← LeanIn.Task.EAsync.ofAsync (resolveJoinAsync bridge.endCell ())
-    if !setupDone then pure ()
-    else
-      let outcome ← LeanIn.Task.EAsync.ofAsync (ResultCell.await bridge.closeOutcome)
+      let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Mutex.lock bridge.sendLock)
+      let outcome ← captureAs (carrierSendOp bridge.pc bridge.push chunks)
+      let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+      LeanIn.Task.EAsync.ofAsync
+        (LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Mutex.unlock bridge.sendLock push))
       match outcome with
       | .ok () => pure ()
       | .error error => throw error
 
-end Bridge
-
 /-- The transport dictionary a WebSocket upgrade and session use over the bridge. -/
 private def bridgeTransport : LeanIn.Net.Transport Bridge where
-  recv := fun bridge size => LeanIn.Runtime.PinnedConn.recvAsync bridge.pc size
-  sendAll := fun bridge chunks => bridge.writeAll chunks
+  recv := fun bridge size => carrierRecvOp bridge.pc bridge.push size
+  sendAll := fun bridge chunks => bridgeSendAll bridge chunks
   recv? := fun _hooks clock bridge stop deadline => do
     let controls : LeanIn.Runtime.PinnedRecvControls :=
       { size := 65536, deadline := deadline, stop := some stop }
@@ -1365,7 +1324,7 @@ private def bridgeTransport : LeanIn.Net.Transport Bridge where
     | .ok (some (some bytes)) => pure (some (some bytes))
     | .error .cancelled => pure none
     | .error error => throw error
-  close := fun bridge => bridge.closeConnection
+  close := fun bridge => bridge.close
   recvSized? := some (fun _hooks clock bridge size stop deadline => do
     let controls : LeanIn.Runtime.PinnedRecvControls :=
       { size := LeanIn.Net.normalizeReadSize size, deadline := deadline, stop := some stop }
@@ -1375,30 +1334,6 @@ private def bridgeTransport : LeanIn.Net.Transport Bridge where
     | .ok (some (some bytes)) => pure (some (some bytes))
     | .error .cancelled => pure none
     | .error error => throw error)
-
-/-- The pinned writer child: it takes send commands from the engine on the same
-worker lane and performs them on the `PinnedConn`. Its wait is stop-registered,
-so an owner stop settles it closed and the child exits. -/
-private partial def bridgeWriter {cap : Nat} (pc : LeanIn.Runtime.PinnedConn)
-    (e : LeanIn.Runtime.Executor cap) (worker : Nat) (commands : WriterQueue) :
-    LeanIn.Runtime.Pinned Unit := do
-  let command? ← try
-      WriterQueue.take pc commands
-    catch error =>
-      if isPinnedClosedError error then pure none
-      else throw error
-  match command? with
-  | none => pure ()
-  | some .stop => pure ()
-  | some (.sendAll chunks cell) => do
-    let outcome ← try
-        do
-          LeanIn.Runtime.PinnedConn.sendAll pc chunks
-          pure (.ok () : Except IO.Error Unit)
-      catch error => pure (.error error)
-    ownerIO pc (ResultCell.offerFrom
-      (fun item => LeanIn.Sched.Executor.pushPinnedOwnerRaw e worker item) cell outcome)
-    bridgeWriter pc e worker commands
 
 namespace Channel
 
@@ -1448,149 +1383,59 @@ end Channel
 /-- A connected worker carrier. -/
 def Channel : Type := (Channel.channelSpec).ty
 
-/-- The bridge episode body: create the writer child, run the carrier setup that
-builds the connected channel, publish it through the open cell, and hold the
-episode until the engine resolves the end cell. -/
-private def bridgeEpisodeBody {cap : Nat}
-    (e : LeanIn.Runtime.Executor cap) (worker : Nat)
-    (pc : LeanIn.Runtime.PinnedConn)
-    (endCell : LeanIn.Task.Join Unit)
-    (closeOutcome : ResultCell (Except LeanIn.Net.Error Unit))
-    (openCell : ResultCell (Except Channel.Error Channel))
-    (readSize : UInt64) (_hooks : LeanIn.Runtime.Hooks) (_clock : LeanIn.Runtime.Clock)
-    (setup : Bridge → LeanIn.Runtime.Pinned (Except Channel.Error Channel)) :
-    LeanIn.Runtime.Pinned (Except IO.Error Unit) := do
-  let commands ← pinnedIO WriterQueue.new
-  let closed ← pinnedIO (Std.Mutex.new false)
-  let setupDone ← pinnedIO (Std.Mutex.new false)
-  let bridge : Bridge := { pc, commands, endCell, closeOutcome, closed, setupDone, readSize }
-  let writer ← LeanIn.Runtime.Pinned.spawn (bridgeWriter pc e worker commands)
-  let lifetime ← LeanIn.Runtime.Pinned.spawn (do
-    let _ ← pinnedAsync (awaitJoinAsync endCell)
-    pure ())
-  let pushOwnerItem : LeanIn.Task.Item → BaseIO Unit :=
-    fun item => LeanIn.Sched.Executor.pushPinnedOwnerRaw e worker item
-  let stopSent ← pinnedIO (Std.Mutex.new false)
-  let requestStop : IO Unit := do
-    let first ← stopSent.atomically do
-      let sent ← get
-      if sent then pure false
-      else do
-        set true
-        pure true
-    if first then WriterQueue.push commands .stop else pure ()
-  -- Run one cleanup action, recording its failure instead of stopping the rest
-  -- of the cleanup pass.
-  let cleanupStep (label : String) (act : LeanIn.Runtime.Pinned Unit) :
-      LeanIn.Runtime.Pinned (List String) := do
-    try
-      act
-      pure []
-    catch error =>
-      pure [s!"{label}: {error}"]
-  -- Cancel the lifetime child waiting on the end cell and join it, so no setup
-  -- or exception path leaves it parked on an unresolved cell. Cancellation wins
-  -- over the end-cell waiter's watch, so this works whether or not the owner
-  -- lane has stopped. If cancellation fails, resolve the end cell first-wins
-  -- through the owner lane so the child can still settle, and always await it.
-  let settleLifetime : LeanIn.Runtime.Pinned (List String) := do
-    let cancelFailures ← cleanupStep "lifetime cancel" do
-      let _ ← LeanIn.Runtime.Pinned.cancel lifetime
-        (.userError LeanIn.Runtime.pinnedClosedMessage)
-      pure ()
-    let fallbackFailures ←
-      if cancelFailures.isEmpty then pure []
-      else
-        cleanupStep "lifetime end-cell resolution" do
-          ownerIO pc (do
-            let _ ← LeanIn.Task.Join.resolveFirst? endCell pushOwnerItem ()
-            pure ())
-    let joinFailures ← cleanupStep "lifetime join" do
-      try
-        let _ ← LeanIn.Runtime.Pinned.await lifetime
-        pure ()
-      catch error =>
-        if isPinnedClosedError error then pure ()
-        else throw error
-    pure (cancelFailures ++ fallbackFailures ++ joinFailures)
-  let haltWriter : LeanIn.Runtime.Pinned (List String) := do
-    let stopFailures ← cleanupStep "writer stop" do
-      ownerIO pc (do
-        closed.atomically do set true
-        requestStop)
-    let joinFailures ← cleanupStep "writer join" do
-      let _ ← LeanIn.Runtime.Pinned.await writer
-      pure ()
-    pure (stopFailures ++ joinFailures)
-  let raiseCleanup (primary? : Option IO.Error) (failures : List String) :
-      LeanIn.Runtime.Pinned (Except IO.Error Unit) := do
-    match primary?, failures with
-    | none, [] => pure (.ok ())
-    | some primary, [] => throw primary
-    | none, fragments =>
-      throw (.userError s!"cleanup also failed: {String.intercalate "; " fragments}")
-    | some primary, fragments =>
-      throw (.userError
-        s!"{primary}; cleanup also failed: {String.intercalate "; " fragments}")
-  let setupOutcome ←
-    try
-      let setupResult ← setup bridge
-      pinnedIO (setupDone.atomically do set true)
-      pure (Except.ok setupResult : Except IO.Error (Except Channel.Error Channel))
-    catch error =>
-      pure (Except.error error : Except IO.Error (Except Channel.Error Channel))
-  match setupOutcome with
-  | .error error =>
-    if isPinnedClosedError error then
-      let lifetimeFailures ← settleLifetime
-      let writerFailures ← haltWriter
-      raiseCleanup none (lifetimeFailures ++ writerFailures)
-    else
-      let lifetimeFailures ← settleLifetime
-      let writerFailures ← haltWriter
-      raiseCleanup (some error) (lifetimeFailures ++ writerFailures)
-  | .ok (.error error) =>
-    let lifetimeFailures ← settleLifetime
-    let writerFailures ← haltWriter
-    let failures := lifetimeFailures ++ writerFailures
-    let finalError : Channel.Error :=
-      if failures.isEmpty then error
-      else .cleanupFailed error (String.intercalate "; " failures)
-    let offerFailure? ← try
-        ownerIO pc (ResultCell.offerFrom pushOwnerItem openCell (.error finalError))
-        pure (none : Option IO.Error)
-      catch offerError => pure (some offerError)
-    match offerFailure? with
-    | some offerError => raiseCleanup (some offerError) failures
-    | none => pure (.ok ())
-  | .ok (.ok channel) =>
-    let offerFailure? ← try
-        ownerIO pc (ResultCell.offerFrom pushOwnerItem openCell (.ok channel))
-        pure (none : Option IO.Error)
-      catch offerError => pure (some offerError)
-    match offerFailure? with
-    | some offerError =>
-      let lifetimeFailures ← settleLifetime
-      let writerFailures ← haltWriter
-      raiseCleanup (some offerError) (lifetimeFailures ++ writerFailures)
-    | none =>
-      let joinFailure? ← try
-          let _ ← LeanIn.Runtime.Pinned.await lifetime
-          pure (none : Option IO.Error)
-        catch error => pure (some error)
-      match joinFailure? with
-      | some error =>
-        if isPinnedClosedError error then
-          let lifetimeFailures ← settleLifetime
-          let writerFailures ← haltWriter
-          raiseCleanup none (lifetimeFailures ++ writerFailures)
-        else
-          let lifetimeFailures ← settleLifetime
-          let writerFailures ← haltWriter
-          raiseCleanup (some error) (lifetimeFailures ++ writerFailures)
-      | none =>
-        let writerFailures ← haltWriter
-        raiseCleanup none writerFailures
+/-- What one connection episode is started with; a fresh value per
+`Runtime.connectPinned` call, including the fresh hooks and live clock the
+carrier setup and transport use. -/
+private structure EpisodeSetup where
+  /-- The endpoint this episode dials and sets up. -/
+  endpoint : Endpoint
+  /-- The connection and greeting deadline configuration. -/
+  timeoutMs : Nat
+  /-- The carrier's read size. -/
+  readSize : UInt64
+  /-- The direct-TLS preface's absolute deadline, when one applies. -/
+  prefaceDeadlineMs : Option Nat := none
+  /-- Whether this is the initial establishment episode. -/
+  initial : Bool
+  /-- The recovery attempt this replacement episode belongs to. -/
+  attempt : Nat := 0
+  /-- The initial connect deadline in monotonic milliseconds. -/
+  deadline : Nat := 0
+  /-- The episode's hooks for carrier operations. -/
+  hooks : LeanIn.Runtime.Hooks
+  /-- The episode's live clock. -/
+  clock : LeanIn.Runtime.Clock
+  /-- The clock the initial WebSocket greeting budget reads. -/
+  greetingClock : LeanIn.Runtime.Clock
+  /-- The initial start's result cell, resolved once the handshake completes. -/
+  ready : Option (ResultCell (Except ClientError Unit)) := none
+
+/-- How one connection episode ended, recorded by its body before it exits. -/
+private inductive EpisodeEnd where
+  /-- Carrier setup failed before a channel existed. -/
+  | setupFailed (error : Channel.Error)
+  /-- The initial greeting or handshake failed after the carrier was open. -/
+  | initialHandshakeFailed (error : ClientError)
+  /-- The terminal state was latched and the connection is ready to close. -/
+  | terminalClosed
+  /-- Recovery or a replacement attempt failed; the retry loop redials. -/
+  | redial
+
+/-- The record one episode's body writes before returning or failing, read by
+the connection loop after `Runtime.connectPinned` returns. -/
+private structure EpisodeRecord where
+  state : Std.Mutex (Option EpisodeEnd)
+
+private def EpisodeRecord.new : IO EpisodeRecord := do
+  let state ← Std.Mutex.new (none : Option EpisodeEnd)
+  pure { state }
+
+private def EpisodeRecord.write (record : EpisodeRecord) (outcome : EpisodeEnd) : IO Unit :=
+  record.state.atomically do
+    if (← get).isNone then set (some outcome) else pure ()
+
+private def EpisodeRecord.read (record : EpisodeRecord) : IO (Option EpisodeEnd) :=
+  record.state.atomically do pure (← get)
 
 namespace Channel
 
@@ -1632,14 +1477,14 @@ def read? (channel : Channel) :
   let impl := toImpl channel
   match impl.connected with
   | .tcp bridge =>
-    match ← captureEAs (LeanIn.Runtime.PinnedConn.recvAsync bridge.pc impl.readSize) with
+    match ← captureEAs (carrierRecvOp bridge.pc bridge.push impl.readSize) with
     | .ok bytes => pure bytes
     | .error error => throw (.transport error)
   | .tls stream preface =>
     match ← bridgeIO (takeChannelPreface preface impl.readSize) with
     | some bytes => pure (some bytes)
     | none =>
-      match ← captureEAs (Tls.recv stream impl.readSize) with
+      match ← captureEAs ((Tls.Stream.transport stream).recv stream impl.readSize) with
       | .ok bytes => pure bytes
       | .error error => throw (.transport error)
   | .ws client =>
@@ -1661,7 +1506,7 @@ def write (channel : Channel) (bytes : ByteArray) :
     | .ok () => pure ()
     | .error error => throw (.transport error)
   | .tls stream _ =>
-    match ← captureEAs (Tls.sendAll stream #[bytes]) with
+    match ← captureEAs ((Tls.Stream.transport stream).sendAll stream #[bytes]) with
     | .ok () => pure ()
     | .error error => throw (.transport error)
   | .ws client =>
@@ -1682,7 +1527,7 @@ def close (channel : Channel) : LeanIn.Task.EAsync OperationError Unit := do
     | .ok () => pure ()
     | .error error => throw (.transport error)
   | .tls stream _ =>
-    match ← captureEAs (Tls.close stream) with
+    match ← captureEAs ((Tls.Stream.transport stream).close stream) with
     | .ok () => pure ()
     | .error error => throw (.transport error)
   | .ws client =>
@@ -1693,43 +1538,6 @@ def close (channel : Channel) : LeanIn.Task.EAsync OperationError Unit := do
     match ← captureEAs (WebSocket.close client) with
     | .ok () => pure ()
     | .error error => throw (.websocket error)
-
-/-- Open one `Runtime.connectPinned` episode and await its connected channel. -/
-private def openEpisode {cap : Nat} (e : LeanIn.Runtime.Executor cap)
-    (address : Std.Net.SocketAddress) (timeoutMs : Nat) (readSize : UInt64)
-    (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock)
-    (setup : Bridge → LeanIn.Runtime.Pinned (Except Error Channel)) :
-    LeanIn.Task.EAsync Error Channel := do
-  let openCell ← bridgeIO (ResultCell.new (Except Error Channel))
-  let endCell ← bridgeIO (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
-  let closeOutcome ← bridgeIO (ResultCell.new (Except LeanIn.Net.Error Unit))
-  let lane? ← LeanIn.Task.EAsync.ofAsync currentLane?
-  let worker := match lane? with
-    | some lane => lane.worker
-    | none => 0
-  LeanIn.Task.background (show LeanIn.Task.EAsync Error Unit from do
-    let body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned (Except IO.Error Unit) :=
-      fun pc =>
-        bridgeEpisodeBody e worker pc endCell closeOutcome openCell readSize hooks clock setup
-    match ← captureEAs (LeanIn.Runtime.connectPinned e address timeoutMs.toUInt32 body) with
-    | .error failure =>
-      LeanIn.Task.EAsync.ofAsync
-        (ResultCell.offer openCell
-          (.error (.connect (connectFailureToNet failure))))
-      LeanIn.Task.EAsync.ofAsync
-        (ResultCell.offer closeOutcome (.error (connectFailureToNet failure)))
-    | .ok (.done _) =>
-      LeanIn.Task.EAsync.ofAsync
-        (ResultCell.offer openCell (.error (.connect .closed)))
-      LeanIn.Task.EAsync.ofAsync (ResultCell.offer closeOutcome (.ok ()))
-    | .ok (.lost cause) =>
-      let error := ioToNetError cause
-      LeanIn.Task.EAsync.ofAsync
-        (ResultCell.offer openCell (.error (.connect error)))
-      LeanIn.Task.EAsync.ofAsync (ResultCell.offer closeOutcome (.error error)))
-  match ← LeanIn.Task.EAsync.ofAsync (ResultCell.await openCell) with
-  | .ok channel => pure channel
-  | .error error => throw error
 
 /-- Read a direct-TLS preface over the bridge, bounded by an absolute
 monotonic-millisecond deadline when one is supplied. -/
@@ -1752,75 +1560,56 @@ private def readTlsPreface (bridge : Bridge) (clock : LeanIn.Runtime.Clock)
       | some (.ok bytes) => pure bytes
       | some (.error error) => throw error
 
-/-- Spawn one pinned connection episode and return the connected channel once its
-carrier setup succeeded. The background episode task holds the `Runtime.connectPinned`
-body for the channel's whole lifetime and consumes the typed `PinnedBodyExit`. -/
-private def openOn {cap : Nat} (e : LeanIn.Runtime.Executor cap)
-    (timeoutMs : Nat) (endpoint : Endpoint) (prefaceDeadlineMs : Option Nat) :
-    LeanIn.Task.EAsync Error Channel := do
-  let hooks ← bridgeIO (LeanIn.Runtime.Hooks.new : IO LeanIn.Runtime.Hooks)
-  let clock := LeanIn.Runtime.Clock.live hooks
-  let hostPort ← match endpoint with
-    | .tcp host port _ => pure (host, port)
-    | .ws host port _ _ => pure (host, port)
-    | .tls host port _ _ => pure (host, port)
-    | .wss host port _ _ _ => pure (host, port)
-  let address ←
-    match ← captureEAs (LeanIn.Net.Resolver.default.resolveUntracked hostPort.1 hostPort.2.toNat) with
-    | .error (failure, _) => throw (.connect (resolveFailureToNet failure))
-    | .ok (records, _) =>
-      match records[0]? with
-      | some record => pure record.address
-      | none => throw (.connect (.dns s!"the resolver returned no address for {hostPort.1}"))
-  match endpoint with
+/-- The carrier setup one episode performs over its bridge: `tcp` builds the
+`PinnedConn`-backed channel, `ws` upgrades the bridge with `WebSocket.connect`,
+`tls` reads the plaintext preface with `Tls.readPrefaceOn` and establishes with
+`Tls.startOn` over the bridge, and `wss` upgrades the verified stream with
+`WebSocket.connect (Tls.Stream.transport stream)`. -/
+private def setupEpisodeChannel (setup : EpisodeSetup) (bridge : Bridge) :
+    LeanIn.Task.EAsync Channel.Error Channel := do
+  match setup.endpoint with
   | .tcp _ _ readSize =>
-    let setup : Bridge → LeanIn.Runtime.Pinned (Except Error Channel) :=
-      fun bridge => pure (.ok (mkTcp bridge readSize hooks clock))
-    openEpisode e address timeoutMs readSize hooks clock setup
-  | .ws _ _ target readSize =>
-    let setup : Bridge → LeanIn.Runtime.Pinned (Except Error Channel) :=
-      fun bridge => do
-        let result ← pinnedAsync
-          (WebSocket.connect bridgeTransport hooks clock bridge hostPort.1 hostPort.2 target)
-        match result with
-        | .ok ws => pure (.ok (mkWs bridge ws readSize hooks clock))
-        | .error error => pure (.error (.websocket error))
-    openEpisode e address timeoutMs readSize hooks clock setup
+    pure (mkTcp bridge readSize setup.hooks setup.clock)
+  | .ws host port target readSize =>
+    match ← captureAs
+        (WebSocket.connect bridgeTransport setup.hooks setup.clock bridge host port target) with
+    | .ok ws => pure (mkWs bridge ws readSize setup.hooks setup.clock)
+    | .error error => throw (.websocket error)
   | .tls host _port tlsConfig readSize =>
-    let setup : Bridge → LeanIn.Runtime.Pinned (Except Error Channel) :=
-      fun bridge => do
-        let prefaceResult ← pinnedAsync (readTlsPreface bridge clock prefaceDeadlineMs)
-        match prefaceResult with
-        | .error error => pure (.error (.tls error))
-        | .ok preface => do
-          let started ← pinnedAsync (Tls.startOn bridgeTransport bridge host tlsConfig)
-          match started with
-          | .error error => pure (.error (.tls error))
-          | .ok stream => do
-            let prefaceCell ← pinnedIO
-              (Std.Mutex.new ({ bytes := preface, delivered := 0 } : ChannelPreface))
-            pure (.ok (mkTls stream prefaceCell readSize hooks clock))
-    openEpisode e address timeoutMs readSize hooks clock setup
+    match ← captureAs (readTlsPreface bridge setup.clock setup.prefaceDeadlineMs) with
+    | .error error => throw (.tls error)
+    | .ok preface =>
+      match ← captureAs (Tls.startOn bridgeTransport bridge host tlsConfig) with
+      | .error error => throw (.tls error)
+      | .ok stream =>
+        let prefaceCell ← bridgeIO
+          (Std.Mutex.new ({ bytes := preface, delivered := 0 } : ChannelPreface))
+        pure (mkTls stream prefaceCell readSize setup.hooks setup.clock)
   | .wss host port tlsConfig target readSize =>
-    let setup : Bridge → LeanIn.Runtime.Pinned (Except Error Channel) :=
-      fun bridge => do
-        let started ← pinnedAsync (Tls.startOn bridgeTransport bridge host tlsConfig)
-        match started with
-        | .error error => pure (.error (.tls error))
-        | .ok stream => do
-          let wsResult ← pinnedAsync
-            (WebSocket.connect (Tls.Stream.transport stream) hooks clock stream
-              host port target)
-          match wsResult with
-          | .ok ws => pure (.ok (mkWss ws readSize hooks clock))
-          | .error error => pure (.error (.websocket error))
-    openEpisode e address timeoutMs readSize hooks clock setup
+    match ← captureAs (Tls.startOn bridgeTransport bridge host tlsConfig) with
+    | .error error => throw (.tls error)
+    | .ok stream =>
+      match ← captureAs
+          (WebSocket.connect (Tls.Stream.transport stream) setup.hooks setup.clock stream
+            host port target) with
+      | .error error => throw (.websocket error)
+      | .ok ws => pure (mkWss ws readSize setup.hooks setup.clock)
+
+/-- The endpoint's host and port for resolution and dialing. -/
+private def endpointHostPort : Endpoint → String × UInt16
+  | .tcp host port _ => (host, port)
+  | .ws host port _ _ => (host, port)
+  | .tls host port _ _ => (host, port)
+  | .wss host port _ _ _ => (host, port)
+
+/-- The endpoint's carrier read size. -/
+private def endpointReadSize : Endpoint → UInt64
+  | .tcp _ _ readSize => readSize
+  | .ws _ _ _ readSize => readSize
+  | .tls _ _ _ readSize => readSize
+  | .wss _ _ _ _ readSize => readSize
 
 end Channel
-
-/-- How one worker connection starts an episode's carrier. -/
-private structure Dialer where
-  connect : Endpoint → Option Nat → LeanIn.Task.EAsync Channel.Error Channel
 
 /-- One public request call waiting for its own handle's settlement. -/
 private structure RequestWaiter where
@@ -1905,6 +1694,29 @@ private structure Engine where
   pending : ByteArray := ByteArray.empty
   /-- The pull subscriptions registered on this connection. -/
   pulls : List PullEntry := []
+
+/-- The engine state retained across connection episodes: the episode body and
+the connection loop hand it over through this one guarded cell on the owning
+worker lane. -/
+private structure EngineCell where
+  state : Std.Mutex Engine
+
+private def EngineCell.new (engine : Engine) : IO EngineCell := do
+  let state ← Std.Mutex.new engine
+  pure { state }
+
+private def EngineCell.read (cell : EngineCell) : IO Engine :=
+  cell.state.atomically do pure (← get)
+
+private def EngineCell.write (cell : EngineCell) (engine : Engine) : IO Unit :=
+  cell.state.atomically do set engine
+
+/-- How one owner event left the active owner: keep going, the terminal state
+was latched for phase-two cleanup, or recovery requested a redial. -/
+private inductive EpisodeStep where
+  | proceed
+  | finished
+  | redial
 
 namespace Subscription
 
@@ -2108,12 +1920,21 @@ private inductive OwnerEvent where
   | bytes (epoch : Nat) (bytes : ByteArray)
   /-- A connection was lost, tagged with the connection that lost it. -/
   | lost (epoch : Nat) (loss : Loss)
-  /-- A replacement dial succeeded; attach its carrier. -/
-  | attach (attempt : Nat) (channel : Channel)
-  /-- One replacement attempt failed before the connection was usable. -/
-  | attemptFailed (attempt : Nat) (cause : ClientError)
+  /-- A recovery retry wait elapsed for this attempt. -/
+  | retryDue (attempt : Nat)
   /-- A replacement's greeting deadline expired. -/
   | greetingDeadline (epoch : Nat)
+
+/-- The drain waiter and phase-one close-seam result carried from the terminal
+phase to the cleanup phase that records the release outcome. -/
+private structure TerminalFinish where
+  drain : Option (ResultCell (Except ClientError Unit)) := none
+  seamError : Option ClientError := none
+
+/-- Cross-episode control flags of one client. -/
+private structure ClientControl where
+  /-- Set when the active episode must end so the connection loop redials. -/
+  redialRequested : Bool := false
 
 namespace Client
 
@@ -2163,8 +1984,6 @@ private structure ClientImpl where
   terminal finalizer drains them; a registration after the latch runs at once.
   Observation only: it changes no delivery behaviour. -/
   terminalHooks : Std.Mutex (List (IO Unit))
-  /-- The executor-bound carrier dialer for retries. -/
-  dialer : Dialer
   /-- The worker lane that owns this connection. -/
   lane : Lane
   /-- The worker-table entry id, released on terminal end. -/
@@ -2178,6 +1997,10 @@ private structure ClientImpl where
   slowConsumerReports : Std.Mutex (List (String × Nat))
   /-- Latched once the terminal finalizer has released the connection's lane. -/
   finished : ReplayCell Unit
+  /-- The drain waiter and seam outcome handed from terminal phase one to cleanup. -/
+  finishState : Std.Mutex TerminalFinish
+  /-- Cross-episode redial control. -/
+  control : Std.Mutex ClientControl
 
 /-- A client's representation and the operations over it.
 
@@ -2212,8 +2035,6 @@ private structure Spec where
   cleanupOutcome : ty → ReplayCell (Option ClientError)
   /-- The terminal-observation callback list. -/
   terminalHooks : ty → Std.Mutex (List (IO Unit))
-  /-- The executor-bound carrier dialer for retries. -/
-  dialer : ty → Dialer
   /-- The worker lane that owns this connection. -/
   lane : ty → Lane
   /-- The worker-table entry id, released on terminal end. -/
@@ -2224,6 +2045,10 @@ private structure Spec where
   slowConsumerReports : ty → Std.Mutex (List (String × Nat))
   /-- The lane-release latch. -/
   finished : ty → ReplayCell Unit
+  /-- The terminal phase-one state carried to cleanup. -/
+  finishState : ty → Std.Mutex TerminalFinish
+  /-- The cross-episode redial control. -/
+  control : ty → Std.Mutex ClientControl
   /-- The same client with a different fetch clock. -/
   withFetchClock : ty → LeanIn.Runtime.Clock → ty
 
@@ -2241,12 +2066,13 @@ private def specImpl : Spec where
   terminal := fun client => client.terminal
   cleanupOutcome := fun client => client.cleanupOutcome
   terminalHooks := fun client => client.terminalHooks
-  dialer := fun client => client.dialer
   lane := fun client => client.lane
   tableId := fun client => client.tableId
   batchSlot := fun client => client.batchSlot
   slowConsumerReports := fun client => client.slowConsumerReports
   finished := fun client => client.finished
+  finishState := fun client => client.finishState
+  control := fun client => client.control
   withFetchClock := fun client clock => { client with fetchClock := clock }
 
 private opaque spec : Spec := specImpl
@@ -2306,7 +2132,10 @@ private def cleanupOutcome (client : Client) : ReplayCell (Option ClientError) :
 private def terminalHooks (client : Client) : Std.Mutex (List (IO Unit)) :=
   (spec).terminalHooks client
 
-private def dialer (client : Client) : Dialer := (spec).dialer client
+private def finishState (client : Client) : Std.Mutex TerminalFinish :=
+  (spec).finishState client
+private def control (client : Client) : Std.Mutex ClientControl :=
+  (spec).control client
 private def clientLane (client : Client) : Lane := (spec).lane client
 private def clientTableId (client : Client) : Nat := (spec).tableId client
 private def batchSlot (client : Client) : LeanIn.Task.Sync.Semaphore :=
@@ -2415,21 +2244,6 @@ private def pushEvent (client : Client) (status : ReconnectStatus) :
 private def liftIO {ε : Type} {α : Type} (act : IO α) : LeanIn.Task.EAsync ε α :=
   LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)
 
-/-- Re-expose a computation's failure as its `Except` value, so a failure can be
-handed to a cleanup path without its type being lost. -/
-private def captureAs {ε outer : Type} {α : Type}
-    (computation : LeanIn.Task.EAsync ε α) :
-    LeanIn.Task.EAsync outer (Except ε α) :=
-  ⟨fun k ctx => computation.step (fun result ctx' => k (.ok result) ctx') ctx⟩
-
-/-- A computation's outcome as its `Except` value on the plain task channel, so a
-transition running in the owner's `Async` step branches on it directly. Unlike
-`captureAs`, which re-exposes the failure on a wider error channel, this keeps the
-computation's own error type as the value. -/
-private def captureOutcome {ε : Type} {α : Type} (computation : LeanIn.Task.EAsync ε α) :
-    LeanIn.Task.Async (Except ε α) :=
-  ⟨fun k ctx => computation.step (fun result ctx' => k result ctx') ctx⟩
-
 /-- Race a computation against the installed clock, reporting `none` when the
 deadline won. -/
 private def within {α : Type} (clock : LeanIn.Runtime.Clock) (milliseconds : Nat)
@@ -2502,8 +2316,8 @@ private def refusalFromClient {α : Type} (client : Client) :
 failure when the release failed, otherwise the post-end phase refusal. This is
 the same answer the close command gives when it runs on the owner after the end,
 built from the client's own latches. -/
-private def closeFromClient (client : Client) :
-    LeanIn.Task.EAsync ClientError Unit := do
+private def closeFromClient {α : Type} (client : Client) :
+    LeanIn.Task.EAsync ClientError α := do
   match ← liftIO (ReplayCell.peek client.cleanupOutcome) with
   | some (some error) => throw error
   | some none => refusalFromClient client
@@ -2787,16 +2601,39 @@ private def finishTerminal (client : Client) (state : Engine) (settle : Engine)
         set ([] : List (IO Unit))
         return pending)
     LeanIn.Task.Async.ofIO (for hook in hooks do hook)
-    let cleanup ← captureOutcome (CloseSeam.close client state.channel)
-    let outcome : Option ClientError :=
-      match cleanup with
+    let seam ← captureOutcome (CloseSeam.close client state.channel)
+    let seamError : Option ClientError :=
+      match seam with
       | .ok () => none
       | .error error => some error
-    ReplayCell.offer client.cleanupOutcome outcome
-    finishDrainWaiter settle.drain cause outcome
-    LeanIn.Task.Async.ofIO (releaseLane (Client.clientTableId client))
-    ReplayCell.offer client.finished ()
+    LeanIn.Task.Async.ofIO
+      (client.finishState.atomically do
+        set ({ drain := settle.drain, seamError } : TerminalFinish))
     pure (keeper, true)
+
+/-- Record the terminal release outcome after the episode's socket closed, then
+release the worker lane and latch the settled result. `closeError?` is the
+connection's own close failure from the connect route, `none` when it closed
+cleanly. -/
+private def completeTerminal (client : Client) (engine : Engine)
+    (closeError? : Option IO.Error) : LeanIn.Task.Async Unit := do
+  let finish ← LeanIn.Task.Async.ofIO
+    (client.finishState.atomically do
+      let finish ← get
+      set ({} : TerminalFinish)
+      pure finish)
+  let closeFailure : Option ClientError :=
+    match closeError? with
+    | some cause => some (.transport (.transport (ioToNetError cause)))
+    | none => none
+  let outcome : Option ClientError :=
+    match closeFailure with
+    | some error => some error
+    | none => finish.seamError
+  ReplayCell.offer client.cleanupOutcome outcome
+  finishDrainWaiter finish.drain engine.terminal outcome
+  LeanIn.Task.Async.ofIO (releaseLane (Client.clientTableId client))
+  ReplayCell.offer client.finished ()
 
 /-- Resolve every waiter a state change answers. A live session answers a flush
 only from its exact numbered `PONG`. A session that reached its terminal phase
@@ -3231,36 +3068,6 @@ endpoint: {WebSocketError.describe error}"
   | .cleanupFailed primary failures =>
     .cleanupFailed (channelErrorToClient endpoint primary) failures
 
-/-- Establish the channel, keeping the channel's establishment stages distinct.
-The optional deadline bounds the direct-TLS preface inside the channel, where
-the TCP socket it reads from is still reachable for cleanup.
-
-The WebSocket stage is establishment on both WebSocket routes, so its refusal
-takes the route's establishment category: `ClientError.connect` on the plaintext
-route, and `ClientError.tls` once the secure route's TLS handshake has already
-succeeded. The refusal carries the WebSocket layer's description on the channel's
-own `.connect` constructor, because that layer has no constructor this client's
-error type could carry instead. -/
-private def openChannel (dialer : Dialer) (endpoint : Endpoint)
-    (prefaceDeadlineMs : Option Nat) :
-    LeanIn.Task.EAsync ClientError Channel := do
-  match ← captureAs (dialer.connect endpoint prefaceDeadlineMs) with
-  | .ok channel => pure channel
-  | .error error => throw (channelErrorToClient endpoint error)
-
-/-- Release the channel after a failure, reporting the release's own failure when
-it has one.
-
-The failure under report is the caller's result, so a successful release leaves
-it unchanged. A release that itself fails means the connection was not left
-cleanly, which is the actionable fact and is reported as the operation failure
-rather than hidden behind the first one. -/
-private def releaseAndFail {α : Type} (channel : Channel) (primary : ClientError) :
-    LeanIn.Task.EAsync ClientError α := do
-  match ← captureAs (Channel.close channel) with
-  | .ok () => throw primary
-  | .error error => throw (.transport error)
-
 /-! ## Recovery
 
 One carrier task still owns the session. Recovery is the shared
@@ -3331,68 +3138,43 @@ private def detachEngine (engine : Engine) : Engine :=
       epoch := engine.epoch + 1
       session := detachSession engine.session }
 
-/-- Close a carrier the client no longer uses. Its failure cannot change the
-caller's result, so it is reported to the process log rather than replacing the
-connection's own cause. -/
-private def closeAbandoned (channel : Channel) : LeanIn.Task.Async Unit := do
-  match ← captureOutcome (Channel.close channel) with
-  | .ok () => pure ()
-  | .error error =>
-    LeanIn.Task.Async.ofIO
-      (IO.eprintln s!"Nats transport: closing a replaced channel failed: \
-        {(ClientError.transport error).message}")
+/-- Whether the client's terminal result is latched; the reader stops once it
+is. -/
+private def terminalLatched (client : Client) : LeanIn.Task.Async Bool :=
+  LeanIn.Task.Async.ofIO do
+    match ← ReplayCell.peek client.terminal with
+    | some _ => pure true
+    | none => pure false
 
-/-- The reader for one connection: read one chunk, hand it to the owning
-carrier tagged with its connection, and read again.
+/-- One carrier read on the session's channel, as its typed outcome. -/
+private def readChannelChunk (channel : Channel) :
+    LeanIn.Task.Async (Except OperationError (Option ByteArray)) :=
+  captureOutcome (Channel.read? channel)
 
-It owns no session state. While the C4 seam is armed it waits for two complete
-`PING\r\n` frames and hands over exactly that buffer once, so the two server
-PINGs are one transition; while the C11 seam is armed it waits for the exact
-thirteen-byte acknowledgement-plus-terminal batch. When neither seam is armed
-every chunk is handed over unchanged.
-
-`carried` holds bytes a seam has accumulated but not yet handed over; it is empty
-in every ordinary run. The next read starts before the owner has processed the
-handover, so the reader is parked in the carrier's read while a transition runs —
-the state the client's terminal cause depends on — and a chunk the owner has not
-taken yet is still fed in arrival order behind the ones it has. A read failure
-reports the connection's loss; a read failure after the caller closed the client
-is that close's own end, not a second failure; the reader stops once the terminal
-result is latched. -/
-private partial def readLoop (client : Client) (epoch : Nat) (channel : Channel)
-    (carried : ByteArray) : LeanIn.Task.Async Unit := do
-  if (← LeanIn.Task.Async.ofIO (ReplayCell.peek client.terminal)).isSome then pure ()
-  else
-    match ← captureOutcome (Channel.read? channel) with
-    | .error error => do
-      let _ ← sendOwnerEvent client (.lost epoch (.carrier (.transport error)))
-      pure ()
-    | .ok none => do
-      let _ ← sendOwnerEvent client (.lost epoch (.carrier .peerClosed))
-      pure ()
-    | .ok (some bytes) => do
-      let pending := if carried.size == 0 then bytes else carried ++ bytes
-      if ← C11Seam.batching then
-        if C11Seam.isComplete pending then do
-          C11Seam.announceBatch
-          let _ ← sendOwnerEvent client (.bytes epoch pending)
-          readLoop client epoch channel ByteArray.empty
-        else if C11Seam.isPartial pending then
-          readLoop client epoch channel pending
-        else do
-          -- Unexpected input: hand over every buffered byte rather than dropping it.
-          let _ ← sendOwnerEvent client (.bytes epoch pending)
-          readLoop client epoch channel ByteArray.empty
-      else if ← C4Seam.batching then
-        let pings := C4Seam.completePings pending
-        if pings < 2 then readLoop client epoch channel pending
-        else do
-          C4Seam.announceBatch pending pings
-          let _ ← sendOwnerEvent client (.bytes epoch pending)
-          readLoop client epoch channel ByteArray.empty
-      else do
-        let _ ← sendOwnerEvent client (.bytes epoch pending)
-        readLoop client epoch channel ByteArray.empty
+/-- Hand one read chunk to the owning carrier, applying the C11/C4 seams and
+returning the bytes a seam is still accumulating. -/
+private def readerProcessChunk (client : Client) (epoch : Nat)
+    (carried : ByteArray) (bytes : ByteArray) : LeanIn.Task.Async ByteArray := do
+  let pending := if carried.size == 0 then bytes else carried ++ bytes
+  if ← C11Seam.batching then
+    if C11Seam.isComplete pending then do
+      C11Seam.announceBatch
+      let _ ← sendOwnerEvent client (.bytes epoch pending)
+      pure ByteArray.empty
+    else if C11Seam.isPartial pending then pure pending
+    else do
+      let _ ← sendOwnerEvent client (.bytes epoch pending)
+      pure ByteArray.empty
+  else if ← C4Seam.batching then
+    let pings := C4Seam.completePings pending
+    if pings < 2 then pure pending
+    else do
+      C4Seam.announceBatch pending pings
+      let _ ← sendOwnerEvent client (.bytes epoch pending)
+      pure ByteArray.empty
+  else do
+    let _ ← sendOwnerEvent client (.bytes epoch pending)
+    pure ByteArray.empty
 
 /-- A replacement greeting's deadline: wait the configured attempt budget on the
 recovery clock and report the deadline for this connection. -/
@@ -3403,14 +3185,14 @@ private def greetingDeadline (client : Client) (epoch : Nat) :
   let _ ← sendOwnerEvent client (.greetingDeadline epoch)
   pure ()
 
-/-- Attach a dialed replacement carrier: record the connection identity and its
-carrier TLS fact, start its reader, and arm its greeting deadline. A dial the
-client no longer wants is closed. -/
-private def attachEngine (client : Client) (engine : Engine) (attempt : Nat)
-    (channel : Channel) : LeanIn.Task.Async Engine := do
-  if engine.closed || !engine.reconnecting || engine.attempt != attempt then do
-    closeAbandoned channel
-    pure engine
+/-- Attach a replacement episode's carrier to the retained engine state: record
+the new connection identity and its carrier TLS fact and return the epoch the
+reader and greeting deadline tag their events with. -/
+private def attachReplacementEngine (client : Client) (engineCell : EngineCell)
+    (attempt : Nat) (channel : Channel) : LeanIn.Task.Async (Option Nat) := do
+  let engine ← LeanIn.Task.Async.ofIO (engineCell.read)
+  if engine.closed || !engine.reconnecting || engine.attempt != attempt then
+    pure none
   else do
     let epoch := engine.epoch + 1
     let engine :=
@@ -3422,10 +3204,9 @@ private def attachEngine (client : Client) (engine : Engine) (attempt : Nat)
                 connection :=
                   { engine.session.connection with
                       carrierTlsEstablished :=
-                        endpointTlsEstablished engine.config.endpoint } } }
-    LeanIn.Task.background (readLoop client epoch channel ByteArray.empty)
-    LeanIn.Task.background (greetingDeadline client epoch)
-    pure engine
+                        endpointTlsEstablished client.config.endpoint } } }
+    LeanIn.Task.Async.ofIO (engineCell.write engine)
+    pure (some epoch)
 
 /-- One replacement attempt: wait the shared policy's delay on the recovery
 clock, dial the retained endpoint, and hand the carrier to the owner.
@@ -3433,6 +3214,28 @@ clock, dial the retained endpoint, and hand the carrier to the owner.
 The dial's failure is handed back as the attempt's own failure; the greeting is
 bounded by the owner's greeting deadline. A client that ended while the wait or
 dial was in flight stops without attaching anything. -/
+private def requestRedial (client : Client) : LeanIn.Task.Async Unit :=
+  LeanIn.Task.Async.ofIO
+    (client.control.atomically do
+      let current ← get
+      set { current with redialRequested := true })
+
+private def clearRedialRequest (client : Client) : IO Unit :=
+  client.control.atomically do
+    let current ← get
+    set { current with redialRequested := false }
+
+private def takeRedialRequest (client : Client) : IO Bool :=
+  client.control.atomically do
+    let current ← get
+    if current.redialRequested then
+      set { current with redialRequested := false }
+      pure true
+    else pure false
+
+/-- Wait one recovery retry delay on the configured recovery clock, then tell
+the connection loop this attempt may dial. A terminal client stops the wait
+without sending. The retry loop itself dials each episode. -/
 private def recoveryDriver (client : Client) (attempt : Nat) :
     LeanIn.Task.Async Unit := do
   if (← LeanIn.Task.Async.ofIO (ReplayCell.peek client.terminal)).isSome then pure ()
@@ -3449,24 +3252,8 @@ private def recoveryDriver (client : Client) (attempt : Nat) :
       (Std.Time.Millisecond.Offset.ofNat (if target ≤ now then 0 else target - now))
     if (← LeanIn.Task.Async.ofIO (ReplayCell.peek client.terminal)).isSome then pure ()
     else
-      let prefaceDeadline ←
-        match config.endpoint with
-        | .tls _ _ _ _ => do
-          let started ← LeanIn.Task.Async.ofIO clock.nowMs
-          pure (some (started + config.connectTimeoutMs) : Option Nat)
-        | _ => pure (none : Option Nat)
-      match ← captureOutcome (openChannel client.dialer config.endpoint prefaceDeadline) with
-      | .error error => do
-        let _ ← sendOwnerEvent client (.attemptFailed attempt error)
-        pure ()
-      | .ok channel =>
-        match ← sendOwnerEvent client (.attach attempt channel) with
-        | .sent => pure ()
-        | .closed => closeAbandoned channel
-        | .full =>
-          LeanIn.Task.Async.ofIO
-            (throw (IO.userError
-              "Client.recoveryDriver: a blocking send reported a full queue"))
+      let _ ← sendOwnerEvent client (.retryDue attempt)
+      pure ()
 
 /-- Record a failed replacement attempt and decide what follows it.
 
@@ -3476,16 +3263,12 @@ private def attemptFailedNow (client : Client) (engine : Engine)
     (cause : ClientError) : LeanIn.Task.Async Engine := do
   if engine.closed then pure engine
   else
-    let attached := engine.channel
     let engine := detachEngine engine
-    match attached with
-    | some channel => LeanIn.Task.background (closeAbandoned channel)
-    | none => pure ()
     match Nats.Client.Recovery.attemptFailed (recoveryConfig engine.config) engine.attempt with
     | .retry attempt => do
       let engine := { engine with attempt }
       pushEvent client (.reconnecting attempt cause)
-      LeanIn.Task.background (recoveryDriver client attempt)
+      requestRedial client
       pure engine
     | .exhausted => do
       let (keeper, _) ← finishTerminal client engine engine (some .noServers)
@@ -3508,9 +3291,6 @@ private def enterRecovery (client : Client) (engine : Engine)
       | .reconnect _ => false
       | _ => true)
   let old := engine.channel
-  match old with
-  | some channel => LeanIn.Task.background (closeAbandoned channel)
-  | none => pure ()
   let engine :=
     { engine with
         session := applied.state
@@ -3534,7 +3314,7 @@ private def enterRecovery (client : Client) (engine : Engine)
   if engine.closed then pure engine
   else do
     pushEvent client (.reconnecting 1 cause)
-    LeanIn.Task.background (recoveryDriver client 1)
+    requestRedial client
     pure engine
 
 /-- Turn a lost connection into recovery or the typed end the shared policy
@@ -3886,53 +3666,9 @@ private partial def finishOwner (client : Client) (engine : Engine) :
       | .command command => command.run engine
       | .bytes _ _ => pure engine
       | .lost _ _ => pure engine
-      | .attach _ channel => do
-        closeAbandoned channel
-        pure engine
-      | .attemptFailed _ _ => pure engine
+      | .retryDue _ => pure engine
       | .greetingDeadline _ => pure engine
     finishOwner client keeper
-
-/-- The owning carrier: the one computation that holds the session state.
-
-Every event that changes the engine runs here — a public command's transition, a
-read the reader returned, or a recovery step — in the order the events arrived.
-A command's result is delivered through its `Task.Join` on this step's own
-route, and the engine the command produced is carried into the next iteration
-instead of being stored behind a lock. A read or loss is applied only for the
-connection it belongs to. Once the client has ended the owner hands over to
-`finishOwner`, so the ended client keeps no carrier task. -/
-private partial def ownerLoop (client : Client) (engine : Engine) :
-    LeanIn.Task.Async Unit := do
-  match ← OwnerChannel.recv client.owner with
-  | .closed => pure ()
-  | .empty =>
-    LeanIn.Task.Async.ofIO
-      (throw (IO.userError
-        "Client.ownerLoop: a blocking receive reported an empty open queue"))
-  | .value event =>
-    let keeper ←
-      match event with
-      | .command command => command.run engine
-      | .bytes epoch bytes => do
-        if engine.closed || epoch != engine.epoch then pure engine
-        else do
-          let (keeper, _) ← pumpStep client engine bytes
-          pure keeper
-      | .lost epoch loss => do
-        if engine.closed || epoch != engine.epoch then pure engine
-        else handleLost client engine loss
-      | .attach attempt channel =>
-        attachEngine client engine attempt channel
-      | .attemptFailed attempt cause => do
-        if engine.closed || !engine.reconnecting || engine.attempt != attempt then
-          pure engine
-        else attemptFailedNow client engine cause
-      | .greetingDeadline epoch => do
-        if engine.closed || !engine.reconnecting || epoch != engine.epoch then pure engine
-        else if engine.session.connection.phase == .connected then pure engine
-        else attemptFailedNow client engine (.connectTimeout engine.config.connectTimeoutMs)
-    if keeper.closed then finishOwner client keeper else ownerLoop client keeper
 
 /-- Run one caller transition against the owned engine.
 
@@ -4081,125 +3817,274 @@ private def awaitWebSocketGreeting (config : Config) (clock : LeanIn.Runtime.Clo
   | none => throw (.connectTimeout config.connectTimeoutMs)
   | some state => pure state
 
-/-- Complete an establishment whose channel is already open.
-
-Every step from the runtime setup through the handshake `PONG` reports its typed
-failure to the caller, which owns the establishment's one channel release. No
-failure branch here closes the channel, so a failed start cannot release it
-twice. `greetingClockOverride` replaces only the clock for the greeting budget
-that starts after establishment; the handshake acknowledgement and the client's
-later deadlines keep the production live clock. `recoveryClockOverride` replaces
-only the clock recovery retry waits and replacement greeting deadlines read. -/
-private def completeStart (dialer : Dialer) (lane : Lane) (tableId : Nat)
-    (config : Config) (endpoint : Endpoint)
-    (carrierTlsEstablished : Bool) (channel : Channel) (deadline : Nat)
-    (greetingClockOverride : Option LeanIn.Runtime.Clock)
-    (recoveryClockOverride : Option Testing.RecoveryClock) :
-    LeanIn.Task.EAsync ClientError Client := do
+/-- The initial establishment handshake over an already-set-up channel: the
+greeting read under the route's budget, the post-`CONNECT` flush `PING` and
+its `PONG`. A clean result is the established session state; every failure is
+the client's typed establishment cause. -/
+private def establishInitialSession (client : Client) (setup : EpisodeSetup)
+    (channel : Channel) :
+    LeanIn.Task.EAsync ClientError Nats.Client.Session.State := do
   StartSeam.afterChannelOpen
-  let hooks ← (liftIO LeanIn.Runtime.Hooks.new : LeanIn.Task.EAsync ClientError LeanIn.Runtime.Hooks)
-  let clock := LeanIn.Runtime.Clock.live hooks
-  let greetingClock := greetingClockOverride.getD clock
-  let recoveryClock :=
-    recoveryClockOverride.getD (Testing.RecoveryClock.ofClock clock)
-  let events ← (liftIO (Mailbox.new Nats.Event) :
-    LeanIn.Task.EAsync ClientError (Mailbox Nats.Event))
-  let initial := initialState config carrierTlsEstablished
-  -- The plaintext route's greeting wait is raced against the deadline taken
-  -- before the channel was opened, so it shares its budget with the connect and
-  -- the direct-TLS preface. The direct-TLS route's only network wait before the
-  -- greeting is that preface, already bounded inside the channel, so the
-  -- greeting is read from the channel's buffer. A route whose establishment
-  -- precedes the greeting is already established by now, so it starts a fresh
-  -- greeting budget on the selected clock; that clock is used nowhere else.
+  let config := client.config
+  let events := client.events
+  let initial := initialState config (endpointTlsEstablished setup.endpoint)
   let state ←
-    match endpoint with
-    | .tcp _ _ _ => do
-      match ← within clock (← remainingMs deadline) (awaitGreeting channel events initial) with
+    match setup.endpoint with
+    | .tcp _ _ _ =>
+      match ← within setup.clock (← remainingMs setup.deadline)
+          (awaitGreeting channel events initial) with
       | none => throw (.connectTimeout config.connectTimeoutMs)
       | some state => pure state
     | .ws _ _ _ _ =>
-      awaitWebSocketGreeting config greetingClock channel events initial
+      awaitWebSocketGreeting config setup.greetingClock channel events initial
     | .wss _ _ _ _ _ =>
-      awaitWebSocketGreeting config greetingClock channel events initial
+      awaitWebSocketGreeting config setup.greetingClock channel events initial
     | .tls _ _ _ _ => awaitGreeting channel events initial
-  -- Send the flush's PING after CONNECT and wait for its PONG: that answer is
-  -- the peer's proof that it parsed the handshake.
   match Nats.Connection.flush state.connection with
   | .error reason => throw (.command (.connection reason))
   | .ok flushed =>
     let absorbed := Nats.Client.Session.absorb state flushed none
-        match ← captureAs (executeEffects none [] (some channel) [] events [] []
-            absorbed.effects) with
+    match ← captureAs (executeEffects none [] (some channel) [] events [] []
+        absorbed.effects) with
     | .error error => throw error
     | .ok (.ended cause) => throw (terminalFailure cause)
     | .ok (.lost (.carrier error)) => throw error
     | .ok (.lost (.session reason)) => throw (.protocol reason)
     | .ok .done =>
-      match ← within clock config.connectTimeoutMs (awaitPong channel events absorbed.state) with
+      match ← within setup.clock config.connectTimeoutMs
+          (awaitPong channel events absorbed.state) with
       | none => throw (.connectTimeout config.connectTimeoutMs)
-      | some state =>
-        let cleanup ←
-          (liftIO (ReplayCell.new (Option ClientError)) :
-            LeanIn.Task.EAsync ClientError (ReplayCell (Option ClientError)))
-        let terminal ←
-          (liftIO (ReplayCell.new (Option ClientError)) :
-            LeanIn.Task.EAsync ClientError (ReplayCell (Option ClientError)))
-        let owner ←
-          (liftIO (OwnerChannel.new OwnerEvent 64) :
-            LeanIn.Task.EAsync ClientError (OwnerChannel OwnerEvent))
-        let eventSlot ←
-          (liftIO (Std.Mutex.new (none : Option ReconnectEvent)) :
-            LeanIn.Task.EAsync ClientError (Std.Mutex (Option ReconnectEvent)))
-        let terminalHooks ←
-          (liftIO (Std.Mutex.new ([] : List (IO Unit))) :
-            LeanIn.Task.EAsync ClientError (Std.Mutex (List (IO Unit))))
-        let batchSlot ←
-          (liftIO (LeanIn.Task.Sync.Semaphore.new 1) :
-            LeanIn.Task.EAsync ClientError (LeanIn.Task.Sync.Semaphore))
-        let slowConsumerReports ←
-          (liftIO (Std.Mutex.new ([] : List (String × Nat))) :
-            LeanIn.Task.EAsync ClientError (Std.Mutex (List (String × Nat))))
-        let finished ←
-          (liftIO (ReplayCell.new Unit) :
-            LeanIn.Task.EAsync ClientError (ReplayCell Unit))
-        let client : Client :=
-          (spec).ofImpl
-            { owner
-              events
-              clock
-              fetchClock := clock
-              recoveryClock
-              config
-              eventSlot
-              inboxId := config.inboxId
-              terminal
-              cleanupOutcome := cleanup
-              terminalHooks
-              dialer
-              lane
-              tableId
-              batchSlot
-              slowConsumerReports
-              finished }
-        liftIO (registerLaneConnection tableId client)
-        let engine : Engine :=
-          { session := state, config, channel := some channel, epoch := 1 }
-        LeanIn.Task.background
-          (LeanIn.Task.EAsync.ofAsync (ownerLoop client engine) :
-            LeanIn.Task.EAsync ClientError Unit)
-        LeanIn.Task.background
-          (LeanIn.Task.EAsync.ofAsync
-            (readLoop client engine.epoch channel ByteArray.empty) :
-            LeanIn.Task.EAsync ClientError Unit)
-        pure client
+      | some state => pure state
 
-/-- Whether a failed start may be retried.
+/-- Attach a freshly set-up episode's channel to the retained engine and return
+the epoch its reader and greeting deadline use: the initial episode keeps the
+starting epoch, a replacement advances it. -/
+private def prepareEpisode (client : Client) (engineCell : EngineCell)
+    (setup : EpisodeSetup) (channel : Channel) :
+    LeanIn.Task.Async (Except ClientError (Option Nat)) := do
+  if setup.initial then
+    match ← captureOutcome (establishInitialSession client setup channel) with
+    | .error error => pure (.error error)
+    | .ok state =>
+      let engine ← LeanIn.Task.Async.ofIO (engineCell.read)
+      let next := { engine with session := state, channel := some channel }
+      LeanIn.Task.Async.ofIO (engineCell.write next)
+      match setup.ready with
+      | some ready => ResultCell.offer ready (.ok ())
+      | none => pure ()
+      pure (.ok (some next.epoch))
+  else do
+    let epoch? ← attachReplacementEngine client engineCell setup.attempt channel
+    pure (.ok epoch?)
 
-A greeting that demands a credential none was supplied for and a WebSocket
-protocol, text or bounds refusal cannot be repaired by dialing the same endpoint
-again, so they are terminal; every other establishment failure is the kind a
-listener that is not up yet produces. -/
+/-- The next owner step for an engine already persisted to its cell. -/
+private def episodeStepAfter (client : Client) (engine : Engine) :
+    LeanIn.Task.Async EpisodeStep := do
+  if engine.closed then pure .finished
+  else
+    let redial ← LeanIn.Task.Async.ofIO
+      (client.control.atomically do pure (← get).redialRequested)
+    if redial then pure .redial else pure .proceed
+
+/-- Process one owner event inside an active connection episode: a public
+command's transition, bytes the reader returned, a connection loss, or a
+greeting deadline. The advanced engine is persisted in the cell; the returned
+step tells the episode body whether to keep owning the connection, exit for
+terminal cleanup, or exit to redial. -/
+private def processEpisodeEvent (client : Client) (engineCell : EngineCell)
+    (event : OwnerEvent) : LeanIn.Task.Async EpisodeStep := do
+  let engine ← LeanIn.Task.Async.ofIO (engineCell.read)
+  match event with
+  | .command command =>
+    let keeper ← command.run engine
+    LeanIn.Task.Async.ofIO (engineCell.write keeper)
+    episodeStepAfter client keeper
+  | .bytes epoch bytes =>
+    if engine.closed || epoch != engine.epoch then pure .proceed
+    else do
+      let (keeper, _) ← pumpStep client engine bytes
+      LeanIn.Task.Async.ofIO (engineCell.write keeper)
+      episodeStepAfter client keeper
+  | .lost epoch loss =>
+    if engine.closed || epoch != engine.epoch then pure .proceed
+    else do
+      let keeper ← handleLost client engine loss
+      LeanIn.Task.Async.ofIO (engineCell.write keeper)
+      episodeStepAfter client keeper
+  | .greetingDeadline epoch =>
+    if engine.closed || !engine.reconnecting || epoch != engine.epoch then pure .proceed
+    else if engine.session.connection.phase == .connected then pure .proceed
+    else do
+      let keeper ← attemptFailedNow client engine
+        (.connectTimeout client.config.connectTimeoutMs)
+      LeanIn.Task.Async.ofIO (engineCell.write keeper)
+      episodeStepAfter client keeper
+  | .retryDue _ => pure .proceed
+
+/-- Start the replacement's greeting deadline task when the episode is a
+replacement; the initial episode's greeting budget is enforced in its handshake. -/
+private def startGreetingDeadlineOp (setup : EpisodeSetup) (client : Client)
+    (epoch : Nat) : LeanIn.Task.Async Unit :=
+  if setup.initial then pure ()
+  else LeanIn.Task.background (greetingDeadline client epoch)
+
+/-- The marker error a connection episode reports when it ends through the
+pinned body's `.lost` arm to request a redial. -/
+private def connectionRedialMarker : String :=
+  "Nats transport: connection episode ended for redial"
+
+/-- The compiled pinned-body reader machine of one connection episode: it reads
+one carrier chunk at a time through the owner-lane machine awaits, hands it to
+the owning carrier through the C4/C11 seams, and reports end of stream or a
+carrier failure as a loss tagged with its epoch. -/
+private async def connectionReader (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (client : Client) (epoch : Nat)
+    (channel : Channel) : Unit := do
+  let carried : ByteArray := ByteArray.empty
+  let running : Bool := true
+  while running do
+    let terminal? : Bool :=
+      await (LeanIn.Async.Machine.awaitOp push (terminalLatched client))
+    if terminal? then
+      let running := false
+    else
+      let readResult : Except OperationError (Option ByteArray) :=
+        await (LeanIn.Async.Machine.awaitOp push (readChannelChunk channel))
+      match readResult with
+      | .error error =>
+        let _sent : LeanIn.Task.Sync.SendResult :=
+          await (LeanIn.Async.Machine.awaitOp push
+            (sendOwnerEvent client (.lost epoch (.carrier (.transport error)))))
+        let running := false
+      | .ok none =>
+        let _sent : LeanIn.Task.Sync.SendResult :=
+          await (LeanIn.Async.Machine.awaitOp push
+            (sendOwnerEvent client (.lost epoch (.carrier .peerClosed))))
+        let running := false
+      | .ok (some bytes) =>
+        let next : ByteArray :=
+          await (LeanIn.Async.Machine.awaitOp push
+            (readerProcessChunk client epoch carried bytes))
+        let carried := next
+  return ()
+
+/-- The compiled pinned-body connection machine run as the long-lived
+`Runtime.connectPinned` body for one connection episode. It sets up the carrier
+over its `PinnedConn`, performs the initial handshake or attaches a replacement,
+spawns the compiled reader, and owns the connection for its lifetime by
+consuming owner events — public commands, session reads and their effect walk,
+subscriptions, pending request/reply and flush state, and local handler
+dispatch — until the client ends or recovery requests a redial. -/
+private async def connectionBody (c : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit) (client : Client)
+    (engineCell : EngineCell) (setup : EpisodeSetup) (record : EpisodeRecord) :
+    Unit := do
+  let bridge : Bridge :=
+    await (LeanIn.Async.Machine.awaitOp push
+      (LeanIn.Task.Async.ofIO (Bridge.new c push)))
+  let setupResult : Except Channel.Error Channel :=
+    await (LeanIn.Async.Machine.awaitOp push (Channel.setupEpisodeChannel setup bridge))
+  match setupResult with
+  | .error error0 =>
+    let error : Channel.Error := error0
+    let _set : Unit :=
+      await (LeanIn.Async.Machine.awaitOp push
+        (LeanIn.Task.Async.ofIO (record.write (.setupFailed error))))
+    return ()
+  | .ok channel0 =>
+    let channel : Channel := channel0
+    let prepared : Except ClientError (Option Nat) :=
+      await (LeanIn.Async.Machine.awaitOp push
+        (prepareEpisode client engineCell setup channel))
+    match prepared with
+    | .error error0 =>
+      let error : ClientError := error0
+      let _set : Unit :=
+        await (LeanIn.Async.Machine.awaitOp push
+          (LeanIn.Task.Async.ofIO (record.write (.initialHandshakeFailed error))))
+      return ()
+    | .ok none =>
+      let _set : Unit :=
+        await (LeanIn.Async.Machine.awaitOp push
+          (LeanIn.Task.Async.ofIO (record.write .terminalClosed)))
+      return ()
+    | .ok (some epoch0) =>
+      let epoch : Nat := epoch0
+      let _readerCell : LeanIn.Runtime.RawCell (Except IO.Error Unit) :=
+        await (connectionReader.spawn push c push client epoch channel)
+      let _greeting : Unit :=
+        await (LeanIn.Async.Machine.awaitOp push
+          (startGreetingDeadlineOp setup client epoch))
+      let running : Bool := true
+      while running do
+        let ev : LeanIn.Task.Sync.RecvResult OwnerEvent :=
+          await (LeanIn.Async.Machine.awaitOp push (OwnerChannel.recv client.owner))
+        match ev with
+        | .closed =>
+          let _set : Unit :=
+            await (LeanIn.Async.Machine.awaitOp push
+              (LeanIn.Task.Async.ofIO (record.write .terminalClosed)))
+          let running := false
+        | .empty =>
+          throw (IO.userError
+            "Client.connectionBody: a blocking receive reported an empty open queue")
+        | .value event0 =>
+          let event : OwnerEvent := event0
+          let step : EpisodeStep :=
+            await (LeanIn.Async.Machine.awaitOp push
+              (processEpisodeEvent client engineCell event))
+          match step with
+          | .proceed => pure ()
+          | .finished =>
+            let _set : Unit :=
+              await (LeanIn.Async.Machine.awaitOp push
+                (LeanIn.Task.Async.ofIO (record.write .terminalClosed)))
+            let running := false
+          | .redial =>
+            let _set : Unit :=
+              await (LeanIn.Async.Machine.awaitOp push
+                (LeanIn.Task.Async.ofIO (record.write .redial)))
+            throw (IO.userError connectionRedialMarker)
+      return ()
+
+/-- How one dial-and-episode attempt ended: carrier setup failed before a body
+existed, or the body ran and the connect route reported its close outcome. -/
+private inductive EpisodeRun where
+  | setupFailed (error : Channel.Error)
+  | bodyCompleted (closeError? : Option IO.Error)
+
+/-- Dial the endpoint and run one `Runtime.connectPinned` episode with the
+compiled connection body on the connection owner lane. -/
+private def runEpisode {cap : Nat} (e : LeanIn.Runtime.Executor cap)
+    (client : Client) (engineCell : EngineCell) (setup : EpisodeSetup)
+    (record : EpisodeRecord) : LeanIn.Task.Async EpisodeRun := do
+  let (host, port) := Channel.endpointHostPort setup.endpoint
+  match ← captureOutcome (LeanIn.Net.Resolver.default.resolveUntracked host port.toNat) with
+  | .error (failure, _) =>
+    pure (.setupFailed (.connect (resolveFailureToNet failure)))
+  | .ok (records, _) =>
+    match records[0]? with
+    | none =>
+      pure (.setupFailed (.connect (.dns s!"the resolver returned no address for {host}")))
+    | some record0 =>
+      let address := record0.address
+      let push : LeanIn.Task.Item → BaseIO Unit :=
+        fun item => LeanIn.Sched.Executor.pushPinnedRaw e (clientLane client).worker item
+      let body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned (Except IO.Error Unit) :=
+        fun pc => (LeanIn.Runtime.PinnedConn.route pc).run
+          (fun c => connectionBody c push client engineCell setup record)
+      let outcome ← (LeanIn.Runtime.connectPinned e address setup.timeoutMs.toUInt32 body :
+        LeanIn.Task.Async
+          (Except LeanIn.Runtime.Io.ConnectFailure (LeanIn.Runtime.PinnedBodyExit Unit)))
+      match outcome with
+      | .error failure => pure (.setupFailed (.connect (connectFailureToNet failure)))
+      | .ok (.done _) => pure (.bodyCompleted none)
+      | .ok (.lost cause) => pure (.bodyCompleted (some cause))
+
+/-- Whether a failed start may be retried: a greeting that demands a credential
+none was supplied for and a WebSocket protocol, text or bounds refusal cannot
+be repaired by dialing the same endpoint again, so they are terminal; every
+other establishment failure is the kind a listener that is not up yet produces. -/
 private def initialRetryEligible : ClientError → Bool
   | .handshake .authRequired => false
   | .transport (.websocket (.transport _)) => true
@@ -4208,149 +4093,313 @@ private def initialRetryEligible : ClientError → Bool
   | .cleanupFailed primary _ => initialRetryEligible primary
   | _ => true
 
-/-- Build the live client around an engine that has not completed an
-establishment: the initial attempt failed retry-eligibly, so the client is live
-with attempt 1 announced and its recovery driver running. -/
-private def enterInitialRetry (dialer : Dialer) (lane : Lane) (tableId : Nat)
-    (config : Config) (clock : LeanIn.Runtime.Clock)
-    (recoveryClock : Testing.RecoveryClock) (error : ClientError) :
-    LeanIn.Task.EAsync ClientError Client := do
-  let events ← (liftIO (Mailbox.new Nats.Event) :
-    LeanIn.Task.EAsync ClientError (Mailbox Nats.Event))
-  let cleanup ←
-    (liftIO (ReplayCell.new (Option ClientError)) :
-      LeanIn.Task.EAsync ClientError (ReplayCell (Option ClientError)))
-  let terminal ←
-    (liftIO (ReplayCell.new (Option ClientError)) :
-      LeanIn.Task.EAsync ClientError (ReplayCell (Option ClientError)))
-  let owner ←
-    (liftIO (OwnerChannel.new OwnerEvent 64) :
-      LeanIn.Task.EAsync ClientError (OwnerChannel OwnerEvent))
-  let eventSlot ←
-    (liftIO (Std.Mutex.new (none : Option ReconnectEvent)) :
-      LeanIn.Task.EAsync ClientError (Std.Mutex (Option ReconnectEvent)))
-  let terminalHooks ←
-    (liftIO (Std.Mutex.new ([] : List (IO Unit))) :
-      LeanIn.Task.EAsync ClientError (Std.Mutex (List (IO Unit))))
-  let batchSlot ←
-    (liftIO (LeanIn.Task.Sync.Semaphore.new 1) :
-      LeanIn.Task.EAsync ClientError (LeanIn.Task.Sync.Semaphore))
-  let slowConsumerReports ←
-    (liftIO (Std.Mutex.new ([] : List (String × Nat))) :
-      LeanIn.Task.EAsync ClientError (Std.Mutex (List (String × Nat))))
-  let finished ←
-    (liftIO (ReplayCell.new Unit) :
-      LeanIn.Task.EAsync ClientError (ReplayCell Unit))
-  let client : Client :=
-    (spec).ofImpl
-      { owner
-        events
-        clock
-        fetchClock := clock
-        recoveryClock
-        config
-        eventSlot
-        inboxId := config.inboxId
-        terminal
-        cleanupOutcome := cleanup
-        terminalHooks
-        dialer
-        lane
-        tableId
-        batchSlot
-        slowConsumerReports
-        finished }
-  liftIO (registerLaneConnection tableId client)
+/-- Enter the initial-retry state for a retry-eligible first failure: announce
+attempt 1, schedule its retry wait, and resolve the start's ready cell so the
+caller receives a live client. -/
+private def enterInitialRetry (client : Client) (engineCell : EngineCell)
+    (ready : ResultCell (Except ClientError Unit)) (error : ClientError) :
+    LeanIn.Task.Async Unit := do
   let engine : Engine :=
-    { session := initialState config false
-      config
+    { session := initialState client.config false
+      config := client.config
       reconnecting := true
       attempt := 1 }
-  LeanIn.Task.EAsync.ofAsync (pushEvent client (.reconnecting 1 error))
-  LeanIn.Task.background
-    (LeanIn.Task.EAsync.ofAsync (ownerLoop client engine) :
-      LeanIn.Task.EAsync ClientError Unit)
-  LeanIn.Task.background
-    (LeanIn.Task.EAsync.ofAsync (recoveryDriver client 1) :
-      LeanIn.Task.EAsync ClientError Unit)
-  pure client
+  LeanIn.Task.Async.ofIO (engineCell.write engine)
+  pushEvent client (.reconnecting 1 error)
+  LeanIn.Task.background (recoveryDriver client 1)
+  ResultCell.offer ready (.ok ())
 
-/-- The construction both public constructors share: the initial attempt, the
-retry entry for a retry-eligible failure, and the live client's tasks. -/
-private def startInternal (dialer : Dialer) (lane : Lane) (tableId : Nat) (config : Config)
-    (greetingClockOverride : Option LeanIn.Runtime.Clock)
-    (recoveryClockOverride : Option Testing.RecoveryClock) :
-    LeanIn.Task.EAsync ClientError Client := do
-  -- The absolute deadline is the unchanged plaintext/direct-TLS budget. A route
-  -- whose greeting budget starts after establishment never observes it, so that
-  -- route takes no live-clock reading here and passes an unread placeholder
-  -- through `completeStart`.
+/-- One replacement episode: build a fresh setup for the attempt, run the
+compiled episode body through `Runtime.connectPinned`, then either finish the
+client or schedule the next retry. Returns `true` once the client has reached
+its terminal end and been drained. -/
+private def runReplacementEpisode {cap : Nat} (e : LeanIn.Runtime.Executor cap)
+    (client : Client) (engineCell : EngineCell) (attempt : Nat) :
+    LeanIn.Task.Async Bool := do
+  let config := client.config
+  let hooks ← LeanIn.Task.Async.ofIO LeanIn.Runtime.Hooks.new
+  let clock := LeanIn.Runtime.Clock.live hooks
+  let prefaceDeadlineMs ←
+    match config.endpoint with
+    | .tls _ _ _ _ => do
+      let started ← LeanIn.Task.Async.ofIO client.recoveryClock.nowMs
+      pure (some (started + config.connectTimeoutMs) : Option Nat)
+    | _ => pure (none : Option Nat)
+  let setup : EpisodeSetup :=
+    { endpoint := config.endpoint
+      timeoutMs := config.connectTimeoutMs
+      readSize := Channel.endpointReadSize config.endpoint
+      prefaceDeadlineMs
+      initial := false
+      attempt
+      deadline := 0
+      hooks
+      clock
+      greetingClock := clock
+      ready := none }
+  let record ← LeanIn.Task.Async.ofIO EpisodeRecord.new
+  LeanIn.Task.Async.ofIO (clearRedialRequest client)
+  match ← runEpisode e client engineCell setup record with
+  | .setupFailed error =>
+    let engine ← LeanIn.Task.Async.ofIO (engineCell.read)
+    let mapped := channelErrorToClient config.endpoint error
+    let keeper ← attemptFailedNow client engine mapped
+    LeanIn.Task.Async.ofIO (engineCell.write keeper)
+    if keeper.closed then do
+      completeTerminal client keeper none
+      finishOwner client keeper
+      pure true
+    else do
+      LeanIn.Task.Async.ofIO (clearRedialRequest client)
+      LeanIn.Task.background (recoveryDriver client keeper.attempt)
+      pure false
+  | .bodyCompleted closeError? =>
+    let report? ← LeanIn.Task.Async.ofIO (EpisodeRecord.read record)
+    let engine ← LeanIn.Task.Async.ofIO (engineCell.read)
+    match report? with
+    | some (.setupFailed error) =>
+      let mapped := channelErrorToClient config.endpoint error
+      let keeper ← attemptFailedNow client engine mapped
+      LeanIn.Task.Async.ofIO (engineCell.write keeper)
+      if keeper.closed then do
+        completeTerminal client keeper none
+        finishOwner client keeper
+        pure true
+      else do
+        LeanIn.Task.Async.ofIO (clearRedialRequest client)
+        LeanIn.Task.background (recoveryDriver client keeper.attempt)
+        pure false
+    | some .terminalClosed =>
+      completeTerminal client engine closeError?
+      finishOwner client engine
+      pure true
+    | some .redial =>
+      LeanIn.Task.Async.ofIO (clearRedialRequest client)
+      LeanIn.Task.background (recoveryDriver client engine.attempt)
+      pure false
+    | some (.initialHandshakeFailed _) =>
+      completeTerminal client engine closeError?
+      finishOwner client engine
+      pure true
+    | none =>
+      completeTerminal client engine closeError?
+      finishOwner client engine
+      pure true
+
+/-- The outer connection loop on the worker lane: with no episode active it
+owns the owner queue for public commands and retry events, dials one
+`Runtime.connectPinned` episode per recovery attempt, consumes the typed
+`PinnedBodyExit`, and ends the client through phase-two cleanup and the queue
+drain. -/
+private partial def clientDriverLoop {cap : Nat} (e : LeanIn.Runtime.Executor cap)
+    (client : Client) (engineCell : EngineCell) : LeanIn.Task.Async Unit := do
+  match ← OwnerChannel.recv client.owner with
+  | .closed => pure ()
+  | .empty =>
+    LeanIn.Task.Async.ofIO
+      (throw (IO.userError
+        "Client.clientDriverLoop: a blocking receive reported an empty open queue"))
+  | .value event =>
+    match event with
+    | .command command =>
+      let engine ← LeanIn.Task.Async.ofIO (engineCell.read)
+      let keeper ← command.run engine
+      LeanIn.Task.Async.ofIO (engineCell.write keeper)
+      if keeper.closed then do
+        completeTerminal client keeper none
+        finishOwner client keeper
+        pure ()
+      else do
+        let redial ← LeanIn.Task.Async.ofIO (takeRedialRequest client)
+        if redial then
+          LeanIn.Task.background (recoveryDriver client keeper.attempt)
+        clientDriverLoop e client engineCell
+    | .retryDue attempt =>
+      let engine ← LeanIn.Task.Async.ofIO (engineCell.read)
+      if engine.closed || !engine.reconnecting || engine.attempt != attempt then
+        clientDriverLoop e client engineCell
+      else do
+        let finished ← runReplacementEpisode e client engineCell attempt
+        if finished then pure () else clientDriverLoop e client engineCell
+    | .lost epoch loss =>
+      let engine ← LeanIn.Task.Async.ofIO (engineCell.read)
+      if engine.closed || epoch != engine.epoch then
+        clientDriverLoop e client engineCell
+      else do
+        let keeper ← handleLost client engine loss
+        LeanIn.Task.Async.ofIO (engineCell.write keeper)
+        if keeper.closed then do
+          completeTerminal client keeper none
+          finishOwner client keeper
+          pure ()
+        else do
+          let redial ← LeanIn.Task.Async.ofIO (takeRedialRequest client)
+          if redial then
+            LeanIn.Task.background (recoveryDriver client keeper.attempt)
+          clientDriverLoop e client engineCell
+    | .bytes _ _ => clientDriverLoop e client engineCell
+    | .greetingDeadline _ => clientDriverLoop e client engineCell
+
+/-- The initial episode on the worker lane: dial the initial endpoint through
+`Runtime.connectPinned`, settle the start's ready cell, and hand off to the
+connection loop. A retry-eligible first failure with `retryOnFailedConnect`
+returns a live client in the retry state instead. -/
+private def clientDriverStart {cap : Nat} (e : LeanIn.Runtime.Executor cap)
+    (client : Client) (engineCell : EngineCell)
+    (ready : ResultCell (Except ClientError Unit))
+    (greetingClockOverride : Option LeanIn.Runtime.Clock) :
+    LeanIn.Task.Async Unit := do
+  let config := client.config
   let deadline ←
     match config.endpoint with
     | .tcp _ _ _ => do
-      let started ← (liftIO IO.monoMsNow : LeanIn.Task.EAsync ClientError Nat)
+      let started ← LeanIn.Task.Async.ofIO IO.monoMsNow
       pure (started + config.connectTimeoutMs)
     | .tls _ _ _ _ => do
-      let started ← (liftIO IO.monoMsNow : LeanIn.Task.EAsync ClientError Nat)
+      let started ← LeanIn.Task.Async.ofIO IO.monoMsNow
       pure (started + config.connectTimeoutMs)
     | .ws _ _ _ _ => pure 0
     | .wss _ _ _ _ _ => pure 0
-  let carrierTlsEstablished := endpointTlsEstablished config.endpoint
-  let opened ←
+  let hooks ← LeanIn.Task.Async.ofIO LeanIn.Runtime.Hooks.new
+  let clock := LeanIn.Runtime.Clock.live hooks
+  let greetingClock := greetingClockOverride.getD clock
+  let prefaceDeadlineMs ←
     match config.endpoint with
-    | .tls _ _ _ _ => captureAs (openChannel dialer config.endpoint (some deadline))
-    | _ => captureAs (openChannel dialer config.endpoint none)
-  match opened with
-  | .error error =>
+    | .tls _ _ _ _ => pure (some deadline)
+    | _ => pure (none : Option Nat)
+  let setup : EpisodeSetup :=
+    { endpoint := config.endpoint
+      timeoutMs := config.connectTimeoutMs
+      readSize := Channel.endpointReadSize config.endpoint
+      prefaceDeadlineMs
+      initial := true
+      attempt := 0
+      deadline
+      hooks
+      clock
+      greetingClock
+      ready := some ready }
+  let record ← LeanIn.Task.Async.ofIO EpisodeRecord.new
+  LeanIn.Task.Async.ofIO (clearRedialRequest client)
+  match ← runEpisode e client engineCell setup record with
+  | .setupFailed error =>
+    let mapped := channelErrorToClient config.endpoint error
     match Nats.Client.Recovery.initialFailure (recoveryConfig config)
-        (initialRetryEligible error) with
-    | .reportFailure => throw error
-    | .retryInitial => do
-      let hooks ← (liftIO LeanIn.Runtime.Hooks.new :
-        LeanIn.Task.EAsync ClientError LeanIn.Runtime.Hooks)
-      let clock := LeanIn.Runtime.Clock.live hooks
-      let recoveryClock :=
-        recoveryClockOverride.getD (Testing.RecoveryClock.ofClock clock)
-      enterInitialRetry dialer lane tableId config clock recoveryClock error
-  | .ok channel =>
-    match ← captureAs (completeStart dialer lane tableId config config.endpoint
-        carrierTlsEstablished channel deadline greetingClockOverride recoveryClockOverride) with
-    | .ok client => pure client
-    | .error error =>
+        (initialRetryEligible mapped) with
+    | .reportFailure => ResultCell.offer ready (.error mapped)
+    | .retryInitial =>
+      enterInitialRetry client engineCell ready mapped
+      clientDriverLoop e client engineCell
+  | .bodyCompleted closeError? =>
+    let report? ← LeanIn.Task.Async.ofIO (EpisodeRecord.read record)
+    match report? with
+    | some (.setupFailed error) =>
+      let mapped := channelErrorToClient config.endpoint error
+      match Nats.Client.Recovery.initialFailure (recoveryConfig config)
+          (initialRetryEligible mapped) with
+      | .reportFailure => ResultCell.offer ready (.error mapped)
+      | .retryInitial =>
+        enterInitialRetry client engineCell ready mapped
+        clientDriverLoop e client engineCell
+    | some (.initialHandshakeFailed error) =>
+      let cleanupMapped : ClientError :=
+        match closeError? with
+        | some cause => .transport (.transport (ioToNetError cause))
+        | none => error
       match Nats.Client.Recovery.initialFailure (recoveryConfig config)
           (initialRetryEligible error) with
-      | .reportFailure => releaseAndFail channel error
-      | .retryInitial => do
-        -- The failed attempt's channel is released, and the client keeps no
-        -- connection until a replacement succeeds.
-        LeanIn.Task.EAsync.ofAsync (closeAbandoned channel)
-        let hooks ← (liftIO LeanIn.Runtime.Hooks.new :
-          LeanIn.Task.EAsync ClientError LeanIn.Runtime.Hooks)
-        let clock := LeanIn.Runtime.Clock.live hooks
-        let recoveryClock :=
-          recoveryClockOverride.getD (Testing.RecoveryClock.ofClock clock)
-        enterInitialRetry dialer lane tableId config clock recoveryClock error
+      | .reportFailure => ResultCell.offer ready (.error cleanupMapped)
+      | .retryInitial =>
+        enterInitialRetry client engineCell ready error
+        clientDriverLoop e client engineCell
+    | some .terminalClosed =>
+      let engine ← LeanIn.Task.Async.ofIO (engineCell.read)
+      completeTerminal client engine closeError?
+      finishOwner client engine
+      pure ()
+    | some .redial =>
+      let engine ← LeanIn.Task.Async.ofIO (engineCell.read)
+      LeanIn.Task.Async.ofIO (clearRedialRequest client)
+      LeanIn.Task.background (recoveryDriver client engine.attempt)
+      clientDriverLoop e client engineCell
+    | none =>
+      let engine ← LeanIn.Task.Async.ofIO (engineCell.read)
+      completeTerminal client engine closeError?
+      finishOwner client engine
+      pure ()
 
-/-- Connect one channel and complete the NATS handshake.
+/-- Build one client's shared state: mailboxes, clocks, the owner queue, the
+terminal and cleanup cells, and the cross-episode control cells. -/
+private def makeClient (config : Config) (lane : Lane) (tableId : Nat)
+    (clock : LeanIn.Runtime.Clock) (recoveryClock : Testing.RecoveryClock) :
+    LeanIn.Task.EAsync ClientError Client := do
+  let events ← (liftIO (Mailbox.new Nats.Event) :
+    LeanIn.Task.EAsync ClientError (Mailbox Nats.Event))
+  let cleanup ← (liftIO (ReplayCell.new (Option ClientError)) :
+    LeanIn.Task.EAsync ClientError (ReplayCell (Option ClientError)))
+  let terminal ← (liftIO (ReplayCell.new (Option ClientError)) :
+    LeanIn.Task.EAsync ClientError (ReplayCell (Option ClientError)))
+  let owner ← (liftIO (OwnerChannel.new OwnerEvent 64) :
+    LeanIn.Task.EAsync ClientError (OwnerChannel OwnerEvent))
+  let eventSlot ← (liftIO (Std.Mutex.new (none : Option ReconnectEvent)) :
+    LeanIn.Task.EAsync ClientError (Std.Mutex (Option ReconnectEvent)))
+  let terminalHooks ← (liftIO (Std.Mutex.new ([] : List (IO Unit))) :
+    LeanIn.Task.EAsync ClientError (Std.Mutex (List (IO Unit))))
+  let batchSlot ← (liftIO (LeanIn.Task.Sync.Semaphore.new 1) :
+    LeanIn.Task.EAsync ClientError (LeanIn.Task.Sync.Semaphore))
+  let slowConsumerReports ← (liftIO (Std.Mutex.new ([] : List (String × Nat))) :
+    LeanIn.Task.EAsync ClientError (Std.Mutex (List (String × Nat))))
+  let finished ← (liftIO (ReplayCell.new Unit) :
+    LeanIn.Task.EAsync ClientError (ReplayCell Unit))
+  let finishState ← (liftIO (Std.Mutex.new ({} : TerminalFinish)) :
+    LeanIn.Task.EAsync ClientError (Std.Mutex TerminalFinish))
+  let control ← (liftIO (Std.Mutex.new ({} : ClientControl)) :
+    LeanIn.Task.EAsync ClientError (Std.Mutex ClientControl))
+  pure ((spec).ofImpl
+    { owner
+      events
+      clock
+      fetchClock := clock
+      recoveryClock
+      config
+      eventSlot
+      inboxId := config.inboxId
+      terminal
+      cleanupOutcome := cleanup
+      terminalHooks
+      lane
+      tableId
+      batchSlot
+      slowConsumerReports
+      finished
+      finishState
+      control })
 
-The endpoint is handed to the channel dial unchanged. On the plaintext and
-direct-TLS routes the connect deadline is taken as an absolute monotonic instant
-before the channel is opened, so the plaintext greeting wait and the direct-TLS
-preface bound share one budget; a route whose greeting budget starts after
-establishment begins it once the channel dial has returned.
-`greetingClockOverride` supplies the clock for that later greeting budget; `none`
-is the production live clock, and it changes no other deadline and is never
-passed to the channel or the TLS layer. `recoveryClockOverride` supplies the
-clock recovery waits read; `none` derives it from the production live clock.
-Once the channel is open, every later failure passes through this call's one
-release boundary: the channel is closed once, and an error from that close is
-reported as the channel's typed `.transport` cause in place of the first one. A
-successful result hands back a client whose session has sent `CONNECT`, whose
-peer has answered the flush that follows it, and whose reader now drives every
-later read over the same channel. A retry-eligible failure with
-`retryOnFailedConnect` returns a live client instead: the failed attempt's
-channel is released, attempt 1 is announced, and the recovery driver retries to
-a successful initial session. -/
+/-- Start one client: build its state, register the lane connection, start the
+worker-lane connection loop, and wait for the initial handshake (or the
+retry-eligible failure's retry state) before returning. -/
+private def startClient {cap : Nat} (e : LeanIn.Runtime.Executor cap)
+    (lane : Lane) (tableId : Nat) (config : Config)
+    (greetingClockOverride : Option LeanIn.Runtime.Clock)
+    (recoveryClockOverride : Option Testing.RecoveryClock) :
+    LeanIn.Task.EAsync ClientError Client := do
+  let hooks ← (liftIO LeanIn.Runtime.Hooks.new :
+    LeanIn.Task.EAsync ClientError LeanIn.Runtime.Hooks)
+  let clock := LeanIn.Runtime.Clock.live hooks
+  let recoveryClock :=
+    recoveryClockOverride.getD (Testing.RecoveryClock.ofClock clock)
+  let client ← makeClient config lane tableId clock recoveryClock
+  liftIO (registerLaneConnection tableId client)
+  let ready ← (liftIO (ResultCell.new (α := Except ClientError Unit)) :
+    LeanIn.Task.EAsync ClientError (ResultCell (Except ClientError Unit)))
+  let engineCell ← (liftIO (EngineCell.new
+      ({ session := initialState config false, config, epoch := 1 } : Engine)) :
+    LeanIn.Task.EAsync ClientError EngineCell)
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.background
+    (clientDriverStart e client engineCell ready greetingClockOverride))
+  let _ ← (ResultCell.await ready : LeanIn.Task.EAsync ClientError Unit)
+  pure client
+
 private def startOnInternal {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Config)
     (greetingClockOverride : Option LeanIn.Runtime.Clock)
     (recoveryClockOverride : Option Testing.RecoveryClock) :
@@ -4366,11 +4415,8 @@ private def startOnInternal {cap : Nat} (e : LeanIn.Runtime.Executor cap) (confi
           LeanIn.Task.EAsync ClientError (Option Nat)) with
       | none => throw .connectionExists
       | some tableId =>
-        let dialer : Dialer :=
-          { connect := fun endpoint prefaceDeadline =>
-              Channel.openOn e config.connectTimeoutMs endpoint prefaceDeadline }
         match ← captureAs
-            (startInternal dialer lane tableId config greetingClockOverride recoveryClockOverride) with
+            (startClient e lane tableId config greetingClockOverride recoveryClockOverride) with
         | .error error =>
           liftIO (releaseLane tableId)
           throw error
@@ -4406,8 +4452,12 @@ failure is replayed as this call's result, while a successful release keeps the
 client layer's typed `Phase.closed` refusal, and neither releases the channel
 again. A client still draining is refused by the session's own typed phase
 refusal. -/
-def close (client : Client) : LeanIn.Task.EAsync ClientError Unit :=
-  submitCommand client (fun engine => do
+private inductive CloseCommandResult where
+  | immediate
+  | initiated (primary : Option ClientError)
+
+def close (client : Client) : LeanIn.Task.EAsync ClientError Unit := do
+  let result : CloseCommandResult ← submitCommand client (fun engine => do
     if engine.closed then
       -- The finalizer that ended the client is the one that released the
       -- channel, and it records this outcome before its own step returns, so a
@@ -4425,9 +4475,7 @@ def close (client : Client) : LeanIn.Task.EAsync ClientError Unit :=
             outcome.effects) with
         | .error error => do
           let (keeper, _) ← finishTerminal client engine engine (some error) engine.mailboxes
-          match ← cleanupOutcomeOf client with
-          | some cleanupError => pure (keeper, .error cleanupError)
-          | none => pure (keeper, .error error)
+          pure (keeper, .ok (.initiated (some error)))
         | .ok terminal => do
           let next := { engine with session := outcome.state }
           -- A close is terminal: a write failure during its effects also
@@ -4439,10 +4487,17 @@ def close (client : Client) : LeanIn.Task.EAsync ClientError Unit :=
             | .ended cause => cause.map ClientError.protocol
             | .lost loss => some (lossCause loss)
           let (keeper, _) ← finishTerminal client next next cause next.mailboxes
-          match ← cleanupOutcomeOf client with
-          | some error => pure (keeper, .error error)
-          | none => pure (keeper, .ok ()))
+          pure (keeper, .ok (.initiated none)))
     (closeFromClient client)
+  match result with
+  | .immediate => pure ()
+  | .initiated primary? =>
+    match ← LeanIn.Task.EAsync.ofAsync (cleanupOutcomeOf client) with
+    | some error => throw error
+    | none =>
+      match primary? with
+      | some error => throw error
+      | none => pure ()
 
 /-- Request one answer on a subject.
 
@@ -5259,7 +5314,7 @@ order, and then take the next message. The loop ends when the registration is
 withdrawn or the client reaches its terminal latch, discarding any queued
 messages beyond the accepted work. -/
 private partial def runHandlerDispatcher (client : Client) (mailbox : Mailbox Nats.Msg)
-    (stopped : IO.Ref Bool) (callback : HandlerCallback) :
+    (stopped : IO.Ref Bool) (handler : HandlerCallback) :
     LeanIn.Task.Async Unit := do
   let stoppedNow ← LeanIn.Task.Async.ofIO do
     if ← stopped.get then pure true
@@ -5280,18 +5335,18 @@ private partial def runHandlerDispatcher (client : Client) (mailbox : Mailbox Na
           | none => pure false
       if stoppedAfter then pure ()
       else do
-        let completions ← callback message
+        let completions ← handler message
         for completion in completions do
           match completion with
           | .batch batch => runHandlerBatch client batch
           | .fault text fail => runHandlerFault client text fail
-        runHandlerDispatcher client mailbox stopped callback
+        runHandlerDispatcher client mailbox stopped handler
 
 /-- Register a durable handler on the calling worker's connection: subscribe
 the subject on the session, create its mailbox and worker-local dispatcher, and
 return the sealed registration handle. The calling step must run on the worker
 that owns the client. -/
-def registerHandler (client : Client) (subject : String) (callback : HandlerCallback)
+def registerHandler (client : Client) (subject : String) (handler : HandlerCallback)
     (queueGroup : Option String := none) (options : Nats.Options := {})
     (onRegistered : String → IO Unit := fun _ => pure ()) :
     LeanIn.Task.EAsync ClientError HandlerRegistration := do
@@ -5325,7 +5380,7 @@ def registerHandler (client : Client) (subject : String) (callback : HandlerCall
     LeanIn.Task.EAsync ClientError Unit)
   LeanIn.Task.background
     (LeanIn.Task.EAsync.ofAsync
-      (runHandlerDispatcher client mailbox stopped callback))
+      (runHandlerDispatcher client mailbox stopped handler))
   pure ((handlerRegistrationSpec).ofImpl
     { sid := sid, lane := clientLane client, mailbox := mailbox, stopped := stopped })
 

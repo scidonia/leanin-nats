@@ -1719,3 +1719,224 @@ preservation point rather than the red. The assertion-level red classification
 comes from an isolated staged-cut reconstruction that removes owner-liveness
 for controls and reads while an active batch is held; its cut and observations
 are recorded externally, and no reconstructed cut exists in the repository.
+
+### compiled-loop — the connection loop is compiled `PinnedConn`-carried machines
+
+The `compiled-loop` selector reads the package-relative source file
+`NatsTransport/LeanIn/Dispatch.lean` as UTF-8 text and checks literal occurrence
+counts; it contacts no broker, network, peer, clock or runtime state. It prints
+one `COMPILED-LOOP|<relation>|PASS|…` or `COMPILED-LOOP|<relation>|FAIL|…` line
+per relation with per-literal occurrence counts and ends with
+`COMPILED-LOOP|result|PASS|9 relations` or
+`COMPILED-LOOP|result|FAIL|<failed> of 9 relations failed`. It exits `0` when
+every relation holds, `1` when a relation fails, and `2` when the source file
+cannot be read.
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch compiled-loop'
+```
+
+The six scenarios share one actor, boundary, detector and mock shape:
+
+- **Actor:** a source-conformance reader/test over the package-root source file
+  `NatsTransport/LeanIn/Dispatch.lean`, run from the dispatch contract driver
+  built from those same bytes.
+- **Boundary:** package-root `NatsTransport/LeanIn/Dispatch.lean` as UTF-8 text
+  plus successful elaboration of that module through the
+  `nats-transport-leanin-contract-dispatch` build (the driver imports
+  `Dispatch.lean`); no broker, network, peer, clock, runtime state or external
+  system is used. No mock or fixture is needed: one literal-occurrence detector
+  (`text.splitOn needle` occurrences, case-sensitive) runs in one selector
+  invocation over one read of `Dispatch.lean`, with affirmative controls on the
+  same detector in the same run.
+- **Given:** `NatsTransport/LeanIn/Dispatch.lean` exists at the package-relative
+  path, and the token sets and affirmative controls below are the fixed
+  literals.
+- **When:** the `compiled-loop` selector reads `Dispatch.lean` and evaluates
+  all nine relations over that one text in one run.
+
+### CL1 — compiled `PinnedConn`-carried connection body and reader machines
+
+- **Actor:** the source-conformance reader over `Dispatch.lean`.
+- **Boundary:** `NatsTransport/LeanIn/Dispatch.lean` as UTF-8 text.
+- **Given:** the source file exists at the package-relative path.
+- **When:** the selector evaluates `compiled-body-and-reader-present` (R1).
+- **Then:** every one of these exact literals occurs positively in
+  `Dispatch.lean`: `private async def connectionBody (c : LeanIn.Runtime.PinnedConn)`,
+  `private async def connectionReader (c : LeanIn.Runtime.PinnedConn)`,
+  `(LeanIn.Runtime.PinnedConn.route pc).run`,
+  `(fun c => connectionBody c push client engineCell setup record)`, and
+  `await (connectionReader.spawn push c push client epoch channel)`. This binds
+  the route-run body to `connectionBody` and the spawned reader to
+  `connectionReader` rather than merely naming tokens.
+- **Why:** the long-lived connection body and its reader must be compiled
+  `async def` machines carried on `PinnedConn`, with the route actually running
+  `connectionBody` and the reader spawn actually targeting `connectionReader`.
+- **Reachability: `red`** at `b6c4fe6a71c8af4a64e4014cac33d474fb234776`.
+- **Base observation:** base `Dispatch.lean` has zero occurrences of
+  `async def ` and zero of those literals (it uses
+  `bridgeEpisodeBody`/`readLoop`/`ownerLoop`); the retained controls R5 pass on
+  the same base bytes, so R1 fails at its own Then with zero counts for the
+  compiled literals and the selector exits `1`.
+
+### CL2 — compiled pinned receive and send awaits through machine-await forms
+
+- **Actor:** the source-conformance reader over `Dispatch.lean`.
+- **Boundary:** `NatsTransport/LeanIn/Dispatch.lean` as UTF-8 text.
+- **Given:** the source file exists at the package-relative path.
+- **When:** the selector evaluates `pinned-recv-send-compiled-await-present`
+  (R2) and `bridge-transport-uses-compiled-carriers-present` (R3).
+- **Then:** R2 requires positive occurrences of the exact literals
+  `private async def carrierRecv (c : LeanIn.Runtime.PinnedConn)`,
+  `await (LeanIn.Async.Machine.awaitOp push (LeanIn.Runtime.PinnedConn.recvAsync c size))`,
+  `private async def carrierSend (c : LeanIn.Runtime.PinnedConn)` and
+  `await (LeanIn.Async.Machine.awaitOp push (LeanIn.Runtime.PinnedConn.sendAsync c chunk))`;
+  R3 requires positive occurrences of the exact literals
+  `recv := fun bridge size => carrierRecvOp bridge.pc bridge.push size`,
+  `sendAll := fun bridge chunks => bridgeSendAll bridge chunks` and
+  `captureAs (carrierSendOp bridge.pc bridge.push chunks)`. R2 binds the two
+  compiled pinned-body machines to the exact `Machine.awaitOp` forms of
+  `PinnedConn.recvAsync`/`PinnedConn.sendAsync`; R3 binds `bridgeTransport`'s
+  receive/send and `bridgeSendAll` to the compiled ones.
+- **Why:** reads and writes must travel through compiled machine-await forms of
+  the pinned receive/send operations and through the bridge's compiled carrier
+  wiring, not through a hand-built writer or plain monadic pinned calls.
+- **Reachability: `red`** at `b6c4fe6a71c8af4a64e4014cac33d474fb234776`.
+- **Base observation:** base has plain `PinnedConn.recvAsync` in
+  `bridgeTransport.recv` and `PinnedConn.sendAll` in `bridgeWriter`, but zero
+  `async def`, zero `Machine.awaitOp` with `PinnedConn.recvAsync`/`sendAsync`,
+  zero `carrierRecv`/`carrierSend`/`carrierRecvOp`/`carrierSendOp`/`bridgeSendAll`;
+  R2 and R3 fail at their own Then while R5/R8 controls pass, exit `1`.
+
+### CL3 — retired writer child and custom owner-route awaitable are absent
+
+- **Actor:** the source-conformance reader over `Dispatch.lean`.
+- **Boundary:** `NatsTransport/LeanIn/Dispatch.lean` as UTF-8 text.
+- **Given:** the source file exists at the package-relative path.
+- **When:** the selector evaluates `writer-child-and-owner-awaitable-absent`
+  (R4) with same-run affirmative control `retained-source-controls-present`
+  (R5).
+- **Then:** R4 requires zero occurrences in `Dispatch.lean` of each:
+  `bridgeWriter`, `WriterQueue`, `BridgeCommand`, `ownerIO`,
+  `PinnedConn.awaitLeaf`, `pinnedAsync`, `pinnedIO`, `PinnedConn.sendAll`,
+  `bridgeEpisodeBody`, `private partial def readLoop` and
+  `private partial def ownerLoop`; R5 requires positive occurrences of each
+  retained control literal: `namespace Nats.Transport.LeanIn.WorkerEngine`,
+  `private structure Bridge`, `private def bridgeTransport`,
+  `private def recoveryDriver`, `private def completeReplacement`,
+  `LeanIn.Runtime.connectPinned`, `Tls.readPrefaceOn bridgeTransport bridge`,
+  `Tls.startOn bridgeTransport bridge` and
+  `WebSocket.connect (Tls.Stream.transport stream)`.
+- **Why:** the hand-built writer child and custom owner-route awaitable must be
+  absent from the owned source while the retained facade, bridge, recovery and
+  TLS/WebSocket anchors remain visibly present under the same detector.
+- **Reachability: `red`** at `b6c4fe6a71c8af4a64e4014cac33d474fb234776`.
+- **Base observation:** base has positive counts for every R4 absence token
+  (e.g. `bridgeWriter` at `:1382`, `WriterQueue` at `:1246`, `BridgeCommand` at
+  `:1236`, `ownerIO` at `:1222`, `PinnedConn.awaitLeaf` at `:1224`,
+  `bridgeEpisodeBody` at `:1454`, `readLoop` at `:3362`, `ownerLoop` at
+  `:3905`) and R5's controls pass, so R4 fails at its own Then with the base
+  counts shown while R5 passes; exit `1`.
+
+### CL4 — typed `PinnedBodyExit` is consumed by the outer retry loop
+
+- **Actor:** the source-conformance reader over `Dispatch.lean`.
+- **Boundary:** `NatsTransport/LeanIn/Dispatch.lean` as UTF-8 text.
+- **Given:** the source file exists at the package-relative path.
+- **When:** the selector evaluates
+  `typed-pinned-body-exit-consumed-by-retry-loop` (R6).
+- **Then:** R6 requires positive occurrences of the exact literals
+  `private def runEpisode {cap : Nat} (e : LeanIn.Runtime.Executor cap)`,
+  `LeanIn.Runtime.connectPinned e address setup.timeoutMs.toUInt32 body`,
+  `| .ok (.done _) => pure (.bodyCompleted none)`,
+  `| .ok (.lost cause) => pure (.bodyCompleted (some cause))`,
+  `private def runReplacementEpisode {cap : Nat} (e : LeanIn.Runtime.Executor cap)`,
+  `let finished ← runReplacementEpisode e client engineCell attempt`,
+  `| .retryDue attempt =>` and
+  `if finished then pure () else clientDriverLoop e client engineCell`. This
+  binds the typed `.done`/`.lost` `PinnedBodyExit` arms to `runEpisode`'s
+  `EpisodeRun`, the replacement call and the retry loop's continuation. R5/R8
+  controls run on the same detector in the same run. The outer driver remains a
+  plain `Task.Async` loop; this scenario does not assert its absence.
+- **Why:** the outer per-episode retry loop must consume the typed
+  `.done`/`.lost` exit from `Runtime.connectPinned` and re-dial per episode
+  through the replacement episode, rather than matching untyped or text-based
+  outcomes.
+- **Reachability: `red`** at `b6c4fe6a71c8af4a64e4014cac33d474fb234776`.
+- **Base observation:** base has `LeanIn.Runtime.connectPinned`,
+  `private def recoveryDriver`, `private def completeReplacement`,
+  `.ok (.done _)` and `.ok (.lost` inside `openEpisode`, so the retained
+  controls pass; base has zero occurrences of the R6 literals (`runEpisode`,
+  `bodyCompleted`, `runReplacementEpisode`, `.retryDue`, `clientDriverLoop`),
+  so R6 fails at its own Then with zero counts and exit `1`.
+
+### CL5 — TLS carrier runs the compiled loop over its verified stream adapter
+
+- **Actor:** the source-conformance reader over `Dispatch.lean`.
+- **Boundary:** `NatsTransport/LeanIn/Dispatch.lean` as UTF-8 text.
+- **Given:** the source file exists at the package-relative path.
+- **When:** the selector evaluates `tls-compiled-loop-adapter-present` (R7) and
+  `channel-connect-and-pinned-client-transport-absent` (R8).
+- **Then:** R7 requires positive occurrences of the exact literals
+  `await (LeanIn.Async.Machine.awaitOp push (Channel.setupEpisodeChannel setup bridge))`,
+  `(Tls.Stream.transport stream).recv stream impl.readSize`,
+  `(Tls.Stream.transport stream).sendAll stream #[bytes]`,
+  `(Tls.Stream.transport stream).close stream`,
+  `Tls.readPrefaceOn bridgeTransport bridge`,
+  `Tls.startOn bridgeTransport bridge` and
+  `WebSocket.connect (Tls.Stream.transport stream)`; R8 requires zero
+  occurrences of `Channel.connect` and `PinnedClient.transport`. R7 binds the
+  compiled connection body's setup await to the TLS/WebSocket adapter over
+  `Tls.Stream.transport` and preserves the bridge anchors; R8 records the
+  no-fallback constraint.
+- **Why:** the TLS carrier must run the same compiled setup loop over its
+  verified `Tls.Stream.transport` adapter without falling back to
+  `Channel.connect` or `PinnedClient.transport`.
+- **Reachability: `red`** at `b6c4fe6a71c8af4a64e4014cac33d474fb234776`.
+- **Base observation:** base preserves `Tls.readPrefaceOn bridgeTransport bridge`,
+  `Tls.startOn bridgeTransport bridge` and
+  `WebSocket.connect (Tls.Stream.transport stream)` and lacks
+  `Channel.connect`/`PinnedClient.transport`, so R8 and those anchors pass; base
+  has zero occurrences of the compiled setup await and the direct
+  `(Tls.Stream.transport stream).recv/sendAll/close` fragments, so R7 fails at
+  its own Then while R8 passes; exit `1`.
+
+### CL6 — compiled `async def` declarations elaborate with emitted state, step and run
+
+- **Actor:** a builder of the dispatch contract driver from the package sources
+  and the source-conformance reader over `Dispatch.lean`.
+- **Boundary:** `NatsTransport/LeanIn/Dispatch.lean` as UTF-8 text plus
+  successful elaboration of that module through the
+  `nats-transport-leanin-contract-dispatch` build.
+- **Given:** the source file exists at the package-relative path and the driver
+  build succeeds at this revision.
+- **When:** the dispatch driver is built from the same bytes (successful
+  elaboration of `Dispatch.lean`, proving the LeanIn `async def` compiler
+  emitted each declaration's `St`, `step` and `run`) and the selector evaluates
+  `compiled-async-def-declarations-present` (R9).
+- **Then:** R9 requires positive occurrences of the four exact declaration
+  headers: `private async def carrierRecv (c : LeanIn.Runtime.PinnedConn)`,
+  `private async def carrierSend (c : LeanIn.Runtime.PinnedConn)`,
+  `private async def connectionReader (c : LeanIn.Runtime.PinnedConn)` and
+  `private async def connectionBody (c : LeanIn.Runtime.PinnedConn)`. The
+  generated `St`/`step`/`run` names are compiler-emitted and not source
+  literals; their existence is evidenced by the declaration plus the successful
+  driver build at this revision.
+- **Why:** the compiled machines must be source-level `async def` declarations
+  carried on `PinnedConn`, and their generated state type, step and run must
+  elaborate through the driver build rather than existing only as absent source.
+- **Reachability: `red`** at `b6c4fe6a71c8af4a64e4014cac33d474fb234776`.
+- **Base observation:** base `Dispatch.lean` has zero `async def` declarations
+  (`async def ` count zero), so R9 fails at its own Then with zero counts while
+  the driver still builds at base; exit `1`.
+
+**Shared base observation.** At base
+`b6c4fe6a71c8af4a64e4014cac33d474fb234776` the source-text boundary exists and
+the selector exits `1` with
+`COMPILED-LOOP|result|FAIL|7 of 9 relations failed`: R1, R2, R3, R4, R6, R7 and
+R9 fail at their own Then, while R5 and R8 pass as same-detector affirmative
+controls. On the compiled connection loop all nine relations pass
+(`COMPILED-LOOP|result|PASS|9 relations`).
