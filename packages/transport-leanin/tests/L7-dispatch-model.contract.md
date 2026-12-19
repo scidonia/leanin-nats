@@ -508,13 +508,109 @@ queue proofs and the `ha`/`ar` delivery relations rather than by exact
 retained/drop counts here; this pull variant is that window's deterministic
 pin, with the caller's first `take` controlling when the window closes.
 
-**Reachability (`new surface` at `7fd1402`).** The intended external boundary —
-the dispatch episode's subscribe-time policy surface and
-`Episode.observeSubscription` / `SubscriptionObservation` — is absent at
-`7fd1402` under any name, so there is no pre-change observation and no red
-reconstruction. The base's equivalent boundary is the shell's serving path,
-which holds not-yet-consumed messages in the unbounded `Mailbox` with no
-policy application and no drop counting.
+**Reachability (`new surface` at `7fd140299b1f1cfb94ff3f4dad2c27ef8922db3e`).**
+The intended external boundary — the dispatch episode's subscribe-time policy
+surface and `Episode.observeSubscription` / `SubscriptionObservation` — is
+absent at that base under any name, so there is no pre-change observation and
+no red reconstruction. The base observation uses one detector, a literal search
+over the isolated base transport source tree, with the absence evidence, the
+detector-validity control and the equivalent-exposure check named separately.
+
+Absence evidence (literal search over the extracted base transport package,
+with the archive including the package and the core `Nats/` tree for the
+`Nats.Options` check):
+
+```sh
+BASE=$(mktemp -d)
+git archive 7fd140299b1f1cfb94ff3f4dad2c27ef8922db3e packages/transport-leanin Nats | tar -x -C "$BASE"
+( cd "$BASE" && for term in 'Episode' 'subscribePull' 'observeSubscription' 'SubscriptionObservation' 'Dispatch.start'; do printf '%s files=%s lines=%s\n' "$term" "$(grep -RIl -- "$term" packages/transport-leanin | wc -l)" "$(grep -RIn -- "$term" packages/transport-leanin | wc -l)"; done )
+```
+
+Observed output (extraction and loop exit `0`):
+
+```text
+Episode files=0 lines=0
+subscribePull files=0 lines=0
+observeSubscription files=0 lines=0
+SubscriptionObservation files=0 lines=0
+Dispatch.start files=0 lines=0
+```
+
+The same terms have 0 files and 0 lines over
+`packages/transport-leanin/NatsTransport` alone; `PullSubscription` is likewise
+0 files and 0 lines, and `NatsTransport/LeanIn/Dispatch.lean` does not exist at
+this base.
+
+Detector-validity control (same search detector and same base tree, finding
+retained code):
+
+```sh
+( cd "$BASE" && printf 'subscribe files=%s lines=%s\n' "$(grep -RIl -- 'subscribe' packages/transport-leanin | wc -l)" "$(grep -RIn -- 'subscribe' packages/transport-leanin | wc -l)"; printf 'Client.subscribe files=%s lines=%s\n' "$(grep -RIl -- 'Client.subscribe' packages/transport-leanin | wc -l)" "$(grep -RIn -- 'Client.subscribe' packages/transport-leanin | wc -l)" )
+```
+
+Observed output:
+
+```text
+subscribe files=27 lines=313
+Client.subscribe files=18 lines=47
+```
+
+The control exits `0`; the `subscribe` counts match the 27-files/313-lines
+control recorded for `hf`/`hq`/`hd`, proving the same detector finds retained
+code.
+
+Equivalent-exposure check (same search detector and same base tree, over the
+observation, pull and core queue-policy names):
+
+```sh
+( cd "$BASE" && grep -RInE 'observeSubscription|SubscriptionObservation|subscribePull|queuePolicy|dropNewest|slowConsumer' packages/transport-leanin/NatsTransport || true )
+( cd "$BASE" && grep -RInE 'observeSubscription|SubscriptionObservation|subscribePull|queuePolicy|dropNewest|slowConsumer' packages/transport-leanin || true )
+( cd "$BASE" && grep -RInE 'queuePolicy|dropNewest|slowConsumer' Nats | wc -l )
+```
+
+Observed output: the `NatsTransport` search matches only two doc-comment lines
+in `packages/transport-leanin/NatsTransport/LeanIn/Client.lean` (`:77` and
+`:3207`, both mentioning `slowConsumer`); the wider `packages/transport-leanin`
+search matches 7 lines in 3 files:
+
+```text
+packages/transport-leanin/NatsTransport/LeanIn/Client.lean:77:session's own per-subscription queue bounds and their `slowConsumer`/`suspended`
+packages/transport-leanin/NatsTransport/LeanIn/Client.lean:3207:a `slowConsumer` drop at a subscription's bound, or a `suspended` arrival under
+packages/transport-leanin/NatsTransportLeanInTest/ContractClient.lean:2087:  | some (.ok (.ok (some (.slowConsumer reported)))) => reported == sid
+packages/transport-leanin/NatsTransportLeanInTest/ContractClient.lean:2122:{repr (Nats.Client.Session.Event.slowConsumer subscription.sid)}" } ]
+packages/transport-leanin/tests/L2-client-lifecycle.contract.md:113:  `queueByteCap := some 0` and the default `.dropNewest` policy.
+packages/transport-leanin/tests/L2-client-lifecycle.contract.md:121:  `.some (.slowConsumer subscription.sid)` for the subscription the caller
+packages/transport-leanin/tests/L2-client-lifecycle.contract.md:130:asserting `.slowConsumer` with the returned handle's own sid binds the core's
+```
+
+and the `Nats/` search matches 146 lines, including
+`Nats/Subscription.lean:29` (`inductive QueuePolicy`),
+`Nats/Subscription.lean:46` (`structure Options`), and
+`Nats/Client/Queue.lean:131` (`def receive (options : Options) (subscription : Subscription) (msg : Msg)`).
+
+Base surface facts (same base tree): the public client route is
+`Client.subscribe (client : Client) (subject : String) (options : Nats.Options := {}) (queueGroup : Option String := none) : LeanIn.Task.EAsync ClientError Subscription`
+at `Client.lean:3116`, which passes `options` into the core session's
+`Session.subscribe`; the core `Queue.receive` (`Nats/Client/Queue.lean:131`)
+applies `Nats.Options` (`Nats/Subscription.lean:46`) and `QueuePolicy`
+(`Nats/Subscription.lean:29`) in the session. The client then drains each
+queued session delivery into the private unbounded `Mailbox` (`Client.lean:402`,
+`:494`, `drainSid` at `:2208`), and public `Subscription.next`
+(`Client.lean:748`) and `tryNext` consume only that mailbox;
+`Client.nextEvent` (`Client.lean:3209`) reports the session's `slowConsumer`
+event. The service serving path subscribes through `Client.subscribe`
+(`Service.lean:1316`, `:1323`) and reads via `Subscription.next`
+(`Service.lean:954`). The private `holdHandoff` helper in `Service.lean`
+appears once in the same tree (`Service.lean:635` definition, `:888` call; 1
+file, 2 lines), a test-seam helper rather than a public handoff route. Core
+`Nats.Options`/queue policy is a core input, not the absent transport
+pull/observation boundary: no base public route exposes `Episode.subscribePull`
+with caller-supplied `Nats.Options` and `Episode.observeSubscription`/
+`SubscriptionObservation` reporting `queued`/`received`/`dropped`/
+`slowConsumer`/`slowConsumerReports` with `PullSubscription.take`/`ack`
+retained order. The base client and service serving paths hold
+not-yet-consumed messages in the unbounded mailbox with no
+`SubscriptionObservation` snapshot and no pull `take`/`ack` boundary.
 
 ### hf — a faulting bound handler stays scoped and keeps serving while siblings flow
 
@@ -1065,23 +1161,49 @@ Absence evidence (search detector over the extracted base package source):
 ```sh
 BASE=$(mktemp -d)
 git archive 9741d244888c7fb2ca4c12dcf5a937243497279c packages/transport-leanin/NatsTransport | tar -x -C "$BASE"
-for term in 'def Handoff' 'namespace Handoff' 'structure Handoff' 'Handoff.new' 'def tryOffer' 'def takeDataBatch' 'def takeControl' 'def settleInFlight' 'def drainSettled' 'LaneHandoff' 'attachOwner' 'awaitOwner' 'destroy'; do printf '%s=' "$term"; grep -RIn -- "$term" "$BASE/packages/transport-leanin/NatsTransport" | wc -l; done
+( cd "$BASE" && for term in 'def Handoff' 'namespace Handoff' 'structure Handoff' 'Handoff.new' 'def tryOffer' 'def takeDataBatch' 'def takeControl' 'def settleInFlight' 'def drainSettled' 'LaneHandoff' 'attachOwner' 'awaitOwner' 'destroy'; do printf '%s=' "$term"; grep -RIn -- "$term" packages/transport-leanin/NatsTransport | wc -l; done )
 ```
 
-The extraction and loop exit `0`, and every listed count is required to be
-zero at this base: the handoff surface including the `hoff-owner` and
-`hoff-destroy` operations (`attachOwner`, `awaitOwner`, `destroy`) is absent
-under any name, so their extension scenarios carry the same `new surface`
-classification with no cut.
+Observed output (extraction and loop exit `0`):
+
+```text
+def Handoff=0
+namespace Handoff=0
+structure Handoff=0
+Handoff.new=0
+def tryOffer=0
+def takeDataBatch=0
+def takeControl=0
+def settleInFlight=0
+def drainSettled=0
+LaneHandoff=0
+attachOwner=0
+awaitOwner=0
+destroy=0
+```
+
+Each term also has 0 matching files over the same tree. The handoff surface
+including the `hoff-owner` and `hoff-destroy` operations (`attachOwner`,
+`awaitOwner`, `destroy`) is absent under any name, so their extension scenarios
+carry the same `new surface` classification with no cut.
 
 Detector-validity control (same search detector and same base tree, finding
 retained public declarations):
 
 ```sh
-grep -RInE 'def Episode|def startWithHooks|def subscribeWithHandler|def waitClosed' "$BASE/packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean"
+( cd "$BASE" && grep -RInE 'def Episode|def startWithHooks|def subscribeWithHandler|def waitClosed' packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean )
 ```
 
-The control exits `0` and must find `def Episode`, `def startWithHooks`,
+Observed output (exit `0`):
+
+```text
+packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean:2331:def Episode : Type := (episodeSpec).ty
+packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean:2515:def startWithHooks {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Config)
+packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean:2579:def subscribeWithHandler (episode : Episode) (subject : String)
+packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean:2703:def waitClosed (episode : Episode) : LeanIn.Task.EAsync Error ExitCause := do
+```
+
+The control finds `def Episode`, `def startWithHooks`,
 `def subscribeWithHandler` and `def waitClosed` in `Dispatch.lean`, proving the
 same detector sees retained code.
 
@@ -1089,21 +1211,42 @@ Equivalent-exposure check (same search detector and same base tree, over the
 handoff names and verbs):
 
 ```sh
-grep -RInE 'Handoff|takeDataBatch|takeControl|settleInFlight|drainSettled' "$BASE/packages/transport-leanin/NatsTransport" || true
+( cd "$BASE" && grep -RInE 'Handoff|takeDataBatch|takeControl|settleInFlight|drainSettled' packages/transport-leanin/NatsTransport || true )
 ```
 
-The equivalent-exposure search must find no handoff declaration or handoff
-verb; the only permitted substring hits are on the private `holdHandoff` helper
-in `Service.lean`, which is not a public handoff route. The base public surface
-(`Episode`, `PullSubscription`) exposes
-subscribe/publish/flush/close/waitClosed/take/ack/observe and subscription-home
-observation, but no typed full/closed offer outcome, no handoff in-flight
-accounting (`SubscriptionObservation.inFlight` is the subscription home's
-one-in-flight flag, not an owner-taken lane count), no drain-settled predicate
-and no owner-route or destroy operation; the base `Task.Sync.Channel` and mutex
-machinery is private, not a public boundary. LeanIn v0.22.1's
-`LaneHandoff.Mpsc` exists in the pinned dependency at base, but it is the
-upstream primitive rather than this dispatch surface.
+Observed output (1 file, 2 lines):
+
+```text
+packages/transport-leanin/NatsTransport/LeanIn/Service.lean:323:private def holdHandoff (handoffHold : Bool) (clock : LeanIn.Runtime.Clock) :
+packages/transport-leanin/NatsTransport/LeanIn/Service.lean:948:  holdHandoff handoffHold clock
+```
+
+The equivalent-exposure search finds no public handoff declaration or handoff
+verb; the only hits are the private `holdHandoff` helper in `Service.lean` (its
+definition at `:323` and call at `:948`; 1 file and 2 lines for
+`grep -RIn -- holdHandoff`), which gates a service test seam on
+`NATS_LEANIN_SERVICE_HANDOFF_TEST_GATE` and is not a public handoff route.
+
+Base public surface facts (same search detector and same base tree):
+`Dispatch.lean` at this base defines public `Episode` (`:2331`) and
+`PullSubscription` (`:2377`) with `Episode.subscribeWithHandler` (`:2579`),
+`Episode.subscribePull` (`:2593`), `Episode.unsubscribeWith` and
+`Episode.unsubscribe` (`:2626`, `:2634`), `Episode.observeSubscription`
+(`:2643`), `Episode.publish` (`:2661`), `Episode.flush` (`:2685`),
+`Episode.close` (`:2693`), `Episode.waitClosed` (`:2703`), and
+`PullSubscription.take` (`:2407`), `PullSubscription.ack` (`:2442`),
+`PullSubscription.unsubscribe` (`:2714`). `SubscriptionObservation` (`:338`)
+reports `sid`, `queued`, `blocked`, `received`, `delivered`, `dropped`,
+`slowConsumer`, `slowConsumerReports`, `inFlight` (`:347`), `faults` and
+`lastFault`; its `inFlight` is the subscription home's `Bool` flag for one
+unacknowledged delivery, not an owner-taken lane count. This base surface has
+no typed full/closed offer outcome, no owner-taken in-flight count, no
+`drainSettled`, and no owner-route or `destroy` operation; the base
+`Task.Sync.Channel` and mutex machinery is private, not a public boundary.
+LeanIn v0.22.1's `LaneHandoff.Mpsc` exists in the pinned dependency at base,
+but it is the upstream primitive rather than this dispatch surface. Every
+absence term is zero and no equivalent public handoff boundary appears, so the
+classification remains `new surface`.
 
 ### shared — a shared subscription delivers every sent message once and stays live through flush and close
 

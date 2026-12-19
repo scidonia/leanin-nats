@@ -381,8 +381,15 @@ later `Client.close` replays a stored release failure instead.
 
 A caller runs the client program with `LeanIn.Runtime.run` on an executor it
 created and passes that executor to `Client.startOn`; this package owns no
-executor, and every public computation is `LeanIn.Task.EAsync` on a typed error
-channel.
+executor. Every public client operation that submits a command or reads
+delivered work on the worker connection returns `LeanIn.Task.EAsync` on the
+typed `ClientError` channel and checks the owning worker lane. The synchronous
+lane-free observations are `Client.config`, `Subscription.subject`/`sid` (pure
+reads), `Client.onTerminal : Client → (IO Unit) → IO Unit` and
+`Client.nextReconnectEvent? : Client → IO (Option ReconnectEvent)`, which read
+immutable configuration, stored ids, or the mutex-guarded terminal/event slots
+and require no worker lane; other surfaces, such as the dispatch `Handoff`
+operations, expose their own `BaseIO`/`IO` signatures and synchronous accessors.
 
 ## Service runtime, the dispatch facade and machine handlers
 

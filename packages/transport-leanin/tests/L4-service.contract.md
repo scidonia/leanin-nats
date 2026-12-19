@@ -312,29 +312,44 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 ### WC3d — stopping one worker closes its connection while the other keeps serving
 
 - **Actor:** workers W1 and W2 on their own connections against the controlled
-  loopback `RecordingPeer`, registering `wc3d.one` and `wc3d.two`; the
-  application closes W2's client and stops W2's worker while W1 remains.
-- **Boundary:** public `Client.startOn`/`publish`/`close`, `Service.start` and
-  the peer's ordered log, extended with `EOF|<cid>` on read-loop end and
-  `MSG|<cid>|<subject>|<reply>` for delivered requests.
+  loopback `RecordingPeer`, registering `wc3d.one` and `wc3d.two` through
+  public `Client.startOn` and public `Service.start`; W1 stays live while the
+  application stops W2's worker/executor without calling `Client.close w2`.
+- **Boundary:** public `Client.startOn`/`publish`/`onTerminal`/`nextReconnectEvent?`
+  (the lane-free IO terminal observation), public `Service.start`, public
+  `Sched.Executor.stop` on W2's worker, and the peer's ordered log, extended
+  with `EOF|<cid>` on read-loop end and `MSG|<cid>|<subject>|<reply>` for
+  delivered requests.
 - **Given:** both clients have published markers `wc3d.w1.marker` and
   `wc3d.w2.marker`; both service `SUB` rows are on those marker connections;
   no other connections.
-- **When:** W2 closes its client and stops its worker; the driver awaits the
-  peer's `EOF` for W2; then the peer delivers one request to W1's recorded
-  subscription on `wc3d.one` with reply `wc3d.reply`.
-- **Then:** `EOF` appears on W2's marker connection and not on W1's, accepted
-  count is two with both marker cids accounted for and both service
-  subscriptions on their own worker connections
-  (`wc3d-stop-closes-only-that-connection`); W1's handler takes one entry and
-  publishes the expected answer body on its own connection at the request's
-  reply field, W1 has no `EOF` and the accepted count remains two
+- **When:** after both markers and both service `SUB` rows are observed, a
+  terminal hook on W2 (which records `Client.nextReconnectEvent?` into a test
+  cell) is registered; the driver stops W2's worker through public
+  `Sched.Executor.stop` while W2's lane/carrier loop remains driven, without
+  calling `Client.close w2` and without releasing the lane root before
+  observation; the driver waits boundedly for W2's peer `EOF` and the recorded
+  terminal event, an expired bound leaving the relation false; then the peer
+  delivers one request to W1's recorded subscription on `wc3d.one` with reply
+  `wc3d.reply`.
+- **Then:** accepted count is two with both marker cids accounted for and both
+  service subscriptions on their own worker connections; peer `EOF` occurs on
+  W2's marker connection and not on W1's; the recorded terminal observation is
+  a parsed `ReconnectEvent.closed` carrying the typed
+  `some (.transport (.transport .closed))` cause (constructor equality, never
+  text) with no folded or later reconnecting event, proving stop-only terminal
+  closure; no second `CONNECT`/new dial appears (accepted count stays two)
+  (`wc3d-stop-closes-only-that-connection`); after W2's stop-triggered `EOF`
+  and typed terminal are observed, W1's handler takes one entry and publishes
+  the expected answer body on W1's own connection at the request's parsed reply
+  field, W1 has no `EOF` and the accepted count remains two
   (`wc3d-remaining-worker-serves`).
 - **Why:** stopping one worker owns and closes only that worker's connection.
-- **Reachability:** `red`. **Base observation:** four accepted peer
-  connections (W1 and W2 clients plus two responder episodes), subscriptions
-  on episode connections, and the answer on W1's episode connection not W1's
-  marker connection.
+- **Reachability:** `red`. **Base observation:** four accepted peer connections
+  (W1 and W2 clients plus two responder episodes), subscriptions on episode
+  connections rather than the worker marker connections, and no worker-owned
+  stop-only closure or typed terminal exit; the answer appears on W1's episode
+  connection, not W1's marker connection.
 
 ## C3 — a fast machine answer while the slow machine is still held
 

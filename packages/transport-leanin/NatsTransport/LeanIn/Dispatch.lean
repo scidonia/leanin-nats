@@ -1196,10 +1196,91 @@ private def resolveFailureToNet : LeanIn.Runtime.Io.ResolveFailure → LeanIn.Ne
   | .failed message => .dns message
   | .local message => .io message
 
+/-- Whether a failure is the connection owner's closed settlement. -/
+private def isPinnedClosedError (error : IO.Error) : Bool :=
+  match error with
+  | .userError message => message == LeanIn.Runtime.pinnedClosedMessage
+  | _ => false
+
+/-- Run one IO action on the connection's owner lane through the public
+`PinnedConn.awaitLeaf` surface. The continuation commits through the owner's
+stop registration, so an owner-lane cleanup after `Sched.Executor.stop` does not
+depend on a foreign push that the stopped admission refuses. -/
+private def ownerIO {α : Type} (pc : LeanIn.Runtime.PinnedConn) (act : IO α) :
+    LeanIn.Runtime.Pinned α := do
+  match ← LeanIn.Runtime.PinnedConn.awaitLeaf pc (fun resume => do
+      let outcome ← try
+          pure (Except.ok (← act))
+        catch error => pure (Except.error error)
+      resume (match outcome with
+        | .ok value => .value value
+        | .error error => .error error)) with
+  | .value value => pure value
+  | .error error => throw error
+  | .abort error => throw error
+
 /-- One command the engine sends to a connection's pinned writer child. -/
 private inductive BridgeCommand where
   | sendAll (chunks : Array ByteArray) (done : ResultCell (Except IO.Error Unit))
   | stop
+
+private abbrev WriterWaiter := LeanIn.Runtime.PinnedConn.LeafResult BridgeCommand → IO Unit
+
+/-- The pinned writer's command queue: one pending command list and, when the
+writer is parked, the completion callback `PinnedConn.awaitLeaf` registered.
+Completing through that callback commits on the owner's stop registration, so a
+stop settles the wait closed instead of stranding it on a refused foreign push. -/
+private structure WriterQueue where
+  state : Std.Mutex (List BridgeCommand × Option WriterWaiter)
+
+private def WriterQueue.new : IO WriterQueue := do
+  let state ← Std.Mutex.new (([], none) : List BridgeCommand × Option WriterWaiter)
+  return { state }
+
+private def WriterQueue.push (queue : WriterQueue) (command : BridgeCommand) : IO Unit := do
+  let waiter ← queue.state.atomically do
+    let (pending, waiter) ← get
+    match waiter with
+    | some resume =>
+        set (pending, (none : Option WriterWaiter))
+        pure (some resume)
+    | none =>
+        set (command :: pending, (none : Option WriterWaiter))
+        pure (none : Option WriterWaiter)
+  match waiter with
+  | some resume => resume (.value command)
+  | none => pure ()
+
+private def WriterQueue.take (pc : LeanIn.Runtime.PinnedConn) (queue : WriterQueue) :
+    LeanIn.Runtime.Pinned (Option BridgeCommand) := do
+  match ← LeanIn.Runtime.PinnedConn.awaitLeaf pc (fun resume => do
+      let ready ← queue.state.atomically do
+        let (pending, _) ← get
+        match pending with
+        | command :: rest =>
+            set (rest, (none : Option WriterWaiter))
+            pure (some command)
+        | [] =>
+            set (([] : List BridgeCommand), some resume)
+            pure (none : Option BridgeCommand)
+      match ready with
+      | some command => resume (.value command)
+      | none => pure ()) with
+  | .value command => pure command
+  | .error error => throw error
+  | .abort error => throw error
+
+/-- Record an outcome from an owner-lane IO action, waking the waiter through
+the given route. -/
+private def ResultCell.offerFrom {α : Type} (push : LeanIn.Task.Item → BaseIO Unit)
+    (cell : ResultCell α) (outcome : α) : IO Unit := do
+  let first ← cell.value.atomically do
+    let current ← get
+    if current.isNone then
+      set (some outcome)
+      pure true
+    else pure false
+  if first then LeanIn.Task.Sync.Semaphore.release cell.ready push
 
 /-- The byte bridge over the episode's one `PinnedConn`. Reads go directly through
 `PinnedConn.recvAsync`/`recvWith?`; sends are serviced by the pinned writer child
@@ -1207,7 +1288,7 @@ on the same worker lane and close ends the episode so `connectPinned` releases
 the connection through its own guarded close. -/
 private structure Bridge where
   pc : LeanIn.Runtime.PinnedConn
-  commands : Mailbox BridgeCommand
+  commands : WriterQueue
   endCell : LeanIn.Task.Join Unit
   /-- The episode's final close outcome, resolved by the episode task once
   `connectPinned` returns. -/
@@ -1228,8 +1309,10 @@ private def writeAll (bridge : Bridge) (chunks : Array ByteArray) :
     let closed ← bridgeIO (bridge.closed.atomically do pure (← get))
     if closed then throw .closed
     else do
-      let cell ← bridgeIO (ResultCell.new (Except IO.Error Unit))
-      LeanIn.Task.EAsync.ofAsync (Mailbox.push bridge.commands (.sendAll chunks cell))
+      let cell ← (bridgeIO (ResultCell.new (Except IO.Error Unit)) :
+        LeanIn.Task.EAsync LeanIn.Net.Error (ResultCell (Except IO.Error Unit)))
+      let _ ← (bridgeIO (WriterQueue.push bridge.commands (.sendAll chunks cell)) :
+        LeanIn.Task.EAsync LeanIn.Net.Error Unit)
       let outcome ← LeanIn.Task.EAsync.ofAsync (ResultCell.await cell)
       match outcome with
       | .ok () => pure ()
@@ -1281,10 +1364,16 @@ private def bridgeTransport : LeanIn.Net.Transport Bridge where
     | .error error => throw error)
 
 /-- The pinned writer child: it takes send commands from the engine on the same
-worker lane and performs them on the `PinnedConn`. -/
-private partial def bridgeWriter (pc : LeanIn.Runtime.PinnedConn)
-    (commands : Mailbox BridgeCommand) : LeanIn.Runtime.Pinned Unit := do
-  let command? ← pinnedAsync (Mailbox.take commands)
+worker lane and performs them on the `PinnedConn`. Its wait is stop-registered,
+so an owner stop settles it closed and the child exits. -/
+private partial def bridgeWriter {cap : Nat} (pc : LeanIn.Runtime.PinnedConn)
+    (e : LeanIn.Runtime.Executor cap) (worker : Nat) (commands : WriterQueue) :
+    LeanIn.Runtime.Pinned Unit := do
+  let command? ← try
+      WriterQueue.take pc commands
+    catch error =>
+      if isPinnedClosedError error then pure none
+      else throw error
   match command? with
   | none => pure ()
   | some .stop => pure ()
@@ -1294,8 +1383,9 @@ private partial def bridgeWriter (pc : LeanIn.Runtime.PinnedConn)
           LeanIn.Runtime.PinnedConn.sendAll pc chunks
           pure (.ok () : Except IO.Error Unit)
       catch error => pure (.error error)
-    pinnedAsync (ResultCell.offer cell outcome)
-    bridgeWriter pc commands
+    ownerIO pc (ResultCell.offerFrom
+      (fun item => LeanIn.Sched.Executor.pushPinnedOwnerRaw e worker item) cell outcome)
+    bridgeWriter pc e worker commands
 
 namespace Channel
 
@@ -1342,7 +1432,8 @@ def Channel : Type := (Channel.channelSpec).ty
 /-- The bridge episode body: create the writer child, run the carrier setup that
 builds the connected channel, publish it through the open cell, and hold the
 episode until the engine resolves the end cell. -/
-private def bridgeEpisodeBody
+private def bridgeEpisodeBody {cap : Nat}
+    (e : LeanIn.Runtime.Executor cap) (worker : Nat)
     (pc : LeanIn.Runtime.PinnedConn)
     (endCell : LeanIn.Task.Join Unit)
     (closeOutcome : ResultCell (Except LeanIn.Net.Error Unit))
@@ -1350,11 +1441,14 @@ private def bridgeEpisodeBody
     (readSize : UInt64) (_hooks : LeanIn.Runtime.Hooks) (_clock : LeanIn.Runtime.Clock)
     (setup : Bridge → LeanIn.Runtime.Pinned (Except Channel.Error Channel)) :
     LeanIn.Runtime.Pinned (Except IO.Error Unit) := do
-  let commands ← pinnedIO (Mailbox.new BridgeCommand)
+  let commands ← pinnedIO WriterQueue.new
   let closed ← pinnedIO (Std.Mutex.new false)
   let setupDone ← pinnedIO (Std.Mutex.new false)
   let bridge : Bridge := { pc, commands, endCell, closeOutcome, closed, setupDone, readSize }
-  let writer ← LeanIn.Runtime.Pinned.spawn (bridgeWriter pc commands)
+  let writer ← LeanIn.Runtime.Pinned.spawn (bridgeWriter pc e worker commands)
+  let lifetime ← LeanIn.Runtime.Pinned.spawn (do
+    let _ ← pinnedAsync (awaitJoinAsync endCell)
+    pure ())
   try
     let setupResult ← setup bridge
     pinnedIO (setupDone.atomically do set true)
@@ -1362,24 +1456,29 @@ private def bridgeEpisodeBody
     | .error error =>
         pinnedAsync (ResultCell.offer openCell (.error error))
         pinnedIO (closed.atomically do set true)
-        pinnedAsync (Mailbox.push commands .stop)
+        pinnedIO (WriterQueue.push commands .stop)
         let _ ← LeanIn.Runtime.Pinned.await writer
         pure (.ok ())
     | .ok channel =>
         pinnedAsync (ResultCell.offer openCell (.ok channel))
-        let _ ← pinnedAsync (awaitJoinAsync endCell)
+        let _ ← LeanIn.Runtime.Pinned.await lifetime
         pinnedIO (closed.atomically do set true)
-        pinnedAsync (Mailbox.push commands .stop)
+        pinnedIO (WriterQueue.push commands .stop)
         let _ ← LeanIn.Runtime.Pinned.await writer
         pure (.ok ())
   catch error =>
-    pinnedIO (closed.atomically do set true)
-    pinnedAsync (Mailbox.push commands .stop)
-    try
+    ownerIO pc (do
+      closed.atomically do set true
+      WriterQueue.push commands .stop)
+    if isPinnedClosedError error then
       let _ ← LeanIn.Runtime.Pinned.await writer
-      pure ()
-    catch _ => pure ()
-    throw error
+      pure (.ok ())
+    else
+      try
+        let _ ← LeanIn.Runtime.Pinned.await writer
+        pure ()
+      catch _ => pure ()
+      throw error
 
 namespace Channel
 
@@ -1492,9 +1591,14 @@ private def openEpisode {cap : Nat} (e : LeanIn.Runtime.Executor cap)
   let openCell ← bridgeIO (ResultCell.new (Except Error Channel))
   let endCell ← bridgeIO (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
   let closeOutcome ← bridgeIO (ResultCell.new (Except LeanIn.Net.Error Unit))
+  let lane? ← LeanIn.Task.EAsync.ofAsync currentLane?
+  let worker := match lane? with
+    | some lane => lane.worker
+    | none => 0
   LeanIn.Task.background (show LeanIn.Task.EAsync Error Unit from do
     let body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned (Except IO.Error Unit) :=
-      fun pc => bridgeEpisodeBody pc endCell closeOutcome openCell readSize hooks clock setup
+      fun pc =>
+        bridgeEpisodeBody e worker pc endCell closeOutcome openCell readSize hooks clock setup
     match ← captureEAs (LeanIn.Runtime.connectPinned e address timeoutMs.toUInt32 body) with
     | .error failure =>
       LeanIn.Task.EAsync.ofAsync
@@ -3079,6 +3183,7 @@ stream, so it ends the client with the carrier's typed cause. A byte-carrier
 transport failure, a direct-TLS stream failure, a peer end and a WebSocket
 transport failure are losses. -/
 private def carrierTerminal : ClientError → Bool
+  | .transport (.transport .closed) => true
   | .transport (.websocket (.transport _)) => false
   | .transport (.websocket _) => true
   | .transport (.transport _) => false

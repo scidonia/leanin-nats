@@ -612,6 +612,7 @@ private structure LaneState where
   stopping : Bool := false
 
 private structure WorkerLane where
+  tag : String
   state : Std.Mutex LaneState
   wake : LeanIn.Task.Sync.Semaphore
   task : _root_.Task (Except IO.Error Unit)
@@ -649,10 +650,21 @@ private def WorkerLane.start (tag : String) : IO WorkerLane := do
   let ready ← IO.Promise.new (α := Except IO.Error (Runtime.Executor 1024))
   let task ← IO.asTask (laneProgram state wake ready) _root_.Task.Priority.dedicated
   match ← IO.wait ready.result? with
-  | some (.ok executor) => pure { state, wake, task, executor }
+  | some (.ok executor) => pure { tag, state, wake, task, executor }
   | some (.error error) =>
     throw (IO.userError s!"{tag}: the worker lane could not start: {error}")
   | none => throw (IO.userError s!"{tag}: the worker lane published no readiness")
+
+/-- Wake a worker lane's root step. A live executor admits the shared route,
+which wakes the lane driver; after `Sched.Executor.stop` that route is refused,
+so the wake goes to worker `0`'s pinned lane, whose owner stop admission keeps
+serving the lane root while its carrier loop stays driven. -/
+private def WorkerLane.releaseWake (lane : WorkerLane) : IO Unit := do
+  if ← LeanIn.Sched.Executor.isStopping lane.executor then
+    LeanIn.Task.Sync.Semaphore.release lane.wake
+      (fun item => LeanIn.Sched.Executor.pushPinnedOwnerRaw lane.executor 0 item)
+  else
+    LeanIn.Task.Sync.Semaphore.release lane.wake (Runtime.sharedPush lane.executor)
 
 private def captureLane {ε α : Type} (a : Task.EAsync ε α) :
     Task.EAsync ε (Except ε α) :=
@@ -669,19 +681,64 @@ private def WorkerLane.submit {α : Type} (lane : WorkerLane)
   lane.state.atomically do
     let current ← get
     set { current with jobs := current.jobs ++ [job] }
-  LeanIn.Task.Sync.Semaphore.release lane.wake (Runtime.sharedPush lane.executor)
+  lane.releaseWake
   match ← IO.wait promise.result? with
   | some result => pure result
   | none => pure (.error (IO.userError "a worker lane job completed without a result"))
 
+/-- Stop the lane's executor from the driver thread while leaving its root
+driven, so the executor's stop drain and post-stop observations complete. -/
+private def WorkerLane.stopExecutor (lane : WorkerLane) : IO Unit := do
+  unless ← LeanIn.Sched.Executor.isStopping lane.executor do
+    LeanIn.Sched.Executor.stop lane.executor
+
+/-- Stop a worker lane's root; an already-requested stop waits for the same
+root task and sends no further wake. -/
 private def WorkerLane.stop (lane : WorkerLane) : IO Unit := do
-  lane.state.atomically do
+  let first ← lane.state.atomically do
     let current ← get
-    set { current with stopping := true }
-  LeanIn.Task.Sync.Semaphore.release lane.wake (Runtime.sharedPush lane.executor)
+    if current.stopping then pure false
+    else
+      set { current with stopping := true }
+      pure true
+  if first then lane.releaseWake
   match ← IO.wait lane.task with
   | .ok () => pure ()
   | .error error => throw error
+
+/-- Stop every named worker lane in order, attempting each stop even after an
+earlier failure and reporting each failure with its lane tag. -/
+private def stopWorkerLanes (lanes : List WorkerLane) : IO (List String) := do
+  let rec go : List WorkerLane → List String → IO (List String)
+    | [], failures => pure failures.reverse
+    | lane :: rest, failures => do
+      let failure ← try
+          WorkerLane.stop lane
+          pure (none : Option String)
+        catch error => pure (some s!"{lane.tag}: {error}")
+      go rest (match failure with
+        | some text => text :: failures
+        | none => failures)
+  go lanes []
+
+/-- Run a scenario body and then stop every worker lane. Each stop is attempted
+in order; a body failure stays first with any cleanup failure appended after
+it, and a cleanup failure alone is raised with its lane context. -/
+private def withWorkerCleanup {α : Type} (tag : String) (lanes : List WorkerLane)
+    (body : IO α) : IO α := do
+  let outcome : Except IO.Error α ← try
+      pure (.ok (← body))
+    catch error => pure (.error error)
+  let failures ← stopWorkerLanes lanes
+  match outcome, failures with
+  | .ok value, [] => pure value
+  | .ok _, _ =>
+    throw (IO.userError s!"{tag}: cleanup failed stopping worker lanes: \
+{String.intercalate "; " failures}")
+  | .error primary, [] => throw primary
+  | .error primary, _ =>
+    throw (IO.userError s!"{primary}; cleanup also failed stopping worker lanes: \
+{String.intercalate "; " failures}")
 
 /-- Run one action on a worker lane, reporting a raised driver failure as a setup
 exception with the tag. -/
@@ -826,11 +883,7 @@ private def withWorkerLanes {α : Type} (tag : String) (count : Nat)
       let lane ← WorkerLane.start s!"{tag} worker {n + 1}"
       startLanes n (lane :: lanes)
   let lanes ← startLanes count []
-  try
-    body lanes
-  finally
-    for lane in lanes do
-      let _ ← try WorkerLane.stop lane catch _ => pure ()
+  withWorkerCleanup tag lanes (body lanes)
 
 /-- Run a scenario against the controlled loopback peer, whose listener and
 connection reader stay on a dedicated peer-host lane while the driver's plain
@@ -839,15 +892,13 @@ private def withPeerHost {α : Type} (tag : String)
     (body : Runtime.Hooks → WorkerLane → NatsTransportLeanInTest.ServicePeers.RecordingPeer →
       IO α) : IO α := do
   let host ← WorkerLane.start s!"{tag} peer host"
-  try
+  withWorkerCleanup tag [host] do
     let hooks ← Runtime.Hooks.new
     let peer ← laneRun host tag (fun _ =>
       liftIO NatsTransportLeanInTest.ServicePeers.RecordingPeer.start)
     let _ ← laneRun host tag (fun _ =>
       liftA (LeanIn.Task.Async.spawn (peer.serve hooks)))
     body hooks host peer
-  finally
-    let _ ← try WorkerLane.stop host catch _ => pure ()
 
 /-- Run a peer fixture action on the peer host lane. -/
 private def peerRun {α : Type} (host : WorkerLane) (tag : String)
@@ -7629,8 +7680,40 @@ private def wc3cScenario : IO (List Relation) := do
         pure (wc3cRelations rows recs results)
       | _ => throw (IO.userError "WC3c: expected two worker lanes")
 
-private def wc3dRelations (events : List String) (entries : Nat) (delivered : Bool) :
-    List Relation :=
+private partial def awaitMutexValueBefore {α : Type} (deadline : Nat)
+    (cell : Std.Mutex (Option α)) : IO (Option α) := do
+  match ← cell.atomically do return (← get) with
+  | some value => pure (some value)
+  | none =>
+    if (← IO.monoMsNow) ≥ deadline then pure none
+    else do
+      IO.sleep 5
+      awaitMutexValueBefore deadline cell
+
+private def wc3dTerminalClosed (event : Nats.Transport.LeanIn.ReconnectEvent) : Bool :=
+  match event.status with
+  | .closed (some (.transport (.transport .closed))) _ => true
+  | _ => false
+
+private def renderWc3dStatus : Nats.Transport.LeanIn.ReconnectStatus → String
+  | .reconnecting attempt _ => s!"reconnecting({attempt})"
+  | .reconnected => "reconnected"
+  | .closed cause attempts =>
+    let causeText := match cause with
+      | some (.transport (.transport .closed)) => "some(.transport(.transport.closed))"
+      | some _ => "some(other)"
+      | none => "none"
+    s!"closed(cause={causeText}, attempts={attempts})"
+
+private def renderWc3dEvent : Option Nats.Transport.LeanIn.ReconnectEvent → String
+  | none => "none"
+  | some event =>
+    s!"some(status={renderWc3dStatus event.status}, \
+coalescedEvents={event.coalescedEvents}, coalescedOverflow={event.coalescedOverflow})"
+
+private def wc3dRelations (events : List String) (entries : Nat) (delivered : Bool)
+    (terminal : Option Nats.Transport.LeanIn.ReconnectEvent)
+    (lateEvent : Option Nats.Transport.LeanIn.ReconnectEvent) : List Relation :=
   let accepted := peerConnectCids events
   let w1Cid := peerMarkerCid events wc3dMarkerW1
   let w2Cid := peerMarkerCid events wc3dMarkerW2
@@ -7639,15 +7722,20 @@ private def wc3dRelations (events : List String) (entries : Nat) (delivered : Bo
   let subBound := match w1Cid, w2Cid with
     | some w1, some w2 => sub1 == [w1] && sub2 == [w2]
     | _, _ => false
+  let terminalHolds := match terminal with
+    | some event =>
+      wc3dTerminalClosed event && event.coalescedEvents == 0 &&
+        !event.coalescedOverflow && lateEvent.isNone
+    | none => false
   let stopHolds := match w1Cid, w2Cid with
     | some w1, some w2 =>
       accepted.length == 2 && w1 != w2 &&
         accepted.contains w1 && accepted.contains w2 &&
-        peerHasEof events w2 && !peerHasEof events w1 && subBound
+        peerHasEof events w2 && !peerHasEof events w1 && subBound && terminalHolds
     | _, _ => false
   let servesHolds := match w1Cid with
     | some w1 =>
-      delivered && entries == 1 && accepted.length == 2 &&
+      stopHolds && delivered && entries == 1 && accepted.length == 2 &&
         !peerHasEof events w1 &&
         peerPublicationMatchesBody events wc3dReply w1 wc3dExpected
     | none => false
@@ -7656,12 +7744,14 @@ private def wc3dRelations (events : List String) (entries : Nat) (delivered : Bo
       detail := s!"accepted peer connections = {repr accepted}; marker connections W1/W2 = \
 {repr (w1Cid, w2Cid)}; SUB rows on marker connections = {subBound}; EOF W2 marker = \
 {repr (w2Cid.map fun cid => peerHasEof events cid)}, EOF W1 marker = \
-{repr (w1Cid.map fun cid => peerHasEof events cid)}; \
-stopping W2 closed only W2's connection = {stopHolds}" },
+{repr (w1Cid.map fun cid => peerHasEof events cid)}; terminal event = \
+{renderWc3dEvent terminal}; later event = {renderWc3dEvent lateEvent}; \
+stopping W2 closed only W2's connection with a typed closed exit = {stopHolds}" },
     { name := "wc3d-remaining-worker-serves",
       holds := servesHolds,
-      detail := s!"request delivered = {delivered}; W1 handler entries = {entries}; accepted \
-peer connections = {accepted.length}; W1 marker EOF = \
+      detail := s!"W2 stop-only closure observed = {stopHolds}; request delivered = \
+{delivered}; W1 handler entries = {entries}; accepted peer connections = \
+{accepted.length}; W1 marker EOF = \
 {repr (w1Cid.map fun cid => peerHasEof events cid)}; W1 answer publication on its connection \
 with subject \
 {repr wc3dReply} and the expected body = {servesHolds}" } ]
@@ -7672,58 +7762,64 @@ private def runWc3d : IO (List Relation) := do
   withPeerHost "WC3d" fun hooks host peer => do
     let w1Lane ← WorkerLane.start "WC3d W1"
     let w2Lane ← WorkerLane.start "WC3d W2"
-    let relations ← try
-        let w1 ← laneStart w1Lane "wc3d w1"
-          { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000,
-            inboxId := "wc3d-w1" }
-        let w2 ← laneStart w2Lane "wc3d w2"
-          { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000,
-            inboxId := "wc3d-w2" }
-        wc3PublishMarker w1Lane "wc3d w1" w1 wc3dMarkerW1
-        wc3PublishMarker w2Lane "wc3d w2" w2 wc3dMarkerW2
-        match ← laneOpResult w1Lane "wc3d w1"
-            (Nats.Transport.LeanIn.Service.start w1
-              (wc3SingleService wc3dOne
-                (wc3SimpleHandler wc3dOne wc3dSuffix entries recorded) rfl)
-              [wc3dOne]) with
-        | .error error => throw (IO.userError s!"wc3d w1 start failed: {error.message}")
-        | .ok _ => pure ()
-        let entries2 ← Std.Mutex.new (0 : Nat)
-        let recorded2 ← Std.Mutex.new ([] : List ByteArray)
-        match ← laneOpResult w2Lane "wc3d w2"
-            (Nats.Transport.LeanIn.Service.start w2
-              (wc3SingleService wc3dTwo
-                (wc3SimpleHandler wc3dTwo wc3dSuffix entries2 recorded2) rfl)
-              [wc3dTwo]) with
-        | .error error => throw (IO.userError s!"wc3d w2 start failed: {error.message}")
-        | .ok _ => pure ()
-        let events0 ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + drainEventBound)
-          (fun events => hasSubscription events wc3dOne && hasSubscription events wc3dTwo)
-        match ← laneOpResult w2Lane "wc3d w2" (Nats.Transport.LeanIn.Client.close w2) with
-        | .error error => throw (IO.userError s!"wc3d w2 close failed: {error.message}")
-        | .ok () => pure ()
-        WorkerLane.stop w2Lane
-        let w2Cid := peerMarkerCid events0 wc3dMarkerW2
-        match w2Cid with
-        | some cid =>
-          let _ ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + drainEventBound)
-            (fun events => peerHasEof events cid)
-          pure ()
+    withWorkerCleanup "WC3d" [w1Lane, w2Lane] do
+      let w1 ← laneStart w1Lane "wc3d w1"
+        { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000,
+          inboxId := "wc3d-w1" }
+      let w2 ← laneStart w2Lane "wc3d w2"
+        { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000,
+          inboxId := "wc3d-w2" }
+      wc3PublishMarker w1Lane "wc3d w1" w1 wc3dMarkerW1
+      wc3PublishMarker w2Lane "wc3d w2" w2 wc3dMarkerW2
+      match ← laneOpResult w1Lane "wc3d w1"
+          (Nats.Transport.LeanIn.Service.start w1
+            (wc3SingleService wc3dOne
+              (wc3SimpleHandler wc3dOne wc3dSuffix entries recorded) rfl)
+            [wc3dOne]) with
+      | .error error => throw (IO.userError s!"wc3d w1 start failed: {error.message}")
+      | .ok _ => pure ()
+      let entries2 ← Std.Mutex.new (0 : Nat)
+      let recorded2 ← Std.Mutex.new ([] : List ByteArray)
+      match ← laneOpResult w2Lane "wc3d w2"
+          (Nats.Transport.LeanIn.Service.start w2
+            (wc3SingleService wc3dTwo
+              (wc3SimpleHandler wc3dTwo wc3dSuffix entries2 recorded2) rfl)
+            [wc3dTwo]) with
+      | .error error => throw (IO.userError s!"wc3d w2 start failed: {error.message}")
+      | .ok _ => pure ()
+      let events0 ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + drainEventBound)
+        (fun events => hasSubscription events wc3dOne && hasSubscription events wc3dTwo)
+      let terminalEvent ← Std.Mutex.new
+        (none : Option Nats.Transport.LeanIn.ReconnectEvent)
+      let terminalHook : IO Unit := do
+        match ← Nats.Transport.LeanIn.Client.nextReconnectEvent? w2 with
+        | some event => terminalEvent.atomically do set (some event)
         | none => pure ()
-        let delivered ← peerRun host "WC3d" fun _ =>
-          NatsTransportLeanInTest.ServicePeers.RecordingPeer.deliver peer hooks
-            wc3dOne wc3dReply wc3dPayload
-        let events ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + drainEventBound)
-          (fun events => peerPublicationExistsOn events wc3dReply)
-        match ← laneOpResult w1Lane "wc3d w1" (Nats.Transport.LeanIn.Client.close w1) with
-        | .error error => throw (IO.userError s!"wc3d w1 close failed: {error.message}")
-        | .ok () => pure ()
-        let handlerEntries ← entries.atomically do return (← get)
-        pure (wc3dRelations events handlerEntries delivered)
-      finally
-        let _ ← try WorkerLane.stop w1Lane catch _ => pure ()
-        let _ ← try WorkerLane.stop w2Lane catch _ => pure ()
-    pure relations
+      laneRun w2Lane "wc3d w2" (fun _ =>
+        liftIO (Nats.Transport.LeanIn.Client.onTerminal w2 terminalHook))
+      w2Lane.stopExecutor
+      let w2Cid := peerMarkerCid events0 wc3dMarkerW2
+      match w2Cid with
+      | some cid =>
+        let _ ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + drainEventBound)
+          (fun events => peerHasEof events cid)
+        pure ()
+      | none => pure ()
+      let terminal ← awaitMutexValueBefore ((← IO.monoMsNow) + drainEventBound)
+        terminalEvent
+      let lateEvent ← match terminal with
+        | some _ => Nats.Transport.LeanIn.Client.nextReconnectEvent? w2
+        | none => pure none
+      let delivered ← peerRun host "WC3d" fun _ =>
+        NatsTransportLeanInTest.ServicePeers.RecordingPeer.deliver peer hooks
+          wc3dOne wc3dReply wc3dPayload
+      let events ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + drainEventBound)
+        (fun events => peerPublicationExistsOn events wc3dReply)
+      match ← laneOpResult w1Lane "wc3d w1" (Nats.Transport.LeanIn.Client.close w1) with
+      | .error error => throw (IO.userError s!"wc3d w1 close failed: {error.message}")
+      | .ok () => pure ()
+      let handlerEntries ← entries.atomically do return (← get)
+      pure (wc3dRelations events handlerEntries delivered terminal lateEvent)
 
 private def runTopology : IO UInt32 := do
   unless ← checkBrokerVersion do return 2
@@ -7865,15 +7961,24 @@ end NatsTransportLeanInTest.ContractService
 open NatsTransportLeanInTest.ContractService
 
 /-- Run a selector and then stop the runtime loop on both success and failure so no
-carrier loop or loop watcher outlives the process. -/
-private def finishSelector {α : Type} (action : IO α) : IO α := do
-  let outcome : Except IO.Error α ← try
+carrier loop or loop watcher outlives the process. After the loop is stopped the
+selector's status is final: flushing and exiting with it prevents a background
+task or carrier thread left over from an earlier route from keeping the process
+alive after the result line is printed. -/
+private def finishSelector (action : IO UInt32) : IO UInt32 := do
+  let outcome : Except IO.Error UInt32 ← try
       pure (.ok (← action))
     catch error => pure (.error error)
   let _ ← try stopRuntime "SERVICE" catch _ => pure ()
   match outcome with
-  | .ok value => pure value
-  | .error error => throw error
+  | .ok code =>
+    let _ ← (← IO.getStdout).flush
+    let _ ← (← IO.getStderr).flush
+    IO.Process.exit code.toUInt8
+  | .error error =>
+    let _ ← (← IO.getStdout).flush
+    let _ ← (← IO.getStderr).flush
+    throw error
 
 /-- The driver's entry point: `service` is the `IO` route, `machine` is the
 compiled-machine route, `drain` covers the graceful and abrupt ends, `failure`

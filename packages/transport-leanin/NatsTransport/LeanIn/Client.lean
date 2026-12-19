@@ -17,26 +17,26 @@ public client handle over it.
 
 **Start takes the worker's executor.** `Client.startOn {cap} (e : Executor cap)`
 runs on the worker lane that calls it, through `Runtime.connectPinned` on that
-executor. Every public operation and subscription read checks that it runs on
-the worker lane that owns the handle: an unbound context fails with
-`ClientError.workerUnbound`, and a handle used from another worker is refused
-with `ClientError.wrongWorker`. A worker with a live connection refuses a second
-start with `ClientError.connectionExists`.
+executor. Every public operation that submits a command or reads a subscription
+or pull mailbox checks that it runs on the worker lane that owns the handle: an
+unbound context fails with `ClientError.workerUnbound`, and a handle used from
+another worker is refused with `ClientError.wrongWorker`. A worker with a live
+connection refuses a second start with `ClientError.connectionExists`. The
+lane-free observations `Client.config`, `Subscription.subject`/`sid`,
+`Client.onTerminal` and `Client.nextReconnectEvent?` read only immutable
+configuration, stored ids or the terminal/event slots and require no worker lane.
 
 **The engine owns the live connection.** The session state, mailboxes, pending
 request/reply and flush waiters, fetch counter, recoverable events, reconnect
 state, drain, terminal latch and offline publish buffer live in the worker
 connection engine in `NatsTransport.LeanIn.Dispatch`. This module keeps the
-public configuration, error, lifecycle and subscription vocabulary and forwards
-every operation to that engine, translating its typed errors and lifecycle
-values.
+public vocabulary and forwards every operation, translating its typed results.
 
 **Public behavior is unchanged.** Establishment completes only when the peer has
 answered the handshake `PING` with `PONG`; a lost carrier is recovered through
-the shared `Nats.Client.Recovery` policy on the same worker; requests settle
-once on their own handles, flushes complete only on their own numbered `PONG`,
-and drain and close keep their published termination semantics. `Subscription`
-wraps the engine's subscription handle; one caller consumes its mailbox.
+the shared `Nats.Client.Recovery` policy on the same worker; requests settle once
+on their handles, flushes complete only on their numbered `PONG`, drain and close
+keep their published semantics; `Subscription` wraps the engine's handle.
 -/
 
 namespace Nats.Transport.LeanIn
