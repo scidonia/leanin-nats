@@ -135,8 +135,8 @@ The sc-http-lean v0.23.0 to v0.24.0 bump adopts no reshaped surface. The root
 `http` package this repository requires (`Http.lean`, `Http/**`, the root
 `lakefile.lean` and `lake-manifest.json`, and the toolchain file) is
 byte-identical between the two releases; the changes sit in sc-http-lean's
-sibling packages (`transport-leanin`, `http-server-leanin` and
-`websocket-leanin`), its bench, documentation and tests, none of which this
+sibling packages (`transport-leanin`, `http-server-leanin`, `websocket-leanin`
+and `transport-std`), its bench, documentation and tests, none of which this
 repository requires or imports. The `Http.WebSocket` and `Http.Wire` surfaces
 stay preserved, and the package keeps its own carrier and direct `sc_tls`
 v0.7.0 dependency.
