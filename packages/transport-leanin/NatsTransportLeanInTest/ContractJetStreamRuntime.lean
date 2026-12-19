@@ -132,19 +132,21 @@ private def sleepMs (clock : Runtime.Clock) (milliseconds : Nat) :
     Task.EAsync IO.Error Unit :=
   Task.EAsync.ofAsync (Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat milliseconds))
 
-/-- Run one client operation from a plain `IO` callback: start it as a step on
-the executor's shared route and block the calling (core-runtime) thread until
-its continuation delivers the typed result.
+/-- Run one client operation from a plain `IO` callback: start it on the handle
+executor's worker lane and block the calling (core-runtime) thread until its
+continuation delivers the typed result.
 
 The handler callbacks the core runtimes invoke are synchronous `IO`; a public
-`Client` operation is a task on the executor.  This is the same bridge the
-adapter uses internally, and the runtime's driver is the only reader of the
-promise. -/
+`Client` operation is a task on the executor's worker lane.  The computation is
+spawned on that executor's worker lane so its owner-lane check passes, and the
+calling thread is the only reader of the promise. -/
 private def runClientIO {α : Type} {cap : Nat} (handle : Runtime.Handle Task.Item cap)
     (op : Task.Async α) : IO α := do
   let promise ← (IO.Promise.new (α := Option α) : IO (IO.Promise (Option α)))
-  Async.awaitOp (Runtime.sharedPush handle.e) op
-    (fun value => IO.Promise.resolve (some value) promise)
+  let computation : Task.Async Unit := do
+    let value ← op
+    Task.Async.ofIO (IO.Promise.resolve (some value) promise)
+  let _ ← Runtime.Spawn.spawn handle.e .normal computation
   match ← IO.wait (IO.Promise.result? promise) with
   | some (some value) => pure value
   | _ =>

@@ -4159,9 +4159,16 @@ inductive Error where
   | tls (error : Tls.Error)
   | websocket (error : WebSocketError)
 
+/-- The plaintext preface a direct-TLS connection received before its upgrade. -/
+private structure ChannelPreface where
+  bytes : ByteArray
+  delivered : Nat := 0
+
 private inductive Connected where
   | tcp (bridge : Bridge)
+  | tls (stream : Tls.Stream) (preface : Std.Mutex ChannelPreface)
   | ws (client : WebSocket.Client Bridge)
+  | wss (client : WebSocket.Client Tls.Stream)
 
 private structure ChannelImpl where
   connected : Connected
@@ -4237,9 +4244,30 @@ private def mkTcp (bridge : Bridge) (readSize : UInt64)
     (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock) : Channel :=
   ofImpl { connected := .tcp bridge, readSize, hooks, clock }
 
+private def mkTls (stream : Tls.Stream) (preface : Std.Mutex ChannelPreface)
+    (readSize : UInt64) (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock) : Channel :=
+  ofImpl { connected := .tls stream preface, readSize, hooks, clock }
+
 private def mkWs (_bridge : Bridge) (client : WebSocket.Client Bridge)
     (readSize : UInt64) (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock) : Channel :=
   ofImpl { connected := .ws client, readSize, hooks, clock }
+
+private def mkWss (client : WebSocket.Client Tls.Stream)
+    (readSize : UInt64) (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock) : Channel :=
+  ofImpl { connected := .wss client, readSize, hooks, clock }
+
+/-- Take the next chunk of a direct-TLS preface, at most `size` bytes. -/
+private def takeChannelPreface (preface : Std.Mutex ChannelPreface) (size : UInt64) :
+    IO (Option ByteArray) :=
+  preface.atomically do
+    let state ← get
+    let remaining := state.bytes.size - state.delivered
+    if remaining == 0 then
+      return none
+    else
+      let count := if size == 0 then remaining else min size.toNat remaining
+      set { state with delivered := state.delivered + count }
+      return some (state.bytes.extract state.delivered (state.delivered + count))
 
 /-- Read the next chunk of the byte stream. -/
 def read? (channel : Channel) :
@@ -4250,7 +4278,18 @@ def read? (channel : Channel) :
     match ← captureEAs (LeanIn.Runtime.PinnedConn.recvAsync bridge.pc impl.readSize) with
     | .ok bytes => pure bytes
     | .error error => throw (.transport error)
+  | .tls stream preface =>
+    match ← bridgeIO (takeChannelPreface preface impl.readSize) with
+    | some bytes => pure (some bytes)
+    | none =>
+      match ← captureEAs (Tls.recv stream impl.readSize) with
+      | .ok bytes => pure bytes
+      | .error error => throw (.transport error)
   | .ws client =>
+    match ← captureEAs (WebSocket.recv client) with
+    | .ok bytes => pure bytes
+    | .error error => throw (.websocket error)
+  | .wss client =>
     match ← captureEAs (WebSocket.recv client) with
     | .ok bytes => pure bytes
     | .error error => throw (.websocket error)
@@ -4264,7 +4303,15 @@ def write (channel : Channel) (bytes : ByteArray) :
     match ← captureEAs (bridgeTransport.sendAll bridge #[bytes]) with
     | .ok () => pure ()
     | .error error => throw (.transport error)
+  | .tls stream _ =>
+    match ← captureEAs (Tls.sendAll stream #[bytes]) with
+    | .ok () => pure ()
+    | .error error => throw (.transport error)
   | .ws client =>
+    match ← captureEAs (WebSocket.write client bytes) with
+    | .ok _ => pure ()
+    | .error error => throw (.websocket error)
+  | .wss client =>
     match ← captureEAs (WebSocket.write client bytes) with
     | .ok _ => pure ()
     | .error error => throw (.websocket error)
@@ -4277,7 +4324,15 @@ def close (channel : Channel) : LeanIn.Task.EAsync OperationError Unit := do
     match ← captureEAs (bridgeTransport.close bridge) with
     | .ok () => pure ()
     | .error error => throw (.transport error)
+  | .tls stream _ =>
+    match ← captureEAs (Tls.close stream) with
+    | .ok () => pure ()
+    | .error error => throw (.transport error)
   | .ws client =>
+    match ← captureEAs (WebSocket.close client) with
+    | .ok () => pure ()
+    | .error error => throw (.websocket error)
+  | .wss client =>
     match ← captureEAs (WebSocket.close client) with
     | .ok () => pure ()
     | .error error => throw (.websocket error)
@@ -4314,11 +4369,32 @@ private def openEpisode {cap : Nat} (e : LeanIn.Runtime.Executor cap)
   | .ok channel => pure channel
   | .error error => throw error
 
+/-- Read a direct-TLS preface over the bridge, bounded by an absolute
+monotonic-millisecond deadline when one is supplied. -/
+private def readTlsPreface (bridge : Bridge) (clock : LeanIn.Runtime.Clock)
+    (deadlineMs : Option Nat) : LeanIn.Task.EAsync Tls.Error ByteArray := do
+  match deadlineMs with
+  | none => Tls.readPrefaceOn bridgeTransport bridge 65536
+  | some deadline => do
+    let now ← (bridgeIO IO.monoMsNow : LeanIn.Task.EAsync Tls.Error Nat)
+    if deadline ≤ now then
+      throw .timeout
+    else
+      let remaining := deadline - now
+      let raced := LeanIn.Runtime.Time.withTimeout clock
+        (Std.Time.Millisecond.Offset.ofNat remaining)
+        (Tls.readPrefaceOn bridgeTransport bridge 65536)
+      match ← (LeanIn.Task.EAsync.ofAsync raced :
+          LeanIn.Task.EAsync Tls.Error (Option (Except Tls.Error ByteArray))) with
+      | none => throw .timeout
+      | some (.ok bytes) => pure bytes
+      | some (.error error) => throw error
+
 /-- Spawn one pinned connection episode and return the connected channel once its
 carrier setup succeeded. The background episode task holds the `Runtime.connectPinned`
 body for the channel's whole lifetime and consumes the typed `PinnedBodyExit`. -/
 private def openOn {cap : Nat} (e : LeanIn.Runtime.Executor cap)
-    (timeoutMs : Nat) (endpoint : Endpoint) (_prefaceDeadlineMs : Option Nat) :
+    (timeoutMs : Nat) (endpoint : Endpoint) (prefaceDeadlineMs : Option Nat) :
     LeanIn.Task.EAsync Error Channel := do
   let hooks ← bridgeIO (LeanIn.Runtime.Hooks.new : IO LeanIn.Runtime.Hooks)
   let clock := LeanIn.Runtime.Clock.live hooks
@@ -4348,10 +4424,35 @@ private def openOn {cap : Nat} (e : LeanIn.Runtime.Executor cap)
         | .ok ws => pure (.ok (mkWs bridge ws readSize hooks clock))
         | .error error => pure (.error (.websocket error))
     openEpisode e address timeoutMs readSize hooks clock setup
-  | .tls _ _ _ _ =>
-    throw (.connect (.connect "the tls carrier is not available on the worker connection yet"))
-  | .wss _ _ _ _ _ =>
-    throw (.connect (.connect "the wss carrier is not available on the worker connection yet"))
+  | .tls host _port tlsConfig readSize =>
+    let setup : Bridge → LeanIn.Runtime.Pinned (Except Error Channel) :=
+      fun bridge => do
+        let prefaceResult ← pinnedAsync (readTlsPreface bridge clock prefaceDeadlineMs)
+        match prefaceResult with
+        | .error error => pure (.error (.tls error))
+        | .ok preface => do
+          let started ← pinnedAsync (Tls.startOn bridgeTransport bridge host tlsConfig)
+          match started with
+          | .error error => pure (.error (.tls error))
+          | .ok stream => do
+            let prefaceCell ← pinnedIO
+              (Std.Mutex.new ({ bytes := preface, delivered := 0 } : ChannelPreface))
+            pure (.ok (mkTls stream prefaceCell readSize hooks clock))
+    openEpisode e address timeoutMs readSize hooks clock setup
+  | .wss host port tlsConfig target readSize =>
+    let setup : Bridge → LeanIn.Runtime.Pinned (Except Error Channel) :=
+      fun bridge => do
+        let started ← pinnedAsync (Tls.startOn bridgeTransport bridge host tlsConfig)
+        match started with
+        | .error error => pure (.error (.tls error))
+        | .ok stream => do
+          let wsResult ← pinnedAsync
+            (WebSocket.connect (Tls.Stream.transport stream) hooks clock stream
+              host port target)
+          match wsResult with
+          | .ok ws => pure (.ok (mkWss ws readSize hooks clock))
+          | .error error => pure (.error (.websocket error))
+    openEpisode e address timeoutMs readSize hooks clock setup
 
 end Channel
 

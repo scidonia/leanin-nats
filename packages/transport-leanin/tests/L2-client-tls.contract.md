@@ -1,6 +1,6 @@
 # The public LeanIn client over direct TLS
 
-Twelve contracts drive `Nats.Transport.LeanIn.Client.start` over `Endpoint.tls`
+Twelve contracts drive `Nats.Transport.LeanIn.Client.startOn e config` over `Endpoint.tls`
 from the application caller's side. One starts and closes the accepted
 direct-TLS route against a real loopback `nats-server` 2.15.3; one holds the
 handshake `PONG` behind a controlled direct-TLS peer and binds the peer's
@@ -49,6 +49,14 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-client tls'
 ```
 
+The non-default `worker-carriers` selector runs the WC8 contracts below, which
+drive the direct-TLS and secure-WebSocket carriers over the worker's own
+connection and check the additive generic `Tls` entry surface:
+
+```sh
+nix develop -c bash -c 'unset NATS_LEANIN_C4_TEST_MODE; cd packages/transport-leanin && lake build nats-transport-leanin-contract-client && lake env ./.lake/build/bin/nats-transport-leanin-contract-client worker-carriers'
+```
+
 The direct-TLS category notes: an untrusted chain (`TLS2`) and a certificate
 naming another address (`TLS3`) are `ClientError.tls (.connect message)` with
 the exact refusal wording, and each has a trusted or matching-address control
@@ -61,9 +69,9 @@ not the removed TCP carrier's `.tls (.io _)`.
 ## C1 — the accepted direct-TLS route starts and closes
 
 - **Actor:** an application caller supplying `Nats.Transport.LeanIn.Config` to
-  public `Nats.Transport.LeanIn.Client.start`, then calling public
+  public `Nats.Transport.LeanIn.Client.startOn e config`, then calling public
   `Client.close` on the returned client.
-- **Boundary:** public `Client.start` with
+- **Boundary:** public `Client.startOn e config` with
   `endpoint = .tls "127.0.0.1" <port> { caFile := … } 65536` and
   `connectTimeoutMs = 5000` against one real loopback TLS-enabled
   `nats-server` 2.15.3, audited through the server's own debug/trace log.
@@ -71,7 +79,7 @@ not the removed TCP carrier's `.tls (.io _)`.
   test authority the caller's configuration trusts; the server's ports file
   names the direct-TLS endpoint and its trace log names every accepted
   connection, its completed TLS handshake and every parsed command.
-- **When:** the caller invokes `Client.start` once and, on success, closes the
+- **When:** the caller invokes `Client.startOn e config` once and, on success, closes the
   returned client.
 - **Then:** the start result and the release result are both `Except.ok`
   (`start-succeeds`); the broker parsed the caller's `CONNECT` on an accepted
@@ -88,7 +96,7 @@ are the same-run control for the deadline contract.
 
 ## C2 — the peer has parsed `CONNECT` before `start` returns
 
-- **Actor:** an application caller invoking public `Client.start` once with
+- **Actor:** an application caller invoking public `Client.startOn e config` once with
   `.tls "127.0.0.1" <port> { caFile := … } 65536` and
   `connectTimeoutMs = 5000`.
 - **Boundary:** that one public start call, observed against a controlled
@@ -130,9 +138,9 @@ them.
 
 ## C3 — a preface that never arrives is closed at the connect deadline
 
-- **Actor:** an application caller invoking public `Client.start` once with
+- **Actor:** an application caller invoking public `Client.startOn e config` once with
   `.tls "127.0.0.1" <port> {} 65536` and `connectTimeoutMs = 1000`.
-- **Boundary:** public `Client.start` against a controlled loopback peer that
+- **Boundary:** public `Client.startOn e config` against a controlled loopback peer that
   accepts one socket and sends no plaintext `INFO` preface, so the direct-TLS
   handshake never begins.
 - **Given:** the peer counts every accepted connection and resolves an event
@@ -230,7 +238,7 @@ both calls succeed over TLS and the responder answers in the opposite order.
 
 - **Actor:** an application consumer caller invoking public
   `Nats.Transport.LeanIn.Client.request` once.
-- **Boundary:** public `Client.start` and `Client.request` with
+- **Boundary:** public `Client.startOn e config` and `Client.request` with
   `endpoint = .tls "127.0.0.1" <port> { caFile := … } 65536` — the default
   65,536-byte endpoint read size — and `connectTimeoutMs = 5000` against one
   real loopback TLS-enabled `nats-server` 2.15.3 with JetStream enabled and a
@@ -293,10 +301,10 @@ observable together.
 
 ## TLS2 — an unrelated authority's chain is refused at the TLS stage
 
-- **Actor:** an application caller invoking public `Client.start` with
+- **Actor:** an application caller invoking public `Client.startOn e config` with
   `endpoint = .tls "127.0.0.1" <port> { caFile := some otherCa } 65536` and
   `connectTimeoutMs = 5000`.
-- **Boundary:** public `Client.start` and `Client.close` against a real
+- **Boundary:** public `Client.startOn e config` and `Client.close` against a real
   loopback TLS-required `nats-server` 2.15.3 whose leaf a run-generated
   authority signed, audited through the server's debug/trace log.
 - **Given:** a listener certificate signed by the run's first authority; a
@@ -319,10 +327,10 @@ work when the unrelated authority is removed.
 
 ## TLS3 — a trusted certificate naming another address is refused with the host wording
 
-- **Actor:** an application caller invoking public `Client.start` for host
+- **Actor:** an application caller invoking public `Client.startOn e config` for host
   `127.0.0.1` with the signing authority, and a control caller for the address
   the leaf does name.
-- **Boundary:** public `Client.start` against a real loopback TLS-required
+- **Boundary:** public `Client.startOn e config` against a real loopback TLS-required
   `nats-server` 2.15.3 bound on all loopback addresses whose leaf carries only
   `IP:127.0.0.2`, audited through the server's debug/trace log.
 - **Given:** a run-generated authority and a leaf whose only subject
@@ -344,9 +352,9 @@ from the leaf's name rather than from reachability or trust configuration.
 
 ## TLS5 — a plaintext suffix after INFO is refused before TLS
 
-- **Actor:** an application caller invoking public `Client.start` with
+- **Actor:** an application caller invoking public `Client.startOn e config` with
   `endpoint = .tls "127.0.0.1" <port> {} 65536`.
-- **Boundary:** public `Client.start` against a controlled loopback peer that
+- **Boundary:** public `Client.startOn e config` against a controlled loopback peer that
   sends one plaintext `INFO {"max_payload":1048576,"tls_required":false}` line
   followed by the plaintext suffix `PUB tls.tail 4\r\nabcd\r\n` in one send and
   starts no TLS child.
@@ -367,11 +375,11 @@ refusal came from.
 
 ## TLS8 — a pending direct-TLS flush reports the nested transport failure when the broker is killed
 
-- **Actor:** an application caller that starts public `Client.start` with
+- **Actor:** an application caller that starts public `Client.startOn e config` with
   `endpoint = .tls "127.0.0.1" <relay-port> { caFile := some ca } 65536`,
   `connectTimeoutMs = 5000` and `allowReconnect := false`, then calls public
   `Client.flush` with a 30,000 ms deadline.
-- **Boundary:** public `Client.start`, `Client.flush` and `Client.close` through
+- **Boundary:** public `Client.startOn e config`, `Client.flush` and `Client.close` through
   a loopback byte relay in front of a real TLS-required `nats-server` 2.15.3,
   audited through the server's debug/trace log.
 - **Given:** a verified start through the relay; the relay set to withhold every
@@ -401,7 +409,7 @@ outcome rather than a race against an answered flush.
 - **Actor:** an application caller holding one idle verified direct-TLS client
   started with `allowReconnect := false`, and calling public
   `Client.waitClosedDetailed`.
-- **Boundary:** public `Client.start` and `Client.waitClosedDetailed` against a
+- **Boundary:** public `Client.startOn e config` and `Client.waitClosedDetailed` against a
   real loopback TLS-required `nats-server` 2.15.3.
 - **Given:** a verified start with no command issued and none pending after
   `start`; the fixture then kills the broker with `SIGKILL`, so the TLS stream
@@ -420,3 +428,158 @@ outcome rather than a race against an answered flush.
 **Why:** an idle verified connection that the peer kills must report the loss
 as a typed non-clean end; a client that reports `none` would hide a truncated
 TLS stream behind an orderly-close shape.
+
+## WC8 — `tls://` and `wss://` carriers stay on the worker's own connection
+
+The `worker-carriers` selector runs the three WC8 sub-scenarios on one worker
+lane with its own executor and carrier loop on its own dedicated OS thread. The
+actor evaluates the public client's `tls://` route (WC8a), its `wss://` route
+(WC8b), and the additive generic `Tls` surface (WC8c). The behavioral boundary
+is public `Client.startOn e config`, `Client.subscribe`, `Client.publish`,
+`Client.flush` and `Client.close` against a controlled loopback TLS or
+TLS+WebSocket peer that accepts the connection, sends the plaintext `INFO`
+preface (direct TLS) or completes TLS and the HTTP Upgrade before its NATS
+greeting (secure WebSocket), relays to a pinned `openssl s_server` child with a
+run-generated certificate the client trusts, withholds a replacement's greeting
+behind a driver gate, parses the connection-tagged decrypted NATS commands, and
+can drop the established front connection without `close_notify`. The source
+boundary is the owned production text of `Tls.lean`, `Dispatch.lean` and
+`Client.lean` relative to the package directory. No case reaches a broker or a
+network outside loopback, and every generated certificate and child lives only
+for the run.
+
+### WC8a — `tls://` carrier on the worker's own connection
+
+- **Actor:** an application on one worker lane W that starts its public
+  `tls://` client with `Client.startOn eW config` against the controlled
+  direct-TLS peer.
+- **Boundary:** public `Client.startOn`, `Client.subscribe`, `Client.publish`,
+  `Client.flush` and `Client.close`; the peer's accepted-connection count,
+  connection-tagged parsed command log, TLS-completion and greeting records,
+  and client-end record; and the owned source text of `Tls.lean`, `Dispatch.lean`
+  and `Client.lean`.
+- **Given:** W's direct-TLS client completed the initial handshake; W holds a
+  retained subscription and completed an initial publish-and-flush exchange;
+  the peer accepted the initial connection, recorded TLS completion and its
+  parsed `CONNECT` and `SUB`; the source reader can read the three owned files.
+- **When:** W runs another flush whose `PING` the peer withholds before
+  dropping the established connection; W's recovery re-dials through the worker
+  connection and the peer accepts the replacement but withholds its greeting
+  until the offline publication and the final public flush are queued; the
+  driver releases that greeting and the peer parses the replay; W completes the
+  final flush and closes.
+- **Then:** the peer accepted exactly two connections, the initial and the
+  replacement, both carrying `CONNECT` and TLS completion
+  (`wc8a-one-connection-per-episode`); on the replacement the retained `SUB`
+  names the initial exact subject and sid and precedes the buffered `PUB` of
+  the exact replay subject and payload, with the trace carrying exactly one
+  `PUB` for that subject and the final flush succeeding
+  (`wc8a-retained-replay`); `Client.close` returns `ok` and the peer records
+  the client end (`wc8a-close-observed`); `Client.lean` and `Dispatch.lean`
+  contain zero `Channel.connect` (`wc8a-no-channel-connect`); and
+  `Dispatch.lean` contains `Tls.readPrefaceOn bridgeTransport bridge`,
+  `Tls.startOn bridgeTransport bridge` and `LeanIn.Runtime.connectPinned`
+  (`wc8a-tls-bridge`). Same-detector controls find the existing anchors
+  `namespace Nats.Transport.LeanIn` and `def publish` in `Client.lean`,
+  `namespace Nats.Transport.LeanIn.Dispatch` and `structure Config` in
+  `Dispatch.lean`, and `def start (pc : LeanIn.Net.Tcp.PinnedClient)` and
+  `def readPreface (pc : LeanIn.Net.Tcp.PinnedClient)` in `Tls.lean` on both
+  base and final source.
+- **Base and reachability:** at base `3f69edd758174f200203a3a1977a2c51feb79821`
+  the behavior controls pass under the old `Channel.connect` route, while
+  `wc8a-no-channel-connect` fails at its own assertion because base
+  `Client.lean` contains `Channel.connect` (base `Client.lean:1787`), and
+  `wc8a-tls-bridge` fails at its own assertion because base `Dispatch.lean`
+  has no bridge `Tls.readPrefaceOn`/`Tls.startOn` or
+  `LeanIn.Runtime.connectPinned` anchor. The behavior controls are preservation
+  relations; the source-conformance relations are red at base.
+
+**Why:** the direct-TLS carrier must use the worker's one born-pinned
+connection and the generic TLS entry over its bridge, not the old per-client
+`Channel.connect` dial. Binding the accepted connections and replay to the
+worker's connection while pinning the bridge anchors and the absence of
+`Channel.connect` makes both the runtime path and its source route observable.
+
+### WC8b — `wss://` carrier on the worker's own connection
+
+- **Actor:** an application on one worker lane W that starts its public
+  `wss://` client with `Client.startOn eW config` against the controlled
+  TLS+WebSocket peer.
+- **Boundary:** public `Client.startOn`, `Client.subscribe`, `Client.publish`,
+  `Client.flush` and `Client.close`; the peer's accepted-connection count,
+  TLS/Upgrade completion, connection-tagged parsed command log, greeting and
+  client-end records; and the owned source text of `Tls.lean`, `Dispatch.lean`
+  and `Client.lean`.
+- **Given:** W's `wss://` client completed TLS, the WebSocket Upgrade and the
+  initial handshake; W holds a retained subscription and completed an initial
+  publish-and-flush exchange; the peer recorded TLS completion and the parsed
+  `CONNECT` and `SUB`; the source reader can read the three owned files.
+- **When:** W runs another flush whose `PING` the peer withholds before
+  dropping the established connection; W's recovery re-dials through the worker
+  connection and the peer accepts the replacement, completes TLS and the
+  Upgrade, and withholds its greeting until the offline publication and final
+  public flush are queued; the driver releases that greeting and the peer
+  parses the replayed frames; W completes the final flush and closes.
+- **Then:** the peer accepted exactly two connections, the initial and the
+  replacement, both carrying `CONNECT` and TLS completion
+  (`wc8b-one-connection-per-episode`); on the replacement the retained `SUB`
+  names the initial exact subject and sid and precedes the buffered `PUB` of
+  the exact replay subject and payload, with the trace carrying exactly one
+  `PUB` for that subject and the final flush succeeding
+  (`wc8b-retained-replay`); `Client.close` returns `ok` and the peer records
+  the client end (`wc8b-close-observed`); `Client.lean` and `Dispatch.lean`
+  contain zero `Channel.connect` (`wc8b-no-channel-connect`); and
+  `Dispatch.lean` contains `Tls.startOn bridgeTransport bridge`,
+  `WebSocket.connect (Tls.Stream.transport stream)` and
+  `Tls.readPrefaceOn bridgeTransport bridge` (`wc8b-wss-bridge`), with the same
+  same-detector source controls as WC8a.
+- **Base and reachability:** at base `3f69edd758174f200203a3a1977a2c51feb79821`
+  the behavior controls pass under the old route, while
+  `wc8b-no-channel-connect` fails at its own assertion because base
+  `Client.lean` contains `Channel.connect` and `wc8b-wss-bridge` fails at its
+  own assertion because base `Dispatch.lean` lacks the `Tls.startOn`/
+  `Tls.Stream.transport` bridge anchors. The behavior controls are preservation
+  relations; the source-conformance relations are red at base.
+
+**Why:** the verified WebSocket carrier is established by composing the TLS
+stream over the worker's pinned bridge with `WebSocket.connect`, not by a
+second client dial. The accepted-connection count and replayed commands bind
+the runtime behavior, and the bridge anchor plus `Channel.connect` absence bind
+the source path.
+
+### WC8c — additive generic `Tls.startOn`/`readPrefaceOn` entry surface
+
+- **Actor:** a reader of the public TLS adapter source
+  `NatsTransport/LeanIn/Tls.lean`.
+- **Boundary:** source declarations in `Tls.lean` read relative to the package
+  directory.
+- **Given:** the TLS adapter source as it stands in the tree.
+- **When:** the selector checks the generic entries, the unchanged
+  `PinnedClient` wrappers and the public types.
+- **Then:** `Tls.lean` exposes `readPrefaceOn {α : Type} (transport :
+  LeanIn.Net.Transport α) (handle : α) (limit : UInt64 := 65536)` and
+  `startOn {α : Type} (transport : LeanIn.Net.Transport α) (handle : α) (host :
+  String) (config : Config := {}) (timeout : Std.Time.Millisecond.Offset :=
+  10000)` (`wc8c-generic-tls-entry`); `readPreface`, `readPrefaceUntil`,
+  `start` and `Testing.startWithClock` remain unchanged `PinnedClient`
+  wrappers that delegate through `LeanIn.Net.Tcp.PinnedClient.transport`
+  (`wc8c-pinnedclient-wrappers`); and the non-generic `Stream`, `Config` and
+  `Error` types plus `Stream.transport` and `Stream.connectedStream` stay
+  unchanged (`wc8c-public-types-preserved`).
+- **Base and reachability:** this is a new public surface (new surface), not a
+  behavioral red run. At base `3f69edd758174f200203a3a1977a2c51feb79821`, a
+  literal source search for `startOn|readPrefaceOn` over base `Tls.lean` has no
+  matches (exit 1), while a separate detector-validity control with the same
+  search over the same base file for `^def start |^def readPreface ` finds the
+  existing `Tls.start` (base `Tls.lean:981`) and `Tls.readPreface` (base
+  `Tls.lean:848`) declarations (exit 0). Equivalent-exposure check: base
+  `Tls.start`, `Tls.readPreface` and `Tls.readPrefaceUntil` take
+  `LeanIn.Net.Tcp.PinnedClient` only (base `Tls.lean:131-135` stores
+  `PinnedClient` and its `PinnedClient.transport`), no generic
+  `LeanIn.Net.Transport α` entry exists under any name, and base `Stream` is
+  non-generic.
+
+**Why:** the carrier-parametric entry is additive: the worker connection needs
+to upgrade its own bridge handle and read the direct-TLS preface over that same
+handle, while every existing `PinnedClient` caller and public type stays
+unchanged.

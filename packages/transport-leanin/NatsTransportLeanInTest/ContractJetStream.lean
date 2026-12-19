@@ -1227,6 +1227,7 @@ private def c5Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap) 
   let parsed ← awaitPeerEvent clock peer.events "request parsed" 3000
   let closeResult ← captureClient (Nats.Transport.LeanIn.Client.close client)
   let outcome ← awaitHandle clock 3000 handle
+  let _ ← awaitPeerEvent clock peer.events "EOF observed" 3000
   let log ← liftIOAsync peer.events
   let outerOk :=
     match outcome with

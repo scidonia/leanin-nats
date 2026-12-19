@@ -433,6 +433,7 @@ own loop and executor, so a handle created there belongs to that worker. -/
 private structure WorkerLane where
   state : Std.Mutex WorkerState
   task : _root_.Task (Except IO.Error Unit)
+  executor : Runtime.Executor 1024
 
 private partial def workerWaitJob (state : Std.Mutex WorkerState) :
     IO (Option WorkerJob) := do
@@ -467,11 +468,11 @@ private partial def workerWaitJob (state : Std.Mutex WorkerState) :
       workerWaitJob state
 
 private partial def workerLaneProgram (state : Std.Mutex WorkerState)
-    (ready : IO.Promise (Except IO.Error Unit)) : IO Unit := do
+    (ready : IO.Promise (Except IO.Error (Runtime.Executor 1024))) : IO Unit := do
   try
     let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
     Runtime.withCarrierLoop fun loop => do
-      IO.Promise.resolve (.ok ()) ready
+      IO.Promise.resolve (.ok executor : Except IO.Error (Runtime.Executor 1024)) ready
       let rec runJobs : IO Unit := do
         match ← workerWaitJob state with
         | none => pure ()
@@ -485,7 +486,8 @@ private partial def workerLaneProgram (state : Std.Mutex WorkerState)
       runJobs
   catch error => do
     let wrapped := IO.Error.userError s!"worker lane failed: {error}"
-    IO.Promise.resolve (Except.error wrapped : Except IO.Error Unit) ready
+    IO.Promise.resolve
+      (Except.error wrapped : Except IO.Error (Runtime.Executor 1024)) ready
     let pending ← state.atomically do
       let s ← get
       set { s with stopping := true, waiters := [] }
@@ -495,10 +497,10 @@ private partial def workerLaneProgram (state : Std.Mutex WorkerState)
 
 private def WorkerLane.start (tag : String) : IO WorkerLane := do
   let state ← Std.Mutex.new ({} : WorkerState)
-  let ready ← IO.Promise.new (α := Except IO.Error Unit)
+  let ready ← IO.Promise.new (α := Except IO.Error (Runtime.Executor 1024))
   let task ← IO.asTask (workerLaneProgram state ready) _root_.Task.Priority.dedicated
   match ← IO.wait ready.result? with
-  | some (.ok ()) => pure { state, task }
+  | some (.ok executor) => pure { state, task, executor }
   | some (.error error) =>
     throw (IO.userError s!"{tag}: the worker lane could not start: {error}")
   | none => throw (IO.userError s!"{tag}: the worker lane published no readiness")
@@ -8079,6 +8081,667 @@ private def runWorkerLocal : IO UInt32 := do
     let _ := try stopRuntime "worker-local" catch _ => pure ()
     setupFailure s!"worker-local: {error}"
 
+/-! ## `worker-reconnect` and `worker-carriers` — worker-lane reconnect and carriers
+
+The WC4 and WC8 scenarios run one worker lane with its own executor and carrier
+loop on its own dedicated OS thread against a controlled loopback peer. The
+peer records the connection-tagged NATS commands, TLS completions, greeting,
+drop and client-end events its own loop learned. -/
+
+private abbrev CarrierPeerView := NatsTransportLeanInTest.ClientPeers.WorkerCarrierPeerView
+private abbrev CarrierObservation :=
+  NatsTransportLeanInTest.ClientPeers.WorkerCarrierObservation
+private abbrev CarrierCommand := NatsTransportLeanInTest.ClientPeers.WorkerCarrierCommand
+private abbrev CarrierScheme := NatsTransportLeanInTest.ClientPeers.WorkerCarrierScheme
+
+/-- The non-firing transport bound the recoverable scenarios configure. -/
+private def workerLiveConnectTimeoutMs : Nat := 1000000000000
+
+private def runLane {α : Type} (lane : WorkerLane) (tag : String)
+    (action : Runtime.Executor 1024 → Task.EAsync IO.Error α) : IO α := do
+  match ← lane.submit action with
+  | .ok result => pure result
+  | .error error => throw (IO.userError s!"{tag}: the worker lane raised {error}")
+
+private def withWorkerLane {α : Type} (tag : String)
+    (body : WorkerLane → IO α) : IO α := do
+  let lane ← WorkerLane.start tag
+  try
+    let result ← body lane
+    lane.stop
+    pure result
+  catch error => do
+    let _ := try lane.stop catch stopError =>
+      IO.eprintln s!"{tag}: stopping the worker lane failed: {stopError}"
+    throw error
+
+/-- Start one client operation on a worker lane from a background OS thread so
+the lane's `Runtime.runOn` keeps driving its executor while it is pending. The
+returned promise resolves after the operation's first step returned, which for
+a queued flush is after its command reached the owner queue. -/
+private def spawnClientAction (lane : WorkerLane)
+    (action : Runtime.Executor 1024 →
+      Task.EAsync Nats.Transport.LeanIn.ClientError Unit) :
+    IO (IO.Promise Unit ×
+      _root_.Task (Except IO.Error
+        (Except IO.Error (Except Nats.Transport.LeanIn.ClientError Unit)))) := do
+  let started ← IO.Promise.new (α := Unit)
+  let task ← IO.asTask
+    (lane.submit fun executor =>
+      let wrapped : Task.EAsync IO.Error
+          (Except Nats.Transport.LeanIn.ClientError Unit) :=
+        ⟨fun k ctx => do
+          (action executor).step (fun result ctx' => k (.ok result) ctx') ctx
+          IO.Promise.resolve () started⟩
+      wrapped)
+    _root_.Task.Priority.dedicated
+  pure (started, task)
+
+private def awaitPromiseUnit (tag : String) (promise : IO.Promise Unit)
+    (milliseconds : Nat) : IO Unit := do
+  let ready : _root_.Task (Sum (Option Unit) Unit) :=
+    _root_.Task.map (fun value => Sum.inl value) (IO.Promise.result? promise)
+  let sleepTask ← IO.asTask (IO.sleep milliseconds.toUInt32)
+    _root_.Task.Priority.dedicated
+  let timer : _root_.Task (Sum (Option Unit) Unit) :=
+    _root_.Task.map (fun _ => Sum.inr ()) sleepTask
+  match ← IO.waitAny' [ready, timer] with
+  | (Sum.inl (some ()), _) => pure ()
+  | (Sum.inl none, _) =>
+    throw (IO.userError s!"{tag}: the computation published no start")
+  | (Sum.inr (), _) =>
+    throw (IO.userError s!"{tag}: the computation did not start within {milliseconds} ms")
+
+private def awaitSpawnedClient (tag : String)
+    (task : _root_.Task (Except IO.Error
+      (Except IO.Error (Except Nats.Transport.LeanIn.ClientError Unit))))
+    (milliseconds : Nat) : IO (Except Nats.Transport.LeanIn.ClientError Unit) := do
+  let ready : _root_.Task
+      (Sum (Option (Except IO.Error
+        (Except IO.Error (Except Nats.Transport.LeanIn.ClientError Unit)))) Unit) :=
+    _root_.Task.map (fun value => Sum.inl (some value)) task
+  let sleepTask ← IO.asTask (IO.sleep milliseconds.toUInt32)
+    _root_.Task.Priority.dedicated
+  let timer : _root_.Task
+      (Sum (Option (Except IO.Error
+        (Except IO.Error (Except Nats.Transport.LeanIn.ClientError Unit)))) Unit) :=
+    _root_.Task.map (fun _ => Sum.inr ()) sleepTask
+  match ← IO.waitAny' [ready, timer] with
+  | (Sum.inl (some (.ok (.ok result))), _) => pure result
+  | (Sum.inl (some (.ok (.error error))), _) =>
+    throw (IO.userError s!"{tag}: the lane task failed: {error}")
+  | (Sum.inl (some (.error error)), _) =>
+    throw (IO.userError s!"{tag}: the lane raised {error}")
+  | (Sum.inl none, _) =>
+    throw (IO.userError s!"{tag}: the lane task published no result")
+  | (Sum.inr (), _) =>
+    throw (IO.userError s!"{tag}: the lane task did not finish within {milliseconds} ms")
+
+private partial def awaitCarrierObsUntil (tag : String) (view : CarrierPeerView)
+    (accept : CarrierObservation → Bool) : Nat → IO (Option CarrierObservation)
+  | 0 => pure none
+  | fuel + 1 => do
+    let obs ← view.observation
+    if accept obs then pure (some obs)
+    else do
+      IO.sleep 10
+      awaitCarrierObsUntil tag view accept fuel
+
+private def awaitCarrierObs (tag : String) (view : CarrierPeerView)
+    (accept : CarrierObservation → Bool) (fuel : Nat) : IO CarrierObservation := do
+  match ← awaitCarrierObsUntil tag view accept fuel with
+  | some obs => pure obs
+  | none => do
+    let obs ← view.observation
+    throw (IO.userError s!"{tag}: the worker-carrier peer did not reach the expected \
+observation; accepted {obs.accepted}, dropped {obs.dropped}, events {repr (← view.events)}")
+
+private def carrierKindCount (obs : CarrierObservation) (connection : Nat)
+    (kind : String) : Nat :=
+  (obs.commands.filter fun command =>
+    command.connection == connection && command.kind == kind).length
+
+private def carrierCommandsOn (obs : CarrierObservation) (connection : Nat) :
+    List CarrierCommand :=
+  obs.commands.filter fun command => command.connection == connection
+
+private def carrierFind (obs : CarrierObservation) (connection : Nat) (kind : String)
+    (subject? : Option String := none) : Option CarrierCommand :=
+  obs.commands.find? fun command =>
+    command.connection == connection && command.kind == kind &&
+      (match subject? with
+       | some subject => command.subject == some subject
+       | none => true)
+
+private def carrierPayloadText (payload : Option ByteArray) : String :=
+  match payload with
+  | none => "none"
+  | some bytes => s!"{repr ((String.fromUTF8? bytes).getD "<not UTF-8>")}"
+
+private def renderCarrierCommand (command : CarrierCommand) : String :=
+  s!"connection {command.connection} {command.kind}" ++
+    (match command.subject with | some subject => s!" subject {repr subject}" | none => "") ++
+    (match command.sid with | some sid => s!" sid {repr sid}" | none => "") ++
+    (match command.payload with
+     | some _ => s!" payload {carrierPayloadText command.payload}"
+     | none => "")
+
+private def renderWc4Result {α : Type}
+    (result : Except Nats.Transport.LeanIn.ClientError α) : String :=
+  match result with
+  | .ok _ => "ok"
+  | .error error => s!"error ({error.message})"
+
+private def renderWc4Closed
+    (result : Except Nats.Transport.LeanIn.ClientError
+      (Option Nats.Transport.LeanIn.ClientError)) : String :=
+  match result with
+  | .ok none => "ok none"
+  | .ok (some error) => s!"ok some ({error.message})"
+  | .error error => s!"error ({error.message})"
+
+private def wc4ConnectionExistsResult {α : Type}
+    (result : Except Nats.Transport.LeanIn.ClientError α) : Bool :=
+  match result with
+  | .error .connectionExists => true
+  | _ => false
+
+private def workerClientStartOn {cap : Nat}
+    (executor : Sched.Executor LeanIn.Task.Item cap)
+    (config : Nats.Transport.LeanIn.Config) :
+    Task.EAsync Nats.Transport.LeanIn.ClientError Nats.Transport.LeanIn.Client :=
+  Nats.Transport.LeanIn.Client.startOn executor config
+
+private def workerClientStartWithRecovery {cap : Nat}
+    (executor : Sched.Executor LeanIn.Task.Item cap)
+    (config : Nats.Transport.LeanIn.Config)
+    (recovery : Nats.Transport.LeanIn.Client.Testing.RecoveryClock) :
+    Task.EAsync Nats.Transport.LeanIn.ClientError Nats.Transport.LeanIn.Client :=
+  Nats.Transport.LeanIn.Client.Testing.startWithRecoveryClock executor config recovery
+
+private def laneStartOnResult (lane : WorkerLane) (tag : String)
+    (config : Nats.Transport.LeanIn.Config) :
+    IO (Except Nats.Transport.LeanIn.ClientError Nats.Transport.LeanIn.Client) := do
+  runLane lane tag fun executor =>
+    captureClient (workerClientStartOn executor config)
+
+private def laneStartWithRecoveryResult (lane : WorkerLane) (tag : String)
+    (config : Nats.Transport.LeanIn.Config)
+    (recovery : Nats.Transport.LeanIn.Client.Testing.RecoveryClock) :
+    IO (Except Nats.Transport.LeanIn.ClientError Nats.Transport.LeanIn.Client) := do
+  runLane lane tag fun executor =>
+    captureClient (workerClientStartWithRecovery executor config recovery)
+
+private structure Wc4Gates where
+  retry : Task.Sync.Semaphore
+  greeting : Task.Sync.Semaphore
+  virtualMs : IO.Ref Nat
+
+private def Wc4Gates.new : IO Wc4Gates := do
+  return { retry := ← Task.Sync.Semaphore.new 0,
+           greeting := ← Task.Sync.Semaphore.new 0,
+           virtualMs := ← IO.mkRef 0 }
+
+private def Wc4Gates.clock (gates : Wc4Gates) :
+    Nats.Transport.LeanIn.Client.Testing.RecoveryClock :=
+  { nowMs := gates.virtualMs.get
+    sleep := fun duration =>
+      if duration < Std.Time.Millisecond.Offset.ofNat 3000 then
+        Task.Sync.Semaphore.acquire gates.retry
+      else
+        Task.Sync.Semaphore.acquire gates.greeting
+    jitterBelow := fun _ => pure 0 }
+
+private def Wc4Gates.releaseRetryWith (gates : Wc4Gates)
+    (push : Task.Item → BaseIO Unit) : IO Unit := do
+  let now ← gates.virtualMs.get
+  gates.virtualMs.set (now + 1)
+  Task.Sync.Semaphore.release gates.retry push
+
+private def withCarrierPeer {α : Type} (tag : String) (scheme : CarrierScheme)
+    (holdReplacementGreeting : Bool) (cert key : System.FilePath)
+    (body : CarrierPeerView → IO α) : IO α := do
+  let peerExecutor ← Sched.Executor.new LeanIn.Task.Item 1024 4
+  let start : IO NatsTransportLeanInTest.ClientPeers.WorkerCarrierPeer :=
+    match scheme with
+    | .tcp =>
+      NatsTransportLeanInTest.ClientPeers.WorkerCarrierPeer.startTcp
+        holdReplacementGreeting Http.WebSocket.Handshake.acceptKey
+    | .tls =>
+      NatsTransportLeanInTest.ClientPeers.WorkerCarrierPeer.startTls
+        holdReplacementGreeting cert key Http.WebSocket.Handshake.acceptKey
+    | .wss =>
+      NatsTransportLeanInTest.ClientPeers.WorkerCarrierPeer.startWss
+        holdReplacementGreeting cert key Http.WebSocket.Handshake.acceptKey
+  withPeerThread tag peerExecutor start
+    (fun peer hooks stop =>
+      NatsTransportLeanInTest.ClientPeers.WorkerCarrierPeer.serveUntil peer hooks stop)
+    (fun peer => NatsTransportLeanInTest.ClientPeers.WorkerCarrierPeer.view peer)
+    body
+
+/-- WC4a: one worker connection reconnects through the typed episode exit,
+refuses a second start while reconnecting, replays retained state and releases
+its lane after a clean close. -/
+private def scenarioWc4a : IO (List Relation) :=
+  withCarrierPeer "WC4a" .tcp false "" "" fun view =>
+    withWorkerLane "WC4a" fun lane => do
+      let gates ← Wc4Gates.new
+      let config : Nats.Transport.LeanIn.Config :=
+        { endpoint := .tcp "127.0.0.1" view.port 65536,
+          connectTimeoutMs := workerLiveConnectTimeoutMs }
+      let first ← laneStartWithRecoveryResult lane "WC4a start" config gates.clock
+      match first with
+      | .error error =>
+        throw (IO.userError s!"WC4a: the initial client start failed: {error.message}")
+      | .ok client => do
+        match ← laneCapture lane "WC4a subscribe"
+            (Nats.Transport.LeanIn.Client.subscribe client "wc4.retained") with
+        | .error error =>
+          closeOnLaneQuietly lane (some client)
+          throw (IO.userError s!"WC4a: subscribe failed: {error.message}")
+        | .ok subscription => do
+          let _ ← awaitCarrierObs "WC4a" view (fun obs =>
+            carrierKindCount obs 0 "CONNECT" >= 1 &&
+            carrierKindCount obs 0 "SUB" >= 1) 2000
+          match ← laneCapture lane "WC4a initial flush"
+              (Nats.Transport.LeanIn.Client.flush client 5000) with
+          | .error error =>
+            closeOnLaneQuietly lane (some client)
+            throw (IO.userError s!"WC4a: the initial flush failed: {error.message}")
+          | .ok () =>
+            let _ ← awaitCarrierObs "WC4a" view (fun obs =>
+              carrierKindCount obs 0 "PING" >= 2) 1000
+            let barrier ← laneCapture lane "WC4a loss barrier flush"
+              (Nats.Transport.LeanIn.Client.flush client 5000)
+            if barrier.isOk then
+              throw (IO.userError
+                "WC4a: the loss-barrier flush succeeded instead of failing after the drop")
+            let _ ← awaitCarrierObs "WC4a" view (fun obs => obs.dropped) 1000
+            let pubRes ← laneCapture lane "WC4a buffered publish"
+              (Nats.Transport.LeanIn.Client.publish client "wc4.replay"
+                "wc4-replay-payload".toUTF8)
+            if !pubRes.isOk then
+              throw (IO.userError
+                s!"WC4a: the offline publish was refused: {renderWc4Result pubRes}")
+            let second ← laneStartWithRecoveryResult lane "WC4a second start" config gates.clock
+            let obsAfterSecond ← view.observation
+            let acceptedAfterSecond := obsAfterSecond.accepted
+            let refusalOk := wc4ConnectionExistsResult second
+            if !refusalOk then do
+              closeOnLaneQuietly lane (some client)
+              closeOnLaneQuietly lane (match second with | .ok c => some c | _ => none)
+              pure
+                [ { name := "wc4-second-start-refused", holds := false,
+                    detail := s!"worker W's second start while reconnecting returned \
+{renderWc4Result second}; the peer accepted {acceptedAfterSecond} connection(s) before the \
+retry wait was released" },
+                  { name := "wc4-one-connection-per-episode", holds := false,
+                    detail := s!"the peer accepted {acceptedAfterSecond} connection(s) while the \
+initial connection was reconnecting (the second start was accepted, not refused)" },
+                  { name := "wc4-retained-replay-order", holds := false,
+                    detail := "not observed: the second start was accepted instead of refused" },
+                  { name := "wc4-final-flush", holds := false,
+                    detail := "not observed: the second start was accepted instead of refused" },
+                  { name := "wc4-close-observed", holds := false,
+                    detail := "not observed: the second start was accepted instead of refused" },
+                  { name := "wc4-lane-released", holds := false,
+                    detail := "not observed: the second start was accepted instead of refused" } ]
+            else do
+              let (flushStarted, flushTask) ← spawnClientAction lane
+                (fun _ => Nats.Transport.LeanIn.Client.flush client 5000)
+              awaitPromiseUnit "WC4a final flush" flushStarted 10000
+              gates.releaseRetryWith (Runtime.sharedPush lane.executor)
+              let flushResult ← awaitSpawnedClient "WC4a final flush" flushTask 20000
+              let obsAfterFlush ← awaitCarrierObs "WC4a" view (fun obs =>
+                obs.accepted >= 2 &&
+                carrierKindCount obs 1 "SUB" >= 1 &&
+                carrierKindCount obs 1 "PUB" >= 1) 2000
+              let closeRes ← laneCapture lane "WC4a close"
+                (Nats.Transport.LeanIn.Client.close client)
+              let obsClose? ← awaitCarrierObsUntil "WC4a" view
+                (fun obs => obs.eofConnections.contains 1) 1000
+              let obsBefore := match obsClose? with | some obs => obs | none => obsAfterFlush
+              let closedDetailed ← laneCapture lane "WC4a waitClosedDetailed"
+                (Nats.Transport.LeanIn.Client.waitClosedDetailed client)
+              let acceptedBeforeControl := obsBefore.accepted
+              let postStart ← laneStartOnResult lane "WC4a post-close start" config
+              let obsPost? ← match postStart with
+                | .ok newClient => do
+                  let obs? ← awaitCarrierObsUntil "WC4a" view (fun obs =>
+                    obs.accepted >= 3 && carrierKindCount obs 2 "CONNECT" >= 1) 1000
+                  closeOnLaneQuietly lane (some newClient)
+                  pure obs?
+                | .error _ => pure none
+              let initialSub := carrierFind obsBefore 0 "SUB" (some "wc4.retained")
+              let replacementSub := carrierFind obsBefore 1 "SUB" (some "wc4.retained")
+              let replacementCommands := carrierCommandsOn obsBefore 1
+              let subIndex := replacementCommands.findIdx? fun command => command.kind == "SUB"
+              let pubIndex := replacementCommands.findIdx? fun command => command.kind == "PUB"
+              let pubs := obsBefore.commands.filter fun command =>
+                command.kind == "PUB" && command.subject == some "wc4.replay"
+              let matchingPubs := pubs.filter fun command =>
+                command.connection == 1 &&
+                  command.payload == some "wc4-replay-payload".toUTF8
+              let subMatches := match initialSub, replacementSub with
+                | some firstSub, some laterSub =>
+                  firstSub.subject == laterSub.subject &&
+                    firstSub.subject == some "wc4.retained" &&
+                    firstSub.sid == laterSub.sid &&
+                    firstSub.sid == some subscription.sid
+                | _, _ => false
+              let orderHolds := match subIndex, pubIndex with
+                | some sub, some pub => sub < pub
+                | _, _ => false
+              let pingAfterPub := match pubIndex with
+                | some pub => (replacementCommands.drop (pub + 1)).any fun command =>
+                    command.kind == "PING"
+                | none => false
+              let flushOk := match flushResult with
+                | .ok () => true
+                | .error _ => false
+              let secondHolds := refusalOk && acceptedAfterSecond == 1
+              let oneConnHolds := refusalOk && acceptedAfterSecond == 1 &&
+                acceptedBeforeControl == 2 &&
+                carrierKindCount obsBefore 0 "CONNECT" >= 1 &&
+                carrierKindCount obsBefore 1 "CONNECT" >= 1 &&
+                obsBefore.greeted.contains 0 && obsBefore.greeted.contains 1
+              let replayHolds := subMatches && orderHolds &&
+                pubs.length == 1 && matchingPubs.length == 1
+              let closeHolds := closeRes.isOk &&
+                obsBefore.eofConnections.contains 1 &&
+                (match closedDetailed with | .ok none => true | _ => false)
+              let laneReleasedHolds := match postStart, obsPost? with
+                | .ok _, some obs =>
+                  obs.accepted == 3 &&
+                    carrierKindCount obs 2 "CONNECT" >= 1 &&
+                    obs.greeted.contains 2
+                | _, _ => false
+              closeOnLaneQuietly lane (match postStart with
+                | .ok c => some c
+                | .error _ => none)
+              pure
+                [ { name := "wc4-second-start-refused", holds := secondHolds,
+                    detail := s!"worker W's second start while reconnecting returned \
+{renderWc4Result second}; the peer accepted {acceptedAfterSecond} connection(s) before the retry \
+wait was released" },
+                  { name := "wc4-one-connection-per-episode", holds := oneConnHolds,
+                    detail := s!"the peer accepted {acceptedAfterSecond} connection(s) at the \
+second start and {acceptedBeforeControl} before the post-close control; connection 0 parsed \
+{carrierKindCount obsBefore 0 "CONNECT"} CONNECT and connection 1 parsed \
+{carrierKindCount obsBefore 1 "CONNECT"} CONNECT; greeted {repr obsBefore.greeted}" },
+                  { name := "wc4-retained-replay-order", holds := replayHolds,
+                    detail := s!"the initial SUB was {match initialSub with | some c => renderCarrierCommand c | none => "none"}; \
+the replacement SUB was {match replacementSub with | some c => renderCarrierCommand c | none => "none"} \
+(client sid {repr subscription.sid}); on connection 1 the SUB index was {repr subIndex} and the PUB index \
+{repr pubIndex}; the trace carried {pubs.length} PUB(s) for wc4.replay and {matchingPubs.length} with \
+connection 1's exact subject and payload" },
+                  { name := "wc4-final-flush", holds := flushOk && pingAfterPub,
+                    detail := s!"the final public flush returned {renderWc4Result flushResult}; \
+connection 1 parsed a PING after the replay PUB: {pingAfterPub}" },
+                  { name := "wc4-close-observed", holds := closeHolds,
+                    detail := s!"Client.close returned {renderWc4Result closeRes}; the peer \
+recorded EOF on connection 1: {obsBefore.eofConnections.contains 1}; waitClosedDetailed \
+returned {renderWc4Closed closedDetailed}" },
+                  { name := "wc4-lane-released", holds := laneReleasedHolds,
+                    detail := s!"the post-close start on the same worker returned \
+{renderWc4Result postStart}; the peer accepted {match obsPost? with | some obs => repr obs.accepted | none => "no new connection"} \
+connection(s) and connection 2 parsed {match obsPost? with | some obs => carrierKindCount obs 2 "CONNECT" | none => 0} CONNECT" } ]
+
+/-- WC4b: the reconnect episode path and the retired per-client engine source
+anchors, with same-detector affirmative controls on the existing declarations. -/
+private def scenarioWc4b : IO (List Relation) := do
+  let clientSource ← try
+      pure (Except.ok (← IO.FS.readFile "NatsTransport/LeanIn/Client.lean"))
+    catch error => pure (.error s!"cannot read NatsTransport/LeanIn/Client.lean: {error}")
+  let dispatchSource ← try
+      pure (Except.ok (← IO.FS.readFile "NatsTransport/LeanIn/Dispatch.lean"))
+    catch error => pure (.error s!"cannot read NatsTransport/LeanIn/Dispatch.lean: {error}")
+  match clientSource, dispatchSource with
+  | .error message, _ => throw (IO.userError s!"WC4b: {message}")
+  | _, .error message => throw (IO.userError s!"WC4b: {message}")
+  | .ok client, .ok dispatch => do
+    let connectPinned := dispatch.contains "LeanIn.Runtime.connectPinned"
+    let doneHandled := dispatch.contains ".ok (.done _)"
+    let lostHandled := dispatch.contains ".ok (.lost"
+    let recoveryAnchors := dispatch.contains "private def recoveryDriver" &&
+      dispatch.contains "private def completeReplacement"
+    let controls := client.contains "namespace Nats.Transport.LeanIn" &&
+      client.contains "def publish" &&
+      dispatch.contains "namespace Nats.Transport.LeanIn.Dispatch" &&
+      dispatch.contains "structure Config"
+    let noOldEngine := !(client.contains "Channel.connect")
+    pure
+      [ { name := "wc4-connectpinned-redial",
+          holds := connectPinned && doneHandled && lostHandled && recoveryAnchors && controls,
+          detail := s!"Dispatch.lean has LeanIn.Runtime.connectPinned={connectPinned}, \
+.ok (.done _)={doneHandled}, .ok (.lost={lostHandled}, recoveryDriver and completeReplacement \
+anchors={recoveryAnchors}; same-detector controls (Client namespace and def publish, Dispatch \
+namespace and structure Config)={controls}" },
+        { name := "wc4-no-old-client-engine",
+          holds := noOldEngine && controls,
+          detail := s!"Client.lean contains no Channel.connect: {noOldEngine}; same-detector \
+controls={controls}" } ]
+
+/-- One carrier scenario body for WC8a (`tls://`) and WC8b (`wss://`). -/
+private def scenarioWc8 (tag subjectPrefix : String) (scheme : CarrierScheme)
+    (cert key : System.FilePath) : IO (List Relation) := do
+  withCarrierPeer tag scheme true cert key fun view =>
+    withWorkerLane tag fun lane => do
+      let config : Nats.Transport.LeanIn.Config :=
+        { endpoint :=
+            (match scheme with
+             | .tcp => .tcp "127.0.0.1" view.port 65536
+             | .tls => .tls "127.0.0.1" view.port { caFile := some cert } 65536
+             | .wss => .wss "127.0.0.1" view.port { caFile := some cert }),
+          connectTimeoutMs := workerLiveConnectTimeoutMs }
+      let retainedSubject := s!"{subjectPrefix}.retained"
+      let exchangeSubject := s!"{subjectPrefix}.exchange"
+      let exchangePayload : ByteArray := s!"{subjectPrefix}-exchange-payload".toUTF8
+      let replaySubject := s!"{subjectPrefix}.replay"
+      let replayPayload : ByteArray := s!"{subjectPrefix}-replay-payload".toUTF8
+      let start ← laneStartOnResult lane s!"{tag} start" config
+      match start with
+      | .error error =>
+        throw (IO.userError s!"{tag}: the client start failed: {error.message}")
+      | .ok client => do
+        match ← laneCapture lane s!"{tag} subscribe"
+            (Nats.Transport.LeanIn.Client.subscribe client retainedSubject) with
+        | .error error =>
+          closeOnLaneQuietly lane (some client)
+          throw (IO.userError s!"{tag}: subscribe failed: {error.message}")
+        | .ok subscription => do
+          let _ ← awaitCarrierObs tag view (fun obs =>
+            obs.accepted >= 1 && carrierKindCount obs 0 "CONNECT" >= 1 &&
+            carrierKindCount obs 0 "SUB" >= 1 &&
+            obs.tlsCompleted.contains 0) 2000
+          match ← laneCapture lane s!"{tag} exchange publish"
+              (Nats.Transport.LeanIn.Client.publish client exchangeSubject exchangePayload) with
+          | .error error =>
+            closeOnLaneQuietly lane (some client)
+            throw (IO.userError s!"{tag}: the initial publish failed: {error.message}")
+          | .ok () =>
+            match ← laneCapture lane s!"{tag} initial flush"
+                (Nats.Transport.LeanIn.Client.flush client 5000) with
+            | .error error =>
+              closeOnLaneQuietly lane (some client)
+              throw (IO.userError s!"{tag}: the initial flush failed: {error.message}")
+            | .ok () =>
+              let _ ← awaitCarrierObs tag view (fun obs =>
+                carrierKindCount obs 0 "PING" >= 2 &&
+                (obs.commands.any fun command =>
+                  command.connection == 0 && command.kind == "PUB" &&
+                    command.subject == some exchangeSubject &&
+                    command.payload == some exchangePayload)) 1500
+              let barrier ← laneCapture lane s!"{tag} loss barrier flush"
+                (Nats.Transport.LeanIn.Client.flush client 5000)
+              if barrier.isOk then
+                throw (IO.userError
+                  s!"{tag}: the loss-barrier flush succeeded instead of failing after the drop")
+              let _ ← awaitCarrierObs tag view (fun obs => obs.dropped) 1000
+              let pubRes ← laneCapture lane s!"{tag} buffered publish"
+                (Nats.Transport.LeanIn.Client.publish client replaySubject replayPayload)
+              if !pubRes.isOk then
+                throw (IO.userError
+                  s!"{tag}: the offline publish was refused: {renderWc4Result pubRes}")
+              let (flushStarted, flushTask) ← spawnClientAction lane
+                (fun _ => Nats.Transport.LeanIn.Client.flush client 5000)
+              awaitPromiseUnit s!"{tag} final flush" flushStarted 10000
+              let _ ← awaitCarrierObs tag view (fun obs => obs.accepted >= 2) 4000
+              view.releaseGreeting
+              let flushResult ← awaitSpawnedClient s!"{tag} final flush" flushTask 20000
+              let obsAfterFlush ← awaitCarrierObs tag view (fun obs =>
+                obs.accepted >= 2 &&
+                carrierKindCount obs 1 "SUB" >= 1 &&
+                carrierKindCount obs 1 "PUB" >= 1) 2000
+              let closeRes ← laneCapture lane s!"{tag} close"
+                (Nats.Transport.LeanIn.Client.close client)
+              let obsClose? ← awaitCarrierObsUntil tag view
+                (fun obs => obs.eofConnections.contains 1) 1000
+              let obs := match obsClose? with | some obs => obs | none => obsAfterFlush
+              let initialSub := carrierFind obs 0 "SUB" (some retainedSubject)
+              let replacementSub := carrierFind obs 1 "SUB" (some retainedSubject)
+              let replacementCommands := carrierCommandsOn obs 1
+              let subIndex := replacementCommands.findIdx? fun command => command.kind == "SUB"
+              let pubIndex := replacementCommands.findIdx? fun command => command.kind == "PUB"
+              let matchingPubs := obs.commands.filter fun command =>
+                command.kind == "PUB" && command.subject == some replaySubject
+              let exactPubs := matchingPubs.filter fun command =>
+                command.connection == 1 && command.payload == some replayPayload
+              let subMatches := match initialSub, replacementSub with
+                | some firstSub, some laterSub =>
+                  firstSub.subject == laterSub.subject &&
+                    firstSub.subject == some retainedSubject &&
+                    firstSub.sid == laterSub.sid &&
+                    firstSub.sid == some subscription.sid
+                | _, _ => false
+              let orderHolds := match subIndex, pubIndex with
+                | some sub, some pub => sub < pub
+                | _, _ => false
+              let flushOk := match flushResult with
+                | .ok () => true
+                | .error _ => false
+              let replayHolds := subMatches && orderHolds &&
+                matchingPubs.length == 1 && exactPubs.length == 1 && flushOk
+              let oneConnHolds := obs.accepted == 2 &&
+                carrierKindCount obs 0 "CONNECT" >= 1 &&
+                carrierKindCount obs 1 "CONNECT" >= 1 &&
+                obs.tlsCompleted.contains 0 && obs.tlsCompleted.contains 1 &&
+                obs.greeted.contains 0 && obs.greeted.contains 1
+              let closeHolds := closeRes.isOk && obs.eofConnections.contains 1 &&
+                (match obsClose? with | some _ => true | none => false)
+              let sourceClient ← try
+                  pure (Except.ok (← IO.FS.readFile "NatsTransport/LeanIn/Client.lean"))
+                catch error => pure (.error s!"cannot read Client.lean: {error}")
+              let sourceDispatch ← try
+                  pure (Except.ok (← IO.FS.readFile "NatsTransport/LeanIn/Dispatch.lean"))
+                catch error => pure (.error s!"cannot read Dispatch.lean: {error}")
+              let sourceTls ← try
+                  pure (Except.ok (← IO.FS.readFile "NatsTransport/LeanIn/Tls.lean"))
+                catch error => pure (.error s!"cannot read Tls.lean: {error}")
+              match sourceClient, sourceDispatch, sourceTls with
+              | .error message, _, _ => throw (IO.userError s!"{tag}: {message}")
+              | _, .error message, _ => throw (IO.userError s!"{tag}: {message}")
+              | _, _, .error message => throw (IO.userError s!"{tag}: {message}")
+              | .ok clientSource, .ok dispatchSource, .ok tlsSource => do
+                let anchorsOk :=
+                  clientSource.contains "namespace Nats.Transport.LeanIn" &&
+                  clientSource.contains "def publish" &&
+                  dispatchSource.contains "namespace Nats.Transport.LeanIn.Dispatch" &&
+                  dispatchSource.contains "structure Config" &&
+                  tlsSource.contains "def start (pc : LeanIn.Net.Tcp.PinnedClient)" &&
+                  tlsSource.contains "def readPreface (pc : LeanIn.Net.Tcp.PinnedClient)"
+                let clientChannel := clientSource.contains "Channel.connect"
+                let dispatchChannel := dispatchSource.contains "Channel.connect"
+                let noChannelConnect := !clientChannel && !dispatchChannel
+                let tlsBridge :=
+                  dispatchSource.contains "Tls.readPrefaceOn bridgeTransport bridge" &&
+                  dispatchSource.contains "Tls.startOn bridgeTransport bridge" &&
+                  dispatchSource.contains "LeanIn.Runtime.connectPinned"
+                let wssBridge :=
+                  dispatchSource.contains "Tls.startOn bridgeTransport bridge" &&
+                  dispatchSource.contains "WebSocket.connect (Tls.Stream.transport stream)" &&
+                  dispatchSource.contains "Tls.readPrefaceOn bridgeTransport bridge"
+                let namePrefix := subjectPrefix
+                let oneName := s!"{namePrefix}-one-connection-per-episode"
+                let replayName := s!"{namePrefix}-retained-replay"
+                let closeName := s!"{namePrefix}-close-observed"
+                let noChannelName := s!"{namePrefix}-no-channel-connect"
+                let bridgeName := s!"{namePrefix}-{if scheme == .wss then "wss" else "tls"}-bridge"
+                let bridgeHolds := if scheme == .wss then wssBridge else tlsBridge
+                pure
+                  [ { name := oneName, holds := oneConnHolds,
+                      detail := s!"the peer accepted {obs.accepted} connection(s); \
+connection 0 parsed {carrierKindCount obs 0 "CONNECT"} CONNECT, connection 1 parsed \
+{carrierKindCount obs 1 "CONNECT"} CONNECT; TLS completed on {repr obs.tlsCompleted}; greeted \
+{repr obs.greeted}" },
+                    { name := replayName, holds := replayHolds,
+                      detail := s!"the initial SUB was {match initialSub with | some c => renderCarrierCommand c | none => "none"}; \
+the replacement SUB was {match replacementSub with | some c => renderCarrierCommand c | none => "none"} \
+(client sid {repr subscription.sid}); connection 1 SUB index {repr subIndex}, PUB index \
+{repr pubIndex}; {matchingPubs.length} PUB(s) for {repr replaySubject}, {exactPubs.length} exact; \
+final flush {renderWc4Result flushResult}" },
+                    { name := closeName, holds := closeHolds,
+                      detail := s!"Client.close returned {renderWc4Result closeRes}; the peer \
+recorded EOF on connection {repr obs.eofConnections}" },
+                    { name := noChannelName, holds := noChannelConnect && anchorsOk,
+                      detail := s!"Client.lean carries Channel.connect={clientChannel}, \
+Dispatch.lean carries Channel.connect={dispatchChannel}; same-detector controls={anchorsOk}" },
+                    { name := bridgeName, holds := bridgeHolds && anchorsOk,
+                      detail := s!"Dispatch.lean has the bridge anchors: \
+{(if scheme == .wss then wssBridge else tlsBridge)}; same-detector controls={anchorsOk}" } ]
+
+private def scenarioWc8a : IO (List Relation) := do
+  IO.FS.withTempDir fun directory => do
+    match ← generateCertificate directory with
+    | none => throw (IO.userError "openssl could not create the worker-carrier test certificate")
+    | some (cert, key) => scenarioWc8 "WC8a" "wc8a" .tls cert key
+
+private def scenarioWc8b : IO (List Relation) := do
+  IO.FS.withTempDir fun directory => do
+    match ← generateCertificate directory with
+    | none => throw (IO.userError "openssl could not create the worker-carrier test certificate")
+    | some (cert, key) => scenarioWc8 "WC8b" "wc8b" .wss cert key
+
+/-- WC8c: the additive generic `Tls.startOn`/`readPrefaceOn` entry surface, the
+unchanged `PinnedClient` wrappers and the preserved public types. -/
+private def scenarioWc8c : IO (List Relation) := do
+  let source ← try
+      pure (Except.ok (← IO.FS.readFile "NatsTransport/LeanIn/Tls.lean"))
+    catch error => pure (.error s!"cannot read NatsTransport/LeanIn/Tls.lean: {error}")
+  match source with
+  | .error message => throw (IO.userError s!"WC8c: {message}")
+  | .ok source => do
+    let readPrefaceEntry := source.contains
+      "def readPrefaceOn {α : Type} (transport : LeanIn.Net.Transport α) (handle : α)\n    (limit : UInt64 := 65536)"
+    let startEntry := source.contains
+      "def startOn {α : Type} (transport : LeanIn.Net.Transport α) (handle : α) (host : String)\n    (config : Config := {})\n    (timeout : Std.Time.Millisecond.Offset := 10000)"
+    let wrappers :=
+      source.contains "def readPreface (pc : LeanIn.Net.Tcp.PinnedClient) (limit : UInt64 := 65536)" &&
+      source.contains "readPrefaceOn LeanIn.Net.Tcp.PinnedClient.transport pc limit" &&
+      source.contains "def readPrefaceUntil (pc : LeanIn.Net.Tcp.PinnedClient) (limit : UInt64) (deadlineMs : Nat)" &&
+      source.contains "readPrefaceGo LeanIn.Net.Tcp.PinnedClient.transport pc limit ByteArray.empty hooks clock (some deadlineMs)" &&
+      source.contains "def start (pc : LeanIn.Net.Tcp.PinnedClient) (host : String) (config : Config := {})" &&
+      source.contains "startOn LeanIn.Net.Tcp.PinnedClient.transport pc host config timeout" &&
+      source.contains "def startWithClock (pc : LeanIn.Net.Tcp.PinnedClient) (host : String) (config : Config)" &&
+      source.contains "establish LeanIn.Net.Tcp.PinnedClient.transport pc host config"
+    let publicTypes :=
+      source.contains "structure Config where\n  /-- The CA bundle to add to the platform trust store, or `none` for the platform store alone. -/\n  caFile : Option System.FilePath := none" &&
+      source.contains "inductive Error where" &&
+      source.contains "| connect (message : String)" &&
+      source.contains "| timeout" &&
+      source.contains "| io (message : String)" &&
+      source.contains "structure Stream where\n  private mk ::\n  private impl : Impl" &&
+      !(source.contains "structure Stream (") &&
+      source.contains "def Stream.transport : Stream → LeanIn.Net.Transport Stream" &&
+      source.contains "def Stream.connectedStream : LeanIn.Net.ConnectedStream NetError Stream"
+    pure
+      [ { name := "wc8c-generic-tls-entry", holds := readPrefaceEntry && startEntry,
+          detail := s!"Tls.lean has the generic readPrefaceOn entry={readPrefaceEntry} and the generic startOn entry={startEntry}" },
+        { name := "wc8c-pinnedclient-wrappers", holds := wrappers,
+          detail := s!"Tls.lean keeps the readPreface/readPrefaceUntil/start/startWithClock PinnedClient wrappers delegating through PinnedClient.transport: {wrappers}" },
+        { name := "wc8c-public-types-preserved", holds := publicTypes,
+          detail := s!"Tls.lean keeps the non-generic Stream, Config and Error types and Stream.transport/connectedStream: {publicTypes}" } ]
+
 /-! ## Selector entry points -/
 
 /-- Emit one scenario's relations, remembering whether any failed. -/
@@ -8102,6 +8765,30 @@ private def finishAccumulated (name : String) (failedRef : IO.Ref Bool) :
 /-- Run one scenario, emit its relations as they complete, and keep going. -/
 private def step (failedRef : IO.Ref Bool) (action : IO (List Relation)) : IO Unit := do
   emitScenario failedRef (← action)
+
+/-- The `worker-reconnect` selector: per-worker connection reconnect through the
+typed episode exit, retained-state replay, lane release and source conformance. -/
+private def runWorkerReconnect : IO UInt32 := do
+  let failedRef ← IO.mkRef false
+  try
+    step failedRef scenarioWc4a
+    step failedRef scenarioWc4b
+    finishAccumulated "worker-reconnect" failedRef
+  catch error =>
+    setupFailure s!"worker-reconnect: {error}"
+
+/-- The `worker-carriers` selector: the `tls://` and `wss://` carriers on the
+worker's own connection, the additive generic `Tls` entry surface and source
+conformance. -/
+private def runWorkerCarriers : IO UInt32 := do
+  let failedRef ← IO.mkRef false
+  try
+    step failedRef scenarioWc8a
+    step failedRef scenarioWc8b
+    step failedRef scenarioWc8c
+    finishAccumulated "worker-carriers" failedRef
+  catch error =>
+    setupFailure s!"worker-carriers: {error}"
 
 /-- The `fetch` selector: the bounded batch and the local deadline against
 controlled peers, with no broker. -/
@@ -8559,6 +9246,8 @@ def main (args : List String) : IO UInt32 :=
   | ["cross-call"] => runCrossCall
   | ["released-loop"] => runReleasedLoop
   | ["worker-local"] => runWorkerLocal
+  | ["worker-reconnect"] => runWorkerReconnect
+  | ["worker-carriers"] => runWorkerCarriers
   | ["errors"] => runErrors
   | ["reconnect-replay"] => NatsTransportLeanInTest.ContractReconnectReplay.run
   | ["reconnect-controls"] => NatsTransportLeanInTest.ContractReconnectPolicies.run []
