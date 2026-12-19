@@ -648,6 +648,42 @@ consumption edge).
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 7,
+      "source": "#proposal",
+      "reason": "M1's compiled connection engine and new focused dispatch selectors (compiled-loop, compiled-local) make the root reader pages' focused-selector lists and engine descriptions stale; the three pages are M1-owned for the factual update",
+      "changes": [
+        {
+          "item": "M1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractDispatch.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/DispatchPeers.lean",
+            "packages/transport-leanin/tests/L7-dispatch-model.contract.md",
+            "packages/transport-leanin/README.md",
+            "docs/architecture.md",
+            "code_map/boundaries.md",
+            "packages/transport-leanin/NatsTransport/LeanIn/Client.lean"
+          ],
+          "to": [
+            "packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractDispatch.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/DispatchPeers.lean",
+            "packages/transport-leanin/tests/L7-dispatch-model.contract.md",
+            "packages/transport-leanin/README.md",
+            "docs/architecture.md",
+            "code_map/boundaries.md",
+            "packages/transport-leanin/NatsTransport/LeanIn/Client.lean",
+            "AGENTS.md",
+            "README.md",
+            "packages/README.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/leanin-022",
@@ -930,7 +966,10 @@ consumption edge).
         "packages/transport-leanin/README.md",
         "docs/architecture.md",
         "code_map/boundaries.md",
-        "packages/transport-leanin/NatsTransport/LeanIn/Client.lean"
+        "packages/transport-leanin/NatsTransport/LeanIn/Client.lean",
+        "AGENTS.md",
+        "README.md",
+        "packages/README.md"
       ],
       "overlap": "advisory",
       "overlapNote": "packages/transport-leanin/README.md, docs/architecture.md and code_map/boundaries.md are shared with F1 and W1 as distinct reader-page edits (advisory: no shared construct and different paragraphs); Dispatch.lean is shared only with U1 (dependsOn U1) and S1/W2 (which depend on M1), so no serialize class is needed",
