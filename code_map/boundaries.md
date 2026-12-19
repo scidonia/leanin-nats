@@ -364,8 +364,17 @@ The core library does not provide these, and no theorem is about them:
   worker's executor through `Runtime.connectPinned`, carrying that worker's
   client operations and durable handler registrations; a lost carrier is
   retried and retained state replayed using the shared pure
-  `Nats.Client.Recovery` decisions. None of that is in the core, which has no
-  socket, timer or retry loop. Its `tls://` and `wss://` routes are verified by
+  `Nats.Client.Recovery` decisions. Each episode runs its long-lived
+  `Runtime.connectPinned` body as the compiled `PinnedConn`-carried `async def`
+  `connectionBody` machine with a spawned compiled `connectionReader`, awaiting
+  `PinnedConn.recvAsync` and `PinnedConn.sendAsync` through the machine-awaitable
+  forms; local dispatch runs as compiled `async def` machines, and the outer
+  retry loop consumes the typed `PinnedBodyExit` `.done`/`.lost` outcomes and
+  re-dials per episode, with no hand-built writer child or custom owner-route
+  awaitable and no `Channel.connect` or `PinnedClient.transport` fallback.
+  None of that is in the core, which has no
+  socket, timer or retry loop. Its `tls://` and `wss://` routes run over
+  `Tls.Stream.transport` and are verified by
   the package's own `Tls.lean` over the directly required `sc_tls` v0.7.0
   session's OpenSSL bridge; `Tls.startOn` and `Tls.readPrefaceOn` accept any
   `LeanIn.Net.Transport` handle, while `Tls.start`, `Tls.readPreface` and
@@ -399,7 +408,9 @@ The core library does not provide these, and no theorem is about them:
   `Handoff` primitive is retained, while `Episode` and `PullSubscription` are a
   facade over the worker connection engine; the single-owner dispatch engine,
   per-home `ExternalWorker`/`ParkedLane` homes, return channel and
-  per-responder dedicated loop are retired, and the former
+  per-responder dedicated loop are retired, as are the hand-built writer child
+  and custom owner-route awaitable (`bridgeWriter`, `WriterQueue`,
+  `BridgeCommand`, `ownerIO`, `PinnedConn.awaitLeaf`), and the former
   `Episode.takeWorkerCleanupFaults` accessor and bound-worker cleanup fixture
   are not part of the surface. Selector evidence: the service driver's
   `service` (51 rows), `machine` (13), `drain` (27), `failure` (21), `wildcard`
@@ -407,13 +418,23 @@ The core library does not provide these, and no theorem is about them:
   `topology`; the dispatch driver's `ar` (5), `ha` (4), `hc` (1), `hb` (2),
   `hw` (3), `hf` (4), `hq` (3), `hd` (2) and `ec` (3) default selectors plus
   the focused `hoff`, `shared`, `worker-source`, `pull-worker`, `hoff-owner`,
-  `hoff-destroy`, `pull-close` and `return-queued` selectors. Queue-group
+  `hoff-destroy`, `pull-close`, `return-queued`, `compiled-loop` and
+  `compiled-local` selectors. `compiled-loop` evaluates ten relations over the
+  elaborated `NatsTransport.LeanIn.Dispatch` module environment — its constant
+  table, declaration kinds, types and expression terms — rather than source
+  text: the compiled `async def` families' entry, `.St`, `.step` and `.run`,
+  pinned `recvAsync`/`sendAsync` awaits, the typed `PinnedBodyExit` exit, carrier
+  and TLS links, retired absence and detector controls; `compiled-local`
+  evaluates six relations over `Dispatch.lean` source: the compiled
+  local-dispatch machines and their call bindings, the retired owner-path CPS
+  partial definitions' absence, and retained controls. Queue-group
   distribution is pinned by `hq`, fault scoping by `hf`, end-to-end
   per-subscription ordering by `hd`, one connection per worker by `wconn`,
   service topology by `topology`, and worker-bound pull take/ack refusal by
   `pull-worker`; the former `hoff-source` and `cleanup-fault` selectors are not
   part of the driver. The focused selectors are available by name and not in
-  `scripts/check.sh`'s default selector list. Handler publishing on the IO
+  `scripts/check.sh`'s default selector list, which keeps the nine default
+  dispatch selectors unchanged. Handler publishing on the IO
   `start` and `startQueueGroup` routes is covered by
   `packages/transport-leanin/tests/L4-service.contract.md`; the client
   driver's focused `worker-local`, `worker-reconnect` and `worker-carriers`

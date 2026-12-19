@@ -520,14 +520,14 @@ def verifyWorker (client : Client) : LeanIn.Task.EAsync ClientError Unit :=
   liftEngine (WorkerEngine.Client.verifyLane client.core)
 
 /-- Register a durable handler on the calling worker's connection: subscribe
-the subject on the client's session and run `callback` on the connection's
+the subject on the client's session and run `handler` on the connection's
 worker, one message at a time in subscription order. The returned registration
 can be withdrawn with `unregisterHandler`. -/
 def registerHandler (client : Client) (subject : String)
-    (callback : WorkerEngine.HandlerCallback)
+    (handler : WorkerEngine.HandlerCallback)
     (queueGroup : Option String := none) (options : Nats.Options := {}) :
     LeanIn.Task.EAsync ClientError WorkerEngine.HandlerRegistration :=
-  liftEngine (WorkerEngine.Client.registerHandler client.core subject callback
+  liftEngine (WorkerEngine.Client.registerHandler client.core subject handler
     queueGroup options)
 
 /-- Withdraw a durable handler registration from the client's connection. -/

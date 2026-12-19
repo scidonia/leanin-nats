@@ -120,9 +120,13 @@ the connection worker by `hf`, one connection per worker by `wconn`, service
 topology by `topology`, worker-bound pull take/ack refusal by `pull-worker`, and
 end-to-end per-subscription ordering by `hd`. The focused, non-default
 `worker-source`, `pull-worker`, `hoff`, `shared`, `hoff-owner`, `hoff-destroy`,
-`pull-close` and `return-queued` selectors and the service `wildcard`, `overlap`,
-`c2`, `service-without-hp4`, `wconn` and `topology` selectors live in the
-package README and contracts; the former `hoff-source` and `cleanup-fault`
+`pull-close`, `return-queued`, `compiled-loop` and `compiled-local` selectors
+and the service `wildcard`, `overlap`, `c2`, `service-without-hp4`, `wconn` and
+`topology` selectors live in the
+package README and contracts; `compiled-loop` evaluates ten relations over the
+elaborated `NatsTransport.LeanIn.Dispatch` module environment rather than
+source text, and `compiled-local` evaluates six relations over `Dispatch.lean`
+source. The former `hoff-source` and `cleanup-fault`
 dispatch selectors are not part of the driver.
 
 `lean-toolchain` and the flake's `leanPackages.lean4` are one unit: moving one
