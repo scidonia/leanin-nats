@@ -3991,6 +3991,124 @@ private def requireLane (expected : Lane) : LeanIn.Task.EAsync ClientError Unit 
     if laneSame current expected then pure ()
     else throw wrongWorkerError
 
+/-! ## Durable handler registrations on the worker connection
+
+A handler registration subscribes on the connection's session and consumes the
+subscription's mailbox on the connection's worker: one worker-local dispatcher
+task steps one delivered message at a time, runs the handler callback as a
+non-blocking child of that worker, and publishes the invocation's ordered
+publications and answer completion through the connection's owner loop. Only one
+publication/completion batch is active at a time on a connection. A handler
+failure is reported through its own `fail` callback and leaves the subscription
+registered and the connection serving. -/
+
+/-- One publication a handler asks the connection to write on its own
+connection, in order. -/
+structure HandlerPublication where
+  /-- The subject the publication is written to. -/
+  subject : String
+  /-- The publication's optional header block. -/
+  headers : Option Nats.Headers.HeaderBlock := none
+  /-- The publication's payload bytes. -/
+  payload : ByteArray
+
+/-- Why one handler invocation's ordered publication path failed. -/
+inductive HandlerFailure where
+  /-- The handler computation raised this fault text. -/
+  | handler (text : String)
+  /-- The session refused a publication before writing it. -/
+  | publicationCommand (error : Nats.Client.Session.CommandError)
+  /-- The connection's carrier failed writing a publication. -/
+  | publicationWrite (error : OperationError)
+  /-- The publication was refused by the client's own state. -/
+  | publicationRefused (error : ClientError)
+
+/-- The ordered publication and completion work for one accepted entry.
+
+`publications` are written in order before `complete` runs; `complete` returns
+the answer publications the same batch writes afterwards; `commit` runs once
+the answer list (or its absence) is applied; and `fail` reports the invocation's
+one failure with `completed` marked when the completion transition ran and the
+answer write failed. `beforePublication` awaits before each publication write,
+which is the test-only publication gate. -/
+structure HandlerBatch where
+  /-- The handler's queued publications, written in order before completion. -/
+  publications : List HandlerPublication := []
+  /-- The completion transition, run after the queued publications succeeded. -/
+  complete : IO (Option (List HandlerPublication)) := pure none
+  /-- Run once after the answer publications were written or found absent. -/
+  commit : IO Unit := pure ()
+  /-- Report the invocation's one failure. -/
+  fail : Bool → HandlerFailure → LeanIn.Task.Async Unit := fun _ _ => pure ()
+  /-- Await before each publication write attempt. -/
+  beforePublication : LeanIn.Task.Async Unit := pure ()
+
+/-- One handler delivery's completion action: an ordered batch or a handler
+fault. -/
+inductive HandlerCompletion where
+  /-- An accepted entry's ordered publications and completion. -/
+  | batch (batch : HandlerBatch)
+  /-- A handler fault reported through its own failure callback. -/
+  | fault (text : String) (fail : Bool → HandlerFailure → LeanIn.Task.Async Unit)
+
+/-- One durable handler invocation: runs on the connection's worker as a
+non-blocking task child and returns the completions for the message it
+received. An empty list acknowledges a delivery that admitted no accepted
+entry. -/
+abbrev HandlerCallback := Nats.Msg → LeanIn.Task.Async (List HandlerCompletion)
+
+/-- A durable handler registration on the worker connection: the session
+subscription id it was made on and the mailbox its dispatcher consumes. -/
+private structure HandlerRegistrationImpl where
+  /-- The subscription id the session allocated. -/
+  sid : String
+  /-- The worker lane that owns this registration. -/
+  lane : Lane
+  /-- The mailbox the session's deliveries land in. -/
+  mailbox : Mailbox Nats.Msg
+  /-- Set once the registration has been withdrawn or its route stopped. -/
+  stopped : IO.Ref Bool
+
+private structure HandlerRegistrationSpec where
+  ty : Type
+  ofImpl : HandlerRegistrationImpl → ty
+  toImpl : ty → HandlerRegistrationImpl
+  sid : ty → String
+  lane : ty → Lane
+  mailbox : ty → Mailbox Nats.Msg
+  stopped : ty → IO.Ref Bool
+
+private def handlerRegistrationSpecImpl : HandlerRegistrationSpec where
+  ty := HandlerRegistrationImpl
+  ofImpl := id
+  toImpl := id
+  sid := fun registration => registration.sid
+  lane := fun registration => registration.lane
+  mailbox := fun registration => registration.mailbox
+  stopped := fun registration => registration.stopped
+
+private opaque handlerRegistrationSpec : HandlerRegistrationSpec :=
+  handlerRegistrationSpecImpl
+
+/-- A durable handler registration on one worker connection.
+
+Construction is sealed: only `Client.registerHandler` makes a value of this
+type, and a caller can read its subscription id and withdraw it through
+`Client.unregisterHandler`. -/
+def HandlerRegistration : Type := (handlerRegistrationSpec).ty
+
+namespace HandlerRegistration
+
+/-- The subscription id the session allocated for this registration. -/
+def sid (registration : HandlerRegistration) : String :=
+  (handlerRegistrationSpec).sid registration
+
+end HandlerRegistration
+
+private def registrationImpl (registration : HandlerRegistration) :
+    HandlerRegistrationImpl :=
+  (handlerRegistrationSpec).toImpl registration
+
 /-- Run one IO action on the engine's error channel. -/
 private def bridgeIO {ε : Type} {α : Type} (act : IO α) : LeanIn.Task.EAsync ε α :=
   LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)
@@ -4737,6 +4855,10 @@ private structure ClientImpl where
   lane : Lane
   /-- The worker-table entry id, released on terminal end. -/
   tableId : Nat
+  /-- One permit serializing handler publication/completion batches on this
+  connection, so queued publications and answers are written in one ordered
+  batch at a time. -/
+  batchSlot : LeanIn.Task.Sync.Semaphore
 
 /-- A client's representation and the operations over it.
 
@@ -4777,6 +4899,8 @@ private structure Spec where
   lane : ty → Lane
   /-- The worker-table entry id, released on terminal end. -/
   tableId : ty → Nat
+  /-- The handler batch serialization permit. -/
+  batchSlot : ty → LeanIn.Task.Sync.Semaphore
   /-- The same client with a different fetch clock. -/
   withFetchClock : ty → LeanIn.Runtime.Clock → ty
 
@@ -4797,6 +4921,7 @@ private def specImpl : Spec where
   dialer := fun client => client.dialer
   lane := fun client => client.lane
   tableId := fun client => client.tableId
+  batchSlot := fun client => client.batchSlot
   withFetchClock := fun client clock => { client with fetchClock := clock }
 
 private opaque spec : Spec := specImpl
@@ -4833,10 +4958,8 @@ private def fetchClock (client : Client) : LeanIn.Runtime.Clock :=
 private def recoveryClock (client : Client) : Testing.RecoveryClock :=
   (spec).recoveryClock client
 
-/-- The configuration the client was built from, read-only: the endpoint,
-credential, signer, inbox id and recovery policy a caller-side handle retains.
-The dispatch episode derives its own connection settings from it without
-touching the client's runtime engine. -/
+  /-- The configuration the client was built from, read-only: the endpoint,
+  credential, signer, inbox id and recovery policy a caller-side handle retains. -/
 def config (client : Client) : Config := (spec).config client
 
 /-- The single latest unread lifecycle event slot. -/
@@ -4861,6 +4984,8 @@ private def terminalHooks (client : Client) : Std.Mutex (List (IO Unit)) :=
 private def dialer (client : Client) : Dialer := (spec).dialer client
 private def clientLane (client : Client) : Lane := (spec).lane client
 private def clientTableId (client : Client) : Nat := (spec).tableId client
+private def batchSlot (client : Client) : LeanIn.Task.Sync.Semaphore :=
+  (spec).batchSlot client
 
 private def ensureLane (client : Client) : LeanIn.Task.EAsync ClientError Unit :=
   requireLane (clientLane client)
@@ -6542,6 +6667,9 @@ private def completeStart (dialer : Dialer) (lane : Lane) (tableId : Nat)
         let terminalHooks ←
           (liftIO (Std.Mutex.new ([] : List (IO Unit))) :
             LeanIn.Task.EAsync ClientError (Std.Mutex (List (IO Unit))))
+        let batchSlot ←
+          (liftIO (LeanIn.Task.Sync.Semaphore.new 1) :
+            LeanIn.Task.EAsync ClientError (LeanIn.Task.Sync.Semaphore))
         let client : Client :=
           (spec).ofImpl
             { owner
@@ -6557,7 +6685,8 @@ private def completeStart (dialer : Dialer) (lane : Lane) (tableId : Nat)
               terminalHooks
               dialer
               lane
-              tableId }
+              tableId
+              batchSlot }
         let engine : Engine :=
           { session := state, config, channel := some channel, epoch := 1 }
         LeanIn.Task.background
@@ -6606,6 +6735,9 @@ private def enterInitialRetry (dialer : Dialer) (lane : Lane) (tableId : Nat)
   let terminalHooks ←
     (liftIO (Std.Mutex.new ([] : List (IO Unit))) :
       LeanIn.Task.EAsync ClientError (Std.Mutex (List (IO Unit))))
+  let batchSlot ←
+    (liftIO (LeanIn.Task.Sync.Semaphore.new 1) :
+      LeanIn.Task.EAsync ClientError (LeanIn.Task.Sync.Semaphore))
   let client : Client :=
     (spec).ofImpl
       { owner
@@ -6621,7 +6753,8 @@ private def enterInitialRetry (dialer : Dialer) (lane : Lane) (tableId : Nat)
         terminalHooks
         dialer
         lane
-        tableId }
+        tableId
+        batchSlot }
   let engine : Engine :=
     { session := initialState config false
       config
@@ -6741,6 +6874,12 @@ def startOn {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Config := {}
     (greetingClockOverride : Option LeanIn.Runtime.Clock := none) :
     LeanIn.Task.EAsync ClientError Client :=
   startOnInternal e config greetingClockOverride none
+
+/-- Verify that the calling step runs on the worker lane that owns this client,
+refusing an unbound context with `workerUnbound` and another worker with
+`wrongWorker`. -/
+def verifyLane (client : Client) : LeanIn.Task.EAsync ClientError Unit :=
+  ensureLane client
 
 /-- Close the client abruptly.
 
@@ -7397,6 +7536,285 @@ def fetch (client : Client) (stream consumer : String)
       match cleanup with
       | .error error => throw error
       | .ok () => pure batch
+
+/-! ## Durable handler registrations on the worker connection -/
+
+/-- The text of an `IO.Error`, its user message unchanged. -/
+private def ioCauseText : IO.Error → String
+  | .userError message => message
+  | other => toString other
+
+/-- How one handler publication attempt ended on the connection's owner. -/
+private inductive HandlerPublishOutcome where
+  /-- The publication was written or buffered on the connection. -/
+  | sent
+  /-- The connection is terminal; the batch stops without a fault. -/
+  | closed
+  /-- The publication was refused or failed. -/
+  | failure (failure : HandlerFailure)
+
+/-- Apply one handler publication on the connection's serialized owner step.
+
+The publication is encoded through the core session and written on the same
+connection in effect order; while a replacement connection is awaited it joins
+the bounded offline buffer, as a client publication does. A terminal connection
+reports `closed`, so the handler batch stops silently after the service has
+retired its accepted entries. -/
+private def publishHandlerTransition (client : Client) (engine : Engine)
+    (publication : HandlerPublication) :
+    LeanIn.Task.Async (Engine × HandlerPublishOutcome) := do
+  if engine.closed then pure (engine, .closed)
+  else if engine.reconnecting then
+    match Nats.Client.Recovery.pendingDecision (recoveryConfig engine.config)
+        engine.pending.size with
+    | .refuse => pure (engine, .failure (.publicationRefused .reconnectBufferExceeded))
+    | .admit =>
+      match Nats.Client.Session.publishWhileReconnecting engine.session
+          publication.subject none publication.payload publication.headers
+          engine.pending.size (engine.pending.size + 1) with
+      | .error error => pure (engine, .failure (.publicationCommand error))
+      | .ok outcome =>
+        match applyOfflineEffects engine outcome.effects with
+        | .error error => pure (engine, .failure (.publicationRefused error))
+        | .ok next => pure (next, .sent)
+  else
+    match Nats.Client.Session.publish engine.session publication.subject none
+        publication.payload publication.headers with
+    | .error error => pure (engine, .failure (.publicationCommand error))
+    | .ok outcome =>
+      let next := { engine with session := outcome.state }
+      match ← captureOutcome (executeEffects next.channel next.mailboxes client.events
+          next.requests next.flushes outcome.effects) with
+      | .error error => do
+        let (keeper, _) ← finishTerminal client engine next (some error) engine.mailboxes
+        pure (keeper, .failure (.publicationRefused error))
+      | .ok (.lost loss) => do
+        let failure : HandlerFailure :=
+          match loss with
+          | .carrier (.transport error) => .publicationWrite error
+          | .carrier error => .publicationRefused error
+          | .session reason => .publicationRefused (.protocol reason)
+        let keeper ← handleLost client next loss
+        pure (keeper, .failure failure)
+      | .ok (.ended cause) => do
+        let (keeper, _) ← finishTerminal client next next
+          (cause.map ClientError.protocol) next.mailboxes
+        pure (keeper, .closed)
+      | .ok .done =>
+        match ← drainInterests client next with
+        | (keeper, .error error) =>
+          pure (keeper, .failure (.publicationRefused error))
+        | (drained, .ok ended) =>
+          if ended then pure (drained, .closed)
+          else do
+            let keeper ← settleWaiters client drained
+            pure (keeper, if keeper.closed then .closed else .sent)
+
+/-- Send one handler publication to the connection's owner loop and wait for
+its outcome. The dispatcher runs on the connection's worker, so the owner step
+serializes the write with every other connection transition. -/
+private def submitHandlerPublication (client : Client) (publication : HandlerPublication) :
+    LeanIn.Task.Async HandlerPublishOutcome := do
+  let cell ← LeanIn.Task.Async.ofIO
+    (LeanIn.Task.Join.new (α := HandlerPublishOutcome))
+  let command : OwnerCommand :=
+    ⟨fun engine => do
+      let (keeper, outcome) ← publishHandlerTransition client engine publication
+      let push ← LeanIn.Task.Async.push
+      LeanIn.Task.Async.ofIO (LeanIn.Task.Join.resolve cell push outcome)
+      pure keeper⟩
+  match ← OwnerChannel.send client.owner (.command command) with
+  | .sent => awaitJoin cell
+  | .closed => pure .closed
+  | .full =>
+    LeanIn.Task.Async.ofIO
+      (throw (IO.userError
+        "WorkerEngine.submitHandlerPublication: a blocking send reported a full queue"))
+
+private inductive HandlerWriteOutcome where
+  | ok
+  | closed
+  | failed (failure : HandlerFailure)
+
+/-- Write one ordered batch of handler publications, awaiting the test gate
+before each attempt. The first refusal or failure stops the tail. -/
+private partial def writeHandlerPublications (client : Client)
+    (batch : HandlerBatch) : List HandlerPublication → LeanIn.Task.Async HandlerWriteOutcome
+  | [] => pure .ok
+  | publication :: rest => do
+    let _ ← batch.beforePublication
+    match ← submitHandlerPublication client publication with
+    | .sent => writeHandlerPublications client batch rest
+    | .closed => pure .closed
+    | .failure failure => pure (.failed failure)
+
+/-- Run one handler invocation's ordered batch on the connection: queued
+publications in order, the completion transition, then the answer publications,
+with one active batch per connection. A terminal connection stops without
+commit or fault; a failure reports exactly once through the batch's callback. -/
+private def runHandlerBatch (client : Client) (batch : HandlerBatch) :
+    LeanIn.Task.Async Unit := do
+  let push ← LeanIn.Task.Async.push
+  let _ ← LeanIn.Task.Sync.Semaphore.acquire (batchSlot client)
+  let closed? ← LeanIn.Task.Async.ofIO do
+    match ← ReplayCell.peek client.terminal with
+    | some _ => pure true
+    | none => pure false
+  if !closed? then do
+    let failBatch (completed : Bool) (failure : HandlerFailure) : LeanIn.Task.Async Unit :=
+      batch.fail completed failure
+    match ← writeHandlerPublications client batch batch.publications with
+    | .closed => pure ()
+    | .failed failure => failBatch false failure
+    | .ok =>
+      let completed ← LeanIn.Task.Async.ofIO (try
+        pure ((.ok (← batch.complete)) :
+          Except IO.Error (Option (List HandlerPublication)))
+      catch error => pure (.error error))
+      match completed with
+      | .error error => failBatch false (.handler (ioCauseText error))
+      | .ok none =>
+        let err ← LeanIn.Task.Async.ofIO (try
+          batch.commit
+          pure (none : Option IO.Error)
+        catch error => pure (some error))
+        match err with
+        | none => pure ()
+        | some error => failBatch false (.handler (ioCauseText error))
+      | .ok (some answers) =>
+        match ← writeHandlerPublications client batch answers with
+        | .closed => pure ()
+        | .failed failure => failBatch true failure
+        | .ok =>
+          let err ← LeanIn.Task.Async.ofIO (try
+            batch.commit
+            pure (none : Option IO.Error)
+          catch error => pure (some error))
+          match err with
+          | none => pure ()
+          | some error => failBatch false (.handler (ioCauseText error))
+  LeanIn.Task.Sync.Semaphore.release (batchSlot client) push
+
+/-- Run one handler fault completion under the connection's batch permit. -/
+private def runHandlerFault (client : Client) (text : String)
+    (fail : Bool → HandlerFailure → LeanIn.Task.Async Unit) :
+    LeanIn.Task.Async Unit := do
+  let push ← LeanIn.Task.Async.push
+  let _ ← LeanIn.Task.Sync.Semaphore.acquire (batchSlot client)
+  let closed? ← LeanIn.Task.Async.ofIO do
+    match ← ReplayCell.peek client.terminal with
+    | some _ => pure true
+    | none => pure false
+  if !closed? then do
+    fail false (.handler text)
+  LeanIn.Task.Sync.Semaphore.release (batchSlot client) push
+
+/-- The worker-local dispatcher of one durable handler registration: take one
+message at a time from the subscription's mailbox in order, run the handler
+callback as a non-blocking child of this worker, apply its completions in
+order, and then take the next message. The loop ends when the registration is
+withdrawn or the client reaches its terminal latch, discarding any queued
+messages beyond the accepted work. -/
+private partial def runHandlerDispatcher (client : Client) (mailbox : Mailbox Nats.Msg)
+    (stopped : IO.Ref Bool) (callback : HandlerCallback) :
+    LeanIn.Task.Async Unit := do
+  let stoppedNow ← LeanIn.Task.Async.ofIO do
+    if ← stopped.get then pure true
+    else
+      match ← ReplayCell.peek client.terminal with
+      | some _ => pure true
+      | none => pure false
+  if stoppedNow then pure ()
+  else
+    match ← Mailbox.take mailbox with
+    | none => pure ()
+    | some message => do
+      let stoppedAfter ← LeanIn.Task.Async.ofIO do
+        if ← stopped.get then pure true
+        else
+          match ← ReplayCell.peek client.terminal with
+          | some _ => pure true
+          | none => pure false
+      if stoppedAfter then pure ()
+      else do
+        let completions ← callback message
+        for completion in completions do
+          match completion with
+          | .batch batch => runHandlerBatch client batch
+          | .fault text fail => runHandlerFault client text fail
+        runHandlerDispatcher client mailbox stopped callback
+
+/-- Register a durable handler on the calling worker's connection: subscribe
+the subject on the session, create its mailbox and worker-local dispatcher, and
+return the sealed registration handle. The calling step must run on the worker
+that owns the client. -/
+def registerHandler (client : Client) (subject : String) (callback : HandlerCallback)
+    (queueGroup : Option String := none) (options : Nats.Options := {}) :
+    LeanIn.Task.EAsync ClientError HandlerRegistration := do
+  ensureLane client
+  let mailbox ← (liftIO (Mailbox.new Nats.Msg) :
+    LeanIn.Task.EAsync ClientError (Mailbox Nats.Msg))
+  let stopped ← (liftIO (IO.mkRef false) :
+    LeanIn.Task.EAsync ClientError (IO.Ref Bool))
+  let sid ← submitCommand client fun engine =>
+    if engine.closed then pure (engine, .error (terminalRefusal engine))
+    else if engine.reconnecting then
+      match Nats.Client.Session.subscribeWhileReconnecting engine.session
+          subject queueGroup options with
+      | .error error => pure (engine, .error (commandError error))
+      | .ok (sid, outcome) =>
+        pure ({ engine with
+                  session := outcome.state,
+                  mailboxes := { sid := sid, mailbox := mailbox } :: engine.mailboxes },
+          .ok sid)
+    else
+      applyTransition client engine fun base =>
+        match Nats.Client.Session.subscribe base.session subject queueGroup options with
+        | .error error => .error error
+        | .ok (sid, outcome) =>
+          .ok (sid,
+            { base with
+                session := outcome.state,
+                mailboxes := { sid := sid, mailbox := mailbox } :: base.mailboxes },
+            outcome.effects)
+  LeanIn.Task.background
+    (LeanIn.Task.EAsync.ofAsync
+      (runHandlerDispatcher client mailbox stopped callback))
+  pure ((handlerRegistrationSpec).ofImpl
+    { sid := sid, lane := clientLane client, mailbox := mailbox, stopped := stopped })
+
+/-- Withdraw a durable handler registration: stop its dispatcher, unsubscribe
+its interest on the connection's session, and close its mailbox. A withdrawal
+while a replacement connection is awaited removes the retained interest without
+writing on the lost connection. -/
+def unregisterHandler (client : Client) (registration : HandlerRegistration) :
+    LeanIn.Task.EAsync ClientError Unit := do
+  ensureLane client
+  let impl := registrationImpl registration
+  liftIO (impl.stopped.set true)
+  submitCommand client fun engine =>
+    if !engine.closed && engine.reconnecting then
+      match Nats.Client.Session.unsubscribeWhileReconnecting engine.session impl.sid with
+      | .error error => pure (engine, .error (commandError error))
+      | .ok outcome => do
+        Mailbox.close impl.mailbox
+        pure ({ engine with
+                  session := outcome.state,
+                  mailboxes := engine.mailboxes.filter
+                    (fun entry => entry.sid != impl.sid) },
+          .ok ())
+    else
+      applyTransition client engine
+        (fun base =>
+          match Nats.Client.Session.unsubscribe base.session impl.sid with
+          | .error error => .error error
+          | .ok outcome =>
+            .ok ((), { base with
+                         session := outcome.state,
+                         mailboxes := base.mailboxes.filter
+                           (fun entry => entry.sid != impl.sid) },
+                 outcome.effects))
+        (fun _ => Mailbox.close impl.mailbox)
 
 /-! **Test-only seam.** Nothing here is part of the production client surface:
 `start` installs the live clock as the fetch clock, and a caller of the

@@ -504,6 +504,29 @@ def fetch (client : Client) (stream consumer : String)
     LeanIn.Task.EAsync ClientError Nats.JetStream.Fetch.Batch :=
   liftEngine (WorkerEngine.Client.fetch client.core stream consumer request timeoutMs)
 
+/-- Verify that the calling step runs on the worker lane that owns this client,
+refusing an unbound context with `workerUnbound` and another worker with
+`wrongWorker`. -/
+def verifyWorker (client : Client) : LeanIn.Task.EAsync ClientError Unit :=
+  liftEngine (WorkerEngine.Client.verifyLane client.core)
+
+/-- Register a durable handler on the calling worker's connection: subscribe
+the subject on the client's session and run `callback` on the connection's
+worker, one message at a time in subscription order. The returned registration
+can be withdrawn with `unregisterHandler`. -/
+def registerHandler (client : Client) (subject : String)
+    (callback : WorkerEngine.HandlerCallback)
+    (queueGroup : Option String := none) (options : Nats.Options := {}) :
+    LeanIn.Task.EAsync ClientError WorkerEngine.HandlerRegistration :=
+  liftEngine (WorkerEngine.Client.registerHandler client.core subject callback
+    queueGroup options)
+
+/-- Withdraw a durable handler registration from the client's connection. -/
+def unregisterHandler (client : Client)
+    (registration : WorkerEngine.HandlerRegistration) :
+    LeanIn.Task.EAsync ClientError Unit :=
+  liftEngine (WorkerEngine.Client.unregisterHandler client.core registration)
+
 /-! **Test-only seam.** Nothing here is part of the production client surface:
 `startOn` installs the live clock as the fetch clock, and a caller of the
 production API never observes this namespace. -/

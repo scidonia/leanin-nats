@@ -7,12 +7,12 @@ conformance statement binds the machine's typed completion to the bound
 handler's contract and to the shared answer path. Neither contract exercises a
 second service model or a service-internal call.
 
-The behaviour actor is a NATS application that starts two public clients — a
-responder connection and a caller connection — starts the public
-`Service.startMachine` route on the responder for one exact subject key with
-the fixture's bound `MachineHandler` bundle, and then issues a public
-`Client.request` on that key over the caller. Both clients start before the
-service. The bundle's machine is an external compiled `async def`; the
+The behaviour actor is a NATS application with distinct responder and caller
+worker lanes, each starting its public client with `Client.startOn` and its own
+executor, starts the public `Service.startMachine` route on the responder
+worker for one exact subject key with the fixture's bound `MachineHandler`
+bundle, and then issues a public `Client.request` on that key over the caller
+worker. Both clients start before the service. The bundle's machine is an external compiled `async def`; the
 application never calls the core handler's `IO` callback, and the answer comes
 from the machine's own typed completion.
 
@@ -35,7 +35,8 @@ caller's accepted connection, and the parsed response `HPUB` with its subject,
 declared header-block size and declared body size on the responder's accepted
 connection. The driver requires the response subject to be the reply field
 parsed from that request, the declared sizes to be the `Answer`'s own sizes,
-and the two publications to be on distinct accepted connections.
+and the two publications to be on the responder and caller worker's distinct
+connections, with exactly two accepted client connections.
 
 The driver is `NatsTransportLeanInTest.ContractService`, built as the
 non-default `nats-transport-leanin-contract-service` target. The `machine`
@@ -56,13 +57,13 @@ nix develop -c bash -c 'cd packages/transport-leanin && timeout 60 lake env ./.l
 
 ## C13 — the machine answers only after its timer and pending operation are released
 
-- **Actor:** an application caller that starts a public TCP client for the
-  request and a second public TCP client for the responder, calls public
-  `Service.startMachine` on the responder with the bound
-  `MachineHandler.bundle` for one exact subject key, then calls public
-  `Client.request` on the caller client.
-- **Boundary:** two public clients against one real loopback `nats-server`
-  2.15.3: public `Client.start`, public `Service.startMachine` and public
+- **Actor:** an application caller with distinct caller and responder worker
+  lanes that start public TCP clients with `Client.startOn` and their own
+  executors, calls public `Service.startMachine` on the responder worker with
+  the bound `MachineHandler.bundle` for one exact subject key, then calls
+  public `Client.request` on the caller client.
+- **Boundary:** two public worker clients against one real loopback
+  `nats-server` 2.15.3: public `Client.startOn`, public `Service.startMachine` and public
   `Client.request` at the caller's side, observed through the caller's parsed
   request result and the server's own debug/trace log. The machine enters only
   through the public responder route; the scenario calls no adapter internals.
@@ -99,7 +100,10 @@ nix develop -c bash -c 'cd packages/transport-leanin && timeout 60 lake env ./.l
   responder's distinct accepted connection whose subject is exactly that reply
   field, with a declared header-block size equal to
   `MachineHandler.answerHeaders.encodedSize` and a declared body size equal to
-  `MachineHandler.expectedAnswer.size` (`reply-subject`).
+  `MachineHandler.expectedAnswer.size` on the responder worker connection
+  distinct from the caller's, with exactly two accepted client connections
+  (`reply-subject`; base observation: three accepted connections because of the
+  responder episode).
 
 **Why:** the route's promise is that the compiled machine runs for the entry it
 accepted and that its typed answer — not the core handler's `IO` callback — is
@@ -124,20 +128,21 @@ constant.
   (`Handler.lean:88-101`); admission pairs the exact scheduled `Pending` with the
   bundle whose handler the session used and a real equality
   `pending.handler = bundle.handler` (`Handler.lean:113-126`;
-  `Service.lean:1091-1166`); `MachineHandler.lean:51-65`, `97-112` defines the concrete
+  `Service.lean:533-597`, `Service.lean:588`); `MachineHandler.lean:51-65`, `97-112` defines the concrete
   contract, the external `async def` at that contract, and the bundle.
 - **Then:** `machineHandler` builds the machine's completion at
   `request.bundle.handler.contract`, and when the machine returns its typed
   answer the boundary returns a `Reply` carrying the same `Pending` with the
   answer rewritten along `handler_eq` (`Handler.lean:128-149`); the responder
   publishes only through `Nats.Service.Session.completeWith service
-  current.state reply.pending reply.answer` (`Service.lean:1450-1458`);
+  current.state reply.pending reply.answer` (`Service.lean:460`);
   `startMachine` builds the core service from those same bundles
-  (`Service.lean:1833`) and serves it with `machineHandler env` and
-  `machineAdmit bundles` (`Service.lean:1833-1842`); and the machine route calls
-  no `respond` — the IO route's `publishingHandler` calls
-  `pending.handler.respondWithPublish` (which defaults to `respond`) in
-  `Service.lean:772-779`, while the compiled machine's runner receives the
+  (`Service.lean:1188-1191`, `Service.lean:521-531`, `Service.lean:621`) and
+  serves it with `machineHandler env` and `machineAdmit bundles`
+  (`Service.lean:612`, `Service.lean:533-597`, `Service.lean:616-629`); and
+  the machine route calls no `respond` — the IO route's `publishingHandler`
+  calls `pending.handler.respondWithPublish` (which defaults to `respond`) in
+  `Service.lean:484`, while the compiled machine's runner receives the
   accepted proof and the typed completion instead.
 
 **Why:** the type of the completion is what makes the machine's answer carry a

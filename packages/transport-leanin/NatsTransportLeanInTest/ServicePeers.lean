@@ -14,11 +14,13 @@ real broker: a controlled loopback NATS peer that records the commands the
 responder sends, and a pair of compiled machines — one that suspends on a gate
 the driver releases and one that answers immediately.
 
-**The controlled peer.** It speaks just enough NATS for one LeanIn connection:
-it greets the caller with one `INFO`, answers the handshake `PING`, and records
-each `SUB`/`UNSUB` with the accepted-connection id. Later flush `PING`s can be
-acknowledged, withheld or answered with a fatal `-ERR` under driver control,
+**The controlled peer.** It speaks just enough NATS for the worker connections
+beside it: it greets each accepted connection with one `INFO`, answers the
+handshake `PING`, and records each `SUB`/`UNSUB` with the accepted-connection
+id as well as `EOF` when a connection's read loop ends. Later flush `PING`s can
+be acknowledged, withheld or answered with a fatal `-ERR` under driver control,
 which makes setup and cleanup failure paths observable without a real broker.
+A delivered request records `MSG|<cid>|<subject>|<reply>` beside the command log.
 Every event is appended to one ordered log at the site the peer learned it, so
 the caller reads presence and order rather than timestamps.
 
@@ -160,7 +162,9 @@ def RecordingPeer.deliver (p : RecordingPeer) (hooks : Runtime.Hooks) (subject :
     let head := s!"MSG {subject} {subscription.sid} {reply} {payload.size}\r\n".toUTF8
     match ← captureAs (Runtime.Conn.send subscription.conn hooks
         (head ++ payload ++ "\r\n".toUTF8)) with
-    | .ok () => pure true
+    | .ok () =>
+      peerLiftIO (p.note s!"MSG|{subscription.cid}|{subject}|{reply}")
+      pure true
     | .error _ => pure false
 
 /-- Deliver one message to the subscription the peer recorded for a registered
@@ -373,8 +377,8 @@ private partial def RecordingPeer.readCommands (p : RecordingPeer) (cid : Nat)
     (hooks : Runtime.Hooks) (conn : Runtime.Conn) (state : ConnectionState)
     (buffer : ByteArray) : Task.EAsync IO.Error Unit := do
   match ← captureAs (Runtime.Conn.recv conn hooks 65536) with
-  | .error _ => pure ()
-  | .ok none => pure ()
+  | .error _ => peerLiftIO (p.note s!"EOF|{cid}")
+  | .ok none => peerLiftIO (p.note s!"EOF|{cid}")
   | .ok (some bytes) => do
     let (state, rest) ← RecordingPeer.handleBuffer p cid hooks conn state (buffer ++ bytes)
     RecordingPeer.readCommands p cid hooks conn state rest
@@ -559,11 +563,12 @@ def drainBundle : Nats.Transport.LeanIn.Service.MachineHandler DrainControls :=
 
 /-! ## Offload fixtures: a synchronously blocking handler and a recording sibling
 
-The public `Service.start` route runs `IO` handler bodies off the responder's
-owner lane. The blocking handler's body announces its entry through a
-driver-supplied push and then busy-waits on a release mutex, so the work is
-deterministic synchronous blocking rather than a sleep; the sibling handler
-records its computed answer before returning it. -/
+The public `Service.start` route runs `IO` handler bodies on the connection's
+worker, so a synchronously blocking handler holds its own worker connection
+rather than a separate owner lane. The blocking handler's body announces its
+entry through a driver-supplied push and then busy-waits on a release mutex, so
+the work is deterministic synchronous blocking rather than a sleep; the sibling
+handler records its computed answer before returning it. -/
 
 /-- The exact subject the blocking handler serves. -/
 def offloadBlockingSubject : String := "transport.leanin.service.offload.blocking"

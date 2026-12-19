@@ -9,14 +9,14 @@ the contract drivers. It exists only for test fixtures: the `drainGateBody`
 publication gate, the HP4 publication/fault gate, and the one-shot worker
 cleanup-failure fixture used by Dispatch cleanup paths.
 
-Two boundaries inside the service's owner return-batch path are held by those
-fixtures: one before a real publication write in the batch computation, one
-inside the publication-fault callback task after the fault is queued and before
-the fault fence is left. Both are driven across threads, so the signal is an
-in-process `Task.Sync` cell rather than an environment variable. The batch
-computation parks on the publication gate while the owner event loop keeps
-draining controls and return items; the fault callback runs on its own task so
-it cannot block the owner loop either.
+Two boundaries inside the service's handler batch path are held by those
+fixtures: one before a real publication write in the connection's ordered batch
+path, one inside the publication-fault callback task after the fault is queued
+and before the fault fence is left. Both are driven across threads, so the
+signal is an in-process `Task.Sync` cell rather than an environment variable.
+The batch task parks on the publication gate while the connection's worker keeps
+draining other work; the fault callback runs as its own task so it cannot block
+that worker either.
 
 Separately, a one-shot worker cleanup-failure fixture stores a fixed failure
 message and an `IO.Promise Unit` release promise. A Dispatch bound-worker
@@ -25,13 +25,13 @@ promise on its dedicated background thread, then raises the armed `IO.Error` to
 exercise the retained cleanup-fault observation path without a real blocked
 handler. An ordinary run has nothing armed and sees `none`.
 
-A test fixture arms one `Gate` and keeps that handle; `startWith` consumes the
+A test fixture arms one `Gate` and keeps that handle; `take` consumes the
 registered handle once, and every service entry point routes through it (the
-drain fixture via `startMachine`). A gate carries four zero-permit semaphores: the
-publication pair signals entry and parks the publication computation until
-release, and the fault pair signals entry from the dedicated reporting task and
-is polled until release. An ordinary run arms nothing, so the service paths
-pass straight through.
+drain fixture via `startMachine`). A gate carries four zero-permit semaphores:
+the publication pair signals entry and parks the publication computation until
+release, and the fault pair signals entry from the fault-reporting task and is
+polled until release. An ordinary run arms nothing, so the service paths pass
+straight through.
 -/
 
 namespace NatsTransport
