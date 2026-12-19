@@ -53,6 +53,7 @@ This roadmap converges `packages/transport-leanin` onto those primitives:
 | id | item | profile | outcome |
 | --- | --- | --- | --- |
 | B1 | Pin bump | Standard | LeanIn v0.22.1, sc-http-lean v0.23.0 and sc_tls v0.7.0 are pinned in every flake, lakefile, manifest and example, the toolchain pairing is consistent, and the gate is green on the migrated API. |
+| B2 | Pin bump | Standard | LeanIn v0.23.0 (machine-awaitable pinned send) and sc-http-lean v0.24.0 are pinned in every flake, lakefile, manifest and example, `sc_tls` stays v0.7.0, the toolchain pairing is consistent, and the gate is green on the migrated API. |
 | H1 | Dispatch handoffs on the lane-handoff primitives | Assurance | The dispatch episode's handoffs run on `LaneHandoff.Mpsc`/`SharedWake`/`ParkedLane` with the hand-built mutex/condvar/Channel scaffolding deleted; dispatch and service selector unions stay green. |
 | U1 | One connection engine per worker: client and service work on the worker's connection | Assurance | Each NATS-using worker owns one born-pinned connection (`Runtime.connectPinned`, long-lived body, per-episode retry) carrying both its client operations and durable service registrations; service instances across workers register in shared queue groups; worker identity is read at use from `Ctx.currentOwnerLane?`; the single-owner dispatch engine and the separate client live engine are retired. |
 | M1 | Compiled-machine per-worker connection engine loop | Assurance | The per-worker connection engine's owner/connection loop and local dispatch run as compiled `async def` machines inside the `connectPinned` body over `PinnedConn`/machine-await; the typed two-outcome exit feeds the retry loop; selectors stay green. |
@@ -63,12 +64,14 @@ This roadmap converges `packages/transport-leanin` onto those primitives:
 
 Dependency shape: B1 is the root. After B1, H1 and W1 run concurrently. U1
 shares the dispatch/service source and contract files with H1 and serializes
-after it (H1 order 10, U1 order 11). After U1, F1 and M1 run concurrently.
-W2 consumes W1's SOCKET and M1's COMPILED surfaces; S1 consumes M1's COMPILED
-and F1's ENGINE surfaces; F1 consumes U1's ENGINE surface. H1, U1, F1, S1 and
-W2 serialize as one component (orders 10, 11, 12, 20, 21), with W1 in that
-component only through its shared reader pages; all other overlap is advisory
-(distinct reader-page edits).
+after it (H1 order 10, U1 order 11). After U1, B2 bumps the pins to LeanIn
+v0.23.0 (machine-awaitable pinned send) and sc-http-lean v0.24.0; M1 and F1
+both depend on B2 and run after it (F1 order 12), and M1 consumes the bumped
+pin's `PinnedConn.sendAsync`. W2 consumes W1's SOCKET and M1's COMPILED
+surfaces; S1 consumes M1's COMPILED and F1's ENGINE surfaces; F1 consumes
+U1's ENGINE surface. H1, U1, F1, S1 and W2 serialize as one component (orders
+10, 11, 12, 20, 21), with W1 in that component only through its shared reader
+pages; all other overlap is advisory (distinct reader-page edits).
 
 H1 predates the per-worker connection decision: its lane-handoff result is
 retained as a reusable primitive (for any shared-connection or offload
@@ -80,8 +83,10 @@ consumption edge).
 
 ## 3. Interfaces
 
-- `PINS` (owner B1): the LeanIn v0.22.1 / sc-http-lean v0.23.0 / sc_tls
-  v0.7.0 pin set. Every other item consumes it.
+- `PINS` (owner B1, revised by B2): the pin set. B1 pins LeanIn v0.22.1,
+  sc-http-lean v0.23.0 and sc_tls v0.7.0; B2 supersedes it with LeanIn v0.23.0
+  and sc-http-lean v0.24.0 (sc_tls v0.7.0 unchanged), and M1/F1 consume the
+  bumped pin set. Every item depending on a pin consumes it.
 - `ENGINE` (owner U1): the per-worker connection engine surface - the
   worker-bound connection, client operations and durable registrations
   (`Client.lean`, `Dispatch.lean`). Consumed by M1, F1, S1, W2.
@@ -91,6 +96,13 @@ consumption edge).
   carrier (`WebSocket.lean`). Consumed by W2.
 
 ## 4. Notes
+
+- Post-kickoff user decision (after U1 landed and M1 began): add B2, a pin
+  bump to LeanIn v0.23.0 and sc-http-lean v0.24.0, before M1/F1. LeanIn
+  v0.23.0 adds machine-awaitable pinned send (`PinnedConn.sendAsync`), which
+  M1's compiled pinned-body loop needs; M1 was paused at plan revision 1 with
+  no commits and restarts on the post-B2 collector, dropping its hand-built
+  pinned writer child and custom owner-route await plumbing.
 
 - The gate is `nix flake check`. The workspace gate `scripts/check.sh` (with
   `scripts/check-slow.sh` for the slow selectors) and the item selectors are
@@ -651,6 +663,38 @@ consumption edge).
       "commit": "deps: bump LeanIn to v0.22.1, sc-http-lean to v0.23.0 and sc_tls to v0.7.0"
     },
     {
+      "id": "B2",
+      "title": "Bump LeanIn to v0.23.0 and sc-http-lean to v0.24.0",
+      "outcome": "The tree pins LeanIn v0.23.0 (60324d8bd10a4fc0bfa0fd84263dd098b84b6a16) and sc-http-lean v0.24.0 (a6cb37c7632ac31d9278ff6fa378f139bd5b5f66) in every flake, lakefile, manifest and example manifest, with the Lean toolchain and flake leanPackages pairing consistent and sc_tls v0.7.0 unchanged; the package compiles against the bumped API and the full gate is green.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "flake.nix",
+        "flake.lock",
+        "lean-toolchain",
+        "lakefile.toml",
+        "lake-manifest.json",
+        "packages/transport-leanin",
+        "examples",
+        "scripts/check.sh",
+        "scripts/check-slow.sh",
+        "AGENTS.md",
+        "README.md",
+        "packages/README.md",
+        "docs",
+        "code_map"
+      ],
+      "overlap": "advisory",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "every flake/lake manifest and lockfile resolves leanin to 60324d8b... and sc-http-lean to a6cb37c7..., with sc_tls v0.7.0 unchanged and the lean-toolchain / flake leanPackages pairing consistent",
+        "nix flake check, scripts/check.sh (env -u CI) and scripts/check-slow.sh exit 0 on the final bytes",
+        "the transport-leanin selector rows match the pre-bump counts: service 51, machine 13, drain 27, failure 21, wildcard 9, overlap 9; the channel and client selector sets; dispatch ar/ha/hc/hb/hw/hf/hq/hd/ec",
+        "the migration's adopted-versus-preserved accounting names every reshaped LeanIn v0.22.1->v0.23.0 and sc-http-lean v0.23.0->v0.24.0 surface it adopts (including machine-awaitable pinned send) and why any preserved surface stays"
+      ],
+      "commit": "deps: bump LeanIn to v0.23.0 and sc-http-lean to v0.24.0"
+    },
+    {
       "id": "H1",
       "title": "Dispatch handoffs on LeanIn's lane-handoff primitives",
       "outcome": "The dispatch episode's owner-to-worker and worker-to-owner handoffs - the owner wake and control lane, the bounded return channel, per-home worker mailboxes, the shared handler pool and the pull home - run on LeanIn's lane-handoff family (LaneHandoff.Mpsc data and control lanes with attachOwner/awaitOwner/takeDataBatch/takeControl/settleInFlight/sealData/sealControl/drainSettled, SharedWake, and ParkedLane.Home/ExternalWorker where they fit), the hand-built Std.Mutex/Std.Condvar/Task.Sync.Channel scaffolding they replace is deleted, and the dispatch and service selector unions stay green.",
@@ -763,9 +807,10 @@ consumption edge).
     {
       "id": "M1",
       "title": "Compiled-machine per-worker connection engine loop",
-      "outcome": "Each worker's connection engine runs its owner/connection loop and local dispatch as compiled async def machines (per-function state type, step and run, awaited through the machine-await forms) instead of hand-written CPS partial def chains: the long-lived Runtime.connectPinned body is a PinnedConn-carried pinned-body machine that owns the worker's connection for its lifetime and drives session reads, subscriptions, pending request/reply state and local handler dispatch; an outer retry loop consumes the typed .done/.lost PinnedBodyExit and re-dials per episode; the TLS carrier runs the same compiled loop over its verified stream adapter; the client, service and dispatch selector unions stay green.",
+      "outcome": "Each worker's connection engine runs its owner/connection loop and local dispatch as compiled async def machines (per-function state type, step and run, awaited through the machine-await forms) instead of hand-written CPS partial def chains: the long-lived Runtime.connectPinned body is a PinnedConn-carried pinned-body machine that owns the worker's connection for its lifetime and drives session reads, subscriptions, pending request/reply state and local handler dispatch; an outer retry loop consumes the typed .done/.lost PinnedBodyExit and re-dials per episode; the TLS carrier runs the same compiled loop over its verified stream adapter; the client, service and dispatch selector unions stay green. The compiled loop awaits pinned receive and pinned send through the machine-awaitable forms (PinnedConn.recvAsync/sendAsync), with no hand-built pinned writer child.",
       "dependsOn": [
-        "U1"
+        "U1",
+        "B2"
       ],
       "consumes": [
         "PINS",
@@ -788,7 +833,8 @@ consumption edge).
         "the per-worker connection engine's owner/connection loop and local dispatch are async def declarations whose emitted state type, step and run exist in Dispatch.lean, and no hand-written CPS partial def loop remains on the owner path",
         "the client selectors (tcp, ws, lifecycle, errors, cross-call, released-loop, fetch, slow tls/wss, reconnect-replay, reconnect-controls), the dispatch driver's ar/ha/hc/hb/hw/hf/hq/hd/ec and the service driver's service, machine, drain, failure, wildcard and overlap selectors stay green at rows 51/13/27/21/9/9 on the final bytes",
         "each worker's long-lived Runtime.connectPinned body is a PinnedConn-carried machine, and its typed exit reaches the retry loop; the TLS carrier runs the same compiled loop over its verified stream adapter",
-        "nix flake check, scripts/check.sh (env -u CI) and scripts/check-slow.sh exit 0"
+        "nix flake check, scripts/check.sh (env -u CI) and scripts/check-slow.sh exit 0",
+        "the compiled connection body awaits pinned receive and pinned send via PinnedConn.recvAsync/sendAsync; no hand-built pinned writer child or custom owner-route awaitable remains on the owner path"
       ],
       "commit": "transport-leanin: compile the per-worker connection engine loop as machines"
     },
@@ -797,7 +843,8 @@ consumption edge).
       "title": "Worker-bound Connection, Client and Service handles",
       "outcome": "A Connection is the worker-bound long-lived connection owner for one born-pinned connection (today's Client, renamed): it is created on its worker from that worker's Runtime.connectPinned body, carries the endpoint, credential, signer, inbox id, connect deadline and reconnect configuration, reconnects under the same handle, and is selected at the use site by Ctx.currentOwnerLane? (a downstream Task.Async accessor over the public Ctx until LeanIn exports a public machine-awaitable accessor); a program-owned registry of worker connections provides program-level drain/close across all worker connections. Connection.client : Connection -> Client.Config -> Client returns a cheap short-lived worker-bound Client handle whose defaults - checked default headers, default request timeout, default subscription Nats.Options and an optional subject prefix - layer over per-call arguments and are independent per Client; Connection.service : Connection -> Service.Config -> Service returns a cheap short-lived worker-bound Service handle registering durable handler subscriptions (exact, wildcard, queue-group, IO or machine route) on the same worker connection with its defaults (subscription options, queue group, and the Client defaults its handlers' outbound operations use). Client handles publish/request/subscribe/fetch/JetStream; Service handles serve and drain their registrations; passing a Client or Service handle to another worker is refused, closing a Client or Service releases only its own subscriptions, registrations and in-flight work and never closes the Connection, while Connection.close ends that worker connection and its registrations and a program-level close/drain ends all worker connections; default headers merge per exact byte name (the call's entries win; remaining defaults keep declared order; duplicates preserved) and apply to messages published through that Client, including a service handler's queued respondWithPublish publications. A checked header-block from-pairs builder (keyValid/valueValid, duplicates kept) lives in the new core module Nats/Headers/Builder.lean.",
       "dependsOn": [
-        "U1"
+        "U1",
+        "B2"
       ],
       "consumes": [
         "PINS",
