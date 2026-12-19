@@ -55,12 +55,12 @@ ported to the service driver, and TLS8/9 ported with the `.transport`
 nested-cause category rename (`tcp`'s `.tls (.io _)` has no LeanIn equivalent
 after establishment); TLS9 remains observed rather than retired. Separately,
 `packages/transport-leanin` carries the `Http.WebSocket` codecs over LeanIn
-v0.22.1's (`cc6a4c3987580e1473dd51e3fe70974e92933d1b`) pinned TCP carrier, and
+v0.23.0's (`60324d8bd10a4fc0bfa0fd84263dd098b84b6a16`) pinned TCP carrier, and
 its own `Tls.lean` module drives the directly required `sc_tls` v0.7.0 `Tls`
-library over that connected handle. LeanIn v0.22.1 declares no `sc_tls`
+library over that connected handle. LeanIn v0.23.0 declares no `sc_tls`
 dependency. Upstream LeanIn v0.18.0 removed `LeanIn.Net.Tls` entirely and moved
-its `Http.*` modules to `sc-http-lean`, now pinned at v0.23.0
-(`84b2c855746914d58543e95ca89f1c6f6847e543`), which owns
+its `Http.*` modules to `sc-http-lean`, now pinned at v0.24.0
+(`a6cb37c7632ac31d9278ff6fa378f139bd5b5f66`), which owns
 the WebSocket layer. This package requires `sc_tls` v0.7.0 directly and keeps
 its TLS adapter and WebSocket layer downstream in `sc-http-lean`; its two
 libraries set `precompileModules := true` for LeanIn's `@[extern]` opaques, its

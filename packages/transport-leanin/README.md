@@ -47,9 +47,9 @@ built by target name, and each compiles its own root module. The executables nam
 
 ## The pinned LeanIn source
 
-LeanIn is a git pin, not a vendored tree, at the `v0.22.1` release:
+LeanIn is a git pin, not a vendored tree, at the `v0.23.0` release:
 
-`cc6a4c3987580e1473dd51e3fe70974e92933d1b`
+`60324d8bd10a4fc0bfa0fd84263dd098b84b6a16`
 (`https://github.com/scidonia/leanin`)
 
 The package's Lake `require` names that commit (`lakefile.lean:34`) and
@@ -67,7 +67,7 @@ override uses to resolve those dependencies without a network fetch. The
 package's Lake pins and the flake inputs are separate declarations and
 resolutions; the roadmap pages record the earlier release pin as history.
 
-LeanIn v0.22.1 declares no `sc_tls` dependency of its own. This package therefore
+LeanIn v0.23.0 declares no `sc_tls` dependency of its own. This package therefore
 requires `sc_tls` v0.7.0 directly, recorded in `lake-manifest.json` at revision
 `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`. The verified TLS session is that
 package's `Tls` library, which this package's adapter drives over the pinned
@@ -109,14 +109,37 @@ channel's byte routes keep their own chunk and suffix semantics.
 ## The pinned sc-http source
 
 The runtime-free WebSocket and HTTP values are the `sc-http-lean` package's,
-pinned by this package's Lake `require` at the `v0.23.0` release, revision
-`84b2c85`, and resolved to
-`84b2c855746914d58543e95ca89f1c6f6847e543` in `lake-manifest.json`.
+pinned by this package's Lake `require` at the `v0.24.0` release, revision
+`a6cb37c`, and resolved to
+`a6cb37c7632ac31d9278ff6fa378f139bd5b5f66` in `lake-manifest.json`.
 `Http.WebSocket.Handshake` renders and validates the Upgrade,
 `Http.Wire.parseResponseHead` reads the response head,
 and `Http.WebSocket.Frame` and `Http.WebSocket.Message` own frame coding and
 message reassembly. The package is a pure library: it owns no socket and this
 package still carries its bytes on LeanIn.
+
+## Adopted and preserved surfaces
+
+The LeanIn v0.22.1 to v0.23.0 bump is additive. The only new or reshaped
+surface adopted from this bump is the machine-awaitable pinned send
+`PinnedConn.sendAsync` and `PinnedConn.sendAllAsync`, with its private
+arbitration and cleanup helpers. That surface is available in the pin and is
+what compiled pinned-body code consumes. Every existing LeanIn runtime,
+transport, `PinnedConn`, `PinnedClient` and machine-await surface is preserved
+unchanged, because the bump changes no existing signature or behavior and this
+package already builds on those surfaces. LeanIn v0.23.0 still declares no
+`sc_tls` dependency, so this package keeps its direct `sc_tls` v0.7.0
+requirement.
+
+The sc-http-lean v0.23.0 to v0.24.0 bump adopts no reshaped surface. The root
+`http` package this repository requires (`Http.lean`, `Http/**`, the root
+`lakefile.lean` and `lake-manifest.json`, and the toolchain file) is
+byte-identical between the two releases; the changes sit in sc-http-lean's
+sibling packages (`transport-leanin`, `http-server-leanin`, `websocket-leanin`
+and `transport-std`), its bench, documentation and tests, none of which this
+repository requires or imports. The `Http.WebSocket` and `Http.Wire` surfaces
+stay preserved, and the package keeps its own carrier and direct `sc_tls`
+v0.7.0 dependency.
 
 ## The channel and its four carriers
 

@@ -257,7 +257,7 @@ execution by thread identity (every handler delivery step runs on the
 connection worker thread the episode body recorded), per-subscription
 serialization (the one-in-flight-held and resumed-after-release relations), and
 sibling progress during the park. It does not claim resumption affinity for
-arbitrary handler-body awaits: under LeanIn v0.22.1's documented resolver-push
+arbitrary handler-body awaits: under LeanIn v0.23.0's documented resolver-push
 delivery rule, a waiting computation's continuation is delivered as an item on
 the resolving step's route — `Task/Basic.lean:1564-1565` (`Join.deliver push w v`)
 and `Task/Basic.lean:1869-1887` (`Task.Async.await`), with channel wakes routed
@@ -408,7 +408,7 @@ message makes a resume that drifts to another carrier observable at the public
 pull surface. What is pinned here is CO1 resumption affinity for the pull
 receiver (and the home receiver path), alongside owner-lane exclusion and
 per-home serialization in `ha`; per-home resumption for arbitrary handler-body
-awaits is not claimed, because LeanIn v0.22.1's documented resolver-push
+awaits is not claimed, because LeanIn v0.23.0's documented resolver-push
 delivery rule delivers a waking waiter's continuation on the resolving step's
 route (`Task/Basic.lean:1564-1565` `Join.deliver push w v`;
 `Task/Basic.lean:1869-1887` `Task.Async.await`).

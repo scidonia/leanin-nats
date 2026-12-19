@@ -3,13 +3,13 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    # The `sc-http-lean` v0.23.0 release commit (84b2c855, the merge commit the
+    # The `sc-http-lean` v0.24.0 release commit (a6cb37c7, the merge commit the
     # annotated tag dereferences to) supplies the `http` package
     # `transport-leanin` uses for its WebSocket codecs. It is a plain source
     # tree (no flake) so the sandbox check can place each package at the path
     # Lake is told to use, without a network fetch.
     sc-http-lean = {
-      url = "github:scidonia/sc-http-lean/84b2c855746914d58543e95ca89f1c6f6847e543";
+      url = "github:scidonia/sc-http-lean/a6cb37c7632ac31d9278ff6fa378f139bd5b5f66";
       flake = false;
     };
     # The verified TLS session the LeanIn carrier uses: the shared `sc_tls`
@@ -19,7 +19,7 @@
       url = "github:scidonia/sc-tls-lean/bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472";
       flake = false;
     };
-    # The LeanIn runtime, pinned to the v0.22.1 release commit. LeanIn v0.22.1
+    # The LeanIn runtime, pinned to the v0.23.0 release commit. LeanIn v0.23.0
     # declares no `sc_tls` dependency of its own; `packages/transport-leanin`
     # therefore declares `sc_tls` v0.7.0 directly, at the revision
     # `sc-tls-lean-v07` above names. This root-flake input is a separate
@@ -28,7 +28,7 @@
     # resolves the package dependency into that package's own `.lake/packages`
     # directory.
     leanin = {
-      url = "github:scidonia/leanin/cc6a4c3987580e1473dd51e3fe70974e92933d1b";
+      url = "github:scidonia/leanin/60324d8bd10a4fc0bfa0fd84263dd098b84b6a16";
       flake = false;
     };
   };
