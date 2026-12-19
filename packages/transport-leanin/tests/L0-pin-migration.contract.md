@@ -1,9 +1,9 @@
 # Dependency pin declarations, package build and selector accounting
 
-The package pins LeanIn v0.22.1 at commit
-`cc6a4c3987580e1473dd51e3fe70974e92933d1b` and `sc-http-lean` v0.23.0 at commit
-`84b2c855746914d58543e95ca89f1c6f6847e543`, and requires the shared `sc_tls`
-v0.7.0 directly because LeanIn v0.22.1 declares no `sc_tls` dependency of its
+The package pins LeanIn v0.23.0 at commit
+`60324d8bd10a4fc0bfa0fd84263dd098b84b6a16` and `sc-http-lean` v0.24.0 at commit
+`a6cb37c7632ac31d9278ff6fa378f139bd5b5f66`, and requires the shared `sc_tls`
+v0.7.0 directly because LeanIn v0.23.0 declares no `sc_tls` dependency of its
 own. Six contracts cover those declarations, the package build and driver
 load, the example packages' builds against the pinned declarations, the
 contract drivers' selector accounting, and two client-driver behaviors the
@@ -32,7 +32,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-jetstream <selector>'
 ```
 
-## M1 — the manifest and root flake pin LeanIn v0.22.1, sc-http v0.23.0 and a direct sc_tls v0.7.0
+## M1 — the manifest and root flake pin LeanIn v0.23.0, sc-http v0.24.0 and a direct sc_tls v0.7.0
 
 - **Actor:** a package maintainer reading the package's dependency declarations.
 - **Boundary:** the package manifest
@@ -47,10 +47,10 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   jq -e '
     ([.packages[] | select(.name == "leanin")] |
        length == 1 and
-       .[0].rev == "cc6a4c3987580e1473dd51e3fe70974e92933d1b") and
+       .[0].rev == "60324d8bd10a4fc0bfa0fd84263dd098b84b6a16") and
     ([.packages[] | select(.name == "http")] |
        length == 1 and
-       .[0].rev == "84b2c855746914d58543e95ca89f1c6f6847e543") and
+       .[0].rev == "a6cb37c7632ac31d9278ff6fa378f139bd5b5f66") and
     ([.packages[] | select(.name == "sc_tls")] |
        length == 1 and
        .[0].rev == "bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472" and
@@ -58,23 +58,23 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
        .[0].inherited == false)
   ' packages/transport-leanin/lake-manifest.json
 
-  grep -q 'url = "github:scidonia/leanin/cc6a4c3987580e1473dd51e3fe70974e92933d1b";' flake.nix &&
-  grep -q 'url = "github:scidonia/sc-http-lean/84b2c855746914d58543e95ca89f1c6f6847e543";' flake.nix &&
+  grep -q 'url = "github:scidonia/leanin/60324d8bd10a4fc0bfa0fd84263dd098b84b6a16";' flake.nix &&
+  grep -q 'url = "github:scidonia/sc-http-lean/a6cb37c7632ac31d9278ff6fa378f139bd5b5f66";' flake.nix &&
   grep -q 'url = "github:scidonia/sc-tls-lean/bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472";' flake.nix
 
   jq -e '
-    (.nodes.leanin.original.rev == "cc6a4c3987580e1473dd51e3fe70974e92933d1b") and
-    (.nodes.leanin.locked.rev == "cc6a4c3987580e1473dd51e3fe70974e92933d1b") and
-    (.nodes["sc-http-lean"].original.rev == "84b2c855746914d58543e95ca89f1c6f6847e543") and
-    (.nodes["sc-http-lean"].locked.rev == "84b2c855746914d58543e95ca89f1c6f6847e543") and
+    (.nodes.leanin.original.rev == "60324d8bd10a4fc0bfa0fd84263dd098b84b6a16") and
+    (.nodes.leanin.locked.rev == "60324d8bd10a4fc0bfa0fd84263dd098b84b6a16") and
+    (.nodes["sc-http-lean"].original.rev == "a6cb37c7632ac31d9278ff6fa378f139bd5b5f66") and
+    (.nodes["sc-http-lean"].locked.rev == "a6cb37c7632ac31d9278ff6fa378f139bd5b5f66") and
     (.nodes["sc-tls-lean-v07"].original.rev == "bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472") and
     (.nodes["sc-tls-lean-v07"].locked.rev == "bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472")
   ' flake.lock
   ```
 
 - **Then:** the manifest contains exactly one `leanin` package at rev
-  `cc6a4c3987580e1473dd51e3fe70974e92933d1b` and exactly one `http` package at
-  rev `84b2c855746914d58543e95ca89f1c6f6847e543`; its one `sc_tls` entry sits at
+  `60324d8bd10a4fc0bfa0fd84263dd098b84b6a16` and exactly one `http` package at
+  rev `a6cb37c7632ac31d9278ff6fa378f139bd5b5f66`; its one `sc_tls` entry sits at
   rev `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472` with `inputRev` `v0.7.0` and
   `inherited: false`; the root `flake.nix` input URLs carry the same three
   revs; and the root `flake.lock` entries carry those same original and locked
@@ -117,7 +117,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   `initialize_nats_Nats_JetStream_Fetch_Json`; and one contract-driver selector
   execution exits `0`. The root `Nats` `lean_lib` carries `globs = ["Nats.*"]`,
   so its shared library holds every core module, and the package's libraries
-  have `precompileModules := true` because LeanIn v0.22.1 module files carry
+  have `precompileModules := true` because LeanIn v0.23.0 module files carry
   `@[extern]` opaques that resolve only through precompilation.
 - **Why:** the package and its drivers load their Lean libraries as native
   plugins, and a library initializer exists only when the library's module set
@@ -302,10 +302,10 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
     jq -e '
       ([.packages[] | select(.name == "leanin")] |
          length == 1 and
-         .[0].rev == "cc6a4c3987580e1473dd51e3fe70974e92933d1b") and
+         .[0].rev == "60324d8bd10a4fc0bfa0fd84263dd098b84b6a16") and
       ([.packages[] | select(.name == "http")] |
          length == 1 and
-         .[0].rev == "84b2c855746914d58543e95ca89f1c6f6847e543") and
+         .[0].rev == "a6cb37c7632ac31d9278ff6fa378f139bd5b5f66") and
       ([.packages[] | select(.name == "sc_tls")] |
          length == 1 and
          .[0].rev == "bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472" and
@@ -320,8 +320,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   `jetstream-service` and `service-micro` —
   `nix develop -c bash -c 'cd examples/<name> && lake build'` exits `0`, and
   its manifest resolves exactly one `leanin` package at rev
-  `cc6a4c3987580e1473dd51e3fe70974e92933d1b` and exactly one `http` package at
-  rev `84b2c855746914d58543e95ca89f1c6f6847e543`, with its one `sc_tls` entry
+  `60324d8bd10a4fc0bfa0fd84263dd098b84b6a16` and exactly one `http` package at
+  rev `a6cb37c7632ac31d9278ff6fa378f139bd5b5f66`, with its one `sc_tls` entry
   at rev `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472` and `inputRev` `v0.7.0`.
 - **Why:** the example packages are downstream consumers of the pinned
   transport, HTTP codec and TLS packages, so their manifests must resolve the
