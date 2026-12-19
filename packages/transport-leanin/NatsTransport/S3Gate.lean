@@ -4,10 +4,9 @@ import LeanIn.Task.Sync
 # The service's in-process test gate
 
 `NatsTransport.S3Gate` is internal test support, not a supported or documented
-interface; its consumers are the production `Service.lean`, `Dispatch.lean` and
-the contract drivers. It exists only for test fixtures: the `drainGateBody`
-publication gate, the HP4 publication/fault gate, and the one-shot worker
-cleanup-failure fixture used by Dispatch cleanup paths.
+interface; its consumers are the production `Service.lean` and the contract
+drivers. It exists only for test fixtures: the `drainGateBody` publication gate
+and the HP4 publication/fault gate.
 
 Two boundaries inside the service's handler batch path are held by those
 fixtures: one before a real publication write in the connection's ordered batch
@@ -17,13 +16,6 @@ signal is an in-process `Task.Sync` cell rather than an environment variable.
 The batch task parks on the publication gate while the connection's worker keeps
 draining other work; the fault callback runs as its own task so it cannot block
 that worker either.
-
-Separately, a one-shot worker cleanup-failure fixture stores a fixed failure
-message and an `IO.Promise Unit` release promise. A Dispatch bound-worker
-shutdown task consumes it after a successful `shutdownAndWait`, waits on the
-promise on its dedicated background thread, then raises the armed `IO.Error` to
-exercise the retained cleanup-fault observation path without a real blocked
-handler. An ordinary run has nothing armed and sees `none`.
 
 A test fixture arms one `Gate` and keeps that handle; `take` consumes the
 registered handle once, and every service entry point routes through it (the
@@ -88,39 +80,6 @@ def take : IO (Option Gate) :=
   gateRegistry.atomically do
     let current ← get
     set (none : Option Gate)
-    return current
-
-/-- The one-shot worker cleanup failure a Dispatch shutdown path can consume,
-if the driver armed one. -/
-private initialize workerCleanupFailureRegistry :
-    Std.Mutex (Option (String × IO.Promise Unit)) ← Std.Mutex.new none
-
-/-- Arm one controlled bound-worker cleanup failure and return the promise the
-driver resolves to release the waiting shutdown task. A second arm while one is
-still registered is refused. The seam is consumed once and ordinary runs see
-none. -/
-def armWorkerCleanupFailure (message : String) : IO (IO.Promise Unit) := do
-  let release ← (IO.Promise.new : IO (IO.Promise Unit))
-  let registered ← workerCleanupFailureRegistry.atomically do
-    let current ← get
-    match current with
-    | some _ => return false
-    | none => do
-        set (some (message, release) : Option (String × IO.Promise Unit))
-        return true
-  if registered then
-    return release
-  else
-    throw (IO.userError
-      "NatsTransport.S3Gate: a worker cleanup failure is already armed")
-
-/-- Consume the armed worker cleanup failure, if any, leaving the registry
-empty. The Dispatch shutdown task waits on the returned release promise before
-raising the armed failure. -/
-def takeWorkerCleanupFailure? : IO (Option (String × IO.Promise Unit)) :=
-  workerCleanupFailureRegistry.atomically do
-    let current ← get
-    set (none : Option (String × IO.Promise Unit))
     return current
 
 end NatsTransport

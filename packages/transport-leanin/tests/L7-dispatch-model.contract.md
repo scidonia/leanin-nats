@@ -180,7 +180,7 @@ while the gated Case 1 pacing stays green; comparing A's recorded sequence with
 the sent sequence after release makes that loss observable at the public
 delivery surface.
 
-### ha — a parked handler releases the connection lane
+### ha — a parked handler yields the connection worker so sibling delivery and flush continue
 
 The `ha` selector prints one `HA|<relation>|PASS|…` or `HA|<relation>|FAIL|…`
 line per relation and ends with `HA|result|PASS|<n> relations` or
@@ -206,10 +206,9 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   thread-id recorder on both handlers' delivery steps) — against a byte-scripted
   loopback TCP peer that speaks the NATS handshake and two subscriptions; no
   broker and no external system is contacted.
-- **Boundary:** the public delivery surface's handler-execution seam. The owner
-  loop internals (`liveLoop`, `offerHeads`, `race2`) and the home records
-  (capacity-one channel, one-slot handoff cell, one-in-flight flag) are
-  implementation sites and are never asserted directly.
+- **Boundary:** the public delivery surface's handler-execution seam. The
+  connection engine's private session and handler state are implementation
+  sites and are never asserted directly.
 - **Given:** one controlled loopback listener on an OS-chosen port; the peer
   greets with one `INFO`, answers the handshake `PING` with `PONG`, records both
   subscriptions' `SUB` lines, sends A's first frame (`ha-a-1`) once both
@@ -217,9 +216,10 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   `ParkGate.entered` cell and only then writes A's second frame (`ha-a-2`) and
   B's frames (`ha-b-1`, `ha-b-2`) before its `PONG`; the episode's
   `Config.recovery` disables redial on an established loss; the driver records
-  the connection owner thread's OS thread id — the thread running the episode
-  body/carrier loop — and each handler delivery step records its own executing
-  thread id in the scenario's `ThreadLog`; the watchdog is a setup bound only.
+  the connection worker thread's OS thread id — the thread running the episode
+  body/carrier loop on the single-worker executor — and each handler delivery
+  step records its own executing thread id in the scenario's `ThreadLog`; the
+  watchdog is a setup bound only.
 - **When:** A's handler records the first delivery and its executing thread id,
   then enters `ParkGate.park`, announcing entry on the gate's `entered` cell;
   while A is parked, the driver submits a public `Episode.flush` from a separate
@@ -234,39 +234,48 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   release — A's recorded set is exactly the first message (`one-in-flight-held`);
   after release A's second message is delivered with the sequence preserved —
   A's recorded payloads equal `["ha-a-1", "ha-a-2"]` (`resumed-after-release`);
-  and every recorded A and B handler-step thread id differs from the connection
-  owner thread id (`handler-steps-off-owner-lane`), binding the recorded handler
-  ids to the owner thread the episode body recorded. The peer's B frames are
-  gated on the observed park entry, never on sleeps or elapsed time; a timeout
-  is a watchdog that turns a hang into a failure, never the `Then`. The
-  sibling-progress relation is also the near-miss control: a topology where A's
-  park blocks the owner loop cannot complete B's delivery or the public flush
-  while A is parked.
+  and every recorded A and B handler-step thread id is non-empty and equals the
+  connection worker thread id the episode body recorded
+  (`handler-steps-on-connection-worker`), binding the recorded handler ids to
+  that worker thread. The peer's B frames are gated on the observed park entry,
+  never on sleeps or elapsed time; a timeout is a watchdog that turns a hang into
+  a failure, never the `Then`. The sibling-progress relation is also the
+  near-miss control: a topology where A's park blocks the connection worker
+  cannot complete B's delivery or the public flush while A is parked.
 
-**Why:** a parked handler's await must release the connection lane so sibling
-subscriptions' deliveries and the owner loop's control traffic continue, while
+**Why:** a parked handler's await must yield the connection's worker so sibling
+subscriptions' deliveries and the connection's control traffic continue, while
 the subscription's own one-in-flight discipline keeps its next head queued
-until the handler returns. A topology that runs the handler on the owner lane,
-or that offers the next head while the first delivery is still unacknowledged,
-fails one of the four relations at the public delivery surface.
+until the handler returns. Under one connection engine per worker, handler
+steps execute on the connection's worker; a topology that blocks that worker on
+a parked handler, or that offers the next head while the first delivery is
+still unacknowledged, fails one of the four relations at the public delivery
+surface.
 
-**What is pinned and what is not (option A).** This contract pins owner-lane
-exclusion via thread identity (every handler delivery step runs on a thread
-whose id differs from the connection owner thread), per-home serialization (the
-one-in-flight-held and resumed-after-release relations), and sibling progress
-during the park. It does not claim per-home resumption affinity for arbitrary
-handler-body awaits: under LeanIn v0.22.1's documented resolver-push delivery
-rule, a waiting computation's continuation is delivered as an item on the
-resolving step's route — `Task/Basic.lean:1564-1565` (`Join.deliver push w v`)
+**What is pinned and what is not.** This contract pins worker-local handler
+execution by thread identity (every handler delivery step runs on the
+connection worker thread the episode body recorded), per-subscription
+serialization (the one-in-flight-held and resumed-after-release relations), and
+sibling progress during the park. It does not claim resumption affinity for
+arbitrary handler-body awaits: under LeanIn v0.22.1's documented resolver-push
+delivery rule, a waiting computation's continuation is delivered as an item on
+the resolving step's route — `Task/Basic.lean:1564-1565` (`Join.deliver push w v`)
 and `Task/Basic.lean:1869-1887` (`Task.Async.await`), with channel wakes routed
 the same way at `Task/Sync.lean:360-379` and `Task/Sync.lean:381-404` — so a
 handler body that awaits may resume on the resolver's lane rather than a fixed
-per-home carrier. The relation therefore asserts only that the handler's
-recorded delivery-step threads are not the owner lane, not which non-owner
-thread resumes a handler await. CO1 resumption affinity is pinned instead for
-the pull receiver and home receiver in `hc`.
+carrier. The relation therefore asserts only that the handler's recorded
+delivery-step threads equal the connection worker thread, not which thread
+resumes a handler await. CO1 resumption affinity is pinned instead for the pull
+receiver in `hc`.
 
-### hb — a blocking handler releases the connection lane
+**Reachability (`red` at `3f69edd758174f200203a3a1977a2c51feb79821`).** The
+delivery surface exists at that base; the old handler offload ran handler
+steps on `ExternalWorker` OS threads distinct from the connection worker
+thread, so `handler-steps-on-connection-worker` fails at its own `Then` while
+rows 1–3 pass as preservation controls. On the per-worker engine all four
+relations pass (`HA|result|PASS|4 relations`).
+
+### WC7 — a blocking handler occupies its own connection worker
 
 The `hb` selector prints one `HB|<relation>|PASS|…` or `HB|<relation>|FAIL|…`
 line per relation and ends with `HB|result|PASS|<n> relations` or
@@ -282,53 +291,64 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch hb'
 ```
 
-- **Actor:** a test caller driving the public episode delivery surface —
+- **Actor:** a dispatch consumer driving the public episode delivery surface —
   `Nats.Transport.LeanIn.Dispatch.start`, then two
   `Episode.subscribeWithHandler episode subject handler SubscriptionAffinity.bound`
-  subscriptions (A on `dispatch.hb.a`, B on `dispatch.hb.b`) with handlers built
-  from `NatsTransportLeanInTest.DispatchPeers` (`SpinGate` for A's synchronous
-  blocking work, a recording handler for B) — against a byte-scripted loopback
-  TCP peer that speaks the NATS handshake and two subscriptions; no broker and
-  no external system is contacted.
-- **Boundary:** the public delivery surface's handler-execution seam. The
-  executor worker layout, the owner loop, and `runHandlerTask` are
-  implementation sites and are never asserted directly.
-- **Given:** one controlled loopback listener on an OS-chosen port; the peer
-  greets with one `INFO`, answers the handshake `PING` with `PONG`, records both
-  subscriptions' `SUB` lines, and sends A's first frame (`hb-a-1`) once both
-  subscriptions are registered; the episode runs on its own dedicated carrier
-  thread against the peer's loopback connection with
-  `Config.recovery` disabling redial on an established loss; the watchdog is a
-  setup bound only. The bounded wait for B's first delivery during A's block is
-  a pacing bound: its expiry leaves B's sample empty rather than failing setup,
-  and the sibling-progress relation is judged on that sample.
-- **When:** A's handler records the first delivery, announces entry on the gate's
-  `entered` cell, and performs deterministic blocking synchronous work by
-  busy-waiting on the gate's mutex flag until the test releases it; once
-  `entered` resolves, the peer writes B's frames (`hb-b-1`, `hb-b-2`) and A's
-  second frame (`hb-a-2`) and signals the driver; while A is still blocked, the
-  driver waits bounded on B's first recorded delivery, samples B's recorded
-  deliveries, releases the gate, and then awaits A's handler completion, A's
-  second delivery, and B's delivery.
-- **Then:** while A is blocked, B's handler records at least one delivery from
-  the peer-driven B frames, and every sampled delivery is one of B's own
-  subject payloads (`blocking-handler-sibling-progress`); and after release A's
-  handler completes, having not completed before release, with A's recorded
-  payload sequence equal to the sent sequence `["hb-a-1", "hb-a-2"]`
-  (`blocking-handler-resumes`). The busy-wait is the mock's blocking work, not
-  an elapsed-time or sleep-based wait; the peer's frames are gated on the
-  observed entry, never on sleeps or elapsed time; a timeout is a watchdog that
-  turns a hang into a failure, never the `Then`. The sibling-progress relation
-  is also the near-miss control: a topology where a blocking handler blocks the
-  connection lane cannot deliver B's frames while A is blocked.
+  subscriptions (A on `dispatch.hb.a` with a `SpinGate` blocking handler, B on
+  `dispatch.hb.b` with a recording handler) on one worker's connection, and a
+  second episode on a separate worker's executor with a recording handler on
+  `dispatch.hb.control` — against a controlled scripted loopback TCP peer that
+  speaks the NATS handshake and the three subscriptions; no broker and no
+  external system is contacted.
+- **Boundary:** the public episode delivery surface (`Dispatch.start`,
+  `Episode.subscribeWithHandler`, delivery handlers, `Episode.close`,
+  `Episode.waitClosed`); no engine, mailbox, or worker internals are asserted
+  directly.
+- **Given:** a controlled in-process loopback listener on an OS-chosen port;
+  worker A's episode runs on its own single-worker executor with a persistent
+  carrier loop on a dedicated OS thread and subscribes A and B on the same
+  connection; worker C's separate episode runs on its own single-worker
+  executor with its own carrier loop and subscribes C; the peer greets both
+  connections, answers their handshakes, records each connection's `SUB` lines,
+  and sends A's first frame (`hb-a-1`) once both A-subject subscriptions are
+  recorded; A's handler records it, announces `SpinGate.entered`, and
+  synchronously busy-waits on `SpinGate.released` on worker A; the episodes'
+  `Config.recovery` disables redial on an established loss; the watchdog is a
+  setup bound only.
+- **When:** after A's entry is observed, the peer writes B's frames
+  (`hb-b-1`, `hb-b-2`) and A's second frame (`hb-a-2`) on connection A and C's
+  frame (`hb-c-1`) on connection C, then signals `framesSent`; while A's gate is
+  unreleased, the driver waits boundedly for B's delivery (a pacing bound whose
+  expiry leaves B's sample empty) and waits boundedly for C's handler
+  completion, samples B's recorded deliveries, C's recorded payload and
+  completion cell, and A's completion state without releasing A; then the
+  driver releases A's gate, awaits A's handler completion and second delivery,
+  B's post-release deliveries, and C's completion, and closes both episodes.
+- **Then:** `worker-local-sibling-blocked-during-block` holds when while A is
+  blocked the sampled B deliveries are empty and A has not completed, and after
+  release A's handler completed with A's recorded payload sequence equal to
+  `["hb-a-1", "hb-a-2"]` and B recorded `["hb-b-1", "hb-b-2"]` in order;
+  `cross-worker-progress-during-block` holds when while A is still blocked C's
+  handler recorded exactly its sent payload `hb-c-1` with its completion cell
+  resolved while A's handler was not complete, and after release the same C
+  delivery remains and A completes. Both operands are bound to the same run's
+  subscriptions and sent payloads; the peer's sends are gated on observed
+  entry, never sleeps, and the bounded waits only bound setup and pacing.
 
-**Why:** a handler body that performs synchronous blocking work inline on the
-connection lane holds the owner loop for as long as that work runs, so sibling
-subscriptions' deliveries and the connection's control processing stall until
-the blocking handler returns. Running handler bodies off the connection lane
-(non-owner worker or blocking pool) lets sibling deliveries proceed while a
-blocking handler is still held, and the resumed delivery after release shows
-the held handler was not abandoned.
+**Why:** with one connection engine per worker, handler execution is
+worker-local: a parked handler yields its worker, but a synchronously blocking
+handler occupies its worker and its same-worker siblings while another worker's
+connection continues. The sibling's post-release delivery and the other
+worker's progress remain observable at the public delivery surface.
+
+**Reachability (`red` at `3f69edd758174f200203a3a1977a2c51feb79821`).**
+`worker-local-sibling-blocked-during-block` fails at its own `Then` at that
+base: the old off-connection-lane handler execution lets the same-worker
+sibling B deliver both queued frames while A is still blocked, so the sampled B
+deliveries are non-empty. `cross-worker-progress-during-block` passes as the
+preservation control at the same base. On the per-worker engine both relations
+pass with B empty and C delivered while A is blocked (`HB|result|PASS|2
+relations`).
 
 ### hc — a pull receiver resumes on the caller's carrier
 
@@ -1113,7 +1133,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   episode surface (`Dispatch.start`, `Episode.subscribeWithHandler` with
   `.shared`, `Episode.flush`, `Episode.observeSubscription`,
   `Episode.close`, `Episode.waitClosed`) and the handler invocation; never the
-  private shared pool, `ParkedLane` internals or `Mpsc` state.
+  connection engine's private handler or queue state.
 - **Given:** a controlled in-process loopback TCP peer that records the shared
   subject's `SUB` sid and on that observed `SUB` event writes N = 6
   sequence-numbered `MSG` frames (`"shared-1"` through `"shared-6"`) for the
@@ -1147,9 +1167,10 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   observation fields to the sent set and the subscribed sid by value equality,
   not printed text.
 
-**Why:** a shared-affinity subscription is stateless and served by the
-episode's fixed shared handler pool, which promises neither per-subscription
-order nor a per-subscription mailbox; it must still deliver every message once
+**Why:** a shared-affinity subscription is stateless and served by a
+non-blocking handler child over the connection's worker, which promises neither
+per-subscription order nor a per-subscription mailbox; it must still deliver
+every message once
 without loss or duplication, keep the connection live for flush, report its
 delivered accounting under the subscribed sid, and close with the clean body
 end. Taking the final recorder snapshot only after flush, quiescent counts and
@@ -1190,163 +1211,101 @@ reconstructed copy every existing dispatch and service selector must exit `0`
 with no `FAIL` row (no existing selector uses `.shared`), so the cut is inert
 on the existing contracts.
 
-### hoff-source — the replaced handoff scaffolding is absent from the dispatch and service sources
+### WC5 — the worker connection engine replaces the retired scaffolding in the owned sources
 
-The `hoff-source` selector reads the package-relative source files
-`NatsTransport/LeanIn/Dispatch.lean` and `NatsTransport/LeanIn/Service.lean`
-as text and checks literal occurrence counts; it contacts no broker, network or
-runtime state. It prints one `HOFF-SOURCE|<relation>|PASS|…` or
-`HOFF-SOURCE|<relation>|FAIL|…` line per relation and ends with
-`HOFF-SOURCE|result|PASS|<n> relations` or
-`HOFF-SOURCE|result|FAIL|<failed> of <n> relations failed`. It exits `0` when
-every relation holds, `1` when a relation fails, and `2` when a source file
-cannot be read.
+The `worker-source` selector reads the package-relative source files
+`NatsTransport/LeanIn/Service.lean`, `NatsTransport/LeanIn/Client.lean` and
+`NatsTransport/LeanIn/Dispatch.lean` as UTF-8 text and checks literal
+occurrence counts; it contacts no broker, network, peer, clock or runtime state.
+It prints one `WORKER-SOURCE|<relation>|PASS|…` or
+`WORKER-SOURCE|<relation>|FAIL|…` line per relation and ends with
+`WORKER-SOURCE|result|PASS|9 relations` or
+`WORKER-SOURCE|result|FAIL|<failed> of 9 relations failed`. It exits `0` when
+every relation holds, `1` when a relation fails, and `2` when a required source
+file cannot be read.
 
 Focused runs, from the repository root:
 
 ```sh
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
-nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch hoff-source'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch worker-source'
 ```
 
-- **Actor:** a source-conformance reader/test verifying the owned source files
-  no longer contain the replaced hand-built scaffolding.
-- **Boundary:** the two owned source files `NatsTransport/LeanIn/Dispatch.lean`
-  and `NatsTransport/LeanIn/Service.lean` as read from the package root; no
-  runtime state is asserted.
-- **Given:** the two source files read as UTF-8 text from the package root and
-  one literal-occurrence detector applied to both files in the same run.
-- **When:** the selector reads both files and counts each required absence
-  pattern in each file, together with the retained anchor tokens for the
-  affirmative control.
-- **Then:** per-home mutex/condvar mailbox declarations (`HandlerMailbox`,
-  `HandlerMailboxState`, `handlerMailboxWorkerLoop`) occur zero times in both
-  files (`mailbox-declarations-absent`); `Std.Condvar` occurs zero times in
-  `Dispatch.lean`, while `Service.lean`'s non-handoff occurrences are reported
-  as out of scope (`dispatch-condvar-absent`); `Task.Sync.Channel` occurs zero
-  times in both files (`task-sync-channel-absent`); the wake Join slot forms
-  (`Std.Mutex (Option (LeanIn.Task.Join Unit))`, `wakeOwnerSlot`,
-  `wakeReturnOwner`) occur zero times in both files
-  (`wake-join-slot-absent`); the paired shared/pull slot cells
-  (`slot : Std.Mutex (Option Nats.Msg)`,
-  `slot : Std.Mutex (Option SharedOffer)`) occur zero times in both files
-  (`shared-pull-slot-cells-absent`); and the same literal detector finds the
-  retained public anchors in the same run — `namespace
-  Nats.Transport.LeanIn.Dispatch`, `namespace Episode` and
-  `def waitClosed (episode : Episode)` in `Dispatch.lean`, and
+- **Actor:** a source-conformance reader/test over the package source tree.
+- **Boundary:** the three owned source files `NatsTransport/LeanIn/Service.lean`,
+  `NatsTransport/LeanIn/Client.lean` and `NatsTransport/LeanIn/Dispatch.lean`
+  as UTF-8 text relative to the package root (`packages/transport-leanin`); no
+  runtime state, broker, peer, clock or network is used. No mock is needed: one
+  literal-occurrence detector (`text.splitOn needle` occurrences, case-sensitive)
+  runs over all three files in the same invocation.
+- **Given:** the three source files exist at the package-relative paths; the
+  absence token sets and retained-anchor sets are the fixed literals below.
+- **When:** the selector reads all three files and computes every absence and
+  retained-anchor count in one run.
+- **Then (9 relations):** `Service.lean` has zero occurrences of each of
+  `Sched.Executor.new`, `CarrierLoop.new`, `ServiceHandlerPool`,
+  `ResponderTeardown`, `Dispatch.startWithHooks` and `Episode`
+  (`service-route-scaffolding-absent`); `Client.lean` has zero occurrences of
+  each of `Channel.connect`, `Mailbox`, `OwnerCommand`, `OwnerEvent`, `ReplayCell`
+  and `private structure Engine` (`client-old-engine-absent`); `Client.lean`
+  has zero occurrences of each of `def start (`, `def startWithFetchClock (config`
+  and `def startWithRecoveryClock (config` (`client-start-retired`);
+  `Dispatch.lean` has zero occurrences of each of `ExternalWorker`, `ParkedLane`,
+  `SharedPool`, `ensureSharedPool`, `stopSharedPool`, `readyWorkerIndex`,
+  `sharedTeardown`, `takeWorkerCleanupFailure`, `takeWorkerCleanupFaults` and
+  `armWorkerCleanupFailure` (`dispatch-worker-pool-absent`); `Dispatch.lean` has
+  zero occurrences of each of `HandlerMailbox`, `HandlerMailboxState`,
+  `handlerMailboxWorkerLoop`, `Task.Sync.Channel`, `Std.Condvar`, `wakeOwnerSlot`,
+  `wakeReturnOwner`, `slot : Std.Mutex (Option Nats.Msg)`,
+  `slot : Std.Mutex (Option SharedOffer)`, `PinnedClient.transport` and
+  `Channel.connect` (`dispatch-channel-mailbox-dial-absent`); every one of
+  `namespace Nats.Transport.LeanIn.Dispatch`, `def Handoff`, `def Episode`,
+  `namespace Episode`, `def waitClosed (episode : Episode)`, `def PullSubscription`
+  and `namespace PullSubscription` occurs positively in `Dispatch.lean`
+  (`retained-dispatch-facade-anchors-present`); every one of
   `namespace Nats.Transport.LeanIn.Service`, `Service.start` and
-  `Nats.Service.Session.step` in `Service.lean`
-  (`retained-anchors-present`). Each absence relation holds only when every
-  named pattern's count is zero in the named file(s), and the control holds
-  only when every anchor's count is positive.
+  `Nats.Service.Session.step` occurs positively in `Service.lean`
+  (`retained-service-route-anchors-present`); every one of
+  `namespace Nats.Transport.LeanIn`, `def close (client : Client)` and
+  `def request (client : Client)` occurs positively in `Client.lean`
+  (`retained-client-public-anchors-present`); and every one of
+  `def startOn {cap : Nat} (e : LeanIn.Runtime.Executor cap)`, `namespace Testing`,
+  `def startWithFetchClock {cap : Nat} (e : LeanIn.Runtime.Executor cap)`,
+  `def startWithRecoveryClock {cap : Nat} (e : LeanIn.Runtime.Executor cap)`,
+  `def verifyWorker`, `def registerHandler` and `def unregisterHandler` occurs
+  positively in `Client.lean`, `namespace Nats.Transport.LeanIn.WorkerEngine`,
+  `def startOn {cap : Nat} (e : LeanIn.Runtime.Executor cap)`,
+  `Runtime.connectPinned` and `currentOwnerLane?` occur positively in
+  `Dispatch.lean`, and `Client.registerHandler` and `Client.unregisterHandler`
+  occur positively in `Service.lean` (`engine-entry-anchors-present`). Each
+  absence relation holds only when every named literal's count is zero in its
+  named file; each retained-anchor relation holds only when every named
+  literal's count is positive in its named file; relation detail reports the
+  per-literal counts.
 
-**Why:** the migration replaces the per-home mutex/condvar mailboxes, the
-`Task.Sync.Channel` control/return/shared/pull channels, the wake `Join` slot
-and its helpers, and the paired shared/pull slot cells with the lane-handoff
-primitives in `Dispatch.lean`, while `Service.lean` keeps only its non-handoff
-synchronization. Checking literal absence in both owned source files, with
-retained public anchors found by the same detector in the same run, makes
-residual replaced machinery observable while proving the reader sees present
-code; `Service.lean`'s non-handoff `Std.Condvar` occurrences are excluded from
-the Dispatch-only condvar assertion.
+**Why:** the retired scaffolding must be absent from the three owned sources
+while the retained facades and the new worker-connection entry surface are
+visibly present under the same detector in the same run; a source file deleting
+the module cannot satisfy an absence relation because the retained controls
+fail, and a residual old route or engine remains observable.
 
-**Reachability (`red` at `9741d244888c7fb2ca4c12dcf5a937243497279c`).** The
-scenario's own `Then` absence assertions must fail at the item base because the
-base `Dispatch.lean` contains the replaced machinery, while the affirmative
-control must pass on the same base bytes. The new selector additions use only
-the existing contract-driver helpers; an isolated `git archive` copy of that
-revision with the base `ContractDispatch.lean` plus only the new `hoff-source`
-selector block and `| ["hoff-source"] => runHoffSource` arm must compile with
-exit `0` and run `hoff-source` with exit `1`: the five absence relations fail
-on the base `Dispatch.lean` tokens while `retained-anchors-present` passes
-(`5 of 6 relations failed`). No staged cut is required because the item base
-is the unfixed state.
+**Reachability (`red` at `3f69edd758174f200203a3a1977a2c51feb79821`).** The
+intended boundary — the three source files as read from the package root —
+exists at that base; the base files contain the retired scaffolding, so
+relations 1–5 fail at their absence assertions and relation 9 fails because the
+named worker-connection entry anchors are absent, while relations 6–8 pass as
+common-anchor controls on the same base bytes:
+`WORKER-SOURCE|result|FAIL|6 of 9 relations failed`. On the per-worker engine
+all nine relations pass (`WORKER-SOURCE|result|PASS|9 relations`).
 
-### cleanup-fault — a bound-worker cleanup failure is retained for post-close observation and drained once
+### cleanup-fault — retired
 
-The `cleanup-fault` selector prints one `CLEANUP-FAULT|<relation>|PASS|…` or
-`CLEANUP-FAULT|<relation>|FAIL|…` line per relation and ends with
-`CLEANUP-FAULT|result|PASS|<n> relations` or
-`CLEANUP-FAULT|result|FAIL|<failed> of <n> relations failed`. It exits `0` when
-every relation holds, `1` when a relation fails, and `2` when the run could not
-reach its observations (a setup failure before the scenario operations run).
-No broker or external network is contacted: the driver pairs one dedicated
-carrier-loop episode with an in-process scripted loopback TCP peer that
-completes the handshake and keeps the connection open until the episode
-closes, and uses the internal `NatsTransport.S3Gate` cleanup-failure test
-fixture to place a controlled bound-worker cleanup failure after close.
-
-Focused runs, from the repository root:
-
-```sh
-nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
-nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch cleanup-fault'
-```
-
-- **Actor:** a dispatch library consumer using the public `Episode` surface,
-  with the internal S3Gate test fixture arming a controlled cleanup failure.
-- **Boundary:** public `Nats.Transport.LeanIn.Dispatch.start`,
-  `Episode.subscribeWithHandler` (`.bound`), `Episode.close`,
-  `Episode.waitClosed`, and `Episode.takeWorkerCleanupFaults`; the S3Gate seam
-  is internal test support, not a documented supported interface; no private
-  `Dispatch` state or Mpsc internals are observed.
-- **Given:** an in-process scripted loopback TCP peer completes the handshake
-  and keeps the connection open; the driver starts one episode, subscribes a
-  bound subject (recording its returned sid), arms one S3Gate worker-cleanup
-  failure with the fixed message
-  `transport-leanin controlled worker cleanup failure` and holds its release
-  promise, calls public `Episode.close`, observes public `Episode.waitClosed`
-  returning `ExitCause.bodyEnded` while the cleanup task is still pending, and
-  calls `Episode.takeWorkerCleanupFaults` before release, receiving `[]`.
-- **When:** the driver resolves the armed release promise, then polls
-  `Episode.takeWorkerCleanupFaults` with bounded retries (expiry leaves the
-  sampled drain judged by the relation, never a setup-only failure) until it
-  returns a nonempty list, and immediately calls
-  `Episode.takeWorkerCleanupFaults` once more.
-- **Then:** the first nonempty drain returns exactly one `SubscriptionFault`
-  whose `sid` equals the subscribed sid and whose `message` equals the armed
-  failure message (`fault-retained-after-close`); the immediately following
-  second drain returns `[]` (`second-drain-empty`); and `Episode.close` completed
-  with `Episode.waitClosed` returning `ExitCause.bodyEnded` before the release
-  was resolved, with the pre-release drain empty (`close-nonblocking`).
-  Relation operands are bound by the public struct fields and sid/message value
-  equality, never printed text.
-
-**Why:** a bound handler worker's shutdown runs on a background task so a
-pending cleanup failure does not block terminal close or `waitClosed`; the
-failure must remain observable after close through the public retained ledger,
-scoped to the subscription's sid with its typed message, and a drain must
-return each retained fault exactly once without replay. Comparing the drained
-fault struct's sid and message with the subscribed sid and armed message, the
-following drain with the empty list, and the pre-release drain with the
-already-returned body-ended `waitClosed` makes a blocking close, a lost or
-misfiled cleanup fault, or a replaying drain observable at the public episode
-surface.
-
-**Reachability (`new surface` at
-`9741d244888c7fb2ca4c12dcf5a937243497279c`).** The intended external boundary —
-`Episode.takeWorkerCleanupFaults` and the S3Gate cleanup-failure fixture — is
-genuinely absent at that base under any name, so there is no pre-change
-observation and no reconstructed cut. Base observation with portable
-repo-root commands:
-
-```sh
-BASE=$(mktemp -d)
-git archive 9741d244888c7fb2ca4c12dcf5a937243497279c packages/transport-leanin/NatsTransport | tar -x -C "$BASE"
-for term in 'takeWorkerCleanupFaults' 'armWorkerCleanupFailure' 'takeWorkerCleanupFailure'; do printf '%s=' "$term"; grep -RIn -- "$term" "$BASE/packages/transport-leanin/NatsTransport" | wc -l; done
-grep -RInE 'def Episode|def waitClosed|Service\.start|def arm' "$BASE/packages/transport-leanin/NatsTransport"
-grep -RInE 'takeWorkerCleanup|cleanupFault|CleanupFault|workerCleanup|postClose|post-close' "$BASE/packages/transport-leanin/NatsTransport" || true
-```
-
-The extraction, absence loop, control search and equivalent-exposure check must
-each exit `0`; all three absence counts must be zero, and the control search
-must find retained declarations including `Episode`, `waitClosed`,
-`Service.start` and the S3Gate `arm` route (along with any substring matches
-for related retained declarations). The equivalent-exposure search must print
-no lines: base `Episode`, `PullSubscription` and `S3Gate` expose no public
-post-close worker-cleanup fault accessor (`observeSubscription` requires the
-live owner control lane and `waitClosed` observes the terminal `ExitCause`, not
-cleanup-fault records), and `S3Gate` exposes only `arm` and `take`.
+The bound-worker cleanup-fault accessor and its `S3Gate` worker-cleanup fixture
+are not part of the dispatch `Episode` surface: the per-worker connection
+engine exposes no post-close worker-cleanup fault ledger, and
+`NatsTransport.S3Gate` retains only the publication/fault `Gate`/`arm`/`take`
+internal test support for the service publication and fault fixtures. The
+`cleanup-fault` selector is not a contract and is not invoked.
 
 ### pull-close — an accepted pull delivery remains readable after unsubscribe or episode close
 
@@ -1376,8 +1335,9 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   `Episode.waitClosed`, with an in-process scripted loopback TCP peer. No
   private dispatch queue or handoff internals are observed.
 - **Given:** in each case a fresh episode and scripted loopback peer; the peer
-  delivers one exact payload for the subscribed sid once the pull home is ready
-  for owner delivery (without a take having consumed it), and public
+  delivers one exact payload for the subscribed sid once the pull registration
+  accepts the delivery through the worker connection engine (without a take
+  having consumed it), and public
   `Episode.flush` plus bounded `Episode.observeSubscription` re-reads confirm
   the accepted delivery as `received = 1`, `delivered = 1`, `queued = 0`,
   `inFlight = true` bound to the subscribed sid; bounded wait expiry leaves the
@@ -1405,16 +1365,16 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   value, never printed text.
 
 **Why:** the supported pull protocol is `take` -> `ack` -> `take`: closing or
-unsubscribing a pull home must seal admission so no new head is accepted, an
-already accepted in-flight delivery must remain readable by `take` before
-closure is observed, and the public `ack` call must complete before the next
-`take` may observe `none`. `ack` updates the caller-side unacked bookkeeping
-and sends a best-effort owner event when possible; ack completion proves only
-that the public `ack` call completed before the next take, not that a closed
-owner processed `.homeDone`. A close that destroys residual data, drops the
-accepted item, refuses the acknowledged close, or returns the item twice would
-strand or duplicate an accepted payload; the two cases distinguish unsubscribe
-from terminal episode close at the public pull surface.
+unsubscribing a pull subscription must seal admission so no new head is
+accepted, an already accepted in-flight delivery must remain readable by `take`
+before closure is observed, and the public `ack` call must complete before the
+next `take` may observe `none`. `ack` completes the caller's acknowledgement
+through the worker connection engine before the subscription admits its next
+delivery, so ack completion proves that the public `ack` call completed before
+the next take. A close that destroys residual data, drops the accepted item,
+refuses the acknowledged close, or returns the item twice would strand or
+duplicate an accepted payload; the two cases distinguish unsubscribe from
+terminal episode close at the public pull surface.
 
 **Reachability (`red` from isolated reconstruction).** The pull boundary
 exists at the item base `9741d244888c7fb2ca4c12dcf5a937243497279c`, where the old
@@ -1426,6 +1386,115 @@ and the first take returns `none` instead of the payload (so the payload and
 dependent ack/following-take relations fail at their own `Then`); that
 reconstruction observation is recorded externally, and no reconstructed cut
 exists in the repository.
+
+### WC9 — pull take and ack are worker-bound and refuse off-worker or unbound callers
+
+The `pull-worker` selector prints one `PULL-WORKER|<relation>|PASS|…` or
+`PULL-WORKER|<relation>|FAIL|…` line per relation and ends with
+`PULL-WORKER|result|PASS|5 relations` or
+`PULL-WORKER|result|FAIL|<failed> of 5 relations failed`. It exits `0` when
+every relation holds, `1` when a relation fails, and `2` when the run could not
+reach its observations (a setup failure before the relation operations run).
+No broker or external network is contacted: each relation pairs a fresh
+episode on worker A with a fresh in-process scripted loopback TCP peer served on
+its own host lane from the existing pull peer fixture that greets with `INFO`,
+answers handshake and flush `PING` with `PONG`, records the pull subscription's
+`SUB` sid and delivers one exact payload (`pull-worker-accepted-payload`) for
+that sid.
+
+Focused runs, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-dispatch'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch pull-worker'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch pull-close'
+```
+
+- **Actor:** a dispatch library consumer driving the public `Episode` and
+  `PullSubscription` surface across two distinct worker lanes A and B (each on
+  its own single-worker executor, persistent carrier loop and dedicated OS
+  thread, with a fresh peer-host lane per relation), plus a synthetic public
+  `Task.Ctx.unbound cancel push` step carrying no worker lane identity.
+- **Boundary:** public `Nats.Transport.LeanIn.Dispatch.start`,
+  `Episode.subscribePull`, `Episode.observeSubscription`, `Episode.flush`,
+  `PullSubscription.take`, `PullSubscription.ack`,
+  `PullSubscription.unsubscribe`, `Episode.close` and `Episode.waitClosed`; no
+  engine, mailbox or registration internals are observed.
+- **Given:** in each relation a fresh episode and pull subscription on worker A
+  and a fresh scripted loopback peer; the peer delivers one exact payload once
+  the pull registration accepts the delivery through worker A's connection
+  engine, and public `Episode.flush` plus bounded `Episode.observeSubscription`
+  re-reads confirm the accepted delivery as `received = 1`, `delivered = 1`,
+  `queued = 0`, `inFlight = true` bound to the peer-recorded sid. Bounded
+  watches are setup and pacing bounds only; their expiry leaves the sampled
+  operation outcome to the relation.
+- **When:** each relation starts from its own fresh accepted delivery. Relation
+  1 calls public `PullSubscription.take` from worker B, then calls
+  `PullSubscription.take` on worker A. Relation 2 calls `pull take` on worker A,
+  calls `PullSubscription.ack` from worker B, re-reads
+  `Episode.observeSubscription` on worker A, then calls `ack` on worker A,
+  withdraws with `PullSubscription.unsubscribe` on worker A and calls `take`
+  once more on worker A. Relation 3 steps public `PullSubscription.take` under
+  a public `Task.Ctx.unbound cancel push` context, then calls `take` on worker
+  A. Relation 4 calls `take` on worker A, steps public `PullSubscription.ack`
+  under the unbound context, re-reads `observeSubscription` on worker A, then
+  calls `ack` on worker A, withdraws with `PullSubscription.unsubscribe` and
+  calls `take` once more on worker A. Relation 5 runs on worker A alone: calls
+  `take`, calls `ack`, withdraws with `unsubscribe` and calls `take` once more.
+  Every relation closes and awaits its episode through public `Episode.close`
+  and `Episode.waitClosed`.
+- **Then:** the refusal relations bind the returned error constructor and the
+  unchanged delivery state, never printed text:
+  `pull-off-worker-take-refused` holds when the off-worker take from worker B
+  returns typed `.error .wrongWorker`, the accepted delivery remains
+  unconsumed, and the subsequent on-worker take on worker A returns
+  `.ok (some message)` with payload bytes equal to the delivered payload;
+  `pull-off-worker-ack-refused` holds when the on-worker take returns the exact
+  payload, the off-worker ack from worker B returns typed `.error .wrongWorker`,
+  the observation on worker A still reports `received = 1`, `delivered = 1`,
+  `queued = 0`, `inFlight = true`, the on-worker ack returns `.ok ()`, the
+  on-worker unsubscribe returns `.ok ()`, and the following on-worker take
+  returns `.ok none`; `pull-unbound-take-refused` holds when the take stepped
+  under `Task.Ctx.unbound` returns typed `.error .workerUnbound`, the accepted
+  delivery remains unconsumed, and the subsequent on-worker take returns the
+  exact payload; `pull-unbound-ack-refused` holds when the take on A returns
+  the exact payload, the ack stepped under `Task.Ctx.unbound` returns typed
+  `.error .workerUnbound`, the observation still reports `inFlight = true`
+  with the accepted counts, the on-worker ack returns `.ok ()`, the on-worker
+  unsubscribe returns `.ok ()`, and the following on-worker take returns
+  `.ok none`; and the preservation control
+  `pull-on-worker-take-ack-preserved` holds when the on-worker take returns
+  `.ok (some message)` with payload bytes equal to the delivered payload, the
+  on-worker ack returns `.ok ()`, the on-worker unsubscribe returns `.ok ()`,
+  and the following on-worker take returns `.ok none`. Payload bytes, `ack`
+  results, `Option` constructors and typed error constructors are compared by
+  value.
+
+**Why:** worker identity is read at the pull handle's use site from
+`Ctx.currentOwnerLane?`: a context with no worker lane fails loudly with the
+typed `Dispatch.Error.workerUnbound`, and a handle used on another worker is
+refused with typed `Dispatch.Error.wrongWorker` before the operation reads or
+consumes the accepted mailbox, changes `inFlight`, or submits an owner command.
+An unbound call that silently acted, or an off-worker call that returned the
+payload or completed the ack, would let another worker drive a pull handle it
+does not own; the on-worker control in the same selector pins the preserved
+`take` -> `ack` -> withdraw protocol alongside the four refusals.
+
+**Reachability (`red` at `3f69edd758174f200203a3a1977a2c51feb79821`).** The
+public pull boundary exists at that base, where `PullSubscription.take` and
+`ack` return plain `Task.Async` with no worker-lane check and no error channel.
+On the isolated base archive the selector exits `1` with
+`PULL-WORKER|result|FAIL|4 of 5 relations failed`: `pull-off-worker-take-refused`
+and `pull-unbound-take-refused` fail at their own `Then` because the base take
+returns `.ok (some message)` carrying the accepted payload instead of a typed
+refusal and consumes the delivery; `pull-off-worker-ack-refused` and
+`pull-unbound-ack-refused` fail at their own `Then` because the base ack
+returns `.ok ()` and clears `inFlight` instead of returning the typed refusal;
+`pull-on-worker-take-ack-preserved` passes as the on-worker control on the same
+base bytes. On the per-worker engine all five relations pass
+(`PULL-WORKER|result|PASS|5 relations`), and the `pull-close` selector remains
+green at its eight relations on both the base archive and the per-worker
+engine.
 
 ### return-queued — a second return is admitted while a batch is held and processed after release
 
@@ -1452,7 +1521,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   `Episode.sendReturn`, `Episode.flush`, `Episode.close`, and
   `Episode.waitClosed`; the public `ReturnItem` fields (`correlation`,
   `publications`, `outcome` including the completion callback, `commit`,
-  `fail`, `beforePublication`); no private Mpsc or queue access.
+  `fail`, `beforePublication`); no engine-internal queue or batch state.
 - **Given:** an in-process scripted loopback peer completes the handshake,
   answers flush `PING` with `PONG` and ignores return publications; the first
   `ReturnItem` has one publication, an `.ack` outcome, a `commit` callback that
@@ -1480,18 +1549,19 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   callback order is `["first", "second"]`. Public outcomes, Join states and the
   recorded order are compared by value, never printed text.
 
-**Why:** the return lane accepts another return item while the owner's active
-batch is held, and the owner must keep draining controls and read events so a
-public flush completes and the connection stays live; the active batch must
-still be the only processed batch, so the queued second completion cannot run
-before the gate is released, and release processes the first commit before the
-second completion. The public-operation outcome distinguishes a typed
-`Dispatch.Error` refusal from a bound-expiry watchdog result; a typed refusal
-is a wrong result, not a timeout, and fails the liveness relation. A return
-lane that refused admission while held, an owner loop that blocked on the held
-publication seam, a premature second completion, or a release that processed
-the queued return before the active batch would fail one of the four relations
-at the public episode surface.
+**Why:** the return admission path accepts another return item while the
+connection worker's ordered publication batch is held, and the worker keeps
+processing controls and read events so a public flush completes and the
+connection stays live; the active batch must still be the only processed batch,
+so the queued second completion cannot run before the gate is released, and
+release processes the first commit before the second completion. The
+public-operation outcome distinguishes a typed `Dispatch.Error` refusal from a
+bound-expiry watchdog result; a typed refusal is a wrong result, not a timeout,
+and fails the liveness relation. A return path that refused admission while
+held, a connection worker that blocked on the held publication seam, a
+premature second completion, or a release that processed the queued return
+before the active batch would fail one of the four relations at the public
+episode surface.
 
 **Reachability (behavior preservation at item base; assertion red via staged
 cut).** The public Episode return boundary exists at the item base
