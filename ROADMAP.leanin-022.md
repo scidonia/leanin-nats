@@ -588,6 +588,38 @@ consumption edge).
           ]
         }
       ]
+    },
+    {
+      "revision": 6,
+      "source": "#proposal",
+      "reason": "M1 imports LeanIn.Async for compiled async def machines, which reserves the callback keyword globally; Client.lean's WorkerEngine.HandlerCallback binder (declaration, one use, docstring) needs a minimal source-compatible rename, so M1 owns Client.lean for it (F1 lands after M1 and renames the file)",
+      "changes": [
+        {
+          "item": "M1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractDispatch.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/DispatchPeers.lean",
+            "packages/transport-leanin/tests/L7-dispatch-model.contract.md",
+            "packages/transport-leanin/README.md",
+            "docs/architecture.md",
+            "code_map/boundaries.md"
+          ],
+          "to": [
+            "packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractDispatch.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/DispatchPeers.lean",
+            "packages/transport-leanin/tests/L7-dispatch-model.contract.md",
+            "packages/transport-leanin/README.md",
+            "docs/architecture.md",
+            "code_map/boundaries.md",
+            "packages/transport-leanin/NatsTransport/LeanIn/Client.lean"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/leanin-022",
@@ -832,7 +864,8 @@ consumption edge).
         "packages/transport-leanin/tests/L7-dispatch-model.contract.md",
         "packages/transport-leanin/README.md",
         "docs/architecture.md",
-        "code_map/boundaries.md"
+        "code_map/boundaries.md",
+        "packages/transport-leanin/NatsTransport/LeanIn/Client.lean"
       ],
       "overlap": "advisory",
       "overlapNote": "packages/transport-leanin/README.md, docs/architecture.md and code_map/boundaries.md are shared with F1 and W1 as distinct reader-page edits (advisory: no shared construct and different paragraphs); Dispatch.lean is shared only with U1 (dependsOn U1) and S1/W2 (which depend on M1), so no serialize class is needed",
