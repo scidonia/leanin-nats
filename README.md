@@ -200,12 +200,21 @@ Its TLS decisions are the package's `Tls.lean` over the directly required
 Each NATS-using worker owns one born-pinned connection: `Client.startOn` starts
 it on that worker's executor through `Runtime.connectPinned`, and the worker
 connection engine in `NatsTransport/LeanIn/Dispatch.lean` serves that worker's
-client operations and durable handler registrations from it, with a
-program-owned table keyed by the calling worker's lane selecting the
-connection. `Tls.startOn` upgrades a generic `LeanIn.Net.Transport` handle to
-the verified TLS stream and `Tls.readPrefaceOn` reads the direct-TLS plaintext
-preface over the same handle and transport, while `Tls.start`, `Tls.readPreface`
-and `Tls.readPrefaceUntil` stay `PinnedClient` wrappers.
+client operations and durable handler registrations from it. Each connection
+episode runs its long-lived `Runtime.connectPinned` body as the compiled
+`PinnedConn`-carried pinned-body `async def` `connectionBody` machine with a
+spawned compiled `connectionReader`, awaiting `PinnedConn.recvAsync` and
+`PinnedConn.sendAsync` through the machine-awaitable forms; local dispatch runs
+as compiled `async def` machines, TLS runs over `Tls.Stream.transport`, and the
+outer retry loop consumes the typed `PinnedBodyExit` `.done`/`.lost` outcomes
+and re-dials per episode. There is no hand-built writer child or custom
+owner-route awaitable, and no `Channel.connect` or `PinnedClient.transport`
+fallback. A program-owned table keyed by the
+calling worker's lane selects the connection. `Tls.startOn` upgrades a generic
+`LeanIn.Net.Transport` handle to the verified TLS stream and `Tls.readPrefaceOn`
+reads the direct-TLS plaintext preface over the same handle and transport, while
+`Tls.start`, `Tls.readPreface` and `Tls.readPrefaceUntil` stay `PinnedClient`
+wrappers.
 `Config.caFile` adds a PEM trust anchor to the system roots, the caller's host is
 the name the certificate must carry, and no configuration skips verification.
 The core itself speaks no TLS. It records the carrier's verified-TLS fact and
@@ -436,8 +445,12 @@ replacement deadlines on plaintext `tcp`), `worker-local`, `worker-reconnect`
 and `worker-carriers`; the service driver has `wildcard`, `overlap`, `c2`,
 `service-without-hp4`, `wconn` and `topology`; and the dispatch driver has
 `hoff`, `shared`, `worker-source`, `pull-worker`, `hoff-owner`, `hoff-destroy`,
-`pull-close` and `return-queued`. The former `hoff-source` and `cleanup-fault`
-dispatch selectors are not part of the driver. The slow set under
+`pull-close`, `return-queued`, `compiled-loop` and `compiled-local`.
+`compiled-loop` evaluates ten relations over the elaborated
+`NatsTransport.LeanIn.Dispatch` module environment rather than source text, and
+`compiled-local` evaluates six relations over `Dispatch.lean` source. The former
+`hoff-source` and `cleanup-fault` dispatch selectors are not part of the driver.
+The slow set under
 `scripts/check-slow.sh` (`NATS_LEAN_SLOW=1`) is LeanIn's channel and client TLS
 and `wss://` selectors, the service `tls` selector and the channel `wsf` framing
 probe. The LeanIn boundary's observed coverage is the channel `tls1`–`tls8`,

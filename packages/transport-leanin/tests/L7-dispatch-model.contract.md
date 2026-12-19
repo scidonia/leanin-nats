@@ -59,7 +59,7 @@ connection the peer tore down, and the retry policy would treat them
 identically. Binding each run's parsed constructor to its initiating side makes
 that distinction observable at the public exit surface.
 
-### ar — the persistent reader keeps a mid-stream delivery stream exact and ordered
+### ar — the compiled connection reader keeps a mid-stream delivery stream exact and ordered
 
 The `ar` selector runs two cases over the same public delivery surface and
 prints one `AR|<relation>|PASS|…` or `AR|<relation>|FAIL|…` line per relation and
@@ -84,15 +84,22 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   with a `DeliveryHandler` that records each delivered `Nats.Msg`'s payload
   sequence number under a test-owned mutex — against a byte-scripted loopback
   TCP peer; no broker and no external system is contacted.
-- **Boundary:** the public delivery surface. The owner loop's persistent reader
-  (`liveReader`, issuing one `Transport.recvSized?` at a time with a
-  never-resolved stop and queueing each outcome to the owner) and the home
-  internals (cap-1 channel, one-slot handoff cell, homeDone events) are
-  implementation sites and are never asserted directly. The composition relies
-  on the byte-transport read contract: `PinnedClient.transport`'s read and
-  `recvSized?` contract keeping one read at a time
-  `leanin:LeanIn/Net/Tcp.lean:2434-2527`; the direct-TLS bounded-stall pump read
-  and the pending/sized read split retaining the unreturned suffix
+- **Boundary:** the public delivery surface. The compiled connection loop's
+  reader (`connectionReader`, a compiled `async def` pinned-body machine
+  spawned by `connectionBody` through `connectionReader.spawn`, issuing one
+  carrier read at a time through `readerTurn` and `Channel.read?` and for TCP
+  awaiting `PinnedConn.recvAsync` in the compiled `carrierRecv` machine, and
+  queueing each chunk to the owner queue through `sendOwnerEvent`) and the
+  subscription delivery internals (the per-subscription mailbox, its
+  dispatcher task and in-flight delivery state) are implementation sites and
+  are never asserted directly. The composition relies on the carrier read
+  contract: the compiled reader issuing one read at a time
+  (`NatsTransport/LeanIn/Dispatch.lean:4341`, `:4368`), the compiled
+  `carrierRecv` machine's `PinnedConn.recvAsync` machine-await on the
+  connection owner lane (`NatsTransport/LeanIn/Dispatch.lean:1330-1334`), and
+  `Channel.read?`'s per-carrier read paths
+  (`NatsTransport/LeanIn/Dispatch.lean:1581`); the direct-TLS bounded-stall
+  pump read and the pending/sized read split retaining the unreturned suffix
   `NatsTransport/LeanIn/Tls.lean:411, :453-467, :567`; `ReadSlot.close`
   resolving waiters without consuming data
   `leanin:LeanIn/Net/Transport.lean:456-465`; and the
@@ -122,18 +129,19 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   bytes are gated by its own socket flow, never by sleeps or elapsed time; a
   timeout is a watchdog that turns a hang into a failure, never the `Then`.
 
-**Why:** the live owner loop reads through one persistent reader task that
-issues one `Transport.recvSized?` at a time with a never-resolved stop and
-queues each outcome to the owner in append order; a control wake never stops or
-re-issues a read, so bytes arriving across a control event stay in the
-carrier's read slot and are drained before `Session.feed` sees a later outcome.
-A delivery path that drops or duplicates queued frames while offering them to a
-bound home, or whose reader fails to drain the retained suffix before feeding
-the next outcome, loses or repeats sequence numbers across the control event.
-Comparing the handler's delivered sequence with the peer's sent sequence across
-a control event that crosses that boundary makes lost, duplicated or reordered
-delivery observable at the public surface without asserting the internal reader
-state.
+**Why:** the compiled `connectionReader` loop issues one carrier read at a time
+— `readerTurn` through `Channel.read?`, and for TCP the compiled `carrierRecv`
+machine awaiting `PinnedConn.recvAsync` on the connection owner lane — and
+queues each chunk to the owner queue through `sendOwnerEvent` in append order;
+a control wake never stops or re-issues a read, so bytes arriving across a
+control event remain in the in-flight read or queued to the owner and are fed
+to `Session.feed` in order. A delivery path that drops or duplicates queued
+frames while offering them to a bound handler, or whose reader fails to retain
+the in-flight read outcome or the carrier suffix before feeding the next chunk,
+loses or repeats sequence numbers across the control event. Comparing the
+handler's delivered sequence with the peer's sent sequence across a control
+event that crosses that boundary makes lost, duplicated or reordered delivery
+observable at the public surface without asserting the internal reader state.
 
 - **Case 2 — an ungated frame sent across a control wake is not lost:**
   - **Actor:** the same test caller driving the public episode delivery surface
@@ -141,9 +149,10 @@ state.
     records each delivered payload and parks once on `ParkGate`, and B on
     `dispatch.ar.ungated.b` with a recording handler — against a byte-scripted
     loopback TCP peer; no broker and no external system is contacted.
-  - **Boundary:** the same public delivery surface. The parked one-in-flight
-    handoff, the persistent reader's outcome queue, and the owner loop's drain
-    are implementation sites and are never asserted directly.
+  - **Boundary:** the same public delivery surface. The parked subscription's
+    one-in-flight delivery state, the compiled `connectionReader` loop's chunk
+    hand-off to the owner queue, and the owner loop's drain are implementation
+    sites and are never asserted directly.
   - **Given:** one controlled loopback listener on an OS-chosen port; the peer
     greets with one `INFO`, answers the handshake `PING` with `PONG`, and
     records both subscriptions' `SUB` lines; once both subscriptions are
@@ -167,18 +176,19 @@ state.
     sleep or elapsed time, and a timeout is a watchdog that turns a hang into a
     failure, never the `Then`.
 
-**Why (Case 2):** a control wake does not race the read: the persistent reader
-keeps its one `Transport.recvSized?` in flight across the wake with a stop that
-is never resolved, and the owner drains queued read outcomes in append order.
-Bytes that complete the in-flight read while the owner handles the flush
-control are queued and must not vanish before `Session.feed`; on direct TLS, a
-sized read's unreturned suffix stays in the pending buffer, and a close resolves
-parked waiters without consuming data. Sending the next frame for a parked
-subscription ungated across that wake puts bytes inside the wake window, so a
-read loop that discards or duplicates bytes across that window loses the frame
-while the gated Case 1 pacing stays green; comparing A's recorded sequence with
-the sent sequence after release makes that loss observable at the public
-delivery surface.
+**Why (Case 2):** a control wake does not race the read: the compiled
+`connectionReader` loop keeps its one carrier read in flight across the wake
+through `readerTurn` and the compiled `carrierRecv` machine's
+`PinnedConn.recvAsync` await, and the owner drains queued `.bytes` events from
+the owner queue in append order. Bytes that complete the in-flight read while
+the owner handles the flush control are queued and must not vanish before
+`Session.feed`; on direct TLS, a sized read's unreturned suffix stays in the
+pending buffer, and a close resolves parked waiters without consuming data.
+Sending the next frame for a parked subscription ungated across that wake puts
+bytes inside the wake window, so a read loop that discards or duplicates bytes
+across that window loses the frame while the gated Case 1 pacing stays green;
+comparing A's recorded sequence with the sent sequence after release makes that
+loss observable at the public delivery surface.
 
 ### ha — a parked handler yields the connection worker so sibling delivery and flush continue
 

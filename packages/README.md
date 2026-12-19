@@ -80,7 +80,16 @@ list (full list: `scripts/check.sh:74-124,269-289`), leaving its TLS and
 NATS-using worker owns one born-pinned connection started by `Client.startOn`
 on that worker's executor through `Runtime.connectPinned`; the worker
 connection engine serves that worker's client operations and durable handler
-registrations. The five service entry points — `start`,
+registrations. Each connection episode runs its long-lived
+`Runtime.connectPinned` body as the compiled `PinnedConn`-carried pinned-body
+`async def` `connectionBody` machine with a spawned compiled `connectionReader`,
+awaiting `PinnedConn.recvAsync` and `PinnedConn.sendAsync` through the
+machine-awaitable forms; local dispatch runs as compiled `async def` machines,
+TLS runs over `Tls.Stream.transport`, and the outer retry loop consumes the
+typed `PinnedBodyExit` `.done`/`.lost` outcomes and re-dials per episode. There
+is no hand-built writer child or custom owner-route awaitable, and no
+`Channel.connect` or `PinnedClient.transport` fallback.
+The five service entry points — `start`,
 `startMachine`, `startWildcard`, `startQueueGroup` and `startMachineQueueGroup`
 — are in this tree: each registers durable subscriptions on the supplied
 client's worker connection over `tcp` or `tls` and serves the core responder
@@ -98,9 +107,12 @@ selectors. The client driver's focused `worker-local`, `worker-reconnect` and
 `worker-carriers` selectors and the service driver's `wconn`, `topology`,
 `wildcard`, `overlap`, `c2` and `service-without-hp4` selectors are non-default
 focused commands; the dispatch driver's focused `hoff`, `shared`,
-`worker-source`, `pull-worker`, `hoff-owner`, `hoff-destroy`, `pull-close` and
-`return-queued` selectors are likewise non-default, and the former `hoff-source`
-and `cleanup-fault` selectors are not part of the driver.
+`worker-source`, `pull-worker`, `hoff-owner`, `hoff-destroy`, `pull-close`,
+`return-queued`, `compiled-loop` and `compiled-local` selectors are likewise
+non-default. `compiled-loop` evaluates ten relations over the elaborated
+`NatsTransport.LeanIn.Dispatch` module environment rather than source text, and
+`compiled-local` evaluates six relations over `Dispatch.lean` source. The
+former `hoff-source` and `cleanup-fault` selectors are not part of the driver.
 `NatsTransport/LeanIn/JetStream.lean` supplies the JetStream adapter, and
 `packages/transport-leanin/README.md` states the current interface.
 

@@ -21,7 +21,7 @@ channel and client still accept all four).
 | `NatsTransport/LeanIn/Channel.lean` | the one socket value: `Endpoint`, `connect`, `read?`, the cancelable `readCancelable?`, `write` and `close` over the pinned LeanIn TCP client, this package's verified TLS stream and the shared WebSocket layer |
 | `NatsTransport/LeanIn/WebSocket.lean` | the WebSocket session over a LeanIn transport: the shared handshake, response-head parsing, frames, message reassembly and bounds, and the Socket-pattern byte-stream view (`read?`, `readWith?`, `write`, `flush`, `peerCloseInfo?`, `stream`) over the same client |
 | `NatsTransport/LeanIn/Client.lean` | the public client: `Config`, `startOn`, the error, lifecycle and subscription vocabulary, and the worker-bound public operations forwarded to the worker connection engine |
-| `NatsTransport/LeanIn/Dispatch.lean` | the worker connection engine (one born-pinned connection per worker over `Runtime.connectPinned`, carrier adapter, session state, reconnect and handler runtime), the retained bounded `Handoff` primitive, and the `Episode`/`PullSubscription` facade with read-only subscription observation |
+| `NatsTransport/LeanIn/Dispatch.lean` | the worker connection engine (one born-pinned connection per worker over `Runtime.connectPinned`, its long-lived body and spawned reader compiled `PinnedConn`-carried `async def` machines with `PinnedConn.recvAsync`/`sendAsync` awaits, compiled local-dispatch `async def` machines, carrier adapter over the same connection for all four schemes, session state, reconnect and handler runtime), the retained bounded `Handoff` primitive, and the `Episode`/`PullSubscription` facade with read-only subscription observation |
 | `NatsTransportLeanInTest/` | the loopback TCP smoke, the controlled peers and fixtures, and the five non-default contract drivers: channel, client, service, dispatch and JetStream |
 | `tests/` | the channel, client, service, dispatch and JetStream contracts, one file per carrier or lifecycle family where it applies |
 
@@ -269,8 +269,15 @@ connection: the session state, mailboxes, pending request/reply and flush
 waiters, fetch counter, recoverable events, reconnect state, drain, terminal
 latch and offline publish buffer live in that engine
 (`NatsTransport/LeanIn/Dispatch.lean`), and every public operation forwards to
-it. A write is written whole before that transition's next effect, and no
-second writer can appear between them. Deliveries go to the mailbox of the sid
+it. Its connection episodes run their long-lived `Runtime.connectPinned` body as
+the compiled `PinnedConn`-carried `async def` `connectionBody` machine with a
+spawned compiled `connectionReader`, awaiting `PinnedConn.recvAsync` and
+`PinnedConn.sendAsync` through the machine-awaitable forms; local dispatch runs
+as compiled `async def` machines, TLS runs over `Tls.Stream.transport`, and the
+outer retry loop consumes the typed `PinnedBodyExit` `.done`/`.lost` outcome
+per episode and re-dials on a loss. A write is written whole before that
+transition's next effect, and no second writer can appear between them.
+Deliveries go to the mailbox of the sid
 they name; session reports go to one event mailbox; both are unbounded FIFOs.
 A program-owned table keyed by the calling step's worker lane stores the
 worker's live connection handle and selects it for client operations that
@@ -453,14 +460,25 @@ publication and completion, flush, close and terminal wait — is forwarded to
 that engine on the connection's worker. An operation from the wrong worker or
 with no worker-lane identity is refused by the engine, and a worker that
 already owns a live connection refuses a second start. The engine owns the one
-born-pinned connection per worker over `Runtime.connectPinned`, its carrier
-adapter for `tcp`, `ws`, `tls` and `wss` over the bridge, the session state,
-pending request/reply state, subscription queues and reconnect through the
-typed episode exit; there is no separate per-episode `ByteTransport`, owner
-loop, subscription home pool or cross-lane return/control handoff machinery. A
-persistent reader feeds read outcomes to `Session.feed` in arrival order;
-transport loss or a protocol/feed failure ends the episode through the typed
-retry path.
+born-pinned connection per worker over `Runtime.connectPinned`, whose long-lived
+body runs as the compiled `PinnedConn`-carried `async def` `connectionBody`
+machine with a spawned compiled `connectionReader`; its carrier adapter for
+`tcp`, `ws`, `tls` and `wss` runs over that episode's one `PinnedConn`, with
+reads and writes awaiting `PinnedConn.recvAsync` and `PinnedConn.sendAsync`
+through the machine-awaitable forms, TLS running over `Tls.Stream.transport`,
+and no `Channel.connect` or `PinnedClient.transport` fallback. The engine also
+holds the session state, pending request/reply state, subscription queues and
+reconnect through the typed `PinnedBodyExit` exit; there is no separate
+per-episode `ByteTransport`, hand-written owner loop, subscription home pool or
+cross-lane return/control handoff machinery, and no hand-built writer child
+(`bridgeWriter`, `WriterQueue`, `BridgeCommand`) or custom owner-route awaitable
+(`ownerIO`, `PinnedConn.awaitLeaf`). Local dispatch — handler dispatch and
+publications, fetch receive and drain, pull drain and pump, the effect walk,
+establishment, replacement replay and `finishOwner` — runs as compiled
+`async def` machines. The spawned compiled `connectionReader` feeds read
+outcomes to `Session.feed` in arrival order; transport loss or a protocol/feed
+failure ends the episode and the outer retry loop consumes the typed
+`PinnedBodyExit` `.done`/`.lost` outcome and re-dials per episode.
 
 **The bounded handoff surface.** The retained public opaque
 `Nats.Transport.LeanIn.Dispatch.Handoff (α γ : Type)` is a bounded data/control
@@ -631,14 +649,24 @@ handler execution and sibling progress, pull queue observation and ordering,
 per-subscription fault scoping, queue-group distribution, end-to-end
 per-subscription ordering over a real broker, and the distinct connection exit
 causes. The dispatch driver's focused additional selectors are `hoff`, `shared`,
-`worker-source`, `hoff-owner`, `hoff-destroy`, `pull-close`, `pull-worker` and
-`return-queued`: they cover the public bounded `Handoff` surface, shared-affinity
-delivery on the connection's worker, the source-level absence of the retired
-scaffolding, pull readability after close, worker-bound pull take/ack refusal,
-and queued return processing while an engine batch is held. `scripts/check.sh`
+`worker-source`, `hoff-owner`, `hoff-destroy`, `pull-close`, `pull-worker`,
+`return-queued`, `compiled-loop` and `compiled-local`: they cover the public
+bounded `Handoff` surface, shared-affinity delivery on the connection's worker,
+the source-level absence of the retired scaffolding, pull readability after
+close, worker-bound pull take/ack refusal, queued return processing while an
+engine batch is held, the compiled pinned-body connection loop and the compiled
+local-dispatch machines. `compiled-loop` evaluates ten relations over the
+elaborated `NatsTransport.LeanIn.Dispatch` module environment — its constant
+table, declaration kinds, types and expression terms — rather than source text:
+the compiled `async def` families' entry, `.St`, `.step` and `.run`, pinned
+`recvAsync`/`sendAsync` awaits, the typed `PinnedBodyExit` exit, carrier and TLS
+links, retired absence and detector controls; `compiled-local` evaluates six
+relations over `Dispatch.lean` source: the compiled local-dispatch machines and
+their call bindings, the retired owner-path CPS partial definitions' absence,
+and retained controls. `scripts/check.sh`
 builds all five drivers and runs the dispatch selectors `ar`, `ha`, `hc`, `hb`,
 `hw`, `hf`, `hq`, `hd` and `ec` and the service `service`, `machine`, `drain`
-and `failure` selectors by default; `tls` is in the slow set. The eight focused
+and `failure` selectors by default; `tls` is in the slow set. The ten focused
 dispatch selectors above are available as named commands on the dispatch driver
 and are not wired into that default selector list.
 
@@ -752,10 +780,13 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 The dispatch driver's selectors are `ar`, `ha`, `hc`, `hb`, `hw`, `hf`, `hq`,
 `hd` and `ec`; all nine run in `scripts/check.sh`'s default
 `leanin-nats-transport` gate. Its focused additions are `hoff`, `shared`,
-`worker-source`, `pull-worker`, `hoff-owner`, `hoff-destroy`, `pull-close` and
-`return-queued`; they are named commands on the same driver, are not wired into
+`worker-source`, `pull-worker`, `hoff-owner`, `hoff-destroy`, `pull-close`,
+`return-queued`, `compiled-loop` and `compiled-local`; they are named commands
+on the same driver, are not wired into
 `scripts/check.sh`, and have their focused commands in
-`tests/L7-dispatch-model.contract.md`. The former `hoff-source` and
+`tests/L7-dispatch-model.contract.md`. `compiled-loop` checks ten relations over
+the elaborated `NatsTransport.LeanIn.Dispatch` module environment and
+`compiled-local` checks six relations over `Dispatch.lean` source. The former `hoff-source` and
 `cleanup-fault` selectors are not part of the driver. With no selector it
 reports the unknown-selector usage error and exits 2; every scenario is named.
 `Focused runs` commands, from the repository root:
@@ -894,14 +925,17 @@ that skips verification.
   delivery, replaced-scaffolding absence, worker-bound pull take/ack refusal,
   pull close and queued return are pinned by the dispatch driver's focused
   `hoff`, `shared`, `worker-source`, `pull-worker`, `pull-close`, `hoff-owner`,
-  `hoff-destroy` and `return-queued` selectors. The service driver's selectors
+  `hoff-destroy`, `return-queued`, `compiled-loop` and `compiled-local`
+  selectors; `compiled-loop` evaluates ten relations over the elaborated
+  dispatch module environment and `compiled-local` six relations over
+  `Dispatch.lean` source. The service driver's selectors
   are `service`, `machine`, `drain`, `failure`, `wildcard`, `overlap`, `tls`,
   `c2`, `service-without-hp4`, `wconn` and `topology`; the gate runs `service`,
   `machine`, `drain` and `failure` by default and `tls` in the slow set.
   `wconn`, `topology`, `wildcard`, `overlap`, `c2` and `service-without-hp4`
   are focused additions not in that default list. The dispatch driver's
   selectors `ar`, `ha`, `hc`, `hb`, `hw`, `hf`, `hq`, `hd` and `ec` run by
-  default; the eight focused additions above are not wired into that default
+  default; the ten focused additions above are not wired into that default
   list. The JetStream transport adapter
   (`NatsTransport/LeanIn/JetStream.lean`) provides `publishWithAck` and
   `submit`. Key-value and object/object-chunk are reached only through the
@@ -930,7 +964,8 @@ that skips verification.
   `tests/L5-client-reconnect-replay.contract.md`, `tests/L2-client-tls.contract.md`
   and `tests/L4-service.contract.md`. The dispatch driver's focused `hoff`,
   `shared`, `worker-source`, `pull-worker`, `hoff-owner`, `hoff-destroy`,
-  `pull-close` and `return-queued` selectors are also focused additions not in
+  `pull-close`, `return-queued`, `compiled-loop` and `compiled-local` selectors
+  are also focused additions not in
   that default list, with focused commands in `tests/L7-dispatch-model.contract.md`.
 - The test-only `Client.Testing.startWithFetchClock` and
   `Client.Testing.startWithRecoveryClock` constructors take the worker executor
