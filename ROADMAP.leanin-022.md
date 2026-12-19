@@ -128,16 +128,25 @@ consumption edge).
   connection. `Ctx.worker?` is scheduling metadata only; `connectPinned` and
   owner-lane guards compare `currentOwnerLane?`. LeanIn has no per-worker
   ambient environment slot today; the public machine-awaitable accessor pair
-  `Async.worker?`/`Async.currentOwnerLane?` is filed as `leanin#249` (adopted
-  into LeanIn's 0.25 track as O249, PR #245, in progress; not released yet; a
-  downstream `Task.Async` accessor over the public `Ctx` works now).
+  `Async.worker?`/`Async.currentOwnerLane?` is `leanin#249`, which has landed
+  in LeanIn v0.25.0 (the tag is released), but our aligned-pin policy bumps
+  LeanIn only together with sc-http-lean's release, so the pair is not on our
+  pin yet; a downstream `Task.Async` accessor over the public `Ctx` works now.
 - Upstream LeanIn prerequisite: the public machine-awaitable
   current-worker/current-lane accessor pair (`Async.worker?`,
-  `Async.currentOwnerLane?`) is `leanin#249` (O249, adopted into the 0.25
-  track, PR #245, running). Decision: U1/F1 do not wait for it - they use a
-  downstream `Task.Async` accessor over the public `Ctx` (isolated in one
-  small module) and backfill to the public accessors when #249 lands in a
-  later LeanIn bump. It is an external dependency, not an item in this DAG.
+  `Async.currentOwnerLane?`) is `leanin#249` (O249, landed in LeanIn v0.25.0).
+  Decision: U1/F1 do not wait for it - they use a downstream `Task.Async`
+  accessor over the public `Ctx` (isolated in one small module) and backfill
+  to the public accessors on the next aligned LeanIn bump. It is an external
+  dependency, not an item in this DAG.
+- Version alignment: LeanIn has released v0.24.0, v0.25.0 and v0.26.0 since
+  B2's target v0.23.0 (v0.26.0 adds `Runtime.servePinned` and single-owner
+  direct delivery); sc-http-lean's latest is v0.24.0, whose manifests pin
+  LeanIn v0.23.0. We consume only sc-http-lean's dependency-free root `http`
+  package, so the pins are not hard-coupled, but we keep LeanIn and sc-http
+  aligned by bumping LeanIn together with the sc-http release that pins it;
+  the v0.24.0-v0.26.0 tail is picked up in that later bump. B2's v0.23.0 pair
+  already carries `PinnedConn.recvAsync`/`sendAsync` - what M1 uses.
 - Service topology under per-worker connections: a logical service across
   workers is one local registration per worker's connection sharing a NATS
   queue group (the server picks exactly one worker per message; no per-subject
