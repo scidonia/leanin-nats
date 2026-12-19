@@ -115,7 +115,8 @@ preface or handshake failure from `Tls.readPreface`/`Tls.start`; `command` is th
 session's typed refusal of a caller command; `protocol` is the connection-level
 protocol failure (greeting refusal, malformed or fatal server input); the two
 ends distinguish a lost carrier (`connectionLost`, carrying its typed cause) from
-a clean end (`closed`). -/
+a clean end (`closed`). `cleanupFailed` carries a primary setup failure and the
+cleanup failures collected after it, preserving the primary typed error. -/
 inductive Error where
   /-- The TCP dial could not be made. -/
   | connect (error : LeanIn.Runtime.Io.ConnectFailure)
@@ -133,6 +134,9 @@ inductive Error where
   | workerUnbound
   /-- The handle belongs to another worker; run the operation on the worker that owns it. -/
   | wrongWorker
+  /-- Setup failed with the primary cause and cleanup after it also failed; the
+  primary typed error is preserved and the cleanup failures are appended. -/
+  | cleanupFailed (primary : Error) (failures : String)
 
 /-- The typed exit causes this slice distinguishes.
 
@@ -164,6 +168,8 @@ def message : Error → String
     "the operation has no worker lane identity; run it on a worker lane of its executor"
   | .wrongWorker =>
     "the handle belongs to another worker; run the operation on the worker that owns it"
+  | .cleanupFailed primary failures =>
+    s!"{message primary}; cleanup also failed: {failures}"
 where
   causeText : IO.Error → String
     | .userError message => message
@@ -503,7 +509,9 @@ matching text. `connect` and `tls` are the channel's establishment stages;
 refusal of a caller command; `transport` is an established channel whose read,
 write or close failed; `protocol` is a session that ended on input it could not
 accept; `peerClosed` is the peer's end of stream; and the two deadlines are named
-by the configuration values that produced them. -/
+by the configuration values that produced them. `cleanupFailed` wraps the primary
+failure when cleanup after a setup error also failed, carrying the primary error
+and the cleanup failures. -/
 inductive ClientError where
   /-- A route this client does not build was asked for; the scheme is named. -/
   | unsupportedScheme (scheme : String)
@@ -545,6 +553,9 @@ inductive ClientError where
   | wrongWorker
   /-- The worker already has a live connection. -/
   | connectionExists
+  /-- Setup failed and cleanup after the failure also failed; the primary
+  failure is preserved and the cleanup failures are appended. -/
+  | cleanupFailed (primary : ClientError) (failures : String)
 
 /-- A `ClientError` in words, naming the layer and the repair where there is one. -/
 def ClientError.message : ClientError → String
@@ -600,6 +611,8 @@ def ClientError.message : ClientError → String
     "the handle belongs to another worker; run the operation on the worker that owns it"
   | .connectionExists =>
     "this worker already has a live connection; close it before starting another"
+  | .cleanupFailed primary failures =>
+    s!"{ClientError.message primary}; cleanup also failed: {failures}"
 
 instance : ToString ClientError where
   toString := ClientError.message
@@ -1389,11 +1402,17 @@ private partial def bridgeWriter {cap : Nat} (pc : LeanIn.Runtime.PinnedConn)
 
 namespace Channel
 
-/-- Why establishing a worker connection failed. -/
+/-- Why establishing a worker connection failed.
+
+`cleanupFailed` carries the primary establishment failure together with the
+cleanup failures collected after setup failed and cleanup also failed; the
+primary typed error stays intact inside the wrapper. -/
 inductive Error where
   | connect (error : LeanIn.Net.Error)
   | tls (error : Tls.Error)
   | websocket (error : WebSocketError)
+  /-- Setup failed with the primary cause and cleanup after it also failed. -/
+  | cleanupFailed (primary : Error) (failures : String)
 
 /-- The plaintext preface a direct-TLS connection received before its upgrade. -/
 private structure ChannelPreface where
@@ -1428,20 +1447,6 @@ end Channel
 
 /-- A connected worker carrier. -/
 def Channel : Type := (Channel.channelSpec).ty
-
-/-- Render a channel-establishment error for cleanup failure context. -/
-private def channelErrorText : Channel.Error → String
-  | .connect error =>
-    match error with
-    | .connect message => s!"connect: {message}"
-    | .dns message => s!"dns: {message}"
-    | .deadline => "deadline"
-    | .cancelled => "cancelled"
-    | .busy => "busy"
-    | .closed => "closed"
-    | .io message => s!"io: {message}"
-  | .tls error => s!"tls: {reprStr error}"
-  | .websocket error => s!"websocket: {WebSocketError.describe error}"
 
 /-- The bridge episode body: create the writer child, run the carrier setup that
 builds the connected channel, publish it through the open cell, and hold the
@@ -1546,20 +1551,18 @@ private def bridgeEpisodeBody {cap : Nat}
       raiseCleanup (some error) (lifetimeFailures ++ writerFailures)
   | .ok (.error error) =>
     let lifetimeFailures ← settleLifetime
+    let writerFailures ← haltWriter
+    let failures := lifetimeFailures ++ writerFailures
+    let finalError : Channel.Error :=
+      if failures.isEmpty then error
+      else .cleanupFailed error (String.intercalate "; " failures)
     let offerFailure? ← try
-        ownerIO pc (ResultCell.offerFrom pushOwnerItem openCell (.error error))
+        ownerIO pc (ResultCell.offerFrom pushOwnerItem openCell (.error finalError))
         pure (none : Option IO.Error)
       catch offerError => pure (some offerError)
-    let writerFailures ← haltWriter
     match offerFailure? with
-    | some offerError =>
-      raiseCleanup (some offerError) (lifetimeFailures ++ writerFailures)
-    | none =>
-      match lifetimeFailures ++ writerFailures with
-      | [] => pure (.ok ())
-      | fragments =>
-        throw (.userError
-          s!"{channelErrorText error}; cleanup also failed: {String.intercalate "; " fragments}")
+    | some offerError => raiseCleanup (some offerError) failures
+    | none => pure (.ok ())
   | .ok (.ok channel) =>
     let offerFailure? ← try
         ownerIO pc (ResultCell.offerFrom pushOwnerItem openCell (.ok channel))
@@ -3207,6 +3210,27 @@ private def initialState (config : Config) (carrierTlsEstablished : Bool) :
       { (Nats.Connection.start config.credential config.signer) with
           carrierTlsEstablished := carrierTlsEstablished } }
 
+/-- Map a channel-establishment failure to the client's typed error, keeping the
+endpoint-specific WebSocket establishment category for both primary and wrapped
+errors. -/
+private def channelErrorToClient (endpoint : Endpoint) : Channel.Error → ClientError
+  | .connect error => .connect error
+  | .tls error => .tls error
+  | .websocket error =>
+    match endpoint with
+    | .ws _ _ _ _ => .connect (.connect (WebSocketError.describe error))
+    | .wss _ _ _ _ _ => .tls (.connect (WebSocketError.describe error))
+    | .tcp _ _ _ =>
+      .protocol
+        s!"the channel reported a WebSocket establishment failure for a tcp endpoint: \
+{WebSocketError.describe error}"
+    | .tls _ _ _ _ =>
+      .protocol
+        s!"the channel reported a WebSocket establishment failure for a direct-TLS \
+endpoint: {WebSocketError.describe error}"
+  | .cleanupFailed primary failures =>
+    .cleanupFailed (channelErrorToClient endpoint primary) failures
+
 /-- Establish the channel, keeping the channel's establishment stages distinct.
 The optional deadline bounds the direct-TLS preface inside the channel, where
 the TCP socket it reads from is still reachable for cleanup.
@@ -3222,22 +3246,7 @@ private def openChannel (dialer : Dialer) (endpoint : Endpoint)
     LeanIn.Task.EAsync ClientError Channel := do
   match ← captureAs (dialer.connect endpoint prefaceDeadlineMs) with
   | .ok channel => pure channel
-  | .error (.connect error) => throw (.connect error)
-  | .error (.tls error) => throw (.tls error)
-  | .error (.websocket error) =>
-    match endpoint with
-    | .ws _ _ _ _ =>
-      throw (.connect (.connect (WebSocketError.describe error)))
-    | .wss _ _ _ _ _ =>
-      throw (.tls (.connect (WebSocketError.describe error)))
-    | .tcp _ _ _ =>
-      throw (.protocol
-        s!"the channel reported a WebSocket establishment failure for a tcp endpoint: \
-{WebSocketError.describe error}")
-    | .tls _ _ _ _ =>
-      throw (.protocol
-        s!"the channel reported a WebSocket establishment failure for a direct-TLS \
-endpoint: {WebSocketError.describe error}")
+  | .error error => throw (channelErrorToClient endpoint error)
 
 /-- Release the channel after a failure, reporting the release's own failure when
 it has one.
@@ -4196,6 +4205,7 @@ private def initialRetryEligible : ClientError → Bool
   | .transport (.websocket (.transport _)) => true
   | .transport (.websocket _) => false
   | .protocol _ => false
+  | .cleanupFailed primary _ => initialRetryEligible primary
   | _ => true
 
 /-- Build the live client around an engine that has not completed an
@@ -5760,6 +5770,8 @@ private def mapClientError : WorkerEngine.ClientError → Error
   | .wrongWorker => .wrongWorker
   | .connectionExists =>
     .connect (.local (WorkerEngine.ClientError.message .connectionExists))
+  | .cleanupFailed primary failures =>
+    .cleanupFailed (mapClientError primary) failures
 
 private def liftEngine {α : Type}
     (computation : LeanIn.Task.EAsync WorkerEngine.ClientError α) :

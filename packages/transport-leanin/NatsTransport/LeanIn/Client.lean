@@ -98,7 +98,9 @@ accept; `peerClosed` is the peer's end of stream; and the two deadlines are name
 by the configuration values that produced them. `workerUnbound` and
 `wrongWorker` refuse a call without a worker-lane identity or on a handle owned
 by another worker; `connectionExists` refuses a second start on a worker that
-already has a live connection. -/
+already has a live connection. `cleanupFailed` wraps the primary failure when
+cleanup after a setup error also failed, carrying the primary error and the
+cleanup failures. -/
 inductive ClientError where
   /-- A route this client does not build was asked for; the scheme is named. -/
   | unsupportedScheme (scheme : String)
@@ -140,6 +142,9 @@ inductive ClientError where
   | wrongWorker
   /-- The worker already has a live connection. -/
   | connectionExists
+  /-- Setup failed and cleanup after the failure also failed; the primary
+  failure is preserved and the cleanup failures are appended. -/
+  | cleanupFailed (primary : ClientError) (failures : String)
 
 /-- A `ClientError` in words, naming the layer and the repair where there is one. -/
 def ClientError.message : ClientError → String
@@ -195,6 +200,8 @@ def ClientError.message : ClientError → String
     "the handle belongs to another worker; run the operation on the worker that owns it"
   | .connectionExists =>
     "this worker already has a live connection; close it before starting another"
+  | .cleanupFailed primary failures =>
+    s!"{ClientError.message primary}; cleanup also failed: {failures}"
 
 instance : ToString ClientError where
   toString := ClientError.message
@@ -279,6 +286,8 @@ private def mapEngineError : WorkerEngine.ClientError → ClientError
   | .workerUnbound => .workerUnbound
   | .wrongWorker => .wrongWorker
   | .connectionExists => .connectionExists
+  | .cleanupFailed primary failures =>
+    .cleanupFailed (mapEngineError primary) failures
 
 private def liftEngine {α : Type}
     (computation : LeanIn.Task.EAsync WorkerEngine.ClientError α) :

@@ -300,7 +300,9 @@ admitted command is appended whole.
 `.flushTimeout`, each carrying the lower typed value where one exists, plus the
 reconnect causes `.noServers`, `.reconnecting`, `.flushConnectionClosed` and
 `.reconnectBufferExceeded`, and the worker refusals `.workerUnbound`,
-`.wrongWorker` and `.connectionExists`. `.fetchRequest`
+`.wrongWorker` and `.connectionExists`. `ClientError.cleanupFailed primary
+failures` carries the primary typed failure first and appends the cleanup
+failures collected after a setup error. `.fetchRequest`
 reports a pull refused before anything was sent — a stream or consumer name that
 is not a single subject token, or a request the encoder will not write.
 `.unsupportedScheme` is declared (`Client.lean:104`) and matched by
