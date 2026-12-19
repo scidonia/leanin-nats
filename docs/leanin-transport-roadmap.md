@@ -2,8 +2,8 @@
 
 > **Historical record.** This page records the package's roadmap and decisions
 > as they were written; it is not a current-state description. The repository
-> now pins LeanIn v0.22.1 at `cc6a4c3987580e1473dd51e3fe70974e92933d1b` and
-> `sc-http-lean` v0.23.0 at `84b2c855746914d58543e95ca89f1c6f6847e543`, with
+> now pins LeanIn v0.23.0 at `60324d8bd10a4fc0bfa0fd84263dd098b84b6a16` and
+> `sc-http-lean` v0.24.0 at `a6cb37c7632ac31d9278ff6fa378f139bd5b5f66`, with
 > the directly required `sc_tls` v0.7.0 at
 > `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`; the package's own `Tls.lean`
 > drives that session's OpenSSL bridge. The earlier pins (`v0.9.2` at

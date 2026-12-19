@@ -566,7 +566,7 @@ The phases that own these are phase 2b (the carrier boundary in
 `packages/transport-leanin`, whose client retries an established loss and
 replays retained state), phase 3 (the auth packages with the real signer and the
 observed server modes) and phase 4 (`packages/transport-leanin` carries all four
-schemes with the shared `Http.WebSocket` codecs over LeanIn v0.22.1's pinned TCP
+schemes with the shared `Http.WebSocket` codecs over LeanIn v0.23.0's pinned TCP
 carrier, with the package's own `Tls.lean` over the directly required `sc_tls`
 v0.7.0 session's OpenSSL bridge for its verified routes; the LeanIn client retries an
 established loss and replays retained state through the shared
