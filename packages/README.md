@@ -67,7 +67,7 @@ lives under `packages/` as its own Lake package:
 |---|---|---|
 | `auth/` | the user/password and token credentials; no crypto | the core |
 | `auth-nkey/` | seed-only NKey, seeded `.creds` JWT and bearer JWT; Ed25519 via OpenSSL | the core, OpenSSL |
-| `transport-leanin/` | the transport boundary: the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, the public client over the core session, bounded JetStream reply-stream fetch, the JetStream runtime adapter over Flow/Pull/Push, and the dispatch episode serving the five service routes over `tcp` and `tls` (`ws`/`wss` deferred for service routes); its TLS decision is the package's own `Tls.lean` over the directly required `sc_tls` v0.7.0 session | the core, LeanIn v0.22.1 (`cc6a4c3987580e1473dd51e3fe70974e92933d1b`; `sc_tls` v0.7.0 required directly at `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.23.0 (`http`, `84b2c855746914d58543e95ca89f1c6f6847e543`) |
+| `transport-leanin/` | the transport boundary: the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, the public client started per worker with `Client.startOn`, the worker connection engine (one born-pinned connection per worker over `Runtime.connectPinned`) serving client operations and durable service registrations, bounded JetStream reply-stream fetch, the JetStream runtime adapter over Flow/Pull/Push, the retained bounded `Handoff` with the `Episode`/`PullSubscription` facade, and the five service routes registered on the supplied client's worker connection over `tcp` and `tls` (`ws`/`wss` deferred for service routes); its TLS decision is the package's own `Tls.lean` over the directly required `sc_tls` v0.7.0 session, with `Tls.startOn`/`Tls.readPrefaceOn` over any `LeanIn.Net.Transport` handle | the core, LeanIn v0.22.1 (`cc6a4c3987580e1473dd51e3fe70974e92933d1b`; `sc_tls` v0.7.0 required directly at `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.23.0 (`http`, `84b2c855746914d58543e95ca89f1c6f6847e543`) |
 
 All three exist. A package is added when its work starts, not before.
 
@@ -76,16 +76,31 @@ contracts from its directory
 (`nix develop -c bash -c 'cd packages/transport-leanin && lake build'`);
 `scripts/check.sh` builds its five contract drivers and runs a partial selector
 list (full list: `scripts/check.sh:74-124,269-289`), leaving its TLS and
-`wss://` selectors, service `tls` and channel `wsf` in the slow set. The five
-service entry points — `start`,
+`wss://` selectors, service `tls` and channel `wsf` in the slow set. Each
+NATS-using worker owns one born-pinned connection started by `Client.startOn`
+on that worker's executor through `Runtime.connectPinned`; the worker
+connection engine serves that worker's client operations and durable handler
+registrations. The five service entry points — `start`,
 `startMachine`, `startWildcard`, `startQueueGroup` and `startMachineQueueGroup`
-— are in this tree: each call dials its own dispatch episode over `tcp` or
-`tls` from the supplied client's connection configuration and serves the core
-responder model; `ws` and `wss` are refused and deferred for service routes.
-Handler publishing on the IO `start` and `startQueueGroup` routes is covered by
-`packages/transport-leanin/tests/L4-service.contract.md`; queue-group
-distribution is pinned by the dispatch `hq` selector, per-home fault scoping
-by `hf`, and end-to-end per-subscription ordering by `hd`.
+— are in this tree: each registers durable subscriptions on the supplied
+client's worker connection over `tcp` or `tls` and serves the core responder
+model, with `ws` and `wss` refused with `ClientError.unsupportedScheme` and
+deferred for service routes. Per-worker registrations share one NATS queue
+group for load balancing, separate subscriptions fan out, and an ordered or
+stateful service stays on one worker's connection; a stopped worker closes its
+connection while the other workers keep serving. Handler publishing on the IO
+`start` and `startQueueGroup` routes is covered by
+`packages/transport-leanin/tests/L4-service.contract.md`; one connection per
+worker and the service topology are pinned by the service `wconn` and
+`topology` selectors, and queue-group distribution, fault scoping and
+end-to-end per-subscription ordering by the dispatch `hq`, `hf` and `hd`
+selectors. The client driver's focused `worker-local`, `worker-reconnect` and
+`worker-carriers` selectors and the service driver's `wconn`, `topology`,
+`wildcard`, `overlap`, `c2` and `service-without-hp4` selectors are non-default
+focused commands; the dispatch driver's focused `hoff`, `shared`,
+`worker-source`, `pull-worker`, `hoff-owner`, `hoff-destroy`, `pull-close` and
+`return-queued` selectors are likewise non-default, and the former `hoff-source`
+and `cleanup-fault` selectors are not part of the driver.
 `NatsTransport/LeanIn/JetStream.lean` supplies the JetStream adapter, and
 `packages/transport-leanin/README.md` states the current interface.
 

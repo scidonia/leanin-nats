@@ -1,19 +1,33 @@
 /-
 # `NatsTransportLeanIn`
 
-The LeanIn-backed NATS transport. `NatsTransport.LeanIn.Tls` upgrades a pinned
-TCP handle to a verified TLS stream over the shared `sc_tls` session and reads
-the direct-TLS plaintext preface; `NatsTransport.LeanIn.WebSocket` is the RFC
-6455 client over the shared `Http.WebSocket` and `Http.Wire` codecs; and
-`NatsTransport.LeanIn.Channel` connects `tcp://`, `tls://`, `ws://` and
-`wss://` endpoints and carries bytes over the resulting carrier.
+The LeanIn-backed NATS transport. `NatsTransport.LeanIn.Tls` upgrades a
+connected carrier handle to a verified TLS stream (`Tls.startOn`) and reads the
+direct-TLS plaintext preface (`Tls.readPrefaceOn`), both over any handle's
+`LeanIn.Net.Transport` dictionary and the shared `sc_tls` session;
+`Tls.start`, `Tls.readPreface` and `Tls.readPrefaceUntil` stay `PinnedClient`
+wrappers. `NatsTransport.LeanIn.WebSocket` is the RFC 6455 client over the
+shared `Http.WebSocket` and `Http.Wire` codecs. `NatsTransport.LeanIn.Channel`
+connects `tcp://`, `tls://`, `ws://` and `wss://` endpoints and carries bytes
+over the resulting carrier.
 
-`NatsTransport.LeanIn.Client` runs the NATS session over that channel,
+`NatsTransport.LeanIn.Dispatch` holds the worker connection engine — one
+born-pinned connection per NATS-using worker, dialled by a long-lived
+`Runtime.connectPinned` body on that worker's executor with per-worker session
+state, reconnect through the typed episode exit and durable handler
+registrations — beside the retained bounded `Handoff` primitive and the
+`Episode`/`PullSubscription` facade over the engine.
+`NatsTransport.LeanIn.Client` is the public client over the worker connection:
+`Client.startOn` takes the worker's executor, and every worker-bound operation
+checks the calling worker lane and forwards to the engine.
 `NatsTransport.LeanIn.Handler` and `NatsTransport.LeanIn.Service` carry the
-service responder and handler path, and `NatsTransport.LeanIn.JetStream` and
-`NatsTransport.LeanIn.JetStreamRuntime` carry publish-with-acknowledgement,
-batch pulls, and the JetStream runtime flows. `NatsTransport.S3Gate` is the
-internal in-process gate the service drain and publication-fault fixtures arm.
+service responder and handler path: each service route registers durable
+subscriptions on the supplied client's worker connection (`tcp` and `tls` are
+served; `ws` and `wss` are refused and deferred).
+`NatsTransport.LeanIn.JetStream` and `NatsTransport.LeanIn.JetStreamRuntime`
+carry publish-with-acknowledgement, batch pulls, and the JetStream runtime
+flows. `NatsTransport.S3Gate` is the internal in-process gate the service drain
+and publication-fault fixtures arm.
 -/
 import NatsTransport.S3Gate
 import NatsTransport.LeanIn.Tls

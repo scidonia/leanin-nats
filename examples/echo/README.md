@@ -124,14 +124,18 @@ match ← TransportBridge.Service.start client echoService ["echo"] with
 The full wiring — connecting, serving, and the exit status on an unclean close —
 is in `EchoServer.lean`.
 
-`start` subscribes to each exact subject key, flushes so the broker has
-processed the interest before it returns, and serves every inbound message on the
-same client and socket: the message becomes a `Nats.Service.Request`, the runtime
-admits it under the model mutex and runs the handler's `respond` in its own task,
-the completion is applied under the mutex again, and the answer's response — its
-optional header block and bytes — is published after it is released. A slow
-handler therefore delays only its own request, and answers may reach the socket
-in an order other than arrival. The id
+`TransportBridge.Service.start` registers one durable subscription per exact
+subject key on the supplied client's worker connection, flushes so the broker
+has processed the interest before it returns, and binds each core handler as a
+machine handler whose `respond` runs on the bridge's blocking pool. Every
+inbound message is served on that client's connection: the connection engine
+admits the request into the core `Nats.Service` session state on the
+connection's worker, runs the handler through its durable registration, applies
+the completion transition on that worker, and writes the answer — its optional
+header block and bytes — on the same connection. A handler holds later
+deliveries on its own subscription in subscription order, while another
+subject's registration keeps serving; a responder's `client` is the supplied
+client, whose close ends its registrations. The id
 is the responder's local counter — NATS request/reply carries none.
 
 ## Sending and answering headers
