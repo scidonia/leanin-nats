@@ -1449,34 +1449,61 @@ private def bridgeEpisodeBody {cap : Nat}
   let lifetime ← LeanIn.Runtime.Pinned.spawn (do
     let _ ← pinnedAsync (awaitJoinAsync endCell)
     pure ())
+  let pushOwnerItem : LeanIn.Task.Item → BaseIO Unit :=
+    fun item => LeanIn.Sched.Executor.pushPinnedOwnerRaw e worker item
+  let stopSent ← pinnedIO (Std.Mutex.new false)
+  let requestStop : IO Unit := do
+    let first ← stopSent.atomically do
+      let sent ← get
+      if sent then pure false
+      else do
+        set true
+        pure true
+    if first then WriterQueue.push commands .stop else pure ()
+  -- Cancel the lifetime child waiting on the end cell and join it, so no setup
+  -- or exception path leaves it parked on an unresolved cell. Cancellation wins
+  -- over the end-cell waiter's watch, so this works whether or not the owner
+  -- lane has stopped.
+  let settleLifetime : LeanIn.Runtime.Pinned Unit := do
+    let _ ← LeanIn.Runtime.Pinned.cancel lifetime
+      (.userError LeanIn.Runtime.pinnedClosedMessage)
+    try
+      let _ ← LeanIn.Runtime.Pinned.await lifetime
+      pure ()
+    catch error =>
+      if isPinnedClosedError error then pure ()
+      else throw error
+  let haltWriter : LeanIn.Runtime.Pinned Unit := do
+    ownerIO pc (do
+      closed.atomically do set true
+      requestStop)
+    let _ ← LeanIn.Runtime.Pinned.await writer
+    pure ()
   try
     let setupResult ← setup bridge
     pinnedIO (setupDone.atomically do set true)
     match setupResult with
     | .error error =>
-        pinnedAsync (ResultCell.offer openCell (.error error))
-        pinnedIO (closed.atomically do set true)
-        pinnedIO (WriterQueue.push commands .stop)
-        let _ ← LeanIn.Runtime.Pinned.await writer
+        settleLifetime
+        ownerIO pc (ResultCell.offerFrom pushOwnerItem openCell (.error error))
+        haltWriter
         pure (.ok ())
     | .ok channel =>
-        pinnedAsync (ResultCell.offer openCell (.ok channel))
+        ownerIO pc (ResultCell.offerFrom pushOwnerItem openCell (.ok channel))
         let _ ← LeanIn.Runtime.Pinned.await lifetime
-        pinnedIO (closed.atomically do set true)
-        pinnedIO (WriterQueue.push commands .stop)
-        let _ ← LeanIn.Runtime.Pinned.await writer
+        haltWriter
         pure (.ok ())
   catch error =>
-    ownerIO pc (do
-      closed.atomically do set true
-      WriterQueue.push commands .stop)
     if isPinnedClosedError error then
-      let _ ← LeanIn.Runtime.Pinned.await writer
+      settleLifetime
+      haltWriter
       pure (.ok ())
     else
       try
-        let _ ← LeanIn.Runtime.Pinned.await writer
-        pure ()
+        settleLifetime
+      catch _ => pure ()
+      try
+        haltWriter
       catch _ => pure ()
       throw error
 

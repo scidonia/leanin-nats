@@ -7969,16 +7969,27 @@ private def finishSelector (action : IO UInt32) : IO UInt32 := do
   let outcome : Except IO.Error UInt32 ← try
       pure (.ok (← action))
     catch error => pure (.error error)
-  let _ ← try stopRuntime "SERVICE" catch _ => pure ()
-  match outcome with
-  | .ok code =>
+  let cleanup : Option IO.Error ← try
+      stopRuntime "SERVICE"
+      pure none
+    catch error => pure (some error)
+  let flushOutput : IO Unit := do
     let _ ← (← IO.getStdout).flush
     let _ ← (← IO.getStderr).flush
+  match outcome, cleanup with
+  | .ok code, none =>
+    flushOutput
     IO.Process.exit code.toUInt8
-  | .error error =>
-    let _ ← (← IO.getStdout).flush
-    let _ ← (← IO.getStderr).flush
+  | .ok _, some error =>
+    flushOutput
     throw error
+  | .error primary, none =>
+    flushOutput
+    throw primary
+  | .error primary, some cleanupError =>
+    flushOutput
+    throw (IO.userError s!"{primary}; cleanup also failed stopping the runtime loop: \
+{cleanupError}")
 
 /-- The driver's entry point: `service` is the `IO` route, `machine` is the
 compiled-machine route, `drain` covers the graceful and abrupt ends, `failure`
