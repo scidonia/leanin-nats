@@ -634,7 +634,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   handler SubscriptionAffinity.bound (queueGroup := some "dispatch-hq-group")`
   with recording handlers from
   `NatsTransportLeanInTest.DispatchPeers.recordingGroupHandler`, plus a caller
-  client (`Nats.Transport.LeanIn.Client.start`, `publish`, `flush`, `close`)
+  client (`Nats.Transport.LeanIn.Client.startOn`, `publish`, `flush`, `close`)
   publishing 20 ordered messages, all against a real loopback `nats-server`
   2.15.3.
 - **Boundary:** the public episode subscribe surface over a real broker; the
@@ -729,7 +729,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   through `Nats.Transport.LeanIn.Dispatch.Episode.subscribeWithHandler
   episode subject handler SubscriptionAffinity.bound` with a recording handler
   from `NatsTransportLeanInTest.DispatchPeers.recordingGroupHandler`, and a
-  caller client (`Nats.Transport.LeanIn.Client.start`, `publish`, `flush`,
+  caller client (`Nats.Transport.LeanIn.Client.startOn`, `publish`, `flush`,
   `close`) publishing N = 50 sequence-numbered payloads (`"hd-1"` through
   `"hd-50"`) pipelined with no flush between publishes and one final flush.
 - **Boundary:** the public episode subscribe/publish surface over a real

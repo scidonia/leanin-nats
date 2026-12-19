@@ -118,7 +118,7 @@ deterministic test vectors. `examples/auth-nkey/scripts/test.sh` observed:
 1. an NKey credential derived from the configured seed subscribing, flushing
    and receiving the exact payload;
 2. an NKey credential from a different seed refused with the broker's fatal
-   `Authorization Violation` - as a startup refusal of `Client.start` on the
+   `Authorization Violation` - as a startup refusal of `Client.startOn` on the
    LeanIn carrier, or a terminal cause after the marker publish - and no
    delivery;
 3. a seeded JWT from `.creds` subscribing, flushing and receiving the exact
