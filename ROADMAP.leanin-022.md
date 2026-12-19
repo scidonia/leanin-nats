@@ -54,6 +54,7 @@ This roadmap converges `packages/transport-leanin` onto those primitives:
 | --- | --- | --- | --- |
 | B1 | Pin bump | Standard | LeanIn v0.22.1, sc-http-lean v0.23.0 and sc_tls v0.7.0 are pinned in every flake, lakefile, manifest and example, the toolchain pairing is consistent, and the gate is green on the migrated API. |
 | B2 | Pin bump | Standard | LeanIn v0.23.0 (machine-awaitable pinned send) and sc-http-lean v0.24.0 are pinned in every flake, lakefile, manifest and example, `sc_tls` stays v0.7.0, the toolchain pairing is consistent, and the gate is green on the migrated API. |
+| B3 | Pin bump | Standard | LeanIn v0.26.0 (public `Task.Async.currentOwnerLane?`/`worker?`, `Runtime.servePinned`) and sc-http-lean v0.25.0 (released pure `Http.Client` policy modules) are pinned in every flake, lakefile, manifest and example, `sc_tls` stays v0.7.0, the toolchain pairing is consistent, the downstream lane accessor is replaced by the public accessor, and the gate is green on the migrated API. |
 | H1 | Dispatch handoffs on the lane-handoff primitives | Assurance | The dispatch episode's handoffs run on `LaneHandoff.Mpsc`/`SharedWake`/`ParkedLane` with the hand-built mutex/condvar/Channel scaffolding deleted; dispatch and service selector unions stay green. |
 | U1 | One connection engine per worker: client and service work on the worker's connection | Assurance | Each NATS-using worker owns one born-pinned connection (`Runtime.connectPinned`, long-lived body, per-episode retry) carrying both its client operations and durable service registrations; service instances across workers register in shared queue groups; worker identity is read at use from `Ctx.currentOwnerLane?`; the single-owner dispatch engine and the separate client live engine are retired. |
 | M1 | Compiled-machine per-worker connection engine loop | Assurance | The per-worker connection engine's owner/connection loop and local dispatch run as compiled `async def` machines inside the `connectPinned` body over `PinnedConn`/machine-await; the typed two-outcome exit feeds the retry loop; selectors stay green. |
@@ -65,13 +66,17 @@ This roadmap converges `packages/transport-leanin` onto those primitives:
 Dependency shape: B1 is the root. After B1, H1 and W1 run concurrently. U1
 shares the dispatch/service source and contract files with H1 and serializes
 after it (H1 order 10, U1 order 11). After U1, B2 bumps the pins to LeanIn
-v0.23.0 (machine-awaitable pinned send) and sc-http-lean v0.24.0; M1 and F1
-both depend on B2 and run after it (F1 order 12), and M1 consumes the bumped
-pin's `PinnedConn.sendAsync`. W2 consumes W1's SOCKET and M1's COMPILED
-surfaces; S1 consumes M1's COMPILED and F1's ENGINE surfaces; F1 consumes
-U1's ENGINE surface. H1, U1, F1, S1 and W2 serialize as one component (orders
-10, 11, 12, 20, 21), with W1 in that component only through its shared reader
-pages; all other overlap is advisory (distinct reader-page edits).
+v0.23.0 (machine-awaitable pinned send) and sc-http-lean v0.24.0; M1 depends
+on B2 (order 12) and consumes the bumped pin's `PinnedConn.sendAsync`. B3,
+the aligned bump to LeanIn v0.26.0 and sc-http-lean v0.25.0, lands after M1
+(order 13) and before F1, which depends on B3 (order 14) and consumes the
+bumped pin set plus the released pure `Http.Client` policy modules; B3's
+compile cone covers M1's compiled `Dispatch.lean` and backfills the public
+lane accessor. W2 consumes W1's SOCKET and M1's COMPILED surfaces; S1
+consumes M1's COMPILED and F1's ENGINE surfaces; F1 consumes U1's ENGINE
+surface. H1, U1, M1, B3, F1, S1 and W2 serialize as one component (orders 10,
+11, 12, 13, 14, 20, 21), with W1 in that component only through its shared
+reader pages; all other overlap is advisory (distinct reader-page edits).
 
 H1 predates the per-worker connection decision: its lane-handoff result is
 retained as a reusable primitive (for any shared-connection or offload
@@ -83,10 +88,11 @@ consumption edge).
 
 ## 3. Interfaces
 
-- `PINS` (owner B1, revised by B2): the pin set. B1 pins LeanIn v0.22.1,
+- `PINS` (owner B1, revised by B2 and B3): the pin set. B1 pins LeanIn v0.22.1,
   sc-http-lean v0.23.0 and sc_tls v0.7.0; B2 supersedes it with LeanIn v0.23.0
-  and sc-http-lean v0.24.0 (sc_tls v0.7.0 unchanged), and M1/F1 consume the
-  bumped pin set. Every item depending on a pin consumes it.
+  and sc-http-lean v0.24.0; B3 supersedes it with LeanIn v0.26.0 and
+  sc-http-lean v0.25.0 (sc_tls v0.7.0 unchanged), and F1 consumes the bumped
+  pin set. Every item depending on a pin consumes it.
 - `ENGINE` (owner U1): the per-worker connection engine surface - the
   worker-bound connection, client operations and durable registrations
   (`Client.lean`, `Dispatch.lean`). Consumed by M1, F1, S1, W2.
@@ -103,6 +109,25 @@ consumption edge).
   M1's compiled pinned-body loop needs; M1 was paused at plan revision 1 with
   no commits and restarts on the post-B2 collector, dropping its hand-built
   pinned writer child and custom owner-route await plumbing.
+- Post-kickoff user decision (after B2 landed, while M1 was in Slice 1):
+  sc-http-lean v0.25.0 released (published 2026-12-19T14:06:02Z, tag object
+  `386d9739` peels to merge commit `efa698e8`), pinning LeanIn v0.26.0
+  (`8e75510b`; `sc_tls` stays v0.7.0, toolchain v4.35.0 unchanged). Add B3 for
+  that aligned bump; it serializes after M1 (which is moving well and whose
+  used LeanIn surfaces - `PinnedConn.recvAsync`/`sendAsync`, `connectPinned`,
+  `Task.Sync` - are unchanged between v0.23.0 and v0.26.0) and before F1, so
+  M1 finishes on v0.23.0 and B3's compile cone covers M1's new `Dispatch.lean`.
+  B3 also backfills the public `Task.Async.currentOwnerLane?`/`worker?`
+  accessors (leanin#249) for the downstream accessor. sc-http-lean v0.25.0
+  carries the released client facade (`Http/Client/*` pure policy modules:
+  Config, Request, HeaderPolicy, Profile, Signer; and the LeanIn
+  Client/OriginPool/Standalone/StreamHandle facade, #165/#166/#168), which F1
+  should use as its design reference; root `Http/WebSocket/*` and
+  `Http/Wire.lean` are unchanged in v0.25.0, while `Http/H1.lean` and
+  `Http/Session/*` changed (the test drivers import `Http.H1`). Also in
+  LeanIn v0.24.0-v0.26.0: public `Runtime.servePinned` and pinned-lane entry
+  from unpinned tasks (v0.25.0), ordinary `serveShared` direct delivery,
+  compiled async allocation reductions, and lock/executor reductions.
 
 - The gate is `nix flake check`. The workspace gate `scripts/check.sh` (with
   `scripts/check-slow.sh` for the slow selectors) and the item selectors are
@@ -131,22 +156,25 @@ consumption edge).
   `Async.worker?`/`Async.currentOwnerLane?` is `leanin#249`, which has landed
   in LeanIn v0.25.0 (the tag is released), but our aligned-pin policy bumps
   LeanIn only together with sc-http-lean's release, so the pair is not on our
-  pin yet; a downstream `Task.Async` accessor over the public `Ctx` works now.
+  pin yet; a downstream `Task.Async` accessor over the public `Ctx` works now
+  and B3 backfills the public accessor pair.
 - Upstream LeanIn prerequisite: the public machine-awaitable
   current-worker/current-lane accessor pair (`Async.worker?`,
   `Async.currentOwnerLane?`) is `leanin#249` (O249, landed in LeanIn v0.25.0).
   Decision: U1/F1 do not wait for it - they use a downstream `Task.Async`
   accessor over the public `Ctx` (isolated in one small module) and backfill
-  to the public accessors on the next aligned LeanIn bump. It is an external
-  dependency, not an item in this DAG.
-- Version alignment: LeanIn has released v0.24.0, v0.25.0 and v0.26.0 since
-  B2's target v0.23.0 (v0.26.0 adds `Runtime.servePinned` and single-owner
-  direct delivery); sc-http-lean's latest is v0.24.0, whose manifests pin
-  LeanIn v0.23.0. We consume only sc-http-lean's dependency-free root `http`
-  package, so the pins are not hard-coupled, but we keep LeanIn and sc-http
-  aligned by bumping LeanIn together with the sc-http release that pins it;
-  the v0.24.0-v0.26.0 tail is picked up in that later bump. B2's v0.23.0 pair
-  already carries `PinnedConn.recvAsync`/`sendAsync` - what M1 uses.
+  to the public accessors in B3. It is an external dependency, not an item in
+  this DAG.
+- Version alignment: sc-http-lean v0.25.0 (`efa698e8`) pins LeanIn v0.26.0
+  (`8e75510b`) as verified from its `websocket-leanin`, `http-server-leanin`
+  and `transport-leanin` manifests. We consume only sc-http-lean's root `http`
+  package (whose `Http/Client/*` policy modules land in v0.25.0), so the pins
+  were not hard-coupled, but we keep LeanIn and sc-http aligned by bumping
+  LeanIn together with the sc-http release that pins it: B3 takes that pair
+  after M1 and before F1. LeanIn v0.24.0-v0.26.0 add `PinnedConn`
+  machine-awaitable receive/send (v0.23.0, already on B2), public
+  `Task.Async.currentOwnerLane?`/`worker?` and public pinned-lane entry
+  (v0.25.0), `Runtime.servePinned` (v0.26.0), and allocation/lock reductions.
 - Service topology under per-worker connections: a logical service across
   workers is one local registration per worker's connection sharing a NATS
   queue group (the server picks exactly one worker per message; no per-subject
@@ -736,6 +764,42 @@ consumption edge).
       "commit": "deps: bump LeanIn to v0.23.0 and sc-http-lean to v0.24.0"
     },
     {
+      "id": "B3",
+      "title": "Bump LeanIn to v0.26.0 and sc-http-lean to v0.25.0",
+      "outcome": "The tree pins LeanIn v0.26.0 (8e75510b78165c89c7d1f1207c4e1de42dc093f8) and sc-http-lean v0.25.0 (efa698e8a5fb8b757a9ee7c09100e88311d090e6) in every flake, lakefile, manifest and example manifest, with the Lean toolchain and flake leanPackages pairing consistent and sc_tls v0.7.0 unchanged; the package compiles against the bumped API (including the released pure Http.Client policy modules and the Http.H1 changes the test drivers consume), the worker-connection selection uses the public machine-awaitable Task.Async.currentOwnerLane? accessor (leanin#249) in place of the downstream Task.Async accessor, and the full gate is green.",
+      "dependsOn": [
+        "B2"
+      ],
+      "ownedPaths": [
+        "flake.nix",
+        "flake.lock",
+        "lean-toolchain",
+        "lakefile.toml",
+        "lake-manifest.json",
+        "packages/transport-leanin",
+        "examples",
+        "scripts/check.sh",
+        "scripts/check-slow.sh",
+        "AGENTS.md",
+        "README.md",
+        "packages/README.md",
+        "docs",
+        "code_map"
+      ],
+      "overlap": "serialize",
+      "order": 13,
+      "overlapNote": "B3 shares the pin files and packages/transport-leanin (including Dispatch.lean, Client.lean and README.md), docs/architecture.md, code_map/boundaries.md, AGENTS.md, README.md and packages/README.md with M1 and F1; B3 lands after M1 (order 12) and before F1 (order 14): the bump's compile cone covers M1's newly compiled Dispatch.lean (and its accessor backfill edits Dispatch.lean), and F1 consumes the v0.25.0/v0.26.0 pins plus the released Http.Client policy modules; splitting the pin move from the items that compile or consume its surface would leave half-migrated manifests, and concurrent landing would collide on the same manifest and Dispatch.lean lines, so serialize rather than split or land concurrently",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "every flake/lake manifest and lockfile resolves leanin to 8e75510b... and sc-http-lean to efa698e8..., with sc_tls v0.7.0 unchanged and the lean-toolchain / flake leanPackages pairing consistent",
+        "nix flake check, scripts/check.sh (env -u CI) and scripts/check-slow.sh exit 0 on the final bytes",
+        "the transport-leanin selector rows match the pre-bump counts: service 51, machine 13, drain 27, failure 21, wildcard 9, overlap 9; the channel and client selector sets; dispatch ar/ha/hc/hb/hw/hf/hq/hd/ec",
+        "the migration's adopted-versus-preserved accounting names every reshaped LeanIn v0.23.0->v0.26.0 and sc-http-lean v0.24.0->v0.25.0 surface it adopts (including public Task.Async.currentOwnerLane?/worker?, Runtime.servePinned, the pure Http.Client policy modules and the Http.H1 changes) and why any preserved surface stays"
+      ],
+      "commit": "deps: bump LeanIn to v0.26.0 and sc-http-lean to v0.25.0"
+    },
+    {
       "id": "H1",
       "title": "Dispatch handoffs on LeanIn's lane-handoff primitives",
       "outcome": "The dispatch episode's owner-to-worker and worker-to-owner handoffs - the owner wake and control lane, the bounded return channel, per-home worker mailboxes, the shared handler pool and the pull home - run on LeanIn's lane-handoff family (LaneHandoff.Mpsc data and control lanes with attachOwner/awaitOwner/takeDataBatch/takeControl/settleInFlight/sealData/sealControl/drainSettled, SharedWake, and ParkedLane.Home/ExternalWorker where they fit), the hand-built Std.Mutex/Std.Condvar/Task.Sync.Channel scaffolding they replace is deleted, and the dispatch and service selector unions stay green.",
@@ -762,7 +826,7 @@ consumption edge).
       ],
       "overlap": "serialize",
       "order": 10,
-      "overlapNote": "H1 shares Dispatch.lean, Service.lean, S3Gate.lean, ContractDispatch.lean, DispatchPeers.lean, ContractService.lean, ServicePeers.lean, L7-dispatch-model.contract.md, L4-service*.contract.md, packages/transport-leanin/README.md, docs/architecture.md and code_map/boundaries.md with U1, F1, S1 and W2 (and the two reader pages with W1); H1 lands first (order 10; U1 11, F1 12, S1 20, W2 21). The same Dispatch/Service handoff and route constructs are rewritten by U1, F1, S1 and W2 and cannot be split without stranding the existing single-module dispatch code; concurrent landing would collide semantically, so serialize rather than split or land concurrently",
+      "overlapNote": "H1 shares Dispatch.lean, Service.lean, S3Gate.lean, ContractDispatch.lean, DispatchPeers.lean, ContractService.lean, ServicePeers.lean, L7-dispatch-model.contract.md, L4-service*.contract.md, packages/transport-leanin/README.md, docs/architecture.md and code_map/boundaries.md with U1, F1, S1 and W2 (and the two reader pages with W1); H1 lands first (order 10; U1 11, M1 12, B3 13, F1 14, S1 20, W2 21). The same Dispatch/Service handoff and route constructs are rewritten by U1, F1, S1 and W2 and cannot be split without stranding the existing single-module dispatch code; concurrent landing would collide semantically, so serialize rather than split or land concurrently",
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
@@ -832,7 +896,7 @@ consumption edge).
       ],
       "overlap": "serialize",
       "order": 11,
-      "overlapNote": "U1 shares Dispatch.lean, Service.lean, S3Gate.lean, ContractDispatch.lean, DispatchPeers.lean, ContractService.lean, ServicePeers.lean, L7-dispatch-model.contract.md, L4-service*.contract.md, packages/transport-leanin/README.md, docs/architecture.md, code_map/boundaries.md, README.md, AGENTS.md, packages/README.md and examples with H1, F1, S1 and W2 (and reader pages with W1/M1); U1 lands after H1 (order 10 -> 11) and before F1 (12), S1 (20), W2 (21). The per-worker engine replaces the same Dispatch/Service constructs H1/F1/S1/W2 rewrite; those files cannot be split while both changes are in flight and concurrent landing would collide semantically, so serialize rather than split or land concurrently",
+      "overlapNote": "U1 shares Dispatch.lean, Service.lean, S3Gate.lean, ContractDispatch.lean, DispatchPeers.lean, ContractService.lean, ServicePeers.lean, L7-dispatch-model.contract.md, L4-service*.contract.md, packages/transport-leanin/README.md, docs/architecture.md, code_map/boundaries.md, README.md, AGENTS.md, packages/README.md and examples with H1, F1, S1 and W2 (and reader pages with W1/M1); U1 lands after H1 (order 10 -> 11) and before M1 (12), B3 (13), F1 (14), S1 (20), W2 (21). The per-worker engine replaces the same Dispatch/Service constructs H1/F1/S1/W2 rewrite; those files cannot be split while both changes are in flight and concurrent landing would collide semantically, so serialize rather than split or land concurrently",
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
@@ -857,6 +921,7 @@ consumption edge).
         "PINS",
         "ENGINE"
       ],
+      "order": 12,
       "ownedPaths": [
         "packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean",
         "packages/transport-leanin/NatsTransportLeanInTest/ContractDispatch.lean",
@@ -886,7 +951,7 @@ consumption edge).
       "outcome": "A Connection is the worker-bound long-lived connection owner for one born-pinned connection (today's Client, renamed): it is created on its worker from that worker's Runtime.connectPinned body, carries the endpoint, credential, signer, inbox id, connect deadline and reconnect configuration, reconnects under the same handle, and is selected at the use site by Ctx.currentOwnerLane? (a downstream Task.Async accessor over the public Ctx until LeanIn exports a public machine-awaitable accessor); a program-owned registry of worker connections provides program-level drain/close across all worker connections. Connection.client : Connection -> Client.Config -> Client returns a cheap short-lived worker-bound Client handle whose defaults - checked default headers, default request timeout, default subscription Nats.Options and an optional subject prefix - layer over per-call arguments and are independent per Client; Connection.service : Connection -> Service.Config -> Service returns a cheap short-lived worker-bound Service handle registering durable handler subscriptions (exact, wildcard, queue-group, IO or machine route) on the same worker connection with its defaults (subscription options, queue group, and the Client defaults its handlers' outbound operations use). Client handles publish/request/subscribe/fetch/JetStream; Service handles serve and drain their registrations; passing a Client or Service handle to another worker is refused, closing a Client or Service releases only its own subscriptions, registrations and in-flight work and never closes the Connection, while Connection.close ends that worker connection and its registrations and a program-level close/drain ends all worker connections; default headers merge per exact byte name (the call's entries win; remaining defaults keep declared order; duplicates preserved) and apply to messages published through that Client, including a service handler's queued respondWithPublish publications. A checked header-block from-pairs builder (keyValid/valueValid, duplicates kept) lives in the new core module Nats/Headers/Builder.lean.",
       "dependsOn": [
         "U1",
-        "B2"
+        "B3"
       ],
       "consumes": [
         "PINS",
@@ -934,8 +999,8 @@ consumption edge).
         "examples"
       ],
       "overlap": "serialize",
-      "order": 12,
-      "overlapNote": "F1 shares Service.lean, ContractService.lean, ServicePeers.lean, L4-service*.contract.md, packages/transport-leanin/README.md, README.md, AGENTS.md, docs/architecture.md, code_map/overview.md, code_map/boundaries.md and examples with H1, U1, S1 and W2; F1 lands after U1 (order 12) and before S1 (20) and W2 (21). The service route and handle-registration constructs cannot be split while those changes are in flight and concurrent landing would collide semantically (S1's handler capabilities and W2's ws/wss routes use F1's worker-bound handles), so serialize rather than split or land concurrently",
+      "order": 14,
+      "overlapNote": "F1 shares Service.lean, ContractService.lean, ServicePeers.lean, L4-service*.contract.md, packages/transport-leanin/README.md, README.md, AGENTS.md, docs/architecture.md, code_map/overview.md, code_map/boundaries.md and examples with H1, U1, S1 and W2, and shares Client.lean and the reader pages with M1 and B3; F1 lands after U1 (11), M1 (12) and B3 (13) and before S1 (20) and W2 (21). The service route and handle-registration constructs cannot be split while those changes are in flight and concurrent landing would collide semantically (S1's handler capabilities and W2's ws/wss routes use F1's worker-bound handles), so serialize rather than split or land concurrently",
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
@@ -978,7 +1043,7 @@ consumption edge).
       ],
       "overlap": "serialize",
       "order": 20,
-      "overlapNote": "S1 shares Service.lean, Dispatch.lean, ContractService.lean, ServicePeers.lean, L4-service*.contract.md, packages/transport-leanin/README.md, AGENTS.md and docs/architecture.md with H1, U1, F1 and W2, and README/architecture with W1; S1 lands at order 20 after H1 (10), U1 (11) and F1 (12), and before W2 (21). The service route and dispatch files hold the same handler-execution and route-dispatch constructs, so they cannot be split without duplicating that wiring, and concurrent landing with W2 would collide semantically (W2's ws/wss path uses S1's handler capability path), so serialize rather than split or land concurrently",
+      "overlapNote": "S1 shares Service.lean, Dispatch.lean, ContractService.lean, ServicePeers.lean, L4-service*.contract.md, packages/transport-leanin/README.md, AGENTS.md and docs/architecture.md with H1, U1, F1 and W2, and README/architecture with W1; S1 lands at order 20 after H1 (10), U1 (11), M1 (12), B3 (13) and F1 (14), and before W2 (21). The service route and dispatch files hold the same handler-execution and route-dispatch constructs, so they cannot be split without duplicating that wiring, and concurrent landing with W2 would collide semantically (W2's ws/wss path uses S1's handler capability path), so serialize rather than split or land concurrently",
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
@@ -1065,7 +1130,7 @@ consumption edge).
       ],
       "overlap": "serialize",
       "order": 21,
-      "overlapNote": "W2 shares Service.lean, Dispatch.lean, ContractService.lean, ServicePeers.lean, ContractDispatch.lean, DispatchPeers.lean, L4-service*.contract.md, L7-dispatch-model.contract.md, packages/transport-leanin/README.md, README.md, AGENTS.md and docs/architecture.md with H1, U1, F1 and S1; W2 lands at order 21 after H1 (10), U1 (11), F1 (12) and S1 (20). The scheme-refusal and dispatch-route sections are the same lines F1's worker-bound handles and S1's handler capabilities rewrite; splitting out the ws/wss glue would strand the scheme code, and concurrent landing would collide semantically (W2 depends on F1's handles and S1's handler path), so serialize rather than split or land concurrently",
+      "overlapNote": "W2 shares Service.lean, Dispatch.lean, ContractService.lean, ServicePeers.lean, ContractDispatch.lean, DispatchPeers.lean, L4-service*.contract.md, L7-dispatch-model.contract.md, packages/transport-leanin/README.md, README.md, AGENTS.md and docs/architecture.md with H1, U1, F1 and S1; W2 lands at order 21 after H1 (10), U1 (11), M1 (12), B3 (13), F1 (14) and S1 (20). The scheme-refusal and dispatch-route sections are the same lines F1's worker-bound handles and S1's handler capabilities rewrite; splitting out the ws/wss glue would strand the scheme code, and concurrent landing would collide semantically (W2 depends on F1's handles and S1's handler path), so serialize rather than split or land concurrently",
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
