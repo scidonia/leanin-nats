@@ -89,23 +89,27 @@ session's own `step` using the accepted `Pending`.
 publication the connection refuses are reported on the responder's fault queue,
 read with `Responder.nextFault`; a handler fault retires its entry once and
 reports one fault, while the subscription stays registered and the connection
-keeps serving. A drain stops admission in the route state, waits asynchronously
-for the accepted entries' handler, publication and completion units and for the
-fault fence while the connection stays open and subscribed, so a caller may
-flush and close the client afterwards; a request arriving after the drain is
-refused by the draining phase and produces no answer.
+keeps serving. A route drain stops admission in the route state and waits
+asynchronously for the accepted entries' handler, publication and completion
+units and for the fault fence while the connection stays open and subscribed, so
+a caller may flush and close the client afterwards; a request arriving after
+the drain is refused by the draining phase and produces no answer. A service
+drain closes each route's fault queue after its fence has settled, so a parked
+`Responder.nextFault` observes the queue end, while already reported faults
+remain readable before it.
 
 **Service lifecycle and abrupt ends.** `Service` owns the routes it starts and
 their durable registrations. `Service.drain` (owning worker only) seals new
 starts and route admission, waits every accepted entry's handler, publication
-and completion units and the fault fence, withdraws the registrations and
-closes its internal `Client` handle; `Service.close` abruptly retires live
-accepted entries, settles their outstanding units, closes the fault queues
-after the fault fence, withdraws the registrations and closes its internal
-`Client` handle. Both leave the `Connection` serving, refuse an unbound,
-foreign-worker or closed handle with the typed error before changing state, and
-a repeated owning-lane `Service.close` succeeds. `Responder.client` returns the
-service's internal `Client` handle.
+and completion units and the fault fence, closes each route's fault queue,
+withdraws the registrations and closes its internal `Client` handle;
+`Service.close` abruptly retires live accepted entries, settles their
+outstanding units, closes the fault queues after the fault fence, withdraws the
+registrations and closes its internal `Client` handle. Both leave the
+`Connection` serving, refuse an unbound, foreign-worker or closed handle with
+the typed error before changing state, and a repeated owning-lane
+`Service.close` succeeds. `Responder.client` returns the service's internal
+`Client` handle.
 
 The responder's registrations and publications live on the service's worker
 connection, so an abrupt connection close still ends them: the connection's
@@ -1183,9 +1187,9 @@ private def finishService (service : Service) (routes : List TrackedRoute)
 
 /-- Gracefully stop this service handle: verify the lane and open state, seal
 new starts and route admission, wait every trusted route's accepted work and
-fault fence, withdraw its registrations, and close its internal client handle.
-The connection keeps serving. A second drain or any start on the closed handle
-is refused with `handleClosed`. -/
+fault fence, close each route's fault queue, withdraw its registrations, and
+close its internal client handle. The connection keeps serving. A second drain
+or any start on the closed handle is refused with `handleClosed`. -/
 def drain (service : Service) : LeanIn.Task.EAsync ConnectionError Unit := do
   Nats.Transport.LeanIn.Connection.verifyWorker (connectionOf service)
   let routes? ← liftIO (stateOf service |>.atomically do
@@ -1201,6 +1205,7 @@ def drain (service : Service) : LeanIn.Task.EAsync ConnectionError Unit := do
     liftIO (sealRoutes routes)
     for route in routes do
       route.wait
+      liftIO route.closeFaults
     finishService service routes none
 
 /-- Abruptly close this service handle: verify the lane and open state, seal
@@ -1260,7 +1265,7 @@ handle's worker connection; `Responder.client` returns that service handle's
 internal client handle, `drain` is the graceful stop that seals admission and
 waits for accepted work and its fault fence, and `nextFault` reads the fault
 queue. The owning service handle's `Service.drain`/`Service.close` withdraw its
-registrations and close the internal client handle. -/
+registrations, close the fault queue and close the internal client handle. -/
 def Responder : Type := (Responder.spec).ty
 
 namespace Responder
@@ -1276,7 +1281,8 @@ def drain (responder : Responder) : LeanIn.Task.EAsync ConnectionError Unit :=
   (spec).drain responder
 
 /-- The next fault a handler or publication path reported, or `none` once the
-fault queue ends. -/
+fault queue ends, including when the owning service handle's `Service.drain` or
+`Service.close` closes the queue. -/
 def nextFault (responder : Responder) : LeanIn.Task.Async (Option String) :=
   (spec).nextFault responder
 

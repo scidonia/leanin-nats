@@ -1071,7 +1071,8 @@ the retained responder's drain and the same client's flush both settled first.
   on a gate while draining or closing a Service handle.
 - **Boundary:** public `Connection.service`, `Service.start`,
   `Service.startMachine`, `Service.drain`, `Service.close`,
-  `Service.client`, `Responder.client`, `Client.request`, `Client.publish`,
+  `Service.client`, `Responder.client`, `Responder.nextFault`,
+  `Client.request`, `Client.publish`,
   `Client.subscribe`, `Subscription.next` and `Connection.flush`/
   `Connection.close`, observed through the parsed broker trace and the
   controlled loopback `RecordingPeer`.
@@ -1082,16 +1083,20 @@ the retained responder's drain and the same client's flush both settled first.
   worker lanes each opening one Connection on their own executor; a held
   machine handler admitted for a peer-delivered request while a sibling
   Service handle and Client handle share the Connection; a held admitted
-  handler during `Service.close`; and a sibling Client handle subscription
-  with a scripted delivery beside a Service handle closed twice.
+  handler during `Service.close`; a drained two-route Service handle with a
+  parked `Responder.nextFault` read on one route's responder; and a sibling
+  Client handle subscription with a scripted delivery beside a Service handle
+  closed twice.
 - **When:** the application steps `Connection.service` under an unbound
   context and from a foreign worker; starts and drains a handle from a
   foreign worker and an unbound context; drains or closes a handle and then
   starts and drains it again while closing it again; issues a single request
   from the caller worker to the responder worker's Service route; starts
   `Service.drain` while the accepted handler is held, releases the gate and
-  observes the answer and registration withdrawal; drains a two-route handle
-  beside a sibling Client subscription; closes a handle while a handler is
+  observes the answer and registration withdrawal; parks a
+  `Responder.nextFault` read on one route's responder before draining a
+  two-route handle beside a sibling Client subscription and then reads
+  `Responder.nextFault` again; closes a handle while a handler is
   held, then releases it; and closes a handle twice.
 - **Then:** the unbound `Connection.service` returns typed `.workerUnbound`
   with no handle while the owning-lane control creates one
@@ -1115,10 +1120,12 @@ the retained responder's drain and the same client's flush both settled first.
   `Service.drain`'s continuation stays pending while the accepted handler is
   held and after release returns with the answer written and the route
   registration withdrawn while the sibling handle still serves
-  (`sh2-drain-waits-accepted-work`); `Service.drain` withdraws each route
-  registration with a peer `UNSUB`, closes the internal client, leaves a
-  sibling Client subscription subscribed and receiving a scripted message
-  with no connection end and a successful flush
+  (`sh2-drain-waits-accepted-work`); `Service.drain` resolves a parked
+  `Responder.nextFault` read to `.none` (the fault queue end) and makes a
+  subsequent `Responder.nextFault` return `.none`, while withdrawing each
+  route registration with a peer `UNSUB`, closing the internal client,
+  leaving a sibling Client subscription subscribed and receiving a scripted
+  message with no connection end and a successful flush
   (`sh2-drain-releases-only-service-registrations`); `Service.close` on a
   held admitted handler returns with the route registration withdrawn, no
   answer publication before or after the gate release, the internal client
@@ -1129,13 +1136,15 @@ the retained responder's drain and the same client's flush both settled first.
   (`sh2-close-second-succeeds`).
 - **Why:** a Service handle is worker-bound and owns only its own routes,
   internal client and lifecycle. A refusal that still registers or mutates
-  state, a drain that returns while accepted work is held, a close that
-  publishes an answer after retirement or ends the neighbour Connection,
-  or a second close that fails would each leave the caller with a different
-  and unsafe lifecycle. Holding the handler at an observed gate, checking
-  the parsed peer registrations and publications, and keeping a sibling
-  Client subscription and Connection serving in every same run establish
-  both the isolation and the absence of side effects.
+  state, a drain that returns while accepted work is held, a drain that
+  leaves a route's fault queue open so a parked `Responder.nextFault` read
+  never observes the queue's end, a close that publishes an answer after
+  retirement or ends the neighbour Connection, or a second close that fails
+  would each leave the caller with a different and unsafe lifecycle. Holding
+  the handler at an observed gate, checking the parsed peer registrations
+  and publications, and keeping a sibling Client subscription and Connection
+  serving in every same run establish both the isolation and the absence of
+  side effects.
 
 ## TLS7 — a direct-TLS service answers requests then drains and closes
 

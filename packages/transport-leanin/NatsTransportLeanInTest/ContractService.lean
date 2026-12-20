@@ -9529,12 +9529,12 @@ private def sh2DrainReleasesOnlyServiceRegistrations : IO Relation := do
             (Nats.Transport.LeanIn.Connection.service session.connection {}))
         let subjectA := "sh2.drain.releases.a"
         let subjectB := "sh2.drain.releases.b"
-        let _ ← shRequireResult "sh2 drain releases"
+        let runningA ← shRequireResult "sh2 drain releases"
           (← laneOpResult lane "sh2 drain releases"
             (Nats.Transport.LeanIn.Service.start serviceHandle
               (shSingleService subjectA (shEchoHandler subjectA " | a".toUTF8) rfl)
               [subjectA]))
-        let _ ← shRequireResult "sh2 drain releases"
+        let runningB ← shRequireResult "sh2 drain releases"
           (← laneOpResult lane "sh2 drain releases"
             (Nats.Transport.LeanIn.Service.start serviceHandle
               (shSingleService subjectB (shEchoHandler subjectB " | b".toUTF8) rfl)
@@ -9564,8 +9564,17 @@ private def sh2DrainReleasesOnlyServiceRegistrations : IO Relation := do
           (fun events => shPeerPubMatches events internalBefore internalBeforePayload)
         let internalBeforeObserved := internalBeforeResult.isOk &&
           shPeerPubMatches eventsBefore internalBefore internalBeforePayload
+        let (parkedFaultTask, faultReadParked) ← laneRun lane "sh2 drain releases"
+          (fun _ => liftA (parkFaultRead runningA))
         let drainResult ← laneOpResult lane "sh2 drain releases"
           (Nats.Transport.LeanIn.Service.drain serviceHandle)
+        let parkedFault ← awaitTaskBefore (offsetMs shDrainBound) parkedFaultTask
+        let parkedFaultEnd := match parkedFault with
+          | some none => true
+          | _ => false
+        let (subsequentFault, subsequentFaultObserved) ←
+          nextFaultWithin lane "sh2 drain releases" runningB
+        let subsequentFaultEnd := subsequentFaultObserved && subsequentFault.isNone
         let eventsDrained ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
           (fun events => match subA, subB with
             | some a, some b => shPeerUnsubbed events a.cid a.sid &&
@@ -9606,9 +9615,14 @@ private def sh2DrainReleasesOnlyServiceRegistrations : IO Relation := do
           (Nats.Transport.LeanIn.Client.close siblingHandle)
         let _ ← laneOpResult lane "sh2 drain releases"
           (Nats.Transport.LeanIn.Connection.close session.connection)
-        return { name := "sh2-drain-releases-only-service-registrations", holds := drainResult.isOk && internalBeforeObserved && routeUnsubs &&
+        return { name := "sh2-drain-releases-only-service-registrations", holds := drainResult.isOk && internalBeforeObserved && faultReadParked && parkedFaultEnd &&
+            subsequentFaultEnd && routeUnsubs &&
             siblingStillSubscribed && internalClosed && noInternalAfterPublication &&
             siblingReceived && flushResult.isOk && noEof, detail := s!"the internal client published before drain = {internalBeforeObserved}; \
+the parked nextFault read was registered on the open empty fault queue = {faultReadParked}; \
+after Service.drain the parked read settled with value {repr parkedFault} (fault queue end = \
+{parkedFaultEnd}) within the watchdog; a subsequent nextFault returned {repr subsequentFault} \
+inside its bound = {subsequentFaultObserved} (fault queue end = {subsequentFaultEnd}); \
 drain returned ok = {drainResult.isOk} and unsubscribed each route sid = {routeUnsubs}; the \
 sibling subscription stayed subscribed = {siblingStillSubscribed} and received the scripted \
 message = {siblingReceived}; the internal client refused a later publish with handleClosed \

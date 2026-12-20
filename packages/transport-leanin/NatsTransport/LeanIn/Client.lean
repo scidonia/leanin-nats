@@ -36,8 +36,12 @@ JetStream protocol subjects are not application subjects and are not prefixed.
 **Close isolation.** `Client.close` (owning lane only) marks the handle closed,
 resolves its close latch, withdraws each subscription and durable registration
 the handle tracked, and settles every in-flight operation with
-`ConnectionError.handleClosed` through a first-wins race. It never closes or
-drains the connection; a second close on the owning lane succeeds, and a
+`ConnectionError.handleClosed` through a first-wins race. A withdrawal that is
+refused for any reason other than the connection having ended is reported and
+the resource stays tracked on the closed handle so a later close on the owning
+lane retries it; a resource that races a close is likewise retained and
+reported if its withdrawal fails. It never closes or drains the connection; a
+second close on the owning lane succeeds once nothing remains tracked, and a
 wrong-worker close is refused before any state changes. Subscription readers
 still drain deliveries already handed over and then observe the end.
 
@@ -272,20 +276,96 @@ private def raceClose {α : Type} (client : Client)
         (.error ConnectionError.handleClosed))
       pure (.error ConnectionError.handleClosed)
 
-/-- Withdraw one subscription without surfacing an error; used when a freshly
-created subscription races a close in the window after the operation won. -/
-private def withdrawQuietly (connection : Connection)
-    (subscription : WorkerEngine.Subscription) :
-    LeanIn.Task.EAsync ConnectionError Unit := do
-  let _ ← capture (Connection.Internal.unsubscribe connection subscription)
-  pure ()
+/-- Keep a subscription on this handle's tracked list, whether the handle is
+open or already closed, so a later close retries its withdrawal. -/
+private def retainSubscription (client : Client)
+    (subscription : WorkerEngine.Subscription) : IO Unit :=
+  stateOf client |>.atomically do
+    let st ← get
+    set { st with subscriptions := subscription :: st.subscriptions }
 
-/-- Withdraw one durable registration without surfacing an error. -/
-private def unregisterQuietly (connection : Connection)
-    (registration : WorkerEngine.HandlerRegistration) :
-    LeanIn.Task.EAsync ConnectionError Unit := do
-  let _ ← capture (Connection.Internal.unregisterHandler connection registration)
-  pure ()
+/-- Keep a durable registration on this handle's tracked list, whether the
+handle is open or already closed, so a later close retries its withdrawal. -/
+private def retainRegistration (client : Client)
+    (registration : WorkerEngine.HandlerRegistration) : IO Unit :=
+  stateOf client |>.atomically do
+    let st ← get
+    set { st with registrations := registration :: st.registrations }
+
+/-- Withdraw every tracked subscription whose sid has not yet been attempted
+in this close, retaining each one whose withdrawal fails for a non-ended
+connection and recording its error. Repeats while a concurrent operation adds
+a newly tracked subscription. -/
+private partial def closeSubscriptions (client : Client)
+    (attempted : List String) (first : Option ConnectionError) :
+    LeanIn.Task.EAsync ConnectionError (Option ConnectionError) := do
+  let batch ← liftIO (stateOf client |>.atomically do
+    let st ← get
+    let fresh := st.subscriptions.filter fun entry =>
+      !attempted.contains (WorkerEngine.Subscription.sid entry)
+    if fresh.isEmpty then
+      return []
+    else
+      let freshSids := fresh.map WorkerEngine.Subscription.sid
+      set { st with subscriptions :=
+            st.subscriptions.filter fun entry =>
+              !freshSids.contains (WorkerEngine.Subscription.sid entry) }
+      return fresh)
+  match batch with
+  | [] => pure first
+  | subscriptions =>
+    let mut attempted' := attempted
+    let mut first' := first
+    for subscription in subscriptions do
+      attempted' := WorkerEngine.Subscription.sid subscription :: attempted'
+      match ← capture
+          (Connection.Internal.unsubscribe (connectionOf client) subscription) with
+      | .ok () => pure ()
+      | .error error =>
+        if connectionEnded error then
+          pure ()
+        else do
+          if first'.isNone then first' := some error
+          liftIO (retainSubscription client subscription)
+    closeSubscriptions client attempted' first'
+
+/-- Withdraw every tracked durable registration whose sid has not yet been
+attempted in this close, retaining each one whose withdrawal fails for a
+non-ended connection and recording its error. Repeats while a concurrent
+operation adds a newly tracked registration. -/
+private partial def closeRegistrations (client : Client)
+    (attempted : List String) (first : Option ConnectionError) :
+    LeanIn.Task.EAsync ConnectionError (Option ConnectionError) := do
+  let batch ← liftIO (stateOf client |>.atomically do
+    let st ← get
+    let fresh := st.registrations.filter fun entry =>
+      !attempted.contains (WorkerEngine.HandlerRegistration.sid entry)
+    if fresh.isEmpty then
+      return []
+    else
+      let freshSids := fresh.map WorkerEngine.HandlerRegistration.sid
+      set { st with registrations :=
+            st.registrations.filter fun entry =>
+              !freshSids.contains (WorkerEngine.HandlerRegistration.sid entry) }
+      return fresh)
+  match batch with
+  | [] => pure first
+  | registrations =>
+    let mut attempted' := attempted
+    let mut first' := first
+    for registration in registrations do
+      attempted' := WorkerEngine.HandlerRegistration.sid registration :: attempted'
+      match ← capture
+          (Connection.Internal.unregisterHandler (connectionOf client)
+            registration) with
+      | .ok () => pure ()
+      | .error error =>
+        if connectionEnded error then
+          pure ()
+        else do
+          if first'.isNone then first' := some error
+          liftIO (retainRegistration client registration)
+    closeRegistrations client attempted' first'
 
 /-- Close this client handle.
 
@@ -293,41 +373,61 @@ Runs on the owning worker lane. Marks the handle closed, resolves its close
 latch so every in-flight operation settles with `handleClosed`, withdraws each
 subscription and durable registration this handle tracked, and never closes or
 drains the connection. Withdrawal refusals that only mean the connection had
-already ended are ignored; the first other refusal is reported after every
-withdrawal has been attempted. A second close on the owning lane succeeds. -/
+already ended are ignored; any other refusal is recorded and its resource stays
+tracked on the closed handle, so a later close on the owning lane retries it
+and reports a refusal that persists. Resources a concurrent operation tracks
+after closure are withdrawn in the same close or remain tracked for a later
+one. A close on the owning lane succeeds once nothing remains tracked. -/
 def close (client : Client) : LeanIn.Task.EAsync ConnectionError Unit := do
   Connection.verifyWorker (connectionOf client)
   let snapshot ← liftIO (stateOf client |>.atomically do
     let st ← get
     if st.closed then
-      return none
+      if st.subscriptions.isEmpty && st.registrations.isEmpty then
+        return none
+      else
+        let subscriptions := st.subscriptions
+        let registrations := st.registrations
+        set { st with subscriptions := [], registrations := [] }
+        return some (false, subscriptions, registrations)
     else
+      let subscriptions := st.subscriptions
+      let registrations := st.registrations
       set { st with closed := true, subscriptions := [], registrations := [] }
-      return some (st.subscriptions, st.registrations))
+      return some (true, subscriptions, registrations))
   match snapshot with
   | none => pure ()
-  | some (subscriptions, registrations) =>
-    let push ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.push :
-      LeanIn.Task.Async (LeanIn.Task.Item → BaseIO Unit))
-    liftIO (LeanIn.Task.Join.resolveFirst (closeCellOf client) push ())
-    let mut first : Option ConnectionError := none
+  | some (wasOpen, subscriptions, registrations) => do
+    if wasOpen then
+      let push ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.push :
+        LeanIn.Task.Async (LeanIn.Task.Item → BaseIO Unit))
+      liftIO (LeanIn.Task.Join.resolveFirst (closeCellOf client) push ())
+    let mut firstError : Option ConnectionError := none
     for subscription in subscriptions do
       match ← capture
           (Connection.Internal.unsubscribe (connectionOf client) subscription) with
       | .ok () => pure ()
       | .error error =>
-        if !connectionEnded error && first.isNone then
-          first := some error
-        pure ()
+        if connectionEnded error then
+          pure ()
+        else do
+          if firstError.isNone then firstError := some error
+          liftIO (retainSubscription client subscription)
     for registration in registrations do
       match ← capture
           (Connection.Internal.unregisterHandler (connectionOf client)
             registration) with
       | .ok () => pure ()
       | .error error =>
-        if !connectionEnded error && first.isNone then
-          first := some error
-        pure ()
+        if connectionEnded error then
+          pure ()
+        else do
+          if firstError.isNone then firstError := some error
+          liftIO (retainRegistration client registration)
+    let first ← closeSubscriptions client
+      (subscriptions.map WorkerEngine.Subscription.sid) firstError
+    let first ← closeRegistrations client
+      (registrations.map WorkerEngine.HandlerRegistration.sid) first
     match first with
     | some error => throw error
     | none => pure ()
@@ -391,8 +491,15 @@ def subscribe (client : Client) (subject : String)
   if tracked then
     pure ((subscriptionSpec).ofImpl { core })
   else
-    withdrawQuietly (connectionOf client) core
-    throw .handleClosed
+    match ← capture
+        (Connection.Internal.unsubscribe (connectionOf client) core) with
+    | .ok () => throw .handleClosed
+    | .error error =>
+      if connectionEnded error then
+        throw .handleClosed
+      else do
+        liftIO (retainSubscription client core)
+        throw (.cleanupFailed .handleClosed error.message)
 
 /-- Withdraw a subscription's interest. A successful withdrawal removes the
 subscription from this handle's tracked list. -/
@@ -450,8 +557,16 @@ def registerHandler (client : Client) (subject : String)
   if tracked then
     pure registration
   else
-    unregisterQuietly (connectionOf client) registration
-    throw .handleClosed
+    match ← capture
+        (Connection.Internal.unregisterHandler (connectionOf client)
+          registration) with
+    | .ok () => throw .handleClosed
+    | .error error =>
+      if connectionEnded error then
+        throw .handleClosed
+      else do
+        liftIO (retainRegistration client registration)
+        throw (.cleanupFailed .handleClosed error.message)
 
 /-- Withdraw a durable handler registration from the connection. A successful
 withdrawal removes the registration from this handle's tracked list. -/
