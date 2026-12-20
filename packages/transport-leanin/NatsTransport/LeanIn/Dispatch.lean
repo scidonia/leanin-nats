@@ -1477,6 +1477,9 @@ private structure ChannelImpl where
   readSize : UInt64
   hooks : LeanIn.Runtime.Hooks
   clock : LeanIn.Runtime.Clock
+  /-- The episode's stop handle. The channel resolves it on close so a parked
+  WebSocket view read wakes with a stop winner and consumes no byte. -/
+  stop : LeanIn.Task.Task Unit
 
 private structure ChannelSpec where
   ty : Type
@@ -1554,21 +1557,32 @@ namespace Channel
 private def ofImpl (impl : ChannelImpl) : Channel := (channelSpec).ofImpl impl
 private def toImpl (channel : Channel) : ChannelImpl := (channelSpec).toImpl channel
 
+/-- A fresh unresolved channel stop, with both its cancellation flag and its
+cell unset. -/
+private def newStop : IO (LeanIn.Task.Task Unit) := do
+  let cell ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let token ← (LeanIn.Task.Cancel.new : IO LeanIn.Task.Cancel)
+  pure ⟨cell, token⟩
+
 private def mkTcp (bridge : Bridge) (readSize : UInt64)
-    (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock) : Channel :=
-  ofImpl { connected := .tcp bridge, readSize, hooks, clock }
+    (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock)
+    (stop : LeanIn.Task.Task Unit) : Channel :=
+  ofImpl { connected := .tcp bridge, readSize, hooks, clock, stop }
 
 private def mkTls (stream : Tls.Stream) (preface : Std.Mutex ChannelPreface)
-    (readSize : UInt64) (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock) : Channel :=
-  ofImpl { connected := .tls stream preface, readSize, hooks, clock }
+    (readSize : UInt64) (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock)
+    (stop : LeanIn.Task.Task Unit) : Channel :=
+  ofImpl { connected := .tls stream preface, readSize, hooks, clock, stop }
 
 private def mkWs (_bridge : Bridge) (client : WebSocket.Client Bridge)
-    (readSize : UInt64) (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock) : Channel :=
-  ofImpl { connected := .ws client, readSize, hooks, clock }
+    (readSize : UInt64) (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock)
+    (stop : LeanIn.Task.Task Unit) : Channel :=
+  ofImpl { connected := .ws client, readSize, hooks, clock, stop }
 
 private def mkWss (client : WebSocket.Client Tls.Stream)
-    (readSize : UInt64) (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock) : Channel :=
-  ofImpl { connected := .wss client, readSize, hooks, clock }
+    (readSize : UInt64) (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock)
+    (stop : LeanIn.Task.Task Unit) : Channel :=
+  ofImpl { connected := .wss client, readSize, hooks, clock, stop }
 
 /-- Take the next chunk of a direct-TLS preface, at most `size` bytes. -/
 private def takeChannelPreface (preface : Std.Mutex ChannelPreface) (size : UInt64) :
@@ -1583,29 +1597,39 @@ private def takeChannelPreface (preface : Std.Mutex ChannelPreface) (size : UInt
       set { state with delivered := state.delivered + count }
       return some (state.bytes.extract state.delivered (state.delivered + count))
 
-/-- Read the next chunk of the byte stream. -/
+/-- Read the next chunk of the byte stream.
+
+The result shape is the cancelable carrier read: outer `none` is the channel's
+stop, `some none` is the end of stream, and `some (some bytes)` is data. A
+`ws`/`wss` read goes through the WebSocket socket-pattern view bounded by the
+endpoint's `readSize` and raced against this channel's stop with no deadline, so
+a stop winner consumes no byte and leaves the view's retained bytes for the next
+read; the view returns stream octets in order with message boundaries invisible.
+-/
 def read? (channel : Channel) :
-    LeanIn.Task.EAsync OperationError (Option ByteArray) := do
+    LeanIn.Task.EAsync OperationError (Option (Option ByteArray)) := do
   let impl := toImpl channel
   match impl.connected with
   | .tcp bridge =>
     match ← captureEAs (carrierRecvOp bridge.pc bridge.push impl.readSize) with
-    | .ok bytes => pure bytes
+    | .ok bytes => pure (some bytes)
     | .error error => throw (.transport error)
   | .tls stream preface =>
     match ← bridgeIO (takeChannelPreface preface impl.readSize) with
-    | some bytes => pure (some bytes)
+    | some bytes => pure (some (some bytes))
     | none =>
       match ← captureEAs ((Tls.Stream.transport stream).recv stream impl.readSize) with
-      | .ok bytes => pure bytes
+      | .ok bytes => pure (some bytes)
       | .error error => throw (.transport error)
   | .ws client =>
-    match ← captureEAs (WebSocket.recv client) with
-    | .ok bytes => pure bytes
+    match ← captureEAs
+        (WebSocket.readWith? client impl.stop none impl.readSize) with
+    | .ok result => pure result
     | .error error => throw (.websocket error)
   | .wss client =>
-    match ← captureEAs (WebSocket.recv client) with
-    | .ok bytes => pure bytes
+    match ← captureEAs
+        (WebSocket.readWith? client impl.stop none impl.readSize) with
+    | .ok result => pure result
     | .error error => throw (.websocket error)
 
 /-- Write one whole buffer. -/
@@ -1630,9 +1654,13 @@ def write (channel : Channel) (bytes : ByteArray) :
     | .ok _ => pure ()
     | .error error => throw (.websocket error)
 
-/-- Release the connection. -/
+/-- Release the connection. The channel's stop is resolved first so a parked
+`ws`/`wss` view read wakes with a stop winner and consumes no byte, then the
+transport is released as before. -/
 def close (channel : Channel) : LeanIn.Task.EAsync OperationError Unit := do
   let impl := toImpl channel
+  let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+  bridgeIO (LeanIn.Task.Task.cancel impl.stop push ())
   match impl.connected with
   | .tcp bridge =>
     match ← captureEAs (bridgeTransport.close bridge) with
@@ -1679,13 +1707,14 @@ private def readTlsPreface (bridge : Bridge) (clock : LeanIn.Runtime.Clock)
 `WebSocket.connect (Tls.Stream.transport stream)`. -/
 private def setupEpisodeChannel (setup : EpisodeSetup) (bridge : Bridge) :
     LeanIn.Task.EAsync Channel.Error Channel := do
+  let stop ← bridgeIO (newStop : IO (LeanIn.Task.Task Unit))
   match setup.endpoint with
   | .tcp _ _ readSize =>
-    pure (mkTcp bridge readSize setup.hooks setup.clock)
+    pure (mkTcp bridge readSize setup.hooks setup.clock stop)
   | .ws host port target readSize =>
     match ← captureAs
         (WebSocket.connect bridgeTransport setup.hooks setup.clock bridge host port target) with
-    | .ok ws => pure (mkWs bridge ws readSize setup.hooks setup.clock)
+    | .ok ws => pure (mkWs bridge ws readSize setup.hooks setup.clock stop)
     | .error error => throw (.websocket error)
   | .tls host _port tlsConfig readSize =>
     match ← captureAs (readTlsPreface bridge setup.clock setup.prefaceDeadlineMs) with
@@ -1696,7 +1725,7 @@ private def setupEpisodeChannel (setup : EpisodeSetup) (bridge : Bridge) :
       | .ok stream =>
         let prefaceCell ← bridgeIO
           (Std.Mutex.new ({ bytes := preface, delivered := 0 } : ChannelPreface))
-        pure (mkTls stream prefaceCell readSize setup.hooks setup.clock)
+        pure (mkTls stream prefaceCell readSize setup.hooks setup.clock stop)
   | .wss host port tlsConfig target readSize =>
     match ← captureAs (Tls.startOn bridgeTransport bridge host tlsConfig) with
     | .error error => throw (.tls error)
@@ -1705,7 +1734,7 @@ private def setupEpisodeChannel (setup : EpisodeSetup) (bridge : Bridge) :
           (WebSocket.connect (Tls.Stream.transport stream) setup.hooks setup.clock stream
             host port target) with
       | .error error => throw (.websocket error)
-      | .ok ws => pure (mkWss ws readSize setup.hooks setup.clock)
+      | .ok ws => pure (mkWss ws readSize setup.hooks setup.clock stop)
 
 /-- The endpoint's host and port for resolution and dialing. -/
 private def endpointHostPort : Endpoint → String × UInt16
@@ -2495,11 +2524,15 @@ private def closeMailboxes (client : Client) (mailboxes : List MailboxEntry) :
 
 /-! ## Reading the session's input -/
 
-/-- Read one chunk, reporting the channel's typed operation cause. -/
+/-- Read one chunk, reporting the channel's typed operation cause. A channel
+stop and end of stream both read as `none` here; the worker reader uses
+`readChannelChunk` to tell a stop from the peer's end. -/
 private def readChannel (channel : Channel) :
     LeanIn.Task.EAsync ClientError (Option ByteArray) := do
   match ← captureAs (Channel.read? channel) with
-  | .ok bytes => pure bytes
+  | .ok none => pure none
+  | .ok (some none) => pure none
+  | .ok (some (some bytes)) => pure (some bytes)
   | .error error => throw (.transport error)
 
 /-- The failure a terminal session cause reports. The cause is classified where
@@ -3415,9 +3448,11 @@ private def terminalLatched (client : Client) : LeanIn.Task.Async Bool :=
     | some _ => pure true
     | none => pure false
 
-/-- One carrier read on the session's channel, as its typed outcome. -/
+/-- One carrier read on the session's channel, as its typed outcome: outer
+`none` is the channel's stop, `some none` end of stream, and `some (some bytes)`
+data. -/
 private def readChannelChunk (channel : Channel) :
-    LeanIn.Task.Async (Except OperationError (Option ByteArray)) :=
+    LeanIn.Task.Async (Except OperationError (Option (Option ByteArray))) :=
   captureOutcome (Channel.read? channel)
 
 /-- Hand one read chunk to the owning carrier, applying the C11/C4 seams and
@@ -4354,9 +4389,11 @@ private def readerTurn (client : Client) (epoch : Nat) (channel : Channel)
       let _sent ← sendOwnerEvent client (.lost epoch (.carrier (.transport error)))
       pure .stop
     | .ok none =>
+      pure .stop
+    | .ok (some none) =>
       let _sent ← sendOwnerEvent client (.lost epoch (.carrier .peerClosed))
       pure .stop
-    | .ok (some bytes) =>
+    | .ok (some (some bytes)) =>
       let next ← readerProcessChunk client epoch carried bytes
       pure (.more next)
 

@@ -10,10 +10,9 @@ One package carries all four NATS carriers — `nats://`, `tls://`, `ws://` and
 supplies the verified stream over it, and the WebSocket upgrade and message
 layer come from the shared `sc-http-lean` package. There is one channel value
 and one connection engine per worker, not four implementations. The five
-service routes serve `tcp` and `tls` on a `Service` handle's worker connection;
-`ws` and `wss` are refused there with `ConnectionError.unsupportedScheme` and
-deferred for the service routes (the public channel, connection and client
-handle still accept all four).
+service routes serve all four carriers — `tcp`, `tls`, `ws` and `wss` — on a
+`Service` handle's worker connection through the per-worker connection engine
+and its socket view.
 
 ## Files
 
@@ -411,9 +410,9 @@ failure first and appends the cleanup failures collected after a setup error.
 consumer name that is not a single subject token, or a request the encoder will
 not write. `.unsupportedScheme` is declared at `Connection.lean:69` and matched
 by `ConnectionError.message` (`Connection.lean:118`, whose text says the client
-connects `tcp`, `tls`, `ws` and `wss` endpoints); the service routes construct
-it to refuse `ws://` and `wss://`, while the connection itself accepts the four
-`Endpoint` constructors and parses no URL.
+connects `tcp`, `tls`, `ws` and `wss` endpoints); the connection accepts all
+four `Endpoint` constructors and parses no URL, and the service routes serve
+all four carriers without constructing it.
 
 The connection's public operations are:
 
@@ -610,8 +609,8 @@ registrations use that same internal `Client` handle, so a nonempty
 wildcard pattern, and admission matches the effective prefixed pattern against
 the prefixed delivered subject: the core service's exact handler keys or
 wildcard patterns name those effective prefixed subjects. The five routes
-serve `tcp://` and `tls://` endpoints; `ws://` and `wss://` are refused with
-`ConnectionError.unsupportedScheme`. The connection supplies the endpoint, TLS
+serve all four endpoints — `tcp://`, `tls://`, `ws://` and `wss://` — through
+the worker connection engine and its socket view. The connection supplies the endpoint, TLS
 trust configuration, credential, signer, inbox id, reconnect policy and
 timeouts from `Connection.Config`; the responder's subscriptions and
 publications live on that service handle's worker connection.
@@ -674,7 +673,7 @@ handle's internal `Client` handle, whose `clientDefaults` apply to the service's
 handler-side outbound operations, and the responder's subscriptions and answer
 publications live on the service handle's worker connection, not on a separate
 episode connection. Each route checks that the calling lane owns the service
-handle, verifies the endpoint scheme, registers its durable subscriptions with
+handle, registers its durable subscriptions with
 the service handle's `subscriptionOptions` and queue-group default, and flushes
 them before returning, so a caller that already holds a started connection finds
 the interest at the broker. No route dials a connection, starts an executor or
@@ -841,9 +840,9 @@ set. Each
 handler whose pattern matches an arriving subject runs once per request even
 when registered patterns overlap: the earliest registered matching pattern
 (`owningPattern`) owns the concrete subject, and copies delivered to the other
-matching subscriptions are dropped. The five service routes serve `tcp://` and
-`tls://` endpoints; `ws://` and `wss://` return `ConnectionError.unsupportedScheme`
-and remain deferred for the service routes. The connection behind the service
+matching subscriptions are dropped. The five service routes serve all four
+endpoints — `tcp://`, `tls://`, `ws://` and `wss://` — through the worker
+connection engine and its socket view. The connection behind the service
 handle supplies the endpoint, TLS trust configuration, credential, signer,
 inbox id, reconnect policy and timeouts from `Connection.Config`; the
 responder's subscriptions and publications live on that service handle's worker
@@ -955,6 +954,10 @@ covered by `L4-service.contract.md`; wildcard routing and overlap by the
 `wildcard` and `overlap` selectors, service direct TLS by the slow `tls`
 selector, one connection per worker with the registration on it by `wconn`, and
 queue-group, fan-out, ordered-service and stopped-worker topology by `topology`.
+The `failure` selector also carries C13, the five service routes over a
+loopback `ws://` websocket listener, and the slow `tls` selector also carries
+WS2, the same five routes over a loopback `wss://` TLS websocket listener,
+beside the unchanged TLS7 rows.
 The service driver's selectors are `service`, `machine`, `drain`, `failure`,
 `wildcard`, `overlap`, `service-handle`, `tls`, `c2`, `service-without-hp4`,
 `wconn`, `topology`, `handler-publish`, `handler-await` and `handler-http`;
@@ -1093,10 +1096,13 @@ isolation. The `handler-publish`, `handler-await` and `handler-http` selectors
 drive C14–C16 in `tests/L4-machine-handler.contract.md`: true-during
 `Capability.publish` and typed submit refusal, awaited `Capability.request`
 with lane locality and two-worker drain, and a real `sc-http-lean` exchange
-through the supplied `HttpPool` with typed exchange failures. The `tls`
+through the supplied `HttpPool` with typed exchange failures. The `failure`
+selector drives the handler-failure and publication-failure scenarios plus C13,
+the five service routes over a loopback `ws://` websocket listener; the `tls`
 selector drives public `Service.start`, `Client.request`,
 `Responder.drain` and `Connection.close` over verified direct TLS against a
-run-generated certificate (TLS7); `wconn` drives WC1 (one connection per worker
+run-generated certificate (TLS7), plus WS2, the same five routes over a loopback
+`wss://` TLS websocket listener; `wconn` drives WC1 (one connection per worker
 with the registration on it) and `topology` drives WC3a–WC3d (queue-group load
 balancing, fan-out, an ordered service on one worker, and one stopped worker
 leaving the other serving). With no selector it runs `service`. `Focused runs`
@@ -1202,7 +1208,9 @@ exact host mismatch, and a plaintext tail refused as `ConnectionError.tls (.conn
 _)`) and the TLS8/TLS9 ports (a pending flush and an idle passive close each
 reporting `ConnectionError.transport (.transport (.io _))` rather than the removed
 TCP carrier's `.tls (.io _)`), while the service `tls` selector carries the
-TLS7 direct-TLS drain and close. No broader TLS or server claim follows from
+TLS7 direct-TLS drain and close beside WS2, the five service routes over a
+loopback `wss://` TLS websocket listener whose generated certificate the
+connections trust. No broader TLS or server claim follows from
 these selectors.
 
 ## Trusted, not proven
@@ -1253,9 +1261,9 @@ that skips verification.
   `startWildcard` for the no-group routes, and `startQueueGroup` and
   `startMachineQueueGroup` for the queue-group routes. Each route takes a
   `Service` handle created by `Connection.service` and registers its durable
-  subscriptions on that handle's worker connection over `tcp` or `tls`;
-  `ws` and `wss` are refused with `ConnectionError.unsupportedScheme` and remain
-  deferred for service routes. `start` and `startMachine` subscribe exact
+  subscriptions on that handle's worker connection over all four carriers —
+  `tcp`, `tls`, `ws` and `wss` — through the per-worker connection engine and
+  its socket view. `start` and `startMachine` subscribe exact
   subject keys only, and `startWildcard` subscribes the supplied patterns
   (prefixed when the service configures a subject prefix) with no explicit
   queue-group parameter; the no-group routes use the service handle's

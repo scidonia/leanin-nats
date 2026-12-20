@@ -23,10 +23,9 @@ exposes it through `Service.client` and `Responder.client`. The five routes
 `startWildcard`) take the `Service` handle and register durable handler
 subscriptions on that connection using the service's `subscriptionOptions` and
 `queueGroup` defaults; no route dials a connection, starts an executor or
-carrier loop, or creates a handler pool. Plain `tcp` and direct `tls` routes are
-served on the worker's own established carrier; `ws` and `wss` remain refused
-with the typed `ConnectionError.unsupportedScheme` until a later service carrier
-milestone.
+carrier loop, or creates a handler pool. All four carriers — `tcp`, `tls`, `ws`
+and `wss` — are served on the worker's own connection through the per-worker
+connection engine and socket view.
 
 Every admission and every answer is the core's own transition —
 `Nats.Service.Session.step` for a request and
@@ -1347,32 +1346,18 @@ private def cancelLive {σ Req Res : Type} (spec : RouteSpec σ Req Res)
     for _ in live do
       LeanIn.Task.Sync.WaitGroup.done outstanding
 
-/-- Whether a route may serve the service handle connection's endpoint: plain TCP
-and direct TLS are served on the worker's connection; `ws` and `wss` are refused
-with the typed scheme name. -/
-private def checkEndpointScheme (config : Connection.Config) :
-    Except ConnectionError Unit :=
-  match config.endpoint with
-  | .tcp _ _ _ => .ok ()
-  | .tls _ _ _ _ => .ok ()
-  | .ws _ _ _ _ => .error (.unsupportedScheme "ws")
-  | .wss _ _ _ _ _ => .error (.unsupportedScheme "wss")
-
 /-- Register a route's subscriptions on the service handle's worker connection,
 flush them before returning so the server sees them before the caller's first
-request, and return the responder over the live route state. A refused scheme,
-an unbound or foreign worker, a closed service handle, or a refused
-subscription/flush rolls the route back without closing the service's internal
-client handle or the connection. -/
+request, and return the responder over the live route state. An unbound or
+foreign worker, a closed service handle, or a refused subscription/flush rolls
+the route back without closing the service's internal client handle or the
+connection. -/
 private def startWithRoute {σ Req Res : Type} (spec : RouteSpec σ Req Res)
     (service : Service) (subjects : List String) (queueGroup : Option String) :
     LeanIn.Task.EAsync ConnectionError Responder := do
   let connection := connectionOf service
   let client := clientOf service
   let serviceConfig := config service
-  match checkEndpointScheme (Nats.Transport.LeanIn.Connection.config connection) with
-  | .error error => throw error
-  | .ok () => pure ()
   ensureOpen service
   let effectivePatternOf := prefixSubject serviceConfig.clientDefaults.subjectPrefix
   let rawPatterns := uniqueSubjects subjects

@@ -35,8 +35,9 @@ of connection, client handle, service handle and JetStream operations.
 service responder and handler path: `Connection.service` creates a short-lived
 worker-bound `Service` handle whose five routes register durable subscriptions
 on its worker connection using the handle's subscription options and
-queue-group default (`tcp` and `tls` are served; `ws` and `wss` are refused
-with `ConnectionError.unsupportedScheme` and deferred), and `Service.drain` and
+queue-group default (all four carriers — `tcp`, `tls`, `ws` and `wss` — are
+served through the per-worker connection engine and its socket view), and
+`Service.drain` and
 `Service.close` release only that service handle's registrations and in-flight
 work.
 `NatsTransport.LeanIn.JetStream` and `NatsTransport.LeanIn.JetStreamRuntime`

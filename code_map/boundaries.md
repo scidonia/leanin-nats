@@ -391,7 +391,8 @@ The core library does not provide these, and no theorem is about them:
   points — `Nats.Transport.LeanIn.Service.start`, `startWildcard`,
   `startMachine`, `startQueueGroup` and `startMachineQueueGroup` — take a
   `Service` handle created by `Connection.service` and register durable
-  subscriptions on that handle's worker connection over `tcp` or `tls`; they
+  subscriptions on that handle's worker connection over all four carriers —
+  `tcp`, `tls`, `ws` and `wss`; they
   dial no connection, start no per-responder executor or carrier loop, and
   create no handler pool. A Service handle's `subscriptionOptions` and
   `queueGroup` defaults apply to registration (an explicit route group wins),
@@ -410,8 +411,8 @@ The core library does not provide these, and no theorem is about them:
   `Service.close` or connection end that retires the entry first suppresses its
   remaining queued publications without a publication fault and writes no
   answer.
-  `ws` and `wss` are refused with `ConnectionError.unsupportedScheme` and
-  deferred for service routes.
+  All four carriers — `tcp`, `tls`, `ws` and `wss` — are served on that worker
+  connection through the per-worker connection engine and its socket view.
   Per-worker topology: queue-group registrations share one NATS queue group and
   the server picks one worker per message, separate no-group or wildcard
   registrations receive every message (fan-out), an ordered or stateful service
@@ -439,9 +440,10 @@ The core library does not provide these, and no theorem is about them:
   are not part of the surface. Selector evidence: the client driver's
   `connection-handle` and `client-handle` selectors and the service driver's
   `service-handle` selector run in the default gate loops; the service driver's
-  `service` (51 rows), `machine` (13), `drain` (27), `failure` (21), `wildcard`
+  `service` (51 rows), `machine` (13), `drain` (27), `failure` (24), `wildcard`
   (9), `overlap` (9), `service-handle`, `tls`, `c2`, `service-without-hp4`,
-  `wconn` and `topology`; the dispatch driver's `ar` (5), `ha` (4), `hc` (1), `hb` (2),
+  `wconn`, `topology`, `handler-publish` (7), `handler-await` (10) and
+  `handler-http` (9); the dispatch driver's `ar` (5), `ha` (4), `hc` (1), `hb` (2),
   `hw` (3), `hf` (4), `hq` (3), `hd` (2) and `ec` (3) default selectors plus
   the focused `hoff`, `shared`, `worker-source`, `pull-worker`, `hoff-owner`,
   `hoff-destroy`, `pull-close`, `return-queued`, `compiled-loop` and
@@ -463,7 +465,11 @@ The core library does not provide these, and no theorem is about them:
   `connection-handle`, `client-handle` and `service-handle` to the client and
   service loops. Handler publishing on the IO
   `start` and `startQueueGroup` routes is covered by
-  `packages/transport-leanin/tests/L4-service.contract.md`; the client
+  `packages/transport-leanin/tests/L4-service.contract.md`; the compiled
+  machine's `Capability.publish`, `Capability.request` and
+  `Capability.httpSend` capabilities are covered by the focused
+  `handler-publish`, `handler-await` and `handler-http` selectors and C14–C16
+  in `packages/transport-leanin/tests/L4-machine-handler.contract.md`; the client
   driver's focused `worker-local`, `worker-reconnect` and `worker-carriers`
   selectors pin the worker identity, per-worker reconnect and the worker's own
   `tls://`/`wss://` carriers. Its JetStream adapter/runtime are in the tree

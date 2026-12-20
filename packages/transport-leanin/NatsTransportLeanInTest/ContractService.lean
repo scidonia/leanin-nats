@@ -95,12 +95,14 @@ receives one exact fault through that reader's wake. It waits both callbacks
 through the public drain, closes the responder, reads the other exact fault
 retained in the queue, observes the queue's end, and drains. The
 publication-failure scenario reads its fault with the client open and then
-drains. Each drain is bounded. The same selector also drives the service
-route's typed scheme refusal: a public connection with a client handle is
-started with initial retry enabled against a reserved closed loopback port,
-configured once for `ws://` and once for `wss://`, and each public
-`Service.start` on a `Service` handle created over that connection must
-return `ConnectionError.unsupportedScheme` naming its own scheme with no responder.
+drains. Each drain is bounded. The same selector drives the C13 ws service
+route scenario: each of the five public service route entries starts over
+`Endpoint.ws` against a loopback websocket broker, receives one public request
+and answers it with its handler fixture's exact bytes and headers, and none of
+the five typed start results is `ConnectionError.unsupportedScheme`. The `tls`
+selector additionally drives WS2, the same five route entries over
+`Endpoint.wss` against a loopback TLS websocket broker whose generated
+certificate the connections trust.
 
 The `wildcard` selector drives the public `Service.startWildcard` route over a
 `Service` handle created over the scenario worker connection on the same
@@ -8003,105 +8005,333 @@ private def runPublicationFailure : IO (List Relation) := do
       publicationControlSubject publicationFailureSubject publicationControlPayload
       publicationRequestPayload publicationFailureRelations
 
-/-! ## The ws/wss scheme refusal (C13)
+/-! ## The ws/wss service routes (C13 and WS2)
 
-The service routes serve `tcp://` and `tls://` endpoints; a client configured
-for `ws://` or `wss://` is refused at the public service route with the typed
-`ConnectionError.unsupportedScheme` naming that scheme, before anything is
-resolved or connected. Each sub-run obtains a live connection and client handle
-configured for its scheme through public `Connection.startOn` on a worker lane
-with initial retry enabled against an OS-selected loopback port whose listener
-was closed, creates a `Service` handle over that connection with
-`Connection.service`, and calls public `Service.start` on that handle, so the
-connection is in its reconnecting state with no established connection and no
-broker or peer exists to observe a dial. The relation binds the typed
-constructor and its scheme payload to the absence of a responder start result. -/
+All five public service route entries — `Service.start`, `startMachine`,
+`startQueueGroup`, `startMachineQueueGroup` and `startWildcard` — serve over a
+`ws://` endpoint (C13, the `failure` selector) and over a `wss://` endpoint
+(WS2, the `tls` selector) against a loopback `nats-server` 2.15.3 websocket
+listener. Each route entry runs in its own sub-run with a responder and a
+caller connection; the typed start result and the caller's parsed answer bytes
+and headers are the observation. A start that serves issues one public
+`Client.request`, and a start that refuses the scheme issues none; the five
+answer-bearing rows are the affirmative detector control in the same run, and
+the no-unsupported row checks that none of the five typed start results is
+`ConnectionError.unsupportedScheme`. -/
 
-/-- The subject handed to the refused service start. It is never subscribed:
-the route refuses the scheme before touching the client. -/
-private def schemeRefusalSubject : String := "transport.leanin.service.scheme-refusal"
+/-- Start a loopback broker from `configuration`, read its listener's port from
+the ports file using `marker`, and run `action` against it; stop the broker
+however the action ends. -/
+private def withBrokerFromConfiguration {α : Type}
+    (configuration : System.FilePath → System.FilePath → String)
+    (marker : String) (action : Broker → IO α) : IO α :=
+  IO.FS.withTempDir fun directory => do
+    let logFile := directory / "nats.log"
+    let configPath := directory / "nats.conf"
+    IO.FS.writeFile configPath (configuration directory logFile)
+    let child ← IO.Process.spawn
+      { cmd := "nats-server"
+        args := #["-c", toString configPath, "--ports_file_dir", toString directory]
+        stdout := .null
+        stderr := .null }
+    let stopped ← IO.mkRef false
+    let stop : IO Unit := do
+      if ← stopped.get then return ()
+      stopped.set true
+      match ← child.tryWait with
+      | some _ => pure ()
+      | none => do
+        child.kill
+        IO.sleep 100
+        match ← child.tryWait with
+        | some _ => pure ()
+        | none => do
+          let _ ← IO.Process.output { cmd := "kill", args := #["-9", toString child.pid] }
+          let _ ← child.wait
+          pure ()
+    let log : IO String := do
+      try
+        IO.FS.readFile logFile
+      catch error =>
+        match error with
+        | .noFileOrDirectory .. => pure ""
+        | _ => throw <| IO.userError s!"cannot read the broker log {logFile}: {error}"
+    try
+      let port ← waitForPort directory child marker 500
+      action { port, log, stop }
+    finally
+      stop
 
-/-- What one scheme-refusal sub-run observed through the public routes. -/
-private structure SchemeRefusalObservation where
-  /-- The public service start result, with its responder reduced to unit. -/
-  start : Except Nats.Transport.LeanIn.ConnectionError Unit
+/-- Run `action` against a freshly started loopback broker whose `websocket`
+listener is plaintext; the port is read from the `ws://127.0.0.1:` marker. -/
+private def withWebSocketBroker {α : Type} (action : Broker → IO α) : IO α :=
+  withBrokerFromConfiguration
+    (fun _directory logFile =>
+      "host: \"127.0.0.1\"\nport: -1\ndebug: true\ntrace: true\nlog_file: \"" ++
+        logFile.toString ++ "\"\n" ++
+        "websocket {\n  host: \"127.0.0.1\"\n  port: -1\n  no_tls: true\n}\n")
+    "ws://127.0.0.1:" action
 
-/-- Whether the observation is exactly the typed `unsupportedScheme` refusal
-naming `scheme`, with no responder returned. -/
-private def schemeRefusalHolds (observation : SchemeRefusalObservation)
-    (scheme : String) : Bool :=
-  match observation.start with
-  | .error (.unsupportedScheme refused) => refused == scheme
+/-- Run `action` against a freshly started loopback broker whose `websocket`
+listener uses a generated certificate/key the caller trusts; the port is read
+from the `wss://127.0.0.1:` marker and the generated certificate is also the
+caller's trust anchor. -/
+private def withTlsWebSocketBroker {α : Type}
+    (action : Broker → System.FilePath → IO α) : IO α :=
+  IO.FS.withTempDir fun directory => do
+    let cert := directory / "server-cert.pem"
+    let key := directory / "server-key.pem"
+    let outcome ← IO.Process.output
+      { cmd := "openssl",
+        args := #["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
+                  "-not_before", "20200101000000Z", "-not_after", "20400101000000Z",
+                  "-keyout", key.toString, "-out", cert.toString,
+                  "-subj", "/CN=127.0.0.1",
+                  "-addext", "subjectAltName=IP:127.0.0.1"],
+        stdin := .null }
+    if outcome.exitCode != 0 then
+      throw (IO.userError s!"openssl could not create the TLS certificate: \
+{outcome.stderr.trimAscii.toString}")
+    withBrokerFromConfiguration
+      (fun _directory logFile =>
+        "host: \"127.0.0.1\"\nport: -1\ndebug: true\ntrace: true\nlog_file: \"" ++
+          logFile.toString ++ "\"\n" ++
+          "websocket {\n  host: \"127.0.0.1\"\n  port: -1\n" ++
+          "  tls {\n    cert_file: \"" ++ cert.toString ++ "\"\n    key_file: \"" ++
+          key.toString ++ "\"\n  }\n}\n")
+      "wss://127.0.0.1:" (fun broker => action broker cert)
+
+/-- One public service route entry the carrier scenarios exercise. -/
+private inductive ServiceRouteEntry where
+  | start
+  | startMachine
+  | startQueueGroup
+  | startMachineQueueGroup
+  | startWildcard
+
+/-- The five entries in the order their rows are reported. -/
+private def ServiceRouteEntry.all : List ServiceRouteEntry :=
+  [.start, .startMachine, .startQueueGroup, .startMachineQueueGroup, .startWildcard]
+
+/-- The row-name stem of one entry. -/
+private def ServiceRouteEntry.rowName : ServiceRouteEntry → String
+  | .start => "start"
+  | .startMachine => "start-machine"
+  | .startQueueGroup => "start-queue-group"
+  | .startMachineQueueGroup => "start-machine-queue-group"
+  | .startWildcard => "start-wildcard"
+
+/-- Whether the entry starts the compiled-machine route. -/
+private def ServiceRouteEntry.isMachine : ServiceRouteEntry → Bool
+  | .startMachine | .startMachineQueueGroup => true
   | _ => false
 
-/-- Render a scheme-refusal observation for its detail line. -/
-private def renderSchemeRefusal (observation : SchemeRefusalObservation) : String :=
-  match observation.start with
-  | .ok () => "the public service start returned a responder instead of a typed refusal"
-  | .error (.unsupportedScheme refused) =>
-    s!"the public service start was refused with ConnectionError.unsupportedScheme {repr refused}"
-  | .error error =>
-    s!"the public service start was refused with another ConnectionError: {error.message}"
+/-- The request subject the entry's handler answers. -/
+private def ServiceRouteEntry.requestSubject : ServiceRouteEntry → String
+  | .startMachine | .startMachineQueueGroup => MachineHandler.subject
+  | .startWildcard => wildcardTargetSubject
+  | _ => serviceSubject
 
-/-- One scheme-refusal sub-run on a worker lane: start a retry-enabled public
-connection with a client handle for `endpoint` against the reserved closed
-loopback port, create a `Service` handle over that connection and call public
-`Service.start` on it for the empty service, and close the connection. The
-retry-enabled start returns a live reconnecting connection with no established
-connection; the reserved port has no listener, so no server or peer exists for
-a dial to reach. -/
-private def schemeRefusalBody (scheme : String)
-    (endpoint : Nats.Transport.LeanIn.Endpoint) : IO SchemeRefusalObservation := do
+/-- The request payload the entry's handler accepts. -/
+private def ServiceRouteEntry.routeRequestPayload : ServiceRouteEntry → ByteArray
+  | .startMachine | .startMachineQueueGroup => MachineHandler.requestPayload
+  | .startWildcard => wildcardTargetPayload
+  | _ => requestPayload
+
+/-- The exact answer bytes the entry's handler returns for its request. -/
+private def ServiceRouteEntry.expectedAnswerBytes : ServiceRouteEntry → ByteArray
+  | .startMachine | .startMachineQueueGroup => MachineHandler.expectedAnswer
+  | .startWildcard => wildcardMatchedResponse
+  | _ => expectedAnswer
+
+/-- The exact answer header block the entry's handler returns. -/
+private def ServiceRouteEntry.expectedAnswerHeaders :
+    ServiceRouteEntry → Option Nats.Headers.HeaderBlock
+  | .startMachine | .startMachineQueueGroup => some MachineHandler.answerHeaders
+  | .startWildcard => none
+  | _ => some answerHeaders
+
+/-- The fixed nonempty queue group the grouped service entries use. -/
+private def serviceRouteQueueGroup : String := "transport-leanin-ws-service-group"
+
+/-- The caller's request deadline on the ws/wss route sub-runs. -/
+private def serviceRouteRequestTimeoutMs : Nat := 5000
+
+/-- What one route sub-run observed through the public routes. -/
+private structure ServiceRouteObservation where
+  /-- The public route start result, with its responder reduced to unit. -/
+  start : Except Nats.Transport.LeanIn.ConnectionError Unit
+  /-- The public request's settlement, when the route started. -/
+  request : Option Nats.RequestResult
+
+/-- One route sub-run on its own responder and caller worker lanes: start the
+entry's public service route over `endpoint`, issue one public request on the
+caller when the route started, release the machine fixture's harness clock and
+gate when the entry is a machine route, and close both connections. -/
+private def serviceRouteBody (carrier : String) (entry : ServiceRouteEntry)
+    (endpoint : Nats.Transport.LeanIn.Endpoint) : IO ServiceRouteObservation := do
   let config : Nats.Transport.LeanIn.Connection.Config :=
     { endpoint
       connectTimeoutMs := 5000
-      retryOnFailedConnect := true
-      reconnectWaitMs := 60000
-      reconnectJitterMs := 0
-      inboxId := s!"scheme-refusal-{scheme}" }
-  withWorkerLanes "C13 scheme" 1 fun lanes => match lanes with
-    | [lane] => do
-      match ← laneStartResult lane s!"{scheme}" config with
+      inboxId := s!"{carrier}-{entry.rowName}" }
+  let serviceCalls ← Std.Mutex.new (0 : Nat)
+  withWorkerLanes s!"{carrier} {entry.rowName}" 2 fun lanes => match lanes with
+    | [responderLane, callerLane] => do
+      let responder ← laneStart responderLane s!"{carrier} responder" config
+      let caller ← laneStart callerLane s!"{carrier} caller" config
+      let hc ← Runtime.HarnessClock.new
+      let gate ← newTask Unit
+      let gateReached ← newTask Unit
+      let armed ← newTask Unit
+      let controls : MachineHandler.Controls :=
+        { clock := localHarnessClock hc (Runtime.sharedPush responderLane.executor) armed
+          gate := gate
+          gateReached := gateReached }
+      let startResult ← laneOpResult responderLane s!"{carrier} responder"
+        (withService responder fun handle =>
+          match entry with
+          | .start =>
+            Nats.Transport.LeanIn.Service.start handle (service serviceCalls) [serviceSubject]
+          | .startMachine =>
+            Nats.Transport.LeanIn.Service.startMachine handle controls
+              [MachineHandler.bundle] [MachineHandler.subject]
+          | .startQueueGroup =>
+            Nats.Transport.LeanIn.Service.startQueueGroup handle (service serviceCalls)
+              [serviceSubject] serviceRouteQueueGroup
+          | .startMachineQueueGroup =>
+            Nats.Transport.LeanIn.Service.startMachineQueueGroup handle controls
+              [MachineHandler.bundle] [MachineHandler.subject] serviceRouteQueueGroup
+          | .startWildcard =>
+            Nats.Transport.LeanIn.Service.startWildcard handle wildcardService
+              [wildcardPatternA, wildcardPatternB])
+      let start := unitStart startResult
+      let request ←
+        if start.isOk then
+          if entry.isMachine then do
+            let task ← laneSpawnRequest callerLane s!"{carrier} caller" caller
+              entry.requestSubject entry.routeRequestPayload serviceRouteRequestTimeoutMs
+            let timerArmed ← match ← awaitTaskBefore (offsetMs machineBound) armed with
+              | some () => pure true
+              | none => pure false
+            let timerFired ←
+              if timerArmed then Runtime.HarnessClock.advance hc else pure false
+            if timerFired then
+              let _ ← awaitTaskBefore (offsetMs machineBound) controls.gateReached
+              pure ()
+            else pure ()
+            LeanIn.Task.Join.resolve controls.gate.cell
+              (Runtime.sharedPush responderLane.executor) ()
+            match ← awaitTaskBefore (offsetMs machineBound) task with
+            | some (.ok result) => pure (some result)
+            | some (.error error) =>
+              throw (IO.userError s!"the request did not settle: {error.message}")
+            | none => pure none
+          else
+            match ← laneOpResult callerLane s!"{carrier} caller"
+                (Nats.Transport.LeanIn.Client.request caller entry.requestSubject
+                  entry.routeRequestPayload (some serviceRouteRequestTimeoutMs)) with
+            | .ok result => pure (some result)
+            | .error error =>
+              throw (IO.userError s!"the request did not settle: {error.message}")
+        else pure none
+      match ← laneOpResult callerLane s!"{carrier} caller"
+          (Nats.Transport.LeanIn.Connection.close caller) with
+      | .error error => throw (IO.userError s!"the caller client did not close: {error.message}")
+      | .ok () => pure ()
+      match ← laneOpResult responderLane s!"{carrier} responder"
+          (Nats.Transport.LeanIn.Connection.close responder) with
       | .error error =>
-        throw (IO.userError s!"the {scheme} client did not start: {error.message}")
-      | .ok client => do
-        let startResult ← laneOpResult lane s!"{scheme}"
-          (withService client fun handle =>
-            Nats.Transport.LeanIn.Service.start handle emptyService [schemeRefusalSubject])
-        let start := unitStart startResult
-        match ← laneOpResult lane s!"{scheme}"
-            (Nats.Transport.LeanIn.Connection.close client) with
-        | .ok () => pure ()
-        | .error error =>
-          match error with
-          | .command (.phase (.closed _)) => pure ()
-          | .peerClosed => pure ()
-          | .noServers => pure ()
-          | _ => throw (IO.userError s!"the {scheme} client did not close: {error.message}")
-        pure { start }
-    | _ => throw (IO.userError "C13 scheme: expected one worker lane")
+        throw (IO.userError s!"the responder client did not close: {error.message}")
+      | .ok () => pure ()
+      pure { start, request }
+    | _ => throw (IO.userError s!"{carrier} {entry.rowName}: expected two worker lanes")
 
-/-- Run one scheme-refusal sub-run against its own reserved closed loopback
-port and return its relation. -/
-private def runSchemeRefusal (scheme : String) (relationName : String)
-    (endpointOf : UInt16 → Nats.Transport.LeanIn.Endpoint) : IO (List Relation) := do
-  let port ← NatsTransportLeanInTest.ClientPeers.reserveClosedLoopbackPort
-  let observation ← withSetupTag s!"the {scheme} scheme-refusal scenario did not complete"
-    (schemeRefusalBody scheme (endpointOf port))
-  pure [ { name := relationName,
-           holds := schemeRefusalHolds observation scheme,
-           detail := s!"configured for {scheme}://; {renderSchemeRefusal observation}" } ]
+/-- Render one route sub-run's request result for its detail line. -/
+private def renderServiceRouteRequest (result : Option Nats.RequestResult) : String :=
+  match result with
+  | none => "no request was issued"
+  | some (.error .timeout) => "the request timed out"
+  | some (.error .noResponders) => "the request found no responders"
+  | some (.error (.closed cause)) =>
+    s!"the request was closed before an answer ({repr cause})"
+  | some (.ok message) =>
+    s!"the request answered {message.payload.toByteArray.size} byte(s) with headers \
+{repr message.headers}"
 
-/-- Run the handler-failure and publication-failure scenarios and the ws/wss
-scheme-refusal sub-runs, and report every relation. -/
+/-- One route entry's answer-bearing relation: the typed start returned a
+responder and the caller's request received exactly the handler fixture's answer
+bytes and header block. -/
+private def serviceRouteRelation (carrier : String) (entry : ServiceRouteEntry)
+    (observation : ServiceRouteObservation) : List Relation :=
+  let answered := match observation.request with
+    | some (.ok message) =>
+      message.payload.toByteArray == entry.expectedAnswerBytes &&
+        message.headers == entry.expectedAnswerHeaders
+    | _ => false
+  [ { name := s!"{carrier}-{entry.rowName}-serves",
+      holds := observation.start.isOk && answered,
+      detail := s!"{renderStart observation.start}; \
+{renderServiceRouteRequest observation.request}; the route's answer for this request is \
+{entry.expectedAnswerBytes.size} byte(s) with headers {repr entry.expectedAnswerHeaders}" } ]
+
+/-- The no-unsupported-scheme relation: none of the five route start results is
+a typed `ConnectionError.unsupportedScheme` refusal. -/
+private def noUnsupportedSchemeRelation (carrier : String)
+    (observations : List (ServiceRouteEntry × ServiceRouteObservation)) : List Relation :=
+  let unsupported := observations.filterMap fun pair =>
+    match pair with
+    | (entry, observation) =>
+      match observation.start with
+      | .error (.unsupportedScheme scheme) =>
+        some s!"{entry.rowName}={repr scheme}"
+      | _ => none
+  [ { name := s!"{carrier}-no-unsupported-scheme",
+      holds := unsupported.isEmpty,
+      detail := if unsupported.isEmpty then
+          "none of the five public service route starts returned \
+ConnectionError.unsupportedScheme"
+        else
+          s!"public service route starts returned ConnectionError.unsupportedScheme: \
+{String.intercalate ", " unsupported}" } ]
+
+/-- Run all five route entries over `endpoint` in separate sub-runs and return
+the five answer-bearing relations followed by the no-unsupported-scheme
+relation. -/
+private def runServiceRouteSuite (carrier : String)
+    (endpoint : Nats.Transport.LeanIn.Endpoint) : IO (List Relation) := do
+  let mut observations : List (ServiceRouteEntry × ServiceRouteObservation) := []
+  for entry in ServiceRouteEntry.all do
+    let observation ← withSetupTag
+      s!"the {carrier} {entry.rowName} route scenario did not complete"
+      (serviceRouteBody carrier entry endpoint)
+    observations := observations ++ [(entry, observation)]
+  let serveRelations := observations.flatMap fun pair =>
+    match pair with
+    | (entry, observation) => serviceRouteRelation carrier entry observation
+  pure (serveRelations ++ noUnsupportedSchemeRelation carrier observations)
+
+/-- Run the C13 ws service route scenario over a loopback websocket broker. -/
+private def runWebSocketServiceRoutes : IO (List Relation) := do
+  withWebSocketBroker fun broker => do
+    let endpoint : Nats.Transport.LeanIn.Endpoint :=
+      .ws "127.0.0.1" broker.port "/" 65536
+    runServiceRouteSuite "ws" endpoint
+
+/-- Run the WS2 wss service route scenario over a loopback TLS websocket broker
+whose generated certificate the connections trust. -/
+private def runTlsWebSocketServiceRoutes : IO (List Relation) := do
+  withTlsWebSocketBroker fun broker caFile => do
+    let endpoint : Nats.Transport.LeanIn.Endpoint :=
+      .wss "127.0.0.1" broker.port { caFile := some caFile } "/" 65536
+    runServiceRouteSuite "wss" endpoint
+
+/-- Run the handler-failure, publication-failure and ws service route scenarios
+and report every relation. -/
 private def runFailure : IO UInt32 := do
   unless ← checkBrokerVersion do return 2
   try
     let allRelations := (← runHandlerFailure) ++ (← runPublicationFailure) ++
-      (← runSchemeRefusal "ws" "ws-scheme-refused-typed"
-        (fun port => .ws "127.0.0.1" port)) ++
-      (← runSchemeRefusal "wss" "wss-scheme-refused-typed"
-        (fun port => .wss "127.0.0.1" port { caFile := none }))
+      (← runWebSocketServiceRoutes)
     for relation in allRelations do IO.println relation.render
     let ok := allRelations.all (fun relation => relation.holds)
     IO.println s!"SERVICE|result|{if ok then "PASS" else "FAIL"}|failure"
@@ -9486,7 +9716,7 @@ private def runTls7 : IO (List Relation) := do
 private def runTlsSelector : IO UInt32 := do
   unless ← checkBrokerVersion do return 2
   try
-    let allRelations ← runTls7
+    let allRelations := (← runTls7) ++ (← runTlsWebSocketServiceRoutes)
     for relation in allRelations do IO.println relation.render
     let ok := allRelations.all (fun relation => relation.holds)
     IO.println s!"SERVICE|result|{if ok then "PASS" else "FAIL"}|tls"
@@ -12495,9 +12725,10 @@ private def finishSelector (action : IO UInt32) : IO UInt32 := do
 
 /-- The driver's entry point: `service` is the `IO` route, `machine` is the
 compiled-machine route, `drain` covers the graceful and abrupt ends, `failure`
-covers handler and publication fault reporting and the ws/wss scheme refusal,
+covers handler and publication fault reporting and the ws service routes (C13),
 `wildcard` covers the pattern-aware wildcard route, `overlap` covers one
-arrival matching two registrations, `handler-publish` covers the compiled
+arrival matching two registrations, `tls` covers TLS7 and the wss service routes
+(WS2), `handler-publish` covers the compiled
 machine's capability publish path, `handler-await` covers the compiled
 machine's awaited request/reply, lane observation and two-worker drain path, and
 `handler-http` covers the compiled machine's supplied-pool HTTP exchange, typed

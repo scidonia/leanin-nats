@@ -67,7 +67,7 @@ lives under `packages/` as its own Lake package:
 |---|---|---|
 | `auth/` | the user/password and token credentials; no crypto | the core |
 | `auth-nkey/` | seed-only NKey, seeded `.creds` JWT and bearer JWT; Ed25519 via OpenSSL | the core, OpenSSL |
-| `transport-leanin/` | the transport boundary: the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, the public worker-bound `Connection` owner started per worker with `Connection.startOn`, short-lived `Client` and `Service` handles created by `Connection.client`/`Connection.service` with independent per-handle defaults, the shared typed `ConnectionError`, the program-owned connection registry (`Connection.closeAll`/`drainAll`), the worker connection engine (one born-pinned connection per worker over `Runtime.connectPinned`) serving client operations and durable service registrations, bounded JetStream reply-stream fetch, the JetStream runtime adapter over Flow/Pull/Push, the retained bounded `Handoff` with the `Episode`/`PullSubscription` facade, and the five service routes registered on a `Service` handle's worker connection over `tcp` and `tls` (`ws`/`wss` deferred for service routes); its TLS decision is the package's own `Tls.lean` over the directly required `sc_tls` v0.7.0 session, with `Tls.startOn`/`Tls.readPrefaceOn` over any `LeanIn.Net.Transport` handle plus unchanged `PinnedClient` wrappers | the core, LeanIn v0.26.0 (`8e75510b78165c89c7d1f1207c4e1de42dc093f8`; `sc_tls` v0.7.0 required directly at `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.25.0 (`http`, `efa698e8a5fb8b757a9ee7c09100e88311d090e6`) |
+| `transport-leanin/` | the transport boundary: the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, the public worker-bound `Connection` owner started per worker with `Connection.startOn`, short-lived `Client` and `Service` handles created by `Connection.client`/`Connection.service` with independent per-handle defaults, the shared typed `ConnectionError`, the program-owned connection registry (`Connection.closeAll`/`drainAll`), the worker connection engine (one born-pinned connection per worker over `Runtime.connectPinned`) serving client operations and durable service registrations, bounded JetStream reply-stream fetch, the JetStream runtime adapter over Flow/Pull/Push, the retained bounded `Handoff` with the `Episode`/`PullSubscription` facade, and the five service routes registered on a `Service` handle's worker connection over all four carriers — `tcp`, `tls`, `ws` and `wss` — through the per-worker connection engine and its socket view; its TLS decision is the package's own `Tls.lean` over the directly required `sc_tls` v0.7.0 session, with `Tls.startOn`/`Tls.readPrefaceOn` over any `LeanIn.Net.Transport` handle plus unchanged `PinnedClient` wrappers | the core, LeanIn v0.26.0 (`8e75510b78165c89c7d1f1207c4e1de42dc093f8`; `sc_tls` v0.7.0 required directly at `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.25.0 (`http`, `efa698e8a5fb8b757a9ee7c09100e88311d090e6`) |
 
 All three exist. A package is added when its work starts, not before.
 
@@ -96,9 +96,9 @@ and no `Channel.connect` or `PinnedClient.transport` fallback.
 The five service entry points — `start`,
 `startMachine`, `startWildcard`, `startQueueGroup` and `startMachineQueueGroup`
 — are in this tree: each takes a `Service` handle from `Connection.service` and
-registers durable subscriptions on that handle's worker connection over `tcp`
-or `tls` and serves the core responder model, with `ws` and `wss` refused with
-`ConnectionError.unsupportedScheme` and deferred for service routes.
+registers durable subscriptions on that handle's worker connection over all
+four carriers — `tcp`, `tls`, `ws` and `wss` — through the per-worker
+connection engine and its socket view, and serves the core responder model.
 Per-worker registrations share one NATS queue group for load balancing,
 separate subscriptions fan out, and an ordered or stateful service stays on one
 worker's connection; a stopped worker closes its connection while the other
@@ -112,7 +112,11 @@ selectors. The handle selectors `connection-handle`, `client-handle` and
 `service-handle` run in the default client and service loops. The client
 driver's focused `worker-local`, `worker-reconnect` and `worker-carriers`
 selectors and the service driver's `wconn`, `topology`, `wildcard`, `overlap`,
-`c2` and `service-without-hp4` selectors are non-default focused commands; the
+`c2`, `service-without-hp4`, `handler-publish`, `handler-await` and
+`handler-http` selectors are non-default focused commands; the three
+`handler-*` selectors cover the compiled machine's `Capability.publish`,
+`Capability.request` and `Capability.httpSend` behaviors (C14–C16 in
+`packages/transport-leanin/tests/L4-machine-handler.contract.md`). The
 dispatch driver's focused `hoff`, `shared`, `worker-source`, `pull-worker`,
 `hoff-owner`, `hoff-destroy`, `pull-close`, `return-queued`, `compiled-loop`
 and `compiled-local` selectors are likewise non-default. `compiled-loop`

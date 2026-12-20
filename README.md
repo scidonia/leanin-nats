@@ -267,10 +267,10 @@ entry points — `start` and `startMachine` for exact subject keys,
 `startWildcard` for wildcard patterns, and the queue-group variants
 `startQueueGroup` and `startMachineQueueGroup`. Each route takes a `Service`
 handle created by `Connection.service` and registers its durable subscriptions
-on that handle's worker connection over `tcp` or `tls`, returning a sealed
-`Responder` exposing `Responder.client` (the service handle's internal `Client`
-handle), `Responder.drain` and `Responder.nextFault`; `ws` and `wss` are refused
-with `ConnectionError.unsupportedScheme` and deferred for the service routes.
+on that handle's worker connection over all four carriers — `tcp`, `tls`, `ws`
+and `wss` — through the per-worker connection engine and its socket view,
+returning a sealed `Responder` exposing `Responder.client` (the service handle's
+internal `Client` handle), `Responder.drain` and `Responder.nextFault`.
 Service handles carry `clientDefaults`, `subscriptionOptions` and `queueGroup`
 defaults; route registrations (including wildcard patterns) and queued
 `respondWithPublish` publications use the internal client's subject prefix,
@@ -469,7 +469,7 @@ the `fetch` run), the service `service`, `machine`, `drain`, `failure` and
 selectors, and the broker-backed JetStream driver's selectors (`c1`–`c6`, `c7a`,
 `c7b`, `c8`, `c9`, `kv`, `object`, `flow`, `try-next`, `pull`, `push`,
 `broker`) run by default. The service rows stay at `service` 51, `machine` 13,
-`drain` 27, `failure` 21, `wildcard` 9 and `overlap` 9 (relations plus the
+`drain` 27, `failure` 24, `wildcard` 9 and `overlap` 9 (relations plus the
 result row), and the dispatch rows at `ar` 5, `ha` 4, `hc` 1, `hb` 2, `hw` 3,
 `hf` 4, `hq` 3, `hd` 2 and `ec` 3. The new handle selectors
 `connection-handle`, `client-handle` and `service-handle` are in those default
@@ -488,7 +488,10 @@ and `worker-carriers`; the service driver has `wildcard`, `overlap`, `c2`,
 The slow set under
 `scripts/check-slow.sh` (`NATS_LEAN_SLOW=1`) is LeanIn's channel and client TLS
 and `wss://` selectors, the service `tls` selector and the channel `wsf` framing
-probe. The LeanIn boundary's observed coverage is the channel `tls1`–`tls8`,
+probe. The service `failure` selector also carries C13, the five service routes
+over a loopback `ws://` websocket listener, and the slow `tls` selector carries
+WS2, the same five routes over a loopback `wss://` TLS websocket listener, beside
+the unchanged TLS7 rows. The LeanIn boundary's observed coverage is the channel `tls1`–`tls8`,
 `wss1`–`wss3` and `wsf` selectors, the client `tls`/`wss` selectors including
 the ported TLS2/3/5/8/9 relations, and the service `tls` selector; channel WSS2
 passes with the exact TLS refusal `the server's certificate chain did not
@@ -799,7 +802,8 @@ the later ones build on the earlier ones.
    worker's connection through `Runtime.connectPinned`, `Connection.client` and
    `Connection.service` create the worker-bound `Client` and `Service` handles,
    and the five service routes register on a `Service` handle's worker
-   connection (the `ws`/`wss` service carriers remain refused and deferred);
+   connection over all four carriers (`tcp`, `tls`, `ws` and `wss`) through the
+   per-worker connection engine and its socket view;
    the package's Lake manifest and
    the root flake's `leanin` input are separate declarations and resolutions,
    and the earlier release pin is history.
@@ -809,7 +813,8 @@ the later ones build on the earlier ones.
    its carrier is verified, and its `CONNECT` declares `tls_required:true`. The
    slow evidence covers the channel `tls1`–`tls8` and `wss1`–`wss3` selectors,
    the `wsf` framing probe, the client `tls`/`wss` selectors with the ported
-   TLS2/3/5/8/9 relations, and the service `tls` selector. TLS2/3/5 are kept-as
+   TLS2/3/5/8/9 relations, and the service `tls` selector (TLS7 plus the WS2
+   wss service routes). TLS2/3/5 are kept-as
    and ported, TLS7 is ported to the service driver, and TLS8/9 are ported with
    the `.transport` nested-cause category rename. The repository's
    `scripts/check.sh` builds its five contract drivers and runs a partial
