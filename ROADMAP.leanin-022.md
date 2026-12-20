@@ -26,10 +26,8 @@ This roadmap converges `packages/transport-leanin` onto those primitives:
 - ordinary messages need no cross-worker handoff: read, protocol parse,
   session state, pending request/reply state, subscription queues and handler
   execution run on the connection's worker; worker identity is read at the
-  use site from `Ctx.currentOwnerLane?` (a downstream `Task.Async` accessor
-  over the public `Ctx` until LeanIn exports a public machine-awaitable
-  accessor) and a program-owned table keyed by it selects the worker's
-  connection;
+  use site from `Task.Async.currentOwnerLane?` (public since LeanIn v0.26.0,
+  B3) and a program-owned table keyed by it selects the worker's connection;
 - services across workers are per-worker subscription instances in a shared
   NATS queue group (the server load-balances deliveries), with separate
   subscriptions for fan-out and one connection for ordered/stateful services;
@@ -187,14 +185,15 @@ consumption edge).
   lifetime; a program-level set/registry drains/closes all worker connections);
   `Client` and `Service` are short-lived, cheap, non-owning, worker-bound
   handles over that worker's Connection for client work and durable handler
-  work. Today the connection-level handle is named `Client` (with
+  work. Before U1 the connection-level handle was named `Client` (with
   `Service.start*` taking it only as a config/lifetime source and dialing a
-  second episode connection); U1 replaces the single-owner engine with the
+  second episode connection); U1 replaced the single-owner engine with the
   per-worker connection engine, and F1 renames the owner to `Connection`,
   frees `Client` for the short-lived handle, adds `Service`
-  (`Connection.client` / `Connection.service`), and settles the shared error
-  type's name (`ClientError` today). Defaults live on the Client/Service
-  handles and apply to handler-issued operations through the Service's Client.
+  (effectful `Connection.client : ... -> Task.EAsync ConnectionError Client`
+  and `Connection.service`), and settles the shared error type's name as
+  `ConnectionError`. Defaults live on the Client/Service handles and apply to
+  handler-issued operations through the Service's Client.
 - `WebSocketLeanin` (the sc-http-leanin package) stays undepended: the
   package-name collision was removed by the `leanin-nats-transport` rename,
   but its carrier is the sc-http-leanin `transport-leanin` package (not
@@ -919,6 +918,124 @@ consumption edge).
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 11,
+      "source": "#proposal",
+      "reason": "F1's Nats.lean import addition shifts the code_map/proofs.md:480-481 gate-module line anchors (also pre-existing off-by-one); F1 owns the locator-only correction",
+      "changes": [
+        {
+          "item": "F1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin/NatsTransport/LeanIn/Connection.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Client.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/JetStream.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/JetStreamRuntime.lean",
+            "packages/transport-leanin/NatsTransportLeanIn.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractClient.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ClientPeers.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ServicePeers.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractJetStream.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractJetStreamRuntime.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/JetStreamPeers.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractReconnectPolicies.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractReconnectReplay.lean",
+            "packages/transport-leanin/tests/L2-client-errors.contract.md",
+            "packages/transport-leanin/tests/L2-client-lifecycle.contract.md",
+            "packages/transport-leanin/tests/L2-client-tcp.contract.md",
+            "packages/transport-leanin/tests/L2-client-tls.contract.md",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "packages/transport-leanin/tests/L4-machine-handler.contract.md",
+            "packages/transport-leanin/tests/L5-client-reconnect-replay.contract.md",
+            "packages/transport-leanin/tests/L6-client-reconnect-controls.contract.md",
+            "packages/transport-leanin/tests/L6-jetstream-kv.contract.md",
+            "packages/transport-leanin/tests/L6-jetstream-object.contract.md",
+            "packages/transport-leanin/tests/L6-jetstream-runtime.contract.md",
+            "packages/transport-leanin/tests/L6-jetstream-submit.contract.md",
+            "Nats/Headers/Builder.lean",
+            "Nats.lean",
+            "NatsTest/Client/Headers.lean",
+            "packages/transport-leanin/README.md",
+            "README.md",
+            "AGENTS.md",
+            "packages/README.md",
+            "docs/architecture.md",
+            "code_map/overview.md",
+            "code_map/boundaries.md",
+            "scripts/check.sh",
+            "examples",
+            "code_map/modules.md",
+            "docs/leanin-transport-roadmap.md",
+            "packages/auth-nkey/README.md",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractDispatch.lean",
+            "packages/transport-leanin/tests/L3-ws-client.contract.md",
+            "packages/transport-leanin/tests/L3-wss-client.contract.md",
+            "packages/transport-leanin/tests/L3-wss-tls-errors.contract.md",
+            "packages/transport-leanin/tests/L4-service-drain.contract.md",
+            "packages/transport-leanin/tests/L4-service-failure.contract.md",
+            "packages/transport-leanin/tests/L7-dispatch-model.contract.md",
+            "packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean"
+          ],
+          "to": [
+            "packages/transport-leanin/NatsTransport/LeanIn/Connection.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Client.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/JetStream.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/JetStreamRuntime.lean",
+            "packages/transport-leanin/NatsTransportLeanIn.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractClient.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ClientPeers.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ServicePeers.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractJetStream.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractJetStreamRuntime.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/JetStreamPeers.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractReconnectPolicies.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractReconnectReplay.lean",
+            "packages/transport-leanin/tests/L2-client-errors.contract.md",
+            "packages/transport-leanin/tests/L2-client-lifecycle.contract.md",
+            "packages/transport-leanin/tests/L2-client-tcp.contract.md",
+            "packages/transport-leanin/tests/L2-client-tls.contract.md",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "packages/transport-leanin/tests/L4-machine-handler.contract.md",
+            "packages/transport-leanin/tests/L5-client-reconnect-replay.contract.md",
+            "packages/transport-leanin/tests/L6-client-reconnect-controls.contract.md",
+            "packages/transport-leanin/tests/L6-jetstream-kv.contract.md",
+            "packages/transport-leanin/tests/L6-jetstream-object.contract.md",
+            "packages/transport-leanin/tests/L6-jetstream-runtime.contract.md",
+            "packages/transport-leanin/tests/L6-jetstream-submit.contract.md",
+            "Nats/Headers/Builder.lean",
+            "Nats.lean",
+            "NatsTest/Client/Headers.lean",
+            "packages/transport-leanin/README.md",
+            "README.md",
+            "AGENTS.md",
+            "packages/README.md",
+            "docs/architecture.md",
+            "code_map/overview.md",
+            "code_map/boundaries.md",
+            "scripts/check.sh",
+            "examples",
+            "code_map/modules.md",
+            "docs/leanin-transport-roadmap.md",
+            "packages/auth-nkey/README.md",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractDispatch.lean",
+            "packages/transport-leanin/tests/L3-ws-client.contract.md",
+            "packages/transport-leanin/tests/L3-wss-client.contract.md",
+            "packages/transport-leanin/tests/L3-wss-tls-errors.contract.md",
+            "packages/transport-leanin/tests/L4-service-drain.contract.md",
+            "packages/transport-leanin/tests/L4-service-failure.contract.md",
+            "packages/transport-leanin/tests/L7-dispatch-model.contract.md",
+            "packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean",
+            "code_map/proofs.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/leanin-022",
@@ -1281,7 +1398,8 @@ consumption edge).
         "packages/transport-leanin/tests/L4-service-drain.contract.md",
         "packages/transport-leanin/tests/L4-service-failure.contract.md",
         "packages/transport-leanin/tests/L7-dispatch-model.contract.md",
-        "packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean"
+        "packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean",
+        "code_map/proofs.md"
       ],
       "overlap": "serialize",
       "order": 14,
