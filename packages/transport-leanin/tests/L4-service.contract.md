@@ -1019,12 +1019,16 @@ the retained responder's drain and the same client's flush both settled first.
   explicit `Service.startQueueGroup ... "g-explicit"` route and an ungrouped
   control; a responder handle carries the default header fields
   `[("A","1"),("B","2"),("A","3"),("c","4")]`; another carries
-  `subjectPrefix := some "pre"` and a handler keyed at its prefixed route
-  subject; another queues two side publications before its answer.
+  `subjectPrefix := some "pre"`, an exact handler keyed at its prefixed route
+  subject, and a wildcard service handler keyed at the effective prefixed
+  wildcard pattern `pre.sh1.wild.*` started through `Service.startWildcard`
+  with the unprefixed route subject `sh1.wild.*`; another queues two side
+  publications before its answer.
 - **When:** the application publishes through each handle's `Service.client`
   and through `Responder.client`, starts routes with valid and invalid
-  options and with no-group, explicit-group and control groups, issues one
-  request per handler-publish route, and reads the structured deliveries,
+  options and with no-group, explicit-group and control groups, starts the
+  prefixed wildcard route and issues a request on `pre.sh1.wild.one`, issues
+  one request per handler-publish route, and reads the structured deliveries,
   parsed peer events and parsed broker trace.
 - **Then:** the two handles' `Service.config` and `Service.client` configs
   report their own defaults, each direct publish carries that handle's
@@ -1042,7 +1046,13 @@ the retained responder's drain and the same client's flush both settled first.
   while the answer carries no default headers and settles the request
   (`sh1-queued-publish-header-merge`); the queued publication to `side` is
   delivered on `pre.side` while the answer is published on the caller's
-  unprefixed reply subject and settles the request
+  unprefixed reply subject and settles the request, and the prefixed
+  wildcard route's parsed trace carries the wire subscription
+  `pre.sh1.wild.*` exactly once with no `pre.pre...` or raw pattern while
+  the request on `pre.sh1.wild.one` is admitted, its handler answer carries
+  that delivered subject in its bytes and its own header block, exactly one
+  answer publication on the request's reply settles the caller, and the
+  exact-route prefix checks remain positive controls
   (`sh1-queued-publish-subject-prefix`); on one request the parsed trace
   places the queued publication(s) before the answer publication on the
   request's parsed reply subject and the caller settles with the answer bytes
@@ -1055,11 +1065,12 @@ the retained responder's drain and the same client's flush both settled first.
   client and handler-side publications keep; a caller that receives a
   successful answer cannot tell whether defaults bled across handles, whether
   options were ignored, whether a queued side message carried different
-  headers or an unprefixed subject, or whether the answer preceded the side
-  publication. Binding each structured delivery and parsed trace row to its
-  own handle, subject, header block, payload and request makes each default
-  and ordering rule observable, and same-run controls establish every
-  absence.
+  headers or an unprefixed subject, whether a prefixed wildcard route
+  subscribed twice or dispatched the unprefixed pattern against the delivered
+  prefixed subject, or whether the answer preceded the side publication.
+  Binding each structured delivery and parsed trace row to its own handle,
+  subject, header block, payload and request makes each default, dispatch and
+  ordering rule observable, and same-run controls establish every absence.
 
 ## SH2 — Worker-bound Service operations, one connection per worker and lifecycle isolation
 
@@ -1067,8 +1078,10 @@ the retained responder's drain and the same client's flush both settled first.
   `Service` handles through `Connection.service`, invokes public
   `Service.start`/`Service.startMachine`, `Service.drain` and `Service.close`
   from owning lanes, unbound contexts and foreign workers, serves and
-  requests on one Connection per worker, and holds accepted machine handlers
-  on a gate while draining or closing a Service handle.
+  requests on one Connection per worker, holds an accepted `respondWithPublish`
+  `IO` handler at its admitted-to-handler gate while closing a Service
+  handle, and keeps a live control route whose queued publication is the
+  positive control.
 - **Boundary:** public `Connection.service`, `Service.start`,
   `Service.startMachine`, `Service.drain`, `Service.close`,
   `Service.client`, `Responder.client`, `Responder.nextFault`,
@@ -1082,11 +1095,15 @@ the retained responder's drain and the same client's flush both settled first.
   drained or closed beside a control handle over the same connection; two
   worker lanes each opening one Connection on their own executor; a held
   machine handler admitted for a peer-delivered request while a sibling
-  Service handle and Client handle share the Connection; a held admitted
-  handler during `Service.close`; a drained two-route Service handle with a
-  parked `Responder.nextFault` read on one route's responder; and a sibling
-  Client handle subscription with a scripted delivery beside a Service handle
-  closed twice.
+  Service handle and Client handle share the Connection; a Service handle
+  serving a live control `respondWithPublish` route and a held
+  `respondWithPublish` `IO` route, with the live control's queued
+  publication observed on the parsed peer trace with its exact subject and
+  payload before the held route's request is admitted and held at its
+  admitted-to-handler gate for `Service.close`; a drained two-route Service
+  handle with a parked `Responder.nextFault` read on one route's responder;
+  and a sibling Client handle subscription with a scripted delivery beside a
+  Service handle closed twice.
 - **When:** the application steps `Connection.service` under an unbound
   context and from a foreign worker; starts and drains a handle from a
   foreign worker and an unbound context; drains or closes a handle and then
@@ -1096,8 +1113,10 @@ the retained responder's drain and the same client's flush both settled first.
   observes the answer and registration withdrawal; parks a
   `Responder.nextFault` read on one route's responder before draining a
   two-route handle beside a sibling Client subscription and then reads
-  `Responder.nextFault` again; closes a handle while a handler is
-  held, then releases it; and closes a handle twice.
+  `Responder.nextFault` again; closes a handle while its admitted
+  `respondWithPublish` `IO` handler is held at the gate, then releases the
+  gate so the handler completes and queues its side publication after close;
+  and closes a handle twice.
 - **Then:** the unbound `Connection.service` returns typed `.workerUnbound`
   with no handle while the owning-lane control creates one
   (`sh2-service-create-unbound-refused`); the foreign-worker creation
@@ -1126,25 +1145,31 @@ the retained responder's drain and the same client's flush both settled first.
   route registration with a peer `UNSUB`, closing the internal client,
   leaving a sibling Client subscription subscribed and receiving a scripted
   message with no connection end and a successful flush
-  (`sh2-drain-releases-only-service-registrations`); `Service.close` on a
-  held admitted handler returns with the route registration withdrawn, no
-  answer publication before or after the gate release, the internal client
-  closed and the sibling Client handle and Connection still serving with no
-  end event (`sh2-close-retires-in-flight-and-releases-only-service-state`);
-  and a second `Service.close` on the owning lane returns `.ok ()` while the
+  (`sh2-drain-releases-only-service-registrations`); the live control
+  route's queued publication appears on the parsed peer trace with its exact
+  subject and payload and its answer is observed, while `Service.close` on
+  the held admitted `respondWithPublish` handler returns with the route
+  registration withdrawn, no held side publication before release, no answer
+  publication before or after the gate release, no queued side publication
+  for the retired entry after the gate release and a bounded quiet
+  observation, the internal client closed and the sibling Client handle and
+  Connection still serving with no end event and a successful flush
+  (`sh2-close-retires-in-flight-and-releases-only-service-state`); and a
+  second `Service.close` on the owning lane returns `.ok ()` while the
   sibling subscription and Connection still serve
   (`sh2-close-second-succeeds`).
 - **Why:** a Service handle is worker-bound and owns only its own routes,
   internal client and lifecycle. A refusal that still registers or mutates
   state, a drain that returns while accepted work is held, a drain that
   leaves a route's fault queue open so a parked `Responder.nextFault` read
-  never observes the queue's end, a close that publishes an answer after
-  retirement or ends the neighbour Connection, or a second close that fails
-  would each leave the caller with a different and unsafe lifecycle. Holding
-  the handler at an observed gate, checking the parsed peer registrations
-  and publications, and keeping a sibling Client subscription and Connection
-  serving in every same run establish both the isolation and the absence of
-  side effects.
+  never observes the queue's end, a close that publishes an answer or a
+  handler's queued side publication after retirement, or ends the neighbour
+  Connection, or a second close that fails would each leave the caller with
+  a different and unsafe lifecycle. Holding the handler at an observed gate,
+  establishing the live queued-publication detector through the control
+  route, checking the parsed peer registrations and publications, and keeping
+  a sibling Client subscription and Connection serving in every same run
+  establish both the isolation and the absence of side effects.
 
 ## TLS7 — a direct-TLS service answers requests then drains and closes
 

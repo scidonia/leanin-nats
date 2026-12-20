@@ -1057,7 +1057,9 @@ private def runHandlerTask {σ Req Res : Type} (spec : RouteSpec σ Req Res)
       pure (.fault (handlerFaultText error) failAction)
   | .ok res =>
       let queued ← spec.takeQueued res
-      let publications := queued.map spec.queuedPublication
+      let live ← LeanIn.Task.Async.ofIO liveRef.get
+      let publications :=
+        if live.contains id then queued.map spec.queuedPublication else []
       let completeAction : IO (Option (List HandlerPublication)) := do
         match ← completeOwner spec stateRef liveRef id res with
         | none => pure none
@@ -1111,6 +1113,7 @@ private partial def subscribeAllRegistrations (client : Client)
     (subscriptionOptions : Nats.Options)
     (valid : String → Bool)
     (callbackFor : String → HandlerCallback)
+    (patternOf : String → String)
     (subjects : List String) (queueGroup : Option String)
     (claimed : List (String × HandlerRegistration)) :
     LeanIn.Task.EAsync ConnectionError (List (String × HandlerRegistration)) := do
@@ -1118,13 +1121,13 @@ private partial def subscribeAllRegistrations (client : Client)
   | [] => pure claimed.reverse
   | subject :: rest =>
     if valid subject then
-      let pattern := subject
+      let pattern := patternOf subject
       match ← captureClientE
           (Nats.Transport.LeanIn.Client.registerHandler client subject
             (callbackFor pattern) queueGroup (some subscriptionOptions)) with
       | .ok registration =>
-        subscribeAllRegistrations client subscriptionOptions valid callbackFor rest
-          queueGroup ((pattern, registration) :: claimed)
+        subscribeAllRegistrations client subscriptionOptions valid callbackFor
+          patternOf rest queueGroup ((pattern, registration) :: claimed)
       | .error error =>
         match ← withdrawAllRegistrations client claimed none with
         | some cleanup => throw cleanup
@@ -1368,7 +1371,9 @@ private def startWithRoute {σ Req Res : Type} (spec : RouteSpec σ Req Res)
   | .error error => throw error
   | .ok () => pure ()
   ensureOpen service
-  let patternsList := uniqueSubjects subjects
+  let effectivePatternOf := prefixSubject serviceConfig.clientDefaults.subjectPrefix
+  let rawPatterns := uniqueSubjects subjects
+  let patternsList := rawPatterns.map effectivePatternOf
   let stateRef ← LeanIn.Task.EAsync.ofAsync
     (LeanIn.Task.Async.ofIO (IO.mkRef (spec.initial : RouteState σ)))
   let liveRef ← LeanIn.Task.EAsync.ofAsync
@@ -1403,7 +1408,7 @@ private def startWithRoute {σ Req Res : Type} (spec : RouteSpec σ Req Res)
       gate? seamClock handoffHold pattern message
   match ← captureClientE
       (subscribeAllRegistrations client serviceConfig.subscriptionOptions
-        spec.subjectValid callbackFor patternsList queueGroup []) with
+        spec.subjectValid callbackFor effectivePatternOf rawPatterns queueGroup []) with
   | .error error => cleanupFailure error
   | .ok claimed =>
     match ← captureClientE

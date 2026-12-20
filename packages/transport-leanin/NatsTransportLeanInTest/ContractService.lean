@@ -8279,42 +8279,108 @@ private def shQueuedTwoSideHandler (subject : String) (answerSuffix : ByteArray)
     publish sideB (payload ++ sideBSuffix)
     pure ⟨{ headers := none, bytes := payload ++ answerSuffix }, rfl⟩
 
+private def sh1WildcardAnswerPrefix : String := "wild-answer:"
+
+private def sh1WildcardContract (headers : Nats.Headers.HeaderBlock) :
+    Nats.Service.Wildcard.Contract where
+  accepts := fun _ _ => true
+  relates := fun reply requestSubject _ responses =>
+    match reply with
+    | some _ =>
+      responses =
+        [{ headers := some headers,
+           bytes := (sh1WildcardAnswerPrefix ++ requestSubject).toUTF8 }]
+    | none => responses = []
+
+private def sh1WildcardHandler (pattern : String)
+    (valid : Nats.isSubscribeSubject pattern = true)
+    (headers : Nats.Headers.HeaderBlock) : Nats.Service.Wildcard.Handler where
+  subject := pattern
+  subject_valid := valid
+  queueGroup := none
+  queueGroup_valid := by
+    intro group h
+    cases h
+  replyPolicy := .replyBearingOnly
+  contract := sh1WildcardContract headers
+  respond := fun reply requestSubject _ _ =>
+    match reply with
+    | some _ =>
+      [{ headers := some headers,
+         bytes := (sh1WildcardAnswerPrefix ++ requestSubject).toUTF8 }]
+    | none => []
+  fulfills := by
+    intro reply requestSubject payload requestHeaders _ _ _
+    cases reply <;> rfl
+  silent_without_reply := by
+    intro requestSubject payload requestHeaders _ h _
+    simp [Nats.Service.Wildcard.ReplyPolicy.permits] at h
+
+private def sh1WildcardService (pattern : String)
+    (valid : Nats.isSubscribeSubject pattern = true)
+    (headers : Nats.Headers.HeaderBlock) : Nats.Service.Wildcard.Service where
+  handlers := [sh1WildcardHandler pattern valid headers]
+
 private def shHeldSubject : String := "sh2.close.held"
+
+private def shHeldSideSubject : String := "sh2.close.held.side"
 
 private def shHeldSuffix : ByteArray := " | sh2 held".toUTF8
 
-private structure ShHeldControls where
-  gate : LeanIn.Task.Task Unit
-  entered : LeanIn.Task.Task Unit
-  finished : LeanIn.Task.Task Unit
+private def shHeldSideSuffix : ByteArray := " | held side".toUTF8
 
-private def shHeldContract : Nats.Service.Contract where
-  accepts := fun _ => true
-  relates := fun request _ response => response = request ++ shHeldSuffix
+private def shCloseControlSubject : String := "sh2.close.control"
 
-private def shHeldCoreHandler : Nats.Service.Handler where
-  subject := shHeldSubject
-  contract := shHeldContract
+private def shCloseControlSideSubject : String := "sh2.close.control.side"
+
+private def shCloseControlSuffix : ByteArray := " | sh2 control".toUTF8
+
+private def shCloseControlSideSuffix : ByteArray := " | control side".toUTF8
+
+private def shPublishingHandler (subject : String) (answerSuffix : ByteArray)
+    (sideSubject : String) (sideSuffix : ByteArray) (finished : IO.Ref Bool) :
+    Nats.Service.Handler where
+  subject
+  contract :=
+    { accepts := fun _ => true
+      relates := fun request _ response => response = request ++ answerSuffix }
   respond := fun payload _ _ =>
-    pure ⟨{ headers := none, bytes := payload ++ shHeldSuffix }, rfl⟩
+    pure ⟨{ headers := none, bytes := payload ++ answerSuffix }, rfl⟩
+  respondWithPublish := fun publish payload _ _ => do
+    publish sideSubject (payload ++ sideSuffix)
+    finished.set true
+    pure ⟨{ headers := none, bytes := payload ++ answerSuffix }, rfl⟩
 
-async def shHeldMachine (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
-    (controls : ShHeldControls) (payload : Nats.Wire.Bytes)
-    (_headers : Option Nats.Headers.HeaderBlock)
-    (_accepted : shHeldContract.accepts payload = true) :
-    Nats.Service.Answer shHeldContract payload := do
-  let _entered : Unit := await (LeanIn.Async.awaitOp push
-    (LeanIn.Task.Async.ofIO
-      (LeanIn.Task.Join.resolve controls.entered.cell push ())))
-  let _gate : Unit := await (LeanIn.Async.awaitOp push
-    (LeanIn.Task.Async.await controls.gate))
-  let _finished : Unit := await (LeanIn.Async.awaitOp push
-    (LeanIn.Task.Async.ofIO
-      (LeanIn.Task.Join.resolve controls.finished.cell push ())))
-  return ⟨{ headers := none, bytes := payload ++ shHeldSuffix }, rfl⟩
+private def shCloseService (controlFinished heldFinished : IO.Ref Bool) :
+    Nats.Service.Service where
+  handlerFor := fun key =>
+    if key = shCloseControlSubject then
+      some (shPublishingHandler shCloseControlSubject shCloseControlSuffix
+        shCloseControlSideSubject shCloseControlSideSuffix controlFinished)
+    else if key = shHeldSubject then
+      some (shPublishingHandler shHeldSubject shHeldSuffix
+        shHeldSideSubject shHeldSideSuffix heldFinished)
+    else none
+  handlerFor_is_keyed := by
+    intro key found h
+    by_cases hc : key = shCloseControlSubject
+    · simp [hc] at h
+      cases h
+      rw [hc]
+      rfl
+    · by_cases hh : key = shHeldSubject
+      · simp [hc, hh] at h
+        cases h
+        rw [hh]
+        rfl
+      · simp [hc, hh] at h
 
-private def shHeldBundle : Nats.Transport.LeanIn.Service.MachineHandler ShHeldControls :=
-  { handler := shHeldCoreHandler, run := shHeldMachine.run }
+private partial def shAwaitFlag (flag : IO.Ref Bool) (deadline : Nat) : IO Bool := do
+  if ← flag.get then pure true
+  else if (← IO.monoMsNow) ≥ deadline then pure false
+  else do
+    IO.sleep 5
+    shAwaitFlag flag deadline
 
 /-! ### SH1: Service handle defaults, registration options and queued publications -/
 
@@ -8738,6 +8804,14 @@ private def sh1QueuedPublishSubjectPrefix : IO Relation := do
     let effectiveRouteSubject := prefixValue ++ "." ++ routeKey
     let sideRaw := "side"
     let sideSubject := prefixValue ++ ".side"
+    let wildcardRoute := "sh1.wild.*"
+    let wildcardEffective := prefixValue ++ "." ++ wildcardRoute
+    let wildcardArrival := prefixValue ++ ".sh1.wild.one"
+    let wildcardPayload : ByteArray := "sh1-prefix-wildcard-request".toUTF8
+    let wildcardHeaders := shHeaderBlock [("X-Wild-Prefix", prefixValue)]
+    let wildcardExpected := (sh1WildcardAnswerPrefix ++ wildcardArrival).toUTF8
+    let wildcardService :=
+      sh1WildcardService wildcardEffective (by decide) wildcardHeaders
     let requestPayload : ByteArray := "sh1-prefix-request".toUTF8
     let sideSuffix : ByteArray := " | side".toUTF8
     let answerSuffix : ByteArray := " | answer".toUTF8
@@ -8774,21 +8848,49 @@ private def sh1QueuedPublishSubjectPrefix : IO Relation := do
             (Nats.Transport.LeanIn.Client.request caller effectiveRouteSubject requestPayload
               (some shRequestTimeoutMs))
           let sideMsg ← deliveryWithin callerLane "sh1 prefix caller" shDeliveryBound sub
+          let wildcardStart ← laneOpResult responderLane "sh1 prefix responder"
+            (Nats.Transport.LeanIn.Service.startWildcard handle wildcardService
+              [wildcardRoute])
+          let wildcardRequestResult :
+              Option (Except Nats.Transport.LeanIn.ConnectionError Nats.RequestResult) ←
+            match wildcardStart with
+            | .error _ => pure none
+            | .ok _ => do
+              let result ← laneOpResult callerLane "sh1 prefix caller"
+                (Nats.Transport.LeanIn.Client.request caller wildcardArrival
+                  wildcardPayload (some shRequestTimeoutMs))
+              pure (some result)
           let ready (rows : List TraceRow) : Bool :=
             let pubs := publicationsOf rows
-            match requestRowOn rows effectiveRouteSubject with
-            | some request => match request.reply with
-              | some reply =>
-                pubs.any (fun publication =>
-                    publication.subject == sideSubject && publication.reply.isNone &&
-                      publication.cid != request.cid && publication.headerSize == 0 &&
-                      publication.size == sideExpected.size) &&
+            let exactReady :=
+              match requestRowOn rows effectiveRouteSubject with
+              | some request => match request.reply with
+                | some reply =>
                   pubs.any (fun publication =>
-                    publication.subject == reply && publication.reply.isNone &&
-                      publication.cid != request.cid && publication.headerSize == 0 &&
-                      publication.size == answerExpected.size)
+                      publication.subject == sideSubject && publication.reply.isNone &&
+                        publication.cid != request.cid && publication.headerSize == 0 &&
+                        publication.size == sideExpected.size) &&
+                    pubs.any (fun publication =>
+                      publication.subject == reply && publication.reply.isNone &&
+                        publication.cid != request.cid && publication.headerSize == 0 &&
+                        publication.size == answerExpected.size)
+                | none => false
               | none => false
-            | none => false
+            let wildcardReady :=
+              match wildcardStart with
+              | .error _ => true
+              | .ok _ =>
+                match requestRowOn rows wildcardArrival with
+                | some request => match request.reply with
+                  | some reply =>
+                    pubs.any (fun publication =>
+                      publication.subject == reply && publication.reply.isNone &&
+                        publication.cid != request.cid &&
+                        publication.headerSize == wildcardHeaders.encodedSize &&
+                        publication.size == wildcardExpected.size)
+                  | none => false
+                | none => false
+            exactReady && wildcardReady
           let rows ← awaitTraceUntil broker shTraceBoundMs ready
           let pubs := publicationsOf rows
           let requestRow := requestRowOn rows effectiveRouteSubject
@@ -8816,17 +8918,55 @@ private def sh1QueuedPublishSubjectPrefix : IO Relation := do
             | .ok (.ok msg) => msg.headers == none &&
                 msg.payload.toByteArray == answerExpected
             | _ => false
+          let wildcardSubs := subscriptionRowsFor rows wildcardEffective
+          let wildcardDoubleSubs :=
+            subscriptionRowsFor rows (prefixValue ++ "." ++ wildcardEffective)
+          let wildcardRawSubs := subscriptionRowsFor rows wildcardRoute
+          let wildcardRequestRow := requestRowOn rows wildcardArrival
+          let wildcardAnswerRows := match wildcardRequestRow with
+            | some request => match request.reply with
+              | some reply => pubs.filter (fun (publication : Publication) =>
+                  publication.subject == reply)
+              | none => []
+            | none => []
+          let wildcardSubscriptionOk := wildcardSubs.length == 1 &&
+            wildcardDoubleSubs.isEmpty && wildcardRawSubs.isEmpty
+          let wildcardDispatchBound :=
+            match wildcardSubs.head?, wildcardRequestRow, wildcardAnswerRows with
+            | some sub, some request, [answer] =>
+              sub.subject == wildcardEffective && sub.cid == answer.cid &&
+                sub.cid != request.cid &&
+                match request.reply with
+                | some reply =>
+                  answer.subject == reply && answer.reply.isNone &&
+                    answer.headerSize == wildcardHeaders.encodedSize &&
+                    answer.size == wildcardExpected.size &&
+                    answer.cid != request.cid
+                | none => false
+            | _, _, _ => false
+          let wildcardCallerOk := match wildcardRequestResult with
+            | some (.ok (.ok msg)) =>
+              msg.headers == some wildcardHeaders &&
+                msg.payload.toByteArray == wildcardExpected
+            | _ => false
+          let wildcardDelivered := wildcardStart.isOk &&
+            wildcardSubscriptionOk && wildcardDispatchBound && wildcardCallerOk
           let _ ← laneOpResult responderLane "sh1 prefix responder"
             (Nats.Transport.LeanIn.Service.close handle)
           let _ ← laneOpResult callerLane "sh1 prefix caller"
             (Nats.Transport.LeanIn.Connection.close caller)
           let _ ← laneOpResult responderLane "sh1 prefix responder"
             (Nats.Transport.LeanIn.Connection.close responder)
-          return { name := "sh1-queued-publish-subject-prefix", holds := sideDelivered && answerOk && wireBound, detail := s!"the queued publication was delivered on {repr sideSubject} with the \
+          return { name := "sh1-queued-publish-subject-prefix", holds := sideDelivered && answerOk && wireBound && wildcardDelivered, detail := s!"the queued publication was delivered on {repr sideSubject} with the \
 request-derived payload = {sideDelivered}; the parsed trace carried it once on that subject \
 under the prefix and no publication on {repr sideRaw}; the answer was published on the \
 caller's parsed unprefixed reply subject and settled the request with its bytes = \
-{wireBound && answerOk}" }
+{wireBound && answerOk}; the prefixed wildcard route's wire subscription on \
+{repr wildcardEffective} appeared exactly once with no double prefix or raw pattern = \
+{wildcardSubscriptionOk}; the request on {repr wildcardArrival} was admitted with one handler \
+answer publication on its reply = {wildcardDispatchBound}; the caller settled with that \
+subject's handler answer bytes and header = {wildcardCallerOk} (start ok = \
+{wildcardStart.isOk})" }
       | _ => throw (IO.userError "SH1 prefix: expected two worker lanes")
 
 private def sh1QueuedPublicationPrecedesAnswer : IO Relation := do
@@ -9633,108 +9773,147 @@ connection flushed = {flushResult.isOk} with no end event = {noEof}" }
 private def sh2CloseRetiresInFlightAndReleasesOnlyServiceState : IO Relation := do
   withPeerHost "SH2 close retires" fun hooks host peer => do
     let config := shConnectionConfig peer.port "sh2-close-retires"
-    withWorkerLanes "SH2 close retires" 1 fun lanes => match lanes with
-      | [lane] => do
-        let session ← laneStart lane "sh2 close retires" config
-        let handle ← shRequireResult "sh2 close retires"
-          (← laneOpResult lane "sh2 close retires"
-            (Nats.Transport.LeanIn.Connection.service session.connection {}))
-        let gate ← newTask Unit
-        let entered ← newTask Unit
-        let finished ← newTask Unit
-        let controls : ShHeldControls := { gate, entered, finished }
-        let _ ← shRequireResult "sh2 close retires"
-          (← laneOpResult lane "sh2 close retires"
-            (Nats.Transport.LeanIn.Service.startMachine handle controls
-              [shHeldBundle] [shHeldSubject]))
-        let siblingHandle ← shRequireResult "sh2 close retires"
-          (← laneOpResult lane "sh2 close retires"
-            (Nats.Transport.LeanIn.Connection.client session.connection {}))
-        let siblingSubject := "sh2.close.sibling"
-        let siblingReply := "sh2.close.sibling.reply"
-        let siblingPubSubject := "sh2.close.sibling.pub"
-        let siblingPubPayload : ByteArray := "sh2-close-sibling-pub".toUTF8
-        let scriptedPayload : ByteArray := "sh2-close-scripted".toUTF8
-        let subscription ← shRequireResult "sh2 close retires"
-          (← laneOpResult lane "sh2 close retires"
-            (Nats.Transport.LeanIn.Client.subscribe siblingHandle siblingSubject))
-        let eventsSubs ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
-          (fun events => (shPeerSubFor events shHeldSubject).isSome &&
-            (shPeerSubFor events siblingSubject).isSome)
-        let heldSub := shPeerSubFor eventsSubs shHeldSubject
-        let requestReply := "sh2.close.held.reply"
-        let requestPayload : ByteArray := "sh2-close-request".toUTF8
-        let delivered ← shPeerDeliver host "sh2 close retires" peer hooks
-          shHeldSubject requestReply requestPayload ((← IO.monoMsNow) + shEventBound)
-        let enteredOk ← match ← awaitTaskBefore (shEventBound) controls.entered with
-          | some () => pure true
-          | none => pure false
-        let closeTask ← laneSpawnOp lane "sh2 close retires"
-          (Nats.Transport.LeanIn.Service.close handle)
-        let closeResult ← awaitTaskBefore (offsetMs shDrainBound) closeTask
-        let closeOk := match closeResult with
-          | some (.ok ()) => true
-          | _ => false
-        let eventsClosed ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
-          (fun events => match heldSub with
-            | some sub => shPeerUnsubbed events sub.cid sub.sid
-            | none => false)
-        let withdrawn := match heldSub with
-          | some sub => shPeerUnsubbed eventsClosed sub.cid sub.sid
-          | none => false
-        let noAnswerWhileHeld := !peerPublicationExistsOn eventsClosed requestReply
-        let internalAfter := "sh2.close.internal.after"
-        let internalAfterPayload : ByteArray := "sh2-close-internal".toUTF8
-        let internalAfterResult ← laneOpResult lane "sh2 close retires"
-          (Nats.Transport.LeanIn.Client.publish (Nats.Transport.LeanIn.Service.client handle)
-            internalAfter internalAfterPayload)
-        let internalClosed := shHandleClosed internalAfterResult
-        let siblingDelivered ← shPeerDeliver host "sh2 close retires" peer hooks
-          siblingSubject siblingReply scriptedPayload ((← IO.monoMsNow) + shEventBound)
-        let siblingMsg ← deliveryWithin lane "sh2 close retires" shDeliveryBound subscription
-        let siblingReceived := siblingDelivered &&
-          shMessageMatches siblingMsg siblingSubject none scriptedPayload
-        let siblingPubResult ← laneOpResult lane "sh2 close retires"
-          (Nats.Transport.LeanIn.Client.publish siblingHandle
-            siblingPubSubject siblingPubPayload)
-        let eventsSib ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
-          (fun events => shPeerPubMatches events siblingPubSubject siblingPubPayload)
-        let siblingPubObserved := siblingPubResult.isOk &&
-          shPeerPubMatches eventsSib siblingPubSubject siblingPubPayload
-        let flushResult ← laneOpResult lane "sh2 close retires"
-          (Nats.Transport.LeanIn.Connection.flush session.connection 5000)
-        LeanIn.Task.Join.resolve controls.gate.cell (Runtime.sharedPush lane.executor) ()
-        let finishedOk ← match ← awaitTaskBefore (shEventBound) controls.finished with
-          | some () => pure true
-          | none => pure false
-        let eventsQuiet ← shPollPeerQuiet peer shQuietWindowMs
-        let noAnswerAfterRelease := !peerPublicationExistsOn eventsQuiet requestReply
-        let eventsFinal ← peer.events
-        let cid := match heldSub with
-          | some sub => some sub.cid
-          | none => (peerConnectCids eventsFinal).head?
-        let noEof := match cid with
-          | some actual => !shPeerEof eventsFinal actual
-          | none => false
-        let internalAfterPublished := shPeerPubMatches eventsFinal
-          internalAfter internalAfterPayload
-        let noInternalAfterPublication := !internalAfterPublished
-        let _ ← laneOpResult lane "sh2 close retires"
-          (Nats.Transport.LeanIn.Client.close siblingHandle)
-        let _ ← laneOpResult lane "sh2 close retires"
-          (Nats.Transport.LeanIn.Connection.close session.connection)
-        return { name := "sh2-close-retires-in-flight-and-releases-only-service-state", holds := enteredOk && delivered && closeOk && withdrawn && noAnswerWhileHeld &&
-            internalClosed && noInternalAfterPublication && siblingReceived &&
-            siblingPubObserved && flushResult.isOk && finishedOk && noAnswerAfterRelease &&
-            noEof, detail := s!"the accepted handler entered = {enteredOk} and its request was delivered \
-= {delivered}; close returned ok while the handler was held = {closeOk}; the route \
-registration withdrew = {withdrawn}; no answer publication appeared before release = \
-{noAnswerWhileHeld}; the internal client closed = {internalClosed} with no publication on its \
-subject = {noInternalAfterPublication}; the sibling client received the scripted message = \
-{siblingReceived} and its publication was observed = {siblingPubObserved}; the connection \
-flushed = {flushResult.isOk}; after release the handler finished = {finishedOk} and no answer \
-publication followed = {noAnswerAfterRelease} with no connection end = {noEof}" }
-      | _ => throw (IO.userError "SH2 close retires: expected one worker lane")
+    try
+      withWorkerLanes "SH2 close retires" 1 fun lanes => match lanes with
+        | [lane] => do
+          let session ← laneStart lane "sh2 close retires" config
+          let handle ← shRequireResult "sh2 close retires"
+            (← laneOpResult lane "sh2 close retires"
+              (Nats.Transport.LeanIn.Connection.service session.connection {}))
+          let controlFinished ← IO.mkRef false
+          let heldFinished ← IO.mkRef false
+          clearHandoffSeam
+          let _ ← shRequireResult "sh2 close retires"
+            (← laneOpResult lane "sh2 close retires"
+              (Nats.Transport.LeanIn.Service.start handle
+                (shCloseService controlFinished heldFinished)
+                [shCloseControlSubject]))
+          let siblingHandle ← shRequireResult "sh2 close retires"
+            (← laneOpResult lane "sh2 close retires"
+              (Nats.Transport.LeanIn.Connection.client session.connection {}))
+          let siblingSubject := "sh2.close.sibling"
+          let siblingReply := "sh2.close.sibling.reply"
+          let siblingPubSubject := "sh2.close.sibling.pub"
+          let siblingPubPayload : ByteArray := "sh2-close-sibling-pub".toUTF8
+          let scriptedPayload : ByteArray := "sh2-close-scripted".toUTF8
+          let subscription ← shRequireResult "sh2 close retires"
+            (← laneOpResult lane "sh2 close retires"
+              (Nats.Transport.LeanIn.Client.subscribe siblingHandle siblingSubject))
+          Std.Async.System.setEnvVar handoffSeamMode "hold"
+          Std.Async.System.setEnvVar handoffSeamGate ""
+          let _ ← shRequireResult "sh2 close retires"
+            (← laneOpResult lane "sh2 close retires"
+              (Nats.Transport.LeanIn.Service.start handle
+                (shCloseService controlFinished heldFinished)
+                [shHeldSubject]))
+          let eventsSubs ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+            (fun events => (shPeerSubFor events shCloseControlSubject).isSome &&
+              (shPeerSubFor events shHeldSubject).isSome &&
+              (shPeerSubFor events siblingSubject).isSome)
+          let heldSub := shPeerSubFor eventsSubs shHeldSubject
+          let controlReply := "sh2.close.control.reply"
+          let controlPayload : ByteArray := "sh2-close-control".toUTF8
+          let controlSideExpected := controlPayload ++ shCloseControlSideSuffix
+          let controlAnswerExpected := controlPayload ++ shCloseControlSuffix
+          let controlDelivered ← shPeerDeliver host "sh2 close retires" peer hooks
+            shCloseControlSubject controlReply controlPayload
+            ((← IO.monoMsNow) + shEventBound)
+          let eventsControl ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+            (fun events =>
+              shPeerPubMatches events shCloseControlSideSubject controlSideExpected &&
+                shPeerPubMatches events controlReply controlAnswerExpected)
+          let controlSideObserved := controlDelivered &&
+            shPeerPubMatches eventsControl shCloseControlSideSubject controlSideExpected
+          let controlAnswerObserved := controlDelivered &&
+            shPeerPubMatches eventsControl controlReply controlAnswerExpected
+          let requestReply := "sh2.close.held.reply"
+          let requestPayload : ByteArray := "sh2-close-request".toUTF8
+          let heldSideExpected := requestPayload ++ shHeldSideSuffix
+          let delivered ← shPeerDeliver host "sh2 close retires" peer hooks
+            shHeldSubject requestReply requestPayload ((← IO.monoMsNow) + shEventBound)
+          let enteredOk ← awaitEnvBefore handoffSeamGate "entered"
+            ((← IO.monoMsNow) + shEventBound)
+          let closeTask ← laneSpawnOp lane "sh2 close retires"
+            (Nats.Transport.LeanIn.Service.close handle)
+          let closeResult ← awaitTaskBefore (offsetMs shDrainBound) closeTask
+          let closeOk := match closeResult with
+            | some (.ok ()) => true
+            | _ => false
+          let eventsClosed ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+            (fun events => match heldSub with
+              | some sub => shPeerUnsubbed events sub.cid sub.sid
+              | none => false)
+          let withdrawn := match heldSub with
+            | some sub => shPeerUnsubbed eventsClosed sub.cid sub.sid
+            | none => false
+          let noAnswerWhileHeld := !peerPublicationExistsOn eventsClosed requestReply
+          let noHeldSideWhileHeld :=
+            !peerPublicationExistsOn eventsClosed shHeldSideSubject &&
+              !shPeerPubMatches eventsClosed shHeldSideSubject heldSideExpected
+          let internalAfter := "sh2.close.internal.after"
+          let internalAfterPayload : ByteArray := "sh2-close-internal".toUTF8
+          let internalAfterResult ← laneOpResult lane "sh2 close retires"
+            (Nats.Transport.LeanIn.Client.publish (Nats.Transport.LeanIn.Service.client handle)
+              internalAfter internalAfterPayload)
+          let internalClosed := shHandleClosed internalAfterResult
+          let siblingDelivered ← shPeerDeliver host "sh2 close retires" peer hooks
+            siblingSubject siblingReply scriptedPayload ((← IO.monoMsNow) + shEventBound)
+          let siblingMsg ← deliveryWithin lane "sh2 close retires" shDeliveryBound subscription
+          let siblingReceived := siblingDelivered &&
+            shMessageMatches siblingMsg siblingSubject none scriptedPayload
+          let siblingPubResult ← laneOpResult lane "sh2 close retires"
+            (Nats.Transport.LeanIn.Client.publish siblingHandle
+              siblingPubSubject siblingPubPayload)
+          let eventsSib ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+            (fun events => shPeerPubMatches events siblingPubSubject siblingPubPayload)
+          let siblingPubObserved := siblingPubResult.isOk &&
+            shPeerPubMatches eventsSib siblingPubSubject siblingPubPayload
+          let flushResult ← laneOpResult lane "sh2 close retires"
+            (Nats.Transport.LeanIn.Connection.flush session.connection 5000)
+          Std.Async.System.setEnvVar handoffSeamGate "released"
+          let finishedOk ← shAwaitFlag heldFinished ((← IO.monoMsNow) + shEventBound)
+          let eventsQuiet ← shPollPeerQuiet peer shQuietWindowMs
+          let noAnswerAfterRelease := !peerPublicationExistsOn eventsQuiet requestReply
+          let postFlushResult ← laneOpResult lane "sh2 close retires"
+            (Nats.Transport.LeanIn.Connection.flush session.connection 5000)
+          let eventsFinal ← peer.events
+          let noHeldSideAfterRelease :=
+            !peerPublicationExistsOn eventsFinal shHeldSideSubject &&
+              !shPeerPubMatches eventsFinal shHeldSideSubject heldSideExpected
+          let cid := match heldSub with
+            | some sub => some sub.cid
+            | none => (peerConnectCids eventsFinal).head?
+          let noEof := match cid with
+            | some actual => !shPeerEof eventsFinal actual
+            | none => false
+          let internalAfterPublished := shPeerPubMatches eventsFinal
+            internalAfter internalAfterPayload
+          let noInternalAfterPublication := !internalAfterPublished
+          let _ ← laneOpResult lane "sh2 close retires"
+            (Nats.Transport.LeanIn.Client.close siblingHandle)
+          let _ ← laneOpResult lane "sh2 close retires"
+            (Nats.Transport.LeanIn.Connection.close session.connection)
+          return { name := "sh2-close-retires-in-flight-and-releases-only-service-state", holds := controlSideObserved && controlAnswerObserved && enteredOk && delivered && closeOk &&
+              withdrawn && noAnswerWhileHeld && noHeldSideWhileHeld && internalClosed &&
+              noInternalAfterPublication && siblingReceived && siblingPubObserved &&
+              flushResult.isOk && finishedOk && noAnswerAfterRelease &&
+              noHeldSideAfterRelease && postFlushResult.isOk && noEof, detail := s!"the live control route's queued publication on \
+{repr shCloseControlSideSubject} with exact payload was observed = {controlSideObserved} and \
+its answer on {repr controlReply} = {controlAnswerObserved}; the accepted held handler entered \
+its gate = {enteredOk} and its request was delivered = {delivered}; close returned ok while \
+the handler was held = {closeOk}; the route registration withdrew = {withdrawn}; no held side \
+publication appeared before release = {noHeldSideWhileHeld} and no answer publication before \
+release = {noAnswerWhileHeld}; the internal client closed = {internalClosed} with no \
+publication on its subject = {noInternalAfterPublication}; the sibling client received the \
+scripted message = {siblingReceived} and its publication was observed = \
+{siblingPubObserved}; the connection flushed = {flushResult.isOk}; after release the handler \
+finished = {finishedOk}, no answer publication followed = {noAnswerAfterRelease}, and no \
+queued side publication for the retired entry appeared = {noHeldSideAfterRelease}; the \
+post-release flush succeeded = {postFlushResult.isOk} with no connection end = {noEof}" }
+        | _ => throw (IO.userError "SH2 close retires: expected one worker lane")
+    finally
+      Std.Async.System.setEnvVar handoffSeamGate "released"
+      clearHandoffSeam
 
 private def sh2CloseSecondSucceeds : IO Relation := do
   withPeerHost "SH2 close second" fun hooks host peer => do
