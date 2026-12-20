@@ -94,7 +94,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   dispatcher task and in-flight delivery state) are implementation sites and
   are never asserted directly. The composition relies on the carrier read
   contract: the compiled reader issuing one read at a time
-  (`NatsTransport/LeanIn/Dispatch.lean:4341`, `:4368`), the compiled
+  (`NatsTransport/LeanIn/Dispatch.lean:4342`, `:4369`), the compiled
   `carrierRecv` machine's `PinnedConn.recvAsync` machine-await on the
   connection owner lane (`NatsTransport/LeanIn/Dispatch.lean:1330-1334`), and
   `Channel.read?`'s per-carrier read paths
@@ -267,11 +267,12 @@ execution by thread identity (every handler delivery step runs on the
 connection worker thread the episode body recorded), per-subscription
 serialization (the one-in-flight-held and resumed-after-release relations), and
 sibling progress during the park. It does not claim resumption affinity for
-arbitrary handler-body awaits: under LeanIn v0.23.0's documented resolver-push
+arbitrary handler-body awaits: under LeanIn v0.26.0's documented resolver-push
 delivery rule, a waiting computation's continuation is delivered as an item on
-the resolving step's route — `Task/Basic.lean:1564-1565` (`Join.deliver push w v`)
-and `Task/Basic.lean:1869-1887` (`Task.Async.await`), with channel wakes routed
-the same way at `Task/Sync.lean:360-379` and `Task/Sync.lean:381-404` — so a
+the resolving step's route — `Task/Basic.lean:1609-1611` (`Join.deliver push ctx run v`,
+called from `Join.deliverWaiters` at `:1649`) and `Task/Basic.lean:1973`
+(`Task.Async.await`), with channel wakes routed the same way at
+`Task/Sync.lean:360-379` and `Task/Sync.lean:381-404` — so a
 handler body that awaits may resume on the resolver's lane rather than a fixed
 carrier. The relation therefore asserts only that the handler's recorded
 delivery-step threads equal the connection worker thread, not which thread
@@ -418,10 +419,10 @@ message makes a resume that drifts to another carrier observable at the public
 pull surface. What is pinned here is CO1 resumption affinity for the pull
 receiver (and the home receiver path), alongside owner-lane exclusion and
 per-home serialization in `ha`; per-home resumption for arbitrary handler-body
-awaits is not claimed, because LeanIn v0.23.0's documented resolver-push
+awaits is not claimed, because LeanIn v0.26.0's documented resolver-push
 delivery rule delivers a waking waiter's continuation on the resolving step's
-route (`Task/Basic.lean:1564-1565` `Join.deliver push w v`;
-`Task/Basic.lean:1869-1887` `Task.Async.await`).
+route (`Task/Basic.lean:1609-1611` `Join.deliver push ctx run v`, called at `:1649`;
+`Task/Basic.lean:1973` `Task.Async.await`).
 
 ### hw — the not-yet-scheduled window applies the bounded-with-drop policy
 
@@ -1628,8 +1629,9 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   results, `Option` constructors and typed error constructors are compared by
   value.
 
-**Why:** worker identity is read at the pull handle's use site from
-`Ctx.currentOwnerLane?`: a context with no worker lane fails loudly with the
+**Why:** worker identity is read at the pull handle's use site through the
+public `Task.Async.currentOwnerLane?` accessor, which reads `Ctx.currentOwnerLane?`
+on the running step's context: a context with no worker lane fails loudly with the
 typed `Dispatch.Error.workerUnbound`, and a handle used on another worker is
 refused with typed `Dispatch.Error.wrongWorker` before the operation reads or
 consumes the accepted mailbox, changes `inFlight`, or submits an owner command.
