@@ -31,8 +31,8 @@
   On the tested normal post-ready serving path, `servePull` returns without
   closing the client; the startup-error branches do close it, but they are
   outside this scenario.  The runtime's `.closed none` end is reached only by a
-  caller-owned `Client.close` (the core's `Session.close`), so it is not
-  reached through the tested command-line path and is not asserted here.
+  caller-owned `Connection.close` (which closes the core `Session`), so it is
+  not reached through the tested command-line path and is not asserted here.
 -/
 import JetStreamServicePull
 

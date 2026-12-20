@@ -1255,14 +1255,18 @@ private opaque spec : Spec := specImpl
 
 end Responder
 
-/-- A running responder. The caller owns the supplied client and closes it when
-the responder is no longer wanted; `drain` is the graceful stop and leaves that
-client open for the caller to close afterwards. -/
+/-- A running responder started by a service route. It is bound to the service
+handle's worker connection; `Responder.client` returns that service handle's
+internal client handle, `drain` is the graceful stop that seals admission and
+waits for accepted work and its fault fence, and `nextFault` reads the fault
+queue. The owning service handle's `Service.drain`/`Service.close` withdraw its
+registrations and close the internal client handle. -/
 def Responder : Type := (Responder.spec).ty
 
 namespace Responder
 
-/-- The client the responder was started with. -/
+/-- The service handle's internal `Client` handle, whose `clientDefaults` apply
+to the service's handler-side outbound operations. -/
 def client (responder : Responder) : Client :=
   (spec).client responder
 
@@ -1331,9 +1335,9 @@ private def cancelLive {σ Req Res : Type} (spec : RouteSpec σ Req Res)
     for _ in live do
       LeanIn.Task.Sync.WaitGroup.done outstanding
 
-/-- Whether a route may serve the client's endpoint: plain TCP and direct TLS
-are served on the worker's connection; `ws` and `wss` are refused with the
-typed scheme name. -/
+/-- Whether a route may serve the service handle connection's endpoint: plain TCP
+and direct TLS are served on the worker's connection; `ws` and `wss` are refused
+with the typed scheme name. -/
 private def checkEndpointScheme (config : Connection.Config) :
     Except ConnectionError Unit :=
   match config.endpoint with

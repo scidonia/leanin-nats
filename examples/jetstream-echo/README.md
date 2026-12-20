@@ -133,9 +133,10 @@ one. The trace is the local broker's own log; no other host is contacted.
 JE3 needs a worker whose first echo publication fails, so the package has a
 second, non-default server: `jetstream-echo-fault-server`. It runs the same
 `JetStreamEchoWorker` receive and settlement path as `jetstream-echo-server`,
-substituting only the echo publisher — its first call returns a local
-`ClientError` before any `PUB`, and every later call goes through the real
-`Client.publish`. The `-NAK`, the redelivery and the `+ACK` are the production
+substituting only the echo publisher — its first call returns a local example
+bridge error (`TransportBridge.ClientError`, an alias of `ConnectionError`)
+before any `PUB`, and every later call goes through the real `Client.publish`.
+The `-NAK`, the redelivery and the `+ACK` are the production
 path's. It is not a default target, so a plain `lake build` does not produce it
 and `scripts/test.sh JE3` builds it by name; the ordinary server has no fault
 switch.

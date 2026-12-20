@@ -13,7 +13,14 @@
 > Current interface,
 > selectors, service topology, TLS coverage, and the passing channel WSS2/C11
 > refusal `the server's certificate chain did not verify` with no untrusted
-> Upgrade are in `packages/transport-leanin/README.md`.
+> Upgrade are in `packages/transport-leanin/README.md`. The current public API is
+> `Connection` (the worker-bound connection owner and program-level registry),
+> the short-lived `Client` and `Service` handles created by `Connection.client`
+> and `Connection.service`, the shared typed `ConnectionError`, and the core
+> `Nats.Headers.Builder`; the dated record below uses `Client` for the
+> connection owner and `ClientError` for the shared error, and its service
+> routes take a client, all of which those names supersede. The historical
+> entries below are kept as history.
 
 ## Purpose
 
@@ -144,7 +151,7 @@ item branch is pushed, and no pull request is opened.
 | cancelable read | L1b | L1c, L5 | `readCancelable?` with stop/deadline, `readSize` and the bounded pong path |
 | overlapping-read admission | L1c | L5 | route-typed `.busy`, release on stop/deadline; explicit `Task.cancel`/carrier-settle out |
 | idempotent close | L1d | L5 | repeated `close` returns `.ok ()`, one peer close exchange |
-| `ClientError` and `Client` | L2 | L3, L4, L5 | `start`, `publish`, `subscribe`, `unsubscribe`, `request`, `flush`, `drain`, `close`, `nextEvent`, `waitClosedDetailed`, `Subscription.next` |
+| `ConnectionError` and `Connection` (recorded as `ClientError` and `Client`; see the note above) | L2 | L3, L4, L5 | `Connection.startOn` and lifecycle/registry operations; current `Client` and `Service` handles are created by `Connection.client`/`Connection.service` |
 | WebSocket contracts | L3 | L5 | the `ws://`/`wss://` fixtures and the public-client observations |
 | `MachineHandler` and `Service` | L4 | L5 | `start`, `Responder.drain`, `Responder.nextFault`, `Entry.cancel`, and the compiled-machine handler constructor |
 | JetStream adapter, runtime and service | L6a–L6c | L5 | `publishWithAck`/`submit`, `Runtime/{Flow,Pull,Push}`, KV/object/admin, and the JS1–JS4 service composition over the LeanIn carriers |
@@ -220,10 +227,12 @@ L0a and L1a are independent after L0. L1b depends on L1a and L0a; L1c depends on
 - Carrier evidence uses loopback `nats-server` 2.15.3, test-controlled peers and
   generated certificates only. No scenario reaches a non-loopback address.
 - The default set is the package's channel, client, service and JetStream
-  contracts: the plain TCP and WebSocket channel and client selectors, the fetch
-  run, the service, machine, drain and failure selectors, and the broker-backed
-  JetStream driver's selectors (`c1`–`c6`, `c7a`, `c7b`, `c8`, `c9`, `kv`,
-  `object`, `flow`, `try-next`, `pull`, `push`, `broker`), run by
+  contracts: the plain TCP and WebSocket channel selectors, the client selectors
+  including `connection-handle` and `client-handle` plus the fetch run, the
+  service, machine, drain, failure and `service-handle` selectors, the dispatch
+  `ar`, `ha`, `hc`, `hb`, `hw`, `hf`, `hq`, `hd` and `ec` selectors, and the
+  broker-backed JetStream driver's selectors (`c1`–`c6`, `c7a`, `c7b`, `c8`,
+  `c9`, `kv`, `object`, `flow`, `try-next`, `pull`, `push`, `broker`), run by
   `scripts/check.sh`. The
   channel and client TLS and `wss://` selectors are the slow set under
   `NATS_LEAN_SLOW=1`, because they generate certificates or drive a real

@@ -42,7 +42,8 @@ graph TD
 ```
 
 `Nats.Wire`, `Nats.Info`, `Nats.Auth`, `Nats.Connection`, `Nats.Headers`,
-`Nats.Msg`, `Nats.Subject`, `Nats.Subscription`, `Nats.Request` and `Nats.Client`
+`Nats.Headers.Builder` (`Nats/Headers/Builder.lean`), `Nats.Msg`, `Nats.Subject`, `Nats.Subscription`,
+`Nats.Request` and `Nats.Client`
 are pure: values in, values and effects out. `Nats.Service`'s contract and
 responder session are pure on the same terms; a handler's `respond` and
 `respondWithPublish` fields are the model's `IO`, and each returns its answer
@@ -66,8 +67,8 @@ administration `Host` is one bounded request/reply exchange; a listing pages by 
 server-reported `offset + limit`. The transport-neutral runtime loops
 `Runtime/Push`, `Runtime/Flow` and `Runtime/Pull` are the group's `IO`: they drive
 delivery, flow-control and fetch operations their caller supplies and name no
-concrete transport. `Nats.lean:26-27` imports the two administration leaves, and
-`Nats.lean:28-33` imports the group's axiom gate and the five top-level `Delivery`,
+concrete transport. `Nats.lean:28-29` imports the two administration leaves, and
+`Nats.lean:30-35` imports the group's axiom gate and the five top-level `Delivery`,
 `Submit`, `Get`, `Kv` and `Object` modules; the administration leaves bring their
 configuration records, JSON and the shared API error object into the closure, while
 the runtime loops, the three clients, and `Object.Meta` and `Object.Chunk` stay
@@ -101,10 +102,10 @@ the unit that decides what a consumer pulls in.
 
 | package | contents | dependencies | why it is separate |
 | --- | --- | --- | --- |
-| `leanin-nats` (root) | `Wire`, `Info`, `Auth` parsing and encoding, `Connection`, the pure client model — `Headers`, `Msg`, `Subject`, `Subscription`, `Request`, `Client` — the responder side, `Service`, the transport-neutral responder runtime `Nats/Service/Runtime.lean`, and the JetStream layer `Nats/JetStream/` with its pure delivery and submit models, message-get, key-value and object-store models, transport-neutral KV, object and administration clients, the transport-neutral `Runtime/Push`, `Runtime/Flow` and `Runtime/Pull` loops, the JetStream service binding `Service` and its delivery policy `Service.Policy`, and the micro discovery surface `Service.Micro` | none | the part every consumer wants, and it builds in a sandbox with nothing fetched |
+| `leanin-nats` (root) | `Wire`, `Info`, `Auth` parsing and encoding, `Connection`, the pure client model — `Headers` and its `Headers.Builder` construction/merge module, `Msg`, `Subject`, `Subscription`, `Request`, `Client` — the responder side, `Service`, the transport-neutral responder runtime `Nats/Service/Runtime.lean`, and the JetStream layer `Nats/JetStream/` with its pure delivery and submit models, message-get, key-value and object-store models, transport-neutral KV, object and administration clients, the transport-neutral `Runtime/Push`, `Runtime/Flow` and `Runtime/Pull` loops, the JetStream service binding `Service` and its delivery policy `Service.Policy`, and the micro discovery surface `Service.Micro` | none | the part every consumer wants, and it builds in a sandbox with nothing fetched |
 | `leanin-nats-auth` | the user/password and token credentials; no crypto | the core | these styles need no cryptography, so they stay independent of the crypto package |
 | `leanin-nats-auth-nkey` | seed-only NKey, seeded `.creds` JWT and bearer JWT; Ed25519 via OpenSSL | the core, OpenSSL | crypto is a native dependency the pure core must not carry |
-| `leanin-nats-transport` | the transport boundary: the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, with shared `Http.WebSocket` codecs and a Socket-pattern WebSocket byte-stream view over LeanIn's pinned TCP carrier, this package's TLS adapter over directly required `sc_tls` (`Tls.startOn`/`Tls.readPrefaceOn` over any `LeanIn.Net.Transport` handle plus unchanged `PinnedClient` wrappers), the public client started per worker with `Client.startOn`, the worker connection engine (one born-pinned connection per worker over `Runtime.connectPinned` running a compiled pinned-body connection loop and compiled local-dispatch `async def` machines, with typed `PinnedBodyExit` retries) serving client operations and durable service registrations, the retained bounded `Handoff` with the `Episode`/`PullSubscription` facade, and the five service routes registered on the supplied client's worker connection over `tcp` and `tls` | the core, LeanIn v0.26.0 (`8e75510b78165c89c7d1f1207c4e1de42dc093f8`; `sc_tls` v0.7.0 required directly at `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.25.0 (`http`, `efa698e8a5fb8b757a9ee7c09100e88311d090e6`) | LeanIn supplies TCP and runtime; this package owns the TLS adapter over directly required `sc_tls`; `sc-http-lean` supplies the shared WebSocket codecs. The package's worker connection engine, service registrations, dispatch facade and JetStream runtime remain outside the pure core. |
+| `leanin-nats-transport` | the transport boundary: the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, with shared `Http.WebSocket` codecs and a Socket-pattern WebSocket byte-stream view over LeanIn's pinned TCP carrier, this package's TLS adapter over directly required `sc_tls` (`Tls.startOn`/`Tls.readPrefaceOn` over any `LeanIn.Net.Transport` handle plus unchanged `PinnedClient` wrappers), the public worker-bound `Connection` owner started per worker with `Connection.startOn`, short-lived `Client` and `Service` handles created by `Connection.client`/`Connection.service` with independent per-handle defaults, the shared typed `ConnectionError` and the program-owned registry (`Connection.closeAll`/`drainAll`), the worker connection engine (one born-pinned connection per worker over `Runtime.connectPinned` running a compiled pinned-body connection loop and compiled local-dispatch `async def` machines, with typed `PinnedBodyExit` retries) serving client operations and durable service registrations, the retained bounded `Handoff` with the `Episode`/`PullSubscription` facade, and the five service routes registered on a `Service` handle's worker connection over `tcp` and `tls` | the core, LeanIn v0.26.0 (`8e75510b78165c89c7d1f1207c4e1de42dc093f8`; `sc_tls` v0.7.0 required directly at `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.25.0 (`http`, `efa698e8a5fb8b757a9ee7c09100e88311d090e6`) | LeanIn supplies TCP and runtime; this package owns the TLS adapter over directly required `sc_tls`; `sc-http-lean` supplies the shared WebSocket codecs. The package's worker connection engine, service registrations, dispatch facade and JetStream runtime remain outside the pure core. |
 
 The carrier's TLS is in the tree, and it does not change the boundary. The
 LeanIn direct-TLS route reads the server's plaintext `INFO` first, upgrades the
@@ -127,12 +128,13 @@ published under this repository's own name — the other packages are consumable
 reference, not by registry name.
 
 Phase 1 filled in the `leanin-nats` row's `Wire`, `Info`, `Auth` and `Connection`.
-Phase 2a adds the pure client model: `Headers`, `Msg`, `Subject`,
+Phase 2a adds the pure client model: `Headers` (with `Nats.Headers.Builder`),
+`Msg`, `Subject`,
 `Subscription`, `Request` and `Client`, and the responder side, `Nats.Service`,
 which is pure on the same terms — a contract, a handler that returns its answer
 with the proof that it keeps that contract, and the pure session that emits the
-publish effect for that answer. The transport boundary is `packages/transport-leanin`, whose client owns the
-transport loop and carrier I/O; the shared `Nats.Client.Recovery` decisions —
+publish effect for that answer. The transport boundary is `packages/transport-leanin`, whose worker
+`Connection` owns the transport loop and carrier I/O; the shared `Nats.Client.Recovery` decisions —
 the retry, the wait and the replay order — govern its retry of an established
 loss and replay of retained state, while bounded offline-writer admission
 belongs to the shared `Nats.Client.Session`. It carries `nats://`, `tls://`,
@@ -141,10 +143,23 @@ runtime and pinned socket and its own verified TLS stream. Phase 3's
 `packages/auth` supplies token and user/password credentials, and
 `packages/auth-nkey` implements the signer seam with the NKey, seeded-JWT and
 bearer-JWT credentials. Each NATS-using worker owns one born-pinned connection:
-`Client.startOn` starts it on that worker's executor through
-`Runtime.connectPinned`, and the worker connection engine in `Dispatch.lean`
-serves that worker's client operations and durable handler registrations from
-it. Each connection episode runs its long-lived `Runtime.connectPinned` body as
+`Connection.startOn` starts it on that worker's executor through
+`Runtime.connectPinned` and returns the public `Connection` handle; worker
+selection uses the public machine-awaitable `Task.Async.currentOwnerLane?`
+accessor directly (no shim), and the worker connection engine in `Dispatch.lean`
+serves that worker's operations and durable handler registrations from it.
+`Connection.client` and `Connection.service` create short-lived worker-bound
+`Client` and `Service` handles with independent immutable defaults: `Client`
+merges default headers by exact byte key through `Nats.Headers.Builder`,
+applies a default request timeout, default subscription options and an optional
+subject prefix, and `Service` carries client defaults, route subscription
+options and a queue-group default; closing a handle releases only its own
+subscriptions, registrations and in-flight callers while `Connection.close`
+ends that worker connection and its registrations and the program-owned
+registry's `Connection.closeAll`/`Connection.drainAll` end every live worker
+connection. `ConnectionError` is the shared typed failure, including
+`.workerUnbound`, `.wrongWorker`, `.connectionExists` and `.handleClosed`. Each
+connection episode runs its long-lived `Runtime.connectPinned` body as
 the compiled `PinnedConn`-carried `async def` `connectionBody` machine with a
 spawned compiled `connectionReader`; reads and writes await
 `PinnedConn.recvAsync` and `PinnedConn.sendAsync` through the machine-awaitable
@@ -155,10 +170,10 @@ the outer retry loop consumes each episode's typed `PinnedBodyExit` `.done`/
 `.lost` outcome and re-dials per episode. There is no hand-built writer child
 or custom owner-route awaitable. A program-owned table keyed by the calling
 step's worker lane selects the
-worker's connection; an unbound context fails with `ClientError.workerUnbound`,
-a handle used from another worker is refused with `ClientError.wrongWorker`,
+worker's connection; an unbound context fails with `ConnectionError.workerUnbound`,
+a handle used from another worker is refused with `ConnectionError.wrongWorker`,
 and a second live start on one worker is refused with
-`ClientError.connectionExists`. `Tls.startOn` upgrades any
+`ConnectionError.connectionExists`. `Tls.startOn` upgrades any
 `LeanIn.Net.Transport` handle to the verified TLS stream and `Tls.readPrefaceOn`
 reads the direct-TLS plaintext preface over the same handle and transport, with
 `Tls.start`, `Tls.readPreface` and `Tls.readPrefaceUntil` kept as unchanged
@@ -169,14 +184,20 @@ over `Tls.Stream.transport`, and `wss://` composes the verified stream with
 `WebSocket.connect`, with no `Channel.connect` or `PinnedClient.transport`
 fallback.
 Its five service entry points — `start`, `startMachine`, `startWildcard`,
-`startQueueGroup` and `startMachineQueueGroup` — keep their `Client`-taking
-signatures and register their durable subscriptions on the supplied client's
-worker connection over `tcp` or `tls`; `ws` and `wss` are refused with
-`ClientError.unsupportedScheme` and deferred for the service routes. No route
-dials a connection, starts an executor or carrier loop, or creates a handler
-pool; route state and admissions run on the connection's worker, and handler
-bodies run as non-blocking task children there, one in-flight delivery per
-subscription in subscription order. Per-worker topology is the caller's choice
+`startQueueGroup` and `startMachineQueueGroup` — take a `Service` handle created
+by `Connection.service` and register their durable subscriptions on that
+handle's worker connection over `tcp` or `tls`; `ws` and `wss` are refused with
+`ConnectionError.unsupportedScheme` and deferred for the service routes. A
+Service handle exposes an internal `Client` handle through `Service.client`
+and `Responder.client`; its `subscriptionOptions` and `queueGroup` defaults
+apply to route registration (an explicit route group wins), queued
+`respondWithPublish` publications merge the client defaults' headers and apply
+the subject prefix, and `Service.drain`/`Service.close` release only that
+service's registrations and in-flight work while the connection keeps serving.
+No route dials a connection, starts an executor or carrier loop, or creates a
+handler pool; route state and admissions run on the connection's worker, and
+handler bodies run as non-blocking task children there, one in-flight delivery
+per subscription in subscription order. Per-worker topology is the caller's choice
 of per-worker registrations: queue-group instances share one NATS queue group
 and the server picks one worker per message, separate no-group or wildcard
 registrations receive every message (fan-out), and an ordered or stateful
@@ -263,12 +284,13 @@ The machine is data, which is why:
   the WebSocket layer, and `packages/transport-leanin`
   now carries `nats://`, `tls://`, `ws://` and `wss://` over them through one
   public channel value and one born-pinned connection per NATS-using worker,
-  started with `Client.startOn` through `Runtime.connectPinned` and run as
-  compiled pinned-body and local-dispatch `async def` machines; the worker's
-  connection serves its client operations and its durable service
-  registrations, the five service entry points register on the supplied
-  client's worker connection over `tcp` or `tls` and serve the core exact-key
-  and wildcard session transitions there (`ws`/`wss` refused), `Handoff`
+  owned by `Connection` from `Connection.startOn` through `Runtime.connectPinned`
+  and run as compiled pinned-body and local-dispatch `async def` machines; the
+  worker's connection serves its `Connection.client`/`Connection.service`
+  handles and durable service registrations, the five service entry points
+  register on a `Service` handle's worker connection over `tcp` or `tls` and
+  serve the core exact-key and wildcard session transitions there (`ws`/`wss`
+  refused), `Handoff`
   remains as a reusable bounded primitive behind the `Episode`/`PullSubscription`
   facade, and its JetStream adapter and runtime are in the tree.
 
@@ -387,7 +409,7 @@ subscribes one exact key and publishes one response per completion, and no
 package currently uses it. The LeanIn transport serves the exact-key model and
 the wildcard model through `Nats.Transport.LeanIn.Service.startWildcard`
 — a no-group route with one subscription per distinct supplied pattern (its
-signature has no queue-group parameter), registering on the supplied client's
+signature has no queue-group parameter), registering on the service handle's
 worker connection like its exact-key `start`: every matching handler runs once
 per request, with overlapping copies delivered to other matching subscriptions
 dropped by the earliest registered matching pattern. The model and
@@ -538,8 +560,8 @@ ingress is not a variation on a local socket; it changes the requirements.
   The core never follows an advertised address in any case.
 - **Publishing across a drop is a policy.** Either buffer up to a bound and replay, or fail
   those publishes loudly. Both are defensible; silently dropping is not. This client
-  buffers up to `Config.reconnectBufferBytes` (8 MiB of serialized wire bytes by default)
-  and refuses a command beyond it with `ClientError.reconnectBufferExceeded`, and a drain
+  buffers up to `Connection.Config.reconnectBufferBytes` (8 MiB of serialized wire bytes by default)
+  and refuses a command beyond it with `ConnectionError.reconnectBufferExceeded`, and a drain
   asked for while reconnecting ends the client rather than pretending the drain finished.
 - **Certificates stop at the carrier.** Core never sees a certificate, a hostname, or a
   proxy; the carrier that speaks `wss` owns all of it, and it hands the core one Boolean
@@ -649,10 +671,12 @@ caller.
 ### 2b. The LeanIn driver and carrier
 
 The transport boundary is `packages/transport-leanin`: each NATS-using worker
-owns one born-pinned connection started with `Client.startOn` on that worker's
-executor through `Runtime.connectPinned`, and the worker connection engine
-serves that worker's client operations and durable service registrations over
-the shared `Nats.Client.Recovery` reconnect decisions and retained-state replay.
+owns one born-pinned connection started with `Connection.startOn` on that
+worker's executor through `Runtime.connectPinned`; the returned `Connection`
+owner, its short-lived `Connection.client`/`Connection.service` handles and its
+program-owned registry serve that worker's client operations and durable service
+registrations over the shared `Nats.Client.Recovery` reconnect decisions and
+retained-state replay.
 Each connection episode runs its long-lived `Runtime.connectPinned` body as the
 compiled `PinnedConn`-carried `async def` `connectionBody` machine with a
 spawned compiled `connectionReader`, awaiting `PinnedConn.recvAsync` and
@@ -706,12 +730,11 @@ The transport boundary is `packages/transport-leanin`, which carries `nats://`,
 `sc_tls` v0.7.0 session verifying direct-TLS and `wss://` peers
 (`Tls.startOn` upgrades and `Tls.readPrefaceOn` reads the plaintext preface over
 a generic `LeanIn.Net.Transport` handle, with the `PinnedClient` wrappers kept).
-The client starts each worker's
-connection with `Client.startOn` through `Runtime.connectPinned` as the compiled
-`PinnedConn`-carried connection loop — the `connectionBody` and spawned
-`connectionReader` `async def` machines over `PinnedConn.recvAsync`/`sendAsync`
-and `Tls.Stream.transport` — and the five
-service routes register on the supplied client's worker connection over `tcp`
+`Connection.startOn` starts each worker's connection through
+`Runtime.connectPinned` as the compiled `PinnedConn`-carried connection loop —
+the `connectionBody` and spawned `connectionReader` `async def` machines over
+`PinnedConn.recvAsync`/`sendAsync` and `Tls.Stream.transport` — and the five
+service routes register on a `Service` handle's worker connection over `tcp`
 and `tls` (`ws`/`wss` refused and deferred). Its `README.md` and
 `tests/` contracts state the interface, TLS verification, reconnect policy and
 observed evidence; the protocol model above the carrier is unchanged. The phase
@@ -750,8 +773,8 @@ floor over the settled prefix, each with a concrete witness
 audited theorem; its classification, correlation and retry identity are established
 by scripted checks.
 
-`Nats.lean:26-27` imports the stream and consumer administration leaves, and
-`Nats.lean:28-33` imports the group's axiom gate and the five top-level
+`Nats.lean:28-29` imports the stream and consumer administration leaves, and
+`Nats.lean:30-35` imports the group's axiom gate and the five top-level
 `Delivery`, `Submit`, `Get`, `Kv` and `Object` modules. `Get` is the
 `STREAM.MSG.GET` exchange — its selector, request body and typed response.
 `Api.Stream` and `Api.Consumer` are the administration exchanges: the stream
@@ -928,7 +951,7 @@ whole, and the workspace gate runs the live steps in the table below.
 | the JetStream dead-letter example | JDP1–JDP3 in `examples/jetstream-dlq/scripts/test.sh`, run by `scripts/check.sh` under the selectors `duplicate`, `dead-letter` and `eviction`: a duplicate key settles without a second handler invocation; an exhausted delivery is retried, dead-lettered once and terminated; and the dedupe store evicts at its bound without disturbing a settlement, against an isolated `nats-server` v2.15.3 |
 | the pure service model | literal header blocks and payloads through the responder session's transition, no socket and no broker |
 | the JetStream echo | three scenarios, each against an isolated `nats-server` v2.15.3 with JetStream enabled and a temporary store directory (`examples/jetstream-echo/scripts/test.sh`, run by `scripts/check.sh`): the round trip's echo arrives on the inbox the published payload named with that payload's body; a malformed item is settled with an exact `+TERM` on its own delivery's reply-to, without exceeding a settled redelivery baseline, before a following valid item is echoed; and a failed echo publication is `-NAK`ed so the one stored item is delivered twice and the retry echoed before settlement. Each prints the broker version and one `PASS` line; observations of that server build, not delivery guarantees |
-| the LeanIn carrier and client | thirty-five contract files over one real loopback `nats-server` 2.15.3 and controlled loopback peers, run from `packages/transport-leanin` by its non-default `nats-transport-leanin-contract-channel`, `-client`, `-service`, `-dispatch` and `-jetstream` drivers: the four channel schemes, the direct-TLS preface and handshake, typed chain, name, preface and Upgrade refusals, the `wsf` raw framing-tolerance probe, cancelable reads, idempotent close, the public client's startup, subscription, request, flush, drain, close, retry/replay, initial-retry controls, exhausted replacement deadlines and typed terminal paths (including ported TLS2/3/5/8/9 relations), the focused `worker-local`, `worker-reconnect` and `worker-carriers` selectors for one connection per worker, worker identity and refusal, per-worker reconnect and the worker's own `tls://`/`wss://` carriers, the service selectors `service` (51 rows), `machine` (13), `drain` (27), `failure` (21), `wildcard` (9), `overlap` (9), `tls`, `c2`, `service-without-hp4`, `wconn` and `topology`, and the dispatch driver's `ar` (5), `ha` (4), `hc` (1), `hb` (2), `hw` (3), `hf` (4), `hq` (3), `hd` (2) and `ec` (3) selectors plus the focused `hoff`, `shared`, `worker-source`, `pull-worker`, `hoff-owner`, `hoff-destroy`, `pull-close`, `return-queued`, `compiled-loop` and `compiled-local` selectors (`packages/transport-leanin/tests/`, run by `scripts/check.sh` for the plain TCP, WebSocket, service and dispatch selectors and by `scripts/check-slow.sh` for the TLS, `wss://`, service `tls` and `wsf` selectors; the client's `worker-local`, `worker-reconnect`, `worker-carriers`, `reconnect-replay` and `reconnect-controls`, the service's `wildcard`, `overlap`, `c2`, `service-without-hp4`, `wconn` and `topology`, and the focused dispatch selectors are run directly rather than by either gate); this selector summary is partial, and `scripts/check.sh:74-124,269-289` carries the gate-driven list; observations of that build and those peers |
+| the LeanIn carrier and client | thirty-five contract files over one real loopback `nats-server` 2.15.3 and controlled loopback peers, run from `packages/transport-leanin` by its non-default `nats-transport-leanin-contract-channel`, `-client`, `-service`, `-dispatch` and `-jetstream` drivers: the four channel schemes, the direct-TLS preface and handshake, typed chain, name, preface and Upgrade refusals, the `wsf` raw framing-tolerance probe, cancelable reads, idempotent close, the Connection owner's startup, registry close/drain and durable registrations, the Client and Service handle defaults, exact-byte header merge, subject prefix, close/drain isolation, subscription, request, flush, retry/replay, initial-retry controls, exhausted replacement deadlines and typed terminal paths (including ported TLS2/3/5/8/9 relations), the default `connection-handle`, `client-handle` and `service-handle` selectors, the focused `worker-local`, `worker-reconnect` and `worker-carriers` selectors for one connection per worker, worker identity and refusal, per-worker reconnect and the worker's own `tls://`/`wss://` carriers, the service selectors `service` (51 rows), `machine` (13), `drain` (27), `failure` (21), `wildcard` (9), `overlap` (9), `tls`, `c2`, `service-without-hp4`, `wconn` and `topology`, and the dispatch driver's `ar` (5), `ha` (4), `hc` (1), `hb` (2), `hw` (3), `hf` (4), `hq` (3), `hd` (2) and `ec` (3) selectors plus the focused `hoff`, `shared`, `worker-source`, `pull-worker`, `hoff-owner`, `hoff-destroy`, `pull-close`, `return-queued`, `compiled-loop` and `compiled-local` selectors (`packages/transport-leanin/tests/`, run by `scripts/check.sh` for the plain TCP, WebSocket, connection/client/service handle, service and dispatch selectors and by `scripts/check-slow.sh` for the TLS, `wss://`, service `tls` and `wsf` selectors; the client's `worker-local`, `worker-reconnect`, `worker-carriers`, `reconnect-replay` and `reconnect-controls`, the service's `wildcard`, `overlap`, `c2`, `service-without-hp4`, `wconn` and `topology`, and the focused dispatch selectors are run directly rather than by either gate); this selector summary is partial, and `scripts/check.sh:74-124,269-289` carries the gate-driven list; observations of that build and those peers |
 
 The service side's pure model has its own check group, `NatsTest/Service.lean`: it
 drives the transition with literal header blocks and payloads — an accepted exact or
@@ -954,8 +977,8 @@ interleaving.
 
 Auth material is not an open decision: `packages/auth-nkey` supplies `creds` (the file's
 text), `nkeyFromSeed` (the canonical seed text) and `bearerJwt` (the token). Reading a
-path or a seed file is the caller's, and the transport `Config` carries the resulting
-`Credential` and `Signer`.
+path or a seed file is the caller's, and the transport's `Connection.Config` carries the
+resulting `Credential` and `Signer`.
 
 The transport's WebSocket codec choice is settled: the shared `Http.WebSocket`
 codecs from `sc-http-lean` v0.25.0, with verified TLS from the directly required

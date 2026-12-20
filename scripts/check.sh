@@ -91,7 +91,7 @@ for selector in tcp1 tcp2 ws1 ws2 lbc1tcp lbc1ws lbc2tcp lbc2ws lbc4ws l1c1 l1c2
 done
 
 step "packages/transport-leanin: client checks (plain TCP and WebSocket)"
-for selector in tcp ws lifecycle errors cross-call released-loop; do
+for selector in tcp ws lifecycle errors cross-call released-loop connection-handle client-handle; do
   step "packages/transport-leanin: client $selector"
   (cd packages/transport-leanin \
     && unset NATS_LEANIN_C4_TEST_MODE \
@@ -103,7 +103,7 @@ step "packages/transport-leanin: client fetch"
   && timeout 180 lake exe nats-transport-leanin-contract-client fetch)
 
 step "packages/transport-leanin: service checks"
-for selector in service machine drain failure; do
+for selector in service machine drain failure service-handle; do
   step "packages/transport-leanin: service $selector"
   (cd packages/transport-leanin \
     && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-service "$selector")

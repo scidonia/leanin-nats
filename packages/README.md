@@ -24,7 +24,7 @@ It also holds a transport-neutral responder runtime,
 record; no package in this tree imports it. The session is pure; the runtime is
 where serving happens in `IO`, and a handler's `respond` and `respondWithPublish`
 fields are the model's `IO` hooks. The runtime is not in `Nats.lean`'s import graph
-(`Nats.lean:10-33`), so a consumer of the pure model does not pull it in. It
+(`Nats.lean:10-35`), so a consumer of the pure model does not pull it in. It
 adds no second copy of the model's
 semantics: each inbound message becomes a `Nats.Service.Request` for
 `Nats.Service.Session.step` under the model mutex, the handler's `respond` runs
@@ -67,7 +67,7 @@ lives under `packages/` as its own Lake package:
 |---|---|---|
 | `auth/` | the user/password and token credentials; no crypto | the core |
 | `auth-nkey/` | seed-only NKey, seeded `.creds` JWT and bearer JWT; Ed25519 via OpenSSL | the core, OpenSSL |
-| `transport-leanin/` | the transport boundary: the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, the public client started per worker with `Client.startOn`, the worker connection engine (one born-pinned connection per worker over `Runtime.connectPinned`) serving client operations and durable service registrations, bounded JetStream reply-stream fetch, the JetStream runtime adapter over Flow/Pull/Push, the retained bounded `Handoff` with the `Episode`/`PullSubscription` facade, and the five service routes registered on the supplied client's worker connection over `tcp` and `tls` (`ws`/`wss` deferred for service routes); its TLS decision is the package's own `Tls.lean` over the directly required `sc_tls` v0.7.0 session, with `Tls.startOn`/`Tls.readPrefaceOn` over any `LeanIn.Net.Transport` handle | the core, LeanIn v0.26.0 (`8e75510b78165c89c7d1f1207c4e1de42dc093f8`; `sc_tls` v0.7.0 required directly at `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.25.0 (`http`, `efa698e8a5fb8b757a9ee7c09100e88311d090e6`) |
+| `transport-leanin/` | the transport boundary: the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, the public worker-bound `Connection` owner started per worker with `Connection.startOn`, short-lived `Client` and `Service` handles created by `Connection.client`/`Connection.service` with independent per-handle defaults, the shared typed `ConnectionError`, the program-owned connection registry (`Connection.closeAll`/`drainAll`), the worker connection engine (one born-pinned connection per worker over `Runtime.connectPinned`) serving client operations and durable service registrations, bounded JetStream reply-stream fetch, the JetStream runtime adapter over Flow/Pull/Push, the retained bounded `Handoff` with the `Episode`/`PullSubscription` facade, and the five service routes registered on a `Service` handle's worker connection over `tcp` and `tls` (`ws`/`wss` deferred for service routes); its TLS decision is the package's own `Tls.lean` over the directly required `sc_tls` v0.7.0 session, with `Tls.startOn`/`Tls.readPrefaceOn` over any `LeanIn.Net.Transport` handle plus unchanged `PinnedClient` wrappers | the core, LeanIn v0.26.0 (`8e75510b78165c89c7d1f1207c4e1de42dc093f8`; `sc_tls` v0.7.0 required directly at `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.25.0 (`http`, `efa698e8a5fb8b757a9ee7c09100e88311d090e6`) |
 
 All three exist. A package is added when its work starts, not before.
 
@@ -77,42 +77,49 @@ contracts from its directory
 `scripts/check.sh` builds its five contract drivers and runs a partial selector
 list (full list: `scripts/check.sh:74-124,269-289`), leaving its TLS and
 `wss://` selectors, service `tls` and channel `wsf` in the slow set. Each
-NATS-using worker owns one born-pinned connection started by `Client.startOn`
-on that worker's executor through `Runtime.connectPinned`; the worker
-connection engine serves that worker's client operations and durable handler
-registrations. Each connection episode runs its long-lived
-`Runtime.connectPinned` body as the compiled `PinnedConn`-carried pinned-body
-`async def` `connectionBody` machine with a spawned compiled `connectionReader`,
-awaiting `PinnedConn.recvAsync` and `PinnedConn.sendAsync` through the
-machine-awaitable forms; local dispatch runs as compiled `async def` machines,
-TLS runs over `Tls.Stream.transport`, and the outer retry loop consumes the
-typed `PinnedBodyExit` `.done`/`.lost` outcomes and re-dials per episode. There
-is no hand-built writer child or custom owner-route awaitable, and no
-`Channel.connect` or `PinnedClient.transport` fallback.
+NATS-using worker owns one born-pinned connection started by `Connection.startOn`
+on that worker's executor through `Runtime.connectPinned`; worker selection uses
+the public machine-awaitable `Task.Async.currentOwnerLane?` accessor directly.
+The public `Connection` owner is created by `Connection.startOn`; short-lived
+`Client` and `Service` handles created by `Connection.client` and
+`Connection.service` carry independent defaults and reach the worker connection
+engine, which serves that worker's operations, durable handler registrations
+and program-owned registry close/drain. Each connection episode runs its
+long-lived `Runtime.connectPinned` body as the compiled `PinnedConn`-carried
+pinned-body `async def` `connectionBody` machine with a spawned compiled
+`connectionReader`, awaiting `PinnedConn.recvAsync` and `PinnedConn.sendAsync`
+through the machine-awaitable forms; local dispatch runs as compiled `async def`
+machines, TLS runs over `Tls.Stream.transport`, and the outer retry loop
+consumes the typed `PinnedBodyExit` `.done`/`.lost` outcomes and re-dials per
+episode. There is no hand-built writer child or custom owner-route awaitable,
+and no `Channel.connect` or `PinnedClient.transport` fallback.
 The five service entry points — `start`,
 `startMachine`, `startWildcard`, `startQueueGroup` and `startMachineQueueGroup`
-— are in this tree: each registers durable subscriptions on the supplied
-client's worker connection over `tcp` or `tls` and serves the core responder
-model, with `ws` and `wss` refused with `ClientError.unsupportedScheme` and
-deferred for service routes. Per-worker registrations share one NATS queue
-group for load balancing, separate subscriptions fan out, and an ordered or
-stateful service stays on one worker's connection; a stopped worker closes its
-connection while the other workers keep serving. Handler publishing on the IO
-`start` and `startQueueGroup` routes is covered by
+— are in this tree: each takes a `Service` handle from `Connection.service` and
+registers durable subscriptions on that handle's worker connection over `tcp`
+or `tls` and serves the core responder model, with `ws` and `wss` refused with
+`ConnectionError.unsupportedScheme` and deferred for service routes.
+Per-worker registrations share one NATS queue group for load balancing,
+separate subscriptions fan out, and an ordered or stateful service stays on one
+worker's connection; a stopped worker closes its connection while the other
+workers keep serving. Handler publishing on the IO `start` and
+`startQueueGroup` routes is covered by
 `packages/transport-leanin/tests/L4-service.contract.md`; one connection per
 worker and the service topology are pinned by the service `wconn` and
 `topology` selectors, and queue-group distribution, fault scoping and
 end-to-end per-subscription ordering by the dispatch `hq`, `hf` and `hd`
-selectors. The client driver's focused `worker-local`, `worker-reconnect` and
-`worker-carriers` selectors and the service driver's `wconn`, `topology`,
-`wildcard`, `overlap`, `c2` and `service-without-hp4` selectors are non-default
-focused commands; the dispatch driver's focused `hoff`, `shared`,
-`worker-source`, `pull-worker`, `hoff-owner`, `hoff-destroy`, `pull-close`,
-`return-queued`, `compiled-loop` and `compiled-local` selectors are likewise
-non-default. `compiled-loop` evaluates ten relations over the elaborated
-`NatsTransport.LeanIn.Dispatch` module environment rather than source text, and
-`compiled-local` evaluates six relations over `Dispatch.lean` source. The
-former `hoff-source` and `cleanup-fault` selectors are not part of the driver.
+selectors. The handle selectors `connection-handle`, `client-handle` and
+`service-handle` run in the default client and service loops. The client
+driver's focused `worker-local`, `worker-reconnect` and `worker-carriers`
+selectors and the service driver's `wconn`, `topology`, `wildcard`, `overlap`,
+`c2` and `service-without-hp4` selectors are non-default focused commands; the
+dispatch driver's focused `hoff`, `shared`, `worker-source`, `pull-worker`,
+`hoff-owner`, `hoff-destroy`, `pull-close`, `return-queued`, `compiled-loop`
+and `compiled-local` selectors are likewise non-default. `compiled-loop`
+evaluates ten relations over the elaborated `NatsTransport.LeanIn.Dispatch`
+module environment rather than source text, and `compiled-local` evaluates six
+relations over `Dispatch.lean` source. The former `hoff-source` and
+`cleanup-fault` selectors are not part of the driver.
 `NatsTransport/LeanIn/JetStream.lean` supplies the JetStream adapter, and
 `packages/transport-leanin/README.md` states the current interface.
 
@@ -209,10 +216,13 @@ The header block a message carries is `Nats.Headers.HeaderBlock`: an optional
 three-digit status with its description, and the ordered `key: value` fields,
 each key and value a view of the segment the block came from. A caller supplies
 that value and does not assemble the wire segment. `HeaderBlock.encode`
-(`Nats/Headers.lean`) is the only encoder, and the only convenience API beyond
-the typed block; there is no builder or field-accessor layer. It writes the
-canonical `NATS/1.0` block at exactly `HeaderBlock.encodedSize` bytes, or refuses
-a block `parseHeaders` could not have produced before writing any byte.
+(`Nats/Headers.lean`) is the only encoder; it writes the canonical `NATS/1.0`
+block at exactly `HeaderBlock.encodedSize` bytes, or refuses a block
+`parseHeaders` could not have produced before writing any byte. The pure
+`Nats/Headers/Builder.lean` module adds the checked from-pairs constructor
+`HeaderBlock.fromPairs` and the exact-byte-key merge helpers
+`HeaderBlock.mergeFields` and `Nats.Headers.mergeHeaders`, and `Nats.lean`
+exports it; there is no field-accessor layer.
 
 - The client `publish` and `request` commands take an optional block
   (`headers := some block`). `none` keeps the payload-only `PUB`; `some` emits
@@ -263,9 +273,11 @@ PW1-CAP; SM1–SM7; and JDP1–JDP3, selectors `duplicate`, `dead-letter` and
 `eviction`) as separate steps, and the `leanin-nats-transport` contract drivers.
 LeanIn is explicit in the script, which builds the package's five drivers
 (channel, client, service, dispatch and JetStream) and names their selectors,
-so its plain TCP and WebSocket channel and client selectors, the fetch run, the
-service `service`, `machine`, `drain` and `failure` selectors, the dispatch `ar`,
-`ha`, `hc`, `hb`, `hw`, `hf`, `hq`, `hd` and `ec` selectors, and the
+so its plain TCP and WebSocket channel selectors, the client `tcp`, `ws`,
+`lifecycle`, `errors`, `cross-call`, `released-loop`, `connection-handle` and
+`client-handle` selectors plus the fetch run, the service `service`, `machine`,
+`drain`, `failure` and `service-handle` selectors, the dispatch `ar`, `ha`,
+`hc`, `hb`, `hw`, `hf`, `hq`, `hd` and `ec` selectors, and the
 broker-backed JetStream driver's selectors (`c1`–`c6`, `c7a`, `c7b`, `c8`,
 `c9`, `kv`, `object`, `flow`, `try-next`, `pull`, `push`, `broker`) run by
 default. The slow set — `scripts/check-slow.sh` or `NATS_LEAN_SLOW=1` — holds
