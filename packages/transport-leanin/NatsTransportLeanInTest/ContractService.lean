@@ -15,21 +15,25 @@ HP1–HP4 handler-publish and refused-publication scenarios at the public servic
 boundary against a real loopback `nats-server` 2.15.3, except C5 and C6, which
 use a controlled `RecordingPeer`.
 
-The actor is a NATS application that starts two LeanIn clients — a responder
-connection and a caller connection — starts the public
-`Nats.Transport.LeanIn.Service.start` route for one exact subject key on the
-responder, and then issues a public request on that key over the caller. Both
-clients start before the service, and the request follows `Service.start`
-immediately with no wait; because LeanIn connections disable echo, a request on
-the responder connection would never reach its own subscription. The service's
+The actor is a NATS application that starts two worker-bound LeanIn
+connections — a responder connection and a caller connection — creates a
+`Service` handle over the responder connection with `Connection.service` on
+that worker lane, starts the public `Nats.Transport.LeanIn.Service.start`
+route on that handle for one exact subject key, and then issues a public
+request on that key over the caller. Both connections and their client handles
+start before the Service handle and route, and the request follows
+`Service.start` immediately with no wait; because LeanIn connections disable
+echo, a request on the responder connection would never reach its own
+subscription. The service's
 handler is the core handler's existing `IO` callback; the driver counts its
 invocations and it answers with the request payload plus a fixed suffix. The
 relation is therefore bound to this request's own bytes rather than to a constant
 some other responder could also send.
 
 The `machine` selector drives the same public boundary with the compiled
-machine fixture: the service is started through public `Service.startMachine`
-over the fixture's bound bundle, the caller's request is spawned so the driver
+machine fixture: a `Service` handle is created over the responder connection
+and the service is started through public `Service.startMachine` on that
+handle over the fixture's bound bundle, the caller's request is spawned so the driver
 can observe it while it is unanswered, and the machine crosses two
 driver-controlled suspensions — a timer on a harness clock the driver advances
 and a pending operation whose cell the driver resolves. The clock signals once
@@ -42,13 +46,15 @@ after the request settles. The fixture's machine is an external `async def`; the
 `IO` callback is never its answer source.
 
 The same `machine` selector first runs the capability-routing scenario: two
-dedicated carrier threads each host one public machine service on a
-single-worker `Sched.Executor` and a persistent `Runtime.withCarrierLoop`, and a
-third hosts the caller. Each machine's awaits use an application-supplied
+dedicated carrier threads each host one public responder connection whose
+`Service` handle starts the machine service on a single-worker
+`Sched.Executor` and a persistent `Runtime.withCarrierLoop`, and a third hosts
+the caller. Each machine's awaits use an application-supplied
 `Service.Capability.push` from its `Env`, built from that carrier's own pinned
 route for worker `0`; the relations require that capability to deliver the
 handler's awaited continuation and the caller to receive that request's own
-bytes. Both carriers start through `Service.startMachineQueueGroup` with one
+bytes. Each carrier creates a `Service` handle over its own connection and
+starts through `Service.startMachineQueueGroup` on that handle with one
 explicit group, and the relations also bind each service subject's traced `SUB`
 to that group and to that row's server connection id, requiring the two
 connections to differ. Once both accepted handlers are held on their gates, each
@@ -74,13 +80,15 @@ through the public drain, closes the responder, reads the other exact fault
 retained in the queue, observes the queue's end, and drains. The
 publication-failure scenario reads its fault with the client open and then
 drains. Each drain is bounded. The same selector also drives the service
-route's typed scheme refusal: a public client started with initial retry
-enabled against a reserved closed loopback port is configured once for `ws://`
-and once for `wss://`, and each public `Service.start` on that client must
+route's typed scheme refusal: a public connection with a client handle is
+started with initial retry enabled against a reserved closed loopback port,
+configured once for `ws://` and once for `wss://`, and each public
+`Service.start` on a `Service` handle created over that connection must
 return `ConnectionError.unsupportedScheme` naming its own scheme with no responder.
 
-The `wildcard` selector drives the public `Service.startWildcard` route over the
-same controlled loopback peer. The service's handlers are `a.*` and `b.*` with
+The `wildcard` selector drives the public `Service.startWildcard` route over a
+`Service` handle created over the scenario worker connection on the same
+controlled loopback peer. The service's handlers are `a.*` and `b.*` with
 distinct fixed response bytes, and both patterns are also the route's
 subscription list. After the start returns, the peer delivers a positive-control
 message with the concrete subject `b.example` through the subscription recorded
@@ -599,6 +607,16 @@ private def startSession {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item
   let client ← Nats.Transport.LeanIn.Connection.client connection {}
   pure { connection, client }
 
+/-- Run `action` with a Service handle created over `connection` on its owning
+worker lane with the default `Service.Config`. -/
+private def withService {α : Type}
+    (connection : Nats.Transport.LeanIn.Connection)
+    (action : Nats.Transport.LeanIn.Service →
+      Task.EAsync Nats.Transport.LeanIn.ConnectionError α) :
+    Task.EAsync Nats.Transport.LeanIn.ConnectionError α := do
+  let handle ← Nats.Transport.LeanIn.Connection.service connection
+  action handle
+
 /-! ## Worker lanes and the controlled peer host
 
 Each public client lives on one worker lane: a dedicated OS thread with its own
@@ -970,12 +988,13 @@ private structure Observation where
   /-- The public request's settlement, when the service started. -/
   request : Option Nats.RequestResult
 
-/-- The scenario on the executor: start the responder and caller clients, start
-the public service route for the exact key on the responder, issue one public
-request on the caller immediately after `Service.start` with no wait, and close
-both clients. The handler callback and the service run on the responder
-connection; the request travels on the caller's own connection because echo is
-disabled. -/
+/-- The scenario on the executor: start the responder and caller connections
+with their client handles, create a `Service` handle over the responder
+connection and start the public service route on it for the exact key, issue
+one public request on the caller immediately after `Service.start` with no
+wait, and close both connections. The handler callback and the service run on
+the responder connection; the request travels on the caller's own connection
+because echo is disabled. -/
 private def scenarioBody (port : UInt16) (calls : Std.Mutex Nat) : IO Observation := do
   let config : Nats.Transport.LeanIn.Connection.Config :=
     { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000 }
@@ -984,7 +1003,8 @@ private def scenarioBody (port : UInt16) (calls : Std.Mutex Nat) : IO Observatio
       let responder ← laneStart responderLane "responder" config
       let caller ← laneStart callerLane "caller" config
       let start ← match ← laneOpResult responderLane "responder"
-          (Nats.Transport.LeanIn.Service.start responder (service calls) [serviceSubject]) with
+          (withService responder fun handle =>
+            Nats.Transport.LeanIn.Service.start handle (service calls) [serviceSubject]) with
         | .ok _responder => pure (.ok ())
         | .error error => pure (.error error)
       let request ←
@@ -1181,8 +1201,9 @@ private def machineScenarioBody (hc : Runtime.HarnessClock)
   let responder ← laneStart responderLane "responder" config
   let caller ← laneStart callerLane "caller" config
   let start ← match ← laneOpResult responderLane "responder"
-      (Nats.Transport.LeanIn.Service.startMachine responder controls
-        [MachineHandler.bundle] [MachineHandler.subject]) with
+      (withService responder fun handle =>
+        Nats.Transport.LeanIn.Service.startMachine handle controls
+          [MachineHandler.bundle] [MachineHandler.subject]) with
     | .ok _responder => pure (.ok ())
     | .error error => pure (.error error)
   let requestTask ←
@@ -1843,8 +1864,9 @@ private def capabilityCarrierRun (tag : String) (port : UInt16) (subject : Strin
           (captureClient (Nats.Transport.LeanIn.Client.publish client
             (capabilityMarkerSubject tag) capabilityMarkerPayload)))
         let start ← capabilityRunStep tag (Runtime.runOn lp executor
-          (captureClient (Nats.Transport.LeanIn.Service.startMachineQueueGroup client controls
-            [bundle] [subject] capabilityQueueGroup)))
+          (captureClient (withService client fun handle =>
+            Nats.Transport.LeanIn.Service.startMachineQueueGroup handle controls
+              [bundle] [subject] capabilityQueueGroup)))
         -- The `try`'s result type is not known here, so the constructor is named
         -- rather than a `.ok` whose expected type cannot be inferred yet.
         pure (Except.ok (client, start))
@@ -2117,11 +2139,12 @@ private def concurrencyBody (controls : NatsTransportLeanInTest.ServicePeers.Con
       let responder ← laneStart responderLane "responder" config
       let caller ← laneStart callerLane "caller" config
       let start ← match ← laneOpResult responderLane "responder"
-          (Nats.Transport.LeanIn.Service.startMachine responder controls
-            [NatsTransportLeanInTest.ServicePeers.slowBundle,
-             NatsTransportLeanInTest.ServicePeers.fastBundle]
-            [NatsTransportLeanInTest.ServicePeers.slowSubject,
-             NatsTransportLeanInTest.ServicePeers.fastSubject]) with
+          (withService responder fun handle =>
+            Nats.Transport.LeanIn.Service.startMachine handle controls
+              [NatsTransportLeanInTest.ServicePeers.slowBundle,
+               NatsTransportLeanInTest.ServicePeers.fastBundle]
+              [NatsTransportLeanInTest.ServicePeers.slowSubject,
+               NatsTransportLeanInTest.ServicePeers.fastSubject]) with
         | .ok _responder => pure (.ok ())
         | .error error => pure (.error error)
       let (entered, fast, slowUnanswered, slow) ←
@@ -2304,8 +2327,9 @@ private def duplicateBody (port : UInt16) (calls : Std.Mutex Nat) : IO Duplicate
       let responder ← laneStart responderLane "responder" config
       let caller ← laneStart callerLane "caller" config
       let start ← match ← laneOpResult responderLane "responder"
-          (Nats.Transport.LeanIn.Service.start responder (duplicateService calls)
-            [duplicateSubject, duplicateSubject]) with
+          (withService responder fun handle =>
+            Nats.Transport.LeanIn.Service.start handle (duplicateService calls)
+              [duplicateSubject, duplicateSubject]) with
         | .ok _responder => pure (.ok ())
         | .error error => pure (.error error)
       let request ←
@@ -2583,14 +2607,15 @@ before cleanup, then clears both keys so a cut settles at its named relation
 rather than hanging. -/
 private def heldRollbackStart
     (peer : NatsTransportLeanInTest.ServicePeers.RecordingPeer) (lane : WorkerLane)
-    (client : Nats.Transport.LeanIn.Client) (subjects : List String) (cid : Nat) :
+    (connection : Nats.Transport.LeanIn.Connection) (subjects : List String) (cid : Nat) :
     IO (Option (Except Nats.Transport.LeanIn.ConnectionError Unit) × Bool) := do
   setWithdrawSeam withdrawSeamMode "hold"
   setWithdrawSeam withdrawSeamEntered ""
   setWithdrawSeam withdrawSeamReleased ""
   let now ← IO.monoMsNow
   let startTask ← laneSpawnOp lane s!"C6 setup {cid}"
-    (Nats.Transport.LeanIn.Service.start client emptyService subjects)
+    (withService connection fun handle =>
+      Nats.Transport.LeanIn.Service.start handle emptyService subjects)
   match ← awaitWithdrawHold startTask (now + withdrawGateBound) with
   | .settled value =>
     releaseWithdrawSeam
@@ -2638,7 +2663,8 @@ private def refusalBody (peer : NatsTransportLeanInTest.ServicePeers.RecordingPe
       let startFor (subject : String) : IO (Option (Except Nats.Transport.LeanIn.ConnectionError Unit)) := do
         let client ← laneStart lane s!"the {subject}" config
         let startTask ← laneSpawnOp lane s!"the {subject}"
-          (Nats.Transport.LeanIn.Service.start client emptyService [subject])
+          (withService client fun handle =>
+            Nats.Transport.LeanIn.Service.start handle emptyService [subject])
         let result ← awaitTaskBefore (offsetMs peerStartBound) startTask
         match ← laneOpResult lane s!"the {subject}" (Nats.Transport.LeanIn.Connection.close client) with
         | .error error =>
@@ -2729,7 +2755,8 @@ private def rollbackBody (peer : NatsTransportLeanInTest.ServicePeers.RecordingP
       peer.setWithhold false
       let controlClient ← laneStart lane "control" config
       let controlTask ← laneSpawnOp lane "control"
-        (Nats.Transport.LeanIn.Service.start controlClient emptyService [rollbackSubject])
+        (withService controlClient fun handle =>
+          Nats.Transport.LeanIn.Service.start handle emptyService [rollbackSubject])
       let controlResult ← awaitTaskBefore (offsetMs peerStartBound) controlTask
       noteStartReturned peer 0 controlResult
       let controlStart := controlResult.map unitStart
@@ -2760,7 +2787,8 @@ private def rollbackBody (peer : NatsTransportLeanInTest.ServicePeers.RecordingP
       peer.setFatalFlush true
       let precedenceClient ← laneStart lane "precedence" config
       let precedenceTask ← laneSpawnOp lane "precedence"
-        (Nats.Transport.LeanIn.Service.start precedenceClient emptyService [rollbackSubject])
+        (withService precedenceClient fun handle =>
+          Nats.Transport.LeanIn.Service.start handle emptyService [rollbackSubject])
       let precedenceResult ← awaitTaskBefore (offsetMs peerStartBound) precedenceTask
       noteStartReturned peer 3 precedenceResult
       let precedenceStart := precedenceResult.map unitStart
@@ -3111,8 +3139,9 @@ private def wildcardBody (host : WorkerLane)
     | [clientLane] => do
       let client ← laneStart clientLane "wildcard" config
       let startTask ← laneSpawnOp clientLane "wildcard"
-        (Nats.Transport.LeanIn.Service.startWildcard client wildcardService
-          [wildcardPatternA, wildcardPatternB])
+        (withService client fun handle =>
+          Nats.Transport.LeanIn.Service.startWildcard handle wildcardService
+            [wildcardPatternA, wildcardPatternB])
       let startOutcome ← awaitTaskBefore (offsetMs wildcardStartBound) startTask
       match startOutcome with
       | none => do
@@ -3322,8 +3351,9 @@ private def overlapBody (host : WorkerLane)
     | [clientLane] => do
       let client ← laneStart clientLane "overlap" config
       let startTask ← laneSpawnOp clientLane "overlap"
-        (Nats.Transport.LeanIn.Service.startWildcard client overlapService
-          [overlapPatternA, overlapPatternDeep, overlapPatternB])
+        (withService client fun handle =>
+          Nats.Transport.LeanIn.Service.startWildcard handle overlapService
+            [overlapPatternA, overlapPatternDeep, overlapPatternB])
       let startOutcome ← awaitTaskBefore (offsetMs overlapStartBound) startTask
       match startOutcome with
       | none => do
@@ -3639,9 +3669,10 @@ private def drainGateBody
       let gate ← NatsTransport.arm
       gateHolder.set (some gate)
       let startResult ← laneOpResult responderLane "drain responder"
-        (Nats.Transport.LeanIn.Service.startMachine responder controls
-          [NatsTransportLeanInTest.ServicePeers.drainBundle]
-          [NatsTransportLeanInTest.ServicePeers.drainSubject])
+        (withService responder fun handle =>
+          Nats.Transport.LeanIn.Service.startMachine handle controls
+            [NatsTransportLeanInTest.ServicePeers.drainBundle]
+            [NatsTransportLeanInTest.ServicePeers.drainSubject])
       match startResult with
       | .error error => do
         let _ ← laneOpResult callerLane "drain caller" (Nats.Transport.LeanIn.Connection.close caller)
@@ -3794,9 +3825,10 @@ private def drainHandoffBody
       Std.Async.System.setEnvVar handoffSeamMode "hold"
       Std.Async.System.setEnvVar handoffSeamGate ""
       let startResult ← laneOpResult responderLane "handoff responder"
-        (Nats.Transport.LeanIn.Service.startMachine responder controls
-          [NatsTransportLeanInTest.ServicePeers.drainBundle]
-          [NatsTransportLeanInTest.ServicePeers.drainSubject])
+        (withService responder fun handle =>
+          Nats.Transport.LeanIn.Service.startMachine handle controls
+            [NatsTransportLeanInTest.ServicePeers.drainBundle]
+            [NatsTransportLeanInTest.ServicePeers.drainSubject])
       match startResult with
       | .error error => do
         clearHandoffSeam
@@ -3918,9 +3950,10 @@ private def drainLateBody (host : WorkerLane)
     | [lane] => do
       let responder ← laneStart lane "late-request responder" config
       let startResult ← laneOpResult lane "late-request responder"
-        (Nats.Transport.LeanIn.Service.startMachine responder controls
-          [NatsTransportLeanInTest.ServicePeers.drainBundle]
-          [NatsTransportLeanInTest.ServicePeers.drainSubject])
+        (withService responder fun handle =>
+          Nats.Transport.LeanIn.Service.startMachine handle controls
+            [NatsTransportLeanInTest.ServicePeers.drainBundle]
+            [NatsTransportLeanInTest.ServicePeers.drainSubject])
       match startResult with
       | .error error => do
         let _ ← laneOpResult lane "late-request responder"
@@ -4047,11 +4080,12 @@ private def drainCancelBody (host : WorkerLane)
     | [lane] => do
       let responder ← laneStart lane "cancellation responder" config
       let startResult ← laneOpResult lane "cancellation responder"
-        (Nats.Transport.LeanIn.Service.startMachine responder controls
-          [NatsTransportLeanInTest.ServicePeers.fastBundle,
-           NatsTransportLeanInTest.ServicePeers.slowBundle]
-          [NatsTransportLeanInTest.ServicePeers.fastSubject,
-           NatsTransportLeanInTest.ServicePeers.slowSubject])
+        (withService responder fun handle =>
+          Nats.Transport.LeanIn.Service.startMachine handle controls
+            [NatsTransportLeanInTest.ServicePeers.fastBundle,
+             NatsTransportLeanInTest.ServicePeers.slowBundle]
+            [NatsTransportLeanInTest.ServicePeers.fastSubject,
+             NatsTransportLeanInTest.ServicePeers.slowSubject])
       match startResult with
       | .error error => do
         let _ ← laneOpResult lane "cancellation responder"
@@ -4437,9 +4471,10 @@ private def drainBatchBody
       let secondCompleted ← LeanIn.Task.Join.new (α := Unit)
       let push := Runtime.sharedPush responderLane.executor
       let startResult ← laneOpResult responderLane "held-batch responder"
-        (Nats.Transport.LeanIn.Service.start responder
-          (drainBatchService push secondEntered secondCompleted)
-          [drainBatchSubject, drainBatchSecondSubject])
+        (withService responder fun handle =>
+          Nats.Transport.LeanIn.Service.start handle
+            (drainBatchService push secondEntered secondCompleted)
+            [drainBatchSubject, drainBatchSecondSubject])
       match startResult with
       | .error error => do
         let _ ← laneOpResult callerLane "held-batch caller"
@@ -4607,9 +4642,10 @@ private def runDrainBatch : IO (List Relation) := do
 
 /-! ## WC6: a blocking handler is worker-local
 
-One worker lane R serves the blocking and sibling subjects on its own client
-connection, a companion worker S serves a control subject on its own connection,
-and caller worker C issues every request on its own connection. While the
+One worker lane R serves the blocking and sibling subjects on its own worker
+connection through a `Service` handle, a companion worker S serves a control
+subject on its own connection through a `Service` handle, and caller worker C
+issues every request on its own connection. While the
 blocking handler busily waits on its fixture gate, the same-worker sibling stays
 unanswered while the companion worker's connection keeps serving, and after
 release both answer on R's connection. -/
@@ -4736,13 +4772,15 @@ private def offloadBody (gate : NatsTransportLeanInTest.ServicePeers.SpinGate)
         (Nats.Transport.LeanIn.Client.publish caller wc6MarkerCSubject wc6MarkerPayload)
       let push := Runtime.sharedPush responderLane.executor
       let startResult ← laneOpResult responderLane "responder"
-        (Nats.Transport.LeanIn.Service.start responder
-          (offloadService gate push siblingAnswers controlEntries)
-          [NatsTransportLeanInTest.ServicePeers.offloadBlockingSubject,
-           NatsTransportLeanInTest.ServicePeers.offloadSiblingSubject])
+        (withService responder fun handle =>
+          Nats.Transport.LeanIn.Service.start handle
+            (offloadService gate push siblingAnswers controlEntries)
+            [NatsTransportLeanInTest.ServicePeers.offloadBlockingSubject,
+             NatsTransportLeanInTest.ServicePeers.offloadSiblingSubject])
       let companionResult ← laneOpResult companionLane "companion"
-        (Nats.Transport.LeanIn.Service.start companion (wc6ControlService controlEntries)
-          [wc6ControlSubject])
+        (withService companion fun handle =>
+          Nats.Transport.LeanIn.Service.start handle (wc6ControlService controlEntries)
+            [wc6ControlSubject])
       match startResult, companionResult with
       | .error error, _ => do
         let _ ← laneOpResult callerLane "caller" (Nats.Transport.LeanIn.Connection.close caller)
@@ -5257,8 +5295,9 @@ private def publicationFailureBody
       let responder ← laneStart responderLane "failure responder" config
       let caller ← laneStart callerLane "failure caller" config
       let startResult ← laneOpResult responderLane "failure responder"
-        (Nats.Transport.LeanIn.Service.start responder service
-          [controlSubject, failingSubject])
+        (withService responder fun handle =>
+          Nats.Transport.LeanIn.Service.start handle service
+            [controlSubject, failingSubject])
       match startResult with
       | .error error => do
         let _ ← laneOpResult callerLane "failure caller"
@@ -5345,8 +5384,9 @@ private def handlerFailureBody
       let responder ← laneStart responderLane "failure responder" config
       let caller ← laneStart callerLane "failure caller" config
       let startResult ← laneOpResult responderLane "failure responder"
-        (Nats.Transport.LeanIn.Service.start responder service
-          [failureControlSubject, failureHandlerSubject, failureHandlerSubjectB])
+        (withService responder fun handle =>
+          Nats.Transport.LeanIn.Service.start handle service
+            [failureControlSubject, failureHandlerSubject, failureHandlerSubjectB])
       match startResult with
       | .error error => do
         let _ ← laneOpResult callerLane "failure caller"
@@ -5650,11 +5690,12 @@ for `ws://` or `wss://` is refused at the public service route with the typed
 `ConnectionError.unsupportedScheme` naming that scheme, before anything is
 resolved or connected. Each sub-run obtains a live connection and client handle
 configured for its scheme through public `Connection.startOn` on a worker lane
-with initial retry enabled
-against an OS-selected loopback port whose listener was closed, so the client
-is in its reconnecting state with no established connection and no broker or
-peer exists to observe a dial. The relation binds the typed constructor and its
-scheme payload to the absence of a responder start result. -/
+with initial retry enabled against an OS-selected loopback port whose listener
+was closed, creates a `Service` handle over that connection with
+`Connection.service`, and calls public `Service.start` on that handle, so the
+connection is in its reconnecting state with no established connection and no
+broker or peer exists to observe a dial. The relation binds the typed
+constructor and its scheme payload to the absence of a responder start result. -/
 
 /-- The subject handed to the refused service start. It is never subscribed:
 the route refuses the scheme before touching the client. -/
@@ -5683,10 +5724,12 @@ private def renderSchemeRefusal (observation : SchemeRefusalObservation) : Strin
     s!"the public service start was refused with another ConnectionError: {error.message}"
 
 /-- One scheme-refusal sub-run on a worker lane: start a retry-enabled public
-client for `endpoint` against the reserved closed loopback port, call public
-`Service.start` for the empty service, and close the client. The retry-enabled
-start returns a live reconnecting client with no established connection; the
-reserved port has no listener, so no server or peer exists for a dial to reach. -/
+connection with a client handle for `endpoint` against the reserved closed
+loopback port, create a `Service` handle over that connection and call public
+`Service.start` on it for the empty service, and close the connection. The
+retry-enabled start returns a live reconnecting connection with no established
+connection; the reserved port has no listener, so no server or peer exists for
+a dial to reach. -/
 private def schemeRefusalBody (scheme : String)
     (endpoint : Nats.Transport.LeanIn.Endpoint) : IO SchemeRefusalObservation := do
   let config : Nats.Transport.LeanIn.Connection.Config :=
@@ -5703,7 +5746,8 @@ private def schemeRefusalBody (scheme : String)
         throw (IO.userError s!"the {scheme} client did not start: {error.message}")
       | .ok client => do
         let startResult ← laneOpResult lane s!"{scheme}"
-          (Nats.Transport.LeanIn.Service.start client emptyService [schemeRefusalSubject])
+          (withService client fun handle =>
+            Nats.Transport.LeanIn.Service.start handle emptyService [schemeRefusalSubject])
         let start := unitStart startResult
         match ← laneOpResult lane s!"{scheme}"
             (Nats.Transport.LeanIn.Connection.close client) with
@@ -5754,10 +5798,10 @@ while it runs; after it returns its one ordinary `Answer`, the adapter sends the
 appended messages in append order on the responder connection before completing
 the entry and publishing the answer.
 
-These scenarios drive that route through public clients only. Each one first
-establishes its publication detector with a marker published through the
-responder client's own public connection and consumed on the caller's exact
-subscription, so an absent handler message is evidence about the handler rather
+These scenarios drive that route through public handles only. Each one first
+establishes its publication detector with a marker published through
+`Responder.client` on the responder connection and consumed on the caller's
+exact subscription, so an absent handler message is evidence about the handler rather
 than about the detector. The broker trace supplies the accepted connection, the
 subject and reply relation, the body sizes and the publication order; a trace
 size is never read as byte equality. -/
@@ -6129,13 +6173,14 @@ private def queuedPublishBody (tag requestSubject : String)
       let sideA ← subscribePublishSubject callerLane tag caller publishSideA
       let sideB ← subscribePublishSubject callerLane tag caller publishSideB
       let startResult ← laneOpResult responderLane tag
-        (match queueGroup with
-         | some group =>
-           Nats.Transport.LeanIn.Service.startQueueGroup responder
-             service [requestSubject] group
-         | none =>
-           Nats.Transport.LeanIn.Service.start responder service
-             [requestSubject])
+        (withService responder fun handle =>
+          match queueGroup with
+          | some group =>
+            Nats.Transport.LeanIn.Service.startQueueGroup handle
+              service [requestSubject] group
+          | none =>
+            Nats.Transport.LeanIn.Service.start handle service
+              [requestSubject])
       match startResult with
       | .error error => do
         let _ ← laneOpResult callerLane tag (Nats.Transport.LeanIn.Connection.close caller)
@@ -6339,8 +6384,9 @@ private def publishFailureBody (port : UInt16) : IO PublishFailureObservation :=
       let oversizeSub ← subscribePublishSubject callerLane tag caller publishOversizeSide
       let tailSub ← subscribePublishSubject callerLane tag caller publishTail
       let startResult ← laneOpResult responderLane tag
-        (Nats.Transport.LeanIn.Service.start responder publishFailureService
-          [publishControlSubject, publishSubject])
+        (withService responder fun handle =>
+          Nats.Transport.LeanIn.Service.start handle publishFailureService
+            [publishControlSubject, publishSubject])
       match startResult with
       | .error error => do
         let _ ← laneOpResult callerLane tag (Nats.Transport.LeanIn.Connection.close caller)
@@ -6579,8 +6625,9 @@ private def publishHeldFailureBody
       let oversizeSub ← subscribePublishSubject callerLane tag caller publishOversizeSide
       let tailSub ← subscribePublishSubject callerLane tag caller publishTail
       let controlStart ← laneOpResult responderLane tag
-        (Nats.Transport.LeanIn.Service.start responder publishGateControlService
-          [publishGateControlSubject])
+        (withService responder fun handle =>
+          Nats.Transport.LeanIn.Service.start handle publishGateControlService
+            [publishGateControlSubject])
       match controlStart with
       | .error error => do
         let _ ← laneOpResult callerLane tag (Nats.Transport.LeanIn.Connection.close caller)
@@ -6599,8 +6646,9 @@ private def publishHeldFailureBody
         let gate ← NatsTransport.arm
         gateHolder.set (some gate)
         let startResult ← laneOpResult responderLane tag
-          (Nats.Transport.LeanIn.Service.start responder publishGateService
-            [publishGateSubject])
+          (withService responder fun handle =>
+            Nats.Transport.LeanIn.Service.start handle publishGateService
+              [publishGateSubject])
         match startResult with
         | .error error => do
           let _ ← laneOpResult callerLane tag (Nats.Transport.LeanIn.Connection.close caller)
@@ -6976,7 +7024,8 @@ private def tls7Body (port : UInt16) (caFile : System.FilePath) :
       let caller ← laneStart callerLane "TLS7 caller" config
       let recorded ← Std.Mutex.new ([] : List (String × ByteArray))
       let start ← laneOpResult responderLane "TLS7 responder"
-        (Nats.Transport.LeanIn.Service.start responder (tls7Service recorded) [tls7Subject])
+        (withService responder fun handle =>
+          Nats.Transport.LeanIn.Service.start handle (tls7Service recorded) [tls7Subject])
       match start with
       | .error error => do
         let closeCaller ← laneOpResult callerLane "TLS7 caller"
@@ -7156,7 +7205,8 @@ private def wc1Body (port : UInt16) (calls : Std.Mutex Nat) : IO Wc1Observation 
       laneOp callerLane "WC1" (Nats.Transport.LeanIn.Client.publish caller
         wc1MarkerCSubject wc1MarkerPayload)
       let startResult ← laneOpResult responderLane "responder"
-        (Nats.Transport.LeanIn.Service.start responder (service calls) [serviceSubject])
+        (withService responder fun handle =>
+          Nats.Transport.LeanIn.Service.start handle (service calls) [serviceSubject])
       let start ← match startResult with
         | .ok _responder => pure (.ok ())
         | .error error => pure (.error error)
@@ -7570,17 +7620,19 @@ private def wc3aScenario : IO (List Relation) := do
         wc3PublishMarker w2Lane "wc3a w2" w2 "wc3a.w2.marker"
         wc3PublishMarker cLane "wc3a caller" caller "wc3a.c.marker"
         match ← laneOpResult w1Lane "wc3a w1"
-            (Nats.Transport.LeanIn.Service.startQueueGroup w1
-              (wc3SingleService wc3aSubject
-                (wc3SimpleHandler wc3aSubject wc3aSuffix1 w1Entries recorded1) rfl)
-              [wc3aSubject] wc3aGroup) with
+            (withService w1 fun handle =>
+              Nats.Transport.LeanIn.Service.startQueueGroup handle
+                (wc3SingleService wc3aSubject
+                  (wc3SimpleHandler wc3aSubject wc3aSuffix1 w1Entries recorded1) rfl)
+                [wc3aSubject] wc3aGroup) with
         | .error error => throw (IO.userError s!"wc3a w1 start failed: {error.message}")
         | .ok _ => pure ()
         match ← laneOpResult w2Lane "wc3a w2"
-            (Nats.Transport.LeanIn.Service.startQueueGroup w2
-              (wc3SingleService wc3aSubject
-                (wc3SimpleHandler wc3aSubject wc3aSuffix2 w2Entries recorded2) rfl)
-              [wc3aSubject] wc3aGroup) with
+            (withService w2 fun handle =>
+              Nats.Transport.LeanIn.Service.startQueueGroup handle
+                (wc3SingleService wc3aSubject
+                  (wc3SimpleHandler wc3aSubject wc3aSuffix2 w2Entries recorded2) rfl)
+                [wc3aSubject] wc3aGroup) with
         | .error error => throw (IO.userError s!"wc3a w2 start failed: {error.message}")
         | .ok _ => pure ()
         let mut results := []
@@ -7623,17 +7675,19 @@ private def wc3bScenario : IO (List Relation) := do
         wc3PublishMarker w2Lane "wc3b w2" w2 "wc3b.w2.marker"
         wc3PublishMarker cLane "wc3b caller" caller "wc3b.c.marker"
         match ← laneOpResult w1Lane "wc3b w1"
-            (Nats.Transport.LeanIn.Service.start w1
-              (wc3SingleService wc3bSubject
-                (wc3SimpleHandler wc3bSubject wc3bSuffix1 w1Entries recorded1) rfl)
-              [wc3bSubject]) with
+            (withService w1 fun handle =>
+              Nats.Transport.LeanIn.Service.start handle
+                (wc3SingleService wc3bSubject
+                  (wc3SimpleHandler wc3bSubject wc3bSuffix1 w1Entries recorded1) rfl)
+                [wc3bSubject]) with
         | .error error => throw (IO.userError s!"wc3b w1 start failed: {error.message}")
         | .ok _ => pure ()
         match ← laneOpResult w2Lane "wc3b w2"
-            (Nats.Transport.LeanIn.Service.start w2
-              (wc3SingleService wc3bSubject
-                (wc3SimpleHandler wc3bSubject wc3bSuffix2 w2Entries recorded2) rfl)
-              [wc3bSubject]) with
+            (withService w2 fun handle =>
+              Nats.Transport.LeanIn.Service.start handle
+                (wc3SingleService wc3bSubject
+                  (wc3SimpleHandler wc3bSubject wc3bSuffix2 w2Entries recorded2) rfl)
+                [wc3bSubject]) with
         | .error error => throw (IO.userError s!"wc3b w2 start failed: {error.message}")
         | .ok _ => pure ()
         let result ← laneOpResult cLane "wc3b caller"
@@ -7670,10 +7724,11 @@ private def wc3cScenario : IO (List Relation) := do
         wc3PublishMarker w1Lane "wc3c w1" w1 "wc3c.w1.marker"
         wc3PublishMarker cLane "wc3c caller" caller "wc3c.c.marker"
         match ← laneOpResult w1Lane "wc3c w1"
-            (Nats.Transport.LeanIn.Service.start w1
-              (wc3SingleService wc3cSubject
-                (wc3SimpleHandler wc3cSubject wc3cSuffix entries recorded) rfl)
-              [wc3cSubject]) with
+            (withService w1 fun handle =>
+              Nats.Transport.LeanIn.Service.start handle
+                (wc3SingleService wc3cSubject
+                  (wc3SimpleHandler wc3cSubject wc3cSuffix entries recorded) rfl)
+                [wc3cSubject]) with
         | .error error => throw (IO.userError s!"wc3c w1 start failed: {error.message}")
         | .ok _ => pure ()
         let mut results := []
@@ -7791,19 +7846,21 @@ private def runWc3d : IO (List Relation) := do
       wc3PublishMarker w1Lane "wc3d w1" w1 wc3dMarkerW1
       wc3PublishMarker w2Lane "wc3d w2" w2 wc3dMarkerW2
       match ← laneOpResult w1Lane "wc3d w1"
-          (Nats.Transport.LeanIn.Service.start w1
-            (wc3SingleService wc3dOne
-              (wc3SimpleHandler wc3dOne wc3dSuffix entries recorded) rfl)
-            [wc3dOne]) with
+          (withService w1 fun handle =>
+            Nats.Transport.LeanIn.Service.start handle
+              (wc3SingleService wc3dOne
+                (wc3SimpleHandler wc3dOne wc3dSuffix entries recorded) rfl)
+              [wc3dOne]) with
       | .error error => throw (IO.userError s!"wc3d w1 start failed: {error.message}")
       | .ok _ => pure ()
       let entries2 ← Std.Mutex.new (0 : Nat)
       let recorded2 ← Std.Mutex.new ([] : List ByteArray)
       match ← laneOpResult w2Lane "wc3d w2"
-          (Nats.Transport.LeanIn.Service.start w2
-            (wc3SingleService wc3dTwo
-              (wc3SimpleHandler wc3dTwo wc3dSuffix entries2 recorded2) rfl)
-            [wc3dTwo]) with
+          (withService w2 fun handle =>
+            Nats.Transport.LeanIn.Service.start handle
+              (wc3SingleService wc3dTwo
+                (wc3SimpleHandler wc3dTwo wc3dSuffix entries2 recorded2) rfl)
+              [wc3dTwo]) with
       | .error error => throw (IO.userError s!"wc3d w2 start failed: {error.message}")
       | .ok _ => pure ()
       let events0 ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + drainEventBound)
@@ -7975,6 +8032,1806 @@ in Service.lean = {serviceAsync}; expected none" },
     IO.eprintln s!"C2|setup|{message}"
     return 2
 
+/-! ## The `service-handle` selector (SH1–SH2)
+
+The `service-handle` selector drives the public Service handle surface: the
+per-handle `Service.Config` defaults (`clientDefaults`, `subscriptionOptions`,
+`queueGroup`), `Service.config` and `Service.client`, `Responder.client`, the
+queued-publication defaults of `respondWithPublish`, worker-bound creation and
+operations, and `Service.drain`/`Service.close` isolation. The broker scenarios
+observe structured deliveries and the parsed broker trace; the controlled peer
+scenarios observe parsed `SUB`/`UNSUB`/`PUB` events, scripted deliveries and
+connection ends. Every waiter is bounded by a watchdog and no relation is an
+elapsed-time observation. -/
+
+private def shStartBound : Std.Time.Millisecond.Offset := 10000
+private def shDrainBound : Std.Time.Millisecond.Offset := 10000
+private def shDeliveryBound : Std.Time.Millisecond.Offset := 5000
+private def shEventBound : Nat := 5000
+private def shTraceBoundMs : Nat := 3000
+private def shQuietWindowMs : Nat := 300
+private def shRequestTimeoutMs : Nat := 5000
+
+private def shConnectionConfig (port : UInt16) (inbox : String) :
+    Nats.Transport.LeanIn.Connection.Config :=
+  { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000, inboxId := inbox }
+
+private def shRequireResult {α : Type} (tag : String)
+    (result : Except Nats.Transport.LeanIn.ConnectionError α) : IO α := do
+  match result with
+  | .ok value => pure value
+  | .error error => throw (IO.userError s!"{tag}: {error.message}")
+
+private def shWrongWorker {α : Type}
+    (result : Except Nats.Transport.LeanIn.ConnectionError α) : Bool :=
+  match result with
+  | .error .wrongWorker => true
+  | _ => false
+
+private def shWorkerUnbound {α : Type}
+    (result : Except Nats.Transport.LeanIn.ConnectionError α) : Bool :=
+  match result with
+  | .error .workerUnbound => true
+  | _ => false
+
+private def shHandleClosed {α : Type}
+    (result : Except Nats.Transport.LeanIn.ConnectionError α) : Bool :=
+  match result with
+  | .error .handleClosed => true
+  | _ => false
+
+private def shOkUnit (result : Except Nats.Transport.LeanIn.ConnectionError Unit) : Bool :=
+  match result with
+  | .ok () => true
+  | _ => false
+
+private def shHeaderBlock (pairs : List (String × String)) : Nats.Headers.HeaderBlock :=
+  match Nats.Headers.HeaderBlock.fromPairs (pairs.map (fun (key, value) =>
+      (Nats.Wire.viewOfString key, Nats.Wire.viewOfString value))) with
+  | .ok block => block
+  | .error _ => {}
+
+private def shMessageMatches (message : Option Nats.Msg) (subject : String)
+    (headers : Option Nats.Headers.HeaderBlock) (payload : ByteArray) : Bool :=
+  match message with
+  | none => false
+  | some msg =>
+    msg.headers == headers && msg.payload.toByteArray == payload &&
+      Nats.Wire.viewText? msg.subject == some subject
+
+private def shServiceDefaultsMatch (config : Nats.Transport.LeanIn.Service.Config)
+    (headers : Nats.Headers.HeaderBlock) (subjectPrefixValue : Option String) : Bool :=
+  config.clientDefaults.defaultHeaders == headers &&
+    config.clientDefaults.subjectPrefix == subjectPrefixValue
+
+private def shClientDefaultsMatch (config : Nats.Transport.LeanIn.Client.Config)
+    (headers : Nats.Headers.HeaderBlock) (subjectPrefixValue : Option String) : Bool :=
+  config.defaultHeaders == headers && config.subjectPrefix == subjectPrefixValue
+
+private def shServiceConfig (headers : Nats.Headers.HeaderBlock)
+    (subjectPrefixValue : Option String) : Nats.Transport.LeanIn.Service.Config :=
+  { clientDefaults := { defaultHeaders := headers,
+                        subjectPrefix := subjectPrefixValue } }
+
+private structure ShPeerSub where
+  cid : Nat
+  subject : String
+  sid : String
+
+private def shPeerSubs (events : List String) : List ShPeerSub :=
+  events.filterMap fun event =>
+    match event.splitOn "|" with
+    | ["SUB", cidText, subject, sid] =>
+      match cidText.toNat? with
+      | some cid => some { cid, subject, sid }
+      | none => none
+    | _ => none
+
+private def shPeerSubFor (events : List String) (subject : String) : Option ShPeerSub :=
+  (shPeerSubs events).find? fun row => row.subject == subject
+
+private def shPeerSubCount (events : List String) (subject : String) : Nat :=
+  ((shPeerSubs events).filter fun row => row.subject == subject).length
+
+private def shPeerUnsubbed (events : List String) (cid : Nat) (sid : String) : Bool :=
+  events.contains s!"UNSUB|{cid}|{sid}"
+
+private def shPeerEof (events : List String) (cid : Nat) : Bool :=
+  events.contains s!"EOF|{cid}"
+
+private def shPeerPubMatches (events : List String) (subject : String)
+    (expected : ByteArray) : Bool :=
+  let rendered := Nats.Wire.hexOf expected
+  events.any fun event =>
+    match event.splitOn "|" with
+    | ["PUB", _cid, actual, _size, body] =>
+      actual == subject && body == rendered
+    | ["HPUB", _cid, actual, _headerSize, _total, body] =>
+      actual == subject && body == rendered
+    | _ => false
+
+private partial def shPeerDeliver (host : WorkerLane) (tag : String)
+    (peer : NatsTransportLeanInTest.ServicePeers.RecordingPeer) (hooks : Runtime.Hooks)
+    (subject reply : String) (payload : ByteArray) (deadline : Nat) : IO Bool := do
+  let delivered ← peerRun host tag (fun _ =>
+    NatsTransportLeanInTest.ServicePeers.RecordingPeer.deliver peer hooks subject reply payload)
+  if delivered then pure true
+  else if (← IO.monoMsNow) ≥ deadline then pure false
+  else do
+    IO.sleep 5
+    shPeerDeliver host tag peer hooks subject reply payload deadline
+
+private def shPollPeerQuiet (peer : NatsTransportLeanInTest.ServicePeers.RecordingPeer)
+    (milliseconds : Nat) : IO (List String) := do
+  awaitPeerEventsUntil peer ((← IO.monoMsNow) + milliseconds) (fun _ => false)
+
+private structure ShTraceSub where
+  cid : Nat
+  queueGroup : Option String
+  sid : Option String
+  deriving Repr
+
+private def shTraceSubRows (rows : List TraceRow) (subject : String) : List ShTraceSub :=
+  rows.filterMap fun row =>
+    match row.subscription with
+    | none => none
+    | some sub =>
+      if sub.subject != subject then none
+      else
+        let sid : Option String :=
+          match row.text.dropPrefix? "<<- [SUB " with
+          | some inner =>
+            match inner.dropSuffix? "]" with
+            | some fields =>
+              match (spaceTokens fields.toString).reverse with
+              | last :: _ => some last
+              | [] => none
+            | none => none
+          | none => none
+        some { cid := sub.cid, queueGroup := sub.queueGroup, sid := sid }
+
+private partial def shDriveUnbound {α : Type} (lane : WorkerLane)
+    (pending : Std.Mutex (List LeanIn.Task.Item))
+    (result : Std.Mutex (Option (Except Nats.Transport.LeanIn.ConnectionError α))) :
+    Nat → IO (Except Nats.Transport.LeanIn.ConnectionError α)
+  | 0 => throw (IO.userError "service-handle: the unbound operation did not settle within the watchdog")
+  | fuel + 1 => do
+    match ← result.atomically do return (← get) with
+    | some value => pure value
+    | none => do
+      let items ← pending.atomically do
+        let items ← get
+        set ([] : List LeanIn.Task.Item)
+        return items
+      for item in items do
+        try item.fire catch _ => pure ()
+      let _ ← lane.submit fun _ => (pure () : Task.EAsync IO.Error Unit)
+      match ← result.atomically do return (← get) with
+      | some value => pure value
+      | none => do
+        IO.sleep 5
+        shDriveUnbound lane pending result fuel
+
+private def shRunUnderUnbound {α : Type} (tag : String) (lane : WorkerLane)
+    (action : Task.EAsync Nats.Transport.LeanIn.ConnectionError α) :
+    IO (Except Nats.Transport.LeanIn.ConnectionError α) := do
+  let cancel ← Task.Cancel.new
+  let pending ← Std.Mutex.new ([] : List Task.Item)
+  let result ← Std.Mutex.new
+    (none : Option (Except Nats.Transport.LeanIn.ConnectionError α))
+  let push : Task.Item → BaseIO Unit := fun item => do
+    pending.atomically do
+      let items ← get
+      set (items ++ [item])
+  let ctx := Task.Ctx.unbound cancel push
+  let record : Except Nats.Transport.LeanIn.ConnectionError α → Task.Ctx → IO Unit :=
+    fun value _ => do
+      result.atomically do set (some value)
+  try
+    action.step record ctx
+  catch error =>
+    throw (IO.userError s!"{tag}: stepping under the unbound context raised {error}")
+  shDriveUnbound lane pending result 1000
+
+private def shEchoHandler (subject : String) (suffix : ByteArray) : Nats.Service.Handler where
+  subject
+  contract :=
+    { accepts := fun _ => true
+      relates := fun request _ response => response = request ++ suffix }
+  respond := fun payload _ _ =>
+    pure ⟨{ headers := none, bytes := payload ++ suffix }, rfl⟩
+
+private def shSingleService (subject : String) (handler : Nats.Service.Handler)
+    (handlerSubject : handler.subject = subject) : Nats.Service.Service where
+  handlerFor := fun key => if key = subject then some handler else none
+  handlerFor_is_keyed := by
+    intro key found h
+    by_cases hk : key = subject
+    · simp [hk] at h
+      cases h
+      rw [hk]
+      exact handlerSubject
+    · simp [hk] at h
+
+private def shQueuedOneSideHandler (subject : String) (answerSuffix : ByteArray)
+    (sideSubject : String) (sideSuffix : ByteArray) : Nats.Service.Handler where
+  subject
+  contract :=
+    { accepts := fun _ => true
+      relates := fun request _ response => response = request ++ answerSuffix }
+  respond := fun payload _ _ =>
+    pure ⟨{ headers := none, bytes := payload ++ answerSuffix }, rfl⟩
+  respondWithPublish := fun publish payload _ _ => do
+    publish sideSubject (payload ++ sideSuffix)
+    pure ⟨{ headers := none, bytes := payload ++ answerSuffix }, rfl⟩
+
+private def shQueuedTwoSideHandler (subject : String) (answerSuffix : ByteArray)
+    (sideA : String) (sideASuffix : ByteArray) (sideB : String) (sideBSuffix : ByteArray) :
+    Nats.Service.Handler where
+  subject
+  contract :=
+    { accepts := fun _ => true
+      relates := fun request _ response => response = request ++ answerSuffix }
+  respond := fun payload _ _ =>
+    pure ⟨{ headers := none, bytes := payload ++ answerSuffix }, rfl⟩
+  respondWithPublish := fun publish payload _ _ => do
+    publish sideA (payload ++ sideASuffix)
+    publish sideB (payload ++ sideBSuffix)
+    pure ⟨{ headers := none, bytes := payload ++ answerSuffix }, rfl⟩
+
+private def shHeldSubject : String := "sh2.close.held"
+
+private def shHeldSuffix : ByteArray := " | sh2 held".toUTF8
+
+private structure ShHeldControls where
+  gate : LeanIn.Task.Task Unit
+  entered : LeanIn.Task.Task Unit
+  finished : LeanIn.Task.Task Unit
+
+private def shHeldContract : Nats.Service.Contract where
+  accepts := fun _ => true
+  relates := fun request _ response => response = request ++ shHeldSuffix
+
+private def shHeldCoreHandler : Nats.Service.Handler where
+  subject := shHeldSubject
+  contract := shHeldContract
+  respond := fun payload _ _ =>
+    pure ⟨{ headers := none, bytes := payload ++ shHeldSuffix }, rfl⟩
+
+async def shHeldMachine (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (controls : ShHeldControls) (payload : Nats.Wire.Bytes)
+    (_headers : Option Nats.Headers.HeaderBlock)
+    (_accepted : shHeldContract.accepts payload = true) :
+    Nats.Service.Answer shHeldContract payload := do
+  let _entered : Unit := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO
+      (LeanIn.Task.Join.resolve controls.entered.cell push ())))
+  let _gate : Unit := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.await controls.gate))
+  let _finished : Unit := await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO
+      (LeanIn.Task.Join.resolve controls.finished.cell push ())))
+  return ⟨{ headers := none, bytes := payload ++ shHeldSuffix }, rfl⟩
+
+private def shHeldBundle : Nats.Transport.LeanIn.Service.MachineHandler ShHeldControls :=
+  { handler := shHeldCoreHandler, run := shHeldMachine.run }
+
+/-! ### SH1: Service handle defaults, registration options and queued publications -/
+
+private def sh1ServiceClientDefaults : IO Relation := do
+  withBroker fun broker => do
+    let headersA := shHeaderBlock [("A", "1"), ("A", "2")]
+    let headersB := shHeaderBlock [("B", "3"), ("b", "4")]
+    let prefixA : Option String := some "pa"
+    let prefixB : Option String := some "pb"
+    let configA := shServiceConfig headersA prefixA
+    let configB := shServiceConfig headersB prefixB
+    let payloadA : ByteArray := "sh1-handle-a".toUTF8
+    let payloadB : ByteArray := "sh1-handle-b".toUTF8
+    let subjectA := "pa.x"
+    let subjectB := "pb.x"
+    let config := shConnectionConfig broker.port "sh1-defaults"
+    withWorkerLanes "SH1 service client defaults" 2 fun lanes => match lanes with
+      | [responderLane, callerLane] => do
+        let responder ← laneStart responderLane "sh1 defaults responder" config
+        let caller ← laneStart callerLane "sh1 defaults caller" config
+        let handleA ← shRequireResult "sh1 defaults"
+          (← laneOpResult responderLane "sh1 defaults responder"
+            (Nats.Transport.LeanIn.Connection.service responder.connection configA))
+        let handleB ← shRequireResult "sh1 defaults"
+          (← laneOpResult responderLane "sh1 defaults responder"
+            (Nats.Transport.LeanIn.Connection.service responder.connection configB))
+        let subA ← shRequireResult "sh1 defaults"
+          (← laneOpResult callerLane "sh1 defaults caller"
+            (Nats.Transport.LeanIn.Client.subscribe caller subjectA))
+        let subB ← shRequireResult "sh1 defaults"
+          (← laneOpResult callerLane "sh1 defaults caller"
+            (Nats.Transport.LeanIn.Client.subscribe caller subjectB))
+        let pubA ← laneOpResult responderLane "sh1 defaults responder"
+          (Nats.Transport.LeanIn.Client.publish
+            (Nats.Transport.LeanIn.Service.client handleA) "x" payloadA)
+        let pubB ← laneOpResult responderLane "sh1 defaults responder"
+          (Nats.Transport.LeanIn.Client.publish
+            (Nats.Transport.LeanIn.Service.client handleB) "x" payloadB)
+        let msgA ← deliveryWithin callerLane "sh1 defaults caller" shDeliveryBound subA
+        let msgB ← deliveryWithin callerLane "sh1 defaults caller" shDeliveryBound subB
+        let configAOk :=
+          shServiceDefaultsMatch (Nats.Transport.LeanIn.Service.config handleA) headersA prefixA &&
+            shClientDefaultsMatch
+              (Nats.Transport.LeanIn.Client.config (Nats.Transport.LeanIn.Service.client handleA))
+              headersA prefixA
+        let configBOk :=
+          shServiceDefaultsMatch (Nats.Transport.LeanIn.Service.config handleB) headersB prefixB &&
+            shClientDefaultsMatch
+              (Nats.Transport.LeanIn.Client.config (Nats.Transport.LeanIn.Service.client handleB))
+              headersB prefixB
+        let deliveryA := shMessageMatches msgA subjectA (some headersA) payloadA
+        let deliveryB := shMessageMatches msgB subjectB (some headersB) payloadB
+        let ready (rows : List TraceRow) : Bool :=
+          let pubs := publicationsOf rows
+          pubs.any (fun publication =>
+              publication.subject == subjectA && publication.reply.isNone &&
+                publication.headerSize == headersA.encodedSize &&
+                publication.size == payloadA.size) &&
+            pubs.any (fun publication =>
+              publication.subject == subjectB && publication.reply.isNone &&
+                publication.headerSize == headersB.encodedSize &&
+                publication.size == payloadB.size)
+        let rows ← awaitTraceUntil broker shTraceBoundMs ready
+        let pubs := publicationsOf rows
+        let rowsA := pubs.filter (fun publication => publication.subject == subjectA)
+        let rowsB := pubs.filter (fun publication => publication.subject == subjectB)
+        let wireA := match rowsA.head? with
+          | some row => rowsA.length == 1 && row.reply.isNone &&
+              row.headerSize == headersA.encodedSize && row.size == payloadA.size
+          | none => false
+        let wireB := match rowsB.head? with
+          | some row => rowsB.length == 1 && row.reply.isNone &&
+              row.headerSize == headersB.encodedSize && row.size == payloadB.size
+          | none => false
+        let sameResponder := match rowsA.head?, rowsB.head? with
+          | some a, some b => a.cid == b.cid
+          | _, _ => false
+        let _ ← laneOpResult responderLane "sh1 defaults responder"
+          (Nats.Transport.LeanIn.Service.close handleA)
+        let _ ← laneOpResult responderLane "sh1 defaults responder"
+          (Nats.Transport.LeanIn.Service.close handleB)
+        let _ ← laneOpResult callerLane "sh1 defaults caller"
+          (Nats.Transport.LeanIn.Connection.close caller)
+        let _ ← laneOpResult responderLane "sh1 defaults responder"
+          (Nats.Transport.LeanIn.Connection.close responder)
+        return { name := "sh1-service-client-defaults", holds := pubA.isOk && pubB.isOk && configAOk && configBOk && deliveryA &&
+            deliveryB && wireA && wireB && sameResponder, detail := s!"the two handles exposed their own defaults (A config \
+{configAOk}, B config {configBOk}); direct publishes through Service.client A and B \
+returned {pubA.isOk}/{pubB.isOk}; the structured subscriber deliveries on \
+{repr subjectA}/{repr subjectB} carried header blocks {repr headersA}/{repr headersB} and \
+payloads {repr payloadA}/{repr payloadB} as {deliveryA}/{deliveryB}; the parsed broker trace \
+carried one publication each on those subjects with declared header-block sizes \
+{headersA.encodedSize}/{headersB.encodedSize} on one responder connection = \
+{wireA && wireB && sameResponder}" }
+      | _ => throw (IO.userError "SH1 defaults: expected two worker lanes")
+
+private def sh1SubscriptionOptionsDefault : IO Relation := do
+  withPeerHost "SH1 subscription options" fun hooks host peer => do
+    let config := shConnectionConfig peer.port "sh1-options"
+    withWorkerLanes "SH1 subscription options" 1 fun lanes => match lanes with
+      | [lane] => do
+        let session ← laneStart lane "sh1 options" config
+        let invalidSubject := "sh1.options.invalid"
+        let invalidSuffix : ByteArray := " | invalid".toUTF8
+        let invalidConfig : Nats.Transport.LeanIn.Service.Config :=
+          { subscriptionOptions := { queueCapacity := 0 } }
+        let invalidHandle ← shRequireResult "sh1 options"
+          (← laneOpResult lane "sh1 options"
+            (Nats.Transport.LeanIn.Connection.service session.connection invalidConfig))
+        let invalidStart ← laneOpResult lane "sh1 options"
+          (Nats.Transport.LeanIn.Service.start invalidHandle
+            (shSingleService invalidSubject
+              (shEchoHandler invalidSubject invalidSuffix) rfl) [invalidSubject])
+        let invalidRefused := match invalidStart with
+          | .error (.command (.capacity 0)) => true
+          | _ => false
+        let invalidText := match invalidStart with
+          | .ok _ => "the start returned a responder"
+          | .error error => s!"the start was refused: {error.message}"
+        let eventsInvalid ← peer.events
+        let noInvalidSub := shPeerSubCount eventsInvalid invalidSubject == 0
+        let _ ← laneOpResult lane "sh1 options"
+          (Nats.Transport.LeanIn.Service.close invalidHandle)
+        let controlSubject := "sh1.options.control"
+        let controlSuffix : ByteArray := " | options".toUTF8
+        let controlPayload : ByteArray := "sh1-options-control".toUTF8
+        let controlReply := "sh1.options.control.reply"
+        let controlHandle ← shRequireResult "sh1 options"
+          (← laneOpResult lane "sh1 options"
+            (Nats.Transport.LeanIn.Connection.service session.connection {}))
+        let controlStart ← laneOpResult lane "sh1 options"
+          (Nats.Transport.LeanIn.Service.start controlHandle
+            (shSingleService controlSubject
+              (shEchoHandler controlSubject controlSuffix) rfl) [controlSubject])
+        match controlStart with
+        | .error error => do
+          let _ ← laneOpResult lane "sh1 options"
+            (Nats.Transport.LeanIn.Service.close controlHandle)
+          let _ ← laneOpResult lane "sh1 options"
+            (Nats.Transport.LeanIn.Connection.close session.connection)
+          return { name := "sh1-subscription-options-default", holds := false, detail := s!"invalid options: {invalidText}; control start refused: \
+{error.message}" }
+        | .ok _responder => do
+          let eventsSub ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+            (fun events => (shPeerSubFor events controlSubject).isSome)
+          let controlSub := shPeerSubFor eventsSub controlSubject
+          let delivered ← shPeerDeliver host "sh1 options" peer hooks controlSubject
+            controlReply controlPayload ((← IO.monoMsNow) + shEventBound)
+          let expected := controlPayload ++ controlSuffix
+          let events ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+            (fun events => shPeerPubMatches events controlReply expected)
+          let controlAnswered := delivered && shPeerPubMatches events controlReply expected
+          let noInvalidSubFinal := shPeerSubCount events invalidSubject == 0
+          let _ ← laneOpResult lane "sh1 options"
+            (Nats.Transport.LeanIn.Service.close controlHandle)
+          let _ ← laneOpResult lane "sh1 options"
+            (Nats.Transport.LeanIn.Connection.close session.connection)
+          return { name := "sh1-subscription-options-default", holds := invalidRefused && noInvalidSub && noInvalidSubFinal &&
+              controlStart.isOk && controlSub.isSome && controlAnswered, detail := s!"capacity-0 handle: {invalidText}; peer SUBs for invalid route = \
+{shPeerSubCount eventsInvalid invalidSubject}; control handle started = {controlStart.isOk} \
+with peer SUB = {controlSub.isSome}; control request delivered = {delivered} and answer \
+publication on reply with its bytes = {controlAnswered}; invalid-route SUBs after control = \
+{shPeerSubCount events invalidSubject}" }
+      | _ => throw (IO.userError "SH1 options: expected one worker lane")
+
+private def sh1QueueGroupDefault : IO Relation := do
+  withBroker fun broker => do
+    let config := shConnectionConfig broker.port "sh1-queue"
+    let defaultSubject := "sh1.queue.default"
+    let explicitSubject := "sh1.queue.explicit"
+    let controlSubject := "sh1.queue.control"
+    let defaultGroup := "g-default"
+    let explicitGroup := "g-explicit"
+    let defaultSuffix : ByteArray := " | default".toUTF8
+    let explicitSuffix : ByteArray := " | explicit".toUTF8
+    let controlSuffix : ByteArray := " | control".toUTF8
+    let defaultPayload : ByteArray := "sh1-queue-default".toUTF8
+    let explicitPayload : ByteArray := "sh1-queue-explicit".toUTF8
+    let controlPayload : ByteArray := "sh1-queue-control".toUTF8
+    let handleConfig : Nats.Transport.LeanIn.Service.Config :=
+      { queueGroup := some defaultGroup }
+    withWorkerLanes "SH1 queue group default" 2 fun lanes => match lanes with
+      | [responderLane, callerLane] => do
+        let responder ← laneStart responderLane "sh1 queue responder" config
+        let caller ← laneStart callerLane "sh1 queue caller" config
+        let handle ← shRequireResult "sh1 queue"
+          (← laneOpResult responderLane "sh1 queue responder"
+            (Nats.Transport.LeanIn.Connection.service responder.connection handleConfig))
+        let defaultStart ← laneOpResult responderLane "sh1 queue responder"
+          (Nats.Transport.LeanIn.Service.start handle
+            (shSingleService defaultSubject
+              (shEchoHandler defaultSubject defaultSuffix) rfl) [defaultSubject])
+        let explicitStart ← laneOpResult responderLane "sh1 queue responder"
+          (Nats.Transport.LeanIn.Service.startQueueGroup handle
+            (shSingleService explicitSubject
+              (shEchoHandler explicitSubject explicitSuffix) rfl)
+            [explicitSubject] explicitGroup)
+        let controlHandle ← shRequireResult "sh1 queue"
+          (← laneOpResult responderLane "sh1 queue responder"
+            (Nats.Transport.LeanIn.Connection.service responder.connection {}))
+        let controlStart ← laneOpResult responderLane "sh1 queue responder"
+          (Nats.Transport.LeanIn.Service.start controlHandle
+            (shSingleService controlSubject
+              (shEchoHandler controlSubject controlSuffix) rfl) [controlSubject])
+        match defaultStart, explicitStart, controlStart with
+        | .error error, _, _ => do
+          let _ ← laneOpResult responderLane "sh1 queue responder"
+            (Nats.Transport.LeanIn.Service.close handle)
+          let _ ← laneOpResult responderLane "sh1 queue responder"
+            (Nats.Transport.LeanIn.Service.close controlHandle)
+          let _ ← laneOpResult callerLane "sh1 queue caller"
+            (Nats.Transport.LeanIn.Connection.close caller)
+          let _ ← laneOpResult responderLane "sh1 queue responder"
+            (Nats.Transport.LeanIn.Connection.close responder)
+          return { name := "sh1-queue-group-default", holds := false, detail := s!"the no-group start was refused: {error.message}" }
+        | _, .error error, _ => do
+          let _ ← laneOpResult responderLane "sh1 queue responder"
+            (Nats.Transport.LeanIn.Service.close handle)
+          let _ ← laneOpResult responderLane "sh1 queue responder"
+            (Nats.Transport.LeanIn.Service.close controlHandle)
+          let _ ← laneOpResult callerLane "sh1 queue caller"
+            (Nats.Transport.LeanIn.Connection.close caller)
+          let _ ← laneOpResult responderLane "sh1 queue responder"
+            (Nats.Transport.LeanIn.Connection.close responder)
+          return { name := "sh1-queue-group-default", holds := false, detail := s!"the explicit-group start was refused: {error.message}" }
+        | _, _, .error error => do
+          let _ ← laneOpResult responderLane "sh1 queue responder"
+            (Nats.Transport.LeanIn.Service.close handle)
+          let _ ← laneOpResult responderLane "sh1 queue responder"
+            (Nats.Transport.LeanIn.Service.close controlHandle)
+          let _ ← laneOpResult callerLane "sh1 queue caller"
+            (Nats.Transport.LeanIn.Connection.close caller)
+          let _ ← laneOpResult responderLane "sh1 queue responder"
+            (Nats.Transport.LeanIn.Connection.close responder)
+          return { name := "sh1-queue-group-default", holds := false, detail := s!"the control start was refused: {error.message}" }
+        | .ok _, .ok _, .ok _ => do
+          let readySubs (rows : List TraceRow) : Bool :=
+            !(shTraceSubRows rows defaultSubject).isEmpty &&
+              !(shTraceSubRows rows explicitSubject).isEmpty &&
+              !(shTraceSubRows rows controlSubject).isEmpty
+          let _ ← awaitTraceUntil broker shTraceBoundMs readySubs
+          let defaultResult ← laneOpResult callerLane "sh1 queue caller"
+            (Nats.Transport.LeanIn.Client.request caller defaultSubject defaultPayload
+              (some shRequestTimeoutMs))
+          let explicitResult ← laneOpResult callerLane "sh1 queue caller"
+            (Nats.Transport.LeanIn.Client.request caller explicitSubject explicitPayload
+              (some shRequestTimeoutMs))
+          let controlResult ← laneOpResult callerLane "sh1 queue caller"
+            (Nats.Transport.LeanIn.Client.request caller controlSubject controlPayload
+              (some shRequestTimeoutMs))
+          let readyAnswers (rows : List TraceRow) : Bool :=
+            let pubs := publicationsOf rows
+            let answered (subject : String) : Bool :=
+              match requestRowOn rows subject with
+              | some request => match request.reply with
+                | some reply => pubs.any (fun publication => publication.subject == reply)
+                | none => false
+              | none => false
+            answered defaultSubject && answered explicitSubject && answered controlSubject
+          let rows ← awaitTraceUntil broker shTraceBoundMs readyAnswers
+          let routeBound (subject : String) (group : Option String)
+              (payload suffix : ByteArray)
+              (result : Except Nats.Transport.LeanIn.ConnectionError Nats.RequestResult) : Bool :=
+            match shTraceSubRows rows subject with
+            | [sub] =>
+              let pubs := publicationsOf rows
+              let groupOk := sub.queueGroup == group && sub.sid.isSome
+              match requestRowOn rows subject with
+              | some request => match request.reply with
+                | some reply =>
+                  let answerRows := pubs.filter (fun publication =>
+                    publication.subject == reply && publication.reply.isNone)
+                  let requestOk := request.cid != sub.cid &&
+                    request.size == payload.size && request.reply.isSome
+                  let answerOk := answerRows.length == 1 &&
+                    answerRows.any (fun publication =>
+                      publication.cid == sub.cid && publication.headerSize == 0 &&
+                        publication.size == (payload ++ suffix).size)
+                  let callerOk := match result with
+                    | .ok (.ok msg) => msg.headers == none &&
+                        msg.payload.toByteArray == payload ++ suffix
+                    | _ => false
+                  groupOk && requestOk && answerOk && callerOk
+                | none => false
+              | none => false
+            | _ => false
+          let allSubs := (shTraceSubRows rows defaultSubject) ++
+            (shTraceSubRows rows explicitSubject) ++
+            (shTraceSubRows rows controlSubject)
+          let sameResponderCid := match allSubs.map (fun row => row.cid) with
+            | first :: rest => rest.all (fun cid => cid == first)
+            | [] => false
+          let defaultBound := routeBound defaultSubject (some defaultGroup)
+            defaultPayload defaultSuffix defaultResult
+          let explicitBound := routeBound explicitSubject (some explicitGroup)
+            explicitPayload explicitSuffix explicitResult
+          let controlBound := routeBound controlSubject none
+            controlPayload controlSuffix controlResult
+          let defaultSub := (shTraceSubRows rows defaultSubject).head?
+          let explicitSub := (shTraceSubRows rows explicitSubject).head?
+          let controlSub := (shTraceSubRows rows controlSubject).head?
+          let _ ← laneOpResult responderLane "sh1 queue responder"
+            (Nats.Transport.LeanIn.Service.close handle)
+          let _ ← laneOpResult responderLane "sh1 queue responder"
+            (Nats.Transport.LeanIn.Service.close controlHandle)
+          let _ ← laneOpResult callerLane "sh1 queue caller"
+            (Nats.Transport.LeanIn.Connection.close caller)
+          let _ ← laneOpResult responderLane "sh1 queue responder"
+            (Nats.Transport.LeanIn.Connection.close responder)
+          return { name := "sh1-queue-group-default", holds := defaultBound && explicitBound && controlBound && sameResponderCid, detail := s!"no-group SUB = {repr defaultSub} and explicit-group SUB = \
+{repr explicitSub} and ungrouped control SUB = {repr controlSub}, all on one responder \
+connection = {sameResponderCid}; each route's request settled with its own answer and its \
+parsed reply publication on the SUB row's connection with the expected group = \
+{defaultBound}/{explicitBound}/{controlBound}" }
+      | _ => throw (IO.userError "SH1 queue group: expected two worker lanes")
+
+private def sh1QueuedPublishHeaderMerge : IO Relation := do
+  withBroker fun broker => do
+    let headers := shHeaderBlock [("A", "1"), ("B", "2"), ("A", "3"), ("c", "4")]
+    let config : Nats.Transport.LeanIn.Service.Config :=
+      { clientDefaults := { defaultHeaders := headers } }
+    let requestSubject := "sh1.header.request"
+    let sideSubject := "sh1.header.side"
+    let requestPayload : ByteArray := "sh1-header-request".toUTF8
+    let sideSuffix : ByteArray := " | side".toUTF8
+    let answerSuffix : ByteArray := " | answer".toUTF8
+    let sideExpected := requestPayload ++ sideSuffix
+    let answerExpected := requestPayload ++ answerSuffix
+    let handler := shQueuedOneSideHandler requestSubject answerSuffix sideSubject sideSuffix
+    let service := shSingleService requestSubject handler rfl
+    let connConfig := shConnectionConfig broker.port "sh1-header"
+    withWorkerLanes "SH1 queued publish header merge" 2 fun lanes => match lanes with
+      | [responderLane, callerLane] => do
+        let responder ← laneStart responderLane "sh1 header responder" connConfig
+        let caller ← laneStart callerLane "sh1 header caller" connConfig
+        let handle ← shRequireResult "sh1 header"
+          (← laneOpResult responderLane "sh1 header responder"
+            (Nats.Transport.LeanIn.Connection.service responder.connection config))
+        let start ← laneOpResult responderLane "sh1 header responder"
+          (Nats.Transport.LeanIn.Service.start handle service [requestSubject])
+        match start with
+        | .error error => do
+          let _ ← laneOpResult responderLane "sh1 header responder"
+            (Nats.Transport.LeanIn.Service.close handle)
+          let _ ← laneOpResult callerLane "sh1 header caller"
+            (Nats.Transport.LeanIn.Connection.close caller)
+          let _ ← laneOpResult responderLane "sh1 header responder"
+            (Nats.Transport.LeanIn.Connection.close responder)
+          return { name := "sh1-queued-publish-header-merge", holds := false, detail := s!"the service start was refused: {error.message}" }
+        | .ok _responder => do
+          let sub ← shRequireResult "sh1 header"
+            (← laneOpResult callerLane "sh1 header caller"
+              (Nats.Transport.LeanIn.Client.subscribe caller sideSubject))
+          let requestResult ← laneOpResult callerLane "sh1 header caller"
+            (Nats.Transport.LeanIn.Client.request caller requestSubject requestPayload
+              (some shRequestTimeoutMs))
+          let sideMsg ← deliveryWithin callerLane "sh1 header caller" shDeliveryBound sub
+          let ready (rows : List TraceRow) : Bool :=
+            let pubs := publicationsOf rows
+            match requestRowOn rows requestSubject with
+            | some request => match request.reply with
+              | some reply =>
+                pubs.any (fun publication =>
+                    publication.subject == sideSubject && publication.reply.isNone &&
+                      publication.cid != request.cid &&
+                      publication.headerSize == headers.encodedSize &&
+                      publication.size == sideExpected.size) &&
+                  pubs.any (fun publication =>
+                    publication.subject == reply && publication.reply.isNone &&
+                      publication.cid != request.cid && publication.headerSize == 0 &&
+                      publication.size == answerExpected.size)
+              | none => false
+            | none => false
+          let rows ← awaitTraceUntil broker shTraceBoundMs ready
+          let pubs := publicationsOf rows
+          let requestRow := requestRowOn rows requestSubject
+          let sideRows := pubs.filter (fun publication => publication.subject == sideSubject)
+          let answerRows := match requestRow with
+            | some request => match request.reply with
+              | some reply => pubs.filter (fun (publication : Publication) =>
+                  publication.subject == reply)
+              | none => []
+            | none => []
+          let sideRow := sideRows.head?
+          let answerRow := answerRows.head?
+          let requestIndexBound := match requestRow with
+            | some request => request.size == requestPayload.size && request.reply.isSome
+            | none => false
+          let wireBound := match requestRow, sideRow, answerRow with
+            | some request, some side, some answer =>
+              sideRows.length == 1 && answerRows.length == 1 &&
+                side.reply.isNone && side.headerSize == headers.encodedSize &&
+                side.size == sideExpected.size && side.cid != request.cid &&
+                answer.reply.isNone && answer.headerSize == 0 &&
+                answer.size == answerExpected.size && answer.cid == side.cid &&
+                answer.cid != request.cid
+            | _, _, _ => false
+          let sideDelivered := shMessageMatches sideMsg sideSubject (some headers) sideExpected
+          let answerOk := match requestResult with
+            | .ok (.ok msg) => msg.headers == none &&
+                msg.payload.toByteArray == answerExpected
+            | _ => false
+          let _ ← laneOpResult responderLane "sh1 header responder"
+            (Nats.Transport.LeanIn.Service.close handle)
+          let _ ← laneOpResult callerLane "sh1 header caller"
+            (Nats.Transport.LeanIn.Connection.close caller)
+          let _ ← laneOpResult responderLane "sh1 header responder"
+            (Nats.Transport.LeanIn.Connection.close responder)
+          return { name := "sh1-queued-publish-header-merge", holds := sideDelivered && answerOk && wireBound && requestIndexBound, detail := s!"the queued side delivery on {repr sideSubject} carried structured \
+headers {repr (match sideMsg with | some msg => msg.headers | none => none)} and payload \
+{sideExpected.size} bytes matching the request-derived payload = {sideDelivered}; the caller's \
+answer carried no default headers and the request-derived answer bytes = {answerOk}; the \
+parsed trace bound the side HPUB and the answer publication to the request's parsed reply on \
+the responder connection distinct from the request connection = {wireBound && requestIndexBound}" }
+      | _ => throw (IO.userError "SH1 header merge: expected two worker lanes")
+
+private def sh1QueuedPublishSubjectPrefix : IO Relation := do
+  withBroker fun broker => do
+    let prefixValue := "pre"
+    let routeKey := "sh1.prefix.request"
+    let effectiveRouteSubject := prefixValue ++ "." ++ routeKey
+    let sideRaw := "side"
+    let sideSubject := prefixValue ++ ".side"
+    let requestPayload : ByteArray := "sh1-prefix-request".toUTF8
+    let sideSuffix : ByteArray := " | side".toUTF8
+    let answerSuffix : ByteArray := " | answer".toUTF8
+    let sideExpected := requestPayload ++ sideSuffix
+    let answerExpected := requestPayload ++ answerSuffix
+    let handler := shQueuedOneSideHandler effectiveRouteSubject answerSuffix sideRaw sideSuffix
+    let service := shSingleService effectiveRouteSubject handler rfl
+    let config : Nats.Transport.LeanIn.Service.Config :=
+      { clientDefaults := { subjectPrefix := some prefixValue } }
+    let connConfig := shConnectionConfig broker.port "sh1-prefix"
+    withWorkerLanes "SH1 queued publish subject prefix" 2 fun lanes => match lanes with
+      | [responderLane, callerLane] => do
+        let responder ← laneStart responderLane "sh1 prefix responder" connConfig
+        let caller ← laneStart callerLane "sh1 prefix caller" connConfig
+        let handle ← shRequireResult "sh1 prefix"
+          (← laneOpResult responderLane "sh1 prefix responder"
+            (Nats.Transport.LeanIn.Connection.service responder.connection config))
+        let start ← laneOpResult responderLane "sh1 prefix responder"
+          (Nats.Transport.LeanIn.Service.start handle service [routeKey])
+        match start with
+        | .error error => do
+          let _ ← laneOpResult responderLane "sh1 prefix responder"
+            (Nats.Transport.LeanIn.Service.close handle)
+          let _ ← laneOpResult callerLane "sh1 prefix caller"
+            (Nats.Transport.LeanIn.Connection.close caller)
+          let _ ← laneOpResult responderLane "sh1 prefix responder"
+            (Nats.Transport.LeanIn.Connection.close responder)
+          return { name := "sh1-queued-publish-subject-prefix", holds := false, detail := s!"the service start was refused: {error.message}" }
+        | .ok _responder => do
+          let sub ← shRequireResult "sh1 prefix"
+            (← laneOpResult callerLane "sh1 prefix caller"
+              (Nats.Transport.LeanIn.Client.subscribe caller sideSubject))
+          let requestResult ← laneOpResult callerLane "sh1 prefix caller"
+            (Nats.Transport.LeanIn.Client.request caller effectiveRouteSubject requestPayload
+              (some shRequestTimeoutMs))
+          let sideMsg ← deliveryWithin callerLane "sh1 prefix caller" shDeliveryBound sub
+          let ready (rows : List TraceRow) : Bool :=
+            let pubs := publicationsOf rows
+            match requestRowOn rows effectiveRouteSubject with
+            | some request => match request.reply with
+              | some reply =>
+                pubs.any (fun publication =>
+                    publication.subject == sideSubject && publication.reply.isNone &&
+                      publication.cid != request.cid && publication.headerSize == 0 &&
+                      publication.size == sideExpected.size) &&
+                  pubs.any (fun publication =>
+                    publication.subject == reply && publication.reply.isNone &&
+                      publication.cid != request.cid && publication.headerSize == 0 &&
+                      publication.size == answerExpected.size)
+              | none => false
+            | none => false
+          let rows ← awaitTraceUntil broker shTraceBoundMs ready
+          let pubs := publicationsOf rows
+          let requestRow := requestRowOn rows effectiveRouteSubject
+          let sideRows := pubs.filter (fun publication => publication.subject == sideSubject)
+          let rawSideRows := pubs.filter (fun publication => publication.subject == sideRaw)
+          let answerRows := match requestRow with
+            | some request => match request.reply with
+              | some reply => pubs.filter (fun (publication : Publication) =>
+                  publication.subject == reply)
+              | none => []
+            | none => []
+          let sideRow := sideRows.head?
+          let answerRow := answerRows.head?
+          let wireBound := match requestRow, sideRow, answerRow with
+            | some request, some side, some answer =>
+              sideRows.length == 1 && answerRows.length == 1 && rawSideRows.isEmpty &&
+                side.reply.isNone && side.headerSize == 0 &&
+                side.size == sideExpected.size && side.cid != request.cid &&
+                answer.reply.isNone && answer.headerSize == 0 &&
+                answer.size == answerExpected.size && answer.cid == side.cid &&
+                answer.cid != request.cid
+            | _, _, _ => false
+          let sideDelivered := shMessageMatches sideMsg sideSubject none sideExpected
+          let answerOk := match requestResult with
+            | .ok (.ok msg) => msg.headers == none &&
+                msg.payload.toByteArray == answerExpected
+            | _ => false
+          let _ ← laneOpResult responderLane "sh1 prefix responder"
+            (Nats.Transport.LeanIn.Service.close handle)
+          let _ ← laneOpResult callerLane "sh1 prefix caller"
+            (Nats.Transport.LeanIn.Connection.close caller)
+          let _ ← laneOpResult responderLane "sh1 prefix responder"
+            (Nats.Transport.LeanIn.Connection.close responder)
+          return { name := "sh1-queued-publish-subject-prefix", holds := sideDelivered && answerOk && wireBound, detail := s!"the queued publication was delivered on {repr sideSubject} with the \
+request-derived payload = {sideDelivered}; the parsed trace carried it once on that subject \
+under the prefix and no publication on {repr sideRaw}; the answer was published on the \
+caller's parsed unprefixed reply subject and settled the request with its bytes = \
+{wireBound && answerOk}" }
+      | _ => throw (IO.userError "SH1 prefix: expected two worker lanes")
+
+private def sh1QueuedPublicationPrecedesAnswer : IO Relation := do
+  withBroker fun broker => do
+    let requestSubject := "sh1.order.request"
+    let sideA := "sh1.order.side.a"
+    let sideB := "sh1.order.side.b"
+    let requestPayload : ByteArray := "sh1-order-request".toUTF8
+    let sideASuffix : ByteArray := " | side a".toUTF8
+    let sideBSuffix : ByteArray := " | side b".toUTF8
+    let answerSuffix : ByteArray := " | answer".toUTF8
+    let sideAExpected := requestPayload ++ sideASuffix
+    let sideBExpected := requestPayload ++ sideBSuffix
+    let answerExpected := requestPayload ++ answerSuffix
+    let handler := shQueuedTwoSideHandler requestSubject answerSuffix
+      sideA sideASuffix sideB sideBSuffix
+    let service := shSingleService requestSubject handler rfl
+    let config := shConnectionConfig broker.port "sh1-order"
+    withWorkerLanes "SH1 queued publication precedes answer" 2 fun lanes => match lanes with
+      | [responderLane, callerLane] => do
+        let responder ← laneStart responderLane "sh1 order responder" config
+        let caller ← laneStart callerLane "sh1 order caller" config
+        let handle ← shRequireResult "sh1 order"
+          (← laneOpResult responderLane "sh1 order responder"
+            (Nats.Transport.LeanIn.Connection.service responder.connection {}))
+        let start ← laneOpResult responderLane "sh1 order responder"
+          (Nats.Transport.LeanIn.Service.start handle service [requestSubject])
+        match start with
+        | .error error => do
+          let _ ← laneOpResult responderLane "sh1 order responder"
+            (Nats.Transport.LeanIn.Service.close handle)
+          let _ ← laneOpResult callerLane "sh1 order caller"
+            (Nats.Transport.LeanIn.Connection.close caller)
+          let _ ← laneOpResult responderLane "sh1 order responder"
+            (Nats.Transport.LeanIn.Connection.close responder)
+          return { name := "sh1-queued-publication-precedes-answer", holds := false, detail := s!"the service start was refused: {error.message}" }
+        | .ok _responder => do
+          let requestResult ← laneOpResult callerLane "sh1 order caller"
+            (Nats.Transport.LeanIn.Client.request caller requestSubject requestPayload
+              (some shRequestTimeoutMs))
+          let ready (rows : List TraceRow) : Bool :=
+            let pubs := publicationsOf rows
+            match requestRowOn rows requestSubject with
+            | some request => match request.reply with
+              | some reply =>
+                pubs.any (fun publication => publication.subject == sideA) &&
+                  pubs.any (fun publication => publication.subject == sideB) &&
+                  pubs.any (fun publication => publication.subject == reply &&
+                    publication.reply.isNone)
+              | none => false
+            | none => false
+          let rows ← awaitTraceUntil broker shTraceBoundMs ready
+          let pubs := publicationsOf rows
+          let requestRow := requestRowOn rows requestSubject
+          let requestIndex := pubs.findIdx? (fun publication =>
+            publication.subject == requestSubject && publication.reply.isSome)
+          let ordered := match requestRow with
+            | some request => match request.reply with
+              | some reply =>
+                let answerRows := pubs.filter (fun publication =>
+                  publication.subject == reply && publication.reply.isNone)
+                match answerRows.head? with
+                | some answer =>
+                  let sideRowsA := pubs.filter (fun publication =>
+                    publication.subject == sideA && publication.reply.isNone &&
+                      publication.cid == answer.cid &&
+                      publication.size == sideAExpected.size &&
+                      publication.headerSize == 0)
+                  let sideRowsB := pubs.filter (fun publication =>
+                    publication.subject == sideB && publication.reply.isNone &&
+                      publication.cid == answer.cid &&
+                      publication.size == sideBExpected.size &&
+                      publication.headerSize == 0)
+                  let indexA := pubs.findIdx? (fun publication =>
+                    publication.subject == sideA && publication.cid == answer.cid &&
+                      publication.reply.isNone && publication.headerSize == 0 &&
+                      publication.size == sideAExpected.size)
+                  let indexB := pubs.findIdx? (fun publication =>
+                    publication.subject == sideB && publication.cid == answer.cid &&
+                      publication.reply.isNone && publication.headerSize == 0 &&
+                      publication.size == sideBExpected.size)
+                  let indexAnswer := pubs.findIdx? (fun publication =>
+                    publication.subject == reply && publication.cid == answer.cid &&
+                      publication.reply.isNone && publication.headerSize == 0 &&
+                      publication.size == answerExpected.size)
+                  match requestIndex, indexA, indexB, indexAnswer with
+                  | some iRequest, some iSideA, some iSideB, some iAnswer =>
+                    iRequest < iSideA && iSideA < iSideB && iSideB < iAnswer &&
+                      sideRowsA.length == 1 && sideRowsB.length == 1 &&
+                      answerRows.length == 1 && answer.reply.isNone &&
+                      answer.headerSize == 0 && answer.size == answerExpected.size &&
+                      answer.cid != request.cid && request.size == requestPayload.size
+                  | _, _, _, _ => false
+                | none => false
+              | none => false
+            | none => false
+          let answerOk := match requestResult with
+            | .ok (.ok msg) => msg.headers == none &&
+                msg.payload.toByteArray == answerExpected
+            | _ => false
+          let _ ← laneOpResult responderLane "sh1 order responder"
+            (Nats.Transport.LeanIn.Service.close handle)
+          let _ ← laneOpResult callerLane "sh1 order caller"
+            (Nats.Transport.LeanIn.Connection.close caller)
+          let _ ← laneOpResult responderLane "sh1 order responder"
+            (Nats.Transport.LeanIn.Connection.close responder)
+          return { name := "sh1-queued-publication-precedes-answer", holds := ordered && answerOk, detail := s!"the parsed publication order placed the request PUB before exactly \
+one queued publication on {repr sideA} and {repr sideB} and the answer publication on the \
+parsed reply subject on the responder connection = {ordered}; the caller settled with the \
+request-derived answer bytes = {answerOk}" }
+      | _ => throw (IO.userError "SH1 order: expected two worker lanes")
+
+private def sh1ResponderClientDefaults : IO Relation := do
+  withBroker fun broker => do
+    let headers := shHeaderBlock [("X-Default", "yes"), ("X-Dupe", "1"), ("X-Dupe", "2")]
+    let prefixValue := "rp"
+    let config : Nats.Transport.LeanIn.Service.Config :=
+      { clientDefaults := { defaultHeaders := headers,
+                            subjectPrefix := some prefixValue } }
+    let routeKey := "sh1.responder.request"
+    let effectiveRouteSubject := prefixValue ++ "." ++ routeKey
+    let service := shSingleService effectiveRouteSubject
+      (shEchoHandler effectiveRouteSubject " | responder".toUTF8) rfl
+    let subjectResponder := prefixValue ++ ".via-responder"
+    let subjectService := prefixValue ++ ".via-service"
+    let payloadResponder : ByteArray := "sh1-responder-client".toUTF8
+    let payloadService : ByteArray := "sh1-service-client".toUTF8
+    let connConfig := shConnectionConfig broker.port "sh1-responder"
+    withWorkerLanes "SH1 responder client defaults" 2 fun lanes => match lanes with
+      | [responderLane, callerLane] => do
+        let responder ← laneStart responderLane "sh1 responder defaults responder" connConfig
+        let caller ← laneStart callerLane "sh1 responder defaults caller" connConfig
+        let handle ← shRequireResult "sh1 responder defaults"
+          (← laneOpResult responderLane "sh1 responder defaults responder"
+            (Nats.Transport.LeanIn.Connection.service responder.connection config))
+        let start ← laneOpResult responderLane "sh1 responder defaults responder"
+          (Nats.Transport.LeanIn.Service.start handle service [routeKey])
+        match start with
+        | .error error => do
+          let _ ← laneOpResult responderLane "sh1 responder defaults responder"
+            (Nats.Transport.LeanIn.Service.close handle)
+          let _ ← laneOpResult callerLane "sh1 responder defaults caller"
+            (Nats.Transport.LeanIn.Connection.close caller)
+          let _ ← laneOpResult responderLane "sh1 responder defaults responder"
+            (Nats.Transport.LeanIn.Connection.close responder)
+          return { name := "sh1-responder-client-defaults", holds := false, detail := s!"the service start was refused: {error.message}" }
+        | .ok running => do
+          let subResponder ← shRequireResult "sh1 responder defaults"
+            (← laneOpResult callerLane "sh1 responder defaults caller"
+              (Nats.Transport.LeanIn.Client.subscribe caller subjectResponder))
+          let subService ← shRequireResult "sh1 responder defaults"
+            (← laneOpResult callerLane "sh1 responder defaults caller"
+              (Nats.Transport.LeanIn.Client.subscribe caller subjectService))
+          let publishResponder ← laneOpResult responderLane "sh1 responder defaults responder"
+            (Nats.Transport.LeanIn.Client.publish
+              (Nats.Transport.LeanIn.Service.Responder.client running)
+              "via-responder" payloadResponder)
+          let publishService ← laneOpResult responderLane "sh1 responder defaults responder"
+            (Nats.Transport.LeanIn.Client.publish
+              (Nats.Transport.LeanIn.Service.client handle) "via-service" payloadService)
+          let msgResponder ← deliveryWithin callerLane "sh1 responder defaults caller"
+            shDeliveryBound subResponder
+          let msgService ← deliveryWithin callerLane "sh1 responder defaults caller"
+            shDeliveryBound subService
+          let configOk :=
+            shServiceDefaultsMatch (Nats.Transport.LeanIn.Service.config handle) headers
+              (some prefixValue) &&
+            shClientDefaultsMatch
+              (Nats.Transport.LeanIn.Client.config (Nats.Transport.LeanIn.Service.client handle))
+              headers (some prefixValue) &&
+            shClientDefaultsMatch
+              (Nats.Transport.LeanIn.Client.config
+                (Nats.Transport.LeanIn.Service.Responder.client running))
+              headers (some prefixValue)
+          let deliveryResponder := shMessageMatches msgResponder subjectResponder
+            (some headers) payloadResponder
+          let deliveryService := shMessageMatches msgService subjectService
+            (some headers) payloadService
+          let _ ← laneOpResult responderLane "sh1 responder defaults responder"
+            (Nats.Transport.LeanIn.Service.close handle)
+          let closedPublish ← laneOpResult responderLane "sh1 responder defaults responder"
+            (Nats.Transport.LeanIn.Client.publish
+              (Nats.Transport.LeanIn.Service.Responder.client running)
+              "via-responder-closed" payloadResponder)
+          let _ ← laneOpResult callerLane "sh1 responder defaults caller"
+            (Nats.Transport.LeanIn.Connection.close caller)
+          let _ ← laneOpResult responderLane "sh1 responder defaults responder"
+            (Nats.Transport.LeanIn.Connection.close responder)
+          return { name := "sh1-responder-client-defaults", holds := publishResponder.isOk && publishService.isOk && configOk &&
+              deliveryResponder && deliveryService && shHandleClosed closedPublish, detail := s!"Responder.client and Service.client published with the handle's \
+default headers and prefix: structured deliveries bound to {repr subjectResponder}/\
+{repr subjectService} with the expected header blocks = {deliveryResponder}/{deliveryService}; \
+Service.config and both client configs matched the handle defaults = {configOk}; the \
+Responder.client handle was the internal client closed with the service = \
+{shHandleClosed closedPublish}" }
+      | _ => throw (IO.userError "SH1 responder client defaults: expected two worker lanes")
+
+/-! ### SH2: worker binding, one connection per worker and Service lifecycle -/
+
+private def sh2ServiceCreateUnboundRefused : IO Relation := do
+  withPeerHost "SH2 create unbound" fun _ host peer => do
+    let config := shConnectionConfig peer.port "sh2-create-unbound"
+    withWorkerLanes "SH2 create unbound" 1 fun lanes => match lanes with
+      | [lane] => do
+        let session ← laneStart lane "sh2 create unbound" config
+        let unbound ← shRunUnderUnbound "SH2 create unbound" lane
+          (Nats.Transport.LeanIn.Connection.service session.connection {})
+        let refused := shWorkerUnbound unbound
+        let control ← laneOpResult lane "sh2 create unbound control"
+          (Nats.Transport.LeanIn.Connection.service session.connection {})
+        let controlOk ← match control with
+          | .ok handle => do
+            let defaults : Nats.Transport.LeanIn.Client.Config := {}
+            let serviceConfig := Nats.Transport.LeanIn.Service.config handle
+            let configOk :=
+              serviceConfig.clientDefaults.defaultHeaders == defaults.defaultHeaders &&
+                serviceConfig.clientDefaults.defaultRequestTimeoutMs ==
+                  defaults.defaultRequestTimeoutMs &&
+                serviceConfig.clientDefaults.defaultSubscriptionOptions ==
+                  defaults.defaultSubscriptionOptions &&
+                serviceConfig.clientDefaults.subjectPrefix == defaults.subjectPrefix &&
+                serviceConfig.subscriptionOptions == ({} : Nats.Options) &&
+                serviceConfig.queueGroup == none
+            let closeResult ← laneOpResult lane "sh2 create unbound control"
+              (Nats.Transport.LeanIn.Service.close handle)
+            pure (configOk && closeResult.isOk)
+          | .error _ => pure false
+        let events ← peer.events
+        let accepted := (peerConnectCids events).length
+        let _ ← laneOpResult lane "sh2 create unbound"
+          (Nats.Transport.LeanIn.Connection.close session.connection)
+        return { name := "sh2-service-create-unbound-refused", holds := refused && controlOk && accepted == 1, detail := s!"Connection.service under an unbound Task.Ctx returned \
+{shWorkerUnbound unbound}; the owning-lane control created a handle with default config and \
+closed it = {controlOk}; the peer accepted {accepted} connection(s)" }
+      | _ => throw (IO.userError "SH2 create unbound: expected one worker lane")
+
+private def sh2ServiceCreateWrongWorkerRefused : IO Relation := do
+  withPeerHost "SH2 create wrong worker" fun _ host peer => do
+    let config := shConnectionConfig peer.port "sh2-create-wrong"
+    withWorkerLanes "SH2 create wrong worker" 2 fun lanes => match lanes with
+      | [laneA, laneB] => do
+        let session ← laneStart laneA "sh2 create wrong worker A" config
+        let wrong ← laneOpResult laneB "sh2 create wrong worker B"
+          (Nats.Transport.LeanIn.Connection.service session.connection {})
+        let refused := shWrongWorker wrong
+        let control ← laneOpResult laneA "sh2 create wrong worker control"
+          (Nats.Transport.LeanIn.Connection.service session.connection {})
+        let controlOk ← match control with
+          | .ok handle => do
+            let closeResult ← laneOpResult laneA "sh2 create wrong worker control"
+              (Nats.Transport.LeanIn.Service.close handle)
+            pure closeResult.isOk
+          | .error _ => pure false
+        let events ← peer.events
+        let accepted := (peerConnectCids events).length
+        let _ ← laneOpResult laneA "sh2 create wrong worker A"
+          (Nats.Transport.LeanIn.Connection.close session.connection)
+        return { name := "sh2-service-create-wrong-worker-refused", holds := refused && controlOk && accepted == 1, detail := s!"Connection.service on worker B for worker A's connection returned \
+wrongWorker = {refused}; the owning-lane control created and closed a handle = {controlOk}; \
+the peer accepted {accepted} connection(s)" }
+      | _ => throw (IO.userError "SH2 create wrong worker: expected two worker lanes")
+
+private def sh2ServiceOperationWrongWorkerRefused : IO Relation := do
+  withPeerHost "SH2 operation wrong worker" fun hooks host peer => do
+    let config := shConnectionConfig peer.port "sh2-op-wrong"
+    withWorkerLanes "SH2 operation wrong worker" 2 fun lanes => match lanes with
+      | [laneA, laneB] => do
+        let session ← laneStart laneA "sh2 op wrong worker A" config
+        let handle ← shRequireResult "sh2 op wrong worker"
+          (← laneOpResult laneA "sh2 op wrong worker A"
+            (Nats.Transport.LeanIn.Connection.service session.connection {}))
+        let routeSubject := "sh2.op.wrong.route"
+        let routePayload : ByteArray := "sh2-op-wrong-request".toUTF8
+        let routeSuffix : ByteArray := " | wrong-op".toUTF8
+        let routeReply := "sh2.op.wrong.reply"
+        let service := shSingleService routeSubject
+          (shEchoHandler routeSubject routeSuffix) rfl
+        let wrongStart ← laneOpResult laneB "sh2 op wrong worker B"
+          (Nats.Transport.LeanIn.Service.start handle service [routeSubject])
+        let wrongDrain ← laneOpResult laneB "sh2 op wrong worker B"
+          (Nats.Transport.LeanIn.Service.drain handle)
+        let eventsAttempts ← peer.events
+        let noSubAfterAttempts := shPeerSubCount eventsAttempts routeSubject == 0
+        let attemptCid := (peerConnectCids eventsAttempts).head?
+        let noEofAfterAttempts := match attemptCid with
+          | some cid => !shPeerEof eventsAttempts cid
+          | none => false
+        let acceptedAttempts := (peerConnectCids eventsAttempts).length
+        let controlStart ← laneOpResult laneA "sh2 op wrong worker A"
+          (Nats.Transport.LeanIn.Service.start handle service [routeSubject])
+        let (controlAnswered, drainSub, drainOkResult) ← match controlStart with
+          | .error _ => pure (false, none, none)
+          | .ok _responder => do
+            let eventsSub ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+              (fun events => (shPeerSubFor events routeSubject).isSome)
+            let subRow := shPeerSubFor eventsSub routeSubject
+            let delivered ← shPeerDeliver host "sh2 op wrong worker" peer hooks
+              routeSubject routeReply routePayload ((← IO.monoMsNow) + shEventBound)
+            let expected := routePayload ++ routeSuffix
+            let eventsAns ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+              (fun events => shPeerPubMatches events routeReply expected)
+            let answered := delivered && shPeerPubMatches eventsAns routeReply expected
+            let drainResult ← laneOpResult laneA "sh2 op wrong worker A"
+              (Nats.Transport.LeanIn.Service.drain handle)
+            pure (answered, subRow, some drainResult)
+        let eventsFinal ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+          (fun events => match drainSub, drainOkResult with
+            | some sub, some (.ok ()) => shPeerUnsubbed events sub.cid sub.sid
+            | _, _ => false)
+        let drainUnsub := match drainSub, drainOkResult with
+          | some sub, some (.ok ()) => shPeerUnsubbed eventsFinal sub.cid sub.sid
+          | _, _ => false
+        let finalSubCount := shPeerSubCount eventsFinal routeSubject
+        let acceptedFinal := (peerConnectCids eventsFinal).length
+        let finalCid := (peerConnectCids eventsFinal).head?
+        let noEofFinal := match finalCid with
+          | some cid => !shPeerEof eventsFinal cid
+          | none => false
+        let _ ← laneOpResult laneA "sh2 op wrong worker A"
+          (Nats.Transport.LeanIn.Connection.close session.connection)
+        return { name := "sh2-service-operation-wrong-worker-refused", holds := shWrongWorker wrongStart && shWrongWorker wrongDrain &&
+            noSubAfterAttempts && noEofAfterAttempts && acceptedAttempts == 1 &&
+            controlStart.isOk && controlAnswered && drainUnsub && finalSubCount == 1 &&
+            acceptedFinal == 1 && noEofFinal, detail := s!"worker B's start returned wrongWorker = {shWrongWorker wrongStart} and \
+drain returned wrongWorker = {shWrongWorker wrongDrain}; peer SUBs for the route after the \
+attempts = {shPeerSubCount eventsAttempts routeSubject}; owning-lane control start = \
+{controlStart.isOk}, answered = {controlAnswered}, drain unsubscribed its route sid = \
+{drainUnsub}; final route SUBs = {finalSubCount} on {acceptedFinal} accepted connection(s) \
+with no end event = {noEofFinal}" }
+      | _ => throw (IO.userError "SH2 op wrong worker: expected two worker lanes")
+
+private def sh2ServiceOperationUnboundRefused : IO Relation := do
+  withPeerHost "SH2 operation unbound" fun hooks host peer => do
+    let config := shConnectionConfig peer.port "sh2-op-unbound"
+    withWorkerLanes "SH2 operation unbound" 1 fun lanes => match lanes with
+      | [lane] => do
+        let session ← laneStart lane "sh2 op unbound" config
+        let handle ← shRequireResult "sh2 op unbound"
+          (← laneOpResult lane "sh2 op unbound"
+            (Nats.Transport.LeanIn.Connection.service session.connection {}))
+        let routeSubject := "sh2.op.unbound.route"
+        let routePayload : ByteArray := "sh2-op-unbound-request".toUTF8
+        let routeSuffix : ByteArray := " | unbound-op".toUTF8
+        let routeReply := "sh2.op.unbound.reply"
+        let service := shSingleService routeSubject
+          (shEchoHandler routeSubject routeSuffix) rfl
+        let unbound ← shRunUnderUnbound "SH2 op unbound" lane
+          (Nats.Transport.LeanIn.Service.start handle service [routeSubject])
+        let refused := shWorkerUnbound unbound
+        let eventsAttempts ← peer.events
+        let noSubAfterAttempts := shPeerSubCount eventsAttempts routeSubject == 0
+        let controlStart ← laneOpResult lane "sh2 op unbound"
+          (Nats.Transport.LeanIn.Service.start handle service [routeSubject])
+        let (controlAnswered, drainSub) ← match controlStart with
+          | .error _ => pure (false, none)
+          | .ok _responder => do
+            let eventsSub ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+              (fun events => (shPeerSubFor events routeSubject).isSome)
+            let subRow := shPeerSubFor eventsSub routeSubject
+            let delivered ← shPeerDeliver host "sh2 op unbound" peer hooks
+              routeSubject routeReply routePayload ((← IO.monoMsNow) + shEventBound)
+            let expected := routePayload ++ routeSuffix
+            let eventsAns ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+              (fun events => shPeerPubMatches events routeReply expected)
+            let answered := delivered && shPeerPubMatches eventsAns routeReply expected
+            pure (answered, subRow)
+        let drainResult ← laneOpResult lane "sh2 op unbound"
+          (Nats.Transport.LeanIn.Service.drain handle)
+        let eventsFinal ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+          (fun events => match drainSub with
+            | some sub => shPeerUnsubbed events sub.cid sub.sid
+            | none => false)
+        let drainUnsub := match drainSub with
+          | some sub => shPeerUnsubbed eventsFinal sub.cid sub.sid
+          | none => false
+        let finalSubCount := shPeerSubCount eventsFinal routeSubject
+        let _ ← laneOpResult lane "sh2 op unbound"
+          (Nats.Transport.LeanIn.Connection.close session.connection)
+        return { name := "sh2-service-operation-unbound-refused", holds := refused && noSubAfterAttempts && controlStart.isOk &&
+            controlAnswered && drainResult.isOk && drainUnsub && finalSubCount == 1, detail := s!"Service.start under an unbound Task.Ctx returned workerUnbound = \
+{refused}; peer SUBs after that attempt = {shPeerSubCount eventsAttempts routeSubject}; the \
+owning-lane control start = {controlStart.isOk} registered its route, answered = \
+{controlAnswered}, and drained with UNSUB = {drainUnsub}; final route SUBs = {finalSubCount}" }
+      | _ => throw (IO.userError "SH2 op unbound: expected one worker lane")
+
+private def sh2ServiceClosedRefused : IO Relation := do
+  withPeerHost "SH2 closed refused" fun hooks host peer => do
+    let config := shConnectionConfig peer.port "sh2-closed"
+    withWorkerLanes "SH2 closed refused" 1 fun lanes => match lanes with
+      | [lane] => do
+        let session ← laneStart lane "sh2 closed refused" config
+        let drainRoute := "sh2.closed.drain.route"
+        let closeRoute := "sh2.closed.close.route"
+        let freshDrain := "sh2.closed.drain.fresh"
+        let freshClose := "sh2.closed.close.fresh"
+        let controlRoute := "sh2.closed.control.route"
+        let handlerDrain := shEchoHandler drainRoute " | drain".toUTF8
+        let handlerClose := shEchoHandler closeRoute " | close".toUTF8
+        let handlerControl := shEchoHandler controlRoute " | control".toUTF8
+        let handleDrain ← shRequireResult "sh2 closed"
+          (← laneOpResult lane "sh2 closed"
+            (Nats.Transport.LeanIn.Connection.service session.connection {}))
+        let handleClose ← shRequireResult "sh2 closed"
+          (← laneOpResult lane "sh2 closed"
+            (Nats.Transport.LeanIn.Connection.service session.connection {}))
+        let _ ← shRequireResult "sh2 closed"
+          (← laneOpResult lane "sh2 closed"
+            (Nats.Transport.LeanIn.Service.start handleDrain
+              (shSingleService drainRoute handlerDrain rfl) [drainRoute]))
+        let _ ← shRequireResult "sh2 closed"
+          (← laneOpResult lane "sh2 closed"
+            (Nats.Transport.LeanIn.Service.start handleClose
+              (shSingleService closeRoute handlerClose rfl) [closeRoute]))
+        let eventsSubs ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+          (fun events => (shPeerSubFor events drainRoute).isSome &&
+            (shPeerSubFor events closeRoute).isSome)
+        let drainSub := shPeerSubFor eventsSubs drainRoute
+        let closeSub := shPeerSubFor eventsSubs closeRoute
+        let drainResult ← laneOpResult lane "sh2 closed"
+          (Nats.Transport.LeanIn.Service.drain handleDrain)
+        let closeResult ← laneOpResult lane "sh2 closed"
+          (Nats.Transport.LeanIn.Service.close handleClose)
+        let _ ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+          (fun events => match drainSub, closeSub with
+            | some a, some b => shPeerUnsubbed events a.cid a.sid &&
+                shPeerUnsubbed events b.cid b.sid
+            | _, _ => false)
+        let drainPostStart ← laneOpResult lane "sh2 closed"
+          (Nats.Transport.LeanIn.Service.start handleDrain
+            (shSingleService freshDrain (shEchoHandler freshDrain " | fresh".toUTF8) rfl)
+            [freshDrain])
+        let drainPostDrain ← laneOpResult lane "sh2 closed"
+          (Nats.Transport.LeanIn.Service.drain handleDrain)
+        let drainPostClose ← laneOpResult lane "sh2 closed"
+          (Nats.Transport.LeanIn.Service.close handleDrain)
+        let closePostStart ← laneOpResult lane "sh2 closed"
+          (Nats.Transport.LeanIn.Service.start handleClose
+            (shSingleService freshClose (shEchoHandler freshClose " | fresh".toUTF8) rfl)
+            [freshClose])
+        let closePostDrain ← laneOpResult lane "sh2 closed"
+          (Nats.Transport.LeanIn.Service.drain handleClose)
+        let closePostClose ← laneOpResult lane "sh2 closed"
+          (Nats.Transport.LeanIn.Service.close handleClose)
+        let controlHandle ← shRequireResult "sh2 closed"
+          (← laneOpResult lane "sh2 closed"
+            (Nats.Transport.LeanIn.Connection.service session.connection {}))
+        let controlStart ← laneOpResult lane "sh2 closed"
+          (Nats.Transport.LeanIn.Service.start controlHandle
+            (shSingleService controlRoute handlerControl rfl) [controlRoute])
+        let _ ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+          (fun events => (shPeerSubFor events controlRoute).isSome)
+        let events ← shPollPeerQuiet peer 100
+        let unsubsOk := match drainSub, closeSub with
+          | some a, some b => shPeerUnsubbed events a.cid a.sid &&
+              shPeerUnsubbed events b.cid b.sid
+          | _, _ => false
+        let countsOk := shPeerSubCount events drainRoute == 1 &&
+          shPeerSubCount events closeRoute == 1 &&
+          shPeerSubCount events freshDrain == 0 &&
+          shPeerSubCount events freshClose == 0 &&
+          shPeerSubCount events controlRoute == 1
+        let finalCid := (peerConnectCids events).head?
+        let noEof := match finalCid with
+          | some cid => !shPeerEof events cid
+          | none => false
+        let _ ← laneOpResult lane "sh2 closed"
+          (Nats.Transport.LeanIn.Service.close controlHandle)
+        let _ ← laneOpResult lane "sh2 closed"
+          (Nats.Transport.LeanIn.Connection.close session.connection)
+        return { name := "sh2-service-closed-refused", holds := drainResult.isOk && closeResult.isOk &&
+            shOkUnit drainPostClose && shOkUnit closePostClose &&
+            shHandleClosed drainPostStart && shHandleClosed drainPostDrain &&
+            shHandleClosed closePostStart && shHandleClosed closePostDrain &&
+            controlStart.isOk && unsubsOk && countsOk && noEof, detail := s!"after drain: start refused handleClosed = \
+{shHandleClosed drainPostStart}, repeated drain refused handleClosed = \
+{shHandleClosed drainPostDrain}, close succeeded = {shOkUnit drainPostClose}; after close: \
+start refused handleClosed = {shHandleClosed closePostStart}, drain refused handleClosed = \
+{shHandleClosed closePostDrain}, repeated close succeeded = {shOkUnit closePostClose}; route \
+UNSUBs = {unsubsOk}; SUB counts (drain/close/fresh/fresh/control) = \
+{shPeerSubCount events drainRoute}/{shPeerSubCount events closeRoute}/\
+{shPeerSubCount events freshDrain}/{shPeerSubCount events freshClose}/\
+{shPeerSubCount events controlRoute}; control start = {controlStart.isOk}; no connection end \
+= {noEof}" }
+      | _ => throw (IO.userError "SH2 closed refused: expected one worker lane")
+
+private def sh2OneConnectionPerWorkerServe : IO Relation := do
+  withBroker fun broker => do
+    let markerR := "sh2.serve.marker.r"
+    let markerC := "sh2.serve.marker.c"
+    let markerPayload : ByteArray := "sh2-serve-marker".toUTF8
+    let serviceSubject := "sh2.serve.subject"
+    let requestPayload : ByteArray := "sh2-serve-request".toUTF8
+    let answerSuffix : ByteArray := " | served".toUTF8
+    let expectedAnswer := requestPayload ++ answerSuffix
+    let configR := shConnectionConfig broker.port "sh2-serve-r"
+    let configC := shConnectionConfig broker.port "sh2-serve-c"
+    withWorkerLanes "SH2 one connection per worker" 2 fun lanes => match lanes with
+      | [responderLane, callerLane] => do
+        let responder ← laneStart responderLane "sh2 serve responder" configR
+        let caller ← laneStart callerLane "sh2 serve caller" configC
+        let _ ← laneOpResult responderLane "sh2 serve responder"
+          (Nats.Transport.LeanIn.Client.publish responder.client markerR markerPayload)
+        let _ ← laneOpResult responderLane "sh2 serve responder"
+          (Nats.Transport.LeanIn.Connection.flush responder.connection 5000)
+        let _ ← laneOpResult callerLane "sh2 serve caller"
+          (Nats.Transport.LeanIn.Client.publish caller.client markerC markerPayload)
+        let _ ← laneOpResult callerLane "sh2 serve caller"
+          (Nats.Transport.LeanIn.Connection.flush caller.connection 5000)
+        let handle ← shRequireResult "sh2 serve"
+          (← laneOpResult responderLane "sh2 serve responder"
+            (Nats.Transport.LeanIn.Connection.service responder.connection {}))
+        let start ← laneOpResult responderLane "sh2 serve responder"
+          (Nats.Transport.LeanIn.Service.start handle
+            (shSingleService serviceSubject
+              (shEchoHandler serviceSubject answerSuffix) rfl) [serviceSubject])
+        match start with
+        | .error error => do
+          let _ ← laneOpResult responderLane "sh2 serve responder"
+            (Nats.Transport.LeanIn.Service.close handle)
+          let _ ← laneOpResult callerLane "sh2 serve caller"
+            (Nats.Transport.LeanIn.Connection.close caller)
+          let _ ← laneOpResult responderLane "sh2 serve responder"
+            (Nats.Transport.LeanIn.Connection.close responder)
+          return { name := "sh2-one-connection-per-worker-client-request-service-serve", holds := false, detail := s!"the service start was refused: {error.message}" }
+        | .ok _responder => do
+          let requestResult ← laneOpResult callerLane "sh2 serve caller"
+            (Nats.Transport.LeanIn.Client.request caller serviceSubject requestPayload
+              (some shRequestTimeoutMs))
+          let ready (rows : List TraceRow) : Bool :=
+            (traceMarkerCid rows markerR).isSome &&
+              (traceMarkerCid rows markerC).isSome &&
+              !(subscriptionRowsFor rows serviceSubject).isEmpty &&
+              match requestRowOn rows serviceSubject with
+              | some request => match request.reply with
+                | some reply => (publicationsOf rows).any (fun publication =>
+                    publication.subject == reply && publication.reply.isNone)
+                | none => false
+              | none => false
+          let rows ← awaitTraceUntil broker shTraceBoundMs ready
+          let accepted := connectRows rows
+          let rCid := traceMarkerCid rows markerR
+          let cCid := traceMarkerCid rows markerC
+          let connectionsOk := accepted.length == 2 &&
+            match rCid, cCid with
+            | some r, some c => r != c &&
+                accepted.any (fun row => row.cid == r) &&
+                accepted.any (fun row => row.cid == c)
+            | _, _ => false
+          let subs := subscriptionRowsFor rows serviceSubject
+          let subOk := match rCid with
+            | some r => subs.length == 1 &&
+                subs.all (fun row => row.cid == r && row.queueGroup.isNone)
+            | none => false
+          let requestRow := requestRowOn rows serviceSubject
+          let requestOk := match requestRow, cCid with
+            | some request, some c => request.cid == c &&
+                request.size == requestPayload.size && request.reply.isSome
+            | _, _ => false
+          let answerRows := match requestRow with
+            | some request => match request.reply with
+              | some reply => (publicationsOf rows).filter (fun (publication : Publication) =>
+                  publication.subject == reply)
+              | none => []
+            | none => []
+          let answerOk := match requestRow, answerRows.head?, rCid with
+            | some request, some answer, some r =>
+              answerRows.length == 1 && answer.reply.isNone &&
+                answer.cid == r && answer.cid != request.cid &&
+                answer.headerSize == 0 && answer.size == expectedAnswer.size
+            | _, _, _ => false
+          let callerOk := match requestResult with
+            | .ok (.ok msg) => msg.headers == none &&
+                msg.payload.toByteArray == expectedAnswer
+            | _ => false
+          let _ ← laneOpResult responderLane "sh2 serve responder"
+            (Nats.Transport.LeanIn.Service.close handle)
+          let _ ← laneOpResult callerLane "sh2 serve caller"
+            (Nats.Transport.LeanIn.Connection.close caller)
+          let _ ← laneOpResult responderLane "sh2 serve responder"
+            (Nats.Transport.LeanIn.Connection.close responder)
+          return { name := "sh2-one-connection-per-worker-client-request-service-serve", holds := start.isOk && connectionsOk && subOk && requestOk && answerOk &&
+              callerOk, detail := s!"accepted connections = {accepted.length} with marker connections \
+{repr (rCid, cCid)} = {connectionsOk}; the one service SUB is on the responder connection = \
+{subOk}; the request PUB is on the caller connection = {requestOk}; the answer PUB is on the \
+responder connection at the parsed reply with the handler's bytes = {answerOk}; the caller \
+settled with those exact bytes = {callerOk}" }
+      | _ => throw (IO.userError "SH2 serve: expected two worker lanes")
+
+private def sh2DrainWaitsAcceptedWork : IO Relation := do
+  withPeerHost "SH2 drain waits" fun hooks host peer => do
+    let config := shConnectionConfig peer.port "sh2-drain-waits"
+    withWorkerLanes "SH2 drain waits" 1 fun lanes => match lanes with
+      | [lane] => do
+        let session ← laneStart lane "sh2 drain waits" config
+        let handle ← shRequireResult "sh2 drain waits"
+          (← laneOpResult lane "sh2 drain waits"
+            (Nats.Transport.LeanIn.Connection.service session.connection {}))
+        let gate ← newTask Unit
+        let entered ← newTask Unit
+        let entries ← IO.mkRef 0
+        let controls : NatsTransportLeanInTest.ServicePeers.DrainControls :=
+          { gate, entered, entries }
+        let _ ← shRequireResult "sh2 drain waits"
+          (← laneOpResult lane "sh2 drain waits"
+            (Nats.Transport.LeanIn.Service.startMachine handle controls
+              [NatsTransportLeanInTest.ServicePeers.drainBundle]
+              [NatsTransportLeanInTest.ServicePeers.drainSubject]))
+        let siblingHandle ← shRequireResult "sh2 drain waits"
+          (← laneOpResult lane "sh2 drain waits"
+            (Nats.Transport.LeanIn.Connection.service session.connection {}))
+        let siblingSubject := "sh2.drain.sibling"
+        let siblingReply := "sh2.drain.sibling.reply"
+        let siblingPayload : ByteArray := "sh2-drain-sibling".toUTF8
+        let siblingSuffix : ByteArray := " | sibling".toUTF8
+        let siblingExpected := siblingPayload ++ siblingSuffix
+        let _ ← shRequireResult "sh2 drain waits"
+          (← laneOpResult lane "sh2 drain waits"
+            (Nats.Transport.LeanIn.Service.start siblingHandle
+              (shSingleService siblingSubject
+                (shEchoHandler siblingSubject siblingSuffix) rfl) [siblingSubject]))
+        let eventsSubs ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+          (fun events => (shPeerSubFor events
+              NatsTransportLeanInTest.ServicePeers.drainSubject).isSome &&
+            (shPeerSubFor events siblingSubject).isSome)
+        let drainSub := shPeerSubFor eventsSubs
+          NatsTransportLeanInTest.ServicePeers.drainSubject
+        let _ ← shPeerDeliver host "sh2 drain waits" peer hooks
+          NatsTransportLeanInTest.ServicePeers.drainSubject
+          NatsTransportLeanInTest.ServicePeers.drainReply
+          NatsTransportLeanInTest.ServicePeers.drainPayload
+          ((← IO.monoMsNow) + shEventBound)
+        let enteredOk ← match ← awaitTaskBefore (shEventBound) controls.entered with
+          | some () => pure true
+          | none => pure false
+        let gateHeld ← do
+          let value ← LeanIn.Task.Join.value? controls.gate.cell
+          pure value.isNone
+        let (drainTask, drainPending) ← laneRun lane "sh2 drain waits" (fun _ =>
+          liftA (singleStepContinuation
+            (Nats.Transport.LeanIn.Service.drain handle)))
+        let eventsHeld ← peer.events
+        let noAnswerWhileHeld := !peerPublicationExistsOn eventsHeld
+          NatsTransportLeanInTest.ServicePeers.drainReply
+        let siblingDelivered ← shPeerDeliver host "sh2 drain waits" peer hooks
+          siblingSubject siblingReply siblingPayload ((← IO.monoMsNow) + shEventBound)
+        let eventsSibling ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+          (fun events => shPeerPubMatches events siblingReply siblingExpected)
+        let siblingWhileHeld := siblingDelivered &&
+          shPeerPubMatches eventsSibling siblingReply siblingExpected
+        LeanIn.Task.Join.resolve controls.gate.cell (Runtime.sharedPush lane.executor) ()
+        let drainResult ← awaitTaskBefore (offsetMs shDrainBound) drainTask
+        let expectedAnswer := NatsTransportLeanInTest.ServicePeers.drainPayload ++
+          NatsTransportLeanInTest.ServicePeers.drainAnswerSuffix
+        let eventsAfter ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+          (fun events => shPeerPubMatches events
+              NatsTransportLeanInTest.ServicePeers.drainReply expectedAnswer &&
+            match drainSub with
+            | some sub => shPeerUnsubbed events sub.cid sub.sid
+            | none => false)
+        let drainOk := match drainResult with
+          | some (.ok ()) => true
+          | _ => false
+        let answerWritten := shPeerPubMatches eventsAfter
+          NatsTransportLeanInTest.ServicePeers.drainReply expectedAnswer
+        let withdrawn := match drainSub with
+          | some sub => shPeerUnsubbed eventsAfter sub.cid sub.sid
+          | none => false
+        let flushResult ← laneOpResult lane "sh2 drain waits"
+          (Nats.Transport.LeanIn.Connection.flush session.connection 5000)
+        let eventsFinal ← peer.events
+        let cid := match drainSub with
+          | some sub => some sub.cid
+          | none => (peerConnectCids eventsFinal).head?
+        let noEof := match cid with
+          | some actual => !shPeerEof eventsFinal actual
+          | none => false
+        let _ ← laneOpResult lane "sh2 drain waits"
+          (Nats.Transport.LeanIn.Service.close siblingHandle)
+        let _ ← laneOpResult lane "sh2 drain waits"
+          (Nats.Transport.LeanIn.Connection.close session.connection)
+        return { name := "sh2-drain-waits-accepted-work", holds := enteredOk && gateHeld && drainPending && noAnswerWhileHeld &&
+            siblingWhileHeld && drainOk && answerWritten && withdrawn &&
+            flushResult.isOk && noEof, detail := s!"the accepted handler entered = {enteredOk} and its gate remained held \
+= {gateHeld}; the drain's continuation stayed pending while held = {drainPending}; no answer \
+publication appeared before release = {noAnswerWhileHeld}; the sibling handle answered a \
+peer-delivered request while the drain was pending = {siblingWhileHeld}; after release the \
+drain returned ok = {drainOk} with the answer publication = {answerWritten} and matching route \
+UNSUB = {withdrawn}; the connection flush succeeded = {flushResult.isOk} with no end event = \
+{noEof}" }
+      | _ => throw (IO.userError "SH2 drain waits: expected one worker lane")
+
+private def sh2DrainReleasesOnlyServiceRegistrations : IO Relation := do
+  withPeerHost "SH2 drain releases registrations" fun hooks host peer => do
+    let config := shConnectionConfig peer.port "sh2-drain-releases"
+    withWorkerLanes "SH2 drain releases" 1 fun lanes => match lanes with
+      | [lane] => do
+        let session ← laneStart lane "sh2 drain releases" config
+        let serviceHandle ← shRequireResult "sh2 drain releases"
+          (← laneOpResult lane "sh2 drain releases"
+            (Nats.Transport.LeanIn.Connection.service session.connection {}))
+        let subjectA := "sh2.drain.releases.a"
+        let subjectB := "sh2.drain.releases.b"
+        let _ ← shRequireResult "sh2 drain releases"
+          (← laneOpResult lane "sh2 drain releases"
+            (Nats.Transport.LeanIn.Service.start serviceHandle
+              (shSingleService subjectA (shEchoHandler subjectA " | a".toUTF8) rfl)
+              [subjectA]))
+        let _ ← shRequireResult "sh2 drain releases"
+          (← laneOpResult lane "sh2 drain releases"
+            (Nats.Transport.LeanIn.Service.start serviceHandle
+              (shSingleService subjectB (shEchoHandler subjectB " | b".toUTF8) rfl)
+              [subjectB]))
+        let siblingHandle ← shRequireResult "sh2 drain releases"
+          (← laneOpResult lane "sh2 drain releases"
+            (Nats.Transport.LeanIn.Connection.client session.connection {}))
+        let siblingSubject := "sh2.drain.releases.sibling"
+        let siblingReply := "sh2.drain.releases.sibling.reply"
+        let scriptedPayload : ByteArray := "sh2-drain-releases-scripted".toUTF8
+        let subscription ← shRequireResult "sh2 drain releases"
+          (← laneOpResult lane "sh2 drain releases"
+            (Nats.Transport.LeanIn.Client.subscribe siblingHandle siblingSubject))
+        let eventsSubs ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+          (fun events => (shPeerSubFor events subjectA).isSome &&
+            (shPeerSubFor events subjectB).isSome &&
+            (shPeerSubFor events siblingSubject).isSome)
+        let subA := shPeerSubFor eventsSubs subjectA
+        let subB := shPeerSubFor eventsSubs subjectB
+        let siblingSub := shPeerSubFor eventsSubs siblingSubject
+        let internalBefore := "sh2.drain.releases.internal.before"
+        let internalBeforePayload : ByteArray := "sh2-drain-internal-before".toUTF8
+        let internalBeforeResult ← laneOpResult lane "sh2 drain releases"
+          (Nats.Transport.LeanIn.Client.publish (Nats.Transport.LeanIn.Service.client serviceHandle)
+            internalBefore internalBeforePayload)
+        let eventsBefore ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+          (fun events => shPeerPubMatches events internalBefore internalBeforePayload)
+        let internalBeforeObserved := internalBeforeResult.isOk &&
+          shPeerPubMatches eventsBefore internalBefore internalBeforePayload
+        let drainResult ← laneOpResult lane "sh2 drain releases"
+          (Nats.Transport.LeanIn.Service.drain serviceHandle)
+        let eventsDrained ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+          (fun events => match subA, subB with
+            | some a, some b => shPeerUnsubbed events a.cid a.sid &&
+                shPeerUnsubbed events b.cid b.sid
+            | _, _ => false)
+        let routeUnsubs := match subA, subB with
+          | some a, some b => shPeerUnsubbed eventsDrained a.cid a.sid &&
+              shPeerUnsubbed eventsDrained b.cid b.sid
+          | _, _ => false
+        let siblingStillSubscribed := match siblingSub with
+          | some sib => !shPeerUnsubbed eventsDrained sib.cid sib.sid &&
+              shPeerSubCount eventsDrained siblingSubject == 1
+          | none => false
+        let internalAfter := "sh2.drain.releases.internal.after"
+        let internalAfterPayload : ByteArray := "sh2-drain-internal-after".toUTF8
+        let internalAfterResult ← laneOpResult lane "sh2 drain releases"
+          (Nats.Transport.LeanIn.Client.publish (Nats.Transport.LeanIn.Service.client serviceHandle)
+            internalAfter internalAfterPayload)
+        let internalClosed := shHandleClosed internalAfterResult
+        let delivered ← shPeerDeliver host "sh2 drain releases" peer hooks
+          siblingSubject siblingReply scriptedPayload ((← IO.monoMsNow) + shEventBound)
+        let msg ← deliveryWithin lane "sh2 drain releases" shDeliveryBound subscription
+        let siblingReceived := delivered &&
+          shMessageMatches msg siblingSubject none scriptedPayload
+        let flushResult ← laneOpResult lane "sh2 drain releases"
+          (Nats.Transport.LeanIn.Connection.flush session.connection 5000)
+        let eventsFinal ← peer.events
+        let cid := match subA with
+          | some sub => some sub.cid
+          | none => (peerConnectCids eventsFinal).head?
+        let noEof := match cid with
+          | some actual => !shPeerEof eventsFinal actual
+          | none => false
+        let internalAfterPublished := shPeerPubMatches eventsFinal
+          internalAfter internalAfterPayload
+        let noInternalAfterPublication := !internalAfterPublished
+        let _ ← laneOpResult lane "sh2 drain releases"
+          (Nats.Transport.LeanIn.Client.close siblingHandle)
+        let _ ← laneOpResult lane "sh2 drain releases"
+          (Nats.Transport.LeanIn.Connection.close session.connection)
+        return { name := "sh2-drain-releases-only-service-registrations", holds := drainResult.isOk && internalBeforeObserved && routeUnsubs &&
+            siblingStillSubscribed && internalClosed && noInternalAfterPublication &&
+            siblingReceived && flushResult.isOk && noEof, detail := s!"the internal client published before drain = {internalBeforeObserved}; \
+drain returned ok = {drainResult.isOk} and unsubscribed each route sid = {routeUnsubs}; the \
+sibling subscription stayed subscribed = {siblingStillSubscribed} and received the scripted \
+message = {siblingReceived}; the internal client refused a later publish with handleClosed \
+= {internalClosed} with no publication on that subject = {noInternalAfterPublication}; the \
+connection flushed = {flushResult.isOk} with no end event = {noEof}" }
+      | _ => throw (IO.userError "SH2 drain releases: expected one worker lane")
+
+private def sh2CloseRetiresInFlightAndReleasesOnlyServiceState : IO Relation := do
+  withPeerHost "SH2 close retires" fun hooks host peer => do
+    let config := shConnectionConfig peer.port "sh2-close-retires"
+    withWorkerLanes "SH2 close retires" 1 fun lanes => match lanes with
+      | [lane] => do
+        let session ← laneStart lane "sh2 close retires" config
+        let handle ← shRequireResult "sh2 close retires"
+          (← laneOpResult lane "sh2 close retires"
+            (Nats.Transport.LeanIn.Connection.service session.connection {}))
+        let gate ← newTask Unit
+        let entered ← newTask Unit
+        let finished ← newTask Unit
+        let controls : ShHeldControls := { gate, entered, finished }
+        let _ ← shRequireResult "sh2 close retires"
+          (← laneOpResult lane "sh2 close retires"
+            (Nats.Transport.LeanIn.Service.startMachine handle controls
+              [shHeldBundle] [shHeldSubject]))
+        let siblingHandle ← shRequireResult "sh2 close retires"
+          (← laneOpResult lane "sh2 close retires"
+            (Nats.Transport.LeanIn.Connection.client session.connection {}))
+        let siblingSubject := "sh2.close.sibling"
+        let siblingReply := "sh2.close.sibling.reply"
+        let siblingPubSubject := "sh2.close.sibling.pub"
+        let siblingPubPayload : ByteArray := "sh2-close-sibling-pub".toUTF8
+        let scriptedPayload : ByteArray := "sh2-close-scripted".toUTF8
+        let subscription ← shRequireResult "sh2 close retires"
+          (← laneOpResult lane "sh2 close retires"
+            (Nats.Transport.LeanIn.Client.subscribe siblingHandle siblingSubject))
+        let eventsSubs ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+          (fun events => (shPeerSubFor events shHeldSubject).isSome &&
+            (shPeerSubFor events siblingSubject).isSome)
+        let heldSub := shPeerSubFor eventsSubs shHeldSubject
+        let requestReply := "sh2.close.held.reply"
+        let requestPayload : ByteArray := "sh2-close-request".toUTF8
+        let delivered ← shPeerDeliver host "sh2 close retires" peer hooks
+          shHeldSubject requestReply requestPayload ((← IO.monoMsNow) + shEventBound)
+        let enteredOk ← match ← awaitTaskBefore (shEventBound) controls.entered with
+          | some () => pure true
+          | none => pure false
+        let closeTask ← laneSpawnOp lane "sh2 close retires"
+          (Nats.Transport.LeanIn.Service.close handle)
+        let closeResult ← awaitTaskBefore (offsetMs shDrainBound) closeTask
+        let closeOk := match closeResult with
+          | some (.ok ()) => true
+          | _ => false
+        let eventsClosed ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+          (fun events => match heldSub with
+            | some sub => shPeerUnsubbed events sub.cid sub.sid
+            | none => false)
+        let withdrawn := match heldSub with
+          | some sub => shPeerUnsubbed eventsClosed sub.cid sub.sid
+          | none => false
+        let noAnswerWhileHeld := !peerPublicationExistsOn eventsClosed requestReply
+        let internalAfter := "sh2.close.internal.after"
+        let internalAfterPayload : ByteArray := "sh2-close-internal".toUTF8
+        let internalAfterResult ← laneOpResult lane "sh2 close retires"
+          (Nats.Transport.LeanIn.Client.publish (Nats.Transport.LeanIn.Service.client handle)
+            internalAfter internalAfterPayload)
+        let internalClosed := shHandleClosed internalAfterResult
+        let siblingDelivered ← shPeerDeliver host "sh2 close retires" peer hooks
+          siblingSubject siblingReply scriptedPayload ((← IO.monoMsNow) + shEventBound)
+        let siblingMsg ← deliveryWithin lane "sh2 close retires" shDeliveryBound subscription
+        let siblingReceived := siblingDelivered &&
+          shMessageMatches siblingMsg siblingSubject none scriptedPayload
+        let siblingPubResult ← laneOpResult lane "sh2 close retires"
+          (Nats.Transport.LeanIn.Client.publish siblingHandle
+            siblingPubSubject siblingPubPayload)
+        let eventsSib ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+          (fun events => shPeerPubMatches events siblingPubSubject siblingPubPayload)
+        let siblingPubObserved := siblingPubResult.isOk &&
+          shPeerPubMatches eventsSib siblingPubSubject siblingPubPayload
+        let flushResult ← laneOpResult lane "sh2 close retires"
+          (Nats.Transport.LeanIn.Connection.flush session.connection 5000)
+        LeanIn.Task.Join.resolve controls.gate.cell (Runtime.sharedPush lane.executor) ()
+        let finishedOk ← match ← awaitTaskBefore (shEventBound) controls.finished with
+          | some () => pure true
+          | none => pure false
+        let eventsQuiet ← shPollPeerQuiet peer shQuietWindowMs
+        let noAnswerAfterRelease := !peerPublicationExistsOn eventsQuiet requestReply
+        let eventsFinal ← peer.events
+        let cid := match heldSub with
+          | some sub => some sub.cid
+          | none => (peerConnectCids eventsFinal).head?
+        let noEof := match cid with
+          | some actual => !shPeerEof eventsFinal actual
+          | none => false
+        let internalAfterPublished := shPeerPubMatches eventsFinal
+          internalAfter internalAfterPayload
+        let noInternalAfterPublication := !internalAfterPublished
+        let _ ← laneOpResult lane "sh2 close retires"
+          (Nats.Transport.LeanIn.Client.close siblingHandle)
+        let _ ← laneOpResult lane "sh2 close retires"
+          (Nats.Transport.LeanIn.Connection.close session.connection)
+        return { name := "sh2-close-retires-in-flight-and-releases-only-service-state", holds := enteredOk && delivered && closeOk && withdrawn && noAnswerWhileHeld &&
+            internalClosed && noInternalAfterPublication && siblingReceived &&
+            siblingPubObserved && flushResult.isOk && finishedOk && noAnswerAfterRelease &&
+            noEof, detail := s!"the accepted handler entered = {enteredOk} and its request was delivered \
+= {delivered}; close returned ok while the handler was held = {closeOk}; the route \
+registration withdrew = {withdrawn}; no answer publication appeared before release = \
+{noAnswerWhileHeld}; the internal client closed = {internalClosed} with no publication on its \
+subject = {noInternalAfterPublication}; the sibling client received the scripted message = \
+{siblingReceived} and its publication was observed = {siblingPubObserved}; the connection \
+flushed = {flushResult.isOk}; after release the handler finished = {finishedOk} and no answer \
+publication followed = {noAnswerAfterRelease} with no connection end = {noEof}" }
+      | _ => throw (IO.userError "SH2 close retires: expected one worker lane")
+
+private def sh2CloseSecondSucceeds : IO Relation := do
+  withPeerHost "SH2 close second" fun hooks host peer => do
+    let config := shConnectionConfig peer.port "sh2-close-second"
+    withWorkerLanes "SH2 close second" 1 fun lanes => match lanes with
+      | [lane] => do
+        let session ← laneStart lane "sh2 close second" config
+        let handle ← shRequireResult "sh2 close second"
+          (← laneOpResult lane "sh2 close second"
+            (Nats.Transport.LeanIn.Connection.service session.connection {}))
+        let routeSubject := "sh2.close.second.route"
+        let routeService := shSingleService routeSubject
+          (shEchoHandler routeSubject " | close-second".toUTF8) rfl
+        let _ ← shRequireResult "sh2 close second"
+          (← laneOpResult lane "sh2 close second"
+            (Nats.Transport.LeanIn.Service.start handle routeService [routeSubject]))
+        let siblingHandle ← shRequireResult "sh2 close second"
+          (← laneOpResult lane "sh2 close second"
+            (Nats.Transport.LeanIn.Connection.client session.connection {}))
+        let siblingSubject := "sh2.close.second.sibling"
+        let siblingReply := "sh2.close.second.sibling.reply"
+        let siblingPubSubject := "sh2.close.second.sibling.pub"
+        let siblingPubPayload : ByteArray := "sh2-close-second-pub".toUTF8
+        let scriptedPayload : ByteArray := "sh2-close-second-scripted".toUTF8
+        let subscription ← shRequireResult "sh2 close second"
+          (← laneOpResult lane "sh2 close second"
+            (Nats.Transport.LeanIn.Client.subscribe siblingHandle siblingSubject))
+        let eventsSubs ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+          (fun events => (shPeerSubFor events routeSubject).isSome &&
+            (shPeerSubFor events siblingSubject).isSome)
+        let routeSub := shPeerSubFor eventsSubs routeSubject
+        let siblingSub := shPeerSubFor eventsSubs siblingSubject
+        let firstClose ← laneOpResult lane "sh2 close second"
+          (Nats.Transport.LeanIn.Service.close handle)
+        let secondClose ← laneOpResult lane "sh2 close second"
+          (Nats.Transport.LeanIn.Service.close handle)
+        let eventsUnsub ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+          (fun events => match routeSub with
+            | some sub => shPeerUnsubbed events sub.cid sub.sid
+            | none => false)
+        let routeUnsubscribed := match routeSub with
+          | some sub => shPeerUnsubbed eventsUnsub sub.cid sub.sid
+          | none => false
+        let delivered ← shPeerDeliver host "sh2 close second" peer hooks
+          siblingSubject siblingReply scriptedPayload ((← IO.monoMsNow) + shEventBound)
+        let msg ← deliveryWithin lane "sh2 close second" shDeliveryBound subscription
+        let siblingReceived := delivered &&
+          shMessageMatches msg siblingSubject none scriptedPayload
+        let siblingPubResult ← laneOpResult lane "sh2 close second"
+          (Nats.Transport.LeanIn.Client.publish siblingHandle
+            siblingPubSubject siblingPubPayload)
+        let eventsPub ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
+          (fun events => shPeerPubMatches events siblingPubSubject siblingPubPayload)
+        let siblingPubObserved := siblingPubResult.isOk &&
+          shPeerPubMatches eventsPub siblingPubSubject siblingPubPayload
+        let flushResult ← laneOpResult lane "sh2 close second"
+          (Nats.Transport.LeanIn.Connection.flush session.connection 5000)
+        let eventsFinal ← peer.events
+        let siblingStillSubscribed := match siblingSub with
+          | some sub => !shPeerUnsubbed eventsFinal sub.cid sub.sid &&
+              shPeerSubCount eventsFinal siblingSubject == 1
+          | none => false
+        let cid := match routeSub with
+          | some sub => some sub.cid
+          | none => (peerConnectCids eventsFinal).head?
+        let noEof := match cid with
+          | some actual => !shPeerEof eventsFinal actual
+          | none => false
+        let _ ← laneOpResult lane "sh2 close second"
+          (Nats.Transport.LeanIn.Client.close siblingHandle)
+        let _ ← laneOpResult lane "sh2 close second"
+          (Nats.Transport.LeanIn.Connection.close session.connection)
+        return { name := "sh2-close-second-succeeds", holds := firstClose.isOk && secondClose.isOk && routeUnsubscribed &&
+            siblingReceived && siblingPubObserved && flushResult.isOk &&
+            siblingStillSubscribed && noEof, detail := s!"the first close returned ok = {firstClose.isOk} and the second close \
+returned ok = {secondClose.isOk}; the route registration withdrew = {routeUnsubscribed}; the \
+sibling client received the scripted message = {siblingReceived} and published its own message \
+= {siblingPubObserved}; the sibling subscription stayed subscribed = \
+{siblingStillSubscribed}; the connection flushed = {flushResult.isOk} with no end event = \
+{noEof}" }
+      | _ => throw (IO.userError "SH2 close second: expected one worker lane")
+
+private def runServiceHandle : IO UInt32 := do
+  unless ← checkBrokerVersion do return 2
+  try
+    let relations : List Relation :=
+      [ ← sh1ServiceClientDefaults,
+        ← sh1SubscriptionOptionsDefault,
+        ← sh1QueueGroupDefault,
+        ← sh1QueuedPublishHeaderMerge,
+        ← sh1QueuedPublishSubjectPrefix,
+        ← sh1QueuedPublicationPrecedesAnswer,
+        ← sh1ResponderClientDefaults,
+        ← sh2ServiceCreateUnboundRefused,
+        ← sh2ServiceCreateWrongWorkerRefused,
+        ← sh2ServiceOperationWrongWorkerRefused,
+        ← sh2ServiceOperationUnboundRefused,
+        ← sh2ServiceClosedRefused,
+        ← sh2OneConnectionPerWorkerServe,
+        ← sh2DrainWaitsAcceptedWork,
+        ← sh2DrainReleasesOnlyServiceRegistrations,
+        ← sh2CloseRetiresInFlightAndReleasesOnlyServiceState,
+        ← sh2CloseSecondSucceeds ]
+    for relation in relations do IO.println relation.render
+    let ok := relations.all (fun relation => relation.holds)
+    IO.println s!"SERVICE|result|{if ok then "PASS" else "FAIL"}|service-handle"
+    (← IO.getStdout).flush
+    return if ok then 0 else 1
+  catch error =>
+    setupFailure s!"service-handle: {error}"
+
 end NatsTransportLeanInTest.ContractService
 
 open NatsTransportLeanInTest.ContractService
@@ -8018,7 +9875,8 @@ arrival matching two registrations; no argument runs the `service` scenario.
 `service-without-hp4` runs every pre-existing service scenario plus HP1–HP3 and
 excludes HP4 for the driver-only reconstruction. `c2` runs the source-level
 conformance check of `Handler.lean` and `Service.lean` to the core service
-session. `wconn` runs WC1 and `topology` runs WC3a–WC3d. -/
+session. `wconn` runs WC1 and `topology` runs WC3a–WC3d. `service-handle`
+runs the SH1 and SH2 Service-handle scenarios. -/
 def main (args : List String) : IO UInt32 :=
   match args with
   | [] => finishSelector runService
@@ -8033,6 +9891,7 @@ def main (args : List String) : IO UInt32 :=
   | ["c2"] => finishSelector runC2
   | ["wconn"] => finishSelector runWconn
   | ["topology"] => finishSelector runTopology
+  | ["service-handle"] => finishSelector runServiceHandle
   | selector => do
     IO.eprintln s!"service-contract|setup|unknown selector {selector}"
     return 2

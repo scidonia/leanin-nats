@@ -17,11 +17,13 @@ The behaviour actor is a NATS application with distinct worker lanes: on the
 responder worker lane it starts a public connection and client handle with `Connection.startOn` and that
 worker's executor, and on the caller worker lane it starts a second public
 client with its own executor. Each worker owns one connection. The responder
-worker starts the public service route for one exact subject key on its own
-client; its registration lives on that worker's connection with no separate
-responder episode connection. The caller worker issues a public
-`Client.request` on that key over its own connection. Both clients start before
-the service, and the request follows `Service.start` immediately, with no wait:
+worker creates a `Service` handle over its connection with `Connection.service`
+and starts the public service route on that handle for one exact subject key;
+its registration lives on that worker's connection with no separate responder
+episode connection. The caller worker issues a public `Client.request` on that
+key over its own connection. Both connections and client handles start before
+the Service handle and route, and the request follows `Service.start`
+immediately, with no wait:
 `start` returns after every subscription is installed and one flush is
 acknowledged, so a caller that already holds a started client finds the
 interest at the broker. LeanIn negotiates `echo:false` with the server, so the
@@ -68,6 +70,16 @@ the response subject to be the reply field parsed from that request, the
 declared sizes to be the `Answer`'s own sizes, and the request and response
 publications to be on the two workers' distinct accepted connections.
 
+The `service-handle` selector drives the Service handle scenarios SH1 and SH2
+below: per-handle `Service.Config` defaults, `Service.config`/`Service.client`
+and `Responder.client`, queued-publication defaults, worker-bound creation and
+operations, one connection per worker, and `Service.drain`/`Service.close`
+isolation. It prints `SERVICE|<relation>|PASS|…` or
+`SERVICE|<relation>|FAIL|…` lines ending in
+`SERVICE|result|PASS|service-handle` or
+`SERVICE|result|FAIL|service-handle`, and exits `0`, `1` or `2` on all-pass,
+any-fail or setup failure.
+
 The `wconn` selector drives WC1 over one plaintext broker, and the `topology`
 selector drives WC3a–WC3d (real broker for WC3a–WC3c and the controlled peer
 for WC3d). The driver is `NatsTransportLeanInTest.ContractService`, built as the
@@ -95,15 +107,17 @@ LEAN_NUM_THREADS=2 nix develop -c bash -c 'cd packages/transport-leanin && timeo
 nix develop -c bash -c 'cd packages/transport-leanin && timeout 60 lake env ./.lake/build/bin/nats-transport-leanin-contract-service wconn'
 nix develop -c bash -c 'cd packages/transport-leanin && timeout 60 lake env ./.lake/build/bin/nats-transport-leanin-contract-service topology'
 nix develop -c bash -c 'cd packages/transport-leanin && timeout 60 lake env ./.lake/build/bin/nats-transport-leanin-contract-service tls'
+nix develop -c bash -c 'cd packages/transport-leanin && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-service service-handle'
 ```
 
 ## C1 — a request is answered with its own answer's bytes and headers
 
 - **Actor:** an application with a responder worker lane and a caller worker
   lane, each starting its public TCP connection and client handle with `Connection.startOn` and its own
-  executor, starts public `Nats.Transport.LeanIn.Service.start` for one exact
-  subject key on the responder worker's client, then calls public
-  `Client.request` on the caller worker's client.
+  executor, creates a `Service` handle over the responder worker's connection
+  with `Connection.service` and starts public
+  `Nats.Transport.LeanIn.Service.start` on that handle for one exact subject
+  key, then calls public `Client.request` on the caller worker's client.
 - **Boundary:** two public worker clients against one real loopback
   `nats-server` 2.15.3: public `Connection.startOn`, public `Service.start` and
   public `Client.request` at the caller's side, audited through the server's
@@ -117,10 +131,10 @@ nix develop -c bash -c 'cd packages/transport-leanin && timeout 60 lake env ./.l
   passed to the handler as callback metadata and is deliberately not one of
   the contract's operands; the request deadline is finite and below the
   driver's observation bound.
-- **When:** the caller invokes public `Service.start` on the responder for the
-  exact key and, immediately on its return with no wait, invokes public
-  `Client.request` on the caller with the request payload; once the request
-  settles, the caller closes both clients.
+- **When:** the caller invokes public `Service.start` on the responder's
+  `Service` handle for the exact key and, immediately on its return with no
+  wait, invokes public `Client.request` on the caller with the request payload;
+  once the request settles, the caller closes both clients.
 - **Then:** the service start result is `.ok` (`service-start`); the request
   result is `.ok` and its payload equals the answer's bytes for this request —
   the request payload plus the handler's suffix (`request-answered`); the
@@ -154,21 +168,22 @@ promise observable.
   selector and by anchored review reading; it claims no runtime behaviour of
   its own.
 - **Given:** the adapter keeps no second session model. `Service.lean`
-  serializes the core session state and the next request id on the supplied
-  client's worker connection, and the removed shell is gone:
-  `Service.lean` has no `Std.Mutex` over service state (the only mutexes left
-  in the module are the per-invocation publication queue and the fault queue);
+  serializes the core session state and the next request id on the service
+  handle's worker connection, and the removed shell is gone:
+  `Service.lean` has no `Std.Mutex` over the core session model or accepted
+  entries (the mutexes left in the module are the per-handle route/closed
+  state, the per-invocation publication queue and the fault queue);
   `Handler.lean` and `Service.lean` contain no `LeanIn.Async.Service` import or
   reference; none of the removed identifiers `AcceptedEntries`, `Entry.cancel`,
   `fencedHandler`, `dispatchCapacity` appears; and no per-subscription
   `serveGuarded`/`serve` loop remains. Also, the removed shell no longer has a
   dedicated responder carrier lane: the route state is serialized on the
-  supplied client's worker connection via `spec.admit` and `completeOwner`,
+  service handle's worker connection via `spec.admit` and `completeOwner`,
   handler tasks run as non-blocking children on that worker, and no
   responder episode loop or handoff shell remains. The public `Responder` exposes the
-  caller-supplied client plus the drain and fault routes with no accessor for
-  the session state, a pending entry or the core phase, so no inspection API
-  publishes a second session.
+  service's internal client handle plus the drain and fault routes with no
+  accessor for the session state, a pending entry or the core phase, so no
+  inspection API publishes a second session.
 - **Then:** (R1, anchored review reading) `Reply.answer` has type
   `Nats.Service.Answer pending.handler.contract pending.payload` beside
   `pending : Nats.Service.Pending` (`Handler.lean:42-47`), so a reply cannot
@@ -221,8 +236,9 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
   accepted-connection id.
 - **Given:** the broker trace records accepted connection ids; R publishes
   `wc1.marker.r` and C publishes `wc1.marker.c` through their own public
-  clients; R starts `Service.start` on its client for one exact subject key;
-  `echo:false` routes C's request to R's connection.
+  clients; R creates a `Service` handle over its connection with
+  `Connection.service` and starts `Service.start` on that handle for one exact
+  subject key; `echo:false` routes C's request to R's connection.
 - **When:** C issues one public `Client.request` on the service key and the
   driver reads the trace after it settles.
 - **Then:** exactly two `CONNECT` rows exist, their cids are the two marker
@@ -246,9 +262,10 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 ### WC3a — queue-group registrations over worker connections load-balance one delivery per message
 
 - **Actor:** three workers W1, W2 and caller C, each with its own executor,
-  carrier loop and `Connection.startOn` connection with client handle; W1 and W2 each register
-  `Service.startQueueGroup` on their own client for `wc3a.queue` in group
-  `wc3a-group`.
+  carrier loop and `Connection.startOn` connection with client handle; W1 and
+  W2 each create a `Service` handle over their own connection with
+  `Connection.service` and register `Service.startQueueGroup` on that handle
+  for `wc3a.queue` in group `wc3a-group`.
 - **Boundary:** public `Connection.startOn`/`Client.publish`/`Client.request` and public
   `Service.startQueueGroup` against the real broker trace.
 - **Given:** markers `wc3a.w1.marker`, `wc3a.w2.marker`, `wc3a.c.marker`; both
@@ -270,8 +287,10 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 ### WC3b — separate subscriptions fan out to every worker
 
 - **Actor:** three workers W1, W2 and caller C, each on its own worker
-  connection; W1 and W2 register separate `Service.start` routes for
-  `wc3b.fanout` with distinct response suffixes and recorded payloads.
+  connection; W1 and W2 each create a `Service` handle over their own worker
+  connection with `Connection.service` and register separate `Service.start`
+  routes on their handles for `wc3b.fanout` with distinct response suffixes and
+  recorded payloads.
 - **Boundary:** public `Connection.startOn`/`Client.publish`/`Client.request` and
   `Service.start` against the real broker trace.
 - **Given:** markers `wc3b.w1.marker`, `wc3b.w2.marker`, `wc3b.c.marker`; two
@@ -290,7 +309,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 
 ### WC3c — ordered service stays on one worker's connection
 
-- **Actor:** W1 on its own worker connection registers `Service.start` for
+- **Actor:** W1 on its own worker connection creates a `Service` handle over
+  it with `Connection.service` and registers `Service.start` on that handle for
   `wc3c.ordered` with a handler recording payloads in order; C on its own
   worker connection issues three sequential requests.
 - **Boundary:** public `Connection.startOn`/`Client.publish`/`Client.request` and
@@ -312,9 +332,11 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 ### WC3d — stopping one worker closes its connection while the other keeps serving
 
 - **Actor:** workers W1 and W2 on their own connections against the controlled
-  loopback `RecordingPeer`, registering `wc3d.one` and `wc3d.two` through
-  public `Connection.startOn` and public `Service.start`; W1 stays live while the
-  application stops W2's worker/executor without calling `Connection.close w2`.
+  loopback `RecordingPeer`, each starting its connection with public
+  `Connection.startOn`, creating a `Service` handle with `Connection.service`
+  and registering `wc3d.one` and `wc3d.two` through public `Service.start`;
+  W1 stays live while the application stops W2's worker/executor without
+  calling `Connection.close w2`.
 - **Boundary:** public `Connection.startOn`/`Client.publish`/`Connection.onTerminal`/`Connection.nextReconnectEvent?`
   (the lane-free IO terminal observation), public `Service.start`, public
   `Sched.Executor.stop` on W2's worker, and the peer's ordered log, extended
@@ -355,8 +377,9 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 
 - **Actor:** a NATS application with distinct responder and caller worker
   lanes, each starting its public connection and client handle with `Connection.startOn` and its own executor,
-  calls public `Service.startMachine` on the responder worker's client with the
-  slow bundle and then the fast bundle for their exact subjects, issues the
+  creates a `Service` handle over the responder worker's connection with
+  `Connection.service` and calls public `Service.startMachine` on that handle
+  with the slow bundle and then the fast bundle for their exact subjects, issues the
   slow public request on the caller worker, and then issues the fast public
   request before releasing the slow machine's gate on the responder worker.
 - **Boundary:** two public worker clients against one real loopback
@@ -406,9 +429,10 @@ held machine was not abandoned.
 
 - **Actor:** a NATS application with distinct responder and caller worker
   lanes, each starting its public connection and client handle with `Connection.startOn` and its own executor,
-  starts the public service route on the responder worker for one exact subject
-  key supplied twice in the same configured subject list, then issues one
-  public `Client.request` for that key from the caller worker.
+  creates a `Service` handle over the responder worker's connection with
+  `Connection.service` and starts the public service route on that handle for
+  one exact subject key supplied twice in the same configured subject list,
+  then issues one public `Client.request` for that key from the caller worker.
 - **Boundary:** two public worker clients against one real loopback
   `nats-server` 2.15.3: public `Connection.startOn`, public `Service.start` with
   the repeated key and public `Client.request` at the caller's side, audited
@@ -438,9 +462,10 @@ responses, not only the caller's reply, makes the duplicate delivery visible.
 ## C5 — a wildcard or malformed service key is refused before its subscription
 
 - **Actor:** an application with a worker lane that starts one client per
-  sequential start on its own connection and calls public `Service.start` for a
-  wildcard subject, then for a malformed subject, then for an exact key as the
-  positive control on the same controlled peer.
+  sequential start on its own connection, creates a `Service` handle over that
+  connection with `Connection.service`, and calls public `Service.start` on that
+  handle for a wildcard subject, then for a malformed subject, then for an
+  exact key as the positive control on the same controlled peer.
 - **Boundary:** the controlled loopback peer's ordered parsed-command log: the
   `SUB`/`UNSUB` commands the peer received, not calls made to the fixture.
 - **Given:** the controlled peer greets each accepted connection and records
@@ -448,8 +473,8 @@ responses, not only the caller's reply, makes the duplicate delivery visible.
   answers the handshake and the setup flush, so the exact control's start can
   succeed; the wildcard subject carries a `*` token and the malformed subject
   carries an empty token.
-- **When:** each start is invoked on its own client against that peer, and each
-  client is closed after its start settles.
+- **When:** each start is invoked on its own connection's `Service` handle
+  against that peer, and each client is closed after its start settles.
 - **Then:** the wildcard start returns the typed `.command
   (.subscribeSubject subject)` error naming the wildcard, no `SUB` for the
   wildcard is recorded, and the peer saw exactly three accepted connections —
@@ -470,10 +495,11 @@ merely reports an error after the subscription was attempted.
 
 ## C6a — a refusal during setup withdraws the subscription already made
 
-- **Actor:** an application that calls public `Service.start` with one exact
-  key followed by a wildcard key, on its own client connection to the
-  controlled peer; the responder starts its client and subscribes on that
-  worker connection; the same run's exact-key start is the control.
+- **Actor:** an application that starts its connection on the worker lane,
+  creates a `Service` handle over it with `Connection.service`, and calls
+  public `Service.start` on that handle with one exact key followed by a
+  wildcard key on the controlled peer; the responder subscribes on that worker
+  connection; the same run's exact-key start is the control.
 - **Boundary:** the controlled loopback peer's one ordered log — its parsed
   `SUB`/`UNSUB` commands interleaved with the driver's
   `START_RETURNED|<cid>` marker — and the public start result; the bounded
@@ -506,8 +532,9 @@ than the start simply reporting its error.
 
 ## C6b — a withheld setup flush withdraws the subscription it installed
 
-- **Actor:** an application that calls public `Service.start` for one exact key
-  on its own connection to the controlled peer after the peer is set to
+- **Actor:** an application that creates a `Service` handle over its own
+  connection with `Connection.service` and calls public `Service.start` on that
+  handle for one exact key on the controlled peer after the peer is set to
   withhold the post-subscription flush `PONG`.
 - **Boundary:** the public start result and the peer's one ordered log of
   parsed `SUB`/`UNSUB` commands interleaved with the driver's
@@ -536,8 +563,9 @@ timeout over a live subscription.
 
 ## C6c — the cleanup failure takes precedence after a fatal setup flush
 
-- **Actor:** an application that calls public `Service.start` for one exact key
-  on its own connection to the controlled peer while the peer answers the
+- **Actor:** an application that creates a `Service` handle over its own
+  connection with `Connection.service` and calls public `Service.start` on that
+  handle for one exact key on the controlled peer while the peer answers the
   setup flush with a fatal `-ERR`.
 - **Boundary:** the public start result and the same peer's ordered parsed
   `SUB`/`UNSUB` log.
@@ -573,12 +601,13 @@ saw.
 
 ## C7 — an arrival is dispatched by the pattern it matches, not by another handler
 
-- **Actor:** a LeanIn application that starts one public TCP client and calls
-  public `Nats.Transport.LeanIn.Service.startWildcard` with the patterns `a.*`
-  and `b.*`; a controlled loopback peer supplies the inbound messages and
-  records the commands the responder sends.
-- **Boundary:** public `Connection.startOn`, public `Service.startWildcard` and public
-  `Service.Responder.drain` over
+- **Actor:** a LeanIn application that starts one public TCP connection and
+  client handle, creates a `Service` handle over it with `Connection.service`,
+  and calls public `Nats.Transport.LeanIn.Service.startWildcard` on that handle
+  with the patterns `a.*` and `b.*`; a controlled loopback peer supplies the
+  inbound messages and records the commands the responder sends.
+- **Boundary:** public `Connection.startOn`, public `Connection.service`, public
+  `Service.startWildcard` and public `Service.Responder.drain` over
   `NatsTransportLeanInTest.ServicePeers.RecordingPeer`'s loopback connection,
   with the same still-open client's public `Connection.flush` confirming the peer's
   reader had processed the responder's publications: the peer's parsed `SUB`
@@ -647,12 +676,14 @@ same detector finds the `b.*` bytes where they must appear.
 
 ## C8 — one arrival matching two registrations is answered exactly once per handler
 
-- **Actor:** a LeanIn application that starts one public TCP client and calls
-  public `Nats.Transport.LeanIn.Service.startWildcard` with the patterns `a.*`,
-  `a.>` and `b.*`; a controlled loopback peer supplies the inbound messages and
-  records the commands the responder sends.
-- **Boundary:** public `Connection.startOn`, public `Service.startWildcard` and public
-  `Service.Responder.drain` over `RecordingPeer`'s loopback connection, with the
+- **Actor:** a LeanIn application that starts one public TCP connection and
+  client handle, creates a `Service` handle over it with `Connection.service`,
+  and calls public `Nats.Transport.LeanIn.Service.startWildcard` on that handle
+  with the patterns `a.*`, `a.>` and `b.*`; a controlled loopback peer supplies
+  the inbound messages and records the commands the responder sends.
+- **Boundary:** public `Connection.startOn`, public `Connection.service`, public
+  `Service.startWildcard` and public `Service.Responder.drain` over
+  `RecordingPeer`'s loopback connection, with the
   same still-open client's public `Connection.flush` confirming the peer's reader
   had processed the responder's publications: the peer's parsed `SUB`, `MSG`
   and publication records, including each publication's subject and complete
@@ -716,8 +747,10 @@ the retained responder's drain and the same client's flush both settled first.
 
 - **Actor:** a NATS application with distinct responder and caller worker
   lanes, each starting its public TCP connection and client handle with `Connection.startOn` and its own
-  executor, starts public `Nats.Transport.LeanIn.Service.start` on the responder
-  worker for one exact subject key whose handler queues, through its
+  executor, creates a `Service` handle over the responder worker's connection
+  with `Connection.service` and starts public
+  `Nats.Transport.LeanIn.Service.start` on that handle for one exact subject
+  key whose handler queues, through its
   `respondWithPublish` publisher, two distinct side subject/payload pairs in
   that order and returns its one ordinary typed `Answer`, subscribes the caller
   worker to those exact side subjects, and issues one public `Client.request`
@@ -781,9 +814,10 @@ the retained responder's drain and the same client's flush both settled first.
 
 ## HP2 — `startQueueGroup` keeps the same handler-publish order
 
-- **Actor:** the same application, with the responder starting public
-  `Nats.Transport.LeanIn.Service.startQueueGroup` for the exact key with one
-  service and one explicit queue group.
+- **Actor:** the same application, with the responder creating a `Service`
+  handle over its connection with `Connection.service` and starting public
+  `Nats.Transport.LeanIn.Service.startQueueGroup` on that handle for the exact
+  key with one service and one explicit queue group.
 - **Boundary:** the same two worker clients, public service route and parsed
   broker trace as HP1. The scenario makes no claim about queue-group topology,
   distribution or same-subject delivery: it observes one service instance and
@@ -815,9 +849,11 @@ the retained responder's drain and the same client's flush both settled first.
 
 ## HP3 — the first refused queued publication faults once, drops the tail, and answers nothing
 
-- **Actor:** a NATS application that starts distinct public TCP clients for a
-  responder and a caller, starts public `Nats.Transport.LeanIn.Service.start`
-  on the responder for two exact keys — a control key and a key whose
+- **Actor:** a NATS application that starts distinct public TCP connections
+  with client handles for a responder and a caller, creates a `Service` handle
+  over the responder connection with `Connection.service` and starts public
+  `Nats.Transport.LeanIn.Service.start` on that handle for two exact keys — a
+  control key and a key whose
   `respondWithPublish` handler queues a 512-byte payload on one valid side
   subject and then a small otherwise publishable pair on a second valid side
   subject before returning its ordinary answer — subscribes the caller to both
@@ -882,11 +918,13 @@ the retained responder's drain and the same client's flush both settled first.
 
 - **Actor:** a NATS application with distinct responder and caller worker
   lanes, each starting its public TCP connection and client handle with `Connection.startOn` and its own
-  executor, first starts public `Nats.Transport.LeanIn.Service.start` for a
-  control key on the responder worker and reads one in-limit control answer,
-  then arms the service's publication hold gate and starts public
-  `Nats.Transport.LeanIn.Service.start` for a second key on that same responder
-  worker connection (no extra connection), whose handler queues a 512-byte
+  executor, creates a `Service` handle over the responder worker's connection
+  with `Connection.service` and starts public
+  `Nats.Transport.LeanIn.Service.start` on that handle for a control key and
+  reads one in-limit control answer, then arms the service's publication hold
+  gate and starts public `Nats.Transport.LeanIn.Service.start` on a `Service`
+  handle over that same responder worker connection for a second key (no extra
+  connection), whose handler queues a 512-byte
   payload on one valid side subject and then a small otherwise publishable pair
   on a second valid side subject, subscribes the caller worker to both side
   subjects, and issues a public request and public `Service.Responder.drain`.
@@ -959,12 +997,153 @@ the retained responder's drain and the same client's flush both settled first.
   drained return show the same failure in flight completed through the
   responder's fault path rather than being abandoned or multiplied.
 
+## SH1 — Service handle defaults, registration options and queued publications
+
+- **Actor:** a NATS application on dedicated worker lanes that creates two
+  `Service` handles over one `Connection` with distinct `Client.Config`
+  defaults, registers service routes on `Service` handles with configured
+  `subscriptionOptions` and `queueGroup`, publishes directly through
+  `Service.client` and `Responder.client`, and issues requests through
+  `Client.request` whose `respondWithPublish` handlers queue side
+  publications.
+- **Boundary:** public `Connection.service`, `Service.config`,
+  `Service.client`, `Responder.client`, `Service.start`,
+  `Service.startQueueGroup`, public `Client.publish`, `Client.subscribe`,
+  `Client.request` and `Subscription.next`, driven against a real loopback
+  `nats-server` 2.15.3 and the controlled loopback `RecordingPeer`, with
+  structured deliveries and each broker/peer trace as observation surfaces.
+- **Given:** two Service handles over one Connection carry distinct default
+  header blocks and subject prefixes; another handle carries
+  `subscriptionOptions := { queueCapacity := 0 }` beside a valid-options
+  control handle; another carries `queueGroup := some "g-default"` beside an
+  explicit `Service.startQueueGroup ... "g-explicit"` route and an ungrouped
+  control; a responder handle carries the default header fields
+  `[("A","1"),("B","2"),("A","3"),("c","4")]`; another carries
+  `subjectPrefix := some "pre"` and a handler keyed at its prefixed route
+  subject; another queues two side publications before its answer.
+- **When:** the application publishes through each handle's `Service.client`
+  and through `Responder.client`, starts routes with valid and invalid
+  options and with no-group, explicit-group and control groups, issues one
+  request per handler-publish route, and reads the structured deliveries,
+  parsed peer events and parsed broker trace.
+- **Then:** the two handles' `Service.config` and `Service.client` configs
+  report their own defaults, each direct publish carries that handle's
+  default header block and prefix and no cross-bleed on the structured
+  subscriber delivery (`sh1-service-client-defaults`); the zero-capacity
+  `subscriptionOptions` start returns typed
+  `ConnectionError.command (.capacity 0)` with no peer `SUB` for the route
+  while the same-run valid-options control subscribes and answers a request
+  (`sh1-subscription-options-default`); the no-group start registers a `SUB`
+  with `g-default` and the explicit route registers one with `g-explicit`,
+  with an ungrouped control, each sub row bound to its subject, group, sid
+  and answering connection (`sh1-queue-group-default`); the queued side
+  publication carries exactly the ordered statusless header fields
+  `[("A","1"),("B","2"),("A","3"),("c","4")]` as a structured header block
+  while the answer carries no default headers and settles the request
+  (`sh1-queued-publish-header-merge`); the queued publication to `side` is
+  delivered on `pre.side` while the answer is published on the caller's
+  unprefixed reply subject and settles the request
+  (`sh1-queued-publish-subject-prefix`); on one request the parsed trace
+  places the queued publication(s) before the answer publication on the
+  request's parsed reply subject and the caller settles with the answer bytes
+  (`sh1-queued-publication-precedes-answer`); and `Responder.client` returns
+  the internal client handle whose publishes carry the same default headers
+  and prefix as `Service.client`, with `Service.config` matching those
+  defaults and the handle closing with the service
+  (`sh1-responder-client-defaults`).
+- **Why:** a Service handle's defaults are the promise its routes, internal
+  client and handler-side publications keep; a caller that receives a
+  successful answer cannot tell whether defaults bled across handles, whether
+  options were ignored, whether a queued side message carried different
+  headers or an unprefixed subject, or whether the answer preceded the side
+  publication. Binding each structured delivery and parsed trace row to its
+  own handle, subject, header block, payload and request makes each default
+  and ordering rule observable, and same-run controls establish every
+  absence.
+
+## SH2 — Worker-bound Service operations, one connection per worker and lifecycle isolation
+
+- **Actor:** a NATS application on dedicated worker lanes that creates
+  `Service` handles through `Connection.service`, invokes public
+  `Service.start`/`Service.startMachine`, `Service.drain` and `Service.close`
+  from owning lanes, unbound contexts and foreign workers, serves and
+  requests on one Connection per worker, and holds accepted machine handlers
+  on a gate while draining or closing a Service handle.
+- **Boundary:** public `Connection.service`, `Service.start`,
+  `Service.startMachine`, `Service.drain`, `Service.close`,
+  `Service.client`, `Responder.client`, `Client.request`, `Client.publish`,
+  `Client.subscribe`, `Subscription.next` and `Connection.flush`/
+  `Connection.close`, observed through the parsed broker trace and the
+  controlled loopback `RecordingPeer`.
+- **Given:** a worker-bound Connection and its Service handle; unbound
+  `Task.Ctx` stepping for creation and operation; a worker B attempting
+  creation and operations for worker A's Connection and handle; a handle
+  drained or closed beside a control handle over the same connection; two
+  worker lanes each opening one Connection on their own executor; a held
+  machine handler admitted for a peer-delivered request while a sibling
+  Service handle and Client handle share the Connection; a held admitted
+  handler during `Service.close`; and a sibling Client handle subscription
+  with a scripted delivery beside a Service handle closed twice.
+- **When:** the application steps `Connection.service` under an unbound
+  context and from a foreign worker; starts and drains a handle from a
+  foreign worker and an unbound context; drains or closes a handle and then
+  starts and drains it again while closing it again; issues a single request
+  from the caller worker to the responder worker's Service route; starts
+  `Service.drain` while the accepted handler is held, releases the gate and
+  observes the answer and registration withdrawal; drains a two-route handle
+  beside a sibling Client subscription; closes a handle while a handler is
+  held, then releases it; and closes a handle twice.
+- **Then:** the unbound `Connection.service` returns typed `.workerUnbound`
+  with no handle while the owning-lane control creates one
+  (`sh2-service-create-unbound-refused`); the foreign-worker creation
+  returns typed `.wrongWorker` while the owning-lane control succeeds
+  (`sh2-service-create-wrong-worker-refused`); `Service.start` and
+  `Service.drain` from worker B both return typed `.wrongWorker` with no peer
+  `SUB`, state change or connection end and the owning-lane control starts,
+  answers and drains (`sh2-service-operation-wrong-worker-refused`);
+  `Service.start` under an unbound context returns typed `.workerUnbound`
+  with no `SUB` while the owning-lane control works
+  (`sh2-service-operation-unbound-refused`); after `Service.drain` or
+  `Service.close`, `Service.start` and repeated `Service.drain` return typed
+  `.handleClosed`, `Service.close` on the closed handle returns `.ok ()`,
+  route registrations withdraw and no extra `SUB` appears beside a control
+  start (`sh2-service-closed-refused`); the trace carries exactly two
+  accepted connections with the responder `SUB` and answer publication on
+  the responder connection, the request publication on the caller connection
+  and the caller's answer bytes
+  (`sh2-one-connection-per-worker-client-request-service-serve`);
+  `Service.drain`'s continuation stays pending while the accepted handler is
+  held and after release returns with the answer written and the route
+  registration withdrawn while the sibling handle still serves
+  (`sh2-drain-waits-accepted-work`); `Service.drain` withdraws each route
+  registration with a peer `UNSUB`, closes the internal client, leaves a
+  sibling Client subscription subscribed and receiving a scripted message
+  with no connection end and a successful flush
+  (`sh2-drain-releases-only-service-registrations`); `Service.close` on a
+  held admitted handler returns with the route registration withdrawn, no
+  answer publication before or after the gate release, the internal client
+  closed and the sibling Client handle and Connection still serving with no
+  end event (`sh2-close-retires-in-flight-and-releases-only-service-state`);
+  and a second `Service.close` on the owning lane returns `.ok ()` while the
+  sibling subscription and Connection still serve
+  (`sh2-close-second-succeeds`).
+- **Why:** a Service handle is worker-bound and owns only its own routes,
+  internal client and lifecycle. A refusal that still registers or mutates
+  state, a drain that returns while accepted work is held, a close that
+  publishes an answer after retirement or ends the neighbour Connection,
+  or a second close that fails would each leave the caller with a different
+  and unsafe lifecycle. Holding the handler at an observed gate, checking
+  the parsed peer registrations and publications, and keeping a sibling
+  Client subscription and Connection serving in every same run establish
+  both the isolation and the absence of side effects.
+
 ## TLS7 — a direct-TLS service answers requests then drains and closes
 
 - **Actor:** two NATS applications on distinct worker lanes that start public
-  `Connection.startOn` over `Endpoint.tls`, one serving public `Service.start` for
-  the exact subject `tls7.contract` and one issuing two public `Client.request`
-  calls.
+  `Connection.startOn` over `Endpoint.tls`, one creating a `Service` handle
+  over its connection with `Connection.service` and serving public
+  `Service.start` on that handle for the exact subject `tls7.contract` and one
+  issuing two public `Client.request` calls.
 - **Boundary:** public `Connection.startOn`, `Service.start`, `Client.request`,
   `Responder.drain` and `Connection.close` against a real TLS-required loopback
   `nats-server` 2.15.3 whose certificate the run generated, audited through the
@@ -974,8 +1153,9 @@ the retained responder's drain and the same client's flush both settled first.
   `endpoint = .tls "127.0.0.1" <port> { caFile := some cert } 65536`; the
   handler's contract accepts every payload and answers with the request payload
   plus the suffix ` | tls7` and no header block.
-- **When:** the responder and caller start over TLS; the responder starts
-  `Service.start` for `tls7.contract`; the caller requests payloads
+- **When:** the responder and caller start over TLS; the responder creates a
+  `Service` handle over its connection with `Connection.service` and starts
+  `Service.start` on that handle for `tls7.contract`; the caller requests payloads
   `tls7-request-a` and `tls7-request-b`; the driver drains the responder and
   closes the caller and responder clients; the broker log is read after the
   work settles.

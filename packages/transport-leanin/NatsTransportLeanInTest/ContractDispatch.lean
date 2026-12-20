@@ -5155,7 +5155,7 @@ private def runWorkerSource : IO UInt32 := do
             "namespace Episode", "def waitClosed (episode : Episode)", "def PullSubscription",
             "namespace PullSubscription"],
         workerSourcePresentRelation "retained-service-route-anchors-present" "Service.lean"
-          service ["namespace Nats.Transport.LeanIn.Service", "Service.start",
+          service ["namespace Service", "Service.start",
             "Nats.Service.Session.step"],
         workerSourcePresentRelation "retained-client-public-anchors-present" "Client.lean"
           client ["namespace Nats.Transport.LeanIn", "def close (client : Client)",

@@ -381,11 +381,17 @@ def start (client : Client) (service : Nats.Service.Service) (subjects : List St
     (service.handlerFor subject).map fun handler =>
       blockingMachine pool hooks handler
   match ← runClient client.runtime
-      (Nats.Transport.LeanIn.Service.startMachine client.inner () bundles subjects) with
-  | .ok inner => pure (.ok { inner, pool, runtime := client.runtime })
+      (Nats.Transport.LeanIn.Connection.service client.connection {}) with
   | .error error => do
     Runtime.BlockingPool.shutdown pool
     pure (.error error)
+  | .ok serviceHandle =>
+    match ← runClient client.runtime
+        (Nats.Transport.LeanIn.Service.startMachine serviceHandle () bundles subjects) with
+    | .ok inner => pure (.ok { inner, pool, runtime := client.runtime })
+    | .error error => do
+      Runtime.BlockingPool.shutdown pool
+      pure (.error error)
 
 namespace Responder
 

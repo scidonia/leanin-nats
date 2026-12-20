@@ -9,10 +9,12 @@ second service model or a service-internal call.
 
 The behaviour actor is a NATS application with distinct responder and caller
 worker lanes, each starting its public connection and client handle with `Connection.startOn` and its own
-executor, starts the public `Service.startMachine` route on the responder
-worker for one exact subject key with the fixture's bound `MachineHandler`
-bundle, and then issues a public `Client.request` on that key over the caller
-worker. Both clients start before the service. The bundle's machine is an external compiled `async def`; the
+executor, creates a `Service` handle over the responder worker's connection
+with `Connection.service` and starts the public `Service.startMachine` route on
+that handle for one exact subject key with the fixture's bound
+`MachineHandler` bundle, and then issues a public `Client.request` on that key
+over the caller worker. Both connections and client handles start before the
+Service handle and route. The bundle's machine is an external compiled `async def`; the
 application never calls the core handler's `IO` callback, and the answer comes
 from the machine's own typed completion.
 
@@ -59,12 +61,13 @@ nix develop -c bash -c 'cd packages/transport-leanin && timeout 60 lake env ./.l
 
 - **Actor:** an application caller with distinct caller and responder worker
   lanes that start public TCP connections and client handles with `Connection.startOn` and their own
-  executors, calls public `Service.startMachine` on the responder worker with
-  the bound `MachineHandler.bundle` for one exact subject key, then calls
-  public `Client.request` on the caller client.
+  executors, creates a `Service` handle over the responder worker's connection
+  with `Connection.service` and calls public `Service.startMachine` on that
+  handle with the bound `MachineHandler.bundle` for one exact subject key, then
+  calls public `Client.request` on the caller client.
 - **Boundary:** two public worker clients against one real loopback
-  `nats-server` 2.15.3: public `Connection.startOn`, public `Service.startMachine` and public
-  `Client.request` at the caller's side, observed through the caller's parsed
+  `nats-server` 2.15.3: public `Connection.startOn`, public `Connection.service`,
+  public `Service.startMachine` and public `Client.request` at the caller's side, observed through the caller's parsed
   request result and the server's own debug/trace log. The machine enters only
   through the public responder route; the scenario calls no adapter internals.
 - **Given:** a broker whose listener the OS bound on loopback and whose trace
@@ -77,9 +80,10 @@ nix develop -c bash -c 'cd packages/transport-leanin && timeout 60 lake env ./.l
   operation awaits an unresolved gate cell the driver resolves; a fixture-only
   `gateReached` signal is resolved once the machine's continuation is registered
   on that still-unresolved cell; the request deadline is finite.
-- **When:** the caller invokes public `Service.startMachine` on the responder
-  and, immediately on its return with no wait, spawns public `Client.request` on
-  the caller with the request payload; the driver waits for the machine's timer
+- **When:** the application creates a `Service` handle over the responder
+  connection with `Connection.service`, invokes public `Service.startMachine` on
+  that handle and, immediately on its return with no wait, spawns public
+  `Client.request` on the caller with the request payload; the driver waits for the machine's timer
   suspension to arm and observes the request unresolved, advances the harness
   clock, awaits `gateReached` to confirm the machine's continuation is
   registered on the still-unresolved gate, observes the same caller request
@@ -136,8 +140,9 @@ constant.
   answer rewritten along `handler_eq` (`Handler.lean:128-149`); the responder
   publishes only through `Nats.Service.Session.completeWith service
   current.state reply.pending reply.answer` (`Service.lean:460`);
-  `startMachine` builds the core service from those same bundles
-  (`Service.lean:1188-1191`, `Service.lean:521-531`, `Service.lean:621`) and
+  `startMachine` takes the `Service` handle and builds the core service from
+  those same bundles (`Service.lean:1188-1191`, `Service.lean:521-531`,
+  `Service.lean:621`) and
   serves it with `machineHandler env` and `machineAdmit bundles`
   (`Service.lean:612`, `Service.lean:533-597`, `Service.lean:616-629`); and
   the machine route calls no `respond` — the IO route's `publishingHandler`

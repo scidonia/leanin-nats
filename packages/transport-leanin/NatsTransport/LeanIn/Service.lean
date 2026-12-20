@@ -4,6 +4,7 @@ import LeanIn.Runtime.Net
 import LeanIn.Runtime.Time
 import LeanIn.Task.Sync
 import Nats.Msg
+import Nats.Headers.Builder
 import NatsTransport.LeanIn.Connection
 import NatsTransport.LeanIn.Client
 import NatsTransport.LeanIn.Handler
@@ -13,14 +14,19 @@ import NatsTransport.S3Gate
 /-!
 # The service responder on the worker connection
 
-`Nats.Transport.LeanIn.Service.start` serves the core's responder model over the
-supplied client's worker connection. The five routes (`start`,
-`startMachine`, `startQueueGroup`, `startMachineQueueGroup`, `startWildcard`)
-keep their public signatures and register durable handler subscriptions on that
-connection; no route dials a connection, starts an executor or carrier loop, or
-creates a handler pool. Plain `tcp` and direct `tls` routes are served on the
-worker's own established carrier; `ws` and `wss` remain refused with the typed
-`ConnectionError.unsupportedScheme` until a later service carrier milestone.
+`Nats.Transport.LeanIn.Service.start` serves the core's responder model over a
+`Service` handle's worker connection. `Connection.service` creates a short-lived
+worker-bound `Service` handle over an open `Connection`; the handle owns an
+internal `Client` handle created with the service's `clientDefaults` and
+exposes it through `Service.client` and `Responder.client`. The five routes
+(`start`, `startMachine`, `startQueueGroup`, `startMachineQueueGroup`,
+`startWildcard`) take the `Service` handle and register durable handler
+subscriptions on that connection using the service's `subscriptionOptions` and
+`queueGroup` defaults; no route dials a connection, starts an executor or
+carrier loop, or creates a handler pool. Plain `tcp` and direct `tls` routes are
+served on the worker's own established carrier; `ws` and `wss` remain refused
+with the typed `ConnectionError.unsupportedScheme` until a later service carrier
+milestone.
 
 Every admission and every answer is the core's own transition —
 `Nats.Service.Session.step` for a request and
@@ -41,7 +47,8 @@ connection keeps serving. No per-responder executor, carrier loop, external
 worker home or handler pool exists.
 
 **Admission.** Each route subject becomes an engine durable handler
-registration on the supplied client's connection; the registration's mailbox
+registration on the service handle's worker connection; the registration's
+mailbox
 hands one message at a time to the route's admission callback, which applies
 the route's admission transition on the worker and records each accepted entry
 as live and outstanding. A request the core session refuses schedules no entry
@@ -65,7 +72,12 @@ writer.
 **Handler routes.** `start` and `startQueueGroup` run an `IO` handler through
 the publisher-aware core action: `respondWithPublish` runs with a publisher that
 appends to a per-invocation FIFO, and those queued messages are written before
-the entry is completed. `startMachine` builds the core service from the bound
+the entry is completed. Each queued publication carries the service handle's
+client defaults: its subject is prefixed when a nonempty `subjectPrefix` is set
+and its header block is the handle's default headers merged with no call
+headers by exact byte key (empty and statusless defaults yield no header block).
+Answer publications keep their core-session answer block and are not prefixed.
+`startMachine` builds the core service from the bound
 `Handler.machineHandler` bundles and serves it through the same registration
 path: the machine's `Completion` at `handler.contract` is rewritten along the
 real `handler_eq` equality before the shared completion transition, and the
@@ -83,24 +95,139 @@ fault fence while the connection stays open and subscribed, so a caller may
 flush and close the client afterwards; a request arriving after the drain is
 refused by the draining phase and produces no answer.
 
-**Abrupt ends.** The caller owns the supplied `Client` handle;
-`Responder.client` returns it. The responder's registrations and publications
-live on that handle's worker connection, so an abrupt connection close ends
-them: the connection's terminal hook retires every live accepted entry and
-settles its outstanding unit, the fault queue closes once the fault fence
-settles, and a later `Responder.drain` returns without waiting for a held
-handler. A handler that finishes after the connection ended finds its entry no
-longer live and writes no answer.
+**Service lifecycle and abrupt ends.** `Service` owns the routes it starts and
+their durable registrations. `Service.drain` (owning worker only) seals new
+starts and route admission, waits every accepted entry's handler, publication
+and completion units and the fault fence, withdraws the registrations and
+closes its internal `Client` handle; `Service.close` abruptly retires live
+accepted entries, settles their outstanding units, closes the fault queues
+after the fault fence, withdraws the registrations and closes its internal
+`Client` handle. Both leave the `Connection` serving, refuse an unbound,
+foreign-worker or closed handle with the typed error before changing state, and
+a repeated owning-lane `Service.close` succeeds. `Responder.client` returns the
+service's internal `Client` handle.
 
-The no-group routes, `start`, `startMachine`, and `startWildcard`, register on
-the supplied client's worker connection; the supplied client is never closed by
-the responder.
+The responder's registrations and publications live on the service's worker
+connection, so an abrupt connection close still ends them: the connection's
+terminal hook retires every live accepted entry and settles its outstanding
+unit, the fault queue closes once the fault fence settles, and a later
+`Responder.drain` returns without waiting for a held handler. A handler that
+finishes after the connection ended finds its entry no longer live and writes
+no answer.
+
+The no-group routes, `start`, `startMachine`, and `startWildcard`, use the
+service's `queueGroup` default when it is set; the grouped routes use their
+explicit queue-group argument. The internal client handle is never used to
+close or drain the connection.
 -/
 
-namespace Nats.Transport.LeanIn.Service
+namespace Nats.Transport.LeanIn
 
 open Nats
 open Nats.Transport.LeanIn.WorkerEngine
+
+namespace Service
+
+/-- The defaults a service handle applies to its routes and handler-side
+outbound operations.
+
+Defaults are immutable per handle; two service handles over one connection keep
+independent defaults and independent route and close state. -/
+structure Config where
+  /-- The client defaults of the service handle's internal client handle. -/
+  clientDefaults : Client.Config := {}
+  /-- The subscription options used when a route registers its durable
+  handlers. A route start overrides the internal client handle's default
+  subscription options with this value. -/
+  subscriptionOptions : Nats.Options := {}
+  /-- The queue group the no-group routes use when it is present; the grouped
+  routes use their explicit queue-group argument instead. -/
+  queueGroup : Option String := none
+
+end Service
+
+/-- One route started through a service handle: its admission seal, accepted
+work wait, abrupt retirement actions and durable registrations. -/
+private structure TrackedRoute where
+  /-- Stop admitting requests in the route's state. -/
+  sealAdmission : IO Unit
+  /-- Retire every live accepted entry and settle its outstanding unit. -/
+  retireLive : IO Unit
+  /-- Wait for accepted entries' work and the route's fault fence. -/
+  wait : LeanIn.Task.EAsync ConnectionError Unit
+  /-- Close the route's fault queue after its fence has settled. -/
+  closeFaults : IO Unit
+  /-- The route's durable handler registrations. -/
+  registrations : List (String × HandlerRegistration)
+
+private structure ServiceState where
+  closed : Bool := false
+  routes : List TrackedRoute := []
+
+private structure ServiceImpl where
+  connection : Connection
+  config : Service.Config
+  client : Client
+  state : Std.Mutex ServiceState
+
+private structure ServiceSpec where
+  ty : Type
+  ofImpl : ServiceImpl → ty
+  toImpl : ty → ServiceImpl
+
+private def serviceSpecImpl : ServiceSpec where
+  ty := ServiceImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque serviceSpec : ServiceSpec := serviceSpecImpl
+
+/-- A service handle: a cheap, short-lived, worker-bound handle over a
+connection that owns its route registrations and an internal client handle
+carrying the handle's client defaults. Construction is sealed: only
+`Connection.service` makes a value of this type. -/
+def Service : Type := (serviceSpec).ty
+
+namespace Service
+
+private def liftIO {ε : Type} {α : Type} (act : IO α) :
+    LeanIn.Task.EAsync ε α :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)
+
+private def wrap (connection : Connection) (config : Config) (client : Client)
+    (state : Std.Mutex ServiceState) : Service :=
+  (serviceSpec).ofImpl { connection, config, client, state }
+
+private def impl (service : Service) : ServiceImpl :=
+  (serviceSpec).toImpl service
+
+private def connectionOf (service : Service) : Connection :=
+  (impl service).connection
+
+private def clientOf (service : Service) : Client :=
+  (impl service).client
+
+private def stateOf (service : Service) : Std.Mutex ServiceState :=
+  (impl service).state
+
+/-- The configuration this service handle was built from, read-only. -/
+def config (service : Service) : Config :=
+  (impl service).config
+
+/-- The client handle this service handle owns; its defaults apply to the
+service's handler-side outbound operations. -/
+def client (service : Service) : Client :=
+  clientOf service
+
+/-- Verify the calling worker lane against the service's connection and refuse
+a closed service handle. -/
+private def ensureOpen (service : Service) :
+    LeanIn.Task.EAsync ConnectionError Unit := do
+  Nats.Transport.LeanIn.Connection.verifyWorker (connectionOf service)
+  let closed ← liftIO (stateOf service |>.atomically do
+    let st ← get
+    return st.closed)
+  if closed then throw .handleClosed else pure ()
 
 /-! ## Publications and handler results -/
 
@@ -119,6 +246,29 @@ payload bytes, retained rather than copied. -/
 private structure QueuedPublish where
   subject : String
   payload : Nats.Wire.Bytes
+
+/-- The wire publication for one handler-queued message with no configured
+defaults: no headers and the message's subject unchanged. -/
+private def defaultQueuedPublication (message : QueuedPublish) : HandlerPublication :=
+  { subject := message.subject, headers := none, payload := message.payload }
+
+/-- Apply a nonempty subject prefix to an application subject, matching the
+client handle's subject-prefix rule. -/
+private def prefixSubject (prefix? : Option String) (subject : String) : String :=
+  match prefix? with
+  | some p =>
+    if p.isEmpty then subject else p ++ "." ++ subject
+  | none => subject
+
+/-- The wire publication for one handler-queued message under a client handle's
+defaults: the subject is prefixed when configured and the default header block
+is merged with no call headers by exact byte key. -/
+private def configuredQueuedPublication (config : Client.Config)
+    (message : QueuedPublish) : HandlerPublication :=
+  { subject := prefixSubject config.subjectPrefix message.subject
+    headers := Nats.Headers.mergeHeaders (some config.defaultHeaders)
+      (none : Option Nats.Headers.HeaderBlock)
+    payload := message.payload }
 
 /-- One handler invocation's queued publications, newest first.
 
@@ -401,6 +551,9 @@ private structure RouteSpec (σ Req Res : Type) where
   runHandler : (LeanIn.Task.Item → BaseIO Unit) → Req → LeanIn.Task.Async (Except IO.Error Res)
   /-- Drain the handler's queued publications, in append order. -/
   takeQueued : Res → LeanIn.Task.Async (List QueuedPublish)
+  /-- Map one queued handler publication to its wire publication, applying the
+  route's publication defaults. -/
+  queuedPublication : QueuedPublish → HandlerPublication
 
 /-- One inbound message as the core `Request`, with the model advanced by one id. -/
 private def requestFor (current : RouteState Nats.Service.State) (message : Nats.Msg)
@@ -464,7 +617,8 @@ private def exactComplete (service : Nats.Service.Service) :
       | .publish _ subject headers bytes => some { subject, headers, bytes }
       | .closed => none)
 
-private def exactIoRoute (service : Nats.Service.Service) :
+private def exactIoRoute (service : Nats.Service.Service)
+    (clientConfig : Client.Config) :
     RouteSpec Nats.Service.State Nats.Service.Pending PublishingReply where
   initial := { state := {} }
   admit := exactAdmit service
@@ -495,6 +649,7 @@ private def exactIoRoute (service : Nats.Service.Service) :
       pure (.ok { pending := pending, answer := answer, queued := queued })
     | .error error => pure (.error error)
   takeQueued := fun reply => LeanIn.Task.Async.ofIO reply.queued.drain
+  queuedPublication := configuredQueuedPublication clientConfig
 
 /-! ## The exact machine route -/
 
@@ -629,6 +784,7 @@ private def exactMachineRoute {Env : Type} (env : Env)
   subjectValid := Nats.isPublishSubject
   runHandler := machineRunHandler env
   takeQueued := fun _ => pure []
+  queuedPublication := defaultQueuedPublication
 
 /-! ## The wildcard route -/
 
@@ -771,6 +927,7 @@ private def wildcardRoute (service : Nats.Service.Wildcard.Service) :
   subjectValid := Nats.isSubscribeSubject
   runHandler := fun _ pending => pure (.ok pending)
   takeQueued := fun _ => pure []
+  queuedPublication := defaultQueuedPublication
 
 /-! ## Owner-side actions and handler execution -/
 
@@ -896,9 +1053,7 @@ private def runHandlerTask {σ Req Res : Type} (spec : RouteSpec σ Req Res)
       pure (.fault (handlerFaultText error) failAction)
   | .ok res =>
       let queued ← spec.takeQueued res
-      let publications := queued.map fun message =>
-        ({ subject := message.subject, headers := none, payload := message.payload } :
-          HandlerPublication)
+      let publications := queued.map spec.queuedPublication
       let completeAction : IO (Option (List HandlerPublication)) := do
         match ← completeOwner spec stateRef liveRef id res with
         | none => pure none
@@ -949,6 +1104,7 @@ private partial def withdrawAllRegistrations (client : Client)
 connection, withdrawing the claims already made if one is refused or the route's
 grammar does not accept it. -/
 private partial def subscribeAllRegistrations (client : Client)
+    (subscriptionOptions : Nats.Options)
     (valid : String → Bool)
     (callbackFor : String → HandlerCallback)
     (subjects : List String) (queueGroup : Option String)
@@ -961,10 +1117,10 @@ private partial def subscribeAllRegistrations (client : Client)
       let pattern := subject
       match ← captureClientE
           (Nats.Transport.LeanIn.Client.registerHandler client subject
-            (callbackFor pattern) queueGroup none) with
+            (callbackFor pattern) queueGroup (some subscriptionOptions)) with
       | .ok registration =>
-        subscribeAllRegistrations client valid callbackFor rest queueGroup
-          ((pattern, registration) :: claimed)
+        subscribeAllRegistrations client subscriptionOptions valid callbackFor rest
+          queueGroup ((pattern, registration) :: claimed)
       | .error error =>
         match ← withdrawAllRegistrations client claimed none with
         | some cleanup => throw cleanup
@@ -973,6 +1129,104 @@ private partial def subscribeAllRegistrations (client : Client)
       match ← withdrawAllRegistrations client claimed none with
       | some cleanup => throw cleanup
       | none => throw (.command (.subscribeSubject subject))
+
+/-- Whether a registration withdrawal error only reports that the connection or
+the service's internal client handle has already ended. -/
+private def withdrawalEnded : ConnectionError → Bool
+  | .command (.phase (.closed _)) => true
+  | .transport _ => true
+  | .tls _ => true
+  | .peerClosed => true
+  | .protocol _ => true
+  | .handleClosed => true
+  | _ => false
+
+/-- Withdraw a service route's registrations, attempting every withdrawal and
+keeping the first failure that is not an already-ended connection or closed
+internal handle. -/
+private partial def withdrawServiceRegistrations (client : Client)
+    (registrations : List (String × HandlerRegistration))
+    (firstFailure : Option ConnectionError) :
+    LeanIn.Task.EAsync ConnectionError (Option ConnectionError) := do
+  match registrations with
+  | [] => pure firstFailure
+  | (_, registration) :: rest =>
+    match ← captureClientE
+        (Nats.Transport.LeanIn.Client.unregisterHandler client registration) with
+    | .ok () => withdrawServiceRegistrations client rest firstFailure
+    | .error error =>
+      let kept := match firstFailure with
+        | some _ => firstFailure
+        | none => if withdrawalEnded error then none else some error
+      withdrawServiceRegistrations client rest kept
+
+private def sealRoutes (routes : List TrackedRoute) : IO Unit :=
+  for route in routes do
+    route.sealAdmission
+
+/-- Withdraw every route's durable registrations and close the service's
+internal client handle, reporting the first real failure after attempting all. -/
+private def finishService (service : Service) (routes : List TrackedRoute)
+    (first : Option ConnectionError) : LeanIn.Task.EAsync ConnectionError Unit := do
+  let client := clientOf service
+  let withdrawn ← withdrawServiceRegistrations client
+    (routes.flatMap fun route => route.registrations) first
+  match ← captureClientE (Nats.Transport.LeanIn.Client.close client) with
+  | .ok () =>
+    match withdrawn with
+    | some error => throw error
+    | none => pure ()
+  | .error error =>
+    match withdrawn with
+    | some earlier => throw earlier
+    | none => throw error
+
+/-- Gracefully stop this service handle: verify the lane and open state, seal
+new starts and route admission, wait every trusted route's accepted work and
+fault fence, withdraw its registrations, and close its internal client handle.
+The connection keeps serving. A second drain or any start on the closed handle
+is refused with `handleClosed`. -/
+def drain (service : Service) : LeanIn.Task.EAsync ConnectionError Unit := do
+  Nats.Transport.LeanIn.Connection.verifyWorker (connectionOf service)
+  let routes? ← liftIO (stateOf service |>.atomically do
+    let st ← get
+    if st.closed then
+      return none
+    else
+      set { st with closed := true, routes := [] }
+      return some st.routes)
+  match routes? with
+  | none => throw .handleClosed
+  | some routes => do
+    liftIO (sealRoutes routes)
+    for route in routes do
+      route.wait
+    finishService service routes none
+
+/-- Abruptly close this service handle: verify the lane and open state, seal
+new starts and route admission, retire live accepted entries, wait their
+outstanding units and fault fence, close the fault queues, withdraw its
+registrations, and close its internal client handle. The connection keeps
+serving, and a repeated owning-lane close succeeds. -/
+def close (service : Service) : LeanIn.Task.EAsync ConnectionError Unit := do
+  Nats.Transport.LeanIn.Connection.verifyWorker (connectionOf service)
+  let routes? ← liftIO (stateOf service |>.atomically do
+    let st ← get
+    if st.closed then
+      return none
+    else
+      set { st with closed := true, routes := [] }
+      return some st.routes)
+  match routes? with
+  | none => pure ()
+  | some routes => do
+    liftIO (sealRoutes routes)
+    for route in routes do
+      liftIO route.retireLive
+    for route in routes do
+      route.wait
+      liftIO route.closeFaults
+    finishService service routes none
 
 /-! ## The responder handle -/
 
@@ -1088,20 +1342,22 @@ private def checkEndpointScheme (config : Connection.Config) :
   | .ws _ _ _ _ => .error (.unsupportedScheme "ws")
   | .wss _ _ _ _ _ => .error (.unsupportedScheme "wss")
 
-/-- Register a route's subscriptions on the supplied client's worker connection,
+/-- Register a route's subscriptions on the service handle's worker connection,
 flush them before returning so the server sees them before the caller's first
 request, and return the responder over the live route state. A refused scheme,
-an unbound or foreign worker, or a refused subscription/flush rolls the route
-back without closing the caller's client. -/
+an unbound or foreign worker, a closed service handle, or a refused
+subscription/flush rolls the route back without closing the service's internal
+client handle or the connection. -/
 private def startWithRoute {σ Req Res : Type} (spec : RouteSpec σ Req Res)
-    (client : Client) (subjects : List String) (queueGroup : Option String) :
+    (service : Service) (subjects : List String) (queueGroup : Option String) :
     LeanIn.Task.EAsync ConnectionError Responder := do
-  let connection := Nats.Transport.LeanIn.Client.connection client
-  let config := Nats.Transport.LeanIn.Connection.config connection
-  match checkEndpointScheme config with
+  let connection := connectionOf service
+  let client := clientOf service
+  let serviceConfig := config service
+  match checkEndpointScheme (Nats.Transport.LeanIn.Connection.config connection) with
   | .error error => throw error
   | .ok () => pure ()
-  Nats.Transport.LeanIn.Connection.verifyWorker connection
+  ensureOpen service
   let patternsList := uniqueSubjects subjects
   let stateRef ← LeanIn.Task.EAsync.ofAsync
     (LeanIn.Task.Async.ofIO (IO.mkRef (spec.initial : RouteState σ)))
@@ -1136,21 +1392,19 @@ private def startWithRoute {σ Req Res : Type} (spec : RouteSpec σ Req Res)
     deliverRegistration spec patternsList stateRef liveRef outstanding fence faults
       gate? seamClock handoffHold pattern message
   match ← captureClientE
-      (subscribeAllRegistrations client spec.subjectValid callbackFor patternsList
-        queueGroup []) with
+      (subscribeAllRegistrations client serviceConfig.subscriptionOptions
+        spec.subjectValid callbackFor patternsList queueGroup []) with
   | .error error => cleanupFailure error
   | .ok claimed =>
     match ← captureClientE
-        (Nats.Transport.LeanIn.Connection.flush
-          (Nats.Transport.LeanIn.Client.connection client) 5000) with
+        (Nats.Transport.LeanIn.Connection.flush connection 5000) with
     | .ok () => pure ()
     | .error error =>
       if match error with
         | .protocol _ => true
         | _ => false then
         let _ ← captureClientE
-          (Nats.Transport.LeanIn.Connection.waitClosedDetailed
-            (Nats.Transport.LeanIn.Client.connection client))
+          (Nats.Transport.LeanIn.Connection.waitClosedDetailed connection)
         pure ()
       else pure ()
       let failure ←
@@ -1158,65 +1412,109 @@ private def startWithRoute {σ Req Res : Type} (spec : RouteSpec σ Req Res)
         | .error err => pure err
         | .ok cleanup => pure (cleanup.getD error)
       cleanupFailure failure
-    let drainAction : LeanIn.Task.EAsync ConnectionError Unit := do
-      Nats.Transport.LeanIn.Connection.verifyWorker
-        (Nats.Transport.LeanIn.Client.connection client)
-      let action : IO Unit := do
-        let current ← stateRef.get
-        stateRef.set (spec.drain current)
-      LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO action)
+    let sealAction : IO Unit := do
+      let current ← stateRef.get
+      stateRef.set (spec.drain current)
+    let waitAction : LeanIn.Task.EAsync ConnectionError Unit := do
       LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.WaitGroup.wait outstanding)
       faultWaitE fence
-    let impl : Responder.ResponderImpl :=
-      { client := client, faults := faults, drainAction := drainAction }
-    LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
-      (Nats.Transport.LeanIn.Connection.onTerminal
-        (Nats.Transport.LeanIn.Client.connection client)
-        (cancelLive spec stateRef liveRef outstanding)))
-    let watcher : LeanIn.Task.Async Unit := do
-      let _ ← captureE
-        (Nats.Transport.LeanIn.Connection.waitClosedDetailed
-          (Nats.Transport.LeanIn.Client.connection client))
-      LeanIn.Task.Async.ofIO (cancelLive spec stateRef liveRef outstanding)
-      let _ ← LeanIn.Task.Sync.WaitGroup.wait outstanding
-      let _ ← LeanIn.Task.Sync.WaitGroup.wait fence
-      LeanIn.Task.Async.ofIO (FaultQueue.close faults)
-    LeanIn.Task.background (LeanIn.Task.EAsync.ofAsync watcher)
-    pure ((Responder.spec).ofImpl impl)
+    let retireAction : IO Unit :=
+      cancelLive spec stateRef liveRef outstanding
+    let closeFaultsAction : IO Unit := FaultQueue.close faults
+    let drainAction : LeanIn.Task.EAsync ConnectionError Unit := do
+      Nats.Transport.LeanIn.Connection.verifyWorker connection
+      liftIO sealAction
+      waitAction
+    let trackedRoute : TrackedRoute :=
+      { sealAdmission := sealAction
+        retireLive := retireAction
+        wait := waitAction
+        closeFaults := closeFaultsAction
+        registrations := claimed }
+    let tracked ← liftIO (stateOf service |>.atomically do
+      let st ← get
+      if st.closed then
+        return false
+      else
+        set { st with routes := trackedRoute :: st.routes }
+        return true)
+    if !tracked then
+      let _ ← captureClientE (withdrawAllRegistrations client claimed none)
+      cleanupFailure .handleClosed
+    else
+      let impl : Responder.ResponderImpl :=
+        { client := client, faults := faults, drainAction := drainAction }
+      LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
+        (Nats.Transport.LeanIn.Connection.onTerminal connection
+          (cancelLive spec stateRef liveRef outstanding)))
+      let watcher : LeanIn.Task.Async Unit := do
+        let _ ← captureE
+          (Nats.Transport.LeanIn.Connection.waitClosedDetailed connection)
+        LeanIn.Task.Async.ofIO (cancelLive spec stateRef liveRef outstanding)
+        let _ ← LeanIn.Task.Sync.WaitGroup.wait outstanding
+        let _ ← LeanIn.Task.Sync.WaitGroup.wait fence
+        LeanIn.Task.Async.ofIO (FaultQueue.close faults)
+      LeanIn.Task.background (LeanIn.Task.EAsync.ofAsync watcher)
+      pure ((Responder.spec).ofImpl impl)
 
-/-- Start serving a core service over a client: subscribe to each exact subject
-key once and answer every request with the core session's response. -/
-def start (client : Client) (service : Nats.Service.Service) (subjects : List String) :
+/-- Start serving a core service over a service handle: subscribe to each exact
+subject key once and answer every request with the core session's response. -/
+def start (handle : Service) (service : Nats.Service.Service) (subjects : List String) :
     LeanIn.Task.EAsync ConnectionError Responder :=
-  startWithRoute (exactIoRoute service) client subjects none
+  startWithRoute (exactIoRoute service (config handle).clientDefaults) handle subjects
+    (config handle).queueGroup
 
 /-- Start serving a machine entry: the core service is built from the same bundles
 the machines are bound to, so each admitted entry's handler is the bundle's
 handler by `Session.request_adds_one_pending`. -/
-def startMachine {Env : Type} (client : Client) (env : Env)
+def startMachine {Env : Type} (handle : Service) (env : Env)
     (bundles : List (MachineHandler Env)) (subjects : List String) :
     LeanIn.Task.EAsync ConnectionError Responder :=
-  startWithRoute (exactMachineRoute env bundles) client subjects none
+  startWithRoute (exactMachineRoute env bundles) handle subjects
+    (config handle).queueGroup
 
 /-- Takes a `queueGroup : String` parameter. -/
-def startQueueGroup (client : Client) (service : Nats.Service.Service)
+def startQueueGroup (handle : Service) (service : Nats.Service.Service)
     (subjects : List String) (queueGroup : String) :
     LeanIn.Task.EAsync ConnectionError Responder :=
-  startWithRoute (exactIoRoute service) client subjects (some queueGroup)
+  startWithRoute (exactIoRoute service (config handle).clientDefaults) handle subjects
+    (some queueGroup)
 
 /-- Takes a `queueGroup : String` parameter. -/
-def startMachineQueueGroup {Env : Type} (client : Client) (env : Env)
+def startMachineQueueGroup {Env : Type} (handle : Service) (env : Env)
     (bundles : List (MachineHandler Env)) (subjects : List String)
     (queueGroup : String) :
     LeanIn.Task.EAsync ConnectionError Responder :=
-  startWithRoute (exactMachineRoute env bundles) client subjects (some queueGroup)
+  startWithRoute (exactMachineRoute env bundles) handle subjects (some queueGroup)
 
-/-- Start serving a wildcard service over the responder connection: one
-subscription per supplied pattern, without a queue group, so every matching
-registration receives each arrival and the owning registration admits it once
-per matching handler. -/
-def startWildcard (client : Client) (service : Nats.Service.Wildcard.Service)
+/-- Start serving a wildcard service over the service handle's connection: one
+subscription per supplied pattern, so every matching registration receives each
+arrival and the owning registration admits it once per matching handler. The
+service's queue-group default is used when it is set. -/
+def startWildcard (handle : Service) (service : Nats.Service.Wildcard.Service)
     (subjects : List String) : LeanIn.Task.EAsync ConnectionError Responder :=
-  startWithRoute (wildcardRoute service) client subjects none
+  startWithRoute (wildcardRoute service) handle subjects (config handle).queueGroup
 
-end Nats.Transport.LeanIn.Service
+end Service
+
+namespace Connection
+
+/-- Create a short-lived service handle over this connection with the supplied
+per-handle defaults.
+
+The calling step must run on the connection's worker lane: an unbound context
+is refused with `workerUnbound`, and a call from another worker with
+`wrongWorker`. The handle owns an internal client handle created with
+`config.clientDefaults`; this call allocates only handle state and issues no
+network or engine command. -/
+def service (connection : Connection) (config : Service.Config := {}) :
+    LeanIn.Task.EAsync ConnectionError Service := do
+  Nats.Transport.LeanIn.Connection.verifyWorker connection
+  let client ← Nats.Transport.LeanIn.Connection.client connection config.clientDefaults
+  let state ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.ofIO (Std.Mutex.new ({} : ServiceState)))
+  pure (Service.wrap connection config client state)
+
+end Connection
+
+end Nats.Transport.LeanIn

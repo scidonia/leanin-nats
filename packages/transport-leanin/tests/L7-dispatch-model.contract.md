@@ -600,7 +600,7 @@ and the `Nats/` search matches 146 lines, including
 `Nats/Client/Queue.lean:131` (`def receive (options : Options) (subscription : Subscription) (msg : Msg)`).
 
 Base surface facts (same base tree): the public client route is
-`Client.subscribe (client : Client) (subject : String) (options : Nats.Options := {}) (queueGroup : Option String := none) : LeanIn.Task.EAsync ClientError Subscription`
+`Client.subscribe (client : Client) (subject : String) (options : Nats.Options := {}) (queueGroup : Option String := none) : LeanIn.Task.EAsync ConnectionError Subscription`
 at `Client.lean:3116`, which passes `options` into the core session's
 `Session.subscribe`; the core `Queue.receive` (`Nats/Client/Queue.lean:131`)
 applies `Nats.Options` (`Nats/Subscription.lean:46`) and `QueuePolicy`
@@ -1421,7 +1421,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   `namespace Episode`, `def waitClosed (episode : Episode)`, `def PullSubscription`
   and `namespace PullSubscription` occurs positively in `Dispatch.lean`
   (`retained-dispatch-facade-anchors-present`); every one of
-  `namespace Nats.Transport.LeanIn.Service`, `Service.start` and
+  `namespace Service`, `Service.start` and
   `Nats.Service.Session.step` occurs positively in `Service.lean`
   (`retained-service-route-anchors-present`); every one of
   `namespace Nats.Transport.LeanIn`, `def close (client : Client)` and
