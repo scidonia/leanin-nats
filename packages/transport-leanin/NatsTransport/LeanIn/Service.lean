@@ -1535,4 +1535,25 @@ def service (connection : Connection) (config : Service.Config := {}) :
 
 end Connection
 
+namespace Service
+
+/-- Build a machine's `Capability` environment from a service handle: verify
+the calling worker lane against the handle's connection and refuse a closed
+handle, then bind the capability to that calling worker-lane context.
+
+The capability carries the handle's own `Service.client` handle, so handler-side
+`Capability.publish` and `Capability.request` run on the service's worker
+connection with the handle's client defaults under the captured lane. `http`
+defaults to `HttpPool.unavailable`, which reaches a typed
+`HttpExchangeError.unavailable` refusal. An unbound or foreign lane or a closed
+handle returns the typed `ConnectionError` before any capability is produced. -/
+def capability (handle : Service) (push : LeanIn.Task.Item → BaseIO Unit)
+    (clock : LeanIn.Runtime.Clock)
+    (http : HttpPool := HttpPool.unavailable) :
+    LeanIn.Task.EAsync ConnectionError Capability := do
+  ensureOpen handle
+  LeanIn.Task.EAsync.ofAsync (Capability.bind push (client handle) http clock)
+
+end Service
+
 end Nats.Transport.LeanIn
