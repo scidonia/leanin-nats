@@ -396,13 +396,20 @@ The core library does not provide these, and no theorem is about them:
   create no handler pool. A Service handle's `subscriptionOptions` and
   `queueGroup` defaults apply to registration (an explicit route group wins),
   its internal `Client` handle is exposed through `Service.client` and
-  `Responder.client`, queued `respondWithPublish` publications merge the client
-  defaults' headers and apply the subject prefix, and `Service.drain`/`Service.close`
-  release only that service's registrations and in-flight work while the
-  connection keeps serving. Route state and handler execution run on the
-  connection's worker as non-blocking tasks, one in-flight delivery per
-  subscription in subscription order, and an ordered publication batch writes
-  queued publications before the core completion transition and the answer.
+  `Responder.client`, the internal client's subject prefix prefixes route
+  subjects (including wildcard patterns) and admission matches the prefixed
+  pattern against the prefixed delivered subject, queued `respondWithPublish`
+  publications merge the client defaults' headers and apply the subject prefix,
+  and `Service.drain`/`Service.close` release only that service's
+  registrations, in-flight work and route fault queues (closing each fault
+  queue after its fence) while the connection keeps serving. Route state and
+  handler execution run on the connection's worker as non-blocking tasks, one
+  in-flight delivery per subscription in subscription order, and an ordered
+  publication batch writes queued publications before the core completion
+  transition and the answer only while its accepted entry stays live: a
+  `Service.close` or connection end that retires the entry first suppresses its
+  remaining queued publications without a publication fault and writes no
+  answer.
   `ws` and `wss` are refused with `ConnectionError.unsupportedScheme` and
   deferred for service routes.
   Per-worker topology: queue-group registrations share one NATS queue group and
@@ -662,12 +669,12 @@ none of them says anything about another server version, a proxy or a trust stor
   it once while a build reports it twice. The
   check counts come from `nix develop -c lake build nats-test` followed by
   `nix develop -c .lake/build/bin/nats-test`, whose tally is `472 checks passed`; the
-  JetStream subtotal of 173 is the number the sixteen run modules under
-  `NatsTest/JetStream/` register (seventeen imports including the compile-only
+  JetStream subtotal of 176 is the number the seventeen run modules under
+  `NatsTest/JetStream/` register (eighteen imports including the compile-only
   `Umbrellas`) — the original eleven contribute 14, 9, 14, 14, 12, 11, 13, 7, 6, 7
-  and 9, and `Delivery`, `Submit`, `RuntimePush`, `RuntimeFlow` and `RuntimePull`
-  contribute 13, 6, 9, 10 and 19 — and it matches the contiguous JetStream block of
-  that run's output.
+  and 9, `Delivery`, `Submit`, `RuntimePush`, `RuntimeFlow` and `RuntimePull`
+  contribute 13, 6, 9, 10 and 19, and `Service` contributes 3 — and it matches the
+  contiguous JetStream block of that run's output.
 - Rows in section 3 are re-checked by searching for the identifier's declaration and for
   an `example` beside it; a new witness would make a row stale.
 - The 164 is a source count, not a build-output summary. A registration is one name

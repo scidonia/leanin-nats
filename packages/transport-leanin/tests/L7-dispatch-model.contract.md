@@ -31,7 +31,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   scripted loopback TCP peer that greets with one `INFO`, answers the
   handshake `PING` with `PONG`, and records the `SUB`.
 - **Boundary:** the public `Episode.waitClosed` exit surface (`ExitCause` at
-  `Dispatch.lean:134`). The peer's bytes and the driver's calls are the only
+  `Dispatch.lean:193`). The peer's bytes and the driver's calls are the only
   inputs; no internal `race2` or session state is asserted.
 - **Given:** one controlled loopback listener on an OS-chosen port; the peer
   answers the handshake on each accepted connection; the episode's

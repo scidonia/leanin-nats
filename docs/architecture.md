@@ -190,10 +190,17 @@ handle's worker connection over `tcp` or `tls`; `ws` and `wss` are refused with
 `ConnectionError.unsupportedScheme` and deferred for the service routes. A
 Service handle exposes an internal `Client` handle through `Service.client`
 and `Responder.client`; its `subscriptionOptions` and `queueGroup` defaults
-apply to route registration (an explicit route group wins), queued
-`respondWithPublish` publications merge the client defaults' headers and apply
-the subject prefix, and `Service.drain`/`Service.close` release only that
-service's registrations and in-flight work while the connection keeps serving.
+apply to route registration (an explicit route group wins), the internal
+client's subject prefix prefixes route subjects (including wildcard patterns)
+and admission matches the prefixed pattern against the prefixed delivered
+subject, queued `respondWithPublish` publications merge the client defaults'
+headers and apply the subject prefix, and `Service.drain`/`Service.close`
+release only that service's registrations, in-flight work and route fault
+queues (closing each fault queue after its fence) while the connection keeps
+serving. An accepted entry's ordered publication batch is written only while
+the entry stays live: a `Service.close` or connection end that retires it
+suppresses its remaining queued side publications without a publication fault
+and writes no answer.
 No route dials a connection, starts an executor or carrier loop, or creates a
 handler pool; route state and admissions run on the connection's worker, and
 handler bodies run as non-blocking task children there, one in-flight delivery

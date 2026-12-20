@@ -132,23 +132,24 @@ constant.
   (`Handler.lean:88-101`); admission pairs the exact scheduled `Pending` with the
   bundle whose handler the session used and a real equality
   `pending.handler = bundle.handler` (`Handler.lean:113-126`;
-  `Service.lean:533-597`, `Service.lean:588`); `MachineHandler.lean:51-65`, `97-112` defines the concrete
+  `Service.lean:693-757`, `Service.lean:748`); `MachineHandler.lean:51-65`, `97-112` defines the concrete
   contract, the external `async def` at that contract, and the bundle.
 - **Then:** `machineHandler` builds the machine's completion at
   `request.bundle.handler.contract`, and when the machine returns its typed
   answer the boundary returns a `Reply` carrying the same `Pending` with the
   answer rewritten along `handler_eq` (`Handler.lean:128-149`); the responder
   publishes only through `Nats.Service.Session.completeWith service
-  current.state reply.pending reply.answer` (`Service.lean:460`);
+  current.state reply.pending reply.answer` (`Service.lean:618`);
   `startMachine` takes the `Service` handle and builds the core service from
-  those same bundles (`Service.lean:1188-1191`, `Service.lean:521-531`,
-  `Service.lean:621`) and
+  those same bundles (`Service.lean:1488-1492`, `Service.lean:681-691`,
+  `Service.lean:781`) and
   serves it with `machineHandler env` and `machineAdmit bundles`
-  (`Service.lean:612`, `Service.lean:533-597`, `Service.lean:616-629`); and
-  the machine route calls no `respond` — the IO route's `publishingHandler`
-  calls `pending.handler.respondWithPublish` (which defaults to `respond`) in
-  `Service.lean:484`, while the compiled machine's runner receives the
-  accepted proof and the typed completion instead.
+  (`Service.lean:772`, `Service.lean:693-757`, `Service.lean:776-789`); and
+  the exact IO route (`exactIoRoute`'s `runHandler`) calls
+  `pending.handler.respondWithPublish` (which defaults to `respond`) at
+  `Service.lean:643`, while the machine route calls no `respond` and the
+  compiled machine's runner receives the accepted proof and the typed
+  completion instead.
 
 **Why:** the type of the completion is what makes the machine's answer carry a
 `relates` proof for its own handler's contract, and the answer path is what

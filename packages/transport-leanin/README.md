@@ -553,9 +553,11 @@ remains open. The handle's public operations are:
   withdraws each subscription and durable registration the handle tracked, and
   returns the first other withdrawal failure after every withdrawal was
   attempted; refusals that only mean the connection had already ended are
-  ignored. It never closes or drains the connection; a second close on the
-  owning lane succeeds, and a foreign-worker close is refused before any state
-  changes.
+  ignored, while any other refusal keeps its resource tracked on the closed
+  handle so a later owning-lane close retries it and reports a refusal that
+  persists. It never closes or drains the connection; a second close on the
+  owning lane succeeds once nothing remains tracked, and a foreign-worker close
+  is refused before any state changes.
 
 `Subscription` is an opaque type built from a sealed private spec; only
 `Client.subscribe` constructs one. It exposes `Subscription.subject` (the
@@ -601,7 +603,12 @@ Queued `respondWithPublish` publications carry the service handle's client
 defaults: a nonempty `subjectPrefix` prefixes the side-publication subject, and
 the default header block is merged over no call headers by exact byte name
 (empty statusless defaults yield no header block); answer publications keep
-their core-session answer block and unprefixed reply subject. The five routes
+their core-session answer block and unprefixed reply subject. Route
+registrations use that same internal `Client` handle, so a nonempty
+`subjectPrefix` also prefixes each route's registered subject, including a
+wildcard pattern, and admission matches the effective prefixed pattern against
+the prefixed delivered subject: the core service's exact handler keys or
+wildcard patterns name those effective prefixed subjects. The five routes
 serve `tcp://` and `tls://` endpoints; `ws://` and `wss://` are refused with
 `ConnectionError.unsupportedScheme`. The connection supplies the endpoint, TLS
 trust configuration, credential, signer, inbox id, reconnect policy and
@@ -613,13 +620,17 @@ an unbound, foreign-worker or closed handle with `.workerUnbound`,
 `.wrongWorker` or `.handleClosed` before changing state, seal new starts and
 route admission, and leave the `Connection` serving. `Service.drain` waits
 every accepted entry's handler, publication and completion units and the fault
-fence, withdraws the handle's registrations and closes its internal `Client`
-handle; a second drain or any start after it is refused with `.handleClosed`.
-`Service.close` abruptly retires live accepted entries, settles their
-outstanding units, closes the fault queues after the fault fence, withdraws the
-registrations and closes its internal `Client` handle; a repeated owning-lane
-`Service.close` succeeds. After either, starting a route on the closed service
-handle returns `.handleClosed`. An abrupt `Connection.close` ends the
+fence, closes each route's fault queue after the fence, withdraws the handle's
+registrations and closes its internal `Client` handle; a second drain or any
+start after it is refused with `.handleClosed`. `Service.close` abruptly
+retires live accepted entries, settles their outstanding units, closes each
+route's fault queue after its fault fence, withdraws the registrations and
+closes its internal `Client` handle; a repeated owning-lane `Service.close`
+succeeds. Closing a route's fault queue ends it after any already queued
+faults: a parked `Responder.nextFault` read on an empty queue resolves to
+`none`, and a drained or empty queue's later read returns `none`. After
+either, starting a route on the closed service handle returns
+`.handleClosed`. An abrupt `Connection.close` ends the
 connection's registrations and retires the service's live entries through the
 connection's terminal hook; a later `Responder.drain` returns without waiting
 for a held handler.
@@ -822,8 +833,10 @@ Service.startMachineQueueGroup {Env : Type} (handle : Service) (env : Env)
 
 `startWildcard` is the third no-group route and takes no queue-group parameter
 at all. It serves `Nats.Service.Wildcard.Service` through the same worker
-connection registration path, subscribing one subscription per distinct supplied
-pattern; it uses the service handle's `queueGroup` default when it is set. Each
+connection registration path, subscribing one effective subscription per
+distinct supplied pattern (prefixed when the internal client sets a nonempty
+`subjectPrefix`); it uses the service handle's `queueGroup` default when it is
+set. Each
 handler whose pattern matches an arriving subject runs once per request even
 when registered patterns overlap: the earliest registered matching pattern
 (`owningPattern`) owns the concrete subject, and copies delivered to the other
@@ -857,7 +870,14 @@ retaining or forking it for post-return use is unsupported and has no
 publication or drain guarantee. A failed queued publish stops the tail,
 retires the request without an answer, and reports one typed publication fault;
 drain waits asynchronously for queued publishing and its fault callback while
-the connection stays open and subscribed. The IO routes `start`
+the connection stays open and subscribed. Each queued publication is written
+only while its accepted entry is live: the connection engine re-checks the
+batch's publication predicate (`HandlerBatch.publicationAllowed`)
+synchronously immediately before every write, so a `Service.close` or abrupt
+connection end that retires the entry before or during its handler batch
+suppresses its remaining queued publications without a publication fault, the
+completion transition then finds the entry no longer live and writes no answer,
+and the entry settles. The IO routes `start`
 and `startQueueGroup` are the only ones that invoke `respondWithPublish`; the
 core `Nats.Service.Runtime` runs `respond` alone, so work placed only in
 `respondWithPublish` is inert there, and a handler that defines only `respond`
@@ -1168,9 +1188,10 @@ that skips verification.
   subscriptions on that handle's worker connection over `tcp` or `tls`;
   `ws` and `wss` are refused with `ConnectionError.unsupportedScheme` and remain
   deferred for service routes. `start` and `startMachine` subscribe exact
-  subject keys only, and `startWildcard` subscribes the supplied patterns with
-  no explicit queue-group parameter; the no-group routes use the service
-  handle's `queueGroup` default when set. Handler publishing on the IO `start`
+  subject keys only, and `startWildcard` subscribes the supplied patterns
+  (prefixed when the service configures a subject prefix) with no explicit
+  queue-group parameter; the no-group routes use the service handle's
+  `queueGroup` default when set. Handler publishing on the IO `start`
   and `startQueueGroup` routes is covered by `L4-service.contract.md`; one
   connection per worker and the service topology are pinned by the service
   driver's `wconn` and `topology` selectors, and fault scoping, queue-group

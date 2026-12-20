@@ -272,10 +272,16 @@ on that handle's worker connection over `tcp` or `tls`, returning a sealed
 handle), `Responder.drain` and `Responder.nextFault`; `ws` and `wss` are refused
 with `ConnectionError.unsupportedScheme` and deferred for the service routes.
 Service handles carry `clientDefaults`, `subscriptionOptions` and `queueGroup`
-defaults; queued `respondWithPublish` publications merge the client defaults'
-headers and apply the subject prefix, and `Service.drain`/`Service.close`
-release only that service's registrations and in-flight work while the
-connection keeps serving. An operation from another worker or an unbound
+defaults; route registrations (including wildcard patterns) and queued
+`respondWithPublish` publications use the internal client's subject prefix,
+with the core service's exact handler keys or wildcard patterns naming the
+effective prefixed subjects, queued publications merge the client defaults'
+headers, and `Service.drain`/`Service.close` release only that service's
+registrations, in-flight work and route fault queues (closing each fault queue
+after its fence) while the connection keeps serving; a `Service.close` or
+connection end that retires an accepted entry suppresses its remaining queued
+side publications without a publication fault and writes no answer. An
+operation from another worker or an unbound
 context is refused with the typed worker error, and a second live start on one
 worker is refused with `ConnectionError.connectionExists`. Service
 registrations are per-worker instances: queue-group registrations share one
@@ -288,8 +294,9 @@ on a different connection (the service contracts place responder and caller on
 distinct workers). The four
 exact-key routes refuse a wildcard or malformed subject token before
 subscribing; `startWildcard` has no queue-group parameter and subscribes one
-subscription per distinct supplied pattern, with the earliest registered
-matching pattern admitting each matching handler once per request. Handler
+effective subscription per distinct supplied pattern (prefixed when
+configured), with the earliest registered matching pattern admitting each
+matching handler once per request. Handler
 publishing on the IO `start` and `startQueueGroup` routes is covered by
 `packages/transport-leanin/tests/L4-service.contract.md`; one connection per
 worker and the service topology are pinned by the service driver's `wconn` and
@@ -376,7 +383,7 @@ message-ownership results of the receive and hand-over path, six the carrier-TLS
 handshake results, four the wildcard-cover results, four the JetStream consumer
 model's, one the fetch receiver's batch bound, and one the delivery engine's
 pending-set invariant and exact-settlement rule — and `nats-test` runs 472
-checks, 173 of them in the JetStream group. The six JetStream names are registered at
+checks, 176 of them in the JetStream group. The six JetStream names are registered at
 `Nats/JetStream/Invariants.lean:21-27`; the delivery theorem also has an audit
 beside its own model (`Nats/JetStream/Invariants/Delivery.lean:947-948`), so a
 build reports it twice while the 164 counts it once. None of the six uses
@@ -388,19 +395,19 @@ fails is reported when `nats-test` runs, which `scripts/packages-build.sh` and
 `nix flake check` make it do. Those 472 checks cover the protocol, the machine,
 the client model (including the 19 header checks with the builder and merge
 helpers), the recovery policy, the auth handshake and the service model,
-and the JetStream group's sixteen run modules (seventeen imports including the
-compile-only `Umbrellas`): the original eleven model checks plus `Delivery` (13), `Submit` (6)
-and the three scripted runtime checks — `RuntimePush` (9), `RuntimeFlow` (10) and
-`RuntimePull` (19). The service model's group drives the
+and the JetStream group's seventeen run modules (eighteen imports including the
+compile-only `Umbrellas`): the original eleven model checks plus `Delivery` (13), `Submit` (6),
+the three scripted runtime checks — `RuntimePush` (9), `RuntimeFlow` (10) and
+`RuntimePull` (19) — and the binding module `Service` (3). The service model's group drives the
 pure transition with literal header
 blocks and payloads, and each audited service result also has a witness beside it.
 The KV, object and administration clients are not among them: their LeanIn
 bridges are built and exercised by the example packages' contracts, which run
 against a broker or a caller-supplied fake.
-The 472 and 173 figures are the rebuilt runner's tally
+The 472 and 176 figures are the rebuilt runner's tally
 (`nix develop -c lake build nats-test`, then
 `nix develop -c .lake/build/bin/nats-test`: `472 checks passed`), and the
-JetStream subtotal is the sum of that group's sixteen check modules; the 164
+JetStream subtotal is the sum of that group's seventeen check modules; the 164
 names are counted from the four `#assert_core_axioms` registration files rather
 than read from a build summary, and `code_map/boundaries.md` prints the counting
 command. The policy log's three results are registered in a fifth file that the
