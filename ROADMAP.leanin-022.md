@@ -1036,6 +1036,52 @@ consumption edge).
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 12,
+      "source": "#proposal",
+      "reason": "W2 replaces the ws/wss service-route refusal, which makes three reader-facing claims outside its path list false: the NatsTransportLeanIn umbrella docstring, packages/README.md and code_map/boundaries.md; W2's wiki stage corrects them in place",
+      "changes": [
+        {
+          "item": "W2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ServicePeers.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractDispatch.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/DispatchPeers.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "packages/transport-leanin/tests/L4-service-failure.contract.md",
+            "packages/transport-leanin/tests/L7-dispatch-model.contract.md",
+            "packages/transport-leanin/README.md",
+            "README.md",
+            "AGENTS.md",
+            "docs/architecture.md"
+          ],
+          "to": [
+            "packages/transport-leanin/NatsTransport/LeanIn/Service.lean",
+            "packages/transport-leanin/NatsTransport/LeanIn/Dispatch.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractService.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ServicePeers.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/ContractDispatch.lean",
+            "packages/transport-leanin/NatsTransportLeanInTest/DispatchPeers.lean",
+            "packages/transport-leanin/tests/L4-service.contract.md",
+            "packages/transport-leanin/tests/L4-service-failure.contract.md",
+            "packages/transport-leanin/tests/L7-dispatch-model.contract.md",
+            "packages/transport-leanin/README.md",
+            "README.md",
+            "AGENTS.md",
+            "docs/architecture.md",
+            "packages/transport-leanin/NatsTransportLeanIn.lean",
+            "packages/README.md",
+            "code_map/boundaries.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/leanin-022",
@@ -1529,7 +1575,10 @@ consumption edge).
         "packages/transport-leanin/README.md",
         "README.md",
         "AGENTS.md",
-        "docs/architecture.md"
+        "docs/architecture.md",
+        "packages/transport-leanin/NatsTransportLeanIn.lean",
+        "packages/README.md",
+        "code_map/boundaries.md"
       ],
       "overlap": "serialize",
       "order": 21,
