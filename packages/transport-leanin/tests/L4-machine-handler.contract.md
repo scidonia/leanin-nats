@@ -156,3 +156,96 @@ constant.
 makes the shell's `completeWith` the only answer transition. Reading these
 anchors is the evidence for the compile-time invariant; no runtime observation
 can show a proof's type, and a route that invoked `respond` would still compile.
+
+## C14 — the machine publishes while held and encodes a refused publish in its answer
+
+- **Actor:** a NATS application with a responder worker lane, a caller worker
+  lane and an observer client. The responder creates a `Service` handle over
+  its open connection with public `Connection.service`, builds a `Capability`
+  with public `Service.capability` from that handle, its own handler-local push,
+  a live clock and `HttpPool.unavailable`, and starts a machine service with
+  public `Service.startMachine` for one exact subject. The observer subscribes
+  with public `Client.subscribe`; the caller issues public `Client.request`.
+- **Boundary:** public `Connection.service`, public `Service.capability` and
+  `Service.client`, public `Service.startMachine`, public `Capability.publish`,
+  public `Client.request` and `Client.subscribe` (including the observer's
+  message receipt), and the real loopback `nats-server` 2.15.3's parsed
+  debug/trace log.
+- **Given:** a real broker whose listener the OS bound on loopback and whose
+  trace log names accepted connections and parsed commands; the responder
+  carrier has one worker whose handler-local push is pinned to that worker; the
+  observer has subscribed and flushed on the side subject
+  `transport.leanin.service.c14.side`; the caller has started on its own worker
+  lane; the machine's contract accepts every payload and relates every answer
+  to the request payload plus one of its branch suffixes; the handler's first
+  path publishes the exact marker bytes
+  `transport-leanin c14 published marker` on the side subject, signals the
+  driver after `Capability.publish` returns, and waits on a driver-controlled
+  gate before answering with the request bytes plus ` | published`; its second
+  path publishes the same marker on the malformed subject
+  `transport.leanin.service.c14..malformed` and answers with the request bytes
+  plus ` | refused` only when the result is a typed
+  `ConnectionError.command` naming that exact malformed subject; its third
+  path answers with the request bytes plus ` | after`. The fixture's core
+  handler `respond` answers immediately with the success suffix, so a route
+  using the `IO` callback instead of the machine cannot hold the first request.
+- **When:** the application creates the responder `Service` handle and
+  capability on the responder worker, calls public `Service.startMachine` on it
+  for the exact subject, and the caller issues three sequential public
+  `Client.request`s on that subject: first the publish-then-hold request, then
+  the malformed-subject request, then the following request. The driver waits
+  for the handler's publish to return and its gate wait to be acknowledged,
+  observes the first request still unresolved, receives the observer's message
+  and polls the broker trace while the gate is held, releases the gate, awaits
+  the first answer, issues the malformed-subject request and awaits its
+  answer, issues the third request and awaits its answer, reads the final
+  broker trace once, and closes the clients.
+- **Then:** `Service.startMachine` returns a responder and the responder
+  connection closes after the stop signal (`handler-publish-start`); the
+  handler's publish returned and signalled the driver, the gate wait was
+  acknowledged, the public request was unresolved while held, the observer
+  received exactly the marker bytes on the side subject with no reply field
+  and no header block, the broker trace parsed the side `PUB` on the responder
+  connection while held, and no answer publication appeared on the request's
+  reply while held (`publish-held-marker`); the broker trace indexes the first
+  request `PUB` before exactly one side `PUB` on the responder connection with
+  the marker body size, and that side `PUB` before the first answer `HPUB` on
+  the request's parsed reply subject with the answer's declared body size, the
+  first answer settled with exactly its request bytes plus ` | published` and
+  no header block, and the second request's answer is on that same responder
+  connection (`publish-true-during`); the handler matched the typed command
+  refusal naming the malformed subject, the second answer settled with exactly
+  its request bytes plus ` | refused` and no header block, its `HPUB` is on the
+  request's parsed reply subject with the answer's declared body size, the
+  broker trace parsed no publication on the malformed subject, and exactly
+  seven publications were traced (`publish-refused-typed`); the third request
+  settled with exactly its request bytes plus ` | after` and no header block
+  on its parsed reply subject on the responder connection, all three request
+  `PUB`s are on one caller connection with their own payload sizes and
+  distinct reply subjects, the responder, observer and caller are three
+  distinct accepted connections, and the first two answers and the side `PUB`
+  are bound to that same responder connection
+  (`publish-connection-keeps-serving`); and the near-miss controls hold: a
+  deferred publication would leave the observer without bytes while held, so
+  the held observer receipt, unresolved request, held side `PUB` and absent
+  held answer reject it, and a swallowed refusal would not produce the
+  error-branch answer, so the typed refusal, the exact error-branch answer and
+  the absence of any malformed-subject publication reject it
+  (`publish-near-miss-control`).
+- **Why:** the capability environment's promise is that a compiled machine
+  handler's awaited `Capability.publish` writes on the handler's worker
+  connection while the handler still runs, before its answer is published, and
+  that a local submit refusal is returned to the handler as a typed value that
+  can condition its answer while the connection keeps serving. A deferred
+  publication would leave the observer without the marker while the handler is
+  held; a swallowed refusal would not produce the error-branch answer; and
+  binding each answer, the side publication, the reply subject and the
+  accepted connections to the broker's parsed trace keeps every answer this
+  request's own rather than a constant another responder could send.
+
+Focused run for this scenario, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-service'
+nix develop -c bash -c 'cd packages/transport-leanin && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-service handler-publish'
+```

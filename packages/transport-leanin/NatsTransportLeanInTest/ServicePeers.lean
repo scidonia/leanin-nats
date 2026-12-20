@@ -665,4 +665,214 @@ def offloadSiblingHandler (answers : Std.Mutex (List ByteArray)) :
     pure ⟨{ headers := none, bytes := response }, by
       simp [offloadSiblingContract, response]⟩
 
+/-! ## The publish capability machine
+
+The machine drives `Capability.publish` on its `Service` handle's worker-bound
+client for two request paths: one publishes a marker to a side subject while
+the handler is held on a driver-controlled gate, and one publishes to a
+malformed subject and encodes the typed refusal in its answer. A third path
+answers directly so a following request on the same connection can be observed
+after the refusal. The observer helper binds a delivered message to the side
+subject and the marker bytes the handler publishes.
+-/
+
+/-- The exact subject `Capability.publish` sends its marker on. -/
+def publishSideSubject : String := "transport.leanin.service.c14.side"
+
+/-- The exact subject the publish machine serves. -/
+def publishSubject : String := "transport.leanin.service.c14"
+
+/-- A publish subject with an empty token, which the session refuses locally. -/
+def publishMalformedSubject : String := "transport.leanin.service.c14..malformed"
+
+/-- The first request's payload. -/
+def publishRequestPayload : ByteArray := "transport-leanin c14 publish request".toUTF8
+
+/-- The second request's payload, whose handler publishes on the malformed subject. -/
+def publishRefusedRequestPayload : ByteArray := "transport-leanin c14 refused request".toUTF8
+
+/-- The third request's payload, issued after the refusal on the same connection. -/
+def publishAfterRequestPayload : ByteArray := "transport-leanin c14 after request".toUTF8
+
+/-- The marker bytes the handler publishes to the side subject. -/
+def publishMarkerPayload : ByteArray :=
+  "transport-leanin c14 published marker".toUTF8
+
+/-- The suffix the first answer carries when the publish succeeded. -/
+def publishAnswerSuffix : ByteArray := " | published".toUTF8
+
+/-- The suffix the first answer carries when the publish returned an error. -/
+def publishFailureAnswerSuffix : ByteArray := " | publish-failed".toUTF8
+
+/-- The suffix the second answer carries when the malformed publish returned
+`ConnectionError.command` for that exact malformed subject. -/
+def publishRefusedAnswerSuffix : ByteArray := " | refused".toUTF8
+
+/-- The suffix the second answer carries for any other refusal outcome. -/
+def publishRefusedOtherAnswerSuffix : ByteArray := " | refused-other".toUTF8
+
+/-- The suffix the second answer carries when the malformed publish unexpectedly
+succeeded. -/
+def publishRefusedUnexpectedAnswerSuffix : ByteArray := " | refused-unexpected-success".toUTF8
+
+/-- The suffix the third answer carries. -/
+def publishAfterAnswerSuffix : ByteArray := " | after".toUTF8
+
+/-- The suffix an answer carries for an unrecognized request payload. -/
+def publishUnmatchedAnswerSuffix : ByteArray := " | unmatched".toUTF8
+
+/-- The refusal classification the handler reports when the malformed publish
+returned `ConnectionError.command` naming the malformed subject. -/
+def publishRefusalCommandKind : String := "command-publishSubject"
+
+/-- The refusal classification for a command error naming another subject. -/
+def publishRefusalOtherSubjectPrefix : String := "command-other-subject:"
+
+/-- The refusal classification for another command error. -/
+def publishRefusalCommandKindOther : String := "command-other"
+
+/-- The refusal classification for an unexpected successful publish. -/
+def publishRefusalUnexpectedKind : String := "unexpected-success"
+
+/-- The publish machine's contract: every payload is taken, and every answer is
+that request's own bytes plus one of the branch suffixes the machine produces. -/
+def publishContract : Nats.Service.Contract where
+  accepts := fun _ => true
+  relates := fun request _ response =>
+    response = request ++ publishAnswerSuffix ∨
+    response = request ++ publishFailureAnswerSuffix ∨
+    response = request ++ publishRefusedAnswerSuffix ∨
+    response = request ++ publishRefusedOtherAnswerSuffix ∨
+    response = request ++ publishRefusedUnexpectedAnswerSuffix ∨
+    response = request ++ publishAfterAnswerSuffix ∨
+    response = request ++ publishUnmatchedAnswerSuffix
+
+/-- The core handler the publish machine is bound to. Its `respond` answers
+immediately with the success suffix, so a route using the `IO` callback instead
+of the machine would fail the held-publish and error-branch relations. -/
+def publishCoreHandler : Nats.Service.Handler where
+  subject := publishSubject
+  contract := publishContract
+  respond := fun payload _ _ =>
+    pure ⟨{ headers := none, bytes := payload ++ publishAnswerSuffix }, by
+      simp [publishContract]⟩
+
+/-- The driver-controlled suspensions and signals of the publish machine. `gate`
+is released by the driver after the handler has published and parked; `gate`
+reached is signalled once the handler's continuation is registered on that gate;
+`published` is resolved after `Capability.publish` returns; and `refusal` is
+resolved with the refusal classification the malformed-subject path observed. -/
+structure PublishControls where
+  /-- The gate the handler awaits after publishing; the driver releases it. -/
+  gate : LeanIn.Task.Task Unit
+  /-- Signalled once the handler's continuation is registered on `gate`. -/
+  gateReached : LeanIn.Task.Task Unit
+  /-- Resolved after `Capability.publish` returned for the first path. -/
+  published : IO.Promise Unit
+  /-- Resolved with the refusal classification for the malformed-subject path. -/
+  refusal : IO.Promise String
+
+/-- The publish machine's environment: the capability built from the
+application's `Service` handle plus the driver's controls. -/
+structure PublishEnv where
+  /-- The capability environment packed from the responder's `Service` handle. -/
+  capability : Nats.Transport.LeanIn.Service.Capability
+  /-- The driver's controls and signals. -/
+  controls : PublishControls
+
+/-- Register the handler's continuation on the gate cell, then signal `reached`
+so the driver can observe that the wait exists before releasing the gate. -/
+private def publishAwaitGate (gate reached : LeanIn.Task.Task Unit) : LeanIn.Task.Async Unit :=
+  ⟨fun k ctx => do
+    LeanIn.Task.Join.onReady gate.cell ctx k
+    LeanIn.Task.Join.resolve reached.cell ctx.resumeShared ()⟩
+
+/-- Classify the malformed-subject publish result for the driver's detail line. -/
+private def publishRefusalDescription
+    (result : Except Nats.Transport.LeanIn.ConnectionError Unit) : String :=
+  match result with
+  | .error (.command (.publishSubject subject)) =>
+    if subject == publishMalformedSubject then publishRefusalCommandKind
+    else s!"{publishRefusalOtherSubjectPrefix}{subject}"
+  | .error (.command _) => publishRefusalCommandKindOther
+  | .error error => s!"other:{error.message}"
+  | .ok () => publishRefusalUnexpectedKind
+
+/-- The compiled publish machine. It awaits `Capability.publish` through the
+capability's own push. On the first request path it publishes the marker to the
+side subject, signals the driver, and waits on the driver's gate before
+answering with this request's bytes plus the publish-result suffix. On the
+second path it publishes on the malformed subject, matches the typed refusal,
+reports its classification to the driver, and answers with the error-branch
+suffix. On the third path it answers directly. -/
+async def publishMachine (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (env : PublishEnv) (payload : Nats.Wire.Bytes)
+    (_headers : Option Nats.Headers.HeaderBlock)
+    (_accepted : publishContract.accepts payload = true) :
+    Nats.Service.Answer publishContract payload := do
+  match payload == publishRequestPayload with
+  | true =>
+    let result : Except Nats.Transport.LeanIn.ConnectionError Unit :=
+      await (LeanIn.Async.awaitOp env.capability.push
+        (Nats.Transport.LeanIn.Service.Capability.publish env.capability
+          publishSideSubject publishMarkerPayload))
+    let _published : Unit := await (LeanIn.Async.awaitOp env.capability.push
+      (LeanIn.Task.Async.ofIO (IO.Promise.resolve () env.controls.published)))
+    let _gate : Unit := await (LeanIn.Async.awaitOp env.capability.push
+      (publishAwaitGate env.controls.gate env.controls.gateReached))
+    match result with
+    | .ok () =>
+      return ⟨{ headers := none, bytes := payload ++ publishAnswerSuffix }, by
+        simp [publishContract]⟩
+    | .error _ =>
+      return ⟨{ headers := none, bytes := payload ++ publishFailureAnswerSuffix }, by
+        simp [publishContract]⟩
+  | false =>
+    match payload == publishRefusedRequestPayload with
+    | true =>
+      let result : Except Nats.Transport.LeanIn.ConnectionError Unit :=
+        await (LeanIn.Async.awaitOp env.capability.push
+          (Nats.Transport.LeanIn.Service.Capability.publish env.capability
+            publishMalformedSubject publishMarkerPayload))
+      let _refusal : Unit := await (LeanIn.Async.awaitOp env.capability.push
+        (LeanIn.Task.Async.ofIO (IO.Promise.resolve
+          (publishRefusalDescription result) env.controls.refusal)))
+      match result with
+      | .error (.command (.publishSubject subject)) =>
+        if subject == publishMalformedSubject then
+          return ⟨{ headers := none, bytes := payload ++ publishRefusedAnswerSuffix }, by
+            simp [publishContract]⟩
+        else
+          return ⟨{ headers := none, bytes := payload ++ publishRefusedOtherAnswerSuffix }, by
+            simp [publishContract]⟩
+      | .error _ =>
+        return ⟨{ headers := none, bytes := payload ++ publishRefusedOtherAnswerSuffix }, by
+          simp [publishContract]⟩
+      | .ok () =>
+        return ⟨{ headers := none, bytes := payload ++ publishRefusedUnexpectedAnswerSuffix }, by
+          simp [publishContract]⟩
+    | false =>
+      match payload == publishAfterRequestPayload with
+      | true =>
+        return ⟨{ headers := none, bytes := payload ++ publishAfterAnswerSuffix }, by
+          simp [publishContract]⟩
+      | false =>
+        return ⟨{ headers := none, bytes := payload ++ publishUnmatchedAnswerSuffix }, by
+          simp [publishContract]⟩
+
+/-- The publish machine bound to its core handler. -/
+def publishBundle : Nats.Transport.LeanIn.Service.MachineHandler PublishEnv :=
+  { handler := publishCoreHandler, run := publishMachine.run }
+
+/-- Whether the observer's delivery is exactly the marker bytes on the side
+subject, with no reply field and no header block. -/
+def publishObserverMessageMatches (message : Option Nats.Msg) : Bool :=
+  match message with
+  | some msg =>
+    Nats.Wire.viewEqString msg.subject publishSideSubject &&
+      msg.reply.isNone &&
+        msg.headers.isNone &&
+          msg.payload.toByteArray == publishMarkerPayload
+  | none => false
+
 end NatsTransportLeanInTest.ServicePeers

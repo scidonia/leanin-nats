@@ -66,6 +66,20 @@ client only after its drain returned, and the relations bind that drain result
 and close outcome to the same carrier and responder. No OS thread id is read and
 no relation depends on scheduler-selected worker placement.
 
+The `handler-publish` selector drives the compiled machine's capability publish
+path: the responder carrier builds a `Capability` from its `Service` handle with
+`Service.capability` and starts the machine service with `Service.startMachine`,
+the caller issues three public requests, and an observer client subscribes with
+public `Client.subscribe` to the side subject. The handler awaits
+`Capability.publish` through the capability's own push, publishes the marker
+while held on a driver gate, answers with the success suffix on the publish
+result, matches the typed refusal when publishing on a malformed subject and
+answers with its error-branch suffix, and serves a following request on the same
+connection. The relations bind the observer's exact marker bytes and the
+broker's parsed side `PUB` on the responder connection before the answer `HPUB`
+while the request is unresolved, require no traced publication for the malformed
+subject, and state the near-miss controls.
+
 The `drain` selector drives the graceful and abrupt ends over the public
 `Responder.drain` and `Connection.close` routes. The `failure` selector drives a
 handler that raises and a response the client refuses: each scenario first
@@ -1492,19 +1506,20 @@ private def capabilityCore (subject : String) : Nats.Service.Handler where
   respond := fun payload _ _ =>
     pure ⟨{ headers := none, bytes := payload ++ capabilityAnswerSuffix }, rfl⟩
 
-/-- What one carrier's machine may use and report. `capability` is the
-application-supplied push the handler's awaits use. `gate` is the pending
-operation the driver releases through that same capability, and `awaiting` is
-resolved after the handler registers its continuation on the still-unresolved
-gate cell. `deliveries` counts the capability's own pushes, and `resumedAt` is
-the count the handler's continuation observed when it resumed. `entries` counts
-the entries the machine took. `drainStart` is the driver's signal to begin this
-carrier's responder drain; `drainStarted` is resolved with the drain handle once
-it is launched on that carrier's loop, `drainSettled` with the drain's result
-once it returns, and `closed` with the client-close outcome after that. -/
+/-- What one carrier's machine may use and report. `push` is the
+application-supplied push the handler's awaits use and the value packed into
+that carrier's `Service.capability`. `gate` is the pending operation the driver
+releases through that same push, and `awaiting` is resolved after the handler
+registers its continuation on the still-unresolved gate cell. `deliveries`
+counts the capability's own pushes, and `resumedAt` is the count the handler's
+continuation observed when it resumed. `entries` counts the entries the machine
+took. `drainStart` is the driver's signal to begin this carrier's responder
+drain; `drainStarted` is resolved with the drain handle once it is launched on
+that carrier's loop, `drainSettled` with the drain's result once it returns,
+and `closed` with the client-close outcome after that. -/
 private structure CapabilityControls where
   /-- The application-supplied push the handler's awaits use. -/
-  capability : Nats.Transport.LeanIn.Service.Capability
+  push : LeanIn.Task.Item → BaseIO Unit
   /-- The gate the driver releases through the capability. -/
   gate : LeanIn.Task.Task Unit
   /-- The driver's signal to start this carrier's responder drain. -/
@@ -1526,6 +1541,15 @@ private structure CapabilityControls where
   drainSettled : IO.Promise (Except String Unit)
   /-- The client-close outcome after the drain returned. -/
   closed : IO.Promise (Except String Unit)
+
+/-- The machine's environment: the driver's controls and the capability built
+from the carrier's own `Service` handle, so the handler's awaits use the
+carrier's `Service.client`-backed capability. -/
+private structure CapabilityEnv where
+  /-- The driver's observation and release controls. -/
+  controls : CapabilityControls
+  /-- The capability environment packed from the carrier's Service handle. -/
+  capability : Nats.Transport.LeanIn.Service.Capability
 
 /-- Add one to a `Nat` the scenario's threads share. -/
 private def capabilityIncrement (mutex : Std.Mutex Nat) : IO Unit :=
@@ -1556,24 +1580,24 @@ capability's delivery count observed at the resume, and answer with this
 request's own bytes. The shell's `push` parameter is received and is not the
 route any of the handler's awaits uses. -/
 async def capabilityMachine (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
-    (controls : CapabilityControls) (payload : Nats.Wire.Bytes)
+    (env : CapabilityEnv) (payload : Nats.Wire.Bytes)
     (_headers : Option Nats.Headers.HeaderBlock)
     (_accepted : capabilityContract.accepts payload = true) :
     Nats.Service.Answer capabilityContract payload := do
-  let _entry : Unit := await (LeanIn.Async.awaitOp controls.capability.push
-    (LeanIn.Task.Async.ofIO (capabilityIncrement controls.entries)))
-  let _awaited : Unit := await (LeanIn.Async.awaitOp controls.capability.push
-    (capabilityRunOn controls))
-  let _resumed : Unit := await (LeanIn.Async.awaitOp controls.capability.push
+  let _entry : Unit := await (LeanIn.Async.awaitOp env.capability.push
+    (LeanIn.Task.Async.ofIO (capabilityIncrement env.controls.entries)))
+  let _awaited : Unit := await (LeanIn.Async.awaitOp env.capability.push
+    (capabilityRunOn env.controls))
+  let _resumed : Unit := await (LeanIn.Async.awaitOp env.capability.push
     (LeanIn.Task.Async.ofIO (do
-      let count ← capabilityCountOf controls.deliveries
-      capabilitySet controls.resumedAt count
-      IO.Promise.resolve () controls.resumed)))
+      let count ← capabilityCountOf env.controls.deliveries
+      capabilitySet env.controls.resumedAt count
+      IO.Promise.resolve () env.controls.resumed)))
   return ⟨{ headers := none, bytes := payload ++ capabilityAnswerSuffix }, rfl⟩
 
 /-- One carrier's bundle: the capability machine bound to its own core handler. -/
 private def capabilityBundleFor (subject : String) :
-    Nats.Transport.LeanIn.Service.MachineHandler CapabilityControls :=
+    Nats.Transport.LeanIn.Service.MachineHandler CapabilityEnv :=
   { handler := capabilityCore subject, run := capabilityMachine.run }
 
 /-- Poll a promise's result task to an absolute monotone deadline in
@@ -1625,7 +1649,7 @@ private def capabilityControls (executor : Runtime.Executor 1024) :
   let push : LeanIn.Task.Item → BaseIO Unit := fun item => do
     (deliveries.atomically do modify (fun count => count + 1))
     Sched.Executor.pushPinnedRaw executor 0 (LeanIn.Task.Item.sendable item).val
-  pure { capability := { push := push }
+  pure { push := push
          gate := gate
          drainStart := drainStart
          awaiting := awaiting
@@ -1846,13 +1870,15 @@ carrier's own persistent loop, wait for the driver's drain signal, run that
 same responder's `drain` on the same loop and executor, report the drain and its
 settlement, and close the client only after the drain returned. -/
 private def capabilityCarrierRun (tag : String) (port : UInt16) (subject : String)
-    (bundle : Nats.Transport.LeanIn.Service.MachineHandler CapabilityControls)
+    (bundle : Nats.Transport.LeanIn.Service.MachineHandler CapabilityEnv)
     (executor : Runtime.Executor 1024) (controls : CapabilityControls)
     (ready : IO.Promise (Except String Unit)) : IO Unit := do
   Runtime.withCarrierLoop fun lp => do
     let config : Nats.Transport.LeanIn.Connection.Config :=
       { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000
         inboxId := s!"capability-{tag}" }
+    let hooks ← Runtime.Hooks.new
+    let capabilityClock : LeanIn.Runtime.Clock := LeanIn.Runtime.Clock.live hooks
     let started ← try
         let client ← capabilityRunStep tag (Runtime.runOn lp executor
           (captureClient (startSession executor config)))
@@ -1864,8 +1890,11 @@ private def capabilityCarrierRun (tag : String) (port : UInt16) (subject : Strin
           (captureClient (Nats.Transport.LeanIn.Client.publish client
             (capabilityMarkerSubject tag) capabilityMarkerPayload)))
         let start ← capabilityRunStep tag (Runtime.runOn lp executor
-          (captureClient (withService client fun handle =>
-            Nats.Transport.LeanIn.Service.startMachineQueueGroup handle controls
+          (captureClient (withService client fun handle => do
+            let capability ← Nats.Transport.LeanIn.Service.capability
+              handle controls.push capabilityClock
+            Nats.Transport.LeanIn.Service.startMachineQueueGroup handle
+              { controls := controls, capability := capability }
               [bundle] [subject] capabilityQueueGroup)))
         -- The `try`'s result type is not known here, so the constructor is named
         -- rather than a `.ok` whose expected type cannot be inferred yet.
@@ -1982,8 +2011,8 @@ private def capabilityScenario (broker : Broker) : IO (List Relation) := do
   -- targets worker 0 of the carrier's single-worker executor, which only that
   -- carrier's thread drives; a capability that misses it leaves the handler
   -- suspended and the relation reports that rather than a thread-id guess.
-  LeanIn.Task.Join.resolve controlsA.gate.cell controlsA.capability.push ()
-  LeanIn.Task.Join.resolve controlsB.gate.cell controlsB.capability.push ()
+  LeanIn.Task.Join.resolve controlsA.gate.cell controlsA.push ()
+  LeanIn.Task.Join.resolve controlsB.gate.cell controlsB.push ()
   let resumedA ← awaitPromiseBefore deadline controlsA.resumed
   let resumedB ← awaitPromiseBefore deadline controlsB.resumed
   let callerOutcome ← awaitPromiseBefore deadline callerDone
@@ -2085,6 +2114,553 @@ private def runMachine : IO UInt32 := do
         return if ok then 0 else 1
   catch error =>
     setupFailure s!"machine: {error}"
+
+/-! ## The handler publish scenario (C14)
+
+The actor is a NATS application with a responder worker lane, a caller worker
+lane and an observer client. The responder runs on a dedicated single-worker
+carrier executor, creates a `Service` handle with `Connection.service`, builds a
+`Capability` with `Service.capability` from that handle's `Service.client`, its
+own handler-local push, `HttpPool.unavailable` and a live clock, and starts the
+machine service with `Service.startMachine` for one exact subject. The observer
+subscribes with public `Client.subscribe`; the caller issues public
+`Client.request` for one of three request payloads. The first path publishes a
+marker with `Capability.publish` to a side subject, signals the driver and waits
+on a driver gate; the driver observes the observer's exact marker bytes and the
+broker trace's side `PUB` on the responder connection before any answer `HPUB`,
+while the request is unresolved, then releases the gate and binds the answer to
+the request bytes plus the success suffix. The second path publishes on a
+malformed subject, matches the typed refusal, reports its classification and
+answers with the error-branch suffix, with no traced publication on that
+malformed subject. The third path answers after the refusal on the same
+connection. The relation rows also state the near-miss controls: a deferred
+publication would leave the observer without bytes while the handler is held,
+and a swallowed refusal would not produce the error-branch answer. -/
+
+/-- The publish machine's exact service subject. -/
+private def handlerPublishSubject : String :=
+  NatsTransportLeanInTest.ServicePeers.publishSubject
+
+/-- The side subject the handler publishes its marker to. -/
+private def handlerPublishSideSubject : String :=
+  NatsTransportLeanInTest.ServicePeers.publishSideSubject
+
+/-- The malformed subject the second request path publishes to. -/
+private def handlerPublishMalformedSubject : String :=
+  NatsTransportLeanInTest.ServicePeers.publishMalformedSubject
+
+/-- The first request's payload. -/
+private def handlerPublishRequestPayload : ByteArray :=
+  NatsTransportLeanInTest.ServicePeers.publishRequestPayload
+
+/-- The second request's payload. -/
+private def handlerPublishRefusedRequestPayload : ByteArray :=
+  NatsTransportLeanInTest.ServicePeers.publishRefusedRequestPayload
+
+/-- The third request's payload. -/
+private def handlerPublishAfterRequestPayload : ByteArray :=
+  NatsTransportLeanInTest.ServicePeers.publishAfterRequestPayload
+
+/-- The marker bytes the handler publishes to the side subject. -/
+private def handlerPublishMarkerPayload : ByteArray :=
+  NatsTransportLeanInTest.ServicePeers.publishMarkerPayload
+
+/-- The first request's expected answer bytes. -/
+private def handlerPublishExpectedAnswer : ByteArray :=
+  handlerPublishRequestPayload ++
+    NatsTransportLeanInTest.ServicePeers.publishAnswerSuffix
+
+/-- The second request's expected error-branch answer bytes. -/
+private def handlerPublishRefusedExpectedAnswer : ByteArray :=
+  handlerPublishRefusedRequestPayload ++
+    NatsTransportLeanInTest.ServicePeers.publishRefusedAnswerSuffix
+
+/-- The third request's expected answer bytes. -/
+private def handlerPublishAfterExpectedAnswer : ByteArray :=
+  handlerPublishAfterRequestPayload ++
+    NatsTransportLeanInTest.ServicePeers.publishAfterAnswerSuffix
+
+/-- The caller's request deadline. -/
+private def handlerPublishRequestTimeoutMs : Nat := 15000
+
+/-- The driver's bound on each observation. -/
+private def handlerPublishBound : Std.Time.Millisecond.Offset := 15000
+
+/-- The observer delivery bound. -/
+private def handlerPublishDeliveryBound : Std.Time.Millisecond.Offset := 5000
+
+/-- The held-trace poll bound. -/
+private def handlerPublishTraceBoundMs : Nat := 3000
+
+/-- The responder worker's handler-local push: worker `0` of the dedicated
+single-worker executor whose carrier loop drives the responder. -/
+private def handlerPublishPush (executor : Runtime.Executor 1024) :
+    LeanIn.Task.Item → BaseIO Unit :=
+  fun item => Sched.Executor.pushPinnedRaw executor 0 (LeanIn.Task.Item.sendable item).val
+
+/-- Run the responder carrier: start its public connection, create the `Service`
+handle and `Capability` on that worker lane, start the machine service with
+`Service.startMachine`, keep the carrier loop driving the service until the
+driver's stop signal, then close the connection and report. -/
+private def handlerPublishResponderRun (port : UInt16)
+    (controls : NatsTransportLeanInTest.ServicePeers.PublishControls)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (executor : Runtime.Executor 1024)
+    (ready : IO.Promise (Except String Unit))
+    (stop : LeanIn.Task.Task Unit)
+    (closed : IO.Promise (Except String Unit)) : IO Unit := do
+  Runtime.withCarrierLoop fun lp => do
+    let config : Nats.Transport.LeanIn.Connection.Config :=
+      { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000
+        inboxId := "handler-publish-responder" }
+    let hooks ← Runtime.Hooks.new
+    let clock : LeanIn.Runtime.Clock := LeanIn.Runtime.Clock.live hooks
+    let started ← try
+        let session ← capabilityRunStep "handler-publish responder"
+          (Runtime.runOn lp executor (captureClient (startSession executor config)))
+        let connection ← match session with
+          | .ok session => pure session
+          | .error error =>
+            throw (IO.userError s!"the responder connection did not start: {error.message}")
+        let start ← capabilityRunStep "handler-publish responder"
+          (Runtime.runOn lp executor
+            (captureClient (withService connection fun handle => do
+              let capability ← Nats.Transport.LeanIn.Service.capability
+                handle push clock Nats.Transport.LeanIn.Service.HttpPool.unavailable
+              let env : NatsTransportLeanInTest.ServicePeers.PublishEnv :=
+                { capability := capability, controls := controls }
+              Nats.Transport.LeanIn.Service.startMachine handle env
+                [NatsTransportLeanInTest.ServicePeers.publishBundle]
+                [NatsTransportLeanInTest.ServicePeers.publishSubject])))
+        pure (Except.ok (connection, start))
+      catch error => pure (Except.error s!"{error}")
+    match started with
+    | .error message =>
+      IO.Promise.resolve (.error message) ready
+      IO.Promise.resolve (.error message) closed
+    | .ok (connection, start) =>
+      IO.Promise.resolve
+        (match start with
+         | .ok _ => .ok ()
+         | .error error => .error error.message) ready
+      match start with
+      | .error error =>
+        match ← capabilityRunStep "handler-publish responder"
+            (Runtime.runOn lp executor
+              (captureClient (Nats.Transport.LeanIn.Connection.close connection))) with
+        | .ok () => IO.Promise.resolve (.error error.message) closed
+        | .error closeError =>
+          IO.Promise.resolve
+            (.error s!"{error.message}; close also failed: {closeError.message}") closed
+      | .ok _responder =>
+        Runtime.runOn lp executor (LeanIn.Task.Async.await stop)
+        match ← capabilityRunStep "handler-publish responder"
+            (Runtime.runOn lp executor
+              (captureClient (Nats.Transport.LeanIn.Connection.close connection))) with
+        | .ok () => IO.Promise.resolve (.ok ()) closed
+        | .error error =>
+          IO.Promise.resolve (.error error.message) closed
+
+/-- What the handler-publish scenario observed through the public routes and
+the broker trace. -/
+private structure HandlerPublishObservation where
+  /-- The responder carrier's start outcome. -/
+  start : Option (Except String Unit) := none
+  /-- The responder connection's close outcome after the stop signal. -/
+  closed : Option (Except String Unit) := none
+  /-- Whether the handler's publish await returned and signalled the driver. -/
+  published : Bool := false
+  /-- Whether the handler acknowledged its registered gate wait. -/
+  gateReached : Bool := false
+  /-- Whether the public request was still unresolved while the handler was held. -/
+  requestUnresolvedHeld : Bool := false
+  /-- The observer's delivered message, if any. -/
+  observerMessage : Option Nats.Msg := none
+  /-- The broker trace as read while the handler was held. -/
+  heldRows : List TraceRow := []
+  /-- The first request's settlement. -/
+  firstAnswer : Option (Except Nats.Transport.LeanIn.ConnectionError Nats.RequestResult) := none
+  /-- The second request's settlement. -/
+  refusedAnswer : Option (Except Nats.Transport.LeanIn.ConnectionError Nats.RequestResult) := none
+  /-- The refusal classification the handler reported. -/
+  refusalKind : Option String := none
+  /-- The third request's settlement. -/
+  afterAnswer : Option (Except Nats.Transport.LeanIn.ConnectionError Nats.RequestResult) := none
+  /-- The broker trace read once after all requests settled. -/
+  finalRows : List TraceRow := []
+
+/-- Render a request settlement for a detail line. -/
+private def handlerPublishRenderAnswer
+    (result : Option (Except Nats.Transport.LeanIn.ConnectionError Nats.RequestResult)) : String :=
+  match result with
+  | none => "no request settled within the observation bound"
+  | some (.ok result) => renderRequest (some result)
+  | some (.error error) => s!"the request failed: {error.message}"
+
+/-- Whether a request settled with exactly the expected bytes and no header
+block. -/
+private def handlerPublishAnswerOk
+    (result : Option (Except Nats.Transport.LeanIn.ConnectionError Nats.RequestResult))
+    (expected : ByteArray) : Bool :=
+  match result with
+  | some (.ok (.ok message)) =>
+    message.payload.toByteArray == expected && message.headers == none
+  | _ => false
+
+/-- Await one delivery on a subscription on its owning worker lane, bounded. -/
+private def handlerPublishDeliveryWithin (lane : WorkerLane) (tag : String)
+    (bound : Std.Time.Millisecond.Offset)
+    (subscription : Nats.Transport.LeanIn.Subscription) : IO (Option Nats.Msg) := do
+  let task ← laneSpawnOp lane tag
+    (Nats.Transport.LeanIn.Subscription.next subscription)
+  match ← awaitTaskBefore (offsetMs bound) task with
+  | some (.ok message) => pure message
+  | some (.error _) => pure none
+  | none => pure none
+
+/-- The index of the first publication in the trace matching `predicate`. -/
+private def handlerPublishPublicationIndex (publications : List Publication)
+    (predicate : Publication → Bool) : Option Nat :=
+  let rec go : List Publication → Nat → Option Nat
+    | [], _ => none
+    | publication :: rest, index =>
+      if predicate publication then some index else go rest (index + 1)
+  go publications 0
+
+/-- The relations the handler-publish scenario states. -/
+private def handlerPublishRelations (observation : HandlerPublishObservation) : List Relation :=
+  let publications := publicationsOf observation.finalRows
+  let heldPublications := publicationsOf observation.heldRows
+  let responderSubs := subscriptionRowsFor observation.finalRows handlerPublishSubject
+  let observerSubs := subscriptionRowsFor observation.finalRows handlerPublishSideSubject
+  let responderCid : Option Nat := match responderSubs with
+    | [row] => some row.cid
+    | _ => none
+  let observerCid : Option Nat := match observerSubs with
+    | [row] => some row.cid
+    | _ => none
+  let requests := publications.filter (fun publication =>
+    publication.subject == handlerPublishSubject && publication.reply.isSome)
+  let request1 := requests.head?
+  let request2 := (requests.drop 1).head?
+  let request3 := (requests.drop 2).head?
+  let callerCid : Option Nat := match request1 with
+    | some request => some request.cid
+    | none => none
+  let sidePublications := publications.filter (fun publication =>
+    publication.subject == handlerPublishSideSubject)
+  let malformedPublications := publications.filter (fun publication =>
+    publication.subject == handlerPublishMalformedSubject)
+  let answerOnReply (request : Publication) (size : Nat) : Bool :=
+    match responderCid, request.reply with
+    | some cid, some reply =>
+      let onReply := publications.filter (fun publication =>
+        publication.subject == reply)
+      onReply.length == 1 &&
+        match onReply.head? with
+        | some publication =>
+          publication.reply.isNone && publication.cid == cid &&
+            publication.headerSize == 0 && publication.size == size
+        | none => false
+    | _, _ => false
+  let replyDistinct : Bool := match request1, request2, request3 with
+    | some r1, some r2, some r3 =>
+      r1.reply.isSome && r2.reply.isSome && r3.reply.isSome &&
+        r1.reply != r2.reply && r2.reply != r3.reply && r1.reply != r3.reply
+    | _, _, _ => false
+  let requestRowsBound : Bool := match request1, request2, request3, callerCid with
+    | some r1, some r2, some r3, some clr =>
+      r1.cid == clr && r2.cid == clr && r3.cid == clr &&
+        r1.size == handlerPublishRequestPayload.size &&
+          r2.size == handlerPublishRefusedRequestPayload.size &&
+            r3.size == handlerPublishAfterRequestPayload.size &&
+              replyDistinct
+    | _, _, _, _ => false
+  let accepted := (connectRows observation.finalRows).length
+  let connectionsBound : Bool := match responderCid, observerCid, callerCid with
+    | some rsp, some obs, some clr =>
+      accepted == 3 && rsp != obs && rsp != clr && obs != clr &&
+        responderSubs.length == 1 && observerSubs.length == 1 &&
+          publications.all (fun publication =>
+            publication.cid == rsp || publication.cid == clr || publication.cid == obs)
+    | _, _, _ => false
+  let sideBound : Bool := match sidePublications, responderCid with
+    | [publication], some cid =>
+      publication.reply.isNone && publication.cid == cid &&
+        publication.headerSize == 0 &&
+          publication.size == handlerPublishMarkerPayload.size
+    | _, _ => false
+  let heldSidePub : Bool := match responderCid with
+    | some cid =>
+      heldPublications.any (fun publication =>
+        publication.subject == handlerPublishSideSubject &&
+          publication.reply.isNone && publication.cid == cid &&
+            publication.headerSize == 0 &&
+              publication.size == handlerPublishMarkerPayload.size)
+    | none => false
+  let heldAnswerAbsent : Bool := match request1 with
+    | some request =>
+      match request.reply with
+      | some reply =>
+        !(heldPublications.any (fun publication =>
+          publication.subject == reply))
+      | none => false
+    | none => false
+  let request1Index := match request1 with
+    | some request =>
+      handlerPublishPublicationIndex publications (fun publication =>
+        publication.subject == handlerPublishSubject &&
+          publication.reply.isSome && publication.reply == request.reply)
+    | none => none
+  let sideIndex := handlerPublishPublicationIndex publications (fun publication =>
+    publication.subject == handlerPublishSideSubject)
+  let answer1Index := match request1, responderCid with
+    | some request, some cid =>
+      match request.reply with
+      | some reply =>
+        handlerPublishPublicationIndex publications (fun publication =>
+          publication.subject == reply && publication.reply.isNone &&
+            publication.cid == cid && publication.headerSize == 0 &&
+              publication.size == handlerPublishExpectedAnswer.size)
+      | none => none
+    | _, _ => none
+  let ordered : Bool := match request1Index, sideIndex, answer1Index with
+    | some r, some s, some a => r < s && s < a
+    | _, _, _ => false
+  let observerMatches :=
+    NatsTransportLeanInTest.ServicePeers.publishObserverMessageMatches
+      observation.observerMessage
+  let firstBound := match request1 with
+    | some request => answerOnReply request handlerPublishExpectedAnswer.size
+    | none => false
+  let refusedBound := match request2 with
+    | some request => answerOnReply request handlerPublishRefusedExpectedAnswer.size
+    | none => false
+  let afterBound := match request3 with
+    | some request => answerOnReply request handlerPublishAfterExpectedAnswer.size
+    | none => false
+  let firstAnswered := handlerPublishAnswerOk observation.firstAnswer
+    handlerPublishExpectedAnswer
+  let refusedAnswered := handlerPublishAnswerOk observation.refusedAnswer
+    handlerPublishRefusedExpectedAnswer
+  let afterAnswered := handlerPublishAnswerOk observation.afterAnswer
+    handlerPublishAfterExpectedAnswer
+  let refusalTyped := observation.refusalKind ==
+    some NatsTransportLeanInTest.ServicePeers.publishRefusalCommandKind
+  let malformedAbsent := malformedPublications.length == 0
+  let totalPublications := publications.length == 7
+  let startHolds := match observation.start, observation.closed with
+    | some (.ok ()), some (.ok ()) => true
+    | _, _ => false
+  let startDetail := match observation.start with
+    | some (.ok ()) => "the public Service.startMachine returned a responder"
+    | some (.error message) => s!"the public Service.startMachine failed: {message}"
+    | none => "the responder carrier reported no start outcome"
+  let closedDetail := match observation.closed with
+    | some (.ok ()) => "the responder connection closed after the driver's stop signal"
+    | some (.error message) => s!"the responder connection close failed: {message}"
+    | none => "the responder carrier reported no close outcome"
+  let heldHolds := observation.published && observation.gateReached &&
+    observation.requestUnresolvedHeld && observerMatches && heldSidePub &&
+      heldAnswerAbsent
+  let trueDuringHolds := ordered && sideBound && firstBound && firstAnswered
+  let refusedHolds := refusedAnswered && refusalTyped && malformedAbsent &&
+    totalPublications && refusedBound
+  let keepsServingHolds := afterAnswered && afterBound && requestRowsBound &&
+    connectionsBound && sideBound && firstBound && refusedBound
+  let deferredRejected := observation.published && observation.gateReached &&
+    observation.requestUnresolvedHeld && observerMatches && heldSidePub &&
+      heldAnswerAbsent
+  let swallowedRejected := refusedAnswered && refusalTyped
+  [ { name := "handler-publish-start", holds := startHolds,
+      detail := s!"{startDetail}; {closedDetail}" },
+    { name := "publish-held-marker", holds := heldHolds,
+      detail := s!"the handler's publish returned and signalled the driver = \
+{observation.published}; the handler acknowledged its gate wait = {observation.gateReached}; \
+the public request was unanswered while held = {observation.requestUnresolvedHeld}; the observer \
+received exactly the marker bytes on {repr handlerPublishSideSubject} with no reply field and no \
+header block = {observerMatches}; the broker traced the side PUB on the responder connection \
+while held = {heldSidePub}; no answer publication appeared on the request's reply while held = \
+{heldAnswerAbsent}" },
+    { name := "publish-true-during", holds := trueDuringHolds,
+      detail := s!"the broker traced the first request PUB before the side PUB, and the side PUB \
+before the first answer HPUB on the responder connection = {ordered}; exactly one side PUB on \
+{repr handlerPublishSideSubject} with the marker byte size and on the responder connection = \
+{sideBound}; the first answer settled with exactly its request bytes plus the success suffix and \
+no header block = {firstAnswered}; its broker HPUB is on the request's parsed reply subject with \
+the answer's declared body size on the responder connection = {firstBound}; the first request \
+settled as {handlerPublishRenderAnswer observation.firstAnswer}" },
+    { name := "publish-refused-typed", holds := refusedHolds,
+      detail := s!"the handler matched the typed ConnectionError.command naming the malformed \
+subject = {refusalTyped} (classification {repr observation.refusalKind}); the second answer \
+carried exactly its request bytes plus the error-branch suffix and no header block = \
+{refusedAnswered}; its broker HPUB is on the request's parsed reply subject with the answer's \
+declared body size = {refusedBound}; the broker trace parsed no publication on the malformed \
+subject {repr handlerPublishMalformedSubject} = {malformedAbsent} ({malformedPublications.length} \
+malformed rows); total traced publications = {publications.length} (exactly seven expected) = \
+{totalPublications}; the second request settled as \
+{handlerPublishRenderAnswer observation.refusedAnswer}" },
+    { name := "publish-connection-keeps-serving", holds := keepsServingHolds,
+      detail := s!"the third request settled after the refusal with exactly its request bytes \
+plus the after suffix and no header block = {afterAnswered}; its broker HPUB is on the request's \
+parsed reply subject with the answer's declared body size on the responder connection = \
+{afterBound}; all three request PUBs are on the caller connection with their own payload sizes \
+and distinct reply subjects = {requestRowsBound}; the responder service, observer and caller \
+are three distinct accepted connections, and every answer and the side PUB use the responder \
+connection = {connectionsBound} (accepted client connections = {accepted}); the first two \
+answers are bound on that same responder connection = {firstBound && refusedBound}; the third \
+request settled as {handlerPublishRenderAnswer observation.afterAnswer}" },
+    { name := "publish-near-miss-control", holds := deferredRejected && swallowedRejected,
+      detail := s!"a deferred publication would leave the observer without bytes while the \
+handler is held: the observer received the exact marker bytes while held = {observerMatches}, the \
+request was unresolved while held = {observation.requestUnresolvedHeld}, the broker traced the \
+side PUB on the responder connection while held = {heldSidePub}, and no answer publication \
+appeared while held = {heldAnswerAbsent}; a swallowed refusal would not produce the error-branch \
+answer: the typed command refusal was matched = {refusalTyped}, the error-branch answer was \
+returned = {refusedAnswered}, and no malformed-subject publication appeared = {malformedAbsent}" } ]
+
+/-- Run the handler-publish scenario against one real broker and return its
+relations. -/
+private def handlerPublishScenario (broker : Broker) : IO (List Relation) := do
+  withWorkerLanes "C14" 2 fun lanes => match lanes with
+    | [observerLane, callerLane] => do
+      let executor ← Sched.Executor.new LeanIn.Task.Item 1024 1
+      let push := handlerPublishPush executor
+      let gate ← newTask Unit
+      let gateReached ← newTask Unit
+      let published ← IO.Promise.new (α := Unit)
+      let refusal ← IO.Promise.new (α := String)
+      let controls : NatsTransportLeanInTest.ServicePeers.PublishControls :=
+        { gate := gate, gateReached := gateReached, published := published,
+          refusal := refusal }
+      let ready ← IO.Promise.new (α := Except String Unit)
+      let stop ← newTask Unit
+      let closed ← IO.Promise.new (α := Except String Unit)
+      let responderTask ← IO.asTask
+        (handlerPublishResponderRun broker.port controls push executor ready stop closed)
+        _root_.Task.Priority.dedicated
+      let observerConfig : Nats.Transport.LeanIn.Connection.Config :=
+        { endpoint := .tcp "127.0.0.1" broker.port 65536, connectTimeoutMs := 5000
+          inboxId := "handler-publish-observer" }
+      let observer ← laneStart observerLane "handler-publish observer" observerConfig
+      let subscription ←
+        match ← laneOpResult observerLane "handler-publish observer"
+            (Nats.Transport.LeanIn.Client.subscribe observer handlerPublishSideSubject) with
+        | .ok subscription => pure subscription
+        | .error error =>
+          throw (IO.userError s!"the observer could not subscribe: {error.message}")
+      match ← laneOpResult observerLane "handler-publish observer"
+          (Nats.Transport.LeanIn.Connection.flush observer 5000) with
+        | .ok () => pure ()
+        | .error error =>
+          throw (IO.userError s!"the observer could not flush: {error.message}")
+      let callerConfig : Nats.Transport.LeanIn.Connection.Config :=
+        { endpoint := .tcp "127.0.0.1" broker.port 65536, connectTimeoutMs := 5000
+          inboxId := "handler-publish-caller" }
+      let caller ← laneStart callerLane "handler-publish caller" callerConfig
+      let startOutcome ← awaitPromiseBefore
+        ((← IO.monoMsNow) + offsetMs handlerPublishBound) ready
+      let startOk := match startOutcome with
+        | some (.ok ()) => true
+        | _ => false
+      let run ← if startOk then do
+          let subscribedReady : List TraceRow → Bool := fun rows =>
+            (subscriptionRowsFor rows handlerPublishSubject).length == 1 &&
+              (subscriptionRowsFor rows handlerPublishSideSubject).length == 1
+          let _ ← pollTraceUntil broker
+            ((← IO.monoMsNow) + offsetMs handlerPublishBound) subscribedReady
+          let firstRequest ← laneSpawnRequest callerLane "handler-publish caller"
+            caller handlerPublishSubject handlerPublishRequestPayload
+            handlerPublishRequestTimeoutMs
+          let publishedWait ← awaitPromiseBefore
+            ((← IO.monoMsNow) + offsetMs handlerPublishBound) controls.published
+          let gateReachedWait ←
+            if publishedWait.isSome then
+              awaitTaskBefore (offsetMs handlerPublishBound) controls.gateReached
+            else pure none
+          let observerMessage ←
+            if gateReachedWait.isSome then
+              handlerPublishDeliveryWithin observerLane "handler-publish observer"
+                handlerPublishDeliveryBound subscription
+            else pure none
+          let heldReady : List TraceRow → Bool := fun rows =>
+            (publicationsOf rows).any (fun publication =>
+              publication.subject == handlerPublishSideSubject &&
+                publication.reply.isNone &&
+                  publication.headerSize == 0 &&
+                    publication.size == handlerPublishMarkerPayload.size)
+          let heldRows ←
+            if gateReachedWait.isSome then
+              pollTraceUntil broker
+                ((← IO.monoMsNow) + handlerPublishTraceBoundMs) heldReady
+            else pure (traceRows (← broker.log))
+          let requestUnresolvedHeld ←
+            if gateReachedWait.isSome then
+              match ← LeanIn.Task.Join.value? firstRequest.cell with
+              | some _ => pure false
+              | none => pure true
+            else pure false
+          LeanIn.Task.Join.resolve controls.gate.cell push ()
+          let firstAnswer ← awaitTaskBefore (offsetMs handlerPublishBound) firstRequest
+          let refusedRequest ← laneSpawnRequest callerLane "handler-publish caller"
+            caller handlerPublishSubject handlerPublishRefusedRequestPayload
+            handlerPublishRequestTimeoutMs
+          let refusedAnswer ← awaitTaskBefore (offsetMs handlerPublishBound) refusedRequest
+          let refusalKind ←
+            if refusedAnswer.isSome then
+              awaitPromiseBefore ((← IO.monoMsNow) + offsetMs handlerPublishBound)
+                controls.refusal
+            else pure none
+          let afterRequest ← laneSpawnRequest callerLane "handler-publish caller"
+            caller handlerPublishSubject handlerPublishAfterRequestPayload
+            handlerPublishRequestTimeoutMs
+          let afterAnswer ← awaitTaskBefore (offsetMs handlerPublishBound) afterRequest
+          let finalRows ← machineTrace broker
+          pure { published := publishedWait.isSome
+                 gateReached := gateReachedWait.isSome
+                 requestUnresolvedHeld := requestUnresolvedHeld
+                 observerMessage := observerMessage
+                 heldRows := heldRows
+                 firstAnswer := firstAnswer
+                 refusedAnswer := refusedAnswer
+                 refusalKind := refusalKind
+                 afterAnswer := afterAnswer
+                 finalRows := finalRows }
+        else pure ({} : HandlerPublishObservation)
+      LeanIn.Task.Join.resolve stop.cell push ()
+      let closedOutcome ← awaitPromiseBefore
+        ((← IO.monoMsNow) + offsetMs handlerPublishBound) closed
+      match ← IO.wait responderTask with
+      | .error error =>
+        throw (IO.userError s!"the handler-publish responder carrier failed: {error}")
+      | .ok () => pure ()
+      match ← laneOpResult callerLane "handler-publish caller"
+          (Nats.Transport.LeanIn.Connection.close caller) with
+      | .error error =>
+        throw (IO.userError s!"the handler-publish caller did not close: {error.message}")
+      | .ok () => pure ()
+      match ← laneOpResult observerLane "handler-publish observer"
+          (Nats.Transport.LeanIn.Connection.close observer) with
+      | .error error =>
+        throw (IO.userError s!"the handler-publish observer did not close: {error.message}")
+      | .ok () => pure ()
+      let observation : HandlerPublishObservation :=
+        { run with start := startOutcome, closed := closedOutcome }
+      return handlerPublishRelations observation
+    | _ => throw (IO.userError "C14: expected two worker lanes")
+
+/-- Run the handler-publish selector and report every relation. -/
+private def runHandlerPublish : IO UInt32 := do
+  unless ← checkBrokerVersion do return 2
+  try
+    let relations ← withBroker fun broker => handlerPublishScenario broker
+    for relation in relations do IO.println relation.render
+    let ok := relations.all (fun relation => relation.holds)
+    IO.println s!"SERVICE|result|{if ok then "PASS" else "FAIL"}|handler-publish"
+    (← IO.getStdout).flush
+    return if ok then 0 else 1
+  catch error =>
+    setupFailure s!"handler-publish: {error}"
 
 /-! ## The concurrency scenario (C3)
 
@@ -10176,8 +10752,9 @@ private def finishSelector (action : IO UInt32) : IO UInt32 := do
 /-- The driver's entry point: `service` is the `IO` route, `machine` is the
 compiled-machine route, `drain` covers the graceful and abrupt ends, `failure`
 covers handler and publication fault reporting and the ws/wss scheme refusal,
-`wildcard` covers the pattern-aware wildcard route, and `overlap` covers one
-arrival matching two registrations; no argument runs the `service` scenario.
+`wildcard` covers the pattern-aware wildcard route, `overlap` covers one
+arrival matching two registrations, and `handler-publish` covers the compiled
+machine's capability publish path; no argument runs the `service` scenario.
 `service-without-hp4` runs every pre-existing service scenario plus HP1–HP3 and
 excludes HP4 for the driver-only reconstruction. `c2` runs the source-level
 conformance check of `Handler.lean` and `Service.lean` to the core service
@@ -10189,6 +10766,7 @@ def main (args : List String) : IO UInt32 :=
   | ["service"] => finishSelector runService
   | ["service-without-hp4"] => finishSelector runServiceWithoutHp4
   | ["machine"] => finishSelector runMachine
+  | ["handler-publish"] => finishSelector runHandlerPublish
   | ["drain"] => finishSelector runDrain
   | ["failure"] => finishSelector runFailure
   | ["wildcard"] => finishSelector runWildcardSelector
