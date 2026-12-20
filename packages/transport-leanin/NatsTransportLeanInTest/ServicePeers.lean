@@ -875,4 +875,309 @@ def publishObserverMessageMatches (message : Option Nats.Msg) : Bool :=
           msg.payload.toByteArray == publishMarkerPayload
   | none => false
 
+/-! ## The request capability machine
+
+The machine drives `Capability.request` and `Capability.currentOwnerLane?` on
+its `Service` handle's worker-bound capability. Each of the two responder
+workers serves its own exact subject and awaits a request to a peer responder
+subject while observing the worker lane before the request, after it, and after
+a driver-released gate. A second path awaits a request to a subject with no
+subscriber, matches the broker's typed no-responders outcome, and encodes that
+branch in its answer; a third path answers a following request so the same
+connection can be observed serving after the no-responders outcome. Another
+path awaits a capability request to a subject with no subscriber and then
+raises a controlled error after the await; a further path answers a following
+request on the same connection so keep-serving after the fault can be observed.
+-/
+
+/-- The exact subject the first responder worker serves. -/
+def requestSubjectA : String := "transport.leanin.service.c15.a"
+
+/-- The exact subject the second responder worker serves. -/
+def requestSubjectB : String := "transport.leanin.service.c15.b"
+
+/-- The peer responder subject the handlers request through their capability. -/
+def requestPeerSubject : String := "transport.leanin.service.c15.peer"
+
+/-- A subject with no subscriber, requested through the capability. -/
+def requestNoResponderSubject : String :=
+  "transport.leanin.service.c15.no-responder"
+
+/-- The first responder worker's caller request payload. -/
+def requestPayloadA : ByteArray := "transport-leanin c15 request A".toUTF8
+
+/-- The second responder worker's caller request payload. -/
+def requestPayloadB : ByteArray := "transport-leanin c15 request B".toUTF8
+
+/-- The payload the handlers request from the peer responder. -/
+def requestPeerPayload : ByteArray := "transport-leanin c15 peer request".toUTF8
+
+/-- The suffix the peer responder appends to the request payload it receives. -/
+def requestPeerAnswerSuffix : ByteArray := " | peer answer".toUTF8
+
+/-- The exact reply bytes the peer responder sends for the peer request. -/
+def requestPeerReplyBytes : ByteArray :=
+  requestPeerPayload ++ requestPeerAnswerSuffix
+
+/-- The bytes the handler adds before the returned peer reply bytes. -/
+def requestPeerPrefixSuffix : ByteArray := " | peer=".toUTF8
+
+/-- The suffix when the peer request produced no answer. -/
+def requestPeerNoAnswerSuffix : ByteArray := " | peer-no-answer".toUTF8
+
+/-- The suffix when the peer request failed with a connection error. -/
+def requestPeerConnectionSuffix : ByteArray := " | peer-connection-error".toUTF8
+
+/-- The payload the handler requests from the no-responder subject. -/
+def requestNoResponderInnerPayload : ByteArray :=
+  "transport-leanin c15 no-responder inner".toUTF8
+
+/-- The caller payload whose handler path requests the no-responder subject. -/
+def requestNoResponderCallerPayload : ByteArray :=
+  "transport-leanin c15 no-responder request".toUTF8
+
+/-- The suffix for the typed no-responders outcome. -/
+def requestNoRespondersSuffix : ByteArray := " | no-responders".toUTF8
+
+/-- The suffix for any other typed request outcome on that path. -/
+def requestNoRespondersOtherSuffix : ByteArray :=
+  " | no-responders-other-outcome".toUTF8
+
+/-- The suffix for a connection error on the no-responder path. -/
+def requestNoRespondersConnectionSuffix : ByteArray :=
+  " | no-responders-connection-error".toUTF8
+
+/-- The caller payload issued after the no-responders answer. -/
+def requestAfterPayload : ByteArray := "transport-leanin c15 after request".toUTF8
+
+/-- The suffix the following request's answer carries. -/
+def requestAfterSuffix : ByteArray := " | after".toUTF8
+
+/-- The suffix an answer carries for an unrecognized request payload. -/
+def requestUnmatchedSuffix : ByteArray := " | unmatched".toUTF8
+
+/-- A subject with no subscriber that the failing path awaits before raising. -/
+def requestFaultSubject : String := "transport.leanin.service.c15.fault-await"
+
+/-- The payload the failing handler requests from the fault-await subject. -/
+def requestFaultInnerPayload : ByteArray :=
+  "transport-leanin c15 fault inner request".toUTF8
+
+/-- The caller payload whose handler awaits the fault-await request and then
+raises the controlled error. -/
+def requestFaultPayload : ByteArray :=
+  "transport-leanin c15 fault request payload".toUTF8
+
+/-- The controlled error the failing handler raises after its await. -/
+def requestControlledFailure : String :=
+  "transport-leanin controlled request failure after await"
+
+/-- The caller payload of the following request on the same connection. -/
+def requestFaultAfterPayload : ByteArray :=
+  "transport-leanin c15 fault-after request payload".toUTF8
+
+/-- The suffix the following request's answer carries. -/
+def requestFaultAfterSuffix : ByteArray := " | fault-after".toUTF8
+
+/-- A lane observation the capability returns: the executor's opaque token and
+the normalized worker index, or `none` when no lane was captured. -/
+abbrev RequestLane := Option (LeanIn.Sched.Executor.OwnerToken × Nat)
+
+/-- The driver-controlled suspensions, lane observations, outcome
+classifications, and lifecycle reports of one request machine carrier. -/
+structure RequestControls where
+  /-- The gate the handler awaits after observing its request and lane. -/
+  gate : LeanIn.Task.Task Unit
+  /-- Signalled once the handler's continuation is registered on `gate`. -/
+  gateReached : LeanIn.Task.Task Unit
+  /-- The driver's signal to start this carrier's responder drain. -/
+  drainStart : LeanIn.Task.Task Unit
+  /-- The lane observed before the handler's peer request. -/
+  laneBefore : IO.Promise RequestLane
+  /-- The lane observed after the handler's peer request. -/
+  laneAfterRequest : IO.Promise RequestLane
+  /-- The lane observed after the handler's held gate resumed. -/
+  laneAtResume : IO.Promise RequestLane
+  /-- The typed outcome classification of the peer request. -/
+  peerOutcome : IO.Promise String
+  /-- The typed outcome classification of the no-responder request. -/
+  noResponderOutcome : IO.Promise String
+  /-- The value read by the one public `Responder.nextFault` read. -/
+  fault : IO.Promise (Option String)
+  /-- The carrier's start outcome. -/
+  started : IO.Promise (Except String Unit)
+  /-- The drain handle once launched, or the failure that stopped the launch. -/
+  drainStarted :
+    IO.Promise (Except String
+      (LeanIn.Task.Task (Except Nats.Transport.LeanIn.ConnectionError Unit)))
+  /-- The drain's settlement once it returned. -/
+  drainSettled : IO.Promise (Except String Unit)
+  /-- The client-close outcome after the drain returned. -/
+  closed : IO.Promise (Except String Unit)
+
+/-- The request machine's environment: the capability built from its carrier's
+`Service` handle plus the driver's controls. -/
+structure RequestEnv where
+  /-- The capability environment packed from the responder's `Service` handle. -/
+  capability : Nats.Transport.LeanIn.Service.Capability
+  /-- The driver's controls, signals and lane observations. -/
+  controls : RequestControls
+
+/-- The request machine's contract: every payload is accepted, and every answer
+carries the request's own bytes plus one of the machine's branch suffixes, with
+the peer-answer branch embedding the reply bytes the peer returned. -/
+def requestContract : Nats.Service.Contract where
+  accepts := fun _ => true
+  relates := fun request _ response =>
+    (∃ reply : ByteArray,
+      response = request ++ requestPeerPrefixSuffix ++ reply) ∨
+    response = request ++ requestPeerNoAnswerSuffix ∨
+    response = request ++ requestPeerConnectionSuffix ∨
+    response = request ++ requestNoRespondersSuffix ∨
+    response = request ++ requestNoRespondersOtherSuffix ∨
+    response = request ++ requestNoRespondersConnectionSuffix ∨
+    response = request ++ requestAfterSuffix ∨
+    response = request ++ requestFaultAfterSuffix ∨
+    response = request ++ requestUnmatchedSuffix
+
+/-- The core handler the request machine is bound to for one exact subject. Its
+`respond` answers immediately with the peer-answer shape, so a route using the
+`IO` callback instead of the machine cannot hold the request, observes no peer
+request in the trace, and answers the no-responders path with the wrong branch. -/
+def requestCoreHandlerFor (subject : String) : Nats.Service.Handler where
+  subject := subject
+  contract := requestContract
+  respond := fun payload _ _ =>
+    pure ⟨{ headers := none,
+            bytes := payload ++ requestPeerPrefixSuffix ++ requestPeerReplyBytes }, by
+      exact Or.inl ⟨requestPeerReplyBytes, rfl⟩⟩
+
+/-- Register the handler's continuation on the gate cell, then signal `reached`
+so the driver can observe that the wait exists before releasing the gate. -/
+private def requestAwaitGate (gate reached : LeanIn.Task.Task Unit) :
+    LeanIn.Task.Async Unit :=
+  ⟨fun k ctx => do
+    LeanIn.Task.Join.onReady gate.cell ctx k
+    LeanIn.Task.Join.resolve reached.cell ctx.resumeShared ()⟩
+
+/-- Classify a capability request outcome for the driver's detail lines. -/
+private def requestOutcomeKind
+    (result : Except Nats.Transport.LeanIn.ConnectionError Nats.RequestResult) : String :=
+  match result with
+  | .ok (.ok _) => "answer"
+  | .ok (.error .noResponders) => "no-responders"
+  | .ok (.error .timeout) => "timeout"
+  | .ok (.error (.closed _)) => "closed"
+  | .error _ => "connection-error"
+
+/-- The compiled request machine. It awaits `Capability.request` and
+`Capability.currentOwnerLane?` through the capability's own push. On a main
+request path it observes its lane before the request, awaits the peer request,
+observes its lane again, records the outcome, waits on the driver's gate, then
+observes its lane at resume and answers with the request's own bytes plus the
+returned reply bytes (or the failure-branch suffix). On the no-responder path
+it awaits the no-subscriber request, matches the typed no-responders outcome,
+records the classification, and answers with the no-responders branch suffix.
+The following path answers directly. On the failing path it awaits
+`Capability.request` to the fault-await subject and then raises the controlled
+error; the fault-after path answers directly with its own suffix. -/
+async def requestMachine (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (env : RequestEnv) (payload : Nats.Wire.Bytes)
+    (_headers : Option Nats.Headers.HeaderBlock)
+    (_accepted : requestContract.accepts payload = true) :
+    Nats.Service.Answer requestContract payload := do
+  match payload == requestNoResponderCallerPayload with
+  | true =>
+    let result : Except Nats.Transport.LeanIn.ConnectionError Nats.RequestResult :=
+      await (LeanIn.Async.awaitOp env.capability.push
+        (Nats.Transport.LeanIn.Service.Capability.request env.capability
+          requestNoResponderSubject requestNoResponderInnerPayload (some 4000)))
+    let _kind : Unit := await (LeanIn.Async.awaitOp env.capability.push
+      (LeanIn.Task.Async.ofIO (IO.Promise.resolve
+        (requestOutcomeKind result) env.controls.noResponderOutcome)))
+    match result with
+    | .ok (.error .noResponders) =>
+      return ⟨{ headers := none,
+                bytes := payload ++ requestNoRespondersSuffix }, by
+        simp [requestContract]⟩
+    | .ok _ =>
+      return ⟨{ headers := none,
+                bytes := payload ++ requestNoRespondersOtherSuffix }, by
+        simp [requestContract]⟩
+    | .error _ =>
+      return ⟨{ headers := none,
+                bytes := payload ++ requestNoRespondersConnectionSuffix }, by
+        simp [requestContract]⟩
+  | false =>
+    match payload == requestAfterPayload with
+    | true =>
+      return ⟨{ headers := none, bytes := payload ++ requestAfterSuffix }, by
+        simp [requestContract]⟩
+    | false =>
+      match payload == requestPayloadA || payload == requestPayloadB with
+      | true =>
+        let laneBefore : Option (LeanIn.Sched.Executor.OwnerToken × Nat) :=
+          await (LeanIn.Async.awaitOp env.capability.push
+            (Nats.Transport.LeanIn.Service.Capability.currentOwnerLane? env.capability))
+        let _recordedBefore : Unit := await (LeanIn.Async.awaitOp env.capability.push
+          (LeanIn.Task.Async.ofIO (IO.Promise.resolve
+            laneBefore env.controls.laneBefore)))
+        let result : Except Nats.Transport.LeanIn.ConnectionError Nats.RequestResult :=
+          await (LeanIn.Async.awaitOp env.capability.push
+            (Nats.Transport.LeanIn.Service.Capability.request env.capability
+              requestPeerSubject requestPeerPayload (some 8000)))
+        let laneAfter : Option (LeanIn.Sched.Executor.OwnerToken × Nat) :=
+          await (LeanIn.Async.awaitOp env.capability.push
+            (Nats.Transport.LeanIn.Service.Capability.currentOwnerLane? env.capability))
+        let _recordedAfter : Unit := await (LeanIn.Async.awaitOp env.capability.push
+          (LeanIn.Task.Async.ofIO (IO.Promise.resolve
+            laneAfter env.controls.laneAfterRequest)))
+        let _peerKind : Unit := await (LeanIn.Async.awaitOp env.capability.push
+          (LeanIn.Task.Async.ofIO (IO.Promise.resolve
+            (requestOutcomeKind result) env.controls.peerOutcome)))
+        let _gate : Unit := await (LeanIn.Async.awaitOp env.capability.push
+          (requestAwaitGate env.controls.gate env.controls.gateReached))
+        let laneResume : Option (LeanIn.Sched.Executor.OwnerToken × Nat) :=
+          await (LeanIn.Async.awaitOp env.capability.push
+            (Nats.Transport.LeanIn.Service.Capability.currentOwnerLane? env.capability))
+        let _recordedResume : Unit := await (LeanIn.Async.awaitOp env.capability.push
+          (LeanIn.Task.Async.ofIO (IO.Promise.resolve
+            laneResume env.controls.laneAtResume)))
+        match result with
+        | .ok (.ok message) =>
+          return ⟨{ headers := none,
+                    bytes := payload ++ requestPeerPrefixSuffix ++
+                      message.payload.toByteArray }, by
+            exact Or.inl ⟨message.payload.toByteArray, rfl⟩⟩
+        | .ok (.error _) =>
+          return ⟨{ headers := none,
+                    bytes := payload ++ requestPeerNoAnswerSuffix }, by
+            simp [requestContract]⟩
+        | .error _ =>
+          return ⟨{ headers := none,
+                    bytes := payload ++ requestPeerConnectionSuffix }, by
+            simp [requestContract]⟩
+      | false =>
+        match payload == requestFaultPayload with
+        | true =>
+          let _result : Except Nats.Transport.LeanIn.ConnectionError Nats.RequestResult :=
+            await (LeanIn.Async.awaitOp env.capability.push
+              (Nats.Transport.LeanIn.Service.Capability.request env.capability
+                requestFaultSubject requestFaultInnerPayload (some 4000)))
+          throw (IO.userError requestControlledFailure)
+        | false =>
+          match payload == requestFaultAfterPayload with
+          | true =>
+            return ⟨{ headers := none,
+                      bytes := payload ++ requestFaultAfterSuffix }, by
+              simp [requestContract]⟩
+          | false =>
+            return ⟨{ headers := none, bytes := payload ++ requestUnmatchedSuffix }, by
+              simp [requestContract]⟩
+
+/-- The request machine bound to its core handler for one exact subject. -/
+def requestBundleFor (subject : String) :
+    Nats.Transport.LeanIn.Service.MachineHandler RequestEnv :=
+  { handler := requestCoreHandlerFor subject, run := requestMachine.run }
+
 end NatsTransportLeanInTest.ServicePeers

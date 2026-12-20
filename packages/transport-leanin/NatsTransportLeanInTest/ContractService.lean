@@ -2662,6 +2662,962 @@ private def runHandlerPublish : IO UInt32 := do
   catch error =>
     setupFailure s!"handler-publish: {error}"
 
+/-! ## The handler await scenario (C15)
+
+The actor is a NATS application with two dedicated responder worker carriers,
+each on its own single-worker executor and persistent carrier loop, and caller
+and peer clients on distinct worker lanes. Each responder awaits the effectful
+`Service.capability` on its own worker lane over its own `Connection.service`
+handle, starts a machine service with `Service.startMachineQueueGroup` (worker
+A, one explicit group) or `Service.startMachine` (worker B), and serves its own
+exact subject with the fixture's request machine. The peer client subscribes to
+the peer responder subject with `Client.subscribe` and answers the handlers'
+`Capability.request` messages on its own connection.
+
+The driver issues a no-responder caller request first, whose handler awaits
+`Capability.request` to a subject with no subscriber, matches the broker's
+typed no-responders outcome, and answers with that branch's bytes; it then
+issues a following request on the same caller connection and requires its
+answer. Finally it issues the two main requests concurrently: each handler
+awaits `Capability.currentOwnerLane?` before and after its peer request, awaits
+the peer request, waits on a driver gate, observes its lane at resume, and
+answers with its own request bytes plus the returned peer reply bytes. While
+both handlers are held the driver launches each responder's `Responder.drain`,
+observes both drains pending, releases both gates through each carrier's
+capability push, and requires both drains to settle and both carriers to close
+their own connections. The broker trace binds each service `SUB`, the handler's
+peer request `PUB`, the peer's answer `PUB` and the handler's answer `HPUB` to
+those same responder connections, distinct from the caller and peer
+connections, with exactly four accepted connections. -/
+
+/-- The explicit queue group worker A's service subscription names. -/
+private def handlerAwaitGroup : String := "transport-leanin-handler-await"
+
+/-- The caller's request deadline. -/
+private def handlerAwaitRequestTimeoutMs : Nat := 15000
+
+/-- The caller's request deadline on the failing handler path. -/
+private def handlerAwaitFaultRequestTimeoutMs : Nat := 1500
+
+/-- The driver's bound on each observation. -/
+private def handlerAwaitBound : Std.Time.Millisecond.Offset := 15000
+
+/-- The responder worker's handler-local push: worker `0` of the dedicated
+single-worker executor whose carrier loop drives the responder. -/
+private def handlerAwaitPush (executor : Runtime.Executor 1024) :
+    LeanIn.Task.Item → BaseIO Unit :=
+  fun item => Sched.Executor.pushPinnedRaw executor 0 (LeanIn.Task.Item.sendable item).val
+
+/-- Create the driver controls and promises for one request machine carrier. -/
+private def handlerAwaitControls :
+    IO NatsTransportLeanInTest.ServicePeers.RequestControls := do
+  let gate ← newTask Unit
+  let gateReached ← newTask Unit
+  let drainStart ← newTask Unit
+  let laneBefore ← IO.Promise.new
+    (α := NatsTransportLeanInTest.ServicePeers.RequestLane)
+  let laneAfterRequest ← IO.Promise.new
+    (α := NatsTransportLeanInTest.ServicePeers.RequestLane)
+  let laneAtResume ← IO.Promise.new
+    (α := NatsTransportLeanInTest.ServicePeers.RequestLane)
+  let peerOutcome ← IO.Promise.new (α := String)
+  let noResponderOutcome ← IO.Promise.new (α := String)
+  let fault ← IO.Promise.new (α := Option String)
+  let started ← IO.Promise.new (α := Except String Unit)
+  let drainStarted ← IO.Promise.new
+    (α := Except String
+      (LeanIn.Task.Task (Except Nats.Transport.LeanIn.ConnectionError Unit)))
+  let drainSettled ← IO.Promise.new (α := Except String Unit)
+  let closed ← IO.Promise.new (α := Except String Unit)
+  pure { gate := gate
+         gateReached := gateReached
+         drainStart := drainStart
+         laneBefore := laneBefore
+         laneAfterRequest := laneAfterRequest
+         laneAtResume := laneAtResume
+         peerOutcome := peerOutcome
+         noResponderOutcome := noResponderOutcome
+         fault := fault
+         started := started
+         drainStarted := drainStarted
+         drainSettled := drainSettled
+         closed := closed }
+
+/-- Run one responder carrier: start its public connection, create the `Service`
+handle and effectful `Capability` on its worker lane, start the machine service
+with `Service.startMachineQueueGroup` or `Service.startMachine`, wait for the
+driver's drain signal, run that responder's `drain` on the same carrier loop,
+and close the connection only after the drain returned. -/
+private def handlerAwaitCarrierRun (tag : String) (port : UInt16)
+    (subject : String) (queueGroup : Option String)
+    (executor : Runtime.Executor 1024)
+    (controls : NatsTransportLeanInTest.ServicePeers.RequestControls)
+    (push : LeanIn.Task.Item → BaseIO Unit) (readFault : Bool) : IO Unit := do
+  Runtime.withCarrierLoop fun lp => do
+    let config : Nats.Transport.LeanIn.Connection.Config :=
+      { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000
+        inboxId := s!"handler-await-{tag}" }
+    let hooks ← Runtime.Hooks.new
+    let clock : LeanIn.Runtime.Clock := LeanIn.Runtime.Clock.live hooks
+    let started ← try
+        let session ← capabilityRunStep tag (Runtime.runOn lp executor
+          (captureClient (startSession executor config)))
+        let connection ← match session with
+          | .ok session => pure session
+          | .error error =>
+            throw (IO.userError s!"the responder connection did not start: {error.message}")
+        let start ← capabilityRunStep tag (Runtime.runOn lp executor
+          (captureClient (withService connection fun handle => do
+            let capability ← Nats.Transport.LeanIn.Service.capability
+              handle push clock Nats.Transport.LeanIn.Service.HttpPool.unavailable
+            let env : NatsTransportLeanInTest.ServicePeers.RequestEnv :=
+              { capability := capability, controls := controls }
+            match queueGroup with
+            | some group =>
+              Nats.Transport.LeanIn.Service.startMachineQueueGroup handle env
+                [NatsTransportLeanInTest.ServicePeers.requestBundleFor subject]
+                [subject] group
+            | none =>
+              Nats.Transport.LeanIn.Service.startMachine handle env
+                [NatsTransportLeanInTest.ServicePeers.requestBundleFor subject]
+                [subject])))
+        pure (Except.ok (connection, start))
+      catch error => pure (Except.error s!"{tag}: {error}")
+    match started with
+    | .error message =>
+      IO.Promise.resolve (.error message) controls.started
+      IO.Promise.resolve (.error message) controls.drainStarted
+      IO.Promise.resolve (.error message) controls.drainSettled
+      IO.Promise.resolve (.error message) controls.closed
+    | .ok (connection, start) =>
+      IO.Promise.resolve
+        (match start with
+         | .ok _ => .ok ()
+         | .error error => .error error.message) controls.started
+      let closeReport : IO Unit := do
+        match ← capabilityRunStep tag (Runtime.runOn lp executor
+            (captureClient (Nats.Transport.LeanIn.Connection.close connection))) with
+        | .ok () => IO.Promise.resolve (.ok ()) controls.closed
+        | .error error =>
+          IO.Promise.resolve
+            (.error s!"the client did not close: {error.message}") controls.closed
+      match start with
+      | .error error =>
+        IO.Promise.resolve (.error error.message) controls.drainStarted
+        IO.Promise.resolve (.error error.message) controls.drainSettled
+        closeReport
+      | .ok responder =>
+        if readFault then do
+          let faultWatcher : LeanIn.Task.Async Unit := do
+            let fault ← Nats.Transport.LeanIn.Service.Responder.nextFault responder
+            LeanIn.Task.Async.ofIO (IO.Promise.resolve fault controls.fault)
+          let _ ← Runtime.runOn lp executor (LeanIn.Task.Async.spawn faultWatcher)
+          pure ()
+        Runtime.runOn lp executor (LeanIn.Task.Async.await controls.drainStart)
+        let drain ← Runtime.runOn lp executor
+          (LeanIn.Task.Async.spawn
+            (Nats.Transport.LeanIn.Service.Responder.drain responder))
+        IO.Promise.resolve (.ok drain) controls.drainStarted
+        match ← Runtime.runOn lp executor (LeanIn.Task.Async.await drain) with
+        | .ok () => IO.Promise.resolve (.ok ()) controls.drainSettled
+        | .error error =>
+          IO.Promise.resolve
+            (.error s!"the drain stopped with {error.message}") controls.drainSettled
+        closeReport
+
+/-- The peer responder's subscription loop: answer the next `remaining`
+messages that carry a reply subject, publishing the received payload plus the
+peer answer suffix on the peer's own connection. -/
+private partial def handlerAwaitPeerLoop (peer : ClientSession)
+    (subscription : Nats.Transport.LeanIn.Subscription) (remaining : Nat) :
+    Task.EAsync Nats.Transport.LeanIn.ConnectionError Unit := do
+  match remaining with
+  | 0 => pure ()
+  | fuel + 1 =>
+    match ← Nats.Transport.LeanIn.Subscription.next subscription with
+    | none => pure ()
+    | some message =>
+      match message.reply with
+      | some replyView =>
+        let reply := (String.fromUTF8? replyView.toByteArray).getD ""
+        let replyBytes := message.payload.toByteArray ++
+          NatsTransportLeanInTest.ServicePeers.requestPeerAnswerSuffix
+        let _ ← Nats.Transport.LeanIn.Client.publish peer reply replyBytes
+        handlerAwaitPeerLoop peer subscription fuel
+      | none => handlerAwaitPeerLoop peer subscription (fuel + 1)
+
+/-- What the handler-await scenario observed through the public routes and the
+broker trace. -/
+private structure HandlerAwaitObservation where
+  startA : Option (Except String Unit) := none
+  startB : Option (Except String Unit) := none
+  closedA : Option (Except String Unit) := none
+  closedB : Option (Except String Unit) := none
+  callerClosed : Option (Except Nats.Transport.LeanIn.ConnectionError Unit) := none
+  peerClosed : Option (Except Nats.Transport.LeanIn.ConnectionError Unit) := none
+  peerLoop : Option (Except Nats.Transport.LeanIn.ConnectionError Unit) := none
+  noResponderAnswer :
+    Option (Except Nats.Transport.LeanIn.ConnectionError Nats.RequestResult) := none
+  noResponderOutcome : Option String := none
+  afterAnswer :
+    Option (Except Nats.Transport.LeanIn.ConnectionError Nats.RequestResult) := none
+  mainAnswerA :
+    Option (Except Nats.Transport.LeanIn.ConnectionError Nats.RequestResult) := none
+  mainAnswerB :
+    Option (Except Nats.Transport.LeanIn.ConnectionError Nats.RequestResult) := none
+  peerOutcomeA : Option String := none
+  peerOutcomeB : Option String := none
+  faultRead : Option (Option String) := none
+  faultRequestAnswer :
+    Option (Except Nats.Transport.LeanIn.ConnectionError Nats.RequestResult) := none
+  faultAfterAnswer :
+    Option (Except Nats.Transport.LeanIn.ConnectionError Nats.RequestResult) := none
+  laneBeforeA : Option NatsTransportLeanInTest.ServicePeers.RequestLane := none
+  laneAfterRequestA : Option NatsTransportLeanInTest.ServicePeers.RequestLane := none
+  laneAtResumeA : Option NatsTransportLeanInTest.ServicePeers.RequestLane := none
+  laneBeforeB : Option NatsTransportLeanInTest.ServicePeers.RequestLane := none
+  laneAfterRequestB : Option NatsTransportLeanInTest.ServicePeers.RequestLane := none
+  laneAtResumeB : Option NatsTransportLeanInTest.ServicePeers.RequestLane := none
+  gateReachedA : Bool := false
+  gateReachedB : Bool := false
+  mainUnresolvedHeld : Bool := false
+  handlerHeldA : Bool := false
+  handlerHeldB : Bool := false
+  drainLaunchedA : Bool := false
+  drainLaunchedB : Bool := false
+  drainPendingA : Bool := false
+  drainPendingB : Bool := false
+  drainSettledA : Option (Except String Unit) := none
+  drainSettledB : Option (Except String Unit) := none
+  workerCountA : Nat := 0
+  workerCountB : Nat := 0
+  finalRows : List TraceRow := []
+
+/-- Render a request settlement for a detail line. -/
+private def handlerAwaitRenderAnswer
+    (result : Option (Except Nats.Transport.LeanIn.ConnectionError Nats.RequestResult)) :
+    String :=
+  match result with
+  | none => "no request settled within the observation bound"
+  | some (.ok result) => renderRequest (some result)
+  | some (.error error) => s!"the request failed: {error.message}"
+
+/-- Whether a request settled with exactly the expected bytes and no header
+block. -/
+private def handlerAwaitAnswerOk
+    (result : Option (Except Nats.Transport.LeanIn.ConnectionError Nats.RequestResult))
+    (expected : ByteArray) : Bool :=
+  match result with
+  | some (.ok (.ok message)) =>
+    message.payload.toByteArray == expected && message.headers == none
+  | _ => false
+
+/-- Whether two lane observations name the same executor token and worker. -/
+private def handlerAwaitLaneEq
+    (left right : NatsTransportLeanInTest.ServicePeers.RequestLane) : Bool :=
+  match left, right with
+  | some (leftToken, leftWorker), some (rightToken, rightWorker) =>
+    Sched.Executor.OwnerToken.same leftToken rightToken && leftWorker == rightWorker
+  | none, none => true
+  | _, _ => false
+
+/-- Read an awaited lane promise's lane, treating an unresolved promise as no
+lane. -/
+private def handlerAwaitLaneOf
+    (reported : Option NatsTransportLeanInTest.ServicePeers.RequestLane) :
+    NatsTransportLeanInTest.ServicePeers.RequestLane :=
+  match reported with
+  | some lane => lane
+  | none => none
+
+/-- Render a lane observation without exposing the opaque token. -/
+private def handlerAwaitRenderLane
+    (lane : NatsTransportLeanInTest.ServicePeers.RequestLane) : String :=
+  match lane with
+  | none => "no lane"
+  | some (_, worker) => s!"lane worker {worker}"
+
+/-- Whether a list has no repeated element. -/
+private def handlerAwaitAllDistinct : List Nat → Bool
+  | [] => true
+  | first :: rest => !(rest.contains first) && handlerAwaitAllDistinct rest
+
+/-- Whether a drain's settlement was a clean return. -/
+private def handlerAwaitDrainOk (result : Option (Except String Unit)) : Bool :=
+  match result with
+  | some (.ok ()) => true
+  | _ => false
+
+/-- Whether a carrier's connection close was clean. -/
+private def handlerAwaitCloseOk
+    (result : Option (Except Nats.Transport.LeanIn.ConnectionError Unit)) : Bool :=
+  match result with
+  | some (.ok ()) => true
+  | _ => false
+
+/-- The expected main answer for one responder worker: its own request payload
+plus the peer prefix and the peer's exact reply bytes. -/
+private def handlerAwaitExpectedMain (payload : ByteArray) : ByteArray :=
+  payload ++ NatsTransportLeanInTest.ServicePeers.requestPeerPrefixSuffix ++
+    NatsTransportLeanInTest.ServicePeers.requestPeerReplyBytes
+
+/-- The relations the handler-await scenario states. -/
+private def handlerAwaitRelations (observation : HandlerAwaitObservation)
+    (executorA executorB : Runtime.Executor 1024) : List Relation :=
+  let rows := observation.finalRows
+  let publications := publicationsOf rows
+  let accepted := connectRows rows
+  let subsA := subscriptionRowsFor rows
+    NatsTransportLeanInTest.ServicePeers.requestSubjectA
+  let subsB := subscriptionRowsFor rows
+    NatsTransportLeanInTest.ServicePeers.requestSubjectB
+  let peerSubs := subscriptionRowsFor rows
+    NatsTransportLeanInTest.ServicePeers.requestPeerSubject
+  let singleCid (subs : List SubscribeRow) : Option Nat :=
+    match subs with
+    | [row] => some row.cid
+    | _ => none
+  let responderCidA := singleCid subsA
+  let responderCidB := singleCid subsB
+  let peerCid := singleCid peerSubs
+  let requestOn (subject : String) (payload : ByteArray) : Option Publication :=
+    match publications.filter (fun publication =>
+        publication.subject == subject && publication.reply.isSome &&
+          publication.size == payload.size) with
+    | [request] => some request
+    | _ => none
+  let callerReqA := requestOn
+    NatsTransportLeanInTest.ServicePeers.requestSubjectA
+    NatsTransportLeanInTest.ServicePeers.requestPayloadA
+  let callerReqB := requestOn
+    NatsTransportLeanInTest.ServicePeers.requestSubjectB
+    NatsTransportLeanInTest.ServicePeers.requestPayloadB
+  let callerReqNo := requestOn
+    NatsTransportLeanInTest.ServicePeers.requestSubjectA
+    NatsTransportLeanInTest.ServicePeers.requestNoResponderCallerPayload
+  let callerReqAfter := requestOn
+    NatsTransportLeanInTest.ServicePeers.requestSubjectA
+    NatsTransportLeanInTest.ServicePeers.requestAfterPayload
+  let callerCid : Option Nat := match callerReqA with
+    | some request => some request.cid
+    | none => none
+  let callerBound : Bool := match callerReqA, callerReqB, callerReqNo, callerReqAfter with
+    | some rA, some rB, some rN, some rF =>
+      rA.cid == rB.cid && rB.cid == rN.cid && rN.cid == rF.cid
+    | _, _, _, _ => false
+  let peerReqs := publications.filter (fun publication =>
+    publication.subject == NatsTransportLeanInTest.ServicePeers.requestPeerSubject &&
+      publication.reply.isSome)
+  let peerReqOn (cid? : Option Nat) : Option Publication :=
+    match cid? with
+    | some cid =>
+      match publications.filter (fun publication =>
+          publication.subject ==
+              NatsTransportLeanInTest.ServicePeers.requestPeerSubject &&
+            publication.reply.isSome && publication.cid == cid &&
+              publication.size ==
+                NatsTransportLeanInTest.ServicePeers.requestPeerPayload.size) with
+      | [request] => some request
+      | _ => none
+    | none => none
+  let peerReqA := peerReqOn responderCidA
+  let peerReqB := peerReqOn responderCidB
+  let answerOn (reply? : Option String) (cid? : Option Nat) (expectedSize : Nat) : Bool :=
+    match reply?, cid? with
+    | some reply, some cid =>
+      (publications.filter (fun publication =>
+        publication.subject == reply && publication.reply.isNone &&
+          publication.cid == cid && publication.headerSize == 0 &&
+            publication.size == expectedSize)).length == 1
+    | _, _ => false
+  let peerReplyBound (request? : Option Publication) : Bool :=
+    match request? with
+    | some request =>
+      answerOn request.reply peerCid
+        NatsTransportLeanInTest.ServicePeers.requestPeerReplyBytes.size
+    | none => false
+  let expectedMainA := handlerAwaitExpectedMain
+    NatsTransportLeanInTest.ServicePeers.requestPayloadA
+  let expectedMainB := handlerAwaitExpectedMain
+    NatsTransportLeanInTest.ServicePeers.requestPayloadB
+  let mainAnswerBound (request? : Option Publication) (cid? : Option Nat)
+      (expected : ByteArray) : Bool :=
+    match request?, cid? with
+    | some request, some cid => answerOn request.reply (some cid) expected.size
+    | _, _ => false
+  let expectedNoResponder :=
+    NatsTransportLeanInTest.ServicePeers.requestNoResponderCallerPayload ++
+      NatsTransportLeanInTest.ServicePeers.requestNoRespondersSuffix
+  let expectedAfter :=
+    NatsTransportLeanInTest.ServicePeers.requestAfterPayload ++
+      NatsTransportLeanInTest.ServicePeers.requestAfterSuffix
+  let noResponderRequests := publications.filter (fun publication =>
+    publication.subject ==
+        NatsTransportLeanInTest.ServicePeers.requestNoResponderSubject &&
+      publication.reply.isSome &&
+        publication.size ==
+          NatsTransportLeanInTest.ServicePeers.requestNoResponderInnerPayload.size)
+  let noResponderInnerBound : Bool := match noResponderRequests, responderCidA with
+    | [request], some cidA =>
+      request.cid == cidA &&
+        match request.reply with
+        | some reply => !(publications.any (fun publication =>
+            publication.subject == reply))
+        | none => false
+    | _, _ => false
+  let subsBound : Bool := match subsA, subsB, peerSubs with
+    | [subA], [subB], [subP] =>
+      subA.subject == NatsTransportLeanInTest.ServicePeers.requestSubjectA &&
+        subA.queueGroup == some handlerAwaitGroup &&
+          subB.subject == NatsTransportLeanInTest.ServicePeers.requestSubjectB &&
+            subB.queueGroup == none &&
+              subP.subject ==
+                  NatsTransportLeanInTest.ServicePeers.requestPeerSubject &&
+                subP.queueGroup == none
+    | _, _, _ => false
+  let cids : List Nat := match responderCidA, responderCidB, callerCid, peerCid with
+    | some cidA, some cidB, some cidCaller, some cidPeer =>
+      [cidA, cidB, cidCaller, cidPeer]
+    | _, _, _, _ => []
+  let distinctCids := cids.length == 4 && handlerAwaitAllDistinct cids
+  let publicationsBound : Bool :=
+    match responderCidA, responderCidB, callerCid, peerCid with
+    | some cidA, some cidB, some cidCaller, some cidPeer =>
+      publications.all (fun publication =>
+        publication.cid == cidA || publication.cid == cidB ||
+          publication.cid == cidCaller || publication.cid == cidPeer)
+    | _, _, _, _ => false
+  let peerReqABound := peerReqA.isSome && peerReplyBound peerReqA &&
+    mainAnswerBound callerReqA responderCidA expectedMainA
+  let peerReqBBound := peerReqB.isSome && peerReplyBound peerReqB &&
+    mainAnswerBound callerReqB responderCidB expectedMainB
+  let topologyHolds := subsBound && callerBound && accepted.length == 4 &&
+    peerReqs.length == 2 && peerReqABound && peerReqBBound &&
+      distinctCids && publicationsBound
+  let answeredA := handlerAwaitAnswerOk observation.mainAnswerA expectedMainA
+  let answeredB := handlerAwaitAnswerOk observation.mainAnswerB expectedMainB
+  let peerOutcomesBound := observation.peerOutcomeA == some "answer" &&
+    observation.peerOutcomeB == some "answer"
+  let peerLoopOk := match observation.peerLoop with
+    | some (.ok ()) => true
+    | _ => false
+  let answeredHolds := answeredA && answeredB && peerOutcomesBound && peerLoopOk
+  let expectedLaneA : NatsTransportLeanInTest.ServicePeers.RequestLane :=
+    some (Sched.Executor.ownerToken executorA, 0)
+  let expectedLaneB : NatsTransportLeanInTest.ServicePeers.RequestLane :=
+    some (Sched.Executor.ownerToken executorB, 0)
+  let laneBeforeA := handlerAwaitLaneOf observation.laneBeforeA
+  let laneAfterRequestA := handlerAwaitLaneOf observation.laneAfterRequestA
+  let laneAtResumeA := handlerAwaitLaneOf observation.laneAtResumeA
+  let laneBeforeB := handlerAwaitLaneOf observation.laneBeforeB
+  let laneAfterRequestB := handlerAwaitLaneOf observation.laneAfterRequestB
+  let laneAtResumeB := handlerAwaitLaneOf observation.laneAtResumeB
+  let sameLaneA := handlerAwaitLaneEq laneBeforeA laneAfterRequestA &&
+    handlerAwaitLaneEq laneAfterRequestA laneAtResumeA
+  let sameLaneB := handlerAwaitLaneEq laneBeforeB laneAfterRequestB &&
+    handlerAwaitLaneEq laneAfterRequestB laneAtResumeB
+  let ownLaneA := handlerAwaitLaneEq laneBeforeA expectedLaneA &&
+    handlerAwaitLaneEq laneAfterRequestA expectedLaneA &&
+      handlerAwaitLaneEq laneAtResumeA expectedLaneA
+  let ownLaneB := handlerAwaitLaneEq laneBeforeB expectedLaneB &&
+    handlerAwaitLaneEq laneAfterRequestB expectedLaneB &&
+      handlerAwaitLaneEq laneAtResumeB expectedLaneB
+  let lanesDiffer := !handlerAwaitLaneEq laneBeforeA laneBeforeB &&
+    !handlerAwaitLaneEq laneAfterRequestA laneAfterRequestB &&
+      !handlerAwaitLaneEq laneAtResumeA laneAtResumeB
+  let workerCountsBound := observation.workerCountA == 1 &&
+    observation.workerCountB == 1
+  let laneHolds := sameLaneA && sameLaneB && ownLaneA && ownLaneB &&
+    lanesDiffer && workerCountsBound
+  let drainHolds := observation.gateReachedA && observation.gateReachedB &&
+    observation.mainUnresolvedHeld && observation.handlerHeldA &&
+      observation.handlerHeldB && observation.drainLaunchedA &&
+        observation.drainLaunchedB && observation.drainPendingA &&
+          observation.drainPendingB &&
+            handlerAwaitDrainOk observation.drainSettledA &&
+              handlerAwaitDrainOk observation.drainSettledB
+  let startOk (result : Option (Except String Unit)) : Bool :=
+    match result with
+    | some (.ok ()) => true
+    | _ => false
+  let startHolds := startOk observation.startA && startOk observation.startB &&
+    handlerAwaitDrainOk observation.drainSettledA &&
+      handlerAwaitDrainOk observation.drainSettledB &&
+        startOk observation.closedA && startOk observation.closedB &&
+          handlerAwaitCloseOk observation.callerClosed &&
+            handlerAwaitCloseOk observation.peerClosed
+  let noResponderHolds :=
+    handlerAwaitAnswerOk observation.noResponderAnswer expectedNoResponder &&
+      observation.noResponderOutcome == some "no-responders" &&
+        handlerAwaitAnswerOk observation.afterAnswer expectedAfter &&
+          noResponderInnerBound && callerBound &&
+            mainAnswerBound callerReqNo responderCidA expectedNoResponder &&
+              mainAnswerBound callerReqAfter responderCidA expectedAfter
+  let noAnswerIndex := match callerReqNo, responderCidA with
+    | some request, some cid =>
+      match request.reply with
+      | some reply =>
+        handlerPublishPublicationIndex publications (fun publication =>
+          publication.subject == reply && publication.reply.isNone &&
+            publication.cid == cid && publication.headerSize == 0 &&
+              publication.size == expectedNoResponder.size)
+      | none => none
+    | _, _ => none
+  let afterRequestIndex := match callerReqAfter with
+    | some request =>
+      handlerPublishPublicationIndex publications (fun publication =>
+        publication.subject ==
+            NatsTransportLeanInTest.ServicePeers.requestSubjectA &&
+          publication.reply.isSome && publication.cid == request.cid &&
+            publication.size ==
+              NatsTransportLeanInTest.ServicePeers.requestAfterPayload.size)
+    | none => none
+  let keepsServingOrdered := match noAnswerIndex, afterRequestIndex with
+    | some answerIndex, some requestIndex => answerIndex < requestIndex
+    | _, _ => false
+  let noResponderAndServing := noResponderHolds && keepsServingOrdered
+  let expectedFault := s!"the service handler failed: \
+{NatsTransportLeanInTest.ServicePeers.requestControlledFailure}"
+  let renderFaultRead (read : Option (Option String)) : String :=
+    match read with
+    | none => "no fault read returned within the observation bound"
+    | some none => "the fault read returned none"
+    | some (some text) => s!"the fault read returned {repr text}"
+  let faultReadExact := observation.faultRead == some (some expectedFault)
+  let faultRequestTimedOut := match observation.faultRequestAnswer with
+    | some (.ok (.error .timeout)) => true
+    | _ => false
+  let faultCallerReq : Option Publication :=
+    match publications.filter (fun publication =>
+        publication.subject == NatsTransportLeanInTest.ServicePeers.requestSubjectA &&
+          publication.reply.isSome &&
+            publication.size ==
+              NatsTransportLeanInTest.ServicePeers.requestFaultPayload.size) with
+    | [request] => some request
+    | _ => none
+  let faultCallerBound := match faultCallerReq, callerCid with
+    | some request, some cid => request.cid == cid
+    | _, _ => false
+  let faultRequestUnanswered := match faultCallerReq with
+    | some request => !(publications.any (fun publication =>
+        some publication.subject == request.reply))
+    | none => false
+  let faultInnerReqs := publications.filter (fun publication =>
+    publication.subject ==
+        NatsTransportLeanInTest.ServicePeers.requestFaultSubject &&
+      publication.reply.isSome &&
+        publication.size ==
+          NatsTransportLeanInTest.ServicePeers.requestFaultInnerPayload.size)
+  let faultInnerBound : Bool := match faultInnerReqs, responderCidA with
+    | [request], some cidA =>
+      request.cid == cidA &&
+        match request.reply with
+        | some reply => !(publications.any (fun publication =>
+            publication.subject == reply))
+        | none => false
+    | _, _ => false
+  let faultHolds := faultReadExact && faultRequestTimedOut &&
+    faultCallerBound && faultRequestUnanswered && faultInnerBound
+  let expectedFaultAfter :=
+    NatsTransportLeanInTest.ServicePeers.requestFaultAfterPayload ++
+      NatsTransportLeanInTest.ServicePeers.requestFaultAfterSuffix
+  let faultAfterReq : Option Publication :=
+    match publications.filter (fun publication =>
+      publication.subject == NatsTransportLeanInTest.ServicePeers.requestSubjectA &&
+        publication.reply.isSome &&
+          publication.size ==
+            NatsTransportLeanInTest.ServicePeers.requestFaultAfterPayload.size) with
+    | [request] => some request
+    | _ => none
+  let faultCallerSame := match faultCallerReq, faultAfterReq, callerCid with
+    | some failed, some following, some cid =>
+      failed.cid == cid && following.cid == cid
+    | _, _, _ => false
+  let faultAfterAnswerBound := match faultAfterReq, responderCidA with
+    | some request, some cidA => answerOn request.reply (some cidA) expectedFaultAfter.size
+    | _, _ => false
+  let faultSubKept := match subsA, responderCidA with
+    | [subA], some cidA =>
+      subA.subject == NatsTransportLeanInTest.ServicePeers.requestSubjectA &&
+        subA.queueGroup == some handlerAwaitGroup && subA.cid == cidA
+    | _, _ => false
+  let faultRequestIndex := handlerPublishPublicationIndex publications
+    (fun publication =>
+      publication.subject == NatsTransportLeanInTest.ServicePeers.requestSubjectA &&
+        publication.reply.isSome &&
+          publication.size ==
+            NatsTransportLeanInTest.ServicePeers.requestFaultPayload.size)
+  let faultAfterIndex := handlerPublishPublicationIndex publications
+    (fun publication =>
+      publication.subject == NatsTransportLeanInTest.ServicePeers.requestSubjectA &&
+        publication.reply.isSome &&
+          publication.size ==
+            NatsTransportLeanInTest.ServicePeers.requestFaultAfterPayload.size)
+  let faultOrdered := match faultRequestIndex, faultAfterIndex with
+    | some before, some after => before < after
+    | _, _ => false
+  let faultServingHolds :=
+    handlerAwaitAnswerOk observation.faultAfterAnswer expectedFaultAfter &&
+      faultCallerSame && faultAfterAnswerBound && faultSubKept && faultOrdered
+  let cannedRejected := answeredA && answeredB && expectedMainA != expectedMainB
+  let constantLaneRejected := sameLaneA && sameLaneB && ownLaneA && ownLaneB &&
+    lanesDiffer && workerCountsBound
+  let extraConnectionRejected := topologyHolds
+  let failureBranchRejected := faultHolds && faultServingHolds
+  let nearMissHolds := cannedRejected && constantLaneRejected &&
+    extraConnectionRejected && failureBranchRejected
+  let renderDrain (result : Option (Except String Unit)) : String :=
+    match result with
+    | some (.ok ()) => "the drain returned without error"
+    | some (.error message) => s!"the drain failed: {message}"
+    | none => "the drain never returned within the observation bound"
+  let renderClose (result : Option (Except String Unit)) : String :=
+    match result with
+    | some (.ok ()) => "the connection closed"
+    | some (.error message) => s!"the connection close failed: {message}"
+    | none => "no connection-close outcome was reported"
+  let renderTransportClose
+      (result : Option (Except Nats.Transport.LeanIn.ConnectionError Unit)) : String :=
+    match result with
+    | some (.ok ()) => "the connection closed"
+    | some (.error error) => s!"the connection close failed: {error.message}"
+    | none => "no connection-close outcome was reported"
+  [ { name := "handler-await-start", holds := startHolds,
+      detail := s!"worker A start = {startOk observation.startA} \
+({renderClose observation.startA}), worker B start = {startOk observation.startB} \
+({renderClose observation.startB}); the carriers closed only after their drains returned: A = \
+{renderClose observation.closedA}, B = {renderClose observation.closedB}; the caller close = \
+{renderTransportClose observation.callerClosed}; the peer close = \
+{renderTransportClose observation.peerClosed}" },
+    { name := "handler-await-answered", holds := answeredHolds,
+      detail := s!"worker A's handler awaited its peer request and answered with its own request \
+bytes plus the returned peer reply bytes = {answeredA} (settled as \
+{handlerAwaitRenderAnswer observation.mainAnswerA}); worker B likewise = {answeredB} (settled as \
+{handlerAwaitRenderAnswer observation.mainAnswerB}); the handlers' matched peer-request outcome \
+was the answer branch for both = {peerOutcomesBound} (outcomes {repr observation.peerOutcomeA} \
+and {repr observation.peerOutcomeB}); the peer answer loop completed = {peerLoopOk}" },
+    { name := "handler-await-topology", holds := topologyHolds,
+      detail := s!"each service subscription and its handler's peer request PUB, peer answer PUB, \
+and answer HPUB share that responder connection and are distinct from the caller and peer \
+connections: subscriptions bound = {subsBound} (A {renderSubscribes subsA}, B \
+{renderSubscribes subsB}, peer {renderSubscribes peerSubs}); caller requests share one caller \
+connection = {callerBound} (caller cid \
+{repr callerCid}, responder A cid {repr responderCidA}, responder B cid {repr responderCidB}, \
+peer cid {repr peerCid}); exactly two peer-request publications = {peerReqs.length}; worker A's \
+peer request, peer answer and answer bind = {peerReqABound}; worker B's bind = \
+{peerReqBBound}; four distinct accepted connections = {distinctCids} (accepted = \
+{accepted.length}); every traced publication is on one of those four connections = \
+{publicationsBound}" },
+    { name := "handler-await-lane-locality", holds := laneHolds,
+      detail := s!"worker A observed {handlerAwaitRenderLane laneBeforeA} before the request, \
+{handlerAwaitRenderLane laneAfterRequestA} after it, and {handlerAwaitRenderLane laneAtResumeA} \
+at resume; worker B observed {handlerAwaitRenderLane laneBeforeB}, \
+{handlerAwaitRenderLane laneAfterRequestB}, and {handlerAwaitRenderLane laneAtResumeB}; each \
+before/after/resume value equals its own service worker lane (worker 0 of its own carrier \
+executor) = {ownLaneA} and {ownLaneB}; each worker's three values agree = {sameLaneA} and \
+{sameLaneB}; the two workers' lanes differ at every observation = {lanesDiffer}; each \
+dedicated executor has one worker = {workerCountsBound} ({observation.workerCountA}, \
+{observation.workerCountB})" },
+    { name := "handler-await-drain", holds := drainHolds,
+      detail := s!"both handlers acknowledged their held gate = {observation.gateReachedA} and \
+{observation.gateReachedB}; both main requests were unresolved while held = \
+{observation.mainUnresolvedHeld}; each responder's drain was launched on its own carrier = \
+{observation.drainLaunchedA} and {observation.drainLaunchedB}; each accepted handler was still \
+held when the drain was observed = {observation.handlerHeldA} and \
+{observation.handlerHeldB}; each drain was still pending while its handler was held = \
+{observation.drainPendingA} and {observation.drainPendingB}; after both gates were released \
+through their carrier capability pushes, worker A: {renderDrain observation.drainSettledA}, \
+worker B: {renderDrain observation.drainSettledB}" },
+    { name := "handler-await-no-responders", holds := noResponderAndServing,
+      detail := s!"the handler's request to the no-responder subject returned the broker's typed \
+no-responders outcome to the handler = {observation.noResponderOutcome == some "no-responders"} \
+(observed classification {repr observation.noResponderOutcome}); its answer carried exactly its \
+request bytes plus the no-responders suffix = \
+{handlerAwaitAnswerOk observation.noResponderAnswer expectedNoResponder} (settled as \
+{handlerAwaitRenderAnswer observation.noResponderAnswer}); the broker traced the handler's \
+no-responder request PUB on worker A's service connection with no publication on its reply inbox \
+= {noResponderInnerBound}; the following request on the same connection settled with exactly its \
+request bytes plus the after suffix = {handlerAwaitAnswerOk observation.afterAnswer expectedAfter} \
+(settled as {handlerAwaitRenderAnswer observation.afterAnswer}); the no-responders answer HPUB \
+precedes the following request PUB on the same caller and responder connections = \
+{keepsServingOrdered}" },
+    { name := "handler-await-fault", holds := faultHolds,
+      detail := s!"the failing handler awaited Capability.request to the no-subscriber subject \
+{repr NatsTransportLeanInTest.ServicePeers.requestFaultSubject} and then raised the controlled \
+error; exactly one fault read through Responder.nextFault returned the exact controlled fault \
+text {repr expectedFault} = {faultReadExact} ({renderFaultRead observation.faultRead}); the \
+failing caller request settled unanswered as a timeout = {faultRequestTimedOut} (settled as \
+{handlerAwaitRenderAnswer observation.faultRequestAnswer}); its PUB lies on the caller \
+connection = {faultCallerBound} with no publication on its reply field = \
+{faultRequestUnanswered}; the broker traced the awaited fault-await request PUB on worker A's \
+service connection with no publication on its reply inbox = {faultInnerBound}" },
+    { name := "handler-await-fault-keeps-serving", holds := faultServingHolds,
+      detail := s!"the following request on the same caller connection settled with exactly its \
+request bytes plus the fault-after suffix = \
+{handlerAwaitAnswerOk observation.faultAfterAnswer expectedFaultAfter} (settled as \
+{handlerAwaitRenderAnswer observation.faultAfterAnswer}); the failing and following request \
+PUBs lie on the same caller connection = {faultCallerSame}; the following answer HPUB is on \
+worker A's service connection = {faultAfterAnswerBound}; the service subscription remained \
+registered on that connection = {faultSubKept}; and the failing request PUB precedes the \
+following request PUB = {faultOrdered}" },
+    { name := "handler-await-near-miss-control", holds := nearMissHolds,
+      detail := s!"a canned constant answer is rejected because both answers equal their distinct \
+per-request expected bytes incorporating their own payload and the peer reply bytes = \
+{cannedRejected}; a constant worker lane is rejected because each worker's three observations \
+equal its own executor's worker 0 lane and the two workers' lanes differ = \
+{constantLaneRejected}; an extra connection or a cross-worker hop is rejected because each \
+service SUB, handler peer request PUB and answer HPUB share the responder's own connection, the \
+four accepted connections are distinct and every traced publication lies on them = \
+{extraConnectionRejected}; a route that swallowed the handler's raised error or dropped the \
+subscription or connection after the failure is rejected because exactly one controlled fault \
+must be read through Responder.nextFault and the following request on the same connection must \
+settle with its exact bytes = {failureBranchRejected}" } ]
+
+/-- Run the handler-await scenario against one real broker and return its
+relations. -/
+private def handlerAwaitScenario (broker : Broker) : IO (List Relation) := do
+  withWorkerLanes "C15" 2 fun lanes => match lanes with
+    | [callerLane, peerLane] => do
+      let executorA ← Sched.Executor.new LeanIn.Task.Item 1024 1
+      let executorB ← Sched.Executor.new LeanIn.Task.Item 1024 1
+      let controlsA ← handlerAwaitControls
+      let controlsB ← handlerAwaitControls
+      let pushA := handlerAwaitPush executorA
+      let pushB := handlerAwaitPush executorB
+      let carrierA ← IO.asTask
+        (handlerAwaitCarrierRun "A" broker.port
+          NatsTransportLeanInTest.ServicePeers.requestSubjectA
+          (some handlerAwaitGroup) executorA controlsA pushA true)
+        _root_.Task.Priority.dedicated
+      let carrierB ← IO.asTask
+        (handlerAwaitCarrierRun "B" broker.port
+          NatsTransportLeanInTest.ServicePeers.requestSubjectB
+          none executorB controlsB pushB false)
+        _root_.Task.Priority.dedicated
+      let startA ← awaitPromiseBefore
+        ((← IO.monoMsNow) + offsetMs handlerAwaitBound) controlsA.started
+      let startB ← awaitPromiseBefore
+        ((← IO.monoMsNow) + offsetMs handlerAwaitBound) controlsB.started
+      let startOk := match startA, startB with
+        | some (.ok ()), some (.ok ()) => true
+        | _, _ => false
+      let peerConfig : Nats.Transport.LeanIn.Connection.Config :=
+        { endpoint := .tcp "127.0.0.1" broker.port 65536, connectTimeoutMs := 5000
+          inboxId := "handler-await-peer" }
+      let peer ← laneStart peerLane "handler-await peer" peerConfig
+      let peerSubscription ←
+        match ← laneOpResult peerLane "handler-await peer"
+            (Nats.Transport.LeanIn.Client.subscribe peer
+              NatsTransportLeanInTest.ServicePeers.requestPeerSubject) with
+        | .ok subscription => pure subscription
+        | .error error =>
+          throw (IO.userError s!"the peer could not subscribe: {error.message}")
+      match ← laneOpResult peerLane "handler-await peer"
+          (Nats.Transport.LeanIn.Connection.flush peer 5000) with
+        | .ok () => pure ()
+        | .error error =>
+          throw (IO.userError s!"the peer could not flush: {error.message}")
+      let peerLoop ← laneSpawnOp peerLane "handler-await peer"
+        (handlerAwaitPeerLoop peer peerSubscription 2)
+      let callerConfig : Nats.Transport.LeanIn.Connection.Config :=
+        { endpoint := .tcp "127.0.0.1" broker.port 65536, connectTimeoutMs := 5000
+          inboxId := "handler-await-caller" }
+      let caller ← laneStart callerLane "handler-await caller" callerConfig
+      let run ← if startOk then do
+          let subscribed : List TraceRow → Bool := fun rows =>
+            (subscriptionRowsFor rows
+              NatsTransportLeanInTest.ServicePeers.requestSubjectA).length == 1 &&
+            (subscriptionRowsFor rows
+              NatsTransportLeanInTest.ServicePeers.requestSubjectB).length == 1 &&
+            (subscriptionRowsFor rows
+              NatsTransportLeanInTest.ServicePeers.requestPeerSubject).length == 1
+          let _ ← pollTraceUntil broker
+            ((← IO.monoMsNow) + offsetMs handlerAwaitBound) subscribed
+          let noResponderRequest ← laneSpawnRequest callerLane "handler-await caller"
+            caller NatsTransportLeanInTest.ServicePeers.requestSubjectA
+            NatsTransportLeanInTest.ServicePeers.requestNoResponderCallerPayload
+            handlerAwaitRequestTimeoutMs
+          let noResponderAnswer ← awaitTaskBefore
+            (offsetMs handlerAwaitBound) noResponderRequest
+          let noResponderOutcome ←
+            if noResponderAnswer.isSome then
+              awaitPromiseBefore
+                ((← IO.monoMsNow) + offsetMs handlerAwaitBound)
+                controlsA.noResponderOutcome
+            else pure none
+          let afterRequest ← laneSpawnRequest callerLane "handler-await caller"
+            caller NatsTransportLeanInTest.ServicePeers.requestSubjectA
+            NatsTransportLeanInTest.ServicePeers.requestAfterPayload
+            handlerAwaitRequestTimeoutMs
+          let afterAnswer ← awaitTaskBefore
+            (offsetMs handlerAwaitBound) afterRequest
+          let faultRequest ← laneSpawnRequest callerLane "handler-await caller"
+            caller NatsTransportLeanInTest.ServicePeers.requestSubjectA
+            NatsTransportLeanInTest.ServicePeers.requestFaultPayload
+            handlerAwaitFaultRequestTimeoutMs
+          let faultRead ← awaitPromiseBefore
+            ((← IO.monoMsNow) + offsetMs handlerAwaitBound) controlsA.fault
+          let faultRequestAnswer ← awaitTaskBefore
+            (offsetMs handlerAwaitBound) faultRequest
+          let faultAfterRequest ← laneSpawnRequest callerLane "handler-await caller"
+            caller NatsTransportLeanInTest.ServicePeers.requestSubjectA
+            NatsTransportLeanInTest.ServicePeers.requestFaultAfterPayload
+            handlerAwaitRequestTimeoutMs
+          let faultAfterAnswer ← awaitTaskBefore
+            (offsetMs handlerAwaitBound) faultAfterRequest
+          let mainA ← laneSpawnRequest callerLane "handler-await caller"
+            caller NatsTransportLeanInTest.ServicePeers.requestSubjectA
+            NatsTransportLeanInTest.ServicePeers.requestPayloadA
+            handlerAwaitRequestTimeoutMs
+          let mainB ← laneSpawnRequest callerLane "handler-await caller"
+            caller NatsTransportLeanInTest.ServicePeers.requestSubjectB
+            NatsTransportLeanInTest.ServicePeers.requestPayloadB
+            handlerAwaitRequestTimeoutMs
+          let gateReachedA ← awaitTaskBefore
+            (offsetMs handlerAwaitBound) controlsA.gateReached
+          let gateReachedB ← awaitTaskBefore
+            (offsetMs handlerAwaitBound) controlsB.gateReached
+          let laneBeforeA ← awaitPromiseBefore
+            ((← IO.monoMsNow) + offsetMs handlerAwaitBound) controlsA.laneBefore
+          let laneAfterRequestA ← awaitPromiseBefore
+            ((← IO.monoMsNow) + offsetMs handlerAwaitBound)
+            controlsA.laneAfterRequest
+          let laneBeforeB ← awaitPromiseBefore
+            ((← IO.monoMsNow) + offsetMs handlerAwaitBound) controlsB.laneBefore
+          let laneAfterRequestB ← awaitPromiseBefore
+            ((← IO.monoMsNow) + offsetMs handlerAwaitBound)
+            controlsB.laneAfterRequest
+          let peerOutcomeA ← awaitPromiseBefore
+            ((← IO.monoMsNow) + offsetMs handlerAwaitBound) controlsA.peerOutcome
+          let peerOutcomeB ← awaitPromiseBefore
+            ((← IO.monoMsNow) + offsetMs handlerAwaitBound) controlsB.peerOutcome
+          let mainUnresolvedHeld ← do
+            let valueA ← LeanIn.Task.Join.value? mainA.cell
+            let valueB ← LeanIn.Task.Join.value? mainB.cell
+            pure (valueA.isNone && valueB.isNone)
+          LeanIn.Task.Join.resolve controlsA.drainStart.cell
+            (Runtime.sharedPush executorA) ()
+          LeanIn.Task.Join.resolve controlsB.drainStart.cell
+            (Runtime.sharedPush executorB) ()
+          let drainStartedA ← awaitPromiseBefore
+            ((← IO.monoMsNow) + offsetMs handlerAwaitBound) controlsA.drainStarted
+          let drainStartedB ← awaitPromiseBefore
+            ((← IO.monoMsNow) + offsetMs handlerAwaitBound) controlsB.drainStarted
+          let drainHandle
+              (reported : Option (Except String
+                (LeanIn.Task.Task (Except Nats.Transport.LeanIn.ConnectionError Unit)))) :
+              Option (LeanIn.Task.Task (Except Nats.Transport.LeanIn.ConnectionError Unit)) :=
+            match reported with
+            | some (.ok handle) => some handle
+            | _ => none
+          let drainLaunchedA := (drainHandle drainStartedA).isSome
+          let drainLaunchedB := (drainHandle drainStartedB).isSome
+          let heldGateA ← LeanIn.Task.Join.value? controlsA.gate.cell
+          let heldGateB ← LeanIn.Task.Join.value? controlsB.gate.cell
+          let drainPending
+              (reported : Option (Except String
+                (LeanIn.Task.Task (Except Nats.Transport.LeanIn.ConnectionError Unit)))) :
+              IO Bool := do
+            match drainHandle reported with
+            | some handle =>
+              let value ← LeanIn.Task.Join.value? handle.cell
+              pure value.isNone
+            | none => pure false
+          let drainPendingA ← drainPending drainStartedA
+          let drainPendingB ← drainPending drainStartedB
+          LeanIn.Task.Join.resolve controlsA.gate.cell pushA ()
+          LeanIn.Task.Join.resolve controlsB.gate.cell pushB ()
+          let mainAnswerA ← awaitTaskBefore
+            (offsetMs handlerAwaitBound) mainA
+          let mainAnswerB ← awaitTaskBefore
+            (offsetMs handlerAwaitBound) mainB
+          let laneAtResumeA ← awaitPromiseBefore
+            ((← IO.monoMsNow) + offsetMs handlerAwaitBound) controlsA.laneAtResume
+          let laneAtResumeB ← awaitPromiseBefore
+            ((← IO.monoMsNow) + offsetMs handlerAwaitBound) controlsB.laneAtResume
+          let drainSettledA ← awaitPromiseBefore
+            ((← IO.monoMsNow) + offsetMs handlerAwaitBound) controlsA.drainSettled
+          let drainSettledB ← awaitPromiseBefore
+            ((← IO.monoMsNow) + offsetMs handlerAwaitBound) controlsB.drainSettled
+          let peerLoopOutcome ← awaitTaskBefore
+            (offsetMs handlerAwaitBound) peerLoop
+          let finalRows ← machineTrace broker
+          pure { noResponderAnswer := noResponderAnswer
+                 noResponderOutcome := noResponderOutcome
+                 afterAnswer := afterAnswer
+                 mainAnswerA := mainAnswerA
+                 mainAnswerB := mainAnswerB
+                 peerOutcomeA := peerOutcomeA
+                 peerOutcomeB := peerOutcomeB
+                 faultRead := faultRead
+                 faultRequestAnswer := faultRequestAnswer
+                 faultAfterAnswer := faultAfterAnswer
+                 laneBeforeA := laneBeforeA
+                 laneAfterRequestA := laneAfterRequestA
+                 laneAtResumeA := laneAtResumeA
+                 laneBeforeB := laneBeforeB
+                 laneAfterRequestB := laneAfterRequestB
+                 laneAtResumeB := laneAtResumeB
+                 gateReachedA := gateReachedA.isSome
+                 gateReachedB := gateReachedB.isSome
+                 mainUnresolvedHeld := mainUnresolvedHeld
+                 handlerHeldA := heldGateA.isNone
+                 handlerHeldB := heldGateB.isNone
+                 drainLaunchedA := drainLaunchedA
+                 drainLaunchedB := drainLaunchedB
+                 drainPendingA := drainPendingA
+                 drainPendingB := drainPendingB
+                 drainSettledA := drainSettledA
+                 drainSettledB := drainSettledB
+                 peerLoop := peerLoopOutcome
+                 finalRows := finalRows }
+        else pure ({} : HandlerAwaitObservation)
+      if !startOk then do
+        LeanIn.Task.Join.resolve controlsA.drainStart.cell
+          (Runtime.sharedPush executorA) ()
+        LeanIn.Task.Join.resolve controlsB.drainStart.cell
+          (Runtime.sharedPush executorB) ()
+      match ← IO.wait carrierA with
+      | .error error =>
+        throw (IO.userError s!"the handler-await A carrier failed: {error}")
+      | .ok () => pure ()
+      match ← IO.wait carrierB with
+      | .error error =>
+        throw (IO.userError s!"the handler-await B carrier failed: {error}")
+      | .ok () => pure ()
+      let closedA ← awaitPromiseBefore
+        ((← IO.monoMsNow) + offsetMs handlerAwaitBound) controlsA.closed
+      let closedB ← awaitPromiseBefore
+        ((← IO.monoMsNow) + offsetMs handlerAwaitBound) controlsB.closed
+      let callerClosed ← laneOpResult callerLane "handler-await caller"
+        (Nats.Transport.LeanIn.Connection.close caller)
+      let peerClosed ← laneOpResult peerLane "handler-await peer"
+        (Nats.Transport.LeanIn.Connection.close peer)
+      let observation : HandlerAwaitObservation :=
+        { run with startA := startA
+                   startB := startB
+                   closedA := closedA
+                   closedB := closedB
+                   callerClosed := some callerClosed
+                   peerClosed := some peerClosed
+                   workerCountA := executorA.workerCount
+                   workerCountB := executorB.workerCount }
+      return handlerAwaitRelations observation executorA executorB
+    | _ => throw (IO.userError "C15: expected two worker lanes")
+
+/-- Run the handler-await selector and report every relation. -/
+private def runHandlerAwait : IO UInt32 := do
+  unless ← checkBrokerVersion do return 2
+  try
+    let relations ← withBroker fun broker => handlerAwaitScenario broker
+    for relation in relations do IO.println relation.render
+    let ok := relations.all (fun relation => relation.holds)
+    IO.println s!"SERVICE|result|{if ok then "PASS" else "FAIL"}|handler-await"
+    (← IO.getStdout).flush
+    return if ok then 0 else 1
+  catch error =>
+    setupFailure s!"handler-await: {error}"
+
 /-! ## The concurrency scenario (C3)
 
 The actor starts the machine service with a slow and a fast bundle, spawns the
@@ -10753,8 +11709,10 @@ private def finishSelector (action : IO UInt32) : IO UInt32 := do
 compiled-machine route, `drain` covers the graceful and abrupt ends, `failure`
 covers handler and publication fault reporting and the ws/wss scheme refusal,
 `wildcard` covers the pattern-aware wildcard route, `overlap` covers one
-arrival matching two registrations, and `handler-publish` covers the compiled
-machine's capability publish path; no argument runs the `service` scenario.
+arrival matching two registrations, `handler-publish` covers the compiled
+machine's capability publish path, and `handler-await` covers the compiled
+machine's awaited request/reply, lane observation and two-worker drain path; no
+argument runs the `service` scenario.
 `service-without-hp4` runs every pre-existing service scenario plus HP1–HP3 and
 excludes HP4 for the driver-only reconstruction. `c2` runs the source-level
 conformance check of `Handler.lean` and `Service.lean` to the core service
@@ -10767,6 +11725,7 @@ def main (args : List String) : IO UInt32 :=
   | ["service-without-hp4"] => finishSelector runServiceWithoutHp4
   | ["machine"] => finishSelector runMachine
   | ["handler-publish"] => finishSelector runHandlerPublish
+  | ["handler-await"] => finishSelector runHandlerAwait
   | ["drain"] => finishSelector runDrain
   | ["failure"] => finishSelector runFailure
   | ["wildcard"] => finishSelector runWildcardSelector

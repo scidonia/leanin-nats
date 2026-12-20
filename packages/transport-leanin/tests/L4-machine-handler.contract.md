@@ -249,3 +249,129 @@ Focused run for this scenario, from the repository root:
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-service'
 nix develop -c bash -c 'cd packages/transport-leanin && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-service handler-publish'
 ```
+
+## C15 — the handler awaits a peer request on its worker lane and drains only after release
+
+- **Actor:** a NATS application with two dedicated responder worker carriers on
+  distinct single-worker executors and persistent carrier loops, a caller
+  client on its own worker lane and a peer client on its own worker lane. Each
+  responder creates its own `Service` handle over its own connection with
+  public `Connection.service`, awaits effectful public `Service.capability` on
+  its own worker lane (carrying that carrier's `Service.client`, handler-local
+  push, live clock and `HttpPool.unavailable`), and starts a machine service
+  with public `Service.startMachineQueueGroup` (worker A, one explicit group)
+  or `Service.startMachine` (worker B) over the fixture's bound request machine
+  for one exact subject. The peer subscribes with public `Client.subscribe` and
+  answers on its own connection; the caller issues public `Client.request`.
+- **Boundary:** public `Connection.startOn` and `Connection.service`, effectful
+  public `Service.capability`, public `Service.startMachineQueueGroup` and
+  `Service.startMachine`, public `Service.client`, public `Capability.request`
+  and `Capability.currentOwnerLane?`, public `Client.request`, `Client.publish`
+  and `Client.subscribe`, public `Responder.nextFault`, public `Responder.drain`,
+  public `Connection.close`, and the real loopback `nats-server` 2.15.3's parsed
+  debug/trace log.
+- **Given:** a real broker whose listener the OS bound on loopback and whose
+  trace log names accepted connections and parsed commands; the two responder
+  carriers have one worker each and their handler-local pushes pin worker `0` of
+  that carrier's executor; the peer has subscribed and flushed on
+  `transport.leanin.service.c15.peer`; every handler's contract accepts every
+  payload and relates its answer to its own request bytes plus either the peer
+  reply bytes embedded in the peer-answer branch or one of its fixed branch
+  suffixes; the request machine awaits `Capability.currentOwnerLane?` before
+  and after `Capability.request` to the peer subject, awaits a driver gate after
+  the request, observes `Capability.currentOwnerLane?` again at resume, and
+  answers with the request bytes plus the returned reply bytes; its other path
+  awaits `Capability.request` to the no-responder subject
+  `transport.leanin.service.c15.no-responder`, matches the broker's status-503
+  no-responders outcome, and answers with the no-responders branch suffix; a
+  following path answers directly; another path awaits `Capability.request` to
+  the no-subscriber subject `transport.leanin.service.c15.fault-await`, then
+  raises the controlled error `transport-leanin controlled request failure
+  after await`, so the failing request has no answer and exactly one fault must
+  reach public `Responder.nextFault`; a further path answers a following request
+  on the same connection with its own request bytes plus the fault-after suffix;
+  the fixture's core handler `respond` answers immediately with the peer-answer
+  shape, so a route using the `IO` callback would answer without holding,
+  without a traced peer request, and with the wrong branch for the other paths.
+- **When:** the application creates each responder's `Service` handle,
+  capability and machine service on its own worker lane, has the peer subscribe
+  and answer on its own connection, and has the caller issue a no-responder path
+  request and then a following request on the same connection, issues a failing
+  request to worker A and reads exactly one fault through public
+  `Responder.nextFault`, then issues a following request on that same caller
+  connection and awaits its answer; it then issues the two main requests to
+  worker A and worker B concurrently. The driver waits
+  for both handlers to reach their held gate, observes both main requests
+  unresolved, launches each responder's own `Responder.drain` on its carrier
+  loop, observes both drains pending while their handlers are held, releases
+  both gates through each carrier's own capability push, awaits the main
+  answers, the drain settlements, the peer answer loop, and the carriers'
+  closes, reads the final broker trace once, and closes the caller and peer
+  clients.
+- **Then:** both machine services started on their own handles and both carrier
+  connections closed only after their drains returned, as did the caller and
+  peer (`handler-await-start`); each handler awaited its peer request and
+  answered with its own request bytes plus the returned peer reply bytes, both
+  matched the peer-answer outcome branch, and the peer answer loop completed
+  (`handler-await-answered`); each service's `SUB` row names worker A's explicit
+  queue group and worker B's no group, the handler's peer-request `PUB`, the
+  peer's answer `PUB` and the handler's answer `HPUB` bind to that same
+  responder connection, the responder, caller and peer connections are four
+  distinct accepted connections, and every traced publication lies on them
+  (`handler-await-topology`); each worker's before-request, after-request and
+  at-resume lane observations all equal worker `0` of its own carrier's
+  executor token and agree with each other, the two workers' lanes differ, and
+  each executor has one worker (`handler-await-lane-locality`); both handlers
+  acknowledged their held gate, both main requests were unresolved while held,
+  each handler's gate cell was still unresolved and each drain still pending
+  when observed, and both drains settled only after the gates were released
+  through the capability pushes (`handler-await-drain`); the handler's request
+  to the no-responder subject returned the typed `Nats.RequestError.noResponders`
+  outcome to the handler, its answer carried the no-responders branch bytes, the
+  broker traced that inner request `PUB` on worker A's service connection with
+  no publication on its reply inbox, the following request on the same
+  connection settled with its after-branch bytes, and its answer preceded the
+  following request's `PUB` on the same connections
+  (`handler-await-no-responders`); the failing handler awaited
+  `Capability.request` to the no-subscriber subject
+  `transport.leanin.service.c15.fault-await` and then raised the controlled
+  error, exactly one fault read through `Responder.nextFault` returned the exact
+  fault text `the service handler failed: transport-leanin controlled request
+  failure after await`, the failing caller request settled unanswered as a
+  timeout on the caller connection with no publication on its reply field, and
+  the awaited fault-await request `PUB` was traced on worker A's service
+  connection with no publication on its reply inbox (`handler-await-fault`); the
+  following request on the same caller connection settled with its own request
+  bytes plus the fault-after suffix, its `PUB` shared the failing request's
+  caller connection, its answer `HPUB` was on worker A's service connection, the
+  service subscription remained registered there, and the failing request `PUB`
+  preceded the following request `PUB` (`handler-await-fault-keeps-serving`); and
+  the near-miss controls hold: the two distinct per-request expected answers
+  reject a canned constant answer, the per-worker own-lane equality and
+  differing worker lanes reject a constant lane, the four distinct connections
+  with responder-bound publications reject an extra connection or cross-worker
+  hop, and a route that swallowed the raised error or dropped the subscription
+  or connection after the failure is rejected because exactly one controlled
+  fault must be read through `Responder.nextFault` and the following request on
+  the same connection must settle with its exact bytes
+  (`handler-await-near-miss-control`).
+- **Why:** a compiled machine handler's promise is that an awaited
+  `Capability.request` writes on the handler's own service worker connection,
+  returns the peer's reply bytes to the handler, and resumes on that same
+  worker lane; that both worker carriers complete their own held handlers while
+  their drains wait and settle only after release; and that a no-responder
+  outcome is returned to the handler as a typed value whose branch can condition
+  its answer while the same connection keeps serving. Binding each handler's
+  request and answer to the broker's parsed connection ids, each lane
+  observation to its own executor's opaque token and worker `0`, and each answer
+  to its own request bytes plus the peer reply bytes rejects a deferred request,
+  a canned answer, a constant lane and an extra connection; and a handler that
+  raises after an await reports exactly one fault to the responder while the
+  same subscription and connection keep serving a following request.
+
+Focused run for this scenario, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-service'
+nix develop -c bash -c 'cd packages/transport-leanin && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-service handler-await'
+```
