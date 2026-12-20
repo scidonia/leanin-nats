@@ -1,3 +1,6 @@
+import Http.H1
+import Http.Value
+import Http.Wire
 import LeanIn.Async.Service
 import LeanIn.Net.Tcp
 import LeanIn.Runtime.Blocking
@@ -1179,5 +1182,584 @@ async def requestMachine (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
 def requestBundleFor (subject : String) :
     Nats.Transport.LeanIn.Service.MachineHandler RequestEnv :=
   { handler := requestCoreHandlerFor subject, run := requestMachine.run }
+
+/-! ## The HTTP capability machine and loopback HTTP/1.1 peer
+
+The machine drives `Capability.httpSend` through a real supplied `HttpPool`
+built over this repository's LeanIn TCP carrier and an independent loopback
+HTTP/1.1 peer. The peer parses the rendered request head and body with
+`sc-http-lean`'s `Http.H1`/`Http.Wire` codecs, replies from bytes it actually
+observed on its own accepted connection, and records the exact request and
+response bytes. A pool whose exchange fails typed returns
+`HttpExchangeError.transport` when the peer closes without a response and
+`HttpExchangeError.protocol` when the peer emits a malformed response.
+-/
+
+/-- The exact subject the first HTTP responder worker serves. -/
+def httpSubjectA : String := "transport.leanin.service.c16.a"
+
+/-- The exact subject the second HTTP responder worker serves. -/
+def httpSubjectB : String := "transport.leanin.service.c16.b"
+
+/-- The first worker's caller request payload. -/
+def httpRequestPayloadA : ByteArray := "transport-leanin c16 request A".toUTF8
+
+/-- The second worker's caller request payload. -/
+def httpRequestPayloadB : ByteArray := "transport-leanin c16 request B".toUTF8
+
+/-- The payload whose handler path requests the peer that closes without a
+response. -/
+def httpTransportRequestPayload : ByteArray :=
+  "transport-leanin c16 transport request".toUTF8
+
+/-- The payload whose handler path requests the peer that sends a malformed
+response. -/
+def httpProtocolRequestPayload : ByteArray :=
+  "transport-leanin c16 protocol request".toUTF8
+
+/-- A following request issued on the same caller connection after both typed
+failure exchanges. -/
+def httpAfterRequestPayload : ByteArray :=
+  "transport-leanin c16 after request".toUTF8
+
+/-- The suffix the following request's answer carries. -/
+def httpAfterSuffix : ByteArray := " | after".toUTF8
+
+/-- The prefix a successful handler answer places before the returned status and
+response body. -/
+def httpResponsePrefix : ByteArray := " | http-response:".toUTF8
+
+/-- The prefix the transport-error branch encodes before its detail. -/
+def httpTransportAnswerPrefix : ByteArray := " | http-transport:".toUTF8
+
+/-- The prefix the protocol-error branch encodes before its detail. -/
+def httpProtocolAnswerPrefix : ByteArray := " | http-protocol:".toUTF8
+
+/-- The prefix any unrecognized outcome encodes before its tag. -/
+def httpOtherAnswerPrefix : ByteArray := " | http-other:".toUTF8
+
+/-- The detail the supplied pool returns for a peer that closes before a
+complete HTTP response. -/
+def httpTransportDetail : String :=
+  "the HTTP peer closed before a complete response"
+
+/-- The detail the supplied pool returns for a response that is not a valid
+HTTP/1.1 message. -/
+def httpProtocolDetail : String :=
+  "the HTTP response was not a valid HTTP/1.1 message"
+
+/-- The peer's response body begins with this marker after the observed request
+body, followed by the request nonce and target. -/
+def httpPeerResponseSuffix : ByteArray := " | peer:".toUTF8
+
+/-- The bytes the peer sends for the malformed-response mode. -/
+def httpMalformedResponseBytes : ByteArray := "NOT-HTTP\r\n\r\n".toUTF8
+
+private def httpNonceHeaderA : Http.Header :=
+  Http.Header.ofValid "X-C16-Nonce" "nonce-a" (by decide)
+
+private def httpStatusHeaderA : Http.Header :=
+  Http.Header.ofValid "X-C16-Status" "201" (by decide)
+
+private def httpNonceHeaderB : Http.Header :=
+  Http.Header.ofValid "X-C16-Nonce" "nonce-b" (by decide)
+
+private def httpStatusHeaderB : Http.Header :=
+  Http.Header.ofValid "X-C16-Status" "202" (by decide)
+
+private def httpNonceHeaderClose : Http.Header :=
+  Http.Header.ofValid "X-C16-Nonce" "nonce-close" (by decide)
+
+private def httpStatusHeaderClose : Http.Header :=
+  Http.Header.ofValid "X-C16-Status" "200" (by decide)
+
+private def httpNonceHeaderProtocol : Http.Header :=
+  Http.Header.ofValid "X-C16-Nonce" "nonce-protocol" (by decide)
+
+private def httpStatusHeaderProtocol : Http.Header :=
+  Http.Header.ofValid "X-C16-Status" "200" (by decide)
+
+/-- The exact request the first worker's handler sends through its capability. -/
+def httpMainRequestA : Http.Request :=
+  { method := .post,
+    url := { scheme := "http", host := "127.0.0.1", path := "/c16/a" },
+    headers := #[httpNonceHeaderA, httpStatusHeaderA],
+    body := httpRequestPayloadA }
+
+/-- The exact request the second worker's handler sends through its capability. -/
+def httpMainRequestB : Http.Request :=
+  { method := .post,
+    url := { scheme := "http", host := "127.0.0.1", path := "/c16/b" },
+    headers := #[httpNonceHeaderB, httpStatusHeaderB],
+    body := httpRequestPayloadB }
+
+/-- The exact request whose peer accepts and closes without a response. -/
+def httpCloseRequest : Http.Request :=
+  { method := .post,
+    url := { scheme := "http", host := "127.0.0.1", path := "/c16/close" },
+    headers := #[httpNonceHeaderClose, httpStatusHeaderClose],
+    body := httpTransportRequestPayload }
+
+/-- The exact request whose peer sends a malformed response. -/
+def httpMalformedRequest : Http.Request :=
+  { method := .post,
+    url := { scheme := "http", host := "127.0.0.1", path := "/c16/malformed" },
+    headers := #[httpNonceHeaderProtocol, httpStatusHeaderProtocol],
+    body := httpProtocolRequestPayload }
+
+/-- Render one request's exact HTTP/1.1 head plus body bytes with the
+`sc-http-lean` codec, in the closing connection mode the supplied pool uses. -/
+def httpRenderRequestBytes (request : Http.Request) :
+    Except Http.Wire.WireError ByteArray := do
+  let head ← Http.Wire.renderRequestHead request .closing
+  pure (head ++ request.body)
+
+/-- Decode one whole HTTP/1.1 response from bytes with `Http.Wire`'s
+incremental decoder, returning its parsed head and body. -/
+private def decodeHttpResponseLoop (limits : Http.Wire.Limits)
+    (state : Http.Wire.DecoderState) (pieces : Array ByteArray) (input : ByteArray)
+    (fuel : Nat) :
+    Except Http.Wire.WireError (Http.Wire.ResponseHead × ByteArray) :=
+  match fuel with
+  | 0 => .error (.malformedFraming "the response decoder did not finish within its fuel")
+  | fuel + 1 =>
+    match Http.Wire.Decoder.step limits state input with
+    | .error error => .error error
+    | .terminal _ =>
+      match state.head? with
+      | some head => .ok (head, Http.Wire.concatBytes pieces)
+      | none => .error (.malformedFraming "the response ended before a head arrived")
+    | .data bytes next =>
+      decodeHttpResponseLoop limits next (pieces.push bytes) ByteArray.empty fuel
+    | .needMore next =>
+      match Http.Wire.Decoder.endOfInput next with
+      | .error error => .error error
+      | .terminal _ =>
+        match next.head? with
+        | some head => .ok (head, Http.Wire.concatBytes pieces)
+        | none => .error (.malformedFraming "the response ended before a head arrived")
+      | .data bytes next2 =>
+        decodeHttpResponseLoop limits next2 (pieces.push bytes) ByteArray.empty fuel
+      | .needMore _ =>
+        .error (.malformedFraming "the response decoder ended without a terminal outcome")
+
+/-- Decode one whole HTTP/1.1 response for `method` with `Http.Wire`'s codec. -/
+def httpDecodeResponse (method : Http.Method) (bytes : ByteArray) :
+    Except Http.Wire.WireError Http.Response :=
+  let limits : Http.Wire.Limits := {}
+  match decodeHttpResponseLoop limits (Http.Wire.DecoderState.initialFor method)
+      #[] bytes (bytes.size + 16) with
+  | .error error => .error error
+  | .ok (head, body) =>
+    .ok { version := head.version, status := head.status,
+          headers := head.headers, body := body }
+
+/-- One observation the loopback HTTP peer recorded for an accepted connection:
+the exact request bytes it read, the parsed fields, and the exact response bytes
+it emitted, when it emitted any. -/
+structure HttpPeerObservation where
+  /-- The peer's accepted connection id. -/
+  cid : Nat
+  /-- The exact bytes the peer read for the request (head plus body). -/
+  requestBytes : ByteArray
+  /-- The parsed request method text. -/
+  method : String
+  /-- The parsed origin-form request target. -/
+  target : String
+  /-- The request nonce header value the peer observed. -/
+  nonce : String
+  /-- The parsed request body bytes. -/
+  requestBody : ByteArray
+  /-- The mode the peer selected from the observed target. -/
+  mode : String
+  /-- The status code the peer emitted, for a rendered response. -/
+  status : Option Nat := none
+  /-- The nonce echoed in the response header, for a rendered response. -/
+  responseNonce : Option String := none
+  /-- The response header fields the peer emitted. -/
+  responseHeaders : Array (String × String) := #[]
+  /-- The response body bytes the peer emitted, or the malformed bytes. -/
+  responseBody : Option ByteArray := none
+  /-- The exact response bytes the peer sent on its connection. -/
+  responseBytes : Option ByteArray := none
+  deriving Repr
+
+/-- A loopback HTTP/1.1 peer on its own LeanIn TCP carrier. It parses each
+request with `Http.H1`, binds its reply to the received bytes and nonce, and
+records the exact bytes on both sides. -/
+structure HttpPeer where
+  listener : Runtime.Listener
+  /-- The loopback port the listener bound. -/
+  port : UInt16
+  /-- The ordered observation log. -/
+  log : Std.Mutex (List HttpPeerObservation)
+  /-- The next accepted-connection id. -/
+  nextCid : IO.Ref Nat
+
+/-- Bind a loopback HTTP peer listener on an ephemeral port. Nothing is served
+until `serve` runs. -/
+def HttpPeer.start : IO HttpPeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ServicePeers: the HTTP listener was bound to an IPv6 address")
+  let log ← Std.Mutex.new ([] : List HttpPeerObservation)
+  let nextCid ← IO.mkRef 0
+  return { listener, port, log, nextCid }
+
+/-- The peer's observations so far, in append order. -/
+def HttpPeer.events (p : HttpPeer) : IO (List HttpPeerObservation) :=
+  p.log.atomically do return (← get)
+
+/-- Append one observation to the peer's log. -/
+def HttpPeer.record (p : HttpPeer) (observation : HttpPeerObservation) : IO Unit :=
+  p.log.atomically do set ((← get) ++ [observation])
+
+/-- Ignore a transport failure while closing the peer's own connection. -/
+private def httpPeerIgnore {α : Type} (a : Task.EAsync IO.Error α) :
+    Task.EAsync IO.Error Unit :=
+  ⟨fun k ctx => a.step (fun _ ctx' => k (.ok ()) ctx') ctx⟩
+
+/-- Close one accepted peer connection without failing the peer. -/
+private def closeHttpPeerConn (conn : Runtime.Conn) : Task.EAsync IO.Error Unit :=
+  httpPeerIgnore (Runtime.Io.closeWait conn)
+
+/-- Read one complete HTTP/1.1 request from the peer connection with the
+`Http.H1` request-head and request-body codecs, returning its exact bytes, the
+parsed head and the body. -/
+private partial def httpPeerReadRequest (conn : Runtime.Conn) (hooks : Runtime.Hooks)
+    (limits : Http.Wire.Limits) (buffer : ByteArray) :
+    Task.EAsync IO.Error (Option (ByteArray × Http.H1.RequestHead × ByteArray)) := do
+  match Http.H1.parseRequestHead limits buffer with
+  | .error .headIncomplete =>
+    match ← Runtime.Conn.recv conn hooks 65536 with
+    | none => pure none
+    | some bytes => httpPeerReadRequest conn hooks limits (buffer ++ bytes)
+  | .error error =>
+    throw (IO.userError s!"HTTP peer could not parse the request head: {repr error}")
+  | .ok (head, rest) =>
+    match Http.H1.readRequestBody limits head rest with
+    | .error (.bodyTooShort _) =>
+      match ← Runtime.Conn.recv conn hooks 65536 with
+      | none => pure none
+      | some bytes => httpPeerReadRequest conn hooks limits (buffer ++ bytes)
+    | .error error =>
+      throw (IO.userError s!"HTTP peer could not read the request body: {repr error}")
+    | .ok (body, _trailers, leftover) =>
+      let used := buffer.size - leftover.size
+      pure (some (buffer.extract 0 used, head, body))
+
+/-- Build one validated response header from a dynamic name and value. -/
+private def httpPeerHeader (name value : String) : Task.EAsync IO.Error Http.Header :=
+  match Http.Header.of? name value with
+  | .ok header => pure header
+  | .error error =>
+    throw (IO.userError s!"HTTP peer could not build header {name}: {repr error}")
+
+/-- Whether a response header array carries `name` with `value`. -/
+private def httpResponseHeaderHolds (headers : Array (String × String))
+    (name value : String) : Bool :=
+  headers.any (fun entry => entry.1 == name && entry.2 == value)
+
+/-- Serve one accepted HTTP peer connection: parse the request with `Http.H1`,
+select the mode from its observed target, emit the chosen response from the
+observed request bytes, and record both exact byte sequences. -/
+private partial def httpPeerServeConn (p : HttpPeer) (hooks : Runtime.Hooks)
+    (cid : Nat) (conn : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  let limits : Http.Wire.Limits := {}
+  match ← httpPeerReadRequest conn hooks limits ByteArray.empty with
+  | none =>
+    let _ ← closeHttpPeerConn conn
+    pure ()
+  | some (requestBytes, head, body) =>
+    let nonce := (head.header? "x-c16-nonce").getD ""
+    let target := head.target
+    let base : HttpPeerObservation :=
+      { cid := cid, requestBytes := requestBytes, method := head.method.toString,
+        target := target, nonce := nonce, requestBody := body, mode := "respond" }
+    if target == "/c16/close" then do
+      let _ ← Task.EAsync.ofAsync (Task.Async.ofIO
+        (p.record { base with mode := "close" }))
+      let _ ← httpPeerIgnore (Runtime.Conn.shutdown conn hooks)
+      let _ ← closeHttpPeerConn conn
+      pure ()
+    else if target == "/c16/malformed" then do
+      let malformed := httpMalformedResponseBytes
+      let malformedObservation : HttpPeerObservation :=
+        { base with
+          mode := "malformed"
+          responseBody := some malformed
+          responseBytes := some malformed }
+      let _ ← Task.EAsync.ofAsync (Task.Async.ofIO (p.record malformedObservation))
+      Runtime.Conn.send conn hooks malformed
+      let _ ← httpPeerIgnore (Runtime.Conn.shutdown conn hooks)
+      let _ ← closeHttpPeerConn conn
+      pure ()
+    else do
+      let statusCode : Nat :=
+        match head.header? "x-c16-status" with
+        | some text =>
+          match text.toNat? with
+          | some code => if 100 ≤ code && code ≤ 999 then code else 200
+          | none => 200
+        | none => 200
+      let status := (Http.Status.ofNat? statusCode).getD { code := 200 }
+      let responseBody := body ++ httpPeerResponseSuffix ++ nonce.toUTF8 ++
+        "|".toUTF8 ++ target.toUTF8
+      let lengthHeader ← httpPeerHeader "Content-Length" (toString responseBody.size)
+      let connectionHeader : Http.Header :=
+        Http.Header.ofValid "Connection" "close" (by decide)
+      let echoNonce ← httpPeerHeader "X-C16-Echo-Nonce" nonce
+      let echoTarget ← httpPeerHeader "X-C16-Echo-Target" target
+      let headers : Array Http.Header :=
+        #[lengthHeader, connectionHeader, echoNonce, echoTarget]
+      match Http.H1.encodeResponseHead status headers (reasonPhrase := "C16 Peer") with
+      | .error error =>
+        throw (IO.userError s!"HTTP peer could not encode its response head: {repr error}")
+      | .ok headBytes =>
+        let responseBytes := headBytes ++ responseBody
+        let headerPairs := headers.map (fun header => (header.name, header.value))
+        if !httpResponseHeaderHolds headerPairs "X-C16-Echo-Nonce" nonce then
+          throw (IO.userError "HTTP peer response header did not bind its nonce")
+        let responseObservation : HttpPeerObservation :=
+          { base with
+            mode := "respond"
+            status := some status.code
+            responseNonce := some nonce
+            responseHeaders := headerPairs
+            responseBody := some responseBody
+            responseBytes := some responseBytes }
+        let _ ← Task.EAsync.ofAsync (Task.Async.ofIO (p.record responseObservation))
+        Runtime.Conn.send conn hooks responseBytes
+        let _ ← httpPeerIgnore (Runtime.Conn.shutdown conn hooks)
+        let _ ← closeHttpPeerConn conn
+        pure ()
+
+/-- Serve accepted HTTP peer connections until the runtime stops. -/
+partial def HttpPeer.serve (p : HttpPeer) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Unit := do
+  let conn ← Runtime.Listener.accept p.listener hooks
+  let cid ← Task.EAsync.ofAsync
+    (Task.Async.ofIO (p.nextCid.modifyGet fun id => (id, id + 1)))
+  let _ ← Task.MonadAsync.spawn (httpPeerServeConn p hooks cid conn)
+  p.serve hooks
+
+/-- Lift one LeanIn TCP carrier computation into the HTTP exchange's typed error
+channel, mapping a carrier failure to `HttpExchangeError.transport`. -/
+private def liftHttpNet {α : Type} (a : Task.EAsync LeanIn.Net.Error α) :
+    Task.EAsync Nats.Transport.LeanIn.Service.HttpExchangeError α :=
+  ⟨fun k ctx => a.step (fun result ctx' => k (match result with
+    | .ok value => .ok value
+    | .error _ => .error (.transport httpTransportDetail)) ctx') ctx⟩
+
+/-- Lift one runtime `IO.Error` computation into the HTTP exchange's typed
+error channel, mapping the failure to `HttpExchangeError.transport`. -/
+private def liftHttpIO {α : Type} (a : Task.EAsync IO.Error α) :
+    Task.EAsync Nats.Transport.LeanIn.Service.HttpExchangeError α :=
+  ⟨fun k ctx => a.step (fun result ctx' => k (match result with
+    | .ok value => .ok value
+    | .error _ => .error (.transport httpTransportDetail)) ctx') ctx⟩
+
+/-- Close the pool's own exchange connection, ignoring close failures. -/
+private def closeHttpConn (conn : Runtime.Conn) :
+    Task.EAsync Nats.Transport.LeanIn.Service.HttpExchangeError Unit :=
+  ⟨fun k ctx => (Runtime.Io.closeWait conn).step
+    (fun _ ctx' => k (.ok ()) ctx') ctx⟩
+
+/-- Read a peer response until the connection ends, accumulating its bytes. -/
+private partial def readHttpResponseBytes (conn : Runtime.Conn) (hooks : Runtime.Hooks)
+    (acc : ByteArray) :
+    Task.EAsync Nats.Transport.LeanIn.Service.HttpExchangeError ByteArray := do
+  match ← liftHttpIO (Runtime.Conn.recv conn hooks 65536) with
+  | none => pure acc
+  | some bytes => readHttpResponseBytes conn hooks (acc ++ bytes)
+
+/-- One exchange on the supplied pool: render the request with `Http.Wire`, open
+a fresh LeanIn TCP connection to the loopback HTTP peer, send the rendered head
+and body, read the response to connection close, decode it with `Http.Wire`, and
+return a typed transport or protocol failure when no valid response arrived. -/
+private def httpPoolSend (port : UInt16) (hooks : Runtime.Hooks) (request : Http.Request) :
+    Task.EAsync Nats.Transport.LeanIn.Service.HttpExchangeError Http.Response :=
+  match httpRenderRequestBytes request with
+  | .error _ => Task.EAsync.fail (.protocol httpProtocolDetail)
+  | .ok rendered => do
+    let client ← liftHttpNet (LeanIn.Net.Tcp.connectHost "127.0.0.1" port)
+    let conn ← liftHttpNet (LeanIn.Net.Tcp.claim client)
+    let _ ← liftHttpIO (Runtime.Conn.send conn hooks rendered)
+    let bytes ← readHttpResponseBytes conn hooks ByteArray.empty
+    let _ ← closeHttpConn conn
+    if bytes.size == 0 then
+      throw (.transport httpTransportDetail)
+    else
+      match httpDecodeResponse request.method bytes with
+      | .error _ => throw (.protocol httpProtocolDetail)
+      | .ok response => pure response
+
+/-- The application-supplied `HttpPool`: every exchange opens its own loopback
+LeanIn TCP connection to the named HTTP peer port and returns a real parsed
+`Http.Response` or a typed `HttpExchangeError`. -/
+def httpPoolFor (port : UInt16) (hooks : Runtime.Hooks) :
+    Nats.Transport.LeanIn.Service.HttpPool :=
+  { send := fun request => httpPoolSend port hooks request }
+
+/-- The suffix form of a successful answer: the returned status code, a colon,
+and the returned response body. -/
+def httpResponseTail (response : Http.Response) : ByteArray :=
+  (toString response.status.code).toUTF8 ++ ":".toUTF8 ++ response.body
+
+/-- The HTTP machine's contract: every payload is accepted. A success answer
+carries the response prefix and returned status/body; the transport, protocol
+and other branches carry their prefixes and details; the following request
+carries the after suffix. -/
+def httpContract : Nats.Service.Contract where
+  accepts := fun _ => true
+  relates := fun request _ response =>
+    (∃ tail : ByteArray, response = request ++ httpResponsePrefix ++ tail) ∨
+    (∃ tail : ByteArray, response = request ++ httpTransportAnswerPrefix ++ tail) ∨
+    (∃ tail : ByteArray, response = request ++ httpProtocolAnswerPrefix ++ tail) ∨
+    (∃ tail : ByteArray, response = request ++ httpOtherAnswerPrefix ++ tail) ∨
+    response = request ++ httpAfterSuffix
+
+private def httpResponseAnswer (payload : Nats.Wire.Bytes) (response : Http.Response) :
+    Nats.Service.Answer httpContract payload :=
+  ⟨{ headers := none, bytes := payload ++ httpResponsePrefix ++ httpResponseTail response }, by
+    exact Or.inl ⟨httpResponseTail response, rfl⟩⟩
+
+private def httpTransportAnswer (payload : Nats.Wire.Bytes) (detail : String) :
+    Nats.Service.Answer httpContract payload :=
+  ⟨{ headers := none, bytes := payload ++ httpTransportAnswerPrefix ++ detail.toUTF8 }, by
+    exact Or.inr (Or.inl ⟨detail.toUTF8, rfl⟩)⟩
+
+private def httpProtocolAnswer (payload : Nats.Wire.Bytes) (detail : String) :
+    Nats.Service.Answer httpContract payload :=
+  ⟨{ headers := none, bytes := payload ++ httpProtocolAnswerPrefix ++ detail.toUTF8 }, by
+    exact Or.inr (Or.inr (Or.inl ⟨detail.toUTF8, rfl⟩))⟩
+
+private def httpOtherAnswer (payload : Nats.Wire.Bytes) (tag : String) :
+    Nats.Service.Answer httpContract payload :=
+  ⟨{ headers := none, bytes := payload ++ httpOtherAnswerPrefix ++ tag.toUTF8 }, by
+    exact Or.inr (Or.inr (Or.inr (Or.inl ⟨tag.toUTF8, rfl⟩)))⟩
+
+private def httpAfterAnswer (payload : Nats.Wire.Bytes) :
+    Nats.Service.Answer httpContract payload :=
+  ⟨{ headers := none, bytes := payload ++ httpAfterSuffix }, by
+    exact Or.inr (Or.inr (Or.inr (Or.inr rfl)))⟩
+
+/-- The core handler each HTTP machine is bound to. Its `respond` answers
+immediately with the after suffix, so a route using the `IO` callback instead of
+the machine would not hold a request, would not send an HTTP exchange, and would
+answer the failure paths with the wrong branch. -/
+def httpCoreHandlerFor (subject : String) : Nats.Service.Handler where
+  subject := subject
+  contract := httpContract
+  respond := fun payload _ _ => pure (httpAfterAnswer payload)
+
+/-- A lane observation the capability returns: the executor's opaque token and
+the normalized worker index, or `none` when no lane was captured. -/
+abbrev HttpLane := Option (LeanIn.Sched.Executor.OwnerToken × Nat)
+
+/-- The driver-controlled suspensions, lane observations, and lifecycle reports
+of one HTTP machine carrier. -/
+structure HttpControls where
+  /-- The gate the handler awaits after its HTTP exchange and lane observation. -/
+  gate : LeanIn.Task.Task Unit
+  /-- Signalled once the handler's continuation is registered on `gate`. -/
+  gateReached : LeanIn.Task.Task Unit
+  /-- The driver's signal to start this carrier's responder drain. -/
+  drainStart : LeanIn.Task.Task Unit
+  /-- The lane observed before the handler's HTTP await. -/
+  laneBefore : IO.Promise HttpLane
+  /-- The lane observed after the handler's HTTP await. -/
+  laneAfter : IO.Promise HttpLane
+  /-- The carrier's start outcome. -/
+  started : IO.Promise (Except String Unit)
+  /-- The drain handle once launched, or the failure that stopped the launch. -/
+  drainStarted :
+    IO.Promise (Except String
+      (LeanIn.Task.Task (Except Nats.Transport.LeanIn.ConnectionError Unit)))
+  /-- The drain's settlement once it returned. -/
+  drainSettled : IO.Promise (Except String Unit)
+  /-- The client-close outcome after the drain returned. -/
+  closed : IO.Promise (Except String Unit)
+
+/-- The HTTP machine's environment: the capability built from its carrier's
+`Service` handle plus the driver's controls. -/
+structure HttpEnv where
+  /-- The capability environment packed from the responder's `Service` handle. -/
+  capability : Nats.Transport.LeanIn.Service.Capability
+  /-- The driver's controls and signals. -/
+  controls : HttpControls
+
+/-- Register the handler's continuation on the gate cell, then signal `reached`
+so the driver can observe that the wait exists before releasing the gate. -/
+private def httpAwaitGate (gate reached : LeanIn.Task.Task Unit) :
+    LeanIn.Task.Async Unit :=
+  ⟨fun k ctx => do
+    LeanIn.Task.Join.onReady gate.cell ctx k
+    LeanIn.Task.Join.resolve reached.cell ctx.resumeShared ()⟩
+
+/-- The compiled HTTP machine. On the two main paths it observes
+`Capability.currentOwnerLane?` before the HTTP await, awaits
+`Capability.httpSend` with its exact request through the supplied pool, observes
+its lane again after the await, waits on the driver's gate, and answers with the
+request bytes plus the response prefix and the returned status and body. On the
+two failure paths it awaits `Capability.httpSend` to the closing or malformed
+peer and encodes the matched typed error branch and detail in its answer. A
+following path answers directly with the after suffix. -/
+async def httpMachine (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (env : HttpEnv) (payload : Nats.Wire.Bytes)
+    (_headers : Option Nats.Headers.HeaderBlock)
+    (_accepted : httpContract.accepts payload = true) :
+    Nats.Service.Answer httpContract payload := do
+  match payload == httpRequestPayloadA || payload == httpRequestPayloadB with
+  | true => do
+    let laneBefore : HttpLane :=
+      await (LeanIn.Async.awaitOp env.capability.push
+        (Nats.Transport.LeanIn.Service.Capability.currentOwnerLane? env.capability))
+    let _recordedBefore : Unit :=
+      await (LeanIn.Async.awaitOp env.capability.push
+        (LeanIn.Task.Async.ofIO (IO.Promise.resolve laneBefore env.controls.laneBefore)))
+    let request :=
+      if payload == httpRequestPayloadA then httpMainRequestA else httpMainRequestB
+    let result : Except Nats.Transport.LeanIn.Service.HttpExchangeError Http.Response :=
+      await (LeanIn.Async.awaitOp env.capability.push
+        (Nats.Transport.LeanIn.Service.Capability.httpSend env.capability request))
+    let laneAfter : HttpLane :=
+      await (LeanIn.Async.awaitOp env.capability.push
+        (Nats.Transport.LeanIn.Service.Capability.currentOwnerLane? env.capability))
+    let _recordedAfter : Unit :=
+      await (LeanIn.Async.awaitOp env.capability.push
+        (LeanIn.Task.Async.ofIO (IO.Promise.resolve laneAfter env.controls.laneAfter)))
+    let _gate : Unit :=
+      await (LeanIn.Async.awaitOp env.capability.push
+        (httpAwaitGate env.controls.gate env.controls.gateReached))
+    match result with
+    | .ok response => return httpResponseAnswer payload response
+    | .error _ => return httpOtherAnswer payload "unexpected-main-outcome"
+  | false =>
+    match payload == httpTransportRequestPayload || payload == httpProtocolRequestPayload with
+    | true => do
+      let request :=
+        if payload == httpTransportRequestPayload then httpCloseRequest else httpMalformedRequest
+      let result : Except Nats.Transport.LeanIn.Service.HttpExchangeError Http.Response :=
+        await (LeanIn.Async.awaitOp env.capability.push
+          (Nats.Transport.LeanIn.Service.Capability.httpSend env.capability request))
+      match result with
+      | .error (.transport detail) => return httpTransportAnswer payload detail
+      | .error (.protocol detail) => return httpProtocolAnswer payload detail
+      | .error .unavailable => return httpOtherAnswer payload "unavailable"
+      | .ok response =>
+        return httpOtherAnswer payload
+          ("unexpected-response-" ++ toString response.status.code)
+    | false =>
+      match payload == httpAfterRequestPayload with
+      | true => return httpAfterAnswer payload
+      | false => return httpOtherAnswer payload "unmatched"
+
+/-- The HTTP machine bound to its core handler for one exact subject. -/
+def httpBundleFor (subject : String) :
+    Nats.Transport.LeanIn.Service.MachineHandler HttpEnv :=
+  { handler := httpCoreHandlerFor subject, run := httpMachine.run }
 
 end NatsTransportLeanInTest.ServicePeers

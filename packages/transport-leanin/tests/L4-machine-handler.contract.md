@@ -375,3 +375,128 @@ Focused run for this scenario, from the repository root:
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-service'
 nix develop -c bash -c 'cd packages/transport-leanin && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-service handler-await'
 ```
+
+## C16 — the handler sends a real HTTP exchange on its lane and keeps serving after typed exchange failures
+
+- **Actor:** a NATS application with two dedicated responder worker carriers on
+  distinct single-worker executors and persistent carrier loops, a caller client
+  on its own worker lane, and an independent loopback HTTP/1.1 peer on its own
+  LeanIn TCP listener and worker lane. Each responder creates its own `Service`
+  handle over its own connection with public `Connection.service`, awaits
+  effectful public `Service.capability` on its own worker lane with a real
+  supplied `HttpPool` built over the LeanIn TCP carrier and the loopback peer
+  port (plus that carrier's own `Service.client`, handler-local push and live
+  clock), and starts a machine service with public `Service.startMachine`. The
+  caller issues public `Client.request`.
+- **Boundary:** public `Connection.startOn` and `Connection.service`, effectful
+  public `Service.capability`, public `Service.startMachine`, public
+  `Capability.httpSend` through the supplied `HttpPool`, public
+  `Capability.currentOwnerLane?`, public `Client.request`, public
+  `Responder.drain`, the HTTP peer's own observed request bytes and emitted
+  response bytes with the `sc-http-lean` `Http.Request`/`Http.Response` values
+  and `Http.H1`/`Http.Wire` codecs, and the real loopback `nats-server` 2.15.3's
+  parsed debug/trace log.
+- **Given:** a real broker whose listener the OS bound on loopback and whose
+  trace log names accepted connections and parsed commands; the peer listens on
+  its own distinct loopback port and parses every request head and body with
+  `Http.H1`, choosing its mode from the observed target; each responder carrier
+  has one worker whose handler-local push pins worker `0` of that carrier's
+  executor; the handler's contract accepts every payload and relates each answer
+  to its request bytes plus the response prefix and returned status/body, the
+  transport or protocol error prefix and detail, or the after suffix; the two
+  main paths send the exact requests `httpMainRequestA` (method `POST`, target
+  `/c16/a`, headers `X-C16-Nonce: nonce-a` and `X-C16-Status: 201`, body
+  `transport-leanin c16 request A`) and `httpMainRequestB` (method `POST`,
+  target `/c16/b`, headers `X-C16-Nonce: nonce-b` and `X-C16-Status: 202`, body
+  `transport-leanin c16 request B`) through `Capability.httpSend`; the peer
+  parses the observed request bytes and encodes a response whose status is the
+  observed request's status header, whose echoed nonce and target headers bind
+  to the received request, and whose body is the observed request body followed
+  by ` | peer:`, the nonce, `|` and the target; the transport-failure path sends
+  the exact request to `/c16/close` with nonce `nonce-close`, whose peer accepts
+  the request and closes without a response, so the supplied pool returns
+  `HttpExchangeError.transport` with detail `the HTTP peer closed before a
+  complete response`; the protocol-failure path sends the exact request to
+  `/c16/malformed` with nonce `nonce-protocol`, whose peer emits the malformed
+  bytes `NOT-HTTP\r\n\r\n` that `Http.Wire` refuses, so the pool returns
+  `HttpExchangeError.protocol` with detail `the HTTP response was not a valid
+  HTTP/1.1 message`; a following request carries
+  `transport-leanin c16 after request`; the fixture's core handler `respond`
+  answers immediately with the after suffix, so a route using the `IO` callback
+  would not hold a main request, would send no HTTP exchange, and would answer
+  the failure paths with the wrong branch.
+- **When:** the application starts each responder's `Service` handle,
+  capability and machine service on its own worker lane; the caller issues the
+  transport-failure request, the protocol-failure request and the following
+  request sequentially through public `Client.request`; it then issues the two
+  main requests concurrently. The driver waits for both handlers' held gates,
+  checks both main requests unresolved and each handler still held, launches
+  each responder's own `Responder.drain` on its carrier loop, observes both
+  drains pending while their handlers are held, releases both gates through
+  each carrier's own capability push, awaits the main answers and both drain
+  settlements, reads the ground-truth HTTP peer observations and the final
+  broker trace once, and closes the caller.
+- **Then:** both machine services started, both carrier connections closed only
+  after their drains returned, and the caller closed (`handler-http-start`);
+  for each worker the rendered request bytes produced with
+  `Http.Wire.renderRequestHead` plus its body equal the exact request bytes the
+  peer read on its own accepted connection, the peer's response bytes decode
+  with `Http.Wire` to the status chosen by the request header and the body built
+  from the observed request body, nonce and target with the echoed nonce and
+  target headers, and the handler's answer settles as its request bytes plus
+  ` | http-response:`, the returned status code, `:` and the returned response
+  body; the peer listener is distinct from the broker listener and accepted
+  four distinct HTTP connections; both service subscriptions and all caller
+  requests and answer `HPUB`s bind to the distinct responder and caller NATS
+  connections, with exactly three accepted NATS connections and every traced
+  publication on them (`handler-http-exchange`); each worker observes
+  `Capability.currentOwnerLane?` before and after its HTTP await as worker `0`
+  of its own carrier's executor token, each pair agrees, the two workers' lanes
+  differ, and each executor has one worker (`handler-http-lane-locality`); both
+  handlers acknowledged their held gate, both main requests were unresolved
+  while held, each gate cell was still unresolved and each drain pending when
+  observed, and both drains settled only after the gates were released through
+  the capability pushes (`handler-http-drain`); the peer observed the exact
+  rendered `/c16/close` request and sent no response, the handler encoded the
+  exact transport branch and detail, and its answer `HPUB` binds to its reply on
+  worker A's responder connection (`handler-http-transport-failure`); the peer
+  observed the exact rendered `/c16/malformed` request and emitted the exact
+  malformed bytes that the codec refuses, the handler encoded the exact
+  protocol branch and detail, and its answer `HPUB` binds to its reply on
+  worker A's responder connection (`handler-http-protocol-failure`); the
+  following request on the same caller connection settles with its own bytes
+  plus ` | after`, its answer `HPUB` is on worker A's responder connection, all
+  caller requests share one caller connection, the service subscription
+  remained registered, and both failure request `PUB`s preceded the following
+  request `PUB` (`handler-http-keeps-serving`); and the near-miss controls hold:
+  a canned constant response is rejected by the distinct per-request answers
+  and the peer bodies bound to each observed request and nonce, a response not
+  bound to the observed request bytes is rejected by the exact rendered
+  request, observed request bytes, parsed response and answer binding, a
+  fabricated exchange without real HTTP bytes on the peer carrier is rejected
+  by the four distinct peer connections and exact peer observations, a constant
+  or cross-worker lane is rejected by each worker's own lane equality and the
+  differing worker lanes, a swallowed typed error is rejected by the exact
+  transport and protocol branch answers, a dropped NATS connection or
+  subscription after the failing exchange is rejected by the following
+  request's settlement and retained subscription, and a drain settling before
+  its handler is released is rejected by the pending-drain and held-gate
+  relations (`handler-http-near-miss-control`).
+- **Why:** a compiled machine handler's promise is that an awaited
+  `Capability.httpSend` performs a real HTTP/1.1 exchange through the
+  application-supplied pool and returns the parsed response or a typed exchange
+  failure to the handler on its own worker lane; that the handler's answer is
+  bound to the request it sent and the response bytes the independent peer
+  emitted; and that typed transport and protocol failures condition the answer
+  while the NATS connection keeps serving. A canned response, a response not
+  derived from the observed request bytes, a fabricated exchange without bytes
+  on the peer carrier, a constant lane, a swallowed error, a dropped connection
+  and an early drain are each rejected by the exact-byte, connection, lane,
+  error, keep-serving and drain relations.
+
+Focused run for this scenario, from the repository root:
+
+```sh
+nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-service'
+nix develop -c bash -c 'cd packages/transport-leanin && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-service handler-http'
+```
