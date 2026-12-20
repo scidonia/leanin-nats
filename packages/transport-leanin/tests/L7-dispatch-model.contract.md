@@ -31,7 +31,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   scripted loopback TCP peer that greets with one `INFO`, answers the
   handshake `PING` with `PONG`, and records the `SUB`.
 - **Boundary:** the public `Episode.waitClosed` exit surface (`ExitCause` at
-  `Dispatch.lean:134`). The peer's bytes and the driver's calls are the only
+  `Dispatch.lean:193`). The peer's bytes and the driver's calls are the only
   inputs; no internal `race2` or session state is asserted.
 - **Given:** one controlled loopback listener on an OS-chosen port; the peer
   answers the handshake on each accepted connection; the episode's
@@ -94,11 +94,11 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   dispatcher task and in-flight delivery state) are implementation sites and
   are never asserted directly. The composition relies on the carrier read
   contract: the compiled reader issuing one read at a time
-  (`NatsTransport/LeanIn/Dispatch.lean:4342`, `:4369`), the compiled
+  (`NatsTransport/LeanIn/Dispatch.lean:4348`, `:4375`), the compiled
   `carrierRecv` machine's `PinnedConn.recvAsync` machine-await on the
-  connection owner lane (`NatsTransport/LeanIn/Dispatch.lean:1330-1334`), and
+  connection owner lane (`NatsTransport/LeanIn/Dispatch.lean:1336-1340`), and
   `Channel.read?`'s per-carrier read paths
-  (`NatsTransport/LeanIn/Dispatch.lean:1581`); the direct-TLS bounded-stall
+  (`NatsTransport/LeanIn/Dispatch.lean:1587`); the direct-TLS bounded-stall
   pump read and the pending/sized read split retaining the unreturned suffix
   `NatsTransport/LeanIn/Tls.lean:411, :453-467, :567`; `ReadSlot.close`
   resolving waiters without consuming data
@@ -600,7 +600,7 @@ and the `Nats/` search matches 146 lines, including
 `Nats/Client/Queue.lean:131` (`def receive (options : Options) (subscription : Subscription) (msg : Msg)`).
 
 Base surface facts (same base tree): the public client route is
-`Client.subscribe (client : Client) (subject : String) (options : Nats.Options := {}) (queueGroup : Option String := none) : LeanIn.Task.EAsync ClientError Subscription`
+`Client.subscribe (client : Client) (subject : String) (options : Nats.Options := {}) (queueGroup : Option String := none) : LeanIn.Task.EAsync ConnectionError Subscription`
 at `Client.lean:3116`, which passes `options` into the core session's
 `Session.subscribe`; the core `Queue.receive` (`Nats/Client/Queue.lean:131`)
 applies `Nats.Options` (`Nats/Subscription.lean:46`) and `QueuePolicy`
@@ -741,7 +741,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   handler SubscriptionAffinity.bound (queueGroup := some "dispatch-hq-group")`
   with recording handlers from
   `NatsTransportLeanInTest.DispatchPeers.recordingGroupHandler`, plus a caller
-  client (`Nats.Transport.LeanIn.Client.startOn`, `publish`, `flush`, `close`)
+  client (`Nats.Transport.LeanIn.Connection.startOn` with a `Client` handle for
+  `publish`, `Connection.flush` and `Connection.close`)
   publishing 20 ordered messages, all against a real loopback `nats-server`
   2.15.3.
 - **Boundary:** the public episode subscribe surface over a real broker; the
@@ -836,8 +837,9 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   through `Nats.Transport.LeanIn.Dispatch.Episode.subscribeWithHandler
   episode subject handler SubscriptionAffinity.bound` with a recording handler
   from `NatsTransportLeanInTest.DispatchPeers.recordingGroupHandler`, and a
-  caller client (`Nats.Transport.LeanIn.Client.startOn`, `publish`, `flush`,
-  `close`) publishing N = 50 sequence-numbered payloads (`"hd-1"` through
+  caller client (`Nats.Transport.LeanIn.Connection.startOn` with a `Client`
+  handle for `publish`, `Connection.flush` and `Connection.close`) publishing
+  N = 50 sequence-numbered payloads (`"hd-1"` through
   `"hd-50"`) pipelined with no flush between publishes and one final flush.
 - **Boundary:** the public episode subscribe/publish surface over a real
   broker; the ordering is observed through the subscription's recording
@@ -1368,8 +1370,9 @@ on the existing contracts.
 ### WC5 — the worker connection engine replaces the retired scaffolding in the owned sources
 
 The `worker-source` selector reads the package-relative source files
-`NatsTransport/LeanIn/Service.lean`, `NatsTransport/LeanIn/Client.lean` and
-`NatsTransport/LeanIn/Dispatch.lean` as UTF-8 text and checks literal
+`NatsTransport/LeanIn/Service.lean`, `NatsTransport/LeanIn/Connection.lean`,
+`NatsTransport/LeanIn/Client.lean` and `NatsTransport/LeanIn/Dispatch.lean` as
+UTF-8 text and checks literal
 occurrence counts; it contacts no broker, network, peer, clock or runtime state.
 It prints one `WORKER-SOURCE|<relation>|PASS|…` or
 `WORKER-SOURCE|<relation>|FAIL|…` line per relation and ends with
@@ -1386,15 +1389,16 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 ```
 
 - **Actor:** a source-conformance reader/test over the package source tree.
-- **Boundary:** the three owned source files `NatsTransport/LeanIn/Service.lean`,
-  `NatsTransport/LeanIn/Client.lean` and `NatsTransport/LeanIn/Dispatch.lean`
-  as UTF-8 text relative to the package root (`packages/transport-leanin`); no
-  runtime state, broker, peer, clock or network is used. No mock is needed: one
-  literal-occurrence detector (`text.splitOn needle` occurrences, case-sensitive)
-  runs over all three files in the same invocation.
-- **Given:** the three source files exist at the package-relative paths; the
+- **Boundary:** the four owned source files `NatsTransport/LeanIn/Service.lean`,
+  `NatsTransport/LeanIn/Connection.lean`, `NatsTransport/LeanIn/Client.lean` and
+  `NatsTransport/LeanIn/Dispatch.lean` as UTF-8 text relative to the package
+  root (`packages/transport-leanin`); no runtime state, broker, peer, clock or
+  network is used. No mock is needed: one literal-occurrence detector
+  (`text.splitOn needle` occurrences, case-sensitive) runs over all four files
+  in the same invocation.
+- **Given:** the four source files exist at the package-relative paths; the
   absence token sets and retained-anchor sets are the fixed literals below.
-- **When:** the selector reads all three files and computes every absence and
+- **When:** the selector reads all four files and computes every absence and
   retained-anchor count in one run.
 - **Then (9 relations):** `Service.lean` has zero occurrences of each of
   `Sched.Executor.new`, `CarrierLoop.new`, `ServiceHandlerPool`,
@@ -1417,17 +1421,19 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   `namespace Episode`, `def waitClosed (episode : Episode)`, `def PullSubscription`
   and `namespace PullSubscription` occurs positively in `Dispatch.lean`
   (`retained-dispatch-facade-anchors-present`); every one of
-  `namespace Nats.Transport.LeanIn.Service`, `Service.start` and
+  `namespace Service`, `Service.start` and
   `Nats.Service.Session.step` occurs positively in `Service.lean`
   (`retained-service-route-anchors-present`); every one of
   `namespace Nats.Transport.LeanIn`, `def close (client : Client)` and
   `def request (client : Client)` occurs positively in `Client.lean`
-  (`retained-client-public-anchors-present`); and every one of
+  (`retained-client-public-anchors-present`); every one of
+  `namespace Nats.Transport.LeanIn`,
   `def startOn {cap : Nat} (e : LeanIn.Runtime.Executor cap)`, `namespace Testing`,
   `def startWithFetchClock {cap : Nat} (e : LeanIn.Runtime.Executor cap)`,
   `def startWithRecoveryClock {cap : Nat} (e : LeanIn.Runtime.Executor cap)`,
-  `def verifyWorker`, `def registerHandler` and `def unregisterHandler` occurs
-  positively in `Client.lean`, `namespace Nats.Transport.LeanIn.WorkerEngine`,
+  `def verifyWorker`, `def closeAll` and `def drainAll` occurs positively in
+  `Connection.lean`, `def client (connection : Connection)` occurs positively
+  in `Client.lean`, `namespace Nats.Transport.LeanIn.WorkerEngine`,
   `def startOn {cap : Nat} (e : LeanIn.Runtime.Executor cap)`,
   `Runtime.connectPinned` and `currentOwnerLane?` occur positively in
   `Dispatch.lean`, together with `private structure LaneEntry`,
@@ -1435,18 +1441,24 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   `private def selectLaneConnection`, `selectLaneConnection current` and
   `registerLaneConnection tableId client` — the lane table's stored connection
   handle, its current-lane selection lookup and both registration call sites —
-  and `Client.registerHandler` and `Client.unregisterHandler`
+  and the handler-batch publication veto literals
+  `publicationAllowed : IO Bool := pure true` and
+  `LeanIn.Task.Async.ofIO batch.publicationAllowed` occur positively in
+  `Dispatch.lean` on the same literal-occurrence detector beside the retained
+  anchors and the absence relations as the same-run affirmative and negative
+  controls, and `Client.registerHandler` and `Client.unregisterHandler`
   occur positively in `Service.lean` (`engine-entry-anchors-present`). Each
   absence relation holds only when every named literal's count is zero in its
   named file; each retained-anchor relation holds only when every named
   literal's count is positive in its named file; relation detail reports the
   per-literal counts.
 
-**Why:** the retired scaffolding must be absent from the three owned sources
-while the retained facades and the new worker-connection entry surface are
-visibly present under the same detector in the same run; a source file deleting
-the module cannot satisfy an absence relation because the retained controls
-fail, and a residual old route or engine remains observable.
+**Why:** the retired scaffolding must be absent from the four owned sources
+while the retained facades, the new worker-connection entry surface and the
+handler-batch publication veto field/check are visibly present under the same
+detector in the same run; a source file deleting the module cannot satisfy an
+absence relation because the retained controls fail, and a residual old route
+or engine remains observable.
 
 **Reachability (`red` at `3f69edd758174f200203a3a1977a2c51feb79821`).** The
 intended boundary — the three source files as read from the package root —

@@ -18,7 +18,8 @@ namespace JetStreamKv
 Each exchange is one `TransportBridge.Client.request` with the exchange's
 subject, payload, timeout and optional header block, and each pull is one
 `TransportBridge.Client.fetch` with the stream, consumer, fetch request and
-timeout.  The transport's own `ClientError` is returned unchanged by both, so
+timeout.  The bridge's `ClientError` alias names the transport's
+`ConnectionError` and is returned unchanged by both, so
 the KV client's transport-error case carries exactly what the transport
 reported. -/
 def host (tcp : TransportBridge.Client) :

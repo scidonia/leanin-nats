@@ -1,6 +1,6 @@
 # The public LeanIn client over direct TLS
 
-Twelve contracts drive `Nats.Transport.LeanIn.Client.startOn e config` over `Endpoint.tls`
+Twelve contracts drive `Nats.Transport.LeanIn.Connection.startOn e config` over `Endpoint.tls`
 from the application caller's side. One starts and closes the accepted
 direct-TLS route against a real loopback `nats-server` 2.15.3; one holds the
 handshake `PONG` behind a controlled direct-TLS peer and binds the peer's
@@ -28,7 +28,7 @@ parsed `CONNECT`. The controlled gated peer sends its own plaintext greeting,
 relays that socket to a pinned `openssl s_server` child, reads the child's
 decrypted command stream, and withholds the acknowledgement until released.
 
-Every action is a public `Client` operation. The real server is one process per
+Every action is a public `Connection` or `Client` operation. The real server is one process per
 success contract with a temporary configuration, OS-chosen loopback ports and a
 debug/trace log; the controlled peers are loopback listeners that serve only
 this process and record an ordered event log at the site each event was
@@ -58,20 +58,20 @@ nix develop -c bash -c 'unset NATS_LEANIN_C4_TEST_MODE; cd packages/transport-le
 ```
 
 The direct-TLS category notes: an untrusted chain (`TLS2`) and a certificate
-naming another address (`TLS3`) are `ClientError.tls (.connect message)` with
+naming another address (`TLS3`) are `ConnectionError.tls (.connect message)` with
 the exact refusal wording, and each has a trusted or matching-address control
 in the same run; a plaintext suffix after `INFO` (`TLS5`) is
-`ClientError.tls (.connect _)` rather than the removed TCP carrier's
+`ConnectionError.tls (.connect _)` rather than the removed TCP carrier's
 `.transport message`; and post-establishment failures (`TLS8`, `TLS9`) are
-`ClientError.transport (.transport (.io _))` with a non-empty diagnostic,
+`ConnectionError.transport (.transport (.io _))` with a non-empty diagnostic,
 not the removed TCP carrier's `.tls (.io _)`.
 
 ## C1 — the accepted direct-TLS route starts and closes
 
-- **Actor:** an application caller supplying `Nats.Transport.LeanIn.Config` to
-  public `Nats.Transport.LeanIn.Client.startOn e config`, then calling public
-  `Client.close` on the returned client.
-- **Boundary:** public `Client.startOn e config` with
+- **Actor:** an application caller supplying `Nats.Transport.LeanIn.Connection.Config` to
+  public `Nats.Transport.LeanIn.Connection.startOn e config`, then calling public
+  `Connection.close` on the returned connection.
+- **Boundary:** public `Connection.startOn e config` with
   `endpoint = .tls "127.0.0.1" <port> { caFile := … } 65536` and
   `connectTimeoutMs = 5000` against one real loopback TLS-enabled
   `nats-server` 2.15.3, audited through the server's own debug/trace log.
@@ -79,7 +79,7 @@ not the removed TCP carrier's `.tls (.io _)`.
   test authority the caller's configuration trusts; the server's ports file
   names the direct-TLS endpoint and its trace log names every accepted
   connection, its completed TLS handshake and every parsed command.
-- **When:** the caller invokes `Client.startOn e config` once and, on success, closes the
+- **When:** the caller invokes `Connection.startOn e config` once and, on success, closes the
   returned client.
 - **Then:** the start result and the release result are both `Except.ok`
   (`start-succeeds`); the broker parsed the caller's `CONNECT` on an accepted
@@ -96,7 +96,7 @@ are the same-run control for the deadline contract.
 
 ## C2 — the peer has parsed `CONNECT` before `start` returns
 
-- **Actor:** an application caller invoking public `Client.startOn e config` once with
+- **Actor:** an application caller invoking public `Connection.startOn e config` once with
   `.tls "127.0.0.1" <port> { caFile := … } 65536` and
   `connectTimeoutMs = 5000`.
 - **Boundary:** that one public start call, observed against a controlled
@@ -138,9 +138,9 @@ them.
 
 ## C3 — a preface that never arrives is closed at the connect deadline
 
-- **Actor:** an application caller invoking public `Client.startOn e config` once with
+- **Actor:** an application caller invoking public `Connection.startOn e config` once with
   `.tls "127.0.0.1" <port> {} 65536` and `connectTimeoutMs = 1000`.
-- **Boundary:** public `Client.startOn e config` against a controlled loopback peer that
+- **Boundary:** public `Connection.startOn e config` against a controlled loopback peer that
   accepts one socket and sends no plaintext `INFO` preface, so the direct-TLS
   handshake never begins.
 - **Given:** the peer counts every accepted connection and resolves an event
@@ -148,7 +148,7 @@ them.
   immediately before the start call and bounds the peer's close observation by
   the same absolute instant, 1250 ms after the call's start.
 - **When:** the caller starts against the silent peer.
-- **Then:** start returns `ClientError.tls .timeout` — the TLS stage's timeout,
+- **Then:** start returns `ConnectionError.tls .timeout` — the TLS stage's timeout,
   not the plaintext route's `connectTimeout` — (`no-greeting-deadline`); its
   return is observed no later than 1250 ms from the call's start
   (`deadline-bounds-start`); and the peer's accepted socket has ended by that
@@ -238,7 +238,7 @@ both calls succeed over TLS and the responder answers in the opposite order.
 
 - **Actor:** an application consumer caller invoking public
   `Nats.Transport.LeanIn.Client.request` once.
-- **Boundary:** public `Client.startOn e config` and `Client.request` with
+- **Boundary:** public `Connection.startOn e config` and `Client.request` with
   `endpoint = .tls "127.0.0.1" <port> { caFile := … } 65536` — the default
   65,536-byte endpoint read size — and `connectTimeoutMs = 5000` against one
   real loopback TLS-enabled `nats-server` 2.15.3 with JetStream enabled and a
@@ -301,10 +301,10 @@ observable together.
 
 ## TLS2 — an unrelated authority's chain is refused at the TLS stage
 
-- **Actor:** an application caller invoking public `Client.startOn e config` with
+- **Actor:** an application caller invoking public `Connection.startOn e config` with
   `endpoint = .tls "127.0.0.1" <port> { caFile := some otherCa } 65536` and
   `connectTimeoutMs = 5000`.
-- **Boundary:** public `Client.startOn e config` and `Client.close` against a real
+- **Boundary:** public `Connection.startOn e config` and `Connection.close` against a real
   loopback TLS-required `nats-server` 2.15.3 whose leaf a run-generated
   authority signed, audited through the server's debug/trace log.
 - **Given:** a listener certificate signed by the run's first authority; a
@@ -313,7 +313,7 @@ observable together.
   `CONNECT`.
 - **When:** the caller attempts a start with the unrelated authority, then a
   trusted start/publish/flush/close control with the signing authority.
-- **Then:** the refused start is `ClientError.tls (.connect message)` with a
+- **Then:** the refused start is `ConnectionError.tls (.connect message)` with a
   non-empty message (`tls-untrusted-chain-is-tls`) containing exactly
   `the server's certificate chain did not verify`
   (`tls-untrusted-chain-exact-text`); before the control the broker's trace
@@ -327,10 +327,10 @@ work when the unrelated authority is removed.
 
 ## TLS3 — a trusted certificate naming another address is refused with the host wording
 
-- **Actor:** an application caller invoking public `Client.startOn e config` for host
+- **Actor:** an application caller invoking public `Connection.startOn e config` for host
   `127.0.0.1` with the signing authority, and a control caller for the address
   the leaf does name.
-- **Boundary:** public `Client.startOn e config` against a real loopback TLS-required
+- **Boundary:** public `Connection.startOn e config` against a real loopback TLS-required
   `nats-server` 2.15.3 bound on all loopback addresses whose leaf carries only
   `IP:127.0.0.2`, audited through the server's debug/trace log.
 - **Given:** a run-generated authority and a leaf whose only subject
@@ -338,7 +338,7 @@ work when the unrelated authority is removed.
   `127.0.0.2`; and the same run's parsed trace.
 - **When:** the caller attempts a start for `127.0.0.1`, then a
   start/publish/flush/close control for `127.0.0.2`.
-- **Then:** the refused start is `ClientError.tls (.connect message)` with a
+- **Then:** the refused start is `ConnectionError.tls (.connect message)` with a
   non-empty message (`tls-host-mismatch-is-tls`) containing exactly
   `the server's certificate does not match 127.0.0.1`
   (`tls-host-mismatch-exact-text`); before the control the broker's trace
@@ -352,21 +352,21 @@ from the leaf's name rather than from reachability or trust configuration.
 
 ## TLS5 — a plaintext suffix after INFO is refused before TLS
 
-- **Actor:** an application caller invoking public `Client.startOn e config` with
+- **Actor:** an application caller invoking public `Connection.startOn e config` with
   `endpoint = .tls "127.0.0.1" <port> {} 65536`.
-- **Boundary:** public `Client.startOn e config` against a controlled loopback peer that
+- **Boundary:** public `Connection.startOn e config` against a controlled loopback peer that
   sends one plaintext `INFO {"max_payload":1048576,"tls_required":false}` line
   followed by the plaintext suffix `PUB tls.tail 4\r\nabcd\r\n` in one send and
   starts no TLS child.
 - **Given:** the peer records each accepted connection and whether its combined
   send completed.
 - **When:** the caller starts once against the peer.
-- **Then:** the start is `ClientError.tls (.connect message)` with a non-empty
+- **Then:** the start is `ConnectionError.tls (.connect message)` with a non-empty
   message (`tls-plaintext-tail-is-tls`); the peer accepted exactly one
   connection and sent its combined greeting-and-tail buffer
   (`tls-plaintext-tail-peer-observed`). The removed TCP carrier reported
   `.transport message` for this case; the LeanIn category is
-  `ClientError.tls (.connect _)`.
+  `ConnectionError.tls (.connect _)`.
 
 **Why:** bytes after the greeting on the same read are neither greeting nor
 TLS; reinterpreting them as ciphertext would feed plaintext chosen by the peer
@@ -375,11 +375,11 @@ refusal came from.
 
 ## TLS8 — a pending direct-TLS flush reports the nested transport failure when the broker is killed
 
-- **Actor:** an application caller that starts public `Client.startOn e config` with
+- **Actor:** an application caller that starts public `Connection.startOn e config` with
   `endpoint = .tls "127.0.0.1" <relay-port> { caFile := some ca } 65536`,
   `connectTimeoutMs = 5000` and `allowReconnect := false`, then calls public
-  `Client.flush` with a 30,000 ms deadline.
-- **Boundary:** public `Client.startOn e config`, `Client.flush` and `Client.close` through
+  `Connection.flush` with a 30,000 ms deadline.
+- **Boundary:** public `Connection.startOn e config`, `Connection.flush` and `Connection.close` through
   a loopback byte relay in front of a real TLS-required `nats-server` 2.15.3,
   audited through the server's debug/trace log.
 - **Given:** a verified start through the relay; the relay set to withhold every
@@ -391,7 +391,7 @@ refusal came from.
   5,000 ms.
 - **Then:** the start succeeded (`tls-flush-start-succeeds`); the broker trace
   recorded the flush `PING` before termination (`tls-flush-broker-parsed-ping`);
-  and the flush settled as `ClientError.transport (.transport (.io message))`
+  and the flush settled as `ConnectionError.transport (.transport (.io message))`
   with a non-empty diagnostic (`tls-flush-truncation-is-transport-io`). A
   successful flush, a clean end, any other category, the bound expiring, or a
   raised exception fails this relation. This is the direct-TLS analogue of the
@@ -408,8 +408,8 @@ outcome rather than a race against an answered flush.
 
 - **Actor:** an application caller holding one idle verified direct-TLS client
   started with `allowReconnect := false`, and calling public
-  `Client.waitClosedDetailed`.
-- **Boundary:** public `Client.startOn e config` and `Client.waitClosedDetailed` against a
+  `Connection.waitClosedDetailed`.
+- **Boundary:** public `Connection.startOn e config` and `Connection.waitClosedDetailed` against a
   real loopback TLS-required `nats-server` 2.15.3.
 - **Given:** a verified start with no command issued and none pending after
   `start`; the fixture then kills the broker with `SIGKILL`, so the TLS stream
@@ -417,7 +417,7 @@ outcome rather than a race against an answered flush.
 - **When:** the application calls `waitClosedDetailed` once with a 5,000 ms
   bound.
 - **Then:** the start succeeded (`tls-idle-start-succeeds`); within 5,000 ms
-  the call returns `some (ClientError.transport (.transport (.io message)))`
+  the call returns `some (ConnectionError.transport (.transport (.io message)))`
   with a non-empty diagnostic (`tls-idle-passive-close-is-transport-io`). A
   clean `none`, any other typed cause, a raised exception, or the bound
   expiring fails this relation. This is the LeanIn port of the removed TCP
@@ -435,8 +435,8 @@ The `worker-carriers` selector runs the three WC8 sub-scenarios on one worker
 lane with its own executor and carrier loop on its own dedicated OS thread. The
 actor evaluates the public client's `tls://` route (WC8a), its `wss://` route
 (WC8b), and the additive generic `Tls` surface (WC8c). The behavioral boundary
-is public `Client.startOn e config`, `Client.subscribe`, `Client.publish`,
-`Client.flush` and `Client.close` against a controlled loopback TLS or
+is public `Connection.startOn e config`, `Client.subscribe`, `Client.publish`,
+`Connection.flush` and `Connection.close` against a controlled loopback TLS or
 TLS+WebSocket peer that accepts the connection, sends the plaintext `INFO`
 preface (direct TLS) or completes TLS and the HTTP Upgrade before its NATS
 greeting (secure WebSocket), relays to a pinned `openssl s_server` child with a
@@ -451,10 +451,10 @@ for the run.
 ### WC8a — `tls://` carrier on the worker's own connection
 
 - **Actor:** an application on one worker lane W that starts its public
-  `tls://` client with `Client.startOn eW config` against the controlled
+  `tls://` connection with `Connection.startOn eW config` against the controlled
   direct-TLS peer.
-- **Boundary:** public `Client.startOn`, `Client.subscribe`, `Client.publish`,
-  `Client.flush` and `Client.close`; the peer's accepted-connection count,
+- **Boundary:** public `Connection.startOn`, `Client.subscribe`, `Client.publish`,
+  `Connection.flush` and `Connection.close`; the peer's accepted-connection count,
   connection-tagged parsed command log, TLS-completion and greeting records,
   and client-end record; and the owned source text of `Tls.lean`, `Dispatch.lean`
   and `Client.lean`.
@@ -474,7 +474,7 @@ for the run.
   names the initial exact subject and sid and precedes the buffered `PUB` of
   the exact replay subject and payload, with the trace carrying exactly one
   `PUB` for that subject and the final flush succeeding
-  (`wc8a-retained-replay`); `Client.close` returns `ok` and the peer records
+  (`wc8a-retained-replay`); `Connection.close` returns `ok` and the peer records
   the client end (`wc8a-close-observed`); `Client.lean` and `Dispatch.lean`
   contain zero `Channel.connect` (`wc8a-no-channel-connect`); and
   `Dispatch.lean` contains `Tls.readPrefaceOn bridgeTransport bridge`,
@@ -503,10 +503,10 @@ worker's connection while pinning the bridge anchors and the absence of
 ### WC8b — `wss://` carrier on the worker's own connection
 
 - **Actor:** an application on one worker lane W that starts its public
-  `wss://` client with `Client.startOn eW config` against the controlled
+  `wss://` connection with `Connection.startOn eW config` against the controlled
   TLS+WebSocket peer.
-- **Boundary:** public `Client.startOn`, `Client.subscribe`, `Client.publish`,
-  `Client.flush` and `Client.close`; the peer's accepted-connection count,
+- **Boundary:** public `Connection.startOn`, `Client.subscribe`, `Client.publish`,
+  `Connection.flush` and `Connection.close`; the peer's accepted-connection count,
   TLS/Upgrade completion, connection-tagged parsed command log, greeting and
   client-end records; and the owned source text of `Tls.lean`, `Dispatch.lean`
   and `Client.lean`.
@@ -526,7 +526,7 @@ worker's connection while pinning the bridge anchors and the absence of
   names the initial exact subject and sid and precedes the buffered `PUB` of
   the exact replay subject and payload, with the trace carrying exactly one
   `PUB` for that subject and the final flush succeeding
-  (`wc8b-retained-replay`); `Client.close` returns `ok` and the peer records
+  (`wc8b-retained-replay`); `Connection.close` returns `ok` and the peer records
   the client end (`wc8b-close-observed`); `Client.lean` and `Dispatch.lean`
   contain zero `Channel.connect` (`wc8b-no-channel-connect`); and
   `Dispatch.lean` contains `Tls.startOn bridgeTransport bridge`,

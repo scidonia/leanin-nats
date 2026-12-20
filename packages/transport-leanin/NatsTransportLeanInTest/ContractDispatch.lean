@@ -3511,8 +3511,8 @@ private def hqNewTask (α : Type) : IO (LeanIn.Task.Task α) := do
 /-- Reveal a client computation's typed failure as its `Except` value on the
 driver's `IO.Error` channel. -/
 private def hqCaptureClient {α : Type}
-    (a : Task.EAsync Nats.Transport.LeanIn.ClientError α) :
-    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.ClientError α) :=
+    (a : Task.EAsync Nats.Transport.LeanIn.ConnectionError α) :
+    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.ConnectionError α) :=
   ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
 /-- Start one member's episode, subscribe it to the shared subject and queue
@@ -3578,32 +3578,42 @@ private def hqMemberRun {cap : Nat} (tag : String) (port : UInt16)
     reportReady (.error message)
     IO.Promise.resolve (.error message) closed
 
-/-- Start the caller's public client on its own carrier loop. -/
+/-- The caller's public connection and its short-lived client handle. -/
+private structure HqCaller where
+  connection : Nats.Transport.LeanIn.Connection
+  client : Nats.Transport.LeanIn.Client
+
+/-- Start the caller's public connection and client handle on its own carrier
+loop. -/
 private def hqCallerStart {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     (port : UInt16) :
-    Task.EAsync IO.Error Nats.Transport.LeanIn.Client := do
-  let config : Nats.Transport.LeanIn.Config :=
+    Task.EAsync IO.Error HqCaller := do
+  let config : Nats.Transport.LeanIn.Connection.Config :=
     { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000,
       inboxId := "dispatch-hq-caller", allowReconnect := false }
-  match ← hqCaptureClient (Nats.Transport.LeanIn.Client.startOn executor config) with
+  match ← hqCaptureClient (Nats.Transport.LeanIn.Connection.startOn executor config) with
   | .error error =>
-    throw (IO.userError s!"the caller client did not start: {error.message}")
-  | .ok client => pure client
+    throw (IO.userError s!"the caller connection did not start: {error.message}")
+  | .ok connection =>
+    match ← hqCaptureClient (Nats.Transport.LeanIn.Connection.client connection {}) with
+    | .error error =>
+      throw (IO.userError s!"the caller client handle was refused: {error.message}")
+    | .ok client => pure { connection, client }
 
-/-- Publish the ordered payloads on the caller client in order, flush so the
-broker has parsed every `PUB`, then close the caller client. -/
-private def hqCallerPublish (client : Nats.Transport.LeanIn.Client) (subject : String)
+/-- Publish the ordered payloads on the caller client handle in order, flush so
+the broker has parsed every `PUB`, then close the caller connection. -/
+private def hqCallerPublish (caller : HqCaller) (subject : String)
     (payloads : List String) : Task.EAsync IO.Error Unit := do
   for payload in payloads do
     match ← hqCaptureClient
-        (Nats.Transport.LeanIn.Client.publish client subject payload.toUTF8) with
+        (Nats.Transport.LeanIn.Client.publish caller.client subject payload.toUTF8) with
     | .error error =>
       throw (IO.userError s!"the caller publish failed: {error.message}")
     | .ok () => pure ()
-  match ← hqCaptureClient (Nats.Transport.LeanIn.Client.flush client 5000) with
+  match ← hqCaptureClient (Nats.Transport.LeanIn.Connection.flush caller.connection 5000) with
   | .error error => throw (IO.userError s!"the caller flush failed: {error.message}")
   | .ok () => pure ()
-  match ← hqCaptureClient (Nats.Transport.LeanIn.Client.close client) with
+  match ← hqCaptureClient (Nats.Transport.LeanIn.Connection.close caller.connection) with
   | .error error => throw (IO.userError s!"the caller close failed: {error.message}")
   | .ok () => pure ()
 
@@ -3627,10 +3637,10 @@ private def hqCallerRun {cap : Nat} (port : UInt16)
           let message := s!"the caller carrier failed: {error}"
           reportStarted (.error message)
           pure (Except.error message)
-        | .ok client => do
+        | .ok caller => do
           reportStarted (.ok ())
           let publishResult ← Runtime.runOn loop executor
-            (hqCallerPublish client subject payloads)
+            (hqCallerPublish caller subject payloads)
           match publishResult with
           | .ok () => pure (.ok ())
           | .error error => pure (.error s!"the caller carrier failed: {error}")
@@ -5042,7 +5052,8 @@ private def runShared : IO UInt32 := do
 /-- The three owned source files the detector reads relative to the package
 root. -/
 private def workerSourceServicePath : String := "NatsTransport/LeanIn/Service.lean"
-private def workerSourceClientPath : String := "NatsTransport/LeanIn/Client.lean"
+private def workerSourceClientPath : String := "NatsTransport/LeanIn/Connection.lean"
+private def workerSourceClientHandlePath : String := "NatsTransport/LeanIn/Client.lean"
 private def workerSourceDispatchPath : String := "NatsTransport/LeanIn/Dispatch.lean"
 
 /-- Read one source file, turning an IO failure into a setup message. -/
@@ -5093,24 +5104,31 @@ same literal detector. -/
 private def runWorkerSource : IO UInt32 := do
   let serviceResult ← workerSourceReadSource workerSourceServicePath
   let clientResult ← workerSourceReadSource workerSourceClientPath
+  let clientHandleResult ← workerSourceReadSource workerSourceClientHandlePath
   let dispatchResult ← workerSourceReadSource workerSourceDispatchPath
-  match serviceResult, clientResult, dispatchResult with
-  | .ok service, .ok client, .ok dispatch => do
+  match serviceResult, clientResult, clientHandleResult, dispatchResult with
+  | .ok service, .ok connection, .ok client, .ok dispatch => do
     let clientEngineAnchors :=
-      ["def startOn {cap : Nat} (e : LeanIn.Runtime.Executor cap)", "namespace Testing",
+      ["namespace Nats.Transport.LeanIn",
+        "def startOn {cap : Nat} (e : LeanIn.Runtime.Executor cap)", "namespace Testing",
         "def startWithFetchClock {cap : Nat} (e : LeanIn.Runtime.Executor cap)",
         "def startWithRecoveryClock {cap : Nat} (e : LeanIn.Runtime.Executor cap)",
-        "def verifyWorker", "def registerHandler", "def unregisterHandler"]
+        "def verifyWorker", "def closeAll", "def drainAll"]
+    let clientHandleEntryAnchors := ["def client (connection : Connection)"]
     let dispatchEntryAnchors :=
       ["namespace Nats.Transport.LeanIn.WorkerEngine",
         "def startOn {cap : Nat} (e : LeanIn.Runtime.Executor cap)",
         "Runtime.connectPinned", "currentOwnerLane?",
         "private structure LaneEntry", "connection : Option Client",
         "private def registerLaneConnection", "private def selectLaneConnection",
-        "selectLaneConnection current", "registerLaneConnection tableId client"]
+        "selectLaneConnection current", "registerLaneConnection tableId client",
+        "publicationAllowed : IO Bool := pure true",
+        "LeanIn.Task.Async.ofIO batch.publicationAllowed"]
     let serviceEntryAnchors := ["Client.registerHandler", "Client.unregisterHandler"]
     let (clientEntryOk, clientEntryDetail) :=
-      workerSourcePresentCheck "Client.lean" client clientEngineAnchors
+      workerSourcePresentCheck "Connection.lean" connection clientEngineAnchors
+    let (clientHandleEntryOk, clientHandleEntryDetail) :=
+      workerSourcePresentCheck "Client.lean" client clientHandleEntryAnchors
     let (dispatchEntryOk, dispatchEntryDetail) :=
       workerSourcePresentCheck "Dispatch.lean" dispatch dispatchEntryAnchors
     let (serviceEntryOk, serviceEntryDetail) :=
@@ -5139,14 +5157,15 @@ private def runWorkerSource : IO UInt32 := do
             "namespace Episode", "def waitClosed (episode : Episode)", "def PullSubscription",
             "namespace PullSubscription"],
         workerSourcePresentRelation "retained-service-route-anchors-present" "Service.lean"
-          service ["namespace Nats.Transport.LeanIn.Service", "Service.start",
+          service ["namespace Service", "Service.start",
             "Nats.Service.Session.step"],
         workerSourcePresentRelation "retained-client-public-anchors-present" "Client.lean"
           client ["namespace Nats.Transport.LeanIn", "def close (client : Client)",
             "def request (client : Client)"],
         { name := "engine-entry-anchors-present",
-          holds := clientEntryOk && dispatchEntryOk && serviceEntryOk,
-          detail := s!"{clientEntryDetail}; {dispatchEntryDetail}; {serviceEntryDetail}" } ]
+          holds := clientEntryOk && clientHandleEntryOk && dispatchEntryOk && serviceEntryOk,
+          detail := s!"{clientEntryDetail}; {clientHandleEntryDetail}; {dispatchEntryDetail}; \
+{serviceEntryDetail}" } ]
     for relation in relations do
       IO.println s!"WORKER-SOURCE|{relation.name}|\
 {if relation.holds then "PASS" else "FAIL"}|{relation.detail}"
@@ -5157,12 +5176,13 @@ private def runWorkerSource : IO UInt32 := do
       IO.println s!"WORKER-SOURCE|result|FAIL|{failed.length} of {relations.length} relations failed"
     (← IO.getStdout).flush
     return if failed.isEmpty then 0 else 1
-  | _, _, _ => do
-    let message := match serviceResult, clientResult, dispatchResult with
-      | .error message, _, _ => message
-      | _, .error message, _ => message
-      | _, _, .error message => message
-      | _, _, _ => "cannot read the owned source files"
+  | _, _, _, _ => do
+    let message := match serviceResult, clientResult, clientHandleResult, dispatchResult with
+      | .error message, _, _, _ => message
+      | _, .error message, _, _ => message
+      | _, _, .error message, _ => message
+      | _, _, _, .error message => message
+      | _, _, _, _ => "cannot read the owned source files"
     IO.eprintln s!"WORKER-SOURCE|setup|{message}"
     (← IO.getStdout).flush
     return 2

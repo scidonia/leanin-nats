@@ -13,6 +13,7 @@ import Nats.Auth
 import Nats.Connection
 import Nats.Connection.Invariants
 import Nats.Headers
+import Nats.Headers.Builder
 import Nats.Msg
 import Nats.Request
 import Nats.Subject

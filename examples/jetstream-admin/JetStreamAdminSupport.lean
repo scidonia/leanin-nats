@@ -17,9 +17,9 @@ namespace JetStreamAdmin
 /-- The administration client's host over the LeanIn transport.
 
 Each exchange is one `TransportBridge.Client.request` with the exchange's
-subject, payload and timeout, and no header block.  The transport's own
-`ClientError` is returned unchanged, so the client's transport-error case
-carries exactly what the transport reported. -/
+subject, payload and timeout, and no header block.  The bridge's `ClientError`
+alias names the transport's `ConnectionError` and is returned unchanged, so the
+client's transport-error case carries exactly what the transport reported. -/
 def host (tcp : TransportBridge.Client) :
     Nats.JetStream.Admin.Client.Host TransportBridge.ClientError :=
   { request := fun exchange =>

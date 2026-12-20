@@ -252,24 +252,24 @@ the theorem state the property a reader had in mind.
 
 ## 2. What is checked
 
-467 checks are registered across nine groups and run by `nats-test`
+472 checks are registered across nine groups and run by `nats-test`
 (`NatsTest/Main.lean:22-32`): 31 wire (`NatsTest/Wire.lean:303`), 14 `INFO`
 (`NatsTest/Info.lean:113`), 66 credentials (`NatsTest/Auth.lean:694`), 81 machine
-(`NatsTest/Connection.lean:1090`), 57 client-model checks
-(`NatsTest/Client.lean:17-24`) — 14 headers, 3 inbound, 5 subject, 6 queue, 8 request
-and 21 session — 28 recovery checks (`NatsTest/Recovery.lean:194`) — 173 JetStream
+(`NatsTest/Connection.lean:1090`), 65 client-model checks
+(`NatsTest/Client.lean:17-24`) — 19 headers, 3 inbound, 5 subject, 6 queue, 8 request
+and 24 session — 28 recovery checks (`NatsTest/Recovery.lean:194`) — 176 JetStream
 checks (`NatsTest/JetStream.lean:7-47`) — 14 stream config, 9 consumer config, 14
 acknowledgement, 14 stream administration, 12 consumer
 administration, 11 consumer transitions, 13 pull request and status, 7 fetch
 receive, 6 message get, 7 KV, 9 object, 13 delivery, 6 submit, 9 runtime push, 10
-runtime flow and 19 runtime pull — 2 JWT handshake checks
+runtime flow, 19 runtime pull and 3 service binding — 2 JWT handshake checks
 (`NatsTest/JwtHandshake.lean:98`) and 9 service checks (`NatsTest/Service.lean:369`).
 Each drives a public function with literal bytes, JSON or a scripted state and
 asserts on the exact value or the ordered effects; none opens a socket, reads a
 file or consults a wall clock, and the runtime checks use check-supplied operations,
-fakes and clocks rather than a broker. The per-group entries above are their last
-measured counts and total 461; the runner's tally is 467 checks in nine groups,
-including the `NatsTest.Recovery` group's 28 checks.
+fakes and clocks rather than a broker. The per-group entries above are their
+measured counts and total 472, matching the runner's tally of 472 checks in nine
+groups, including the `NatsTest.Recovery` group's 28 checks.
 
 The service model now has its own group. `NatsTest/Service.lean` drives the pure
 `Nats.Service.Session` from the public side with literal header blocks and payloads:
@@ -300,11 +300,15 @@ for what each does best:
   boundary, and the encoder refusal) (`NatsTest/Connection.lean:146-1089`);
 - the client model's header block and refusals, its canonical encoder (statusless and
   statused forms, an empty description, empty values, invalid status/fields, parse round
-  trip and `encodedSize` agreement), exact-limit and over-limit payloads with a same-run
-  control for the suppressed trailing `PING`, the three queue policies, the byte-cap
-  boundary, request matching including the header-bearing opening's `SUB`-then-`HPUB`
-  order, late answers, 503 and close settlements
-  (`NatsTest/Client/Headers.lean:32-246`, `NatsTest/Client/Inbound.lean:58-121`,
+  trip and `encodedSize` agreement), the checked from-pairs builder in
+  `Nats/Headers/Builder.lean` (valid pairs and
+  duplicates in order, empty-key/invalid-key/invalid-value refusals and canonical
+  round trip) and exact-byte default merge (call entries win, surviving defaults keep
+  order and duplicates, call status kept), exact-limit and over-limit payloads with a
+  same-run control for the suppressed trailing `PING`, the three queue policies, the
+  byte-cap boundary, request matching including the header-bearing opening's
+  `SUB`-then-`HPUB` order, late answers, 503 and close settlements
+  (`NatsTest/Client/Headers.lean:32-416`, `NatsTest/Client/Inbound.lean:58-121`,
   `NatsTest/Client/Queue.lean:37-348`, `NatsTest/Client/Request.lean:49-232`);
 - the session's invalid-command refusals, typed handshake refusals, malformed and fatal
   frames, reports and drops, drain and deadline, caller close, dequeue, the four frames
@@ -360,11 +364,15 @@ The core library does not provide these, and no theorem is about them:
   caller, not a broker-delivery guarantee. The driver is the optional package
   `packages/transport-leanin`, over the shared `Http.WebSocket` codecs, LeanIn's
   pinned TCP carrier and the package's verified TLS stream. Each NATS-using
-  worker owns one born-pinned connection started by `Client.startOn` on that
-  worker's executor through `Runtime.connectPinned`, carrying that worker's
-  client operations and durable handler registrations; a lost carrier is
-  retried and retained state replayed using the shared pure
-  `Nats.Client.Recovery` decisions. Each episode runs its long-lived
+  worker owns one born-pinned connection started by `Connection.startOn` on that
+  worker's executor through `Runtime.connectPinned`, returned as the public
+  `Connection` handle; its `Connection.client` and `Connection.service` handles
+  carry that worker's client operations and durable handler registrations with
+  independent per-handle defaults, a program-owned registry provides
+  `Connection.closeAll`/`Connection.drainAll`, and worker selection uses the
+  public machine-awaitable `Task.Async.currentOwnerLane?` accessor directly
+  (no shim); a lost carrier is retried and retained state replayed using the
+  shared pure `Nats.Client.Recovery` decisions. Each episode runs its long-lived
   `Runtime.connectPinned` body as the compiled `PinnedConn`-carried `async def`
   `connectionBody` machine with a spawned compiled `connectionReader`, awaiting
   `PinnedConn.recvAsync` and `PinnedConn.sendAsync` through the machine-awaitable
@@ -381,15 +389,29 @@ The core library does not provide these, and no theorem is about them:
   `Tls.readPrefaceUntil` stay `PinnedClient` wrappers. The package supplies the
   carrier and adds no second protocol or service model. Its five service entry
   points — `Nats.Transport.LeanIn.Service.start`, `startWildcard`,
-  `startMachine`, `startQueueGroup` and `startMachineQueueGroup` — keep their
-  caller-`Client` signatures and register durable subscriptions on the
-  supplied client's worker connection over `tcp` or `tls`; they dial no
-  connection, start no per-responder executor or carrier loop, and create no
-  handler pool. Route state and handler execution run on the connection's
-  worker as non-blocking tasks, one in-flight delivery per subscription in
-  subscription order, and an ordered publication batch writes queued
-  publications before the core completion transition and the answer. `ws` and
-  `wss` are refused with `.unsupportedScheme` and deferred for service routes.
+  `startMachine`, `startQueueGroup` and `startMachineQueueGroup` — take a
+  `Service` handle created by `Connection.service` and register durable
+  subscriptions on that handle's worker connection over `tcp` or `tls`; they
+  dial no connection, start no per-responder executor or carrier loop, and
+  create no handler pool. A Service handle's `subscriptionOptions` and
+  `queueGroup` defaults apply to registration (an explicit route group wins),
+  its internal `Client` handle is exposed through `Service.client` and
+  `Responder.client`, the internal client's subject prefix prefixes route
+  subjects (including wildcard patterns) and admission matches the prefixed
+  pattern against the prefixed delivered subject, queued `respondWithPublish`
+  publications merge the client defaults' headers and apply the subject prefix,
+  and `Service.drain`/`Service.close` release only that service's
+  registrations, in-flight work and route fault queues (closing each fault
+  queue after its fence) while the connection keeps serving. Route state and
+  handler execution run on the connection's worker as non-blocking tasks, one
+  in-flight delivery per subscription in subscription order, and an ordered
+  publication batch writes queued publications before the core completion
+  transition and the answer only while its accepted entry stays live: a
+  `Service.close` or connection end that retires the entry first suppresses its
+  remaining queued publications without a publication fault and writes no
+  answer.
+  `ws` and `wss` are refused with `ConnectionError.unsupportedScheme` and
+  deferred for service routes.
   Per-worker topology: queue-group registrations share one NATS queue group and
   the server picks one worker per message, separate no-group or wildcard
   registrations receive every message (fan-out), an ordered or stateful service
@@ -399,11 +421,12 @@ The core library does not provide these, and no theorem is about them:
   in a program-owned table keyed by the calling step's worker lane
   (through the public machine-awaitable `Task.Async.currentOwnerLane?`
   accessor over `Ctx.currentOwnerLane?`);
-  `ClientError.workerUnbound`, `wrongWorker` and `connectionExists` refuse an
-  unbound context, an off-worker handle and a second live start on the client
-  surface; the dispatch facade carries `Error.workerUnbound` and
-  `Error.wrongWorker` and maps a second live start to `Error.connect` carrying
-  the connection-exists message. `cleanupFailed` wraps a primary setup failure
+  `ConnectionError.workerUnbound`, `wrongWorker`, `connectionExists` and
+  `handleClosed` refuse an unbound context, an off-worker handle, a second live
+  start and an operation on a closed client or service handle; the dispatch
+  facade carries `Error.workerUnbound` and `Error.wrongWorker` and maps a second
+  live start to `Error.connect` carrying the connection-exists message.
+  `cleanupFailed` wraps a primary setup failure
   with the cleanup failures collected after it. `PullSubscription.take`/`ack` are
   `Task.EAsync Error` operations bound to the worker lane. The public bounded
   `Handoff` primitive is retained, while `Episode` and `PullSubscription` are a
@@ -413,10 +436,12 @@ The core library does not provide these, and no theorem is about them:
   and custom owner-route awaitable (`bridgeWriter`, `WriterQueue`,
   `BridgeCommand`, `ownerIO`, `PinnedConn.awaitLeaf`), and the former
   `Episode.takeWorkerCleanupFaults` accessor and bound-worker cleanup fixture
-  are not part of the surface. Selector evidence: the service driver's
+  are not part of the surface. Selector evidence: the client driver's
+  `connection-handle` and `client-handle` selectors and the service driver's
+  `service-handle` selector run in the default gate loops; the service driver's
   `service` (51 rows), `machine` (13), `drain` (27), `failure` (21), `wildcard`
-  (9), `overlap` (9), `tls`, `c2`, `service-without-hp4`, `wconn` and
-  `topology`; the dispatch driver's `ar` (5), `ha` (4), `hc` (1), `hb` (2),
+  (9), `overlap` (9), `service-handle`, `tls`, `c2`, `service-without-hp4`,
+  `wconn` and `topology`; the dispatch driver's `ar` (5), `ha` (4), `hc` (1), `hb` (2),
   `hw` (3), `hf` (4), `hq` (3), `hd` (2) and `ec` (3) default selectors plus
   the focused `hoff`, `shared`, `worker-source`, `pull-worker`, `hoff-owner`,
   `hoff-destroy`, `pull-close`, `return-queued`, `compiled-loop` and
@@ -433,9 +458,10 @@ The core library does not provide these, and no theorem is about them:
   per-subscription ordering by `hd`, one connection per worker by `wconn`,
   service topology by `topology`, and worker-bound pull take/ack refusal by
   `pull-worker`; the former `hoff-source` and `cleanup-fault` selectors are not
-  part of the driver. The focused selectors are available by name and not in
-  `scripts/check.sh`'s default selector list, which keeps the nine default
-  dispatch selectors unchanged. Handler publishing on the IO
+  part of the driver. The focused selectors are available by name; the default
+  gate keeps the nine default dispatch selectors unchanged and adds
+  `connection-handle`, `client-handle` and `service-handle` to the client and
+  service loops. Handler publishing on the IO
   `start` and `startQueueGroup` routes is covered by
   `packages/transport-leanin/tests/L4-service.contract.md`; the client
   driver's focused `worker-local`, `worker-reconnect` and `worker-carriers`
@@ -642,13 +668,13 @@ none of them says anything about another server version, a proxy or a trust stor
   (`Nats/JetStream/Invariants/Delivery.lean:947-948`), so the four-file count names
   it once while a build reports it twice. The
   check counts come from `nix develop -c lake build nats-test` followed by
-  `nix develop -c .lake/build/bin/nats-test`, whose tally is `467 checks passed`; the
-  JetStream subtotal of 173 is the number the sixteen run modules under
-  `NatsTest/JetStream/` register (seventeen imports including the compile-only
+  `nix develop -c .lake/build/bin/nats-test`, whose tally is `472 checks passed`; the
+  JetStream subtotal of 176 is the number the seventeen run modules under
+  `NatsTest/JetStream/` register (eighteen imports including the compile-only
   `Umbrellas`) — the original eleven contribute 14, 9, 14, 14, 12, 11, 13, 7, 6, 7
-  and 9, and `Delivery`, `Submit`, `RuntimePush`, `RuntimeFlow` and `RuntimePull`
-  contribute 13, 6, 9, 10 and 19 — and it matches the contiguous JetStream block of
-  that run's output.
+  and 9, `Delivery`, `Submit`, `RuntimePush`, `RuntimeFlow` and `RuntimePull`
+  contribute 13, 6, 9, 10 and 19, and `Service` contributes 3 — and it matches the
+  contiguous JetStream block of that run's output.
 - Rows in section 3 are re-checked by searching for the identifier's declaration and for
   an `example` beside it; a new witness would make a row stale.
 - The 164 is a source count, not a build-output summary. A registration is one name

@@ -1117,7 +1117,9 @@ the answer publications the same batch writes afterwards; `commit` runs once
 the answer list (or its absence) is applied; and `fail` reports the invocation's
 one failure with `completed` marked when the completion transition ran and the
 answer write failed. `beforePublication` awaits before each publication write,
-which is the test-only publication gate. -/
+which is the test-only publication gate; `publicationAllowed` is consulted
+synchronously immediately before each publication write, and false skips the
+remaining publications without fault. -/
 structure HandlerBatch where
   /-- The handler's queued publications, written in order before completion. -/
   publications : List HandlerPublication := []
@@ -1129,6 +1131,10 @@ structure HandlerBatch where
   fail : Bool → HandlerFailure → LeanIn.Task.Async Unit := fun _ _ => pure ()
   /-- Await before each publication write attempt. -/
   beforePublication : LeanIn.Task.Async Unit := pure ()
+  /-- Whether each publication may still be written, checked synchronously
+  immediately before each write; false skips the remaining publications
+  without fault. -/
+  publicationAllowed : IO Bool := pure true
 
 /-- One handler delivery's completion action: an ordered batch or a handler
 fault. -/
@@ -5793,8 +5799,9 @@ private inductive HandlerWriteOutcome where
   | closed
   | failed (failure : HandlerFailure)
 
-/-- Write one ordered batch of handler publications, awaiting the test gate
-before each attempt. The first refusal or failure stops the tail. -/
+/-- Write one ordered batch of handler publications, awaiting the test gate and
+consulting the batch's publication predicate before each attempt. The first
+refusal, refusal to publish, or failure stops the tail. -/
 private async def writeHandlerPublications (client : Client)
     (route : DispatchRoute) (batch : HandlerBatch)
     (publications : List HandlerPublication) : HandlerWriteOutcome := do
@@ -5810,16 +5817,22 @@ private async def writeHandlerPublications (client : Client)
       let pending : List HandlerPublication := rest
       let publication : HandlerPublication := rawPublication
       await (LeanIn.Async.Machine.awaitOp push batch.beforePublication)
-      let published : HandlerPublishOutcome :=
+      let allowed : Bool :=
         await (LeanIn.Async.Machine.awaitOp push
-          (submitHandlerPublication client publication))
-      match published with
-      | .sent => pure ()
-      | .closed =>
-        let outcome := .closed
-        let running := false
-      | .failure failure =>
-        let outcome := .failed failure
+          (LeanIn.Task.Async.ofIO batch.publicationAllowed))
+      if allowed then
+        let published : HandlerPublishOutcome :=
+          await (LeanIn.Async.Machine.awaitOp push
+            (submitHandlerPublication client publication))
+        match published with
+        | .sent => pure ()
+        | .closed =>
+          let outcome := .closed
+          let running := false
+        | .failure failure =>
+          let outcome := .failed failure
+          let running := false
+      else
         let running := false
   return outcome
 

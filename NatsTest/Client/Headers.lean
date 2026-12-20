@@ -10,6 +10,7 @@
   byte the encoder adds or omits cannot pass.
 -/
 import Nats.Headers
+import Nats.Headers.Builder
 import NatsTest.Harness
 
 namespace NatsTest.Client.Headers
@@ -243,6 +244,155 @@ fields {sizeAgrees statuslessFields}, \
 status {sizeAgrees statusWithDescription}, \
 status-only {sizeAgrees statusOnly}"
 
+/-- Building a block from valid pairs keeps them in declared order, duplicates
+included, and leaves the block statusless. -/
+def buildsFromPairsInOrder : IO Result :=
+  let pairs : List (View × View) :=
+    [ (viewOfString "Alpha", viewOfString "one")
+    , (viewOfString "Beta", viewOfString "two")
+    , (viewOfString "Alpha", viewOfString "one")
+    , (viewOfString "Empty-Value", viewOfString "")
+    ]
+  let expected : HeaderBlock :=
+    { status := none
+      fields :=
+        [ (viewOfString "Alpha", viewOfString "one")
+        , (viewOfString "Beta", viewOfString "two")
+        , (viewOfString "Alpha", viewOfString "one")
+        , (viewOfString "Empty-Value", viewOfString "")
+        ] }
+  match HeaderBlock.fromPairs pairs with
+  | .ok block =>
+    checkEq
+      "HeaderBlock.fromPairs keeps valid pairs in declared order, duplicates included, statusless"
+      expected block
+  | .error error =>
+    check
+      "HeaderBlock.fromPairs keeps valid pairs in declared order, duplicates included, statusless"
+      false s!"expected a block, got the error {repr error}"
+
+/-- The error building a block from `pairs` is refused with, if it is refused. -/
+def buildErrorOf (pairs : List (View × View)) : Option HeaderError :=
+  match HeaderBlock.fromPairs pairs with
+  | .error error => some error
+  | .ok _ => none
+
+/-- An empty key, an invalid key byte and an invalid value byte are refused, and
+an empty key outranks an invalid value byte while an invalid key byte outranks
+it too. -/
+def refusesInvalidPairs : IO Result :=
+  let emptyKey : List (View × View) :=
+    [(viewOfString "", viewOfString "value")]
+  let invalidKey : List (View × View) :=
+    [(viewOfString "Bad Key", viewOfString "value")]
+  let invalidValue : List (View × View) :=
+    [(viewOfString "Key", viewOfString "bad\rvalue")]
+  let emptyKeyAndBadValue : List (View × View) :=
+    [(viewOfString "", viewOfString "bad\rvalue")]
+  let invalidKeyAndBadValue : List (View × View) :=
+    [(viewOfString "Bad Key", viewOfString "bad\rvalue")]
+  checkEq
+    "HeaderBlock.fromPairs refuses an empty key, an invalid key byte and an invalid value byte"
+    [some .emptyKey, some .invalidKey, some .invalidValue, some .emptyKey, some .invalidKey]
+    [buildErrorOf emptyKey, buildErrorOf invalidKey, buildErrorOf invalidValue,
+     buildErrorOf emptyKeyAndBadValue, buildErrorOf invalidKeyAndBadValue]
+
+/-- A block built from pairs encodes to the canonical wire bytes, duplicates in
+order, and those bytes parse back to the same statusless block. -/
+def fromPairsEncodesCanonically : IO Result :=
+  let name :=
+    "a fromPairs block encodes to the canonical header bytes and parses back to the same pairs"
+  let pairs : List (View × View) :=
+    [ (viewOfString "Alpha", viewOfString "one")
+    , (viewOfString "Beta", viewOfString "two")
+    , (viewOfString "Alpha", viewOfString "one")
+    ]
+  let expectedRaw := "NATS/1.0\r\nAlpha: one\r\nBeta: two\r\nAlpha: one\r\n\r\n"
+  let expected : HeaderBlock :=
+    { status := none
+      fields :=
+        [ (viewOfString "Alpha", viewOfString "one")
+        , (viewOfString "Beta", viewOfString "two")
+        , (viewOfString "Alpha", viewOfString "one")
+        ] }
+  match HeaderBlock.fromPairs pairs with
+  | .error error =>
+    check name false s!"expected a block, got the error {repr error}"
+  | .ok block =>
+    match HeaderBlock.encode block with
+    | .error error =>
+      check name false s!"expected {repr expectedRaw.toUTF8}, got the error {repr error}"
+    | .ok encoded =>
+      match parseHeaders encoded.toByteSlice with
+      | .ok block =>
+        check name
+          (encoded == expectedRaw.toUTF8 && block == expected)
+          s!"bytes {repr encoded}, parsed {repr block}"
+      | .error error =>
+        check name false
+          s!"bytes {repr encoded}, parse error {repr error}"
+
+/-- Merging fields compares keys byte for byte: an overridden default name is
+dropped from every occurrence, a differently cased key survives in declared
+order, and every call entry is appended in call order with duplicates kept. -/
+def mergesByExactKey : IO Result :=
+  let defaults : HeaderBlock :=
+    { fields :=
+        [ (viewOfString "A", viewOfString "1")
+        , (viewOfString "B", viewOfString "2")
+        , (viewOfString "A", viewOfString "3")
+        , (viewOfString "c", viewOfString "4")
+        ] }
+  let call : HeaderBlock :=
+    { fields :=
+        [ (viewOfString "A", viewOfString "9")
+        , (viewOfString "b", viewOfString "8")
+        , (viewOfString "A", viewOfString "7")
+        ] }
+  let expected : HeaderBlock :=
+    { fields :=
+        [ (viewOfString "B", viewOfString "2")
+        , (viewOfString "c", viewOfString "4")
+        , (viewOfString "A", viewOfString "9")
+        , (viewOfString "b", viewOfString "8")
+        , (viewOfString "A", viewOfString "7")
+        ] }
+  checkEq
+    "mergeFields drops overridden default names, keeps other defaults in declared order and appends call duplicates"
+    expected (defaults.mergeFields call)
+
+/-- The optional-block merge drops an empty statusless default, keeps a call
+block alone, and when both are present merges their fields and keeps the call's
+status. -/
+def mergeHeaderOptions : IO Result :=
+  let empty : HeaderBlock := {}
+  let defaults : HeaderBlock :=
+    { fields := [(viewOfString "A", viewOfString "1")] }
+  let call : HeaderBlock :=
+    { status := some { code := 200, description := default }
+      fields := [(viewOfString "X", viewOfString "1")] }
+  let expected : HeaderBlock :=
+    { status := call.status
+      fields :=
+        [ (viewOfString "A", viewOfString "1")
+        , (viewOfString "X", viewOfString "1")
+        ] }
+  let both := mergeHeaders (some defaults) (some call)
+  check
+    "mergeHeaders keeps none/default/call blocks and preserves the call status when both are present"
+    (mergeHeaders none none == none
+      && mergeHeaders none (some call) == some call
+      && mergeHeaders (some empty) none == none
+      && mergeHeaders (some defaults) none == some defaults
+      && both == some (defaults.mergeFields call)
+      && both == some expected
+      && both.map (fun block => block.status) == some call.status)
+    s!"none/none {repr (mergeHeaders none none)}, \
+none/call {repr (mergeHeaders none (some call))}, \
+empty/none {repr (mergeHeaders (some empty) none)}, \
+defaults/none {repr (mergeHeaders (some defaults) none)}, \
+both {repr both}"
+
 /-- Every check in this module. -/
 def run : IO (List Result) :=
   [ keepsOrderedFields
@@ -259,6 +409,11 @@ def run : IO (List Result) :=
   , refusesInvalidFields
   , roundTripsParsedBlocks
   , agreesWithEncodedSize
+  , buildsFromPairsInOrder
+  , refusesInvalidPairs
+  , fromPairsEncodesCanonically
+  , mergesByExactKey
+  , mergeHeaderOptions
   ].mapM id
 
 end NatsTest.Client.Headers

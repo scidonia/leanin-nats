@@ -57,8 +57,9 @@ this directory run it against a local broker that `scripts/test.sh` starts.
 
 - `host tcp` maps each `Exchange` to one `TransportBridge.Client.request`
   with the exchange's subject, payload and deadline, and no header block. The
-  transport's `ClientError` is returned unchanged, so the client's `transport`
-  case carries exactly what the transport reported.
+  bridge's `ClientError` alias names the transport's `ConnectionError` and is
+  returned unchanged, so the client's `transport` case carries exactly what the
+  transport reported.
 - `client tcp` builds an administration client over that host with the default
   5000 ms deadline; a caller that needs another bound builds
   `{ client with timeoutMs := ... }`.

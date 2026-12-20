@@ -34,8 +34,10 @@ and prints `skipped` for each live step; a live step whose script builds its
 example is skipped whole, and the workspace gate runs those steps. The
 `leanin-nats-transport` package is listed explicitly: the script builds its five
 contract drivers (channel, client, service, dispatch and JetStream) and names
-their selectors, so its tcp/ws/lifecycle/errors/fetch/cross-call/released-loop
-client selectors, the service `service`, `machine`, `drain` and `failure`
+their selectors, so its plain TCP and WebSocket channel selectors, the client
+`tcp`, `ws`, `lifecycle`, `errors`, `cross-call`, `released-loop`,
+`connection-handle` and `client-handle` selectors plus the `fetch` run, the
+service `service`, `machine`, `drain`, `failure` and `service-handle`
 selectors, the dispatch `ar`, `ha`, `hc`, `hb`, `hw`, `hf`, `hq`, `hd` and `ec`
 selectors,
 and the broker-backed JetStream driver's selectors (`c1`–`c6`, `c7a`, `c7b`,
@@ -95,8 +97,9 @@ Its contracts live in its own `tests/`; the channel driver's other selectors
 (`tcp2`, `tcp3`, `tls1`–`tls8`, `ws1`–`ws13`, `wsf`, `wss1`–`wss3`, `can5`, the
 `lbc*` set and `l1c1`–`l1c4`)
 and the client's `tcp`, `tls`, `lifecycle`, `errors`, `ws`, `wss`, `fetch`,
-`cross-call`, `released-loop`, `reconnect-replay`, `reconnect-controls`,
-`worker-local`, `worker-reconnect` and `worker-carriers` selectors are listed in
+`cross-call`, `released-loop`, `connection-handle`, `client-handle`,
+`reconnect-replay`, `reconnect-controls`, `worker-local`, `worker-reconnect`
+and `worker-carriers` selectors are listed in
 `packages/transport-leanin/README.md`, where the focused, non-default
 `reconnect-replay` covers one established loss on each of the four carriers and
 `reconnect-controls` the initial-retry controls and exhausted replacement
@@ -107,12 +110,13 @@ the `tcp` client contract also drives grouped delivery through
 `Client.subscribe`'s optional queue group. The package has a service driver: the
 five service entry points (`start`, `startMachine`, `startWildcard`,
 `startQueueGroup`, `startMachineQueueGroup`) are present, with the `service`,
-`machine`, `drain`, `failure`, `wildcard`, `overlap`, `tls`, `c2`,
-`service-without-hp4`, `wconn` and `topology` selectors. The `service` selector
-covers handler publishing for the IO `start` and `startQueueGroup` routes via
-`packages/transport-leanin/tests/L4-service.contract.md`. Each route registers
-durable subscriptions on the supplied client's worker connection over `tcp` or
-`tls`, and `ws` and `wss` are refused with `ClientError.unsupportedScheme` and
+`machine`, `drain`, `failure`, `wildcard`, `overlap`, `service-handle`, `tls`,
+`c2`, `service-without-hp4`, `wconn` and `topology` selectors. The `service`
+selector covers handler publishing for the IO `start` and `startQueueGroup`
+routes via `packages/transport-leanin/tests/L4-service.contract.md`. Each route
+takes a `Service` handle created by `Connection.service` and registers durable
+subscriptions on that service handle's worker connection over `tcp` or `tls`,
+and `ws` and `wss` are refused with `ConnectionError.unsupportedScheme` and
 deferred for service routes. The package's dispatch driver pins its own surface
 with default selectors `ar`, `ha`, `hc`, `hb`, `hw`, `hf`, `hq`, `hd` and `ec`;
 queue-group distribution is pinned by `hq`, per-subscription fault scoping on
@@ -121,8 +125,8 @@ topology by `topology`, worker-bound pull take/ack refusal by `pull-worker`, and
 end-to-end per-subscription ordering by `hd`. The focused, non-default
 `worker-source`, `pull-worker`, `hoff`, `shared`, `hoff-owner`, `hoff-destroy`,
 `pull-close`, `return-queued`, `compiled-loop` and `compiled-local` selectors
-and the service `wildcard`, `overlap`, `c2`, `service-without-hp4`, `wconn` and
-`topology` selectors live in the
+and the service `wildcard`, `overlap`, `c2`, `service-without-hp4`, `wconn`
+and `topology` selectors live in the
 package README and contracts; `compiled-loop` evaluates ten relations over the
 elaborated `NatsTransport.LeanIn.Dispatch` module environment rather than
 source text, and `compiled-local` evaluates six relations over `Dispatch.lean`
@@ -215,6 +219,11 @@ says which instrument produced it.
   packages, example builds and the pure checks in a sandbox and prints `skipped`
   for each live step, while the live example scenarios run in the workspace gate
   (the check workflow runs it too).
+- The core suite has 472 checks, including the 19 header checks
+  (`NatsTest/Client/Headers.lean`) covering `HeaderBlock.fromPairs`, the
+  exact-byte merge helpers and canonical encoding. The transport package's
+  `connection-handle`, `client-handle` and `service-handle` selectors run in
+  `scripts/check.sh`'s default client and service loops.
 - A check names the property it establishes, not the function it calls:
   "HPUB reports the header size and the header-plus-payload total" rather than
   "encodeHpub works".

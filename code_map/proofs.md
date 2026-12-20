@@ -478,7 +478,7 @@ the command directly, but the default build does not import it: its block
    `throwError`, so the module — and therefore `lake build` — fails (`:70-81`).
 
 Because it is an elaborator command, it runs when a module listing names is elaborated,
-and `Nats.lean:14`, `Nats.lean:24`, `Nats.lean:25` and `Nats.lean:28` import the four
+and `Nats.lean:14`, `Nats.lean:25`, `Nats.lean:27` and `Nats.lean:30` import the four
 gate modules, so the default library build cannot skip any of them. A gate that no
 default target imported would be inert; this one is in the default target. The command
 takes names, not a module, so each audited theorem is listed explicitly in one of the

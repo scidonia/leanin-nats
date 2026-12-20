@@ -8,11 +8,13 @@ handler's contract and to the shared answer path. Neither contract exercises a
 second service model or a service-internal call.
 
 The behaviour actor is a NATS application with distinct responder and caller
-worker lanes, each starting its public client with `Client.startOn` and its own
-executor, starts the public `Service.startMachine` route on the responder
-worker for one exact subject key with the fixture's bound `MachineHandler`
-bundle, and then issues a public `Client.request` on that key over the caller
-worker. Both clients start before the service. The bundle's machine is an external compiled `async def`; the
+worker lanes, each starting its public connection and client handle with `Connection.startOn` and its own
+executor, creates a `Service` handle over the responder worker's connection
+with `Connection.service` and starts the public `Service.startMachine` route on
+that handle for one exact subject key with the fixture's bound
+`MachineHandler` bundle, and then issues a public `Client.request` on that key
+over the caller worker. Both connections and client handles start before the
+Service handle and route. The bundle's machine is an external compiled `async def`; the
 application never calls the core handler's `IO` callback, and the answer comes
 from the machine's own typed completion.
 
@@ -58,13 +60,14 @@ nix develop -c bash -c 'cd packages/transport-leanin && timeout 60 lake env ./.l
 ## C13 — the machine answers only after its timer and pending operation are released
 
 - **Actor:** an application caller with distinct caller and responder worker
-  lanes that start public TCP clients with `Client.startOn` and their own
-  executors, calls public `Service.startMachine` on the responder worker with
-  the bound `MachineHandler.bundle` for one exact subject key, then calls
-  public `Client.request` on the caller client.
+  lanes that start public TCP connections and client handles with `Connection.startOn` and their own
+  executors, creates a `Service` handle over the responder worker's connection
+  with `Connection.service` and calls public `Service.startMachine` on that
+  handle with the bound `MachineHandler.bundle` for one exact subject key, then
+  calls public `Client.request` on the caller client.
 - **Boundary:** two public worker clients against one real loopback
-  `nats-server` 2.15.3: public `Client.startOn`, public `Service.startMachine` and public
-  `Client.request` at the caller's side, observed through the caller's parsed
+  `nats-server` 2.15.3: public `Connection.startOn`, public `Connection.service`,
+  public `Service.startMachine` and public `Client.request` at the caller's side, observed through the caller's parsed
   request result and the server's own debug/trace log. The machine enters only
   through the public responder route; the scenario calls no adapter internals.
 - **Given:** a broker whose listener the OS bound on loopback and whose trace
@@ -77,9 +80,10 @@ nix develop -c bash -c 'cd packages/transport-leanin && timeout 60 lake env ./.l
   operation awaits an unresolved gate cell the driver resolves; a fixture-only
   `gateReached` signal is resolved once the machine's continuation is registered
   on that still-unresolved cell; the request deadline is finite.
-- **When:** the caller invokes public `Service.startMachine` on the responder
-  and, immediately on its return with no wait, spawns public `Client.request` on
-  the caller with the request payload; the driver waits for the machine's timer
+- **When:** the application creates a `Service` handle over the responder
+  connection with `Connection.service`, invokes public `Service.startMachine` on
+  that handle and, immediately on its return with no wait, spawns public
+  `Client.request` on the caller with the request payload; the driver waits for the machine's timer
   suspension to arm and observes the request unresolved, advances the harness
   clock, awaits `gateReached` to confirm the machine's continuation is
   registered on the still-unresolved gate, observes the same caller request
@@ -128,22 +132,24 @@ constant.
   (`Handler.lean:88-101`); admission pairs the exact scheduled `Pending` with the
   bundle whose handler the session used and a real equality
   `pending.handler = bundle.handler` (`Handler.lean:113-126`;
-  `Service.lean:533-597`, `Service.lean:588`); `MachineHandler.lean:51-65`, `97-112` defines the concrete
+  `Service.lean:693-757`, `Service.lean:748`); `MachineHandler.lean:51-65`, `97-112` defines the concrete
   contract, the external `async def` at that contract, and the bundle.
 - **Then:** `machineHandler` builds the machine's completion at
   `request.bundle.handler.contract`, and when the machine returns its typed
   answer the boundary returns a `Reply` carrying the same `Pending` with the
   answer rewritten along `handler_eq` (`Handler.lean:128-149`); the responder
   publishes only through `Nats.Service.Session.completeWith service
-  current.state reply.pending reply.answer` (`Service.lean:460`);
-  `startMachine` builds the core service from those same bundles
-  (`Service.lean:1188-1191`, `Service.lean:521-531`, `Service.lean:621`) and
+  current.state reply.pending reply.answer` (`Service.lean:618`);
+  `startMachine` takes the `Service` handle and builds the core service from
+  those same bundles (`Service.lean:1488-1492`, `Service.lean:681-691`,
+  `Service.lean:781`) and
   serves it with `machineHandler env` and `machineAdmit bundles`
-  (`Service.lean:612`, `Service.lean:533-597`, `Service.lean:616-629`); and
-  the machine route calls no `respond` — the IO route's `publishingHandler`
-  calls `pending.handler.respondWithPublish` (which defaults to `respond`) in
-  `Service.lean:484`, while the compiled machine's runner receives the
-  accepted proof and the typed completion instead.
+  (`Service.lean:772`, `Service.lean:693-757`, `Service.lean:776-789`); and
+  the exact IO route (`exactIoRoute`'s `runHandler`) calls
+  `pending.handler.respondWithPublish` (which defaults to `respond`) at
+  `Service.lean:643`, while the machine route calls no `respond` and the
+  compiled machine's runner receives the accepted proof and the typed
+  completion instead.
 
 **Why:** the type of the completion is what makes the machine's answer carry a
 `relates` proof for its own handler's contract, and the answer path is what

@@ -124,28 +124,32 @@ match ← TransportBridge.Service.start client echoService ["echo"] with
 The full wiring — connecting, serving, and the exit status on an unclean close —
 is in `EchoServer.lean`.
 
-`TransportBridge.Service.start` registers one durable subscription per exact
-subject key on the supplied client's worker connection, flushes so the broker
-has processed the interest before it returns, and binds each core handler as a
-machine handler whose `respond` runs on the bridge's blocking pool. Every
-inbound message is served on that client's connection: the connection engine
-admits the request into the core `Nats.Service` session state on the
-connection's worker, runs the handler through its durable registration, applies
-the completion transition on that worker, and writes the answer — its optional
-header block and bytes — on the same connection. A handler holds later
-deliveries on its own subscription in subscription order, while another
-subject's registration keeps serving; a responder's `client` is the supplied
-client, whose close ends its registrations. The id
-is the responder's local counter — NATS request/reply carries none.
+`TransportBridge.Service.start` creates a short-lived `Service` handle over
+the worker's `Connection` and registers one durable subscription per exact
+subject key, flushes so the broker has processed the interest before it returns,
+and binds each core handler as a machine handler whose `respond` runs on the
+bridge's blocking pool. Every inbound message is served on that client's
+connection: the connection engine admits the request into the core
+`Nats.Service` session state on the connection's worker, runs the handler
+through its durable registration, applies the completion transition on that
+worker, and writes the answer — its optional header block and bytes — on the
+same connection. A handler holds later deliveries on its own subscription in
+subscription order, while another subject's registration keeps serving; the
+service handle's registrations live on the bridge client's connection, so
+closing that client closes the connection and ends them. The id is the
+responder's local counter — NATS request/reply carries none.
 
 ## Sending and answering headers
 
 The header block is a typed value at every boundary: `Nats.Headers.HeaderBlock`
 holds the optional status and the ordered `key: value` fields.
-`HeaderBlock.encode` is the only encoder and the only convenience API beyond
-that type — callers do not assemble wire bytes, and there is no builder layer.
-It writes the canonical block, or refuses one the parser could not have
-produced.
+`HeaderBlock.encode` is the only encoder — callers do not assemble wire bytes.
+The core's `Nats.Headers.Builder` adds the checked from-pairs constructor
+`HeaderBlock.fromPairs` (validating keys and values with the parser's rules and
+preserving order and duplicates) and the exact-byte merge helpers
+`HeaderBlock.mergeFields` and `Nats.Headers.mergeHeaders`. The example bridge
+does not use them, and `HeaderBlock.encode` remains the canonical writer: it
+writes the canonical block, or refuses one the parser could not have produced.
 
 - **Client.** `Client.request "echo" payload timeoutMs (headers := some block)`
   sends the block on the request's own `HPUB`; `none` keeps `PUB`. The server
@@ -180,14 +184,18 @@ exercise the two-sided path on the wire.
 - A response the transport refuses — a payload over the server's limit, an
   invalid reply subject — is reported on `Responder.nextFault` and serving
   continues, so the caller times out and the fault says why.
-- A responder stops gracefully with `Responder.drain`: it refuses new requests,
-  withdraws the `echo` subscription, and returns once every accepted handler has
-  finished and its response publication attempt has completed, keeping the same
-  client open so the caller closes it afterwards. A successful drain promises no
-  broker delivery or acknowledgement, only that no accepted handler task
-  remains; a handler that never returns keeps it pending. `Client.drain` and
-  `Client.close` remain the client's own transport-level lifecycle, and closing
-  the client directly is the abrupt route for a serving application.
+- A responder stops gracefully with `Responder.drain`: it seals admission,
+  refusing new requests, and returns once every accepted handler has finished
+  and its response publication attempt has completed and the fault fence has
+  settled. It does not withdraw the `echo` subscription, which stays registered
+  on the worker connection, and leaves the service handle's internal client
+  open; withdrawing the registrations and closing that internal client belong
+  to `Service.drain` and `Service.close`. A successful drain promises no broker
+  delivery or acknowledgement, only that no accepted handler task remains; a
+  handler that never returns keeps it pending. The bridge's
+  `Client.drain` and `Client.close` act on its worker `Connection`
+  (`Connection.drain` and `Connection.close`); closing the connection directly
+  is the abrupt route for a serving application.
 
 ## Watch it on the wire
 

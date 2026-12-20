@@ -171,8 +171,8 @@ fresh loop with a new horizon, and because the durable consumer's position is
 on the server, the handover loses no work. In the observed JS4 path, the local
 broker is killed while the pull server is connected; the server prints
 `the peer closed the connection` on stderr and exits `1`. The runtime's
-causeless end is produced by a caller-owned `Client.close` (the core's
-`Session.close`), which the serving path does not call, so the pull
+causeless end is produced by a caller-owned connection close (`Connection.close`,
+which closes the core `Session`), which the serving path does not call, so the pull
 command-line service has no clean stop to report.
 
 ## Running it by hand

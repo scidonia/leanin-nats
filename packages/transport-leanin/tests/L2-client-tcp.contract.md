@@ -1,6 +1,6 @@
 # The public LeanIn client over plaintext TCP
 
-The contracts drive `Nats.Transport.LeanIn.Client.startOn e config` over `Endpoint.tcp`
+The contracts drive `Nats.Transport.LeanIn.Connection.startOn e config` over `Endpoint.tcp`
 from the application caller's side. One starts and closes the accepted
 plaintext route against a real loopback `nats-server` 2.15.3 and records the
 independent plaintext control the transport suite is read against; one asks the
@@ -29,7 +29,7 @@ binding the settled result to the request's exact inbox; and two drive a client
 whose owning carrier loop was released, binding the public publish's and the
 public close's typed closed causes to that release.
 
-Every action is a public `Client` operation. The real server is one process per
+Every action is a public `Connection` or `Client` operation. The real server is one process per
 success contract, with a temporary configuration, OS-chosen loopback ports and
 a debug/trace log; the controlled peers are loopback listeners in
 `NatsTransportLeanInTest.ClientPeers` that serve only this process and record
@@ -64,7 +64,17 @@ nix develop -c bash -c 'unset NATS_LEANIN_C4_TEST_MODE; cd packages/transport-le
 nix develop -c bash -c 'cd packages/transport-leanin && lake exe nats-transport-leanin-contract-client fetch'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-client released-loop'
 nix develop -c bash -c 'unset NATS_LEANIN_C4_TEST_MODE; cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-client worker-local'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-client client-handle'
 ```
+
+The `client-handle` selector drives the CH1 handle-defaults, merge, binding and
+independence contracts below, together with the CH2 and CH3 worker-binding and
+close-isolation contracts in `L2-client-lifecycle.contract.md`. It prints the
+same `CLIENT|<relation>|PASS|…`/`CLIENT|<relation>|FAIL|…` rows and ends with
+`CLIENT|result|PASS|client-handle` or
+`CLIENT|result|FAIL|client-handle`, exiting `0` when every relation holds, `1`
+when a relation fails, and `2` when the run could not reach its observations. Its
+focused run is the `client-handle` command above.
 
 The C4 scenario uses the test-only seam `NATS_LEANIN_C4_TEST_MODE`, which is
 unset in every ordinary run. Capture the selector's standard error when running
@@ -75,17 +85,17 @@ establish this contract. The driver clears the variable before it returns.
 
 ## C1 — the accepted plaintext route starts and closes
 
-- **Actor:** an application caller supplying `Nats.Transport.LeanIn.Config` to
-  public `Nats.Transport.LeanIn.Client.startOn e config`, then calling public
-  `Client.close` on the returned client.
-- **Boundary:** public `Client.startOn e config` with `endpoint = .tcp "127.0.0.1" <port>`
+- **Actor:** an application caller supplying `Nats.Transport.LeanIn.Connection.Config` to
+  public `Nats.Transport.LeanIn.Connection.startOn e config`, then calling public
+  `Connection.close` on the returned connection.
+- **Boundary:** public `Connection.startOn e config` with `endpoint = .tcp "127.0.0.1" <port>`
   and `connectTimeoutMs = 5000` against one real loopback `nats-server` 2.15.3,
   audited through the server's own debug/trace log.
 - **Given:** a broker whose listener the OS bound on loopback; the server's
   ports file names its endpoint and its trace log names every accepted
   connection and parsed command.
-- **When:** the caller invokes `Client.startOn e config` once and, on success, closes the
-  returned client.
+- **When:** the caller invokes `Connection.startOn e config` once and, on success, closes the
+  returned connection.
 - **Then:** the start result is `Except.ok` and the release result is
   `Except.ok` (`start-succeeds` reports success only when both succeeded), the
   broker's trace for an accepted connection carries the caller's parsed
@@ -101,9 +111,9 @@ to a connection it accepted rather than to the caller's belief. The independent
 control relation records the same plaintext success through a second broker, so
 the suite keeps a plaintext control when it is read on its own.
 
-## C2 — the peer has parsed `CONNECT` before `startOn` returns
+## C2 — the peer has parsed `CONNECT` before `Connection.startOn` returns
 
-- **Actor:** an application caller invoking public `Client.startOn e config` once with
+- **Actor:** an application caller invoking public `Connection.startOn e config` once with
   `.tcp "127.0.0.1" <port>` and `connectTimeoutMs = 5000`.
 - **Boundary:** that one public start call, observed against a controlled
   loopback peer that sends the `INFO` greeting, parses the caller's `CONNECT`
@@ -144,16 +154,16 @@ implementation may race.
 
 ## C3 — a listener that never greets is closed at the connect deadline
 
-- **Actor:** an application caller invoking public `Client.startOn e config` once with
+- **Actor:** an application caller invoking public `Connection.startOn e config` once with
   `.tcp "127.0.0.1" <port>` and `connectTimeoutMs = 1000`.
-- **Boundary:** public `Client.startOn e config` against a controlled loopback peer that
+- **Boundary:** public `Connection.startOn e config` against a controlled loopback peer that
   accepts one socket and sends no bytes.
 - **Given:** the peer counts every accepted connection and resolves an event
   cell when an accepted socket ends; the run measures monotonic time from
   immediately before the start call and bounds the peer's close observation by
   the same absolute instant, 1250 ms after the call's start.
 - **When:** the caller starts against the silent peer.
-- **Then:** start returns `ClientError.connectTimeout 1000`
+- **Then:** start returns `ConnectionError.connectTimeout 1000`
   (`no-greeting-deadline`); its return is observed no later than 1250 ms from
   the call's start (`deadline-bounds-start`); and the peer's accepted socket has
   ended by that same absolute instant, with exactly one connection accepted and
@@ -167,10 +177,10 @@ proves the accepted socket was released rather than merely abandoned.
 
 ## C4 — a concurrent publish does not appear between a transition's effects
 
-- **Actor:** an application caller that has started public `Client.startOn e config` with
+- **Actor:** an application caller that has started public `Connection.startOn e config` with
   `.tcp "127.0.0.1" <port>` and then calls public `Client.publish` while one
   session transition is still executing.
-- **Boundary:** public `Client.startOn e config` and public `Client.publish` against a
+- **Boundary:** public `Connection.startOn e config` and public `Client.publish` against a
   controlled loopback peer that greets, completes the handshake, sends exactly
   two `PING` frames on request, and parses the caller's later commands.
 - **Given:** the peer has answered the accepted connection's `CONNECT`, `PING`
@@ -268,7 +278,7 @@ both calls succeed and the responder answers in the opposite order.
 
 - **Actor:** an application consumer caller invoking public
   `Nats.Transport.LeanIn.Client.request` once.
-- **Boundary:** public `Client.startOn e config` and `Client.request` with
+- **Boundary:** public `Connection.startOn e config` and `Client.request` with
   `endpoint = .tcp "127.0.0.1" <port> 65536` — the default 65,536-byte endpoint
   read size — and `connectTimeoutMs = 5000` against one real loopback
   `nats-server` 2.15.3 with JetStream enabled and a temporary store; the
@@ -491,10 +501,10 @@ together.
 
 ## C23 — a publish on a released owning loop reports the typed closed cause
 
-- **Actor:** an application caller that starts public `Client.startOn e config` with
+- **Actor:** an application caller that starts public `Connection.startOn e config` with
   `endpoint = .tcp "127.0.0.1" <port>` inside the owning
   `Runtime.withCarrierLoop` loop, lets that loop return, and then calls public
-  `Client.publish` on the returned client.
+  `Client.publish` on the returned connection's client handle.
 - **Boundary:** that one public `Client.publish` after the owning carrier loop
   has been released. The controlled loopback peer runs its listener and its
   connection body on a carrier loop of its own, and the post-release publish
@@ -507,7 +517,7 @@ together.
 - **When:** the caller invokes `Client.publish "l4.released-loop.publish"
   "released-loop-marker"` once on that client.
 - **Then:** that call's own result is the typed transport closed cause,
-  `ClientError.transport (OperationError.transport LeanIn.Net.Error.closed)`
+  `ConnectionError.transport (OperationError.transport LeanIn.Net.Error.closed)`
   (`released-publish-closed`). The relation names the exact constructors, so a
   session phase refusal after a peer close, or a transport io failure, does not
   satisfy it.
@@ -525,11 +535,11 @@ peer's absence.
 
 ## C24 — a close on a released owning loop reports the typed closed cause
 
-- **Actor:** an application caller that starts public `Client.startOn e config` with
+- **Actor:** an application caller that starts public `Connection.startOn e config` with
   `endpoint = .tcp "127.0.0.1" <port>` inside the owning
   `Runtime.withCarrierLoop` loop, lets that loop return, and then calls public
-  `Client.close` on the returned client.
-- **Boundary:** that one public `Client.close` after the owning carrier loop has
+  `Connection.close` on the returned connection.
+- **Boundary:** that one public `Connection.close` after the owning carrier loop has
   been released. The controlled loopback peer runs its listener and its
   connection body on a carrier loop of its own, and the post-release close runs
   under `Runtime.runFresh`, so the caller has a loop of its own while the
@@ -538,9 +548,9 @@ peer's absence.
   handshake `PING`, and answered the `PONG` before the public start returned;
   the peer's serving loop is independent of the caller's, so the release of the
   caller's loop is the only loop state the post-release call sees.
-- **When:** the caller invokes `Client.close` once on that client.
+- **When:** the caller invokes `Connection.close` once on that connection.
 - **Then:** that call's own result is the typed transport closed cause,
-  `ClientError.transport (OperationError.transport LeanIn.Net.Error.closed)`
+  `ConnectionError.transport (OperationError.transport LeanIn.Net.Error.closed)`
   (`released-close-closed`). The relation names the exact constructors, so a
   session phase refusal after a peer close, or a transport io failure, does not
   satisfy it.
@@ -559,9 +569,10 @@ The `worker-local` selector runs the five WC2 sub-scenarios. Its actor is a
 NATS application with two distinct worker lanes, worker A and worker B: each
 lane has its own executor and its own `Runtime.withCarrierLoop` loop driven by
 `Runtime.runOn` on its own dedicated OS thread, together with a harness task
-context that has no owner lane. The boundary is public `Client.startOn` with an
-executor, the public `Client` operations (`publish`, `flush`, `close`,
-`subscribe`, `request`), public `Subscription.next`/`tryNext`, the worker lane
+context that has no owner lane. The boundary is public `Connection.startOn` with an
+executor, the public `Connection` operations (`flush`, `close`) and public
+`Client` operations (`publish`, `subscribe`, `request`), public
+`Subscription.next`/`tryNext`, the worker lane
 on which a step runs, and a controlled loopback peer's accepted-connection and
 parsed-command log. The peer binds an OS-selected loopback port, accepts
 several concurrent connections, sends the greeting, parses `CONNECT`, `PING`,
@@ -572,15 +583,15 @@ No scenario reaches an external network or uses a wall-clock assertion.
 ### WC2a — one connection per worker, second live start refused
 
 - **Actor:** a NATS application on worker A and worker B; each lane starts one
-  public client with `Client.startOn e config`, and worker A attempts a second
+  public connection and client handle with `Connection.startOn e config`, and worker A attempts a second
   live start on its own executor.
-- **Boundary:** public `Client.startOn` with an executor and public
-  `Client.flush`; the controlled loopback peer records accepted connections
+- **Boundary:** public `Connection.startOn` with an executor and public
+  `Connection.flush`; the controlled loopback peer records accepted connections
   and parsed commands against their connection ids.
 - **Given:** the peer is listening; worker A and worker B each have an executor
   and carrier loop on their own OS thread.
-- **When:** worker A starts a client, then calls `Client.startOn` on worker A a
-  second time while the first client is live and not closed; worker B starts
+- **When:** worker A starts a connection, then calls `Connection.startOn` on worker A a
+  second time while the first connection is live and not closed; worker B starts
   its client; each accepted worker issues one public `flush`.
 - **Then:** the peer accepted exactly two connections in total, one per worker
   (`wc2a-one-connection-per-worker`), with worker A's flush `PING` parsed on
@@ -605,8 +616,8 @@ flushes on their own connections.
 - **Actor:** a NATS application with worker A owning a started client and
   worker B issuing a public client operation on that handle from worker B's
   lane.
-- **Boundary:** public `Client.publish` and `Client.flush` on worker A's client
-  handle, and the peer's ordered parsed-command log.
+- **Boundary:** public `Client.publish` and `Connection.flush` on worker A's
+  connection, and the peer's ordered parsed-command log.
 - **Given:** worker A has started its client and completed the handshake;
   worker A issues an on-worker control `publish` to a unique subject and a
   `flush`, and the peer log barrier shows that control `PUB` parsed on worker
@@ -637,10 +648,10 @@ the off-worker absence.
 - **Boundary:** public `Client.subscribe`, public `Subscription.tryNext` and
   `Subscription.next`, and the controlled peer's parsed `SUB`, scripted `MSG`
   and `UNSUB` log.
-- **Given:** worker A starts its client and subscribes to a subject through
+- **Given:** worker A starts its connection and client handle and subscribes to a subject through
   public `Client.subscribe`; the peer parses the `SUB` with the returned sid,
   sends one `MSG` for that subject and payload, and answers a worker A
-  `Client.flush` with `PONG` so the delivery is in the subscription mailbox.
+  `Connection.flush` with `PONG` so the delivery is in the subscription mailbox.
 - **When:** worker B calls public `Subscription.tryNext` on worker A's
   subscription handle from worker B's lane.
 - **Then:** the off-worker `tryNext` returns `.error .wrongWorker`; worker A's
@@ -689,17 +700,17 @@ on-worker control shows the publish path is live on worker A's connection.
 
 ### WC2e — executor-taking start and typed worker-refusal vocabulary
 
-- **Actor:** a NATS application checking the public surface of the client
+- **Actor:** a NATS application checking the public surface of the connection
   source that WC2a-WC2d use.
-- **Boundary:** the public declarations in `NatsTransport/LeanIn/Client.lean`:
-  `Client.startOn` taking a `LeanIn.Runtime.Executor cap`,
-  `Client.Testing.startWithFetchClock` and `startWithRecoveryClock` taking that
-  executor, and the `ClientError` constructors `workerUnbound`, `wrongWorker`
+- **Boundary:** the public declarations in `NatsTransport/LeanIn/Connection.lean`:
+  `Connection.startOn` taking a `LeanIn.Runtime.Executor cap`,
+  `Connection.Testing.startWithFetchClock` and `startWithRecoveryClock` taking that
+  executor, and the `ConnectionError` constructors `workerUnbound`, `wrongWorker`
   and `connectionExists`.
-- **Given:** the client source under the package directory.
+- **Given:** the connection source under the package directory.
 - **When:** the selector checks the declarations and confirms no old-signature
   `def start (` remains.
-- **Then:** `Client.startOn` with an executor and both executor-taking testing
+- **Then:** `Connection.startOn` with an executor and both executor-taking testing
   starts exist, no old-signature start remains
   (`wc2e-executor-start-surface`), and the three worker-refusal constructors
   are declared (`wc2e-typed-refusal-vocabulary`).
@@ -718,3 +729,73 @@ on-worker control shows the publish path is live on worker A's connection.
 start and three typed refusals; pinning their presence on the public source
 separates the new vocabulary from the existing start boundary that carries the
 red behavioral relations of WC2a-WC2d.
+
+## CH1 — Client handle defaults layer over each call and stay independent
+
+- **Actor:** a NATS application on dedicated worker lanes that creates public
+  `Client` handles with `Connection.client connection config` and uses their
+  `Client.publish`, `Client.request`, `Client.subscribe`, `Subscription.next`,
+  `Subscription.tryNext` and `Connection.flush` operations against one real
+  loopback `nats-server` 2.15.3 or one controlled loopback peer.
+- **Boundary:** public `Connection.startOn`, `Connection.client`, `Client.config`,
+  `Client.publish`, `Client.request`, `Client.subscribe`, `Subscription.subject`,
+  `Subscription.next`, `Subscription.tryNext` and `Connection.flush`; the
+  broker's own debug/trace log names the parsed `SUB`, `PUB` and `HPUB` rows,
+  and the controlled loopback peer records every parsed command, connection end
+  and scripted `MSG` with its connection id.
+- **Given:** the broker or peer is reachable on loopback. For the header merge
+  checks, a publisher and a caller handle carry default headers with fields
+  `(A,1)`, `(B,2)`, `(A,3)`, `(c,4)` and the calls pass header block `(A,9)`,
+  `(b,8)`, `(A,7)`; the request is delivered to a responder subscribed on the
+  service subject. For the timeout check, one handle has
+  `defaultRequestTimeoutMs := 0`, the controlled peer receives a request and
+  never answers, and a request with `timeoutMs := some 5000` is answered by a
+  scripted `MSG` on the reply inbox the peer parsed. For the subscription-options
+  check, one handle has `defaultSubscriptionOptions := { queueCapacity := 1,
+  queuePolicy := .dropNewest }` and subscribes with no options, a second handle
+  subscribes with `options := some { queueCapacity := 4 }`, and the peer sends
+  two scripted `MSG` frames to each subscription's subject and returned sid. For
+  the subject-prefix check, a handle has `subjectPrefix := some "pre"` and a
+  responder subscribes on `pre.svc`. For the independence check, two handles
+  over one connection carry distinct default headers (`X: A` with prefix `a`,
+  `X: B` with prefix `b`) while a subscriber on another connection is
+  subscribed to `a.x` and `b.x`.
+- **When:** the application publishes `x` through each configured handle,
+  issues the request through the default-header caller handle and a responder
+  publishes its answer on the request's reply subject, issues the timeout
+  default request and its override request, subscribes with the configured
+  default and override option sets and flushes the connection, publishes and
+  subscribes and requests through the prefixed handle, and publishes `x`
+  through each independent handle; it then reads each subscriber's deliveries
+  and try-next result and the broker or peer records for the exact subjects and
+  sids.
+- **Then:** the publisher's delivered `Nats.Msg.headers` equals the structured
+  statusless block with ordered fields `(B,2)`, `(c,4)`, `(A,9)`, `(b,8)`,
+  `(A,7)` with subject and payload bound to the publish
+  (`ch1-publish-default-header-merge`); the responder's delivered request
+  carries the same merged structured block and the responder's reply on the
+  parsed reply subject settles the caller's request with the reply bytes and
+  that same inbox (`ch1-request-default-header-merge`); the default timeout 0
+  request settles as `.ok (.error .timeout)` while the peer has parsed its
+  subject and payload, and the `timeoutMs := some 5000` request settles as
+  `.ok (.ok msg)` with the scripted reply bound to its parsed inbox
+  (`ch1-default-request-timeout`); the cap-1 `.dropNewest` subscription returns
+  the first scripted message and then `.empty` from `tryNext` while the override
+  subscription returns both messages in order, with peer `SUB`/`MSG` rows bound
+  to each subject and sid (`ch1-subscription-options-default`); the prefixed
+  subscription reports subject `pre.y` and the broker parses that `SUB`, the
+  publish is parsed on `pre.x`, and the request is parsed on `pre.svc` on the
+  same connection, delivered to the `pre.svc` responder and settled with the
+  reply bytes on the reply inbox (`ch1-subject-prefix-application-subjects`);
+  and each handle's delivery has its own subject and exact default header block
+  with no cross-bleed, both handles' `Client.config` fields match their own
+  defaults, and both subscriptions remain bound on the subscriber connection
+  (`ch1-independent-client-defaults`).
+
+**Why:** a handle's immutable defaults are what let one connection serve many
+short-lived callers without each call restating its headers, timeout, options
+or subject scope. Binding the delivered structured header block to the exact
+merge order, the timeout to its own call, the queue bound to the option set,
+the wire subjects to the prefix, and each delivery to its own handle's defaults
+distinguishes a shared mutable configuration or a case-folded merge from
+per-handle defaults that layer over each call and stay independent.

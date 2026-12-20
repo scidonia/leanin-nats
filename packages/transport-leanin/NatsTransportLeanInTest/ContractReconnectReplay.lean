@@ -5,10 +5,11 @@ import Http.WebSocket.Handshake
 /-!
 # The LeanIn client's reconnect and replay contract
 
-The `L5` contract drives one public client through an established loss and a
-replacement on each of the four carriers the package builds: `tcp`, `tls`,
-`ws` and `wss`. Each case starts the client on its worker's executor through
-`Client.Testing.startWithRecoveryClock e config recovery`, establishes a
+The `L5` contract drives one public connection through an established loss and
+a replacement on each of the four carriers the package builds: `tcp`, `tls`,
+`ws` and `wss`. Each case starts the connection on its worker's executor through
+`Connection.Testing.startWithRecoveryClock e config recovery`, creates a
+`Client` handle on that connection, establishes a
 retained subscription, completes the
 initial flush, starts a second public flush, lets the peer observe that flush's
 `PING`, withholds the `PONG` and drops the carrier, and awaits the second
@@ -19,8 +20,8 @@ replacement that ends before its greeting, and a later replacement that greets,
 parses the retained `SUB`, the buffered `PUB` and the queued flush's `PING`, and
 answers it so the final public flush completes.
 
-The only clock the client reads for recovery is the case's
-`Client.Testing.RecoveryClock`: its `nowMs` is the fixture's virtual reading,
+The only clock the connection reads for recovery is the case's
+`Connection.Testing.RecoveryClock`: its `nowMs` is the fixture's virtual reading,
 its retry waits park until the driver releases them, and its jitter sample is
 zero. Every case configures `connectTimeoutMs` as a non-firing transport guard
 far beyond any run, so no live-clock preface bound or greeting deadline can
@@ -28,7 +29,7 @@ expire while a case executes. Harness wall-clock bounds only keep a missing
 peer from hanging the run; they are never the behavior under test, and a
 timeout is never an expected red or a result assertion.
 
-Every observation is a public `Client` result or a parsed command from the
+Every observation is a public `Connection`/`Client` result or a parsed command from the
 case's one loopback listener. The listener's trace is tagged with the accepted
 connection, so the retained `SUB`, its replayed copy and the replayed `PUB` are
 bound to the later replacement, and the failed replacement is required to have
@@ -70,8 +71,8 @@ private def relation (tag name : String) (holds : Bool) (detail : String) : Rela
 
 /-- Reveal a client computation's typed failure as its `Except` value. -/
 private def captureClient {α : Type}
-    (a : Task.EAsync Nats.Transport.LeanIn.ClientError α) :
-    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.ClientError α) :=
+    (a : Task.EAsync Nats.Transport.LeanIn.ConnectionError α) :
+    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.ConnectionError α) :=
   ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
 private def liftIOAsync {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
@@ -130,7 +131,7 @@ gate. Jitter is zero, and a replacement greeting deadline parks on the second
 gate, so a replacement is decided by its peer's `INFO` or its close. The
 channel's live transport bound above is not this clock. -/
 private def Gates.clock (gates : Gates) :
-    Nats.Transport.LeanIn.Client.Testing.RecoveryClock :=
+    Nats.Transport.LeanIn.Connection.Testing.RecoveryClock :=
   { nowMs := gates.virtualMs.get
     sleep := fun duration =>
       if duration < Std.Time.Millisecond.Offset.ofNat 3000 then
@@ -189,31 +190,37 @@ private def renderPayload (payload : Option ByteArray) : String :=
 connection-tagged trace. -/
 private def caseBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     (tag : String) (subject : String) (payload : ByteArray)
-    (peer : ReconnectPeer) (gates : Gates) (config : Nats.Transport.LeanIn.Config) :
+    (peer : ReconnectPeer) (gates : Gates)
+    (config : Nats.Transport.LeanIn.Connection.Config) :
     Task.EAsync IO.Error (List Relation) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let _ ← Task.MonadAsync.spawn (peer.serve hooks clock)
   match ← captureClient
-      (Nats.Transport.LeanIn.Client.Testing.startWithRecoveryClock
+      (Nats.Transport.LeanIn.Connection.Testing.startWithRecoveryClock
         executor config gates.clock) with
   | .error error =>
-    throw (IO.userError s!"the public Client.startOn failed: {error.message}")
-  | .ok client => do
+    throw (IO.userError s!"the public Connection.startOn failed: {error.message}")
+  | .ok connection => do
+    let client ← match ← captureClient
+        (Nats.Transport.LeanIn.Connection.client connection {}) with
+      | .ok client => pure client
+      | .error error =>
+        throw (IO.userError s!"the public Connection.client failed: {error.message}")
     match ← captureClient (Nats.Transport.LeanIn.Client.subscribe client subject) with
     | .error error =>
       throw (IO.userError s!"the public Client.subscribe failed: {error.message}")
     | .ok _subscription => do
       -- The first caller flush completes the initial session's handshake and
       -- proves the retained subscription reached the peer.
-      match ← captureClient (Nats.Transport.LeanIn.Client.flush client 5000) with
+      match ← captureClient (Nats.Transport.LeanIn.Connection.flush connection 5000) with
       | .error error =>
-        throw (IO.userError s!"the initial public Client.flush failed: {error.message}")
+        throw (IO.userError s!"the initial public Connection.flush failed: {error.message}")
       | .ok () => do
         -- The second flush is the loss barrier: the peer withholds its PONG and
         -- drops the carrier after parsing that flush's PING.
         let barrier ← Task.MonadAsync.spawn
-          (captureClient (Nats.Transport.LeanIn.Client.flush client 5000))
+          (captureClient (Nats.Transport.LeanIn.Connection.flush connection 5000))
         match ← awaitHandle clock 15000 barrier with
         | none =>
           throw (IO.userError "the loss-barrier flush did not settle within 15000 ms")
@@ -240,7 +247,7 @@ private def caseBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap
               relation tag "publish-accepted" true
                 "the public Client.publish accepted the publication after the established loss"
             let finalFlush ← Task.MonadAsync.spawn
-              (captureClient (Nats.Transport.LeanIn.Client.flush client 5000))
+              (captureClient (Nats.Transport.LeanIn.Connection.flush connection 5000))
             gates.releaseRetry
             gates.releaseRetry
             let flushRelation ←
@@ -252,12 +259,12 @@ private def caseBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap
               | some (.ok (.ok ())) =>
                 pure
                   (relation tag "final-flush-succeeds" true
-                    "the public Client.flush completed after the replacement's replay")
+                    "the public Connection.flush completed after the replacement's replay")
               | some (.ok (.error error)) =>
                 pure
                   (relation tag "final-flush-succeeds" false
-                    s!"the final public Client.flush failed: {error.message}")
-            let closeOutcome ← captureClient (Nats.Transport.LeanIn.Client.close client)
+                    s!"the final public Connection.flush failed: {error.message}")
+            let closeOutcome ← captureClient (Nats.Transport.LeanIn.Connection.close connection)
             let observed ← liftIOAsync peer.observation
             let commands := observed.commands
             let initialSub := commands.find? fun command =>
@@ -306,7 +313,7 @@ named subject {repr subject} with payload {renderPayload (some payload)}"
             | .error error =>
               if relations.all (fun relation => relation.holds) then
                 throw (IO.userError
-                  s!"the public Client.close failed after the replay: {error.message}")
+                  s!"the public Connection.close failed after the replay: {error.message}")
               else pure relations
             | .ok () => pure relations
 
@@ -348,7 +355,7 @@ private def runCase (c : Case) : IO UInt32 := do
           | .tls => .tls "127.0.0.1" peer.port { caFile := some cert } 65536
           | .ws => .ws "127.0.0.1" peer.port
           | .wss => .wss "127.0.0.1" peer.port { caFile := some cert }
-        let config : Nats.Transport.LeanIn.Config :=
+        let config : Nats.Transport.LeanIn.Connection.Config :=
           { endpoint := endpoint, connectTimeoutMs := liveConnectTimeoutMs }
         try
           let outcome ← Runtime.runOn loop executor

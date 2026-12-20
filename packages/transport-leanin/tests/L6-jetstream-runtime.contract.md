@@ -120,7 +120,7 @@ behavior.
   with `PONG`, so the delivery is queued before the first bounded read. The
   supplied `Runtime.Clock` fires its first `schedule` synchronously, and
   `nowMs` is the fixed reading `pure 0`; no live clock is consulted for the
-  heartbeat timeout. Client start, flush and the runtime polling are fixture
+  heartbeat timeout. Connection start, flush and the runtime polling are fixture
   setup only, and no relation depends on their elapsed time.
 - **When:** the caller invokes the Flow implementation once.
 - **Then:** `c1d-flow-timeout-recovered` reports a clean return rather than a
@@ -209,7 +209,7 @@ reported emptiness after the end.
 - **Boundary:** that public adapter call, its public `Client.fetch`
   operations, and the parsed request, delivery, result and settlement events on
   one controlled-peer connection.
-- **Given:** the handshake is complete; `Client.startOn e config` uses
+- **Given:** the handshake is complete; `Connection.startOn e config` uses
   `inboxId := "l6pull"`; `Pull.Config` has explicit acknowledgements,
   `window := 1`, and an absolute deadline 5000 ms in the future; the adapter
   arguments are stream `SERVICE` and consumer `pull-worker`. The peer has two
@@ -287,7 +287,7 @@ scenario does not claim broker redelivery or storage behavior.
   client per adapter run, invoking public `Flow.run`, `Pull.run` and `Push.run`
   once each in sequence.
 - **Boundary:** those public adapter invocations, the driver's public
-  `Client.request`, `Client.publish` and `Client.flush` calls, and the loopback
+  `Client.request`, `Client.publish` and `Connection.flush` calls, and the loopback
   `nats-server` 2.15.3 JetStream broker's parsed debug/trace log and
   `CONSUMER.INFO` responses.
 - **Given:** one loopback server with JetStream, a temporary store, config and

@@ -11,8 +11,9 @@ import Nats.JetStream.Fetch.Json
 # The `transport-leanin` client contract driver
 
 Each selector is one behavior contract at the public client boundary: a caller
-builds a `Nats.Transport.LeanIn.Config`, calls `Nats.Transport.LeanIn.Client.startOn`
-and reads the typed result. The `tcp` selector drives the accepted plaintext
+builds a `Nats.Transport.LeanIn.Connection.Config`, calls
+`Nats.Transport.LeanIn.Connection.startOn`, creates a `Client` handle on that
+connection, and reads the typed result. The `tcp` selector drives the accepted plaintext
 route against a real loopback `nats-server` 2.15.3, the plaintext control, one
 controlled peer that withholds the handshake `PONG`, and one controlled peer
 that accepts and never greets. The `tls` selector drives the same startup
@@ -400,9 +401,47 @@ private def generateCertificate (directory : System.FilePath) :
 /-- Reveal a client computation's typed failure as its `Except` value on the
 driver's `IO.Error` channel. -/
 private def captureClient {α : Type}
-    (a : Task.EAsync Nats.Transport.LeanIn.ClientError α) :
-    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.ClientError α) :=
+    (a : Task.EAsync Nats.Transport.LeanIn.ConnectionError α) :
+    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.ConnectionError α) :=
   ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+
+/-- A worker-bound connection and its short-lived client handle. -/
+private structure ClientSession where
+  connection : Nats.Transport.LeanIn.Connection
+  client : Nats.Transport.LeanIn.Client
+
+private instance : Coe ClientSession Nats.Transport.LeanIn.Client :=
+  ⟨fun session => session.client⟩
+
+private instance : Coe ClientSession Nats.Transport.LeanIn.Connection :=
+  ⟨fun session => session.connection⟩
+
+private def startSession {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
+    (config : Nats.Transport.LeanIn.Connection.Config := {}) :
+    Task.EAsync Nats.Transport.LeanIn.ConnectionError ClientSession := do
+  let connection ← Nats.Transport.LeanIn.Connection.startOn executor config
+  let client ← Nats.Transport.LeanIn.Connection.client connection {}
+  pure { connection, client }
+
+private def startSessionWithFetchClock {cap : Nat}
+    (executor : Sched.Executor LeanIn.Task.Item cap)
+    (config : Nats.Transport.LeanIn.Connection.Config)
+    (fetchClock : LeanIn.Runtime.Clock) :
+    Task.EAsync Nats.Transport.LeanIn.ConnectionError ClientSession := do
+  let connection ← Nats.Transport.LeanIn.Connection.Testing.startWithFetchClock
+    executor config fetchClock
+  let client ← Nats.Transport.LeanIn.Connection.client connection {}
+  pure { connection, client }
+
+private def startSessionWithRecoveryClock {cap : Nat}
+    (executor : Sched.Executor LeanIn.Task.Item cap)
+    (config : Nats.Transport.LeanIn.Connection.Config)
+    (recovery : Nats.Transport.LeanIn.Connection.Testing.RecoveryClock) :
+    Task.EAsync Nats.Transport.LeanIn.ConnectionError ClientSession := do
+  let connection ← Nats.Transport.LeanIn.Connection.Testing.startWithRecoveryClock
+    executor config recovery
+  let client ← Nats.Transport.LeanIn.Connection.client connection {}
+  pure { connection, client }
 
 /-- Stop the runtime loop for cleanup. A stopped loop that reports a failure is a
 setup failure with its scenario tag, never a cleanup detail to drop. -/
@@ -767,28 +806,29 @@ private def sleepMs (clock : Runtime.Clock) (milliseconds : Nat) :
     Task.EAsync IO.Error Unit :=
   Task.EAsync.ofAsync (Runtime.Time.sleep clock (Std.Time.Millisecond.Offset.ofNat milliseconds))
 
-/-- The result of one public `Client.startOn` attempt: the client it handed back is
-closed again, so `ok` means the handshake completed and the release succeeded. -/
+/-- The result of one public `Connection.startOn` attempt: the connection it
+handed back is closed again, so `ok` means the handshake completed and the
+release succeeded. -/
 private def attempt {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
-    (config : Nats.Transport.LeanIn.Config) :
-    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.ClientError Unit) := do
-  match ← captureClient (Nats.Transport.LeanIn.Client.startOn executor config) with
+    (config : Nats.Transport.LeanIn.Connection.Config) :
+    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.ConnectionError Unit) := do
+  match ← captureClient (Nats.Transport.LeanIn.Connection.startOn executor config) with
   | .error error => pure (.error error)
-  | .ok client =>
-    match ← captureClient (Nats.Transport.LeanIn.Client.close client) with
+  | .ok connection =>
+    match ← captureClient (Nats.Transport.LeanIn.Connection.close connection) with
     | .error error => pure (.error error)
     | .ok () => pure (.ok ())
 
 /-- Render an attempt's result for a detail line. -/
-private def renderAttempt : Except Nats.Transport.LeanIn.ClientError Unit → String
-  | .ok () => "the client started and released"
-  | .error error => s!"the client refused the attempt: {error.message}"
+private def renderAttempt : Except Nats.Transport.LeanIn.ConnectionError Unit → String
+  | .ok () => "the connection started and released"
+  | .error error => s!"the connection refused the attempt: {error.message}"
 
 /-! ## `C1/TCP` and `C1/TLS` — the accepted routes -/
 
 /-- The relations the accepted plaintext route states: the caller's start and
 release both succeeded, and the broker parsed the `CONNECT` the handshake sent. -/
-private def c1TcpRelations (result : Except Nats.Transport.LeanIn.ClientError Unit)
+private def c1TcpRelations (result : Except Nats.Transport.LeanIn.ConnectionError Unit)
     (rows : List TraceRow) : List Relation :=
   [ { name := "start-succeeds", holds := result.isOk,
       detail := renderAttempt result },
@@ -798,7 +838,7 @@ private def c1TcpRelations (result : Except Nats.Transport.LeanIn.ClientError Un
 /-- The relations the accepted direct-TLS route states: the caller's start and
 release both succeeded, the broker's trace parsed the `CONNECT`, and on that
 same accepted connection the TLS handshake completed first. -/
-private def c1TlsRelations (result : Except Nats.Transport.LeanIn.ClientError Unit)
+private def c1TlsRelations (result : Except Nats.Transport.LeanIn.ConnectionError Unit)
     (rows : List TraceRow) : List Relation :=
   let connectRow := rows.find? TraceRow.connect
   let bound := match connectRow with
@@ -871,16 +911,16 @@ returned client stays open: the caller holds the connection across the held
 `PONG`, observes the peer's recorded response, and releases it as cleanup. -/
 private def startRecorded {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     (note : String → IO Unit)
-    (config : Nats.Transport.LeanIn.Config) :
+    (config : Nats.Transport.LeanIn.Connection.Config) :
     Task.EAsync IO.Error
-      (Except Nats.Transport.LeanIn.ClientError Nats.Transport.LeanIn.Client) := do
-  match ← captureClient (Nats.Transport.LeanIn.Client.startOn executor config) with
+      (Except Nats.Transport.LeanIn.ConnectionError Nats.Transport.LeanIn.Connection) := do
+  match ← captureClient (Nats.Transport.LeanIn.Connection.startOn executor config) with
   | .error error =>
     Task.EAsync.ofAsync (Task.Async.ofIO (note "start failed"))
     pure (.error error)
-  | .ok client =>
+  | .ok connection =>
     Task.EAsync.ofAsync (Task.Async.ofIO (note "start returned"))
-    pure (.ok client)
+    pure (.ok connection)
 
 /-- The held-`PONG` observation relation: neither start outcome appears in the
 log read 100 ms into the hold. -/
@@ -945,7 +985,7 @@ recorded `PONG` event, and then the returned client's release before the
 ordered event sequence is read. -/
 private def c2Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     (peer : NatsTransportLeanInTest.ClientPeers.PeerView)
-    (config : Nats.Transport.LeanIn.Config) (pongEvent : String)
+    (config : Nats.Transport.LeanIn.Connection.Config) (pongEvent : String)
     (required causalTokens : List String) :
     Task.EAsync IO.Error (List Relation) := do
   let orderedRelation : List String → Relation := fun after =>
@@ -987,20 +1027,20 @@ private def c2Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
         throw (IO.userError s!"the peer recorded no {pongEvent} within 5000 ms of the \
 PONG gate being opened")
       | some _ =>
-        -- The outer match already observed the successful public `Client.startOn`
-        -- outcome that produced this client, so the relation is decided there.
+        -- The outer match already observed the successful public `Connection.startOn`
+        -- outcome that produced this connection, so the relation is decided there.
         -- The release is cleanup and says nothing about start, but a release
         -- that fails is a setup failure rather than a detail to drop.
-        match ← captureClient (Nats.Transport.LeanIn.Client.close client) with
+        match ← captureClient (Nats.Transport.LeanIn.Connection.close client) with
         | .error error =>
-          throw (IO.userError s!"C2 cleanup: the established client could not be closed \
+          throw (IO.userError s!"C2 cleanup: the established connection could not be closed \
 after the PONG gate was released: {error.message}")
         | .ok () =>
           let after ← Task.EAsync.ofAsync (Task.Async.ofIO peer.log.read)
           pure
             [ pendingRelation before,
               { name := "c2-start-succeeds", holds := true,
-                detail := "the public Client.startOn returned the established client after the \
+                detail := "the public Connection.startOn returned the established connection after the \
 PONG gate was released" },
               orderedRelation after ]
 
@@ -1051,7 +1091,7 @@ private def scenarioC2Tls : IO (List Relation) := do
 /-- What one no-greeting attempt observed. -/
 private structure SilentOutcome where
   /-- The start result; a failure is the expected shape. -/
-  result : Except Nats.Transport.LeanIn.ClientError Unit
+  result : Except Nats.Transport.LeanIn.ConnectionError Unit
   /-- How long the start call took, in monotonic milliseconds. -/
   elapsedMs : Nat
   /-- Whether the peer's accepted socket ended within the absolute bound. -/
@@ -1065,21 +1105,21 @@ private structure SilentOutcome where
 by the same absolute instant as the start call, and record both. -/
 private def silentBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     (peer : NatsTransportLeanInTest.ClientPeers.SilentPeer)
-    (config : Nats.Transport.LeanIn.Config) (timeoutMs : Nat) :
+    (config : Nats.Transport.LeanIn.Connection.Config) (timeoutMs : Nat) :
     Task.EAsync IO.Error SilentOutcome := do
   let hooks ← Task.EAsync.ofAsync (Task.Async.ofIO Runtime.Hooks.new)
   let clock := Runtime.Clock.live hooks
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
   let began ← Task.EAsync.ofAsync (Task.Async.ofIO IO.monoMsNow)
-  let start ← captureClient (Nats.Transport.LeanIn.Client.startOn executor config)
+  let start ← captureClient (Nats.Transport.LeanIn.Connection.startOn executor config)
   let ended ← Task.EAsync.ofAsync (Task.Async.ofIO IO.monoMsNow)
-  let result : Except Nats.Transport.LeanIn.ClientError Unit :=
+  let result : Except Nats.Transport.LeanIn.ConnectionError Unit :=
     match start with
     | .ok _ => .ok ()
     | .error error => .error error
   match start with
-  | .ok client =>
-    let _ ← captureClient (Nats.Transport.LeanIn.Client.close client)
+  | .ok connection =>
+    let _ ← captureClient (Nats.Transport.LeanIn.Connection.close connection)
     pure ()
   | .error _ => pure ()
   let absolute := began + timeoutMs + 250
@@ -1144,7 +1184,7 @@ private def liftIOAsync {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
 /-- One bounded `Subscription.next` observation: `none` the bound expired. -/
 private abbrev NextOutcome :=
   Except IO.Error
-    (Except Nats.Transport.LeanIn.ClientError (Option Nats.Msg))
+    (Except Nats.Transport.LeanIn.ConnectionError (Option Nats.Msg))
 
 /-- Await one `Subscription.next` under a bound. -/
 private def nextWithin (clock : Runtime.Clock) (milliseconds : Nat)
@@ -1192,14 +1232,14 @@ private def renderNext : Option NextOutcome → String
 /-- One bounded `nextEvent` observation. -/
 private abbrev EventOutcome :=
   Except IO.Error
-    (Except Nats.Transport.LeanIn.ClientError (Option Nats.Event))
+    (Except Nats.Transport.LeanIn.ConnectionError (Option Nats.Event))
 
 /-- Await one `nextEvent` under a bound. -/
 private def eventWithin (clock : Runtime.Clock) (milliseconds : Nat)
-    (client : Nats.Transport.LeanIn.Client) :
+    (connection : Nats.Transport.LeanIn.Connection) :
     Task.EAsync IO.Error (Option EventOutcome) := do
   let handle ← Task.MonadAsync.spawn
-    (captureClient (Nats.Transport.LeanIn.Client.nextEvent client))
+    (captureClient (Nats.Transport.LeanIn.Connection.nextEvent connection))
   awaitHandle clock milliseconds handle
 
 /-- Render one bounded event observation. -/
@@ -1222,20 +1262,26 @@ private partial def awaitPeerLog (clock : Runtime.Clock) (events : IO (List Stri
   sleepMs clock 10
   awaitPeerLog clock events accept deadlineNs
 
-/-- Start one public client, reporting a refused start as a scenario failure. -/
+/-- Start one public connection and client handle, reporting a refused start as a
+scenario failure. -/
 private def startClient {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
-    (config : Nats.Transport.LeanIn.Config) :
-    Task.EAsync IO.Error Nats.Transport.LeanIn.Client := do
-  match ← captureClient (Nats.Transport.LeanIn.Client.startOn executor config) with
-  | .ok client => pure client
+    (config : Nats.Transport.LeanIn.Connection.Config) :
+    Task.EAsync IO.Error ClientSession := do
+  match ← captureClient (Nats.Transport.LeanIn.Connection.startOn executor config) with
   | .error error =>
-    throw (IO.userError s!"the public Client.startOn failed: {error.message}")
+    throw (IO.userError s!"the public Connection.startOn failed: {error.message}")
+  | .ok connection =>
+    match ← captureClient (Nats.Transport.LeanIn.Connection.client connection {}) with
+    | .error error =>
+      throw (IO.userError s!"the public Connection.client failed: {error.message}")
+    | .ok client => pure { connection, client }
 
 /-- Subscribe through the public boundary. -/
 private def subscribeClient (client : Nats.Transport.LeanIn.Client)
     (subject : String) (options : Nats.Options := {}) :
     Task.EAsync IO.Error Nats.Transport.LeanIn.Subscription := do
-  match ← captureClient (Nats.Transport.LeanIn.Client.subscribe client subject options) with
+  match ← captureClient
+      (Nats.Transport.LeanIn.Client.subscribe client subject (some options)) with
   | .ok subscription => pure subscription
   | .error error =>
     throw (IO.userError s!"the public Client.subscribe failed: {error.message}")
@@ -1246,7 +1292,7 @@ private def subscribeGroupedClient (client : Nats.Transport.LeanIn.Client)
     (subject group : String) (options : Nats.Options := {}) :
     Task.EAsync IO.Error Nats.Transport.LeanIn.Subscription := do
   match ← captureClient
-      (Nats.Transport.LeanIn.Client.subscribe client subject options (some group)) with
+      (Nats.Transport.LeanIn.Client.subscribe client subject (some options) (some group)) with
   | .ok subscription => pure subscription
   | .error error =>
     throw (IO.userError s!"the public Client.subscribe failed: {error.message}")
@@ -1270,13 +1316,14 @@ private def unsubscribeClient (client : Nats.Transport.LeanIn.Client)
   | .error error =>
     throw (IO.userError s!"the public Client.unsubscribe failed: {error.message}")
 
-/-- Close a client as cleanup, reporting a refused close as a scenario failure. -/
-private def closeClient (client : Nats.Transport.LeanIn.Client) :
+/-- Close a connection as cleanup, reporting a refused close as a scenario
+failure. -/
+private def closeClient (client : ClientSession) :
     Task.EAsync IO.Error Unit := do
-  match ← captureClient (Nats.Transport.LeanIn.Client.close client) with
+  match ← captureClient (Nats.Transport.LeanIn.Connection.close client) with
   | .ok () => pure ()
   | .error error =>
-    throw (IO.userError s!"the public Client.close failed: {error.message}")
+    throw (IO.userError s!"the public Connection.close failed: {error.message}")
 
 /-- Run one action on a worker lane, reporting a raised failure as the scenario
 failure it is. -/
@@ -1286,9 +1333,10 @@ private def laneRun {α : Type} (lane : WorkerLane) (tag : String)
   | .ok value => pure value
   | .error error => throw (IO.userError s!"{tag}: {error}")
 
-/-- Start one public client on a worker lane with that lane's executor. -/
+/-- Start one public connection and client handle on a worker lane with that
+lane's executor. -/
 private def laneStart (lane : WorkerLane) (tag : String)
-    (config : Nats.Transport.LeanIn.Config) : IO Nats.Transport.LeanIn.Client :=
+    (config : Nats.Transport.LeanIn.Connection.Config) : IO ClientSession :=
   laneRun lane tag fun executor => startClient executor config
 
 /-- Subscribe through the public boundary on the client's own worker lane. -/
@@ -1304,9 +1352,9 @@ private def lanePublish (lane : WorkerLane) (tag : String)
     (payload : ByteArray) : IO Unit :=
   laneRun lane tag fun _ => publishClient client subject payload
 
-/-- Close a public client on its own worker lane. -/
+/-- Close a public connection on its own worker lane. -/
 private def laneClose (lane : WorkerLane) (tag : String)
-    (client : Nats.Transport.LeanIn.Client) : IO Unit :=
+    (client : ClientSession) : IO Unit :=
   laneRun lane tag fun _ => closeClient client
 
 /-- Await one bounded subscription read on the subscription's worker lane. -/
@@ -1322,15 +1370,16 @@ private def laneNext (lane : WorkerLane) (tag : String) (milliseconds : Nat)
 for a later step on that same lane. -/
 private abbrev RequestHandle :=
   Task.Task (Except IO.Error
-    (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult))
+    (Except Nats.Transport.LeanIn.ConnectionError Nats.RequestResult))
 
 private def laneSpawnRequest (lane : WorkerLane) (tag : String)
-    (client : Nats.Transport.LeanIn.Client) (subject : String)
+    (client : ClientSession) (subject : String)
     (payload : ByteArray) (timeoutMs : Nat) : IO RequestHandle :=
   laneRun lane tag fun _ => do
     let handle ← Task.MonadAsync.spawn
-      (captureClient (Nats.Transport.LeanIn.Client.request client subject payload timeoutMs))
-    match ← captureClient (Nats.Transport.LeanIn.Client.flush client 5000) with
+      (captureClient
+        (Nats.Transport.LeanIn.Client.request client subject payload (some timeoutMs)))
+    match ← captureClient (Nats.Transport.LeanIn.Connection.flush client 5000) with
     | .ok () => pure handle
     | .error error =>
       throw (IO.userError s!"{tag}: the request was not sent: {error.message}")
@@ -1339,7 +1388,7 @@ private def laneSpawnRequest (lane : WorkerLane) (tag : String)
 private def laneAwaitRequest (lane : WorkerLane) (tag : String) (milliseconds : Nat)
     (handle : RequestHandle) :
     IO (Option (Except IO.Error
-      (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult))) :=
+      (Except Nats.Transport.LeanIn.ConnectionError Nats.RequestResult))) :=
   laneRun lane tag fun _ => do
     let hooks ← liftIOAsync Runtime.Hooks.new
     let clock := Runtime.Clock.live hooks
@@ -1496,19 +1545,19 @@ private def c4Required : List String :=
 publish from that pause, release, and read the peer's parsed command order. -/
 private def c4Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     (peer : NatsTransportLeanInTest.ClientPeers.C4Peer)
-    (config : Nats.Transport.LeanIn.Config) :
+    (config : Nats.Transport.LeanIn.Connection.Config) :
     Task.EAsync IO.Error (List Relation) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
   let startHandle ← Task.MonadAsync.spawn
-    (captureClient (Nats.Transport.LeanIn.Client.startOn executor config))
+    (captureClient (startSession executor config))
   match ← awaitHandle clock 5000 startHandle with
   | none => throw (IO.userError "C4: the public start did not return")
   | some (.error error) => throw (IO.userError s!"C4: the public start raised {error}")
   | some (.ok (.error error)) =>
     throw (IO.userError s!"C4: the public start failed: {error.message}")
-  | some (.ok (.ok client)) => do
+  | some (.ok (.ok session)) => do
     -- The seam is armed only now, so the startup handshake stays outside it.
     liftIOAsync (setC4Mode "batch-and-hold")
     peer.sendPings
@@ -1516,11 +1565,11 @@ private def c4Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     match ← awaitPeerLog clock peer.events (fun entries => entries.contains "PONG") firstDeadline with
     | none => do
       liftIOAsync clearC4Mode
-      let _ ← captureClient (Nats.Transport.LeanIn.Client.close client)
+      let _ ← captureClient (Nats.Transport.LeanIn.Connection.close session)
       throw (IO.userError "C4: the peer never parsed the first PONG")
     | some _ => do
       let publishHandle ← Task.MonadAsync.spawn
-        (captureClient (Nats.Transport.LeanIn.Client.publish client
+        (captureClient (Nats.Transport.LeanIn.Client.publish session
           "l2.s2.c4.concurrent" "caller-marker".toUTF8))
       sleepMs clock 500
       liftIOAsync (setC4Mode "release")
@@ -1538,7 +1587,7 @@ private def c4Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
       | some (.ok (.error error)) =>
         throw (IO.userError s!"C4: the concurrent publish failed: {error.message}")
       | some (.ok (.ok ())) => do
-        closeClient client
+        closeClient session
         pure [ { name := "c4-no-interleave", holds := observed == c4Required,
                  detail := s!"the peer parsed {repr observed}; the required order is \
 {repr c4Required}" } ]
@@ -1600,7 +1649,7 @@ broker's parsed rows, and read each handle's exact FIFO. -/
 private def c5Body (endpoint : Nats.Transport.LeanIn.Endpoint) (broker : Broker) :
     IO (List Relation) := do
   withWorkerPair "C5" fun subscriberLane publisherLane => do
-    let config : Nats.Transport.LeanIn.Config :=
+    let config : Nats.Transport.LeanIn.Connection.Config :=
       { endpoint := endpoint, connectTimeoutMs := 5000 }
     let subscriber ← laneStart subscriberLane "C5 subscriber" config
     let target ← laneSubscribe subscriberLane "C5 target" subscriber "l2.s2.c5.target"
@@ -1723,7 +1772,7 @@ private structure QueueGroupIds where
 failure is an `IO` exception on the carrier step, not this channel, so the only
 value this read produces is the client's own typed result. -/
 private abbrev TryNextOutcome :=
-  Except Nats.Transport.LeanIn.ClientError
+  Except Nats.Transport.LeanIn.ConnectionError
     Nats.Transport.LeanIn.Subscription.TryNextResult
 
 /-- What one carrier-owned client observed: its identities, its two bounded
@@ -1890,7 +1939,7 @@ returned {renderTryNext a.grouped} and {renderTryNext b.grouped}" }
 private def queueGroupStartStep {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     (endpoint : Nats.Transport.LeanIn.Endpoint)
     (controlSubject : String) :
-    Task.EAsync IO.Error (Nats.Transport.LeanIn.Client ×
+    Task.EAsync IO.Error (ClientSession ×
       Nats.Transport.LeanIn.Subscription × Nats.Transport.LeanIn.Subscription) := do
   let client ← startClient executor { endpoint := endpoint, connectTimeoutMs := 5000 }
   let group ← subscribeGroupedClient client queueGroupSubject queueGroupName
@@ -2178,7 +2227,7 @@ header block, and read the delivered message and the broker's parsed `HPUB`. -/
 private def c16Body (endpoint : Nats.Transport.LeanIn.Endpoint) (broker : Broker) :
     IO (List Relation) := do
   withWorkerPair "C16" fun subscriberLane publisherLane => do
-    let config : Nats.Transport.LeanIn.Config :=
+    let config : Nats.Transport.LeanIn.Connection.Config :=
       { endpoint := endpoint, connectTimeoutMs := 5000 }
     let subscriber ← laneStart subscriberLane "C16 subscriber" config
     let subscription ← laneSubscribe subscriberLane "C16 subscriber" subscriber c16Subject
@@ -2249,7 +2298,7 @@ later message on the withdrawn subject and sid and require that the same queued
 handle does not hand it over. -/
 private def c6Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     (peer : NatsTransportLeanInTest.ClientPeers.C6Peer)
-    (config : Nats.Transport.LeanIn.Config) :
+    (config : Nats.Transport.LeanIn.Connection.Config) :
     Task.EAsync IO.Error (List Relation) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
@@ -2309,7 +2358,7 @@ private def c6Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
 {renderEvent barrier?}")
     let lateResult ← nextWithin clock 2000 queued
     let lateHolds := endedNext lateResult
-    let _ ← captureClient (Nats.Transport.LeanIn.Client.close client)
+    let _ ← captureClient (Nats.Transport.LeanIn.Connection.close client)
     pure
       [ { name := "c6-queued-prefix", holds := prefixHolds,
           detail := s!"the queued target returned {renderNext queuedFirst} after its \
@@ -2354,14 +2403,14 @@ private def isSlowConsumer (sid : String) (observed : Option EventOutcome) : Boo
 subscription and read the one nonempty delivery's pressure event. -/
 private def c14Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     (peer : NatsTransportLeanInTest.ClientPeers.C14Peer)
-    (config : Nats.Transport.LeanIn.Config) :
+    (config : Nats.Transport.LeanIn.Connection.Config) :
     Task.EAsync IO.Error (List Relation) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
   let client ← startClient executor config
   let reportHandle ← Task.MonadAsync.spawn
-    (captureClient (Nats.Transport.LeanIn.Client.nextEvent client))
+    (captureClient (Nats.Transport.LeanIn.Connection.nextEvent client))
   let report? ← awaitHandle clock 5000 reportHandle
   let reportHolds :=
     match report? with
@@ -2399,11 +2448,11 @@ private def scenarioC14 : IO (List Relation) := do
 
 /-- One bounded public request observation. -/
 private abbrev RequestOutcome :=
-  Except IO.Error (Except Nats.Transport.LeanIn.ClientError Nats.RequestResult)
+  Except IO.Error (Except Nats.Transport.LeanIn.ConnectionError Nats.RequestResult)
 
 /-- One bounded public command observation. -/
 private abbrev UnitOutcome :=
-  Except IO.Error (Except Nats.Transport.LeanIn.ClientError Unit)
+  Except IO.Error (Except Nats.Transport.LeanIn.ConnectionError Unit)
 
 /-- Start one public request and await its result under a bound. -/
 private def requestWithin (clock : Runtime.Clock) (milliseconds : Nat)
@@ -2411,31 +2460,31 @@ private def requestWithin (clock : Runtime.Clock) (milliseconds : Nat)
     (timeoutMs : Nat) : Task.EAsync IO.Error (Option RequestOutcome) := do
   let handle ← Task.MonadAsync.spawn
     (captureClient
-      (Nats.Transport.LeanIn.Client.request client subject payload timeoutMs))
+      (Nats.Transport.LeanIn.Client.request client subject payload (some timeoutMs)))
   awaitHandle clock milliseconds handle
 
 /-- Start one public flush and await its result under a bound. -/
 private def flushWithin (clock : Runtime.Clock) (milliseconds : Nat)
-    (client : Nats.Transport.LeanIn.Client) (timeoutMs : Nat) :
+    (connection : Nats.Transport.LeanIn.Connection) (timeoutMs : Nat) :
     Task.EAsync IO.Error (Option UnitOutcome) := do
   let handle ← Task.MonadAsync.spawn
-    (captureClient (Nats.Transport.LeanIn.Client.flush client timeoutMs))
+    (captureClient (Nats.Transport.LeanIn.Connection.flush connection timeoutMs))
   awaitHandle clock milliseconds handle
 
 /-- Start one public drain and await its result under a bound. -/
 private def drainWithin (clock : Runtime.Clock) (milliseconds : Nat)
-    (client : Nats.Transport.LeanIn.Client) (timeoutMs : Nat) :
+    (connection : Nats.Transport.LeanIn.Connection) (timeoutMs : Nat) :
     Task.EAsync IO.Error (Option UnitOutcome) := do
   let handle ← Task.MonadAsync.spawn
-    (captureClient (Nats.Transport.LeanIn.Client.drain client timeoutMs))
+    (captureClient (Nats.Transport.LeanIn.Connection.drain connection timeoutMs))
   awaitHandle clock milliseconds handle
 
 /-- Start one public close and await its result under a bound. -/
 private def closeWithin (clock : Runtime.Clock) (milliseconds : Nat)
-    (client : Nats.Transport.LeanIn.Client) :
+    (connection : Nats.Transport.LeanIn.Connection) :
     Task.EAsync IO.Error (Option UnitOutcome) := do
   let handle ← Task.MonadAsync.spawn
-    (captureClient (Nats.Transport.LeanIn.Client.close client))
+    (captureClient (Nats.Transport.LeanIn.Connection.close connection))
   awaitHandle clock milliseconds handle
 
 /-- Render one bounded request observation. -/
@@ -2521,7 +2570,7 @@ owning loop, reporting a refused start or a failed peer as a setup failure. -/
 private def runS3 (tag : String)
     (body : Runtime.Executor 1024 →
       NatsTransportLeanInTest.ClientPeers.S3Peer →
-      Nats.Transport.LeanIn.Config → Task.EAsync IO.Error (List Relation)) :
+      Nats.Transport.LeanIn.Connection.Config → Task.EAsync IO.Error (List Relation)) :
     IO (List Relation) := do
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
   match ← runOnOwnerLoop tag executor
@@ -2572,7 +2621,7 @@ receive order on each request's own parsed reply inbox. -/
 private def c7Body (endpoint : Nats.Transport.LeanIn.Endpoint) (broker : Broker) :
     IO (List Relation) := do
   withWorkerPair "C7" fun responderLane callerLane => do
-    let config : Nats.Transport.LeanIn.Config :=
+    let config : Nats.Transport.LeanIn.Connection.Config :=
       { endpoint := endpoint, connectTimeoutMs := 5000 }
     let responder ← laneStart responderLane "C7 responder" config
     let service ← laneSubscribe responderLane "C7 responder" responder "l2.s3.c7.service"
@@ -2648,7 +2697,7 @@ request from a second client, answer it on its parsed reply inbox with the
 private def c2LargeBody (endpoint : Nats.Transport.LeanIn.Endpoint) (broker : Broker) :
     IO (List Relation) := do
   withWorkerPair "C2" fun responderLane callerLane => do
-    let config : Nats.Transport.LeanIn.Config :=
+    let config : Nats.Transport.LeanIn.Connection.Config :=
       { endpoint := endpoint, connectTimeoutMs := 5000 }
     let responder ← laneStart responderLane "C2 responder" config
     let service ← laneSubscribe responderLane "C2 responder" responder "l2.c2.service"
@@ -2755,7 +2804,7 @@ private def createJetStreamStream (tag : String) (client : Nats.Transport.LeanIn
     | .error message => throw (IO.userError s!"{tag}: the stream request is invalid: {message}")
   let body := (Nats.JetStream.Api.Stream.CreateRequest.body request).compress
   match ← captureClient
-      (Nats.Transport.LeanIn.Client.request client request.subject body.toUTF8 5000 none) with
+      (Nats.Transport.LeanIn.Client.request client request.subject body.toUTF8 (some 5000) none) with
   | .error error =>
     throw (IO.userError s!"{tag}: the stream create request raised {error}")
   | .ok (.error error) =>
@@ -2794,7 +2843,7 @@ private def createPullConsumer (tag : String) (client : Nats.Transport.LeanIn.Cl
     | .error message => throw (IO.userError s!"{tag}: the consumer request is invalid: {message}")
   let body := (Nats.JetStream.Api.Consumer.CreateRequest.body request).compress
   match ← captureClient
-      (Nats.Transport.LeanIn.Client.request client request.subject body.toUTF8 5000 none) with
+      (Nats.Transport.LeanIn.Client.request client request.subject body.toUTF8 (some 5000) none) with
   | .error error =>
     throw (IO.userError s!"{tag}: the consumer create request raised {error}")
   | .ok (.error error) =>
@@ -2831,8 +2880,8 @@ failure. Only the client layer's already-terminal `Phase.closed` refusal of a
 client whose one release succeeded is expected; a close that never completed,
 raised, or failed at the transport or protocol layer is a setup failure. -/
 private def closeQuietly (clock : Runtime.Clock)
-    (client : Nats.Transport.LeanIn.Client) : Task.EAsync IO.Error Unit := do
-  match ← closeWithin clock 2000 client with
+    (connection : Nats.Transport.LeanIn.Connection) : Task.EAsync IO.Error Unit := do
+  match ← closeWithin clock 2000 connection with
   | some (.ok (.ok ())) => pure ()
   | some (.ok (.error (.command (.phase (.closed _))))) => pure ()
   | outcome =>
@@ -2900,7 +2949,7 @@ private def scenarioC21Tls : IO (List Relation) := do
 within its bound while B is unreleased, then answer B on B's parsed inbox. -/
 private def c8Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     (peer : NatsTransportLeanInTest.ClientPeers.S3Peer)
-    (config : Nats.Transport.LeanIn.Config) :
+    (config : Nats.Transport.LeanIn.Connection.Config) :
     Task.EAsync IO.Error (List Relation) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
@@ -2910,13 +2959,15 @@ private def c8Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
   let aEndedRef ← liftIOAsync (IO.mkRef 0)
   let aHandle ← Task.MonadAsync.spawn do
     let result ← captureClient
-      (Nats.Transport.LeanIn.Client.request client "l2.s3.c8.service" "c8-a".toUTF8 300)
+      (Nats.Transport.LeanIn.Client.request client "l2.s3.c8.service" "c8-a".toUTF8
+        (some 300))
     let ended ← liftIOAsync IO.monoMsNow
     let _ ← liftIOAsync (aEndedRef.set ended)
     pure result
   let bHandle ← Task.MonadAsync.spawn
     (captureClient
-      (Nats.Transport.LeanIn.Client.request client "l2.s3.c8.service" "c8-b".toUTF8 3000))
+      (Nats.Transport.LeanIn.Client.request client "l2.s3.c8.service" "c8-b".toUTF8
+        (some 3000)))
   let requestDeadline ← liftIOAsync (do return (← clock.now) + 5000000000)
   match ← awaitPeerLog clock peer.events
       (fun entries => (s3Requests entries).length >= 2) requestDeadline with
@@ -2965,7 +3016,7 @@ private def scenarioC8 : IO (List Relation) := runS3 "C8" c8Body
 subject the responder serves, both through public clients on a real broker. -/
 private def c9Body (broker : Broker) : IO (List Relation) := do
   withWorkerPair "C9" fun responderLane callerLane => do
-    let config : Nats.Transport.LeanIn.Config :=
+    let config : Nats.Transport.LeanIn.Connection.Config :=
       { endpoint := .tcp "127.0.0.1" broker.port 65536, connectTimeoutMs := 5000 }
     let responder ← laneStart responderLane "C9 responder" config
     let answered ← laneSubscribe responderLane "C9 responder" responder "l2.s3.c9.answered"
@@ -3012,7 +3063,7 @@ private def scenarioC9 : IO (List Relation) := do
 withholds, then close abruptly and read the pending call's close settlement. -/
 private def c10Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     (peer : NatsTransportLeanInTest.ClientPeers.S3Peer)
-    (config : Nats.Transport.LeanIn.Config) :
+    (config : Nats.Transport.LeanIn.Connection.Config) :
     Task.EAsync IO.Error (List Relation) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
@@ -3020,17 +3071,17 @@ private def c10Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
   let client ← startClient executor config
   let controlHandle ← Task.MonadAsync.spawn
     (captureClient (Nats.Transport.LeanIn.Client.request client
-      "l2.s3.c10.service" "c10-control".toUTF8 3000))
+      "l2.s3.c10.service" "c10-control".toUTF8 (some 3000)))
   let (controlInbox, _) ← awaitRequest clock peer "c10-control"
   peer.sendReply controlInbox "answer-c10-control".toUTF8
   let _ ← awaitS3Entry clock peer s!"MSG sent {controlInbox} answer-c10-control"
   let controlRes? ← awaitHandle clock 2000 controlHandle
   let pendingHandle ← Task.MonadAsync.spawn
     (captureClient (Nats.Transport.LeanIn.Client.request client
-      "l2.s3.c10.service" "c10-pending".toUTF8 5000))
+      "l2.s3.c10.service" "c10-pending".toUTF8 (some 5000)))
   let (_, pendingSid) ← awaitRequest clock peer "c10-pending"
   let closeHandle ← Task.MonadAsync.spawn
-    (captureClient (Nats.Transport.LeanIn.Client.close client))
+    (captureClient (Nats.Transport.LeanIn.Connection.close client))
   let pendingRes? ← awaitHandle clock 1000 pendingHandle
   let closeRes? ← awaitHandle clock 1000 closeHandle
   let eofDeadline ← liftIOAsync (do return (← clock.now) + 5000000000)
@@ -3058,7 +3109,7 @@ second flush's typed deadline, and the third flush ignoring a late PONG for the
 timed-out number. -/
 private def c11Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     (peer : NatsTransportLeanInTest.ClientPeers.S3Peer)
-    (config : Nats.Transport.LeanIn.Config) :
+    (config : Nats.Transport.LeanIn.Connection.Config) :
     Task.EAsync IO.Error (List Relation) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
@@ -3066,7 +3117,7 @@ private def c11Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
   let client ← startClient executor config
   let _ ← awaitS3Entry clock peer "startup PONG sent"
   let firstHandle ← Task.MonadAsync.spawn
-    (captureClient (Nats.Transport.LeanIn.Client.flush client 5000))
+    (captureClient (Nats.Transport.LeanIn.Connection.flush client 5000))
   let _ ← awaitPing clock peer 1
   let firstEarly? ← awaitHandle clock 100 firstHandle
   peer.sendPong 1
@@ -3074,12 +3125,12 @@ private def c11Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
   let firstResult? ← awaitHandle clock 1000 firstHandle
   let secondStarted ← liftIOAsync IO.monoMsNow
   let secondHandle ← Task.MonadAsync.spawn
-    (captureClient (Nats.Transport.LeanIn.Client.flush client 300))
+    (captureClient (Nats.Transport.LeanIn.Connection.flush client 300))
   let _ ← awaitPing clock peer 2
   let secondResult? ← awaitHandle clock 600 secondHandle
   let secondEnded ← liftIOAsync IO.monoMsNow
   let thirdHandle ← Task.MonadAsync.spawn
-    (captureClient (Nats.Transport.LeanIn.Client.flush client 5000))
+    (captureClient (Nats.Transport.LeanIn.Connection.flush client 5000))
   let _ ← awaitPing clock peer 3
   peer.sendPong 2
   let _ ← awaitS3Entry clock peer "PONG sent 2"
@@ -3113,7 +3164,7 @@ private def scenarioC11 : IO (List Relation) := runS3 "C11" c11Body
 stay pending through a 100 ms observation, then release the reply. -/
 private def c12RequestGateBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     (peer : NatsTransportLeanInTest.ClientPeers.S3Peer)
-    (config : Nats.Transport.LeanIn.Config) :
+    (config : Nats.Transport.LeanIn.Connection.Config) :
     Task.EAsync IO.Error (List Relation) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
@@ -3121,10 +3172,10 @@ private def c12RequestGateBody {cap : Nat} (executor : Sched.Executor LeanIn.Tas
   let client ← startClient executor config
   let requestHandle ← Task.MonadAsync.spawn
     (captureClient (Nats.Transport.LeanIn.Client.request client
-      "l2.s3.c12.service" "c12-req".toUTF8 3000))
+      "l2.s3.c12.service" "c12-req".toUTF8 (some 3000)))
   let (inbox, _) ← awaitRequest clock peer "c12-req"
   let drainHandle ← Task.MonadAsync.spawn
-    (captureClient (Nats.Transport.LeanIn.Client.drain client 300))
+    (captureClient (Nats.Transport.LeanIn.Connection.drain client 300))
   let _ ← awaitPing clock peer 1
   peer.sendPong 1
   let _ ← awaitS3Entry clock peer "PONG sent 1"
@@ -3149,14 +3200,14 @@ then returned {renderUnit drainRes?}; peer end observed: {eof?.isSome}" } ]
 stay pending until it is released. -/
 private def c12PongGateBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     (peer : NatsTransportLeanInTest.ClientPeers.S3Peer)
-    (config : Nats.Transport.LeanIn.Config) :
+    (config : Nats.Transport.LeanIn.Connection.Config) :
     Task.EAsync IO.Error (List Relation) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
   let client ← startClient executor config
   let drainHandle ← Task.MonadAsync.spawn
-    (captureClient (Nats.Transport.LeanIn.Client.drain client 300))
+    (captureClient (Nats.Transport.LeanIn.Connection.drain client 300))
   let _ ← awaitPing clock peer 1
   sleepMs clock 100
   let pending? ← awaitHandle clock 100 drainHandle
@@ -3177,7 +3228,7 @@ observed: {eof?.isSome}" } ]
 observation, then require the 300 ms deadline to close cleanly. -/
 private def c12DeadlineBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     (peer : NatsTransportLeanInTest.ClientPeers.S3Peer)
-    (config : Nats.Transport.LeanIn.Config) :
+    (config : Nats.Transport.LeanIn.Connection.Config) :
     Task.EAsync IO.Error (List Relation) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
@@ -3185,11 +3236,11 @@ private def c12DeadlineBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.I
   let client ← startClient executor config
   let requestHandle ← Task.MonadAsync.spawn
     (captureClient (Nats.Transport.LeanIn.Client.request client
-      "l2.s3.c12.service" "c12-req".toUTF8 3000))
+      "l2.s3.c12.service" "c12-req".toUTF8 (some 3000)))
   let (inbox, _) ← awaitRequest clock peer "c12-req"
   let started ← liftIOAsync IO.monoMsNow
   let drainHandle ← Task.MonadAsync.spawn
-    (captureClient (Nats.Transport.LeanIn.Client.drain client 300))
+    (captureClient (Nats.Transport.LeanIn.Connection.drain client 300))
   let _ ← awaitPing clock peer 1
   let now ← liftIOAsync IO.monoMsNow
   if now < started + 250 then
@@ -3226,7 +3277,7 @@ request returned {renderRequest requestRes?}; peer end observed: {eof?.isSome}" 
 second drain PING; releasing the original gates still completes the drain. -/
 private def c12PhaseBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     (peer : NatsTransportLeanInTest.ClientPeers.S3Peer)
-    (config : Nats.Transport.LeanIn.Config) :
+    (config : Nats.Transport.LeanIn.Connection.Config) :
     Task.EAsync IO.Error (List Relation) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
@@ -3234,13 +3285,13 @@ private def c12PhaseBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item
   let client ← startClient executor config
   let requestHandle ← Task.MonadAsync.spawn
     (captureClient (Nats.Transport.LeanIn.Client.request client
-      "l2.s3.c12.service" "c12-req".toUTF8 3000))
+      "l2.s3.c12.service" "c12-req".toUTF8 (some 3000)))
   let (inbox, _) ← awaitRequest clock peer "c12-req"
   let drainHandle ← Task.MonadAsync.spawn
-    (captureClient (Nats.Transport.LeanIn.Client.drain client 300))
+    (captureClient (Nats.Transport.LeanIn.Connection.drain client 300))
   let _ ← awaitPing clock peer 1
   let closeHandle ← Task.MonadAsync.spawn
-    (captureClient (Nats.Transport.LeanIn.Client.close client))
+    (captureClient (Nats.Transport.LeanIn.Connection.close client))
   let closeRes? ← awaitHandle clock 500 closeHandle
   let entriesAtClose ← liftIOAsync peer.events
   let pingsAtClose := s3LaterPingCount entriesAtClose
@@ -3274,7 +3325,7 @@ private def scenarioC12 : IO (List Relation) := do
 and require a prompt close, the subscription's end, peer EOF and no drain PING. -/
 private def c13Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     (peer : NatsTransportLeanInTest.ClientPeers.S3Peer)
-    (config : Nats.Transport.LeanIn.Config) :
+    (config : Nats.Transport.LeanIn.Connection.Config) :
     Task.EAsync IO.Error (List Relation) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
@@ -3289,7 +3340,7 @@ private def c13Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
   let (closeRes?, closeHandle) ←
     withCloseTestMode "inject-extra-ping-before-close" do
       let handle ← Task.MonadAsync.spawn
-        (captureClient (Nats.Transport.LeanIn.Client.close client))
+        (captureClient (Nats.Transport.LeanIn.Connection.close client))
       let result ← awaitHandle clock 500 handle
       pure (result, handle)
   let nextRes? ← awaitHandle clock 1000 nextHandle
@@ -3333,15 +3384,15 @@ the TLS cases, temporary certificates and the pinned `openssl s_server` child. -
 /-- One bounded detailed-terminal observation. -/
 private abbrev DetailedOutcome :=
   Except IO.Error
-    (Except Nats.Transport.LeanIn.ClientError
-      (Option Nats.Transport.LeanIn.ClientError))
+    (Except Nats.Transport.LeanIn.ConnectionError
+      (Option Nats.Transport.LeanIn.ConnectionError))
 
 /-- Await the detailed terminal result under a bound. -/
 private def detailedWithin (clock : Runtime.Clock) (milliseconds : Nat)
-    (client : Nats.Transport.LeanIn.Client) :
+    (connection : Nats.Transport.LeanIn.Connection) :
     Task.EAsync IO.Error (Option DetailedOutcome) := do
   let handle ← Task.MonadAsync.spawn
-    (captureClient (Nats.Transport.LeanIn.Client.waitClosedDetailed client))
+    (captureClient (Nats.Transport.LeanIn.Connection.waitClosedDetailed connection))
   awaitHandle clock milliseconds handle
 
 /-- Start one public publish and await its result under a bound. -/
@@ -3362,7 +3413,7 @@ private def renderDetailed : Option DetailedOutcome → String
 
 /-- Whether the detailed result carries the named typed failure. -/
 private def detailedMatches
-    (test : Nats.Transport.LeanIn.ClientError → Bool) :
+    (test : Nats.Transport.LeanIn.ConnectionError → Bool) :
     Option DetailedOutcome → Bool
   | some (.ok (.ok (some error))) => test error
   | _ => false
@@ -3416,10 +3467,10 @@ private def c11AcknowledgedFlushSurvivesTerminal : IO (List Relation) :=
     let _ ← awaitS3Entry clock peer "startup PONG sent"
     withC11Mode "batch-pong-terminal" do
       let firstHandle ← Task.MonadAsync.spawn
-        (captureClient (Nats.Transport.LeanIn.Client.flush client 5000))
+        (captureClient (Nats.Transport.LeanIn.Connection.flush client 5000))
       let _ ← awaitPing clock peer 1
       let secondHandle ← Task.MonadAsync.spawn
-        (captureClient (Nats.Transport.LeanIn.Client.flush client 5000))
+        (captureClient (Nats.Transport.LeanIn.Connection.flush client 5000))
       let _ ← awaitPing clock peer 2
       let firstEarly? ← awaitHandle clock 100 firstHandle
       let secondEarly? ← awaitHandle clock 100 secondHandle
@@ -3499,7 +3550,7 @@ private def c13CloseFailureReported : IO (List Relation) :=
     let pingsBefore := s3PingCount entriesBefore
     let closeRes? ← withCloseTestMode "inject-after-release" do
       let handle ← Task.MonadAsync.spawn
-        (captureClient (Nats.Transport.LeanIn.Client.close client))
+        (captureClient (Nats.Transport.LeanIn.Connection.close client))
       awaitHandle clock 5000 handle
     let nextRes? ← awaitHandle clock 5000 nextHandle
     let detailed? ← detailedWithin clock 5000 client
@@ -3690,7 +3741,7 @@ private def c15TlsTruncation : IO (List Relation) := do
       | (_, .error error) => throw (IO.userError s!"C15/tls-truncation: {error}")
       | (_, .ok relations) => pure relations
 
-/-! ## `C15` — a failed `Client.startOn` releases the channel it opened
+/-! ## `C15` — a failed `Connection.startOn` releases the channel it opened
 
 Each focused case first completes a healthy start and close on the peer, so the
 peer's own `EOF observed` detector fires once for a released channel, then
@@ -3722,12 +3773,12 @@ private def startupPings (entries : List String) : Nat :=
 /-- The typed result of a start that must fail; a client that unexpectedly
 started is closed so the fixture leaves no socket behind. -/
 private def startMustFail {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
-    (config : Nats.Transport.LeanIn.Config) :
-    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.ClientError Unit) := do
-  match ← captureClient (Nats.Transport.LeanIn.Client.startOn executor config) with
+    (config : Nats.Transport.LeanIn.Connection.Config) :
+    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.ConnectionError Unit) := do
+  match ← captureClient (Nats.Transport.LeanIn.Connection.startOn executor config) with
   | .error error => pure (.error error)
-  | .ok client => do
-    let _ ← captureClient (Nats.Transport.LeanIn.Client.close client)
+  | .ok connection => do
+    let _ ← captureClient (Nats.Transport.LeanIn.Connection.close connection)
     pure (.ok ())
 
 /-- Wait for the peer's client-end count to reach `count`, or report the
@@ -3770,7 +3821,7 @@ private def c15StartPostOpenErrorBody {cap : Nat} (executor : Sched.Executor Lea
     Task.EAsync IO.Error (List Relation) := do
     let hooks ← liftIOAsync Runtime.Hooks.new
     let clock := Runtime.Clock.live hooks
-    let config : Nats.Transport.LeanIn.Config :=
+    let config : Nats.Transport.LeanIn.Connection.Config :=
       { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
     let control ← attempt executor config
     unless control.isOk do
@@ -3839,7 +3890,7 @@ private def c15StartTcpGreetingErrorBody {cap : Nat}
     let hooks ← liftIOAsync Runtime.Hooks.new
     let clock := Runtime.Clock.live hooks
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
-    let config : Nats.Transport.LeanIn.Config :=
+    let config : Nats.Transport.LeanIn.Connection.Config :=
       { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
     let control ← attempt executor config
     unless control.isOk do
@@ -3888,7 +3939,7 @@ private def c15StartTcpPongErrorBody {cap : Nat}
     let hooks ← liftIOAsync Runtime.Hooks.new
     let clock := Runtime.Clock.live hooks
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
-    let config : Nats.Transport.LeanIn.Config :=
+    let config : Nats.Transport.LeanIn.Connection.Config :=
       { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
     let control ← attempt executor config
     unless control.isOk do
@@ -3948,7 +3999,7 @@ private def c15StartTlsPongError : IO (List Relation) := do
           let hooks ← liftIOAsync Runtime.Hooks.new
           let clock := Runtime.Clock.live hooks
           let _ ← Task.MonadAsync.spawn (peer.serve hooks clock)
-          let config : Nats.Transport.LeanIn.Config :=
+          let config : Nats.Transport.LeanIn.Connection.Config :=
             { endpoint := .tls "127.0.0.1" peer.port { caFile := some cert } 65536,
               connectTimeoutMs := 5000 }
           let control ← attempt executor config
@@ -4063,12 +4114,12 @@ private def c16TlsEstablishment : IO (List Relation) := do
                     let before ← liftIOAsync peer.events
                     let beforeAccepts ← liftIOAsync peer.acceptedCount
                     let untrustedHandle ← Task.MonadAsync.spawn
-                      (captureClient (Nats.Transport.LeanIn.Client.startOn executor
+                      (captureClient (Nats.Transport.LeanIn.Connection.startOn executor
                         { endpoint :=
                             .tls "127.0.0.1" peer.port { caFile := some unrelatedCert } 65536,
                           connectTimeoutMs := 5000 }))
                     let untrusted? ← awaitHandle clock 5000 untrustedHandle
-                    let untrusted : Except Nats.Transport.LeanIn.ClientError Unit ←
+                    let untrusted : Except Nats.Transport.LeanIn.ConnectionError Unit ←
                       match untrusted? with
                       | none =>
                         throw (IO.userError
@@ -4076,8 +4127,8 @@ private def c16TlsEstablishment : IO (List Relation) := do
                       | some (.error error) =>
                         throw (IO.userError s!"C16: the untrusted TLS start raised {error}")
                       | some (.ok (.error error)) => pure (.error error)
-                      | some (.ok (.ok client)) => do
-                        let _ ← captureClient (Nats.Transport.LeanIn.Client.close client)
+                      | some (.ok (.ok connection)) => do
+                        let _ ← captureClient (Nats.Transport.LeanIn.Connection.close connection)
                         pure (.ok ())
                     sleepMs clock 300
                     let after ← liftIOAsync peer.events
@@ -4129,7 +4180,7 @@ private def c17MalformedBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.
       { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
     let waiter ← Task.MonadAsync.spawn do
       liftIOAsync (peer.note "waiter parked")
-      let result ← captureClient (Nats.Transport.LeanIn.Client.waitClosedDetailed client)
+      let result ← captureClient (Nats.Transport.LeanIn.Connection.waitClosedDetailed client)
       liftIOAsync (peer.note "waitClosed returned")
       pure result
     let parkedDeadline ← liftIOAsync (do return (← clock.now) + 5000000000)
@@ -4196,7 +4247,7 @@ private def c18InvalidCommandBody {cap : Nat} (executor : Sched.Executor LeanIn.
       | .error error => error.message
       | .ok () => "the invalid publish succeeded"
     let flushHandle ← Task.MonadAsync.spawn
-      (captureClient (Nats.Transport.LeanIn.Client.flush client 5000))
+      (captureClient (Nats.Transport.LeanIn.Connection.flush client 5000))
     let pingDeadline ← liftIOAsync (do return (← clock.now) + 5000000000)
     match ← awaitPeerLog clock peer.events
         (fun entries => entries.contains "PING parsed 1") pingDeadline with
@@ -4249,7 +4300,7 @@ private def c19PeerCloseBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.
         allowReconnect := false }
     let waiter ← Task.MonadAsync.spawn do
       liftIOAsync (peer.log.note "waiter parked")
-      let result ← captureClient (Nats.Transport.LeanIn.Client.waitClosedDetailed client)
+      let result ← captureClient (Nats.Transport.LeanIn.Connection.waitClosedDetailed client)
       liftIOAsync (peer.log.note "waitClosed returned")
       pure result
     let parkedDeadline ← liftIOAsync (do return (← clock.now) + 5000000000)
@@ -4312,10 +4363,10 @@ private def c19TerminalWaitReplayBody {cap : Nat}
       { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
     let firstHandle ← Task.MonadAsync.spawn do
       liftIOAsync (peer.note "waiter A launched")
-      captureClient (Nats.Transport.LeanIn.Client.waitClosedDetailed client)
+      captureClient (Nats.Transport.LeanIn.Connection.waitClosedDetailed client)
     let secondHandle ← Task.MonadAsync.spawn do
       liftIOAsync (peer.note "waiter B launched")
-      captureClient (Nats.Transport.LeanIn.Client.waitClosedDetailed client)
+      captureClient (Nats.Transport.LeanIn.Connection.waitClosedDetailed client)
     let launchDeadline ← liftIOAsync (do return (← clock.now) + 5000000000)
     match ← awaitPeerLog clock peer.events
         (fun entries => entries.contains "waiter A launched" &&
@@ -4461,7 +4512,7 @@ private def c19CleanDrain : IO (List Relation) := runS3 "C19/clean-drain"
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
     let client ← startClient executor config
     let drainHandle ← Task.MonadAsync.spawn
-      (captureClient (Nats.Transport.LeanIn.Client.drain client 5000))
+      (captureClient (Nats.Transport.LeanIn.Connection.drain client 5000))
     let _ ← awaitPing clock peer 1
     peer.sendPong 1
     let _ ← awaitS3Entry clock peer "PONG sent 1"
@@ -4487,7 +4538,7 @@ private def c19DrainCloseErrorReported : IO (List Relation) :=
     let client ← startClient executor config
     let drainResult? ← withCloseTestMode "inject-after-release" do
       let handle ← Task.MonadAsync.spawn
-        (captureClient (Nats.Transport.LeanIn.Client.drain client 5000))
+        (captureClient (Nats.Transport.LeanIn.Connection.drain client 5000))
       let _ ← awaitPing clock peer 1
       peer.sendPong 1
       let _ ← awaitS3Entry clock peer "PONG sent 1"
@@ -4511,14 +4562,15 @@ private def noteS3 (peer : NatsTransportLeanInTest.ClientPeers.S3Peer)
   peer.log.entries.atomically do
     set ((← get) ++ [entry])
 
-/-- One drain-effect pass: park a public `Client.waitClosedDetailed` task, arm
-the drain seam only after the start returned, and invoke public `Client.drain`
+/-- One drain-effect pass: park a public `Connection.waitClosedDetailed` task,
+arm the drain seam only after the start returned, and invoke public
+`Connection.drain`
 under a 5000 ms bound. The control pass leaves the close seam unset; the target
 pass reports a typed channel-release failure after the real close. -/
 private def c19DrainEffectPass {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     (tag : String) (closeMode : Option String)
     (peer : NatsTransportLeanInTest.ClientPeers.S3Peer)
-    (config : Nats.Transport.LeanIn.Config) :
+    (config : Nats.Transport.LeanIn.Connection.Config) :
     Task.EAsync IO.Error (List Relation) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
@@ -4530,7 +4582,7 @@ private def c19DrainEffectPass {cap : Nat} (executor : Sched.Executor LeanIn.Tas
   | none => pure ()
   let waiter ← Task.MonadAsync.spawn do
     liftIOAsync (noteS3 peer "wait-started")
-    let result ← captureClient (Nats.Transport.LeanIn.Client.waitClosedDetailed client)
+    let result ← captureClient (Nats.Transport.LeanIn.Connection.waitClosedDetailed client)
     liftIOAsync (noteS3 peer "waitClosed returned")
     pure result
   let launchDeadline ← liftIOAsync (do return (← clock.now) + 5000000000)
@@ -4621,7 +4673,7 @@ private def c19PeerCloseCleanupErrorBody {cap : Nat}
       liftIOAsync (setCloseTestMode "hold-before-release-then-inject")
       let waiter ← Task.MonadAsync.spawn do
         liftIOAsync (peer.log.note "waiter parked")
-        let result ← captureClient (Nats.Transport.LeanIn.Client.waitClosedDetailed client)
+        let result ← captureClient (Nats.Transport.LeanIn.Connection.waitClosedDetailed client)
         liftIOAsync (peer.log.note "waitClosed returned")
         pure result
       let parkedDeadline ← liftIOAsync (do return (← clock.now) + 5000000000)
@@ -4642,7 +4694,7 @@ private def c19PeerCloseCleanupErrorBody {cap : Nat}
       awaitCloseGateEntered clock 5000
       liftIOAsync (peer.log.note "close gate entered")
       let closeHandle ← Task.MonadAsync.spawn
-        (captureClient (Nats.Transport.LeanIn.Client.close client))
+        (captureClient (Nats.Transport.LeanIn.Connection.close client))
       sleepMs clock 100
       let held? ← awaitHandle clock 1 closeHandle
       liftIOAsync (setCloseGate "released")
@@ -4696,8 +4748,8 @@ private def c19PeerCloseCleanupErrorRetrieved : IO (List Relation) := do
 
 Once the shared finalizer has ended the client, ordinary public commands such
 as `Client.publish` are refused with the client layer's typed `Phase.closed`
-shape before they can write. `Client.close` and an initiating clean drain are
-the exception: they return their own typed cleanup outcome, and a later close
+shape before they can write. `Connection.close` and an initiating clean drain
+are the exception: they return their own typed cleanup outcome, and a later close
 replays a stored cleanup failure instead of that phase refusal. The protocol
 case starts from a core session that is already closed; the transport case
 starts from a core session still open after a peer FIN and exercises the Client
@@ -4722,7 +4774,7 @@ private def c20ProtocolTerminalBody {cap : Nat}
     | some _ => pure ()
     let waiter ← Task.MonadAsync.spawn do
       liftIOAsync (peer.note "waiter parked")
-      let result ← captureClient (Nats.Transport.LeanIn.Client.waitClosedDetailed client)
+      let result ← captureClient (Nats.Transport.LeanIn.Connection.waitClosedDetailed client)
       liftIOAsync (peer.note "waitClosed returned")
       pure result
     let parkedDeadline ← liftIOAsync (do return (← clock.now) + 5000000000)
@@ -4860,7 +4912,7 @@ private def c20TransportTerminalBody {cap : Nat} (executor : Sched.Executor Lean
     | some _ => pure ()
     let waiter ← Task.MonadAsync.spawn do
       liftIOAsync (peer.note "waiter parked")
-      let result ← captureClient (Nats.Transport.LeanIn.Client.waitClosedDetailed client)
+      let result ← captureClient (Nats.Transport.LeanIn.Connection.waitClosedDetailed client)
       liftIOAsync (peer.note "waitClosed returned")
       pure result
     let parkedDeadline ← liftIOAsync (do return (← clock.now) + 5000000000)
@@ -4948,14 +5000,14 @@ private def c28CancellationRenderings : IO (List Relation) :=
   pure <|
     cancellationRelations "c28-client-connect"
       "the TCP connect was cancelled"
-      (Nats.Transport.LeanIn.ClientError.message (.connect .cancelled))
-      (Nats.Transport.LeanIn.ClientError.message (.connect .deadline))
-      (Nats.Transport.LeanIn.ClientError.message (.connect .closed)) ++
+      (Nats.Transport.LeanIn.ConnectionError.message (.connect .cancelled))
+      (Nats.Transport.LeanIn.ConnectionError.message (.connect .deadline))
+      (Nats.Transport.LeanIn.ConnectionError.message (.connect .closed)) ++
     cancellationRelations "c28-channel-transport"
       "the channel operation was cancelled"
-      (Nats.Transport.LeanIn.ClientError.message (.transport (.transport .cancelled)))
-      (Nats.Transport.LeanIn.ClientError.message (.transport (.transport .deadline)))
-      (Nats.Transport.LeanIn.ClientError.message (.transport (.transport .closed))) ++
+      (Nats.Transport.LeanIn.ConnectionError.message (.transport (.transport .cancelled)))
+      (Nats.Transport.LeanIn.ConnectionError.message (.transport (.transport .deadline)))
+      (Nats.Transport.LeanIn.ConnectionError.message (.transport (.transport .closed))) ++
     cancellationRelations "c28-websocket-transport"
       "transport.cancelled"
       (Nats.Transport.LeanIn.WebSocketError.describe (.transport .cancelled))
@@ -4968,7 +5020,7 @@ Each scenario drives the public `Client` over an existing WebSocket route. The
 success contracts use the real loopback broker; the frame, refusal, close and
 greeting contracts use the controlled peers of
 `NatsTransportLeanInTest.ClientPeers`. The fake-clock greeting contracts pass
-`HarnessClock` as `Client.startOn`'s optional greeting clock, which the client uses only for
+`HarnessClock` as `Connection.startOn`'s optional greeting clock, which the connection uses only for
 the greeting budget that begins after `Channel.connect`; the WebSocket Upgrade
 and WSS TLS establishment keep their own live clock below the client. -/
 
@@ -5186,49 +5238,50 @@ private def withWssMaterial (action : WssMaterial → IO α) : IO α :=
 
 /-! ### Shared start and observation helpers -/
 
-/-- The public `Client.startOn` result with its client kept, so a scenario can
-check the start before it acts on the returned value. -/
+/-- The public `Connection.startOn` result with its connection and client handle
+kept, so a scenario can check the start before it acts on the returned value. -/
 private abbrev StartResult :=
-  Except Nats.Transport.LeanIn.ClientError Nats.Transport.LeanIn.Client
+  Except Nats.Transport.LeanIn.ConnectionError ClientSession
 
-/-- Render a start that either returned a client or failed. -/
+/-- Render a start that either returned a connection or failed. -/
 private def renderStart : StartResult → String
-  | .ok _ => "the public Client.startOn returned the established client"
-  | .error error => s!"the public Client.startOn failed: {error.message}"
+  | .ok _ => "the public Connection.startOn returned the established connection"
+  | .error error => s!"the public Connection.startOn failed: {error.message}"
 
 /-- The relations a success route states when its start was refused before any
 connection existed. Every named relation fails on the public result rather than
 throwing, so the refusal is an assertion-level observation of the same names the
 success path reports. -/
 private def startFailureRelations (startName : String) (peerNames : List String)
-    (error : Nats.Transport.LeanIn.ClientError) : List Relation :=
+    (error : Nats.Transport.LeanIn.ConnectionError) : List Relation :=
   { name := startName, holds := false, detail := renderAttempt (.error error) } ::
     peerNames.map (fun name =>
       { name, holds := false,
         detail := "the refused start made no connection for the peer or broker to observe" })
 
 /-- Whether a start returned the configured greeting deadline. -/
-private def greetingTimedOut (timeoutMs : Nat) : Except Nats.Transport.LeanIn.ClientError Unit → Bool
+private def greetingTimedOut (timeoutMs : Nat) :
+    Except Nats.Transport.LeanIn.ConnectionError Unit → Bool
   | .error (.connectTimeout reported) => reported == timeoutMs
   | _ => false
 
 /-- Whether a start returned a typed TLS establishment failure carrying a
 non-empty diagnostic. -/
-private def tlsConnectRefusal : Except Nats.Transport.LeanIn.ClientError Unit → Bool
+private def tlsConnectRefusal : Except Nats.Transport.LeanIn.ConnectionError Unit → Bool
   | .error (.tls (.connect message)) => !message.isEmpty
   | _ => false
 
 /-- Whether a start returned the plaintext WebSocket Upgrade refusal. -/
-private def wsUpgradeRefusal : Except Nats.Transport.LeanIn.ClientError Unit → Bool
+private def wsUpgradeRefusal : Except Nats.Transport.LeanIn.ConnectionError Unit → Bool
   | .error (.connect (.connect _)) => true
   | _ => false
 
 /-- The description a typed error carries, when it has one. -/
-private def connectDescription : Except Nats.Transport.LeanIn.ClientError Unit → String
+private def connectDescription : Except Nats.Transport.LeanIn.ConnectionError Unit → String
   | .error (.connect (.connect message)) => message
   | .error (.tls (.connect message)) => message
   | .error error => error.message
-  | .ok () => "the client started and released"
+  | .ok () => "the connection started and released"
 
 /-- Whether the detailed terminal result is the text-frame refusal, carrying a
 non-empty diagnostic. -/
@@ -5248,8 +5301,8 @@ private def detailedWebSocketTransportIo : Option DetailedOutcome → Bool :=
 chain's first failure or success, and the release that followed it. A failed
 start leaves the release absent because no client existed to release. -/
 private structure ControlAttempt where
-  operation : Except Nats.Transport.LeanIn.ClientError Unit
-  released : Option (Except Nats.Transport.LeanIn.ClientError Unit)
+  operation : Except Nats.Transport.LeanIn.ConnectionError Unit
+  released : Option (Except Nats.Transport.LeanIn.ConnectionError Unit)
 
 /-- Whether the control's operation chain and its release both succeeded. -/
 private def ControlAttempt.succeeded (attempt : ControlAttempt) : Bool :=
@@ -5275,42 +5328,42 @@ private def renderControl (attempt : ControlAttempt) : String :=
 /-- Publish, flush and release one control client, keeping the operation
 chain's result and the release result apart so neither can hide the other. -/
 private def startFlushAttempt {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
-    (config : Nats.Transport.LeanIn.Config) :
+    (config : Nats.Transport.LeanIn.Connection.Config) :
     Task.EAsync IO.Error ControlAttempt := do
-  match ← captureClient (Nats.Transport.LeanIn.Client.startOn executor config) with
+  match ← captureClient (startSession executor config) with
   | .error error =>
     pure ({ operation := .error error, released := none } : ControlAttempt)
-  | .ok client => do
+  | .ok session => do
     let published ← captureClient
-      (Nats.Transport.LeanIn.Client.publish client "l3.control.publish" "control".toUTF8)
+      (Nats.Transport.LeanIn.Client.publish session "l3.control.publish" "control".toUTF8)
     let operation ← match published with
       | .error error =>
-        pure (.error error : Except Nats.Transport.LeanIn.ClientError Unit)
+        pure (.error error : Except Nats.Transport.LeanIn.ConnectionError Unit)
       | .ok () =>
-        captureClient (Nats.Transport.LeanIn.Client.flush client 2000)
-    let released ← captureClient (Nats.Transport.LeanIn.Client.close client)
+        captureClient (Nats.Transport.LeanIn.Connection.flush session 2000)
+    let released ← captureClient (Nats.Transport.LeanIn.Connection.close session)
     pure ({ operation := operation, released := some released } : ControlAttempt)
 
-/-- Start, publish, flush and close one client, keeping each public result. -/
-private def publishFlushClose (client : Nats.Transport.LeanIn.Client)
+/-- Start, publish, flush and close one connection, keeping each public result. -/
+private def publishFlushClose (client : ClientSession)
     (subject : String) (payload : ByteArray) :
     Task.EAsync IO.Error
-      (Except Nats.Transport.LeanIn.ClientError Unit ×
-       Option (Except Nats.Transport.LeanIn.ClientError Unit) ×
-       Except Nats.Transport.LeanIn.ClientError Unit) := do
+      (Except Nats.Transport.LeanIn.ConnectionError Unit ×
+       Option (Except Nats.Transport.LeanIn.ConnectionError Unit) ×
+       Except Nats.Transport.LeanIn.ConnectionError Unit) := do
   let published ← captureClient
     (Nats.Transport.LeanIn.Client.publish client subject payload)
   let flushed ← match published with
     | .ok () => do
-      let result ← captureClient (Nats.Transport.LeanIn.Client.flush client 2000)
+      let result ← captureClient (Nats.Transport.LeanIn.Connection.flush client 2000)
       pure (some result)
     | .error _ => pure none
-  let closed ← captureClient (Nats.Transport.LeanIn.Client.close client)
+  let closed ← captureClient (Nats.Transport.LeanIn.Connection.close client)
   pure (published, flushed, closed)
 
 /-- The start result a fake-clock scenario reads without awaiting it repeatedly. -/
 private structure StartCell where
-  result : Std.Mutex (Option (Except Nats.Transport.LeanIn.ClientError Unit))
+  result : Std.Mutex (Option (Except Nats.Transport.LeanIn.ConnectionError Unit))
 
 /-- An empty start cell. -/
 private def StartCell.new : IO StartCell := do
@@ -5318,29 +5371,30 @@ private def StartCell.new : IO StartCell := do
 
 /-- The start result, once the attempt recorded one. -/
 private def StartCell.read (cell : StartCell) :
-    IO (Option (Except Nats.Transport.LeanIn.ClientError Unit)) :=
+    IO (Option (Except Nats.Transport.LeanIn.ConnectionError Unit)) :=
   cell.result.atomically do return (← get)
 
 /-- Record the attempt's result. -/
 private def StartCell.write (cell : StartCell)
-    (value : Except Nats.Transport.LeanIn.ClientError Unit) : IO Unit :=
+    (value : Except Nats.Transport.LeanIn.ConnectionError Unit) : IO Unit :=
   cell.result.atomically do set (some value)
 
-/-- Start with an optional greeting clock and release a client that started. -/
+/-- Start with an optional greeting clock and release a connection that
+started. -/
 private def attemptWithClock {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
-    (config : Nats.Transport.LeanIn.Config)
+    (config : Nats.Transport.LeanIn.Connection.Config)
     (clock : Option LeanIn.Runtime.Clock) :
-    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.ClientError Unit) := do
-  match ← captureClient (Nats.Transport.LeanIn.Client.startOn executor config clock) with
+    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.ConnectionError Unit) := do
+  match ← captureClient (Nats.Transport.LeanIn.Connection.startOn executor config clock) with
   | .error error => pure (.error error)
-  | .ok client =>
-    match ← captureClient (Nats.Transport.LeanIn.Client.close client) with
+  | .ok connection =>
+    match ← captureClient (Nats.Transport.LeanIn.Connection.close connection) with
     | .error error => pure (.error error)
     | .ok () => pure (.ok ())
 
 /-- Run one start attempt with the optional greeting clock and record it. -/
 private def attemptWithClockInto {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
-    (cell : StartCell) (config : Nats.Transport.LeanIn.Config)
+    (cell : StartCell) (config : Nats.Transport.LeanIn.Connection.Config)
     (clock : Option LeanIn.Runtime.Clock) : Task.EAsync IO.Error Unit := do
   let result ← attemptWithClock executor config clock
   Task.EAsync.ofAsync (Task.Async.ofIO (cell.write result))
@@ -5366,7 +5420,7 @@ private partial def awaitUpgradeOrStart (clock : Runtime.Clock) (events : IO (Li
 
 /-- Wait for the start cell to be filled, bounded by the absolute instant. -/
 private partial def awaitCell (clock : Runtime.Clock) (cell : StartCell) (deadlineNs : Nat) :
-    Task.EAsync IO.Error (Option (Except Nats.Transport.LeanIn.ClientError Unit)) := do
+    Task.EAsync IO.Error (Option (Except Nats.Transport.LeanIn.ConnectionError Unit)) := do
   match ← liftIOAsync cell.read with
   | some value => pure (some value)
   | none =>
@@ -5469,7 +5523,7 @@ private def heldUpgradeMeasure (scheme : String) (clock : Runtime.Clock)
     match ← liftIOAsync cell.read with
     | some result =>
       pure (heldUpgradeFailureRelations scheme
-        s!"the public Client.startOn returned {renderAttempt result} before the peer parsed and \
+        s!"the public Connection.startOn returned {renderAttempt result} before the peer parsed and \
 held the Upgrade request")
     | none =>
       pure (heldUpgradeFailureRelations scheme
@@ -5588,7 +5642,7 @@ private def successTraceBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.
         { caFile := some cert }
     else
       Nats.Transport.LeanIn.Endpoint.ws "127.0.0.1" broker.port
-  match ← captureClient (Nats.Transport.LeanIn.Client.startOn executor
+  match ← captureClient (startSession executor
       { endpoint, connectTimeoutMs := 5000 }) with
   | .error error =>
     pure (startFailureRelations s!"{scheme}-start-succeeds"
@@ -5606,7 +5660,7 @@ private def successTraceBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.
       | none => false
     pure
       [ { name := s!"{scheme}-start-succeeds", holds := true,
-          detail := "the public Client.startOn returned the established client" },
+          detail := "the public Connection.startOn returned the established connection" },
         { name := s!"{scheme}-publish-and-flush",
           holds := published.isOk && flushOk,
           detail := s!"the publish returned {renderAttempt published}; the flush \
@@ -5647,7 +5701,7 @@ private def ws2Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
-  match ← captureClient (Nats.Transport.LeanIn.Client.startOn executor
+  match ← captureClient (startSession executor
       { endpoint := .ws "127.0.0.1" peer.port, connectTimeoutMs := 5000 }) with
   | .error error =>
     pure (startFailureRelations "ws-start-succeeds" ["ws-binary-binds-peer-msg"] error)
@@ -5659,7 +5713,7 @@ private def ws2Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
       closeClient client
       pure
         [ { name := "ws-start-succeeds", holds := true,
-            detail := "the public Client.startOn returned the established client" },
+            detail := "the public Connection.startOn returned the established connection" },
           { name := "ws-binary-binds-peer-msg", holds := false,
             detail := s!"the public Client.subscribe failed: {error.message}" } ]
     | .ok subscription => do
@@ -5678,7 +5732,7 @@ private def ws2Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
         | _ => "no message"
       pure
         [ { name := "ws-start-succeeds", holds := true,
-            detail := "the public Client.startOn returned the established client" },
+            detail := "the public Connection.startOn returned the established connection" },
           { name := "ws-binary-binds-peer-msg", holds := holds,
             detail := s!"the application read payload {appPayload} with \
 {renderNext next}; the peer's binary MSG named subject {repr observed.deliveredSubject} with \
@@ -5692,7 +5746,7 @@ private def ws3Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
-  match ← captureClient (Nats.Transport.LeanIn.Client.startOn executor
+  match ← captureClient (startSession executor
       { endpoint := .ws "127.0.0.1" peer.port, connectTimeoutMs := 5000 }) with
   | .error error =>
     pure (startFailureRelations "ws-start-succeeds"
@@ -5703,10 +5757,10 @@ private def ws3Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
         (Nats.Transport.LeanIn.Client.subscribe client
           NatsTransportLeanInTest.ClientPeers.wsFrameSubject) with
     | .error error => do
-      let _ ← captureClient (Nats.Transport.LeanIn.Client.close client)
+      let _ ← captureClient (Nats.Transport.LeanIn.Connection.close client)
       pure
         [ { name := "ws-start-succeeds", holds := true,
-            detail := "the public Client.startOn returned the established client" },
+            detail := "the public Connection.startOn returned the established connection" },
           { name := "ws-text-frame-positive-control", holds := false,
             detail := s!"the public Client.subscribe failed before the control read: \
 {error.message}" },
@@ -5731,7 +5785,7 @@ private def ws3Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
       let noValue := endedNext afterText && observed.textSent
       pure
         [ { name := "ws-start-succeeds", holds := true,
-            detail := "the public Client.startOn returned the established client" },
+            detail := "the public Connection.startOn returned the established connection" },
           { name := "ws-text-frame-positive-control", holds := positiveControl,
             detail := s!"the first Subscription.next returned {renderNext control} (endedNext \
 {endedNext control}); the peer's binary MSG named subject {repr observed.deliveredSubject} with \
@@ -5751,7 +5805,7 @@ private def ws4Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
-  match ← captureClient (Nats.Transport.LeanIn.Client.startOn executor
+  match ← captureClient (startSession executor
       { endpoint := .ws "127.0.0.1" peer.port, connectTimeoutMs := 5000 }) with
   | .error error =>
     pure (startFailureRelations "ws-start-succeeds"
@@ -5764,7 +5818,7 @@ private def ws4Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
       closeClient client
       pure
         [ { name := "ws-start-succeeds", holds := true,
-            detail := "the public Client.startOn returned the established client" },
+            detail := "the public Connection.startOn returned the established connection" },
           { name := "ws-fragmented-msg-binds-peer-msg", holds := false,
             detail := s!"the public Client.subscribe failed: {error.message}" },
           { name := "ws-fragmented-msg-peer-observed", holds := false,
@@ -5790,7 +5844,7 @@ private def ws4Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
         | _ => "no message"
       pure
         [ { name := "ws-start-succeeds", holds := true,
-            detail := "the public Client.startOn returned the established client" },
+            detail := "the public Connection.startOn returned the established connection" },
           { name := "ws-fragmented-msg-binds-peer-msg", holds := binds,
             detail := s!"the application read payload {appPayload} with {renderNext next}; \
 the peer's fragmented MSG named subject {repr observed.deliveredSubject} with payload \
@@ -5808,7 +5862,7 @@ private def ws5Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
-  match ← captureClient (Nats.Transport.LeanIn.Client.startOn executor
+  match ← captureClient (startSession executor
       { endpoint := .ws "127.0.0.1" peer.port, connectTimeoutMs := 5000 }) with
   | .error error =>
     pure (startFailureRelations "ws-start-succeeds"
@@ -5827,7 +5881,7 @@ private def ws5Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     closeClient client
     pure
       [ { name := "ws-start-succeeds", holds := true,
-          detail := "the public Client.startOn returned the established client" },
+          detail := "the public Connection.startOn returned the established connection" },
         { name := "ws-ping-pong-payload",
           holds := observed.pongReceived == some NatsTransportLeanInTest.ClientPeers.wsPingPayload &&
             pong?.isSome,
@@ -5838,7 +5892,7 @@ and read {match observed.pongReceived with | none => "no pong" | some bytes => b
           detail := s!"the public publish returned {renderAttempt published}; the peer parsed \
 {repr publishEntry}: {pub?.isSome}" } ]
 
-/-- `WS6`: public `Client.close` releases the socket within the observed bound;
+/-- `WS6`: public `Connection.close` releases the socket within the observed bound;
 the contract makes no Close-frame promise while the Client's read lease is held. -/
 private def ws6Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     (peer : NatsTransportLeanInTest.ClientPeers.WsPeer) :
@@ -5846,7 +5900,7 @@ private def ws6Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
-  match ← captureClient (Nats.Transport.LeanIn.Client.startOn executor
+  match ← captureClient (startSession executor
       { endpoint := .ws "127.0.0.1" peer.port, connectTimeoutMs := 5000 }) with
   | .error error =>
     pure (startFailureRelations "ws-start-succeeds"
@@ -5866,9 +5920,9 @@ private def ws6Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     let observed ← liftIOAsync peer.observation
     pure
       [ { name := "ws-start-succeeds", holds := true,
-          detail := "the public Client.startOn returned the established client" },
+          detail := "the public Connection.startOn returned the established connection" },
         { name := "ws-close-bounded", holds := closeOk && elapsed ≤ closeObservedLimitMs,
-          detail := s!"the public Client.close returned {renderUnit closed?} after {elapsed} ms; \
+          detail := s!"the public Connection.close returned {renderUnit closed?} after {elapsed} ms; \
 the WebSocket wait is {closeWaitMs} ms, the observation allowance is {closeSchedulingGraceMs} ms \
 (threshold {closeObservedLimitMs} ms), and the {closeWatchdogMs} ms watchdog only bounds a hang" },
         { name := "ws-close-observed",
@@ -5897,14 +5951,14 @@ private def ws7Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
   pure
     [ { name := "ws-upgrade-refusal-is-connect",
         holds := refusalIsConnect,
-        detail := s!"the public Client.startOn returned {renderAttempt result}; the description \
+        detail := s!"the public Connection.startOn returned {renderAttempt result}; the description \
 was {repr (connectDescription result)}" },
       { name := "ws-upgrade-refused-observed", holds := events?.isSome,
         detail := s!"the peer's log was {repr (events?.getD [])}" } ]
 
 /-- `WS8`: the greeting deadline begins after the Upgrade and is driven by the
 injected harness clock. The peer holds its 101 until the driver releases it, so
-the 6000 ms advance happens while `Client.startOn` is still in `Channel.connect`. -/
+the 6000 ms advance happens while `Connection.startOn` is still in `Channel.connect`. -/
 private def ws8Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     (peer : NatsTransportLeanInTest.ClientPeers.WsPeer) :
     Task.EAsync IO.Error (List Relation) := do
@@ -5913,7 +5967,7 @@ private def ws8Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
   let harness ← liftIOAsync LeanIn.Runtime.HarnessClock.new
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
   let cell ← liftIOAsync StartCell.new
-  let config : Nats.Transport.LeanIn.Config :=
+  let config : Nats.Transport.LeanIn.Connection.Config :=
     { endpoint := .ws "127.0.0.1" peer.port, connectTimeoutMs := 5000 }
   let deadline ← peerDeadline clock 5000
   let _ ← Task.MonadAsync.spawn
@@ -5961,7 +6015,7 @@ private def wss2Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap
       connectTimeoutMs := 5000 }
   pure
     [ { name := "wss-untrusted-chain-is-tls", holds := tlsConnectRefusal failing,
-        detail := s!"the public Client.startOn returned {renderAttempt failing}; the description \
+        detail := s!"the public Connection.startOn returned {renderAttempt failing}; the description \
 was {repr (connectDescription failing)}" },
       { name := "wss-trusted-control-succeeds", holds := control.succeeded,
         detail := renderControl control } ]
@@ -5979,7 +6033,7 @@ private def wss3Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap
       connectTimeoutMs := 5000 }
   pure
     [ { name := "wss-name-mismatch-is-tls", holds := tlsConnectRefusal failing,
-        detail := s!"the public Client.startOn returned {renderAttempt failing}; the description \
+        detail := s!"the public Connection.startOn returned {renderAttempt failing}; the description \
 was {repr (connectDescription failing)}" },
       { name := "wss-matching-host-control-succeeds", holds := control.succeeded,
         detail := renderControl control } ]
@@ -6003,7 +6057,7 @@ private def wss4Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap
   let events ← liftIOAsync peer.events
   pure
     [ { name := "wss-invalid-handshake-is-tls", holds := tlsConnectRefusal failing,
-        detail := s!"the public Client.startOn returned {renderAttempt failing}; the description \
+        detail := s!"the public Connection.startOn returned {renderAttempt failing}; the description \
 was {repr (connectDescription failing)}" },
       { name := "wss-invalid-handshake-peer-observed", holds := helloOk,
         detail := s!"the peer read the client's TLS record header: {bytesHex hello}" },
@@ -6038,7 +6092,7 @@ private def wss5Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap
   pure
     [ { name := "wss-upgrade-refusal-is-tls",
         holds := refusalIsTls,
-        detail := s!"the public Client.startOn returned {renderAttempt failing}; the description \
+        detail := s!"the public Connection.startOn returned {renderAttempt failing}; the description \
 was {repr (connectDescription failing)}" },
       { name := "wss-upgrade-refused-observed", holds := events?.isSome,
         detail := s!"the peer's log was {repr (events?.getD [])}" },
@@ -6054,7 +6108,7 @@ private def wss6Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let _ ← Task.MonadAsync.spawn (peer.serve hooks clock)
-  match ← captureClient (Nats.Transport.LeanIn.Client.startOn executor
+  match ← captureClient (startSession executor
       { endpoint := .wss "127.0.0.1" peer.port { caFile := some material.ca },
         connectTimeoutMs := 5000, allowReconnect := false }) with
   | .error error =>
@@ -6069,7 +6123,7 @@ private def wss6Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap
     let cutPerformed ← liftIOAsync (do return (← peer.observation).cutPerformed)
     pure
       [ { name := "wss-start-succeeds", holds := true,
-          detail := "the public Client.startOn returned the established client" },
+          detail := "the public Connection.startOn returned the established connection" },
         { name := "wss-truncation-keeps-nested-transport",
           holds := detailedWebSocketTransportIo detailed,
           detail := renderDetailed detailed },
@@ -6080,7 +6134,7 @@ private def wss6Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap
 
 /-- `WSS7`: the secure greeting deadline begins after the Upgrade and is driven
 by the injected harness clock. The peer completes TLS, then holds its 101 until
-the driver releases it, so the 6000 ms advance happens while `Client.startOn` is
+the driver releases it, so the 6000 ms advance happens while `Connection.startOn` is
 still in `Channel.connect`. -/
 private def wss7Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     (material : WssMaterial)
@@ -6091,7 +6145,7 @@ private def wss7Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap
   let harness ← liftIOAsync LeanIn.Runtime.HarnessClock.new
   let _ ← Task.MonadAsync.spawn (peer.serve hooks clock)
   let cell ← liftIOAsync StartCell.new
-  let config : Nats.Transport.LeanIn.Config :=
+  let config : Nats.Transport.LeanIn.Connection.Config :=
     { endpoint := .wss "127.0.0.1" peer.port { caFile := some material.ca },
       connectTimeoutMs := 5000 }
   let deadline ← peerDeadline clock 10000
@@ -6663,14 +6717,14 @@ value for the relation, rather than throwing it as a setup failure. -/
 private def fetchOutcome (client : Nats.Transport.LeanIn.Client) (batch : Nat)
     (timeoutMs : Nat) :
     Task.EAsync IO.Error
-      (Except Nats.Transport.LeanIn.ClientError Nats.JetStream.Fetch.Batch) :=
+      (Except Nats.Transport.LeanIn.ConnectionError Nats.JetStream.Fetch.Batch) :=
   captureClient (Nats.Transport.LeanIn.Client.fetch client fetchStreamName
     fetchConsumerName { batch := batch } timeoutMs)
 
-/-- Start one public client on the controlled peer. -/
+/-- Start one public connection and client handle on the controlled peer. -/
 private def startFetchClient {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     (peer : FetchPeer) :
-    Task.EAsync IO.Error Nats.Transport.LeanIn.Client :=
+    Task.EAsync IO.Error ClientSession :=
   startClient executor { endpoint := .tcp "127.0.0.1" peer.port 65536,
                          connectTimeoutMs := 5000, inboxId := fetchInboxId }
 
@@ -6694,7 +6748,7 @@ private def fetchStatusText : Nats.JetStream.Fetch.Status → String
 
 /-- A batch outcome in words, for a failure's explanation. -/
 private def renderFetchOutcome :
-    Except Nats.Transport.LeanIn.ClientError Nats.JetStream.Fetch.Batch → String
+    Except Nats.Transport.LeanIn.ConnectionError Nats.JetStream.Fetch.Batch → String
   | .error error => s!"Client.fetch failed: {error.message}"
   | .ok batch =>
     let messages := batch.messages.map fetchMessageView
@@ -6705,7 +6759,7 @@ private def renderFetchOutcome :
 
 /-- A fetch outcome that may still be pending, in words. -/
 private def renderFetchOutcomeOption :
-    Option (Except Nats.Transport.LeanIn.ClientError
+    Option (Except Nats.Transport.LeanIn.ConnectionError
       Nats.JetStream.Fetch.Batch) → String
   | none => "still pending"
   | some outcome => renderFetchOutcome outcome
@@ -6756,17 +6810,17 @@ private def fetchWaitClock (base : Runtime.Clock) (wait : FetchWait) : Runtime.C
 The cell is written and `returned` resolved only by the fetch computation. -/
 private structure FetchRunCell where
   result : Std.Mutex (Option
-    (Except Nats.Transport.LeanIn.ClientError Nats.JetStream.Fetch.Batch))
+    (Except Nats.Transport.LeanIn.ConnectionError Nats.JetStream.Fetch.Batch))
   wait : FetchWait
 
 /-- The cell's current result, `none` while the fetch is still pending. -/
 private def FetchRunCell.read (cell : FetchRunCell) : IO (Option
-    (Except Nats.Transport.LeanIn.ClientError Nats.JetStream.Fetch.Batch)) :=
+    (Except Nats.Transport.LeanIn.ConnectionError Nats.JetStream.Fetch.Batch)) :=
   cell.result.atomically do return (← get)
 
 /-- Record the fetch's result and resolve both signals, first-wins. -/
 private def FetchRunCell.write (cell : FetchRunCell)
-    (value : Except Nats.Transport.LeanIn.ClientError
+    (value : Except Nats.Transport.LeanIn.ConnectionError
       Nats.JetStream.Fetch.Batch) : Task.EAsync IO.Error Unit := do
   liftIOAsync (cell.result.atomically do set (some value))
   let push ← Task.EAsync.ofAsync Task.Async.push
@@ -6852,7 +6906,7 @@ private def fetchBody {cap : Nat} (peer : FetchPeer)
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
   let client ←
     match ← captureClient
-        (Nats.Transport.LeanIn.Client.Testing.startWithFetchClock executor
+        (startSessionWithFetchClock executor
           { endpoint := .tcp "127.0.0.1" peer.port 65536,
             connectTimeoutMs := 5000, inboxId := fetchInboxId }
           (harnessClockOffLoop harness)) with
@@ -6862,9 +6916,9 @@ private def fetchBody {cap : Nat} (peer : FetchPeer)
   let fuel ← liftIOAsync (IO.mkRef fetchPollFuel)
   let push := Runtime.sharedPush executor
   let resultCell ← (liftIOAsync (Task.Join.new : IO
-      (Task.Join (Except Nats.Transport.LeanIn.ClientError
+      (Task.Join (Except Nats.Transport.LeanIn.ConnectionError
         Nats.JetStream.Fetch.Batch))) :
-    Task.EAsync IO.Error (Task.Join (Except Nats.Transport.LeanIn.ClientError
+    Task.EAsync IO.Error (Task.Join (Except Nats.Transport.LeanIn.ConnectionError
       Nats.JetStream.Fetch.Batch)))
   let _ ← Task.MonadAsync.spawn do
     let outcome ← fetchOutcome client 2 2000
@@ -6931,7 +6985,7 @@ private def fetchBodyTerminal {cap : Nat} (peer : FetchPeer)
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
   let client ←
     match ← captureClient
-        (Nats.Transport.LeanIn.Client.Testing.startWithFetchClock executor
+        (startSessionWithFetchClock executor
           { endpoint := .tcp "127.0.0.1" peer.port 65536,
             connectTimeoutMs := 5000, inboxId := fetchInboxId }
           (harnessClockOffLoop harness)) with
@@ -6941,9 +6995,9 @@ private def fetchBodyTerminal {cap : Nat} (peer : FetchPeer)
   let fuel ← liftIOAsync (IO.mkRef fetchPollFuel)
   let push := Runtime.sharedPush executor
   let priorCell ← (liftIOAsync (Task.Join.new : IO
-      (Task.Join (Except Nats.Transport.LeanIn.ClientError
+      (Task.Join (Except Nats.Transport.LeanIn.ConnectionError
         Nats.JetStream.Fetch.Batch))) :
-    Task.EAsync IO.Error (Task.Join (Except Nats.Transport.LeanIn.ClientError
+    Task.EAsync IO.Error (Task.Join (Except Nats.Transport.LeanIn.ConnectionError
       Nats.JetStream.Fetch.Batch)))
   let _ ← Task.MonadAsync.spawn do
     let outcome ← fetchOutcome client 1 2000
@@ -6960,9 +7014,9 @@ private def fetchBodyTerminal {cap : Nat} (peer : FetchPeer)
     throw (IO.userError
       "C10 Given: the one-message fetch did not complete and withdraw inbox0")
   let terminalCell ← (liftIOAsync (Task.Join.new : IO
-      (Task.Join (Except Nats.Transport.LeanIn.ClientError
+      (Task.Join (Except Nats.Transport.LeanIn.ConnectionError
         Nats.JetStream.Fetch.Batch))) :
-    Task.EAsync IO.Error (Task.Join (Except Nats.Transport.LeanIn.ClientError
+    Task.EAsync IO.Error (Task.Join (Except Nats.Transport.LeanIn.ConnectionError
       Nats.JetStream.Fetch.Batch)))
   let _ ← Task.MonadAsync.spawn do
     let outcome ← fetchOutcome client 3 2000
@@ -7029,17 +7083,17 @@ private def fetchDeadlineBody {cap : Nat} (peer : FetchPeer)
   let hooks ← liftIOAsync Runtime.Hooks.new
   let _ ← Task.MonadAsync.spawn (peer.serve hooks)
   let result ← liftIOAsync (Std.Mutex.new
-    (none : Option (Except Nats.Transport.LeanIn.ClientError
+    (none : Option (Except Nats.Transport.LeanIn.ConnectionError
       Nats.JetStream.Fetch.Batch)))
   let cell : FetchRunCell := { result, wait }
   let fuel ← liftIOAsync (IO.mkRef fetchPollFuel)
   let push := Runtime.sharedPush executor
-  let config : Nats.Transport.LeanIn.Config :=
+  let config : Nats.Transport.LeanIn.Connection.Config :=
     { endpoint := .tcp "127.0.0.1" peer.port 65536,
       connectTimeoutMs := 5000, inboxId := fetchInboxId }
   let client ←
     match ← captureClient
-        (Nats.Transport.LeanIn.Client.Testing.startWithFetchClock executor config fetchClock) with
+        (startSessionWithFetchClock executor config fetchClock) with
     | .ok client => pure client
     | .error error =>
       throw (IO.userError s!"the harness client did not start: {error.message}")
@@ -7170,17 +7224,17 @@ private def fetchEndedBody {cap : Nat} (peer : FetchPeer)
   let fuel ← liftIOAsync (IO.mkRef fetchPollFuel)
   let push := Runtime.sharedPush executor
   let resultCell ← (liftIOAsync (Task.Join.new : IO
-      (Task.Join (Except Nats.Transport.LeanIn.ClientError
+      (Task.Join (Except Nats.Transport.LeanIn.ConnectionError
         Nats.JetStream.Fetch.Batch))) :
-    Task.EAsync IO.Error (Task.Join (Except Nats.Transport.LeanIn.ClientError
+    Task.EAsync IO.Error (Task.Join (Except Nats.Transport.LeanIn.ConnectionError
       Nats.JetStream.Fetch.Batch)))
-  let config : Nats.Transport.LeanIn.Config :=
+  let config : Nats.Transport.LeanIn.Connection.Config :=
     { endpoint := .tcp "127.0.0.1" peer.port 65536,
       connectTimeoutMs := 5000, inboxId := fetchInboxId,
       allowReconnect := false }
   let client ←
     match ← captureClient
-        (Nats.Transport.LeanIn.Client.Testing.startWithFetchClock executor config clock) with
+        (startSessionWithFetchClock executor config clock) with
     | .ok client => pure client
     | .error error =>
       throw (IO.userError s!"the C11 client did not start: {error.message}")
@@ -7193,7 +7247,7 @@ private def fetchEndedBody {cap : Nat} (peer : FetchPeer)
   let armedSeen ← pollJoin fuel push pollArmed
   let released ← peer.releaseOneReply hooks
   let watcher ← Task.MonadAsync.spawn
-    (captureClient (Nats.Transport.LeanIn.Client.waitClosedDetailed client))
+    (captureClient (Nats.Transport.LeanIn.Connection.waitClosedDetailed client))
   let ended ← pollJoin fuel push watcher.cell
   let pendingBefore ← liftIOAsync (Runtime.HarnessClock.pending harness)
   liftIOAsync (phase.set 1)
@@ -7201,7 +7255,7 @@ private def fetchEndedBody {cap : Nat} (peer : FetchPeer)
   let result? ← pollJoin fuel push resultCell
   let snapshot ← liftIOAsync peer.snapshot
   let events ← liftIOAsync peer.events
-  let _ ← captureClient (Nats.Transport.LeanIn.Client.close client)
+  let _ ← captureClient (Nats.Transport.LeanIn.Connection.close client)
   let inbox := fetchInbox fetchInboxId 0
   let requestSubject := fetchRequestSubject fetchStreamName fetchConsumerName
   let bindingHolds :=
@@ -7311,7 +7365,7 @@ parsed, and hand the client to the later call. -/
 private def crossCallFirstBody {cap : Nat}
     (executor : Sched.Executor LeanIn.Task.Item cap)
     (peer : NatsTransportLeanInTest.ClientPeers.S3Peer) :
-    Task.EAsync IO.Error (Nats.Transport.LeanIn.Client ×
+    Task.EAsync IO.Error (ClientSession ×
       (String × String × String) × Option RequestOutcome) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
@@ -7320,7 +7374,7 @@ private def crossCallFirstBody {cap : Nat}
     { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
   let handle ← Task.MonadAsync.spawn
     (captureClient (Nats.Transport.LeanIn.Client.request client crossCallSubject
-      crossCallFirstPayload.toUTF8 5000))
+      crossCallFirstPayload.toUTF8 (some 5000)))
   let parsed? ← awaitHandle clock crossCallWatchdogMs
     (← liftIOAsync (peer.requestParsed 1))
   let parsed ← match parsed? with
@@ -7337,13 +7391,13 @@ private def crossCallFirstBody {cap : Nat}
 answer it on its own parsed inbox, and return the typed result. -/
 private def crossCallSecondBody
     (peer : NatsTransportLeanInTest.ClientPeers.S3Peer)
-    (client : Nats.Transport.LeanIn.Client) :
+    (client : ClientSession) :
     Task.EAsync IO.Error ((String × String × String) × Option RequestOutcome) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let handle ← Task.MonadAsync.spawn
     (captureClient (Nats.Transport.LeanIn.Client.request client crossCallSubject
-      crossCallSecondPayload.toUTF8 5000))
+      crossCallSecondPayload.toUTF8 (some 5000)))
   let parsed? ← awaitHandle clock crossCallWatchdogMs
     (← liftIOAsync (peer.requestParsed 2))
   let parsed ← match parsed? with
@@ -7374,14 +7428,14 @@ private def c23Payload : String := "released-loop-marker"
 /-- Start the public client inside the caller's owning loop. -/
 private def c23OpenBody {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
     (peer : NatsTransportLeanInTest.ClientPeers.ReleasedLoopPeer) :
-    Task.EAsync IO.Error Nats.Transport.LeanIn.Client := do
+    Task.EAsync IO.Error ClientSession := do
   startClient executor
     { endpoint := .tcp "127.0.0.1" peer.port 65536, connectTimeoutMs := 5000 }
 
-/-- Issue the public publish on the released-loop client and await its result on
-a fresh loop. The bound only keeps a missing result from hanging the run; the
-`Then` is the typed result it reads. -/
-private def c23PublishBody (client : Nats.Transport.LeanIn.Client) :
+/-- Issue the public publish on the released-loop client handle and await its
+result on a fresh loop. The bound only keeps a missing result from hanging the
+run; the `Then` is the typed result it reads. -/
+private def c23PublishBody (client : ClientSession) :
     Task.EAsync IO.Error (Option UnitOutcome) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
@@ -7444,12 +7498,12 @@ private def scenarioC23 : IO (List Relation) := do
 /-- Issue the public close on the released-loop client and await its result on a
 fresh loop. The bound only keeps a missing result from hanging the run; the
 `Then` is the typed result it reads. -/
-private def c24CloseBody (client : Nats.Transport.LeanIn.Client) :
+private def c24CloseBody (client : ClientSession) :
     Task.EAsync IO.Error (Option UnitOutcome) := do
   let hooks ← liftIOAsync Runtime.Hooks.new
   let clock := Runtime.Clock.live hooks
   let handle ← Task.MonadAsync.spawn
-    (captureClient (Nats.Transport.LeanIn.Client.close client))
+    (captureClient (Nats.Transport.LeanIn.Connection.close client))
   let result? ← awaitHandle clock 8000 handle
   if result?.isNone then
     throw (IO.userError
@@ -7647,69 +7701,70 @@ private abbrev WorkerEvent := NatsTransportLeanInTest.ClientPeers.WorkerEvent
 
 /-- The typed refusals the worker-lane contracts expect from the public client. -/
 private def wc2ConnectionExistsResult {α : Type}
-    (result : Except Nats.Transport.LeanIn.ClientError α) : Bool :=
+    (result : Except Nats.Transport.LeanIn.ConnectionError α) : Bool :=
   match result with
   | .error .connectionExists => true
   | _ => false
 
 private def wc2WrongWorkerResult {α : Type}
-    (result : Except Nats.Transport.LeanIn.ClientError α) : Bool :=
+    (result : Except Nats.Transport.LeanIn.ConnectionError α) : Bool :=
   match result with
   | .error .wrongWorker => true
   | _ => false
 
 private def wc2WorkerUnboundResult {α : Type}
-    (result : Except Nats.Transport.LeanIn.ClientError α) : Bool :=
+    (result : Except Nats.Transport.LeanIn.ConnectionError α) : Bool :=
   match result with
   | .error .workerUnbound => true
   | _ => false
 
-/-- The public client start the worker-lane scenarios use. -/
+/-- The public connection and client handle start the worker-lane scenarios
+use. -/
 private def wc2Start {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
-    (config : Nats.Transport.LeanIn.Config) :
-    Task.EAsync Nats.Transport.LeanIn.ClientError Nats.Transport.LeanIn.Client :=
-  Nats.Transport.LeanIn.Client.startOn executor config
+    (config : Nats.Transport.LeanIn.Connection.Config) :
+    Task.EAsync Nats.Transport.LeanIn.ConnectionError ClientSession :=
+  startSession executor config
 
-/-- Start a client on a worker lane and reveal a typed refusal as the value. -/
+/-- Start a connection on a worker lane and reveal a typed refusal as the value. -/
 private def laneStartResult (lane : WorkerLane) (tag : String)
-    (config : Nats.Transport.LeanIn.Config) :
-    IO (Except Nats.Transport.LeanIn.ClientError Nats.Transport.LeanIn.Client) := do
+    (config : Nats.Transport.LeanIn.Connection.Config) :
+    IO (Except Nats.Transport.LeanIn.ConnectionError ClientSession) := do
   match ← lane.submit fun executor => captureClient (wc2Start executor config) with
   | .ok result => pure result
   | .error error => throw (IO.userError s!"{tag}: the worker lane raised {error}")
 
-/-- Run one public client operation on a worker lane and reveal its typed
-refusal. -/
+/-- Run one public operation on a worker lane and reveal its typed refusal. -/
 private def laneCapture {α : Type} (lane : WorkerLane) (tag : String)
-    (action : Task.EAsync Nats.Transport.LeanIn.ClientError α) :
-    IO (Except Nats.Transport.LeanIn.ClientError α) := do
+    (action : Task.EAsync Nats.Transport.LeanIn.ConnectionError α) :
+    IO (Except Nats.Transport.LeanIn.ConnectionError α) := do
   match ← lane.submit fun _ => captureClient action with
   | .ok result => pure result
   | .error error => throw (IO.userError s!"{tag}: the worker lane raised {error}")
 
-/-- Close a client on its own lane during cleanup, ignoring its typed result. -/
+/-- Close a connection on its own lane during cleanup, ignoring its typed
+result. -/
 private def closeOnLaneQuietly (lane : WorkerLane)
-    (client? : Option Nats.Transport.LeanIn.Client) : IO Unit := do
+    (client? : Option ClientSession) : IO Unit := do
   match client? with
   | none => pure ()
   | some client => do
     let _ ← try lane.submit fun _ =>
-        captureClient (Nats.Transport.LeanIn.Client.close client)
+        captureClient (Nats.Transport.LeanIn.Connection.close client)
       catch _ => pure (.ok (.ok ()))
     pure ()
 
 /-- Render one typed operation result for a relation detail. -/
-private def renderWc2Result {α : Type} (result : Except Nats.Transport.LeanIn.ClientError α) :
+private def renderWc2Result {α : Type} (result : Except Nats.Transport.LeanIn.ConnectionError α) :
     String :=
   match result with
   | .ok _ => "ok"
   | .error error => s!"error ({error.message})"
 
-private def renderWc2Error (error : Nats.Transport.LeanIn.ClientError) : String :=
+private def renderWc2Error (error : Nats.Transport.LeanIn.ConnectionError) : String :=
   s!"error ({error.message})"
 
 private def renderWc2TryNext
-    (result : Except Nats.Transport.LeanIn.ClientError
+    (result : Except Nats.Transport.LeanIn.ConnectionError
       Nats.Transport.LeanIn.Subscription.TryNextResult) : String :=
   match result with
   | .error error => s!"error ({error.message})"
@@ -7756,8 +7811,8 @@ operation reports its value or the watchdog expires. The watchdog only bounds
 setup. -/
 private partial def driveUnbound {α : Type} (lane : WorkerLane)
     (pending : Std.Mutex (List Task.Item))
-    (result : Std.Mutex (Option (Except Nats.Transport.LeanIn.ClientError α))) :
-    Nat → IO (Except Nats.Transport.LeanIn.ClientError α)
+    (result : Std.Mutex (Option (Except Nats.Transport.LeanIn.ConnectionError α))) :
+    Nat → IO (Except Nats.Transport.LeanIn.ConnectionError α)
   | 0 => throw (IO.userError "WC2d: the unbound operation did not settle within the watchdog")
   | fuel + 1 => do
     match ← result.atomically do return (← get) with
@@ -7779,18 +7834,18 @@ private partial def driveUnbound {α : Type} (lane : WorkerLane)
 /-- Step one public client operation under a public `Task.Ctx.unbound` context
 with no owner lane, using a harness-local push route to drive its resumed steps. -/
 private def runUnderUnbound {α : Type} (tag : String) (lane : WorkerLane)
-    (action : Task.EAsync Nats.Transport.LeanIn.ClientError α) :
-    IO (Except Nats.Transport.LeanIn.ClientError α) := do
+    (action : Task.EAsync Nats.Transport.LeanIn.ConnectionError α) :
+    IO (Except Nats.Transport.LeanIn.ConnectionError α) := do
   let cancel ← Task.Cancel.new
   let pending ← Std.Mutex.new ([] : List Task.Item)
   let result ← Std.Mutex.new
-    (none : Option (Except Nats.Transport.LeanIn.ClientError α))
+    (none : Option (Except Nats.Transport.LeanIn.ConnectionError α))
   let push : Task.Item → BaseIO Unit := fun item => do
     pending.atomically do
       let items ← get
       set (items ++ [item])
   let ctx := Task.Ctx.unbound cancel push
-  let record : Except Nats.Transport.LeanIn.ClientError α → Task.Ctx → IO Unit :=
+  let record : Except Nats.Transport.LeanIn.ConnectionError α → Task.Ctx → IO Unit :=
     fun value _ => do
       result.atomically do set (some value)
   try
@@ -7813,7 +7868,7 @@ once; each accepted worker flushes on its own connection. -/
 private def scenarioWc2a : IO (List Relation) :=
   withWc2Peer "WC2a" fun view =>
     withWorkerPair "WC2a" fun laneA laneB => do
-      let config : Nats.Transport.LeanIn.Config :=
+      let config : Nats.Transport.LeanIn.Connection.Config :=
         { endpoint := .tcp "127.0.0.1" view.port 65536, connectTimeoutMs := 5000 }
       let firstA ← laneStartResult laneA "WC2a A start" config
       let secondA ← laneStartResult laneA "WC2a A second start" config
@@ -7821,13 +7876,13 @@ private def scenarioWc2a : IO (List Relation) :=
       let flushARes ← match firstA with
         | .ok client => do
           let result ← laneCapture laneA "WC2a A flush"
-            (Nats.Transport.LeanIn.Client.flush client 5000)
+            (Nats.Transport.LeanIn.Connection.flush client 5000)
           pure (some result)
         | .error _ => pure none
       let flushBRes ← match startB with
         | .ok client => do
           let result ← laneCapture laneB "WC2a B flush"
-            (Nats.Transport.LeanIn.Client.flush client 5000)
+            (Nats.Transport.LeanIn.Connection.flush client 5000)
           pure (some result)
         | .error _ => pure none
       let obs ← awaitWorkerObs "WC2a" view (fun obs =>
@@ -7870,7 +7925,7 @@ on-worker control publish and flush show the same detector live. -/
 private def scenarioWc2b : IO (List Relation) :=
   withWc2Peer "WC2b" fun view =>
     withWorkerPair "WC2b" fun laneA laneB => do
-      let config : Nats.Transport.LeanIn.Config :=
+      let config : Nats.Transport.LeanIn.Connection.Config :=
         { endpoint := .tcp "127.0.0.1" view.port 65536, connectTimeoutMs := 5000 }
       let startA ← laneStartResult laneA "WC2b A start" config
       match startA with
@@ -7888,7 +7943,7 @@ private def scenarioWc2b : IO (List Relation) :=
         let controlRes ← laneCapture laneA "WC2b control"
           (Nats.Transport.LeanIn.Client.publish clientA controlSubject controlPayload)
         let flushControl ← laneCapture laneA "WC2b control flush"
-          (Nats.Transport.LeanIn.Client.flush clientA 5000)
+          (Nats.Transport.LeanIn.Connection.flush clientA 5000)
         let _ ← awaitWorkerObs "WC2b" view (fun obs =>
           workerCount obs 0 "CONNECT" >= 1 &&
             workerPubCountOn obs 0 controlSubject == 1 &&
@@ -7898,7 +7953,7 @@ private def scenarioWc2b : IO (List Relation) :=
         let control2Res ← laneCapture laneA "WC2b control2"
           (Nats.Transport.LeanIn.Client.publish clientA control2Subject control2Payload)
         let flush2 ← laneCapture laneA "WC2b control2 flush"
-          (Nats.Transport.LeanIn.Client.flush clientA 5000)
+          (Nats.Transport.LeanIn.Connection.flush clientA 5000)
         let obs ← awaitWorkerObs "WC2b" view (fun obs =>
           workerPubCountOn obs 0 control2Subject == 1 &&
             workerCount obs 0 "PING" >= 3) 500
@@ -7927,7 +7982,7 @@ consuming the mailbox. -/
 private def scenarioWc2c : IO (List Relation) :=
   withWc2Peer "WC2c" fun view =>
     withWorkerPair "WC2c" fun laneA laneB => do
-      let config : Nats.Transport.LeanIn.Config :=
+      let config : Nats.Transport.LeanIn.Connection.Config :=
         { endpoint := .tcp "127.0.0.1" view.port 65536, connectTimeoutMs := 5000 }
       let startA ← laneStartResult laneA "WC2c A start" config
       match startA with
@@ -7950,7 +8005,7 @@ private def scenarioWc2c : IO (List Relation) :=
           let peerSid := workerSubSid obsSub 0 subject
           view.requestMessage 0 subject subscription.sid payload
           let flushRes ← laneCapture laneA "WC2c flush"
-            (Nats.Transport.LeanIn.Client.flush clientA 5000)
+            (Nats.Transport.LeanIn.Connection.flush clientA 5000)
           let _ ← awaitWorkerObs "WC2c" view (fun obs =>
             workerCount obs 0 "PING" >= 2 &&
               obs.events.any (fun e => e.connection == 0 && e.kind == "MSG" &&
@@ -7991,7 +8046,7 @@ peer on worker A's connection. -/
 private def scenarioWc2d : IO (List Relation) :=
   withWc2Peer "WC2d" fun view =>
     withWorkerPair "WC2d" fun laneA _laneB => do
-      let config : Nats.Transport.LeanIn.Config :=
+      let config : Nats.Transport.LeanIn.Connection.Config :=
         { endpoint := .tcp "127.0.0.1" view.port 65536, connectTimeoutMs := 5000 }
       let startA ← laneStartResult laneA "WC2d A start" config
       match startA with
@@ -8011,7 +8066,7 @@ private def scenarioWc2d : IO (List Relation) :=
         let controlRes ← laneCapture laneA "WC2d control"
           (Nats.Transport.LeanIn.Client.publish clientA controlSubject controlPayload)
         let flushRes ← laneCapture laneA "WC2d control flush"
-          (Nats.Transport.LeanIn.Client.flush clientA 5000)
+          (Nats.Transport.LeanIn.Connection.flush clientA 5000)
         let obs ← awaitWorkerObs "WC2d" view (fun obs =>
           workerPubCount obs controlSubject == 1 &&
             workerCount obs 0 "PING" >= 2) 500
@@ -8034,8 +8089,9 @@ private def scenarioWc2d : IO (List Relation) :=
 the public client source, and no old-signature `start` remains. -/
 private def scenarioWc2e : IO (List Relation) := do
   let sourceResult ← try
-      pure (Except.ok (← IO.FS.readFile "NatsTransport/LeanIn/Client.lean"))
-    catch error => pure (.error s!"cannot read NatsTransport/LeanIn/Client.lean: {error}")
+      pure (Except.ok (← IO.FS.readFile "NatsTransport/LeanIn/Connection.lean"))
+    catch error =>
+      pure (.error s!"cannot read NatsTransport/LeanIn/Connection.lean: {error}")
   match sourceResult with
   | .error message => throw (IO.userError s!"WC2e: {message}")
   | .ok source => do
@@ -8051,11 +8107,11 @@ private def scenarioWc2e : IO (List Relation) := do
     pure
       [ { name := "wc2e-executor-start-surface",
           holds := startOn && fetchClock && recoveryClock && oldStartAbsent,
-          detail := s!"Client.lean has startOn={startOn}, startWithFetchClock={fetchClock}, \
+          detail := s!"Connection.lean has startOn={startOn}, startWithFetchClock={fetchClock}, \
 startWithRecoveryClock={recoveryClock}, and no old-signature `def start (`: {oldStartAbsent}" },
         { name := "wc2e-typed-refusal-vocabulary",
           holds := workerUnbound && wrongWorker && connectionExists,
-          detail := s!"Client.lean declares workerUnbound={workerUnbound}, \
+          detail := s!"Connection.lean declares workerUnbound={workerUnbound}, \
 wrongWorker={wrongWorker}, connectionExists={connectionExists}" } ]
 
 private def runWorkerLocal : IO UInt32 := do
@@ -8121,15 +8177,15 @@ returned promise resolves after the operation's first step returned, which for
 a queued flush is after its command reached the owner queue. -/
 private def spawnClientAction (lane : WorkerLane)
     (action : Runtime.Executor 1024 →
-      Task.EAsync Nats.Transport.LeanIn.ClientError Unit) :
+      Task.EAsync Nats.Transport.LeanIn.ConnectionError Unit) :
     IO (IO.Promise Unit ×
       _root_.Task (Except IO.Error
-        (Except IO.Error (Except Nats.Transport.LeanIn.ClientError Unit)))) := do
+        (Except IO.Error (Except Nats.Transport.LeanIn.ConnectionError Unit)))) := do
   let started ← IO.Promise.new (α := Unit)
   let task ← IO.asTask
     (lane.submit fun executor =>
       let wrapped : Task.EAsync IO.Error
-          (Except Nats.Transport.LeanIn.ClientError Unit) :=
+          (Except Nats.Transport.LeanIn.ConnectionError Unit) :=
         ⟨fun k ctx => do
           (action executor).step (fun result ctx' => k (.ok result) ctx') ctx
           IO.Promise.resolve () started⟩
@@ -8154,17 +8210,17 @@ private def awaitPromiseUnit (tag : String) (promise : IO.Promise Unit)
 
 private def awaitSpawnedClient (tag : String)
     (task : _root_.Task (Except IO.Error
-      (Except IO.Error (Except Nats.Transport.LeanIn.ClientError Unit))))
-    (milliseconds : Nat) : IO (Except Nats.Transport.LeanIn.ClientError Unit) := do
+      (Except IO.Error (Except Nats.Transport.LeanIn.ConnectionError Unit))))
+    (milliseconds : Nat) : IO (Except Nats.Transport.LeanIn.ConnectionError Unit) := do
   let ready : _root_.Task
       (Sum (Option (Except IO.Error
-        (Except IO.Error (Except Nats.Transport.LeanIn.ClientError Unit)))) Unit) :=
+        (Except IO.Error (Except Nats.Transport.LeanIn.ConnectionError Unit)))) Unit) :=
     _root_.Task.map (fun value => Sum.inl (some value)) task
   let sleepTask ← IO.asTask (IO.sleep milliseconds.toUInt32)
     _root_.Task.Priority.dedicated
   let timer : _root_.Task
       (Sum (Option (Except IO.Error
-        (Except IO.Error (Except Nats.Transport.LeanIn.ClientError Unit)))) Unit) :=
+        (Except IO.Error (Except Nats.Transport.LeanIn.ConnectionError Unit)))) Unit) :=
     _root_.Task.map (fun _ => Sum.inr ()) sleepTask
   match ← IO.waitAny' [ready, timer] with
   | (Sum.inl (some (.ok (.ok result))), _) => pure result
@@ -8227,48 +8283,48 @@ private def renderCarrierCommand (command : CarrierCommand) : String :=
      | none => "")
 
 private def renderWc4Result {α : Type}
-    (result : Except Nats.Transport.LeanIn.ClientError α) : String :=
+    (result : Except Nats.Transport.LeanIn.ConnectionError α) : String :=
   match result with
   | .ok _ => "ok"
   | .error error => s!"error ({error.message})"
 
 private def renderWc4Closed
-    (result : Except Nats.Transport.LeanIn.ClientError
-      (Option Nats.Transport.LeanIn.ClientError)) : String :=
+    (result : Except Nats.Transport.LeanIn.ConnectionError
+      (Option Nats.Transport.LeanIn.ConnectionError)) : String :=
   match result with
   | .ok none => "ok none"
   | .ok (some error) => s!"ok some ({error.message})"
   | .error error => s!"error ({error.message})"
 
 private def wc4ConnectionExistsResult {α : Type}
-    (result : Except Nats.Transport.LeanIn.ClientError α) : Bool :=
+    (result : Except Nats.Transport.LeanIn.ConnectionError α) : Bool :=
   match result with
   | .error .connectionExists => true
   | _ => false
 
 private def workerClientStartOn {cap : Nat}
     (executor : Sched.Executor LeanIn.Task.Item cap)
-    (config : Nats.Transport.LeanIn.Config) :
-    Task.EAsync Nats.Transport.LeanIn.ClientError Nats.Transport.LeanIn.Client :=
-  Nats.Transport.LeanIn.Client.startOn executor config
+    (config : Nats.Transport.LeanIn.Connection.Config) :
+    Task.EAsync Nats.Transport.LeanIn.ConnectionError ClientSession :=
+  startSession executor config
 
 private def workerClientStartWithRecovery {cap : Nat}
     (executor : Sched.Executor LeanIn.Task.Item cap)
-    (config : Nats.Transport.LeanIn.Config)
-    (recovery : Nats.Transport.LeanIn.Client.Testing.RecoveryClock) :
-    Task.EAsync Nats.Transport.LeanIn.ClientError Nats.Transport.LeanIn.Client :=
-  Nats.Transport.LeanIn.Client.Testing.startWithRecoveryClock executor config recovery
+    (config : Nats.Transport.LeanIn.Connection.Config)
+    (recovery : Nats.Transport.LeanIn.Connection.Testing.RecoveryClock) :
+    Task.EAsync Nats.Transport.LeanIn.ConnectionError ClientSession :=
+  startSessionWithRecoveryClock executor config recovery
 
 private def laneStartOnResult (lane : WorkerLane) (tag : String)
-    (config : Nats.Transport.LeanIn.Config) :
-    IO (Except Nats.Transport.LeanIn.ClientError Nats.Transport.LeanIn.Client) := do
+    (config : Nats.Transport.LeanIn.Connection.Config) :
+    IO (Except Nats.Transport.LeanIn.ConnectionError ClientSession) := do
   runLane lane tag fun executor =>
     captureClient (workerClientStartOn executor config)
 
 private def laneStartWithRecoveryResult (lane : WorkerLane) (tag : String)
-    (config : Nats.Transport.LeanIn.Config)
-    (recovery : Nats.Transport.LeanIn.Client.Testing.RecoveryClock) :
-    IO (Except Nats.Transport.LeanIn.ClientError Nats.Transport.LeanIn.Client) := do
+    (config : Nats.Transport.LeanIn.Connection.Config)
+    (recovery : Nats.Transport.LeanIn.Connection.Testing.RecoveryClock) :
+    IO (Except Nats.Transport.LeanIn.ConnectionError ClientSession) := do
   runLane lane tag fun executor =>
     captureClient (workerClientStartWithRecovery executor config recovery)
 
@@ -8283,7 +8339,7 @@ private def Wc4Gates.new : IO Wc4Gates := do
            virtualMs := ← IO.mkRef 0 }
 
 private def Wc4Gates.clock (gates : Wc4Gates) :
-    Nats.Transport.LeanIn.Client.Testing.RecoveryClock :=
+    Nats.Transport.LeanIn.Connection.Testing.RecoveryClock :=
   { nowMs := gates.virtualMs.get
     sleep := fun duration =>
       if duration < Std.Time.Millisecond.Offset.ofNat 3000 then
@@ -8326,7 +8382,7 @@ private def scenarioWc4a : IO (List Relation) :=
   withCarrierPeer "WC4a" .tcp false "" "" fun view =>
     withWorkerLane "WC4a" fun lane => do
       let gates ← Wc4Gates.new
-      let config : Nats.Transport.LeanIn.Config :=
+      let config : Nats.Transport.LeanIn.Connection.Config :=
         { endpoint := .tcp "127.0.0.1" view.port 65536,
           connectTimeoutMs := workerLiveConnectTimeoutMs }
       let first ← laneStartWithRecoveryResult lane "WC4a start" config gates.clock
@@ -8344,7 +8400,7 @@ private def scenarioWc4a : IO (List Relation) :=
             carrierKindCount obs 0 "CONNECT" >= 1 &&
             carrierKindCount obs 0 "SUB" >= 1) 2000
           match ← laneCapture lane "WC4a initial flush"
-              (Nats.Transport.LeanIn.Client.flush client 5000) with
+              (Nats.Transport.LeanIn.Connection.flush client 5000) with
           | .error error =>
             closeOnLaneQuietly lane (some client)
             throw (IO.userError s!"WC4a: the initial flush failed: {error.message}")
@@ -8352,7 +8408,7 @@ private def scenarioWc4a : IO (List Relation) :=
             let _ ← awaitCarrierObs "WC4a" view (fun obs =>
               carrierKindCount obs 0 "PING" >= 2) 1000
             let barrier ← laneCapture lane "WC4a loss barrier flush"
-              (Nats.Transport.LeanIn.Client.flush client 5000)
+              (Nats.Transport.LeanIn.Connection.flush client 5000)
             if barrier.isOk then
               throw (IO.userError
                 "WC4a: the loss-barrier flush succeeded instead of failing after the drop")
@@ -8388,7 +8444,7 @@ initial connection was reconnecting (the second start was accepted, not refused)
                     detail := "not observed: the second start was accepted instead of refused" } ]
             else do
               let (flushStarted, flushTask) ← spawnClientAction lane
-                (fun _ => Nats.Transport.LeanIn.Client.flush client 5000)
+                (fun _ => Nats.Transport.LeanIn.Connection.flush client 5000)
               awaitPromiseUnit "WC4a final flush" flushStarted 10000
               gates.releaseRetryWith (Runtime.sharedPush lane.executor)
               let flushResult ← awaitSpawnedClient "WC4a final flush" flushTask 20000
@@ -8397,12 +8453,12 @@ initial connection was reconnecting (the second start was accepted, not refused)
                 carrierKindCount obs 1 "SUB" >= 1 &&
                 carrierKindCount obs 1 "PUB" >= 1) 2000
               let closeRes ← laneCapture lane "WC4a close"
-                (Nats.Transport.LeanIn.Client.close client)
+                (Nats.Transport.LeanIn.Connection.close client)
               let obsClose? ← awaitCarrierObsUntil "WC4a" view
                 (fun obs => obs.eofConnections.contains 1) 1000
               let obsBefore := match obsClose? with | some obs => obs | none => obsAfterFlush
               let closedDetailed ← laneCapture lane "WC4a waitClosedDetailed"
-                (Nats.Transport.LeanIn.Client.waitClosedDetailed client)
+                (Nats.Transport.LeanIn.Connection.waitClosedDetailed client)
               let acceptedBeforeControl := obsBefore.accepted
               let postStart ← laneStartOnResult lane "WC4a post-close start" config
               let obsPost? ← match postStart with
@@ -8479,7 +8535,7 @@ connection 1's exact subject and payload" },
                     detail := s!"the final public flush returned {renderWc4Result flushResult}; \
 connection 1 parsed a PING after the replay PUB: {pingAfterPub}" },
                   { name := "wc4-close-observed", holds := closeHolds,
-                    detail := s!"Client.close returned {renderWc4Result closeRes}; the peer \
+                    detail := s!"Connection.close returned {renderWc4Result closeRes}; the peer \
 recorded EOF on connection 1: {obsBefore.eofConnections.contains 1}; waitClosedDetailed \
 returned {renderWc4Closed closedDetailed}" },
                   { name := "wc4-lane-released", holds := laneReleasedHolds,
@@ -8527,7 +8583,7 @@ private def scenarioWc8 (tag subjectPrefix : String) (scheme : CarrierScheme)
     (cert key : System.FilePath) : IO (List Relation) := do
   withCarrierPeer tag scheme true cert key fun view =>
     withWorkerLane tag fun lane => do
-      let config : Nats.Transport.LeanIn.Config :=
+      let config : Nats.Transport.LeanIn.Connection.Config :=
         { endpoint :=
             (match scheme with
              | .tcp => .tcp "127.0.0.1" view.port 65536
@@ -8561,7 +8617,7 @@ private def scenarioWc8 (tag subjectPrefix : String) (scheme : CarrierScheme)
             throw (IO.userError s!"{tag}: the initial publish failed: {error.message}")
           | .ok () =>
             match ← laneCapture lane s!"{tag} initial flush"
-                (Nats.Transport.LeanIn.Client.flush client 5000) with
+                (Nats.Transport.LeanIn.Connection.flush client 5000) with
             | .error error =>
               closeOnLaneQuietly lane (some client)
               throw (IO.userError s!"{tag}: the initial flush failed: {error.message}")
@@ -8573,7 +8629,7 @@ private def scenarioWc8 (tag subjectPrefix : String) (scheme : CarrierScheme)
                     command.subject == some exchangeSubject &&
                     command.payload == some exchangePayload)) 1500
               let barrier ← laneCapture lane s!"{tag} loss barrier flush"
-                (Nats.Transport.LeanIn.Client.flush client 5000)
+                (Nats.Transport.LeanIn.Connection.flush client 5000)
               if barrier.isOk then
                 throw (IO.userError
                   s!"{tag}: the loss-barrier flush succeeded instead of failing after the drop")
@@ -8584,7 +8640,7 @@ private def scenarioWc8 (tag subjectPrefix : String) (scheme : CarrierScheme)
                 throw (IO.userError
                   s!"{tag}: the offline publish was refused: {renderWc4Result pubRes}")
               let (flushStarted, flushTask) ← spawnClientAction lane
-                (fun _ => Nats.Transport.LeanIn.Client.flush client 5000)
+                (fun _ => Nats.Transport.LeanIn.Connection.flush client 5000)
               awaitPromiseUnit s!"{tag} final flush" flushStarted 10000
               let _ ← awaitCarrierObs tag view (fun obs => obs.accepted >= 2) 4000
               view.releaseGreeting
@@ -8594,7 +8650,7 @@ private def scenarioWc8 (tag subjectPrefix : String) (scheme : CarrierScheme)
                 carrierKindCount obs 1 "SUB" >= 1 &&
                 carrierKindCount obs 1 "PUB" >= 1) 2000
               let closeRes ← laneCapture lane s!"{tag} close"
-                (Nats.Transport.LeanIn.Client.close client)
+                (Nats.Transport.LeanIn.Connection.close client)
               let obsClose? ← awaitCarrierObsUntil tag view
                 (fun obs => obs.eofConnections.contains 1) 1000
               let obs := match obsClose? with | some obs => obs | none => obsAfterFlush
@@ -8681,7 +8737,7 @@ the replacement SUB was {match replacementSub with | some c => renderCarrierComm
 {repr pubIndex}; {matchingPubs.length} PUB(s) for {repr replaySubject}, {exactPubs.length} exact; \
 final flush {renderWc4Result flushResult}" },
                     { name := closeName, holds := closeHolds,
-                      detail := s!"Client.close returned {renderWc4Result closeRes}; the peer \
+                      detail := s!"Connection.close returned {renderWc4Result closeRes}; the peer \
 recorded EOF on connection {repr obs.eofConnections}" },
                     { name := noChannelName, holds := noChannelConnect && anchorsOk,
                       detail := s!"Client.lean carries Channel.connect={clientChannel}, \
@@ -8904,7 +8960,7 @@ private def nameRefusalText : String :=
 
 /-- Whether a start result is a typed TLS stage refusal carrying `text`. -/
 private def tlsConnectText
-    (text : String) : Except Nats.Transport.LeanIn.ClientError Unit → Bool
+    (text : String) : Except Nats.Transport.LeanIn.ConnectionError Unit → Bool
   | .error (.tls (.connect message)) => message.contains text
   | _ => false
 
@@ -8935,10 +8991,10 @@ private def scenarioTls2 : IO (List Relation) := do
             | _ => false
           pure
             [ { name := "tls-untrusted-chain-is-tls", holds := typed,
-                detail := s!"the public Client.startOn returned {renderAttempt failingResult}" },
+                detail := s!"the public Connection.startOn returned {renderAttempt failingResult}" },
               { name := "tls-untrusted-chain-exact-text",
                 holds := tlsConnectText chainRefusalText failingResult,
-                detail := s!"the public Client.startOn returned {renderAttempt failingResult}; \
+                detail := s!"the public Connection.startOn returned {renderAttempt failingResult}; \
 the chain-refusal text is {repr chainRefusalText}" },
               { name := "tls-untrusted-no-connect",
                 holds := noConnectBefore && connectRows.length == 1,
@@ -8980,10 +9036,10 @@ private def scenarioTls3 : IO (List Relation) := do
             | _ => false
           pure
             [ { name := "tls-host-mismatch-is-tls", holds := typed,
-                detail := s!"the public Client.startOn returned {renderAttempt failingResult}" },
+                detail := s!"the public Connection.startOn returned {renderAttempt failingResult}" },
               { name := "tls-host-mismatch-exact-text",
                 holds := tlsConnectText nameRefusalText failingResult,
-                detail := s!"the public Client.startOn returned {renderAttempt failingResult}; \
+                detail := s!"the public Connection.startOn returned {renderAttempt failingResult}; \
 the name-refusal text is {repr nameRefusalText}" },
               { name := "tls-host-mismatch-no-connect",
                 holds := noConnectBefore && connectRows.length == 1,
@@ -9002,16 +9058,16 @@ private def scenarioTls5 : IO (List Relation) := do
       (fun executor peer => do
         let hooks ← Task.EAsync.ofAsync (Task.Async.ofIO Runtime.Hooks.new)
         let _ ← Task.MonadAsync.spawn (peer.serve hooks)
-        let result ← captureClient (Nats.Transport.LeanIn.Client.startOn executor
+        let result ← captureClient (Nats.Transport.LeanIn.Connection.startOn executor
           { endpoint := .tls "127.0.0.1" peer.port {} 65536, connectTimeoutMs := 5000 })
         let accepted ← Task.EAsync.ofAsync (Task.Async.ofIO peer.acceptedCount)
         let sent ← Task.EAsync.ofAsync (Task.Async.ofIO peer.sentTail)
         match result with
-        | .ok client => do
-          let _ ← captureClient (Nats.Transport.LeanIn.Client.close client)
+        | .ok connection => do
+          let _ ← captureClient (Nats.Transport.LeanIn.Connection.close connection)
           pure
             [ { name := "tls-plaintext-tail-is-tls", holds := false,
-                detail := "the public Client.startOn accepted the plaintext tail and established a client" },
+                detail := "the public Connection.startOn accepted the plaintext tail and established a connection" },
               { name := "tls-plaintext-tail-peer-observed", holds := accepted == 1 && sent,
                 detail := s!"the peer accepted {accepted} connection(s) and sent its \
 combined INFO-and-tail buffer: {sent}" } ]
@@ -9022,7 +9078,7 @@ combined INFO-and-tail buffer: {sent}" } ]
             | _ => false
           pure
             [ { name := "tls-plaintext-tail-is-tls", holds := typed,
-                detail := s!"the public Client.startOn returned {renderAttempt (.error error)}" },
+                detail := s!"the public Connection.startOn returned {renderAttempt (.error error)}" },
               { name := "tls-plaintext-tail-peer-observed", holds := accepted == 1 && sent,
                 detail := s!"the peer accepted {accepted} connection(s) and sent its \
 combined INFO-and-tail buffer: {sent}" } ])
@@ -9033,13 +9089,13 @@ combined INFO-and-tail buffer: {sent}" } ])
 /-- Whether a flush result is the typed nested transport operation failure the
 established direct-TLS channel reports after an abrupt cut. -/
 private def flushTransportIo : Option (Except IO.Error
-    (Except Nats.Transport.LeanIn.ClientError Unit)) → Bool
+    (Except Nats.Transport.LeanIn.ConnectionError Unit)) → Bool
   | some (.ok (.error (.transport (.transport (.io message))))) => !message.isEmpty
   | _ => false
 
 /-- Render one bounded flush observation. -/
 private def renderFlush :
-    Option (Except IO.Error (Except Nats.Transport.LeanIn.ClientError Unit)) → String
+    Option (Except IO.Error (Except Nats.Transport.LeanIn.ConnectionError Unit)) → String
   | none => "the flush did not settle within the bound"
   | some (.error error) => s!"the flush raised {error}"
   | some (.ok (.ok ())) => "the flush succeeded"
@@ -9057,7 +9113,7 @@ private def scenarioTls8 : IO (List Relation) := do
             let hooks ← Task.EAsync.ofAsync (Task.Async.ofIO Runtime.Hooks.new)
             let clock := Runtime.Clock.live hooks
             let _ ← Task.MonadAsync.spawn (relay.serve hooks)
-            match ← captureClient (Nats.Transport.LeanIn.Client.startOn executor
+            match ← captureClient (Nats.Transport.LeanIn.Connection.startOn executor
                 { endpoint := .tls "127.0.0.1" relay.port
                     { caFile := some material.ca } 65536,
                   connectTimeoutMs := 5000, allowReconnect := false }) with
@@ -9069,10 +9125,10 @@ private def scenarioTls8 : IO (List Relation) := do
                     detail := "the start was refused, so no flush was in flight" },
                   { name := "tls-flush-truncation-is-transport-io", holds := false,
                     detail := "the start was refused, so no flush outcome existed" } ]
-            | .ok client => do
+            | .ok connection => do
               let _ ← Task.EAsync.ofAsync (Task.Async.ofIO relay.hold)
               let flushHandle ← Task.MonadAsync.spawn
-                (captureClient (Nats.Transport.LeanIn.Client.flush client 30000))
+                (captureClient (Nats.Transport.LeanIn.Connection.flush connection 30000))
               let rows ← Task.EAsync.ofAsync (Task.Async.ofIO
                 (pollTrace broker (fun rows =>
                   rows.any TraceRow.connect &&
@@ -9081,10 +9137,10 @@ private def scenarioTls8 : IO (List Relation) := do
               let _ ← Task.EAsync.ofAsync (Task.Async.ofIO broker.abruptStop)
               let _ ← relay.cutNow
               let flushResult ← awaitHandle clock 5000 flushHandle
-              let _ ← captureClient (Nats.Transport.LeanIn.Client.close client)
+              let _ ← captureClient (Nats.Transport.LeanIn.Connection.close connection)
               pure
                 [ { name := "tls-flush-start-succeeds", holds := true,
-                    detail := "the public Client.startOn returned the established verified client" },
+                    detail := "the public Connection.startOn returned the established verified connection" },
                   { name := "tls-flush-broker-parsed-ping", holds := pingSeen,
                     detail := s!"the broker's trace recorded the flush PING before termination: \
 {pingSeen}" },
@@ -9110,7 +9166,7 @@ private def scenarioTls9 : IO (List Relation) := do
       match ← runClient "TLS9" fun executor => do
           let hooks ← Task.EAsync.ofAsync (Task.Async.ofIO Runtime.Hooks.new)
           let clock := Runtime.Clock.live hooks
-          match ← captureClient (Nats.Transport.LeanIn.Client.startOn executor
+          match ← captureClient (Nats.Transport.LeanIn.Connection.startOn executor
               { endpoint := .tls "127.0.0.1" broker.port
                   { caFile := some material.ca } 65536,
                 connectTimeoutMs := 5000, allowReconnect := false }) with
@@ -9120,13 +9176,13 @@ private def scenarioTls9 : IO (List Relation) := do
                   detail := renderAttempt (.error error) },
                 { name := "tls-idle-passive-close-is-transport-io", holds := false,
                   detail := "the start was refused, so no idle client existed" } ]
-          | .ok client => do
+          | .ok connection => do
             let _ ← Task.EAsync.ofAsync (Task.Async.ofIO broker.abruptStop)
-            let detailed? ← detailedWithin clock 5000 client
-            let _ ← captureClient (Nats.Transport.LeanIn.Client.close client)
+            let detailed? ← detailedWithin clock 5000 connection
+            let _ ← captureClient (Nats.Transport.LeanIn.Connection.close connection)
             pure
               [ { name := "tls-idle-start-succeeds", holds := true,
-                  detail := "the public Client.startOn returned the established verified client" },
+                  detail := "the public Connection.startOn returned the established verified connection" },
                 { name := "tls-idle-passive-close-is-transport-io",
                   holds := detailedTransportIoMessage detailed?,
                   detail := s!"within 5000 ms after SIGKILL the client reported \
@@ -9214,7 +9270,1714 @@ private def runErrors : IO UInt32 := do
   catch error =>
     setupFailure s!"errors: {error}"
 
+/-! ## `connection-handle` — connection ownership, close and the program registry
 
+The CN1 and CN2 contracts run on two dedicated worker lanes against a
+controlled loopback peer that records every accepted connection, every parsed
+command tagged with its accepted connection, and each connection's end. -/
+
+private def cnClosedRefusal {α : Type}
+    (result : Except Nats.Transport.LeanIn.ConnectionError α) : Bool :=
+  match result with
+  | .error (.command (.phase (.closed _))) => true
+  | .error .workerUnbound => true
+  | .error .wrongWorker => true
+  | .error .peerClosed => true
+  | .error (.transport _) => true
+  | .error (.protocol _) => true
+  | .error .handleClosed => true
+  | _ => false
+
+private def workerEndedOn (obs : WorkerObservation) (connection : Nat) :
+    Option WorkerEvent :=
+  obs.events.find? (fun e => e.connection == connection && e.kind == "ended")
+
+private def workerEndedCount (obs : WorkerObservation) : Nat :=
+  (obs.events.filter (fun e => e.kind == "ended")).length
+
+private def workerEndedPayloads (obs : WorkerObservation) (connection : Nat) :
+    List (Option String) :=
+  (obs.events.filter (fun e => e.connection == connection && e.kind == "ended")).map
+    (fun e => e.payload)
+
+private def workerSubCountOn (obs : WorkerObservation) (connection : Nat)
+    (subject sid : String) : Nat :=
+  (obs.events.filter (fun e =>
+    e.connection == connection && e.kind == "SUB" &&
+      e.subject == some subject && e.sid == some sid)).length
+
+/-- Hold a worker lane's driver active on a parked computation until the
+caller releases its gate, so a program-registry operation can schedule work
+onto that lane while it is idle and observe every scheduled computation
+finish. Returns the readiness cell, the release gate, and the lane job. -/
+private def cnKeepLaneDriving (lane : WorkerLane) :
+    IO (IO.Promise Unit × IO.Promise (Except IO.Error Unit) ×
+      _root_.Task (Except IO.Error (Except IO.Error Unit))) := do
+  let ready ← IO.Promise.new (α := Unit)
+  let gate ← IO.Promise.new (α := Except IO.Error Unit)
+  let action : Runtime.Executor 1024 → Task.EAsync IO.Error Unit := fun _ => do
+    let _ ← liftIOAsync (IO.Promise.resolve () ready)
+    let hooks ← liftIOAsync Runtime.Hooks.new
+    let _ ← Runtime.Leaf.awaitPromiseE hooks gate
+    pure ()
+  let task ← IO.asTask (lane.submit action) _root_.Task.Priority.dedicated
+  pure (ready, gate, task)
+
+private def cn1UnavailableRelations (detail : String) : List Relation :=
+  [ { name := "cn1-one-connection-per-worker", holds := false, detail := detail },
+    { name := "cn1-second-start-refused", holds := false, detail := detail },
+    { name := "cn1-close-ends-only-that-worker-connection", holds := false,
+      detail := detail },
+    { name := "cn1-close-ends-worker-registrations", holds := false,
+      detail := detail },
+    { name := "cn1-sibling-worker-serves", holds := false, detail := detail } ]
+
+private def scenarioCN1 : IO (List Relation) :=
+  withWc2Peer "CN1" fun view =>
+    withWorkerPair "CN1" fun laneA laneB => do
+      let config : Nats.Transport.LeanIn.Connection.Config :=
+        { endpoint := .tcp "127.0.0.1" view.port 65536, connectTimeoutMs := 5000 }
+      let startA ← laneStartResult laneA "CN1 A start" config
+      let startB ← laneStartResult laneB "CN1 B start" config
+      match startA, startB with
+      | .ok sessionA, .ok sessionB => do
+        try
+          let markerASubject := "cn1.a.marker"
+          let markerAPayloadText := "cn1-a"
+          let markerBSubject := "cn1.b.marker"
+          let markerBPayloadText := "cn1-b"
+          let pubA ← laneCapture laneA "CN1 A marker publish"
+            (Nats.Transport.LeanIn.Client.publish sessionA.client markerASubject
+              markerAPayloadText.toUTF8)
+          let pubB ← laneCapture laneB "CN1 B marker publish"
+            (Nats.Transport.LeanIn.Client.publish sessionB.client markerBSubject
+              markerBPayloadText.toUTF8)
+          let flushA ← laneCapture laneA "CN1 A marker flush"
+            (Nats.Transport.LeanIn.Connection.flush sessionA.connection 5000)
+          let flushB ← laneCapture laneB "CN1 B marker flush"
+            (Nats.Transport.LeanIn.Connection.flush sessionB.connection 5000)
+          let obs1 ← awaitWorkerObs "CN1" view (fun obs =>
+            obs.accepted >= 2 &&
+              workerPubCount obs markerASubject == 1 &&
+              workerPubCount obs markerBSubject == 1 &&
+              (obs.events.filter (fun e => e.kind == "PING")).length >= 4) 500
+          let aPub? := obs1.events.find? (fun e =>
+            e.kind == "PUB" && e.subject == some markerASubject &&
+              e.payload == some markerAPayloadText)
+          let bPub? := obs1.events.find? (fun e =>
+            e.kind == "PUB" && e.subject == some markerBSubject &&
+              e.payload == some markerBPayloadText)
+          let aConn? := aPub?.map (fun e => e.connection)
+          let bConn? := bPub?.map (fun e => e.connection)
+          let aConn := aConn?.getD 0
+          let bConn := bConn?.getD 0
+          let aBound := aConn?.isSome
+          let bBound := bConn?.isSome
+          let oneConnHolds :=
+            pubA.isOk && pubB.isOk && flushA.isOk && flushB.isOk &&
+              obs1.accepted == 2 && aBound && bBound && aConn != bConn &&
+              aConn < obs1.accepted && bConn < obs1.accepted &&
+              workerCount obs1 aConn "CONNECT" == 1 &&
+              workerCount obs1 bConn "CONNECT" == 1 &&
+              workerPubCountOn obs1 aConn markerASubject == 1 &&
+              workerPubCountOn obs1 bConn markerBSubject == 1 &&
+              workerPubCountOn obs1 bConn markerASubject == 0 &&
+              workerPubCountOn obs1 aConn markerBSubject == 0 &&
+              !(obs1.events.any (fun e => e.connection >= 2))
+          let secondA ← laneStartResult laneA "CN1 A second start" config
+          match secondA with
+          | .ok secondSession => do
+            let _ ← laneCapture laneA "CN1 A second close"
+              (Nats.Transport.LeanIn.Connection.close secondSession.connection)
+            pure ()
+          | .error _ => pure ()
+          let obsSecond ← view.observation
+          let secondRefused := wc2ConnectionExistsResult secondA
+          let secondHolds := secondRefused && obsSecond.accepted == 2 &&
+            !(obsSecond.events.any (fun e => e.connection >= 2)) &&
+            pubA.isOk && pubB.isOk && aBound && bBound &&
+            aConn != bConn
+          let aInvocations ← IO.mkRef (0 : Nat)
+          let handlerA : Nats.Transport.LeanIn.WorkerEngine.HandlerCallback :=
+            fun _message =>
+              LeanIn.Task.Async.ofIO do
+                let current ← aInvocations.get
+                aInvocations.set (current + 1)
+                pure ([] : List Nats.Transport.LeanIn.WorkerEngine.HandlerCompletion)
+          let handlerB : Nats.Transport.LeanIn.WorkerEngine.HandlerCallback :=
+            fun _message =>
+              LeanIn.Task.Async.ofIO
+                (pure ([] : List Nats.Transport.LeanIn.WorkerEngine.HandlerCompletion))
+          let durableASubject := "cn1.a.durable"
+          let durableBSubject := "cn1.b.durable"
+          let regA ← laneCapture laneA "CN1 A register"
+            (Nats.Transport.LeanIn.Client.registerHandler sessionA.client durableASubject
+              handlerA)
+          let regB ← laneCapture laneB "CN1 B register"
+            (Nats.Transport.LeanIn.Client.registerHandler sessionB.client durableBSubject
+              handlerB)
+          let aSid? : Option String :=
+            match regA with
+            | .ok registration =>
+              some (Nats.Transport.LeanIn.WorkerEngine.HandlerRegistration.sid registration)
+            | .error _ => none
+          let bSid? : Option String :=
+            match regB with
+            | .ok registration =>
+              some (Nats.Transport.LeanIn.WorkerEngine.HandlerRegistration.sid registration)
+            | .error _ => none
+          let obsReg ← match aSid?, bSid? with
+            | some aSid, some bSid =>
+              awaitWorkerObs "CN1" view (fun obs =>
+                workerSubCountOn obs aConn durableASubject aSid == 1 &&
+                  workerSubCountOn obs bConn durableBSubject bSid == 1) 500
+            | _, _ => view.observation
+          let closeA ← laneCapture laneA "CN1 A close"
+            (Nats.Transport.LeanIn.Connection.close sessionA.connection)
+          let _ ← awaitWorkerObs "CN1" view (fun obs =>
+            (workerEndedOn obs aConn).isSome) 500
+          let postCloseOp ← laneCapture laneA "CN1 A post-close publish"
+            (Nats.Transport.LeanIn.Client.publish sessionA.client "cn1.a.after"
+              "cn1-a-after".toUTF8)
+          let aAfter ← aInvocations.get
+          let markerBLaterSubject := "cn1.b.later"
+          let markerBLaterPayloadText := "cn1-b-later"
+          let pubLaterB ← laneCapture laneB "CN1 B later publish"
+            (Nats.Transport.LeanIn.Client.publish sessionB.client markerBLaterSubject
+              markerBLaterPayloadText.toUTF8)
+          let flushLaterB ← laneCapture laneB "CN1 B later flush"
+            (Nats.Transport.LeanIn.Connection.flush sessionB.connection 5000)
+          let obsFinal ← awaitWorkerObs "CN1" view (fun obs =>
+            obs.events.any (fun e =>
+              e.kind == "PUB" && e.connection == bConn &&
+                e.subject == some markerBLaterSubject &&
+                e.payload == some markerBLaterPayloadText)) 500
+          let aEndedFinal := (workerEndedOn obsFinal aConn).isSome
+          let bEndedFinal := (workerEndedOn obsFinal bConn).isSome
+          let bLaterPubBound := obsFinal.events.any (fun e =>
+            e.kind == "PUB" && e.connection == bConn &&
+              e.subject == some markerBLaterSubject &&
+              e.payload == some markerBLaterPayloadText)
+          let noThirdFinal := obsFinal.accepted == 2 &&
+            !(obsFinal.events.any (fun e => e.connection >= 2))
+          let aPubRows := obsFinal.events.filter (fun e =>
+            e.connection == aConn && e.kind == "PUB")
+          let aSubObserved := match aSid? with
+            | some aSid => workerSubCountOn obsReg aConn durableASubject aSid == 1
+            | none => false
+          let bSubObserved := match bSid? with
+            | some bSid => workerSubCountOn obsReg bConn durableBSubject bSid == 1
+            | none => false
+          let closeOnlyHolds := closeA.isOk && aEndedFinal && !bEndedFinal &&
+            pubLaterB.isOk && flushLaterB.isOk && bLaterPubBound && noThirdFinal
+          let registrationsHolds :=
+            regA.isOk && regB.isOk && aSubObserved && bSubObserved &&
+              aAfter == 0 && closeA.isOk && aEndedFinal &&
+              cnClosedRefusal postCloseOp && aPubRows.length == 1
+          let siblingHolds := closeA.isOk && pubLaterB.isOk && flushLaterB.isOk &&
+            bLaterPubBound && !bEndedFinal && noThirdFinal
+          pure
+            [ { name := "cn1-one-connection-per-worker", holds := oneConnHolds,
+                detail := s!"worker A start ok, marker publish {renderWc2Result pubA}, \
+flush {renderWc2Result flushA}; worker B start ok, marker publish \
+{renderWc2Result pubB}, flush {renderWc2Result flushB}; peer accepted {obs1.accepted} \
+connection(s); A marker subject {repr markerASubject} payload {repr markerAPayloadText} \
+observed on connection {aConn} (bound={aBound}) with {workerCount obs1 aConn "CONNECT"} \
+CONNECT and {workerPubCountOn obs1 aConn markerASubject} PUB; B marker subject \
+{repr markerBSubject} payload {repr markerBPayloadText} observed on connection {bConn} \
+(bound={bBound}) with {workerCount obs1 bConn "CONNECT"} CONNECT and \
+{workerPubCountOn obs1 bConn markerBSubject} PUB" },
+              { name := "cn1-second-start-refused", holds := secondHolds,
+                detail := s!"worker A's second Connection.startOn returned \
+{renderWc2Result secondA}; peer accepted {obsSecond.accepted} connection(s) with ids \
+{repr (obsSecond.events.map (fun e => e.connection))}; the first markers returned \
+{renderWc2Result pubA} and {renderWc2Result pubB} on connections {aConn} and {bConn}" },
+              { name := "cn1-close-ends-only-that-worker-connection",
+                holds := closeOnlyHolds,
+                detail := s!"Connection.close on worker A returned {renderWc2Result closeA}; \
+peer accepted {obs1.accepted} before and {obsFinal.accepted} after; connection {aConn} \
+ended={(workerEndedOn obsFinal aConn).isSome}, connection {bConn} \
+ended={bEndedFinal}; after the close, worker B's marker {repr markerBLaterSubject} \
+payload {repr markerBLaterPayloadText} publish returned {renderWc2Result pubLaterB}, \
+flush {renderWc2Result flushLaterB}, and the peer parsed \
+{workerPubCountOn obsFinal bConn markerBLaterSubject} PUB on connection {bConn}" },
+              { name := "cn1-close-ends-worker-registrations",
+                holds := registrationsHolds,
+                detail := s!"worker A register {renderWc2Result regA} with SUB on connection \
+{aConn} sid {repr aSid?} observed={aSubObserved}; worker A handler invocations \
+{aAfter}; Connection.close A returned {renderWc2Result closeA}; peer ended connection \
+{aConn}: {aEndedFinal}; post-close publish on A's handle returned \
+{renderWc2Result postCloseOp}; worker B register {renderWc2Result regB} keeps its SUB on \
+connection {bConn} sid {repr bSid?} observed={bSubObserved}; A connection PUB rows \
+{aPubRows.length}" },
+              { name := "cn1-sibling-worker-serves", holds := siblingHolds,
+                detail := s!"after worker A's close returned {renderWc2Result closeA}, \
+worker B's Connection.flush returned {renderWc2Result flushLaterB} and Client.publish \
+returned {renderWc2Result pubLaterB}; connection {bConn} ended={bEndedFinal} and the peer \
+parsed {workerPubCountOn obsFinal bConn markerBLaterSubject} PUB for \
+{repr markerBLaterSubject} on connection {bConn}; peer accepted {obsFinal.accepted} \
+connection(s)" } ]
+        finally
+          closeOnLaneQuietly laneA (some sessionA)
+          closeOnLaneQuietly laneB (some sessionB)
+      | _, _ =>
+        closeOnLaneQuietly laneA
+          (match startA with | .ok session => some session | .error _ => none)
+        closeOnLaneQuietly laneB
+          (match startB with | .ok session => some session | .error _ => none)
+        pure (cn1UnavailableRelations
+          s!"worker A start returned {renderWc2Result startA}; worker B start returned \
+{renderWc2Result startB}")
+
+private def cn2CloseAllRelation : IO Relation :=
+  withWc2Peer "CN2 closeAll" fun view =>
+    withWorkerPair "CN2 closeAll" fun laneA laneB => do
+      let config : Nats.Transport.LeanIn.Connection.Config :=
+        { endpoint := .tcp "127.0.0.1" view.port 65536, connectTimeoutMs := 5000 }
+      let startA ← laneStartResult laneA "CN2 closeAll A start" config
+      let startB ← laneStartResult laneB "CN2 closeAll B start" config
+      match startA, startB with
+      | .ok sessionA, .ok sessionB => do
+        try
+          let markerASubject := "cn2.closeall.a.marker"
+          let markerAPayloadText := "cn2-closeall-a"
+          let markerBSubject := "cn2.closeall.b.marker"
+          let markerBPayloadText := "cn2-closeall-b"
+          let pubA ← laneCapture laneA "CN2 closeAll A marker publish"
+            (Nats.Transport.LeanIn.Client.publish sessionA.client markerASubject
+              markerAPayloadText.toUTF8)
+          let pubB ← laneCapture laneB "CN2 closeAll B marker publish"
+            (Nats.Transport.LeanIn.Client.publish sessionB.client markerBSubject
+              markerBPayloadText.toUTF8)
+          let flushA ← laneCapture laneA "CN2 closeAll A marker flush"
+            (Nats.Transport.LeanIn.Connection.flush sessionA.connection 5000)
+          let flushB ← laneCapture laneB "CN2 closeAll B marker flush"
+            (Nats.Transport.LeanIn.Connection.flush sessionB.connection 5000)
+          let obsBefore ← awaitWorkerObs "CN2 closeAll" view (fun obs =>
+            obs.accepted >= 2 &&
+              workerPubCount obs markerASubject == 1 &&
+              workerPubCount obs markerBSubject == 1 &&
+              (obs.events.filter (fun e => e.kind == "PING")).length >= 4) 500
+          let aPub? := obsBefore.events.find? (fun e =>
+            e.kind == "PUB" && e.subject == some markerASubject &&
+              e.payload == some markerAPayloadText)
+          let bPub? := obsBefore.events.find? (fun e =>
+            e.kind == "PUB" && e.subject == some markerBSubject &&
+              e.payload == some markerBPayloadText)
+          let aConn? := aPub?.map (fun e => e.connection)
+          let bConn? := bPub?.map (fun e => e.connection)
+          let aConn := aConn?.getD 0
+          let bConn := bConn?.getD 0
+          let aBound := aConn?.isSome
+          let bBound := bConn?.isSome
+          let bound := aBound && bBound && aConn != bConn &&
+            obsBefore.accepted == 2 &&
+            workerCount obsBefore aConn "CONNECT" == 1 &&
+            workerCount obsBefore bConn "CONNECT" == 1 &&
+            workerPubCountOn obsBefore aConn markerASubject == 1 &&
+            workerPubCountOn obsBefore bConn markerBSubject == 1 &&
+            !(obsBefore.events.any (fun e => e.connection >= 2))
+          let (parkReady, parkGate, parkTask) ← cnKeepLaneDriving laneB
+          match ← IO.wait parkReady.result? with
+          | some () => pure ()
+          | none => throw (IO.userError "CN2 closeAll: worker B's driver did not start")
+          let closeAllRes ← try
+            laneCapture laneA "CN2 closeAll" Nats.Transport.LeanIn.Connection.closeAll
+          finally
+            let _ ← IO.Promise.resolve (.ok () : Except IO.Error Unit) parkGate
+            let _ ← IO.wait parkTask
+          let obsAfter ← match aConn?, bConn? with
+            | some aIndex, some bIndex =>
+              awaitWorkerObs "CN2 closeAll" view (fun obs =>
+                (workerEndedOn obs aIndex).isSome &&
+                  (workerEndedOn obs bIndex).isSome) 500
+            | _, _ => view.observation
+          let postA ← laneCapture laneA "CN2 closeAll A post publish"
+            (Nats.Transport.LeanIn.Client.publish sessionA.client "cn2.closeall.a.after"
+              "cn2-closeall-a-after".toUTF8)
+          let postB ← laneCapture laneB "CN2 closeAll B post publish"
+            (Nats.Transport.LeanIn.Client.publish sessionB.client "cn2.closeall.b.after"
+              "cn2-closeall-b-after".toUTF8)
+          let aEndCount := match aConn? with
+            | some index => workerCount obsAfter index "ended"
+            | none => 0
+          let bEndCount := match bConn? with
+            | some index => workerCount obsAfter index "ended"
+            | none => 0
+          let aEndPayloads := match aConn? with
+            | some index => workerEndedPayloads obsAfter index
+            | none => []
+          let bEndPayloads := match bConn? with
+            | some index => workerEndedPayloads obsAfter index
+            | none => []
+          let noThird := obsAfter.accepted == 2 &&
+            !(obsAfter.events.any (fun e => e.connection >= 2))
+          let holds := bound && pubA.isOk && pubB.isOk && flushA.isOk &&
+            flushB.isOk && closeAllRes.isOk && aEndCount == 1 &&
+            bEndCount == 1 && workerEndedCount obsAfter == 2 &&
+            cnClosedRefusal postA && cnClosedRefusal postB && noThird
+          pure
+            { name := "cn2-closeall-ends-all-worker-connections", holds := holds,
+              detail := s!"Connection.closeAll on lane A returned \
+{renderWc2Result closeAllRes}; peer accepted {obsBefore.accepted} connection(s) before and \
+{obsAfter.accepted} after; markers bound to connection {aConn} (bound={aBound}) and \
+connection {bConn} (bound={bBound}); peer recorded {workerEndedCount obsAfter} end event(s), \
+connection {aConn} ends={aEndCount} payloads {repr aEndPayloads}, connection {bConn} \
+ends={bEndCount} payloads {repr bEndPayloads}; post-close publishes returned \
+{renderWc2Result postA} on A and {renderWc2Result postB} on B" }
+        finally
+          closeOnLaneQuietly laneA (some sessionA)
+          closeOnLaneQuietly laneB (some sessionB)
+      | _, _ =>
+        let detail :=
+          s!"worker A start returned {renderWc2Result startA}; worker B start returned \
+{renderWc2Result startB}"
+        closeOnLaneQuietly laneA
+          (match startA with | .ok session => some session | .error _ => none)
+        closeOnLaneQuietly laneB
+          (match startB with | .ok session => some session | .error _ => none)
+        pure
+          { name := "cn2-closeall-ends-all-worker-connections", holds := false,
+            detail := detail }
+
+private def cn2DrainAllRelation : IO Relation :=
+  withWc2Peer "CN2 drainAll" fun view =>
+    withWorkerPair "CN2 drainAll" fun laneA laneB => do
+      let config : Nats.Transport.LeanIn.Connection.Config :=
+        { endpoint := .tcp "127.0.0.1" view.port 65536, connectTimeoutMs := 5000 }
+      let startA ← laneStartResult laneA "CN2 drainAll A start" config
+      let startB ← laneStartResult laneB "CN2 drainAll B start" config
+      match startA, startB with
+      | .ok sessionA, .ok sessionB => do
+        try
+          let markerASubject := "cn2.drainall.a.marker"
+          let markerAPayloadText := "cn2-drainall-a"
+          let markerBSubject := "cn2.drainall.b.marker"
+          let markerBPayloadText := "cn2-drainall-b"
+          let pubA ← laneCapture laneA "CN2 drainAll A marker publish"
+            (Nats.Transport.LeanIn.Client.publish sessionA.client markerASubject
+              markerAPayloadText.toUTF8)
+          let pubB ← laneCapture laneB "CN2 drainAll B marker publish"
+            (Nats.Transport.LeanIn.Client.publish sessionB.client markerBSubject
+              markerBPayloadText.toUTF8)
+          let flushA ← laneCapture laneA "CN2 drainAll A marker flush"
+            (Nats.Transport.LeanIn.Connection.flush sessionA.connection 5000)
+          let flushB ← laneCapture laneB "CN2 drainAll B marker flush"
+            (Nats.Transport.LeanIn.Connection.flush sessionB.connection 5000)
+          let obsBefore ← awaitWorkerObs "CN2 drainAll" view (fun obs =>
+            obs.accepted >= 2 &&
+              workerPubCount obs markerASubject == 1 &&
+              workerPubCount obs markerBSubject == 1 &&
+              (obs.events.filter (fun e => e.kind == "PING")).length >= 4) 500
+          let aPub? := obsBefore.events.find? (fun e =>
+            e.kind == "PUB" && e.subject == some markerASubject &&
+              e.payload == some markerAPayloadText)
+          let bPub? := obsBefore.events.find? (fun e =>
+            e.kind == "PUB" && e.subject == some markerBSubject &&
+              e.payload == some markerBPayloadText)
+          let aConn? := aPub?.map (fun e => e.connection)
+          let bConn? := bPub?.map (fun e => e.connection)
+          let aConn := aConn?.getD 0
+          let bConn := bConn?.getD 0
+          let aBound := aConn?.isSome
+          let bBound := bConn?.isSome
+          let bound := aBound && bBound && aConn != bConn &&
+            obsBefore.accepted == 2 &&
+            workerCount obsBefore aConn "CONNECT" == 1 &&
+            workerCount obsBefore bConn "CONNECT" == 1 &&
+            workerPubCountOn obsBefore aConn markerASubject == 1 &&
+            workerPubCountOn obsBefore bConn markerBSubject == 1 &&
+            !(obsBefore.events.any (fun e => e.connection >= 2))
+          let (parkReady, parkGate, parkTask) ← cnKeepLaneDriving laneB
+          match ← IO.wait parkReady.result? with
+          | some () => pure ()
+          | none => throw (IO.userError "CN2 drainAll: worker B's driver did not start")
+          let drainAllRes ← try
+            laneCapture laneA "CN2 drainAll"
+              (Nats.Transport.LeanIn.Connection.drainAll 1000)
+          finally
+            let _ ← IO.Promise.resolve (.ok () : Except IO.Error Unit) parkGate
+            let _ ← IO.wait parkTask
+          let obsAfter ← match aConn?, bConn? with
+            | some aIndex, some bIndex =>
+              awaitWorkerObs "CN2 drainAll" view (fun obs =>
+                (workerEndedOn obs aIndex).isSome &&
+                  (workerEndedOn obs bIndex).isSome) 500
+            | _, _ => view.observation
+          let aEndCount := match aConn? with
+            | some index => workerCount obsAfter index "ended"
+            | none => 0
+          let bEndCount := match bConn? with
+            | some index => workerCount obsAfter index "ended"
+            | none => 0
+          let aEndPayloads := match aConn? with
+            | some index => workerEndedPayloads obsAfter index
+            | none => []
+          let bEndPayloads := match bConn? with
+            | some index => workerEndedPayloads obsAfter index
+            | none => []
+          let aClean := match aConn? with
+            | some index =>
+              let ends := obsAfter.events.filter (fun e =>
+                e.connection == index && e.kind == "ended")
+              ends.length == 1 && ends.all (fun e => e.payload.isNone)
+            | none => false
+          let bClean := match bConn? with
+            | some index =>
+              let ends := obsAfter.events.filter (fun e =>
+                e.connection == index && e.kind == "ended")
+              ends.length == 1 && ends.all (fun e => e.payload.isNone)
+            | none => false
+          let noThird := obsAfter.accepted == 2 &&
+            !(obsAfter.events.any (fun e => e.connection >= 2))
+          let holds := bound && pubA.isOk && pubB.isOk && flushA.isOk &&
+            flushB.isOk && drainAllRes.isOk && aEndCount == 1 &&
+            bEndCount == 1 && workerEndedCount obsAfter == 2 &&
+            aClean && bClean && noThird
+          pure
+            { name := "cn2-drainall-ends-all-worker-connections", holds := holds,
+              detail := s!"Connection.drainAll 1000 on lane A returned \
+{renderWc2Result drainAllRes}; peer accepted {obsBefore.accepted} connection(s) before and \
+{obsAfter.accepted} after; markers bound to connection {aConn} (bound={aBound}) and \
+connection {bConn} (bound={bBound}); peer recorded {workerEndedCount obsAfter} end event(s), \
+connection {aConn} ends={aEndCount} payloads {repr aEndPayloads} clean={aClean}, connection \
+{bConn} ends={bEndCount} payloads {repr bEndPayloads} clean={bClean}" }
+        finally
+          closeOnLaneQuietly laneA (some sessionA)
+          closeOnLaneQuietly laneB (some sessionB)
+      | _, _ =>
+        let detail :=
+          s!"worker A start returned {renderWc2Result startA}; worker B start returned \
+{renderWc2Result startB}"
+        closeOnLaneQuietly laneA
+          (match startA with | .ok session => some session | .error _ => none)
+        closeOnLaneQuietly laneB
+          (match startB with | .ok session => some session | .error _ => none)
+        pure
+          { name := "cn2-drainall-ends-all-worker-connections", holds := false,
+            detail := detail }
+
+private def cn2EmptyRegistryRelation : IO Relation :=
+  withWorkerLane "CN2 empty registry" fun lane => do
+    let result ← laneCapture lane "CN2 empty registry closeAll"
+      Nats.Transport.LeanIn.Connection.closeAll
+    pure
+      { name := "cn2-empty-registry-closeall-succeeds",
+        holds := result.isOk,
+        detail := s!"with every registered connection ended, public Connection.closeAll \
+returned {renderWc2Result result}" }
+
+private def scenarioCN2 : IO (List Relation) := do
+  let closeAllRelation ← cn2CloseAllRelation
+  let drainAllRelation ← cn2DrainAllRelation
+  let emptyRelation ← cn2EmptyRegistryRelation
+  pure [closeAllRelation, drainAllRelation, emptyRelation]
+
+/-- The `connection-handle` selector: connection ownership and one connection
+per worker, close ending only its worker connection and its registrations, a
+sibling worker still serving, and the program registry's closeAll/drainAll
+across two worker connections with an empty registry closeAll succeeding. -/
+private def runConnectionHandle : IO UInt32 := do
+  let failedRef ← IO.mkRef false
+  try
+    step failedRef scenarioCN1
+    step failedRef scenarioCN2
+    finishAccumulated "connection-handle" failedRef
+  catch error =>
+    setupFailure s!"connection-handle: {error}"
+
+/-! ## `client-handle` — Client handle defaults, binding and close isolation
+
+The CH1, CH2 and CH3 contracts drive public `Connection.client` handles over
+one worker connection: per-handle defaults layered over each call, worker
+binding of creation and every operation, and close isolation that releases only
+that handle's subscriptions, registrations and in-flight callers while the
+connection and sibling handles keep serving. -/
+
+private abbrev ChClientConfig := Nats.Transport.LeanIn.Client.Config
+
+private def chConnectionConfig (port : UInt16) : Nats.Transport.LeanIn.Connection.Config :=
+  { endpoint := .tcp "127.0.0.1" port 65536, connectTimeoutMs := 5000 }
+
+private def chHeaders (pairs : List (String × String)) : Nats.Headers.HeaderBlock :=
+  { status := none,
+    fields := pairs.map (fun pair =>
+      (Nats.Wire.viewOfString pair.1, Nats.Wire.viewOfString pair.2)) }
+
+private def chDefaultHeaders : Nats.Headers.HeaderBlock :=
+  chHeaders [("A", "1"), ("B", "2"), ("A", "3"), ("c", "4")]
+
+private def chCallHeaders : Nats.Headers.HeaderBlock :=
+  chHeaders [("A", "9"), ("b", "8"), ("A", "7")]
+
+private def chMergedHeaders : Nats.Headers.HeaderBlock :=
+  chHeaders [("B", "2"), ("c", "4"), ("A", "9"), ("b", "8"), ("A", "7")]
+
+private def chWrongWorker {α : Type}
+    (result : Except Nats.Transport.LeanIn.ConnectionError α) : Bool :=
+  match result with
+  | .error .wrongWorker => true
+  | _ => false
+
+private def chWorkerUnbound {α : Type}
+    (result : Except Nats.Transport.LeanIn.ConnectionError α) : Bool :=
+  match result with
+  | .error .workerUnbound => true
+  | _ => false
+
+private def chTryNextEmpty
+    (result : Except Nats.Transport.LeanIn.ConnectionError
+      Nats.Transport.LeanIn.Subscription.TryNextResult) : Bool :=
+  match result with
+  | .ok .empty => true
+  | _ => false
+
+private def renderChTryNext
+    (result : Except Nats.Transport.LeanIn.ConnectionError
+      Nats.Transport.LeanIn.Subscription.TryNextResult) : String :=
+  renderWc2TryNext result
+
+private def chRequestHandleClosed : Option RequestOutcome → Bool
+  | some (.ok (.error .handleClosed)) => true
+  | _ => false
+
+private def workerUnsubCountOn (obs : WorkerObservation) (connection : Nat)
+    (sid : String) : Nat :=
+  (obs.events.filter (fun e =>
+    e.connection == connection && e.kind == "UNSUB" && e.sid == some sid)).length
+
+private def workerMsgCountOn (obs : WorkerObservation) (connection : Nat)
+    (subject sid : String) : Nat :=
+  (obs.events.filter (fun e =>
+    e.connection == connection && e.kind == "MSG" &&
+      e.subject == some subject && e.sid == some sid)).length
+
+private def workerPubBoundOn (obs : WorkerObservation) (connection : Nat)
+    (subject payload : String) : Bool :=
+  obs.events.any (fun e =>
+    e.connection == connection && e.kind == "PUB" &&
+      e.subject == some subject && e.payload == some payload)
+
+private def workerInboxSubs (obs : WorkerObservation) (connection : Nat) :
+    List (String × String) :=
+  obs.events.filterMap (fun e =>
+    if e.connection == connection && e.kind == "SUB" then
+      match e.subject, e.sid with
+      | some subject, some sid =>
+        if subject.startsWith "INBOX." then some (subject, sid) else none
+      | _, _ => none
+    else none)
+
+private def chNewInboxSub (before after : List (String × String)) :
+    Option (String × String) :=
+  after.find? (fun pair =>
+    !before.any (fun old => old.1 == pair.1 && old.2 == pair.2))
+
+private def chStartConnection (lane : WorkerLane) (tag : String)
+    (config : Nats.Transport.LeanIn.Connection.Config) :
+    IO Nats.Transport.LeanIn.Connection := do
+  match ← lane.submit fun executor =>
+      captureClient (Nats.Transport.LeanIn.Connection.startOn executor config) with
+  | .ok (.ok connection) => pure connection
+  | .ok (.error error) =>
+    throw (IO.userError s!"{tag}: Connection.startOn failed: {error.message}")
+  | .error error =>
+    throw (IO.userError s!"{tag}: the worker lane raised {error}")
+
+private def chCreateHandle (lane : WorkerLane) (tag : String)
+    (connection : Nats.Transport.LeanIn.Connection)
+    (config : ChClientConfig := {}) : IO Nats.Transport.LeanIn.Client := do
+  match ← laneCapture lane tag
+      (Nats.Transport.LeanIn.Connection.client connection config) with
+  | .ok handle => pure handle
+  | .error error =>
+    throw (IO.userError s!"{tag}: Connection.client failed: {error.message}")
+
+private def chCloseHandleQuietly (lane : WorkerLane) (tag : String)
+    (handle? : Option Nats.Transport.LeanIn.Client) : IO Unit := do
+  match handle? with
+  | none => pure ()
+  | some handle => do
+    try
+      let _ ← laneCapture lane tag (Nats.Transport.LeanIn.Client.close handle)
+      pure ()
+    catch _ => pure ()
+
+private def chCloseConnectionQuietly (lane : WorkerLane) (tag : String)
+    (connection? : Option Nats.Transport.LeanIn.Connection) : IO Unit := do
+  match connection? with
+  | none => pure ()
+  | some connection => do
+    try
+      let _ ← laneCapture lane tag (Nats.Transport.LeanIn.Connection.close connection)
+      pure ()
+    catch _ => pure ()
+
+private def chWithConnection {α : Type} (lane : WorkerLane) (tag : String)
+    (config : Nats.Transport.LeanIn.Connection.Config)
+    (body : Nats.Transport.LeanIn.Connection → IO α) : IO α := do
+  let connection ← chStartConnection lane tag config
+  try
+    body connection
+  finally
+    chCloseConnectionQuietly lane tag (some connection)
+
+private def chWithHandle {α : Type} (lane : WorkerLane) (tag : String)
+    (connection : Nats.Transport.LeanIn.Connection)
+    (config : ChClientConfig := {})
+    (body : Nats.Transport.LeanIn.Client → IO α) : IO α := do
+  let handle ← chCreateHandle lane tag connection config
+  try
+    body handle
+  finally
+    chCloseHandleQuietly lane tag (some handle)
+
+private def chSubscribeRaw (lane : WorkerLane) (tag : String)
+    (client : Nats.Transport.LeanIn.Client) (subject : String)
+    (options : Option Nats.Options := none)
+    (queueGroup : Option String := none) :
+    IO (Except Nats.Transport.LeanIn.ConnectionError
+      Nats.Transport.LeanIn.Subscription) :=
+  laneCapture lane tag
+    (Nats.Transport.LeanIn.Client.subscribe client subject options queueGroup)
+
+private def chRequireSubscription (tag : String)
+    (result : Except Nats.Transport.LeanIn.ConnectionError
+      Nats.Transport.LeanIn.Subscription) :
+    IO Nats.Transport.LeanIn.Subscription := do
+  match result with
+  | .ok subscription => pure subscription
+  | .error error =>
+    throw (IO.userError s!"{tag}: Client.subscribe failed: {error.message}")
+
+private def chSpawnRequest (lane : WorkerLane) (tag : String)
+    (client : Nats.Transport.LeanIn.Client)
+    (connection : Nats.Transport.LeanIn.Connection)
+    (subject : String) (payload : ByteArray)
+    (timeoutMs : Option Nat := none)
+    (headers : Option Nats.Headers.HeaderBlock := none) : IO RequestHandle := do
+  laneRun lane tag fun _ => do
+    let handle ← Task.MonadAsync.spawn
+      (captureClient
+        (Nats.Transport.LeanIn.Client.request client subject payload timeoutMs headers))
+    match ← captureClient (Nats.Transport.LeanIn.Connection.flush connection 5000) with
+    | .ok () => pure handle
+    | .error error =>
+      throw (IO.userError s!"{tag}: the request was not sent before flush: {error.message}")
+
+private def chAwaitRequestBounded (lane : WorkerLane) (tag : String)
+    (milliseconds : Nat) (handle : RequestHandle) : IO (Option RequestOutcome) :=
+  laneRun lane tag fun _ => do
+    let hooks ← liftIOAsync Runtime.Hooks.new
+    let clock := Runtime.Clock.live hooks
+    awaitHandle clock milliseconds handle
+
+/-! ### CH1 — Client handle defaults and isolation -/
+
+private def ch1PublishDefaultHeaderMerge : IO Relation := do
+  withBroker "tcp" "" "" fun broker => do
+    withWorkerPair "CH1 publish" fun subscriberLane publisherLane => do
+      let connectionConfig := chConnectionConfig broker.port
+      chWithConnection subscriberLane "CH1 publish subscriber" connectionConfig
+          fun subscriberConnection =>
+        chWithHandle subscriberLane "CH1 publish subscriber" subscriberConnection {}
+            fun subscriber =>
+          chWithConnection publisherLane "CH1 publish publisher" connectionConfig
+              fun publisherConnection =>
+            chWithHandle publisherLane "CH1 publish publisher" publisherConnection
+                { defaultHeaders := chDefaultHeaders } fun publisher => do
+              let subject := "l2.s2.ch1.publish.headers"
+              let payload : ByteArray := "ch1-publish-payload".toUTF8
+              let subRes ← chSubscribeRaw subscriberLane "CH1 publish subscribe"
+                subscriber subject none none
+              let subscription ← chRequireSubscription "CH1 publish" subRes
+              let subRows ← pollTrace broker
+                (fun rows => subscriptionBound rows subscription) 3000
+              unless subscriptionBound subRows subscription do
+                throw (IO.userError "CH1 publish: the broker did not record the subscription")
+              let publishRes ← laneCapture publisherLane "CH1 publish"
+                (Nats.Transport.LeanIn.Client.publish publisher subject payload
+                  (some chCallHeaders))
+              let delivered ← laneNext subscriberLane "CH1 publish subscriber" 5000 subscription
+              let received := match nextMsg delivered with
+                | some msg =>
+                  messageSubject msg == subject && msg.payload.toByteArray == payload &&
+                    msg.headers == some chMergedHeaders
+                | none => false
+              let headerText := match nextMsg delivered with
+                | some msg => repr msg.headers
+                | none => "no delivered message"
+              pure
+                { name := "ch1-publish-default-header-merge",
+                  holds := publishRes.isOk && received,
+                  detail := s!"the publisher handle's defaults {repr chDefaultHeaders} \
+merged with call headers {repr chCallHeaders} produced publish {renderWc2Result publishRes}; the \
+subscriber's next returned {renderNext delivered} with headers {headerText}; the expected merged \
+block is {repr chMergedHeaders} for subject {repr subject} and payload \
+{repr (payloadText payload)}" }
+
+private def ch1RequestDefaultHeaderMerge : IO Relation := do
+  withBroker "tcp" "" "" fun broker => do
+    withWorkerPair "CH1 request" fun responderLane callerLane => do
+      let connectionConfig := chConnectionConfig broker.port
+      chWithConnection responderLane "CH1 request responder" connectionConfig
+          fun responderConnection =>
+        chWithHandle responderLane "CH1 request responder" responderConnection {}
+            fun responder =>
+          chWithConnection callerLane "CH1 request caller" connectionConfig
+              fun callerConnection =>
+            chWithHandle callerLane "CH1 request caller" callerConnection
+                { defaultHeaders := chDefaultHeaders } fun caller => do
+              let subject := "l2.s2.ch1.request.headers"
+              let requestPayload : ByteArray := "ch1-request-payload".toUTF8
+              let replyPayload : ByteArray := "ch1-request-reply".toUTF8
+              let subRes ← chSubscribeRaw responderLane "CH1 request subscribe"
+                responder subject none none
+              let subscription ← chRequireSubscription "CH1 request" subRes
+              let subRows ← pollTrace broker
+                (fun rows => subscriptionBound rows subscription) 3000
+              unless subscriptionBound subRows subscription do
+                throw (IO.userError "CH1 request: the broker did not record the subscription")
+              let requestHandle ← chSpawnRequest callerLane "CH1 request caller" caller
+                callerConnection subject requestPayload none (some chCallHeaders)
+              let delivered ← laneNext responderLane "CH1 request responder" 5000 subscription
+              match nextMsg delivered with
+              | some msg =>
+                let responderHolds := messageSubject msg == subject &&
+                  msg.payload.toByteArray == requestPayload &&
+                  msg.headers == some chMergedHeaders
+                match messageReply msg with
+                | some inbox => do
+                  let replyRes ← laneCapture responderLane "CH1 request reply"
+                    (Nats.Transport.LeanIn.Client.publish responder inbox replyPayload)
+                  let callerResult ← chAwaitRequestBounded callerLane
+                    "CH1 request caller" 6000 requestHandle
+                  pure
+                    { name := "ch1-request-default-header-merge",
+                      holds := responderHolds && replyRes.isOk &&
+                        answeredAs inbox (payloadText replyPayload) callerResult,
+                      detail := s!"the responder's delivered request had headers \
+{repr msg.headers} for subject {repr (messageSubject msg)} and payload \
+{repr (messagePayload msg)}; expected merged block {repr chMergedHeaders}; the responder replied \
+on {repr inbox} with publish {renderWc2Result replyRes}; the caller's request returned \
+{renderRequest callerResult} and must settle on inbox {repr inbox} with payload \
+{repr (payloadText replyPayload)}" }
+                | none => do
+                  let callerResult ← chAwaitRequestBounded callerLane
+                    "CH1 request caller" 6000 requestHandle
+                  pure
+                    { name := "ch1-request-default-header-merge", holds := false,
+                      detail := s!"the responder's delivered request carried no reply inbox: \
+{renderNext delivered}; the caller's request returned {renderRequest callerResult}" }
+              | none => do
+                let callerResult ← chAwaitRequestBounded callerLane
+                  "CH1 request caller" 6000 requestHandle
+                pure
+                  { name := "ch1-request-default-header-merge", holds := false,
+                    detail := s!"the responder did not receive the request: {renderNext delivered}; \
+the caller's request returned {renderRequest callerResult}" }
+
+private def ch1DefaultRequestTimeout : IO Relation :=
+  withWc2Peer "CH1 timeout" fun view =>
+    withWorkerLane "CH1 timeout" fun lane =>
+      chWithConnection lane "CH1 timeout" (chConnectionConfig view.port)
+          fun connection =>
+        chWithHandle lane "CH1 timeout" connection
+            { defaultRequestTimeoutMs := 0 } fun handle => do
+          let defaultSubject := "l2.s2.ch1.timeout.default"
+          let defaultPayload : ByteArray := "ch1-timeout-default".toUTF8
+          let overrideSubject := "l2.s2.ch1.timeout.override"
+          let overridePayload : ByteArray := "ch1-timeout-override".toUTF8
+          let replyPayload : ByteArray := "ch1-timeout-reply".toUTF8
+          let defaultHandle ← chSpawnRequest lane "CH1 timeout default" handle connection
+            defaultSubject defaultPayload none none
+          let defaultResult ← chAwaitRequestBounded lane "CH1 timeout default" 6000 defaultHandle
+          let obsDefault ← awaitWorkerObs "CH1 timeout default" view (fun obs =>
+            workerPubBoundOn obs 0 defaultSubject (payloadText defaultPayload)) 500
+          let inboxesBefore := workerInboxSubs obsDefault 0
+          let overrideHandle ← chSpawnRequest lane "CH1 timeout override" handle connection
+            overrideSubject overridePayload (some 5000) none
+          let obsOverride ← awaitWorkerObs "CH1 timeout override" view (fun obs =>
+            workerPubBoundOn obs 0 overrideSubject (payloadText overridePayload)) 500
+          let inboxesAfter := workerInboxSubs obsOverride 0
+          let defaultParsed := workerPubBoundOn obsDefault 0 defaultSubject
+            (payloadText defaultPayload) && !(inboxesBefore.isEmpty)
+          let (overrideHolds, overrideDetail) ← match chNewInboxSub inboxesBefore inboxesAfter with
+            | some (inboxSubject, inboxSid) => do
+              view.requestMessage 0 inboxSubject inboxSid replyPayload
+              let overrideResult ← chAwaitRequestBounded lane "CH1 timeout override" 6000
+                overrideHandle
+              let obsMsg ← awaitWorkerObs "CH1 timeout override" view (fun obs =>
+                obs.events.any (fun e =>
+                  e.connection == 0 && e.kind == "MSG" &&
+                    e.subject == some inboxSubject && e.sid == some inboxSid &&
+                    e.payload == some (payloadText replyPayload))) 500
+              let msgRecorded := obsMsg.events.any (fun e =>
+                e.connection == 0 && e.kind == "MSG" &&
+                  e.subject == some inboxSubject && e.sid == some inboxSid &&
+                  e.payload == some (payloadText replyPayload))
+              let holds := answeredAs inboxSubject (payloadText replyPayload) overrideResult &&
+                msgRecorded &&
+                (Nats.Transport.LeanIn.Client.config handle).defaultRequestTimeoutMs == 0
+              pure (holds, s!"the override request returned {renderRequest overrideResult} on \
+inbox {repr inboxSubject} with reply {repr (payloadText replyPayload)}; the peer recorded the \
+scripted MSG={msgRecorded}")
+            | none => do
+              let overrideResult ← chAwaitRequestBounded lane "CH1 timeout override" 6000
+                overrideHandle
+              pure (false, s!"the peer did not record a new request inbox after the override \
+request: {renderRequest overrideResult}")
+          pure
+            { name := "ch1-default-request-timeout",
+              holds := requestTimedOut defaultResult && defaultParsed && overrideHolds,
+              detail := s!"the default timeout 0 handle's request with timeoutMs none returned \
+{renderRequest defaultResult}; the peer parsed the request PUB={defaultParsed} with inboxes \
+{repr inboxesBefore}; the override request with timeoutMs some 5000: {overrideDetail}" }
+
+private def ch1SubscriptionOptionsDefault : IO Relation :=
+  withWc2Peer "CH1 subscription options" fun view =>
+    withWorkerLane "CH1 subscription options" fun lane =>
+      chWithConnection lane "CH1 subscription options" (chConnectionConfig view.port)
+          fun connection =>
+        let defaultOptions : Nats.Options :=
+          { queueCapacity := 1, queuePolicy := .dropNewest }
+        let overrideOptions : Nats.Options := { queueCapacity := 4 }
+        chWithHandle lane "CH1 subscription options" connection
+            { defaultSubscriptionOptions := defaultOptions } fun handleDefault =>
+          chWithHandle lane "CH1 subscription options" connection
+              { defaultSubscriptionOptions := defaultOptions } fun handleOverride => do
+            let subjectDefault := "l2.s2.ch1.options.default"
+            let subjectOverride := "l2.s2.ch1.options.override"
+            let firstPayload : ByteArray := "ch1-options-first".toUTF8
+            let secondPayload : ByteArray := "ch1-options-second".toUTF8
+            let subDefaultRes ← chSubscribeRaw lane "CH1 options default"
+              handleDefault subjectDefault none none
+            let subDefault ← chRequireSubscription "CH1 options default" subDefaultRes
+            let subOverrideRes ← chSubscribeRaw lane "CH1 options override"
+              handleOverride subjectOverride (some overrideOptions) none
+            let subOverride ← chRequireSubscription "CH1 options override" subOverrideRes
+            let _ ← awaitWorkerObs "CH1 subscription options" view (fun obs =>
+              workerSubCountOn obs 0 subjectDefault subDefault.sid == 1 &&
+                workerSubCountOn obs 0 subjectOverride subOverride.sid == 1) 500
+            view.requestMessage 0 subjectDefault subDefault.sid firstPayload
+            view.requestMessage 0 subjectDefault subDefault.sid secondPayload
+            view.requestMessage 0 subjectOverride subOverride.sid firstPayload
+            view.requestMessage 0 subjectOverride subOverride.sid secondPayload
+            let flushRes ← laneCapture lane "CH1 subscription options flush"
+              (Nats.Transport.LeanIn.Connection.flush connection 5000)
+            let obsMsgs ← awaitWorkerObs "CH1 subscription options" view (fun obs =>
+              workerMsgCountOn obs 0 subjectDefault subDefault.sid == 2 &&
+                workerMsgCountOn obs 0 subjectOverride subOverride.sid == 2 &&
+                workerCount obs 0 "PING" >= 2) 500
+            let defaultFirst ← laneNext lane "CH1 options default next" 3000 subDefault
+            let defaultTryRes ← laneCapture lane "CH1 options default tryNext"
+              (Nats.Transport.LeanIn.Subscription.tryNext subDefault)
+            let overrideFirst ← laneNext lane "CH1 options override next" 3000 subOverride
+            let overrideSecond ← laneNext lane "CH1 options override next" 3000 subOverride
+            let holds := subDefault.subject == subjectDefault &&
+              subOverride.subject == subjectOverride &&
+              matchesNext subjectDefault (payloadText firstPayload) defaultFirst &&
+              chTryNextEmpty defaultTryRes &&
+              matchesNext subjectOverride (payloadText firstPayload) overrideFirst &&
+              matchesNext subjectOverride (payloadText secondPayload) overrideSecond &&
+              workerSubCountOn obsMsgs 0 subjectDefault subDefault.sid == 1 &&
+              workerSubCountOn obsMsgs 0 subjectOverride subOverride.sid == 1 &&
+              workerMsgCountOn obsMsgs 0 subjectDefault subDefault.sid == 2 &&
+              workerMsgCountOn obsMsgs 0 subjectOverride subOverride.sid == 2 &&
+              flushRes.isOk &&
+              (Nats.Transport.LeanIn.Client.config handleDefault).defaultSubscriptionOptions ==
+                defaultOptions
+            pure
+              { name := "ch1-subscription-options-default", holds := holds,
+                detail := s!"default subscription subject {repr subDefault.subject} sid \
+{repr subDefault.sid} returned first {renderNext defaultFirst} then tryNext \
+{renderChTryNext defaultTryRes} under cap 1 dropNewest; override subscription subject \
+{repr subOverride.subject} sid {repr subOverride.sid} returned {renderNext overrideFirst} then \
+{renderNext overrideSecond}; peer MSG rows: default \
+{workerMsgCountOn obsMsgs 0 subjectDefault subDefault.sid}, override \
+{workerMsgCountOn obsMsgs 0 subjectOverride subOverride.sid}; flush \
+{renderWc2Result flushRes}" }
+
+private def ch1SubjectPrefixApplicationSubjects : IO Relation := do
+  withBroker "tcp" "" "" fun broker => do
+    withWorkerPair "CH1 prefix" fun prefixedLane responderLane => do
+      let connectionConfig := chConnectionConfig broker.port
+      chWithConnection prefixedLane "CH1 prefix caller" connectionConfig
+          fun prefixedConnection =>
+        chWithHandle prefixedLane "CH1 prefix caller" prefixedConnection
+            { subjectPrefix := some "pre" } fun prefixed =>
+          chWithConnection responderLane "CH1 prefix responder" connectionConfig
+              fun responderConnection =>
+            chWithHandle responderLane "CH1 prefix responder" responderConnection {}
+                fun responder => do
+              let publishPayload : ByteArray := "ch1-prefix-publish".toUTF8
+              let requestPayload : ByteArray := "ch1-prefix-request".toUTF8
+              let replyPayload : ByteArray := "ch1-prefix-reply".toUTF8
+              let subRes ← chSubscribeRaw prefixedLane "CH1 prefix subscribe"
+                prefixed "y" none none
+              let subscription ← chRequireSubscription "CH1 prefix" subRes
+              let subscriptionSubjectOk := subscription.subject == "pre.y"
+              let subRows ← pollTrace broker
+                (fun rows => subscriptionBound rows subscription) 3000
+              let subParsed := subscriptionBound subRows subscription
+              let publishRes ← laneCapture prefixedLane "CH1 prefix publish"
+                (Nats.Transport.LeanIn.Client.publish prefixed "x" publishPayload)
+              let pubRows ← pollTrace broker
+                (fun rows => publicationPresent rows "pre.x" publishPayload) 3000
+              let pubParsed := publicationPresent pubRows "pre.x" publishPayload
+              let pubCid? := (pubRows.find? (fun row =>
+                match row.publication with
+                | some (subject, size) => subject == "pre.x" && size == publishPayload.size
+                | none => false)).map (fun row => row.cid)
+              let responderSubRes ← chSubscribeRaw responderLane "CH1 prefix responder subscribe"
+                responder "pre.svc" none none
+              let responderSubscription ← chRequireSubscription "CH1 prefix responder"
+                responderSubRes
+              let responderSubRows ← pollTrace broker
+                (fun rows => subscriptionBound rows responderSubscription) 3000
+              unless subscriptionBound responderSubRows responderSubscription do
+                throw (IO.userError "CH1 prefix: the broker did not record the responder subscription")
+              let requestHandle ← chSpawnRequest prefixedLane "CH1 prefix request"
+                prefixed prefixedConnection "svc" requestPayload none none
+              let requestRows ← pollTrace broker (fun rows =>
+                rows.any (fun row =>
+                  match row.publication with
+                  | some (subject, size) =>
+                    subject == "pre.svc" && size == requestPayload.size
+                  | none => false)) 3000
+              let requestPubBound := match pubCid? with
+                | some cid => requestRows.any (fun row =>
+                    row.cid == cid &&
+                      match row.publication with
+                      | some (subject, size) =>
+                        subject == "pre.svc" && size == requestPayload.size
+                      | none => false)
+                | none => false
+              let delivered ← laneNext responderLane "CH1 prefix responder" 5000
+                responderSubscription
+              match nextMsg delivered with
+              | some msg =>
+                let deliveredOk := messageSubject msg == "pre.svc" &&
+                  messagePayload msg == payloadText requestPayload
+                match messageReply msg with
+                | some inbox => do
+                  let replyRes ← laneCapture responderLane "CH1 prefix reply"
+                    (Nats.Transport.LeanIn.Client.publish responder inbox replyPayload)
+                  let callerResult ← chAwaitRequestBounded prefixedLane
+                    "CH1 prefix caller" 6000 requestHandle
+                  let holds := (Nats.Transport.LeanIn.Client.config prefixed).subjectPrefix ==
+                      some "pre" &&
+                    subscriptionSubjectOk && subParsed && publishRes.isOk && pubParsed &&
+                    requestPubBound && responderSubscription.subject == "pre.svc" &&
+                    deliveredOk && replyRes.isOk &&
+                    answeredAs inbox (payloadText replyPayload) callerResult
+                  pure
+                    { name := "ch1-subject-prefix-application-subjects", holds := holds,
+                      detail := s!"the prefixed subscribe handle yielded subject \
+{repr subscription.subject} with broker SUB={subParsed}; the publish returned \
+{renderWc2Result publishRes} with parsed PUB pre.x={pubParsed}; the request parsed subject \
+pre.svc bound to the same connection={requestPubBound}; the responder delivered subject \
+{repr (messageSubject msg)} payload {repr (messagePayload msg)}; it replied on {repr inbox} \
+with {renderWc2Result replyRes}; the caller's request returned {renderRequest callerResult}" }
+                | none => do
+                  let callerResult ← chAwaitRequestBounded prefixedLane
+                    "CH1 prefix caller" 6000 requestHandle
+                  pure
+                    { name := "ch1-subject-prefix-application-subjects", holds := false,
+                      detail := s!"the responder's delivered request carried no reply inbox: \
+{renderNext delivered}; the caller's request returned {renderRequest callerResult}" }
+              | none => do
+                let callerResult ← chAwaitRequestBounded prefixedLane
+                  "CH1 prefix caller" 6000 requestHandle
+                pure
+                  { name := "ch1-subject-prefix-application-subjects", holds := false,
+                    detail := s!"the responder did not receive the prefixed request: \
+{renderNext delivered}; the caller's request returned {renderRequest callerResult}" }
+
+private def ch1IndependentClientDefaults : IO Relation := do
+  withBroker "tcp" "" "" fun broker => do
+    withWorkerPair "CH1 independent" fun publisherLane subscriberLane => do
+      let connectionConfig := chConnectionConfig broker.port
+      chWithConnection publisherLane "CH1 independent publisher" connectionConfig
+          fun publisherConnection => do
+        chWithConnection subscriberLane "CH1 independent subscriber" connectionConfig
+            fun subscriberConnection => do
+          chWithHandle subscriberLane "CH1 independent subscriber" subscriberConnection {}
+              fun subscriber => do
+            let headerA := chHeaders [("X", "A")]
+            let headerB := chHeaders [("X", "B")]
+            let configA : ChClientConfig :=
+              { defaultHeaders := headerA, subjectPrefix := some "a" }
+            let configB : ChClientConfig :=
+              { defaultHeaders := headerB, subjectPrefix := some "b" }
+            chWithHandle publisherLane "CH1 independent publisher" publisherConnection
+                configA fun handleA => do
+              chWithHandle publisherLane "CH1 independent publisher" publisherConnection
+                  configB fun handleB => do
+                let payloadA : ByteArray := "ch1-independent-a".toUTF8
+                let payloadB : ByteArray := "ch1-independent-b".toUTF8
+                let subARes ← chSubscribeRaw subscriberLane "CH1 independent subscribe"
+                  subscriber "a.x" none none
+                let subA ← chRequireSubscription "CH1 independent" subARes
+                let subBRes ← chSubscribeRaw subscriberLane "CH1 independent subscribe"
+                  subscriber "b.x" none none
+                let subB ← chRequireSubscription "CH1 independent" subBRes
+                let subRows ← pollTrace broker (fun rows =>
+                  subscriptionBound rows subA && subscriptionBound rows subB) 3000
+                unless subscriptionBound subRows subA && subscriptionBound subRows subB do
+                  throw (IO.userError "CH1 independent: the broker did not record both subscriptions")
+                let pubARes ← laneCapture publisherLane "CH1 independent publish"
+                  (Nats.Transport.LeanIn.Client.publish handleA "x" payloadA)
+                let pubBRes ← laneCapture publisherLane "CH1 independent publish"
+                  (Nats.Transport.LeanIn.Client.publish handleB "x" payloadB)
+                let flushRes ← laneCapture publisherLane "CH1 independent flush"
+                  (Nats.Transport.LeanIn.Connection.flush publisherConnection 5000)
+                let deliveredA ← laneNext subscriberLane "CH1 independent subscriber" 5000 subA
+                let deliveredB ← laneNext subscriberLane "CH1 independent subscriber" 5000 subB
+                let headersA := match nextMsg deliveredA with
+                  | some msg => msg.headers == some headerA && msg.headers != some headerB
+                  | none => false
+                let headersB := match nextMsg deliveredB with
+                  | some msg => msg.headers == some headerB && msg.headers != some headerA
+                  | none => false
+                let configAOk :=
+                  (Nats.Transport.LeanIn.Client.config handleA).defaultHeaders == headerA &&
+                    (Nats.Transport.LeanIn.Client.config handleA).subjectPrefix == some "a"
+                let configBOk :=
+                  (Nats.Transport.LeanIn.Client.config handleB).defaultHeaders == headerB &&
+                    (Nats.Transport.LeanIn.Client.config handleB).subjectPrefix == some "b"
+                let holds := pubARes.isOk && pubBRes.isOk && flushRes.isOk &&
+                  matchesNext "a.x" (payloadText payloadA) deliveredA && headersA &&
+                  matchesNext "b.x" (payloadText payloadB) deliveredB && headersB &&
+                  configAOk && configBOk &&
+                  subA.subject == "a.x" && subB.subject == "b.x"
+                pure
+                  { name := "ch1-independent-client-defaults", holds := holds,
+                    detail := s!"handle A published {renderWc2Result pubARes} and its delivery \
+returned {renderNext deliveredA} with headers block {repr headerA} match={headersA}; handle B \
+published {renderWc2Result pubBRes} and its delivery returned {renderNext deliveredB} with \
+headers block {repr headerB} match={headersB}; flush {renderWc2Result flushRes}; subscriptions \
+a.x={repr subA.subject} and b.x={repr subB.subject}; config A field match={configAOk}, config B \
+field match={configBOk}" }
+
+private def scenarioCH1 : IO (List Relation) := do
+  let r1 ← ch1PublishDefaultHeaderMerge
+  let r2 ← ch1RequestDefaultHeaderMerge
+  let r3 ← ch1DefaultRequestTimeout
+  let r4 ← ch1SubscriptionOptionsDefault
+  let r5 ← ch1SubjectPrefixApplicationSubjects
+  let r6 ← ch1IndependentClientDefaults
+  pure [r1, r2, r3, r4, r5, r6]
+
+/-! ### CH2 — worker-bound handle creation, operation binding and connection independence -/
+
+private def ch2CreateUnboundRefused : IO Relation :=
+  withWc2Peer "CH2 create unbound" fun view =>
+    withWorkerLane "CH2 create unbound" fun lane =>
+      chWithConnection lane "CH2 create unbound" (chConnectionConfig view.port)
+          fun connection => do
+        let unbound ← runUnderUnbound "CH2 create unbound" lane
+          (Nats.Transport.LeanIn.Connection.client connection {})
+        let unboundHandle? := match unbound with
+          | .ok handle => some handle
+          | .error _ => none
+        let control ← laneCapture lane "CH2 create unbound control"
+          (Nats.Transport.LeanIn.Connection.client connection {})
+        let controlHandle? := match control with
+          | .ok handle => some handle
+          | .error _ => none
+        let configOk := match controlHandle? with
+          | some handle =>
+            let config := Nats.Transport.LeanIn.Client.config handle
+            config.defaultHeaders.fields.isEmpty && config.subjectPrefix == none
+          | none => false
+        let obs ← view.observation
+        chCloseHandleQuietly lane "CH2 create unbound" unboundHandle?
+        chCloseHandleQuietly lane "CH2 create unbound" controlHandle?
+        pure
+          { name := "ch2-create-unbound-refused",
+            holds := chWorkerUnbound unbound && control.isOk && configOk && obs.accepted == 1,
+            detail := s!"Connection.client under an unbound Task.Ctx returned \
+{renderWc2Result unbound}; the owning-lane control returned {renderWc2Result control} with default \
+config intact={configOk}; the peer accepted {obs.accepted} connection(s)" }
+
+private def ch2CreateWrongWorkerRefused : IO Relation :=
+  withWc2Peer "CH2 create wrong worker" fun view =>
+    withWorkerPair "CH2 create wrong worker" fun laneA laneB =>
+      chWithConnection laneA "CH2 create wrong worker" (chConnectionConfig view.port)
+          fun connection => do
+        let wrong ← laneCapture laneB "CH2 create wrong worker"
+          (Nats.Transport.LeanIn.Connection.client connection {})
+        let wrongHandle? := match wrong with
+          | .ok handle => some handle
+          | .error _ => none
+        let control ← laneCapture laneA "CH2 create wrong worker control"
+          (Nats.Transport.LeanIn.Connection.client connection {})
+        let controlHandle? := match control with
+          | .ok handle => some handle
+          | .error _ => none
+        let obs ← view.observation
+        chCloseHandleQuietly laneB "CH2 create wrong worker" wrongHandle?
+        chCloseHandleQuietly laneA "CH2 create wrong worker" controlHandle?
+        pure
+          { name := "ch2-create-wrong-worker-refused",
+            holds := chWrongWorker wrong && control.isOk && obs.accepted == 1,
+            detail := s!"Connection.client on worker B for worker A's Connection returned \
+{renderWc2Result wrong}; the owning-lane control returned {renderWc2Result control}; the peer \
+accepted {obs.accepted} connection(s)" }
+
+private def ch2OperationWrongWorkerRefused : IO Relation :=
+  withWc2Peer "CH2 operation wrong worker" fun view =>
+    withWorkerPair "CH2 operation wrong worker" fun laneA laneB =>
+      chWithConnection laneA "CH2 operation wrong worker" (chConnectionConfig view.port)
+          fun connection =>
+        chWithHandle laneA "CH2 operation wrong worker" connection {} fun handle => do
+          let controlSubject := "l2.s2.ch2.wrong.control"
+          let controlPayload : ByteArray := "ch2-control".toUTF8
+          let offSubject := "l2.s2.ch2.wrong.offworker"
+          let offPayload : ByteArray := "ch2-offworker".toUTF8
+          let control2Subject := "l2.s2.ch2.wrong.control2"
+          let control2Payload : ByteArray := "ch2-control2".toUTF8
+          let controlRes ← laneCapture laneA "CH2 wrong worker control"
+            (Nats.Transport.LeanIn.Client.publish handle controlSubject controlPayload)
+          let flush1 ← laneCapture laneA "CH2 wrong worker control flush"
+            (Nats.Transport.LeanIn.Connection.flush connection 5000)
+          let _ ← awaitWorkerObs "CH2 operation wrong worker" view (fun obs =>
+            workerPubBoundOn obs 0 controlSubject (payloadText controlPayload)) 500
+          let offRes ← laneCapture laneB "CH2 wrong worker off-worker"
+            (Nats.Transport.LeanIn.Client.publish handle offSubject offPayload)
+          let control2Res ← laneCapture laneA "CH2 wrong worker control2"
+            (Nats.Transport.LeanIn.Client.publish handle control2Subject control2Payload)
+          let flush2 ← laneCapture laneA "CH2 wrong worker control2 flush"
+            (Nats.Transport.LeanIn.Connection.flush connection 5000)
+          let obs ← awaitWorkerObs "CH2 operation wrong worker" view (fun obs =>
+            workerPubBoundOn obs 0 control2Subject (payloadText control2Payload)) 500
+          let holds := chWrongWorker offRes &&
+            workerPubCountOn obs 0 offSubject == 0 &&
+            controlRes.isOk && flush1.isOk && control2Res.isOk && flush2.isOk &&
+            workerPubBoundOn obs 0 controlSubject (payloadText controlPayload) &&
+            workerPubBoundOn obs 0 control2Subject (payloadText control2Payload) &&
+            obs.accepted == 1
+          pure
+            { name := "ch2-operation-wrong-worker-refused", holds := holds,
+              detail := s!"worker B's publish on worker A's handle returned \
+{renderWc2Result offRes}; the peer parsed {workerPubCountOn obs 0 offSubject} PUB row(s) for \
+{repr offSubject}; on worker A the control publish returned {renderWc2Result controlRes}, first \
+flush {renderWc2Result flush1}, second control {renderWc2Result control2Res}, second flush \
+{renderWc2Result flush2}; the peer bound both control PUBs on connection 0 and accepted \
+{obs.accepted} connection(s)" }
+
+private def ch2ReboundTaskRefused : IO Relation :=
+  withWc2Peer "CH2 rebound task" fun view =>
+    withWorkerLane "CH2 rebound task" fun laneA =>
+      chWithConnection laneA "CH2 rebound task" (chConnectionConfig view.port)
+          fun connection =>
+        chWithHandle laneA "CH2 rebound task" connection {} fun handle => do
+          let ctxRef ← IO.mkRef (none : Option Task.Ctx)
+          laneRun laneA "CH2 rebound capture" fun _ =>
+            (show Task.EAsync IO.Error Unit from
+              ⟨fun k ctx => do
+                ctxRef.set (some ctx)
+                k (.ok ()) ctx⟩)
+          let controlSubject := "l2.s2.ch2.rebound.control"
+          let controlPayload : ByteArray := "ch2-rebound-control".toUTF8
+          let controlRes ← laneCapture laneA "CH2 rebound control"
+            (Nats.Transport.LeanIn.Client.publish handle controlSubject controlPayload)
+          let flush1 ← laneCapture laneA "CH2 rebound control flush"
+            (Nats.Transport.LeanIn.Connection.flush connection 5000)
+          let _ ← awaitWorkerObs "CH2 rebound task" view (fun obs =>
+            workerPubBoundOn obs 0 controlSubject (payloadText controlPayload)) 500
+          let reboundSubject := "l2.s2.ch2.rebound.subject"
+          let reboundPayload : ByteArray := "ch2-rebound".toUTF8
+          let reboundRes? ← match ← ctxRef.get with
+            | some ctxA => do
+              let rebound := Task.Ctx.rebind ctxA 1
+              laneRun laneA "CH2 rebound step" fun _ =>
+                liftIOAsync do
+                  let resultRef ←
+                    IO.mkRef (none : Option (Except Nats.Transport.LeanIn.ConnectionError Unit))
+                  let record : Except Nats.Transport.LeanIn.ConnectionError Unit →
+                      Task.Ctx → IO Unit :=
+                    fun value _ => resultRef.set (some value)
+                  (show Task.EAsync Nats.Transport.LeanIn.ConnectionError Unit from
+                    Nats.Transport.LeanIn.Client.publish handle reboundSubject
+                      reboundPayload).step record rebound
+                  resultRef.get
+            | none => pure (none : Option
+                (Except Nats.Transport.LeanIn.ConnectionError Unit))
+          let control2Subject := "l2.s2.ch2.rebound.control2"
+          let control2Payload : ByteArray := "ch2-rebound-control2".toUTF8
+          let control2Res ← laneCapture laneA "CH2 rebound control2"
+            (Nats.Transport.LeanIn.Client.publish handle control2Subject control2Payload)
+          let flush2 ← laneCapture laneA "CH2 rebound control2 flush"
+            (Nats.Transport.LeanIn.Connection.flush connection 5000)
+          let obs ← awaitWorkerObs "CH2 rebound task" view (fun obs =>
+            workerPubBoundOn obs 0 control2Subject (payloadText control2Payload)) 500
+          let reboundRefused := match reboundRes? with
+            | some (.error .wrongWorker) => true
+            | _ => false
+          let reboundRender := match reboundRes? with
+            | none => "the rebound publish did not settle"
+            | some result => renderWc2Result result
+          let holds := reboundRefused &&
+            workerPubCountOn obs 0 reboundSubject == 0 &&
+            controlRes.isOk && flush1.isOk && control2Res.isOk && flush2.isOk &&
+            workerPubBoundOn obs 0 controlSubject (payloadText controlPayload) &&
+            workerPubBoundOn obs 0 control2Subject (payloadText control2Payload) &&
+            obs.accepted == 1
+          pure
+            { name := "ch2-rebound-task-refused", holds := holds,
+              detail := s!"the task captured on lane A and rebound to worker lane index 1 \
+published with result {reboundRender}; the peer parsed \
+{workerPubCountOn obs 0 reboundSubject} PUB row(s) for {repr reboundSubject}; the owning-lane \
+controls returned {renderWc2Result controlRes} then {renderWc2Result control2Res} with flushes \
+{renderWc2Result flush1}/{renderWc2Result flush2}, and both PUBs were bound on connection 0" }
+
+private def ch2UnboundOperationRefused : IO Relation :=
+  withWc2Peer "CH2 unbound operation" fun view =>
+    withWorkerLane "CH2 unbound operation" fun lane =>
+      chWithConnection lane "CH2 unbound operation" (chConnectionConfig view.port)
+          fun connection =>
+        chWithHandle lane "CH2 unbound operation" connection {} fun handle => do
+          let unboundSubject := "l2.s2.ch2.unbound"
+          let unboundPayload : ByteArray := "ch2-unbound".toUTF8
+          let controlSubject := "l2.s2.ch2.unbound.control"
+          let controlPayload : ByteArray := "ch2-unbound-control".toUTF8
+          let unboundRes ← runUnderUnbound "CH2 unbound operation" lane
+            (Nats.Transport.LeanIn.Client.publish handle unboundSubject unboundPayload)
+          let controlRes ← laneCapture lane "CH2 unbound operation control"
+            (Nats.Transport.LeanIn.Client.publish handle controlSubject controlPayload)
+          let flushRes ← laneCapture lane "CH2 unbound operation control flush"
+            (Nats.Transport.LeanIn.Connection.flush connection 5000)
+          let obs ← awaitWorkerObs "CH2 unbound operation" view (fun obs =>
+            workerPubBoundOn obs 0 controlSubject (payloadText controlPayload)) 500
+          let holds := chWorkerUnbound unboundRes &&
+            workerPubCountOn obs 0 unboundSubject == 0 &&
+            controlRes.isOk && flushRes.isOk &&
+            workerPubBoundOn obs 0 controlSubject (payloadText controlPayload) &&
+            obs.accepted == 1
+          pure
+            { name := "ch2-unbound-operation-refused", holds := holds,
+              detail := s!"the unbound-context publish returned {renderWc2Result unboundRes}; \
+the peer parsed {workerPubCountOn obs 0 unboundSubject} PUB row(s) for {repr unboundSubject}; \
+the same-run on-worker control publish returned {renderWc2Result controlRes}, flush \
+{renderWc2Result flushRes}, and its PUB was bound on connection 0 with {obs.accepted} connection(s)" }
+
+private def ch2HandlesCannotCloseOrDrainConnection : IO Relation :=
+  withWc2Peer "CH2 handles cannot close connection" fun view =>
+    withWorkerLane "CH2 handles cannot close connection" fun lane =>
+      chWithConnection lane "CH2 handles cannot close connection" (chConnectionConfig view.port)
+          fun connection =>
+        chWithHandle lane "CH2 handles cannot close connection" connection {} fun handleA =>
+          chWithHandle lane "CH2 handles cannot close connection" connection {} fun handleB => do
+            let closeA ← laneCapture lane "CH2 handles cannot close connection"
+              (Nats.Transport.LeanIn.Client.close handleA)
+            let markerSubject := "l2.s2.ch2.close.marker"
+            let markerPayload : ByteArray := "ch2-close-marker".toUTF8
+            let pubB ← laneCapture lane "CH2 handles cannot close connection"
+              (Nats.Transport.LeanIn.Client.publish handleB markerSubject markerPayload)
+            let flushB ← laneCapture lane "CH2 handles cannot close connection"
+              (Nats.Transport.LeanIn.Connection.flush connection 5000)
+            let obsBefore ← awaitWorkerObs "CH2 handles cannot close connection" view
+              (fun obs => workerPubBoundOn obs 0 markerSubject (payloadText markerPayload) &&
+                workerCount obs 0 "PING" >= 2) 500
+            let noEndBefore := workerEndedCount obsBefore == 0
+            let connClose ← laneCapture lane "CH2 handles cannot close connection"
+              (Nats.Transport.LeanIn.Connection.close connection)
+            let obsAfter ← awaitWorkerObs "CH2 handles cannot close connection" view
+              (fun obs => workerEndedCount obs >= 1) 500
+            let endCount := workerEndedCount obsAfter
+            let endOnConnection := workerCount obsAfter 0 "ended"
+            let sourceResult ← try
+                pure (Except.ok (← IO.FS.readFile "NatsTransport/LeanIn/Client.lean"))
+              catch error =>
+                pure (.error s!"cannot read NatsTransport/LeanIn/Client.lean: {error}")
+            let (surfaceOk, surfaceDetail) := match sourceResult with
+              | .ok source =>
+                let hasHandleClose := source.contains "def close (client : Client)"
+                let noDrain := !(source.contains "def drain")
+                let noConnectionClose := !(source.contains "Connection.close")
+                let noConnectionDrain := !(source.contains "Connection.drain")
+                (hasHandleClose && noDrain && noConnectionClose && noConnectionDrain,
+                  s!"Client.lean has handle close={hasHandleClose}, no drain={noDrain}, \
+no Connection.close={noConnectionClose}, no Connection.drain={noConnectionDrain}")
+              | .error message => (false, message)
+            let holds := closeA.isOk && pubB.isOk && flushB.isOk && noEndBefore &&
+              connClose.isOk && endCount == 1 && endOnConnection == 1 && surfaceOk &&
+              obsBefore.accepted == 1 && obsAfter.accepted == 1
+            pure
+              { name := "ch2-handles-cannot-close-or-drain-connection", holds := holds,
+                detail := s!"Client.close on handle A returned {renderWc2Result closeA}; sibling \
+handle B publish returned {renderWc2Result pubB}, flush {renderWc2Result flushB}, and the peer \
+bound its PUB on connection 0 with {workerEndedCount obsBefore} end event before cleanup; public \
+Connection.close returned {renderWc2Result connClose} and the peer recorded {endCount} end \
+event(s) on the positive-control close ({endOnConnection} on connection 0); surface: \
+{surfaceDetail}" }
+
+private def scenarioCH2 : IO (List Relation) := do
+  let r1 ← ch2CreateUnboundRefused
+  let r2 ← ch2CreateWrongWorkerRefused
+  let r3 ← ch2OperationWrongWorkerRefused
+  let r4 ← ch2ReboundTaskRefused
+  let r5 ← ch2UnboundOperationRefused
+  let r6 ← ch2HandlesCannotCloseOrDrainConnection
+  pure [r1, r2, r3, r4, r5, r6]
+
+/-! ### CH3 — close isolation while the connection and siblings keep serving -/
+
+private def ch3CloseReleasesOwnSubscription : IO Relation :=
+  withWc2Peer "CH3 close subscription" fun view =>
+    withWorkerLane "CH3 close subscription" fun lane =>
+      chWithConnection lane "CH3 close subscription" (chConnectionConfig view.port)
+          fun connection =>
+        chWithHandle lane "CH3 close subscription" connection {} fun handleA =>
+          chWithHandle lane "CH3 close subscription" connection {} fun handleB => do
+            let subjectA := "l2.s5.ch3.close.sub.a"
+            let subjectB := "l2.s5.ch3.close.sub.b"
+            let payloadA : ByteArray := "ch3-close-a-queued".toUTF8
+            let payloadB : ByteArray := "ch3-close-b-live".toUTF8
+            let subARes ← chSubscribeRaw lane "CH3 close subscription" handleA subjectA none none
+            let subA ← chRequireSubscription "CH3 close subscription" subARes
+            let subBRes ← chSubscribeRaw lane "CH3 close subscription" handleB subjectB none none
+            let subB ← chRequireSubscription "CH3 close subscription" subBRes
+            let _ ← awaitWorkerObs "CH3 close subscription" view (fun obs =>
+              workerSubCountOn obs 0 subjectA subA.sid == 1 &&
+                workerSubCountOn obs 0 subjectB subB.sid == 1) 500
+            view.requestMessage 0 subjectA subA.sid payloadA
+            let flush1 ← laneCapture lane "CH3 close subscription flush"
+              (Nats.Transport.LeanIn.Connection.flush connection 5000)
+            let _ ← awaitWorkerObs "CH3 close subscription" view (fun obs =>
+              workerMsgCountOn obs 0 subjectA subA.sid == 1) 500
+            let closeA ← laneCapture lane "CH3 close subscription"
+              (Nats.Transport.LeanIn.Client.close handleA)
+            let obsClosed ← awaitWorkerObs "CH3 close subscription" view (fun obs =>
+              workerUnsubCountOn obs 0 subA.sid >= 1) 500
+            let unsubA := workerUnsubCountOn obsClosed 0 subA.sid
+            let unsubB := workerUnsubCountOn obsClosed 0 subB.sid
+            let queuedPrefix ← laneNext lane "CH3 close subscription" 3000 subA
+            let after ← laneNext lane "CH3 close subscription" 3000 subA
+            view.requestMessage 0 subjectB subB.sid payloadB
+            let flush2 ← laneCapture lane "CH3 close subscription flush"
+              (Nats.Transport.LeanIn.Connection.flush connection 5000)
+            let deliveredB ← laneNext lane "CH3 close subscription" 3000 subB
+            let obsFinal ← awaitWorkerObs "CH3 close subscription" view (fun obs =>
+              workerMsgCountOn obs 0 subjectB subB.sid == 1) 500
+            let holds := closeA.isOk && unsubA == 1 && unsubB == 0 &&
+              matchesNext subjectA (payloadText payloadA) queuedPrefix && endedNext after &&
+              matchesNext subjectB (payloadText payloadB) deliveredB &&
+              flush1.isOk && flush2.isOk &&
+              workerSubCountOn obsFinal 0 subjectB subB.sid == 1 &&
+              workerEndedCount obsFinal == 0 && obsFinal.accepted == 1
+            pure
+              { name := "ch3-close-releases-own-subscription", holds := holds,
+                detail := s!"Client.close on handle A returned {renderWc2Result closeA}; the peer \
+recorded {unsubA} UNSUB for A sid {repr subA.sid} and {unsubB} for B sid {repr subB.sid}; A's \
+subscription returned {renderNext queuedPrefix} then {renderNext after}; B's live subscription returned \
+{renderNext deliveredB}; flushes {renderWc2Result flush1}/{renderWc2Result flush2}; connection \
+end events={workerEndedCount obsFinal}" }
+
+private def ch3CloseSettlesInFlightCaller : IO Relation :=
+  withWc2Peer "CH3 close in-flight" fun view =>
+    withWorkerLane "CH3 close in-flight" fun lane =>
+      chWithConnection lane "CH3 close in-flight" (chConnectionConfig view.port)
+          fun connection =>
+        chWithHandle lane "CH3 close in-flight" connection {} fun handleA =>
+          chWithHandle lane "CH3 close in-flight" connection {} fun handleB => do
+            let subject := "l2.s5.ch3.inflight"
+            let payload : ByteArray := "ch3-inflight-request".toUTF8
+            let (closeRes, requestRes?) ← laneRun lane "CH3 close in-flight" fun _ => do
+              let hooks ← liftIOAsync Runtime.Hooks.new
+              let clock := Runtime.Clock.live hooks
+              let handle ← Task.MonadAsync.spawn
+                (captureClient (Nats.Transport.LeanIn.Client.request handleA subject payload
+                  (timeoutMs := some 30000) (headers := none)))
+              match ← captureClient (Nats.Transport.LeanIn.Connection.flush connection 5000) with
+              | .ok () => pure ()
+              | .error error =>
+                throw (IO.userError s!"CH3 close in-flight: flush failed: {error.message}")
+              let closeRes ← captureClient (Nats.Transport.LeanIn.Client.close handleA)
+              let requestRes? ← awaitHandle clock 5000 handle
+              pure (closeRes, requestRes?)
+            let obsReq ← awaitWorkerObs "CH3 close in-flight" view (fun obs =>
+              workerPubBoundOn obs 0 subject (payloadText payload) &&
+                !(workerInboxSubs obs 0).isEmpty) 500
+            let inboxes := workerInboxSubs obsReq 0
+            let bSubject := "l2.s5.ch3.inflight.b"
+            let bPayload : ByteArray := "ch3-inflight-b".toUTF8
+            let pubB ← laneCapture lane "CH3 close in-flight"
+              (Nats.Transport.LeanIn.Client.publish handleB bSubject bPayload)
+            let flushB ← laneCapture lane "CH3 close in-flight"
+              (Nats.Transport.LeanIn.Connection.flush connection 5000)
+            let obsFinal ← awaitWorkerObs "CH3 close in-flight" view (fun obs =>
+              workerPubBoundOn obs 0 bSubject (payloadText bPayload)) 500
+            let noInboxPub := !(obsFinal.events.any (fun e =>
+              e.connection == 0 && e.kind == "PUB" &&
+                match e.subject with
+                | some published => inboxes.any (fun pair => pair.1 == published)
+                | none => false))
+            let holds := closeRes.isOk && chRequestHandleClosed requestRes? &&
+              workerPubCountOn obsFinal 0 subject == 1 && noInboxPub &&
+              pubB.isOk && flushB.isOk &&
+              workerPubBoundOn obsFinal 0 bSubject (payloadText bPayload) &&
+              workerEndedCount obsFinal == 0 && obsFinal.accepted == 1
+            pure
+              { name := "ch3-close-settles-in-flight-caller", holds := holds,
+                detail := s!"Client.close A returned {renderWc2Result closeRes}; the in-flight \
+request settled as {renderRequest requestRes?}; the peer parsed \
+{workerPubCountOn obsFinal 0 subject} request PUB for {repr subject} on connection 0 with \
+request inboxes {repr inboxes} and no PUB on an inbox={noInboxPub}; sibling B publish returned \
+{renderWc2Result pubB} with flush {renderWc2Result flushB}; connection end events=\
+{workerEndedCount obsFinal}, accepted={obsFinal.accepted}" }
+
+private def ch3CloseWithdrawsOwnRegistration : IO Relation :=
+  withWc2Peer "CH3 close registration" fun view =>
+    withWorkerLane "CH3 close registration" fun lane =>
+      chWithConnection lane "CH3 close registration" (chConnectionConfig view.port)
+          fun connection =>
+        chWithHandle lane "CH3 close registration" connection {} fun handleA =>
+          chWithHandle lane "CH3 close registration" connection {} fun handleB => do
+            let invocationsA ← IO.mkRef (0 : Nat)
+            let invocationsB ← IO.mkRef (0 : Nat)
+            let handlerA : Nats.Transport.LeanIn.WorkerEngine.HandlerCallback :=
+              fun _message =>
+                LeanIn.Task.Async.ofIO do
+                  let current ← invocationsA.get
+                  invocationsA.set (current + 1)
+                  pure ([] : List Nats.Transport.LeanIn.WorkerEngine.HandlerCompletion)
+            let handlerB : Nats.Transport.LeanIn.WorkerEngine.HandlerCallback :=
+              fun _message =>
+                LeanIn.Task.Async.ofIO do
+                  let current ← invocationsB.get
+                  invocationsB.set (current + 1)
+                  pure ([] : List Nats.Transport.LeanIn.WorkerEngine.HandlerCompletion)
+            let subjectA := "l2.s5.ch3.close.reg.a"
+            let subjectB := "l2.s5.ch3.close.reg.b"
+            let regARes ← laneCapture lane "CH3 close registration"
+              (Nats.Transport.LeanIn.Client.registerHandler handleA subjectA handlerA none none)
+            let regA ← match regARes with
+              | .ok registration => pure registration
+              | .error error =>
+                throw (IO.userError s!"CH3 close registration: register A failed: {error.message}")
+            let regBRes ← laneCapture lane "CH3 close registration"
+              (Nats.Transport.LeanIn.Client.registerHandler handleB subjectB handlerB none none)
+            let regB ← match regBRes with
+              | .ok registration => pure registration
+              | .error error =>
+                throw (IO.userError s!"CH3 close registration: register B failed: {error.message}")
+            let sidA := Nats.Transport.LeanIn.WorkerEngine.HandlerRegistration.sid regA
+            let sidB := Nats.Transport.LeanIn.WorkerEngine.HandlerRegistration.sid regB
+            let _ ← awaitWorkerObs "CH3 close registration" view (fun obs =>
+              workerSubCountOn obs 0 subjectA sidA == 1 &&
+                workerSubCountOn obs 0 subjectB sidB == 1) 500
+            let closeA ← laneCapture lane "CH3 close registration"
+              (Nats.Transport.LeanIn.Client.close handleA)
+            let obsClosed ← awaitWorkerObs "CH3 close registration" view (fun obs =>
+              workerUnsubCountOn obs 0 sidA >= 1) 500
+            let unsubA := workerUnsubCountOn obsClosed 0 sidA
+            let unsubB := workerUnsubCountOn obsClosed 0 sidB
+            view.requestMessage 0 subjectB sidB "ch3-reg-b-live".toUTF8
+            let flushRes ← laneCapture lane "CH3 close registration"
+              (Nats.Transport.LeanIn.Connection.flush connection 5000)
+            let _ ← awaitWorkerObs "CH3 close registration" view (fun obs =>
+              workerMsgCountOn obs 0 subjectB sidB == 1) 500
+            let obsPost ← view.observation
+            let afterInvocationsA ← invocationsA.get
+            let afterInvocationsB ← invocationsB.get
+            let noPub := (obsPost.events.filter (fun e => e.kind == "PUB")).isEmpty
+            let holds := regARes.isOk && regBRes.isOk && closeA.isOk &&
+              unsubA == 1 && unsubB == 0 && afterInvocationsA == 0 &&
+              afterInvocationsB == 1 && noPub && flushRes.isOk &&
+              workerSubCountOn obsPost 0 subjectB sidB == 1 &&
+              workerEndedCount obsPost == 0 && obsPost.accepted == 1
+            pure
+              { name := "ch3-close-withdraws-own-registration", holds := holds,
+                detail := s!"handle A's registration sid {repr sidA} and handle B's sid \
+{repr sidB} were parsed; Client.close A returned {renderWc2Result closeA}; the peer recorded \
+{unsubA} UNSUB for A sid and {unsubB} for B sid; after a post-close MSG on B's live sid the A \
+handler invocations were {afterInvocationsA} and B's handler invocations were \
+{afterInvocationsB} with no PUB={noPub}; B's registration SUB remains on the \
+connection={workerSubCountOn obsPost 0 subjectB sidB == 1}; flush \
+{renderWc2Result flushRes}" }
+
+private def ch3SiblingAndConnectionKeepServing : IO Relation :=
+  withWc2Peer "CH3 sibling serves" fun view =>
+    withWorkerLane "CH3 sibling serves" fun lane =>
+      chWithConnection lane "CH3 sibling serves" (chConnectionConfig view.port)
+          fun connection =>
+        chWithHandle lane "CH3 sibling serves" connection {} fun handleA =>
+          chWithHandle lane "CH3 sibling serves" connection {} fun handleB => do
+            let closeA ← laneCapture lane "CH3 sibling serves"
+              (Nats.Transport.LeanIn.Client.close handleA)
+            let pubSubject := "l2.s5.ch3.sibling.publish"
+            let pubPayload : ByteArray := "ch3-sibling-publish".toUTF8
+            let pubRes ← laneCapture lane "CH3 sibling serves"
+              (Nats.Transport.LeanIn.Client.publish handleB pubSubject pubPayload)
+            let flush1 ← laneCapture lane "CH3 sibling serves"
+              (Nats.Transport.LeanIn.Connection.flush connection 5000)
+            let obsPub ← awaitWorkerObs "CH3 sibling serves" view (fun obs =>
+              workerPubBoundOn obs 0 pubSubject (payloadText pubPayload)) 500
+            let inboxesBefore := workerInboxSubs obsPub 0
+            let reqSubject := "l2.s5.ch3.sibling.request"
+            let reqPayload : ByteArray := "ch3-sibling-request".toUTF8
+            let replyPayload : ByteArray := "ch3-sibling-reply".toUTF8
+            let requestHandle ← chSpawnRequest lane "CH3 sibling serves" handleB connection
+              reqSubject reqPayload (some 5000) none
+            let obsReq ← awaitWorkerObs "CH3 sibling serves" view (fun obs =>
+              workerPubBoundOn obs 0 reqSubject (payloadText reqPayload)) 500
+            let inboxesAfter := workerInboxSubs obsReq 0
+            let (requestHolds, requestDetail) ←
+              match chNewInboxSub inboxesBefore inboxesAfter with
+              | some (inboxSubject, inboxSid) => do
+                view.requestMessage 0 inboxSubject inboxSid replyPayload
+                let callerResult ← chAwaitRequestBounded lane "CH3 sibling serves" 6000
+                  requestHandle
+                let flush2 ← laneCapture lane "CH3 sibling serves"
+                  (Nats.Transport.LeanIn.Connection.flush connection 5000)
+                let _ ← awaitWorkerObs "CH3 sibling serves" view (fun obs =>
+                  workerMsgCountOn obs 0 inboxSubject inboxSid == 1) 500
+                pure (answeredAs inboxSubject (payloadText replyPayload) callerResult &&
+                  flush2.isOk,
+                  s!"B's request returned {renderRequest callerResult} on inbox \
+{repr inboxSubject} with flush {renderWc2Result flush2}")
+              | none => do
+                let callerResult ← chAwaitRequestBounded lane "CH3 sibling serves" 6000
+                  requestHandle
+                pure (false, s!"the peer recorded no new request inbox: \
+{renderRequest callerResult}")
+            let obsFinal ← view.observation
+            let holds := closeA.isOk && pubRes.isOk && flush1.isOk &&
+              workerPubBoundOn obsPub 0 pubSubject (payloadText pubPayload) &&
+              requestHolds &&
+              workerPubBoundOn obsFinal 0 pubSubject (payloadText pubPayload) &&
+              obsFinal.accepted == 1 && workerCount obsFinal 0 "CONNECT" == 1 &&
+              workerEndedCount obsFinal == 0
+            pure
+              { name := "ch3-sibling-and-connection-keep-serving", holds := holds,
+                detail := s!"after Client.close A returned {renderWc2Result closeA}, sibling B's \
+publish returned {renderWc2Result pubRes} with flush {renderWc2Result flush1} and its PUB was \
+bound on connection 0; {requestDetail}; the peer accepted {obsFinal.accepted} connection(s), \
+recorded {workerCount obsFinal 0 "CONNECT"} CONNECT on connection 0 and \
+{workerEndedCount obsFinal} end event(s)" }
+
+private def ch3SecondCloseSucceeds : IO Relation :=
+  withWc2Peer "CH3 second close" fun view =>
+    withWorkerLane "CH3 second close" fun lane =>
+      chWithConnection lane "CH3 second close" (chConnectionConfig view.port)
+          fun connection =>
+        chWithHandle lane "CH3 second close" connection {} fun handleA => do
+          let first ← laneCapture lane "CH3 second close"
+            (Nats.Transport.LeanIn.Client.close handleA)
+          let second ← laneCapture lane "CH3 second close"
+            (Nats.Transport.LeanIn.Client.close handleA)
+          let obs ← view.observation
+          pure
+            { name := "ch3-second-close-succeeds",
+              holds := first.isOk && second.isOk && workerEndedCount obs == 0,
+              detail := s!"the first Client.close returned {renderWc2Result first} and the second \
+Client.close on the owning lane returned {renderWc2Result second}; the connection recorded \
+{workerEndedCount obs} end event(s)" }
+
+private def ch3WrongWorkerCloseRefused : IO Relation :=
+  withWc2Peer "CH3 wrong worker close" fun view =>
+    withWorkerPair "CH3 wrong worker close" fun laneA laneB =>
+      chWithConnection laneA "CH3 wrong worker close" (chConnectionConfig view.port)
+          fun connection =>
+        chWithHandle laneA "CH3 wrong worker close" connection {} fun handleA =>
+          chWithHandle laneA "CH3 wrong worker close" connection {} fun handleB => do
+            let handlerA : Nats.Transport.LeanIn.WorkerEngine.HandlerCallback :=
+              fun _message =>
+                LeanIn.Task.Async.ofIO
+                  (pure ([] : List Nats.Transport.LeanIn.WorkerEngine.HandlerCompletion))
+            let handlerB : Nats.Transport.LeanIn.WorkerEngine.HandlerCallback :=
+              fun _message =>
+                LeanIn.Task.Async.ofIO
+                  (pure ([] : List Nats.Transport.LeanIn.WorkerEngine.HandlerCompletion))
+            let subjA := "l2.s5.ch3.ww.a"
+            let subjRegA := "l2.s5.ch3.ww.a.reg"
+            let subjB := "l2.s5.ch3.ww.b"
+            let subjRegB := "l2.s5.ch3.ww.b.reg"
+            let subA ← chRequireSubscription "CH3 wrong worker close"
+              (← chSubscribeRaw laneA "CH3 wrong worker close" handleA subjA none none)
+            let regARes ← laneCapture laneA "CH3 wrong worker close"
+              (Nats.Transport.LeanIn.Client.registerHandler handleA subjRegA handlerA none none)
+            let regA ← match regARes with
+              | .ok registration => pure registration
+              | .error error =>
+                throw (IO.userError s!"CH3 wrong worker close: register A failed: {error.message}")
+            let sidAReg := Nats.Transport.LeanIn.WorkerEngine.HandlerRegistration.sid regA
+            let _ ← awaitWorkerObs "CH3 wrong worker close" view (fun obs =>
+              workerSubCountOn obs 0 subjA subA.sid == 1 &&
+                workerSubCountOn obs 0 subjRegA sidAReg == 1) 500
+            let closeA ← laneCapture laneA "CH3 wrong worker close"
+              (Nats.Transport.LeanIn.Client.close handleA)
+            let _ ← awaitWorkerObs "CH3 wrong worker close" view (fun obs =>
+              workerUnsubCountOn obs 0 subA.sid == 1 &&
+                workerUnsubCountOn obs 0 sidAReg == 1) 500
+            let subB ← chRequireSubscription "CH3 wrong worker close"
+              (← chSubscribeRaw laneA "CH3 wrong worker close" handleB subjB none none)
+            let regBRes ← laneCapture laneA "CH3 wrong worker close"
+              (Nats.Transport.LeanIn.Client.registerHandler handleB subjRegB handlerB none none)
+            let regB ← match regBRes with
+              | .ok registration => pure registration
+              | .error error =>
+                throw (IO.userError s!"CH3 wrong worker close: register B failed: {error.message}")
+            let sidBReg := Nats.Transport.LeanIn.WorkerEngine.HandlerRegistration.sid regB
+            let _ ← awaitWorkerObs "CH3 wrong worker close" view (fun obs =>
+              workerSubCountOn obs 0 subjB subB.sid == 1 &&
+                workerSubCountOn obs 0 subjRegB sidBReg == 1) 500
+            let wrongClose ← laneCapture laneB "CH3 wrong worker close"
+              (Nats.Transport.LeanIn.Client.close handleB)
+            let pubSubject := "l2.s5.ch3.ww.publish"
+            let pubPayload : ByteArray := "ch3-ww-publish".toUTF8
+            let pubRes ← laneCapture laneA "CH3 wrong worker close"
+              (Nats.Transport.LeanIn.Client.publish handleB pubSubject pubPayload)
+            let flushRes ← laneCapture laneA "CH3 wrong worker close"
+              (Nats.Transport.LeanIn.Connection.flush connection 5000)
+            let obsFinal ← awaitWorkerObs "CH3 wrong worker close" view (fun obs =>
+              workerPubBoundOn obs 0 pubSubject (payloadText pubPayload)) 500
+            let aUnsubSub := workerUnsubCountOn obsFinal 0 subA.sid
+            let aUnsubReg := workerUnsubCountOn obsFinal 0 sidAReg
+            let bUnsubSub := workerUnsubCountOn obsFinal 0 subB.sid
+            let bUnsubReg := workerUnsubCountOn obsFinal 0 sidBReg
+            let holds := chWrongWorker wrongClose && closeA.isOk &&
+              aUnsubSub == 1 && aUnsubReg == 1 && bUnsubSub == 0 && bUnsubReg == 0 &&
+              workerSubCountOn obsFinal 0 subjA subA.sid == 1 &&
+              workerSubCountOn obsFinal 0 subjRegA sidAReg == 1 &&
+              workerSubCountOn obsFinal 0 subjB subB.sid == 1 &&
+              workerSubCountOn obsFinal 0 subjRegB sidBReg == 1 &&
+              pubRes.isOk && flushRes.isOk &&
+              workerPubBoundOn obsFinal 0 pubSubject (payloadText pubPayload) &&
+              workerEndedCount obsFinal == 0 && obsFinal.accepted == 1
+            pure
+              { name := "ch3-wrong-worker-close-refused", holds := holds,
+                detail := s!"Client.close B from worker B returned \
+{renderWc2Result wrongClose}; after A closed, A's subscription/registration UNSUB counts were \
+{aUnsubSub}/{aUnsubReg} and remained so; B's UNSUB counts were {bUnsubSub}/{bUnsubReg} with its \
+SUB rows still on the connection; B still published on the owning lane with \
+{renderWc2Result pubRes} and flush {renderWc2Result flushRes}, its PUB bound on connection 0; \
+the peer accepted {obsFinal.accepted} connection(s) with {workerEndedCount obsFinal} end event(s)" }
+
+private def scenarioCH3 : IO (List Relation) := do
+  let r1 ← ch3CloseReleasesOwnSubscription
+  let r2 ← ch3CloseSettlesInFlightCaller
+  let r3 ← ch3CloseWithdrawsOwnRegistration
+  let r4 ← ch3SiblingAndConnectionKeepServing
+  let r5 ← ch3SecondCloseSucceeds
+  let r6 ← ch3WrongWorkerCloseRefused
+  pure [r1, r2, r3, r4, r5, r6]
+
+/-- The `client-handle` selector: Client handle defaults layered over calls,
+worker-bound creation and operations, close isolation for subscriptions,
+registrations and in-flight callers, and sibling/connection continuation. -/
+private def runClientHandle : IO UInt32 := do
+  let failedRef ← IO.mkRef false
+  try
+    step failedRef scenarioCH1
+    step failedRef scenarioCH2
+    step failedRef scenarioCH3
+    finishAccumulated "client-handle" failedRef
+  catch error =>
+    setupFailure s!"client-handle: {error}"
 
 end NatsTransportLeanInTest.ContractClient
 
@@ -9249,6 +11012,8 @@ def main (args : List String) : IO UInt32 :=
   | ["worker-reconnect"] => runWorkerReconnect
   | ["worker-carriers"] => runWorkerCarriers
   | ["errors"] => runErrors
+  | ["connection-handle"] => runConnectionHandle
+  | ["client-handle"] => runClientHandle
   | ["reconnect-replay"] => NatsTransportLeanInTest.ContractReconnectReplay.run
   | ["reconnect-controls"] => NatsTransportLeanInTest.ContractReconnectPolicies.run []
   | ["reconnect-controls", "l6"] =>
