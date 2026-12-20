@@ -1061,17 +1061,17 @@ private structure Lane where
 private def laneSame (left right : Lane) : Bool :=
   LeanIn.Sched.Executor.OwnerToken.same left.token right.token && left.worker == right.worker
 
-private def currentLane? : LeanIn.Task.Async (Option Lane) :=
-  ⟨fun k ctx => k (match ctx.currentOwnerLane? with
-    | some (token, worker) => some { token, worker }
-    | none => none) ctx⟩
+private def laneOf? : Option (LeanIn.Sched.Executor.OwnerToken × Nat) → Option Lane
+  | some (token, worker) => some { token, worker }
+  | none => none
 
 private def workerUnboundError : ClientError := .workerUnbound
 private def wrongWorkerError : ClientError := .wrongWorker
 private def connectionExistsError : ClientError := .connectionExists
 
 private def requireLane (expected : Lane) : LeanIn.Task.EAsync ClientError Unit := do
-  let current? ← LeanIn.Task.EAsync.ofAsync currentLane?
+  let raw? ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.currentOwnerLane?
+  let current? := laneOf? raw?
   match current? with
   | none => throw workerUnboundError
   | some current =>
@@ -2311,7 +2311,8 @@ no live connection is registered for the current lane, a handle owned by the
 current lane proceeds to its existing terminal/closed handling and a handle from
 another worker is refused. -/
 private def ensureLane (client : Client) : LeanIn.Task.EAsync ClientError Unit := do
-  let current? ← LeanIn.Task.EAsync.ofAsync currentLane?
+  let raw? ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.currentOwnerLane?
+  let current? := laneOf? raw?
   match current? with
   | none => throw workerUnboundError
   | some current =>
@@ -4843,7 +4844,8 @@ private def startOnInternal {cap : Nat} (e : LeanIn.Runtime.Executor cap) (confi
     (greetingClockOverride : Option LeanIn.Runtime.Clock)
     (recoveryClockOverride : Option Testing.RecoveryClock) :
     LeanIn.Task.EAsync ClientError Client := do
-  let lane? ← LeanIn.Task.EAsync.ofAsync currentLane?
+  let raw? ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.currentOwnerLane?
+  let lane? := laneOf? raw?
   match lane? with
   | none => throw .workerUnbound
   | some lane =>
