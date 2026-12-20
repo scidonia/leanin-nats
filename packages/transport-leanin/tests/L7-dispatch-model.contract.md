@@ -741,7 +741,8 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   handler SubscriptionAffinity.bound (queueGroup := some "dispatch-hq-group")`
   with recording handlers from
   `NatsTransportLeanInTest.DispatchPeers.recordingGroupHandler`, plus a caller
-  client (`Nats.Transport.LeanIn.Client.startOn`, `publish`, `flush`, `close`)
+  client (`Nats.Transport.LeanIn.Connection.startOn` with a `Client` handle for
+  `publish`, `Connection.flush` and `Connection.close`)
   publishing 20 ordered messages, all against a real loopback `nats-server`
   2.15.3.
 - **Boundary:** the public episode subscribe surface over a real broker; the
@@ -836,8 +837,9 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   through `Nats.Transport.LeanIn.Dispatch.Episode.subscribeWithHandler
   episode subject handler SubscriptionAffinity.bound` with a recording handler
   from `NatsTransportLeanInTest.DispatchPeers.recordingGroupHandler`, and a
-  caller client (`Nats.Transport.LeanIn.Client.startOn`, `publish`, `flush`,
-  `close`) publishing N = 50 sequence-numbered payloads (`"hd-1"` through
+  caller client (`Nats.Transport.LeanIn.Connection.startOn` with a `Client`
+  handle for `publish`, `Connection.flush` and `Connection.close`) publishing
+  N = 50 sequence-numbered payloads (`"hd-1"` through
   `"hd-50"`) pipelined with no flush between publishes and one final flush.
 - **Boundary:** the public episode subscribe/publish surface over a real
   broker; the ordering is observed through the subscription's recording
@@ -1368,8 +1370,9 @@ on the existing contracts.
 ### WC5 — the worker connection engine replaces the retired scaffolding in the owned sources
 
 The `worker-source` selector reads the package-relative source files
-`NatsTransport/LeanIn/Service.lean`, `NatsTransport/LeanIn/Client.lean` and
-`NatsTransport/LeanIn/Dispatch.lean` as UTF-8 text and checks literal
+`NatsTransport/LeanIn/Service.lean`, `NatsTransport/LeanIn/Connection.lean`,
+`NatsTransport/LeanIn/Client.lean` and `NatsTransport/LeanIn/Dispatch.lean` as
+UTF-8 text and checks literal
 occurrence counts; it contacts no broker, network, peer, clock or runtime state.
 It prints one `WORKER-SOURCE|<relation>|PASS|…` or
 `WORKER-SOURCE|<relation>|FAIL|…` line per relation and ends with
@@ -1386,15 +1389,16 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 ```
 
 - **Actor:** a source-conformance reader/test over the package source tree.
-- **Boundary:** the three owned source files `NatsTransport/LeanIn/Service.lean`,
-  `NatsTransport/LeanIn/Client.lean` and `NatsTransport/LeanIn/Dispatch.lean`
-  as UTF-8 text relative to the package root (`packages/transport-leanin`); no
-  runtime state, broker, peer, clock or network is used. No mock is needed: one
-  literal-occurrence detector (`text.splitOn needle` occurrences, case-sensitive)
-  runs over all three files in the same invocation.
-- **Given:** the three source files exist at the package-relative paths; the
+- **Boundary:** the four owned source files `NatsTransport/LeanIn/Service.lean`,
+  `NatsTransport/LeanIn/Connection.lean`, `NatsTransport/LeanIn/Client.lean` and
+  `NatsTransport/LeanIn/Dispatch.lean` as UTF-8 text relative to the package
+  root (`packages/transport-leanin`); no runtime state, broker, peer, clock or
+  network is used. No mock is needed: one literal-occurrence detector
+  (`text.splitOn needle` occurrences, case-sensitive) runs over all four files
+  in the same invocation.
+- **Given:** the four source files exist at the package-relative paths; the
   absence token sets and retained-anchor sets are the fixed literals below.
-- **When:** the selector reads all three files and computes every absence and
+- **When:** the selector reads all four files and computes every absence and
   retained-anchor count in one run.
 - **Then (9 relations):** `Service.lean` has zero occurrences of each of
   `Sched.Executor.new`, `CarrierLoop.new`, `ServiceHandlerPool`,
@@ -1422,12 +1426,14 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   (`retained-service-route-anchors-present`); every one of
   `namespace Nats.Transport.LeanIn`, `def close (client : Client)` and
   `def request (client : Client)` occurs positively in `Client.lean`
-  (`retained-client-public-anchors-present`); and every one of
+  (`retained-client-public-anchors-present`); every one of
+  `namespace Nats.Transport.LeanIn`,
   `def startOn {cap : Nat} (e : LeanIn.Runtime.Executor cap)`, `namespace Testing`,
   `def startWithFetchClock {cap : Nat} (e : LeanIn.Runtime.Executor cap)`,
   `def startWithRecoveryClock {cap : Nat} (e : LeanIn.Runtime.Executor cap)`,
-  `def verifyWorker`, `def registerHandler` and `def unregisterHandler` occurs
-  positively in `Client.lean`, `namespace Nats.Transport.LeanIn.WorkerEngine`,
+  `def verifyWorker`, `def closeAll` and `def drainAll` occurs positively in
+  `Connection.lean`, `def client (connection : Connection)` occurs positively
+  in `Client.lean`, `namespace Nats.Transport.LeanIn.WorkerEngine`,
   `def startOn {cap : Nat} (e : LeanIn.Runtime.Executor cap)`,
   `Runtime.connectPinned` and `currentOwnerLane?` occur positively in
   `Dispatch.lean`, together with `private structure LaneEntry`,
@@ -1442,7 +1448,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   literal's count is positive in its named file; relation detail reports the
   per-literal counts.
 
-**Why:** the retired scaffolding must be absent from the three owned sources
+**Why:** the retired scaffolding must be absent from the four owned sources
 while the retained facades and the new worker-connection entry surface are
 visibly present under the same detector in the same run; a source file deleting
 the module cannot satisfy an absence relation because the retained controls

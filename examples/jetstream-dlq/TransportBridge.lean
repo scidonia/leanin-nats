@@ -10,11 +10,16 @@
   Every operation crosses the bridge; the loop is never driven from a calling
   thread, and no callback blocks a carrier.
 
-  The facade mirrors the shape the example code already uses: `start` returns a
-  `Client` or `ClientError`, a subscription's `next` blocks for a message, and
-  the methods keep the client's typed `ClientError`.  The module is private to
+  A started facade holds the worker's `Connection` (created by
+  `Connection.startOn`) and a short-lived `Client` handle over it (created by
+  `Connection.client` with default settings).  Client operations publish,
+  request, subscribe, unsubscribe and fetch through the handle; flush, drain,
+  close and the terminal wait operate on the connection.  The facade types keep
+  their existing names so the examples' own code is unchanged; `ClientError`
+  names the transport's shared `ConnectionError`.  The module is private to
   this example and is compiled into its executables.
 -/
+import NatsTransport.LeanIn.Connection
 import NatsTransport.LeanIn.Client
 import NatsTransport.LeanIn.Service
 import NatsTransport.LeanIn.JetStream
@@ -31,12 +36,12 @@ namespace TransportBridge
 
 open LeanIn
 
-/-- The LeanIn client's typed failure. -/
-abbrev ClientError := Nats.Transport.LeanIn.ClientError
+/-- The LeanIn transport's typed failure. -/
+abbrev ClientError := Nats.Transport.LeanIn.ConnectionError
 
 /-- The error's own rendered diagnostic. -/
 def ClientError.message (error : ClientError) : String :=
-  Nats.Transport.LeanIn.ClientError.message error
+  Nats.Transport.LeanIn.ConnectionError.message error
 
 /-- A printable rendering of the client's typed failure. -/
 instance : Repr ClientError where
@@ -63,8 +68,9 @@ structure Config where
   /-- Whether an established-session loss is retried. -/
   allowReconnect : Bool := true
 
-/-- Translate the example configuration onto the LeanIn client's own. -/
-def Config.toLeanIn (config : Config) : Nats.Transport.LeanIn.Config :=
+/-- Translate the example configuration onto the LeanIn connection's own. -/
+def Config.toLeanIn (config : Config) :
+    Nats.Transport.LeanIn.Connection.Config :=
   { endpoint := .tcp config.host config.port
     credential := config.credential
     signer := config.signer
@@ -211,32 +217,44 @@ def tryNext (subscription : Subscription) : IO (Option Nats.Msg) := do
 
 end Subscription
 
-/-- One client over the LeanIn carrier, with its own runtime and connection. -/
+/-- One client over the LeanIn carrier: the worker's connection and a short-lived
+client handle over it, with its own runtime. -/
 structure Client where
+  connection : Nats.Transport.LeanIn.Connection
   inner : Nats.Transport.LeanIn.Client
   terminal : Std.Mutex (Option (Option ClientError))
   runtime : RuntimeHandle
 
-/-- Watch the client's terminal cause and latch it for the nonblocking poll. -/
+/-- Watch the connection's terminal cause and latch it for the nonblocking
+poll. -/
 private def watchTerminal (client : Client) : IO Unit := do
   let watch : LeanIn.Task.EAsync ClientError Unit := do
-    let cause ← Nats.Transport.LeanIn.Client.waitClosedDetailed client.inner
+    let cause ← Nats.Transport.LeanIn.Connection.waitClosedDetailed client.connection
     LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
       (client.terminal.atomically do set (some cause)))
   let _ ← spawnAsync client.runtime watch
   pure ()
 
-/-- Connect to the configured endpoint on a new client runtime and return the
-client, or its refusal. -/
+/-- Connect to the configured endpoint on a new client runtime, create the
+default client handle over the connection, and return the facade, or its
+refusal. -/
 def start (config : Config) : IO (Except ClientError Client) := do
   let handle ← newRuntime
-  match ← runClient handle (Nats.Transport.LeanIn.Client.startOn handle.e config.toLeanIn) with
+  match ← runClient handle
+      (Nats.Transport.LeanIn.Connection.startOn handle.e config.toLeanIn) with
   | .error error => pure (.error error)
-  | .ok inner => do
-    let terminal ← Std.Mutex.new (none : Option (Option ClientError))
-    let client := { inner, terminal, runtime := handle }
-    watchTerminal client
-    pure (.ok client)
+  | .ok connection => do
+    match ← runClient handle
+        (Nats.Transport.LeanIn.Connection.client connection {}) with
+    | .error error => do
+      let _ ← runClient handle
+        (Nats.Transport.LeanIn.Connection.close connection)
+      pure (.error error)
+    | .ok inner => do
+      let terminal ← Std.Mutex.new (none : Option (Option ClientError))
+      let client := { connection, inner, terminal, runtime := handle }
+      watchTerminal client
+      pure (.ok client)
 
 namespace Client
 
@@ -245,8 +263,9 @@ def request (client : Client) (subject : String) (payload : ByteArray)
     (timeoutMs : Nat := 5000)
     (headers : Option Nats.Headers.HeaderBlock := none) :
     IO (Except ClientError Nats.RequestResult) :=
-  runClient client.runtime (Nats.Transport.LeanIn.Client.request client.inner subject payload
-    timeoutMs headers)
+  runClient client.runtime
+    (Nats.Transport.LeanIn.Client.request client.inner subject payload
+      (some timeoutMs) headers)
 
 /-- Publish one message on a subject. -/
 def publish (client : Client) (subject : String) (payload : ByteArray)
@@ -259,7 +278,7 @@ def publish (client : Client) (subject : String) (payload : ByteArray)
 def subscribe (client : Client) (subject : String) (options : Nats.Options := {}) :
     IO (Except ClientError Subscription) := do
   match ← runClient client.runtime
-      (Nats.Transport.LeanIn.Client.subscribe client.inner subject options) with
+      (Nats.Transport.LeanIn.Client.subscribe client.inner subject (some options)) with
   | .ok inner => pure (.ok { inner, runtime := client.runtime })
   | .error error => pure (.error error)
 
@@ -269,7 +288,7 @@ def subscribeWithQueue (client : Client) (subject : String) (queueGroup : String
     IO (Except ClientError Subscription) := do
   match ← runClient client.runtime
       (Nats.Transport.LeanIn.Client.subscribe client.inner subject
-        options (some queueGroup)) with
+        (some options) (some queueGroup)) with
   | .ok inner => pure (.ok { inner, runtime := client.runtime })
   | .error error => pure (.error error)
 
@@ -289,26 +308,29 @@ def fetch (client : Client) (stream consumer : String)
 /-- Ask the server to confirm everything sent so far. -/
 def flush (client : Client) (timeoutMs : Nat := 5000) :
     IO (Except ClientError Unit) :=
-  runClient client.runtime (Nats.Transport.LeanIn.Client.flush client.inner timeoutMs)
+  runClient client.runtime
+    (Nats.Transport.LeanIn.Connection.flush client.connection timeoutMs)
 
 /-- Drain and close. -/
 def drain (client : Client) (timeoutMs : Nat := 5000) :
     IO (Except ClientError Unit) :=
-  runClient client.runtime (Nats.Transport.LeanIn.Client.drain client.inner timeoutMs)
+  runClient client.runtime
+    (Nats.Transport.LeanIn.Connection.drain client.connection timeoutMs)
 
 /-- Close now. -/
 def close (client : Client) : IO (Except ClientError Unit) :=
-  runClient client.runtime (Nats.Transport.LeanIn.Client.close client.inner)
+  runClient client.runtime
+    (Nats.Transport.LeanIn.Connection.close client.connection)
 
-/-- Wait for the client to end and return its cause in words. -/
+/-- Wait for the connection to end and return its cause in words. -/
 def waitClosed (client : Client) : IO (Option String) := do
   match ← runClient client.runtime
-      (Nats.Transport.LeanIn.Client.waitClosedDetailed client.inner) with
+      (Nats.Transport.LeanIn.Connection.waitClosedDetailed client.connection) with
   | .ok cause => pure (cause.map ClientError.message)
   | .error error =>
     throw (IO.userError s!"waiting for the client's end failed: {error.message}")
 
-/-- Read the terminal snapshot the client's end watcher maintains, without
+/-- Read the terminal snapshot the connection's end watcher maintains, without
 waiting. -/
 def pollClosedDetailed (client : Client) : IO (Option (Option ClientError)) :=
   client.terminal.atomically do return (← get)

@@ -9,8 +9,9 @@ import Nats.JetStream.Object.Client
 # The `transport-leanin` JetStream contract driver
 
 Each selector is one behavior contract at the public JetStream adapter
-boundary. The caller builds a `Nats.Transport.LeanIn.Config`, starts one public
-`Client`, and invokes `Nats.Transport.LeanIn.JetStream.publishWithAck` or
+boundary. The caller builds a `Nats.Transport.LeanIn.Connection.Config`, starts
+one public `Connection` and a `Client` handle, and invokes
+`Nats.Transport.LeanIn.JetStream.publishWithAck` or
 `submit`. The broker-backed contracts (`c1`, `c2`, `c4`, `c6`, `c8`, `kv`)
 drive a real loopback `nats-server` 2.15.3 with JetStream and a temporary
 store; the controlled-peer contracts (`c3`, `c5`, `c7a`, `c7b`, `c9`) drive the
@@ -261,8 +262,8 @@ private def liftIOAsync {α : Type} (act : IO α) : Task.EAsync IO.Error α :=
 
 /-- Reveal a client computation's typed failure as its `Except` value. -/
 private def captureClient {α : Type}
-    (a : Task.EAsync Nats.Transport.LeanIn.ClientError α) :
-    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.ClientError α) :=
+    (a : Task.EAsync Nats.Transport.LeanIn.ConnectionError α) :
+    Task.EAsync IO.Error (Except Nats.Transport.LeanIn.ConnectionError α) :=
   ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
 /-- Stop the runtime loop for cleanup. -/
@@ -815,20 +816,37 @@ private def c2AckTraced (rows : List TraceRow) : Bool :=
 
 /-! ## Public client helpers -/
 
-/-- Start one public client, reporting a refused start as a scenario failure. -/
+/-- A worker-bound connection and its short-lived client handle. -/
+private structure ClientSession where
+  connection : Nats.Transport.LeanIn.Connection
+  client : Nats.Transport.LeanIn.Client
+
+private instance : Coe ClientSession Nats.Transport.LeanIn.Client :=
+  ⟨fun session => session.client⟩
+
+private instance : Coe ClientSession Nats.Transport.LeanIn.Connection :=
+  ⟨fun session => session.connection⟩
+
+/-- Start one public connection and client handle, reporting a refused start as
+a scenario failure. -/
 private def startClient {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap)
-    (config : Nats.Transport.LeanIn.Config) :
-    Task.EAsync IO.Error Nats.Transport.LeanIn.Client := do
-  match ← captureClient (Nats.Transport.LeanIn.Client.startOn executor config) with
-  | .ok client => pure client
+    (config : Nats.Transport.LeanIn.Connection.Config) :
+    Task.EAsync IO.Error ClientSession := do
+  match ← captureClient (Nats.Transport.LeanIn.Connection.startOn executor config) with
   | .error error =>
-    throw (IO.userError s!"the public Client.startOn failed: {error.message}")
+    throw (IO.userError s!"the public Connection.startOn failed: {error.message}")
+  | .ok connection =>
+    match ← captureClient (Nats.Transport.LeanIn.Connection.client connection {}) with
+    | .ok client => pure { connection, client }
+    | .error error =>
+      throw (IO.userError s!"the public Connection.client failed: {error.message}")
 
 /-- Subscribe through the public boundary. -/
 private def subscribeClient (client : Nats.Transport.LeanIn.Client)
     (subject : String) (options : Nats.Options := {}) :
     Task.EAsync IO.Error Nats.Transport.LeanIn.Subscription := do
-  match ← captureClient (Nats.Transport.LeanIn.Client.subscribe client subject options) with
+  match ← captureClient
+      (Nats.Transport.LeanIn.Client.subscribe client subject (some options)) with
   | .ok subscription => pure subscription
   | .error error =>
     throw (IO.userError s!"the public Client.subscribe failed: {error.message}")
@@ -844,25 +862,26 @@ private def publishClient (client : Nats.Transport.LeanIn.Client)
 
 /-- Flush through the public boundary, so a subscription is registered with the
 broker before the run publishes work the responder must see. -/
-private def flushClient (client : Nats.Transport.LeanIn.Client) :
+private def flushClient (client : ClientSession) :
     Task.EAsync IO.Error Unit := do
-  match ← captureClient (Nats.Transport.LeanIn.Client.flush client 5000) with
+  match ← captureClient (Nats.Transport.LeanIn.Connection.flush client 5000) with
   | .ok () => pure ()
   | .error error =>
-    throw (IO.userError s!"the public Client.flush failed: {error.message}")
+    throw (IO.userError s!"the public Connection.flush failed: {error.message}")
 
-/-- Close a client as cleanup, reporting a refused close as a scenario failure. -/
-private def closeClient (client : Nats.Transport.LeanIn.Client) :
+/-- Close a connection as cleanup, reporting a refused close as a scenario
+failure. -/
+private def closeClient (client : ClientSession) :
     Task.EAsync IO.Error Unit := do
-  match ← captureClient (Nats.Transport.LeanIn.Client.close client) with
+  match ← captureClient (Nats.Transport.LeanIn.Connection.close client) with
   | .ok () => pure ()
   | .error error =>
-    throw (IO.userError s!"the public Client.close failed: {error.message}")
+    throw (IO.userError s!"the public Connection.close failed: {error.message}")
 
 /-- One bounded `Subscription.next` observation. -/
 private abbrev NextOutcome :=
   Except IO.Error
-    (Except Nats.Transport.LeanIn.ClientError (Option Nats.Msg))
+    (Except Nats.Transport.LeanIn.ConnectionError (Option Nats.Msg))
 
 private def nextWithin (clock : Runtime.Clock) (milliseconds : Nat)
     (subscription : Nats.Transport.LeanIn.Subscription) :
@@ -893,7 +912,7 @@ private def renderNext (observed : Option NextOutcome) : String :=
 /-- Render one publish-with-acknowledgement result without requiring `Repr`
 for the client's typed error channel. -/
 private def renderPublishResult
-    (result : Except Nats.Transport.LeanIn.ClientError
+    (result : Except Nats.Transport.LeanIn.ConnectionError
       (Except String Nats.JetStream.Submit.PublishOutcome)) : String :=
   match result with
   | .error error => s!"the client channel failed: {error.message}"
@@ -903,7 +922,7 @@ private def renderPublishResult
 /-- Render one bounded publish observation. -/
 private def renderPublishObservation
     (observed : Option (Except IO.Error
-      (Except Nats.Transport.LeanIn.ClientError
+      (Except Nats.Transport.LeanIn.ConnectionError
         (Except String Nats.JetStream.Submit.PublishOutcome)))) : String :=
   match observed with
   | none => "the bounded wait expired"
@@ -913,7 +932,7 @@ private def renderPublishObservation
 /-- Render one submit result without requiring `Repr` for the client's typed
 error channel. -/
 private def renderSubmitResult
-    (result : Except Nats.Transport.LeanIn.ClientError
+    (result : Except Nats.Transport.LeanIn.ConnectionError
       (Except String Nats.JetStream.Submit.SubmitResult)) : String :=
   match result with
   | .error error => s!"the client channel failed: {error.message}"
@@ -923,7 +942,7 @@ private def renderSubmitResult
 /-- Render one bounded submit observation. -/
 private def renderSubmitObservation
     (observed : Option (Except IO.Error
-      (Except Nats.Transport.LeanIn.ClientError
+      (Except Nats.Transport.LeanIn.ConnectionError
         (Except String Nats.JetStream.Submit.SubmitResult)))) : String :=
   match observed with
   | none => "the bounded wait expired"
@@ -932,7 +951,7 @@ private def renderSubmitObservation
 
 /-- Render one close observation. -/
 private def renderCloseResult
-    (result : Except Nats.Transport.LeanIn.ClientError Unit) : String :=
+    (result : Except Nats.Transport.LeanIn.ConnectionError Unit) : String :=
   match result with
   | .error error => s!"the close failed: {error.message}"
   | .ok () => "the close succeeded"
@@ -963,7 +982,7 @@ private def createStream (client : Nats.Transport.LeanIn.Client)
     | .error message => throw (IO.userError s!"the stream request is invalid: {message}")
   let body := (Nats.JetStream.Api.Stream.CreateRequest.body request).compress
   match ← captureClient
-      (Nats.Transport.LeanIn.Client.request client request.subject body.toUTF8 5000 none) with
+      (Nats.Transport.LeanIn.Client.request client request.subject body.toUTF8 (some 5000) none) with
   | .error error =>
     throw (IO.userError s!"the stream-create request failed: {error.message}")
   | .ok (.error Nats.RequestError.timeout) =>
@@ -985,7 +1004,8 @@ private def createStream (client : Nats.Transport.LeanIn.Client)
       throw (IO.userError s!"the stream-create response is not a create result: {message}")
 
 /-- The client configuration for one broker. -/
-private def brokerConfig (broker : Broker) (inboxId : String) : Nats.Transport.LeanIn.Config :=
+private def brokerConfig (broker : Broker) (inboxId : String) :
+    Nats.Transport.LeanIn.Connection.Config :=
   { endpoint := .tcp "127.0.0.1" broker.port
     inboxId := inboxId
     connectTimeoutMs := 5000 }
@@ -1064,7 +1084,7 @@ reports the target's absence, and a detector that matched nothing would fail
 the control. -/
 
 private def peerConfig (peer : NatsTransportLeanInTest.JetStreamPeers.JetStreamPeer)
-    (inboxId : String) : Nats.Transport.LeanIn.Config :=
+    (inboxId : String) : Nats.Transport.LeanIn.Connection.Config :=
   { endpoint := .tcp "127.0.0.1" peer.port
     inboxId := inboxId
     connectTimeoutMs := 5000 }
@@ -1225,7 +1245,7 @@ private def c5Body {cap : Nat} (executor : Sched.Executor LeanIn.Task.Item cap) 
     (captureClient (Nats.Transport.LeanIn.JetStream.publishWithAck client "l6a.c5.work"
       "c5-request".toUTF8 "l6a-c5-message" 5000))
   let parsed ← awaitPeerEvent clock peer.events "request parsed" 3000
-  let closeResult ← captureClient (Nats.Transport.LeanIn.Client.close client)
+  let closeResult ← captureClient (Nats.Transport.LeanIn.Connection.close client)
   let outcome ← awaitHandle clock 3000 handle
   let _ ← awaitPeerEvent clock peer.events "EOF observed" 3000
   let log ← liftIOAsync peer.events
@@ -1267,7 +1287,7 @@ private def inboxOfWork (payload : String) : Option String :=
   | inbox :: _ => if inbox.isEmpty then none else some inbox
   | [] => none
 
-private def c6Responder (client : Nats.Transport.LeanIn.Client)
+private def c6Responder (client : ClientSession)
     (subscription : Nats.Transport.LeanIn.Subscription)
     (ready done : Signal) : Task.EAsync IO.Error Unit := do
   flushClient client
@@ -1560,7 +1580,7 @@ private def c8LateBody : String := "c8-late-work"
 private def c8ControlResult : String := "c8-control-result"
 private def c8LateResult : String := "c8-late-result"
 
-private def c8Responder (client : Nats.Transport.LeanIn.Client)
+private def c8Responder (client : ClientSession)
     (subscription : Nats.Transport.LeanIn.Subscription)
     (ready lateDone : Signal) (latePublished : IO.Ref Nat) :
     Task.EAsync IO.Error Unit := do
@@ -1860,7 +1880,7 @@ and waits on a condition variable for the answer. The exercise is the bucket
 create, the put and the get, and it pulls no consumer batch. -/
 
 /-- The transport error the key-value host reports: the public client's own. -/
-private abbrev KvTransportError := Nats.Transport.LeanIn.ClientError
+private abbrev KvTransportError := Nats.Transport.LeanIn.ConnectionError
 
 /-- A core key-value client over the public LeanIn client's error type. -/
 private abbrev KvClient := Nats.JetStream.Kv.Client KvTransportError
@@ -1872,8 +1892,8 @@ private abbrev KvBridge := LeanIn.Runtime.Handle LeanIn.Task.Item 1024
 /-- Reveal a public client computation's typed failure as a value, so the
 off-carrier spawn carries no second error channel. -/
 private def revealKvClient {α : Type}
-    (computation : LeanIn.Task.EAsync Nats.Transport.LeanIn.ClientError α) :
-    LeanIn.Task.Async (Except Nats.Transport.LeanIn.ClientError α) :=
+    (computation : LeanIn.Task.EAsync Nats.Transport.LeanIn.ConnectionError α) :
+    LeanIn.Task.Async (Except Nats.Transport.LeanIn.ConnectionError α) :=
   ⟨fun k ctx => computation.step (fun result ctx' => k result ctx') ctx⟩
 
 /-- Run one public client exchange on the driver's runtime and wait for its
@@ -1919,7 +1939,7 @@ private def kvHost (bridge : KvBridge) (client : Nats.Transport.LeanIn.Client) :
   { request := fun exchange =>
       runOnRuntime bridge
         (Nats.Transport.LeanIn.Client.request client exchange.subject
-          exchange.payload exchange.timeoutMs exchange.headers)
+          exchange.payload (some exchange.timeoutMs) exchange.headers)
     pullBatch := fun stream consumer request timeoutMs =>
       runOnRuntime bridge
         (Nats.Transport.LeanIn.Client.fetch client stream consumer request
@@ -2251,7 +2271,7 @@ private def objectHost (bridge : KvBridge) (client : Nats.Transport.LeanIn.Clien
     Nats.JetStream.Object.Broker :=
   { request := fun subject payload timeoutMs => do
       match ← runOnRuntime bridge
-          (Nats.Transport.LeanIn.Client.request client subject payload timeoutMs none) with
+          (Nats.Transport.LeanIn.Client.request client subject payload (some timeoutMs) none) with
       | .ok result =>
         match result with
         | .ok msg => pure (.ok msg)
@@ -2264,7 +2284,7 @@ private def objectHost (bridge : KvBridge) (client : Nats.Transport.LeanIn.Clien
       | .error error => pure (.error (toString error))
     publishAck := fun subject payload headers timeoutMs => do
       match ← runOnRuntime bridge
-          (Nats.Transport.LeanIn.Client.request client subject payload timeoutMs headers) with
+          (Nats.Transport.LeanIn.Client.request client subject payload (some timeoutMs) headers) with
       | .ok result =>
         match result with
         | .ok msg => pure (.ok msg)

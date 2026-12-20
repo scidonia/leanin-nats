@@ -1,6 +1,6 @@
 # The public LeanIn client's reconnect and replay
 
-Four contracts drive `Nats.Transport.LeanIn.Client` through one established
+Four contracts drive `Nats.Transport.LeanIn.Connection` through one established
 loss and one recovery on each carrier the package builds: `tcp`, `tls`, `ws`
 and `wss`. Each case establishes a retained subscription, completes the initial
 flush, starts a second public flush, lets the peer observe that flush's `PING`,
@@ -11,9 +11,10 @@ After recovery the caller's final flush must complete, and the peer's parsed,
 connection-tagged trace must show the retained subscription and the buffered
 publication replayed on the later replacement.
 
-Every action is a public `Client` operation: `startOn`, `subscribe`, `flush`,
-`publish` and `close`, plus the test-only
-`Client.Testing.startWithRecoveryClock e config recovery` for the recovery
+Every action is a public `Connection` or `Client` operation: `Connection.startOn`,
+`Client.subscribe`, `Connection.flush`, `Client.publish` and `Connection.close`,
+plus the test-only
+`Connection.Testing.startWithRecoveryClock e config recovery` for the recovery
 clock. The boundary is
 those results together with the loopback peer's parsed per-connection NATS
 commands. The peer of each case is one listener in
@@ -80,9 +81,9 @@ nix develop -c bash -c 'unset NATS_LEANIN_C4_TEST_MODE; cd packages/transport-le
 - **Actor:** a LeanIn application caller that starts one public plaintext TCP
   client, subscribes a retained subject, flushes, and loses the carrier with a
   second flush in flight.
-- **Boundary:** public `Client.startOn e config` with `endpoint = .tcp "127.0.0.1" <port>`
-  and `connectTimeoutMs` set to the non-firing establishment guard, then `Client.subscribe`, `Client.flush`,
-  `Client.publish` and `Client.close`; the peer's parsed, connection-tagged
+- **Boundary:** public `Connection.startOn e config` with `endpoint = .tcp "127.0.0.1" <port>`
+  and `connectTimeoutMs` set to the non-firing establishment guard, then `Client.subscribe`, `Connection.flush`,
+  `Client.publish` and `Connection.close`; the peer's parsed, connection-tagged
   commands.
 - **Given:** one loopback listener serving the scripted initial session, a
   first replacement that accepts and closes before its `INFO`, and a later
@@ -111,7 +112,7 @@ after a transient failure or as a subscription the server no longer routes.
 ## L5b — `tls` loss, retry and replay
 
 - **Actor:** the same application caller over a direct-TLS client.
-- **Boundary:** public `Client.startOn e config` with
+- **Boundary:** public `Connection.startOn e config` with
   `endpoint = .tls "127.0.0.1" <port> { caFile := some <run certificate> }` and
   `connectTimeoutMs` set to the non-firing establishment guard, then the same public subscribe, flush, publish and
   close calls; the peer's parsed, connection-tagged commands.
@@ -141,7 +142,7 @@ handshake and the replay each complete.
 ## L5c — `ws` loss, retry and replay
 
 - **Actor:** the same application caller over a plaintext WebSocket client.
-- **Boundary:** public `Client.startOn e config` with `endpoint = .ws "127.0.0.1" <port>`
+- **Boundary:** public `Connection.startOn e config` with `endpoint = .ws "127.0.0.1" <port>`
   and `connectTimeoutMs` set to the non-firing establishment guard, then the same public subscribe, flush, publish
   and close calls; the peer's parsed commands carried in WebSocket messages.
 - **Given:** one loopback listener that answers the Upgrade, sends the greeting
@@ -166,7 +167,7 @@ the same order as the byte carriers rather than ending the client.
 ## L5d — `wss` loss, retry and replay
 
 - **Actor:** the same application caller over a verified WebSocket client.
-- **Boundary:** public `Client.startOn e config` with
+- **Boundary:** public `Connection.startOn e config` with
   `endpoint = .wss "127.0.0.1" <port> { caFile := some <run certificate> }` and
   `connectTimeoutMs` set to the non-firing establishment guard, then the same public subscribe, flush, publish and
   close calls; the peer's parsed commands from the decrypted stream.
@@ -196,9 +197,9 @@ one, and its replacement must recover from a carrier abort that leaves no TLS
 The `worker-reconnect` selector runs the two WC4 sub-scenarios on one worker
 lane with its own executor and carrier loop on its own dedicated OS thread,
 against a controlled loopback TCP peer. The actor applies one public client on
-that worker; the boundary is public `Client.startOn e config`,
-`Client.Testing.startWithRecoveryClock e config recovery`, `Client.subscribe`,
-`Client.publish`, `Client.flush`, `Client.close`, `Client.waitClosedDetailed`,
+that worker; the boundary is public `Connection.startOn e config`,
+`Connection.Testing.startWithRecoveryClock e config recovery`, `Client.subscribe`,
+`Client.publish`, `Connection.flush`, `Connection.close`, `Connection.waitClosedDetailed`,
 the peer's connection-tagged parsed command log and its client-end record, and
 the owned production source text of `Dispatch.lean` and `Client.lean`. The
 recovery clock's `nowMs` is a fixture virtual instant, its retry waits park on
@@ -208,11 +209,11 @@ non-firing transport guard (`10^12` ms).
 ### WC4a — reconnect keeps one worker connection and replays retained state
 
 - **Actor:** an application on one worker lane W that starts its public client
-  with `Client.Testing.startWithRecoveryClock eW config recovery` against the
+  with `Connection.Testing.startWithRecoveryClock eW config recovery` against the
   controlled loopback peer.
-- **Boundary:** public `Client.startOn`/`Client.Testing.startWithRecoveryClock`
+- **Boundary:** public `Connection.startOn`/`Connection.Testing.startWithRecoveryClock`
   with the worker's executor, public `Client.subscribe`, `Client.publish`,
-  `Client.flush`, `Client.close` and `Client.waitClosedDetailed`, and the
+  `Connection.flush`, `Connection.close` and `Connection.waitClosedDetailed`, and the
   peer's accepted-connection count, connection-tagged parsed command log and
   `EOF observed` record.
 - **Given:** W's client completed the initial `INFO`/`CONNECT`/`PING`/`PONG`
@@ -222,12 +223,12 @@ non-firing transport guard (`10^12` ms).
 - **When:** the peer withholds that flush's `PONG` and drops the established
   connection; W's flush returns an error as the loss barrier; W publishes the
   buffered offline publication `wc4.replay` with payload `wc4-replay-payload`
-  while the recovery retry wait is parked; W calls `Client.startOn` again on
+  while the recovery retry wait is parked; W calls `Connection.startOn` again on
   the same worker W while reconnecting; the driver starts the final public
   flush and releases the retry wait; the peer accepts the replacement, greets,
   parses its replay and answers the final flush; W closes its client, awaits
   the peer's `EOF observed`, reads `waitClosedDetailed`, and starts a new
-  client with `Client.startOn` on the same worker W after the close.
+  connection with `Connection.startOn` on the same worker W after the close.
 - **Then:** W's second start while reconnecting returns `.error .connectionExists`
   and the peer accepted no extra connection while reconnecting
   (`wc4-second-start-refused` — the accepted count remains one after the second
@@ -237,8 +238,8 @@ non-firing transport guard (`10^12` ms).
   retained `SUB` names the initial exact subject and sid and precedes the
   buffered `PUB` of the exact `wc4.replay` subject and `wc4-replay-payload`
   payload, with the trace carrying exactly one `PUB` for that subject
-  (`wc4-retained-replay-order`); the final public `Client.flush` completes
-  after the replay (`wc4-final-flush`); `Client.close` returns `ok`, the peer
+  (`wc4-retained-replay-order`); the final public `Connection.flush` completes
+  after the replay (`wc4-final-flush`); `Connection.close` returns `ok`, the peer
   records `EOF observed`, and `waitClosedDetailed` returns `ok none`
   (`wc4-close-observed`); the post-close start on the same worker succeeds and
   the peer accepts that new connection with a `CONNECT`

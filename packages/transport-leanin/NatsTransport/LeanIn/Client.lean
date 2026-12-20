@@ -1,330 +1,85 @@
 import Nats.Client
 import Nats.Client.Session
+import Nats.Headers.Builder
 import Nats.JetStream.Fetch.Json
 import Nats.JetStream.Fetch.Receive
-import NatsTransport.LeanIn.Channel
-import NatsTransport.LeanIn.WebSocket
+import NatsTransport.LeanIn.Connection
 import NatsTransport.LeanIn.Dispatch
-import LeanIn.Runtime.Time
 
 /-!
-# The LeanIn-built client
+# The LeanIn client handle
 
-The package's public client value. A caller names where to reach a server with
-`Nats.Transport.LeanIn.Config`; `Client.startOn` starts the calling worker's one
-born-pinned connection through the worker connection engine and returns the
-public client handle over it.
+A cheap, short-lived, worker-bound handle over a worker's `Connection`.
+`Connection.client` creates one on the connection's worker lane with the
+handle's immutable defaults; `Client.close` releases only this handle's own
+subscriptions, durable registrations and in-flight callers while the worker's
+connection keeps serving.
 
-**Start takes the worker's executor.** `Client.startOn {cap} (e : Executor cap)`
-runs on the worker lane that calls it, through `Runtime.connectPinned` on that
-executor. Every public operation that submits a command or reads a subscription
-or pull mailbox checks that it runs on the worker lane that owns the handle: an
-unbound context fails with `ClientError.workerUnbound`, and a handle used from
-another worker is refused with `ClientError.wrongWorker`. A worker with a live
-connection refuses a second start with `ClientError.connectionExists`. The
-lane-free observations `Client.config`, `Subscription.subject`/`sid`,
-`Client.onTerminal` and `Client.nextReconnectEvent?` read only immutable
-configuration, stored ids or the terminal/event slots and require no worker lane.
+**Worker-bound at creation and on every use.** `Connection.client` checks the
+calling worker lane and refuses an unbound context with
+`ConnectionError.workerUnbound` and another worker with
+`ConnectionError.wrongWorker`; it allocates only handle state and issues no
+network or engine command. Every handle operation verifies the calling lane
+against the connection first and then checks the handle's open state: a closed
+handle refuses with `ConnectionError.handleClosed`.
+
+**Defaults are per handle.** Each handle carries its own `Config`:
+`defaultHeaders` is merged over each publish/request header block by exact key
+bytes (`Nats.Headers.mergeHeaders`), so a call entry wins and surviving defaults
+keep their declared order with duplicates preserved; `defaultRequestTimeoutMs`
+is used when a request passes no timeout; `defaultSubscriptionOptions` is used
+when subscribe or registerHandler passes no options; and `subjectPrefix` is
+applied to application subjects (`publish`, `request`, `subscribe`,
+`registerHandler`) as `prefix ++ "." ++ subject` when nonempty. Fetch and
+JetStream protocol subjects are not application subjects and are not prefixed.
+
+**Close isolation.** `Client.close` (owning lane only) marks the handle closed,
+resolves its close latch, withdraws each subscription and durable registration
+the handle tracked, and settles every in-flight operation with
+`ConnectionError.handleClosed` through a first-wins race. It never closes or
+drains the connection; a second close on the owning lane succeeds, and a
+wrong-worker close is refused before any state changes. Subscription readers
+still drain deliveries already handed over and then observe the end.
 
 **The engine owns the live connection.** The session state, mailboxes, pending
 request/reply and flush waiters, fetch counter, recoverable events, reconnect
-state, drain, terminal latch and offline publish buffer live in the worker
-connection engine in `NatsTransport.LeanIn.Dispatch`. This module keeps the
-public vocabulary and forwards every operation, translating its typed results.
-
-**Public behavior is unchanged.** Establishment completes only when the peer has
-answered the handshake `PING` with `PONG`; a lost carrier is recovered through
-the shared `Nats.Client.Recovery` policy on the same worker; requests settle once
-on their handles, flushes complete only on their numbered `PONG`, drain and close
-keep their published semantics; `Subscription` wraps the engine's handle.
+state, drain and terminal latch live in the worker connection engine in
+`NatsTransport.LeanIn.Dispatch`. Flush is a connection-level operation
+(`Connection.flush`), not a handle operation.
 -/
 
 namespace Nats.Transport.LeanIn
 
-/-- What a client needs to reach a server.
+namespace Client
 
-The endpoint is the channel's own `Endpoint`, so host, port, read size and the
-direct-TLS trust configuration are stated once and in the layer that uses them;
-this module adds no URL parser and no second copy of those fields. The
-credential and the signer are the core connection's values, and `inboxId` is the
-token the core builds request inboxes from. `connectTimeoutMs` bounds the wait
-for the server's greeting, so a listener that accepts and never speaks does not
-hang `startOn`. -/
+/-- The per-handle defaults layered over every call on a client handle.
+
+Defaults are immutable per handle; two handles over one connection keep
+independent defaults and independent close state. -/
 structure Config where
-  /-- Where and how to connect. -/
-  endpoint : Endpoint := .tcp "127.0.0.1" 4222
-  /-- The credential `CONNECT` carries, when there is one. -/
-  credential : Option Nats.Connection.Credential := none
-  /-- The signer that answers a greeting's nonce. -/
-  signer : Nats.Auth.Signer := Nats.Connection.noSigner
-  /-- The token the core builds request inboxes from. -/
-  inboxId : String := "transport"
-  /-- How long the wait for the server's greeting may take. It also bounds each
-  replacement attempt's wait for a greeting. -/
-  connectTimeoutMs : Nat := 5000
-  /-- Whether an established-session loss is retried. Default true, as for the
-  TCP and WebSocket clients; `false` keeps a lost connection terminal. -/
-  allowReconnect : Bool := true
-  /-- Whether a retry-eligible initial connection failure is retried instead of
-  returned. Default false: an ordinary start reports the failure after one
-  attempt. A greeting that demands a credential none was supplied for is
-  terminal either way. -/
-  retryOnFailedConnect : Bool := false
-  /-- The retry budget for one outage. Negative means unlimited; `0` makes no
-  attempt; the default is Go's 60. -/
-  maxReconnect : Int := 60
-  /-- The fixed wait before each retry, in milliseconds. -/
-  reconnectWaitMs : Nat := 2000
-  /-- The plaintext jitter bound, in milliseconds; a sample below it is added to
-  the fixed wait. -/
-  reconnectJitterMs : Nat := 100
-  /-- The verified-TLS jitter bound, in milliseconds; a replacement handshake on
-  a verified TLS carrier may legitimately take longer than a plaintext one. -/
-  reconnectJitterTlsMs : Nat := 1000
-  /-- The reconnect publish threshold in serialized wire bytes. It is Go's
-  pre-append threshold: a command is refused when the pending count is already
-  at or above it, and an admitted command is appended whole. -/
-  reconnectBufferBytes : Nat := 8 * 1024 * 1024
+  /-- Header defaults merged under each call's header block by exact key bytes. -/
+  defaultHeaders : Nats.Headers.HeaderBlock := {}
+  /-- The request deadline used when `Client.request` passes no timeout. -/
+  defaultRequestTimeoutMs : Nat := 5000
+  /-- The subscription options used when `Client.subscribe` or
+  `Client.registerHandler` passes no options. -/
+  defaultSubscriptionOptions : Nats.Options := {}
+  /-- Optional subject prefix for application subjects: a nonempty prefix `p`
+  turns `s` into `p ++ "." ++ s`. -/
+  subjectPrefix : Option String := none
 
-/-- Why a client operation produced no result.
+end Client
 
-Each case names the layer that refused or failed, and carries that layer's own
-typed value where it has one, so a caller can branch on the kind without
-matching text. `connect` and `tls` are the channel's establishment stages;
-`handshake` is the session's refusal of the greeting; `command` is the session's
-refusal of a caller command; `transport` is an established channel whose read,
-write or close failed; `protocol` is a session that ended on input it could not
-accept; `peerClosed` is the peer's end of stream; and the two deadlines are named
-by the configuration values that produced them. `workerUnbound` and
-`wrongWorker` refuse a call without a worker-lane identity or on a handle owned
-by another worker; `connectionExists` refuses a second start on a worker that
-already has a live connection. `cleanupFailed` wraps the primary failure when
-cleanup after a setup error also failed, carrying the primary error and the
-cleanup failures. -/
-inductive ClientError where
-  /-- A route this client does not build was asked for; the scheme is named. -/
-  | unsupportedScheme (scheme : String)
-  /-- The connection could not be established; the pinned transport cause. -/
-  | connect (error : LeanIn.Net.Error)
-  /-- The greeting did not arrive within the configured deadline. -/
-  | connectTimeout (timeoutMs : Nat)
-  /-- Secure establishment failed; this package's TLS cause, including `.timeout`
-  for an expired preface deadline. -/
-  | tls (error : Tls.Error)
-  /-- The session refused the server's greeting. -/
-  | handshake (error : Nats.Client.Session.ConnectError)
-  /-- The session refused a caller command. -/
-  | command (error : Nats.Client.Session.CommandError)
-  /-- An established channel's read, write or close failed; its typed cause. -/
-  | transport (error : OperationError)
-  /-- The session ended on input or a report it could not accept, with its cause. -/
-  | protocol (reason : String)
-  /-- The peer ended the stream. -/
-  | peerClosed
-  /-- A flush's own deadline expired before its acknowledgement arrived. -/
-  | flushTimeout (timeoutMs : Nat)
-  /-- A pull request was refused before anything was sent: a stream or consumer
-  name that is not a single subject token, or a request the encoder will not
-  write. -/
-  | fetchRequest (message : String)
-  /-- The configured retry budget was exhausted. -/
-  | noServers
-  /-- A drain was asked for while the client was reconnecting. -/
-  | reconnecting
-  /-- A flush that was in flight when its connection was lost; it is not
-  re-armed on the replacement connection. -/
-  | flushConnectionClosed
-  /-- The reconnect publish buffer was already at or above its threshold. -/
-  | reconnectBufferExceeded
-  /-- The calling step carries no worker-lane identity. -/
-  | workerUnbound
-  /-- The handle belongs to another worker than the calling step. -/
-  | wrongWorker
-  /-- The worker already has a live connection. -/
-  | connectionExists
-  /-- Setup failed and cleanup after the failure also failed; the primary
-  failure is preserved and the cleanup failures are appended. -/
-  | cleanupFailed (primary : ClientError) (failures : String)
+private def liftIO {ε : Type} {α : Type} (act : IO α) :
+    LeanIn.Task.EAsync ε α :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)
 
-/-- A `ClientError` in words, naming the layer and the repair where there is one. -/
-def ClientError.message : ClientError → String
-  | .unsupportedScheme scheme =>
-    s!"this client connects tcp, tls, ws and wss endpoints; {scheme} is not one of them"
-  | .connect error =>
-    match error with
-    | .connect message => s!"the TCP connection was refused: {message}"
-    | .dns message => s!"the server name did not resolve: {message}"
-    | .deadline => "the TCP connect deadline expired"
-    | .cancelled => "the TCP connect was cancelled"
-    | .busy => "the TCP client was already busy with another operation"
-    | .closed => "the TCP client was already closed"
-    | .io message => s!"the TCP client failed: {message}"
-  | .connectTimeout timeoutMs =>
-    s!"the server's greeting did not arrive within {timeoutMs} ms"
-  | .tls error =>
-    match error with
-    | .connect message => s!"the TLS connection was refused: {message}"
-    | .timeout => "the TLS stage did not complete within its deadline"
-    | .io message => s!"the TLS stream failed: {message}"
-  | .handshake .tlsRequired =>
-    "the server requires TLS, but the endpoint did not establish it"
-  | .handshake .authRequired =>
-    "the server requires authentication and no credential was supplied"
-  | .handshake (.credential reason) =>
-    s!"the credential could not be bound: {reason}"
-  | .command error => s!"the session refused the command: {repr error}"
-  | .transport error =>
-    match error with
-    | .transport cause =>
-      match cause with
-      | .connect message => s!"the channel was refused: {message}"
-      | .dns message => s!"the server name did not resolve: {message}"
-      | .deadline => "the channel's transport deadline expired"
-      | .cancelled => "the channel operation was cancelled"
-      | .busy => "the channel was already busy with another operation"
-      | .closed => "the channel was already closed"
-      | .io message => s!"the channel failed: {message}"
-    | .websocket cause => s!"the WebSocket layer failed: {WebSocketError.describe cause}"
-  | .protocol reason => s!"the session ended on the server's input: {reason}"
-  | .peerClosed => "the peer closed the connection"
-  | .flushTimeout timeoutMs =>
-    s!"the flush was not acknowledged within {timeoutMs} ms"
-  | .fetchRequest message => message
-  | .noServers => "nats: no servers available for connection"
-  | .reconnecting => "nats: connection reconnecting"
-  | .flushConnectionClosed => "nats: connection closed"
-  | .reconnectBufferExceeded => "nats: outbound buffer limit exceeded"
-  | .workerUnbound =>
-    "the operation has no worker lane identity; run it on a worker lane of its executor"
-  | .wrongWorker =>
-    "the handle belongs to another worker; run the operation on the worker that owns it"
-  | .connectionExists =>
-    "this worker already has a live connection; close it before starting another"
-  | .cleanupFailed primary failures =>
-    s!"{ClientError.message primary}; cleanup also failed: {failures}"
-
-instance : ToString ClientError where
-  toString := ClientError.message
-
-/-- What happened to a client's connection, as the lifecycle stream reports it.
-
-`.reconnecting` names the one-based attempt that is about to be made and the
-failure that triggered it. `.reconnected` says a replacement handshake and
-replay completed. `.closed` is terminal: `none` for the caller's clean close,
-`some cause` for a terminal failure, with the outage's attempt count. Retry
-exhaustion is `.closed` with `ClientError.noServers`. -/
-inductive ReconnectStatus where
-  /-- Retry attempt `attempt` is about to be made, after `cause`. -/
-  | reconnecting (attempt : Nat) (cause : ClientError)
-  /-- A replacement connection completed its handshake and replay. -/
-  | reconnected
-  /-- The client ended, with the terminal cause when there was one. -/
-  | closed (cause : Option ClientError) (attempts : Nat)
-
-/-- One lifecycle observation plus what the single latest-event slot folded
-away to make room for it.
-
-`coalescedEvents` counts the unread events this one superseded, saturating at
-`UInt64.max`; `coalescedOverflow` records that saturation. -/
-structure ReconnectEvent where
-  /-- The observable status. -/
-  status : ReconnectStatus
-  /-- How many unread events this one replaced. -/
-  coalescedEvents : UInt64 := 0
-  /-- Whether the coalescing count saturated. -/
-  coalescedOverflow : Bool := false
-
-namespace Client.Testing
-
-/-- **Test-only:** the clock a recovery's retry wait, jitter sample and greeting
-deadline read and wait on.
-
-`nowMs` is a monotonic reading in milliseconds, `sleep` waits a duration on the
-supplied clock, and `jitterBelow bound` samples the reconnect jitter. Ordinary
-clients hold the live clock's value; only a check supplies another, through
-`Client.Testing.startWithRecoveryClock`. It is separate from the greeting clock
-`startOn` may be given and from the fetch clock, so a check controls exactly the
-recovery waits. It is not part of the supported end-user API. -/
-structure RecoveryClock where
-  /-- The current monotonic time, in milliseconds. -/
-  nowMs : IO Nat
-  /-- Wait for the supplied duration on this clock. -/
-  sleep : Std.Time.Millisecond.Offset → LeanIn.Task.Async Unit
-  /-- A sample below the bound, for reconnect jitter. -/
-  jitterBelow : Nat → IO Nat := fun bound => do
-    if bound == 0 then
-      return 0
-    else
-      return (← IO.monoMsNow) % bound
-
-/-- The production recovery clock: a LeanIn clock's monotone reading and wait,
-with a jitter sample derived from the same monotone source. -/
-def RecoveryClock.ofClock (clock : LeanIn.Runtime.Clock) : RecoveryClock :=
-  { nowMs := do return (← clock.now) / 1000000
-    sleep := fun duration => LeanIn.Runtime.Time.sleep clock duration }
-
-end Client.Testing
-
-/-! ## Mapping the worker engine's typed values -/
-
-private def mapEngineError : WorkerEngine.ClientError → ClientError
-  | .unsupportedScheme scheme => .unsupportedScheme scheme
-  | .connect error => .connect error
-  | .connectTimeout timeoutMs => .connectTimeout timeoutMs
-  | .tls error => .tls error
-  | .handshake error => .handshake error
-  | .command error => .command error
-  | .transport error => .transport error
-  | .protocol reason => .protocol reason
-  | .peerClosed => .peerClosed
-  | .flushTimeout timeoutMs => .flushTimeout timeoutMs
-  | .fetchRequest message => .fetchRequest message
-  | .noServers => .noServers
-  | .reconnecting => .reconnecting
-  | .flushConnectionClosed => .flushConnectionClosed
-  | .reconnectBufferExceeded => .reconnectBufferExceeded
-  | .workerUnbound => .workerUnbound
-  | .wrongWorker => .wrongWorker
-  | .connectionExists => .connectionExists
-  | .cleanupFailed primary failures =>
-    .cleanupFailed (mapEngineError primary) failures
-
-private def liftEngine {α : Type}
-    (computation : LeanIn.Task.EAsync WorkerEngine.ClientError α) :
-    LeanIn.Task.EAsync ClientError α :=
-  ⟨fun k ctx => computation.step (fun result ctx' => match result with
-    | .ok value => k (.ok value) ctx'
-    | .error error => k (.error (mapEngineError error)) ctx') ctx⟩
-
-private def toEngineConfig (config : Config) : WorkerEngine.Config :=
-  { endpoint := config.endpoint
-    credential := config.credential
-    signer := config.signer
-    inboxId := config.inboxId
-    connectTimeoutMs := config.connectTimeoutMs
-    allowReconnect := config.allowReconnect
-    retryOnFailedConnect := config.retryOnFailedConnect
-    maxReconnect := config.maxReconnect
-    reconnectWaitMs := config.reconnectWaitMs
-    reconnectJitterMs := config.reconnectJitterMs
-    reconnectJitterTlsMs := config.reconnectJitterTlsMs
-    reconnectBufferBytes := config.reconnectBufferBytes }
-
-private def toEngineRecoveryClock (clock : Client.Testing.RecoveryClock) :
-    WorkerEngine.Client.Testing.RecoveryClock :=
-  { nowMs := clock.nowMs
-    sleep := clock.sleep
-    jitterBelow := clock.jitterBelow }
-
-private def mapReconnectStatus : WorkerEngine.ReconnectStatus → ReconnectStatus
-  | .reconnecting attempt cause => .reconnecting attempt (mapEngineError cause)
-  | .reconnected => .reconnected
-  | .closed cause attempts => .closed (cause.map mapEngineError) attempts
-
-private def mapReconnectEvent (event : WorkerEngine.ReconnectEvent) : ReconnectEvent :=
-  { status := mapReconnectStatus event.status
-    coalescedEvents := event.coalescedEvents
-    coalescedOverflow := event.coalescedOverflow }
+/-- Re-expose an `EAsync` computation's failure as its `Except` value inside the
+same error channel. -/
+private def capture {ε : Type} {α : Type}
+    (computation : LeanIn.Task.EAsync ε α) :
+    LeanIn.Task.EAsync ε (Except ε α) :=
+  ⟨fun k ctx => computation.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
 /-! ## Subscription handle -/
 
@@ -353,7 +108,8 @@ namespace Subscription
 private def toCore (subscription : Subscription) : WorkerEngine.Subscription :=
   ((subscriptionSpec).toImpl subscription).core
 
-/-- The subject this subscription was made on. -/
+/-- The effective subject this subscription was made on, with any handle
+subject prefix already applied. -/
 def subject (subscription : Subscription) : String :=
   WorkerEngine.Subscription.subject (toCore subscription)
 
@@ -362,12 +118,13 @@ def sid (subscription : Subscription) : String :=
   WorkerEngine.Subscription.sid (toCore subscription)
 
 /-- The next message for this subscription, or `none` once the subscription has
-been withdrawn by `unsubscribe` or the client has ended. The messages already
-handed over stay takeable, in order, before the end; a caller parked here when
-the subscription is withdrawn wakes and observes the end. -/
+been withdrawn by `unsubscribe` or the handle has been closed or its connection
+has ended. The messages already handed over stay takeable, in order, before the
+end; a caller parked here when the subscription is withdrawn wakes and observes
+the end. -/
 def next (subscription : Subscription) :
-    LeanIn.Task.EAsync ClientError (Option Nats.Msg) :=
-  liftEngine (WorkerEngine.Subscription.next (toCore subscription))
+    LeanIn.Task.EAsync ConnectionError (Option Nats.Msg) :=
+  Connection.Internal.subscriptionNext (toCore subscription)
 
 /-- What a nonblocking subscription read found. -/
 inductive TryNextResult where
@@ -381,20 +138,30 @@ inductive TryNextResult where
 /-- The next delivery this subscription has already been handed, if any,
 without waiting. -/
 def tryNext (subscription : Subscription) :
-    LeanIn.Task.EAsync ClientError TryNextResult :=
-  liftEngine do
-    match ← WorkerEngine.Subscription.tryNext (toCore subscription) with
-    | .message message => pure (.message message)
-    | .ended => pure .ended
-    | .empty => pure .empty
+    LeanIn.Task.EAsync ConnectionError TryNextResult := do
+  match ← Connection.Internal.subscriptionTryNext (toCore subscription) with
+  | .message message => pure (.message message)
+  | .ended => pure .ended
+  | .empty => pure .empty
 
 end Subscription
 
-/-! ## Client handle -/
+/-! ## Client handle state -/
+
+private structure HandleState where
+  /-- Latched once the handle has been closed. -/
+  closed : Bool := false
+  /-- The subscriptions this handle has made and not yet withdrawn. -/
+  subscriptions : List WorkerEngine.Subscription := []
+  /-- The durable registrations this handle has made and not yet withdrawn. -/
+  registrations : List WorkerEngine.HandlerRegistration := []
 
 private structure ClientImpl where
-  core : WorkerEngine.Client
-  config : Config
+  connection : Connection
+  config : Client.Config
+  state : Std.Mutex HandleState
+  closeCell : LeanIn.Task.Join Unit
+  closeToken : LeanIn.Task.Cancel
 
 private structure ClientSpec where
   ty : Type
@@ -408,160 +175,323 @@ private def clientSpecImpl : ClientSpec where
 
 private opaque clientSpec : ClientSpec := clientSpecImpl
 
-/-- A connected client: the public handle over the worker connection engine.
-Construction is sealed: only `Client.startOn` (and its test-only clock seams)
-makes a value of this type. -/
+/-- A client handle: the public worker-bound handle over a connection with
+per-handle defaults and its own close state. Construction is sealed: only
+`Connection.client` makes a value of this type. -/
 def Client : Type := (clientSpec).ty
 
 namespace Client
 
-private def wrap (core : WorkerEngine.Client) (config : Config) : Client :=
-  (clientSpec).ofImpl { core, config }
+private def wrap (connection : Connection) (config : Config)
+    (state : Std.Mutex HandleState) (closeCell : LeanIn.Task.Join Unit)
+    (closeToken : LeanIn.Task.Cancel) : Client :=
+  (clientSpec).ofImpl { connection, config, state, closeCell, closeToken }
 
-private def core (client : Client) : WorkerEngine.Client :=
-  ((clientSpec).toImpl client).core
+private def impl (client : Client) : ClientImpl :=
+  (clientSpec).toImpl client
 
-/-- The configuration this client was built from, read-only. -/
-def config (client : Client) : Config :=
-  ((clientSpec).toImpl client).config
+private def connectionOf (client : Client) : Connection :=
+  (impl client).connection
 
-/-- Connect one worker connection and complete the NATS handshake.
+private def configOf (client : Client) : Config :=
+  (impl client).config
 
-The calling step must run on a worker lane of the supplied executor. The call
-returns once the first connection is established — the greeting is applied,
-`CONNECT` is written, and the handshake flush's matching `PONG` is
-acknowledged — or once establishment fails terminally under the core recovery
-policy. A retry-eligible initial failure with `retryOnFailedConnect` returns a
-live client whose replacement attempts run on the same worker connection. -/
-def startOn {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Config := {})
-    (greetingClockOverride : Option LeanIn.Runtime.Clock := none) :
-    LeanIn.Task.EAsync ClientError Client := do
-  let core ← liftEngine (WorkerEngine.Client.startOn e (toEngineConfig config)
-    greetingClockOverride)
-  pure (wrap core config)
+private def stateOf (client : Client) : Std.Mutex HandleState :=
+  (impl client).state
 
-/-- Close the client abruptly. -/
-def close (client : Client) : LeanIn.Task.EAsync ClientError Unit :=
-  liftEngine (WorkerEngine.Client.close client.core)
+private def closeCellOf (client : Client) : LeanIn.Task.Join Unit :=
+  (impl client).closeCell
 
-/-- Request one answer on a subject. -/
-def request (client : Client) (subject : String) (payload : ByteArray)
-    (timeoutMs : Nat := 5000)
-    (headers : Option Nats.Headers.HeaderBlock := none) :
-    LeanIn.Task.EAsync ClientError Nats.RequestResult :=
-  liftEngine (WorkerEngine.Client.request client.core subject payload timeoutMs headers)
+private def closeTokenOf (client : Client) : LeanIn.Task.Cancel :=
+  (impl client).closeToken
 
-/-- Ask the server to confirm everything sent so far and wait for the matching
-`PONG`. -/
-def flush (client : Client) (timeoutMs : Nat := 5000) :
-    LeanIn.Task.EAsync ClientError Unit :=
-  liftEngine (WorkerEngine.Client.flush client.core timeoutMs)
+/-- The configuration this client handle was built from, read-only. -/
+def config (client : Client) : Config := configOf client
 
-/-- Drain and close, ending cleanly once the session's own conditions are met. -/
-def drain (client : Client) (timeoutMs : Nat := 5000) :
-    LeanIn.Task.EAsync ClientError Unit :=
-  liftEngine (WorkerEngine.Client.drain client.core timeoutMs)
+/-- The connection this client handle belongs to. -/
+def connection (client : Client) : Connection := connectionOf client
 
-/-- Publish one message on a subject, optionally carrying a header block. -/
+private def prefixSubject (prefix? : Option String) (subject : String) : String :=
+  match prefix? with
+  | some p =>
+    if p.isEmpty then subject else p ++ "." ++ subject
+  | none => subject
+
+private def withDefaultHeaders (config : Config)
+    (headers : Option Nats.Headers.HeaderBlock) :
+    Option Nats.Headers.HeaderBlock :=
+  Nats.Headers.mergeHeaders (some config.defaultHeaders) headers
+
+/-- A connection error that only reports the connection having already ended,
+so a handle withdrawal can ignore it: the engine's `Phase.closed` refusal or a
+terminal transport/protocol/peer end. -/
+private def connectionEnded : ConnectionError → Bool
+  | .command (.phase (.closed _)) => true
+  | .transport _ => true
+  | .tls _ => true
+  | .peerClosed => true
+  | .protocol _ => true
+  | .handleClosed => true
+  | _ => false
+
+/-- Verify the calling worker lane against the handle's connection and refuse a
+closed handle. -/
+private def ensureOpen (client : Client) :
+    LeanIn.Task.EAsync ConnectionError Unit := do
+  Connection.verifyWorker (connectionOf client)
+  let closed ← liftIO (stateOf client |>.atomically do
+    let st ← get
+    return st.closed)
+  if closed then throw .handleClosed else pure ()
+
+/-- Run one handle operation raced against the handle's close latch. The first
+of the operation and the close latch to resolve wins; if close wins, the
+operation task is cancelled and the caller observes `handleClosed`. -/
+private def raceClose {α : Type} (client : Client)
+    (computation : LeanIn.Task.Async (Except ConnectionError α)) :
+    LeanIn.Task.Async (Except ConnectionError α) := do
+  match ← LeanIn.Task.Async.ofIO (LeanIn.Task.Join.value? (closeCellOf client)) with
+  | some () => pure (.error ConnectionError.handleClosed)
+  | none =>
+    let opTask ← LeanIn.Task.Async.spawn computation
+    let closeTask : LeanIn.Task.Task Unit :=
+      { cell := closeCellOf client, token := closeTokenOf client }
+    let closedTask ← LeanIn.Task.Async.spawn
+      (show LeanIn.Task.Async (Except ConnectionError α) from do
+        let _ ← LeanIn.Task.Async.await closeTask
+        pure (.error ConnectionError.handleClosed))
+    match ← LeanIn.Task.select opTask [closedTask] with
+    | (0, result) =>
+      let push ← LeanIn.Task.Async.push
+      LeanIn.Task.Async.ofIO (LeanIn.Task.Task.cancel closedTask push
+        (.error ConnectionError.handleClosed))
+      pure result
+    | (_, _) =>
+      let push ← LeanIn.Task.Async.push
+      LeanIn.Task.Async.ofIO (LeanIn.Task.Task.cancel opTask push
+        (.error ConnectionError.handleClosed))
+      pure (.error ConnectionError.handleClosed)
+
+/-- Withdraw one subscription without surfacing an error; used when a freshly
+created subscription races a close in the window after the operation won. -/
+private def withdrawQuietly (connection : Connection)
+    (subscription : WorkerEngine.Subscription) :
+    LeanIn.Task.EAsync ConnectionError Unit := do
+  let _ ← capture (Connection.Internal.unsubscribe connection subscription)
+  pure ()
+
+/-- Withdraw one durable registration without surfacing an error. -/
+private def unregisterQuietly (connection : Connection)
+    (registration : WorkerEngine.HandlerRegistration) :
+    LeanIn.Task.EAsync ConnectionError Unit := do
+  let _ ← capture (Connection.Internal.unregisterHandler connection registration)
+  pure ()
+
+/-- Close this client handle.
+
+Runs on the owning worker lane. Marks the handle closed, resolves its close
+latch so every in-flight operation settles with `handleClosed`, withdraws each
+subscription and durable registration this handle tracked, and never closes or
+drains the connection. Withdrawal refusals that only mean the connection had
+already ended are ignored; the first other refusal is reported after every
+withdrawal has been attempted. A second close on the owning lane succeeds. -/
+def close (client : Client) : LeanIn.Task.EAsync ConnectionError Unit := do
+  Connection.verifyWorker (connectionOf client)
+  let snapshot ← liftIO (stateOf client |>.atomically do
+    let st ← get
+    if st.closed then
+      return none
+    else
+      set { st with closed := true, subscriptions := [], registrations := [] }
+      return some (st.subscriptions, st.registrations))
+  match snapshot with
+  | none => pure ()
+  | some (subscriptions, registrations) =>
+    let push ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.push :
+      LeanIn.Task.Async (LeanIn.Task.Item → BaseIO Unit))
+    liftIO (LeanIn.Task.Join.resolveFirst (closeCellOf client) push ())
+    let mut first : Option ConnectionError := none
+    for subscription in subscriptions do
+      match ← capture
+          (Connection.Internal.unsubscribe (connectionOf client) subscription) with
+      | .ok () => pure ()
+      | .error error =>
+        if !connectionEnded error && first.isNone then
+          first := some error
+        pure ()
+    for registration in registrations do
+      match ← capture
+          (Connection.Internal.unregisterHandler (connectionOf client)
+            registration) with
+      | .ok () => pure ()
+      | .error error =>
+        if !connectionEnded error && first.isNone then
+          first := some error
+        pure ()
+    match first with
+    | some error => throw error
+    | none => pure ()
+
+/-- Publish one message on a subject, optionally carrying a header block. The
+handle's subject prefix is applied and its default headers are merged under the
+call's header block by exact key bytes. -/
 def publish (client : Client) (subject : String) (payload : ByteArray)
     (headers : Option Nats.Headers.HeaderBlock := none) :
-    LeanIn.Task.EAsync ClientError Unit :=
-  liftEngine (WorkerEngine.Client.publish client.core subject payload headers)
+    LeanIn.Task.EAsync ConnectionError Unit := do
+  ensureOpen client
+  let effectiveSubject := prefixSubject (configOf client).subjectPrefix subject
+  let effectiveHeaders := withDefaultHeaders (configOf client) headers
+  raceClose client
+    (Connection.Internal.publish (connectionOf client) effectiveSubject payload
+      effectiveHeaders)
+
+/-- Request one answer on a subject.
+
+A passing `timeoutMs` of `none` uses the handle's `defaultRequestTimeoutMs`;
+`some n` overrides it. The handle's subject prefix is applied and its default
+headers are merged under the call's header block by exact key bytes. -/
+def request (client : Client) (subject : String) (payload : ByteArray)
+    (timeoutMs : Option Nat := none)
+    (headers : Option Nats.Headers.HeaderBlock := none) :
+    LeanIn.Task.EAsync ConnectionError Nats.RequestResult := do
+  ensureOpen client
+  let config := configOf client
+  let effectiveTimeout := timeoutMs.getD config.defaultRequestTimeoutMs
+  let effectiveSubject := prefixSubject config.subjectPrefix subject
+  let effectiveHeaders := withDefaultHeaders config headers
+  raceClose client
+    (Connection.Internal.request (connectionOf client) effectiveSubject payload
+      effectiveTimeout effectiveHeaders)
 
 /-- Subscribe to a subject, returning the subscription whose `next` hands over
-its messages. -/
-def subscribe (client : Client) (subject : String) (options : Nats.Options := {})
+its messages.
+
+A passing `options` of `none` uses the handle's `defaultSubscriptionOptions`;
+`some options` overrides it. The handle's subject prefix is applied to the
+subject. The created subscription is tracked by this handle so `Client.close`
+withdraws it. -/
+def subscribe (client : Client) (subject : String)
+    (options : Option Nats.Options := none)
     (queueGroup : Option String := none) :
-    LeanIn.Task.EAsync ClientError Subscription := do
-  let core ← liftEngine
-    (WorkerEngine.Client.subscribe client.core subject options queueGroup)
-  pure ((subscriptionSpec).ofImpl { core })
+    LeanIn.Task.EAsync ConnectionError Subscription := do
+  ensureOpen client
+  let config := configOf client
+  let effectiveOptions := options.getD config.defaultSubscriptionOptions
+  let effectiveSubject := prefixSubject config.subjectPrefix subject
+  let core ← raceClose client
+    (Connection.Internal.subscribe (connectionOf client) effectiveSubject
+      effectiveOptions queueGroup)
+  let tracked ← liftIO (stateOf client |>.atomically do
+    let st ← get
+    if st.closed then
+      return false
+    else
+      set { st with subscriptions := core :: st.subscriptions }
+      return true)
+  if tracked then
+    pure ((subscriptionSpec).ofImpl { core })
+  else
+    withdrawQuietly (connectionOf client) core
+    throw .handleClosed
 
-/-- Withdraw a subscription's interest. -/
+/-- Withdraw a subscription's interest. A successful withdrawal removes the
+subscription from this handle's tracked list. -/
 def unsubscribe (client : Client) (subscription : Subscription) :
-    LeanIn.Task.EAsync ClientError Unit :=
-  liftEngine (WorkerEngine.Client.unsubscribe client.core
-    (Subscription.toCore subscription))
+    LeanIn.Task.EAsync ConnectionError Unit := do
+  ensureOpen client
+  let core := Subscription.toCore subscription
+  let sid := WorkerEngine.Subscription.sid core
+  raceClose client (show LeanIn.Task.EAsync ConnectionError Unit from do
+    Connection.Internal.unsubscribe (connectionOf client) core
+    liftIO (stateOf client |>.atomically do
+      let st ← get
+      set { st with
+              subscriptions := st.subscriptions.filter
+                (fun entry => WorkerEngine.Subscription.sid entry != sid) })
+    pure ())
 
-/-- Wait for the client's terminal end and report its typed cause. -/
-def waitClosedDetailed (client : Client) :
-    LeanIn.Task.EAsync ClientError (Option ClientError) :=
-  liftEngine do
-    let cause ← WorkerEngine.Client.waitClosedDetailed client.core
-    pure (cause.map mapEngineError)
-
-/-- Register a callback to run once the client's terminal result is latched,
-or immediately if it is already latched. Observation only; it changes no
-delivery behaviour. -/
-def onTerminal (client : Client) (hook : IO Unit) : IO Unit :=
-  WorkerEngine.Client.onTerminal client.core hook
-
-/-- The next recoverable event the session reported, or `none` once the client
-has ended and the events already handed over have been taken. -/
-def nextEvent (client : Client) : LeanIn.Task.EAsync ClientError (Option Nats.Event) :=
-  liftEngine (WorkerEngine.Client.nextEvent client.core)
-
-/-- Pop the latest unread lifecycle event, without waiting. -/
-def nextReconnectEvent? (client : Client) : IO (Option ReconnectEvent) := do
-  match ← WorkerEngine.Client.nextReconnectEvent? client.core with
-  | none => pure none
-  | some event => pure (some (mapReconnectEvent event))
-
-/-- Fetch one batch of messages from one pull consumer. -/
+/-- Fetch one batch of messages from one pull consumer. The stream and consumer
+names and the generated protocol subjects are not prefixed. -/
 def fetch (client : Client) (stream consumer : String)
     (request : Nats.JetStream.Fetch.FetchRequest) (timeoutMs : Nat := 30000) :
-    LeanIn.Task.EAsync ClientError Nats.JetStream.Fetch.Batch :=
-  liftEngine (WorkerEngine.Client.fetch client.core stream consumer request timeoutMs)
-
-/-- Verify that the calling step runs on the worker lane that owns this client,
-refusing an unbound context with `workerUnbound` and another worker with
-`wrongWorker`. -/
-def verifyWorker (client : Client) : LeanIn.Task.EAsync ClientError Unit :=
-  liftEngine (WorkerEngine.Client.verifyLane client.core)
+    LeanIn.Task.EAsync ConnectionError Nats.JetStream.Fetch.Batch := do
+  ensureOpen client
+  raceClose client
+    (Connection.Internal.fetch (connectionOf client) stream consumer request timeoutMs)
 
 /-- Register a durable handler on the calling worker's connection: subscribe
-the subject on the client's session and run `handler` on the connection's
+the subject on the connection's session and run `handler` on the connection's
 worker, one message at a time in subscription order. The returned registration
-can be withdrawn with `unregisterHandler`. -/
+can be withdrawn with `unregisterHandler` and is tracked by this handle so
+`Client.close` withdraws it.
+
+A passing `options` of `none` uses the handle's `defaultSubscriptionOptions`;
+`some options` overrides it. The handle's subject prefix is applied to the
+subject. -/
 def registerHandler (client : Client) (subject : String)
     (handler : WorkerEngine.HandlerCallback)
-    (queueGroup : Option String := none) (options : Nats.Options := {}) :
-    LeanIn.Task.EAsync ClientError WorkerEngine.HandlerRegistration :=
-  liftEngine (WorkerEngine.Client.registerHandler client.core subject handler
-    queueGroup options)
+    (queueGroup : Option String := none)
+    (options : Option Nats.Options := none) :
+    LeanIn.Task.EAsync ConnectionError WorkerEngine.HandlerRegistration := do
+  ensureOpen client
+  let config := configOf client
+  let effectiveOptions := options.getD config.defaultSubscriptionOptions
+  let effectiveSubject := prefixSubject config.subjectPrefix subject
+  let registration ← raceClose client
+    (Connection.Internal.registerHandler (connectionOf client) effectiveSubject
+      handler queueGroup effectiveOptions)
+  let tracked ← liftIO (stateOf client |>.atomically do
+    let st ← get
+    if st.closed then
+      return false
+    else
+      set { st with registrations := registration :: st.registrations }
+      return true)
+  if tracked then
+    pure registration
+  else
+    unregisterQuietly (connectionOf client) registration
+    throw .handleClosed
 
-/-- Withdraw a durable handler registration from the client's connection. -/
+/-- Withdraw a durable handler registration from the connection. A successful
+withdrawal removes the registration from this handle's tracked list. -/
 def unregisterHandler (client : Client)
     (registration : WorkerEngine.HandlerRegistration) :
-    LeanIn.Task.EAsync ClientError Unit :=
-  liftEngine (WorkerEngine.Client.unregisterHandler client.core registration)
+    LeanIn.Task.EAsync ConnectionError Unit := do
+  ensureOpen client
+  let sid := WorkerEngine.HandlerRegistration.sid registration
+  raceClose client (show LeanIn.Task.EAsync ConnectionError Unit from do
+    Connection.Internal.unregisterHandler (connectionOf client) registration
+    liftIO (stateOf client |>.atomically do
+      let st ← get
+      set { st with
+              registrations := st.registrations.filter
+                (fun entry => WorkerEngine.HandlerRegistration.sid entry != sid) })
+    pure ())
 
-/-! **Test-only seam.** Nothing here is part of the production client surface:
-`startOn` installs the live clock as the fetch clock, and a caller of the
-production API never observes this namespace. -/
-namespace Testing
-
-/-- **Test-only:** start a client whose fetch deadline runs on the supplied
-clock. -/
-def startWithFetchClock {cap : Nat} (e : LeanIn.Runtime.Executor cap)
-    (config : Config) (fetchClock : LeanIn.Runtime.Clock) :
-    LeanIn.Task.EAsync ClientError Client := do
-  let core ← liftEngine
-    (WorkerEngine.Client.Testing.startWithFetchClock e (toEngineConfig config) fetchClock)
-  pure (wrap core config)
-
-/-- **Test-only:** start a client whose recovery retry waits, jitter samples and
-replacement greeting deadlines read `recoveryClock`. -/
-def startWithRecoveryClock {cap : Nat} (e : LeanIn.Runtime.Executor cap)
-    (config : Config) (recoveryClock : RecoveryClock) :
-    LeanIn.Task.EAsync ClientError Client := do
-  let core ← liftEngine
-    (WorkerEngine.Client.Testing.startWithRecoveryClock e (toEngineConfig config)
-      (toEngineRecoveryClock recoveryClock))
-  pure (wrap core config)
-
-end Testing
+private def create (connection : Connection) (config : Config) :
+    LeanIn.Task.EAsync ConnectionError Client := do
+  Connection.verifyWorker connection
+  let state ← liftIO (Std.Mutex.new ({} : HandleState))
+  let closeCell ← liftIO (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let closeToken ← liftIO (LeanIn.Task.Cancel.new : IO LeanIn.Task.Cancel)
+  pure (wrap connection config state closeCell closeToken)
 
 end Client
+
+namespace Connection
+
+/-- Create a short-lived client handle over this connection with the supplied
+per-handle defaults.
+
+The calling step must run on the connection's worker lane: an unbound context
+is refused with `workerUnbound`, and a call from another worker with
+`wrongWorker`. The call allocates only handle state and issues no network or
+engine command. -/
+def client (connection : Connection) (config : Client.Config := {}) :
+    LeanIn.Task.EAsync ConnectionError Client :=
+  Client.create connection config
+
+end Connection
 
 end Nats.Transport.LeanIn

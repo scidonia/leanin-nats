@@ -4,6 +4,7 @@ import LeanIn.Runtime.Net
 import LeanIn.Runtime.Time
 import LeanIn.Task.Sync
 import Nats.Msg
+import NatsTransport.LeanIn.Connection
 import NatsTransport.LeanIn.Client
 import NatsTransport.LeanIn.Handler
 import NatsTransport.LeanIn.Dispatch
@@ -19,7 +20,7 @@ keep their public signatures and register durable handler subscriptions on that
 connection; no route dials a connection, starts an executor or carrier loop, or
 creates a handler pool. Plain `tcp` and direct `tls` routes are served on the
 worker's own established carrier; `ws` and `wss` remain refused with the typed
-`ClientError.unsupportedScheme` until a later service carrier milestone.
+`ConnectionError.unsupportedScheme` until a later service carrier milestone.
 
 Every admission and every answer is the core's own transition —
 `Nats.Service.Session.step` for a request and
@@ -84,12 +85,12 @@ refused by the draining phase and produces no answer.
 
 **Abrupt ends.** The caller owns the supplied `Client` handle;
 `Responder.client` returns it. The responder's registrations and publications
-live on that same worker connection, so an abrupt `Client.close` ends them: the
-client's terminal hook retires every live accepted entry and settles its
-outstanding unit, the fault queue closes once the fault fence settles, and a
-later `Responder.drain` returns without waiting for a held handler. A handler
-that finishes after the client ended finds its entry no longer live and writes
-no answer.
+live on that handle's worker connection, so an abrupt connection close ends
+them: the connection's terminal hook retires every live accepted entry and
+settles its outstanding unit, the fault queue closes once the fault fence
+settles, and a later `Responder.drain` returns without waiting for a held
+handler. A handler that finishes after the connection ended finds its entry no
+longer live and writes no answer.
 
 The no-group routes, `start`, `startMachine`, and `startWildcard`, register on
 the supplied client's worker connection; the supplied client is never closed by
@@ -158,7 +159,7 @@ private structure PublishingReply where
 private def handlerFaultText (error : IO.Error) : String :=
   s!"the service handler failed: {error}"
 
-private def publishFaultText (error : ClientError) : String :=
+private def publishFaultText (error : ConnectionError) : String :=
   s!"the service publication failed: {error.message}"
 
 /-! ## The fault queue -/
@@ -268,11 +269,11 @@ gate are the service's own test seams, not network backpressure; each is inert
 in an ordinary run. -/
 
 private def seamValueE (name : String) :
-    LeanIn.Task.EAsync ClientError (Option String) :=
+    LeanIn.Task.EAsync ConnectionError (Option String) :=
   LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO (IO.getEnv name))
 
 private partial def awaitSeamReleaseE (clock : LeanIn.Runtime.Clock) (name : String)
-    (deadlineMs : Nat) : LeanIn.Task.EAsync ClientError Unit := do
+    (deadlineMs : Nat) : LeanIn.Task.EAsync ConnectionError Unit := do
   let now ← LeanIn.Task.EAsync.ofAsync
     (LeanIn.Task.Async.ofIO IO.monoMsNow)
   if now ≥ deadlineMs then pure ()
@@ -303,7 +304,7 @@ private def holdHandoff (handoffHold : Bool) (clock : LeanIn.Runtime.Clock) :
     awaitSeamReleaseA clock "NATS_LEANIN_SERVICE_HANDOFF_TEST_GATE" 20000
   else pure ()
 
-private def holdWithdrawal : LeanIn.Task.EAsync ClientError Unit := do
+private def holdWithdrawal : LeanIn.Task.EAsync ConnectionError Unit := do
   match ← seamValueE "NATS_LEANIN_SERVICE_WITHDRAW_TEST_MODE" with
   | some "hold" => do
     LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
@@ -345,7 +346,7 @@ private def faultLeave (fence : LeanIn.Task.Sync.WaitGroup) : IO Unit :=
   LeanIn.Task.Sync.WaitGroup.done fence
 
 private def faultWaitE (fence : LeanIn.Task.Sync.WaitGroup) :
-    LeanIn.Task.EAsync ClientError Unit :=
+    LeanIn.Task.EAsync ConnectionError Unit :=
   LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.WaitGroup.wait fence)
 
 /-! ## Small async helpers -/
@@ -358,8 +359,8 @@ private def captureE {ε α : Type} (a : LeanIn.Task.EAsync ε α) :
 /-- Re-expose a client computation's failure as its `Except` value inside the
 route's own error channel, so a scan can inspect the failure without losing the
 route's error type. -/
-private def captureClientE {α : Type} (a : LeanIn.Task.EAsync ClientError α) :
-    LeanIn.Task.EAsync ClientError (Except ClientError α) :=
+private def captureClientE {α : Type} (a : LeanIn.Task.EAsync ConnectionError α) :
+    LeanIn.Task.EAsync ConnectionError (Except ConnectionError α) :=
   LeanIn.Task.EAsync.ofAsync (captureE a)
 
 private def awaitJoin {α : Type} (cell : LeanIn.Task.Join α) :
@@ -867,7 +868,7 @@ private def returnFailureText : HandlerFailure → String
   | .publicationCommand error => publishFaultText (.command error)
   | .publicationWrite error => publishFaultText (.transport error)
   | .publicationRefused error =>
-      s!"the service publication failed: {WorkerEngine.ClientError.message error}"
+      s!"the service publication failed: {(ConnectionError.fromWorkerEngine error).message}"
 
 /-- One accepted entry's handler computation. It runs on the connection's
 worker as a non-blocking task child and returns its ordered batch: queued
@@ -929,8 +930,8 @@ private def uniqueSubjects (subjects : List String) : List String :=
 failed. Each successful withdrawal passes the route's withdrawal seam. -/
 private partial def withdrawAllRegistrations (client : Client)
     (claimed : List (String × HandlerRegistration))
-    (firstFailure : Option ClientError) :
-    LeanIn.Task.EAsync ClientError (Option ClientError) := do
+    (firstFailure : Option ConnectionError) :
+    LeanIn.Task.EAsync ConnectionError (Option ConnectionError) := do
   match claimed with
   | [] => pure firstFailure
   | (_, registration) :: rest =>
@@ -952,7 +953,7 @@ private partial def subscribeAllRegistrations (client : Client)
     (callbackFor : String → HandlerCallback)
     (subjects : List String) (queueGroup : Option String)
     (claimed : List (String × HandlerRegistration)) :
-    LeanIn.Task.EAsync ClientError (List (String × HandlerRegistration)) := do
+    LeanIn.Task.EAsync ConnectionError (List (String × HandlerRegistration)) := do
   match subjects with
   | [] => pure claimed.reverse
   | subject :: rest =>
@@ -960,7 +961,7 @@ private partial def subscribeAllRegistrations (client : Client)
       let pattern := subject
       match ← captureClientE
           (Nats.Transport.LeanIn.Client.registerHandler client subject
-            (callbackFor pattern) queueGroup {}) with
+            (callbackFor pattern) queueGroup none) with
       | .ok registration =>
         subscribeAllRegistrations client valid callbackFor rest queueGroup
           ((pattern, registration) :: claimed)
@@ -980,13 +981,13 @@ namespace Responder
 private structure ResponderImpl where
   client : Client
   faults : FaultQueue
-  drainAction : LeanIn.Task.EAsync ClientError Unit
+  drainAction : LeanIn.Task.EAsync ConnectionError Unit
 
 private structure Spec where
   ty : Type
   ofImpl : ResponderImpl → ty
   client : ty → Client
-  drain : ty → LeanIn.Task.EAsync ClientError Unit
+  drain : ty → LeanIn.Task.EAsync ConnectionError Unit
   nextFault : ty → LeanIn.Task.Async (Option String)
 
 private def specImpl : Spec where
@@ -1013,7 +1014,7 @@ def client (responder : Responder) : Client :=
 
 /-- Stop admitting requests and wait until every accepted handler and its
 publication path have finished, then wait the fault fence. -/
-def drain (responder : Responder) : LeanIn.Task.EAsync ClientError Unit :=
+def drain (responder : Responder) : LeanIn.Task.EAsync ConnectionError Unit :=
   (spec).drain responder
 
 /-- The next fault a handler or publication path reported, or `none` once the
@@ -1079,8 +1080,8 @@ private def cancelLive {σ Req Res : Type} (spec : RouteSpec σ Req Res)
 /-- Whether a route may serve the client's endpoint: plain TCP and direct TLS
 are served on the worker's connection; `ws` and `wss` are refused with the
 typed scheme name. -/
-private def checkEndpointScheme (config : Nats.Transport.LeanIn.Config) :
-    Except ClientError Unit :=
+private def checkEndpointScheme (config : Connection.Config) :
+    Except ConnectionError Unit :=
   match config.endpoint with
   | .tcp _ _ _ => .ok ()
   | .tls _ _ _ _ => .ok ()
@@ -1094,12 +1095,13 @@ an unbound or foreign worker, or a refused subscription/flush rolls the route
 back without closing the caller's client. -/
 private def startWithRoute {σ Req Res : Type} (spec : RouteSpec σ Req Res)
     (client : Client) (subjects : List String) (queueGroup : Option String) :
-    LeanIn.Task.EAsync ClientError Responder := do
-  let config := Nats.Transport.LeanIn.Client.config client
+    LeanIn.Task.EAsync ConnectionError Responder := do
+  let connection := Nats.Transport.LeanIn.Client.connection client
+  let config := Nats.Transport.LeanIn.Connection.config connection
   match checkEndpointScheme config with
   | .error error => throw error
   | .ok () => pure ()
-  Nats.Transport.LeanIn.Client.verifyWorker client
+  Nats.Transport.LeanIn.Connection.verifyWorker connection
   let patternsList := uniqueSubjects subjects
   let stateRef ← LeanIn.Task.EAsync.ofAsync
     (LeanIn.Task.Async.ofIO (IO.mkRef (spec.initial : RouteState σ)))
@@ -1121,8 +1123,8 @@ private def startWithRoute {σ Req Res : Type} (spec : RouteSpec σ Req Res)
     (LeanIn.Task.Async.ofIO LeanIn.Runtime.Hooks.new)
   let seamClock := LeanIn.Runtime.Clock.live seamHooks
   let gate? ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO NatsTransport.take)
-  let cleanupFailure {α : Type} (error : ClientError) :
-      LeanIn.Task.EAsync ClientError α := do
+  let cleanupFailure {α : Type} (error : ConnectionError) :
+      LeanIn.Task.EAsync ConnectionError α := do
     LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
       (cancelLive spec stateRef liveRef outstanding))
     LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.WaitGroup.wait outstanding)
@@ -1138,14 +1140,17 @@ private def startWithRoute {σ Req Res : Type} (spec : RouteSpec σ Req Res)
         queueGroup []) with
   | .error error => cleanupFailure error
   | .ok claimed =>
-    match ← captureClientE (Nats.Transport.LeanIn.Client.flush client 5000) with
+    match ← captureClientE
+        (Nats.Transport.LeanIn.Connection.flush
+          (Nats.Transport.LeanIn.Client.connection client) 5000) with
     | .ok () => pure ()
     | .error error =>
       if match error with
         | .protocol _ => true
         | _ => false then
         let _ ← captureClientE
-          (Nats.Transport.LeanIn.Client.waitClosedDetailed client)
+          (Nats.Transport.LeanIn.Connection.waitClosedDetailed
+            (Nats.Transport.LeanIn.Client.connection client))
         pure ()
       else pure ()
       let failure ←
@@ -1153,8 +1158,9 @@ private def startWithRoute {σ Req Res : Type} (spec : RouteSpec σ Req Res)
         | .error err => pure err
         | .ok cleanup => pure (cleanup.getD error)
       cleanupFailure failure
-    let drainAction : LeanIn.Task.EAsync ClientError Unit := do
-      Nats.Transport.LeanIn.Client.verifyWorker client
+    let drainAction : LeanIn.Task.EAsync ConnectionError Unit := do
+      Nats.Transport.LeanIn.Connection.verifyWorker
+        (Nats.Transport.LeanIn.Client.connection client)
       let action : IO Unit := do
         let current ← stateRef.get
         stateRef.set (spec.drain current)
@@ -1164,11 +1170,13 @@ private def startWithRoute {σ Req Res : Type} (spec : RouteSpec σ Req Res)
     let impl : Responder.ResponderImpl :=
       { client := client, faults := faults, drainAction := drainAction }
     LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
-      (Nats.Transport.LeanIn.Client.onTerminal client
+      (Nats.Transport.LeanIn.Connection.onTerminal
+        (Nats.Transport.LeanIn.Client.connection client)
         (cancelLive spec stateRef liveRef outstanding)))
     let watcher : LeanIn.Task.Async Unit := do
       let _ ← captureE
-        (Nats.Transport.LeanIn.Client.waitClosedDetailed client)
+        (Nats.Transport.LeanIn.Connection.waitClosedDetailed
+          (Nats.Transport.LeanIn.Client.connection client))
       LeanIn.Task.Async.ofIO (cancelLive spec stateRef liveRef outstanding)
       let _ ← LeanIn.Task.Sync.WaitGroup.wait outstanding
       let _ ← LeanIn.Task.Sync.WaitGroup.wait fence
@@ -1179,7 +1187,7 @@ private def startWithRoute {σ Req Res : Type} (spec : RouteSpec σ Req Res)
 /-- Start serving a core service over a client: subscribe to each exact subject
 key once and answer every request with the core session's response. -/
 def start (client : Client) (service : Nats.Service.Service) (subjects : List String) :
-    LeanIn.Task.EAsync ClientError Responder :=
+    LeanIn.Task.EAsync ConnectionError Responder :=
   startWithRoute (exactIoRoute service) client subjects none
 
 /-- Start serving a machine entry: the core service is built from the same bundles
@@ -1187,20 +1195,20 @@ the machines are bound to, so each admitted entry's handler is the bundle's
 handler by `Session.request_adds_one_pending`. -/
 def startMachine {Env : Type} (client : Client) (env : Env)
     (bundles : List (MachineHandler Env)) (subjects : List String) :
-    LeanIn.Task.EAsync ClientError Responder :=
+    LeanIn.Task.EAsync ConnectionError Responder :=
   startWithRoute (exactMachineRoute env bundles) client subjects none
 
 /-- Takes a `queueGroup : String` parameter. -/
 def startQueueGroup (client : Client) (service : Nats.Service.Service)
     (subjects : List String) (queueGroup : String) :
-    LeanIn.Task.EAsync ClientError Responder :=
+    LeanIn.Task.EAsync ConnectionError Responder :=
   startWithRoute (exactIoRoute service) client subjects (some queueGroup)
 
 /-- Takes a `queueGroup : String` parameter. -/
 def startMachineQueueGroup {Env : Type} (client : Client) (env : Env)
     (bundles : List (MachineHandler Env)) (subjects : List String)
     (queueGroup : String) :
-    LeanIn.Task.EAsync ClientError Responder :=
+    LeanIn.Task.EAsync ConnectionError Responder :=
   startWithRoute (exactMachineRoute env bundles) client subjects (some queueGroup)
 
 /-- Start serving a wildcard service over the responder connection: one
@@ -1208,7 +1216,7 @@ subscription per supplied pattern, without a queue group, so every matching
 registration receives each arrival and the owning registration admits it once
 per matching handler. -/
 def startWildcard (client : Client) (service : Nats.Service.Wildcard.Service)
-    (subjects : List String) : LeanIn.Task.EAsync ClientError Responder :=
+    (subjects : List String) : LeanIn.Task.EAsync ConnectionError Responder :=
   startWithRoute (wildcardRoute service) client subjects none
 
 end Nats.Transport.LeanIn.Service

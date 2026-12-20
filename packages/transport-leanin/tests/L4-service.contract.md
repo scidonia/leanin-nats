@@ -10,11 +10,11 @@ source-level conformance statement binds those routes to the core service
 session rather than to a second model. The compiled `async def` machine-handler
 surface is exercised by C3's `Service.startMachine` scenario. The `tls`
 selector drives the same public `Service.start`, `Client.request`,
-`Responder.drain` and `Client.close` routes over verified direct TLS against a
+`Responder.drain` and `Connection.close` routes over verified direct TLS against a
 TLS-required broker whose certificate the run generated (TLS7).
 
 The behaviour actor is a NATS application with distinct worker lanes: on the
-responder worker lane it starts a public client with `Client.startOn` and that
+responder worker lane it starts a public connection and client handle with `Connection.startOn` and that
 worker's executor, and on the caller worker lane it starts a second public
 client with its own executor. Each worker owns one connection. The responder
 worker starts the public service route for one exact subject key on its own
@@ -100,12 +100,12 @@ nix develop -c bash -c 'cd packages/transport-leanin && timeout 60 lake env ./.l
 ## C1 — a request is answered with its own answer's bytes and headers
 
 - **Actor:** an application with a responder worker lane and a caller worker
-  lane, each starting its public TCP client with `Client.startOn` and its own
+  lane, each starting its public TCP connection and client handle with `Connection.startOn` and its own
   executor, starts public `Nats.Transport.LeanIn.Service.start` for one exact
   subject key on the responder worker's client, then calls public
   `Client.request` on the caller worker's client.
 - **Boundary:** two public worker clients against one real loopback
-  `nats-server` 2.15.3: public `Client.startOn`, public `Service.start` and
+  `nats-server` 2.15.3: public `Connection.startOn`, public `Service.start` and
   public `Client.request` at the caller's side, audited through the server's
   own debug/trace log.
 - **Given:** a broker whose listener the OS bound on loopback and whose trace
@@ -213,9 +213,9 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 
 - **Actor:** a NATS application with responder worker R and caller worker C,
   each a `Sched.Executor` on its own OS thread with one persistent
-  `Runtime.withCarrierLoop`; each starts its public client with `Client.startOn`
+  `Runtime.withCarrierLoop`; each starts its public connection and client handle with `Connection.startOn`
   and its own executor and publishes a unique marker on its own connection.
-- **Boundary:** public `Client.startOn`, `Client.publish`, `Service.start` and
+- **Boundary:** public `Connection.startOn`, `Client.publish`, `Service.start` and
   `Client.request` against a real loopback `nats-server` 2.15.3, audited
   through the broker's parsed `CONNECT`/`SUB`/`PUB`/`HPUB` trace with each row's
   accepted-connection id.
@@ -246,10 +246,10 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 ### WC3a — queue-group registrations over worker connections load-balance one delivery per message
 
 - **Actor:** three workers W1, W2 and caller C, each with its own executor,
-  carrier loop and `Client.startOn` client; W1 and W2 each register
+  carrier loop and `Connection.startOn` connection with client handle; W1 and W2 each register
   `Service.startQueueGroup` on their own client for `wc3a.queue` in group
   `wc3a-group`.
-- **Boundary:** public `Client.startOn`/`publish`/`request` and public
+- **Boundary:** public `Connection.startOn`/`Client.publish`/`Client.request` and public
   `Service.startQueueGroup` against the real broker trace.
 - **Given:** markers `wc3a.w1.marker`, `wc3a.w2.marker`, `wc3a.c.marker`; both
   queue-group subscriptions installed; `echo:false`.
@@ -272,7 +272,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 - **Actor:** three workers W1, W2 and caller C, each on its own worker
   connection; W1 and W2 register separate `Service.start` routes for
   `wc3b.fanout` with distinct response suffixes and recorded payloads.
-- **Boundary:** public `Client.startOn`/`publish`/`request` and
+- **Boundary:** public `Connection.startOn`/`Client.publish`/`Client.request` and
   `Service.start` against the real broker trace.
 - **Given:** markers `wc3b.w1.marker`, `wc3b.w2.marker`, `wc3b.c.marker`; two
   separate exact subscriptions; `echo:false`.
@@ -293,7 +293,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 - **Actor:** W1 on its own worker connection registers `Service.start` for
   `wc3c.ordered` with a handler recording payloads in order; C on its own
   worker connection issues three sequential requests.
-- **Boundary:** public `Client.startOn`/`publish`/`request` and
+- **Boundary:** public `Connection.startOn`/`Client.publish`/`Client.request` and
   `Service.start` against the real broker trace.
 - **Given:** markers `wc3c.w1.marker` and `wc3c.c.marker`; W1's subscription
   installed; `echo:false`.
@@ -313,9 +313,9 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 
 - **Actor:** workers W1 and W2 on their own connections against the controlled
   loopback `RecordingPeer`, registering `wc3d.one` and `wc3d.two` through
-  public `Client.startOn` and public `Service.start`; W1 stays live while the
-  application stops W2's worker/executor without calling `Client.close w2`.
-- **Boundary:** public `Client.startOn`/`publish`/`onTerminal`/`nextReconnectEvent?`
+  public `Connection.startOn` and public `Service.start`; W1 stays live while the
+  application stops W2's worker/executor without calling `Connection.close w2`.
+- **Boundary:** public `Connection.startOn`/`Client.publish`/`Connection.onTerminal`/`Connection.nextReconnectEvent?`
   (the lane-free IO terminal observation), public `Service.start`, public
   `Sched.Executor.stop` on W2's worker, and the peer's ordered log, extended
   with `EOF|<cid>` on read-loop end and `MSG|<cid>|<subject>|<reply>` for
@@ -324,10 +324,10 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
   `wc3d.w2.marker`; both service `SUB` rows are on those marker connections;
   no other connections.
 - **When:** after both markers and both service `SUB` rows are observed, a
-  terminal hook on W2 (which records `Client.nextReconnectEvent?` into a test
+  terminal hook on W2 (which records `Connection.nextReconnectEvent?` into a test
   cell) is registered; the driver stops W2's worker through public
   `Sched.Executor.stop` while W2's lane/carrier loop remains driven, without
-  calling `Client.close w2` and without releasing the lane root before
+  calling `Connection.close w2` and without releasing the lane root before
   observation; the driver waits boundedly for W2's peer `EOF` and the recorded
   terminal event, an expired bound leaving the relation false; then the peer
   delivers one request to W1's recorded subscription on `wc3d.one` with reply
@@ -354,13 +354,13 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 ## C3 — a fast machine answer while the slow machine is still held
 
 - **Actor:** a NATS application with distinct responder and caller worker
-  lanes, each starting its client with `Client.startOn` and its own executor,
+  lanes, each starting its public connection and client handle with `Connection.startOn` and its own executor,
   calls public `Service.startMachine` on the responder worker's client with the
   slow bundle and then the fast bundle for their exact subjects, issues the
   slow public request on the caller worker, and then issues the fast public
   request before releasing the slow machine's gate on the responder worker.
 - **Boundary:** two public worker clients against one real loopback
-  `nats-server` 2.15.3: public `Client.startOn`, public `Service.startMachine`
+  `nats-server` 2.15.3: public `Connection.startOn`, public `Service.startMachine`
   and public `Client.request` at the caller's side, audited through the
   server's own debug/trace log. The gate and the entered cell are fixture
   controls the driver resolves; they are not the action boundary.
@@ -405,12 +405,12 @@ held machine was not abandoned.
 ## C4 — one responder answers a duplicate configured key once
 
 - **Actor:** a NATS application with distinct responder and caller worker
-  lanes, each starting its client with `Client.startOn` and its own executor,
+  lanes, each starting its public connection and client handle with `Connection.startOn` and its own executor,
   starts the public service route on the responder worker for one exact subject
   key supplied twice in the same configured subject list, then issues one
   public `Client.request` for that key from the caller worker.
 - **Boundary:** two public worker clients against one real loopback
-  `nats-server` 2.15.3: public `Client.startOn`, public `Service.start` with
+  `nats-server` 2.15.3: public `Connection.startOn`, public `Service.start` with
   the repeated key and public `Client.request` at the caller's side, audited
   through the server's own debug/trace log.
 - **Given:** a broker whose trace log records each accepted connection and
@@ -577,10 +577,10 @@ saw.
   public `Nats.Transport.LeanIn.Service.startWildcard` with the patterns `a.*`
   and `b.*`; a controlled loopback peer supplies the inbound messages and
   records the commands the responder sends.
-- **Boundary:** public `Client.startOn`, public `Service.startWildcard` and public
+- **Boundary:** public `Connection.startOn`, public `Service.startWildcard` and public
   `Service.Responder.drain` over
   `NatsTransportLeanInTest.ServicePeers.RecordingPeer`'s loopback connection,
-  with the same still-open client's public `Client.flush` confirming the peer's
+  with the same still-open client's public `Connection.flush` confirming the peer's
   reader had processed the responder's publications: the peer's parsed `SUB`
   rows, the `MSG` frame it sends for each delivery, and its parsed publication
   records with each publication's subject and complete body bytes. No broker is
@@ -651,9 +651,9 @@ same detector finds the `b.*` bytes where they must appear.
   public `Nats.Transport.LeanIn.Service.startWildcard` with the patterns `a.*`,
   `a.>` and `b.*`; a controlled loopback peer supplies the inbound messages and
   records the commands the responder sends.
-- **Boundary:** public `Client.startOn`, public `Service.startWildcard` and public
+- **Boundary:** public `Connection.startOn`, public `Service.startWildcard` and public
   `Service.Responder.drain` over `RecordingPeer`'s loopback connection, with the
-  same still-open client's public `Client.flush` confirming the peer's reader
+  same still-open client's public `Connection.flush` confirming the peer's reader
   had processed the responder's publications: the peer's parsed `SUB`, `MSG`
   and publication records, including each publication's subject and complete
   body bytes. No broker is launched, and nothing outside loopback is reached.
@@ -715,7 +715,7 @@ the retained responder's drain and the same client's flush both settled first.
 ## HP1 — `start` sends a handler's queued messages in order before its answer
 
 - **Actor:** a NATS application with distinct responder and caller worker
-  lanes, each starting its public TCP client with `Client.startOn` and its own
+  lanes, each starting its public TCP connection and client handle with `Connection.startOn` and its own
   executor, starts public `Nats.Transport.LeanIn.Service.start` on the responder
   worker for one exact subject key whose handler queues, through its
   `respondWithPublish` publisher, two distinct side subject/payload pairs in
@@ -723,7 +723,7 @@ the retained responder's drain and the same client's flush both settled first.
   worker to those exact side subjects, and issues one public `Client.request`
   on the caller worker.
 - **Boundary:** two worker clients against one real loopback `nats-server`
-  2.15.3: public `Client.startOn`, public `Client.subscribe`/`Subscription.next`,
+  2.15.3: public `Connection.startOn`, public `Client.subscribe`/`Subscription.next`,
   public `Client.request`, public `Service.start`, public
   `Service.Responder.client` and public `Client.publish` for the marker, public
   `Service.Responder.drain`, audited through the server's own debug/trace log.
@@ -824,7 +824,7 @@ the retained responder's drain and the same client's flush both settled first.
   side subjects, and issues the public in-limit control request and then the
   public failing request.
 - **Boundary:** two worker clients against one real loopback `nats-server`
-  2.15.3 whose greeting advertises `max_payload: 128`: public `Client.startOn`,
+  2.15.3 whose greeting advertises `max_payload: 128`: public `Connection.startOn`,
   public `Client.subscribe`/`Subscription.next`, public `Client.request`,
   public `Service.start`, public `Service.Responder.client` and
   public `Client.publish` for the markers, public `Service.Responder.nextFault`
@@ -881,7 +881,7 @@ the retained responder's drain and the same client's flush both settled first.
 ## HP4 — drain waits for a held failing queued publication and its fault
 
 - **Actor:** a NATS application with distinct responder and caller worker
-  lanes, each starting its public TCP client with `Client.startOn` and its own
+  lanes, each starting its public TCP connection and client handle with `Connection.startOn` and its own
   executor, first starts public `Nats.Transport.LeanIn.Service.start` for a
   control key on the responder worker and reads one in-limit control answer,
   then arms the service's publication hold gate and starts public
@@ -962,11 +962,11 @@ the retained responder's drain and the same client's flush both settled first.
 ## TLS7 — a direct-TLS service answers requests then drains and closes
 
 - **Actor:** two NATS applications on distinct worker lanes that start public
-  `Client.startOn` over `Endpoint.tls`, one serving public `Service.start` for
+  `Connection.startOn` over `Endpoint.tls`, one serving public `Service.start` for
   the exact subject `tls7.contract` and one issuing two public `Client.request`
   calls.
-- **Boundary:** public `Client.startOn`, `Service.start`, `Client.request`,
-  `Responder.drain` and `Client.close` against a real TLS-required loopback
+- **Boundary:** public `Connection.startOn`, `Service.start`, `Client.request`,
+  `Responder.drain` and `Connection.close` against a real TLS-required loopback
   `nats-server` 2.15.3 whose certificate the run generated, audited through the
   server's debug/trace log.
 - **Given:** a broker configured with the run-generated self-signed leaf

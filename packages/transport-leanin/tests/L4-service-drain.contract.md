@@ -10,7 +10,7 @@ caller to close, and accepted work retired without a late answer when the client
 is closed abruptly instead of drained.
 
 Each scenario starts its client or clients on distinct worker lanes with
-`Client.startOn` and that worker's executor; the service registration, handler
+`Connection.startOn` and that worker's executor; the service registration, handler
 execution and answer publication live on the responder worker's single
 connection, with no dedicated responder episode connection or handler pool. The caller uses its own worker connection where a caller is present. Each
 scenario's trace relations therefore require accepted client connections equal
@@ -69,14 +69,14 @@ LEAN_NUM_THREADS=2 nix develop -c bash -c 'cd packages/transport-leanin && timeo
 ## C7 — the drain waits for the accepted handler and its publication attempt
 
 - **Actor:** an application with distinct responder and caller worker lanes,
-  each starting its public TCP client with `Client.startOn` and its own
+  each starting its public TCP connection and client handle with `Connection.startOn` and its own
   executor, calls public `Nats.Transport.LeanIn.Service.startMachine` on the
   responder worker with `drainBundle` for the drain machine's exact subject
   key, then calls public `Client.request` on the caller worker with
   `drainPayload`; the driven service starts with the publication seam set to
   `hold`.
 - **Boundary:** two public worker clients against one real loopback
-  `nats-server` 2.15.3: public `Client.startOn`, public `Service.startMachine`,
+  `nats-server` 2.15.3: public `Connection.startOn`, public `Service.startMachine`,
   public `Client.request` and public `Responder.drain` at the application's
   side,
   observed through the caller's parsed request result and the service's
@@ -118,14 +118,14 @@ real publication path rather than to the hold itself.
 ### C7 handoff — the drain waits for a core-admitted entry before shell acceptance
 
 - **Actor:** an application that starts the same responder and caller worker
-  clients with `Client.startOn`, calls public
+  connections with client handles with `Connection.startOn`, calls public
   `Nats.Transport.LeanIn.Service.startMachine` on the responder worker with
   `drainBundle` for the drain machine's exact subject key, and calls public
   `Client.request` on the caller worker with `drainPayload`; the driven service
   starts with the admitted-to-shell handoff seam set to `hold`, and the
   machine's own gate is resolved before this request.
 - **Boundary:** two public worker clients against one real loopback
-  `nats-server` 2.15.3: public `Client.startOn`, public `Service.startMachine`, public
+  `nats-server` 2.15.3: public `Connection.startOn`, public `Service.startMachine`, public
   `Client.request` and public `Responder.drain` at the application's side,
   observed through the caller's parsed request result and the service's
   admitted-to-shell handoff gate signal. The handoff gate is a fixture control
@@ -176,7 +176,7 @@ relation remains the control for accepted publication work.
 
 - **Actor:** an application with one responder worker lane that starts the
   public machine service for the drain machine's exact subject key on its own
-  connection with `Client.startOn`, calls public `Responder.drain`, then
+  connection with `Connection.startOn`, calls public `Responder.drain`, then
   delivers one accepted request and, while that handler is held, a second
   request on the same subject with a distinct reply subject.
 - **Boundary:** the controlled loopback peer's ordered parsed-command and
@@ -218,10 +218,10 @@ reach observable in one run.
 ## C9 — a completed graceful drain leaves the same client open
 
 - **Actor:** the same application, after the handler-and-publication scenario's
-  request settles and its public drain returns, calls public `Client.flush` and
-  then public `Client.close` on that same responder client.
-- **Boundary:** the public client actions on the responder connection after the
-  drain: public `Client.flush` and public `Client.close` against the same real
+  request settles and its public drain returns, calls public `Connection.flush` and
+  then public `Connection.close` on that same responder connection.
+- **Boundary:** the public connection actions on the responder connection after the
+  drain: public `Connection.flush` and public `Connection.close` against the same real
   loopback broker.
 - **Given:** the drain has returned without error and the responder client is
   the one the caller started and the one the service served on; the caller's
@@ -241,15 +241,15 @@ left the client open from one that consumed it.
 ## C10 — an abrupt close retires accepted work without stranding the drain
 
 - **Actor:** an application with one responder worker lane that starts the
-  public machine service on its own connection with `Client.startOn` and the
+  public machine service on its own connection with `Connection.startOn` and the
   fast and slow bundles for their exact subject keys, delivers the fast request,
   observes its answer,
   delivers the slow request, waits for the slow handler's entry, then calls
-  public `Client.close` on the responder and public `Responder.drain`; after the
+  public `Connection.close` on the responder and public `Responder.drain`; after the
   bounded drain observation it releases the slow handler's gate.
 - **Boundary:** the controlled loopback peer's ordered parsed-command and
   publication log plus the public client actions: public `Service.startMachine`,
-  public `Client.close` and public `Responder.drain`. The peer delivers each
+  public `Connection.close` and public `Responder.drain`. The peer delivers each
   request at a driver-chosen reply subject and records the responder's
   publications; the fast and slow machines are the fixture bundles the
   application starts.
@@ -267,7 +267,7 @@ left the client open from one that consumed it.
   recorded; the peer delivers the fast request and the driver waits for a
   publication on the control's own reply field; the peer delivers the slow
   request and the driver waits for the slow handler's entry; the application
-  then calls public `Client.close` on the responder and public `Responder.drain`
+  then calls public `Connection.close` on the responder and public `Responder.drain`
   while that handler is still held; the driver waits up to the bound for the
   drain, and only after that wait releases the slow gate.
 - **Then:** the machine service start returned a responder and both requests
@@ -297,7 +297,7 @@ waiting on it.
   still held and then calls public `Responder.drain` before that handler's gate
   is released.
 - **Boundary:** the public client actions on the responder connection — public
-  `Client.close` and public `Responder.drain` — bound to the same unreleased
+  `Connection.close` and public `Responder.drain` — bound to the same unreleased
   handler gate, with the peer's log showing the earlier control publication.
 - **Given:** the slow request has entered its handler and that handler awaits
   the driver's gate, which stays unresolved through both the close and the
@@ -325,7 +325,7 @@ retrospective publication is claimed.
 ### D5 — same-worker progress while a publication batch is held
 
 - **Actor:** a NATS application with distinct responder and caller worker
-  lanes, each starting its client with `Client.startOn` and its own executor,
+  lanes, each starting its connection with `Connection.startOn` and its own executor,
   arms the service's publication hold gate, calls public
   `Nats.Transport.LeanIn.Service.start` on the responder worker for two exact
   subject keys, arms public `Responder.nextFault` as a liveness probe after the
@@ -334,7 +334,7 @@ retrospective publication is claimed.
   request's answer, and then, while that worker publication batch is held,
   issues a public `Client.request` for the second key on the same caller.
 - **Boundary:** two public worker clients against one real loopback `nats-server`
-  2.15.3: public `Client.startOn`, public `Service.start` with the two-subject
+  2.15.3: public `Connection.startOn`, public `Service.start` with the two-subject
   handler list, public `Responder.nextFault`, and public `Client.request` at
   the caller's side, audited through the broker's own debug/trace log. The
   publication gate is the
@@ -426,12 +426,12 @@ queued-before-answer preserved.
 ### WC6 — a blocking handler is worker-local
 
 - **Actor:** an application with three worker lanes — responder R, companion S
-  and caller C — each with its own executor, carrier loop and `Client.startOn`
+  and caller C — each with its own executor, carrier loop and `Connection.startOn`
   client; R starts `Service.start` on its connection for the blocking subject
   `offload.blocking` and sibling subject `offload.sibling`; S starts
   `Service.start` on its connection for companion control subject `wc6.control`;
   C issues every public `Client.request`.
-- **Boundary:** public `Client.startOn`/`publish`/`request`/`close` and public
+- **Boundary:** public `Connection.startOn`/`Client.publish`/`Client.request`/`Connection.close` and public
   `Service.start` against one real loopback `nats-server` 2.15.3, audited through
   its parsed trace with a marker `PUB` per worker naming that worker's
   connection. The `SpinGate` entry cell and release mutex are fixture controls

@@ -17,9 +17,17 @@ born-pinned connection per NATS-using worker, dialled by a long-lived
 state, reconnect through the typed episode exit and durable handler
 registrations — beside the retained bounded `Handoff` primitive and the
 `Episode`/`PullSubscription` facade over the engine.
-`NatsTransport.LeanIn.Client` is the public client over the worker connection:
-`Client.startOn` takes the worker's executor, and every worker-bound operation
-checks the calling worker lane and forwards to the engine.
+`NatsTransport.LeanIn.Connection` is the public worker connection owner:
+`Connection.startOn` takes the worker's executor, `Connection.config`, `flush`,
+`close`, `drain`, terminal waits, events and `verifyWorker` carry the connection
+lifecycle, and the program registry's `Connection.closeAll`/`Connection.drainAll`
+end every live connection on its own worker lane. `NatsTransport.LeanIn.Client`
+is the cheap short-lived worker-bound handle created by `Connection.client` with
+per-handle defaults (default headers, request timeout, subscription options and
+subject prefix); every handle operation checks the calling worker lane and open
+state, and `Client.close` releases only that handle's subscriptions,
+registrations and in-flight callers. `ConnectionError` is the shared typed error
+of connection, client handle, service handle and JetStream operations.
 `NatsTransport.LeanIn.Handler` and `NatsTransport.LeanIn.Service` carry the
 service responder and handler path: each service route registers durable
 subscriptions on the supplied client's worker connection (`tcp` and `tls` are
@@ -34,6 +42,7 @@ import NatsTransport.LeanIn.Tls
 import NatsTransport.LeanIn.WebSocket
 import NatsTransport.LeanIn.Channel
 import NatsTransport.LeanIn.Dispatch
+import NatsTransport.LeanIn.Connection
 import NatsTransport.LeanIn.Client
 import NatsTransport.LeanIn.Handler
 import NatsTransport.LeanIn.Service

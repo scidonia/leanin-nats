@@ -8,7 +8,7 @@ handler's contract and to the shared answer path. Neither contract exercises a
 second service model or a service-internal call.
 
 The behaviour actor is a NATS application with distinct responder and caller
-worker lanes, each starting its public client with `Client.startOn` and its own
+worker lanes, each starting its public connection and client handle with `Connection.startOn` and its own
 executor, starts the public `Service.startMachine` route on the responder
 worker for one exact subject key with the fixture's bound `MachineHandler`
 bundle, and then issues a public `Client.request` on that key over the caller
@@ -58,12 +58,12 @@ nix develop -c bash -c 'cd packages/transport-leanin && timeout 60 lake env ./.l
 ## C13 — the machine answers only after its timer and pending operation are released
 
 - **Actor:** an application caller with distinct caller and responder worker
-  lanes that start public TCP clients with `Client.startOn` and their own
+  lanes that start public TCP connections and client handles with `Connection.startOn` and their own
   executors, calls public `Service.startMachine` on the responder worker with
   the bound `MachineHandler.bundle` for one exact subject key, then calls
   public `Client.request` on the caller client.
 - **Boundary:** two public worker clients against one real loopback
-  `nats-server` 2.15.3: public `Client.startOn`, public `Service.startMachine` and public
+  `nats-server` 2.15.3: public `Connection.startOn`, public `Service.startMachine` and public
   `Client.request` at the caller's side, observed through the caller's parsed
   request result and the server's own debug/trace log. The machine enters only
   through the public responder route; the scenario calls no adapter internals.
