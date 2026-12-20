@@ -186,7 +186,7 @@ promise observable.
   inspection API publishes a second session.
 - **Then:** (R1, anchored review reading) `Reply.answer` has type
   `Nats.Service.Answer pending.handler.contract pending.payload` beside
-  `pending : Nats.Service.Pending` (`Handler.lean:42-47`), so a reply cannot
+  `pending : Nats.Service.Pending` (`Handler.lean:46-51`), so a reply cannot
   pair an answer with an entry it was not computed for. (R2, executable source
   relations in `Service.lean`) admission happens by
   `Nats.Service.Session.step` at the connection worker's request-admission

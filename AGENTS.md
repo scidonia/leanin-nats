@@ -42,7 +42,10 @@ selectors, the dispatch `ar`, `ha`, `hc`, `hb`, `hw`, `hf`, `hq`, `hd` and `ec`
 selectors,
 and the broker-backed JetStream driver's selectors (`c1`–`c6`, `c7a`, `c7b`,
 `c8`, `c9`, `kv`, `object`, `flow`, `try-next`, `pull`, `push`, `broker`) run
-by default.
+by default. The compiled-machine capability selectors `handler-publish`,
+`handler-await` and `handler-http` are named commands on the service driver
+outside that default gate loop, because `scripts/check.sh` is not edited; they
+are pinned by C14–C16 in `packages/transport-leanin/tests/L4-machine-handler.contract.md`.
 The slow set holds its channel and client TLS and `wss://` selectors, the
 service `tls` selector and the channel `wsf` framing probe: they generate
 certificates or start real brokers or test-controlled loopback peers, so
@@ -111,9 +114,19 @@ the `tcp` client contract also drives grouped delivery through
 five service entry points (`start`, `startMachine`, `startWildcard`,
 `startQueueGroup`, `startMachineQueueGroup`) are present, with the `service`,
 `machine`, `drain`, `failure`, `wildcard`, `overlap`, `service-handle`, `tls`,
-`c2`, `service-without-hp4`, `wconn` and `topology` selectors. The `service`
+`c2`, `service-without-hp4`, `wconn`, `topology`, `handler-publish`,
+`handler-await` and `handler-http` selectors. The `service`
 selector covers handler publishing for the IO `start` and `startQueueGroup`
-routes via `packages/transport-leanin/tests/L4-service.contract.md`. Each route
+routes via `packages/transport-leanin/tests/L4-service.contract.md`; the
+compatibility fallback for those IO routes is their deferred FIFO
+`respondWithPublish`. The compiled-machine selectors `handler-publish`,
+`handler-await` and `handler-http` cover C14–C16 in
+`packages/transport-leanin/tests/L4-machine-handler.contract.md`: true-during
+`Capability.publish` and typed submit refusal, awaited `Capability.request`
+with lane locality and two-worker drain, and a real `sc-http-lean` exchange
+through the supplied `HttpPool` with typed exchange failures. They are named
+commands on the service driver outside the default gate loop, because
+`scripts/check.sh` is not edited. Each route
 takes a `Service` handle created by `Connection.service` and registers durable
 subscriptions on that service handle's worker connection over `tcp` or `tls`,
 and `ws` and `wss` are refused with `ConnectionError.unsupportedScheme` and
@@ -125,9 +138,9 @@ topology by `topology`, worker-bound pull take/ack refusal by `pull-worker`, and
 end-to-end per-subscription ordering by `hd`. The focused, non-default
 `worker-source`, `pull-worker`, `hoff`, `shared`, `hoff-owner`, `hoff-destroy`,
 `pull-close`, `return-queued`, `compiled-loop` and `compiled-local` selectors
-and the service `wildcard`, `overlap`, `c2`, `service-without-hp4`, `wconn`
-and `topology` selectors live in the
-package README and contracts; `compiled-loop` evaluates ten relations over the
+and the service `wildcard`, `overlap`, `c2`, `service-without-hp4`, `wconn`,
+`topology`, `handler-publish`, `handler-await` and `handler-http` selectors
+live in the package README and contracts; `compiled-loop` evaluates ten relations over the
 elaborated `NatsTransport.LeanIn.Dispatch` module environment rather than
 source text, and `compiled-local` evaluates six relations over `Dispatch.lean`
 source. The former `hoff-source` and `cleanup-fault`
@@ -215,7 +228,9 @@ says which instrument produced it.
   dead-letter examples' builds and JQ1, PW1/PW1-CAP, SM1–SM7 and JDP1–JDP3), and
   the LeanIn package's explicit contract drivers and default selectors; LeanIn's
   channel and client TLS/`wss://` selectors, service `tls` and channel `wsf` are
-  the slow set under `scripts/check-slow.sh`; `nix flake check` builds the
+  the slow set under `scripts/check-slow.sh`; the three compiled-machine
+  capability selectors `handler-publish`, `handler-await` and `handler-http` are
+  named commands on the service driver outside both gate loops; `nix flake check` builds the
   packages, example builds and the pure checks in a sandbox and prints `skipped`
   for each live step, while the live example scenarios run in the workspace gate
   (the check workflow runs it too).

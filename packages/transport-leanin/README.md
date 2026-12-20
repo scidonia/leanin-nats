@@ -23,7 +23,8 @@ handle still accept all four).
 | `NatsTransport/LeanIn/WebSocket.lean` | the WebSocket session over a LeanIn transport: the shared handshake, response-head parsing, frames, message reassembly and bounds, and the Socket-pattern byte-stream view (`read?`, `readWith?`, `write`, `flush`, `peerCloseInfo?`, `stream`) over the same client |
 | `NatsTransport/LeanIn/Connection.lean` | the public worker connection owner: `Connection.Config`, `ConnectionError`, `ReconnectStatus`/`ReconnectEvent`, `startOn`, lifecycle operations, `Connection.Testing`, the program-owned registry (`closeAll`/`drainAll`), and the transport-internal bridge for the handles |
 | `NatsTransport/LeanIn/Client.lean` | the short-lived worker-bound client handle: `Client.Config` defaults, `Connection.client`, the sealed `Client` and `Subscription` types, forwarded operations with default merge/prefix/timeout/options, and per-handle close isolation |
-| `NatsTransport/LeanIn/Service.lean` | the short-lived worker-bound service handle: `Service.Config`, `Connection.service`, the five routes taking a `Service`, registration and queued-publication defaults, `Service.drain`/`Service.close`, and the sealed `Responder` |
+| `NatsTransport/LeanIn/Service.lean` | the short-lived worker-bound service handle: `Service.Config`, `Connection.service`, the five routes taking a `Service`, registration and queued-publication defaults, `Service.capability`, `Service.drain`/`Service.close`, and the sealed `Responder` |
+| `NatsTransport/LeanIn/Handler.lean` | the service handler values: `Reply`/`ioHandler`, the opaque `Capability` environment with read-only accessors `push`/`client`/`http`/`clock` and awaitable lane-bound operations `publish`/`request`/`httpSend`/`currentOwnerLane?`, the supplied `HttpPool` seam and typed `HttpExchangeError`, and the compiled-machine adapter `Machine`/`MachineHandler`/`machineHandler` |
 | `NatsTransport/LeanIn/Dispatch.lean` | the worker connection engine (one born-pinned connection per worker over `Runtime.connectPinned`, its long-lived body and spawned reader compiled `PinnedConn`-carried `async def` machines with `PinnedConn.recvAsync`/`sendAsync` awaits, compiled local-dispatch `async def` machines, carrier adapter over the same connection for all four schemes, session state, reconnect and handler runtime), the retained bounded `Handoff` primitive, and the `Episode`/`PullSubscription` facade with read-only subscription observation |
 | `NatsTransportLeanInTest/` | the loopback TCP smoke, the controlled peers and fixtures, and the five non-default contract drivers: channel, client, service, dispatch and JetStream |
 | `tests/` | the channel, client, service, dispatch and JetStream contracts, one file per carrier or lifecycle family where it applies |
@@ -894,6 +895,61 @@ selector's topology scenario drives `startMachineQueueGroup` with one explicit
 group over two distinct subjects and reads each `SUB`'s group from the broker
 trace.
 
+**The machine's capability environment.** A compiled machine receives its
+application-supplied `Env` on the existing `(Unit) → push → Env → payload →
+headers → accepted → Completion → IO Unit` shape. `Service.Capability` is an
+opaque wrapper over a private implementation, with read-only accessors
+`Capability.push`, `Capability.client`, `Capability.http` and `Capability.clock`
+and the binding primitive `Capability.bind`; applications construct one through
+effectful `Service.capability (handle : Service)
+(push : LeanIn.Task.Item → BaseIO Unit) (clock : LeanIn.Runtime.Clock)
+(http : HttpPool := HttpPool.unavailable) : LeanIn.Task.EAsync ConnectionError
+Capability`, which verifies the calling worker lane against the handle's
+connection and refuses a closed handle before binding the handle's
+`Service.client` handle, the supplied push, clock and HTTP pool, and the calling
+worker-lane context. An unbound or foreign lane or a closed handle returns the
+typed `ConnectionError` before any capability exists. `Capability.publish`,
+`Capability.request`, `Capability.httpSend` and `Capability.currentOwnerLane?`
+are awaited through `LeanIn.Async.awaitOp cap.push`; each steps its operation
+under a fresh context derived from the captured worker-lane context (owner-lane
+identity restored, fresh cancellation token, empty local state), so
+`Client.ensureOpen` and the connection's worker check see the service worker
+lane; without a captured lane the typed refusal (`ConnectionError.workerUnbound`
+for publish/request, `HttpExchangeError.unavailable` for HTTP, `none` for the
+lane probe) is returned instead of stepping the operation. `HttpPool` is the
+application-supplied seam `send : Http.Request → LeanIn.Task.EAsync
+HttpExchangeError Http.Response`; `HttpPool.unavailable` refuses with
+`HttpExchangeError.unavailable`, and `HttpExchangeError` carries `.unavailable`,
+`.transport detail` and `.protocol detail`.
+
+`Capability.publish` and `Capability.request` run on the service handle's worker
+connection through `Service.client`, so a handler-side publication or request
+uses the same responder connection as the service registration and makes no
+cross-worker hop. A publish awaited by the handler is true during handler
+execution: the write is awaited before the handler returns its `Answer`, so a
+peer observes the published bytes while the handler is still held, and the
+answer is written afterwards by the route's existing ordered completion; a
+local submit refusal returns a typed `ConnectionError` value that can condition
+the handler's answer while the connection keeps serving. An awaited request
+returns the peer's reply or a typed `ConnectionError`/`Nats.RequestResult`
+outcome to the handler, and a handler that raises after an await reports one
+fault on the route's fault queue, read through `Responder.nextFault` with the
+handler error's text, `the service handler failed: <error>`, while the
+subscription and connection keep serving. `Capability.httpSend` routes one HTTP
+request through the supplied `HttpPool` on the application's own HTTP carrier,
+independent of the NATS connection; its continuation resumes on the handler's
+worker lane and the answer is written on the NATS worker connection. The
+focused `handler-publish`, `handler-await` and `handler-http` selectors pin
+these behaviors against one real loopback `nats-server` 2.15.3, and the HTTP
+selector additionally observes a real `sc-http-lean` `Http.H1`/`Http.Wire`
+exchange over a direct LeanIn TCP connection (`LeanIn.Net.Tcp.connectHost` and
+`Runtime.Conn.send`/`recv`) against a loopback HTTP/1.1 peer on its own
+`Runtime.Listener` — not a general HTTP server claim. The IO routes' `respondWithPublish` deferred FIFO (`PublishQueue`,
+`PublishingReply`, `exactIoRoute.takeQueued`) remains unchanged as the
+compatibility fallback, while the machine route's `exactMachineRoute.takeQueued`
+remains empty; `Capability.publish` is the machine route's true-during
+publication path, with no second publication model.
+
 Handler-publish behavior for the IO `start` and `startQueueGroup` routes is
 covered by `L4-service.contract.md`; wildcard routing and overlap by the
 `wildcard` and `overlap` selectors, service direct TLS by the slow `tls`
@@ -901,8 +957,11 @@ selector, one connection per worker with the registration on it by `wconn`, and
 queue-group, fan-out, ordered-service and stopped-worker topology by `topology`.
 The service driver's selectors are `service`, `machine`, `drain`, `failure`,
 `wildcard`, `overlap`, `service-handle`, `tls`, `c2`, `service-without-hp4`,
-`wconn` and `topology`; `service-without-hp4` runs the service relations without
-HP4; `service-handle` drives the SH1 and SH2 Service-handle scenarios. The
+`wconn`, `topology`, `handler-publish`, `handler-await` and `handler-http`;
+`service-without-hp4` runs the service relations without HP4;
+`service-handle` drives the SH1 and SH2 Service-handle scenarios, and the three
+`handler-*` selectors drive C14–C16 in
+`tests/L4-machine-handler.contract.md`. The
 dispatch driver's selectors are `ar`, `ha`, `hc`, `hb`, `hw`, `hf`, `hq`, `hd`
 and `ec`; they cover ordered delivery across wake boundaries, worker-local
 handler execution and sibling progress, pull queue observation and ordering,
@@ -1025,11 +1084,17 @@ before building and running.
 
 The service driver's selectors are `service`, `machine`, `drain`, `failure`,
 `wildcard`, `overlap`, `service-handle`, `tls`, `c2`, `service-without-hp4`,
-`wconn` and `topology`. The `service-handle` selector drives the SH1 and SH2
+`wconn`, `topology`, `handler-publish`, `handler-await` and `handler-http`.
+The `service-handle` selector drives the SH1 and SH2
 Service-handle scenarios: per-handle defaults, registration options and
 queue-group default, queued-publication defaults, worker-bound creation and
 operations, one connection per worker, and `Service.drain`/`Service.close`
-isolation. The `tls` selector drives public `Service.start`, `Client.request`,
+isolation. The `handler-publish`, `handler-await` and `handler-http` selectors
+drive C14–C16 in `tests/L4-machine-handler.contract.md`: true-during
+`Capability.publish` and typed submit refusal, awaited `Capability.request`
+with lane locality and two-worker drain, and a real `sc-http-lean` exchange
+through the supplied `HttpPool` with typed exchange failures. The `tls`
+selector drives public `Service.start`, `Client.request`,
 `Responder.drain` and `Connection.close` over verified direct TLS against a
 run-generated certificate (TLS7); `wconn` drives WC1 (one connection per worker
 with the registration on it) and `topology` drives WC3a–WC3d (queue-group load
@@ -1041,6 +1106,9 @@ commands, from the repository root:
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-service'
 LEAN_NUM_THREADS=2 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-service service'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-service machine'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-service handler-publish'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-service handler-await'
+nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-service handler-http'
 LEAN_NUM_THREADS=2 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-service drain'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-service failure'
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-service service-handle'
@@ -1192,7 +1260,13 @@ that skips verification.
   (prefixed when the service configures a subject prefix) with no explicit
   queue-group parameter; the no-group routes use the service handle's
   `queueGroup` default when set. Handler publishing on the IO `start`
-  and `startQueueGroup` routes is covered by `L4-service.contract.md`; one
+  and `startQueueGroup` routes is covered by `L4-service.contract.md`; the
+  compatibility fallback for those IO routes is their deferred FIFO
+  `respondWithPublish`, while a compiled machine handler publishes true-during
+  through `Capability.publish` on its worker-bound `Service.client` handle,
+  awaits `Capability.request` on the same connection, and runs a supplied
+  `HttpPool` exchange through `Capability.httpSend` (C14–C16 in
+  `tests/L4-machine-handler.contract.md`); one
   connection per worker and the service topology are pinned by the service
   driver's `wconn` and `topology` selectors, and fault scoping, queue-group
   distribution and end-to-end per-subscription ordering by the dispatch driver's
@@ -1205,19 +1279,25 @@ that skips verification.
   dispatch module environment and `compiled-local` six relations over
   `Dispatch.lean` source. The service driver's selectors
   are `service`, `machine`, `drain`, `failure`, `wildcard`, `overlap`,
-  `service-handle`, `tls`, `c2`, `service-without-hp4`, `wconn` and `topology`;
-  the gate runs `service`, `machine`, `drain`, `failure` and `service-handle`
-  by default and `tls` in the slow set. `wconn`, `topology`, `wildcard`,
-  `overlap`, `c2` and `service-without-hp4` are focused additions not in that
-  default list. The dispatch driver's selectors `ar`, `ha`, `hc`, `hb`, `hw`,
-  `hf`, `hq`, `hd` and `ec` run by default; the ten focused additions above
-  are not wired into that default list. The JetStream transport adapter
-  (`NatsTransport/LeanIn/JetStream.lean`) provides `publishWithAck` and
-  `submit`. Key-value and object/object-chunk are reached only through the
-  test-local hosts and brokers in
+  `service-handle`, `tls`, `c2`, `service-without-hp4`, `wconn`, `topology`,
+  `handler-publish`, `handler-await` and `handler-http`; the gate runs
+  `service`, `machine`, `drain`, `failure` and `service-handle` by default and
+  `tls` in the slow set. `wconn`, `topology`, `wildcard`, `overlap`, `c2`,
+  `service-without-hp4` and the three `handler-*` selectors are focused
+  additions not in that default list. The dispatch driver's selectors `ar`,
+  `ha`, `hc`, `hb`, `hw`, `hf`, `hq`, `hd` and `ec` run by default; the ten
+  focused additions above are not wired into that default list. The JetStream
+  transport adapter (`NatsTransport/LeanIn/JetStream.lean`) provides
+  `publishWithAck` and `submit`. Key-value and object/object-chunk are reached
+  only through the test-local hosts and brokers in
   `NatsTransportLeanInTest/ContractJetStream.lean`, not through a package host,
-  broker or route. Handler request/reply remains unclaimed on this pin, tracked
-  by leanin#73.
+  broker or route. A compiled machine handler's `Capability.publish`,
+  `Capability.request` and `Capability.httpSend` are observed by the focused
+  `handler-publish`, `handler-await` and `handler-http` selectors against one
+  loopback `nats-server` 2.15.3 and, for the HTTP exchange, a loopback HTTP/1.1
+  peer on its own `Runtime.Listener` reached over a direct LeanIn TCP
+  connection; they are not a claim about another broker, a general HTTP server,
+  a proxy or a network outside loopback.
 - `scripts/check.sh` builds the five contract drivers and runs the plain TCP
   and WebSocket channel selectors, the client's `tcp`, `ws`, `lifecycle`,
   `errors`, `cross-call`, `released-loop`, `connection-handle` and
@@ -1235,10 +1315,12 @@ that skips verification.
   `tests/L5-client-reconnect-replay.contract.md` and
   `tests/L6-client-reconnect-controls.contract.md`. The client's `worker-local`,
   `worker-reconnect` and `worker-carriers` selectors and the service's `wconn`,
-  `topology`, `wildcard`, `overlap`, `c2` and `service-without-hp4` selectors
+  `topology`, `wildcard`, `overlap`, `c2`, `service-without-hp4`,
+  `handler-publish`, `handler-await` and `handler-http` selectors
   are also focused additions not in that default list, with focused commands in
   `tests/L2-client-tcp.contract.md`, `tests/L5-client-reconnect-replay.contract.md`,
-  `tests/L2-client-tls.contract.md` and `tests/L4-service.contract.md`. The
+  `tests/L2-client-tls.contract.md`, `tests/L4-service.contract.md` and
+  `tests/L4-machine-handler.contract.md`. The
   dispatch driver's focused `hoff`,
   `shared`, `worker-source`, `pull-worker`, `hoff-owner`, `hoff-destroy`,
   `pull-close`, `return-queued`, `compiled-loop` and `compiled-local` selectors

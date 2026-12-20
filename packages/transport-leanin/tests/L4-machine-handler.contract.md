@@ -126,18 +126,18 @@ constant.
   the machine fixture to the core service model; this part is read from the
   source and claims no runtime behaviour of its own.
 - **Given:** `MachineHandler` pairs a core `Nats.Service.Handler` with the
-  machine's `run` at that handler's contract (`Handler.lean:103-111`); the
+  machine's `run` at that handler's contract (`Handler.lean:241-245`); the
   machine's runner receives the accepted proof and its final parameter is
   `LeanIn.Async.Completion (Nats.Service.Answer handler.contract payload)`
-  (`Handler.lean:88-101`); admission pairs the exact scheduled `Pending` with the
+  (`Handler.lean:222-235`); admission pairs the exact scheduled `Pending` with the
   bundle whose handler the session used and a real equality
-  `pending.handler = bundle.handler` (`Handler.lean:113-126`;
+  `pending.handler = bundle.handler` (`Handler.lean:247-260`;
   `Service.lean:693-757`, `Service.lean:748`); `MachineHandler.lean:51-65`, `97-112` defines the concrete
   contract, the external `async def` at that contract, and the bundle.
 - **Then:** `machineHandler` builds the machine's completion at
   `request.bundle.handler.contract`, and when the machine returns its typed
   answer the boundary returns a `Reply` carrying the same `Pending` with the
-  answer rewritten along `handler_eq` (`Handler.lean:128-149`); the responder
+  answer rewritten along `handler_eq` (`Handler.lean:270-281`); the responder
   publishes only through `Nats.Service.Session.completeWith service
   current.state reply.pending reply.answer` (`Service.lean:618`);
   `startMachine` takes the `Service` handle and builds the core service from
