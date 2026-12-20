@@ -3,8 +3,10 @@
 This contract covers failure reporting from the public `IO` `start` route:
 `Nats.Transport.LeanIn.Service.start` and `startQueueGroup` run through
 `publishingHandler`/`Handler.respondWithPublish`; failures are observed through `Responder.nextFault` and
-`Responder.drain`, and the route's refusal of a `ws://` or `wss://` client
-configuration is observed as the typed `ConnectionError.unsupportedScheme` return.
+`Responder.drain`, and the service routes' WebSocket carriers are served
+instead of refused: all five public route entries answer a caller's request
+over a loopback `ws://` websocket listener (C13) and over a loopback `wss://`
+TLS websocket listener whose certificate the run generated (WS2).
 Each handler and publication scenario starts its responder and caller
 connections with client handles on distinct worker lanes with `Connection.startOn`
 and each lane's executor, and creates a `Service` handle over the responder
@@ -15,11 +17,16 @@ dedicated responder episode connection. The handler and publication scenarios
 run against a real loopback `nats-server` 2.15.3 with distinct responder and
 caller clients: a handler that raises, and a
 handler whose answer exceeds the broker's advertised payload limit so the
-LeanIn client session refuses to publish it. The scheme-refusal scenario runs no
-broker or peer: the service routes serve `tcp://` and `tls://` endpoints, and a
-`ws://` or `wss://` client configuration is refused before any resolution or
-connection. The compiled-machine route is not under test here; this contract
-exercises only the `IO` compatibility route.
+LeanIn client session refuses to publish it. The C13 and WS2 route scenarios
+each run a real loopback `nats-server` 2.15.3 whose websocket listener the OS
+bound: C13 configures `websocket { host: "127.0.0.1", port: -1, no_tls: true }`
+and WS2 configures a websocket listener with a run-generated certificate and
+key whose loopback address the caller trusts through `caFile`. Each of the five
+routes runs in its own sub-run with fresh responder and caller worker lanes and
+closes both connections at the end. The handler-failure and publication-failure
+scenarios exercise only the `IO` compatibility route; the C13 and WS2 route
+scenarios also exercise the machine route through the existing
+`MachineHandler.bundle` fixture.
 
 Each broker scenario first completes an in-limit control request through the
 same trace detector used on the failing request, so an absent response on the
@@ -45,24 +52,31 @@ the trace. `Responder.nextFault` is read through its public route within a
 a missing fault or an unsettled drain is reported as the failed relation, not
 as a hung run, and the caller's own request deadline is 5,000 ms.
 
-The service route's scheme dispatch is the boundary under contract. At the
-dependency-adoption revision `7fd1402`, `endpointOf` occurs zero times in
-`NatsTransport/LeanIn/Service.lean` and the service route has no scheme
-dispatch; the client layer already connects all four schemes and reports its
-refusals through `ConnectionError`'s typed constructors, so the refusal's typed
-error vocabulary and scheme handling exist at the client boundary while the
-service-route dispatch is new. The `tls` selector drives the same public `Service.start` route over a
-`Service` handle on `Endpoint.tls` and binds its typed start and connection
-observations on the TLS broker's trace, exercising the typed-start detector on
-a dispatched scheme on the current bytes.
+The service routes' public entry points are the boundary under contract: the
+typed public start result of `Service.start`, `startMachine`,
+`startQueueGroup`, `startMachineQueueGroup` and `startWildcard`, and the
+caller's parsed `Client.request` answer payload and headers over the loopback
+websocket listener. Each start relation binds the returned responder and the
+exact answer bytes and header block its handler fixture produces; the five
+answer-bearing relations are the affirmative detector control in the same run,
+showing that the public request/reply and answer-byte detector observes answers
+over that listener when a route serves, so a failed start relation is not
+inferred from silence. The `ws-no-unsupported-scheme` and
+`wss-no-unsupported-scheme` relations check that none of the five typed start
+results is `ConnectionError.unsupportedScheme`. The `tls` selector also drives
+the same public `Service.start` route over a `Service` handle on `Endpoint.tls`
+in TLS7 and binds its typed start and connection observations on the TLS
+broker's trace.
 
 The driver is `NatsTransportLeanInTest.ContractService`, built as the
 non-default `nats-transport-leanin-contract-service` target. The `failure`
-selector runs the two broker scenarios, each against its own broker, and the
-scheme-refusal scenario, which runs no broker or peer and reserves a closed
-loopback port for each sub-run; it prints one `SERVICE|<relation>|PASS|…` or
-`SERVICE|<relation>|FAIL|…` line per relation, followed by
-`SERVICE|result|PASS|failure` or `SERVICE|result|FAIL|failure`. It exits `0`
+selector runs the handler-failure and publication-failure scenarios, each
+against its own broker, and the C13 ws service route scenario against a
+loopback websocket broker; the `tls` selector runs TLS7 and the WS2 wss service
+route scenario against a loopback TLS websocket broker. The driver prints one
+`SERVICE|<relation>|PASS|…` or `SERVICE|<relation>|FAIL|…` line per relation,
+followed by `SERVICE|result|PASS|failure` or `SERVICE|result|FAIL|failure`
+(`tls` for the slow selector). It exits `0`
 when every relation holds, `1` when a relation fails, and `2` when the run
 could not reach its observations — a missing or non-2.15.3 broker, a temporary
 directory, a child process, or a runtime-loop failure. No broker outlives the
@@ -72,7 +86,8 @@ Focused runs, from the repository root:
 
 ```sh
 nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transport-leanin-contract-service'
-nix develop -c bash -c 'cd packages/transport-leanin && timeout 60 lake env ./.lake/build/bin/nats-transport-leanin-contract-service failure'
+nix develop -c bash -c 'cd packages/transport-leanin && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-service failure'
+nix develop -c bash -c 'cd packages/transport-leanin && timeout 180 lake env ./.lake/build/bin/nats-transport-leanin-contract-service tls'
 ```
 
 ## C11 — raising handlers report their failures, answer nothing, and release drain
@@ -233,53 +248,150 @@ its own 13-byte answer, shows that detector observes a publication in this run
 when one is made. The refusal is the client session's check against the limit
 the greeting advertised, so the scenario claims no broker-side rejection.
 
-## C13 — a ws or wss client configuration is refused with its typed scheme and no responder
+## C13 — a ws service route serves all five entry points over a loopback websocket listener instead of refusing the scheme
 
-- **Actor:** a NATS application that starts a public connection with a client
-  handle configured for a `ws://` endpoint (first sub-run) and then a second
-  public connection with a client handle configured for a `wss://` endpoint
-  (second sub-run) through public `Nats.Transport.LeanIn.Connection.startOn` on
-  a worker lane against a reserved closed loopback port with
-  `retryOnFailedConnect := true`, creates a `Service` handle over that
-  connection with `Connection.service` and calls public
-  `Nats.Transport.LeanIn.Service.start` on that handle for one exact subject
-  key with the route's empty service, and closes that connection through public
-  `Connection.close`.
-- **Boundary:** the public service route's scheme dispatch at
-  `Nats.Transport.LeanIn.Service.start`, taking the endpoint from the connection
-  configuration supplied to that connection's public `Connection.startOn`. No broker or
-  loopback peer runs in either sub-run: the reserved port has no listener, and
-  the retry-enabled connection returns in its reconnecting state with no
-  established connection, so the service route has no connection to make
-  before or during the refusal. The scheme dispatch is observable only through
-  the public start result; no internal dispatch structure is read.
-- **Given:** each sub-run reserves an OS-selected loopback port whose listener
-  is closed before the client starts; the client configuration names that port
-  with the sub-run's own scheme (`ws://` or `wss://`), `connectTimeoutMs :=
-  5000`, `retryOnFailedConnect := true`, a fixed `reconnectWaitMs := 60000`
-  with zero jitter, and no credential; the service route is given the empty
-  service and one exact subject key; the refused start must return no responder
-  within the run.
-- **When:** the public connection starts and hands back its live reconnecting
-  connection with a client handle; the application creates a `Service` handle
-  over that connection with `Connection.service` and calls public
-  `Service.start` on that handle for the exact subject key; then closes the
-  connection through public `Connection.close`.
-- **Then:** the `ws://` sub-run's `Service.start` returns
-  `ConnectionError.unsupportedScheme "ws"` with no responder
-  (`ws-scheme-refused-typed`); the `wss://` sub-run's `Service.start` returns
-  `ConnectionError.unsupportedScheme "wss"` with no responder
-  (`wss-scheme-refused-typed`). Each relation pattern-matches the typed
-  constructor and its own scheme payload and fails on a responder result or any
-  other `ConnectionError` constructor.
+- **Actor:** a NATS application that starts public responder and caller
+  connections against a loopback `nats-server` 2.15.3 websocket listener with
+  `Connection.startOn` on worker lanes, creates a `Service` handle over the
+  responder connection with `Connection.service`, starts each of the five public
+  routes on it, and issues one public `Client.request` from the caller on the
+  same broker.
+- **Boundary:** the public service route entries `Service.start`,
+  `Service.startMachine`, `Service.startQueueGroup`,
+  `Service.startMachineQueueGroup` and `Service.startWildcard` over
+  `Endpoint.ws "127.0.0.1" port "/" 65536`, plus the public caller request/reply
+  through the same loopback websocket listener. No internal dispatch or read
+  structure is read; the observation is the typed public start result and the
+  caller's parsed answer payload and headers.
+- **Given:** a freshly started loopback `nats-server` 2.15.3 configured with
+  `host: "127.0.0.1"`, `port: -1`, `debug: true`, `trace: true`, `log_file`,
+  and `websocket { host: "127.0.0.1", port: -1, no_tls: true }`; its port is
+  read from the `.ports` file marker `ws://127.0.0.1:`. Each route sub-run
+  starts its own responder and caller worker lanes with `Connection.startOn`
+  configured for `.ws "127.0.0.1" port "/" 65536` with a 5,000-ms connect
+  deadline, and closes both connections at the end. `Service.start` and
+  `startQueueGroup` use the exact-subject `service calls` handler with
+  `answerHeaders` and `request ++ answerSuffix`, and `startQueueGroup` uses a
+  fixed nonempty group; `startMachine` and `startMachineQueueGroup` use the
+  existing `MachineHandler.bundle` with its driver-controlled harness clock and
+  gate released so the machine returns the proof-carrying
+  `MachineHandler.expectedAnswer` and `MachineHandler.answerHeaders`, and the
+  grouped route uses a fixed nonempty group; `startWildcard` uses the existing
+  `wildcardService` (`a.*` and `b.*`) with request subject `a.example` and
+  answer `wildcardMatchedResponse` and no header block.
+- **When:** for each of the five route entries in a separate sub-run on the same
+  websocket broker, the application starts the route on a `Service` handle over
+  the ws responder connection, waits for the route's typed start result, and
+  (when it started) issues one public `Client.request` on the caller connection
+  for the route's subject and payload with a finite 5,000-ms deadline, then
+  closes the caller and responder connections.
+- **Then:** the relations, named as the rows printed by the `failure` selector,
+  are: `ws-start-serves` — public `Service.start` returns `.ok responder`
+  (pattern-matched, not `.error`), and the caller's public request receives
+  exactly `expectedAnswer` bytes with `answerHeaders`; `ws-start-machine-serves`
+  — public `Service.startMachine` returns `.ok responder` and the caller's
+  request receives exactly `MachineHandler.expectedAnswer` with
+  `MachineHandler.answerHeaders`; `ws-start-queue-group-serves` — public
+  `Service.startQueueGroup` with a fixed nonempty group returns `.ok responder`
+  and the caller's request receives exactly `expectedAnswer` with
+  `answerHeaders`; `ws-start-machine-queue-group-serves` — public
+  `Service.startMachineQueueGroup` with a fixed nonempty group returns
+  `.ok responder` and the caller's request receives exactly
+  `MachineHandler.expectedAnswer` with `MachineHandler.answerHeaders`;
+  `ws-start-wildcard-serves` — public `Service.startWildcard` returns
+  `.ok responder` and the caller's request on `a.example` receives exactly
+  `wildcardMatchedResponse` bytes and no header block; and
+  `ws-no-unsupported-scheme` — none of the five public route start results is
+  `.error (.unsupportedScheme _)`. The five answer-bearing relations are the
+  affirmative detector control in the same run: they prove the public
+  request/reply and answer-byte detector observes answers over the ws listener
+  when the route serves, so a failed start relation is not inferred from
+  silence.
 
-**Why:** the documentation advertises that the service routes serve `tcp://`
-and `tls://` while `ws://` and `wss://` return `ConnectionError.unsupportedScheme`;
-without a contract on that route, a client configured over either WebSocket
-scheme would fall into some other path or serve over the scheme unnoticed.
-Binding the exact typed constructor and the scheme payload to the absence of a
-responder makes a wrong scheme, a message-only refusal, or a route that started
-serving distinguishable. The retry-enabled client against a closed loopback
-port makes the refusal observable with no broker or peer and no established
-connection, so the observation rests on the service route's scheme dispatch
-rather than on any server reply.
+**Why:** the service routes promise to start and serve over the worker
+connection's carrier for all five public entry points, and a `ws://` endpoint
+must no longer be refused as an unsupported scheme. Binding each typed start
+(result `.ok responder`, not `.error`) and its exact answer bytes and header
+block to the same-run public request/reply makes a route that refuses the
+scheme, starts without registering, or answers with the wrong bytes or block
+distinguishable; the five answer-bearing relations are the affirmative detector
+control, and the no-unsupported-scheme relation catches a remaining typed
+refusal even if a different failure replaces it. The loopback broker's OS-bound
+websocket listener keeps the observation local and bounded, with no network
+outside loopback.
+
+## WS2 — a wss service route serves all five entry points over a loopback TLS websocket listener instead of refusing the scheme
+
+- **Actor:** a NATS application that starts public responder and caller
+  connections against a loopback `nats-server` 2.15.3 TLS websocket listener
+  with `Connection.startOn` on worker lanes, creates a `Service` handle over the
+  responder connection with `Connection.service`, starts each of the five
+  public routes on it, and issues one public `Client.request` from the caller on
+  the same broker.
+- **Boundary:** the public service route entries `Service.start`,
+  `Service.startMachine`, `Service.startQueueGroup`,
+  `Service.startMachineQueueGroup` and `Service.startWildcard` over
+  `Endpoint.wss "127.0.0.1" port { caFile := some caFile } "/" 65536`, plus the
+  public caller request/reply through the same loopback TLS websocket listener.
+  No internal dispatch or read structure is read; the observation is the typed
+  public start result and the caller's parsed answer payload and headers.
+- **Given:** a freshly started loopback `nats-server` 2.15.3 whose websocket
+  listener uses a run-generated RSA-2048 self-signed certificate with
+  `/CN=127.0.0.1` and `subjectAltName=IP:127.0.0.1`, configured with
+  `host: "127.0.0.1"`, `port: -1`, `debug: true`, `trace: true`, `log_file`,
+  and `websocket { host: "127.0.0.1", port: -1, tls { cert_file, key_file } }`;
+  its port is read from the `.ports` file marker `wss://127.0.0.1:`. Each route
+  sub-run starts its own responder and caller worker lanes with
+  `Connection.startOn` configured for
+  `.wss "127.0.0.1" port { caFile := some caFile } "/" 65536` with a 5,000-ms
+  connect deadline, and closes both connections at the end. `Service.start` and
+  `startQueueGroup` use the exact-subject `service calls` handler with
+  `answerHeaders` and `request ++ answerSuffix`, and `startQueueGroup` uses a
+  fixed nonempty group; `startMachine` and `startMachineQueueGroup` use the
+  existing `MachineHandler.bundle` with its driver-controlled harness clock and
+  gate released so the machine returns the proof-carrying
+  `MachineHandler.expectedAnswer` and `MachineHandler.answerHeaders`, and the
+  grouped route uses a fixed nonempty group; `startWildcard` uses the existing
+  `wildcardService` (`a.*` and `b.*`) with request subject `a.example` and
+  answer `wildcardMatchedResponse` and no header block.
+- **When:** for each of the five route entries in a separate sub-run on the same
+  TLS websocket broker, the application starts the route on a `Service` handle
+  over the wss responder connection, waits for the route's typed start result,
+  and (when it started) issues one public `Client.request` on the caller
+  connection for the route's subject and payload with a finite 5,000-ms
+  deadline, then closes the caller and responder connections.
+- **Then:** the relations, named as the rows printed by the `tls` selector and
+  added after the unchanged TLS7 rows, are: `wss-start-serves` — public
+  `Service.start` returns `.ok responder` (pattern-matched, not `.error`), and
+  the caller's public request receives exactly `expectedAnswer` bytes with
+  `answerHeaders`; `wss-start-machine-serves` — public `Service.startMachine`
+  returns `.ok responder` and the caller's request receives exactly
+  `MachineHandler.expectedAnswer` with `MachineHandler.answerHeaders`;
+  `wss-start-queue-group-serves` — public `Service.startQueueGroup` with a
+  fixed nonempty group returns `.ok responder` and the caller's request
+  receives exactly `expectedAnswer` with `answerHeaders`;
+  `wss-start-machine-queue-group-serves` — public
+  `Service.startMachineQueueGroup` with a fixed nonempty group returns
+  `.ok responder` and the caller's request receives exactly
+  `MachineHandler.expectedAnswer` with `MachineHandler.answerHeaders`;
+  `wss-start-wildcard-serves` — public `Service.startWildcard` returns
+  `.ok responder` and the caller's request on `a.example` receives exactly
+  `wildcardMatchedResponse` bytes and no header block; and
+  `wss-no-unsupported-scheme` — none of the five public route start results is
+  `.error (.unsupportedScheme _)`. The five answer-bearing relations are the
+  affirmative detector control in the same run: they prove the public
+  request/reply and answer-byte detector observes answers over the wss listener
+  when the route serves, so a failed start relation is not inferred from
+  silence.
+
+**Why:** the service routes promise to start and serve over the worker
+connection's carrier for all five public entry points, and a verified `wss://`
+endpoint must no longer be refused as an unsupported scheme. Binding each typed
+start (result `.ok responder`, not `.error`) and its exact answer bytes and
+header block to the same-run public request/reply makes a route that refuses
+the scheme, starts without registering, or answers with the wrong bytes or
+block distinguishable; the five answer-bearing relations are the affirmative
+detector control, and the no-unsupported-scheme relation catches a remaining
+typed refusal even if a different failure replaces it. The run-generated
+certificate and trust anchor keep the TLS websocket listener local and the
+observation bounded, with no network outside loopback.

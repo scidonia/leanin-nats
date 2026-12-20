@@ -47,13 +47,15 @@ by default. The compiled-machine capability selectors `handler-publish`,
 outside that default gate loop, because `scripts/check.sh` is not edited; they
 are pinned by C14–C16 in `packages/transport-leanin/tests/L4-machine-handler.contract.md`.
 The slow set holds its channel and client TLS and `wss://` selectors, the
-service `tls` selector and the channel `wsf` framing probe: they generate
+service `tls` selector (TLS7 plus the WS2 wss service routes) and the channel
+`wsf` framing probe: they generate
 certificates or start real brokers or test-controlled loopback peers, so
 `scripts/check-slow.sh` (or `NATS_LEAN_SLOW=1` with `scripts/check.sh`) runs
 them and the default gate skips them. The LeanIn boundary's observed coverage
 is the channel `tls1`–`tls8`, `wss1`–`wss3` and `wsf` selectors, the client
 `tls`/`wss` selectors including the ported TLS2/3/5/8/9 relations, and the
-service `tls` selector; channel WSS2 passes with the exact TLS refusal
+service `tls` selector (TLS7 plus the WS2 wss service routes); channel WSS2
+passes with the exact TLS refusal
 `the server's certificate chain did not verify`, and the untrusted connection
 receives no Upgrade. The TLS mapping is: TLS2/3/5 kept-as and ported, TLS7
 ported to the service driver, and TLS8/9 ported with the `.transport`
@@ -125,11 +127,15 @@ compatibility fallback for those IO routes is their deferred FIFO
 `Capability.publish` and typed submit refusal, awaited `Capability.request`
 with lane locality and two-worker drain, and a real `sc-http-lean` exchange
 through the supplied `HttpPool` with typed exchange failures. They are named
-commands on the service driver outside that default gate loop. Each route
+commands on the service driver outside that default gate loop. The `failure`
+selector also carries C13, the five service routes over a loopback `ws://`
+websocket listener, and the slow `tls` selector also carries WS2, the same five
+routes over a loopback `wss://` TLS websocket listener, beside the unchanged
+TLS7 rows. Each route
 takes a `Service` handle created by `Connection.service` and registers durable
-subscriptions on that service handle's worker connection over `tcp` or `tls`,
-and `ws` and `wss` are refused with `ConnectionError.unsupportedScheme` and
-deferred for service routes. The package's dispatch driver pins its own surface
+subscriptions on that service handle's worker connection over all four
+carriers — `tcp`, `tls`, `ws` and `wss` — through the per-worker connection
+engine and its socket view. The package's dispatch driver pins its own surface
 with default selectors `ar`, `ha`, `hc`, `hb`, `hw`, `hf`, `hq`, `hd` and `ec`;
 queue-group distribution is pinned by `hq`, per-subscription fault scoping on
 the connection worker by `hf`, one connection per worker by `wconn`, service
@@ -204,7 +210,8 @@ says which instrument produced it.
   same terms. The observed LeanIn boundary coverage is the channel `tls1`–`tls8`
   and `wss1`–`wss3` selectors, the channel `wsf` framing probe, the client
   `tls`/`wss` selectors including the ported TLS2/3/5/8/9 relations, and the
-  service `tls` selector. Channel WSS2 (C11) passes with the exact TLS refusal
+  service `tls` selector (TLS7 plus the WS2 wss service routes). Channel WSS2
+  (C11) passes with the exact TLS refusal
   `the server's certificate chain did not verify`; the untrusted connection
   receives no Upgrade. TLS2/3/5 are kept-as and ported, TLS7 is ported to the
   service driver, and TLS8/9 are ported with the `.transport` nested-cause
@@ -226,7 +233,8 @@ says which instrument produced it.
   example's build and JS1–JS4, and the queue, push-window, service-micro and
   dead-letter examples' builds and JQ1, PW1/PW1-CAP, SM1–SM7 and JDP1–JDP3), and
   the LeanIn package's explicit contract drivers and default selectors; LeanIn's
-  channel and client TLS/`wss://` selectors, service `tls` and channel `wsf` are
+  channel and client TLS/`wss://` selectors, service `tls` (TLS7 plus the WS2
+  wss service routes) and channel `wsf` are
   the slow set under `scripts/check-slow.sh`; the three compiled-machine
   capability selectors `handler-publish`, `handler-await` and `handler-http` are
   named commands on the service driver outside both gate loops; `nix flake check` builds the
