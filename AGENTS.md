@@ -125,8 +125,7 @@ compatibility fallback for those IO routes is their deferred FIFO
 `Capability.publish` and typed submit refusal, awaited `Capability.request`
 with lane locality and two-worker drain, and a real `sc-http-lean` exchange
 through the supplied `HttpPool` with typed exchange failures. They are named
-commands on the service driver outside the default gate loop, because
-`scripts/check.sh` is not edited. Each route
+commands on the service driver outside that default gate loop. Each route
 takes a `Service` handle created by `Connection.service` and registers durable
 subscriptions on that service handle's worker connection over `tcp` or `tls`,
 and `ws` and `wss` are refused with `ConnectionError.unsupportedScheme` and
