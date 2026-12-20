@@ -1080,8 +1080,10 @@ the retained responder's drain and the same client's flush both settled first.
   from owning lanes, unbound contexts and foreign workers, serves and
   requests on one Connection per worker, holds an accepted `respondWithPublish`
   `IO` handler at its admitted-to-handler gate while closing a Service
-  handle, and keeps a live control route whose queued publication is the
-  positive control.
+  handle, holds a dedicated route's prepared `respondWithPublish` handler batch
+  at the post-batch-preparation publication gate while closing that route's
+  Service handle, and keeps a live control route whose queued publication is
+  the positive control.
 - **Boundary:** public `Connection.service`, `Service.start`,
   `Service.startMachine`, `Service.drain`, `Service.close`,
   `Service.client`, `Responder.client`, `Responder.nextFault`,
@@ -1100,7 +1102,12 @@ the retained responder's drain and the same client's flush both settled first.
   `respondWithPublish` `IO` route, with the live control's queued
   publication observed on the parsed peer trace with its exact subject and
   payload before the held route's request is admitted and held at its
-  admitted-to-handler gate for `Service.close`; a drained two-route Service
+  admitted-to-handler gate for `Service.close`; a dedicated Service handle over
+  the same Connection whose `respondWithPublish` handler is started after
+  arming the publication gate, queues a side publication and returns its answer
+  immediately, and is held at the post-batch-preparation publication gate
+  after its batch is prepared and before the owner write while the live control
+  route still serves; a drained two-route Service
   handle with a parked `Responder.nextFault` read on one route's responder;
   and a sibling Client handle subscription with a scripted delivery beside a
   Service handle closed twice.
@@ -1116,7 +1123,9 @@ the retained responder's drain and the same client's flush both settled first.
   `Responder.nextFault` again; closes a handle while its admitted
   `respondWithPublish` `IO` handler is held at the gate, then releases the
   gate so the handler completes and queues its side publication after close;
-  and closes a handle twice.
+  closes the dedicated prepared-batch handle while its batch is held at the
+  publication gate, releases that gate, and issues another request to the live
+  control route; and closes a handle twice.
 - **Then:** the unbound `Connection.service` returns typed `.workerUnbound`
   with no handle while the owning-lane control creates one
   (`sh2-service-create-unbound-refused`); the foreign-worker creation
@@ -1147,13 +1156,22 @@ the retained responder's drain and the same client's flush both settled first.
   message with no connection end and a successful flush
   (`sh2-drain-releases-only-service-registrations`); the live control
   route's queued publication appears on the parsed peer trace with its exact
-  subject and payload and its answer is observed, while `Service.close` on
+  subject and payload, is affirmatively detected by the same
+  `peerPublicationExistsOn` detector the absence checks use, and its answer is
+  observed, while `Service.close` on
   the held admitted `respondWithPublish` handler returns with the route
   registration withdrawn, no held side publication before release, no answer
   publication before or after the gate release, no queued side publication
   for the retired entry after the gate release and a bounded quiet
   observation, the internal client closed and the sibling Client handle and
-  Connection still serving with no end event and a successful flush
+  Connection still serving with no end event and a successful flush; for the
+  dedicated prepared-batch route the publication gate reports entry after the
+  handler queued its side publication, `Service.close` on that handle returns
+  `.ok ()` with the route registration withdrawn and the internal client
+  closed, no side publication and no answer for that retired entry appear on
+  the wire before or after the gate release, the live control route still
+  serves its queued publication and answer after the release, and the final
+  trace carries no retired batch side or answer publication
   (`sh2-close-retires-in-flight-and-releases-only-service-state`); and a
   second `Service.close` on the owning lane returns `.ok ()` while the
   sibling subscription and Connection still serve
@@ -1166,7 +1184,8 @@ the retained responder's drain and the same client's flush both settled first.
   handler's queued side publication after retirement, or ends the neighbour
   Connection, or a second close that fails would each leave the caller with
   a different and unsafe lifecycle. Holding the handler at an observed gate,
-  establishing the live queued-publication detector through the control
+  holding a prepared handler batch at the publication gate before its owner
+  write, establishing the live queued-publication detector through the control
   route, checking the parsed peer registrations and publications, and keeping
   a sibling Client subscription and Connection serving in every same run
   establish both the isolation and the absence of side effects.

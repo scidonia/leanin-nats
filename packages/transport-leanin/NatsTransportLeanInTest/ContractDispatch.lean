@@ -5121,7 +5121,9 @@ private def runWorkerSource : IO UInt32 := do
         "Runtime.connectPinned", "currentOwnerLane?",
         "private structure LaneEntry", "connection : Option Client",
         "private def registerLaneConnection", "private def selectLaneConnection",
-        "selectLaneConnection current", "registerLaneConnection tableId client"]
+        "selectLaneConnection current", "registerLaneConnection tableId client",
+        "publicationAllowed : IO Bool := pure true",
+        "LeanIn.Task.Async.ofIO batch.publicationAllowed"]
     let serviceEntryAnchors := ["Client.registerHandler", "Client.unregisterHandler"]
     let (clientEntryOk, clientEntryDetail) :=
       workerSourcePresentCheck "Connection.lean" connection clientEngineAnchors

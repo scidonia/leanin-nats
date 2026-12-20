@@ -94,11 +94,11 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   dispatcher task and in-flight delivery state) are implementation sites and
   are never asserted directly. The composition relies on the carrier read
   contract: the compiled reader issuing one read at a time
-  (`NatsTransport/LeanIn/Dispatch.lean:4342`, `:4369`), the compiled
+  (`NatsTransport/LeanIn/Dispatch.lean:4348`, `:4375`), the compiled
   `carrierRecv` machine's `PinnedConn.recvAsync` machine-await on the
-  connection owner lane (`NatsTransport/LeanIn/Dispatch.lean:1330-1334`), and
+  connection owner lane (`NatsTransport/LeanIn/Dispatch.lean:1336-1340`), and
   `Channel.read?`'s per-carrier read paths
-  (`NatsTransport/LeanIn/Dispatch.lean:1581`); the direct-TLS bounded-stall
+  (`NatsTransport/LeanIn/Dispatch.lean:1587`); the direct-TLS bounded-stall
   pump read and the pending/sized read split retaining the unreturned suffix
   `NatsTransport/LeanIn/Tls.lean:411, :453-467, :567`; `ReadSlot.close`
   resolving waiters without consuming data
@@ -1441,7 +1441,12 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   `private def selectLaneConnection`, `selectLaneConnection current` and
   `registerLaneConnection tableId client` — the lane table's stored connection
   handle, its current-lane selection lookup and both registration call sites —
-  and `Client.registerHandler` and `Client.unregisterHandler`
+  and the handler-batch publication veto literals
+  `publicationAllowed : IO Bool := pure true` and
+  `LeanIn.Task.Async.ofIO batch.publicationAllowed` occur positively in
+  `Dispatch.lean` on the same literal-occurrence detector beside the retained
+  anchors and the absence relations as the same-run affirmative and negative
+  controls, and `Client.registerHandler` and `Client.unregisterHandler`
   occur positively in `Service.lean` (`engine-entry-anchors-present`). Each
   absence relation holds only when every named literal's count is zero in its
   named file; each retained-anchor relation holds only when every named
@@ -1449,10 +1454,11 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
   per-literal counts.
 
 **Why:** the retired scaffolding must be absent from the four owned sources
-while the retained facades and the new worker-connection entry surface are
-visibly present under the same detector in the same run; a source file deleting
-the module cannot satisfy an absence relation because the retained controls
-fail, and a residual old route or engine remains observable.
+while the retained facades, the new worker-connection entry surface and the
+handler-batch publication veto field/check are visibly present under the same
+detector in the same run; a source file deleting the module cannot satisfy an
+absence relation because the retained controls fail, and a residual old route
+or engine remains observable.
 
 **Reachability (`red` at `3f69edd758174f200203a3a1977a2c51feb79821`).** The
 intended boundary — the three source files as read from the package root —

@@ -8329,6 +8329,14 @@ private def shHeldSuffix : ByteArray := " | sh2 held".toUTF8
 
 private def shHeldSideSuffix : ByteArray := " | held side".toUTF8
 
+private def shBatchSubject : String := "sh2.close.batch"
+
+private def shBatchSideSubject : String := "sh2.close.batch.side"
+
+private def shBatchSuffix : ByteArray := " | sh2 batch".toUTF8
+
+private def shBatchSideSuffix : ByteArray := " | batch side".toUTF8
+
 private def shCloseControlSubject : String := "sh2.close.control"
 
 private def shCloseControlSideSubject : String := "sh2.close.control.side"
@@ -9773,6 +9781,8 @@ connection flushed = {flushResult.isOk} with no end event = {noEof}" }
 private def sh2CloseRetiresInFlightAndReleasesOnlyServiceState : IO Relation := do
   withPeerHost "SH2 close retires" fun hooks host peer => do
     let config := shConnectionConfig peer.port "sh2-close-retires"
+    let gateHolder ← IO.mkRef (none : Option NatsTransport.Gate)
+    let cleanupExecutor ← Sched.Executor.new LeanIn.Task.Item 1024 4
     try
       withWorkerLanes "SH2 close retires" 1 fun lanes => match lanes with
         | [lane] => do
@@ -9806,6 +9816,7 @@ private def sh2CloseRetiresInFlightAndReleasesOnlyServiceState : IO Relation := 
               (Nats.Transport.LeanIn.Service.start handle
                 (shCloseService controlFinished heldFinished)
                 [shHeldSubject]))
+          clearHandoffSeam
           let eventsSubs ← awaitPeerEventsUntil peer ((← IO.monoMsNow) + shEventBound)
             (fun events => (shPeerSubFor events shCloseControlSubject).isSome &&
               (shPeerSubFor events shHeldSubject).isSome &&
@@ -9826,6 +9837,84 @@ private def sh2CloseRetiresInFlightAndReleasesOnlyServiceState : IO Relation := 
             shPeerPubMatches eventsControl shCloseControlSideSubject controlSideExpected
           let controlAnswerObserved := controlDelivered &&
             shPeerPubMatches eventsControl controlReply controlAnswerExpected
+          let controlSideDetected :=
+            peerPublicationExistsOn eventsControl shCloseControlSideSubject
+          let batchFinished ← IO.mkRef false
+          let batchReply := "sh2.close.batch.reply"
+          let batchPayload : ByteArray := "sh2-close-batch".toUTF8
+          let batchSideExpected := batchPayload ++ shBatchSideSuffix
+          let batchAnswerExpected := batchPayload ++ shBatchSuffix
+          let batchHandle ← shRequireResult "sh2 close retires"
+            (← laneOpResult lane "sh2 close retires"
+              (Nats.Transport.LeanIn.Connection.service session.connection {}))
+          let gate ← NatsTransport.arm
+          gateHolder.set (some gate)
+          let _ ← shRequireResult "sh2 close retires"
+            (← laneOpResult lane "sh2 close retires"
+              (Nats.Transport.LeanIn.Service.start batchHandle
+                (shSingleService shBatchSubject
+                  (shPublishingHandler shBatchSubject shBatchSuffix
+                    shBatchSideSubject shBatchSideSuffix batchFinished) rfl)
+                [shBatchSubject]))
+          let eventsBatchSubs ← awaitPeerEventsUntil peer
+            ((← IO.monoMsNow) + shEventBound)
+            (fun events => (shPeerSubFor events shBatchSubject).isSome)
+          let batchSub := shPeerSubFor eventsBatchSubs shBatchSubject
+          let batchDelivered ← shPeerDeliver host "sh2 close retires" peer hooks
+            shBatchSubject batchReply batchPayload ((← IO.monoMsNow) + shEventBound)
+          let batchGateEntered ← semaphoreEnteredBefore gate.publicationEntered
+            ((← IO.monoMsNow) + shEventBound)
+          let batchQueued ← batchFinished.get
+          let batchCloseTask ← laneSpawnOp lane "sh2 close retires"
+            (Nats.Transport.LeanIn.Service.close batchHandle)
+          let batchCloseResult ← awaitTaskBefore (offsetMs shDrainBound) batchCloseTask
+          let batchCloseOk := match batchCloseResult with
+            | some (.ok ()) => true
+            | _ => false
+          let eventsBatchUnsub ← awaitPeerEventsUntil peer
+            ((← IO.monoMsNow) + shEventBound)
+            (fun events => match batchSub with
+              | some sub => shPeerUnsubbed events sub.cid sub.sid
+              | none => false)
+          let batchWithdrawn := match batchSub with
+            | some sub => shPeerUnsubbed eventsBatchUnsub sub.cid sub.sid
+            | none => false
+          let noBatchSideWhileHeld :=
+            !peerPublicationExistsOn eventsBatchUnsub shBatchSideSubject &&
+              !shPeerPubMatches eventsBatchUnsub shBatchSideSubject batchSideExpected
+          let noBatchAnswerWhileHeld :=
+            !peerPublicationExistsOn eventsBatchUnsub batchReply &&
+              !shPeerPubMatches eventsBatchUnsub batchReply batchAnswerExpected
+          LeanIn.Task.Sync.Semaphore.release gate.publicationRelease
+            (Runtime.sharedPush lane.executor)
+          let controlAfterReply := "sh2.close.control.after.reply"
+          let controlAfterPayload : ByteArray := "sh2-close-control-after".toUTF8
+          let controlAfterSideExpected := controlAfterPayload ++ shCloseControlSideSuffix
+          let controlAfterAnswerExpected := controlAfterPayload ++ shCloseControlSuffix
+          let controlAfterDelivered ← shPeerDeliver host "sh2 close retires" peer hooks
+            shCloseControlSubject controlAfterReply controlAfterPayload
+            ((← IO.monoMsNow) + shEventBound)
+          let eventsBatchAfter ← awaitPeerEventsUntil peer
+            ((← IO.monoMsNow) + shEventBound)
+            (fun events =>
+              shPeerPubMatches events shCloseControlSideSubject controlAfterSideExpected &&
+                shPeerPubMatches events controlAfterReply controlAfterAnswerExpected)
+          let batchControlAfterObserved := controlAfterDelivered &&
+            shPeerPubMatches eventsBatchAfter shCloseControlSideSubject controlAfterSideExpected &&
+            shPeerPubMatches eventsBatchAfter controlAfterReply controlAfterAnswerExpected
+          let noBatchSideAfterRelease :=
+            !peerPublicationExistsOn eventsBatchAfter shBatchSideSubject &&
+              !shPeerPubMatches eventsBatchAfter shBatchSideSubject batchSideExpected
+          let noBatchAnswerAfterRelease :=
+            !peerPublicationExistsOn eventsBatchAfter batchReply &&
+              !shPeerPubMatches eventsBatchAfter batchReply batchAnswerExpected
+          let batchInternalSubject := "sh2.close.batch.internal.after"
+          let batchInternalPayload : ByteArray := "sh2-close-batch-internal".toUTF8
+          let batchInternalResult ← laneOpResult lane "sh2 close retires"
+            (Nats.Transport.LeanIn.Client.publish
+              (Nats.Transport.LeanIn.Service.client batchHandle)
+              batchInternalSubject batchInternalPayload)
+          let batchInternalClosed := shHandleClosed batchInternalResult
           let requestReply := "sh2.close.held.reply"
           let requestPayload : ByteArray := "sh2-close-request".toUTF8
           let heldSideExpected := requestPayload ++ shHeldSideSuffix
@@ -9880,6 +9969,12 @@ private def sh2CloseRetiresInFlightAndReleasesOnlyServiceState : IO Relation := 
           let noHeldSideAfterRelease :=
             !peerPublicationExistsOn eventsFinal shHeldSideSubject &&
               !shPeerPubMatches eventsFinal shHeldSideSubject heldSideExpected
+          let noBatchSideFinal :=
+            !peerPublicationExistsOn eventsFinal shBatchSideSubject &&
+              !shPeerPubMatches eventsFinal shBatchSideSubject batchSideExpected
+          let noBatchAnswerFinal :=
+            !peerPublicationExistsOn eventsFinal batchReply &&
+              !shPeerPubMatches eventsFinal batchReply batchAnswerExpected
           let cid := match heldSub with
             | some sub => some sub.cid
             | none => (peerConnectCids eventsFinal).head?
@@ -9893,13 +9988,30 @@ private def sh2CloseRetiresInFlightAndReleasesOnlyServiceState : IO Relation := 
             (Nats.Transport.LeanIn.Client.close siblingHandle)
           let _ ← laneOpResult lane "sh2 close retires"
             (Nats.Transport.LeanIn.Connection.close session.connection)
-          return { name := "sh2-close-retires-in-flight-and-releases-only-service-state", holds := controlSideObserved && controlAnswerObserved && enteredOk && delivered && closeOk &&
+          return { name := "sh2-close-retires-in-flight-and-releases-only-service-state", holds := controlSideObserved && controlAnswerObserved && controlSideDetected && enteredOk && delivered && closeOk &&
               withdrawn && noAnswerWhileHeld && noHeldSideWhileHeld && internalClosed &&
               noInternalAfterPublication && siblingReceived && siblingPubObserved &&
               flushResult.isOk && finishedOk && noAnswerAfterRelease &&
-              noHeldSideAfterRelease && postFlushResult.isOk && noEof, detail := s!"the live control route's queued publication on \
-{repr shCloseControlSideSubject} with exact payload was observed = {controlSideObserved} and \
-its answer on {repr controlReply} = {controlAnswerObserved}; the accepted held handler entered \
+              noHeldSideAfterRelease && postFlushResult.isOk && noEof &&
+              batchDelivered && batchQueued && batchGateEntered && batchCloseOk &&
+              batchWithdrawn && noBatchSideWhileHeld && noBatchAnswerWhileHeld &&
+              batchControlAfterObserved && noBatchSideAfterRelease &&
+              noBatchAnswerAfterRelease && batchInternalClosed &&
+              noBatchSideFinal && noBatchAnswerFinal, detail := s!"the live control route's queued publication on \
+{repr shCloseControlSideSubject} with exact payload was observed = {controlSideObserved}, \
+detected by peerPublicationExistsOn = {controlSideDetected}, and its answer on \
+{repr controlReply} = {controlAnswerObserved}; the prepared-batch route's handler was \
+delivered = {batchDelivered} and queued its side publication = {batchQueued}; the \
+post-batch-preparation publication gate entered = {batchGateEntered}; close returned ok \
+while the batch was held = {batchCloseOk}; the dedicated route registration withdrew = \
+{batchWithdrawn}; no retired queued side publication appeared before release = \
+{noBatchSideWhileHeld} and no retired answer publication appeared before release = \
+{noBatchAnswerWhileHeld}; the live control route's post-release queued publication and \
+answer were observed = {batchControlAfterObserved}; no retired queued side publication \
+appeared after release = {noBatchSideAfterRelease} and no retired answer publication \
+appeared after release = {noBatchAnswerAfterRelease}; the dedicated internal client closed \
+= {batchInternalClosed}; final events carried no retired batch side or answer publication \
+= {noBatchSideFinal && noBatchAnswerFinal}; the accepted held handler entered \
 its gate = {enteredOk} and its request was delivered = {delivered}; close returned ok while \
 the handler was held = {closeOk}; the route registration withdrew = {withdrawn}; no held side \
 publication appeared before release = {noHeldSideWhileHeld} and no answer publication before \
@@ -9914,6 +10026,7 @@ post-release flush succeeded = {postFlushResult.isOk} with no connection end = {
     finally
       Std.Async.System.setEnvVar handoffSeamGate "released"
       clearHandoffSeam
+      clearGate cleanupExecutor gateHolder
 
 private def sh2CloseSecondSucceeds : IO Relation := do
   withPeerHost "SH2 close second" fun hooks host peer => do

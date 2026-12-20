@@ -1076,7 +1076,10 @@ private def runHandlerTask {σ Req Res : Type} (spec : RouteSpec σ Req Res)
           complete := completeAction
           commit := commitAction
           fail := failAction
-          beforePublication := beforePublication })
+          beforePublication := beforePublication
+          publicationAllowed := do
+            let live ← liveRef.get
+            pure (live.contains id) })
 
 /-! ## Subscription setup and rollback -/
 
