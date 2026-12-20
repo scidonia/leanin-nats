@@ -397,7 +397,8 @@ The core library does not provide these, and no theorem is about them:
   while the remaining workers keep serving. `startWildcard` has no queue-group
   parameter. The worker connection engine stores each worker's live connection
   in a program-owned table keyed by the calling step's worker lane
-  (`Ctx.currentOwnerLane?` through a downstream `Task.Async` accessor);
+  (through the public machine-awaitable `Task.Async.currentOwnerLane?`
+  accessor over `Ctx.currentOwnerLane?`);
   `ClientError.workerUnbound`, `wrongWorker` and `connectionExists` refuse an
   unbound context, an off-worker handle and a second live start on the client
   surface; the dispatch facade carries `Error.workerUnbound` and
@@ -587,7 +588,7 @@ The phases that own these are phase 2b (the carrier boundary in
 `packages/transport-leanin`, whose client retries an established loss and
 replays retained state), phase 3 (the auth packages with the real signer and the
 observed server modes) and phase 4 (`packages/transport-leanin` carries all four
-schemes with the shared `Http.WebSocket` codecs over LeanIn v0.23.0's pinned TCP
+schemes with the shared `Http.WebSocket` codecs over LeanIn v0.26.0's pinned TCP
 carrier, with the package's own `Tls.lean` over the directly required `sc_tls`
 v0.7.0 session's OpenSSL bridge for its verified routes; the LeanIn client retries an
 established loss and replays retained state through the shared

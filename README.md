@@ -477,7 +477,7 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 
 | Path | Contents |
 | --- | --- |
-| `flake.nix`, `flake.lock` | Lean 4.35.0 from nixpkgs, a C compiler, OpenSSL for the auth-nkey signer bridge and the directly required `sc_tls` v0.7.0 OpenSSL bridge, libuv for LeanIn's `netuv`, `nats-server` and `natscli` for the transport broker checks and the live auth checks, and the three pinned source inputs — `sc-http-lean` v0.24.0 at `a6cb37c7632ac31d9278ff6fa378f139bd5b5f66`, the `sc-tls-lean-v07` source (`sc_tls` v0.7.0 at `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`) and `leanin` v0.23.0 at `60324d8bd10a4fc0bfa0fd84263dd098b84b6a16` |
+| `flake.nix`, `flake.lock` | Lean 4.35.0 from nixpkgs, a C compiler, OpenSSL for the auth-nkey signer bridge and the directly required `sc_tls` v0.7.0 OpenSSL bridge, libuv for LeanIn's `netuv`, `nats-server` and `natscli` for the transport broker checks and the live auth checks, and the three pinned source inputs — `sc-http-lean` v0.25.0 at `efa698e8a5fb8b757a9ee7c09100e88311d090e6`, the `sc-tls-lean-v07` source (`sc_tls` v0.7.0 at `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`) and `leanin` v0.26.0 at `8e75510b78165c89c7d1f1207c4e1de42dc093f8` |
 | `lakefile.toml` | package `leanin-nats`: library `Nats`, test library `NatsTest`, executable `nats-test` |
 | `Nats/Wire.lean` | the protocol's byte format: `ClientCommand` encoding, the reference `ServerMessage` decoder, the view decoder and the grown receive buffer |
 | `Nats/Info.lean` | the `INFO` options object: nonce, payload limit, protocol generation, and the flags a client refuses to ignore |
@@ -493,7 +493,7 @@ does not elaborate fails `lake build`, because that is a compilation failure.
 | `Nats/Service/` | the responder side: the contract, the handler whose `respond` work is `IO` and returns its answer with its proof, the pure responder session with its state invariants and total transition, the service gate blocks, and `Micro` — the ADR-32 discovery surface `$SRV.PING`/`INFO`/`STATS` with its endpoint counters, outside `Nats.lean` and with no gated result |
 | `Nats/Service/Runtime.lean` | the transport-neutral responder runtime: the explicit transport operations and serving loops for a transport that supplies them; no package currently imports it, and it is not imported by `Nats.lean` |
 | `NatsTest/` | the checks and their harness; `NatsTest/Main.lean` is the executable's entry point |
-| `packages/` | one Lake package per dependency boundary: `auth` (token/user-password), `auth-nkey` (NKey, seeded JWT and bearer JWT via OpenSSL), and `leanin-nats-transport` — the transport boundary, carrying all four schemes with the `Http.WebSocket` codecs over LeanIn v0.23.0's pinned TCP carrier and the package's own `Tls.lean` over the directly required `sc_tls` v0.7.0 session's OpenSSL bridge as its TLS boundary; its two libraries set `precompileModules := true` for LeanIn's `@[extern]` opaques and carry umbrella root modules for the lib-level dynlib plugin initializers precompiled consumers load; see `packages/README.md` |
+| `packages/` | one Lake package per dependency boundary: `auth` (token/user-password), `auth-nkey` (NKey, seeded JWT and bearer JWT via OpenSSL), and `leanin-nats-transport` — the transport boundary, carrying all four schemes with the `Http.WebSocket` codecs over LeanIn v0.26.0's pinned TCP carrier and the package's own `Tls.lean` over the directly required `sc_tls` v0.7.0 session's OpenSSL bridge as its TLS boundary; its two libraries set `precompileModules := true` for LeanIn's `@[extern]` opaques and carry umbrella root modules for the lib-level dynlib plugin initializers precompiled consumers load; see `packages/README.md` |
 | `code_map/` | the module, proof and boundary maps for the code in the tree |
 | `docs/architecture.md` | the layering: pure protocol core, protocol machine, pure client model, one package per dependency boundary |
 | `examples/echo/` | a runnable echo service and client: a complete service — its contract, handler and proof — served over the LeanIn transport |
@@ -750,8 +750,8 @@ the later ones build on the earlier ones.
 4. **Transports beyond plain TCP** — `ws://` and verified `wss://`, each
    supplying only a carrier, plus verified direct `tls://`, are all carried by
    `packages/transport-leanin`. It uses the shared `Http.WebSocket` codecs over
-   LeanIn's TCP carrier, pinned to the `v0.23.0` release
-   (`60324d8bd10a4fc0bfa0fd84263dd098b84b6a16`), with its own `Tls.lean` over
+   LeanIn's TCP carrier, pinned to the `v0.26.0` release
+   (`8e75510b78165c89c7d1f1207c4e1de42dc093f8`), with its own `Tls.lean` over
    the directly required `sc_tls` v0.7.0 session as its verified TLS boundary;
    its two libraries set `precompileModules := true` because LeanIn's module
    files carry `@[extern]` opaques resolved only through precompilation, and
