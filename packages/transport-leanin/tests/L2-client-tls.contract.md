@@ -529,23 +529,33 @@ worker's connection while pinning the bridge anchors and the absence of
   (`wc8b-retained-replay`); `Connection.close` returns `ok` and the peer records
   the client end (`wc8b-close-observed`); `Client.lean` and `Dispatch.lean`
   contain zero `Channel.connect` (`wc8b-no-channel-connect`); and
-  `Dispatch.lean` contains `Tls.startOn bridgeTransport bridge`,
-  `WebSocket.connect (Tls.Stream.transport stream)` and
-  `Tls.readPrefaceOn bridgeTransport bridge` (`wc8b-wss-bridge`), with the same
+  `Dispatch.lean` contains `setupWebSocketChannel`, `WebSocket.connect`,
+  `WebSocket.Config`, `wsConnectionBody`, `wsConnectionReader` and
+  `LeanIn.Task.Async.spawn` while containing neither
+  `WebSocket.connect (Tls.Stream.transport stream)` nor
+  `WebSocket.connect bridgeTransport` (`wc8b-wss-bridge`), with the same
   same-detector source controls as WC8a.
 - **Base and reachability:** at base `3f69edd758174f200203a3a1977a2c51feb79821`
   the behavior controls pass under the old route, while
   `wc8b-no-channel-connect` fails at its own assertion because base
   `Client.lean` contains `Channel.connect` and `wc8b-wss-bridge` fails at its
-  own assertion because base `Dispatch.lean` lacks the `Tls.startOn`/
-  `Tls.Stream.transport` bridge anchors. The behavior controls are preservation
-  relations; the source-conformance relations are red at base.
+  own assertion because base `Dispatch.lean` lacks the non-`PinnedConn`
+  ws/wss owner/reader and `setupWebSocketChannel` adapter-config anchors and
+  carries the old bridge setup strings. The behavior controls are preservation
+  relations; the source-conformance relations are red at base. At the C4 base
+  `7b79e9dc89ee9ce2567dbcae76f575fb602884a0` the updated `wc8b-wss-bridge`
+  relation fails at its own Then on those same missing new anchors/old bridge
+  strings while the public WC8b behavior controls and the same-detector
+  controls hold.
 
-**Why:** the verified WebSocket carrier is established by composing the TLS
-stream over the worker's pinned bridge with `WebSocket.connect`, not by a
-second client dial. The accepted-connection count and replayed commands bind
-the runtime behavior, and the bridge anchor plus `Channel.connect` absence bind
-the source path.
+**Why:** the verified WebSocket carrier is established as a non-`PinnedConn`
+compiled owner/reader pair spawned on the worker lane whose
+`setupWebSocketChannel` dials `WebSocketLeanin` through `WebSocket.connect`
+with the adapter config (the adapter maps it with `clientKind := .pinned`), not
+by a second client dial or a `Tls.Stream.transport` bridge inside
+`setupEpisodeChannel`. The accepted-connection count and replayed commands bind
+the runtime behavior, and the owner/reader/adapter anchors, the old bridge
+string absences and `Channel.connect` absence bind the source path.
 
 ### WC8c — additive generic `Tls.startOn`/`readPrefaceOn` entry surface
 

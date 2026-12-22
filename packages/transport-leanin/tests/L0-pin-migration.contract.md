@@ -343,3 +343,200 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 - **Why:** the example packages are downstream consumers of the pinned
   transport, HTTP codec and TLS packages, so their manifests must resolve the
   new pins and every example must still elaborate and link against them.
+
+## M7 — the pinned sc-http-lean sub-packages are declared, materialized and staged for the offline check
+
+- **Actor:** a package maintainer (or sandbox packager) reading the package's
+  dependency declarations, materialized manifests and offline staging
+  declarations from the checkout.
+- **Boundary:** the repository files `packages/transport-leanin/lakefile.lean`,
+  `packages/transport-leanin/lake-manifest.json`, the eleven
+  `examples/<name>/lake-manifest.json` manifests, and the offline staging and
+  `package-overrides.json` blocks in `flake.nix`, with the `flake.lock` pinned
+  nodes read back as a control. No Lake build, network, broker, clock or
+  runtime service is driven; the read-back only parses the checked-out files
+  and JSON.
+- **Given:** a checkout containing the package lakefile and manifest, the
+  eleven example manifests (`auth-nkey`, `echo`, `jetstream-admin`,
+  `jetstream-dlq`, `jetstream-echo`, `jetstream-kv`, `jetstream-object`,
+  `jetstream-push-window`, `jetstream-queue`, `jetstream-service` and
+  `service-micro`), `flake.nix` and `flake.lock`.
+- **When:** the maintainer runs a read-back over the declarations, manifests,
+  staging blocks and lock nodes:
+
+  ```sh
+  set -euo pipefail
+
+  jq -e '
+    ([.packages[] | select(.name == "leanin")] |
+       length == 1 and
+       .[0].url == "https://github.com/scidonia/leanin" and
+       .[0].rev == "8e75510b78165c89c7d1f1207c4e1de42dc093f8" and
+       .[0].inputRev == "8e75510b78165c89c7d1f1207c4e1de42dc093f8" and
+       .[0].inherited == false) and
+    ([.packages[] | select(.name == "http")] |
+       length == 1 and
+       .[0].type == "git" and
+       .[0].url == "https://github.com/scidonia/sc-http-lean.git" and
+       .[0].subDir == null and
+       .[0].rev == "efa698e8a5fb8b757a9ee7c09100e88311d090e6" and
+       .[0].inputRev == "efa698e8a5fb8b757a9ee7c09100e88311d090e6" and
+       .[0].inherited == false) and
+    ([.packages[] | select(.name == "sc_tls")] |
+       length == 1 and
+       .[0].type == "git" and
+       .[0].url == "https://github.com/scidonia/sc-tls-lean.git" and
+       .[0].subDir == null and
+       .[0].rev == "bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472" and
+       .[0].inputRev == "v0.7.0" and
+       .[0].inherited == false) and
+    ([.packages[] | select(.name == "«transport-leanin»")] |
+       length == 1 and
+       .[0].type == "git" and
+       .[0].url == "https://github.com/scidonia/sc-http-lean.git" and
+       .[0].subDir == "packages/transport-leanin" and
+       .[0].rev == "efa698e8a5fb8b757a9ee7c09100e88311d090e6" and
+       .[0].inputRev == "efa698e8a5fb8b757a9ee7c09100e88311d090e6" and
+       .[0].inherited == false) and
+    ([.packages[] | select(.name == "«websocket-leanin»")] |
+       length == 1 and
+       .[0].type == "git" and
+       .[0].url == "https://github.com/scidonia/sc-http-lean.git" and
+       .[0].subDir == "packages/websocket-leanin" and
+       .[0].rev == "efa698e8a5fb8b757a9ee7c09100e88311d090e6" and
+       .[0].inputRev == "efa698e8a5fb8b757a9ee7c09100e88311d090e6" and
+       .[0].inherited == false)
+  ' packages/transport-leanin/lake-manifest.json
+
+  for name in auth-nkey echo jetstream-admin jetstream-dlq jetstream-echo jetstream-kv jetstream-object jetstream-push-window jetstream-queue jetstream-service service-micro; do
+    jq -e '
+      ([.packages[] | select(.name == "leanin")] |
+         length == 1 and
+         .[0].url == "https://github.com/scidonia/leanin" and
+         .[0].rev == "8e75510b78165c89c7d1f1207c4e1de42dc093f8" and
+         .[0].inputRev == "8e75510b78165c89c7d1f1207c4e1de42dc093f8" and
+         .[0].inherited == true) and
+      ([.packages[] | select(.name == "http")] |
+         length == 1 and
+         .[0].type == "git" and
+         .[0].url == "https://github.com/scidonia/sc-http-lean.git" and
+         .[0].subDir == null and
+         .[0].rev == "efa698e8a5fb8b757a9ee7c09100e88311d090e6" and
+         .[0].inputRev == "efa698e8a5fb8b757a9ee7c09100e88311d090e6" and
+         .[0].inherited == true) and
+      ([.packages[] | select(.name == "sc_tls")] |
+         length == 1 and
+         .[0].type == "git" and
+         .[0].url == "https://github.com/scidonia/sc-tls-lean.git" and
+         .[0].subDir == null and
+         .[0].rev == "bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472" and
+         .[0].inputRev == "v0.7.0" and
+         .[0].inherited == true) and
+      ([.packages[] | select(.name == "«transport-leanin»")] |
+         length == 1 and
+         .[0].type == "git" and
+         .[0].url == "https://github.com/scidonia/sc-http-lean.git" and
+         .[0].subDir == "packages/transport-leanin" and
+         .[0].rev == "efa698e8a5fb8b757a9ee7c09100e88311d090e6" and
+         .[0].inputRev == "efa698e8a5fb8b757a9ee7c09100e88311d090e6" and
+         .[0].inherited == true) and
+      ([.packages[] | select(.name == "«websocket-leanin»")] |
+         length == 1 and
+         .[0].type == "git" and
+         .[0].url == "https://github.com/scidonia/sc-http-lean.git" and
+         .[0].subDir == "packages/websocket-leanin" and
+         .[0].rev == "efa698e8a5fb8b757a9ee7c09100e88311d090e6" and
+         .[0].inputRev == "efa698e8a5fb8b757a9ee7c09100e88311d090e6" and
+         .[0].inherited == true)
+    ' "examples/$name/lake-manifest.json"
+  done
+
+  override_block() {
+    awk -v n="$1" '
+      /cat >/ && /package-overrides\.json/ { count++; inblock = (count == n); next }
+      inblock && /^[[:space:]]*EOF[[:space:]]*$/ { exit }
+      inblock { print }
+    ' flake.nix
+  }
+
+  override_jq='
+    ([.packages[].name] | sort) ==
+      (["http", "«transport-leanin»", "«websocket-leanin»", "leanin", "sc_tls"] | sort) and
+    ([.packages[] | {key: .name, value: .dir}] | from_entries) ==
+      {"http": ".lake/packages/sc-http-lean",
+       "«transport-leanin»": ".lake/packages/sc-http-lean/packages/transport-leanin",
+       "«websocket-leanin»": ".lake/packages/sc-http-lean/packages/websocket-leanin",
+       "leanin": ".lake/packages/leanin",
+       "sc_tls": ".lake/packages/sc_tls"}
+  '
+
+  override_block 1 | jq -e "$override_jq"
+  override_block 2 | jq -e "$override_jq"
+
+  grep -Eq '^[[:space:]]*leanin_packages=src/packages/transport-leanin/\.lake/packages$' flake.nix
+  grep -Eq '^[[:space:]]*cp -r \$\{sc-http-lean\} "\$leanin_packages/sc-http-lean"$' flake.nix
+  grep -Eq '^[[:space:]]*cp -r \$\{sc-http-lean\} "\$root/\.lake/packages/sc-http-lean"$' flake.nix
+  grep -Eq '^[[:space:]]*cat > src/packages/transport-leanin/\.lake/package-overrides\.json <<' flake.nix
+  grep -Eq '^[[:space:]]*cat > "\$root/\.lake/package-overrides\.json" <<' flake.nix
+
+  expected_examples=$(printf '%s\n' auth-nkey echo jetstream-admin jetstream-dlq \
+    jetstream-echo jetstream-kv jetstream-object jetstream-push-window \
+    jetstream-queue jetstream-service service-micro | sort | tr '\n' ' ')
+  example_loop=$(awk '
+    /^[[:space:]]*for example in / { inloop = 1 }
+    inloop { print }
+    inloop && /^[[:space:]]*done[[:space:]]*$/ { exit }
+  ' flake.nix)
+  actual_examples=$(printf '%s\n' "$example_loop" | sed -n '/for example in /,/; do/{s/\\//g; s/^[[:space:]]*for example in //; s/;.*//; p;}' | tr -s '[:space:]' '\n' | sed '/^$/d' | sort | tr '\n' ' ')
+  [ "$actual_examples" = "$expected_examples" ]
+  printf '%s\n' "$example_loop" | grep -Eq '^[[:space:]]*stage_leanin_deps "src/examples/\$example"$'
+  grep -Eq '^[[:space:]]*stage_leanin_deps\(\) \{$' flake.nix
+
+  grep -Fxq 'require leanin from git "https://github.com/scidonia/leanin" @ "8e75510b78165c89c7d1f1207c4e1de42dc093f8"' packages/transport-leanin/lakefile.lean
+  grep -Fxq 'require http from git "https://github.com/scidonia/sc-http-lean.git" @ "efa698e8a5fb8b757a9ee7c09100e88311d090e6"' packages/transport-leanin/lakefile.lean
+  grep -Fxq 'require «transport-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "efa698e8a5fb8b757a9ee7c09100e88311d090e6" / "packages/transport-leanin"' packages/transport-leanin/lakefile.lean
+  grep -Fxq 'require «websocket-leanin» from git "https://github.com/scidonia/sc-http-lean.git" @ "efa698e8a5fb8b757a9ee7c09100e88311d090e6" / "packages/websocket-leanin"' packages/transport-leanin/lakefile.lean
+  grep -Fxq 'require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git" @ "v0.7.0"' packages/transport-leanin/lakefile.lean
+
+  jq -e '
+    (.nodes.leanin.original.rev == "8e75510b78165c89c7d1f1207c4e1de42dc093f8") and
+    (.nodes.leanin.locked.rev == "8e75510b78165c89c7d1f1207c4e1de42dc093f8") and
+    (.nodes["sc-http-lean"].original.rev == "efa698e8a5fb8b757a9ee7c09100e88311d090e6") and
+    (.nodes["sc-http-lean"].locked.rev == "efa698e8a5fb8b757a9ee7c09100e88311d090e6") and
+    (.nodes["sc-tls-lean-v07"].original.rev == "bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472") and
+    (.nodes["sc-tls-lean-v07"].locked.rev == "bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472")
+  ' flake.lock
+
+  ```
+
+- **Then:** the package manifest resolves exactly one `«transport-leanin»`
+  entry and exactly one `«websocket-leanin»` entry, each with `type` `git`,
+  `url` `https://github.com/scidonia/sc-http-lean.git`, rev and `inputRev`
+  `efa698e8a5fb8b757a9ee7c09100e88311d090e6`, the matching `subDir`
+  (`packages/transport-leanin` and `packages/websocket-leanin`) and
+  `inherited: false`, while its existing `leanin`, `http` and `sc_tls` entries
+  keep their revs, `inputRev` and `inherited: false`; each of the eleven
+  example manifests resolves the same two entries with the same fields and
+  `inherited: true`, beside its unchanged `leanin`, `http` and `sc_tls`
+  inherited entries; both `package-overrides.json` heredoc blocks in
+  `flake.nix` parse to the five-entry `name` → `dir` mapping `http` →
+  `.lake/packages/sc-http-lean`, `«transport-leanin»` →
+  `.lake/packages/sc-http-lean/packages/transport-leanin`,
+  `«websocket-leanin»` →
+  `.lake/packages/sc-http-lean/packages/websocket-leanin`, `leanin` →
+  `.lake/packages/leanin` and `sc_tls` → `.lake/packages/sc_tls`;
+  `flake.nix` copies `${sc-http-lean}` to the package root's
+  `.lake/packages/sc-http-lean` and to each example's
+  `.lake/packages/sc-http-lean` and its example loop names exactly the eleven
+  examples and calls `stage_leanin_deps` for each; `lakefile.lean` declares
+  the five exact git requirements, binding each package name to its URL, rev
+  and `subDir`; and `flake.lock` keeps the same `leanin`, `sc-http-lean` and
+  `sc-tls-lean-v07` original and locked revs. Every assertion holds and the
+  read-back exits `0`.
+- **Why:** the offline sandbox builds without network by staging the pinned
+  `sc-http-lean` tree once per Lake root and pointing overrides at each
+  sub-package's directory, while outside Nix Lake resolves the same sub-package
+  pins from the manifests and the lakefile. A declaration, manifest or staging
+  override that names the wrong rev, subdir, destination or inheritance would
+  silently build the WebSocket layer from a different tree or fail the
+  offline check.

@@ -31,43 +31,31 @@ order — at most `readSize` bytes per call — before any TLS application byte.
 Only once that preface is drained does a read continue on the upgraded stream;
 those bytes are never fed to TLS and never dropped.
 
-**Secure WebSocket verifies and then upgrades.** A `wss://` server runs TLS from
-its first byte, so there is no greeting to read in the clear: this channel
-connects the pinned client, upgrades that handle with `Tls.start` — the same
-verified `sc_tls` handshake, with the endpoint's host as the identity its
-certificate must carry and its `Config` as the trust anchor — and only then runs
-the shared WebSocket upgrade inside `Tls.Stream.transport` of the resulting
-stream. The upgrade therefore runs inside the verified session, and a peer the
-TLS stage refuses is never sent an upgrade request. The connected channel keeps
-the WebSocket session that upgrade established.
-
-**Plain WebSocket upgrades the raw carrier.** `Endpoint.ws` runs the same shared
-WebSocket upgrade over the connected `Tcp.PinnedClient`; there is no TLS stage
-on that route.
+**WebSocket routes establish through `WebSocketLeanin`.** A `wss://` endpoint
+dials the owner-lane pinned carrier through the pinned `WebSocketLeanin` client,
+which verifies TLS — host identity, chain and handshake, with the endpoint's
+`Config` as trust anchor — before sending any Upgrade request, so a peer the
+TLS stage refuses is never sent an Upgrade. `ws://` uses the same pinned dial
+with no TLS stage. The endpoint's `target` is the origin-form request path and
+is validated before any byte is written.
 
 **WebSocket routes are message-framed reads and view-backed writes.** The
-upgrade renders its request with `Http.WebSocket.Handshake.renderRequest`,
-parses the response head with `Http.Wire.parseResponseHead`, and requires
-`Handshake.validateResponse` to pass; the endpoint's `target` is the
-origin-form path and its `host:port` is the `Host` field. The connected channel
-holds the one `WebSocket.Client` that upgrade established, and the layer's
-message-level receive and its Socket-pattern byte-stream view run on that same
-client. `read?` and `readCancelable?` stay on the message-level receive, so
-each returns one complete binary message payload, in order, whatever `readSize`
-says; a read that observes the peer's close returns `none`, and a later read
-refuses at once with `.websocket (.transport .closed)`. `write` runs on the
-view's `write`: a nonempty buffer is split into consecutive complete masked
-binary messages in order at `WebSocket.writeFrameBytes` (1 MiB), an empty
-buffer sends no frame, and a write after the peer's close was observed or after
-the channel closed is refused with `.websocket (.transport .closed)` instead of
-waiting on the closed session. Frames are decoded with `Http.WebSocket.Frame`,
-and data frames are reassembled with `Http.WebSocket.Message`, which also
-enforces the message and fragment bounds. Ping is answered with the same
-payload as a pong and pong is consumed; a close frame is validated, echoed once
-and reported as the end of the stream. A text message is a protocol failure
-rather than converted, because this channel carries a byte stream and has no
-encoding rule for text; it does not release the connection, so a later read can
-receive the next binary message.
+connected channel holds the one `WebSocket.Client` that dial and Upgrade
+established, and both the message-level receive and the Socket-pattern
+byte-stream view run on that same client. `read?` and `readCancelable?` stay on
+the message-level receive, so each returns one complete binary message payload,
+in order, whatever `readSize` says; a read that observes the peer's close
+returns `none`, and a later read refuses at once with
+`.websocket (.transport .closed)`. `write` runs on the view's `write`: a
+nonempty buffer is split into consecutive complete masked binary messages in
+order at `WebSocket.writeFrameBytes` (1 MiB), an empty buffer sends no frame,
+and a write after the peer's close was observed or after the channel closed is
+refused with `.websocket (.transport .closed)` instead of waiting on the closed
+session. Frames, message reassembly, message and fragment bounds, ping/pong and
+the close handshake belong to `WebSocketLeanin`. A text message is a
+non-fatal protocol failure rather than converted, because this channel carries
+a byte stream and has no encoding rule for text; it does not release the
+connection, so a later read can receive the next binary message.
 
 **One read size; the carrier bounds it.** `readSize` is the largest number of
 bytes one public byte-stream read returns, and it also bounds each chunk of the
@@ -128,9 +116,9 @@ A read, write or close after establishment reports `OperationError`, whose
 cause still nested inside `.transport`; neither is a string fold.
 A preface refusal leaves the plaintext connection unusable, so `connect` closes
 the pinned client before reporting it; `Tls.start` already closes the handle on
-a failed establishment, and `WebSocket.connect` closes the stream it was handed
-when its upgrade fails. When the preface cleanup itself fails, its own message
-is appended to the original failure instead of being discarded.
+a failed establishment, and `WebSocketLeanin` releases its carrier when the
+upgrade fails. When the preface cleanup itself fails, its own message is
+appended to the original failure instead of being discarded.
 
 **A pinned route belongs to the carrier that connected it.** Every operation
 that reaches the handle on `tcp://`, `ws://` and the TLS routes must run on
@@ -166,16 +154,16 @@ inductive Endpoint where
   application byte of the upgraded stream. -/
   | tls (host : String) (port : UInt16) (config : Tls.Config)
       (readSize : UInt64 := 65536)
-  /-- A `ws://` server: connect TCP, then upgrade that client to a WebSocket
-  with `target` as the request path and `readSize` for the uniform endpoint
-  shape; a WebSocket route reads whole messages and writes on the layer's
-  byte-stream view. -/
+  /-- A `ws://` server: dial the owner-lane pinned carrier through the pinned
+  `WebSocketLeanin` client, with `target` as the request path and `readSize`
+  for the uniform endpoint shape; a WebSocket route reads whole messages and
+  writes on the layer's byte-stream view. -/
   | ws (host : String) (port : UInt16) (target : String := "/")
       (readSize : UInt64 := 65536)
-  /-- A `wss://` server: connect TCP, complete verified TLS on that client, then
-  upgrade the verified stream to a WebSocket with `target` as the request path
-  and `readSize` for the uniform endpoint shape; a WebSocket route reads whole
-  messages and writes on the layer's byte-stream view. -/
+  /-- A `wss://` server: dial the owner-lane pinned carrier through the pinned
+  `WebSocketLeanin` client, verifying TLS before the Upgrade, with `target` as
+  the request path and `readSize` for the uniform endpoint shape; a WebSocket
+  route reads whole messages and writes on the layer's byte-stream view. -/
   | wss (host : String) (port : UInt16) (config : Tls.Config)
       (target : String := "/") (readSize : UInt64 := 65536)
 
@@ -184,7 +172,8 @@ inductive Endpoint where
 `connect` is the TCP connection stage and carries the pinned transport category —
 a refused connection, a resolution failure, an expired connect deadline or the
 runtime's own I/O description. `tls` is the TLS stage and carries this
-package's `Tls.Error`, either the plaintext preface read or the handshake, so a
+package's `Tls.Error`, either the plaintext preface read, the direct-TLS
+handshake or a `wss://` TLS establishment refused by `WebSocketLeanin`, so a
 caller still sees `connect`, `timeout` or `io` where the TLS adapter reported
 one.
 `websocket` is the WebSocket upgrade stage and carries this package's
@@ -202,9 +191,10 @@ inductive Error where
 /-- Why a byte operation on an established channel failed.
 
 The carrier's own constructors stay visible instead of being folded into one
-message: `.transport` is the byte transport below — a plain `Tcp.PinnedClient` or the
-verified `Tls.Stream` of a secured WebSocket — and `.websocket` is the WebSocket
-layer above it, whose `.transport` constructor still carries that lower cause.
+message: `.transport` is the byte transport below — a plain `Tcp.PinnedClient`
+or the verified `Tls.Stream` of a direct-TLS route — and `.websocket` is the
+WebSocket layer above its own pinned carrier, whose `.transport` constructor
+still carries that lower cause.
 A caller can therefore tell a protocol refusal from a carrier refusal without
 parsing text.
 -/
@@ -233,8 +223,8 @@ private inductive Connected where
   /-- The verified stream plus the plaintext preface read before the upgrade;
   `read?` delivers the preface before the stream's own bytes. -/
   | tls (stream : Tls.Stream) (preface : Std.Mutex Preface)
-  | ws (client : WebSocket.Client LeanIn.Net.Tcp.PinnedClient)
-  | wss (client : WebSocket.Client Tls.Stream)
+  | ws (client : WebSocket.Client)
+  | wss (client : WebSocket.Client)
 
 /-- A connected channel. The constructor and the connected carrier are private,
 so a caller holds a channel only after `connect` has established it. -/
@@ -449,11 +439,14 @@ private partial def connectPinnedRecords (host : String) (records : Array LeanIn
       | .ok client => pure client
       | .error error => connectPinnedRecords host records (index + 1) (some error)
 
-/-- Connect the owner-pinned carrier the `tcp://` and WebSocket routes use.
+/-- Connect the owner-pinned TCP carrier used by the `tcp://` and `tls://`
+routes.
 
 `PinnedClient.connect` takes a resolved address, so the host is resolved first
 with the runtime's default resolver; a failed lookup is `.dns` and a local
-lookup failure is `.io`. -/
+lookup failure is `.io`. The `ws://` and `wss://` routes use no part of this
+helper: they dial through `WebSocketLeanin.Client.connect`, which opens its own
+pinned carrier. -/
 private def connectPinned (host : String) (port : UInt16) :
     LeanIn.Task.EAsync Error LeanIn.Net.Tcp.PinnedClient := do
   match (← captureAs (LeanIn.Net.Resolver.default.resolveUntracked host port.toNat) :
@@ -472,6 +465,19 @@ private def startTls (tlsClock : Option LeanIn.Runtime.Clock)
   match tlsClock with
   | none => Tls.start client host config
   | some clock => Tls.Testing.startWithClock client host config clock
+
+/-- A fresh unresolved stop token for one route's runtime controls. -/
+private def newStop : IO (LeanIn.Task.Task Unit) := do
+  let cell ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let token ← (LeanIn.Task.Cancel.new : IO LeanIn.Task.Cancel)
+  pure ⟨cell, token⟩
+
+/-- Map the adapter's establishment stages onto the channel's establishment
+categories. -/
+private def channelErrorOfConnect : WebSocket.ConnectError → Error
+  | .connect error => .connect error
+  | .tls error => .tls error
+  | .websocket error => .websocket error
 
 /-- Establish a channel on a supplied runtime bookkeeping and clock pair.
 
@@ -512,23 +518,21 @@ private def connectWith (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.C
           LeanIn.Task.EAsync Error (Std.Mutex Preface))
         return ← mkConnected (.tls stream preface) readSize hooks clock
   | .ws host port target readSize =>
-    let client ← connectPinned host port
-    match (← captureAs (WebSocket.connect LeanIn.Net.Tcp.PinnedClient.transport hooks clock client
-        host port target) :
-        Except WebSocketError (WebSocket.Client LeanIn.Net.Tcp.PinnedClient)) with
-    | .error error => throw (.websocket error)
+    let stop ← liftIO newStop
+    let wsConfig : WebSocket.Config :=
+      { host := host, port := port, target := target, tls := none }
+    match (← captureAs (WebSocket.connect wsConfig hooks clock stop) :
+        Except WebSocket.ConnectError WebSocket.Client) with
+    | .error error => throw (channelErrorOfConnect error)
     | .ok ws => return ← mkConnected (.ws ws) readSize hooks clock
   | .wss host port config target readSize =>
-    let client ← connectPinned host port
-    match (← captureAs (startTls tlsClock client host config) :
-        Except Tls.Error Tls.Stream) with
-    | .error error => throw (.tls error)
-    | .ok stream =>
-      match (← captureAs (WebSocket.connect (Tls.Stream.transport stream) hooks clock stream
-          host port target) :
-          Except WebSocketError (WebSocket.Client Tls.Stream)) with
-      | .error error => throw (.websocket error)
-      | .ok ws => return ← mkConnected (.wss ws) readSize hooks clock
+    let stop ← liftIO newStop
+    let wsConfig : WebSocket.Config :=
+      { host := host, port := port, target := target, tls := some config }
+    match (← captureAs (WebSocket.connect wsConfig hooks clock stop) :
+        Except WebSocket.ConnectError WebSocket.Client) with
+    | .error error => throw (channelErrorOfConnect error)
+    | .ok ws => return ← mkConnected (.wss ws) readSize hooks clock
 
 /-- Connect a channel from its endpoint.
 
@@ -536,15 +540,11 @@ For `tcp://` this is one `Tcp.PinnedClient` connect. For `tls://` it is the
 direct-TLS sequence on one connection: connect the pinned client, read the
 plaintext `INFO` preface on it, then upgrade that same handle with `Tls.start`.
 
-For `wss://` this is verification and then the WebSocket upgrade: connect the
-pinned client, upgrade that handle with `Tls.start`, then run the shared Upgrade
-over `Tls.Stream.transport` of the verified stream with the endpoint's target.
-The upgrade travels inside the verified session, so a peer the TLS stage refuses
-never receives an upgrade request. The WebSocket session takes the stream over;
-its own failed upgrade closes the stream.
-
-For `ws://` the same shared Upgrade runs over the plain pinned client, with no
-TLS stage in between.
+For `wss://` this is the pinned `WebSocketLeanin` dial with verified TLS before
+the Upgrade: a peer the TLS stage refuses never receives an upgrade request, and
+the TLS refusal stays `Error.tls` while an Upgrade refusal stays
+`Error.websocket`. `ws://` uses the same pinned dial with no TLS stage; TCP/DNS
+failures stay `Error.connect`.
 
 A caller may bound the direct-TLS plaintext preface read with an absolute
 monotonic-millisecond deadline. When it expires while the preface is still
@@ -676,19 +676,20 @@ def write (channel : Channel) (bytes : ByteArray) :
 
 The first close tears the connection down: a plain pinned client closes its
 connection. A TLS stream sends `close_notify` and closes the pinned client it
-owns. A
-WebSocket route sends a normal close frame, waits for the peer's answer within
-the layer's bound, and releases the transport. A read already outstanding owns
-the connection, so that route releases it directly instead of adding a frame.
+owns. A WebSocket route first signals any parked read's stop and waits for its
+settlement and admission release, then sends a normal close frame, waits for
+the peer's answer, and releases the transport; a close concurrent with an
+outstanding read therefore sequences behind that read rather than racing its
+receive admission.
 
 **A close after a successful close succeeds without closing again.** The
 carrier owns that result: a TCP client whose native close was acknowledged
 makes a later call a no-op, a TLS stream reports the first close's successful
-outcome without producing another `close_notify`, and a WebSocket session
-reports the outcome it recorded without writing a second close frame. Two
-sequential closes on one channel therefore both return `.ok ()`, on every
-route — `tcp`, `tls`, `ws` and `wss` — and the peer sees exactly one normal
-close exchange. This operation keeps no close state of its own.
+outcome without producing another `close_notify`, and the WebSocket adapter
+reports the closed state without writing a second close frame. Two sequential
+closes on one channel therefore both return `.ok ()`, on every route — `tcp`,
+`tls`, `ws` and `wss` — and the peer sees exactly one normal close exchange.
+This operation keeps no close state of its own; the carriers do.
 
 A close that fails, including the first, still reports the failure: the
 carrier's or the WebSocket layer's typed cause on `OperationError`. Whether a
@@ -711,16 +712,17 @@ namespace Testing
 
 /-- **Test-only:** connect a channel on a harness clock.
 
-The connection is built by the same `connectWith` sequence as `connect`, so the
-channel and its public reads — including a WebSocket session's retained clock —
-use the harness clock for timer operations. The TLS stream is the one exception:
-it is established on the test-only `Tls.Testing.detachedLiveClock`, whose sleeps
-and deadlines keep real time and arm on the default context instead of on the
-loop's wheel that this harness clock drives. Only the TLS stream's own pump,
-close and handshake timers take that route; a public read, stop or deadline
-still races the harness clock. The harness's virtual instant is the monotone
-nanosecond reading reported by `Clock.now`, and the public channel keeps that
-clock unchanged. Tests must run this while the carrier's `PinnedClient` owner
+  The connection is built by the same `connectWith` sequence as `connect`, so the
+channel and its public reads — including a WebSocket session's carrier reads
+and deadline budgets, which carry the harness clock in the WebSocket controls —
+use the harness clock for timer operations. The direct-TLS stream is the one
+exception: it is established on the test-only `Tls.Testing.detachedLiveClock`,
+whose sleeps and deadlines keep real time and arm on the default context instead
+of on the loop's wheel that this harness clock drives. Only the direct-TLS
+stream's own pump, close and handshake timers take that route; a public read,
+stop or deadline still races the harness clock. The harness's virtual instant is
+the monotone nanosecond reading reported by `Clock.now`, and the public channel
+keeps that clock unchanged. Tests must run this while the carrier's `PinnedClient` owner
 loop is active, using the suite's `withCarrierLoop` and `runWith` virtual
 driver. That driver advances `harness` within the owner-loop lifetime;
 `Runtime.runVirtual` without a carrier owner loop is unsupported. The

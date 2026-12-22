@@ -67,7 +67,7 @@ lives under `packages/` as its own Lake package:
 |---|---|---|
 | `auth/` | the user/password and token credentials; no crypto | the core |
 | `auth-nkey/` | seed-only NKey, seeded `.creds` JWT and bearer JWT; Ed25519 via OpenSSL | the core, OpenSSL |
-| `transport-leanin/` | the transport boundary: the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, the public worker-bound `Connection` owner started per worker with `Connection.startOn`, short-lived `Client` and `Service` handles created by `Connection.client`/`Connection.service` with independent per-handle defaults, the shared typed `ConnectionError`, the program-owned connection registry (`Connection.closeAll`/`drainAll`), the worker connection engine (one born-pinned connection per worker over `Runtime.connectPinned`) serving client operations and durable service registrations, bounded JetStream reply-stream fetch, the JetStream runtime adapter over Flow/Pull/Push, the retained bounded `Handoff` with the `Episode`/`PullSubscription` facade, and the five service routes registered on a `Service` handle's worker connection over all four carriers — `tcp`, `tls`, `ws` and `wss` — through the per-worker connection engine and its socket view; its TLS decision is the package's own `Tls.lean` over the directly required `sc_tls` v0.7.0 session, with `Tls.startOn`/`Tls.readPrefaceOn` over any `LeanIn.Net.Transport` handle plus unchanged `PinnedClient` wrappers | the core, LeanIn v0.26.0 (`8e75510b78165c89c7d1f1207c4e1de42dc093f8`; `sc_tls` v0.7.0 required directly at `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.25.0 (`http`, `efa698e8a5fb8b757a9ee7c09100e88311d090e6`) |
+| `transport-leanin/` | the transport boundary: the LeanIn-backed byte channel for `nats://`, `tls://`, `ws://` and `wss://`, the public worker-bound `Connection` owner started per worker with `Connection.startOn`, short-lived `Client` and `Service` handles created by `Connection.client`/`Connection.service` with independent per-handle defaults, the shared typed `ConnectionError`, the program-owned connection registry (`Connection.closeAll`/`drainAll`), the worker connection engine serving client operations and durable service registrations (`tcp`/`tls` episodes over the compiled `PinnedConn`-carried `connectionBody`/`connectionReader` machines and `Runtime.connectPinned`; `ws`/`wss` episodes over compiled non-`PinnedConn` `wsConnectionBody`/`wsConnectionReader` machines spawned on the worker lane with a pinned `WebSocketLeanin` dial and no second connection), the thin `WebSocketLeanin` adapter (serialized writes/close, pre-dial target validation, text refusal, 8 MiB/65,536-fragment bounds), bounded JetStream reply-stream fetch, the JetStream runtime adapter over Flow/Pull/Push, the retained bounded `Handoff` with the `Episode`/`PullSubscription` facade, and the five service routes registered on a `Service` handle's worker connection over all four carriers — `tcp`, `tls`, `ws` and `wss` — through the per-worker connection engine and its socket view; direct `tls://` uses the package's own `Tls.lean` over the directly required `sc_tls` v0.7.0 session (with `Tls.startOn`/`Tls.readPrefaceOn` over any `LeanIn.Net.Transport` handle plus unchanged `PinnedClient` wrappers), while `wss://` maps its `caFile` into `WebSocketLeanin`'s `TransportLeanin.Config` over the same `sc_tls` v0.7.0 session | the core, LeanIn v0.26.0 (`8e75510b78165c89c7d1f1207c4e1de42dc093f8`; `sc_tls` v0.7.0 required directly at `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`; libuv and OpenSSL at the native layer), `sc-http-lean` v0.25.0 at `efa698e8a5fb8b757a9ee7c09100e88311d090e6` (`http`, `«transport-leanin»` and `«websocket-leanin»`) |
 
 All three exist. A package is added when its work starts, not before.
 
@@ -77,22 +77,39 @@ contracts from its directory
 `scripts/check.sh` builds its five contract drivers and runs a partial selector
 list (full list: `scripts/check.sh:74-124,269-289`), leaving its TLS and
 `wss://` selectors, service `tls` and channel `wsf` in the slow set. Each
-NATS-using worker owns one born-pinned connection started by `Connection.startOn`
-on that worker's executor through `Runtime.connectPinned`; worker selection uses
-the public machine-awaitable `Task.Async.currentOwnerLane?` accessor directly.
+NATS-using worker owns one connection started by `Connection.startOn` on that
+worker's executor; worker selection uses the public machine-awaitable
+`Task.Async.currentOwnerLane?` accessor directly.
 The public `Connection` owner is created by `Connection.startOn`; short-lived
 `Client` and `Service` handles created by `Connection.client` and
 `Connection.service` carry independent defaults and reach the worker connection
 engine, which serves that worker's operations, durable handler registrations
-and program-owned registry close/drain. Each connection episode runs its
+and program-owned registry close/drain. `tcp`/`tls` connection episodes run their
 long-lived `Runtime.connectPinned` body as the compiled `PinnedConn`-carried
 pinned-body `async def` `connectionBody` machine with a spawned compiled
 `connectionReader`, awaiting `PinnedConn.recvAsync` and `PinnedConn.sendAsync`
-through the machine-awaitable forms; local dispatch runs as compiled `async def`
-machines, TLS runs over `Tls.Stream.transport`, and the outer retry loop
+through the machine-awaitable forms, with direct TLS over `Tls.Stream.transport`.
+`ws`/`wss` episodes instead run compiled non-`PinnedConn` `wsConnectionBody` and
+`wsConnectionReader` machines spawned on the worker lane through
+`Task.Async.spawn` from `runEpisode` with `DispatchRoute` awaits and a pinned
+`WebSocketLeanin` dial through `setupWebSocketChannel` (no `Runtime.connectPinned`
+body and no second connection; the reader stays parked in the view read). Local
+dispatch runs as compiled `async def` machines, and the outer retry loop
 consumes the typed `PinnedBodyExit` `.done`/`.lost` outcomes and re-dials per
 episode. There is no hand-built writer child or custom owner-route awaitable,
-and no `Channel.connect` or `PinnedClient.transport` fallback.
+and no `Channel.connect` or `PinnedClient.transport` fallback. The WebSocket
+connection layer is sc-http-lean's `WebSocketLeanin` (`packages/websocket-leanin`
+over `packages/transport-leanin`, pinned at `efa698e8…`); the adapter maps the
+endpoint/TLS configuration (`clientKind := .pinned`, `caFile`, 8 MiB message
+bound, 65,536 fragments), serializes writes and close, refuses text on the
+binary route, and validates the target before any dial. `Channel` reads stay
+message-level while writes use the view; the engine's `ws`/`wss` channel uses the
+view for reads, and mixing the adapter's two read surfaces is unsupported
+because the view's retained `Socket.unread` suffix is not drained by
+`recv`/`recv?`. Pinned v0.25.0 has no write admission and `Client.close` has no
+close timeout and returns `.busy` while a read is active; the adapter serializes
+writes and orders close stop-read → await settlement → close, and the upstream
+sc-http-lean #230/#231/#232 follow-ups are not depended on.
 The five service entry points — `start`,
 `startMachine`, `startWildcard`, `startQueueGroup` and `startMachineQueueGroup`
 — are in this tree: each takes a `Service` handle from `Connection.service` and
@@ -121,7 +138,7 @@ dispatch driver's focused `hoff`, `shared`, `worker-source`, `pull-worker`,
 `hoff-owner`, `hoff-destroy`, `pull-close`, `return-queued`, `compiled-loop`
 and `compiled-local` selectors are likewise non-default. `compiled-loop`
 evaluates ten relations over the elaborated `NatsTransport.LeanIn.Dispatch`
-module environment rather than source text, and `compiled-local` evaluates six
+module environment rather than source text, and `compiled-local` evaluates eight
 relations over `Dispatch.lean` source. The former `hoff-source` and
 `cleanup-fault` selectors are not part of the driver.
 `NatsTransport/LeanIn/JetStream.lean` supplies the JetStream adapter, and
@@ -295,7 +312,12 @@ receives no Upgrade. TLS2/3/5 are kept-as and ported, TLS7 is ported to the
 service driver, and TLS8/9 are ported with the `.transport` nested-cause
 category rename so an abrupt idle verified close remains observed.
 The shared `sc_tls` v0.7.0 session is a direct dependency of the LeanIn
-transport package, along with `http` and `leanin`.
+transport package, along with `leanin` and the three sc-http-lean packages
+(`http`, `«transport-leanin»` and `«websocket-leanin»`); `flake.nix` stages the
+full sc-http-lean tree under `.lake/packages/sc-http-lean` with overrides for
+all three and the same staging in every example; the dependency contract
+`packages/transport-leanin/tests/L0-pin-migration.contract.md` M7 pins those
+declarations, manifests and staging blocks (with M1–M6 retained).
 `scripts/packages-build.sh` is the separate build-only
 helper: the core build, `nats-test`, and every package and example build.
 `nix flake check` builds the packages, the gate's explicit example builds and
@@ -318,5 +340,14 @@ The shared `sc_tls` v0.7.0 OpenSSL session is trusted native code as well:
 OpenSSL makes the trust, chain and host-name decisions for the LeanIn
 transport's direct `tls://` and `wss://` TLS peers reached through it, and the
 contracts observe the refusals and the accepted connections rather than proving
-that a peer was verified. `packages/transport-leanin` drives that session
-through its own `Tls.lean` adapter; no transport reimplements the bridge.
+that a peer was verified. `packages/transport-leanin` drives that session for
+direct `tls://` through its own `Tls.lean` adapter; for `wss://` the endpoint's
+`caFile` is mapped into `WebSocketLeanin`'s `TransportLeanin.Config`, whose
+`TransportLeanin` drives the same shared `sc_tls` v0.7.0 session before the
+Upgrade; no transport reimplements the bridge.
+sc-http-lean's `WebSocketLeanin` over `TransportLeanin` is trusted for the
+WebSocket dial, HTTP Upgrade, RFC 6455 framing/reassembly, message and fragment
+bounds, ping/pong, close handshake and close-code parsing at pinned rev
+`efa698e8…`, with its own contracts in `Http/WebSocket/*`,
+`packages/websocket-leanin/check/*` and `tests/websocket/*`; the package adapter
+and contracts observe only the NATS-visible behavior on top of it.

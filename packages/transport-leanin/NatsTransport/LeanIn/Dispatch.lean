@@ -1423,7 +1423,9 @@ private def bridgeSendAll (bridge : Bridge) (chunks : Array ByteArray) :
       | .ok () => pure ()
       | .error error => throw error
 
-/-- The transport dictionary a WebSocket upgrade and session use over the bridge. -/
+/-- The transport dictionary for the `tcp://` and `tls://` bridge only: the
+`Runtime.connectPinned`/`PinnedConn` machines use it for reads, writes and
+close, and no WebSocket path uses it. -/
 private def bridgeTransport : LeanIn.Net.Transport Bridge where
   recv := fun bridge size => carrierRecvOp bridge.pc bridge.push size
   sendAll := fun bridge chunks => bridgeSendAll bridge chunks
@@ -1469,8 +1471,8 @@ private structure ChannelPreface where
 private inductive Connected where
   | tcp (bridge : Bridge)
   | tls (stream : Tls.Stream) (preface : Std.Mutex ChannelPreface)
-  | ws (client : WebSocket.Client Bridge)
-  | wss (client : WebSocket.Client Tls.Stream)
+  | ws (client : WebSocket.Client)
+  | wss (client : WebSocket.Client)
 
 private structure ChannelImpl where
   connected : Connected
@@ -1498,9 +1500,10 @@ end Channel
 /-- A connected worker carrier. -/
 def Channel : Type := (Channel.channelSpec).ty
 
-/-- What one connection episode is started with; a fresh value per
-`Runtime.connectPinned` call, including the fresh hooks and live clock the
-carrier setup and transport use. -/
+/-- What one connection episode is started with; a fresh value per episode on
+either carrier path — `Runtime.connectPinned` for `tcp://`/`tls://` and the
+non-`PinnedConn` compiled owner/reader machines for `ws://`/`wss://` —
+including the fresh hooks and live clock the carrier setup and transport use. -/
 private structure EpisodeSetup where
   /-- The endpoint this episode dials and sets up. -/
   endpoint : Endpoint
@@ -1574,12 +1577,12 @@ private def mkTls (stream : Tls.Stream) (preface : Std.Mutex ChannelPreface)
     (stop : LeanIn.Task.Task Unit) : Channel :=
   ofImpl { connected := .tls stream preface, readSize, hooks, clock, stop }
 
-private def mkWs (_bridge : Bridge) (client : WebSocket.Client Bridge)
+private def mkWs (client : WebSocket.Client)
     (readSize : UInt64) (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock)
     (stop : LeanIn.Task.Task Unit) : Channel :=
   ofImpl { connected := .ws client, readSize, hooks, clock, stop }
 
-private def mkWss (client : WebSocket.Client Tls.Stream)
+private def mkWss (client : WebSocket.Client)
     (readSize : UInt64) (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock)
     (stop : LeanIn.Task.Task Unit) : Channel :=
   ofImpl { connected := .wss client, readSize, hooks, clock, stop }
@@ -1679,6 +1682,33 @@ def close (channel : Channel) : LeanIn.Task.EAsync OperationError Unit := do
     | .ok () => pure ()
     | .error error => throw (.websocket error)
 
+/-- Abort a connection whose establishment did not complete. Like `close`, the
+channel stop releases a parked view read first, but the transport is released
+without a WebSocket Close handshake: an establishment failure tears the carrier
+down directly, leaving the peer to observe the socket end rather than a normal
+close exchange. -/
+private def abort (channel : Channel) : LeanIn.Task.EAsync OperationError Unit := do
+  let impl := toImpl channel
+  let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+  bridgeIO (LeanIn.Task.Task.cancel impl.stop push ())
+  match impl.connected with
+  | .tcp bridge =>
+    match ← captureEAs (bridgeTransport.close bridge) with
+    | .ok () => pure ()
+    | .error error => throw (.transport error)
+  | .tls stream _ =>
+    match ← captureEAs ((Tls.Stream.transport stream).close stream) with
+    | .ok () => pure ()
+    | .error error => throw (.transport error)
+  | .ws client =>
+    match ← captureEAs (WebSocket.abort client) with
+    | .ok () => pure ()
+    | .error error => throw (.websocket error)
+  | .wss client =>
+    match ← captureEAs (WebSocket.abort client) with
+    | .ok () => pure ()
+    | .error error => throw (.websocket error)
+
 /-- Read a direct-TLS preface over the bridge, bounded by an absolute
 monotonic-millisecond deadline when one is supplied. -/
 private def readTlsPreface (bridge : Bridge) (clock : LeanIn.Runtime.Clock)
@@ -1700,22 +1730,17 @@ private def readTlsPreface (bridge : Bridge) (clock : LeanIn.Runtime.Clock)
       | some (.ok bytes) => pure bytes
       | some (.error error) => throw error
 
-/-- The carrier setup one episode performs over its bridge: `tcp` builds the
-`PinnedConn`-backed channel, `ws` upgrades the bridge with `WebSocket.connect`,
-`tls` reads the plaintext preface with `Tls.readPrefaceOn` and establishes with
-`Tls.startOn` over the bridge, and `wss` upgrades the verified stream with
-`WebSocket.connect (Tls.Stream.transport stream)`. -/
+/-- The `PinnedConn` carrier setup for `tcp`/`tls` worker episodes: `tcp` builds
+the `PinnedConn`-backed channel and `tls` reads the plaintext preface with
+`Tls.readPrefaceOn` and establishes with `Tls.startOn` over the bridge. The
+WebSocket routes are set up by `setupWebSocketChannel` on the non-PinnedConn
+owner machine, never over a `PinnedConn`. -/
 private def setupEpisodeChannel (setup : EpisodeSetup) (bridge : Bridge) :
     LeanIn.Task.EAsync Channel.Error Channel := do
   let stop ← bridgeIO (newStop : IO (LeanIn.Task.Task Unit))
   match setup.endpoint with
   | .tcp _ _ readSize =>
     pure (mkTcp bridge readSize setup.hooks setup.clock stop)
-  | .ws host port target readSize =>
-    match ← captureAs
-        (WebSocket.connect bridgeTransport setup.hooks setup.clock bridge host port target) with
-    | .ok ws => pure (mkWs bridge ws readSize setup.hooks setup.clock stop)
-    | .error error => throw (.websocket error)
   | .tls host _port tlsConfig readSize =>
     match ← captureAs (readTlsPreface bridge setup.clock setup.prefaceDeadlineMs) with
     | .error error => throw (.tls error)
@@ -1726,15 +1751,48 @@ private def setupEpisodeChannel (setup : EpisodeSetup) (bridge : Bridge) :
         let prefaceCell ← bridgeIO
           (Std.Mutex.new ({ bytes := preface, delivered := 0 } : ChannelPreface))
         pure (mkTls stream prefaceCell readSize setup.hooks setup.clock stop)
+  | .ws _ _ _ _ | .wss _ _ _ _ _ =>
+    throw (.connect (.io
+      "internal: the PinnedConn setup reached a WebSocket endpoint"))
+
+/-- Map the WebSocket adapter's establishment stages onto the channel's
+establishment categories. -/
+private def connectErrorToChannel : WebSocket.ConnectError → Channel.Error
+  | .connect error => .connect error
+  | .tls error => .tls error
+  | .websocket error => .websocket error
+
+/-- The WebSocket carrier setup on the connection owner lane: one pinned
+`WebSocketLeanin` dial (verified TLS before the Upgrade for `wss://`) over the
+worker's hooks/clock/stop controls. The channel's read stop is separate from
+the wire stop the session's close handshake waits on: close cancels the read
+stop to release a parked view read, while the session's own close frame still
+waits on its captured controls. -/
+private def setupWebSocketChannel (setup : EpisodeSetup) :
+    LeanIn.Task.EAsync Channel.Error Channel := do
+  let readStop ← bridgeIO (newStop : IO (LeanIn.Task.Task Unit))
+  let wireStop ← bridgeIO (newStop : IO (LeanIn.Task.Task Unit))
+  let connectTimeout := Std.Time.Millisecond.Offset.ofNat setup.timeoutMs
+  match setup.endpoint with
+  | .ws host port target readSize =>
+    let wsConfig : WebSocket.Config :=
+      { host := host, port := port, target := target, tls := none,
+        connectTimeout := connectTimeout }
+    match (← captureAs (WebSocket.connect wsConfig setup.hooks setup.clock wireStop) :
+        Except WebSocket.ConnectError WebSocket.Client) with
+    | .error error => throw (connectErrorToChannel error)
+    | .ok client => pure (mkWs client readSize setup.hooks setup.clock readStop)
   | .wss host port tlsConfig target readSize =>
-    match ← captureAs (Tls.startOn bridgeTransport bridge host tlsConfig) with
-    | .error error => throw (.tls error)
-    | .ok stream =>
-      match ← captureAs
-          (WebSocket.connect (Tls.Stream.transport stream) setup.hooks setup.clock stream
-            host port target) with
-      | .error error => throw (.websocket error)
-      | .ok ws => pure (mkWss ws readSize setup.hooks setup.clock stop)
+    let wsConfig : WebSocket.Config :=
+      { host := host, port := port, target := target, tls := some tlsConfig,
+        connectTimeout := connectTimeout }
+    match (← captureAs (WebSocket.connect wsConfig setup.hooks setup.clock wireStop) :
+        Except WebSocket.ConnectError WebSocket.Client) with
+    | .error error => throw (connectErrorToChannel error)
+    | .ok client => pure (mkWss client readSize setup.hooks setup.clock readStop)
+  | .tcp _ _ _ | .tls _ _ _ _ =>
+    throw (.connect (.io
+      "internal: the WebSocket setup reached a TCP/TLS endpoint"))
 
 /-- The endpoint's host and port for resolution and dialing. -/
 private def endpointHostPort : Endpoint → String × UInt16
@@ -2398,6 +2456,20 @@ private def within {α : Type} (clock : LeanIn.Runtime.Clock) (milliseconds : Na
   | none => pure none
   | some (.ok value) => pure (some value)
   | some (.error error) => throw error
+
+/-- A WebSocket establishment wait under a timeout that cancels only the wait,
+not the computation's own task token. The computation runs as a spawned task,
+so a deadline fires on the awaiting wrapper and leaves the greeting/PONG read's
+task able to observe the channel stop and release its receive admission; the
+establishment-failure path can then abort the carrier promptly rather than
+awaiting a read whose continuation the timeout cancelled. -/
+private def withinIsolated {α : Type} (clock : LeanIn.Runtime.Clock) (milliseconds : Nat)
+    (computation : LeanIn.Task.EAsync ClientError α) :
+    LeanIn.Task.EAsync ClientError (Option α) := do
+  let handle ← (LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.spawn computation) :
+    LeanIn.Task.EAsync ClientError (LeanIn.Task.Task (Except ClientError α)))
+  within clock milliseconds (LeanIn.Task.Async.await handle)
 
 /-- The monotonic-millisecond budget left until an absolute deadline. -/
 private def remainingMs (deadline : Nat) : LeanIn.Task.EAsync ClientError Nat := do
@@ -4254,7 +4326,8 @@ private def awaitWebSocketGreeting (config : Config) (clock : LeanIn.Runtime.Clo
     (channel : Channel) (events : Mailbox Nats.Event)
     (initial : Nats.Client.Session.State) :
     LeanIn.Task.EAsync ClientError Nats.Client.Session.State := do
-  match ← within clock config.connectTimeoutMs (awaitGreetingOp channel events initial) with
+  match ← withinIsolated clock config.connectTimeoutMs
+      (awaitGreetingOp channel events initial) with
   | none => throw (.connectTimeout config.connectTimeoutMs)
   | some state => pure state
 
@@ -4292,8 +4365,15 @@ private def establishInitialSession (client : Client) (setup : EpisodeSetup)
     | .ok (.lost (.carrier error)) => throw error
     | .ok (.lost (.session reason)) => throw (.protocol reason)
     | .ok .done =>
-      match ← within setup.clock config.connectTimeoutMs
-          (awaitPongOp channel events absorbed.state) with
+      let pongWait ←
+        match setup.endpoint with
+        | .ws _ _ _ _ | .wss _ _ _ _ _ =>
+          withinIsolated setup.clock config.connectTimeoutMs
+            (awaitPongOp channel events absorbed.state)
+        | _ =>
+          within setup.clock config.connectTimeoutMs
+            (awaitPongOp channel events absorbed.state)
+      match pongWait with
       | none => throw (.connectTimeout config.connectTimeoutMs)
       | some state => pure state
 
@@ -4424,6 +4504,25 @@ private async def connectionReader (c : LeanIn.Runtime.PinnedConn)
     | .more next => let carried := next
   return ()
 
+/-- The compiled non-PinnedConn reader machine for a WebSocket episode. It runs
+on the same worker lane as the owner machine, uses its captured dispatch route
+for every await, and stays parked in the carrier read between chunks, handing
+one chunk at a time to the owner. Its carrier read is the channel's view read
+over `WebSocketLeanin` with the channel stop and no deadline, so a stop cancels
+the receive without consuming a byte and the next connected read resumes from
+the retained suffix. -/
+private async def wsConnectionReader (route : DispatchRoute) (client : Client)
+    (epoch : Nat) (channel : Channel) : Unit := do
+  let carried : ByteArray := ByteArray.empty
+  let running : Bool := true
+  while running do
+    let turn : ReaderTurn :=
+      await (LeanIn.Async.Machine.awaitOp route (readerTurn client epoch channel carried))
+    match turn with
+    | .stop => let running := false
+    | .more next => let carried := next
+  return ()
+
 /-- One owner turn: the wait on the owner queue together with the event's
 transition, or the queue's end or impossible empty report. -/
 private inductive OwnerTurn where
@@ -4526,39 +4625,159 @@ private async def connectionBody (c : LeanIn.Runtime.PinnedConn)
             throw (IO.userError connectionRedialMarker)
       return ()
 
+/-- The close-failure text an episode reports when its WebSocket owner machine
+cannot release its channel. -/
+private def channelOperationErrorText : OperationError → String
+  | .transport error =>
+      match error with
+      | .connect message => message
+      | .dns message => message
+      | .deadline => "the deadline expired"
+      | .cancelled => "the operation was cancelled"
+      | .busy => "the client was already busy"
+      | .closed => "the connection was already closed"
+      | .io message => message
+  | .websocket error => WebSocketError.describe error
+
+/-- The compiled non-PinnedConn connection machine for a `ws://`/`wss://`
+episode. It runs on the connection owner lane with its captured dispatch route,
+dialing the worker's pinned `WebSocketLeanin` connection through
+`setupWebSocketChannel` (no `Runtime.connectPinned` and no second connection),
+performs the initial handshake or attaches a replacement, spawns the compiled
+`wsConnectionReader` on the same worker lane, and owns the connection for its
+lifetime by consuming owner events. On exit it releases the channel through the
+adapter's ordered close. -/
+private async def wsConnectionBody (push : LeanIn.Task.Item → BaseIO Unit)
+    (route : DispatchRoute) (client : Client) (engineCell : EngineCell)
+    (setup : EpisodeSetup) (record : EpisodeRecord) : Unit := do
+  let setupResult : Except Channel.Error Channel :=
+    await (LeanIn.Async.Machine.awaitOp route (Channel.setupWebSocketChannel setup))
+  match setupResult with
+  | .error error0 =>
+      let error : Channel.Error := error0
+      let _set : Unit :=
+        await (LeanIn.Async.Machine.awaitOp route
+          (LeanIn.Task.Async.ofIO (record.write (.setupFailed error))))
+      return ()
+  | .ok channel0 =>
+      let channel : Channel := channel0
+      let prepared : Except ClientError (Option Nat) :=
+        await (LeanIn.Async.Machine.awaitOp route
+          (prepareEpisode client engineCell setup channel))
+      match prepared with
+      | .error error0 =>
+          let error : ClientError := error0
+          let _set : Unit :=
+            await (LeanIn.Async.Machine.awaitOp route
+              (LeanIn.Task.Async.ofIO (record.write (.initialHandshakeFailed error))))
+          let closed : Except OperationError Unit :=
+            await (LeanIn.Async.Machine.awaitOp route (Channel.abort channel))
+          match closed with
+          | .ok () => return ()
+          | .error error =>
+              throw (IO.userError s!"Channel.abort failed: {channelOperationErrorText error}")
+      | .ok none =>
+          let _set : Unit :=
+            await (LeanIn.Async.Machine.awaitOp route
+              (LeanIn.Task.Async.ofIO (record.write .terminalClosed)))
+          let closed : Except OperationError Unit :=
+            await (LeanIn.Async.Machine.awaitOp route (Channel.abort channel))
+          match closed with
+          | .ok () => return ()
+          | .error error =>
+              throw (IO.userError s!"Channel.abort failed: {channelOperationErrorText error}")
+      | .ok (some epoch0) =>
+          let epoch : Nat := epoch0
+          let readerRoute : DispatchRoute :=
+            await (LeanIn.Async.Machine.awaitOp route (DispatchRoute.capture))
+          let _readerCell : LeanIn.Runtime.RawCell (Except IO.Error Unit) :=
+            await (wsConnectionReader.spawn push readerRoute client epoch channel)
+          let _greeting : Unit :=
+            await (LeanIn.Async.Machine.awaitOp route
+              (startGreetingDeadlineOp setup client epoch))
+          let running : Bool := true
+          while running do
+            let turn : OwnerTurn :=
+              await (LeanIn.Async.Machine.awaitOp route (ownerTurn client engineCell))
+            match turn with
+            | .closed =>
+                let _set : Unit :=
+                  await (LeanIn.Async.Machine.awaitOp route
+                    (LeanIn.Task.Async.ofIO (record.write .terminalClosed)))
+                let running := false
+            | .empty =>
+                throw (IO.userError
+                  "Client.wsConnectionBody: a blocking receive reported an empty open queue")
+            | .step step0 =>
+                let step : EpisodeStep := step0
+                match step with
+                | .proceed => pure ()
+                | .finished =>
+                    let _set : Unit :=
+                      await (LeanIn.Async.Machine.awaitOp route
+                        (LeanIn.Task.Async.ofIO (record.write .terminalClosed)))
+                    let running := false
+                | .redial =>
+                    let _set : Unit :=
+                      await (LeanIn.Async.Machine.awaitOp route
+                        (LeanIn.Task.Async.ofIO (record.write .redial)))
+                    let _closed : Except OperationError Unit :=
+                      await (LeanIn.Async.Machine.awaitOp route (Channel.abort channel))
+                    throw (IO.userError connectionRedialMarker)
+          let closed : Except OperationError Unit :=
+            await (LeanIn.Async.Machine.awaitOp route (Channel.close channel))
+          match closed with
+          | .ok () => return ()
+          | .error error =>
+              throw (IO.userError s!"Channel.close failed: {channelOperationErrorText error}")
+
 /-- How one dial-and-episode attempt ended: carrier setup failed before a body
 existed, or the body ran and the connect route reported its close outcome. -/
 private inductive EpisodeRun where
   | setupFailed (error : Channel.Error)
   | bodyCompleted (closeError? : Option IO.Error)
 
-/-- Dial the endpoint and run one `Runtime.connectPinned` episode with the
-compiled connection body on the connection owner lane. -/
+/-- Run one episode: `tcp`/`tls` dial through `Runtime.connectPinned` with the
+compiled `PinnedConn` connection body, while `ws`/`wss` spawn the compiled
+non-PinnedConn owner machine on the worker lane (inheriting its owner-stop
+identity and dispatch route), which dials the worker's pinned `WebSocketLeanin`
+connection through `setupWebSocketChannel`. -/
 private def runEpisode {cap : Nat} (e : LeanIn.Runtime.Executor cap)
     (client : Client) (engineCell : EngineCell) (setup : EpisodeSetup)
     (record : EpisodeRecord) : LeanIn.Task.Async EpisodeRun := do
-  let (host, port) := Channel.endpointHostPort setup.endpoint
-  match ← captureOutcome (LeanIn.Net.Resolver.default.resolveUntracked host port.toNat) with
-  | .error (failure, _) =>
-    pure (.setupFailed (.connect (resolveFailureToNet failure)))
-  | .ok (records, _) =>
-    match records[0]? with
-    | none =>
-      pure (.setupFailed (.connect (.dns s!"the resolver returned no address for {host}")))
-    | some record0 =>
-      let address := record0.address
+  match setup.endpoint with
+  | .ws _ _ _ _ | .wss _ _ _ _ _ =>
       let push : LeanIn.Task.Item → BaseIO Unit :=
         fun item => LeanIn.Sched.Executor.pushPinnedRaw e (clientLane client).worker item
-      let body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned (Except IO.Error Unit) :=
-        fun pc => (LeanIn.Runtime.PinnedConn.route pc).run
-          (fun c => connectionBody c push client engineCell setup record)
-      let outcome ← (LeanIn.Runtime.connectPinned e address setup.timeoutMs.toUInt32 body :
-        LeanIn.Task.Async
-          (Except LeanIn.Runtime.Io.ConnectFailure (LeanIn.Runtime.PinnedBodyExit Unit)))
-      match outcome with
-      | .error failure => pure (.setupFailed (.connect (connectFailureToNet failure)))
-      | .ok (.done _) => pure (.bodyCompleted none)
-      | .ok (.lost cause) => pure (.bodyCompleted (some cause))
+      let route ← DispatchRoute.capture
+      let handle ← LeanIn.Task.Async.spawn
+        (wsConnectionBody push route client engineCell setup record)
+      match ← LeanIn.Task.Async.await handle with
+      | .ok () => pure (.bodyCompleted none)
+      | .error cause => pure (.bodyCompleted (some cause))
+  | .tcp _ _ _ | .tls _ _ _ _ => do
+      let (host, port) := Channel.endpointHostPort setup.endpoint
+      match ← captureOutcome (LeanIn.Net.Resolver.default.resolveUntracked host port.toNat) with
+      | .error (failure, _) =>
+        pure (.setupFailed (.connect (resolveFailureToNet failure)))
+      | .ok (records, _) =>
+        match records[0]? with
+        | none =>
+          pure (.setupFailed (.connect (.dns s!"the resolver returned no address for {host}")))
+        | some record0 =>
+          let address := record0.address
+          let push : LeanIn.Task.Item → BaseIO Unit :=
+            fun item => LeanIn.Sched.Executor.pushPinnedRaw e (clientLane client).worker item
+          let body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned (Except IO.Error Unit) :=
+            fun pc => (LeanIn.Runtime.PinnedConn.route pc).run
+              (fun c => connectionBody c push client engineCell setup record)
+          let outcome ← (LeanIn.Runtime.connectPinned e address setup.timeoutMs.toUInt32 body :
+            LeanIn.Task.Async
+              (Except LeanIn.Runtime.Io.ConnectFailure (LeanIn.Runtime.PinnedBodyExit Unit)))
+          match outcome with
+          | .error failure => pure (.setupFailed (.connect (connectFailureToNet failure)))
+          | .ok (.done _) => pure (.bodyCompleted none)
+          | .ok (.lost cause) => pure (.bodyCompleted (some cause))
 
 /-- Whether a failed start may be retried: a greeting that demands a credential
 none was supplied for and a WebSocket protocol, text or bounds refusal cannot

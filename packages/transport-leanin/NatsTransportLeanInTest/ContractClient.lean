@@ -8714,9 +8714,14 @@ private def scenarioWc8 (tag subjectPrefix : String) (scheme : CarrierScheme)
                   dispatchSource.contains "Tls.startOn bridgeTransport bridge" &&
                   dispatchSource.contains "LeanIn.Runtime.connectPinned"
                 let wssBridge :=
-                  dispatchSource.contains "Tls.startOn bridgeTransport bridge" &&
-                  dispatchSource.contains "WebSocket.connect (Tls.Stream.transport stream)" &&
-                  dispatchSource.contains "Tls.readPrefaceOn bridgeTransport bridge"
+                  dispatchSource.contains "setupWebSocketChannel" &&
+                  dispatchSource.contains "WebSocket.connect" &&
+                  dispatchSource.contains "WebSocket.Config" &&
+                  dispatchSource.contains "wsConnectionBody" &&
+                  dispatchSource.contains "wsConnectionReader" &&
+                  dispatchSource.contains "LeanIn.Task.Async.spawn" &&
+                  !dispatchSource.contains "WebSocket.connect (Tls.Stream.transport stream)" &&
+                  !dispatchSource.contains "WebSocket.connect bridgeTransport"
                 let namePrefix := subjectPrefix
                 let oneName := s!"{namePrefix}-one-connection-per-episode"
                 let replayName := s!"{namePrefix}-retained-replay"
@@ -8743,7 +8748,7 @@ recorded EOF on connection {repr obs.eofConnections}" },
                       detail := s!"Client.lean carries Channel.connect={clientChannel}, \
 Dispatch.lean carries Channel.connect={dispatchChannel}; same-detector controls={anchorsOk}" },
                     { name := bridgeName, holds := bridgeHolds && anchorsOk,
-                      detail := s!"Dispatch.lean has the bridge anchors: \
+                      detail := s!"Dispatch.lean has the carrier source anchors: \
 {(if scheme == .wss then wssBridge else tlsBridge)}; same-detector controls={anchorsOk}" } ]
 
 private def scenarioWc8a : IO (List Relation) := do

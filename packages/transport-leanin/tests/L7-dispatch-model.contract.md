@@ -1744,7 +1744,7 @@ comes from an isolated staged-cut reconstruction that removes owner-liveness
 for controls and reads while an active batch is held; its cut and observations
 are recorded externally, and no reconstructed cut exists in the repository.
 
-### compiled-loop — the connection loop is compiled `PinnedConn`-carried machines
+### compiled-loop — the connection loop is compiled `PinnedConn` and non-`PinnedConn` machines
 
 The `compiled-loop` selector inspects the elaborated artifact of the
 `NatsTransport.LeanIn.Dispatch` module. A compile-time command in the dispatch
@@ -1833,37 +1833,47 @@ The six scenarios share one actor, boundary, instrument and mock shape:
 - **Given:** the module is elaborated in the dispatch driver's build
   environment.
 - **When:** the inspector evaluates `compiled-body-and-reader-present` (R1).
-- **Then:** R1 checks each exact member of the `connectionBody` and
-  `connectionReader` machines: the entry `defn` with a value, the `.St`
+- **Then:** R1 checks each exact member of the tcp/tls `connectionBody` and
+  `connectionReader` machines and the ws/wss non-`PinnedConn` `wsConnectionBody`
+  and `wsConnectionReader` machines: each entry `defn` with a value, the `.St`
   `induct` with non-empty constructors whose user-visible components sit under
   `<name>.St`, the `.step` member (`defn` or `opaque` with a value) and, for
   the observed `opaque` `.step`, the generated `.step._unsafe_rec` `defn` with
   a value, and the `.run` `defn` with a value. It checks `runEpisode` as a
   `defn` with a value whose declaration type references
   `LeanIn.Runtime.Executor`, `LeanIn.Task.Async` and `EpisodeRun`
-  (`(type-ref)` entries). The value predicates check that the
-  `connectionBody.step._unsafe_rec` value contains a flattened application
-  head `connectionReader.spawnWithAbort`, and that the `runEpisode` value
-  contains an application head `LeanIn.Runtime.connectPinned` whose body
-  argument, resolved through the single local `let` binding in that value, is
-  an application of `LeanIn.Runtime.PinnedConnRoute.run` with an argument
-  whose flattened head is `LeanIn.Runtime.PinnedConn.route` and a
-  lambda/closure whose body contains an application head `connectionBody`. The
-  detail line reports each member's observed kind and value status and each
-  structural predicate with the member, the reference kind and the exact
-  constant names.
-- **Why:** the long-lived connection body and its reader must be compiled
-  `async def` machines carried on `PinnedConn`, with the route running
-  `connectionBody` and the reader spawn targeting `connectionReader`, and the
+  (`(type-ref)` entries), and that `wsConnectionBody` and `wsConnectionReader`
+  declaration types reference `DispatchRoute`. The value predicates check that
+  `connectionBody.step._unsafe_rec` contains the flattened application head
+  `connectionReader.spawnWithAbort` (the elaborated head behind the source
+  `.spawn` call); that `wsConnectionBody.step._unsafe_rec` contains
+  `wsConnectionReader.spawnWithAbort` and `Channel.setupWebSocketChannel`, and
+  that `wsConnectionReader.step._unsafe_rec` contains
+  `LeanIn.Async.Machine.awaitOp` and `readerTurn`; and that `runEpisode` contains an application head
+  `LeanIn.Runtime.connectPinned` whose resolved body runs `connectionBody`,
+  contains `LeanIn.Task.Async.spawn` applied to `wsConnectionBody` and
+  `DispatchRoute.capture`, and has no `Runtime.connectPinned` body running
+  `wsConnectionBody`. The detail line reports each member's observed kind and
+  value status and each structural predicate with the member, the reference
+  kind and the exact constant names.
+- **Why:** the tcp/tls long-lived connection body and reader stay compiled
+  `async def` machines carried on `PinnedConn`, while the ws/wss owner and
+  reader are compiled non-`PinnedConn` machines spawned on the worker lane; the
   contract binds those relations on exact elaborated members and their
   expression structure rather than on source text or family-wide membership.
-- **Reachability: `red`** at `b6c4fe6a71c8af4a64e4014cac33d474fb234776`.
-- **Base observation:** the elaborated base module has no `connectionBody` or
-  `connectionReader` family declarations (entry, `St`, `step`, `_unsafe_rec`,
-  `run` all missing) and no `runEpisode` declaration; it uses the
-  `bridgeEpisodeBody`/`readLoop`/`ownerLoop` machinery instead. R5, R8 and R10
-  pass on the same base environment, so R1 fails at its own Then with missing
-  declarations and structural predicates and the selector exits `1`.
+- **Reachability: `red`** at `7b79e9dc89ee9ce2567dbcae76f575fb602884a0` for the
+  updated ws/wss relation (historical tcp/tls red at
+  `b6c4fe6a71c8af4a64e4014cac33d474fb234776`).
+- **Base observation:** at base `7b79e9dc…` the elaborated module has the
+  tcp/tls `connectionBody`/`connectionReader` families and `runEpisode`, but no
+  `wsConnectionBody` or `wsConnectionReader` declarations; the updated
+  compiled-loop driver build is compile-red on the absent ws/wss machine
+  declarations required by the inspection (recorded in the C4 base run), while
+  base source controls show the old `setupEpisodeChannel` bridge
+  `WebSocket.connect` forms. Historically at
+  `b6c4fe6a71c8af4a64e4014cac33d474fb234776` the module had none of the
+  `connectionBody`/`connectionReader` families and R1 failed at its own Then
+  with missing declarations.
 
 ### CL2 — compiled pinned receive and send awaits through machine-await forms
 
@@ -1936,7 +1946,13 @@ The six scenarios share one actor, boundary, instrument and mock shape:
   `sendAll(type-refs)=…`, `sendAll(value-refs)=…`); and that no module type
   reference or value reference has a user component in the retired local set,
   with separate type-reference and value-reference counts and components when
-  nonzero. R5 checks that the module declares `Bridge` as an inductive type
+  nonzero. R5 additionally requires (C4 update) whole-module value references
+  to `setupWebSocketChannel`, `wsConnectionBody`,
+  `wsConnectionReader.spawnWithAbort`, `Channel.abort`,
+  `LeanIn.Task.Async.spawn`, `LeanIn.Async.Machine.awaitOp`,
+  `readerTurn`, `readChannelChunk`, `Nats.Transport.LeanIn.WebSocket.readWith?`
+  and `Nats.Transport.LeanIn.WebSocket.Config`, and a whole-module type
+  reference to `DispatchRoute`. R5 checks that the module declares `Bridge` as an inductive type
   with constructors and declares `bridgeTransport`, `recoveryDriver` and
   `completeReplacement` as value-bearing `defn`/`opaque` members, and that
   whole-module **value** references (reported as `(value-ref)`, not type
@@ -1989,12 +2005,14 @@ The six scenarios share one actor, boundary, instrument and mock shape:
   with a value together with its generated `clientDriverLoop._unsafe_rec` as a
   `defn` with a value. The value predicates are per member. The `runEpisode`
   value must contain an application head `LeanIn.Runtime.connectPinned` and
-  the generated match helper `runEpisode.match_9` whose branch arguments at
+  the generated `runEpisode.match_*` helper whose branch arguments at
   indices 2, 3 and 4 contain, respectively, an application head
   `EpisodeRun.setupFailed`, `EpisodeRun.bodyCompleted` applied to
-  `Option.none`, and `EpisodeRun.bodyCompleted` applied to `Option.some`; the
-  `runEpisode.match_9` value must contain `PinnedBodyExit.casesOn` whose branch
-  arguments at indices 3 and 4 are the `done` and `lost` branches in
+  `Option.none`, and `EpisodeRun.bodyCompleted` applied to `Option.some` (the
+  helper is discovered from `runEpisode`'s applied generated match constants
+  rather than a fixed numeric suffix, because the ws/wss branch adds match
+  helpers); that helper's value must contain `PinnedBodyExit.casesOn` whose
+  branch arguments at indices 3 and 4 are the `done` and `lost` branches in
   `PinnedBodyExit` constructor order (`[done, lost]`), both present and
   distinct. The `runReplacementEpisode` value must contain application heads
   `runEpisode` and `recoveryDriver` and the generated match helper
@@ -2033,47 +2051,57 @@ The six scenarios share one actor, boundary, instrument and mock shape:
   environment.
 - **When:** the inspector evaluates `tls-compiled-loop-adapter-present` (R7)
   and `channel-connect-and-pinned-client-transport-absent` (R8).
-- **Then:** R7 checks `setupEpisodeChannel`, `readTlsPreface`, `Channel.read?`,
-  `Channel.write`, `Channel.close`, `Channel.mkTls` and `Channel.mkWss` each
-  as a `defn` with a value. The `connectionBody.step._unsafe_rec` value must
-  contain an application head `Channel.setupEpisodeChannel`. The
-  `setupEpisodeChannel` value must contain an application head
-  `Nats.Transport.LeanIn.Tls.startOn` with argument at index 1 whose flattened
-  head is `bridgeTransport`; an application head
-  `Nats.Transport.LeanIn.WebSocket.connect` with argument at index 1 whose
-  flattened head is `bridgeTransport`; a separate application head
-  `WebSocket.connect` with argument at index 1 whose flattened head is
-  `Nats.Transport.LeanIn.Tls.Stream.transport`; an application head
-  `Tls.Stream.transport`; an application head `readTlsPreface`; and
-  applications head `Channel.mkTls` and `Channel.mkWss`. The `readTlsPreface`
-  value must contain an application head
-  `Nats.Transport.LeanIn.Tls.readPrefaceOn` with argument at index 1 whose
-  flattened head is `bridgeTransport`. The `Channel.read?`, `Channel.write` and
-  `Channel.close` values must each contain an application/subterm whose
-  flattened head is `Nats.Transport.LeanIn.Tls.Stream.transport`. R8 checks
-  that no module declaration has the normalized user-visible component suffix
-  `Channel.connect` and that module type references and module value references
-  separately contain zero occurrences of the exact constants
-  `Nats.Transport.LeanIn.Channel.connect` and
-  `LeanIn.Net.Tcp.PinnedClient.transport`, with details
+- **Then:** R7 checks `setupEpisodeChannel`, `setupWebSocketChannel`,
+  `readTlsPreface`, `Channel.read?`, `Channel.write`, `Channel.close`,
+  `Channel.mkTcp`, `Channel.mkTls`, `Channel.mkWs` and `Channel.mkWss` each
+  as a `defn` with a value. The `connectionBody` and `wsConnectionBody` step
+  values must contain application heads `Channel.setupEpisodeChannel` and
+  `Channel.setupWebSocketChannel` respectively, and `wsConnectionBody` must
+  contain `Channel.abort` and `Channel.close`. The `setupEpisodeChannel` value
+  must contain an application head `Nats.Transport.LeanIn.Tls.startOn` with
+  argument at index 1 whose flattened head is `bridgeTransport`, must contain
+  `readTlsPreface`, `Channel.mkTcp` and `Channel.mkTls`, and must have no
+  `WebSocket.connect`, `Tls.Stream.transport`, `Channel.mkWs` or
+  `Channel.mkWss` application head: it handles only tcp/tls and refuses
+  ws/wss. The `setupWebSocketChannel` value must contain
+  `Nats.Transport.LeanIn.WebSocket.connect`, `Channel.mkWs` and
+  `Channel.mkWss`, its value references must include
+  `Nats.Transport.LeanIn.WebSocket.Config`, and it must have no
+  `bridgeTransport`, `Tls.Stream.transport` or `Runtime.connectPinned`
+  application head. The `readTlsPreface` value must contain an application
+  head `Nats.Transport.LeanIn.Tls.readPrefaceOn` with argument at index 1
+  whose flattened head is `bridgeTransport`. The `Channel.read?`,
+  `Channel.write` and `Channel.close` values must each contain an
+  application/subterm whose flattened head is
+  `Nats.Transport.LeanIn.Tls.Stream.transport`; `Channel.read?` must also
+  contain `Nats.Transport.LeanIn.WebSocket.readWith?`, and the reader chain
+  `readerTurn` to `readChannelChunk` to `Channel.read?` must be present in
+  those members' values. R8 checks that no module declaration has the
+  normalized user-visible component suffix `Channel.connect` and that module
+  type references and module value references separately contain zero
+  occurrences of the exact constants `Nats.Transport.LeanIn.Channel.connect`
+  and `LeanIn.Net.Tcp.PinnedClient.transport`, with details
   `channel-connect-declarations=0`,
   `channel-connect(type-refs=0,value-refs=0)` and
   `pinned-client-transport(type-refs=0,value-refs=0)`.
-- **Why:** the TLS carrier must run the same compiled setup loop over its
-  verified `Tls.Stream.transport` adapter without falling back to
-  `Channel.connect` or `PinnedClient.transport`, and each adapter member's own
-  value must carry its link to the verified stream transport.
-- **Reachability: `red`** at `b6c4fe6a71c8af4a64e4014cac33d474fb234776`.
-- **Base observation:** the elaborated base module preserves `readTlsPreface`
-  whose value calls `Nats.Transport.LeanIn.Tls.readPrefaceOn` with argument
-  `bridgeTransport`, and its `Channel.read?`, `Channel.write` and
-  `Channel.close` declarations exist but their values do not reference
-  `Nats.Transport.LeanIn.Tls.Stream.transport`; the base module has no
-  `connectionBody` family and no `setupEpisodeChannel`, and R8 finds zero
-  `Channel.connect` declarations and zero `Channel.connect`/
-  `PinnedClient.transport` type or value references. R7 thus fails at its own
-  Then with the missing declarations and structural predicates while R8
-  passes; exit `1`.
+- **Why:** the tcp/tls carrier keeps the compiled setup loop over its verified
+  `Tls.Stream.transport` adapter without falling back to `Channel.connect` or
+  `PinnedClient.transport`; the ws/wss carrier dials the adapter's pinned
+  `WebSocketLeanin` route through `setupWebSocketChannel` with no bridge or
+  stream-transport argument, `setupEpisodeChannel` handles only tcp/tls, and
+  the ws view read path reaches `WebSocket.readWith?` from the channel reader.
+- **Reachability: `red`** at `7b79e9dc89ee9ce2567dbcae76f575fb602884a0` for the
+  updated setup separation (historical red at
+  `b6c4fe6a71c8af4a64e4014cac33d474fb234776`).
+- **Base observation:** at base `7b79e9dc…` the source archive has no
+  `setupWebSocketChannel`, its `setupEpisodeChannel` carries the old
+  `WebSocket.connect bridgeTransport` and `WebSocket.connect
+  (Tls.Stream.transport stream)` branches with `Channel.mkWss`, while the
+  retained tcp/tls `Tls.readPrefaceOn bridgeTransport bridge`/
+  `Tls.startOn bridgeTransport bridge` anchors and R8's absence controls are
+  present; the updated compiled-loop build is compile-red on the absent ws/wss
+  machine declarations, so the updated runtime R7 is not reached from that
+  base build, and the base source controls establish the old setup anchors.
 
 ### CL6 — compiled `async def` declarations elaborate with emitted state, step and run
 
@@ -2088,8 +2116,9 @@ The six scenarios share one actor, boundary, instrument and mock shape:
 - **When:** the compile-time inspector evaluates
   `compiled-async-def-declarations-present` (R9) over the elaborated constant
   table.
-- **Then:** for each of `carrierRecv`, `carrierSend`, `connectionReader` and
-  `connectionBody` under the module's declared namespace, R9 checks the exact
+- **Then:** for each of `carrierRecv`, `carrierSend`, `connectionReader`,
+  `connectionBody`, `wsConnectionReader` and `wsConnectionBody` under the
+  module's declared namespace, R9 checks the exact
   entry member as a `defn` with a value; the `<name>.St` member as an `induct`
   with non-empty constructors whose user-visible components sit under
   `<name>.St`; the `<name>.step` member as `defn` or `opaque` with a value and,
@@ -2116,16 +2145,22 @@ The six scenarios share one actor, boundary, instrument and mock shape:
   breakdown. Existence and kind are read from the elaborated constant table,
   never inferred from source text.
 - **Why:** the compiled machines must be elaborated `async def` declarations
-  carried on `PinnedConn`, with their generated state inductive type,
+  — tcp/tls machines carried on `PinnedConn` and ws/wss non-`PinnedConn`
+  owner/reader machines — with their generated state inductive type,
   value-bearing step and run, sibling entry points and call chain present as
   real environment declarations from the driver build, and with `.St` checked
   as an inductive kind rather than by name existence alone.
-- **Reachability: `red`** at `b6c4fe6a71c8af4a64e4014cac33d474fb234776`.
+- **Reachability: `red`** at `7b79e9dc89ee9ce2567dbcae76f575fb602884a0` for the
+  updated ws/wss families (historical red at
+  `b6c4fe6a71c8af4a64e4014cac33d474fb234776`).
 - **Base observation:** the elaborated base module has none of the four
   compiled families (`carrierRecv`, `carrierSend`, `connectionReader`,
-  `connectionBody` and their direct members all missing), so R9 fails at its
-  own Then with missing declarations while the driver still builds at base;
-  exit `1`.
+  `connectionBody` and their direct members all missing), and at base
+  `7b79e9dc…` it likewise lacks the `wsConnectionReader` and `wsConnectionBody`
+  families; the updated inspection makes that absence a compile-red build
+  failure naming the missing machine declarations, while the historical
+  `b6c4fe6a71c8af4a64e4014cac33d474fb234776` base run failed R9 at its own
+  Then with missing declarations and exited `1`.
 
 **Shared base observation.** At base
 `b6c4fe6a71c8af4a64e4014cac33d474fb234776` the elaborated
@@ -2143,9 +2178,10 @@ The `compiled-local` selector reads the package-relative source file
 `NatsTransport/LeanIn/Dispatch.lean` as UTF-8 text and checks literal occurrence
 counts; it contacts no broker, network, peer, clock or runtime state. It prints
 one `COMPILED-LOCAL|<relation>|PASS|…` or `COMPILED-LOCAL|<relation>|FAIL|…` line
-per relation with per-literal occurrence counts and ends with
-`COMPILED-LOCAL|result|PASS|6 relations` or
-`COMPILED-LOCAL|result|FAIL|<failed> of 6 relations failed`. It exits `0` when
+per relation with per-literal occurrence counts (and, for the setup separation
+relation, the scoped `setupEpisodeChannel` slice counts) and ends with
+`COMPILED-LOCAL|result|PASS|8 relations` or
+`COMPILED-LOCAL|result|FAIL|<failed> of 8 relations failed`. It exits `0` when
 every relation holds, `1` when a relation fails, and `2` when the source file
 cannot be read.
 
@@ -2156,7 +2192,7 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake build nats-transpor
 nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/bin/nats-transport-leanin-contract-dispatch compiled-local'
 ```
 
-The six scenarios share one actor, boundary, detector and mock shape:
+The eight scenarios share one actor, boundary, detector and mock shape:
 
 - **Actor:** a source-conformance reader/test over the package-root source file
   `NatsTransport/LeanIn/Dispatch.lean`, run from the dispatch contract driver
@@ -2173,7 +2209,7 @@ The six scenarios share one actor, boundary, detector and mock shape:
   path, and the token sets and affirmative controls below are the fixed
   literals.
 - **When:** the `compiled-local` selector reads `Dispatch.lean` and evaluates
-  all six relations over that one text in one run.
+  all eight relations over that one text in one run.
 
 ### CL7 — compiled establishment, effect-walk, finish and waiter machines present
 
@@ -2321,18 +2357,75 @@ The six scenarios share one actor, boundary, detector and mock shape:
   `private def completeReplacement (client : Client) (engine : Engine)`,
   `Tls.readPrefaceOn bridgeTransport bridge`,
   `Tls.startOn bridgeTransport bridge`,
-  `WebSocket.connect (Tls.Stream.transport stream)`,
   `namespace Nats.Transport.LeanIn.WorkerEngine` and `def Episode`.
-- **Why:** the retained generic wait primitives, recovery, TLS/WebSocket and
+- **Why:** the retained generic wait primitives, recovery, tcp/tls bridge and
   facade anchors must remain visibly present on the same detector in the same
   run as the absence relation, so a deleted or truncated source cannot satisfy
-  R5.
+  R5; the old wss bridge literal is no longer a control because the source
+  must not contain it.
 - **Reachability: `red`** for the scenario set through R1–R5; R6 is the
   same-detector affirmative control and passes at both revisions.
 - **Base observation:** R6 passes at
   `b6c4fe6a71c8af4a64e4014cac33d474fb234776` with positive counts for every
   retained literal and passes on the compiled-local worktree, while R1–R5 fail
   at their own Then at base.
+
+### CL13 — compiled ws/wss owner and reader machines present
+
+- **Actor:** the source-conformance reader over `Dispatch.lean`.
+- **Boundary:** `NatsTransport/LeanIn/Dispatch.lean` as UTF-8 text.
+- **Given:** the source file exists at the package-relative path.
+- **When:** the selector evaluates `compiled-ws-owner-reader-machines-present`
+  (R7).
+- **Then:** R7 requires positive occurrences of the exact literals
+  `private async def wsConnectionReader (route : DispatchRoute) (client : Client)`,
+  `private async def wsConnectionBody (push : LeanIn.Task.Item → BaseIO Unit)`,
+  `private def setupWebSocketChannel (setup : EpisodeSetup) :`,
+  `LeanIn.Task.Async.spawn`,
+  `(wsConnectionBody push route client engineCell setup record)`,
+  `await (LeanIn.Async.Machine.awaitOp route (Channel.setupWebSocketChannel setup))`,
+  `await (wsConnectionReader.spawn push readerRoute client epoch channel)`,
+  `await (LeanIn.Async.Machine.awaitOp route (readerTurn client epoch channel carried))`,
+  `WebSocket.connect wsConfig setup.hooks setup.clock wireStop` and
+  `WebSocket.Config`.
+- **Why:** the ws/wss episode owner and reader must be non-`PinnedConn` compiled
+  machines spawned on the worker lane, the owner must call the adapter setup on
+  the worker route, the reader must park through the channel view read route,
+  and the setup must pass the adapter `WebSocket.Config` and call
+  `WebSocket.connect` without bridge or stream-transport injection.
+- **Reachability: `red`** at `7b79e9dc89ee9ce2567dbcae76f575fb602884a0`.
+- **Base observation:** at base `7b79e9dc…` the source archive lacks
+  `setupWebSocketChannel`, `wsConnectionBody` and `wsConnectionReader` (zero
+  counts for their headers, spawn and adapter setup literals), so R7 fails at
+  its own Then with zero counts; the retained control literals in R6 still
+  have positive counts as the same-detector affirmative control.
+
+### CL14 — old bridge-based setup is absent from `setupEpisodeChannel`
+
+- **Actor:** the source-conformance reader over `Dispatch.lean`.
+- **Boundary:** `NatsTransport/LeanIn/Dispatch.lean` as UTF-8 text and the
+  `setupEpisodeChannel` declaration slice between its declaration header and
+  the `Map the WebSocket adapter's establishment stages` comment.
+- **Given:** the source file exists at the package-relative path.
+- **When:** the selector evaluates `ws-legacy-bridge-setup-absent` (R8).
+- **Then:** R8 requires zero occurrences in `Dispatch.lean` of
+  `WebSocket.connect bridgeTransport` and
+  `WebSocket.connect (Tls.Stream.transport stream)`; requires the
+  `setupEpisodeChannel` slice to be found and to contain zero
+  `WebSocket.connect` occurrences while containing positive occurrences of
+  `mkTcp`, `mkTls`, `Tls.startOn bridgeTransport bridge` and
+  `readTlsPreface`. The detail line reports the global literal counts and the
+  slice-found flag and per-literal slice counts.
+- **Why:** `ws`/`wss` no longer establish through a `PinnedConn` bridge inside
+  `setupEpisodeChannel`; that member handles only tcp/tls, while the adapter
+  setup lives in `setupWebSocketChannel`.
+- **Reachability: `red`** at `7b79e9dc89ee9ce2567dbcae76f575fb602884a0`.
+- **Base observation:** at base `7b79e9dc…` `Dispatch.lean` contains
+  `WebSocket.connect bridgeTransport` in the `ws` branch and
+  `WebSocket.connect (Tls.Stream.transport stream)` in the `wss` branch, and
+  its `setupEpisodeChannel` slice contains `WebSocket.connect`, so R8 fails at
+  its own Then with positive counts while R6's retained tcp/tls anchors pass
+  as the same-detector affirmative control.
 
 **Shared base observation.** At base
 `b6c4fe6a71c8af4a64e4014cac33d474fb234776` the source-text boundary exists and
@@ -2341,3 +2434,14 @@ the selector exits `1` with
 Then, while R6 passes as the same-detector affirmative control. On the compiled
 local-dispatch worktree all six relations pass
 (`COMPILED-LOCAL|result|PASS|6 relations`).
+
+At base `7b79e9dc89ee9ce2567dbcae76f575fb602884a0` the updated selector's
+source-text boundary exists; R6 and the historical controls still hold while
+the new R7 (missing ws/wss owner/reader anchors) and R8 (old bridge setup
+present in `setupEpisodeChannel`) fail at their own Then, so the source
+relations fail `2 of 8`. Because the updated dispatch driver itself is
+compile-red on the missing ws/wss machine declarations at that base, the
+source-relation observation against the base `Dispatch.lean` bytes is taken
+with the built source-detector executable reading the base archive's source
+file. On the final worktree all eight relations pass
+(`COMPILED-LOCAL|result|PASS|8 relations`).

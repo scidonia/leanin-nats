@@ -4,10 +4,12 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     # The `sc-http-lean` v0.25.0 release commit (efa698e8, the merge commit the
-    # annotated tag dereferences to) supplies the `http` package
-    # `transport-leanin` uses for its WebSocket codecs. It is a plain source
-    # tree (no flake) so the sandbox check can place each package at the path
-    # Lake is told to use, without a network fetch.
+    # annotated tag dereferences to) supplies the root `http` package and the
+    # sibling `«transport-leanin»` and `«websocket-leanin»` sub-packages that
+    # carry the WebSocket connection layer (`WebSocketLeanin`) over the LeanIn
+    # carrier. It is a plain source tree (no flake) so the sandbox check can
+    # place the whole tree at the path Lake is told to use, without a network
+    # fetch.
     sc-http-lean = {
       url = "github:scidonia/sc-http-lean/efa698e8a5fb8b757a9ee7c09100e88311d090e6";
       flake = false;
@@ -49,13 +51,15 @@
       # the shell never has to fetch a toolchain of its own. The core has no
       # Lake dependencies; `packages/transport-leanin` declares the shared
       # `sc_tls` v0.7.0 session, whose OpenSSL bridge this shell's compiler and
-      # OpenSSL build, and also declares `http` and `leanin` as git
-      # dependencies: outside Nix, a `lake` invocation resolves each pin and
-      # fetches it into that package's own `.lake/packages` directory. The dev
-      # shell fetches none itself — Nix fetches the flake's own pinned copies
-      # when it evaluates the flake — and the offline check stages those copies
-      # at the same paths and writes each package's override file, because it
-      # runs without network. Nothing is served from a build cache.
+      # OpenSSL build, and also declares `http`, `«transport-leanin»`,
+      # `«websocket-leanin»` (the three packages of the pinned `sc-http-lean`
+      # tree) and `leanin` as git dependencies: outside Nix, a `lake`
+      # invocation resolves each pin and fetches it into that package's own
+      # `.lake/packages` directory. The dev shell fetches none itself — Nix
+      # fetches the flake's own pinned copies when it evaluates the flake — and
+      # the offline check stages those copies and writes each package's
+      # override file, because it runs without network. Nothing is served from
+      # a build cache.
       shellPackages =
         pkgs: with pkgs; [
           leanPackages.lean4
@@ -131,22 +135,29 @@
             cp -r ${self} src
             chmod -R u+w src
             # The check runs without network. `packages/transport-leanin` and
-            # every example pin `http`, `leanin` and `sc_tls` as git
-            # dependencies, so the same sources are committed as flake inputs
-            # and placed where the sandbox-only override files point Lake at
-            # them. Every destination is cleared first so no build can read a
-            # stale seed. The packages' own manifests stay normal git pins for
-            # builds outside Nix; the overrides live only here and are never
-            # committed.
+            # every example pin `http`, `«transport-leanin»`,
+            # `«websocket-leanin»` (the three packages of the pinned
+            # `sc-http-lean` tree), `leanin` and `sc_tls` as git dependencies,
+            # so the same sources are committed as flake inputs and placed
+            # where the sandbox-only override files point Lake at them. Each
+            # root's `.lake/packages/sc-http-lean` holds the whole pinned tree
+            # once, so the sub-packages' sibling path requirements (the root
+            # `http` package at `../..` and `«transport-leanin»` at
+            # `../transport-leanin`) resolve inside it. Every destination is
+            # cleared first so no build can read a stale seed. The packages'
+            # own manifests stay normal git pins for builds outside Nix; the
+            # overrides live only here and are never committed.
             leanin_packages=src/packages/transport-leanin/.lake/packages
             mkdir -p "$leanin_packages"
-            rm -rf "$leanin_packages/http" "$leanin_packages/leanin" \
-                   "$leanin_packages/sc_tls"
-            cp -r ${sc-http-lean} "$leanin_packages/http"
+            rm -rf "$leanin_packages/sc-http-lean" \
+                   "$leanin_packages/http" "$leanin_packages/transport-leanin" \
+                   "$leanin_packages/websocket-leanin" \
+                   "$leanin_packages/leanin" "$leanin_packages/sc_tls"
+            cp -r ${sc-http-lean} "$leanin_packages/sc-http-lean"
             cp -r ${leanin} "$leanin_packages/leanin"
             cp -r ${sc-tls-lean-v07} "$leanin_packages/sc_tls"
-            chmod -R u+w "$leanin_packages/http" "$leanin_packages/leanin" \
-                         "$leanin_packages/sc_tls"
+            chmod -R u+w "$leanin_packages/sc-http-lean" \
+                         "$leanin_packages/leanin" "$leanin_packages/sc_tls"
             cat > src/packages/transport-leanin/.lake/package-overrides.json <<'EOF'
             {"version": "1.3.0",
              "packages": [
@@ -156,7 +167,23 @@
                 "manifestFile": null,
                 "inherited": false,
                 "type": "path",
-                "dir": ".lake/packages/http",
+                "dir": ".lake/packages/sc-http-lean",
+                "copy": false},
+               {"name": "«transport-leanin»",
+                "scope": "",
+                "configFile": "lakefile.lean",
+                "manifestFile": null,
+                "inherited": false,
+                "type": "path",
+                "dir": ".lake/packages/sc-http-lean/packages/transport-leanin",
+                "copy": false},
+               {"name": "«websocket-leanin»",
+                "scope": "",
+                "configFile": "lakefile.lean",
+                "manifestFile": null,
+                "inherited": false,
+                "type": "path",
+                "dir": ".lake/packages/sc-http-lean/packages/websocket-leanin",
                 "copy": false},
                {"name": "leanin",
                 "scope": "",
@@ -177,17 +204,20 @@
             EOF
             # Every example reaches the transport through
             # `packages/transport-leanin`, and each example is its own Lake
-            # workspace. Stage the three inherited packages and the override
+            # workspace. Stage the five inherited packages and the override
             # entry for each example root.
             stage_leanin_deps() {
               root="$1"
               mkdir -p "$root/.lake/packages"
-              rm -rf "$root/.lake/packages/http" "$root/.lake/packages/leanin" \
-                     "$root/.lake/packages/sc_tls"
-              cp -r ${sc-http-lean} "$root/.lake/packages/http"
+              rm -rf "$root/.lake/packages/sc-http-lean" \
+                     "$root/.lake/packages/http" \
+                     "$root/.lake/packages/transport-leanin" \
+                     "$root/.lake/packages/websocket-leanin" \
+                     "$root/.lake/packages/leanin" "$root/.lake/packages/sc_tls"
+              cp -r ${sc-http-lean} "$root/.lake/packages/sc-http-lean"
               cp -r ${leanin} "$root/.lake/packages/leanin"
               cp -r ${sc-tls-lean-v07} "$root/.lake/packages/sc_tls"
-              chmod -R u+w "$root/.lake/packages/http" \
+              chmod -R u+w "$root/.lake/packages/sc-http-lean" \
                            "$root/.lake/packages/leanin" \
                            "$root/.lake/packages/sc_tls"
               cat > "$root/.lake/package-overrides.json" <<'EOF'
@@ -199,7 +229,23 @@
                   "manifestFile": null,
                   "inherited": false,
                   "type": "path",
-                  "dir": ".lake/packages/http",
+                  "dir": ".lake/packages/sc-http-lean",
+                  "copy": false},
+                 {"name": "«transport-leanin»",
+                  "scope": "",
+                  "configFile": "lakefile.lean",
+                  "manifestFile": null,
+                  "inherited": false,
+                  "type": "path",
+                  "dir": ".lake/packages/sc-http-lean/packages/transport-leanin",
+                  "copy": false},
+                 {"name": "«websocket-leanin»",
+                  "scope": "",
+                  "configFile": "lakefile.lean",
+                  "manifestFile": null,
+                  "inherited": false,
+                  "type": "path",
+                  "dir": ".lake/packages/sc-http-lean/packages/websocket-leanin",
                   "copy": false},
                  {"name": "leanin",
                   "scope": "",
