@@ -2031,11 +2031,12 @@ sent its status-400 response on {renderEvent trace.rejectStatusSent}" },
     return 2
   | .ok observation => reportC5 "WS2" observation
 
-/-- `WS3`: a malformed origin-form target is refused before any Upgrade byte,
-while the same run's `/` control records its raw request bytes and completes a
-parsed `GET` Upgrade and binary exchange. The invalid attempt's acceptance and
-read-completion markers distinguish zero peer bytes from an absent connection;
-a missing marker is setup, never the refusal relation. -/
+/-- `WS3`: a malformed origin-form target is refused as a typed protocol failure
+before any dial, so the controlled peer records zero accepted connections and
+zero raw bytes for it, while the same run's `/` control records its raw request
+bytes and completes a parsed `GET` Upgrade and binary exchange. The invalid
+attempt runs first, so any connection it opened is accepted ahead of the
+control and observed in the peer's trace. -/
 private def runWs3 : IO UInt32 := do
   let controlTarget := "/"
   let invalidTarget := "/bad%"
@@ -2048,6 +2049,13 @@ private def runWs3 : IO UInt32 := do
   let executor ← Sched.Executor.new LeanIn.Task.Item 1024 4
   let body (peer : ChannelPeers.Ws3Peer) : Task.EAsync IO.Error C5Outcome := do
     let _ ← Task.MonadAsync.spawn (peer.serve hooks)
+    let invalid ← captureChannel
+      (Nats.Transport.LeanIn.Channel.connect (.ws "127.0.0.1" peer.port invalidTarget 3))
+    match invalid with
+    | .ok channel =>
+      let _ ← capture (liftOperation (Nats.Transport.LeanIn.Channel.close channel))
+      pure ()
+    | .error _ => pure ()
     let control ←
       match ← captureChannel
           (Nats.Transport.LeanIn.Channel.connect (.ws "127.0.0.1" peer.port controlTarget 3)) with
@@ -2065,8 +2073,6 @@ private def runWs3 : IO UInt32 := do
         | .ok message => pure message
         | .error message => throw (IO.userError message)
       closeQuietly "WS3 control" control
-      let invalid ← captureChannel
-        (Nats.Transport.LeanIn.Channel.connect (.ws "127.0.0.1" peer.port invalidTarget 3))
       let cell ← Task.EAsync.ofAsync (Task.Async.ofIO peer.settled)
       awaitC2Peer "WS3" clock cell
       match ← Task.EAsync.ofAsync (Task.Async.ofIO peer.failure) with
@@ -2088,8 +2094,8 @@ private def runWs3 : IO UInt32 := do
         let controlMethodOk := trace.controlMethod == "GET"
         let controlRequestOk := trace.controlRequestBytes == request
         let controlReplyOk := controlMessage == some reply
-        let invalidAcceptedOk := trace.invalidAccepted
-        let invalidReadCompletedOk := trace.invalidReadCompleted
+        let invalidAcceptedOk := !trace.invalidAccepted && trace.invalidAcceptedId == 0
+        let invalidReadCompletedOk := !trace.invalidReadCompleted
         let typedOk :=
           match invalid with
           | .error (.websocket (.protocol message)) => message == expectedMessage
@@ -2099,8 +2105,6 @@ private def runWs3 : IO UInt32 := do
           if !(controlRawOk && controlUpgradeOk && controlIdOk && controlTargetOk
               && controlMethodOk && controlRequestOk && controlReplyOk) then
             some "the control exchange did not hold its raw bytes, parsed Upgrade and reply"
-          else if !(invalidAcceptedOk && invalidReadCompletedOk) then
-            some "the peer did not record both the invalid acceptance and read completion"
           else none
         return {
           relations := [
@@ -2122,10 +2126,11 @@ wrote {renderBytes request}; the caller read \
 {controlMessage.map renderBytes |>.getD "no message"}; the peer sent {renderBytes reply}" },
             { name := "invalid-accepted", holds := invalidAcceptedOk,
               detail := s!"the peer recorded the invalid-target connection as accepted \
-({trace.invalidAccepted})" },
+({trace.invalidAccepted}, accepted id {trace.invalidAcceptedId}); expected zero accepted \
+connections on the invalid target" },
             { name := "invalid-read-completed", holds := invalidReadCompletedOk,
               detail := s!"the peer recorded the invalid-target read as completed \
-({trace.invalidReadCompleted})" },
+({trace.invalidReadCompleted}); expected no invalid-target connection to be accepted or read" },
             { name := "target-connect", holds := typedOk,
               detail := s!"the invalid target reported {renderChannelResult invalid}; expected \
 Error.websocket (.protocol \"{expectedMessage}\")" },

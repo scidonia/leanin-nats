@@ -2173,8 +2173,9 @@ partial def Ws2Peer.serve (p : Ws2Peer) (hooks : Runtime.Hooks) :
 
 /-- What the `WS3` peer observed. The control connection carries its collected
 raw request bytes, the parsed Upgrade, the `101`, the framed request and reply;
-the invalid-target connection carries explicit acceptance and read-completion
-markers plus exactly the raw bytes the caller sent. -/
+any connection other than the `/` control, including one that ends before a
+complete Upgrade head, is recorded as an invalid-target acceptance with exactly
+the raw bytes the caller sent and a read-completion marker. -/
 structure Ws3Trace where
   controlAcceptedId : Nat := 0
   controlTarget : String := ""
@@ -2196,6 +2197,8 @@ structure Ws3Trace where
 private structure Ws3State where
   nextId : Nat := 1
   events : Nat := 0
+  activeConnections : Nat := 0
+  controlDone : Bool := false
   trace : Ws3Trace := {}
   failure : Option Failure := none
 
@@ -2232,8 +2235,9 @@ def Ws3Peer.trace (p : Ws3Peer) : IO Ws3Trace :=
 def Ws3Peer.failure (p : Ws3Peer) : IO (Option Failure) :=
   p.state.atomically do return (← get).failure
 
-/-- The peer's settle cell: it resolves once the invalid-target connection has
-been accepted and its read has completed. -/
+/-- The peer's settle cell: it resolves once the control exchange is complete
+and every accepted connection has finished its read, so an invalid-target
+connection opened before the control is recorded before the trace is read. -/
 def Ws3Peer.settled (p : Ws3Peer) : IO (Task.Task Unit) :=
   pure ⟨p.settle, p.settleToken⟩
 
@@ -2262,7 +2266,7 @@ private def Ws3Peer.noteFailure (p : Ws3Peer) (message : String) : IO Unit :=
 private def Ws3Peer.maybeSettle (p : Ws3Peer) : Task.EAsync IO.Error Unit := do
   let ready ← Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
     let s ← get
-    return s.trace.invalidAccepted && s.trace.invalidReadCompleted))
+    return s.controlDone && s.activeConnections == 0))
   if ready then c2SettleNow p.settle else pure ()
 
 /-- The one raw-byte collector both `WS3` connections use: read from a front
@@ -2284,76 +2288,82 @@ private partial def ws3CollectRawBytes (front : Runtime.Conn) (hooks : Runtime.H
       | none => pure (buf, none)
   | .error _ => pure (buf, none)
 
-/-- The control connection: parse the Upgrade, answer with a valid `101`, then
-read one binary message and send the fixed reply as one binary message. -/
+/-- The control connection: record its parsed Upgrade and collected raw bytes,
+answer with a valid `101`, then read one binary message and send the fixed reply
+as one binary message. -/
 private def Ws3Peer.serveControl (p : Ws3Peer) (hooks : Runtime.Hooks) (id : Nat)
-    (front : Runtime.Conn) : Task.EAsync IO.Error Unit := do
-  let (raw, head?) ← ws3CollectRawBytes front hooks ByteArray.empty 16
-  match head? with
-  | none =>
-    Task.EAsync.ofAsync (Task.Async.ofIO (p.noteFailure s!"the control connection sent no \
-complete Upgrade head ({raw.size} raw bytes)"))
-  | some head =>
-    Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
-      let s ← get
-      set { s with trace := { s.trace with
-        controlAcceptedId := id,
-        controlTarget := requestTargetPath head,
-        controlMethod := head.method.toString,
-        controlRawBytes := raw } }))
-    Task.EAsync.ofAsync (Task.Async.ofIO
-      (p.recordEvent (fun trace event =>
-        { trace with controlUpgrade := some event }) id))
-    match head.header? "sec-websocket-key" with
-    | none => Task.EAsync.ofAsync (Task.Async.ofIO
-        (p.noteFailure "the control upgrade request carried no Sec-WebSocket-Key"))
-    | some key =>
-      match ← (capture (Runtime.Conn.send front hooks (wss101 p.acceptKey key).toUTF8)) with
-      | .error error =>
-        Task.EAsync.ofAsync (Task.Async.ofIO
-          (p.noteFailure s!"the peer could not send its 101 response: {error}"))
-      | .ok () => do
+    (front : Runtime.Conn) (raw : ByteArray) (head : Http.H1.RequestHead) :
+    Task.EAsync IO.Error Unit := do
+  Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+    let s ← get
+    set { s with trace := { s.trace with
+      controlAcceptedId := id,
+      controlTarget := requestTargetPath head,
+      controlMethod := head.method.toString,
+      controlRawBytes := raw } }))
+  Task.EAsync.ofAsync (Task.Async.ofIO
+    (p.recordEvent (fun trace event =>
+      { trace with controlUpgrade := some event }) id))
+  match head.header? "sec-websocket-key" with
+  | none => Task.EAsync.ofAsync (Task.Async.ofIO
+      (p.noteFailure "the control upgrade request carried no Sec-WebSocket-Key"))
+  | some key =>
+    match ← (capture (Runtime.Conn.send front hooks (wss101 p.acceptKey key).toUTF8)) with
+    | .error error =>
+      Task.EAsync.ofAsync (Task.Async.ofIO
+        (p.noteFailure s!"the peer could not send its 101 response: {error}"))
+    | .ok () => do
+      Task.EAsync.ofAsync (Task.Async.ofIO
+        (p.recordEvent (fun trace event =>
+          { trace with controlResponse := some event }) id))
+      match ← c2ReadFrameConn front hooks ByteArray.empty 256 with
+      | .error message =>
+        Task.EAsync.ofAsync (Task.Async.ofIO (p.noteFailure message))
+      | .ok (payload, _) => do
+        Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+          let s ← get
+          set { s with trace := { s.trace with controlRequestBytes := payload } }))
         Task.EAsync.ofAsync (Task.Async.ofIO
           (p.recordEvent (fun trace event =>
-            { trace with controlResponse := some event }) id))
-        match ← c2ReadFrameConn front hooks ByteArray.empty 256 with
-        | .error message =>
-          Task.EAsync.ofAsync (Task.Async.ofIO (p.noteFailure message))
-        | .ok (payload, _) => do
-          Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
-            let s ← get
-            set { s with trace := { s.trace with controlRequestBytes := payload } }))
+            { trace with controlRequestReceived := some event }) id))
+        match ← (capture (Runtime.Conn.send front hooks
+            (c2EncodeServerFrame 0x2 p.reply))) with
+        | .error error =>
+          Task.EAsync.ofAsync (Task.Async.ofIO
+            (p.noteFailure s!"the peer could not send its reply: {error}"))
+        | .ok () => do
           Task.EAsync.ofAsync (Task.Async.ofIO
             (p.recordEvent (fun trace event =>
-              { trace with controlRequestReceived := some event }) id))
-          match ← (capture (Runtime.Conn.send front hooks
-              (c2EncodeServerFrame 0x2 p.reply))) with
-          | .error error =>
-            Task.EAsync.ofAsync (Task.Async.ofIO
-              (p.noteFailure s!"the peer could not send its reply: {error}"))
-          | .ok () =>
-            Task.EAsync.ofAsync (Task.Async.ofIO
-              (p.recordEvent (fun trace event =>
-                { trace with controlReplySent := some event }) id))
+              { trace with controlReplySent := some event }) id))
+          match ← wsGenericNextFrame front hooks ByteArray.empty 256 with
+          | some ((opcode, payload), _) =>
+            if opcode == 0x8 then
+              match ← (capture (Runtime.Conn.send front hooks
+                  (c2EncodeServerFrame 0x8 payload)) :
+                  Task.EAsync IO.Error (Except IO.Error Unit)) with
+              | .ok () => pure ()
+              | .error _ => pure ()
+            else pure ()
+          | none => pure ()
+  Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+    let s ← get
+    set { s with controlDone := true }))
 
-/-- A connection after the control: mark it accepted, collect exactly the raw
-bytes the caller sent with the shared collector, then mark the read completed.
-A complete Upgrade is answered with the same valid `101`, so the caller's own
-handshake path settles; an empty read is recorded as zero bytes and is not a
-setup failure. The settle cell resolves only after both markers are recorded. -/
+/-- Any connection other than the `/` control: mark it accepted, record exactly
+the raw bytes the caller sent with the shared collector, and mark its read
+completed. A complete Upgrade is answered with the same valid `101`, so a
+caller that sent a malformed request still sees its own handshake path settle;
+an empty read is recorded as zero bytes and is not a setup failure. -/
 private def Ws3Peer.serveInvalid (p : Ws3Peer) (hooks : Runtime.Hooks) (id : Nat)
-    (front : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+    (front : Runtime.Conn) (raw : ByteArray) (head? : Option Http.H1.RequestHead) :
+    Task.EAsync IO.Error Unit := do
   Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
     let s ← get
     set { s with trace := { s.trace with
-      invalidAccepted := true, invalidAcceptedId := id } }))
-  let (raw, head?) ← ws3CollectRawBytes front hooks ByteArray.empty 16
-  Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
-    let s ← get
-    set { s with trace := { s.trace with
+      invalidAccepted := true, invalidAcceptedId := id,
       invalidRawBytes := raw, invalidReadCompleted := true } }))
   match head? with
-  | none => p.maybeSettle
+  | none => pure ()
   | some head => do
     Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
       let s ← get
@@ -2373,18 +2383,37 @@ private def Ws3Peer.serveInvalid (p : Ws3Peer) (hooks : Runtime.Hooks) (id : Nat
         Task.EAsync.ofAsync (Task.Async.ofIO
           (p.recordEvent (fun trace event =>
             { trace with invalidResponse := some event }) id))
-    p.maybeSettle
+
+/-- Classify one accepted connection by its request: a complete Upgrade whose
+target path is `/` is the control, and any other connection or one that ends
+before a complete head is an invalid-target attempt. -/
+private def Ws3Peer.serveObserved (p : Ws3Peer) (hooks : Runtime.Hooks) (id : Nat)
+    (front : Runtime.Conn) : Task.EAsync IO.Error Unit := do
+  let (raw, head?) ← ws3CollectRawBytes front hooks ByteArray.empty 16
+  match head? with
+  | some head =>
+    if requestTargetPath head == "/" then
+      p.serveControl hooks id front raw head
+    else
+      p.serveInvalid hooks id front raw (some head)
+  | none => p.serveInvalid hooks id front raw none
 
 private def Ws3Peer.serveConnection (p : Ws3Peer) (hooks : Runtime.Hooks) (id : Nat)
     (front : Runtime.Conn) : Task.EAsync IO.Error Unit := do
-  if id == 1 then p.serveControl hooks id front
-  else p.serveInvalid hooks id front
+  p.serveObserved hooks id front
+  Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+    let s ← get
+    set { s with activeConnections := s.activeConnections - 1 }))
+  p.maybeSettle
 
 /-- Serve until the listener is retired. -/
 partial def Ws3Peer.serve (p : Ws3Peer) (hooks : Runtime.Hooks) :
     Task.EAsync IO.Error Unit := do
   let front ← Runtime.Listener.accept p.listener hooks
   let id ← Task.EAsync.ofAsync (Task.Async.ofIO p.nextId)
+  Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+    let s ← get
+    set { s with activeConnections := s.activeConnections + 1 }))
   let _ ← Task.MonadAsync.spawn (p.serveConnection hooks id front)
   p.serve hooks
 
