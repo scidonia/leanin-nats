@@ -1543,6 +1543,63 @@ private partial def c2RecvAtLeast (conn : Runtime.Conn) (hooks : Runtime.Hooks)
     | some bytes => c2RecvAtLeast conn hooks need (acc.append bytes) (fuel - 1)
     | none => return none
 
+/-- Decode one complete masked client frame of any opcode, or `none` while more
+bytes are needed. -/
+private def wsGenericParseClientFrame (buf : ByteArray) :
+    Except String (Option ((UInt8 × ByteArray) × ByteArray)) := do
+  if buf.size < 2 then return none
+  let b0 := buf.get! 0
+  let b1 := buf.get! 1
+  let opcode := b0 &&& 0x0F
+  if b1 &&& 0x80 == 0 then throw "the client's frame was not masked"
+  let len7 := b1 &&& 0x7F
+  let mut off := 2
+  let len : Nat ←
+    if len7 < 126 then pure len7.toNat
+    else if len7 == 126 then
+      if buf.size < 4 then return none
+      off := 4
+      pure (((buf.get! 2).toNat <<< 8) ||| (buf.get! 3).toNat)
+    else
+      if buf.size < 10 then return none
+      off := 10
+      let mut n : Nat := 0
+      for i in [0:8] do
+        n := (n <<< 8) ||| (buf.get! (2 + i)).toNat
+      pure n
+  if buf.size < off + 4 + len then return none
+  let mask := buf.extract off (off + 4)
+  let payload := c2Unmask (buf.extract (off + 4) (off + 4 + len)) mask
+  let rest := buf.extract (off + 4 + len) buf.size
+  return some ((opcode, payload), rest)
+
+/-- Read one complete client frame of any opcode from a runtime connection. -/
+private partial def wsGenericNextFrame (conn : Runtime.Conn) (hooks : Runtime.Hooks)
+    (acc : ByteArray) (fuel : Nat) :
+    Task.EAsync IO.Error (Option ((UInt8 × ByteArray) × ByteArray)) := do
+  match wsGenericParseClientFrame acc with
+  | .error _ => return none
+  | .ok (some (frame, rest)) => return some (frame, rest)
+  | .ok none =>
+    if fuel == 0 then return none
+    else
+      match ← Runtime.Conn.recv conn hooks 65536 with
+      | some bytes => wsGenericNextFrame conn hooks (acc.append bytes) (fuel - 1)
+      | none => return none
+
+/-- Read one complete client frame of any opcode from a child's stdout. -/
+private partial def wsGenericReadFrameHandle (h : IO.FS.Handle) (acc : ByteArray)
+    (fuel : Nat) : IO (Option ((UInt8 × ByteArray) × ByteArray)) := do
+  match wsGenericParseClientFrame acc with
+  | .error _ => return none
+  | .ok (some result) => return some result
+  | .ok none =>
+    if fuel == 0 then return none
+    else
+      let chunk ← h.read 1
+      if chunk.isEmpty then return none
+      else wsGenericReadFrameHandle h (acc.append chunk) (fuel - 1)
+
 /-- Resolve a settle cell once. -/
 private def c2SettleNow (cell : Task.Join Unit) : Task.EAsync IO.Error Unit := do
   let push ← Task.EAsync.ofAsync Task.Async.push
@@ -2064,6 +2121,16 @@ private def Ws2Peer.serveControl (p : Ws2Peer) (hooks : Runtime.Hooks) (id : Nat
                 { trace with controlReplySent := some event }) id))
             Task.EAsync.ofAsync (Task.Async.ofIO p.markControl)
             p.maybeSettle
+            match ← wsGenericNextFrame front hooks ByteArray.empty 256 with
+            | some ((opcode, payload), _) =>
+              if opcode == 0x8 then
+                match ← (capture (Runtime.Conn.send front hooks
+                    (c2EncodeServerFrame 0x8 payload)) :
+                    Task.EAsync IO.Error (Except IO.Error Unit)) with
+                | .ok () => pure ()
+                | .error _ => pure ()
+              else pure ()
+            | none => pure ()
 
 /-- The reject connection: parse the actual Upgrade request, record it, send a
 complete HTTP 400 response, and end the connection. -/
@@ -2470,140 +2537,6 @@ partial def Ws4Peer.serve (p : Ws4Peer) (hooks : Runtime.Hooks) :
   let _ ← Task.MonadAsync.spawn (p.serveConnection hooks id front)
   p.serve hooks
 
-/-! ### `WS5` — an established Upgrade that selects an unoffered extension -/
-
-/-- What the `WS5` peer observed: the parsed Upgrade request with its raw bytes
-and key, and the exact `101` response bytes it sent, including the selected
-extension. -/
-structure Ws5Trace where
-  acceptedId : Nat := 0
-  target : String := ""
-  requestKey : String := ""
-  requestRaw : ByteArray := ByteArray.empty
-  requestUpgrade : Option ConnectionEvent := none
-  responseRaw : ByteArray := ByteArray.empty
-  responseSent : Option ConnectionEvent := none
-
-private structure Ws5State where
-  nextId : Nat := 1
-  events : Nat := 0
-  trace : Ws5Trace := {}
-  failure : Option Failure := none
-
-/-- A bound peer for one Upgrade answered with an unoffered extension. -/
-structure Ws5Peer where
-  private listener : Runtime.Listener
-  /-- The loopback port the listener accepted on. -/
-  port : UInt16
-  /-- The accept-key derivation the peer answers the Upgrade with. -/
-  private acceptKey : String → String
-  private state : Std.Mutex Ws5State
-  private settle : Task.Join Unit
-  private settleToken : Task.Cancel
-
-/-- Bind a loopback listener for one Upgrade answered with
-`Sec-WebSocket-Extensions: permessage-deflate`. -/
-def Ws5Peer.start (acceptKey : String → String) : IO Ws5Peer := do
-  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
-  let port ← match ← Runtime.Listener.sockName listener with
-    | .v4 addr => pure addr.port
-    | .v6 _ =>
-      throw (IO.userError "ChannelPeers: the WS5 listener was bound to an IPv6 address")
-  let state ← Std.Mutex.new ({} : Ws5State)
-  let settle ← (Task.Join.new : IO (Task.Join Unit))
-  let settleToken ← (Task.Cancel.new : IO Task.Cancel)
-  return { listener, port, acceptKey, state, settle, settleToken }
-
-/-- The peer's trace so far. -/
-def Ws5Peer.trace (p : Ws5Peer) : IO Ws5Trace :=
-  p.state.atomically do return (← get).trace
-
-/-- The peer's first setup failure, if any. -/
-def Ws5Peer.failure (p : Ws5Peer) : IO (Option Failure) :=
-  p.state.atomically do return (← get).failure
-
-/-- The peer's settle cell. -/
-def Ws5Peer.settled (p : Ws5Peer) : IO (Task.Task Unit) :=
-  pure ⟨p.settle, p.settleToken⟩
-
-/-- This peer starts no child. -/
-def Ws5Peer.shutdown (_ : Ws5Peer) : IO Unit := pure ()
-
-private def Ws5Peer.nextId (p : Ws5Peer) : IO Nat :=
-  p.state.atomically do
-    let s ← get
-    set { s with nextId := s.nextId + 1 }
-    return s.nextId
-
-private def Ws5Peer.recordEvent (p : Ws5Peer)
-    (setter : Ws5Trace → ConnectionEvent → Ws5Trace) (id : Nat) : IO Unit :=
-  p.state.atomically do
-    let s ← get
-    let event : ConnectionEvent := { id, order := s.events }
-    set { s with events := s.events + 1, trace := setter s.trace event }
-
-private def Ws5Peer.noteFailure (p : Ws5Peer) (message : String) : IO Bool :=
-  p.state.atomically do
-    let s ← get
-    if s.failure.isNone then
-      set { s with failure := some { cause := .other, message } }
-      return true
-    else
-      return false
-
-private def Ws5Peer.failSetup (p : Ws5Peer) (message : String) :
-    Task.EAsync IO.Error Unit := do
-  let recorded ← Task.EAsync.ofAsync (Task.Async.ofIO (p.noteFailure message))
-  if recorded then c2SettleNow p.settle else pure ()
-
-/-- The valid `101` for the observed key, selecting an extension the client did
-not offer. The accept is derived from the actual request key. -/
-private def ws5Response (acceptKey : String → String) (key : String) : ByteArray :=
-  let accept := acceptKey key
-  ("HTTP/1.1 101 Switching Protocols\r\n" ++
-   "Upgrade: websocket\r\n" ++
-   "Connection: Upgrade\r\n" ++
-   s!"Sec-WebSocket-Accept: {accept}\r\n" ++
-   "Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n").toUTF8
-
-/-- The one connection: parse the Upgrade request, record its raw bytes and key,
-and answer with a valid `101` that selects `permessage-deflate`. -/
-private def Ws5Peer.serveConnection (p : Ws5Peer) (hooks : Runtime.Hooks) (id : Nat)
-    (front : Runtime.Conn) : Task.EAsync IO.Error Unit := do
-  let (raw, head?) ← ws3CollectRawBytes front hooks ByteArray.empty 16
-  match head? with
-  | none => p.failSetup s!"the Upgrade connection sent no complete request head \
-({raw.size} raw bytes)"
-  | some head =>
-    Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
-      let s ← get
-      set { s with trace := { s.trace with
-        acceptedId := id, target := requestTargetPath head, requestRaw := raw } }))
-    Task.EAsync.ofAsync (Task.Async.ofIO
-      (p.recordEvent (fun trace event => { trace with requestUpgrade := some event }) id))
-    match head.header? "sec-websocket-key" with
-    | none => p.failSetup "the Upgrade request carried no Sec-WebSocket-Key"
-    | some key =>
-      let response := ws5Response p.acceptKey key
-      Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
-        let s ← get
-        set { s with trace := { s.trace with
-          requestKey := key, responseRaw := response } }))
-      match ← (capture (Runtime.Conn.send front hooks response)) with
-      | .error error => p.failSetup s!"the peer could not send its 101 response: {error}"
-      | .ok () =>
-        Task.EAsync.ofAsync (Task.Async.ofIO
-          (p.recordEvent (fun trace event => { trace with responseSent := some event }) id))
-        c2SettleNow p.settle
-
-/-- Serve until the listener is retired. -/
-partial def Ws5Peer.serve (p : Ws5Peer) (hooks : Runtime.Hooks) :
-    Task.EAsync IO.Error Unit := do
-  let front ← Runtime.Listener.accept p.listener hooks
-  let id ← Task.EAsync.ofAsync (Task.Async.ofIO p.nextId)
-  let _ ← Task.MonadAsync.spawn (p.serveConnection hooks id front)
-  p.serve hooks
-
 /-! ### `WSS3` — trusted Upgrade, then an abrupt transport truncation -/
 
 /-- One event the `WSS3` peer parsed, bound to the front connection and to the
@@ -2875,6 +2808,18 @@ private def Wss3Peer.serveControl (p : Wss3Peer) (hooks : Runtime.Hooks)
           set { s with trace := { s.trace with controlReplyBytes := p.reply } }))
         Task.EAsync.ofAsync (Task.Async.ofIO p.markControl)
         p.maybeSettle
+        match ← boundedBlocking pool hooks clock 20000
+            "the control child's close-frame read"
+            (wsGenericReadFrameHandle child.stdout rest 256) with
+        | some (some ((opcode, payload), _)) =>
+          if opcode == 0x8 then
+            match ← Task.EAsync.ofAsync (Task.Async.ofIO
+                (c2WriteChild child (c2EncodeServerFrame 0x8 payload))) with
+            | .error message => p.failSetup message
+            | .ok () => pure ()
+          else pure ()
+        | some none => pure ()
+        | none => p.failSetup "the control close-frame read did not finish within its bound"
 
 /-- The fault connection: complete TLS and the Upgrade, read the fixed write,
 record the expected truncation, then shut the front TCP socket down without a
@@ -5360,5 +5305,470 @@ partial def C7Peer.serve (p : C7Peer) (hooks : Runtime.Hooks) :
     let s ← get
     set { s with trace := { s.trace with bytes := bytes } }))
   c2SettleNow p.settle
+
+/-! ## Loopback peers for the WebSocket adapter contracts
+
+The adapter contracts drive the public `Nats.Transport.LeanIn.WebSocket`
+entrypoints over real loopback TCP with a scripted RFC 6455 peer. The peer
+performs the Upgrade handshake, sends the scripted server frames and parses
+every masked client frame into `(fin, opcode, payload)` records. It never
+injects a `LeanIn.Net.Transport`; its bytes travel on a real loopback socket.
+-/
+
+/-- Which server-side script one adapter peer follows after the Upgrade. -/
+inductive WsAdapterScript where
+  /-- Send one binary message, then a server Close carrying `closeCode` and
+  `closeReason`. -/
+  | binaryThenClose (message : ByteArray) (closeCode : Nat) (closeReason : String)
+  /-- Send the given server frames, then read client frames until a Close,
+  answer that Close, and settle. -/
+  | sendThenAnswerClose (frames : Array (UInt8 × ByteArray))
+  /-- Send no frames; read client frames until the connection ends, answering
+  every Close frame, and settle only on end of stream. -/
+  | withholdUntilClose
+  /-- Parse the Upgrade and answer it with `HTTP/1.1 400 Bad Request`. -/
+  | rejectUpgrade
+  /-- Answer the Upgrade and send a binary frame header announcing `announced`
+  payload octets with no payload bytes. -/
+  | oversizeMessage (announced : Nat)
+  /-- Answer the Upgrade and send one non-final binary frame followed by
+  `continuations` empty continuation frames. -/
+  | overFragmented (continuations : Nat)
+
+/-- What one adapter peer observed. `sentFrames` records every server frame the
+peer wrote after the Upgrade, `clientFrames` every parsed masked client frame
+with its FIN bit, opcode and unmasked payload, in arrival order. -/
+structure WsAdapterTrace where
+  acceptedId : Nat := 0
+  requestTarget : String := ""
+  upgradeRequested : Bool := false
+  upgradeResponded : Bool := false
+  upgradeRejected : Bool := false
+  sentFrames : Array (UInt8 × ByteArray) := #[]
+  sentCloseCode : Option Nat := none
+  sentCloseReason : String := ""
+  sentClose : Bool := false
+  sentOversizeAnnouncement : Nat := 0
+  sentFragmentCount : Nat := 0
+  clientFrames : Array (Bool × UInt8 × ByteArray) := #[]
+  clientCloseCount : Nat := 0
+  clientEnded : Bool := false
+  closeReplySent : Bool := false
+
+private structure WsAdapterState where
+  trace : WsAdapterTrace := {}
+  failure : Option Failure := none
+
+/-- A bound peer for one scripted WebSocket adapter scenario. -/
+structure WsAdapterPeer where
+  private listener : Runtime.Listener
+  /-- The loopback port the listener accepted on. -/
+  port : UInt16
+  private script : WsAdapterScript
+  private acceptKey : String → String
+  private state : Std.Mutex WsAdapterState
+  private settle : Task.Join Unit
+  private settleToken : Task.Cancel
+
+/-- Bind a loopback listener for one scripted adapter peer. -/
+def WsAdapterPeer.start (script : WsAdapterScript)
+    (acceptKey : String → String) : IO WsAdapterPeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ChannelPeers: the adapter peer listener was bound to an IPv6 address")
+  let state ← Std.Mutex.new ({} : WsAdapterState)
+  let settle ← (Task.Join.new : IO (Task.Join Unit))
+  let settleToken ← (Task.Cancel.new : IO Task.Cancel)
+  return { listener, port, script, acceptKey, state, settle, settleToken }
+
+/-- The peer's trace so far. -/
+def WsAdapterPeer.trace (p : WsAdapterPeer) : IO WsAdapterTrace :=
+  p.state.atomically do return (← get).trace
+
+/-- The peer's first setup failure, if any. -/
+def WsAdapterPeer.failure (p : WsAdapterPeer) : IO (Option Failure) :=
+  p.state.atomically do return (← get).failure
+
+/-- The peer's settle cell. -/
+def WsAdapterPeer.settled (p : WsAdapterPeer) : IO (Task.Task Unit) :=
+  pure ⟨p.settle, p.settleToken⟩
+
+/-- This peer starts no child; retire its listener. -/
+def WsAdapterPeer.shutdown (p : WsAdapterPeer) : IO Unit := do
+  try Runtime.Listener.close p.listener catch _ => pure ()
+
+private def WsAdapterPeer.failSetup (p : WsAdapterPeer) (message : String) :
+    Task.EAsync IO.Error Unit := do
+  let recorded ← Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+    let s ← get
+    if s.failure.isNone then
+      set { s with failure := some { cause := .other, message } }
+      return true
+    else
+      return false))
+  if recorded then c2SettleNow p.settle else pure ()
+
+private def WsAdapterPeer.recordClientFrame (p : WsAdapterPeer)
+    (frame : Bool × UInt8 × ByteArray) : IO Unit :=
+  match frame with
+  | (fin, opcode, payload) =>
+    p.state.atomically do
+      let s ← get
+      set { s with trace := { s.trace with
+        clientFrames := s.trace.clientFrames.push (fin, opcode, payload),
+        clientCloseCount := s.trace.clientCloseCount + (if opcode == 0x8 then 1 else 0) } }
+
+private def WsAdapterPeer.recordSentFrame (p : WsAdapterPeer)
+    (opcode : UInt8) (payload : ByteArray) : IO Unit :=
+  p.state.atomically do
+    let s ← get
+    set { s with trace := { s.trace with
+      sentFrames := s.trace.sentFrames.push (opcode, payload) } }
+
+private def wsAdapterClosePayload (code : Nat) (reason : String) : ByteArray :=
+  ((ByteArray.empty.push (UInt8.ofNat (code / 256))).push (UInt8.ofNat (code % 256)))
+    ++ reason.toUTF8
+
+/-- Encode one unmasked server frame with an explicit FIN bit. -/
+private def wsAdapterFrame (fin : Bool) (opcode : UInt8) (payload : ByteArray) : ByteArray := Id.run do
+  let n := payload.size
+  let mut out := ByteArray.empty
+  let first : UInt8 := (if fin then (0x80 : UInt8) else (0x00 : UInt8)) ||| opcode
+  out := out.push first
+  if n <= 125 then
+    out := out.push n.toUInt8
+  else if n <= 65535 then
+    out := out.push 126
+    out := out.push ((n >>> 8).toUInt8)
+    out := out.push n.toUInt8
+  else
+    out := out.push 127
+    for i in [0:8] do
+      out := out.push ((n >>> (56 - i * 8)).toUInt8)
+  return out.append payload
+
+/-- Encode one server frame header with no payload, for a frame whose announced
+length the peer withholds. -/
+private def wsAdapterFrameHeader (fin : Bool) (opcode : UInt8) (length : Nat) : ByteArray := Id.run do
+  let mut out := ByteArray.empty
+  let first : UInt8 := (if fin then (0x80 : UInt8) else (0x00 : UInt8)) ||| opcode
+  out := out.push first
+  if length <= 125 then
+    out := out.push length.toUInt8
+  else if length <= 65535 then
+    out := out.push 126
+    out := out.push ((length >>> 8).toUInt8)
+    out := out.push length.toUInt8
+  else
+    out := out.push 127
+    for i in [0:8] do
+      out := out.push ((length >>> (56 - i * 8)).toUInt8)
+  return out
+
+/-- Decode one complete masked client frame, or `none` while more bytes are
+needed. Returns its FIN bit, opcode and unmasked payload with the remaining
+bytes. -/
+private def wsAdapterParseClientFrame (buf : ByteArray) :
+    Except String (Option (((Bool × UInt8 × ByteArray) × ByteArray))) := do
+  if buf.size < 2 then return none
+  let b0 := buf.get! 0
+  let b1 := buf.get! 1
+  let fin := b0 &&& 0x80 != 0
+  let opcode := b0 &&& 0x0F
+  if b1 &&& 0x80 == 0 then throw "the client's frame was not masked"
+  let len7 := b1 &&& 0x7F
+  let mut off := 2
+  let len : Nat ←
+    if len7 < 126 then pure len7.toNat
+    else if len7 == 126 then
+      if buf.size < 4 then return none
+      off := 4
+      pure (((buf.get! 2).toNat <<< 8) ||| (buf.get! 3).toNat)
+    else
+      if buf.size < 10 then return none
+      off := 10
+      let mut n : Nat := 0
+      for i in [0:8] do
+        n := (n <<< 8) ||| (buf.get! (2 + i)).toNat
+      pure n
+  if buf.size < off + 4 + len then return none
+  let mask := buf.extract off (off + 4)
+  let payload := c2Unmask (buf.extract (off + 4) (off + 4 + len)) mask
+  let rest := buf.extract (off + 4 + len) buf.size
+  return some (((fin, opcode, payload), rest))
+
+/-- Read one complete client frame from a runtime connection. `ok none` is the
+connection ending with no complete frame; an error is malformed input. -/
+private partial def wsAdapterNextFrame (conn : Runtime.Conn) (hooks : Runtime.Hooks)
+    (acc : ByteArray) (fuel : Nat) :
+    Task.EAsync IO.Error (Except String (Option (((Bool × UInt8 × ByteArray) × ByteArray)))) := do
+  match wsAdapterParseClientFrame acc with
+  | .error message => return .error message
+  | .ok (some result) => return .ok (some result)
+  | .ok none =>
+    if fuel == 0 then
+      return .error "the client's frame did not complete within its read budget"
+    else
+      match ← Runtime.Conn.recv conn hooks 65536 with
+      | some bytes => wsAdapterNextFrame conn hooks (acc.append bytes) (fuel - 1)
+      | none => return .ok none
+
+private def WsAdapterPeer.sendServerFrame (p : WsAdapterPeer) (front : Runtime.Conn)
+    (hooks : Runtime.Hooks) (fin : Bool) (opcode : UInt8) (payload : ByteArray) :
+    Task.EAsync IO.Error Unit := do
+  let bytes := wsAdapterFrame fin opcode payload
+  match (← (capture (Runtime.Conn.send front hooks bytes) :
+      Task.EAsync IO.Error (Except IO.Error Unit))) with
+  | .error error =>
+    throw (IO.userError s!"the WebSocket adapter peer could not send its frame: {error}")
+  | .ok () => Task.EAsync.ofAsync (Task.Async.ofIO (p.recordSentFrame opcode payload))
+
+/-- Keep the accepted connection open until the client ends it, discarding the
+bytes. Used after a scripted response so a client's Close echo has a live peer. -/
+private partial def wsAdapterDrainSilent (front : Runtime.Conn) (hooks : Runtime.Hooks)
+    (acc : ByteArray) (fuel : Nat) : Task.EAsync IO.Error Unit := do
+  if fuel == 0 then pure ()
+  else
+    match (← (capture (Runtime.Conn.recv front hooks 65536) :
+        Task.EAsync IO.Error (Except IO.Error (Option ByteArray)))) with
+    | .ok (some bytes) => wsAdapterDrainSilent front hooks (acc.append bytes) (fuel - 1)
+    | _ => pure ()
+
+/-- Read client frames until a Close frame arrives, record every frame, answer
+the Close with its own payload, settle, and keep the connection open for the
+client's release. -/
+private partial def wsAdapterAnswerClose (p : WsAdapterPeer) (front : Runtime.Conn)
+    (hooks : Runtime.Hooks) (acc : ByteArray) (fuel : Nat) :
+    Task.EAsync IO.Error Unit := do
+  match ← wsAdapterNextFrame front hooks acc fuel with
+  | .error message => p.failSetup message
+  | .ok none => p.failSetup "the client's connection ended before its close frame"
+  | .ok (some ((fin, opcode, payload), rest)) => do
+    Task.EAsync.ofAsync (Task.Async.ofIO (p.recordClientFrame (fin, opcode, payload)))
+    if opcode == 0x8 then do
+      match (← (capture (Runtime.Conn.send front hooks (c2EncodeServerFrame 0x8 payload)) :
+          Task.EAsync IO.Error (Except IO.Error Unit))) with
+      | .error error =>
+        p.failSetup s!"the adapter peer could not answer the client's close frame: {error}"
+      | .ok () => do
+        Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+          let s ← get
+          set { s with trace := { s.trace with closeReplySent := true } }))
+        c2SettleNow p.settle
+        let _ ← Task.MonadAsync.spawn (wsAdapterDrainSilent front hooks rest 256)
+        pure ()
+    else
+      wsAdapterAnswerClose p front hooks rest fuel
+
+/-- Read client frames until the connection ends, recording each one and
+answering every Close frame, then settle on end of stream. -/
+private partial def wsAdapterWithholdLoop (p : WsAdapterPeer) (front : Runtime.Conn)
+    (hooks : Runtime.Hooks) (acc : ByteArray) (fuel : Nat) :
+    Task.EAsync IO.Error Unit := do
+  match ← wsAdapterNextFrame front hooks acc fuel with
+  | .error message => p.failSetup message
+  | .ok none => do
+    Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+      let s ← get
+      set { s with trace := { s.trace with clientEnded := true } }))
+    c2SettleNow p.settle
+  | .ok (some ((fin, opcode, payload), rest)) => do
+    Task.EAsync.ofAsync (Task.Async.ofIO (p.recordClientFrame (fin, opcode, payload)))
+    if opcode == 0x8 then
+      match (← (capture (Runtime.Conn.send front hooks (c2EncodeServerFrame 0x8 payload)) :
+          Task.EAsync IO.Error (Except IO.Error Unit))) with
+      | .error error =>
+        p.failSetup s!"the adapter peer could not answer the client's close frame: {error}"
+      | .ok () => do
+        Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+          let s ← get
+          set { s with trace := { s.trace with closeReplySent := true } }))
+        wsAdapterWithholdLoop p front hooks rest fuel
+    else
+      wsAdapterWithholdLoop p front hooks rest fuel
+
+/-- Serve one scripted connection. -/
+partial def WsAdapterPeer.serve (p : WsAdapterPeer) (hooks : Runtime.Hooks) :
+    Task.EAsync IO.Error Unit := do
+  let front ← Runtime.Listener.accept p.listener hooks
+  Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+    let s ← get
+    set { s with trace := { s.trace with acceptedId := 1 } }))
+  match ← readFrontUpgrade hooks front ByteArray.empty 16 with
+  | .error message => p.failSetup message
+  | .ok head =>
+    let target := requestTargetPath head
+    Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+      let s ← get
+      set { s with trace := { s.trace with
+        requestTarget := target, upgradeRequested := true } }))
+    match p.script with
+    | .rejectUpgrade =>
+      let response := "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".toUTF8
+      match (← (capture (Runtime.Conn.send front hooks response) :
+          Task.EAsync IO.Error (Except IO.Error Unit))) with
+      | .error error =>
+        p.failSetup s!"the adapter peer could not send its 400 response: {error}"
+      | .ok () => do
+        Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+          let s ← get
+          set { s with trace := { s.trace with upgradeRejected := true } }))
+        c2SettleNow p.settle
+        let _ ← Task.MonadAsync.spawn (wsAdapterDrainSilent front hooks ByteArray.empty 64)
+        pure ()
+    | _ =>
+      match head.header? "sec-websocket-key" with
+      | none => p.failSetup "the Upgrade request carried no Sec-WebSocket-Key"
+      | some key =>
+        match (← (capture (Runtime.Conn.send front hooks (wss101 p.acceptKey key).toUTF8) :
+            Task.EAsync IO.Error (Except IO.Error Unit))) with
+        | .error error =>
+          p.failSetup s!"the adapter peer could not send its 101 response: {error}"
+        | .ok () => do
+          Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+            let s ← get
+            set { s with trace := { s.trace with upgradeResponded := true } }))
+          match p.script with
+          | .binaryThenClose message closeCode closeReason =>
+            let closePayload := wsAdapterClosePayload closeCode closeReason
+            p.sendServerFrame front hooks true 0x2 message
+            p.sendServerFrame front hooks true 0x8 closePayload
+            Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+              let s ← get
+              set { s with trace := { s.trace with
+                sentCloseCode := some closeCode,
+                sentCloseReason := closeReason,
+                sentClose := true } }))
+            c2SettleNow p.settle
+            let _ ← Task.MonadAsync.spawn (wsAdapterDrainSilent front hooks ByteArray.empty 256)
+            pure ()
+          | .sendThenAnswerClose frames =>
+            for frame in frames do
+              let (opcode, payload) := frame
+              p.sendServerFrame front hooks true opcode payload
+            wsAdapterAnswerClose p front hooks ByteArray.empty 4096
+          | .withholdUntilClose =>
+            wsAdapterWithholdLoop p front hooks ByteArray.empty 4096
+          | .rejectUpgrade => pure ()
+          | .oversizeMessage announced =>
+            let header := wsAdapterFrameHeader true 0x2 announced
+            match (← (capture (Runtime.Conn.send front hooks header) :
+                Task.EAsync IO.Error (Except IO.Error Unit))) with
+            | .error error =>
+              p.failSetup s!"the adapter peer could not send its oversize frame header: {error}"
+            | .ok () => do
+              Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+                let s ← get
+                set { s with trace := { s.trace with sentOversizeAnnouncement := announced } }))
+              c2SettleNow p.settle
+              let _ ← Task.MonadAsync.spawn (wsAdapterDrainSilent front hooks ByteArray.empty 64)
+              pure ()
+          | .overFragmented continuations =>
+            let mut octets : Array UInt8 := Array.mkEmpty (2 + 2 * continuations)
+            octets := octets.push 0x02
+            octets := octets.push 0x00
+            for _ in [0:continuations] do
+              octets := octets.push 0x00
+              octets := octets.push 0x00
+            let bytes := ByteArray.mk octets
+            match (← (capture (Runtime.Conn.send front hooks bytes) :
+                Task.EAsync IO.Error (Except IO.Error Unit))) with
+            | .error error =>
+              p.failSetup s!"the adapter peer could not send its fragment frames: {error}"
+            | .ok () => do
+              Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+                let s ← get
+                set { s with trace := { s.trace with sentFragmentCount := continuations + 1 } }))
+              c2SettleNow p.settle
+              let _ ← Task.MonadAsync.spawn (wsAdapterDrainSilent front hooks ByteArray.empty 64)
+              pure ()
+
+/-! ### A single-connection TLS peer that refuses the client's trust -/
+
+private structure WssRefusalState where
+  accepted : Bool := false
+  callerEnded : Bool := false
+  failure : Option Failure := none
+
+/-- A loopback TLS server presenting one certificate an untrusted client refuses
+before any Upgrade. It settles once the caller closes the connection. -/
+structure WssRefusalPeer where
+  private listener : Runtime.Listener
+  /-- The loopback port the listener accepted on. -/
+  port : UInt16
+  private cert : System.FilePath
+  private key : System.FilePath
+  private state : Std.Mutex WssRefusalState
+  private settle : Task.Join Unit
+  private settleToken : Task.Cancel
+  private children : Std.Mutex (Array (IO Unit))
+
+/-- Bind a loopback listener serving `cert`/`key` over TLS. -/
+def WssRefusalPeer.start (cert key : System.FilePath) : IO WssRefusalPeer := do
+  let listener ← Runtime.Listener.bind (Runtime.loopback 0)
+  let port ← match ← Runtime.Listener.sockName listener with
+    | .v4 addr => pure addr.port
+    | .v6 _ =>
+      throw (IO.userError "ChannelPeers: the TLS refusal peer was bound to an IPv6 address")
+  let state ← Std.Mutex.new ({} : WssRefusalState)
+  let settle ← (Task.Join.new : IO (Task.Join Unit))
+  let settleToken ← (Task.Cancel.new : IO Task.Cancel)
+  let children ← Std.Mutex.new (#[] : Array (IO Unit))
+  return { listener, port, cert, key, state, settle, settleToken, children }
+
+/-- The peer's first setup failure, if any. -/
+def WssRefusalPeer.failure (p : WssRefusalPeer) : IO (Option Failure) :=
+  p.state.atomically do return (← get).failure
+
+/-- The peer's settle cell. -/
+def WssRefusalPeer.settled (p : WssRefusalPeer) : IO (Task.Task Unit) :=
+  pure ⟨p.settle, p.settleToken⟩
+
+/-- Kill every child this peer started. -/
+def WssRefusalPeer.shutdown (p : WssRefusalPeer) : IO Unit := do
+  let kills ← p.children.atomically do
+    let ks ← get
+    set (#[] : Array (IO Unit))
+    return ks
+  let mut failures : Array String := #[]
+  for kill in kills do
+    try kill catch error => failures := failures.push (toString error)
+  try Runtime.Listener.close p.listener catch _ => pure ()
+  unless failures.isEmpty do
+    throw (IO.userError
+      s!"WssRefusalPeer: {failures.size} of its children could not be killed")
+
+/-- Accept one TLS connection, spawn the pinned `openssl s_server` child, relay
+both directions, and settle when the caller ends the socket. -/
+partial def WssRefusalPeer.serve (p : WssRefusalPeer) (hooks : Runtime.Hooks)
+    (pool : Runtime.BlockingPool) : Task.EAsync IO.Error Unit := do
+  match (← (capture (do
+      let front ← Runtime.Listener.accept p.listener hooks
+      Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+        let s ← get
+        set { s with accepted := true }))
+      let child ← Task.EAsync.ofAsync (Task.Async.ofIO (spawnChildWith p.cert p.key))
+      Task.EAsync.ofAsync (Task.Async.ofIO
+        (p.children.atomically do set ((← get).push child.kill)))
+      let (backend, _) ← cancelDialChild pool hooks child
+      let ended ← Task.EAsync.ofAsync (Task.Async.ofIO (IO.mkRef (none : Option CallerEnd)))
+      let _ ← Task.MonadAsync.spawn (relay hooks backend front)
+      let _ ← relayFront hooks front backend ended
+      Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+        let s ← get
+        set { s with callerEnded := true }))
+      c2SettleNow p.settle) : Task.EAsync IO.Error (Except IO.Error Unit))) with
+  | .ok () => pure ()
+  | .error error => do
+    let recorded ← Task.EAsync.ofAsync (Task.Async.ofIO (p.state.atomically do
+      let s ← get
+      if s.failure.isNone then
+        set { s with failure := some { cause := .other, message := toString error } }
+        return true
+      else
+        return false))
+    if recorded then c2SettleNow p.settle
 
 end NatsTransportLeanInTest.ChannelPeers

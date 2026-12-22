@@ -6,20 +6,23 @@ connected carrier handle to a verified TLS stream (`Tls.startOn`) and reads the
 direct-TLS plaintext preface (`Tls.readPrefaceOn`), both over any handle's
 `LeanIn.Net.Transport` dictionary and the shared `sc_tls` session;
 `Tls.start`, `Tls.readPreface` and `Tls.readPrefaceUntil` stay `PinnedClient`
-wrappers. `NatsTransport.LeanIn.WebSocket` is the RFC 6455 client over the
-shared `Http.WebSocket` and `Http.Wire` codecs. `NatsTransport.LeanIn.Channel`
-connects `tcp://`, `tls://`, `ws://` and `wss://` endpoints and carries bytes
-over the resulting carrier. The core's `Nats.Headers.Builder` module (imported
+wrappers. `NatsTransport.LeanIn.WebSocket` is the thin adapter over
+`WebSocketLeanin`'s pinned client and Socket view, mapping its typed failures,
+serializing writes and close, and keeping the NATS binary-route text refusal.
+`NatsTransport.LeanIn.Channel` connects `tcp://`, `tls://`, `ws://` and
+`wss://` endpoints and carries bytes over the resulting carrier. The core's `Nats.Headers.Builder` module (imported
 by `Nats.lean`) supplies the checked `HeaderBlock.fromPairs` constructor and
 the exact-byte merge helpers `HeaderBlock.mergeFields` and
 `Nats.Headers.mergeHeaders` that the client handle's default headers use.
 
 `NatsTransport.LeanIn.Dispatch` holds the worker connection engine — one
-born-pinned connection per NATS-using worker, dialled by a long-lived
-`Runtime.connectPinned` body on that worker's executor with per-worker session
-state, reconnect through the typed episode exit and durable handler
-registrations — beside the retained bounded `Handoff` primitive and the
-`Episode`/`PullSubscription` facade over the engine.
+born-pinned connection per NATS-using worker, with per-worker session state,
+reconnect through the typed episode exit and durable handler registrations:
+`tcp://` and `tls://` episodes dial and run through `Runtime.connectPinned`
+and its `PinnedConn` machines, while `ws://` and `wss://` episodes dial
+`WebSocketLeanin`'s pinned client from a non-PinnedConn compiled owner machine
+and reader spawned on the worker lane — beside the retained bounded `Handoff`
+primitive and the `Episode`/`PullSubscription` facade over the engine.
 `NatsTransport.LeanIn.Connection` is the public worker connection owner:
 `Connection.startOn` takes the worker's executor, `Connection.config`, `flush`,
 `close`, `drain`, terminal waits, events and `verifyWorker` carry the connection
