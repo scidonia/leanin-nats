@@ -7,24 +7,31 @@ here, and this package changes no core module.
 
 One package carries all four NATS carriers — `nats://`, `tls://`, `ws://` and
 `wss://`. LeanIn supplies the pinned TCP carrier, this package's own TLS adapter
-supplies the verified stream over it, and the WebSocket upgrade and message
-layer come from the shared `sc-http-lean` package. There is one channel value
-and one connection engine per worker, not four implementations. The five
-service routes serve all four carriers — `tcp`, `tls`, `ws` and `wss` — on a
-`Service` handle's worker connection through the per-worker connection engine
-and its socket view.
+supplies the verified stream over it, and the WebSocket connection layer comes
+from `sc-http-lean`'s `WebSocketLeanin` (`packages/websocket-leanin` over
+`packages/transport-leanin`): it owns the dial, the HTTP Upgrade, the RFC 6455
+frame/message pump (masking, fragmentation, ping/pong, close handshake and close
+code/reason) and the `Socket`-pattern byte-stream view over `TransportLeanin`.
+This package keeps the NATS protocol/session/subscription/reconnect/queue and
+heartbeat logic and only a thin adapter over that layer, mapping the endpoint
+and TLS configuration, serializing writes and close, validating the target
+before any dial, refusing text frames on the binary route, and keeping the
+NATS-visible typed failures. There is one channel value and one connection
+engine per worker, not four implementations. The five service routes serve all
+four carriers — `tcp`, `tls`, `ws` and `wss` — on a `Service` handle's worker
+connection through the per-worker connection engine and its socket view.
 
 ## Files
 
 | file | what it is |
 |---|---|
-| `NatsTransport/LeanIn/Channel.lean` | the one socket value: `Endpoint`, `connect`, `read?`, the cancelable `readCancelable?`, `write` and `close` over the pinned LeanIn TCP client, this package's verified TLS stream and the shared WebSocket layer |
-| `NatsTransport/LeanIn/WebSocket.lean` | the WebSocket session over a LeanIn transport: the shared handshake, response-head parsing, frames, message reassembly and bounds, and the Socket-pattern byte-stream view (`read?`, `readWith?`, `write`, `flush`, `peerCloseInfo?`, `stream`) over the same client |
+| `NatsTransport/LeanIn/Channel.lean` | the one socket value: `Endpoint`, `connect`, `read?`, the cancelable `readCancelable?`, `write` and `close` over the pinned LeanIn TCP client, this package's verified TLS stream and the WebSocket adapter backed by `WebSocketLeanin` |
+| `NatsTransport/LeanIn/WebSocket.lean` | the thin adapter over `WebSocketLeanin.Client` and its `Socket` view: maps the endpoint/TLS configuration onto `WebSocketLeanin.Config` and the worker's hooks, clock and stop onto `TransportLeanin.Controls`, builds one connection, serializes writes and close, refuses text frames on the binary route, and exposes the whole-message (`recv`, `recv?`, `sendBinary`) and Socket-pattern (`read?`, `readWith?`, `write`, `flush`, `close`, `peerCloseInfo?`, `stream`) surfaces; it contains no RFC 6455 codec |
 | `NatsTransport/LeanIn/Connection.lean` | the public worker connection owner: `Connection.Config`, `ConnectionError`, `ReconnectStatus`/`ReconnectEvent`, `startOn`, lifecycle operations, `Connection.Testing`, the program-owned registry (`closeAll`/`drainAll`), and the transport-internal bridge for the handles |
 | `NatsTransport/LeanIn/Client.lean` | the short-lived worker-bound client handle: `Client.Config` defaults, `Connection.client`, the sealed `Client` and `Subscription` types, forwarded operations with default merge/prefix/timeout/options, and per-handle close isolation |
 | `NatsTransport/LeanIn/Service.lean` | the short-lived worker-bound service handle: `Service.Config`, `Connection.service`, the five routes taking a `Service`, registration and queued-publication defaults, `Service.capability`, `Service.drain`/`Service.close`, and the sealed `Responder` |
 | `NatsTransport/LeanIn/Handler.lean` | the service handler values: `Reply`/`ioHandler`, the opaque `Capability` environment with read-only accessors `push`/`client`/`http`/`clock` and awaitable lane-bound operations `publish`/`request`/`httpSend`/`currentOwnerLane?`, the supplied `HttpPool` seam and typed `HttpExchangeError`, and the compiled-machine adapter `Machine`/`MachineHandler`/`machineHandler` |
-| `NatsTransport/LeanIn/Dispatch.lean` | the worker connection engine (one born-pinned connection per worker over `Runtime.connectPinned`, its long-lived body and spawned reader compiled `PinnedConn`-carried `async def` machines with `PinnedConn.recvAsync`/`sendAsync` awaits, compiled local-dispatch `async def` machines, carrier adapter over the same connection for all four schemes, session state, reconnect and handler runtime), the retained bounded `Handoff` primitive, and the `Episode`/`PullSubscription` facade with read-only subscription observation |
+| `NatsTransport/LeanIn/Dispatch.lean` | the worker connection engine: one connection per worker, with `tcp`/`tls` episodes run as the compiled `PinnedConn`-carried `connectionBody`/`connectionReader` machines over `Runtime.connectPinned` and `ws`/`wss` episodes run as compiled non-`PinnedConn` `wsConnectionBody`/`wsConnectionReader` machines spawned on the worker lane with `DispatchRoute` awaits and a pinned `WebSocketLeanin` dial; compiled local-dispatch `async def` machines, session state, reconnect and handler runtime; the retained bounded `Handoff` primitive; and the `Episode`/`PullSubscription` facade with read-only subscription observation |
 | `NatsTransportLeanInTest/` | the loopback TCP smoke, the controlled peers and fixtures, and the five non-default contract drivers: channel, client, service, dispatch and JetStream |
 | `tests/` | the channel, client, service, dispatch and JetStream contracts, one file per carrier or lifecycle family where it applies |
 
@@ -55,7 +62,7 @@ LeanIn is a git pin, not a vendored tree, at the `v0.26.0` release:
 `8e75510b78165c89c7d1f1207c4e1de42dc093f8`
 (`https://github.com/scidonia/leanin`)
 
-The package's Lake `require` names that commit (`lakefile.lean:34`) and
+The package's Lake `require` names that commit (`lakefile.lean:37`) and
 `lake-manifest.json` records the same resolution. Outside Nix, Lake fetches the
 pin into this package's own `.lake/packages` directory.
 
@@ -63,18 +70,24 @@ The root flake's `leanin`, `sc-http-lean` and `sc-tls-lean-v07` source inputs
 and their `flake.lock` entries are distinct from the package's Lake
 dependencies: the flake pins its own source trees, while the package's Lake
 `require` and manifest resolve the package's dependencies. A change to one does
-not move the other. The sandbox check stages the flake's `http`, `leanin` and
-`sc-tls-lean-v07` sources at this package's `.lake/packages/http`,
-`.lake/packages/leanin` and `.lake/packages/sc_tls` paths, which the Lake
-override uses to resolve those dependencies without a network fetch. The
-package's Lake pins and the flake inputs are separate declarations and
-resolutions; the roadmap pages record the earlier release pin as history.
+not move the other. The sandbox check stages the flake's full `sc-http-lean`
+tree once at the package's `.lake/packages/sc-http-lean` path (so the
+sub-packages' sibling path requirements resolve inside it), stages `leanin` and
+`sc-tls-lean-v07` at `.lake/packages/leanin` and `.lake/packages/sc_tls`, and
+writes `package-overrides.json` entries for `http` → `.lake/packages/sc-http-lean`,
+`«transport-leanin»` → `.lake/packages/sc-http-lean/packages/transport-leanin`,
+`«websocket-leanin»` → `.lake/packages/sc-http-lean/packages/websocket-leanin`,
+`leanin` and `sc_tls`; each example's `stage_leanin_deps` applies the same
+staging and overrides, clearing the destination first. The package's Lake pins
+and the flake inputs are separate declarations and resolutions; the roadmap
+pages record the earlier release pin as history.
 
 LeanIn v0.26.0 declares no `sc_tls` dependency of its own. This package therefore
 requires `sc_tls` v0.7.0 directly, recorded in `lake-manifest.json` at revision
 `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`. The verified TLS session is that
-package's `Tls` library, which this package's adapter drives over the pinned
-connection it keeps.
+package's `Tls` library, which this package's adapter drives for direct
+`tls://` over the pinned connection it keeps, and `WebSocketLeanin`'s
+`TransportLeanin` drives the same library for `wss://` before the Upgrade.
 
 LeanIn supplies the native runtime below this package: the pinned TCP client
 `LeanIn.Net.Tcp.PinnedClient` for sockets and `LeanIn.Task`/`LeanIn.Runtime` for
@@ -87,11 +100,12 @@ re-exports it. This package adds no executor, no `IO` client facade and no
 
 Upstream LeanIn v0.18.0 moved its `Http.*` modules to `sc-http-lean`. This
 package's TLS route is its own direct `sc_tls` adapter over the pinned handle,
-and its WebSocket routes use the downstream `sc-http-lean` layer.
+and its WebSocket routes use sc-http-lean's `WebSocketLeanin` client through the
+thin adapter in `NatsTransport/LeanIn/WebSocket.lean`.
 The root `Nats` lean_lib carries `globs = ["Nats.*"]`, so its shared library
 holds every core module and exports the initializers a precompiled consumer's
-plugin load names. The WebSocket layer in `NatsTransport/LeanIn/WebSocket.lean`
-exposes the Socket-pattern byte-stream view on the same `WebSocket.Client` that
+plugin load names. The adapter in `NatsTransport/LeanIn/WebSocket.lean` exposes
+the Socket-pattern byte-stream view on the same `WebSocketLeanin.Client` that
 carries the message-level surface: `read?` and `readWith?` (stop and deadline
 controls, draining the retained suffix first and leaving message boundaries
 invisible; a zero size asks for at most 65,536 octets), `write` (splitting at
@@ -105,21 +119,47 @@ closed session that did not observe the peer's close refuses view reads with
 `.transport .closed`, and the message-level `recv?`/`recv`/`sendBinary` keep
 whole-message behavior and refuse after an observed peer close with
 `.transport .closed`. The channel's `ws`/`wss` writes run on that view while its
-reads stay message-level. The TLS stream exposes `Stream.connectedStream`, with
-LeanIn's `BufReader`-class surfaces wrapping those views where adopted; the
-channel's byte routes keep their own chunk and suffix semantics.
+reads stay message-level. The adapter's message-level reads and its view reads
+keep separate read state: octets retained in the view's `Socket.unread` suffix
+are not drained by a message-level `recv`/`recv?`. No production path mixes
+the two read surfaces: `Channel` uses message-level reads with view writes, and
+the worker connection engine's `ws`/`wss` channel uses the view for reads. A
+caller that reaches the adapter directly must use one read surface
+consistently. The TLS stream exposes `Stream.connectedStream`, with LeanIn's
+`BufReader`-class surfaces wrapping those views where adopted; the channel's
+byte routes keep their own chunk and suffix semantics.
 
-## The pinned sc-http source
+## The pinned sc-http-lean source
 
-The runtime-free WebSocket and HTTP values are the `sc-http-lean` package's,
-pinned by this package's Lake `require` at the `v0.25.0` release, revision
-`efa698e8`, and resolved to
-`efa698e8a5fb8b757a9ee7c09100e88311d090e6` in `lake-manifest.json`.
-`Http.WebSocket.Handshake` renders and validates the Upgrade,
-`Http.Wire.parseResponseHead` reads the response head,
-and `Http.WebSocket.Frame` and `Http.WebSocket.Message` own frame coding and
-message reassembly. The package is a pure library: it owns no socket and this
-package still carries its bytes on LeanIn.
+The WebSocket connection layer is `WebSocketLeanin` from `sc-http-lean`'s
+sibling `packages/websocket-leanin` package over `packages/transport-leanin`,
+all pinned by this package's Lake requirements at revision
+`efa698e8a5fb8b757a9ee7c09100e88311d090e6` (the `v0.25.0` release commit) and
+resolved in `lake-manifest.json`:
+
+- `http` from `https://github.com/scidonia/sc-http-lean.git` at that revision
+  (the root pure library);
+- `«transport-leanin»` from that same URL and revision with sub-directory
+  `packages/transport-leanin`;
+- `«websocket-leanin»` from that same URL and revision with sub-directory
+  `packages/websocket-leanin`.
+
+`WebSocketLeanin.Client.connect` dials the carrier through `TransportLeanin`,
+renders and validates the HTTP Upgrade, and owns the RFC 6455 frame/message
+pump: masking, fragmentation, message reassembly and UTF-8 checks, ping/pong,
+the close handshake, and close code/reason parsing. `WebSocketLeanin.Socket`
+supplies the Socket-pattern byte-stream view. sc-http-lean owns those RFC 6455
+contracts in `Http/WebSocket/*`, `packages/websocket-leanin/check/*` and
+`tests/websocket/*` at the pinned revision. This package owns no framing,
+handshake, reassembly, ping/pong or close-code code; it keeps `Http.Wire`'s
+response-head parsing and the `Http.WebSocket.CloseInfo` type used by the test
+peers and `peerCloseInfo?`. The dependency contract
+`tests/L0-pin-migration.contract.md` M7 pins these five git requirements (the
+three sc-http-lean packages at the pinned rev and sub-directories, plus `leanin`
+and `sc_tls`), the package and eleven example manifests, both `flake.nix`
+`package-overrides.json` blocks and the `stage_leanin_deps` destinations;
+M1–M6 remain unchanged, and the focused `ws3`/`ws18`–`ws22` selectors leave the
+default gate's selector PASS-row accounting unchanged.
 
 ## Adopted and preserved surfaces
 
@@ -164,15 +204,16 @@ whose public surface is unchanged: `RequestHead` (`method`, `target`,
 `Http/Protocol.lean`; they import no runtime, socket, clock or effect module
 and are available for downstream client work, while this package imports none
 of them. `Http.WebSocket/*` and `Http/Wire.lean` are byte-identical between
-the two releases and stay preserved for this package's WebSocket codecs and
-response-head parsing; `Http.Value` keeps its `Header.nameEq` signature, and
-the `Http.Session`, `Http.Session/Pool` and `Http.Session/Transport` additions
-are not imported here. The root `Http.lean`, `lakefile.lean`,
-`lake-manifest.json` and `lean-toolchain` are unchanged, and sc-http-lean's
-sibling packages (`http-server-leanin`, `transport-leanin`, `transport-std`
-and `websocket-leanin`), bench, documentation and tests are not required or
-imported, so the package keeps its own carrier and direct `sc_tls` v0.7.0
-dependency.
+the two releases and stay preserved for the `Http.WebSocket.CloseInfo` type,
+test-peer handshake parsing and response-head parsing; `Http.Value` keeps its
+`Header.nameEq` signature, and the `Http.Session`, `Http.Session/Pool` and
+`Http.Session/Transport` additions are not imported here. The root `Http.lean`,
+`lakefile.lean`, `lake-manifest.json` and `lean-toolchain` are unchanged, and
+sc-http-lean's sibling packages `transport-leanin` and `websocket-leanin` are
+now required at the same revision as the WebSocket connection layer, while the
+sibling `http-server-leanin`, `transport-std`, bench, documentation and tests
+are not required or imported; the package keeps its own TCP carrier and direct
+`sc_tls` v0.7.0 dependency.
 
 ## The channel and its four carriers
 
@@ -185,14 +226,25 @@ carries bytes.
 |---|---|---|
 | `.tcp host port readSize` | `nats://` | one `LeanIn.Net.Tcp.PinnedClient`; no framing is added, every read is the carrier's chunk and every write is one whole buffer |
 | `.tls host port config readSize` | `tls://` | connect TCP, read the server's plaintext `INFO` greeting with this package's `Tls.readPreface`, then upgrade that same handle with `Tls.start` |
-| `.ws host port target readSize` | `ws://` | connect TCP, render the Upgrade with `Http.WebSocket.Handshake.renderRequest`, parse and validate the `101` response, and carry masked frames over that client to `target` |
-| `.wss host port config target readSize` | `wss://` | connect TCP, complete verified TLS with `Tls.start`, then run the same Upgrade and frame session inside the verified stream |
+| `.ws host port target readSize` | `ws://` | validate the origin-form `target` before any byte is written, then dial the owner-lane pinned carrier through `WebSocketLeanin.Client.connect` with no TLS stage and carry binary messages on that connection |
+| `.wss host port config target readSize` | `wss://` | validate the target, then dial through the same pinned `WebSocketLeanin` client with the endpoint's `Config` as trust anchor; TLS verification (chain, host name, handshake) completes before any Upgrade byte is sent, then the Upgrade and session run inside the verified connection |
 
 `readSize` defaults to `65536` on every endpoint. On a byte route it bounds one
 public read — the carrier's cancelable read owns its own size and the channel
 trims the result, holding the suffix for the next read; on a WebSocket route a
 message payload is delivered whole and `readSize` does not bound the layer's
 internal reads. `target` defaults to `/`.
+
+The adapter maps its configuration onto `WebSocketLeanin.Config`: the carrier is
+always `clientKind := .pinned`; `caFile` comes from the endpoint's
+`Tls.Config.caFile` for `wss://` and is `none` for `ws://`; the message bound is
+8 MiB (`maxMessageBytes := 8 * 1024 * 1024`); the fragment bound is 65,536
+(`maxMessageFragments := 65536`); and `connectTimeout` is the endpoint or
+connection timeout passed in. The worker's hooks, clock and stop token map onto
+`TransportLeanin.Controls`. The adapter splits a view write at
+`writeFrameBytes` (1,048,576 octets), one complete binary message per chunk, and
+serializes every write, message send, flush and close on one mutex because the
+pinned `WebSocketLeanin` v0.25.0 has no write admission of its own.
 
 The direct-TLS route follows the server's protocol order: the greeting is read
 in plaintext on the accepted connection before the handshake, `Tls.start`
@@ -207,9 +259,13 @@ The public operations are:
 - `connect : Endpoint → Option Nat → Task.EAsync Error Channel` — the option is
   an absolute monotonic-millisecond deadline for the direct-TLS plaintext
   preface; an expired preface closes the hidden TCP socket and reports the TLS
-  layer's `.timeout`.
+  layer's `.timeout`. A `ws`/`wss` target that is not a valid origin-form path
+  (for example `/bad%`, a malformed percent escape) is refused before any dial
+  as `Error.websocket (.protocol …)`, opening no connection and sending no
+  byte.
 - `read? : Channel → Task.EAsync OperationError (Option ByteArray)` — the next
-  chunk, one binary message payload on a WebSocket route, or `none` at end of
+  chunk, one complete binary message payload on a WebSocket route (message-level
+  receives in order; `readSize` never splits a message), or `none` at end of
   stream.
 - `readCancelable? : Channel → Task.Task Unit → Option Std.Time.Millisecond.Offset →
   Task.EAsync OperationError (Option (Option ByteArray))` — outer `none` is the
@@ -226,8 +282,12 @@ The public operations are:
   was accepted, and a write after the peer's close was observed or after the
   channel closed is refused with `.websocket (.transport .closed)`.
 - `close : Channel → Task.EAsync OperationError Unit` — releases the
-  connection. A second close after a successful one succeeds without closing
-  again, so the peer observes one close exchange on every route.
+  connection. On a WebSocket route close first signals the channel stop so a
+  parked view read wakes without consuming a byte, awaits that read's
+  settlement, then runs the adapter's ordered close (stop any parked receive,
+  await its settlement, then `Socket.close`); a second close after a successful
+  one succeeds without closing again, so the peer observes one close exchange
+  on every route.
 
 A pinned route belongs to the carrier loop that connected it. `Channel.connect`
 must run on that loop, and every later read, write and close on the channel must
@@ -244,11 +304,21 @@ that worker's executor, so it carries the same pinned-lane precondition.
 
 `Channel.Error` keeps establishment stages apart: `.connect` carries
 `LeanIn.Net.Error`, `.tls` carries this package's `Tls.Error`, and `.websocket`
-carries `WebSocketError`. A read, write or close after establishment reports
+carries `WebSocketError`. The adapter's `ConnectError` keeps the same three NATS
+stages — TCP/DNS `.connect`, TLS verification/name/handshake `.tls` with the
+existing wording (including the exact chain refusal), and Upgrade/protocol
+`.websocket` — and maps the pinned `WebSocketLeanin.Error` and
+`TransportLeanin.Error` causes onto them. `WebSocketError` keeps `.transport`
+with the mapped `LeanIn.Net.Error` cause, `.protocol`, `.messageLimit`,
+`.fragmentLimit`, `.busy` and `.releaseFailure`; a pinned
+`WebSocketLeanin.Error.cleanupFailed` maps to `.releaseFailure` (or the
+establishment error with the cleanup cause appended where no release-failure
+wrapper applies). A read, write or close after establishment reports
 `OperationError`, whose `.transport` carries the byte carrier's typed cause and
-whose `.websocket` carries the WebSocket layer's `WebSocketError`, with its
-lower cause still nested inside `.transport`. No frozen message is parsed to
-recover a category.
+whose `.websocket` carries this package's `WebSocketError`, with its lower cause
+still nested inside `.transport`. A text message on the binary route is refused
+as non-fatal `.protocol` without delivering bytes, and the next receive
+proceeds. No frozen message is parsed to recover a category.
 
 Both `Channel.Error.websocket` and `OperationError.websocket` now carry this
 package's `WebSocketError`, replacing the former `LeanIn.Net.WebSocket.Error`
@@ -294,8 +364,8 @@ surface, inside the 472 `nats-test` checks.
 
 ### The connection
 
-`Connection` is the public worker-bound owner of a worker's one born-pinned
-connection. `Connection.startOn` starts it on the supplied
+`Connection` is the public worker-bound owner of a worker's one connection.
+`Connection.startOn` starts it on the supplied
 `LeanIn.Runtime.Executor` through the worker connection engine and returns the
 public connection handle over it. `Connection.Config` holds the endpoint, an
 optional credential, the signer, the request-inbox token, the connect deadline
@@ -340,12 +410,30 @@ connection: the session state, mailboxes, pending request/reply and flush
 waiters, fetch counter, recoverable events, reconnect state, drain, terminal
 latch and offline publish buffer live in that engine
 (`NatsTransport/LeanIn/Dispatch.lean`), and every public operation forwards to
-it. Its connection episodes run their long-lived `Runtime.connectPinned` body as
-the compiled `PinnedConn`-carried `async def` `connectionBody` machine with a
-spawned compiled `connectionReader`, awaiting `PinnedConn.recvAsync` and
-`PinnedConn.sendAsync` through the machine-awaitable forms; local dispatch runs
-as compiled `async def` machines, TLS runs over `Tls.Stream.transport`, and the
-outer retry loop consumes the typed `PinnedBodyExit` `.done`/`.lost` outcome
+it. Its `tcp://` and `tls://` connection episodes run their long-lived
+`Runtime.connectPinned` body as the compiled `PinnedConn`-carried
+`async def` `connectionBody` machine with a spawned compiled `connectionReader`,
+awaiting `PinnedConn.recvAsync` and `PinnedConn.sendAsync` through the
+machine-awaitable forms, with direct TLS over `Tls.Stream.transport` and the
+direct-TLS preface read by `Tls.readPrefaceOn` over the episode's bridge. Its
+`ws://` and `wss://` episodes instead spawn the compiled non-`PinnedConn`
+`wsConnectionBody` owner machine and `wsConnectionReader` reader on the worker
+lane through `Task.Async.spawn` from `runEpisode`, capture a `DispatchRoute` for
+their awaits, and dial the pinned `WebSocketLeanin` connection through
+`setupWebSocketChannel` (no `Runtime.connectPinned` body for `ws`/`wss`, no
+bridge or stream-transport injection and no second connection). The `ws`/`wss`
+channel reads on the adapter's Socket-pattern view (`WebSocket.readWith?`) and
+writes through the same view; `setupEpisodeChannel` handles only `tcp`/`tls` and
+refuses a WebSocket endpoint. The `ws` reader is spawned before the greeting
+wait and stays parked in the view read while connected, so a server WebSocket
+ping is answered on an active receive; each replacement episode spawns its own
+reader. On teardown a failed establishment or redial uses `Channel.abort` /
+`WebSocket.abort` (direct carrier release without a WebSocket Close handshake),
+while a normal exit uses ordered `Channel.close` / `WebSocket.close`. The
+worker-lane pairing for the `ws`/`wss` machines is pinned at the
+`Task.Async.spawn` call form and `DispatchRoute.capture` route, not at LeanIn's
+internal scheduler. Local dispatch runs as compiled `async def` machines, and
+the outer retry loop consumes the typed `PinnedBodyExit` `.done`/`.lost` outcome
 per episode and re-dials on a loss. A write is written whole before that
 transition's next effect, and no second writer can appear between them.
 Deliveries go to the mailbox of the sid
@@ -380,7 +468,11 @@ LeanIn task scheduling, I/O and carrier error mapping.
 Not every end is a loss. A parser refusal of a malformed frame remainder, a
 WebSocket protocol/text/bounds refusal, a greeting that demands a credential none
 was supplied for (`.handshake .authRequired`), a command refusal, and a failed
-caller effect stay terminal. Other initial establishment/greeting failures are
+caller effect stay terminal. An observed WebSocket peer Close or an abrupt
+carrier end without a peer Close is ordinary end of stream on the view and is
+classified as a carrier loss by the NATS reconnect policy, not as a protocol
+failure; malformed frames, text refusals and message/fragment bounds stay typed
+`.protocol` failures. Other initial establishment/greeting failures are
 retry-eligible when `Connection.Config.retryOnFailedConnect := true`. A drain
 asked for while reconnecting ends the connection with
 `ConnectionError.reconnecting` rather than a completed drain,
@@ -702,26 +794,33 @@ pull take and acknowledge, unsubscribe, observation, publish, return
 publication and completion, flush, close and terminal wait — is forwarded to
 that engine on the connection's worker. An operation from the wrong worker or
 with no worker-lane identity is refused by the engine, and a worker that
-already owns a live connection refuses a second start. The engine owns the one
-born-pinned connection per worker over `Runtime.connectPinned`, whose long-lived
-body runs as the compiled `PinnedConn`-carried `async def` `connectionBody`
-machine with a spawned compiled `connectionReader`; its carrier adapter for
-`tcp`, `ws`, `tls` and `wss` runs over that episode's one `PinnedConn`, with
-reads and writes awaiting `PinnedConn.recvAsync` and `PinnedConn.sendAsync`
-through the machine-awaitable forms, TLS running over `Tls.Stream.transport`,
-and no `Channel.connect` or `PinnedClient.transport` fallback. The engine also
-holds the session state, pending request/reply state, subscription queues and
-reconnect through the typed `PinnedBodyExit` exit; there is no separate
-per-episode `ByteTransport`, hand-written owner loop, subscription home pool or
-cross-lane return/control handoff machinery, and no hand-built writer child
-(`bridgeWriter`, `WriterQueue`, `BridgeCommand`) or custom owner-route awaitable
-(`ownerIO`, `PinnedConn.awaitLeaf`). Local dispatch — handler dispatch and
-publications, fetch receive and drain, pull drain and pump, the effect walk,
-establishment, replacement replay and `finishOwner` — runs as compiled
-`async def` machines. The spawned compiled `connectionReader` feeds read
-outcomes to `Session.feed` in arrival order; transport loss or a protocol/feed
-failure ends the episode and the outer retry loop consumes the typed
-`PinnedBodyExit` `.done`/`.lost` outcome and re-dials per episode.
+already owns a live connection refuses a second start. The engine owns one
+connection per worker. For `tcp://` and `tls://` the episode runs the
+compiled `PinnedConn`-carried `connectionBody` and spawned `connectionReader`
+machines over `Runtime.connectPinned`, awaiting `PinnedConn.recvAsync` and
+`PinnedConn.sendAsync` through the machine-awaitable forms, with direct TLS over
+`Tls.Stream.transport`; `setupEpisodeChannel` handles those two schemes and
+refuses a WebSocket endpoint. For `ws://` and `wss://` the episode runs the
+compiled non-`PinnedConn` `wsConnectionBody` owner and `wsConnectionReader`
+reader spawned on the worker lane via `Task.Async.spawn` from `runEpisode`,
+with `DispatchRoute` awaits and a pinned `WebSocketLeanin` dial through
+`setupWebSocketChannel` (`WebSocket.connect wsConfig setup.hooks setup.clock
+wireStop`), with no `Runtime.connectPinned` body and no second connection. The
+ws/wss channel reads on the adapter view (`WebSocket.readWith?`) and writes
+through that view; `Channel.abort` releases a failed or redialled episode
+without a WebSocket Close handshake and `Channel.close` runs the ordered close
+on normal exit. The engine also holds the session state, pending request/reply
+state, subscription queues and reconnect through the typed `PinnedBodyExit`
+exit; there is no separate per-episode `ByteTransport`, hand-written owner
+loop, subscription home pool or cross-lane return/control handoff machinery,
+and no hand-built writer child (`bridgeWriter`, `WriterQueue`, `BridgeCommand`)
+or custom owner-route awaitable (`ownerIO`, `PinnedConn.awaitLeaf`). Local
+dispatch — handler dispatch and publications, fetch receive and drain, pull
+drain and pump, the effect walk, establishment, replacement replay and
+`finishOwner` — runs as compiled `async def` machines. The spawned compiled
+reader feeds read outcomes to `Session.feed` in arrival order; a transport loss
+or a protocol/feed failure ends the episode and the outer retry loop consumes
+the typed `PinnedBodyExit` `.done`/`.lost` outcome and re-dials per episode.
 
 **The bounded handoff surface.** The retained public opaque
 `Nats.Transport.LeanIn.Dispatch.Handoff (α γ : Type)` is a bounded data/control
@@ -980,12 +1079,19 @@ engine batch is held, the compiled pinned-body connection loop and the compiled
 local-dispatch machines. `compiled-loop` evaluates ten relations over the
 elaborated `NatsTransport.LeanIn.Dispatch` module environment — its constant
 table, declaration kinds, types and expression terms — rather than source text:
-the compiled `async def` families' entry, `.St`, `.step` and `.run`, pinned
-`recvAsync`/`sendAsync` awaits, the typed `PinnedBodyExit` exit, carrier and TLS
-links, retired absence and detector controls; `compiled-local` evaluates six
-relations over `Dispatch.lean` source: the compiled local-dispatch machines and
+the compiled `async def` families' entry, `.St`, `.step` and `.run` for both the
+`PinnedConn`-carried `connectionBody`/`connectionReader` pair and the
+non-`PinnedConn` `wsConnectionBody`/`wsConnectionReader` pair with
+`DispatchRoute` types, pinned `recvAsync`/`sendAsync` awaits, `runEpisode`'s
+`Task.Async.spawn`/`DispatchRoute.capture` form and absence of a
+`Runtime.connectPinned` body for `wsConnectionBody`, the typed `PinnedBodyExit`
+exit, carrier and TLS links, the `setupWebSocketChannel` adapter-config anchor,
+retired absence and detector controls; `compiled-local` evaluates eight
+relations over `Dispatch.lean` source: the compiled local-dispatch machines,
 their call bindings, the retired owner-path CPS partial definitions' absence,
-and retained controls. `scripts/check.sh`
+the compiled `wsConnectionBody`/`wsConnectionReader`/`setupWebSocketChannel`
+anchors, the old bridge setup's absence from `setupEpisodeChannel`, and retained
+controls. `scripts/check.sh`
 builds all five drivers and runs the dispatch selectors `ar`, `ha`, `hc`, `hb`,
 `hw`, `hf`, `hq`, `hd` and `ec`, the client `connection-handle` and
 `client-handle` selectors, and the service `service`, `machine`, `drain`,
@@ -1037,12 +1143,13 @@ The channel driver's selectors, each from a contract's `Focused runs` block:
 | `tcp3` | one channel: a write from its owning carrier succeeds and is the peer's whole stream, while a write from a second carrier is refused with the typed pinned client cause |
 | `tls1` … `tls8` | direct TLS: greeting before the exchange, one-connection handshake, preface refusal, chain and name refusals, handshake bound, plaintext tail refusal, truncation, typed read failure |
 | `ws1`, `ws2` | plaintext WebSocket delivery and a refused Upgrade |
-| `ws3`–`ws5` | a malformed target is refused before the Upgrade with no peer bytes, a malformed server frame refuses the read and closes the channel for writes while a text refusal stays non-fatal, and a selected extension that was not offered is refused before the session starts |
-| `ws6`–`ws8` | adapter head-suffix acceptance, failed-Upgrade release-failure reporting and fatal-session release-failure reporting |
-| `ws9`–`ws11` | a closing adapter session fences overlapping closes, receives and writes |
-| `ws12`, `ws13` | a cancelled WebSocket receive retains its pending pong, before the write and during an in-flight send |
-| `ws14`, `ws16` | the adapter's byte-stream view: mixed message-level and view reads deliver contiguous non-duplicated octets with the retained suffix bounded by the request, and view writes fragment into ordered complete masked binary messages at `writeFrameBytes` with an empty write adding no frame |
-| `ws15`, `ws17` | the adapter's byte-stream view close: an observed peer Close is ordinary sticky end of stream while post-close view writes and flushes fail `.transport .closed` without emitting a frame, and `peerCloseInfo?` reports the validated peer close code and reason |
+| `ws3` | pre-dial target validation: `/bad%` is refused as `Error.websocket (.protocol "the websocket target has a malformed percent escape")` with zero accepted peer connections and zero peer bytes, while a same-run `/` control upgrades and exchanges bytes |
+| `ws4` | a malformed server frame refuses the read as `OperationError.websocket (.protocol _)` and makes the later write fail `.websocket (.transport .closed)`; a text refusal stays non-fatal |
+| `ws18` | a peer Close carrying code 1008 and its reason surfaces through `peerCloseInfo?` after sticky view end of stream, and later view reads stay ended |
+| `ws19` | concurrent adapter writes on one client are serialized into intact complete binary frames, every caller buffer appearing exactly once |
+| `ws20` | a parked view read stops with no byte consumed and `close` then completes once without `.busy`; a second close is idempotent and one Close frame is sent; pinned v0.25.0 has no close timeout and the adapter adds no local timer |
+| `ws21` | a text frame is refused as non-fatal `.protocol` on both the message-level and view surfaces without delivering bytes, and the next binary read succeeds |
+| `ws22` | `ConnectError` and `WebSocketError` mapping: refused TCP connect, rejected Upgrade `400`, untrusted TLS chain wording, `messageLimit 8388608`, `fragmentLimit 65536`, concurrent-read `.busy` and the `.releaseFailure` mapping are kept typed |
 | `wsf` | raw WebSocket framing tolerance against a plaintext broker listener: a PUB protocol header or payload split across two binary WebSocket messages stays one MSG, and a batched PUB plus PING answers MSG before PONG |
 | `wss1`, `wss2`, `wss3` | verified WebSocket delivery, untrusted chain, nested failure after TLS and Upgrade |
 | `can5` | two sequential closes succeed with one peer close exchange |
@@ -1054,6 +1161,28 @@ The channel driver's selectors, each from a contract's `Focused runs` block:
 With no selector the channel driver runs only the four success contracts —
 `tcp1`, `tls1`, `ws1` and `wss1` — and prints a summary line for each. It is
 not a fifth scenario and does not run the failure or cancellation selectors.
+
+**Pruned and retained WebSocket contracts.** `ws5`–`ws17` and the scripted
+adapter contract files `L1-ws-adapter-close-serialization.contract.md`,
+`L1-ws-adapter-fatal-release-failure.contract.md`,
+`L1-ws-adapter-head-suffix.contract.md`,
+`L1-ws-adapter-pong-cancellation.contract.md`,
+`L1-ws-adapter-upgrade-release-failure.contract.md` and
+`L1-channel-ws-extension-refusal.contract.md`, together with the WS14/WS16 rows
+of `L1-channel-ws.contract.md`, were pruned: they pinned the hand-written RFC
+6455 pump and scripted-transport adapter internals that now belong to
+sc-http-lean at the pinned revision (`Http/WebSocket/*`,
+`packages/websocket-leanin/check/*`, `tests/websocket/*`). `ws3` was
+re-expressed as the pre-dial target refusal and `ws18`–`ws22`
+(`tests/L1-ws-adapter-contracts.contract.md`) keep the NATS-visible adapter
+outcomes: peer Close 1008 code/reason with sticky EOF, concurrent-write
+serialization, parked-read stop then ordered close without a close timeout,
+text refusal on both surfaces, and the typed `ConnectError`/`WebSocketError`
+mapping. The kept NATS-over-WebSocket selectors are `ws1`, `ws2`, `ws4`, `wsf`,
+all `lbc*ws`/`lbc*wss`, `l1c1`–`l1c4`, `can5`, `wss1`–`wss3`, the public-client
+`ws`/`wss`/`tls`/`errors` selectors, and the service `failure`/`tls` ws and wss
+rows; no NATS-level assertion was weakened. `ws3` and `ws18`–`ws22` are focused
+selectors not wired into the default gate loops.
 
 The client driver's selectors:
 
@@ -1072,7 +1201,7 @@ The client driver's selectors:
 | `released-loop` | a client whose owning carrier loop was released: a public publish and a public close report the typed closed cause |
 | `worker-local` | WC2 worker identity: one connection per worker, a second live start refused with `.connectionExists`, off-worker and unbound operations refused with `.wrongWorker`/`.workerUnbound`, and the executor-taking start and typed refusal vocabulary; two worker lanes against a controlled loopback peer, reaching no broker |
 | `worker-reconnect` | WC4 per-worker reconnect through the typed episode exit: retained subscription and publication replay on the replacement, a second live start refused while reconnecting, and a closed worker restarting; controlled loopback `tcp` peer |
-| `worker-carriers` | WC8: the `tls://` and `wss://` carriers on the worker's own connection, with retained replay and source anchors for the bridge over `Runtime.connectPinned`, plus the additive generic `Tls` surface; controlled loopback TLS and TLS+WebSocket peers |
+| `worker-carriers` | WC8: the `tls://` and `wss://` carriers on the worker's own connection, with retained replay; `tls://` source anchors bind the bridge over `Runtime.connectPinned` (`Tls.readPrefaceOn`/`Tls.startOn` over `bridgeTransport`), `wss://` anchors bind `setupWebSocketChannel`, `WebSocket.connect`, `WebSocket.Config`, `wsConnectionBody`/`wsConnectionReader` and `Task.Async.spawn` with the old bridge `WebSocket.connect` forms absent, plus the additive generic `Tls` surface; controlled loopback TLS and TLS+WebSocket peers |
 | `reconnect-replay` | one established loss on each of `tcp`, `tls`, `ws` and `wss`, with the first replacement ending before its greeting and a later one greeting; the publication accepted after the loss is replayed on the replacement after the retained `SUB`, on that same connection, and the final flush is acknowledged |
 | `reconnect-controls` | the initial-retry controls on plaintext `tcp`: the default reports a retry-eligible failed start after one attempt, an explicit opt-in announces attempt one and retries to a usable session across a replacement, a non-retryable authentication refusal stays terminal, and two replacement attempts that each miss their greeting deadline end with exactly `.closed (some .noServers) 2` after three accepted connections |
 
@@ -1130,7 +1259,7 @@ on the same driver, are not wired into
 `scripts/check.sh`, and have their focused commands in
 `tests/L7-dispatch-model.contract.md`. `compiled-loop` checks ten relations over
 the elaborated `NatsTransport.LeanIn.Dispatch` module environment and
-`compiled-local` checks six relations over `Dispatch.lean` source. The former `hoff-source` and
+`compiled-local` checks eight relations over `Dispatch.lean` source. The former `hoff-source` and
 `cleanup-fault` selectors are not part of the driver. With no selector it
 reports the unknown-selector usage error and exits 2; every scenario is named.
 `Focused runs` commands, from the repository root:
@@ -1192,17 +1321,18 @@ child (OpenSSL 3.5.9) and record the greeting, handshake and application
 exchange against the same connection id. The `wss://` fixtures generate a
 run-local authority and peer certificates the same way.
 
-The package's thirty-five contract files under `tests/` are observations of that
-broker build, those peer behaviors, the test-defined transports and those
-fixture certificates — not a promise about another server version, a proxy or a
-trust store this repository does not run.
+The package's contract files under `tests/` are observations of that broker
+build, those peer behaviors, the test-defined transports and those fixture
+certificates — not a promise about another server version, a proxy or a trust
+store this repository does not run.
 
 The package's TLS boundary coverage observed on this pin is the channel
-`tls1`–`tls8` and `wss1`–`wss3` selectors, the channel `wsf` framing probe, the
-public-client `tls` selector, and the public-client WSS1–WSS4 contracts. Channel
-WSS2 (C11) passes with the exact TLS refusal
-`the server's certificate chain did not verify`; the untrusted connection
-receives no Upgrade. The client `tls` selector carries the TLS2/TLS3/TLS5 ports
+`tls1`–`tls8`, `ws1`, `ws2`, `ws4`, `ws18`–`ws22` and `wss1`–`wss3` selectors,
+the channel `wsf` framing probe, the public-client `tls` selector, and the
+public-client WSS1–WSS4 contracts. Channel WSS2 (C11) passes with the exact TLS
+refusal `the server's certificate chain did not verify`; the untrusted
+connection receives no Upgrade. The client `tls` selector carries the
+TLS2/TLS3/TLS5 ports
 (an unrelated authority's exact chain refusal, a leaf naming another address's
 exact host mismatch, and a plaintext tail refused as `ConnectionError.tls (.connect
 _)`) and the TLS8/TLS9 ports (a pending flush and an idle passive close each
@@ -1219,20 +1349,62 @@ The core's proofs are the core's evidence. This package adds no theorem.
 It trusts LeanIn's native layer: libuv and LeanIn's `netuv` shim for socket
 connect, send, receive and shutdown; this package's `Tls.lean` driving the
 directly required `sc_tls` v0.7.0 session and its `openssl` bridge for the
-verified `tls://` and `wss://` routes; and
-`Http.WebSocket.Frame` and `Http.WebSocket.Message` for framing, reassembly and
-the message bounds. OpenSSL makes the trust, chain and host-name decisions, and
-the contracts observe the refusals and the accepted connections rather than
-proving that a peer was verified.
+verified direct `tls://` route; sc-http-lean's `WebSocketLeanin` over
+`TransportLeanin` (which drives the same `sc_tls` v0.7.0 session with the mapped
+`caFile` for `wss://`) at pinned rev `efa698e8…` for the WebSocket dial, HTTP
+Upgrade, RFC 6455 framing and message reassembly, message/fragment bounds,
+ping/pong, close handshake and close-code parsing. OpenSSL makes the trust,
+chain and host-name decisions, and the contracts observe the refusals and the
+accepted connections rather than proving that a peer was verified.
 
 No TLS decision on this path is attributed to the core; the one OpenSSL session
-is the directly required `sc_tls` v0.7.0 library's, reached through this
-package's `Tls.lean`. The caller's host is the name the certificate must carry,
-`Tls.Config.caFile` is an additional PEM trust anchor, and there is no setting
-that skips verification.
+library is the directly required `sc_tls` v0.7.0 library, reached for direct TLS
+through this package's `Tls.lean` and for `wss://` through
+`WebSocketLeanin`'s `TransportLeanin`, which maps its `TransportLeanin.Config`
+`caFile` from the endpoint configuration and dials with `clientKind := .pinned`.
+The caller's host is the name the certificate must carry, `Tls.Config.caFile`
+is an additional PEM trust anchor, and there is no setting that skips
+verification. sc-http-lean's own contracts (`Http/WebSocket/*`,
+`packages/websocket-leanin/check/*`, `tests/websocket/*`) own the RFC 6455
+handshake, frame/message and Socket-view guarantees at the pinned revision.
 
 ## Limits
 
+- **Pinned `WebSocketLeanin` v0.25.0 interface constraints.** The pinned client
+  has no write admission: concurrent sends on one client are fatal, so the
+  adapter serializes every write, message send, flush and close on one mutex,
+  and `Channel` and the Dispatch engine take that same serialization.
+  `WebSocketLeanin.Client.close` has no close-timeout parameter and returns
+  `.busy` while a read is active, so the adapter orders close as stop the parked
+  receive → await its settlement → `Socket.close`, with no polling loop and no
+  local pump; the Dispatch `ws`/`wss` reader stays parked in the view read
+  while connected so a server WebSocket ping is answered on an active receive,
+  while a caller-driven `Channel` answers an idle server ping only when the
+  next receive starts (no background receive is added there). These are
+  upstream sc-http-lean **#230** (write admission), **#231** (close timeout and
+  close-while-reading) and **#232** (additive send queue, close timeout,
+  keepalive pump and slice receive) follow-ups; the pin stays at v0.25.0 and no
+  local workaround depends on them landing.
+- **Documented interface couplings and residual gaps.** The exact `ws://`
+  non-101 Upgrade refusal wording (`the WebSocket upgrade returned HTTP <code>`)
+  is derived from the pinned layer's `wrongStatus` message by
+  `wrongStatusCode?`/`refineUpgradeMessage`; a change to that upstream text
+  fails the WS2 contract loudly rather than being silently accepted. The
+  view-level `WebSocketLeanin.StreamError` carries no cleanup-cause constructor,
+  so a close-time cleanup failure on the `Socket` path is reported through the
+  stream error constructors it has (the message-level `.cleanupFailed` path
+  maps to `.releaseFailure` or appends the cleanup cause). When a peer's Close
+  turns a TLS stream into `.tlsFailed .truncated` after this side has started
+  its close, the adapter treats that as a peer-terminated release and marks the
+  session closed. An observed peer Close or abrupt carrier end without a peer
+  Close is ordinary view end of stream, leaving NATS reconnect policy to
+  classify the loss, while malformed frames, text refusals and
+  message/fragment bounds remain typed protocol failures. Mixing the adapter's
+  message-level reads with its view reads is unsupported: the view's retained
+  `Socket.unread` suffix is not drained by `recv`/`recv?`, and no production
+  path mixes them. The worker-lane pairing of the `ws`/`wss` owner and reader
+  machines is pinned at the `Task.Async.spawn` form and
+  `DispatchRoute.capture` route, not at LeanIn's internal scheduler.
 - An established connection that drops is retried on every carrier —
   `nats://`, `tls://`, `ws://` and `wss://` — through the shared
   `Nats.Client.Recovery` policy: the replacement replays the retained
@@ -1263,8 +1435,11 @@ that skips verification.
   `Service` handle created by `Connection.service` and registers its durable
   subscriptions on that handle's worker connection over all four carriers —
   `tcp`, `tls`, `ws` and `wss` — through the per-worker connection engine and
-  its socket view. `start` and `startMachine` subscribe exact
-  subject keys only, and `startWildcard` subscribes the supplied patterns
+  its socket view — and each route registers through the worker's one connection,
+  where `tcp`/`tls` episodes use the `Runtime.connectPinned`/`PinnedConn`
+  machines and `ws`/`wss` episodes use the non-`PinnedConn` compiled owner/reader
+  machines with the pinned `WebSocketLeanin` dial. `start` and `startMachine`
+  subscribe exact subject keys only, and `startWildcard` subscribes the supplied patterns
   (prefixed when the service configures a subject prefix) with no explicit
   queue-group parameter; the no-group routes use the service handle's
   `queueGroup` default when set. Handler publishing on the IO `start`
@@ -1284,7 +1459,7 @@ that skips verification.
   `hoff`, `shared`, `worker-source`, `pull-worker`, `pull-close`, `hoff-owner`,
   `hoff-destroy`, `return-queued`, `compiled-loop` and `compiled-local`
   selectors; `compiled-loop` evaluates ten relations over the elaborated
-  dispatch module environment and `compiled-local` six relations over
+  dispatch module environment and `compiled-local` eight relations over
   `Dispatch.lean` source. The service driver's selectors
   are `service`, `machine`, `drain`, `failure`, `wildcard`, `overlap`,
   `service-handle`, `tls`, `c2`, `service-without-hp4`, `wconn`, `topology`,
@@ -1307,7 +1482,9 @@ that skips verification.
   connection; they are not a claim about another broker, a general HTTP server,
   a proxy or a network outside loopback.
 - `scripts/check.sh` builds the five contract drivers and runs the plain TCP
-  and WebSocket channel selectors, the client's `tcp`, `ws`, `lifecycle`,
+  and WebSocket channel selectors (`tcp1`, `tcp2`, `ws1`, `ws2`, the `lbc*`
+  stop/deadline family, `l1c1`–`l1c4`, `can5`; the focused `ws3`, `ws4` and
+  `ws18`–`ws22` channel selectors are run by name), the client's `tcp`, `ws`, `lifecycle`,
   `errors`, `cross-call`, `released-loop`, `connection-handle` and
   `client-handle` selectors plus the `fetch` run, the service `service`,
   `machine`, `drain`, `failure` and `service-handle` selectors, the dispatch
@@ -1339,3 +1516,6 @@ that skips verification.
   executor and a clock; neither is a second production configuration, and
   `Connection.startOn` takes the worker executor and an optional greeting-clock
   override, with no fetch or recovery clock.
+- The WebSocket route has no claim beyond the pinned sc-http-lean revision
+  `efa698e8…`: the tests observe loopback brokers and controlled peers, not a
+  remote server, a proxy, a trust store or another `WebSocketLeanin` revision.

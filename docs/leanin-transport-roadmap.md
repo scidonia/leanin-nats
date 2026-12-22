@@ -20,7 +20,17 @@
 > `Nats.Headers.Builder`; the dated record below uses `Client` for the
 > connection owner and `ClientError` for the shared error, and its service
 > routes take a client, all of which those names supersede. The historical
-> entries below are kept as history.
+> entries below are kept as history. The current WebSocket connection layer is
+> sc-http-lean's `WebSocketLeanin` (`packages/websocket-leanin` over
+> `packages/transport-leanin`) at pinned rev
+> `efa698e8a5fb8b757a9ee7c09100e88311d090e6`; it owns the dial through
+> `TransportLeanin`, the HTTP Upgrade, the RFC 6455 frame/message pump and the
+> Socket-pattern view, with its contracts in `Http/WebSocket/*`,
+> `packages/websocket-leanin/check/*` and `tests/websocket/*`. The package's thin
+> adapter, Channel/Dispatch read and write surfaces, and Dispatch ws/wss
+> invariant are stated in `packages/transport-leanin/README.md`; the
+> `Http.WebSocket` codec wording in the purpose list, decisions and JSON record
+> below records the earlier state and is superseded by that layer.
 
 ## Purpose
 
@@ -32,8 +42,9 @@ package owns no NATS protocol semantics. It drives `Nats.Client.Session`,
 unchanged, and supplies only the socket, the runtime, the effect executor and
 the service scheduling that the core deliberately leaves to a package.
 
-LeanIn already provides the carriers and runtime; `sc-http-lean` supplies the
-WebSocket codecs:
+LeanIn already provides the carriers and runtime; `sc-http-lean` supplied the
+WebSocket codecs recorded at the time (the current connection layer is
+`WebSocketLeanin`; see the note above):
 
 - `LeanIn.Net.Transport` with the cancelable `recv?` whose stop or deadline
   consumes no byte;
@@ -42,8 +53,10 @@ WebSocket codecs:
 - `LeanIn.Net.Tls` with verified TLS over an already-connected TCP client,
   `readPreface` for NATS direct TLS's plaintext `INFO`, `close_notify` and
   truncation detection;
-- `Http.WebSocket`'s handshake, frame and message codecs from `sc-http-lean`,
-  layered over those TCP and TLS clients for `ws://` and `wss://`;
+- `Http.WebSocket`'s handshake, frame and message codecs from `sc-http-lean` as
+  recorded then (superseded by `WebSocketLeanin` from `packages/websocket-leanin`
+  over `packages/transport-leanin`), layered over those TCP and TLS clients for
+  `ws://` and `wss://`;
 - `LeanIn.Task.Sync`'s closeable channel, wait group, mutex and semaphore;
 - `LeanIn.Async.Service` and `LeanIn.Async` compiled `async def` machines.
 
@@ -77,9 +90,10 @@ item branch is pushed, and no pull request is opened.
 2. **One channel over four carriers.** `Nats.Transport.LeanIn.Channel` is the
    package's only socket value. Its `Endpoint` selects the scheme; `nats://`
    and `ws://` connect TCP, `tls://` reads the plaintext `INFO` and upgrades
-   that same socket with `Tls.start`, and `wss://` runs the shared
-   `Http.WebSocket` upgrade over that verified stream. No carrier has a second
-   channel implementation.
+   that same socket with `Tls.start`, and `wss://` runs the shared WebSocket
+   upgrade over that verified stream as written then (superseded: the current
+   `ws`/`wss` dial goes through `WebSocketLeanin`, which verifies TLS before
+   sending any Upgrade). No carrier has a second channel implementation.
 3. **No second protocol or service semantics.** The client engine feeds bytes
    to `Nats.Client.Session.feed` and carries out the session's ordered effects.
    The service runtime admits requests through `Nats.Service.Session.step`,
@@ -545,7 +559,7 @@ record.
     {
       "id": "L1a",
       "title": "Four-carrier byte channel",
-      "outcome": "`Nats.Transport.LeanIn.Channel` connects over `nats://`, `tls://`, `ws://` and `wss://` from LeanIn's TCP and verified TLS carriers with the shared `Http.WebSocket` codecs; it carries bytes one reader and one writer at a time, and connect, TLS, WebSocket and transport failures stay typed and distinct. Cancelable reads, overlapping-read admission and repeated-close idempotence are separate items.",
+      "outcome": "`Nats.Transport.LeanIn.Channel` connects over `nats://`, `tls://`, `ws://` and `wss://` from LeanIn's TCP and verified TLS carriers with the `Http.WebSocket` codecs recorded then (superseded: the current WebSocket connection layer is `WebSocketLeanin` from `packages/websocket-leanin` over `packages/transport-leanin` at rev `efa698e8…`); it carries bytes one reader and one writer at a time, and connect, TLS, WebSocket and transport failures stay typed and distinct. Cancelable reads, overlapping-read admission and repeated-close idempotence are separate items.",
       "dependsOn": [
         "L0"
       ],

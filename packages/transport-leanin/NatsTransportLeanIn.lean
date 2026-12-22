@@ -16,7 +16,7 @@ the exact-byte merge helpers `HeaderBlock.mergeFields` and
 `Nats.Headers.mergeHeaders` that the client handle's default headers use.
 
 `NatsTransport.LeanIn.Dispatch` holds the worker connection engine — one
-born-pinned connection per NATS-using worker, with per-worker session state,
+connection per NATS-using worker, with per-worker session state,
 reconnect through the typed episode exit and durable handler registrations:
 `tcp://` and `tls://` episodes dial and run through `Runtime.connectPinned`
 and its `PinnedConn` machines, while `ws://` and `wss://` episodes dial

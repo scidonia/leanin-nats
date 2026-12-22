@@ -12,13 +12,19 @@ import LeanIn.Runtime.Time
 
 The package's public connection owner. A caller names where to reach a server
 with `Nats.Transport.LeanIn.Connection.Config`; `Connection.startOn` starts the
-calling worker's one born-pinned connection through the worker connection
-engine and returns the public connection handle over it. `Connection.client`
+calling worker's one connection through the worker connection engine and
+returns the public connection handle over it. `tcp://` and `tls://` episodes
+run through `Runtime.connectPinned` over its `PinnedConn` machines, while
+`ws://` and `wss://` episodes run as non-`PinnedConn` compiled
+`wsConnectionBody`/`wsConnectionReader` owner and reader machines spawned on
+the worker lane with a pinned `WebSocketLeanin` dial. `Connection.client`
 creates a short-lived `Client` handle over that connection.
 
 **Start takes the worker's executor.** `Connection.startOn {cap}
-(e : Executor cap)` runs on the worker lane that calls it, through
-`Runtime.connectPinned` on that executor. Every public connection operation that
+(e : Executor cap)` runs on the worker lane that calls it and establishes the
+episode on that executor: `tcp://`/`tls://` through `Runtime.connectPinned`,
+`ws://`/`wss://` through the pinned `WebSocketLeanin` dial on the spawned
+owner/reader machines. Every public connection operation that
 runs on a worker checks the calling lane: an unbound context fails with
 `ConnectionError.workerUnbound`, and a connection handle used from another
 worker is refused with `ConnectionError.wrongWorker`. A worker with a live

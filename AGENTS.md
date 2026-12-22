@@ -61,33 +61,77 @@ receives no Upgrade. The TLS mapping is: TLS2/3/5 kept-as and ported, TLS7
 ported to the service driver, and TLS8/9 ported with the `.transport`
 nested-cause category rename (`tcp`'s `.tls (.io _)` has no LeanIn equivalent
 after establishment); TLS9 remains observed rather than retired. Separately,
-`packages/transport-leanin` carries the `Http.WebSocket` codecs over LeanIn
-v0.26.0's (`8e75510b78165c89c7d1f1207c4e1de42dc093f8`) pinned TCP carrier, and
-its own `Tls.lean` module drives the directly required `sc_tls` v0.7.0 `Tls`
-library over that connected handle. LeanIn v0.26.0 declares no `sc_tls`
-dependency. Upstream LeanIn v0.18.0 removed `LeanIn.Net.Tls` entirely and moved
-its `Http.*` modules to `sc-http-lean`, now pinned at v0.25.0
-(`efa698e8a5fb8b757a9ee7c09100e88311d090e6`), which owns
-the WebSocket layer. This package requires `sc_tls` v0.7.0 directly and keeps
-its TLS adapter and WebSocket layer downstream in `sc-http-lean`; its two
-libraries set `precompileModules := true` for LeanIn's `@[extern]` opaques, its
-two umbrella root modules exist for the lib-level dynlib plugin initializers,
-the root `Nats` lean_lib carries `globs = ["Nats.*"]` so its shared library
-holds every core module, and the WebSocket layer exposes a `ConnectedStream`
-view over the message-level client for LeanIn's `BufReader`-class surfaces
-where adopted. The package's Lake manifest and the root flake's `leanin`,
-`sc-http-lean` and `sc-tls-lean-v07` inputs are separate declarations and
-resolutions.
+`packages/transport-leanin` builds its four carriers over LeanIn v0.26.0's
+(`8e75510b78165c89c7d1f1207c4e1de42dc093f8`) pinned TCP carrier. The WebSocket
+connection layer is sc-http-lean's `WebSocketLeanin` (`packages/websocket-leanin`
+over `packages/transport-leanin`), pinned at `sc-http-lean` v0.25.0
+(`efa698e8a5fb8b757a9ee7c09100e88311d090e6`): the package's Lake requirements
+name `http` plus the sub-directory requirements `«transport-leanin»`
+(`packages/transport-leanin`) and `«websocket-leanin»`
+(`packages/websocket-leanin`) at that revision, and `flake.nix` stages the full
+sc-http-lean tree at `.lake/packages/sc-http-lean` with `package-overrides.json`
+entries for the three packages (and applies the same staging to every example
+through `stage_leanin_deps`). `WebSocketLeanin` owns the dial through
+`TransportLeanin`, the HTTP Upgrade, the RFC 6455 frame/message pump (masking,
+fragmentation, reassembly and UTF-8 checks, ping/pong, close handshake and close
+code/reason) and the `Socket`-pattern byte-stream view; its RFC 6455 contracts
+are sc-http-lean's `Http/WebSocket/*`, `packages/websocket-leanin/check/*` and
+`tests/websocket/*`. `NatsTransport/LeanIn/WebSocket.lean` is only a thin
+adapter: it maps the endpoint/TLS configuration onto `WebSocketLeanin.Config`
+(`clientKind := .pinned`, `caFile` from `Tls.Config.caFile`, 8 MiB message bound,
+65,536 fragments, connect timeout) and the worker's hooks/clock/stop onto
+`TransportLeanin.Controls`, validates the `ws`/`wss` target before any dial,
+serializes every write and close on one mutex (v0.25.0 has no write admission),
+orders close as stop the parked receive → await its settlement → `Socket.close`,
+refuses text frames on the binary route as non-fatal `.protocol`, and maps
+`WebSocketLeanin`'s errors onto the NATS-typed `ConnectError`/`WebSocketError`.
+The public `Channel` reads stay message-level while its writes use the view; the
+worker connection engine's `ws`/`wss` channel uses the view for both. Mixing the
+adapter's message-level and view reads is unsupported because the view's
+retained `Socket.unread` suffix is not drained by `recv`/`recv?`. In the worker
+connection engine, `tcp`/`tls` episodes run the compiled `PinnedConn`-carried
+`connectionBody`/`connectionReader` machines over `Runtime.connectPinned`, while
+`ws`/`wss` episodes run compiled non-`PinnedConn` `wsConnectionBody`/
+`wsConnectionReader` machines spawned on the worker lane with `DispatchRoute`
+awaits and a pinned `WebSocketLeanin` dial through `setupWebSocketChannel` (no
+`Runtime.connectPinned` body, no second connection, a persistent reader parked
+in the view read). The lane pairing is pinned at the `Task.Async.spawn` form and
+`DispatchRoute.capture`, not LeanIn internals. Pinned v0.25.0 `Client.close` has
+no close timeout and returns `.busy` while a read is active; upstream
+sc-http-lean #230 (write admission), #231 (close timeout/close-while-reading)
+and #232 (additive send queue, close timeout, keepalive pump, slice receive) are
+follow-ups the pin does not depend on. Residual couplings: WS2's exact Upgrade
+wording derives from the pinned `wrongStatus` message; the view-level
+`StreamError` has no cleanup-cause constructor; close-after-local-close TLS
+truncation is treated as peer-terminated release; an observed peer Close or
+abrupt view end is ordinary end of stream for NATS reconnect, while malformed
+frames stay protocol failures. Its own `Tls.lean` module drives the directly
+required `sc_tls` v0.7.0 `Tls` library for direct `tls://` over that connected
+handle; `wss://` maps `caFile` into `WebSocketLeanin`'s `TransportLeanin`, which
+drives the same `sc_tls` v0.7.0 session before the Upgrade. LeanIn
+v0.26.0 declares no `sc_tls` dependency, and upstream LeanIn v0.18.0 removed
+`LeanIn.Net.Tls` entirely and moved its `Http.*` modules to `sc-http-lean`. This
+package requires `sc_tls` v0.7.0 directly; its two libraries set
+`precompileModules := true` for LeanIn's `@[extern]` opaques, its two umbrella
+root modules exist for the lib-level dynlib plugin initializers, the root `Nats`
+lean_lib carries `globs = ["Nats.*"]` so its shared library holds every core
+module, and the adapter exposes a `ConnectedStream` view over the message-level
+client for LeanIn's `BufReader`-class surfaces where adopted. The package's
+Lake manifest and the root flake's `leanin`, `sc-http-lean` and
+`sc-tls-lean-v07` inputs are separate declarations and resolutions.
 `scripts/packages-build.sh` is the separate build-only helper (the core build,
 `nats-test`, and every package and example build).
 `packages/README.md` states the boundary and the interfaces a package plugs
 into. When a package adds a dependency, that dependency belongs in the flake's
 check inputs and in that package's manifest, never in the core.
 
-`packages/transport-leanin` runs in that gate: `scripts/check.sh` builds its
-five contract drivers and runs a partial selector list (full list:
-`scripts/check.sh:74-124,269-289`); its TLS and `wss://` selectors, service
-`tls` and channel `wsf` are in the slow set. These commands remain the
+`packages/transport-leanin` runs in that gate: `scripts/check.sh` builds its five contract drivers and runs a partial selector
+list (full list: `scripts/check.sh:74-124,269-289`); its TLS and `wss://`
+selectors, service `tls` and channel `wsf` are in the slow set.
+`packages/transport-leanin/tests/L0-pin-migration.contract.md` M7 pins the
+three sc-http-lean requirements and the flake/manifest staging for them; M1–M6
+retain their selector accounting, and the focused `ws3`/`ws18`–`ws22` selectors
+do not enter the default gate counts. These commands remain the
 package-local way to run one selector:
 
 ```bash
@@ -99,8 +143,12 @@ nix develop -c bash -c 'cd packages/transport-leanin && lake env ./.lake/build/b
 ```
 
 Its contracts live in its own `tests/`; the channel driver's other selectors
-(`tcp2`, `tcp3`, `tls1`–`tls8`, `ws1`–`ws13`, `wsf`, `wss1`–`wss3`, `can5`, the
-`lbc*` set and `l1c1`–`l1c4`)
+(`tcp2`, `tcp3`, `tls1`–`tls8`, `ws1`–`ws4`, `ws18`–`ws22`, `wsf`, `wss1`–`wss3`,
+`can5`, the `lbc*` set and `l1c1`–`l1c4`; the scripted-transport adapter
+contracts `ws5`–`ws17` and the pruned `L1-ws-adapter-*.md` and
+`L1-channel-ws-extension-refusal.contract.md` files are gone, while `ws3` was
+re-expressed as the pre-dial target refusal and `ws18`–`ws22` are the retained
+NATS-visible adapter contracts)
 and the client's `tcp`, `tls`, `lifecycle`, `errors`, `ws`, `wss`, `fetch`,
 `cross-call`, `released-loop`, `connection-handle`, `client-handle`,
 `reconnect-replay`, `reconnect-controls`, `worker-local`, `worker-reconnect`
@@ -147,7 +195,7 @@ and the service `wildcard`, `overlap`, `c2`, `service-without-hp4`, `wconn`,
 `topology`, `handler-publish`, `handler-await` and `handler-http` selectors
 live in the package README and contracts; `compiled-loop` evaluates ten relations over the
 elaborated `NatsTransport.LeanIn.Dispatch` module environment rather than
-source text, and `compiled-local` evaluates six relations over `Dispatch.lean`
+source text, and `compiled-local` evaluates eight relations over `Dispatch.lean`
 source. The former `hoff-source` and `cleanup-fault`
 dispatch selectors are not part of the driver.
 
@@ -203,8 +251,10 @@ says which instrument produced it.
   makes the trust, chain and host-name decisions for the LeanIn transport's
   direct `tls://` and `wss://` TLS, and the contracts observe the refusals and
   the accepted connections rather than proving that a peer was verified.
-  `packages/transport-leanin` drives it through its own `Tls.lean` over the
-  directly required `sc_tls` v0.7.0 session.
+  `packages/transport-leanin` drives it for direct `tls://` through its own
+  `Tls.lean` over the directly required `sc_tls` v0.7.0 session; for `wss://` it
+  passes the endpoint's `caFile` into `WebSocketLeanin`/`TransportLeanin`, which
+  drives that same shared `sc_tls` v0.7.0 session before the Upgrade.
 - `packages/transport-leanin`'s TLS boundary is its own `Tls.lean` adapter over
   the directly required `sc_tls` v0.7.0 session and its OpenSSL bridge, trusted on the
   same terms. The observed LeanIn boundary coverage is the channel `tls1`–`tls8`

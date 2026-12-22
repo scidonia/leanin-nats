@@ -1423,7 +1423,9 @@ private def bridgeSendAll (bridge : Bridge) (chunks : Array ByteArray) :
       | .ok () => pure ()
       | .error error => throw error
 
-/-- The transport dictionary a WebSocket upgrade and session use over the bridge. -/
+/-- The transport dictionary for the `tcp://` and `tls://` bridge only: the
+`Runtime.connectPinned`/`PinnedConn` machines use it for reads, writes and
+close, and no WebSocket path uses it. -/
 private def bridgeTransport : LeanIn.Net.Transport Bridge where
   recv := fun bridge size => carrierRecvOp bridge.pc bridge.push size
   sendAll := fun bridge chunks => bridgeSendAll bridge chunks
@@ -1498,9 +1500,10 @@ end Channel
 /-- A connected worker carrier. -/
 def Channel : Type := (Channel.channelSpec).ty
 
-/-- What one connection episode is started with; a fresh value per
-`Runtime.connectPinned` call, including the fresh hooks and live clock the
-carrier setup and transport use. -/
+/-- What one connection episode is started with; a fresh value per episode on
+either carrier path — `Runtime.connectPinned` for `tcp://`/`tls://` and the
+non-`PinnedConn` compiled owner/reader machines for `ws://`/`wss://` —
+including the fresh hooks and live clock the carrier setup and transport use. -/
 private structure EpisodeSetup where
   /-- The endpoint this episode dials and sets up. -/
   endpoint : Endpoint

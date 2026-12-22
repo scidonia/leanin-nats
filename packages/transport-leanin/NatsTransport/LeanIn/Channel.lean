@@ -439,11 +439,14 @@ private partial def connectPinnedRecords (host : String) (records : Array LeanIn
       | .ok client => pure client
       | .error error => connectPinnedRecords host records (index + 1) (some error)
 
-/-- Connect the owner-pinned carrier the `tcp://` and WebSocket routes use.
+/-- Connect the owner-pinned TCP carrier used by the `tcp://` and `tls://`
+routes.
 
 `PinnedClient.connect` takes a resolved address, so the host is resolved first
 with the runtime's default resolver; a failed lookup is `.dns` and a local
-lookup failure is `.io`. -/
+lookup failure is `.io`. The `ws://` and `wss://` routes use no part of this
+helper: they dial through `WebSocketLeanin.Client.connect`, which opens its own
+pinned carrier. -/
 private def connectPinned (host : String) (port : UInt16) :
     LeanIn.Task.EAsync Error LeanIn.Net.Tcp.PinnedClient := do
   match (← captureAs (LeanIn.Net.Resolver.default.resolveUntracked host port.toNat) :
