@@ -199,6 +199,23 @@ consumption edge).
   but its carrier is the sc-http-leanin `transport-leanin` package (not
   injectable) and would pull its own sc_tls. W1 adopts the Socket-pattern
   surface on our own carrier instead.
+- Superseded after the roadmap's items landed (out-of-band user decision,
+  `WsScHttp`, not an item in this roadmap): sc-http-lean owns the WebSocket
+  connection (dial, upgrade, frame pump) and we run the NATS protocol over
+  it. The follow-up adds sc-http-lean's `websocket-leanin` and
+  `transport-leanin` packages at the v0.25.0 pin, replaces the hand-written
+  RFC 6455 pump in `WebSocket.lean` with an adapter over
+  `WebSocketLeanin.Client.connect` / `Socket`, and prunes the
+  implementation-specific contracts from W1's ownedPaths as listed below:
+  `packages/transport-leanin/tests/L1-channel-ws-extension-refusal.contract.md`,
+  `L1-ws-adapter-close-serialization.contract.md`,
+  `L1-ws-adapter-fatal-release-failure.contract.md`,
+  `L1-ws-adapter-head-suffix.contract.md`,
+  `L1-ws-adapter-pong-cancellation.contract.md` and
+  `L1-ws-adapter-upgrade-release-failure.contract.md` are deleted, replaced
+  by `L1-ws-adapter-contracts.contract.md`. W1's ownedPaths above remain the
+  record of the scope W1 was authorized against at the time; it is not a
+  current file list.
 - LeanIn's `LeanIn.Async.Service` shell stays out; we keep our own service
   model over the per-worker connections.
 - `Pinned.race2` is retired in LeanIn v0.20.0; B1 migrates any consumer and
