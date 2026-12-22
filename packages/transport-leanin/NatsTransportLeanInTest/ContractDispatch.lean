@@ -421,6 +421,39 @@ private def memberTypeRefCheck (label : String) (entries : List (Name × Constan
     let found := (constantTypeRefs info).contains ref
     (found, s!"{label}(type-ref)->{dispName ref}=" ++ (if found then "found" else "missing"))
 
+private def memberValueRefCheck (label : String) (entries : List (Name × ConstantInfo))
+    (root : Name) (ref : Name) : Bool × String :=
+  match memberInfo? entries root [] with
+  | none => (false, s!"{label}(value-ref)->{dispName ref}=missing-declaration")
+  | some (_, info) =>
+    let found := (constantValueRefs info).contains ref
+    (found, s!"{label}(value-ref)->{dispName ref}=" ++ (if found then "found" else "missing"))
+
+private def memberValueRefAbsentCheck (label : String) (entries : List (Name × ConstantInfo))
+    (root : Name) (forbidden : List Name) : Bool × String :=
+  match memberInfo? entries root [] with
+  | none => (false, s!"{label}=missing-declaration")
+  | some (_, info) =>
+    let refs := constantValueRefs info
+    let present := forbidden.filter fun ref => refs.contains ref
+    let ok := present.isEmpty
+    (ok, s!"{label}(value-refs-absent:" ++
+      String.intercalate "," (forbidden.map fun ref => s!"{dispName ref}") ++ ")=" ++
+      (if ok then "absent" else
+        s!"present({String.intercalate "," (present.map dispName)})"))
+
+private def generatedMatchHelperNames (entries : List (Name × ConstantInfo))
+    (root : Name) : List Name :=
+  let rootComps := userComponents root
+  entries.filterMap fun (n, _) =>
+    let cs := userComponents n
+    if cs.length == rootComps.length + 1 && componentsPrefix rootComps cs then
+      match cs.reverse with
+      | last :: _ => if last.startsWith "match_" then some (userName n) else none
+      | [] => none
+    else
+      none
+
 private def asyncFamilyDeclChecks (entries : List (Name × ConstantInfo))
     (root : Name) (label : String) : List (Bool × String) :=
   let step := memberKindValueCheck s!"{label}.step" entries root ["step"]
@@ -479,6 +512,19 @@ private def familyDirectCheck (entries : List (Name × ConstantInfo))
       [deepDesc]
     (false, s!"{rootPath}.direct-members=" ++ String.intercalate "," parts)
 
+private def requireWsMachineDeclarations (env : Environment) : CommandElabM Unit := do
+  let entries := moduleEntries env `NatsTransport.LeanIn.Dispatch
+  let required : List (Name × String) :=
+    [ (`Nats.Transport.LeanIn.WorkerEngine.Client.wsConnectionBody, "wsConnectionBody"),
+      (`Nats.Transport.LeanIn.WorkerEngine.Client.wsConnectionReader, "wsConnectionReader"),
+      (`Nats.Transport.LeanIn.WorkerEngine.Channel.setupWebSocketChannel,
+        "setupWebSocketChannel") ]
+  let missing := required.filterMap fun (root, label) =>
+    if (memberInfo? entries root []).isSome then none else some label
+  if !missing.isEmpty then
+    throwError s!"compiled-loop: the elaborated NatsTransport.LeanIn.Dispatch \
+environment lacks required ws/wss machine declarations: {String.intercalate ", " missing}"
+
 private def relationRows (env : Environment) :
     String × List (String × Bool × String) :=
   match env.getModuleIdx? `NatsTransport.LeanIn.Dispatch with
@@ -504,14 +550,30 @@ private def relationRows (env : Environment) :
       let runReplacementEpisode :=
         `Nats.Transport.LeanIn.WorkerEngine.Client.runReplacementEpisode
       let clientDriverLoop := `Nats.Transport.LeanIn.WorkerEngine.Client.clientDriverLoop
+      let wsConnectionBody :=
+        `Nats.Transport.LeanIn.WorkerEngine.Client.wsConnectionBody
+      let wsConnectionReader :=
+        `Nats.Transport.LeanIn.WorkerEngine.Client.wsConnectionReader
+      let readerTurn := `Nats.Transport.LeanIn.WorkerEngine.Client.readerTurn
+      let readChannelChunk := `Nats.Transport.LeanIn.WorkerEngine.readChannelChunk
       let setupEpisodeChannel :=
         `Nats.Transport.LeanIn.WorkerEngine.Channel.setupEpisodeChannel
+      let setupWebSocketChannel :=
+        `Nats.Transport.LeanIn.WorkerEngine.Channel.setupWebSocketChannel
+      let channelAbort := `Nats.Transport.LeanIn.WorkerEngine.Channel.abort
       let readTlsPreface := `Nats.Transport.LeanIn.WorkerEngine.Channel.readTlsPreface
       let channelRead? := `Nats.Transport.LeanIn.WorkerEngine.Channel.read?
       let channelWrite := `Nats.Transport.LeanIn.WorkerEngine.Channel.write
       let channelClose := `Nats.Transport.LeanIn.WorkerEngine.Channel.close
+      let channelMkTcp := `Nats.Transport.LeanIn.WorkerEngine.Channel.mkTcp
       let channelMkTls := `Nats.Transport.LeanIn.WorkerEngine.Channel.mkTls
+      let channelMkWs := `Nats.Transport.LeanIn.WorkerEngine.Channel.mkWs
       let channelMkWss := `Nats.Transport.LeanIn.WorkerEngine.Channel.mkWss
+      let dispatchRoute := `Nats.Transport.LeanIn.WorkerEngine.DispatchRoute
+      let dispatchRouteCapture :=
+        `Nats.Transport.LeanIn.WorkerEngine.DispatchRoute.capture
+      let taskAsyncSpawn := `LeanIn.Task.Async.spawn
+      let machineAwaitOp := `LeanIn.Async.Machine.awaitOp
       let bridge := `Nats.Transport.LeanIn.WorkerEngine.Bridge
       let recoveryDriver := `Nats.Transport.LeanIn.WorkerEngine.recoveryDriver
       let completeReplacement := `Nats.Transport.LeanIn.WorkerEngine.completeReplacement
@@ -523,10 +585,10 @@ private def relationRows (env : Environment) :
         `Nats.Transport.LeanIn.WorkerEngine.Client.EpisodeRun.setupFailed
       let episodeRunCases :=
         `Nats.Transport.LeanIn.WorkerEngine.Client.EpisodeRun.casesOn
-      let spawnWithAbort :=
+      let connectionReaderSpawn :=
         `Nats.Transport.LeanIn.WorkerEngine.Client.connectionReader.spawnWithAbort
-      let runEpisodeMatch9 :=
-        `Nats.Transport.LeanIn.WorkerEngine.Client.runEpisode.match_9
+      let wsConnectionReaderSpawn :=
+        `Nats.Transport.LeanIn.WorkerEngine.Client.wsConnectionReader.spawnWithAbort
       let runReplacementMatch6 :=
         `Nats.Transport.LeanIn.WorkerEngine.Client.runReplacementEpisode.match_6
       let driverUnsafeRec :=
@@ -542,7 +604,9 @@ private def relationRows (env : Environment) :
       let readPrefaceOn := `Nats.Transport.LeanIn.Tls.readPrefaceOn
       let tlsStartOn := `Nats.Transport.LeanIn.Tls.startOn
       let streamTransport := `Nats.Transport.LeanIn.Tls.Stream.transport
+      let websocketConfig := `Nats.Transport.LeanIn.WebSocket.Config
       let websocketConnect := `Nats.Transport.LeanIn.WebSocket.connect
+      let websocketReadWith := `Nats.Transport.LeanIn.WebSocket.readWith?
       let channelConnect := `Nats.Transport.LeanIn.Channel.connect
       let pinnedClientTransport := `LeanIn.Net.Tcp.PinnedClient.transport
       let executor := `LeanIn.Runtime.Executor
@@ -552,23 +616,54 @@ private def relationRows (env : Environment) :
       let optionSome := `Option.some
 
       let connectionBodyBody := stepBodyMember? entries connectionBody
+      let wsConnectionBodyBody := stepBodyMember? entries wsConnectionBody
+      let wsConnectionReaderBody := stepBodyMember? entries wsConnectionReader
       let carrierRecvBody := stepBodyMember? entries carrierRecv
       let carrierSendBody := stepBodyMember? entries carrierSend
 
       let r1Checks : List (Bool × String) :=
         let decls := asyncFamilyDeclChecks entries connectionBody "connectionBody"
           ++ asyncFamilyDeclChecks entries connectionReader "connectionReader"
+          ++ asyncFamilyDeclChecks entries wsConnectionBody "wsConnectionBody"
+          ++ asyncFamilyDeclChecks entries wsConnectionReader "wsConnectionReader"
           ++ [ memberKindValueCheck "runEpisode" entries runEpisode [] ["defn"] true,
                memberTypeRefCheck "runEpisode" entries runEpisode executor,
                memberTypeRefCheck "runEpisode" entries runEpisode taskAsync,
-               memberTypeRefCheck "runEpisode" entries runEpisode episodeRun ]
+               memberTypeRefCheck "runEpisode" entries runEpisode episodeRun,
+               memberTypeRefCheck "wsConnectionBody" entries wsConnectionBody dispatchRoute,
+               memberTypeRefCheck "wsConnectionReader" entries wsConnectionReader dispatchRoute ]
         let bodyCheck :=
           match connectionBodyBody with
           | some (v, name) =>
-            let ok := hasApp env spawnWithAbort v
-            (ok, s!"{name}(value-app)->{dispName spawnWithAbort}=" ++
+            let ok := hasApp env connectionReaderSpawn v
+            (ok, s!"{name}(value-app)->{dispName connectionReaderSpawn}=" ++
               (if ok then "found" else "missing"))
-          | none => (false, "connectionBody.step(value-app)->connectionReader.spawnWithAbort=missing-body")
+          | none => (false, "connectionBody.step(value-app)->connectionReader.spawn=missing-body")
+        let wsBodySpawnCheck :=
+          match wsConnectionBodyBody with
+          | some (v, name) =>
+            let ok := hasApp env wsConnectionReaderSpawn v
+            (ok, s!"{name}(value-app)->{dispName wsConnectionReaderSpawn}=" ++
+              (if ok then "found" else "missing"))
+          | none => (false, "wsConnectionBody.step(value-app)->wsConnectionReader.spawn=missing-body")
+        let wsBodySetupCheck :=
+          match wsConnectionBodyBody with
+          | some (v, name) =>
+            let ok := hasApp env setupWebSocketChannel v
+            (ok, s!"{name}(value-app)->{dispName setupWebSocketChannel}=" ++
+              (if ok then "found" else "missing"))
+          | none => (false, "wsConnectionBody.step(value-app)->setupWebSocketChannel=missing-body")
+        let wsReaderCheck :=
+          match wsConnectionReaderBody with
+          | some (v, name) =>
+            let awaitOk := hasApp env machineAwaitOp v
+            let turnOk := hasApp env readerTurn v
+            (awaitOk && turnOk,
+              s!"{name}(value-app)->{dispName machineAwaitOp}=" ++
+                (if awaitOk then "found" else "missing") ++
+                s!", {name}(value-app)->{dispName readerTurn}=" ++
+                (if turnOk then "found" else "missing"))
+          | none => (false, "wsConnectionReader.step(value-app)->Machine.awaitOp/readerTurn=missing-body")
         let runCheck :=
           match memberInfo? entries runEpisode [] with
           | some (_, info) =>
@@ -579,7 +674,25 @@ private def relationRows (env : Environment) :
                 (if ok then "found" else "missing"))
             | none => (false, "runEpisode(value)->connectPinned(body=run(route,fun->connectionBody))=missing-value")
           | none => (false, "runEpisode(value)->connectPinned(body=run(route,fun->connectionBody))=missing-declaration")
-        decls ++ [ bodyCheck, runCheck ]
+        let runWsSpawnCheck :=
+          match memberInfo? entries runEpisode [] with
+          | some (_, info) =>
+            match info.value? true with
+            | some v =>
+              let spawnOk := hasAppWithArgHead env taskAsyncSpawn wsConnectionBody v
+              let routeOk := (constantValueRefs info).contains dispatchRouteCapture
+              let noPinnedOk := !hasConnectPinnedRunBody env wsConnectionBody v
+              (spawnOk && routeOk && noPinnedOk,
+                s!"runEpisode(value-app)->{dispName taskAsyncSpawn}(arg={dispName wsConnectionBody})=" ++
+                  (if spawnOk then "found" else "missing") ++
+                  s!", runEpisode(value-ref)->{dispName dispatchRouteCapture}=" ++
+                  (if routeOk then "found" else "missing") ++
+                  s!", runEpisode(value)->connectPinned(body=wsConnectionBody)=" ++
+                  (if noPinnedOk then "absent" else "present"))
+            | none => (false, "runEpisode(value)->wsConnectionBody.spawn=missing-value")
+          | none => (false, "runEpisode(value)->wsConnectionBody.spawn=missing-declaration")
+        decls ++ [ bodyCheck, wsBodySpawnCheck, wsBodySetupCheck, wsReaderCheck,
+                   runCheck, runWsSpawnCheck ]
 
       let r2Checks : List (Bool × String) :=
         let decls := asyncFamilyDeclChecks entries carrierRecv "carrierRecv"
@@ -707,6 +820,10 @@ private def relationRows (env : Environment) :
           let found := wholeValueRefs.contains target
           (found, s!"whole-module(value-ref)->{dispName target}=" ++
             (if found then "found" else "missing"))
+        let refTypeCheck (target : Name) : Bool × String :=
+          let found := wholeTypeRefs.contains target
+          (found, s!"whole-module(type-ref)->{dispName target}=" ++
+            (if found then "found" else "missing"))
         [ memberInductCheck "Bridge" entries bridge [] false,
           memberKindValueCheck "bridgeTransport" entries bridgeTransport [] ["defn", "opaque"] true,
           memberKindValueCheck "recoveryDriver" entries recoveryDriver [] ["defn", "opaque"] true,
@@ -715,7 +832,18 @@ private def relationRows (env : Environment) :
           refCheck readPrefaceOn,
           refCheck tlsStartOn,
           refCheck websocketConnect,
-          refCheck streamTransport ]
+          refCheck streamTransport,
+          refCheck setupWebSocketChannel,
+          refCheck wsConnectionBody,
+          refCheck wsConnectionReaderSpawn,
+          refCheck channelAbort,
+          refCheck taskAsyncSpawn,
+          refCheck machineAwaitOp,
+          refCheck readerTurn,
+          refCheck readChannelChunk,
+          refCheck websocketReadWith,
+          refCheck websocketConfig,
+          refTypeCheck dispatchRoute ]
 
       let r6Checks : List (Bool × String) :=
         let decls :=
@@ -725,43 +853,59 @@ private def relationRows (env : Environment) :
             memberKindValueCheck "clientDriverLoop._unsafe_rec" entries clientDriverLoop
               ["_unsafe_rec"] ["defn"] true ]
         let runEpisodeValue := (memberInfo? entries runEpisode []).bind fun (_, info) => info.value? true
+        let branchCheck (o : AppOcc) (idx : Nat) (desc : String)
+            (pred : Expr → Bool) : Bool × String :=
+          let ok := match o.args[idx]? with
+            | some a => pred a
+            | none => false
+          (ok, s!"{desc}=" ++ (if ok then "found" else "missing"))
+        let branchResults (o : AppOcc) : List (Bool × String) :=
+          [ branchCheck o 2 s!"error->{dispName episodeRunSetupFailed}"
+              fun a => hasApp env episodeRunSetupFailed a,
+            branchCheck o 3 s!"done->{dispName episodeRunBodyCompleted}(none)"
+              fun a => hasAppWithArgHead env episodeRunBodyCompleted optionNone a,
+            branchCheck o 4 s!"lost->{dispName episodeRunBodyCompleted}(some)"
+              fun a => hasAppWithArgHead env episodeRunBodyCompleted optionSome a ]
+        let runEpisodeMatchCandidates := generatedMatchHelperNames entries runEpisode
+        let helperHasPinnedExit (candidate : Name) : Bool :=
+          match (memberInfo? entries candidate []).bind fun (_, info) => info.value? true with
+          | some value => hasApp env pinnedBodyExitCases value
+          | none => false
+        let chosenMatch : Option (Name × AppOcc) :=
+          match runEpisodeValue with
+          | none => none
+          | some v =>
+            let withCandidate := (appOccs env v []).filterMap fun o =>
+              if runEpisodeMatchCandidates.contains o.head then some (o.head, o) else none
+            match withCandidate.find? (fun (_, o) => (branchResults o).all (fun r => r.1)) with
+            | some choice => some choice
+            | none =>
+              match withCandidate.find? (fun (candidate, _) => helperHasPinnedExit candidate) with
+              | some choice => some choice
+              | none => withCandidate.head?
+        let match9Label :=
+          match chosenMatch with
+          | some (candidate, _) => dispName candidate
+          | none => "runEpisode.match_*"
+        let match9Check : Bool × String :=
+          match chosenMatch with
+          | some (candidate, o) =>
+            let rs := branchResults o
+            (rs.all fun r => r.1,
+              s!"runEpisode(value-app)->{dispName candidate}[" ++
+                String.intercalate "," (rs.map fun r => r.2) ++ "]")
+          | none =>
+            (false, "runEpisode(value-app)->runEpisode.match_*[error->EpisodeRun.setupFailed=missing,done->EpisodeRun.bodyCompleted(none)=missing,lost->EpisodeRun.bodyCompleted(some)=missing]=missing-app")
         let runEpisodeChecks : List (Bool × String) :=
-          let connectCheck := valueAppCheck "runEpisode" env runEpisodeValue connectPinned
-          let match9Check :=
-            match runEpisodeValue with
-            | none => (false, "runEpisode(value-app)->runEpisode.match_9[error->EpisodeRun.setupFailed=missing,done->EpisodeRun.bodyCompleted(none)=missing,lost->EpisodeRun.bodyCompleted(some)=missing]")
-            | some v =>
-              let occs := (appOccs env v []).filter fun o => o.head == runEpisodeMatch9
-              let branchCheck (o : AppOcc) (idx : Nat) (desc : String)
-                  (pred : Expr → Bool) : Bool × String :=
-                let ok := match o.args[idx]? with
-                  | some a => pred a
-                  | none => false
-                (ok, s!"{desc}=" ++ (if ok then "found" else "missing"))
-              let branchResults (o : AppOcc) : List (Bool × String) :=
-                [ branchCheck o 2 s!"error->{dispName episodeRunSetupFailed}"
-                    fun a => hasApp env episodeRunSetupFailed a,
-                  branchCheck o 3 s!"done->{dispName episodeRunBodyCompleted}(none)"
-                    fun a => hasAppWithArgHead env episodeRunBodyCompleted optionNone a,
-                  branchCheck o 4 s!"lost->{dispName episodeRunBodyCompleted}(some)"
-                    fun a => hasAppWithArgHead env episodeRunBodyCompleted optionSome a ]
-              let occResult (o : AppOcc) : Bool × String :=
-                let rs := branchResults o
-                (rs.all fun r => r.1,
-                  "runEpisode(value-app)->runEpisode.match_9[" ++
-                    String.intercalate "," (rs.map fun r => r.2) ++ "]")
-              match occs.find? (fun o => (occResult o).1) with
-              | some o => occResult o
-              | none =>
-                match occs.head? with
-                | some o => occResult o
-                | none => (false, "runEpisode(value-app)->runEpisode.match_9=missing-app")
-          [ connectCheck, match9Check ]
+          [ valueAppCheck "runEpisode" env runEpisodeValue connectPinned, match9Check ]
         let match9Value :=
-          (memberInfo? entries runEpisode ["match_9"]).bind fun (_, info) => info.value? true
+          match chosenMatch with
+          | some (candidate, _) =>
+            (memberInfo? entries candidate []).bind fun (_, info) => info.value? true
+          | none => none
         let pinnedCtorOrder := inductCtors env entries pinnedBodyExit
         let match9Elim :=
-          eliminatorBranchesCheck env "runEpisode.match_9" match9Value
+          eliminatorBranchesCheck env match9Label match9Value
             pinnedBodyExitCases pinnedCtorOrder [3, 4]
         let runReplacementValue :=
           (memberInfo? entries runReplacementEpisode []).bind fun (_, info) => info.value? true
@@ -816,12 +960,17 @@ private def relationRows (env : Environment) :
       let r7Checks : List (Bool × String) :=
         let decls :=
           [ memberKindValueCheck "setupEpisodeChannel" entries setupEpisodeChannel [] ["defn"] true,
+            memberKindValueCheck "setupWebSocketChannel" entries setupWebSocketChannel [] ["defn"] true,
             memberKindValueCheck "readTlsPreface" entries readTlsPreface [] ["defn"] true,
             memberKindValueCheck "Channel.read?" entries channelRead? [] ["defn"] true,
             memberKindValueCheck "Channel.write" entries channelWrite [] ["defn"] true,
             memberKindValueCheck "Channel.close" entries channelClose [] ["defn"] true,
+            memberKindValueCheck "Channel.mkTcp" entries channelMkTcp [] ["defn"] true,
             memberKindValueCheck "Channel.mkTls" entries channelMkTls [] ["defn"] true,
+            memberKindValueCheck "Channel.mkWs" entries channelMkWs [] ["defn"] true,
             memberKindValueCheck "Channel.mkWss" entries channelMkWss [] ["defn"] true ]
+        let memberValue? (root : Name) : Option Expr :=
+          (memberInfo? entries root []).bind fun (_, info) => info.value? true
         let bodyCheck :=
           match connectionBodyBody with
           | some (v, name) =>
@@ -829,54 +978,98 @@ private def relationRows (env : Environment) :
             (ok, s!"{name}(value-app)->{dispName setupEpisodeChannel}=" ++
               (if ok then "found" else "missing"))
           | none => (false, s!"connectionBody.step._unsafe_rec(value-app)->{dispName setupEpisodeChannel}=missing-body")
+        let wsBodySetupCheck :=
+          match wsConnectionBodyBody with
+          | some (v, name) =>
+            let ok := hasApp env setupWebSocketChannel v
+            (ok, s!"{name}(value-app)->{dispName setupWebSocketChannel}=" ++
+              (if ok then "found" else "missing"))
+          | none => (false, s!"wsConnectionBody.step._unsafe_rec(value-app)->{dispName setupWebSocketChannel}=missing-body")
+        let wsBodyCloseCheck :=
+          match wsConnectionBodyBody with
+          | some (v, name) =>
+            let abortOk := hasApp env channelAbort v
+            let closeOk := hasApp env channelClose v
+            (abortOk && closeOk,
+              s!"{name}(value-app)->{dispName channelAbort}=" ++
+                (if abortOk then "found" else "missing") ++
+                s!", {name}(value-app)->{dispName channelClose}=" ++
+                (if closeOk then "found" else "missing"))
+          | none => (false, "wsConnectionBody.step(value-app)->Channel.abort/close=missing-body")
         let setupCheckParts (v : Expr) : List (Bool × String) :=
           let startOk := hasAppWithArgHeadIndex env tlsStartOn 1 bridgeTransport v
-          let wsBridgeOk := hasAppWithArgHeadIndex env websocketConnect 1 bridgeTransport v
-          let wsStreamOk := hasAppWithArgHeadIndex env websocketConnect 1 streamTransport v
-          let streamOk := hasApp env streamTransport v
+          let wsConnectAbsent := !hasApp env websocketConnect v
+          let streamAbsent := !hasApp env streamTransport v
           let prefaceOk := hasApp env readTlsPreface v
+          let mkTcpOk := hasApp env channelMkTcp v
           let mkTlsOk := hasApp env channelMkTls v
-          let mkWssOk := hasApp env channelMkWss v
+          let mkWsAbsent := !hasApp env channelMkWs v
+          let mkWssAbsent := !hasApp env channelMkWss v
           [ (startOk, s!"setupEpisodeChannel(value-app)->{dispName tlsStartOn}(arg1={dispName bridgeTransport})=" ++ (if startOk then "found" else "missing")),
-            (wsBridgeOk, s!"setupEpisodeChannel(value-app)->{dispName websocketConnect}(arg1={dispName bridgeTransport})=" ++ (if wsBridgeOk then "found" else "missing")),
-            (wsStreamOk, s!"setupEpisodeChannel(value-app)->{dispName websocketConnect}(arg1={dispName streamTransport})=" ++ (if wsStreamOk then "found" else "missing")),
-            (streamOk, s!"setupEpisodeChannel(value-app)->{dispName streamTransport}=" ++ (if streamOk then "found" else "missing")),
+            (wsConnectAbsent, s!"setupEpisodeChannel(value-app)->{dispName websocketConnect}=" ++ (if wsConnectAbsent then "absent" else "present")),
+            (streamAbsent, s!"setupEpisodeChannel(value-app)->{dispName streamTransport}=" ++ (if streamAbsent then "absent" else "present")),
             (prefaceOk, s!"setupEpisodeChannel(value-app)->{dispName readTlsPreface}=" ++ (if prefaceOk then "found" else "missing")),
+            (mkTcpOk, s!"setupEpisodeChannel(value-app)->{dispName channelMkTcp}=" ++ (if mkTcpOk then "found" else "missing")),
             (mkTlsOk, s!"setupEpisodeChannel(value-app)->{dispName channelMkTls}=" ++ (if mkTlsOk then "found" else "missing")),
-            (mkWssOk, s!"setupEpisodeChannel(value-app)->{dispName channelMkWss}=" ++ (if mkWssOk then "found" else "missing")) ]
+            (mkWsAbsent, s!"setupEpisodeChannel(value-app)->{dispName channelMkWs}=" ++ (if mkWsAbsent then "absent" else "present")),
+            (mkWssAbsent, s!"setupEpisodeChannel(value-app)->{dispName channelMkWss}=" ++ (if mkWssAbsent then "absent" else "present")) ]
         let setupChecks :=
-          match memberInfo? entries setupEpisodeChannel [] with
-          | some (_, info) =>
-            match info.value? true with
-            | some v => setupCheckParts v
-            | none => setupCheckParts (mkConst `Unit)
+          match memberValue? setupEpisodeChannel with
+          | some v => setupCheckParts v
           | none => setupCheckParts (mkConst `Unit)
+        let wsSetupCheckParts (v : Expr) : List (Bool × String) :=
+          let connectOk := hasApp env websocketConnect v
+          let bridgeAbsent := !hasApp env bridgeTransport v
+          let streamAbsent := !hasApp env streamTransport v
+          let pinnedAbsent := !hasApp env connectPinned v
+          let mkWsOk := hasApp env channelMkWs v
+          let mkWssOk := hasApp env channelMkWss v
+          [ (connectOk, s!"setupWebSocketChannel(value-app)->{dispName websocketConnect}=" ++ (if connectOk then "found" else "missing")),
+            (bridgeAbsent, s!"setupWebSocketChannel(value-app)->{dispName bridgeTransport}=" ++ (if bridgeAbsent then "absent" else "present")),
+            (streamAbsent, s!"setupWebSocketChannel(value-app)->{dispName streamTransport}=" ++ (if streamAbsent then "absent" else "present")),
+            (pinnedAbsent, s!"setupWebSocketChannel(value-app)->{dispName connectPinned}=" ++ (if pinnedAbsent then "absent" else "present")),
+            (mkWsOk, s!"setupWebSocketChannel(value-app)->{dispName channelMkWs}=" ++ (if mkWsOk then "found" else "missing")),
+            (mkWssOk, s!"setupWebSocketChannel(value-app)->{dispName channelMkWss}=" ++ (if mkWssOk then "found" else "missing")) ]
+        let wsSetupChecks :=
+          match memberValue? setupWebSocketChannel with
+          | some v => wsSetupCheckParts v
+          | none => wsSetupCheckParts (mkConst `Unit)
+        let wsSetupConfigRef :=
+          memberValueRefCheck "setupWebSocketChannel" entries setupWebSocketChannel websocketConfig
         let prefaceCheck :=
-          match memberInfo? entries readTlsPreface [] with
-          | some (_, info) =>
-            match info.value? true with
-            | some v =>
-              let ok := hasAppWithArgHeadIndex env readPrefaceOn 1 bridgeTransport v
-              (ok, s!"readTlsPreface(value-app)->{dispName readPrefaceOn}(arg1={dispName bridgeTransport})=" ++
-                (if ok then "found" else "missing"))
-            | none => (false, s!"readTlsPreface(value-app)->{dispName readPrefaceOn}(arg1={dispName bridgeTransport})=missing-value")
-          | none => (false, s!"readTlsPreface(value-app)->{dispName readPrefaceOn}(arg1={dispName bridgeTransport})=missing-declaration")
+          match memberValue? readTlsPreface with
+          | some v =>
+            let ok := hasAppWithArgHeadIndex env readPrefaceOn 1 bridgeTransport v
+            (ok, s!"readTlsPreface(value-app)->{dispName readPrefaceOn}(arg1={dispName bridgeTransport})=" ++
+              (if ok then "found" else "missing"))
+          | none => (false, s!"readTlsPreface(value-app)->{dispName readPrefaceOn}(arg1={dispName bridgeTransport})=missing-value")
         let channelCheck (root : Name) (label : String) : Bool × String :=
-          match memberInfo? entries root [] with
-          | some (_, info) =>
-            match info.value? true with
-            | some v =>
-              let ok := hasApp env streamTransport v
-              (ok, s!"{label}(value)->{dispName streamTransport}=" ++ (if ok then "found" else "missing"))
-            | none => (false, s!"{label}(value)->{dispName streamTransport}=missing-value")
-          | none => (false, s!"{label}(value)->{dispName streamTransport}=missing-declaration")
-        decls ++ [ bodyCheck ] ++
+          match memberValue? root with
+          | some v =>
+            let ok := hasApp env streamTransport v
+            (ok, s!"{label}(value)->{dispName streamTransport}=" ++ (if ok then "found" else "missing"))
+          | none => (false, s!"{label}(value)->{dispName streamTransport}=missing-value")
+        let channelReadWsCheck :=
+          match memberValue? channelRead? with
+          | some v =>
+            let ok := hasApp env websocketReadWith v
+            (ok, s!"Channel.read?(value-app)->{dispName websocketReadWith}=" ++
+              (if ok then "found" else "missing"))
+          | none => (false, s!"Channel.read?(value-app)->{dispName websocketReadWith}=missing-value")
+        let readerChainChecks :=
+          [ valueAppCheck "readerTurn" env (memberValue? readerTurn) readChannelChunk,
+            valueAppCheck "readChannelChunk" env (memberValue? readChannelChunk) channelRead? ]
+        decls ++ [ bodyCheck, wsBodySetupCheck, wsBodyCloseCheck ] ++
           (if (memberInfo? entries setupEpisodeChannel []).isSome then setupChecks
            else setupChecks.map fun (_, d) => (false, d)) ++
-          [ prefaceCheck,
+          (if (memberInfo? entries setupWebSocketChannel []).isSome then wsSetupChecks
+           else wsSetupChecks.map fun (_, d) => (false, d)) ++
+          [ wsSetupConfigRef, prefaceCheck,
             channelCheck channelRead? "Channel.read?",
+            channelReadWsCheck,
             channelCheck channelWrite "Channel.write",
-            channelCheck channelClose "Channel.close" ]
+            channelCheck channelClose "Channel.close" ] ++
+          readerChainChecks
 
       let channelConnectDecls : List String :=
         entries.foldl (fun acc (n, _) =>
@@ -932,6 +1125,8 @@ private def relationRows (env : Environment) :
         ++ asyncFamilyFullChecks carrierSend "carrierSend"
         ++ asyncFamilyFullChecks connectionReader "connectionReader"
         ++ asyncFamilyFullChecks connectionBody "connectionBody"
+        ++ asyncFamilyFullChecks wsConnectionReader "wsConnectionReader"
+        ++ asyncFamilyFullChecks wsConnectionBody "wsConnectionBody"
 
       let controlNs : Name :=
         `NatsTransportLeanInTest.ContractDispatch.CompiledLoopControl
@@ -1008,6 +1203,7 @@ private def elabGeneratedDeclaration (source : String) : CommandElabM Unit := do
 
 elab "#compiledLoopArtifactData" : command => do
   let env ← getEnv
+  requireWsMachineDeclarations env
   let (setup, relations) := relationRows env
   for source in dataDeclSources setup relations do
     elabGeneratedDeclaration source
@@ -5067,6 +5263,15 @@ private def workerSourceReadSource (path : String) : IO (Except String String) :
 private def workerSourceOccurrences (text needle : String) : Nat :=
   if needle.isEmpty then 0 else (text.splitOn needle).length - 1
 
+/-- The source slice after `startMarker` and before `endMarker`, when both occur. -/
+private def workerSourceBetween (text startMarker endMarker : String) : Option String :=
+  match text.splitOn startMarker with
+  | _ :: afterStart :: _ =>
+    match afterStart.splitOn endMarker with
+    | beforeEnd :: _ => some beforeEnd
+    | [] => none
+  | _ => none
+
 /-- Literal occurrence counts for one token set. -/
 private def workerSourceCounts (text : String) (needles : List String) :
     List (String × Nat) :=
@@ -5245,6 +5450,22 @@ private def runCompiledLocal : IO UInt32 := do
     (← IO.getStdout).flush
     return 2
   | .ok dispatch => do
+    let setupEpisodeSlice := workerSourceBetween dispatch
+      "private def setupEpisodeChannel (setup : EpisodeSetup) (bridge : Bridge) :"
+      "/-- Map the WebSocket adapter's establishment stages"
+    let oldWsBridgeCounts := workerSourceCounts dispatch
+      ["WebSocket.connect bridgeTransport",
+       "WebSocket.connect (Tls.Stream.transport stream)"]
+    let sliceFound := setupEpisodeSlice.isSome
+    let sliceText := setupEpisodeSlice.getD ""
+    let sliceWsConnect := workerSourceOccurrences sliceText "WebSocket.connect"
+    let sliceMkTcp := workerSourceOccurrences sliceText "mkTcp"
+    let sliceMkTls := workerSourceOccurrences sliceText "mkTls"
+    let sliceTlsStart := workerSourceOccurrences sliceText "Tls.startOn bridgeTransport bridge"
+    let sliceReadPreface := workerSourceOccurrences sliceText "readTlsPreface"
+    let legacyAbsent := oldWsBridgeCounts.all (fun entry => entry.2 == 0)
+    let setupSeparated := sliceFound && sliceWsConnect == 0 &&
+      sliceMkTcp > 0 && sliceMkTls > 0 && sliceTlsStart > 0 && sliceReadPreface > 0
     let relations : List Relation :=
       [ workerSourcePresentRelation "compiled-establishment-effect-finish-machines-present"
           "Dispatch.lean" dispatch
@@ -5322,9 +5543,27 @@ private def runCompiledLocal : IO UInt32 := do
             "private def completeReplacement (client : Client) (engine : Engine)",
             "Tls.readPrefaceOn bridgeTransport bridge",
             "Tls.startOn bridgeTransport bridge",
-            "WebSocket.connect (Tls.Stream.transport stream)",
             "namespace Nats.Transport.LeanIn.WorkerEngine",
-            "def Episode"] ]
+            "def Episode"],
+        workerSourcePresentRelation "compiled-ws-owner-reader-machines-present"
+          "Dispatch.lean" dispatch
+          ["private async def wsConnectionReader (route : DispatchRoute) (client : Client)",
+            "private async def wsConnectionBody (push : LeanIn.Task.Item → BaseIO Unit)",
+            "private def setupWebSocketChannel (setup : EpisodeSetup) :",
+            "LeanIn.Task.Async.spawn",
+            "(wsConnectionBody push route client engineCell setup record)",
+            "await (LeanIn.Async.Machine.awaitOp route (Channel.setupWebSocketChannel setup))",
+            "await (wsConnectionReader.spawn push readerRoute client epoch channel)",
+            "await (LeanIn.Async.Machine.awaitOp route (readerTurn client epoch channel carried))",
+            "WebSocket.connect wsConfig setup.hooks setup.clock wireStop",
+            "WebSocket.Config"],
+        { name := "ws-legacy-bridge-setup-absent",
+          holds := legacyAbsent && setupSeparated,
+          detail := s!"Dispatch.lean: {workerSourceRenderCounts oldWsBridgeCounts}, \
+setupEpisodeChannel found={sliceFound}, setupEpisodeChannel.WebSocket.connect={sliceWsConnect}, \
+setupEpisodeChannel.mkTcp={sliceMkTcp}, setupEpisodeChannel.mkTls={sliceMkTls}, \
+setupEpisodeChannel.Tls.startOn bridgeTransport bridge={sliceTlsStart}, \
+setupEpisodeChannel.readTlsPreface={sliceReadPreface}" } ]
     for relation in relations do
       IO.println s!"COMPILED-LOCAL|{relation.name}|\
 {if relation.holds then "PASS" else "FAIL"}|{relation.detail}"

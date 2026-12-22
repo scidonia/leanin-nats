@@ -155,6 +155,14 @@ private def mapE {ε δ : Type} {α : Type} (f : ε → δ)
 private def captureE {α : Type} (a : Async α) : Async (Except WebSocketError α) :=
   ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
+/-- Keep a carrier-view failure's own `StreamError` constructor so close can
+distinguish a peer TLS truncation after its Close frame from a protocol or
+other close failure. -/
+private def captureStream {α : Type}
+    (a : LeanIn.Task.EAsync WebSocketLeanin.StreamError α) :
+    Async (Except WebSocketLeanin.StreamError α) :=
+  ⟨fun k ctx => a.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+
 /-- The TLS failure text the NATS TLS stage already reports, so the `wss://`
 establishment error keeps the same wording (notably the exact chain refusal). -/
 private def tlsFailureText (host : String) : _root_.Tls.Error → String
@@ -730,10 +738,7 @@ private partial def viewReadGo (client : Client) (stop : LeanIn.Task.Task Unit)
       let received ← mapE (mapMessageError client.host)
         (WebSocketLeanin.receiveWith? client.inner controls)
       match received with
-      | none =>
-          let peerClosed ← liftIO (WebSocketLeanin.peerClosed? client.inner)
-          if peerClosed then pure none
-          else throw (.protocol "the carrier ended without the peer's close frame")
+      | none => pure none
       | some (.binary bytes) => pure (some bytes)
       | some (.text value) =>
           throw (.protocol
@@ -775,7 +780,10 @@ private def readViewWith (client : Client)
 Octets are delivered in stream order with message boundaries invisible,
 retained suffix first; a zero `size` asks for at most 65,536 octets and a
 nonzero `size` is taken as written. A text message is refused as a non-fatal
-`.protocol`; an observed peer close is ordinary sticky end of stream. -/
+`.protocol`; an observed peer close and an abrupt carrier end without a peer
+Close are both ordinary sticky end of stream, leaving NATS reconnect policy to
+classify the loss, while malformed frames and protocol violations stay typed
+`.protocol` failures. -/
 def read? (client : Client) (size : UInt64) : Async (Option ByteArray) := do
   match ← readViewWith client none size none with
   | none => pure none
@@ -845,14 +853,24 @@ def close (client : Client) : Async Unit := do
       let closedNow ← liftIO (client.state.atomically do pure (← get).closed)
       if closedNow then pure ()
       else do
-        let outcome ← captureE (mapE (mapStreamError client.host)
-          (WebSocketLeanin.Socket.close client.socket))
+        let outcome ← captureStream (WebSocketLeanin.Socket.close client.socket)
         match outcome with
         | .ok () =>
             liftIO (client.state.atomically do
               let s ← get
               set { s with closed := true })
-        | .error error => throw error
+        | .error streamError =>
+            let error := mapStreamError client.host streamError
+            let benign ←
+              match streamError with
+              | .transport (.tlsFailed .truncated) =>
+                  liftIO (WebSocketLeanin.localClose? client.inner)
+              | _ => pure false
+            if benign then
+              liftIO (client.state.atomically do
+                let s ← get
+                set { s with closed := true })
+            else throw error
 
 /-- Release an established-but-unusable session without a Close handshake.
 Establishment failure paths release the carrier directly, as the previous
